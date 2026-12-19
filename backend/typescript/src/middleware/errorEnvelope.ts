@@ -13,6 +13,7 @@
  */
 
 import type { ErrorRequestHandler, Request, Response } from 'express';
+import { TenantScopeMismatchError, TenantScopeMissingError } from '../storage/tenantScopeErrors.js';
 import type { HostErrorEnvelope } from '../types.js';
 import { OpenwopError } from '../types.js';
 import { createLogger } from '../observability/logger.js';
@@ -177,6 +178,15 @@ export function errorEnvelopeMiddleware(): ErrorRequestHandler {
         message: 'The value is too large to store.',
         details: { bytes: err.bytes, cap: err.cap },
       });
+      return;
+    }
+    // ADR 1185 D7 (correction 2026-12-03) — a storage call that row-level
+    // security refused before it reached the database. The body stays the
+    // generic 500 (the error-code set is wire surface); the log line carries the
+    // code and the storage method, which is what an operator searches for.
+    if (err instanceof TenantScopeMissingError || err instanceof TenantScopeMismatchError) {
+      log.error('tenant_scope_refused', { path: req.path, method: req.method, code: err.code, storageMethod: err.method, tables: [...err.tables] });
+      emitEnvelope(req, res, 500, { error: 'internal_error', message: 'An unexpected error occurred.' });
       return;
     }
     log.error('unhandled error', {

@@ -1,0 +1,41 @@
+/**
+ * `runtime-posture` namespace — the Runtime posture page (ADR 0742), the superadmin view of the Cloud Run posture.
+ * Moved out of `settings` with the page in core-shrink W1b (ADR 1241), so a
+ * distribution without the `operator-console` grouping ships none of it.
+ */
+export const messages = {
+  rpDeniedTitle: "Acesso de superadministrador necessário",
+  rpDeniedBody: "Esta página é só para superadministradores. Se você acabou de entrar, a sessão pode ainda estar vinculando — tente de novo. Caso contrário, seu tenant não está na lista de superadministradores desta instalação.",
+  rpDeniedBodySuperadmin: "O host recusou a leitura mesmo com esta sessão resolvida como superadministrador. É uma resposta de autoridade do servidor, não uma leitura que falhou — tente de novo e verifique a configuração de superadministrador do deploy se persistir.",
+  rpEyebrow: "Administração",
+  rpTitle: "Postura de execução",
+  rpLede: "Como esta instalação roda no Cloud Run: quente (uma instância sempre ativa, CPU sempre alocada) ou fria (escala a zero, CPU só durante uma requisição). Lido ao vivo do Cloud Run.",
+  rpLoadFailedTitle: "Não foi possível carregar a postura de execução",
+  rpLoadFailedBody: "É uma leitura que falhou, não uma postura. Nada aqui diz como o serviço está rodando. Tente de novo.",
+  rpRetry: "Tentar de novo",
+  rpUnavailableTitle: "A postura não pode ser lida aqui",
+  rpUnavailableBody: "Não foi possível ler a postura ao vivo do Cloud Run: {{reason}}",
+  rpNotLive: "Uma mudança de configuração NÃO está ativa: a revisão {{rev}} existe mas recebe 0% do tráfego. {{serving}} ainda está servindo. Mova o tráfego para {{rev}} pelo nome.",
+  rpNotLiveSplit: "O tráfego está dividido entre revisões, então nenhuma postura está ativa.",
+  rpSettled: "Ativa: a revisão {{rev}} recebe 100% do tráfego.",
+  rpCurrentLabel: "Postura atual",
+  rpPostureWarm: "Quente",
+  rpPostureCold: "Fria",
+  rpPostureCustom: "Personalizada",
+  rpDetail: "Instâncias mínimas {{min}} · CPU {{cpu}} · revisão {{rev}}",
+  rpCpuAlways: "sempre alocada",
+  rpCpuThrottled: "só durante requisições",
+  rpReadAt: "Lido do Cloud Run ({{service}}, {{region}}) às {{at}}",
+  rpOptionWarmBody: "Uma instância sempre rodando com CPU sempre alocada. As execuções começam em menos de um segundo e o trabalho em segundo plano (entrega de webhooks, novas tentativas, varreduras) continua entre requisições.",
+  rpOptionColdBody: "Escala a zero quando ociosa; CPU só enquanto uma requisição é atendida. A primeira requisição após o ócio paga uma partida a frio, e o trabalho em segundo plano só avança quando chegam requisições.",
+  rpCostWarm: "≈ {{cost}}/mês",
+  rpCostCold: "≈ {{cost}}/mês ocioso (paga por requisição)",
+  rpCostNote: "Estimativas pelo preço de tabela do Cloud Run para a CPU e a memória deste serviço. Exclui o nível gratuito, as tarifas por requisição e a rede. A fatura é o valor real.",
+  rpRolloutNote: "Uma mudança lança uma nova revisão. Ela só está ativa quando esta página mostra essa revisão com 100% do tráfego.",
+  rpRequestWarm: "Solicitar quente",
+  rpRequestCold: "Solicitar fria",
+  rpRequested: "Pedido de mudança registrado",
+  rpCommandsLabel: "Comandos para aplicar a mudança",
+  rpRequestNoop: "Já está nesta postura",
+  rpCommandsHelp: "Nada foi aplicado. Este app não tem permissão para mudar o próprio serviço; rode-os com uma conta que tenha e recarregue esta página.",
+} as const;

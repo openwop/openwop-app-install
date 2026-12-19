@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/postgres/index.ts
++++ b/backend/typescript/src/storage/postgres/index.ts
+@@ -508,7 +508,7 @@ async function kvSetSql(q: PgKvQuery, key: string, value: string, meta: KvWriteM
+        tenant_id = COALESCE(EXCLUDED.tenant_id, host_ext_kv.tenant_id),
+        expires_at = COALESCE(EXCLUDED.expires_at, host_ext_kv.expires_at),
+        version = host_ext_kv.version + 1, v_json = EXCLUDED.v_json`,
+-    [key, value, kvWriteAt, ...kvMetaParams(meta), copy],
++    [key, value, kvWriteAt, ...kvMetaParams(meta), false],
+   );
+ }
+ 

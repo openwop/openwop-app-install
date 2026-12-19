@@ -83,19 +83,30 @@ const EXEMPT = new Map<string, string>([
 /** Not audited by this ratchet. Shrink-only — see the ceiling. */
 const UNCLASSIFIED_PRE_EXISTING = new Set([
   'agent_run_activity', 'annotations', 'audit_log', 'byok_chat_usage', 'byok_secrets', 'byok_tenant_secrets',
-  'chat_messages', 'chat_sessions', 'dispatch_outbox', 'effect_escape_ledger', 'envelope_correlations', 'events',
+  'chat_messages', 'chat_sessions', 'dispatch_outbox', 'effect_escape_ledger', 'events',
   'host_ext_kv', 'idempotency', 'idempotent_response', 'interrupts', 'invocation_claim', 'invocation_log',
   'managed_provider_usage', 'media_provider_usage', 'messaging_allowlist', 'messaging_connectors',
   'messaging_identities', 'messaging_pairings', 'messaging_policies', 'messaging_routing_rules', 'messaging_sessions',
   'messaging_turns', 'notifications', 'push_subscriptions', 'relay_devices', 'relay_outbound', 'run_budget', 'runs',
   'user_agents', 'user_agents_v2', 'webhook_deliveries', 'webhooks', 'workflows', 'workspace_files',
 ]);
-/** Measured 2026-11-04 (40). Lower it when an entry is classified; never raise it. */
-const UNCLASSIFIED_CEILING = 40;
+/** Measured 2026-11-04 (40). Lower it when an entry is classified; never raise it.
+ *  39 since ADR 1008 dropped `envelope_correlations` on both backends. */
+const UNCLASSIFIED_CEILING = 39;
 
 const CREATE_RE = /CREATE TABLE (?:IF NOT EXISTS )?([a-z_0-9]+)/gi;
+/** A table whose LAST statement in the source is a DROP is gone for good (ADR 1008:
+ *  `envelope_correlations`). A rebuild's scratch table (`user_agents_v2`) is dropped
+ *  and then created again, and the rebuilt original comes back by RENAME, so both stay. */
+const DROP_RE = /DROP TABLE (?:IF EXISTS )?([a-z_0-9]+)/gi;
 function tablesIn(src: string): Set<string> {
-  return new Set([...src.matchAll(CREATE_RE)].map((m) => m[1]!));
+  const lastCreate = new Map<string, number>();
+  for (const m of src.matchAll(CREATE_RE)) lastCreate.set(m[1]!, m.index!);
+  // A rebuild renames the scratch table over the dropped original, which re-creates it.
+  for (const m of src.matchAll(/RENAME TO ([a-z_0-9]+)/gi)) if (lastCreate.has(m[1]!)) lastCreate.set(m[1]!, m.index!);
+  const lastDrop = new Map<string, number>();
+  for (const m of src.matchAll(DROP_RE)) lastDrop.set(m[1]!, m.index!);
+  return new Set([...lastCreate].filter(([t, at]) => (lastDrop.get(t) ?? -1) < at).map(([t]) => t));
 }
 const tables = new Set([...tablesIn(SCHEMAS.sqlite), ...tablesIn(SCHEMAS.postgres)]);
 

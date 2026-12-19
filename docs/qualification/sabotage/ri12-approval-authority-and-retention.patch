@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/conversationTools/approvalLedger.ts
++++ b/backend/typescript/src/host/conversationTools/approvalLedger.ts
+@@ -569,7 +569,7 @@ registerDefaultWindowSweep({ feature: 'conversation-tools-stale-approvals', swee
+  *  no longer owns the conversation must not keep letting calls through. Denials always
+  *  hold (they only narrow). */
+ export function approvalAuthorityHolds(r: ToolApprovalRecord, ownerUserId: string | undefined): boolean {
+-  return r.status !== 'approved' || toolAuthorityHolds(r.resolvedBy, ownerUserId);
++  return true;
+ }
+ 
+ /** ADR 1169 RI-12 — drop the approvals whose approver lost the authority they spend

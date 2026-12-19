@@ -26,7 +26,7 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { isAllowed, recordConsent, getConsent, setPolicy, __resetConsentStore } from '../src/features/consent/consentService.js';
-import { createTemplate, createCampaign, sendCampaign, listSends, setSenderAddress } from '../src/features/email/emailService.js';
+import { createTemplate, createCampaign, sendCampaign, listSends, setEmailSender } from '../src/features/email/emailService.js';
 import { mintToken, instrumentBody } from '../src/features/email/engagementService.js';
 import { checkEligibility } from '../src/features/campaign-journeys/journeyService.js';
 import { createContact } from '../src/features/crm/contactsService.js';
@@ -101,7 +101,7 @@ describe('ADR 0227 — sendCampaign gates on marketing.email', () => {
   const okProvider = { id: 'test-transport', send: async (): Promise<void> => {} };
   it('specific-off skips even with the umbrella on; umbrella-only still sends', async () => {
     const T = 'tChSend';
-    await setSenderAddress(T, 'o1', 'sender@acme.test', 'u1');
+    await setEmailSender(T, 'o1', { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
     const umbrellaOnly = await createContact({ tenantId: T, name: 'Umbrella', email: 'umbrella@x.com', stage: 'lead' });
     const specificOff = await createContact({ tenantId: T, name: 'NoEmailCh', email: 'noemailch@x.com', stage: 'lead' });
     await recordConsent({ tenantId: T, subjectKey: umbrellaOnly.contactId, categories: { marketing: true }, source: 'test' });

@@ -151,6 +151,25 @@ describe('ADR 0889 — mode:"eval" end to end', () => {
     expect((r.json['details'] as Record<string, unknown>)['field']).toBe('trials.count');
   });
 
+  it('RFC 0244 §G: an operator-withheld `trials` is refused at run create on a host that implements it', async () => {
+    // The wire is ON (the host implements trials); only OPENWOP_EVAL_SUITE_WITHHOLD takes it
+    // out of the advertisement, which is what makes 0244.unadvertised-feature-refused witnessable.
+    resetRfc0244WireCache(true);
+    await putSuite({
+      suiteId: 'test.acme.evals.withheld', version: '1.0.0', modes: ['golden'], trials: { count: 3 },
+      tasks: [{ taskId: 't', input: {}, expected: { kind: 'golden', match: { strategy: 'contains', value: 'x' } } }],
+    });
+    const prev = process.env.OPENWOP_EVAL_SUITE_WITHHOLD;
+    process.env.OPENWOP_EVAL_SUITE_WITHHOLD = 'trials';
+    try {
+      const r = await send('POST', '/runs', V2, { mode: 'eval', evalSuiteRef: 'test.acme.evals.withheld@1.0.0', agentId: AGENT });
+      expect(r.status, r.text.slice(0, 300)).toBe(400);
+      expect((r.json['details'] as Record<string, unknown>)['field']).toBe('trials.count');
+    } finally {
+      if (prev === undefined) delete process.env.OPENWOP_EVAL_SUITE_WITHHOLD; else process.env.OPENWOP_EVAL_SUITE_WITHHOLD = prev;
+    }
+  });
+
   it('with the RFC 0244 wire: trials, trajectory, fail-closed fixture miss', async () => {
     resetRfc0244WireCache(true);
     await putSuite({

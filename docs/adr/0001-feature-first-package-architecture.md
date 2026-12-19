@@ -274,6 +274,10 @@ bucket = hash(unitId + ':' + toggleId + ':' + toggle.salt) % 10000   // 0..9999
 // walk cumulative weights (×100) → first variant whose cumulative bound exceeds bucket
 ```
 
+> **Correction 2026-12-15:** `hash` is named by the toggle row. `saveConfig` sets
+> `assignmentHash: 'sha256-v1'` when a toggle first splits traffic; a toggle that
+> already split keeps the original hash, so no subject changes variant (ADR 0949 D3).
+
 > **Resolved (maintainer, 2026-06-08): randomization unit is per-toggle (`user` |
 > `tenant`), default `user` with a stable anonymous fallback** (`anon:<sid>` for the
 > app's cookie tenants). Industry practice = randomize at the unit that must stay

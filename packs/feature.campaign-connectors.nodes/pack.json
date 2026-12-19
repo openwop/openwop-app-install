@@ -1,6 +1,6 @@
 {
   "name": "feature.campaign-connectors.nodes",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "kind": "node",
   "description": "Campaign Connectors node pack — `import-csv` (parse a platform CSV export onto the unified metric schema with dedup + computed fields) and `sync` (ADR 0907 D3: a 7-day look-back of daily campaign metrics with conversions and revenue, for the dispatched campaigns or the whole configured ad account, read through the Connections broker via ctx.ads.getAccountMetrics — meta/google live; other platforms stay CSV-first with `connector_not_configured`). `dispatch-conversions` (ADR 0907 D7) delivers the queued server-side conversions on a schedule, re-checking consent per row at send. Over ctx.features['campaign-connectors'] + ctx.ads.",
   "author": "OpenWOP App",

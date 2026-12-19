@@ -84,7 +84,6 @@ export const messages = {
   manageDevices: 'Manage devices',
 
   // Terminal tab (ADR 0785 P2)
-  terminalTabLabel: 'Claude Code',
   terminalLoading: 'Loading Claude Code…',
   terminalDevicesFailed: 'Your devices could not be loaded.',
   terminalNoDevicesTitle: 'No paired device yet',
@@ -106,8 +105,6 @@ export const messages = {
   terminalNewSession: 'New session',
   terminalAria: 'Claude Code terminal',
   terminalWillStartWith: 'Starts with:',
-  cmdkOpenHere: 'Open in Claude Code',
-  cmdkOpenHereHint: 'Start your own Claude Code on this, in a new tab',
   terminalApproveAnywhere: 'Approve permission prompts from anywhere',
   terminalApproveAnywhereHelp: 'Claude Code\'s requests to use a tool also appear in your inbox, so you can answer from your phone. If nobody answers within a few minutes, the terminal asks you instead.',
   // Chat rail section (ADR 0785 D5 follow-on)

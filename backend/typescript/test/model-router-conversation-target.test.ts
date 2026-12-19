@@ -30,7 +30,7 @@ import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
-import { resolveConversationModelTarget, unchosenModelTarget } from '../src/features/model-router/applyRoute.js';
+import { resolveConversationModelTarget, unchosenModelTarget } from '../src/host/conversationModelTarget.js';
 import { getClassDefault } from '../src/providers/catalog.js';
 import { conversationToolTurnEligible } from '../src/host/conversationToolLoop.js';
 import { ensureConversationMeta } from '../src/host/conversationStore.js';

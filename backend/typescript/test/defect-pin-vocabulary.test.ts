@@ -128,11 +128,17 @@ const KNOWN = new Map<string, 'correction' | 'pin'>([
  *  follows the registry count so no slack is left; CH2WF-4 is tracked as TST-BHC-1. */
 const PIN_CEILING = 5;
 
+// ADR 1252 D4 — translation catalogs are user-facing copy, never prose about a test,
+// so they are not scanned. MEASURED 2026-12-18: the creative-briefs size help, "Leave
+// both empty if it is not fixed yet.", read as "NOT FIXED" and failed a 35-PR batch.
+// Rewording product copy to satisfy a test-prose ratchet is the wrong fix.
+const SKIP_DIRS = new Set(['i18n', 'locales']);
+
 function walk(dir: string): string[] {
   const out: string[] = [];
   for (const name of readdirSync(dir)) {
     const p = join(dir, name);
-    if (statSync(p).isDirectory()) out.push(...walk(p));
+    if (statSync(p).isDirectory()) { if (!SKIP_DIRS.has(name)) out.push(...walk(p)); }
     else if (p.endsWith('.ts') || p.endsWith('.tsx')) out.push(p);
   }
   return out;
@@ -152,6 +158,12 @@ describe('defect-pin vocabulary', () => {
   it('is non-vacuous — the scan really reads files and the pattern really matches', () => {
     expect(offenders.length, 'no hits at all — the walker or pattern is broken').toBeGreaterThan(0);
     expect(offenders).toContain('run-metadata-copy-sites.test.ts');
+  });
+
+  it('reads no translation catalog (ADR 1252 D4), and there are catalogs it would otherwise read', () => {
+    const scanned = [...walk(TEST_ROOT), ...walk(FE_ROOT)];
+    expect(scanned.filter((p) => /[/\\](i18n|locales)[/\\]/.test(p))).toEqual([]);
+    expect(readdirSync(join(FE_ROOT, 'features/creative-briefs')), 'the catalog dir this skip exists for').toContain('i18n');
   });
 
   it('no NEW file adopts the vocabulary', () => {

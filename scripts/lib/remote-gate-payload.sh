@@ -12,7 +12,7 @@ REMOTE_GATE_PAYLOAD_FILES=(
   lib/remote-gate-frame.mjs lib/remote-gate-gcp.mjs lib/remote-gate-job.mjs
   lib/remote-gate-process.mjs lib/remote-gate-publish.mjs lib/remote-gate-result.mjs
   lib/remote-gate-runner.mjs lib/remote-gate-source.mjs lib/remote-gate-ssh.mjs
-  lib/remote-gate-status.mjs lib/remote-gate-supervisor.mjs lib/remote-gate-worker.mjs
+  lib/remote-gate-static.mjs lib/remote-gate-status.mjs lib/remote-gate-supervisor.mjs lib/remote-gate-worker.mjs
 )
 
 # remote_gate_payload <repo> <commit> <out.tgz>: writes the payload, prints its sha256.

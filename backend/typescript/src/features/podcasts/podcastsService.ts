@@ -41,7 +41,7 @@ import { cleanContent, optionalCleanContent, optionalCleanString } from '../../h
 // `getPublicEpisodeTranscript`).
 import { listVersions as listDocumentVersions, getDocument as getDocumentRecord } from '../documents/documentsService.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
-import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectEraser, subjectEraserRowGuard, type SubjectEraseReport, type SubjectEraserRowGuard } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms, mentionsSubject, ERASED, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
 import { rewriteRowsWithCas } from '../../host/subjectActorReattribution.js';
@@ -764,22 +764,27 @@ export async function erasePodcastsSubject(tenantId: string, subjectKey: string)
     if (byOwner) { delete next.ownerEmail; delete next.ownerName; }
     return next;
   };
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('erasePodcastsSubject');
   for (const row of await shows.listByPrefix(`${tenantId}:`)) {
     if (row.tenantId !== tenantId) continue; // defensive: a foreign-tenant prefix collision
-    let current: PodcastShow | null = row;
-    let settled = false;
-    for (let attempt = 0; attempt < 3 && current; attempt++) {
-      const next = scrub(current);
-      if (!next) { settled = true; break; }
-      if (await shows.compareAndSwap(current, next)) { rowsTouched += 1; settled = true; break; }
-      current = (await shows.get(`${tenantId}:${row.id}`)) ?? null;
-      if (!current) settled = true; // deleted under us: nothing left to scrub
-    }
-    // `PODCD93-8` — never report a clean erasure over a row it could not scrub: the
-    // DSAR fan-out counts a throw as a failure, which is the honest answer.
-    if (!settled) throw new Error(`podcasts erasure lost the write race on show ${row.id} three times`);
+    await guard.row(async () => {
+      let current: PodcastShow | null = row;
+      let settled = false;
+      for (let attempt = 0; attempt < 3 && current; attempt++) {
+        const next = scrub(current);
+        if (!next) { settled = true; break; }
+        if (await shows.compareAndSwap(current, next)) { rowsTouched += 1; settled = true; break; }
+        current = (await shows.get(`${tenantId}:${row.id}`)) ?? null;
+        if (!current) settled = true; // deleted under us: nothing left to scrub
+      }
+      // `PODCD93-8` — never report a clean erasure over a row it could not scrub: the
+      // guard fails the eraser at the end, which the DSAR fan-out counts as a failure.
+      if (!settled) guard.fail(row.id, `podcasts erasure lost the write race on show ${row.id} three times`);
+    }, row.id);
   }
-  rowsTouched += await erasePodcastTextMentions(tenantId, forms);
+  rowsTouched += await erasePodcastTextMentions(tenantId, forms, guard);
+  guard.done();
   return { rowsTouched };
 }
 registerSubjectEraser(erasePodcastsSubject);
@@ -794,17 +799,17 @@ registerSubjectEraser(erasePodcastsSubject);
  * names nobody is never touched, so one person's erasure cannot blank another
  * operator's brief. The rows are kept (they are the org's shows).
  */
-async function erasePodcastTextMentions(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+async function erasePodcastTextMentions(tenantId: string, forms: ReadonlySet<string>, guard: SubjectEraserRowGuard): Promise<number> {
   const mention = freeTextMentionForms(forms);
   if (mention.length === 0) return 0;
   const hits = (v: string | undefined): boolean => typeof v === 'string' && mentionsSubject(v, mention);
   let touched = 0;
   touched += await rewriteRowsWithCas(episodes, (r) => `${r.tenantId}:${r.id}`,
     (await episodes.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
-    (r) => (hits(r.briefing) ? { ...r, briefing: ERASED } : null), 'podcast-episode');
+    (r) => (hits(r.briefing) ? { ...r, briefing: ERASED } : null), 'podcast-episode', guard);
   touched += await rewriteRowsWithCas(episodeProfiles, (r) => `${r.tenantId}:${r.id}`,
     (await episodeProfiles.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
-    (r) => (hits(r.defaultBriefing) ? { ...r, defaultBriefing: ERASED } : null), 'podcast-episode-profile');
+    (r) => (hits(r.defaultBriefing) ? { ...r, defaultBriefing: ERASED } : null), 'podcast-episode-profile', guard);
   touched += await rewriteRowsWithCas(speakerProfiles, (r) => `${r.tenantId}:${r.id}`,
     (await speakerProfiles.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
     (r) => {
@@ -818,7 +823,7 @@ async function erasePodcastTextMentions(tenantId: string, forms: ReadonlySet<str
           ...(hits(sp.personality) ? { personality: ERASED } : {}),
         })),
       };
-    }, 'podcast-speaker-profile');
+    }, 'podcast-speaker-profile', guard);
   return touched;
 }
 

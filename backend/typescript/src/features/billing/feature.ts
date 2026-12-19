@@ -11,10 +11,12 @@
  */
 import type { BackendFeature } from '../types.js';
 import { registerBillingRoutes } from './routes.js';
+import { registerBillingAccountDeletionHook } from './accountDeletionHook.js';
 import { setManagedBalanceProvider } from '../../host/managedBalanceHook.js';
 import { registerPlanLimitsResolver } from '../../host/planLimitsSeam.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { getBalance, drawFromBalance, resolveEntitlements, warnCheckoutConfigAtBoot } from './billingService.js';
+import { startFunnelWeeklySummaryDaemon, weeklySummaryEnabled } from './funnelWeeklySummary.js';
 
 /** ADR 0821 D2/D6 — the plan-limits resolver billing registers into
  *  `host/planLimitsSeam.ts`. Exported so tests exercise the production path. */
@@ -28,6 +30,7 @@ export const billingFeature: BackendFeature = {
   id: 'billing',
   registerRoutes: (deps) => {
     registerBillingRoutes(deps);
+    registerBillingAccountDeletionHook(); // core-shrink S9 — cancels the tenant's Stripe subscriptions at account self-delete (MyndHyve R2)
     // ADR 0176 Phase 2 — wire the prepaid-balance hook so the managed provider draws
     // from balance before the daily cap (dependency inversion; core stays feature-free).
     setManagedBalanceProvider({
@@ -48,6 +51,11 @@ export const billingFeature: BackendFeature = {
     // Managed Payments' GA is worth one line in the boot log.
     warnCheckoutConfigAtBoot();
   },
+  // ADR 0820 §7 (funnel digest) — the operator's weekly paywall-funnel notice
+  // (env-gated `OPENWOP_BILLING_FUNNEL_WEEKLY_SUMMARY`, default OFF; the pass
+  // re-checks it, and claims one slot per ISO week fleet-wide). Same gate as when
+  // `src/index.ts` started it (core-shrink S7, ADR 1241).
+  onStart: (ctx) => (weeklySummaryEnabled() ? startFunnelWeeklySummaryDaemon({ storage: ctx.storage }) : null),
   toggleDefault: {
     id: 'billing',
     label: 'Subscriptions & Billing',

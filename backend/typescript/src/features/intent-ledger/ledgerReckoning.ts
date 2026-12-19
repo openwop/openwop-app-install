@@ -9,7 +9,7 @@
  *
  * @see docs/adr/0136-intent-ledger.md
  */
-import type { IntentLedgerStamp } from './types.js';
+import type { IntentLedgerStamp } from '../../host/intentLedger/types.js';
 
 export interface ToolEvent { name: string; status: string }
 

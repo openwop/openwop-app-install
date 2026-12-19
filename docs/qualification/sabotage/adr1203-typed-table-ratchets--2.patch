@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/workflowOwnership.ts
++++ b/backend/typescript/src/host/workflowOwnership.ts
+@@ -23,7 +23,7 @@
+  */
+ 
+ import { defineCollection } from './dataCatalog.js';
+-import { isHostExtPersistenceInitialized } from './hostExtPersistence.js';
++import { isHostExtPersistenceInitialized, registeredHostExtNamespaces } from './hostExtPersistence.js';
+ import { createLogger } from '../observability/logger.js';
+ import { OpenwopError } from '../types.js';
+ import { getRegisteredWorkflowAsync, getRegisteredWorkflow } from './workflowsRegistry.js';

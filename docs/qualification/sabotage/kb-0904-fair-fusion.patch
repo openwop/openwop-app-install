@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/features/kb/kbService.ts
++++ b/backend/typescript/src/features/kb/kbService.ts
+@@ -52,7 +52,7 @@
+  *  (default, unchanged). `hybrid` = BM25 + dense fused with RRF (deterministic,
+  *  replay-safe). `hybrid+rerank` adds a rerank stage (Phase 2). */
+ export type RetrievalMode = 'dense' | 'hybrid' | 'hybrid+rerank';
+-const DEFAULT_RRF_K = 60;
++const DEFAULT_RRF_K = 1;
+ const HYBRID_CANDIDATES = 24; // per-channel candidate pool before fusion/truncation
+ import { resolveHeadlessAi } from '../../host/headlessAi.js';
+ import { createLogger } from '../../observability/logger.js';

@@ -22,7 +22,7 @@ import {
   createProduct, createOrder, markAsPaid, partialRefundOrder, getOrder,
   listOrderRefunds, __resetCommerce,
 } from '../src/features/commerce/commerceService.js';
-import * as stripeApi from '../src/features/billing/stripeApi.js';
+import * as stripeApi from '../src/host/stripe/stripeApi.js';
 
 const T = 'tenant-crw';
 const ORG = 'org-crw';

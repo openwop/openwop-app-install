@@ -162,6 +162,62 @@ It does **not** check items 2, 3 and 4 above. After a drill, check them by hand:
 Keep the report from each drill. Run one after any change to how you back up,
 and at least once a quarter.
 
+### Record the drill, and tell Data Health (ADR 1218 D6, D4)
+
+The report also carries `appVersion` (the release that wrote the restored data),
+`postgresMajor` and `databaseBytes` (the restored database's size), so two drills
+can be compared. It never holds a connection string, a host name, a password or
+a row.
+
+```bash
+scripts/restore-drill.sh --dump openwop-newest.dump \
+  --scratch "postgres://user:pass@host:5432/openwop_restore_drill" \
+  --tier small-team --newest-backup \
+  --record deploy/drills \
+  --report-to https://your-app.example      # with OPENWOP_TOKEN set to a superadmin token
+```
+
+- `--record <dir>` copies the report to `<dir>/<date>-<tier>.json` and
+  regenerates the table in `<dir>/README.md`. Record your own drills in
+  [`drills/`](drills/README.md). It refuses a report that contains a connection
+  detail.
+- `--report-to <app URL>` posts the drill's verdict to Data Health. The page then
+  flags a failed drill, and a drill more than 100 days old. It never turns the
+  backups check green: a report is your statement, not something the app saw.
+
+## Watch the backup age every day (ADR 1218 D4)
+
+A backup that stopped yesterday is invisible until you need it. The app cannot
+see your database's backups, so `scripts/backup-age.sh` checks them with your own
+credentials and exits 1 when the newest one is older than your tier allows (25
+hours, read from `recovery-tiers.json`):
+
+```bash
+scripts/backup-age.sh --pack compose --container openwop-db-backup-1   # Compose's backup sidecar
+scripts/backup-age.sh --pack compose --dir /path/to/dumps               # or a directory of openwop-*.dump
+scripts/backup-age.sh --pack gcp --instance openwop-app-pg --project my-project
+```
+
+Exit codes: `0` fresh (or the `evaluation` tier, which has no target), `1` too
+old, `2` bad usage, `3` could not measure. The `aws`, `azure`, `fly` and `render`
+packs are not read yet and exit 3: check their backups in the provider's console.
+
+Schedule it daily. The exit code is the alert, so wrap it in whatever reaches
+you:
+
+```bash
+# crontab: mail when the check fails
+0 6 * * * cd /srv/openwop && scripts/backup-age.sh --pack compose --container openwop-db-backup-1 \
+  || echo "backup-age exit $?" | mail -s "openwop: backup check failed" ops@example.com
+```
+
+Add `--report-to https://your-app.example` (with `OPENWOP_TOKEN` set to a
+superadmin token) and the Data Health page shows the report too. It reads
+"attention" when the reported backup is over 25 hours old, and also when no
+report has arrived for 25 hours, so a check that silently stopped running is
+flagged as well. An install with budget can also turn on its cloud's own backup
+alert.
+
 ## Restoring for real
 
 1. **Stop the app.** No instance may write while you restore.

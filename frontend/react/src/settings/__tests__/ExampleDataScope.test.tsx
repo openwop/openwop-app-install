@@ -231,3 +231,25 @@ describe('example-data page selection', () => {
     expect(api.clear.mock.calls[0]?.[0]).toEqual({ steps: ['demo-agents'] });
   });
 });
+
+/**
+ * Phone width (CasaVoga ISS-075): at 390px the step list scrolled sideways. The list is
+ * a grid with an implicit `auto` column, which grows to the widest card's min-content,
+ * and one description carried an unbreakable env-var token. The fix is two classes: the
+ * card may shrink below its min-content (`u-minw-0`) and its text may break anywhere
+ * (`u-break-anywhere`); the title row keeps an explicit `u-wrap` (`.action-bar` already
+ * wraps). jsdom computes no layout, so this pins the classes only; the width itself was
+ * measured in Chromium at 390px (column 328.8px -> 307px, nothing past the list edge).
+ */
+describe('ExampleDataPage — phone width', () => {
+  it('lets each step card shrink to the list and wrap long tokens', async () => {
+    const { container } = render(<ExampleDataPage />);
+    await hydrated();
+    const card = screen.getByRole('checkbox', { name: `Select ${step.label}` }).closest('li');
+    expect(card).toHaveClass('surface-card', 'u-minw-0');
+    const text = card?.querySelector('label > span');
+    expect(text).toHaveClass('u-minw-0', 'u-break-anywhere');
+    expect(text?.querySelector('.action-bar')).toHaveClass('u-wrap');
+    expect(container.querySelector('li.surface-card:not(.u-minw-0)')).toBeNull();
+  });
+});

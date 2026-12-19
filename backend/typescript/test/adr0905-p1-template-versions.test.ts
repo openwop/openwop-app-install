@@ -15,7 +15,7 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import {
   __resetEmailStore, createTemplate, updateTemplate, getTemplate, listTemplateVersions, getTemplateVersion,
-  restoreTemplateVersion, createCampaign, sendCampaign, setSenderAddress, deleteTemplate, type EmailTemplate,
+  restoreTemplateVersion, createCampaign, sendCampaign, setEmailSender, deleteTemplate, type EmailTemplate,
 } from '../src/features/email/emailService.js';
 import { createContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
 import { __resetConsentStore } from '../src/features/consent/consentService.js';
@@ -89,7 +89,7 @@ describe('ADR 0905 D1 — service', () => {
   });
 
   it('the send pin records the template version it pinned', async () => {
-    await setSenderAddress(T, 'o1', 'sender@acme.test', 'u1');
+    await setEmailSender(T, 'o1', { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
     await createContact({ tenantId: T, name: 'A', email: 'a@x.com', stage: 'lead' });
     const t = await newTpl();
     await updateTemplate(T, 'o1', t.templateId, { subject: 'S2' });
@@ -106,7 +106,7 @@ describe('ADR 0905 D1 — service', () => {
     expect(await store.get(`${lone.templateId}@1`)).toBeNull();
     expect(await store.get(`${lone.templateId}@2`)).toBeNull();
 
-    await setSenderAddress(T, 'o1', 'sender@acme.test', 'u1');
+    await setEmailSender(T, 'o1', { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
     await createContact({ tenantId: T, name: 'A', email: 'a@x.com', stage: 'lead' });
     const kept = await newTpl();
     const c = await createCampaign({ tenantId: T, orgId: 'o1', templateId: kept.templateId, createdBy: 'u1' });

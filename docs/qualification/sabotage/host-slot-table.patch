@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/index.ts
++++ b/backend/typescript/src/host/index.ts
+@@ -822,7 +822,7 @@
+ 
+     // ── throw-on-use stubs
+     enterprisePolicyResolver: throwOnUse<EnterprisePolicyResolver>('host.enterprisePolicy'),
+-    environmentResolver: throwOnUse<EnvironmentResolver>('host.environment'),
++    environmentResolver: throwOnUse<EnvironmentResolver>('host.environments'),
+ 
+     // ── connector invoker (ADR 0037): a real impl that delegates to the
+     //   Connections broker + brokered egress — resolves the connector's provider

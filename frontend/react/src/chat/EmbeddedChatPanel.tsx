@@ -133,6 +133,19 @@ export function EmbeddedChatPanel({
     if (status === 'session-expired') {
       return <div className="embed-byok-gate"><SessionExpiredCard onUseWizard={manageProvider} /></div>;
     }
+    if (status === 'unsupported-config') {
+      // ADR 0517 — never "connect a provider" over a saved binding this build cannot use.
+      return (
+        <div className="embed-byok-gate">
+          <StateCard
+            icon={<AlertIcon aria-hidden />}
+            title={t('byok:unsupportedConfig')}
+            announce
+            action={<Button variant="secondary" onClick={manageProvider}>{t('embedManageProvider')}</Button>}
+          />
+        </div>
+      );
+    }
     if (status === 'error') {
       return (
         <div className="embed-byok-gate">

@@ -185,4 +185,10 @@ export const messages = {
   playRunwayHowRuns: 'Se inicia cuando la ejecutas o desde una programación que agregues en el editor.',
   readOnlyNote: 'Aquí puedes ver las cuentas. Para agregarlas o cambiarlas necesitas permiso de edición en este espacio de trabajo.',
   playSetUpLabel: 'Configurar {{play}} en el editor',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'No se pudo cargar este mosaico.',
+  csmUnmeasured_one: '{{count}} cuenta sin puntuar',
+  csmUnmeasured_other: '{{count}} cuentas sin puntuar',
+  csmEmpty: 'Aún no hay cuentas.',
+  csmBandUnmeasured: 'Sin puntuar',
 } as const;

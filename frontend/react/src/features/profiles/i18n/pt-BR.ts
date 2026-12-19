@@ -28,9 +28,9 @@ export const messages = {
   tabSchedules: 'Agendamentos',
   tabActivity: 'Atividade',
   tabConnections: 'Conexões',
-  tabMemory: 'Memória',
-  tabKnowledge: 'Conhecimento',
   tabTwin: 'Quem pode recordar minha memória',
+  featureTabReadFailedTitle: 'Não foi possível verificar se esta seção está ativada',
+  featureTabReadFailedBody: 'As configurações de recursos do espaço de trabalho não carregaram. Tente de novo para exibi-la.',
 
   // Identity card
   avatarAlt: 'avatar',
@@ -230,4 +230,9 @@ export const messages = {
   wsSharedToast: 'Seu perfil agora está compartilhado com este espaço de trabalho.',
   wsUnsharedToast: 'Seu perfil não está mais compartilhado com este espaço de trabalho.',
   wsNoSharedBodyMine: 'Seu perfil está compartilhado aqui. Os outros aparecem quando compartilharem o deles.',
+  // Campaign Studio PRO-01 / PRO-07 — growth interests on the profile.
+  growthInterestsLabel: "Interesses de crescimento (separados por vírgula)",
+  growthInterestsPlaceholder: "edição de vídeo, social pago",
+  growthInterestsHint: "Habilidades que você quer desenvolver. As sugestões de alocação dão preferência a elas, e sua equipe pode vê-las.",
+  growthPrefix: "Quer crescer em: {{list}}",
 } as const;

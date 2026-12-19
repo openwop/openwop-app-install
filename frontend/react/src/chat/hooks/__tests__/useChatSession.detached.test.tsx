@@ -148,7 +148,7 @@ describe('ADR 1040 D1/D2 — the row: created by the first send, with the agent 
     act(() => { result.current.reset(); });
     await act(async () => { await Promise.resolve(); });
     expect(result.current.session.id).not.toBe('opened-1');
-    expect(onSessionIdChange).toHaveBeenCalledWith(result.current.session.id);
+    expect(onSessionIdChange).toHaveBeenCalledExactlyOnceWith(result.current.session.id, 'reset');
     expect(vi.mocked(createChatSession)).not.toHaveBeenCalled();
   });
 

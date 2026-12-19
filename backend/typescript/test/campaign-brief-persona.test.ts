@@ -5,6 +5,11 @@
  *   - create / list / get / update / delete a persona (org-scoped)
  *   - buyer-stage clamp + list filtering by brandId
  *   - IDOR: a co-tenant member without read in the org gets 404
+ *   - CMP-04: proof needs and the persona's own words are stored, cleaned like the
+ *     other lists, kept by an edit that does not mention them, absent on a persona
+ *     that never had them, and reach the brief context a model reads
+ *     (sabotage: dropping either line in `personaSection` reds the context case;
+ *     writing `[]` on every update reds the "kept by an unrelated edit" case)
  *
  * Wave 30 (grade-tests): the IDOR stranger is a SAME-tenant user with no org
  * membership (it used to be a personal-tenant stranger, refused by the tenant key
@@ -20,7 +25,9 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createOrg } from '../src/host/accessControlService.js';
-import type { Persona } from '../src/features/campaign-brief/types.js';
+import type { CampaignBrief, Persona } from '../src/features/campaign-brief/types.js';
+import { assembleBriefContextText } from '../src/features/campaign-brief/briefContext.js';
+import { createBrief } from '../src/features/campaign-brief/briefService.js';
 
 let BASE: string;
 let server: http.Server;
@@ -34,8 +41,8 @@ beforeAll(async () => {
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
   await enable('on');
-});
-afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
+}, 120_000);
+afterAll(async () => { if (server) await new Promise<void>((res) => server.close(() => res())); });
 
 /** The response bodies this file reads (each route fills a subset). */
 interface Body { persona?: Persona; personas?: Persona[]; orgId?: string; user?: { userId: string } }
@@ -137,3 +144,39 @@ describe('campaign-brief personas — isolation', () => {
     expect((await owner.get(`${P}/${id}`)).body.persona!.name).toBe('Secret'); // the refused patch did not land
   });
 });
+
+describe('campaign-brief personas — proof needs and language (CMP-04)', () => {
+  it('stores both lists cleaned, keeps them through an unrelated edit, replaces and clears them', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    const made = await owner.post(P, { orgId, name: 'Ops Director', proofNeeds: ['  a case study from a 3PL  ', '', '   ', 'an audited number'], language: ['pick rate', 'mis-picks'] });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    expect(made.body.persona!.proofNeeds).toEqual(['a case study from a 3PL', 'an audited number']);
+    expect(made.body.persona!.language).toEqual(['pick rate', 'mis-picks']);
+    const id = made.body.persona!.id;
+
+    const renamed = await owner.patch(`${P}/${id}`, { name: 'Operations Director' });
+    expect(renamed.body.persona).toMatchObject({ name: 'Operations Director', proofNeeds: ['a case study from a 3PL', 'an audited number'], language: ['pick rate', 'mis-picks'] });
+
+    const replaced = await owner.patch(`${P}/${id}`, { proofNeeds: ['an independent benchmark'], language: [] });
+    expect(replaced.body.persona!.proofNeeds).toEqual(['an independent benchmark']);
+    expect(replaced.body.persona!.language).toEqual([]);
+    expect((await owner.get(`${P}/${id}`)).body.persona).toMatchObject({ proofNeeds: ['an independent benchmark'], language: [] });
+
+    // Not a list: stored as none, never as the raw value.
+    const odd = await owner.patch(`${P}/${id}`, { proofNeeds: 'a case study', language: { a: 1 } });
+    expect([odd.body.persona!.proofNeeds, odd.body.persona!.language]).toEqual([[], []]);
+  });
+
+  it('both reach the brief context a model reads; a persona without them adds no line', async () => {
+    const base: Persona = { id: 'p1', tenantId: 't', orgId: 'o', name: 'Ops Director', role: 'Operations', buyerStage: 'problem_aware', painPoints: [], objections: [], goals: [], demographics: '', createdBy: 'u', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+    const brief: CampaignBrief = await createBrief('t-cmp04', 'o', 'u', { name: 'Launch', productName: 'FlashPick' });
+    const withThem = assembleBriefContextText(brief, [{ ...base, proofNeeds: ['a case study from a 3PL', 'an independent benchmark'], language: ['pick rate', 'mis-picks'] }]);
+    expect(withThem).toContain('  Proof they need before believing a claim: a case study from a 3PL; an independent benchmark');
+    expect(withThem).toContain('  Words and phrases they use (write in these where it fits; do not quote them as testimonials): pick rate; mis-picks');
+    const without = assembleBriefContextText(brief, [base]);
+    expect(without).toContain('- Ops Director (Operations)');
+    expect(without).not.toMatch(/Proof they need|Words and phrases they use/);
+    expect(assembleBriefContextText(brief, [{ ...base, proofNeeds: [], language: [] }])).toBe(without);
+  });
+});
+

@@ -61,6 +61,7 @@ import { createLogger } from '../../observability/logger.js';
 import { jsonbStringify } from '../../storage/jsonbSafe.js';
 import { beginTenantTx } from '../../storage/tenantTxContext.js';
 import { readEmbedderId } from './embedderIdentity.js';
+import { readDocumentIds } from './documentScope.js';
 import { createHash } from 'node:crypto';
 
 const log = createLogger('host.vector.pgvector');
@@ -744,6 +745,30 @@ export function nearestSql(table: string): string {
 }
 /** `$6` for an exact-only query: no namespace reaches it, so the ANN branch never runs. */
 export const HNSW_EXACT_ONLY = 2_147_483_647;
+/**
+ * ADR 1250 D3 — `nearestSql` limited to the rows of the documents in `$6`.
+ *
+ * The document predicate sits INSIDE the scan, before `LIMIT`, so the page is full whenever
+ * enough matching chunks exist. The order carries the same `+ 0`, so no index can serve it:
+ * a filtered HNSW walk picks its candidates first and filters after, which is the short page
+ * this statement exists to prevent. `$1`–`$5`, the embedder rule and the returned columns are
+ * `nearestSql`'s; the counts stay those of the WHOLE namespace, because `reembedNeeded` and
+ * the ANN size record describe the namespace, not the filter.
+ */
+export function nearestInDocumentsSql(table: string): string {
+  const t = ident(table);
+  return `WITH st AS (SELECT count(*) FILTER (WHERE embedder_id IS NULL)::int AS legacy, ` +
+    `count(*) FILTER (WHERE embedder_id IS NOT NULL)::int AS stamped, ` +
+    `count(*) FILTER (WHERE embedder_id IS DISTINCT FROM $5::text)::int AS other, ` +
+    `count(*) FILTER (WHERE embedder_id = $5::text)::int AS mine ` +
+    `FROM ${t} WHERE tenant = $2 AND namespace = $3) ` +
+    `SELECT st.legacy, st.stamped, st.other, st.mine, m.id, m.metadata, m.score FROM st LEFT JOIN LATERAL (` +
+    `SELECT id, metadata, 1 - (embedding <=> $1::vector) AS score FROM ${t} ` +
+    `WHERE tenant = $2 AND namespace = $3 AND metadata->>'documentId' = ANY($6::text[]) ` +
+    `AND (embedder_id = $5::text OR (embedder_id IS NULL AND ($5::text IS NULL OR st.stamped = 0))) ` +
+    `ORDER BY (embedding <=> $1::vector) + 0 LIMIT $4) m ON true ` +
+    `ORDER BY m.score DESC NULLS LAST, m.id`;
+}
 export function deleteSql(table: string): string {
   return `DELETE FROM ${ident(table)} WHERE tenant = $1 AND namespace = $2 AND id = ANY($3)`;
 }
@@ -899,7 +924,7 @@ export function createPgVectorVector(scope: BundleScope, deps: PgVectorDeps): Ve
       }
       return { upserted: arr.length };
     },
-    async query({ namespace, vector, topK, embedderId }) {
+    async query({ namespace, vector, topK, embedderId, documentIds }) {
       const q = vector as number[];
       checkDim(q);
       const eid = readEmbedderId(embedderId) ?? null;
@@ -915,15 +940,18 @@ export function createPgVectorVector(scope: BundleScope, deps: PgVectorDeps): Ve
       const sizeKey = eid === null ? null : AnnNamespaceSizes.key(tenant, ns, eid);
       // HNSW-5 — readiness is per EMBEDDER: the index is partial on one embedder
       // id, so a query by another embedder never takes the ANN branch.
-      const ann = sizeKey !== null && eid !== null && configured !== HNSW_EXACT_ONLY && (deps.annReady?.(eid) ?? true)
+      const scoped = readDocumentIds(documentIds); // ADR 1250 D3 — always exact, never the ANN branch
+      const ann = scoped === undefined && sizeKey !== null && eid !== null && configured !== HNSW_EXACT_ONLY && (deps.annReady?.(eid) ?? true)
         && (annSizes.get(sizeKey) ?? 0) >= configured;
       const annMin = ann ? configured : HNSW_EXACT_ONLY;
       const nearest = [toVectorLiteral(q), tenant, ns, k, eid, annMin];
       // TXC-N7 — the ANN transaction binds the vector's tenant (the query's own
       // `$2`), never the ambient scope (a host job, or another request's tenant).
-      let { rows: raw } = ann && deps.runAnn
-        ? await deps.runAnn(nearestSql(table), nearest, { tenantId: tenant })
-        : await deps.run(nearestSql(table), nearest);
+      let { rows: raw } = scoped !== undefined
+        ? await deps.run(nearestInDocumentsSql(table), [toVectorLiteral(q), tenant, ns, k, eid, scoped])
+        : ann && deps.runAnn
+          ? await deps.runAnn(nearestSql(table), nearest, { tenantId: tenant })
+          : await deps.run(nearestSql(table), nearest);
       const mine = Number(raw[0]?.['mine'] ?? 0);
       if (sizeKey !== null) annSizes.set(sizeKey, mine);
       // ADR 1184 VEC-4 — the ANN branch ran (the namespace reached `annMin`) but returned

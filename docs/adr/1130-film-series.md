@@ -1,6 +1,24 @@
 # ADR 1130 — Film series
 
-Status: Proposed (2026-11-15). Planning only. Part of ADR 1126, release 1 (user decision).
+Status: Accepted (decided 2026-12-19); last in the film sequence
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** accepted, and built last in the film sequence (after ADRs 1126–1129). This is part of the ADR 1126 film program: its phases are accepted as written, browser-first (ADR 1240), with an `/architect` pass and then `/feature-refinement` before the film builds. "Amazing UX" is a hard requirement.
+>
+> Prior Status line, kept for the record: Proposed (2026-11-15). Planning only. Part of ADR 1126, release 1 (user decision).
+Status: Accepted (2026-12-19, the user: last in the film sequence; refined by ADR 1255). Proposed 2026-11-15. Planning only. Part of ADR 1126, release 1 (user decision).
+
+> **DECISION NOTE 2026-12-19 (ADR 1255).** Accepted as the last wave, W7. The UX is ADR 1255
+> UX §9. **One question is open for the user (ADR 1255 Q1):** D4 renders batches on the server
+> job, which browser-first defers. The recommendation is that a batch bigger than the browser can
+> carry is the job's trigger, and batches of up to 12 episodes render in a resumable browser queue
+> meanwhile. S0–S2, and the script, narration and gate halves of S3, do not depend on the answer.
+>
+> **DECIDED 2026-12-19 (user, release manager session 76):** "Big batches trigger the server job." A batch of up to 12 episodes renders in
+> a resumable browser queue: each finished format upload is kept, and reopening resumes from the
+> first unrendered one. A batch of more than 12 is the trigger to build the server render job
+> (ADR 1127 R3/R4, ADR 1240 P4). Until that job exists, such a batch is refused typed
+> (`batch_needs_render_job`) before any spend, naming the 12-episode limit. Its scripts,
+> narration and gates still run.
 
 ## Context
 
@@ -38,6 +56,9 @@ every episode goes through the same review gate.
 - **Numbering:** episode numbers are stable. A deleted draft leaves a gap rather than renumbering.
 
 ### D4 — Batch series: produce every episode up front (KickTodo review)
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** batches of up to 12 episodes render in a resumable browser queue, and more than
+> 12 triggers the server job (see the decision note at the top).
 
 Some series are produced whole, not on a cadence. KickTodo makes one film per challenge day:
 7–56 days, about 177 in its first wave.

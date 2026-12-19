@@ -19,7 +19,7 @@ import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createProduct } from '../src/features/commerce/commerceService.js';
-import { getEntityType, getSystemEntity, mintSystemType, putSystemEntity, updateEntityType } from '../src/features/entities/entitiesService.js';
+import { getEntityType, getSystemEntity, mintSystemType, putSystemEntity, updateEntityType } from '../src/host/contentKernel/entitiesService.js';
 import { readPublicEntities } from '../src/features/entities/publicRead.js';
 
 const T = 'tenant-leak-guard';

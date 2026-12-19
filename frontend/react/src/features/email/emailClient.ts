@@ -12,12 +12,49 @@ export const CONTACT_STAGES: readonly ContactStage[] = ['lead', 'qualified', 'cu
 
 export type EmailBodyFormat = 'text' | 'markdown' | 'sms';
 
-/** ADR 0955 D8 — SMS segment count (160/153 GSM-7, 70/67 otherwise); the server re-checks. */
-const GSM7 = /^[A-Za-z0-9 \r\n@£$¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ!"#¤%&'()*+,\-./:;<=>?¡ÄÖÑÜ§¿äöñüà^{}\\[~\]|€]*$/;
-export function smsSegments(text: string): number {
-  const len = [...text].length;
-  if (GSM7.test(text)) return len <= 160 ? 1 : Math.ceil(len / 153);
-  return len <= 70 ? 1 : Math.ceil(len / 67);
+/** ADR 0955 D8 — the server re-checks this same nominal SMS packing profile. */
+const GSM7 = /^[A-Za-z0-9 \r\n@£$¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ!"#¤%&'()*+,\-./:;<=>?¡ÄÖÑÜ§¿äöñüà^{}\\[~\]|€\f]*$/;
+const GSM7_EXTENSION = '\f^{}\\[~]|€';
+
+export type SmsSegmentCount =
+  | { kind: 'counted'; segments: number }
+  | { kind: 'unavailable'; reason: 'segmenter_unavailable' | 'grapheme_too_large' };
+
+/** ADR 0955 correction — nominal unchanged-body GSM-7/UTF-16 packing.
+ * Native grapheme atoms (ESC/surrogate/combining/ZWJ intact), 160/153 or 70/67.
+ * Missing segmentation or an oversized multipart atom is unavailable, not a count.
+ * This is not provider billing: sender UDH and Smart Encoding can differ.
+ */
+export function smsSegments(text: string): SmsSegmentCount {
+  if (text.length === 0) return { kind: 'counted', segments: 0 };
+  // No scalar-only fallback: native grapheme support is part of this nominal profile.
+  if (typeof Intl === 'undefined' || typeof Intl.Segmenter !== 'function') {
+    return { kind: 'unavailable', reason: 'segmenter_unavailable' };
+  }
+  const gsm = GSM7.test(text);
+  const atoms: string[] = [];
+  for (const { segment } of new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(text)) {
+    // CRLF is two actual encoded units, even though it is one grapheme boundary.
+    if (segment === '\r\n') atoms.push('\r', '\n');
+    else atoms.push(segment);
+  }
+  const widths = atoms.map((atom) => gsm
+    ? [...atom].reduce((sum, character) => sum + (GSM7_EXTENSION.includes(character) ? 2 : 1), 0)
+    : atom.length);
+  const units = widths.reduce((sum, width) => sum + width, 0);
+  if (units <= (gsm ? 160 : 70)) return { kind: 'counted', segments: 1 };
+  const capacity = gsm ? 153 : 67;
+  let segments = 1;
+  let occupied = 0;
+  for (const width of widths) {
+    if (width > capacity) return { kind: 'unavailable', reason: 'grapheme_too_large' };
+    if (occupied + width > capacity) {
+      segments += 1;
+      occupied = 0;
+    }
+    occupied += width;
+  }
+  return { kind: 'counted', segments };
 }
 export interface EmailTemplate { templateId: string; orgId: string; name: string; subject: string; body: string; format?: EmailBodyFormat; version?: number; contentHash?: string; createdAt: string; updatedAt: string }
 /** ADR 0905 D1 — one immutable content version of a template. */
@@ -47,7 +84,9 @@ export type CampaignStatus = 'draft' | 'in_review' | 'approved' | 'sending' | 's
 export const CAMPAIGN_STATUSES: readonly CampaignStatus[] = ['draft', 'in_review', 'approved', 'sending', 'sent'];
 /** ADR 0905 D7 — an org's subscription topic (an opt-out list; it only narrows). */
 export interface EmailTopic { topicId: string; orgId: string; name: string; description?: string; createdAt: string; updatedAt: string }
-export interface Campaign { campaignId: string; orgId: string; templateId: string; audience: { stage?: ContactStage; segmentId?: string }; topicId?: string; status: CampaignStatus; stats?: CampaignStats; review?: CampaignReview; createdAt: string; updatedAt: string }
+/** Campaign Studio LIF-14 — what an AI-drafted sequence planned for one of its emails. */
+export interface CampaignSequenceStep { position: number; of: number; delayDays?: number; subjectLines?: string[]; previewText?: string; ctaText?: string }
+export interface Campaign { campaignId: string; orgId: string; templateId: string; audience: { stage?: ContactStage; segmentId?: string }; topicId?: string; status: CampaignStatus; stats?: CampaignStats; review?: CampaignReview; sequence?: CampaignSequenceStep; createdAt: string; updatedAt: string }
 export interface SendLog { sendId: string; campaignId: string; contactId: string; status: 'sent' | 'failed' | 'skipped'; error?: string; ts: string }
 
 /** Saved segments (ADR 0211 §2) — a minimal read-only shape for the campaign
@@ -238,6 +277,8 @@ export async function listSends(orgId: string, campaignId: string): Promise<Send
  *  editable (the PUT still decides). */
 export interface EmailSettings {
   senderAddress: string; configured: boolean; canEdit?: boolean;
+  /** ADR 1249 — printed in every marketing email; '' = not set, and marketing email is refused. */
+  postalAddress?: string;
   /** ADR 0905 D4 — sends need an approval in this workspace (`email-approval-gate`). */
   approvalGate?: boolean;
   /** ADR 0905 D3 — the org's extra approvers besides its admins. */
@@ -266,7 +307,26 @@ export async function withdrawCampaignReview(orgId: string, campaignId: string):
   const res = await fetch(`${base(orgId)}/campaigns/${encodeURIComponent(campaignId)}/withdraw-review`, fetchOpts({ method: 'POST', headers: jsonHeaders() }));
   return asJson<Campaign>(res, 'withdrawCampaignReview');
 }
-export async function putEmailSettings(orgId: string, senderAddress: string): Promise<EmailSettings> {
-  const res = await fetch(`${base(orgId)}/settings`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ senderAddress }) }));
+export async function putEmailSettings(orgId: string, settings: { senderAddress: string; postalAddress: string }): Promise<EmailSettings> {
+  const res = await fetch(`${base(orgId)}/settings`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(settings) }));
   return asJson<EmailSettings>(res, 'putEmailSettings');
+}
+
+// ── Campaign Studio LIF-07 — the bounce and complaint webhook (ADR 0241 routes) ──
+export type BounceProvider = 'sendgrid' | 'postmark' | 'ses';
+export const BOUNCE_PROVIDERS: readonly BounceProvider[] = ['sendgrid', 'postmark', 'ses'];
+/** A connected webhook. The verification value is never returned. */
+export interface BounceWebhook { webhookId: string; provider: BounceProvider; enabled: boolean; ingestPath: string; updatedAt: string }
+
+export async function listBounceWebhooks(orgId: string): Promise<BounceWebhook[]> {
+  const res = await fetch(`${base(orgId)}/webhook-configs`, fetchOpts({ headers: authedHeaders() }));
+  return (await asJson<{ configs: BounceWebhook[] }>(res, 'listBounceWebhooks')).configs;
+}
+export async function saveBounceWebhook(orgId: string, input: { provider: BounceProvider; verificationSecret: string }): Promise<{ webhookId: string; provider: BounceProvider; ingestPath: string }> {
+  const res = await fetch(`${base(orgId)}/webhook-configs`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
+  return asJson(res, 'saveBounceWebhook');
+}
+export async function removeBounceWebhook(orgId: string, webhookId: string): Promise<void> {
+  const res = await fetch(`${base(orgId)}/webhook-configs/${encodeURIComponent(webhookId)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() }));
+  await asJson<{ removed: boolean }>(res, 'removeBounceWebhook');
 }

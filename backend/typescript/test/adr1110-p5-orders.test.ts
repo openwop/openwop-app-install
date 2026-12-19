@@ -18,7 +18,7 @@ import type { Storage } from '../src/storage/storage.js';
 import {
   __backdateOrderForSeed, __forgetCatalogIndexReady, __forgetOrderIndexReady, cancelOrder, createOrder, createProduct, getOrders, listOrdersPage, orderCount,
 } from '../src/features/commerce/commerceService.js';
-import { indexedCount } from '../src/features/entities/systemIndex.js';
+import { indexedCount } from '../src/host/contentKernel/systemIndex.js';
 import { exportCommerceDataPage } from '../src/features/commerce/dataExport.js';
 import { createOrg } from '../src/host/accessControlService.js';
 

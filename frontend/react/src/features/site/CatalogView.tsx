@@ -19,6 +19,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { RenderSection } from '../cms/SectionRenderer.js';
+import { pageTitleSectionIndex } from '../cms/pageTitleRule.js';
 import type { Section } from '../cms/cmsClient.js';
 import { SearchIcon, XIcon } from '../../ui/icons/index.js';
 
@@ -38,7 +39,9 @@ export function hasLargeCatalog(sections: Section[]): boolean {
   return sections.filter(isCardsSection).length >= 4;
 }
 
-export function CatalogView({ sections }: { sections: Section[] }): JSX.Element {
+export function CatalogView({ sections, pageTitle = false }: { sections: Section[]; pageTitle?: boolean }): JSX.Element {
+  // ADR 1244 — the page's <h1> when it has no hero (see `pageTitleSectionIndex`).
+  const titleAt = pageTitle ? pageTitleSectionIndex(sections) : -1;
   const { t } = useTranslation('site');
   const [query, setQuery] = useState('');
   const q = norm(query.trim());
@@ -109,9 +112,9 @@ export function CatalogView({ sections }: { sections: Section[] }): JSX.Element 
     if (filterable(i) && q) {
       const cols = cardsOf(s).filter((c) => matches(c, q));
       if (cols.length === 0) return; // hide a group with no matches
-      out.push(<RenderSection key={s.sectionId} section={{ ...s, data: { ...s.data, columns: cols } }} mode="public" />);
+      out.push(<RenderSection key={s.sectionId} section={{ ...s, data: { ...s.data, columns: cols } }} mode="public" pageTitle={i === titleAt} />);
     } else {
-      out.push(<RenderSection key={s.sectionId} section={s} mode="public" />);
+      out.push(<RenderSection key={s.sectionId} section={s} mode="public" pageTitle={i === titleAt} />);
     }
   });
   if (q && matchCount === 0) {

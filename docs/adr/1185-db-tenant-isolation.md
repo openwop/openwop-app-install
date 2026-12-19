@@ -2,6 +2,10 @@
 
 Status: Accepted (2026-11-30), with the Wave 3 corrections below. It moves to
 `implemented` only after ISO-8 (enforce); ISO-6 alone does not implement it.
+**Corrected 2026-12-03 (user direction): the four-week log-only entry bar is
+replaced by evidence an install produces in hours, and enforcement is built
+for table group 1 (D6, "CORRECTED 2026-12-03"). The status stays Accepted:
+groups 2 to 4 are not enforceable yet.**
 Proposed (2026-11-28). This PR records the model (ISO-4) and its
 measured cost (ISO-11). It adds no policy and changes no production query path.
 Enforcement needs the plan's D4 staged rollout (log-only first) and is opt-in
@@ -630,6 +634,544 @@ CREATE POLICY shadow ON runs TO openwop_app USING (openwop_rls_shadow(tenant_id,
 >   waits on it. The rollback test (the plan's) measures the time from the env
 >   change to every listed table reporting the target state.
 
+> **CORRECTED 2026-12-03 (user direction) — the four-week entry bar is
+> replaced.** The user's direction: row-level security must not wait four
+> weeks in log-only mode before it can be enforced; replace the bar with
+> evidence that can be produced in hours, the way ADR 1188's fourteen-day bar
+> was replaced the same day. The second bullet above ("`enforce` is offered
+> once `shadow` has run with zero violations … for four weeks") and the ISO-7
+> row no longer hold. What the four weeks were for is unchanged: find every
+> query that runs with no tenant, or that crosses tenants, before enforcement
+> turns it into an error or an empty result.
+>
+> **Four weeks of the shadow as built could not answer that question.** Read
+> against the code on `665d67b76`:
+>
+> - Only the adapter's transactions carried a tenant (ADR 1189). Every
+>   autocommit statement reached the shadow policy with none, and the policy is
+>   silent for an unscoped statement (D5, finding 1). That was 123
+>   `pool.query` sites in `storage/postgres/index.ts`, most reads among them.
+>   The phase table already said a table's clock "starts only once its port is
+>   behind the scoped executor (ISO-5c)", and no port was.
+> - The counters were per instance and in memory, so "zero for 28 days" had no
+>   reader ("Enforce-readiness … is **not built**", ISO-6b limits).
+> - A path nobody takes in four weeks is not found by waiting four weeks.
+>
+> **What was built before this note, and what was not.** Built: the shape map,
+> the posture probe, the app-side row shadow (6a), the database shadow policies
+> on group 1 with FORCE (6b), tenant settings on the adapter's transactions
+> (ADR 1189), ISO-9's columns and ISO-10 part 1. Not built: any enforcing
+> policy, ISO-5a (scoped executors, `TenantScopeMissingError`), ISO-5b (roles),
+> ISO-5c (ports), persisted readiness, and `enforce`, which was refused at boot.
+>
+> **The bar now.** A table may be enforced when all of these hold. The first two
+> are properties of the BUILD and read the same on every install; the third is
+> the install's own.
+>
+> 1. **Every statement site on the table has a declared scope
+>    (`storage/storageScopeMap.ts`).** Each storage method whose SQL names the
+>    table is `AMBIENT` (keyed by an id; runs as its caller), `tenantArg` (it
+>    names its tenant) or `host(reason)` (cross-tenant by design, always under
+>    the host marker, with the reason as its job name).
+>    `test/adr1185-storage-scope-map.test.ts` reads the adapter's SQL and fails
+>    when a method on a tenant table has no entry and is not on the shrink-only
+>    `RLS_UNCLASSIFIED_METHODS` list, when an entry's tables differ from the
+>    SQL, when a host reason or its method set changes, or when SQL on a
+>    group-1 table appears outside the adapter. A table with an unclassified
+>    method reads `unclassified-methods`.
+> 2. **Every classified method has run under enforcement on a real Postgres in
+>    CI**, in one of two ways, and the build's `RLS_REPLAY_UNCOVERED_METHODS`
+>    is test-pinned to the classified methods that ran in neither
+>    (`test/helpers/rlsReplayCoverage.ts`). A running install cannot measure
+>    this, so the build carries it: a table with a method on that list reads
+>    `replay-uncovered` everywhere.
+>    - **Route-replayed** (`test/adr1185-enforce-replay-postgres-live.test.ts`):
+>      the real app, booted against a database whose group-1 tables already
+>      carry the enforcing policy (ENABLE + FORCE, the login a non-superuser
+>      owner), driven by two tenants through the ISO-10 route suite. Each
+>      covered route runs as its owner (must succeed) and as the other tenant
+>      with the owner's ids (must be refused, with none of the owner's data).
+>      Afterwards nothing may have been refused for a missing scope or a wrong
+>      tenant, and the methods reached must equal `RLS_ROUTE_REPLAYED`. This
+>      shows the method's CALLERS carry a scope.
+>    - **Directly verified** (`test/adr1185-enforce-postgres-live.test.ts`): the
+>      method called on the real adapter under its declared scope, with an
+>      isolation assertion where the method has one (tenant B's id finds
+>      nothing, a mismatched tenant argument is refused, a host method called
+>      from inside tenant A's request still sees every tenant). This shows the
+>      method's SQL works under the policy; it does not show its callers carry
+>      a scope. What that leaves is a caller with no scope, which enforcement
+>      turns into a refused call, never another tenant's rows, and which (3)
+>      counts on each install before it may enforce.
+>    The same file covers what routes do not: the policy itself, the gate, the
+>    host jobs (dispatch drain, retention, teardown, the fold, the conversions'
+>    counts), a boot against an enforced database, plans, `pg_dump`, and the
+>    rollback.
+> 3. **The install has rehearsed the table (`OPENWOP_PG_RLS=rehearse`).**
+>    Rehearsal is enforcement without the consequences: the adapter sends every
+>    statement of a bound method with its scope (below), the shadow policy still
+>    admits every row, and each call enforcement would refuse is counted by
+>    table and method: no scope, after its response, an unbindable tenant id, a
+>    tenant argument that is not the request's tenant, and the database
+>    shadow's own cross-tenant and null-row warnings. Each instance merges its
+>    record into one `__app_meta` row (`rls-enforce-census:v1`) every five
+>    minutes; the merge is a union of sets and a max of timestamps, so it is
+>    idempotent and a lost race is repaired by the next flush. Ready needs, per
+>    table (`rlsEnforceReadiness`):
+>    - no would-be refusal for `OPENWOP_PG_RLS_CENSUS_MIN_HOURS` (default 4,
+>      floor 1), counted from the later of the window's start and the last
+>      refusal, so a refusal that gets fixed restarts the clock by itself;
+>    - real traffic: at least one scoped call, and at least
+>      `OPENWOP_PG_RLS_CENSUS_MIN_COVERAGE_PCT` (default 25) of the table's
+>      classified methods seen in the window. A zero from a probe that never
+>      fired is `census-no-traffic`, not a pass;
+>    - still reporting: the last flush is under 48 hours old (`census-stale`),
+>      and a gap of more than an hour between flushes starts a new window;
+>    - the login is one the policies apply to (not a superuser, no `BYPASSRLS`),
+>      and the tenant setting is not latched off.
+>
+> **Why hours are enough where weeks were not.** The old signal sampled
+> whatever production happened to do, on the fraction of statements that
+> carried a tenant. The new one enumerates the statement sites (1), runs each
+> under the real policy (2), and then watches production with every statement
+> bound (3). The window in (3) no longer has to be long enough to stumble on a
+> rare path, because (1) and (2) cover the paths; it has to be long enough to
+> show that this install's own callers (its traffic mix, its packs, its
+> scheduled jobs) reach those sites with a scope. The four-hour default is a
+> judgement, not a derivation: it spans the hourly jobs several times over and
+> is a knob. It does not span a nightly job, and it does not need to: every
+> interval worker enters `runUnderWorkerContract(fn, { job })`
+> (`adr1189-worker-job-names`), and under a job no classified method can be
+> refused (`adr1185-rls-enforce`, "a worker job is never refused").
+>
+> **The switch.** `OPENWOP_PG_RLS=off|shadow|rehearse|enforce`, per install,
+> default `off`: an install that sets nothing keeps today's behaviour.
+> `enforce` is applied per table and only past the gate; a table that does not
+> pass stays rehearsed and is reported `blocked` (boot log
+> `pg_rls_enforce_blocked`, Data Health `rls-enforce`). An unreadable or
+> throwing gate is a blocker. A table already enforced is not asked again (its
+> census cannot be produced under enforcement). `OPENWOP_PG_RLS_ENFORCE_TABLES`
+> stages it table by table. `OPENWOP_PG_RLS_ESCAPE=1` turns `enforce` back into
+> `rehearse`: a policy swap in one transaction per table, the adapter unchanged.
+> The old path is kept: `shadow` and `off` behave exactly as before, and the
+> rehearsal census keeps running as the monitor after the switch for every
+> table not yet enforced. For an enforced table the monitor is the refusal
+> itself: `tenant_scope_refused` in the log, one line per refused call.
+>
+> **Where the code did not fit ADR 1185 as written, and what was decided.**
+> Each is a choice this note makes; the safer option was taken where one was
+> clear, and the cost is stated where it was not.
+>
+> - **The choke point is the storage METHOD, not a port (D7).** D7 waited for
+>   WS15's ports so that each could get a scoped executor. `scopeStorageMethods`
+>   wraps the adapter's `Storage` object once: a wrapped method resolves its
+>   scope, enters a small async context, and the adapter's existing
+>   `pool.query` pass-through sends each statement of that call as `BEGIN`
+>   (the host marker rides it), the tenant setting, the statement, `COMMIT`.
+>   Transactions the method opens itself inherit the same declaration. That is
+>   D1's cost exactly as measured (three more round trips with a tenant, two
+>   with a host job), paid only under `rehearse` / `enforce` and only by methods
+>   on the bound tables. With nothing bound the wrapper is one `Set.size` read.
+>   ADR 1189 said "no second `AsyncLocalStorage`"; this one does not hold the
+>   ambient tenant (that is still the seat context), only what the running
+>   method declared. ISO-5c's port-by-port move is no longer a dependency of
+>   enforce. Q1 (production round-trip time) is still open and now matters for
+>   rehearsal too: measure it on the first install that rehearses.
+> - **The host scope is the `app.tenant_bypass` marker, not the `openwop_host`
+>   role (D2). This overturns the 2026-11-30 sentence "not acceptable for
+>   enforce".** The enforcing policy admits a row when the transaction carries
+>   its tenant or the marker. Why: D2's own threat model already says a session
+>   that can run SQL can `SET ROLE openwop_host`; the same session can
+>   `set_config('app.tenant_bypass', 'on', true)`. Against the faults this ADR
+>   is for (a missing filter, another tenant's id), the two are equal. What the
+>   roles still add, and this tier does not have: the login no longer owns the
+>   tables, a migration credential can be separated from the app's, and host
+>   access shows up in `pg_policies` as a role grant. They also need
+>   `CREATEROLE` and an ownership move (Q2, unverified on Cloud SQL). ISO-5b
+>   stays open as hardening on top of enforcement, not as a precondition. If
+>   that is not acceptable, enforcement stays where it was: unbuildable until
+>   ISO-5b.
+> - **A tenant argument that is not the request's tenant is refused (D7), and
+>   D2a's lookups are the declared way round it.** `withHostScope(reason, fn)`
+>   and `withTenantScope(tenantId, fn)` (`storage/eventEraAdapter.ts`) keep the
+>   request's contract and change only the database scope. A worker's host job
+>   and the executor's run tenant are unchanged.
+> - **The refusal's body is the generic 500.** D7 asked for `code:
+>   'tenant_scope_missing'` in the response. The error-code set is wire
+>   surface, so the body stays `internal_error` and the log line
+>   `tenant_scope_refused` carries the code, the storage method and the tables.
+> - **Migrations.** With a table enforced, FORCE hides its rows from the owner,
+>   so a later migration that backfills it would update nothing and report
+>   success (D2's H1). The migration client now carries the host marker for its
+>   session when, and only when, a table is enforced at boot, and is destroyed
+>   instead of pooled if the marker cannot be cleared. `schema.ts` is untouched.
+> - **A boot against an enforced database.** The adapter reads which tables
+>   carry the enforcing policy before it serves anything and binds them,
+>   whatever its env says, so a rollback to `off` does not read empty tables
+>   in the moment before its reconcile drops the policy. A deferred ADR 1189
+>   probe no longer unbinds a bound table; a database that REFUSES the setting
+>   makes every call on an enforced table fail loudly (`setting-refused`).
+> - **`pg_dump --enable-row-security` under enforcement succeeds and dumps
+>   nothing** (measured: 0 of the table's rows, exit 0). That is D4's "silently
+>   partial" at its worst. `PGOPTIONS='-c app.tenant_bypass=on'` makes it whole
+>   (measured). `scripts/restore-drill.sh` sets it for every session, and its
+>   row-count compare would otherwise have read 0 = 0. Q6 (Cloud SQL's managed
+>   export) is still unverified and is now an operator step: a restore drill
+>   with row counts after enforcing.
+> - **Two instances in different modes.** An instance running `off` or
+>   `shadow` sends no tenant with its autocommit statements, so against an
+>   enforced table it reads nothing. Every instance must be on `rehearse` or
+>   later before any enforces (DEPLOY.md). The gate makes a direct jump
+>   impossible on an install with no census; it cannot see a superseded
+>   revision that is still alive.
+> - **The database shadow can count a row the query never returns** (ISO-6b
+>   limits), and it counts a request that names another tenant's id and is then
+>   refused by its route. Both are `db-cross-tenant` findings, both restart a
+>   table's clean window, and neither would change what a user sees under
+>   enforcement. `OPENWOP_PG_RLS_CENSUS_ACK_BEFORE=<ISO time>` lets the operator
+>   acknowledge the database findings up to a past time after reading them. A
+>   call with no scope, or with the wrong tenant argument, can never be
+>   acknowledged: under enforcement it is an error.
+> - **A cross-tenant read that carries a scope is seen only in rehearsal.** A
+>   superadmin list that passes no tenant runs as the request's tenant; under
+>   enforcement it silently narrows to that tenant. The CI replay runs enforced,
+>   so it sees that only where a route case asserts the content. Rehearsal sees
+>   it on every install, as a `db-cross-tenant` finding against the method.
+> - **Only group 1 is eligible** (`runs`, `dispatch_outbox`,
+>   `idempotent_response`, `workspace_files`, `chat_sessions`): `tenant_id NOT
+>   NULL`, a policy and a plan check exist. Groups 2 to 4 read `not-eligible`.
+>
+> **Alternatives weighed.**
+>
+> - *Keep four weeks, on a shadow that binds every statement.* It would at
+>   least have measured something. Rejected by the direction, and because time
+>   is a poor instrument for a path nobody takes: (1) and (2) find those, and
+>   waiting does not.
+> - *The CI replay alone, no live census.* Fast, and the same on every
+>   install. Rejected: it cannot see an install's own callers, such as a pack's
+>   chat tool, a white-label's routes, or detached work that outlives its
+>   response on a slow day. Those are exactly "legitimate paths with no scope".
+> - *The live census alone.* It is what the four weeks were, compressed.
+>   Rejected for the reason four weeks was weak: an unobserved site is unknown.
+> - *Enforce at once, with the escape lever as the safety.* Rejected:
+>   fail-closed for tenant data, but every missed path is an outage found by a
+>   user.
+> - *Per-statement SQL inspection instead of a method map* (bind a statement
+>   when its text names a bound table). No map to maintain. Rejected: the
+>   method's tenant argument is not in the SQL text, so a mismatch could not be
+>   seen, and a statement issued outside any method would be bound to whatever
+>   ambient tenant happened to be there.
+> - *Wait for ISO-5b's roles.* See the marker decision above.
+>
+> **What would change this decision.**
+>
+> - A would-be refusal on any install AFTER it passed the gate (a
+>   `tenant_scope_refused` line under enforcement): the bar missed a path. Find
+>   why neither the map, the replay nor the census saw it, and close that hole
+>   before the next install enforces.
+> - Q1 measured at more than about 1 ms per round trip: the three extra round
+>   trips then cost real pool capacity (Measured cost, item 3), and the
+>   three-round-trip variant or a fold per method is needed first.
+> - A statement on an enforced table found outside every storage method (the
+>   ratchet's allowlist growing past the migrations).
+> - Any evidence that the marker is reachable from a tenant-controlled input
+>   (SQL built from request text on the main pool): ISO-5b's roles would not
+>   stop that either, but it would move this ADR's threat model.
+>
+> **Implementation record (2026-12-03), on train tree `665d67b76`.**
+>
+> | What | Where |
+> |---|---|
+> | Method scopes, the unclassified list, the uncovered list | `storage/storageScopeMap.ts` (61 methods classified, 13 host reasons; 152 methods on tables outside group 1 unclassified) |
+> | Wrapper, refusals, census, readiness, the gate | `storage/rlsEnforce.ts`, `storage/tenantScopeErrors.ts` |
+> | Modes, the enforcing policy, per-table targets, the swap | `storage/postgres/rlsShadowPolicies.ts` |
+> | Statement binding, boot binding, the migration marker, the census flush | `storage/postgres/index.ts` |
+> | A method's declaration reaching its transactions; a bound table keeps the setting on | `storage/tenantTxContext.ts` |
+> | `withHostScope`, `withTenantScope` | `storage/eventEraAdapter.ts` (no call site yet; the ratchet pins the set at empty) |
+> | Data Health `rls-enforce`, en/es/fr/pt-BR | `features/data-health/service.ts`, `frontend/react/src/settings/DataHealthPage.tsx` |
+> | The dump marker | `scripts/restore-drill.sh` |
+>
+> **Measured (PG 15.20, this Mac, 2026-12-03).**
+>
+> - The enforced route replay: the ISO-10 suite's 86 tests pass unchanged
+>   against enforced tables (each covered route as its owner and as the other
+>   tenant, plus the suite's own ratchets), with **zero** calls refused for a
+>   missing scope or a wrong tenant, across the app's boot, whatever daemons
+>   ticked during the run, real run execution, an approval gate and chat. It
+>   reaches 14 of the 61 classified methods. Runs: `test/adr1185-enforce-replay-postgres-live.test.ts`
+>   89 of 89; `test/adr1185-enforce-postgres-live.test.ts` 14 of 14; the three
+>   unit files 58 of 58; backend and frontend `tsc --noEmit` clean; the
+>   Data Health page test 51 of 51; `check-i18n` clean. Each ran alone in the
+>   heavy slot. The full suites, `npm run ci` and a frontend build were not run.
+> - Direct verification reaches all 61, each under its declared scope.
+> - So `RLS_REPLAY_UNCOVERED_METHODS` is empty, and all five group-1 tables
+>   are build-ready. No install is census-ready: none has rehearsed.
+> - The gate end to end, on real Postgres: an adapter in `rehearse` took scoped
+>   calls on two tables, flushed its census at close, and the real gate then
+>   refused both (`census-short`). With each stored window's start moved back
+>   five hours (the one thing simulated), it enforced the table that was clean
+>   and seen (`chat_sessions`, 7 of 17 methods) and kept the other in rehearsal
+>   (`workspace_files`: a would-be refusal a minute old, 1 of 9 methods seen).
+>   Data Health read the same census and reported the same two states.
+> - Existing tests on the code this touches, re-run: ten unit files (217
+>   tests) and three live files (`adr1185-rls-shadow`, `adr1189-tenant-tx-context`,
+>   `adr1185-isolation-posture`: 30 tests), all green.
+> - Six statement shapes keep their plan (node types and index names) under the
+>   enforcing policy with `enable_seqscan = off`. That is fewer than ISO-6b's
+>   26 shapes and has no planner-defaults pass on 100k rows: the predicate has
+>   the same `… <> 0` estimate ISO-6b measured, but the wider comparison was
+>   not re-run for this policy.
+> - `pg_dump --enable-row-security` of an enforced table: exit 0, **0 rows**.
+>   With `PGOPTIONS='-c app.tenant_bypass=on'`: every row.
+>
+> **Sabotage witnesses (2026-12-03, each mutation applied alone, the named file
+> run alone in the heavy slot, the mutation then restored).** Every row went
+> red; the count is the number of failing tests.
+>
+> | File | Mutation | Red |
+> |---|---|---|
+> | scope-map | a classified method's entry removed | 2 |
+> | scope-map | an entry's tables changed | 1 |
+> | scope-map | an `AMBIENT` method quietly made `host(…)` | 2 |
+> | scope-map | a method dropped from the directly-verified list, uncovered list left empty | 1 |
+> | scope-map | the uncovered list naming a method that ran | 1 |
+> | scope-map | SQL on a group-1 table added outside the adapter | 1 |
+> | scope-map | a new `withHostScope` call site | 1 |
+> | unit | no refusal for a missing scope under enforcement | 2 |
+> | unit | no mismatch check | 1 |
+> | unit | readiness ignores would-be refusals | 2 |
+> | unit | zero traffic passes | 1 |
+> | unit | the acknowledgement also covers a missing scope | 1 |
+> | unit | a reporting gap does not restart the window | 1 |
+> | unit | a stale census passes | 1 |
+> | unit | a host method takes the request's tenant | 2 |
+> | unit | a method's transactions do not inherit its declared scope | 2 |
+> | unit | `rehearse` / `enforce` accepted with the tenant setting off | 1 |
+> | unit | a table outside group 1 treated as eligible | 1 |
+> | unit | an unreadable census reads as a state other than unknown | 1 |
+> | live | the policy admits every row | 7 |
+> | live | no `FORCE` | 10 |
+> | live | a missing gate passes | 2 |
+> | live | a throwing gate passes | 2 |
+> | live | statements not bound to the method's scope | 7 |
+> | live | the shadow policy left beside the enforcing one | 8 |
+> | live | no binding from the catalog at boot | 2 |
+> | live | the escape lever ignored | 1 |
+> | live | an enforced table asks the gate again | 8 |
+> | live | the census not flushed when the adapter closes | 1 |
+> | live | the gate ignores the length of the clean window | 1 |
+> | replay | `getChatSession` binds another tenant | file red (its setup fails; 89 skipped) |
+> | replay | `updateRun` runs as a tenant that does not own the run | file red (its setup fails; 89 skipped) |
+> | replay | the route-replayed list drifts | 1 |
+>
+> Two first attempts stayed green and were test faults, both fixed: the
+> boot-binding cases reused the test process's own state (they now forget it
+> first, as a new process would, and assert the binding before the boot's
+> reconcile can have run), and the first "list emptied by hand" mutation removed
+> a method the other list also holds.
+>
+> **No witness, or no test at all.**
+>
+> - The migration client's host marker: a boot against an enforced database
+>   runs the (no-op) migrations with it, but no test has a migration that reads
+>   an enforced table.
+> - The periodic census flush (the five-minute timer). The flush at close is
+>   exercised on real Postgres.
+> - `TenantScopeMissingError` with reason `setting-refused`, and the
+>   `tenant_scope_refused` log line in the HTTP error handler.
+> - The Data Health page test for `rls-enforce` (51 of 51 green, no mutation run).
+> - `restore-drill.sh` with the marker: the live test runs `pg_dump` directly,
+>   not the drill script, against an enforced table.
+>
+> **Found while building it.**
+>
+> - `hasRunForWorkflow` (`storage/postgres/index.ts`) has no tenant filter:
+>   `SELECT 1 FROM runs WHERE workflow_id = $1`. Workflow ids are per tenant on
+>   Postgres, so tenant A's workflow delete (`host/tenantWorkflowDelete.ts`)
+>   is refused when tenant B has a run of a workflow with the same id, and the
+>   refusal tells A that such a run exists. Not fixed here (the method takes no
+>   tenant). Under enforcement the request path sees only its own tenant's
+>   runs (pinned in the live test); the retention sweeper, a host job, still
+>   sees all.
+> - `listRuns` with no `tenantId` returns every tenant's runs today. Under
+>   enforcement it returns the caller's. No caller that relies on the wider
+>   read was found in the replayed routes; rehearsal reports one as
+>   `db-cross-tenant:stmt:listRuns`.
+> - The route replay cannot sign in on a host whose env names a Postgres store
+>   (ADR 0833 D8 refuses the test-login seam there, with no escape hatch). The
+>   replay keeps the env at `memory://` and hands the Postgres DSN to
+>   `createApp` only. The refusal is untouched.
+>
+> **Not covered, and what each leaves.**
+>
+> - **Route completeness.** ISO-10's shrink-only list still holds about 1,445
+>   by-id routes with no cross-tenant case. For group 1 the gap is narrower
+>   than that number: a route can reach these tables only through the 61
+>   classified methods, and under enforcement a missed caller is a refused call
+>   or an empty result, not another tenant's rows. A route that should cross
+>   tenants and carries a scope (a superadmin view) is the case only rehearsal
+>   finds.
+> - **Daemons.** No test ticks every registered worker against an enforced
+>   database. The structural argument stands in for it: every worker enters a
+>   named job (`adr1189-worker-job-names`), and under a job no classified
+>   method is refused (`adr1185-rls-enforce`). A worker that does tenant work
+>   under `{ tenantId }` is covered only where the replay ran it (the executor).
+> - **Production.** Nothing here ran against a production database. Q1, Q2 and
+>   Q6 are open. The four-hour and 25% defaults have no measurement behind
+>   them.
+> - **Cost.** Rehearsal and enforcement add up to three round trips to each
+>   autocommit statement on the bound tables. Not benchmarked on this build
+>   (the ISO-11 numbers are for the same D1 shape).
+
+> **CORRECTED 2026-12-03 (review of the enforce branch; architect ruling,
+> accepted with this note) — the marker is ACCEPTED as the host scope for group
+> 1, under four conditions and fail-closed migrations.** The note above chose
+> `app.tenant_bypass` over D2's `openwop_host` role. A review of the branch
+> asked whether that was safe enough to ship. The ruling: yes for group 1, on
+> the conditions below, each now built and tested. It does not rewrite the
+> note above; it bounds it.
+>
+> **The threat table the ruling rests on.**
+>
+> | Threat | Marker (this tier) | Role (`openwop_host`, ISO-5b as first drawn) | Separate host login + pool (ISO-5b reshaped) |
+> |---|---|---|---|
+> | A missing tenant filter, another tenant's id (the bugs this ADR is for) | covered | covered | covered |
+> | SQL injection on the request path | not covered (it can `set_config`) | not covered (it can `SET ROLE`) | covered: the request path never holds the host credential |
+> | A compromised request path (arbitrary code in the app) | not covered | not covered | not covered (the process holds both pools) unless the host pool lives in another process |
+> | A second database login with grants on covered tables | not covered (it can set the marker) | covered only if that login is not granted the role | covered |
+>
+> So against the faults the ADR exists for the two are equal, and neither the
+> marker nor a role stops SQL injection. Only a host credential the request path
+> never holds does.
+>
+> **The conditions (all must hold; each has a test).**
+>
+> - **(a) Tenant first.** When `app.tenant_id` is set, the enforcing predicate
+>   checks only the tenant and ignores the marker (`ENFORCE_PREDICATE`, policy
+>   version `openwop-tenant v2`; a v1 policy is replaced at the next
+>   reconcile). A `{ tenantId, hostJob }` transaction (teardown, a worker
+>   naming its tenant, a host scope naming one) stays held to its tenant. The
+>   teardown and fold live cases (case 6) needed no call-site change:
+>   `deleteAllTenantData` declares its own tenant and deletes only that
+>   tenant's rows, and `reassignTenant` declares the marker with NO tenant. The
+>   database SHADOW function (`openwop_rls_shadow_ok`) was not changed and
+>   still treats tenant-plus-marker as silent (its live test pins that); a
+>   rehearsal therefore cannot see a `{ tenantId, hostJob }` call that would
+>   read another tenant's rows. None is known; it is a follow-up.
+> - **(b) No ambient marker.** At boot, on each Data Health read, and in the
+>   gate, `SELECT current_setting('app.tenant_bypass', true)` runs on a brand-new
+>   autocommit connection. Non-empty is a gate blocker (`marker-ambient`) and
+>   `attention` once a table is enforced. It catches a database-, role- or
+>   DSN/`PGOPTIONS`-level default.
+> - **(c) One login.** A role other than `current_user` and the table's owner
+>   holding any privilege on a group-1 table (`aclexplode(relacl)`, `PUBLIC`
+>   included) is a gate blocker (`other-login-has-access`) and `attention` once
+>   enforced. DEPLOY.md says marker-based enforcement supports exactly one
+>   database login.
+> - **(d) A ratchet.** `test/adr1185-tenant-bypass-ratchet.test.ts`: the marker
+>   may be set only in `storage/tenantTxContext.ts` and
+>   `storage/postgres/index.ts`, only transaction-local, except the migration
+>   client (one session-level site); outside `src/`, only by the two operator
+>   scripts that run as their own process (`restore-drill.sh`,
+>   `era2-vendor-type-census.mjs`, via `-c app.tenant_bypass=on`).
+> - **Fail-closed migrations (review HIGH-3).** The migration client carries the
+>   marker on EVERY boot and is ALWAYS destroyed after it migrates. A catalog
+>   that cannot be read fails the boot (only a missing row-level security
+>   catalog reads as "nothing enforced"), and a reconcile that cannot read it
+>   may only add to what an instance binds and refuses.
+>
+> **What else the review changed, in the same branch.**
+>
+> - **One cluster-wide decision (HIGH-1).** A boot that does not ask to
+>   enforce a table (any mode, or a table left out of
+>   `OPENWOP_PG_RLS_ENFORCE_TABLES`) keeps an enforcing policy, binds the
+>   table from the catalog and logs `pg_rls_enforce_kept`. Only
+>   `OPENWOP_PG_RLS_ESCAPE=1` rolls back (no second flag was added). Every swap
+>   writes `rls-enforce-state:v1` in `__app_meta` in its own transaction: a
+>   generation, the enforced set, the desired mode and, per table, `escapedAt`.
+> - **Instances learn of it (HIGH-2).** Before its DDL the applying instance
+>   publishes `intent` on the pub/sub channel and waits
+>   (`OPENWOP_PG_RLS_ANNOUNCE_WAIT_MS`, default 5 s); listeners bind and refuse
+>   at once. After, it publishes the new enforced set. Every instance re-reads
+>   the catalog at most every 60 s, off the request path; only that re-read may
+>   narrow what is enforced, and an announcement is honoured for two minutes
+>   over it.
+> - **A current window (HIGH-4).** `census-stale` is now one hour
+>   (`RLS_CENSUS_GAP_MS`), not 48; the census is flushed once at boot; after a
+>   rollback the window restarts at `escapedAt` and the gate reports
+>   `census-escaped` until a full minimum window has passed.
+> - **The census flush** is one locked read-modify-write (`SELECT … FOR
+>   UPDATE`), and a new `<kind>:<method>` would-be refusal is flushed within ten
+>   seconds (MEDIUM-5).
+> - **Data Health reads the database** (`openwop_tenant` per table, through the
+>   posture read) and reports `mixed` when it disagrees with this instance's
+>   mode (MEDIUM-7). A table left out of `OPENWOP_PG_RLS_ENFORCE_TABLES` reads
+>   `rehearsing`, never `blocked` (LOW-12).
+> - **Request-time cross-tenant reads (MEDIUM-6).** The workforce showcase
+>   (`routes/workforces.ts`) is rescoped to the showcase tenant with
+>   `withTenantScope`; the site is pinned. The wildcard run list
+>   (`routes/runs.ts`) is NOT wrapped here: #6611 owns that route and refuses a
+>   tenant-less non-wildcard caller there.
+> - **`hasRunForWorkflow` is host-wide by design** (#6611): a definition is
+>   stored once per id with no tenant (`wfreg:<id>`), so the delete guard and
+>   the retention GC must see every tenant's runs of it, or one tenant's delete
+>   would remove the definition another tenant's run history depends on. It is
+>   now the host reason `workflow-in-use-check`, and the live test pins that
+>   enforcement does NOT narrow it (the "Found while building it" note above
+>   called it a leak; that reading was wrong).
+> - **The scan's blind spots (LOW-11).** Schema-qualified and quoted names,
+>   `COPY`, any `${…}` in a table position, and SQL in the imported helper
+>   modules (`tenantMigration.ts`, `typedTable.ts`). It found one real miss at
+>   once: `pruneTerminalRuns` deletes from eight run-child tables through
+>   `DELETE FROM ${child}`, so it now declares `every-tenant-table`.
+> - **Scripts (LOW-10).** The "no group-1 SQL outside the adapter" ratchet now
+>   walks `scripts/` and `backend/typescript/scripts/`;
+>   `era2-vendor-type-census.mjs` sets the marker for its session.
+>
+> **Measured (PG 15.20, this Mac, 2026-12-03), each file alone in the heavy
+> slot.** `adr1185-enforce-postgres-live` 16 of 16;
+> `adr1185-enforce-replay-postgres-live` 89 of 89; `adr1185-rls-shadow-postgres-live`
+> 15 of 15; `adr1185-isolation-posture-postgres-live` 6 of 6;
+> `adr1189-tenant-tx-context-postgres-live` 9 of 9; six unit files 95 of 95;
+> the Data Health page test 51 of 51; backend
+> and frontend `tsc --noEmit` clean; `check-i18n` clean. Case 12 first went red
+> on its own fixture: case 11's rollback now blocks the next gate
+> (`census-escaped`), which is the fix working; the test moves the rollback
+> record back with the simulated five hours. The full suites, `npm run ci` and
+> a frontend build were not run.
+>
+> **Sabotage witnesses (each mutation alone, the named file run, then
+> restored). Every one went red.** Unit: the unreadable-catalog reconcile
+> replaces (1), the boot read swallows errors (1), `census-stale` back to 48 h
+> (1), the rollback ignored by the window (1), no urgent flush (1), no
+> `marker-ambient` blocker (2), no `other-login-has-access` blocker (1), no
+> `mixed` (1), Data Health from the reconcile instead of the catalog (3), a
+> subset table counted blocked (1). Scope map: no schema/quote match (2), no
+> `COPY` (1), no dynamic table position (2), helper modules ignored (1), the
+> era2 script without the marker (1), `hasRunForWorkflow` back to `AMBIENT`
+> (2), the showcase unwrapped (1). Marker ratchet: a session-level marker in
+> `tenantTxContext.ts` (1), a marker set in a route (1). Live: a non-enforce
+> boot drops the policy (2), the marker checked before the tenant (1), the
+> announcement ignored (1), `hasRunForWorkflow` narrowed to the caller (2), the
+> grants not read (1), the ambient marker not read (1), the rollback not
+> recorded (1).
+>
+> **Not witnessed.** The census flush's row lock against a real concurrent
+> flush; the 60 s catalog refresh timer (the announcement path is live-tested,
+> the timer is not); the migration client's marker against a migration that
+> reads an enforced table; the fresh-connection marker probe at boot (the gate
+> path is live-tested with a role default).
+
+> **ISO-5b, reshaped.** ISO-5b is no longer "two NOLOGIN roles the app login
+> may `SET ROLE` to". It is a SEPARATE host login and its own pool, used only
+> by background jobs and migrations, whose credential the request path never
+> holds. That is the only option in the table above that also stops SQL
+> injection on the request path. Gate 5 (`preflight-deploy.sh`) must then count
+> the second pool. It moves ahead of further enforcement work when any of these
+> becomes true: an install needs a second login with grants on covered tables;
+> group 2 is to be enforced; any request path builds SQL from user input; or a
+> customer or compliance requirement asks for it.
+
 ### D7 — The choke point it needs: the WS15 storage ports
 
 D1 needs one place where a tenant-scoped call opens its transaction. Today
@@ -909,6 +1451,7 @@ dependency of ISO-10, not an option.
 > | ISO-7 | Four weeks of shadow per table group in production | ISO-6b; **a table's clock starts only once its port is behind the scoped executor (ISO-5c)**, because before that its statements are unscoped and silent |
 > | ISO-8 | `enforce`. Until this PR the reconciler refuses `OPENWOP_PG_RLS=enforce` with a typed boot error | ISO-7 at zero for the group, ISO-5b roles, ISO-5c for every port touching the group, a dump role that sees every row (D4 correction), and TXC-N3/N6 closed |
 > | ISO-9 | Nullable `tenant_id`, stamped at write and backfilled, on `run_budget`, `chat_messages`, `relay_outbound` and `effect_escape_ledger`. **Not** `idempotency` (host-only) or `envelope_correlations` (retired); D3 correction | — |
+> | *(2026-12-03)* | *ISO-7 and ISO-8 above are superseded for group 1 by D6's correction of 2026-12-03: no four-week clock, no dependency on ISO-5b or ISO-5c, and the dump precondition is the host marker in `PGOPTIONS`.* | *D6 correction* |
 > | ISO-10 | Cross-tenant route suite: on SQLite and memory now, with a shrink-only ratchet of uncovered routes; the real-Postgres leg once SEC-6 is required; the "under RLS" variant with ISO-8 | — |
 > | ISO-11 | N ≥ 3 re-run with `shadow-inline`; Q1 on the production instance | the heavy slot; production for Q1 |
 > | ISO-12 | Observe half with the map (posture probe); `FORCE` with ISO-6b; the enforce toggle with ISO-8 | as listed |
@@ -1023,6 +1566,33 @@ The map's first run found one real drift between the backends: SQLite's
 Postgres has `NOT NULL` and `(tenant_id, workflow_id)`. It is recorded on the
 entry (`sqliteTenantKey`), not fixed here.
 
+> **ADDED 2026-12-14 (#6818 audit) — by-id writes that are safe only through
+> their callers.** `deleteRun` deleted another tenant's run children under
+> enforcement: its owner read came back empty and it deleted by id anyway, on
+> child tables enforcement does not cover. #6818 fixed it in the adapter, which
+> now returns `false` before any child delete. A read-only sweep of the
+> Postgres adapter for the same class (an update or delete keyed only by a
+> caller-supplied id, on a table enforcement does not cover) found no other
+> live instance. It did find five methods that are safe ONLY because every
+> caller proves ownership first. A new caller must do the same, or the method
+> needs an in-adapter guard as `deleteRun` got:
+> - `updateChatMessageContent`: routes call `getChatSession(tenantId, …)`
+>   first (`routes/chatSessions.ts`). It runs on the bare pool, so an adapter
+>   guard needs a scoped transaction, which is a scope-map change.
+> - `resolveInterrupt`: routes go through `loadOwnedRunForDecision` or a
+>   verified resume token. The host callers (run cancel and its cascade,
+>   agent-deployment delete, fork replay, the approval-gate timeout) resolve
+>   interrupts they listed from a run they already hold.
+> - `deleteNotification`: `routes/notifications.ts` calls
+>   `assertTenantOwnership`, and the lead-SLA ladder (`speedToLead.ts`)
+>   checks the saved row's tenant.
+> - `deleteWebhook`, `rotateWebhookSecret`: `routes/webhooks.ts` and the test
+>   seam 404 unless the subscription's tenant is the caller's.
+>
+> When `chat_messages`, `interrupts`, `notifications` or `webhooks` joins an
+> enforcement group, classify these methods in `storageScopeMap.ts` with this
+> caller dependency in their `why`.
+
 ## Consequences
 
 - Every tenant-scoped database call costs three extra round trips (`BEGIN`,
@@ -1046,6 +1616,9 @@ entry (`sqliteTenantKey`), not fixed here.
   Locally a round trip is ~0.1 ms, so three extra cost little. At 0.5–1 ms
   they add 1.5–3 ms per call. Measure with the bench against a scratch
   database on the production instance before ISO-5c, and record it here.
+  *(2026-12-03 review: `rehearse` pays the same round trips as `enforce`.
+  Measure this before any production install rehearses, not only before it
+  enforces.)*
 - [ ] **Q2** — Can `cloudsqlsuperuser` create a role with `NOINHERIT` and grant
   it to the app user? (It can create roles, so expected yes.) Can it grant
   `BYPASSRLS`? (Not relied on.) Added by the review: can the login role run

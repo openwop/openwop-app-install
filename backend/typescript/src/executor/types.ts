@@ -283,6 +283,10 @@ export interface VideoGenerationRequest {
   seed?: number;
   brandColors?: string[];
   credentialRef?: string;   // BYOK
+  /** Accepted by the `core.openwop.ai.video-generate` node schema, but no provider on
+   *  this seam honours it: a non-empty value is refused `host_capability_missing`
+   *  (ADR 0411, 2026-12-19), never silently dropped. */
+  seedImageBase64?: string;
 }
 
 export interface VideoGenerationResult {

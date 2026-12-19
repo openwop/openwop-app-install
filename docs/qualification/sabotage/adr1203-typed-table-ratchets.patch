@@ -1,0 +1,14 @@
+--- a/backend/typescript/src/host/storeShape.ts
++++ b/backend/typescript/src/host/storeShape.ts
+@@ -16,6 +16,11 @@
+ import type { KvPrefixStats, Storage } from '../storage/storage.js';
+ import { registeredHostExtPrefixes } from './hostExtPersistence.js';
+ 
++/** Sabotage (ADR 1203 D1): counts typed rows straight through the port, bypassing the handle. */
++export function typedRowCountDirect(storage: Storage, def: never, tenantId: string): Promise<number> {
++  return (storage as unknown as { tableCount(d: never, t: string): Promise<number> }).tableCount(def, tenantId);
++}
++
+ export interface StoreShapeSection {
+   /** False when this backend cannot measure (no `kvNamespaceStats`). */
+   measured: boolean;

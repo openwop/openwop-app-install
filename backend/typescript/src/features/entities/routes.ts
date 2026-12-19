@@ -44,7 +44,7 @@ import {
   updateEntity,
   updateEntityType,
   type EntityTypeStatus,
-} from './entitiesService.js';
+} from '../../host/contentKernel/entitiesService.js';
 import {
   createTaxonomy,
   createTerm,
@@ -54,7 +54,7 @@ import {
   listTerms,
   reorderTerms,
   updateTerm,
-} from './taxonomyService.js';
+} from '../../host/contentKernel/taxonomyService.js';
 
 const TOGGLE = { toggleId: 'entities', label: 'Entities' };
 const BASE = '/host/openwop-app/entities';

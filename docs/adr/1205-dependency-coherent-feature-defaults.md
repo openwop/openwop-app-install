@@ -482,6 +482,8 @@ P1 and P2 are safe on their own and land first. P1 alone would have turned casav
 pre-#995 state into a red CI run instead of a prod 404. Full gates, trains and
 deploys follow the ADR 1166 night window.
 
+> **CORRECTED 2026-12-02 (user decision): the night release window is retired; trains, merges and deploys run 24/7 whenever the heavy slot is free.**
+
 ### How CasaVoga deletes its workaround (P7, after P3 and P6 ship in a release it pins)
 
 1. Delete `casavogaDependencyDefault` from `src/adopter/featureDefault.ts`, and the

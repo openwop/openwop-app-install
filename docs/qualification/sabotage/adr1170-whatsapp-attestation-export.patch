@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/features/whatsapp/compliance.ts
++++ b/backend/typescript/src/features/whatsapp/compliance.ts
+@@ -86,7 +86,7 @@
+ export async function exportWhatsAppAttestationSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+   if (!tenantId || !subjectKey) return {};
+   const row = await attestations.get(tenantId);
+-  if (!row || row.tenantId !== tenantId || !subjectKeyForms(subjectKey).forms.has(row.attestedBy)) return {};
++  if (!row || row.tenantId !== tenantId) return {};
+   return { whatsappNoTrainAttestation: [{ attestedBy: row.attestedBy, attestedAt: row.attestedAt }] };
+ }
+ 

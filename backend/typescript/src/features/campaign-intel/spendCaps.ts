@@ -35,11 +35,13 @@ import { currencyExponent, minorToMajor } from '../../host/currencyUnits.js';
 import { OpenwopError } from '../../types.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { adsReaderEnabled } from '../../host/adsWire.js';
-import { dispatchBelongsToCampaign, dispatchBelongsToOrg, listTenantDispatchRecords, type AdPlatform, type AdsAdapter, type AdsCapVerdict, type DispatchLedgerRow } from '../../host/adsAdapter.js';
+import { dispatchBelongsToOrg, listTenantDispatchRecords, type AdPlatform, type AdsAdapter, type AdsCapVerdict, type DispatchLedgerRow } from '../../host/adsAdapter.js';
 // Cross-feature READS (the documented pacing.ts precedent).
 import { getCampaign, listCampaigns } from '../campaign-orchestration/campaignService.js';
+import { pauseCampaignAds, type AdPauseResult } from '../campaign-orchestration/campaignPause.js';
 import { getConnectorSettings } from '../campaign-connectors/syncService.js';
 import { alertActions } from './alertActions.js';
+import { subjectEraserRowGuard } from '../../host/subjectErasure.js';
 
 const log = createLogger('campaign-intel.spend-caps');
 
@@ -441,27 +443,15 @@ async function notifyCap(cap: SpendCap, state: CapState, paused: number, pauseEr
 
 // ── ADR 0952 D4 — the staged "pause" action ─────────────────────────────────
 
-export interface PauseOutcome extends CapTarget { outcome: string; error?: string }
-
-/** Pause every platform campaign dispatched for this MarketingCampaign (joined by
- *  brief id, never by name). Ungated, like every pause: stopping spend is the safe
- *  direction. The caller authorizes (workspace:write) and supplies the adapter on
+/** Pause every platform campaign dispatched for this MarketingCampaign (its own
+ *  ledger rows, never by name), through the same helper a status change uses. Ungated,
+ *  like every pause: stopping spend is the safe direction. An ad whose ledger row lost
+ *  its ad account is reported, not dropped. The caller authorizes (workspace:write) and supplies the adapter on
  *  the person's own ad connections. */
-export async function pauseMarketingCampaign(adapter: AdsAdapter, tenantId: string, orgId: string, campaignId: string): Promise<PauseOutcome[] | null> {
+export async function pauseMarketingCampaign(adapter: AdsAdapter, tenantId: string, orgId: string, campaignId: string): Promise<AdPauseResult[] | null> {
   const campaign = await getCampaign(tenantId, campaignId);
   if (!campaign || campaign.orgId !== orgId) return null;
-  // ADR 1022 (CP71WF-17) — the campaign's own rows, never another org's row
-  // that shares a brief id: the one campaign-ownership read.
-  const targets = (await listTenantDispatchRecords(tenantId))
-    .filter((r) => dispatchBelongsToCampaign(r, orgId, campaign.id, campaign.briefId))
-    .map(asTarget)
-    .filter((t): t is CapTarget => t !== null);
-  const out: PauseOutcome[] = [];
-  for (const t of targets) {
-    const r = await adapter.setDeliveryStatus({ ...t, status: 'paused', reason: { kind: 'operator', ref: campaignId } });
-    out.push({ ...t, outcome: r.outcome, ...('error' in r ? { error: String(r.error) } : {}) });
-  }
-  return out;
+  return pauseCampaignAds(adapter, campaign);
 }
 
 // ── The launch check (registered as the adapter's cap checker) ──────────────
@@ -622,17 +612,22 @@ export async function spendCapsCreatedBy(tenantId: string, forms: ReadonlySet<st
 }
 
 export async function eraseSpendCapCreators(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseSpendCapCreators');
   let touched = 0;
   for (const cap of await caps.listByPrefix(`${tenantId}::`)) {
-    if (cap.tenantId !== tenantId || !forms.has(cap.createdBy)) continue;
-    let done = false;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const current = await caps.get(cap.key);
-      if (!current || current.tenantId !== tenantId || !forms.has(current.createdBy)) { done = true; break; }
-      if (await caps.compareAndSwap(current, { ...current, createdBy: tombstone })) { touched++; done = true; break; }
-    }
-    if (!done) throw new OpenwopError('conflict', 'Spend-cap creator erasure lost concurrent updates; retry.', 409);
+    await guard.row(async () => {
+      if (cap.tenantId !== tenantId || !forms.has(cap.createdBy)) return;
+      let done = false;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const current = await caps.get(cap.key);
+        if (!current || current.tenantId !== tenantId || !forms.has(current.createdBy)) { done = true; break; }
+        if (await caps.compareAndSwap(current, { ...current, createdBy: tombstone })) { touched++; done = true; break; }
+      }
+      if (!done) throw new OpenwopError('conflict', 'Spend-cap creator erasure lost concurrent updates; retry.', 409);
+    }, cap.key);
   }
+  guard.done();
   return touched;
 }
 

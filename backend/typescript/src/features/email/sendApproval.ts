@@ -37,7 +37,7 @@ import { listContacts } from '../crm/contactsService.js';
 import { getSegment, resolveSegmentMembers } from '../crm/segmentsService.js';
 import {
   assertSendAllowed, emailApprovalGateOn, getCampaign, getEmailSettings, getTemplate, getTemplateVersion, liveApprovalPin, returnToDraft,
-  samePin, sendCampaign, updateCampaignRow, type Campaign, type CampaignApprovalPin,
+  marketingCampaignStop, samePin, sendCampaign, updateCampaignRow, type Campaign, type CampaignApprovalPin,
 } from './emailService.js';
 import { makeBrokeredCampaignProvider } from './brokeredProvider.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
@@ -301,7 +301,7 @@ async function decideEmailSend(
     if (canReopen(moved?.after ?? null)) await reopenApproval(approvalId, lock.approval);
     throw new OpenwopError('conflict', 'The campaign changed while this decision was being recorded. Reload and decide again.', 409, { reason: 'review_closed', campaignId });
   }
-  if (outcome === 'approved' && approval.emailSend.sendOnApproval === true) await sendApprovedCampaign(tenantId, orgId, campaignId, decidedBy, approvalId);
+  if (outcome === 'approved' && approval.emailSend.sendOnApproval === true) await sendApprovedCampaign(tenantId, orgId, campaignId, decidedBy, lock.approval);
   return { approval: lock.approval, changed: true };
 }
 
@@ -310,10 +310,12 @@ async function decideEmailSend(
  * way approving a CMS page publishes it. The send is the SAME path as the Send
  * button (`assertSendAllowed`, the approver's brokered connection, `sendCampaign`),
  * never a second egress. A send that cannot happen (no connection, warm-up cap,
- * paused sender) leaves the campaign `approved` for a person to send from Email:
- * the decision stands, and the failure is logged rather than undoing it.
+ * paused sender, a paused marketing campaign) leaves the campaign `approved` for a
+ * person to send from Email: the decision stands, and the approver and the submitter
+ * are told it was not sent and why.
  */
-async function sendApprovedCampaign(tenantId: string, orgId: string, campaignId: string, decidedBy: string, approvalId: string): Promise<void> {
+async function sendApprovedCampaign(tenantId: string, orgId: string, campaignId: string, decidedBy: string, approval: PendingApproval): Promise<void> {
+  const { approvalId } = approval;
   try {
     const approved = await getCampaign(tenantId, orgId, campaignId);
     if (!approved || approved.status !== 'approved') return;
@@ -322,14 +324,48 @@ async function sendApprovedCampaign(tenantId: string, orgId: string, campaignId:
     const provider = settings?.senderAddress
       ? await makeBrokeredCampaignProvider({ storage: hostExtStorage(), tenantId, orgId, actingUserId: decidedBy, purpose: 'marketing' })
       : undefined;
-    await sendCampaign(tenantId, orgId, campaignId, provider ? { provider } : {});
-    log.info('email_review_sent_on_approval', { tenantId, campaignId, approvalId });
+    const sent = await sendCampaign(tenantId, orgId, campaignId, provider ? { provider } : {});
+    log.info('email_review_sent_on_approval', { tenantId, campaignId, approvalId, status: sent?.status });
+    // Held part-way (the marketing campaign was stopped) or a failed address needs someone to
+    // look; a list longer than one batch only has the rest still to go.
+    if (sent?.status === 'sending') await notifyNotSent(approval, decidedBy, (sent.stats?.failed ?? 0) > 0 || (await marketingCampaignStop(sent)) ? 'partial' : 'next-batch', 'Some people have not been sent this email yet. Open it on the Email page to see where it stands and continue.');
   } catch (err) {
     log.warn('email_review_send_on_approval_failed', {
       tenantId, campaignId, approvalId,
       code: err instanceof OpenwopError ? err.code : 'internal_error',
       error: err instanceof Error ? err.message : String(err),
     });
+    await notifyNotSent(approval, decidedBy, 'held', err instanceof OpenwopError ? err.message : 'Something went wrong while sending. Open the email on the Email page to send it.');
+  }
+}
+
+/** An approval that promised a send did not finish one: tell the person who approved and
+ *  the ones who submitted it (those who can still write in the org). The email waits on
+ *  the Email page, `approved` or `sending`. */
+async function notifyNotSent(approval: PendingApproval, decidedBy: string, kind: 'held' | 'partial' | 'next-batch', why: string): Promise<void> {
+  const { tenantId, approvalId } = approval;
+  const name = approval.emailSend?.templateName ?? 'an email';
+  const told = new Set<string>();
+  for (const s of [decidedBy, ...(approval.submitters ?? [])]) {
+    try { // one person's failure never keeps the notice from the others
+      const person = await canonicalDecider(tenantId, s);
+      if (person === null || told.has(person)) continue;
+      // The decider just passed `mayDecide`; a submitter may have left the org since.
+      if (s !== decidedBy && !(await resolveEffectiveAccess(tenantId, { subject: person, orgId: approval.orgId ?? '' })).scopes.includes('workspace:write')) continue;
+      told.add(person);
+      await getNotificationEmitter().emit({
+        tenantId,
+        recipientUserId: person,
+        type: 'approval.email-send-held',
+        priority: kind === 'next-batch' ? 'normal' : 'high',
+        title: kind === 'held' ? `Approved, but not sent: ${name}` : `Approved, but not fully sent: ${name}`,
+        message: why,
+        actionUrl: '/email',
+        metadata: { approvalId, kind: 'email-campaign-send', campaignId: approval.emailSend?.campaignId ?? '' },
+      });
+    } catch (err) {
+      log.warn('email_review_not_sent_notify_failed', { tenantId, approvalId, error: err instanceof Error ? err.message : String(err) });
+    }
   }
 }
 

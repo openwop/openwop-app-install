@@ -33,6 +33,7 @@ import { isVisibleToAsync } from '../../host/conversationVisibility.js';
 import { registerScheduledJobReadGate } from '../../host/scheduledJobReadGates.js';
 import { registerScheduledJobFireGate } from '../../host/scheduledJobFireGates.js';
 import { authorizeRunConversationWrite } from '../../host/runConversationWrite.js';
+import { resolveOne } from '../../host/featureToggles/service.js';
 import { hasWorkflowScope } from '../../host/workflowWriteAuthority.js';
 import { resolveAgentForTenant } from '../../host/agentVisibility.js';
 import { createLogger } from '../../observability/logger.js';
@@ -122,10 +123,25 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v.leng
  *     arming it took, ADR 0985 D6) — a creator who left stays "visible" to their own
  *     conversation, so (3) alone keeps firing; a member demoted to Viewer is
  *     skipped too, and restoring the role resumes it (grade-code SC2CD-5);
- *  3. the reply could land: `authorizeRunConversationWrite` on the inputs the
+ *  3. a CHANNEL target needs the `channels` feature (toggle + plan) for the job's
+ *     tenant (core-shrink W3, ADR 1241): channels left core for a sellable bundle,
+ *     and this job's own `featureId` is scheduled-agent-chats, so the daemon's
+ *     feature check does not ask it. Fail-closed on a resolution error;
+ *  4. the reply could land: `authorizeRunConversationWrite` on the inputs the
  *     write will use.
  * A refusal is a skip: non-destructive, recorded on the job, resumed by restoring access.
  */
+/** Whether `channels` resolves usable (toggle on and in the plan) for `tenantId`.
+ *  Asked by id, never by import: this feature builds without channels. A failed
+ *  read refuses, like the daemon's own feature check. */
+async function channelsUsableFor(tenantId: string): Promise<boolean> {
+  try {
+    return (await resolveOne('channels', { tenantId }))?.enabled === true;
+  } catch {
+    return false;
+  }
+}
+
 export async function scheduledChatFireRefusal(job: ScheduledJob, now: number): Promise<ScheduleSkipReason | null> {
   if (cadenceRefusal(job.cronExpr, job.timezone, now) !== null) return 'cadence-too-frequent';
   const cfg = job.configurable ?? {};
@@ -141,6 +157,10 @@ export async function scheduledChatFireRefusal(job: ScheduledJob, now: number): 
   }
   if (!conversationId) {
     log.info('scheduled_chat_fire_refused', { jobId: job.jobId, tenantId: job.tenantId, reason: 'no_conversation' });
+    return 'target-refused';
+  }
+  if ((await getConversationMeta(job.tenantId, conversationId))?.type === 'channel' && !(await channelsUsableFor(job.tenantId))) {
+    log.info('scheduled_chat_fire_refused', { jobId: job.jobId, tenantId: job.tenantId, reason: 'channels_unavailable' });
     return 'target-refused';
   }
   const verdict = await authorizeRunConversationWrite(hostExtStorage(), { tenantId: job.tenantId, conversationId, agentId, actingUserId, orgScopeSubject, personalTenant });

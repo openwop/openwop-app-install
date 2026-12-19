@@ -12,7 +12,7 @@ import { createHostAdapterSuite } from '../src/host/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { ensureNodesRegistered } from '../src/bootstrap/nodes.js';
 import { registerWalkthroughAuthorTool, WALKTHROUGH_REGISTER_DRAFT_TOOL_ID } from '../src/features/walkthroughs/walkthroughAuthorTool.js';
-import { registerWalkthroughNodes } from '../src/features/walkthroughs/walkthroughNodes.js';
+import { registerWalkthroughNodes } from '../src/host/walkthroughNodes.js';
 import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { getRegisteredWorkflow, deleteRegisteredWorkflow, listRegisteredWorkflows } from '../src/host/workflowsRegistry.js';
 import { removeOwnership } from '../src/host/workflowOwnership.js';

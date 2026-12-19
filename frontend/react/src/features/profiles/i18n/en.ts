@@ -28,9 +28,9 @@ export const messages = {
   tabSchedules: 'Schedules',
   tabActivity: 'Activity',
   tabConnections: 'Connections',
-  tabMemory: 'Memory',
-  tabKnowledge: 'Knowledge',
   tabTwin: 'Who can recall my memory',
+  featureTabReadFailedTitle: 'We couldn\'t check whether this section is on',
+  featureTabReadFailedBody: 'The workspace\'s feature settings did not load. Try again to show it.',
 
   // Identity card
   avatarAlt: 'avatar',
@@ -231,4 +231,9 @@ export const messages = {
   wsSharedToast: 'Your profile is now shared with this workspace.',
   wsUnsharedToast: 'Your profile is no longer shared with this workspace.',
   wsNoSharedBodyMine: 'Your profile is shared here. Others appear once they share theirs.',
+  // Campaign Studio PRO-01 / PRO-07 — growth interests on the profile.
+  growthInterestsLabel: "Growth interests (comma-separated)",
+  growthInterestsPlaceholder: "video editing, paid social",
+  growthInterestsHint: "Skills you want to build. Staffing suggestions prefer these when matching work to you, and your teammates can see them.",
+  growthPrefix: "Wants to grow in: {{list}}",
 } as const;

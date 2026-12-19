@@ -177,4 +177,7 @@ export const messages = {
   field_company: "Nome da empresa",
   field_score: "Pontuação do lead",
   managerOnlyLifecycle: 'Só um gestor de territórios pode ativar ou arquivar modelos.',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Não foi possível carregar este bloco.',
+  attainmentEmpty: 'Nenhum modelo de territórios ativo ainda.',
 } as const;

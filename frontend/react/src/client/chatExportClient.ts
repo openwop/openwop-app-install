@@ -1,6 +1,7 @@
 /**
- * ADR 0119 Phase 5 — FE export + import. The feature is always-on (ADR 0134); the
- * server decides who may read a conversation.
+ * ADR 0119 Phase 5 — FE export + import. The chat shows these actions only while the
+ * `chat-export` toggle is on (core-shrink W2, `chat/chatFeatureGates.ts`); the server
+ * decides who may read a conversation.
  *
  * ADR 0992 D9: the download is named by the server (`Content-Disposition`, from the
  * title). An import carries an idempotency key (a digest of the file plus the chosen

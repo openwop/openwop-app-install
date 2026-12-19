@@ -1,6 +1,11 @@
 # ADR 0265 — CDP-C: Behavioral segments, calculated traits, audience insights & propensity
 
-**Status:** in-progress (traits/numeric-ops + propensity + audience-insights + event-based engagement traits shipped; **NL segment-author copilot SHIPPED 2026-07-18** — the `segment-author` persona + `persist-segment` node complete the draft→validate→persist trio over the closed-world grounding; behind the OFF `cdp` toggle, the prepared CDP-C graduation vehicle)
+**Status:** implemented (decided 2026-12-19). The ADR 0262 graduation of CDP-C starts now
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** implemented as shipped: traits and numeric ops, propensity, audience insights, event-based engagement traits and the NL segment-author copilot, all behind the OFF `cdp` toggle. Follow-up: start the ADR 0262 graduation for CDP-C now. Clear Gate 0 first, then plan the default-on rollout.
+>
+> Prior Status line, kept for the record: in-progress (traits/numeric-ops + propensity + audience-insights + event-based engagement traits shipped; **NL segment-author copilot SHIPPED 2026-07-18** — the `segment-author` persona + `persist-segment` node complete the draft→validate→persist trio over the closed-world grounding; behind the OFF `cdp` toggle, the prepared CDP-C graduation vehicle)
+
 **Date:** 2026-07-05
 
 > **Graduation:** the NL segment-author copilot is the **first** CDP sub-program to

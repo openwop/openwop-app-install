@@ -23,6 +23,7 @@ import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { DownloadIcon, GlobeIcon, LockIcon, SaveIcon, ShieldIcon, TrashIcon, UnlockIcon } from '../../ui/icons/index.js';
 import {
   ConsentApiError, READMIT_ATTESTATION_MIN_CHARS,
+  type RegionLookup,
   deleteSubject, exportSubjectData, getAccess, getPolicy, getSubject, listOrgs, listRecords, readmitSubject, setPolicy,
   type ConsentChange, type ConsentPolicy, type ConsentRecord, type DefaultMode, type LegalHold, type Org, type SubjectErasureResult,
 } from './consentClient.js';
@@ -219,6 +220,8 @@ export function ConsentPage(): JSX.Element {
   // Held on the page so the operator learns it BEFORE committing to the
   // irreversible action, not from the failure of a request they already sent.
   const [legalHold, setLegalHold] = useState<LegalHold | null>(null);
+  // PLT-10 — whether this server is told a visitor's country (null: not said).
+  const [regionLookup, setRegionLookup] = useState<RegionLookup>(null);
   const [busy, setBusy] = useState(false);
   // CONS-G1 — the erasure outcome persists on the page as a RECEIPT. A toast is
   // not evidence, and this is the one action an operator may later have to
@@ -300,7 +303,7 @@ export function ConsentPage(): JSX.Element {
     // CONS-UX-1/-12 — deliberately NOT `setReceipt(null)`. The receipt is
     // org-scoped at render, so CN-SP-5 still holds, and a Retry on the records
     // list no longer destroys the erasure evidence.
-    void getPolicy(org).then(({ policy: p, legalHold: h }) => { if (!fresh()) return; setPolicyState(p); setRegions(p.regulatedRegions.join(', ')); setMode(p.defaultMode); setLegalHold(h); }).catch((e) => { if (fresh()) setPolicyError(e instanceof Error ? e.message : t('loadPolicyFailed')); });
+    void getPolicy(org).then(({ policy: p, legalHold: h, regionLookup: rl }) => { if (!fresh()) return; setRegionLookup(rl ?? null); setPolicyState(p); setRegions(p.regulatedRegions.join(', ')); setMode(p.defaultMode); setLegalHold(h); }).catch((e) => { if (fresh()) setPolicyError(e instanceof Error ? e.message : t('loadPolicyFailed')); });
     // ADR 0849 D1 — the ledger is admin-tier: ask first, and never fire a read a
     // non-admin would see 403 into the "records failed" card (architect M4).
     void getAccess(org).then((a) => a.canManage, () => null).then((can) => {
@@ -642,6 +645,7 @@ export function ConsentPage(): JSX.Element {
                 <dt className="u-label-sm">{t('regulatedRegionsReadLabel')}</dt>
                 <dd className="u-m-0">{policy.regulatedRegions.length > 0 ? policy.regulatedRegions.join(', ') : t('regulatedRegionsNone')}</dd>
                 <dd className="u-m-0 muted u-fs-12">{t('regulatedRegionsHint')}</dd>
+                {regionLookup ? <dd className="u-m-0 u-fs-12" data-testid="region-lookup">{t(regionLookup === 'off' ? 'regionLookupOff' : 'regionLookupOn')}</dd> : null}
               </div>
               <div className="u-grid u-gap-1">
                 <dt className="u-label-sm">{t('defaultModeLabel')}</dt>
@@ -659,6 +663,7 @@ export function ConsentPage(): JSX.Element {
                   letting an operator believe a region list fails anything
                   closed. Enforcement = the default mode + per-record consent. */}
               <span className="muted u-fs-12">{t('regulatedRegionsHint')}</span>
+              {regionLookup ? <span className="u-fs-12" data-testid="region-lookup">{t(regionLookup === 'off' ? 'regionLookupOff' : 'regionLookupOn')}</span> : null}
             </label>
             <label className="u-grid u-gap-1 is-narrow">
               <span className="u-label-sm">{t('defaultModeLabel')}</span>
@@ -790,6 +795,22 @@ export function ConsentPage(): JSX.Element {
                     sentence, which would claim a store ran and broke. */}
                 {receipt.erasure.missing && receipt.erasure.missing.length > 0 ? (
                   <div className="u-mt-1">{t('receiptMissing', { features: receipt.erasure.missing.join(', ') })}</div>
+                ) : null}
+                {/* PLT-12 — what happened in each system, one line per store. A
+                    store that ran without reporting a count is "ran", never
+                    "erased". */}
+                {receipt.erasure.stores && receipt.erasure.stores.length > 0 ? (
+                  <details className="u-mt-1" data-testid="erasure-store-lines">
+                    <summary>{t('receiptStoresSummary', { count: receipt.erasure.stores.length })}</summary>
+                    <ul className="u-m-0 u-mt-1">
+                      {receipt.erasure.stores.map((s) => (
+                        <li key={`${s.store}:${s.outcome}`}>
+                          <span className="u-mono u-fs-12">{s.store}</span>{': '}
+                          {s.outcome === 'erased' ? t('receiptStore_erased', { count: s.rowsTouched ?? 0 }) : t(`receiptStore_${s.outcome}`)}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
                 ) : null}
                 {!receipt.ok ? (
                   <>

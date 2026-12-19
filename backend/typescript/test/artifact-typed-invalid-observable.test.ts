@@ -25,7 +25,7 @@ import { afterEach, describe, it, expect, beforeAll, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { registerInteractiveArtifactTypes } from '../src/features/interactive-artifacts/artifactTypes.js';
+import { registerInteractiveArtifactTypes } from '../src/host/interactiveArtifactTypes.js';
 import { validateArtifact } from '../src/host/artifactTypes.js';
 import { detectTypedArtifact } from '../src/host/runArtifactStore.js';
 

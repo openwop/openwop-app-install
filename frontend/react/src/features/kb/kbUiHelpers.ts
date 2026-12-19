@@ -32,6 +32,19 @@ export function kbActionError(e: unknown, fallbackKey: string): string {
   return kbActionReason(e) ?? i18n.t(`kb:${fallbackKey}`);
 }
 
+/**
+ * A failed folder or tag edit (ADR 1250). These writes are not held back by a reindex, so
+ * their 409 is a different event: other writes to the same document kept winning. The
+ * reindex sentence would be false here.
+ */
+export function labelActionError(e: unknown): string {
+  if (e instanceof KbRequestError && e.status === 409) {
+    console.warn('[kb] label edit conflicted:', e.message);
+    return i18n.t('kb:labelsConflict');
+  }
+  return kbActionError(e, 'labelsSaveFailed');
+}
+
 /** The status-mapped sentence, or `null` when the status says nothing the user
  *  can act on (a network drop, a 401 the auth layer already owns, a non-transport
  *  error). Exported so a caller that needs to prefix or suffix it can. */

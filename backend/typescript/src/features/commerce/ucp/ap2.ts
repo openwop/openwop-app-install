@@ -20,7 +20,7 @@
 import { randomBytes } from 'node:crypto';
 import { OpenwopError } from '../../../types.js';
 import { orderChargeTotal, type Order } from '../commerceService.js';
-import { toStripeMinorUnits } from '../../billing/stripeApi.js';
+import { toStripeMinorUnits } from '../../../host/stripe/stripeApi.js';
 
 export interface Ap2Resolution { paymentIntentId: string; mode: 'demo'; warnings: string[] }
 

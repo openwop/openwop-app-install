@@ -66,7 +66,7 @@ function seedRun(r: Partial<RunRecord> & { runId: string; status: RunRecord['sta
 }
 
 describe('task-deck route (ADR 0133 P3)', () => {
-  it('serves without a toggle (always-on) — empty deck for a fresh user', async () => {
+  it('serves by default (toggle default ON since core-shrink W1c) — empty deck for a fresh user', async () => {
     const c = client();
     await c<LoginBody>('POST', '/host/openwop-app/test/login', { email: 'td-off@test.dev' });
     const r = await c<DeckBody>('GET', '/host/openwop-app/tasks');

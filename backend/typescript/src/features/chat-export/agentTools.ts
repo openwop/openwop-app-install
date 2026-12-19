@@ -27,11 +27,12 @@
  */
 import { createHash } from 'node:crypto';
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
-import { resolveFeatureToggle, untrustedToolError } from '../../host/agentToolKit.js';
+import { featureUnavailable, resolveFeatureAccess, resolveFeatureToggle, untrustedToolError } from '../../host/agentToolKit.js';
+import { CHAT_EXPORT_LABEL, CHAT_EXPORT_TOGGLE } from './routes.js';
 import { listOrgs, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { exportConversationAsDocument } from './asDocumentService.js';
-import { authorizeConversationRead, refuseUnlessSoleAuthor, refuseUnlessSoleOwner } from './access.js';
+import { authorizeConversationRead, refuseUnlessSoleAuthor, refuseUnlessSoleOwner } from '../../host/conversationExportAccess.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { isChannelIngressConversation } from '../../host/channelConversationGuard.js';
@@ -69,8 +70,12 @@ export function registerChatExportAgentTools(): void {
       },
     },
     async run(input: Record<string, unknown>, scope: BundleScope) {
-      // Toggle honesty: the tool WRITES a Document, so honor the documents toggle
-      // (parity with documents.draft) even though chat-export itself is always-on.
+      // Core-shrink W2 (ADR 1106 D3.5) — chat-export's own toggle, as the routes ask it:
+      // a typed refusal the model can relay.
+      const exportAccess = await resolveFeatureAccess(CHAT_EXPORT_TOGGLE, scope);
+      if (exportAccess?.enabled !== true) return featureUnavailable(exportAccess, CHAT_EXPORT_LABEL);
+      // Toggle honesty: the tool WRITES a Document, so honor the documents toggle too
+      // (parity with documents.draft).
       const featureOn = await resolveFeatureToggle('documents', scope);
       if (!featureOn) {
         return toolError('feature_disabled', 'The Documents feature is not enabled for this workspace — tell the user you cannot save a transcript here.');

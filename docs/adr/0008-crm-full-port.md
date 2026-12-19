@@ -168,3 +168,32 @@ here (not a new ADR) because they extend this ADR's entity contracts in place:
   placeholder workflow, so a score does not exist server-side — it arrives with
   the real triage chain + governed write verbs (gap-analysis C2), keeping the
   pack the single owner of scoring rules.
+
+### Addition: a stage says what it means (Campaign Studio CRM-05, part) — 2026-12-19
+
+**Corrects the amendment's "derived from the stage name" rule.** A deal's status
+was derived at write time from the English words "won" and "lost" in its stage's
+name. A stage named "Gagné" never closed a deal, and "Won back later" closed one
+by mistake.
+
+- `PipelineStage.outcome?: 'open' | 'won' | 'lost'` (`entities/pipelines.ts`).
+  A set outcome decides. Only a stage with none is read from its name, as before
+  (`stageOutcomeOf`, the one copy of that reading).
+- Deal create and stage move take the stage's outcome. An explicit `status` on
+  the deal still wins.
+- A pipeline patch that does not mention a kept stage's outcome leaves it set.
+- Pipeline reads and write responses carry the outcome in force on every stage,
+  and the editor sends it back, so a pipeline saved from the screen no longer
+  depends on stage names at all.
+
+**Decision: setting a stage's outcome does not re-status deals already on it.**
+Re-statusing would emit `deal.won` / `deal.lost` in bulk (ADR 0627), which
+journeys and reports act on. The outcome applies to deals moved onto the stage
+from then on, and the screen says so. A bulk re-status, if wanted, is a separate,
+confirmed action.
+
+No migration: the field is absent on existing rows and they behave as before.
+
+Not built: contact lifecycle stages beyond the four fixed ones, their history,
+and a contact stage-conversion report.
+

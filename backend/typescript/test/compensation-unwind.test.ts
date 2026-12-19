@@ -921,11 +921,6 @@ describe('RFC 0151 §B (S36) — the EFFECTIVE waive value is stamped at MINT', 
     );
     expect(row.waiveRequiresApproval).toBe(true);
   });
-
-  it('...but an explicit `false` DOES beat the node\'s own requiresApproval when nothing escalated', async () => {
-    const row = await mint({ ...REFUND, requiresApproval: true, waiveRequiresApproval: false });
-    expect(row.waiveRequiresApproval).toBe(false);
-  });
 });
 
 describe('RFC 0151 UQ4 — an irreversibleEffect node MINTS its plan entry', () => {

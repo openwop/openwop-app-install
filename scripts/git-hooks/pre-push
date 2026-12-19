@@ -2,4 +2,14 @@
 # Pre-push gate — runs the local CI mirror before every push.
 # Enable (per clone): npm run hooks:install   (sets core.hooksPath=scripts/git-hooks)
 # Bypass once:        git push --no-verify
-exec "$(git rev-parse --show-toplevel)/scripts/ci.sh"
+#
+# ADR 1210 D2: a fork's scripts/adopter-check.sh runs FIRST, so a red one refuses
+# the push in seconds instead of after the gate's queue and suites. ci.sh runs it
+# again as its own step: the gate is the merge signal and never trusts a
+# result handed to it from outside (no skip variable, which would be a bypass).
+set -euo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+# shellcheck source=../lib/adopter-check.sh
+. "$ROOT/scripts/lib/adopter-check.sh"
+adopter_check "$ROOT" pre-push || { echo "pre-push: the adopter check failed — push refused (bypass once: git push --no-verify)" >&2; exit 1; }
+exec "$ROOT/scripts/ci.sh"

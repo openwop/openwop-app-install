@@ -16,7 +16,9 @@
  *    > CORRECTED 2026-10-07 (ADR 0848 D7): the paragraph below is now FALSE in its
  *    > headline — campaign sends DO carry `List-Unsubscribe` + `List-Unsubscribe-Post`
  *    > (`EmailSendArgs.listUnsubscribe`, mapped per provider in `host/emailAdapter.ts`),
- *    > so `POST /public-email/u/:token` now has a machine caller too. Kept as written
+ *    > so `POST /public-email/u/:token` now has a machine caller too. Since 2026-12-15 so
+ *    > does every other marketing send (journeys, chains, test sends), through the same
+ *    > mint and route (`host/marketingUnsubscribe.ts`). Kept as written
  *    > below because it explains why the field is closed-world, not a header map.
  *    **This host emits NO `List-Unsubscribe` / `List-Unsubscribe-Post` header**
  *    (review MEDIUM-4). This line used to say "`List-Unsubscribe` support
@@ -48,6 +50,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { postalAddressLine } from '../../host/marketingUnsubscribe.js';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
@@ -66,9 +69,11 @@ interface EngagementToken {
   /** `tok:<uuid>` — the path segment. */
   token: string;
   tenantId: string;
+  /** The email campaign, or `run:<runId>` for a marketing send that is not a campaign. */
   campaignId: string;
   /** Immutable topic authority; legacy unbound links retain channel controls only. */
   orgId?: string;
+  /** `''` on an `unsubscribe` token for an address the CRM does not know. */
   contactId: string;
   kind: 'click' | 'unsubscribe' | 'preferences' | 'open';
   /** ANLWF-1 / ADR 0651 D1 — the FIRST analytics session that linked through this
@@ -339,6 +344,83 @@ export async function siblingPreferencesToken(token: string): Promise<string | n
 
 const URL_RE = /https?:\/\/[^\s<>()"']+/g;
 
+/** The absolute, browser-reachable base of the public email routes, or `''` when the
+ *  deployment has none: the first https one, else the first one set (one-click unsubscribe
+ *  needs https, so an http callback base must not hide an https public base). An EMPTY env
+ *  var falls through to the next. */
+export function emailLinkBase(): string {
+  const set = [process.env.OPENWOP_EMAIL_LINK_BASE_URL, process.env.OPENWOP_OAUTH_CALLBACK_BASE_URL, process.env.OPENWOP_PUBLIC_BASE_URL]
+    .map((v) => (v ?? '').trim().replace(/\/+$/, '')).filter((v) => v !== '');
+  return set.find((v) => v.startsWith('https://')) ?? set[0] ?? '';
+}
+
+/** A send that needs an opt-out link on a deployment that cannot make one. One error for a
+ *  campaign send and a campaign test send, so the page says the same thing for both. */
+export function linkBaseMissing(details: Record<string, unknown> = {}): OpenwopError {
+  return new OpenwopError(
+    'capability_not_provided',
+    'This deployment has no public https address, so campaign emails could not carry an unsubscribe link. Set OPENWOP_PUBLIC_BASE_URL (or OPENWOP_EMAIL_LINK_BASE_URL) to its https address to send campaigns.',
+    501,
+    { ...details, field: 'linkBase' },
+  );
+}
+
+/** ADR 1249 — a marketing send from an org with no postal address. One error for a campaign send
+ *  and a campaign test send. */
+export function postalAddressMissing(details: Record<string, unknown> = {}): OpenwopError {
+  return new OpenwopError(
+    'capability_not_provided',
+    'No postal address is set for this organization. Marketing email must show one, so nothing was sent. Set it in Email Marketing settings.',
+    501,
+    { ...details, field: 'postalAddress' },
+  );
+}
+
+/** The link could not be stored just now; the message was not sent and a retry may work. */
+export function unsubscribeLinkUnavailable(): OpenwopError {
+  return new OpenwopError('internal_error', 'unsubscribe_link_unavailable: the unsubscribe link could not be minted; the message was not sent', 503);
+}
+
+/**
+ * One recipient's opt-out links: the `/u/:token` unsubscribe URL and, for a known contact,
+ * the `/p/:token` preferences URL. The ONE mint for broadcasts (below) and for every other
+ * marketing send (`marketingUnsubscribeMinter.ts`). `contactId: ''` = an address the CRM
+ * does not know.
+ */
+export async function mintUnsubscribeLinks(
+  base: string,
+  mintArgs: { tenantId: string; campaignId: string; orgId?: string; contactId: string; email: string },
+): Promise<{ unsubscribeUrl: string; preferencesUrl?: string }> {
+  // ADR 0227: the per-channel preference center rides its own token (separate
+  // try — a preferences mint failure must never cost the unsubscribe line).
+  //
+  // EM-UX-2 — minted FIRST so the unsubscribe row can carry it. The unsubscribe
+  // page's "choose which messages instead" link used to be built from the
+  // unsubscribe token itself, which `/p/:token` rejects by kind, so it 404'd on
+  // every recipient, always. Order is the whole fix: nothing else changes, and
+  // a preferences failure still costs only the preferences line + the page's
+  // optional link, never the opt-out.
+  let prefs: string | undefined;
+  if (mintArgs.contactId) try {
+    prefs = await mintToken({ ...mintArgs, kind: 'preferences' });
+  } catch (e) {
+    log.warn('preferences token mint failed', { error: e instanceof Error ? e.message : String(e) });
+  }
+  try {
+    const unsub = await mintToken({ ...mintArgs, kind: 'unsubscribe', ...(prefs ? { prefsToken: prefs } : {}) });
+    return {
+      unsubscribeUrl: `${vendorPublicBase(base)}/public-email/u/${encodeURIComponent(unsub)}`,
+      ...(prefs ? { preferencesUrl: `${vendorPublicBase(base)}/public-email/p/${encodeURIComponent(prefs)}` } : {}),
+    };
+  } catch (e) {
+    // ADR 0655 D9 (EM-19) — a marketing email WITHOUT an unsubscribe line is
+    // non-compliant, not a warning: the send is REFUSED (typed, retryable — the
+    // campaign loop counts it in `passFailed`), never shipped and ledgered 'sent'.
+    log.warn('unsubscribe token mint failed — send refused', { error: e instanceof Error ? e.message : String(e) });
+    throw unsubscribeLinkUnavailable();
+  }
+}
+
 /** Rewrite every URL in a rendered plain-text body to a tracked redirect and
  *  append the unsubscribe line. Best-effort: a mint failure leaves the original
  *  URL in place (delivery beats tracking). */
@@ -357,8 +439,9 @@ export async function instrumentBody(
 export async function instrumentBodyWithUnsubscribe(
   body: string,
   base: string,
-  mintArgs: { tenantId: string; campaignId: string; orgId?: string; contactId: string; email: string },
+  mintArgs: { tenantId: string; campaignId: string; orgId?: string; contactId: string; email: string; postalAddress?: string },
 ): Promise<{ body: string; unsubscribeUrl: string }> {
+  const { postalAddress, ...linkArgs } = mintArgs; // the address is for the footer, never a token row
   // Longest-first (grade-code AUDIT-4): replacing a shorter URL before a longer
   // one that has it as a prefix would split the shorter out of the middle of
   // the longer and mangle it. Sort descending by length so each replacement is
@@ -369,43 +452,16 @@ export async function instrumentBodyWithUnsubscribe(
     // Already tracked in either spelling: bodies rendered before ADR 0656 carry the /v1 twin.
     if (url.startsWith(`${vendorPublicBase(base)}/public-email/`) || url.startsWith(`${base}/v1/host/openwop-app/public-email/`)) continue;  // ADR 0812 KEEP: recognises /v1 links in email ALREADY SENT; they stay valid via the ADR 0806 forwarder
     try {
-      const token = await mintToken({ ...mintArgs, kind: 'click', url });
+      const token = await mintToken({ ...linkArgs, kind: 'click', url });
       out = out.split(url).join(`${vendorPublicBase(base)}/public-email/c/${encodeURIComponent(token)}`);
     } catch (e) {
       log.warn('click token mint failed — leaving the original URL', { error: e instanceof Error ? e.message : String(e) });
     }
   }
-  // ADR 0227: the per-channel preference center rides its own token (separate
-  // try — a preferences mint failure must never cost the unsubscribe line).
-  //
-  // EM-UX-2 — minted FIRST so the unsubscribe row can carry it. The unsubscribe
-  // page's "choose which messages instead" link used to be built from the
-  // unsubscribe token itself, which `/p/:token` rejects by kind, so it 404'd on
-  // every recipient, always. Order is the whole fix: nothing else changes, and
-  // a preferences failure still costs only the preferences line + the page's
-  // optional link, never the opt-out.
-  let prefs: string | undefined;
-  try {
-    prefs = await mintToken({ ...mintArgs, kind: 'preferences' });
-  } catch (e) {
-    log.warn('preferences token mint failed', { error: e instanceof Error ? e.message : String(e) });
-  }
-  let unsubscribeUrl: string;
-  try {
-    const unsub = await mintToken({ ...mintArgs, kind: 'unsubscribe', ...(prefs ? { prefsToken: prefs } : {}) });
-    unsubscribeUrl = `${vendorPublicBase(base)}/public-email/u/${encodeURIComponent(unsub)}`;
-    out += `\n\n--\nUnsubscribe: ${unsubscribeUrl}`;
-  } catch (e) {
-    // ADR 0655 D9 (EM-19) — a marketing email WITHOUT an unsubscribe line is
-    // non-compliant, not a warning: the send is REFUSED (typed, retryable — the
-    // campaign loop counts it in `passFailed`), never shipped and ledgered 'sent'.
-    log.warn('unsubscribe token mint failed — send refused', { error: e instanceof Error ? e.message : String(e) });
-    throw new OpenwopError('internal_error', 'unsubscribe_link_unavailable: the unsubscribe link could not be minted; the message was not sent', 503);
-  }
-  if (prefs) {
-    out += `\nPreferences: ${vendorPublicBase(base)}/public-email/p/${encodeURIComponent(prefs)}`;
-  }
-  return { body: out, unsubscribeUrl };
+  const links = await mintUnsubscribeLinks(base, linkArgs);
+  out += `\n\n--\n${postalAddress ? `${postalAddressLine(postalAddress)}\n` : ''}Unsubscribe: ${links.unsubscribeUrl}`;
+  if (links.preferencesUrl) out += `\nPreferences: ${links.preferencesUrl}`;
+  return { body: out, unsubscribeUrl: links.unsubscribeUrl };
 }
 
 const escapeHtml = (s: string): string =>
@@ -518,7 +574,9 @@ export async function recordUnsubscribe(token: string): Promise<UnsubscribeOutco
   if (!row || row.kind !== 'unsubscribe') return { status: 'unknown', unenforced: [] };
   const unenforced: UnsubscribeGate[] = [];
 
-  try {
+  // No contact on the token = an address the CRM does not know: there is no consent record
+  // to revoke (inapplicable, not a failed write), and suppression below is the gate.
+  if (row.contactId) try {
     // CONS-3 / review F4 — MERGE, never replace.
     //
     // This was the hand-preserve-`analytics` AUDIT-5 shape that CONS-3 removed
@@ -551,7 +609,7 @@ export async function recordUnsubscribe(token: string): Promise<UnsubscribeOutco
   // suppression row to write — that is inapplicable, NOT a failed write. Consent
   // is keyed by contactId and remains the gate the send loop reads.
   if (row.email) {
-    try { await addSuppression(row.tenantId, row.email, 'unsubscribed', `contact:${row.contactId}`, `campaign:${row.campaignId}`); }
+    try { await addSuppression(row.tenantId, row.email, 'unsubscribed', row.contactId ? `contact:${row.contactId}` : 'recipient', `campaign:${row.campaignId}`); }
     catch (e) {
       unenforced.push('suppression');
       log.warn('unsubscribe suppression failed', { error: e instanceof Error ? e.message : String(e) });
@@ -561,7 +619,8 @@ export async function recordUnsubscribe(token: string): Promise<UnsubscribeOutco
   // The engagement row is the OPERATOR's record, never a gate — a failure to
   // write it must not downgrade a genuinely-enforced opt-out to 'partial', and
   // must not abort the gate writes above (it no longer can: they already ran).
-  try {
+  // It is keyed by contact, so a token with none writes no row.
+  if (row.contactId) try {
     const prior = await listEngagement(row.tenantId, row.campaignId);
     const existing = prior.find((e) => e.kind === 'unsubscribed' && e.contactId === row.contactId);
     if (!existing) {

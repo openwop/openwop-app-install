@@ -663,6 +663,9 @@ export function makeMcpClient(deps: McpClientDeps): {
       ...(deps.orgId ? { orgId: deps.orgId } : {}),
     });
     if (!cred) throw new McpError('mcp_not_connected', `no Connection for '${serverId}' (acting user)`);
+    // ADR 1214 P2 — the Connection is valid; its provider could not be reached to refresh
+    // the token. Retryable, and not a gate failure: nothing was sent.
+    if ('unavailable' in cred) throw new McpError('upstream_unavailable', `'${serverId}' could not be reached to refresh the connection's token. The connection is still valid; retry later.`, { service: 'mcp', provider: serverId });
     return {
       serverId,
       url,

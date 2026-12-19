@@ -12,7 +12,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@testing-library/react';
 
-vi.mock('../InvitesSection.js', () => ({ InvitesSection: () => null }));
+// The panel's feature sections (the orgs feature's invitations) are not under test here.
+vi.mock('../../features/featureExtensions.js', () => ({ featureOrgMemberSections: () => [] }));
 
 import { MembersPanel } from '../MembersPanel.js';
 import { refusalKeyOf } from '../orgsHelpers.js';

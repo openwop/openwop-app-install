@@ -14,11 +14,13 @@ export type CampaignChannel = (typeof CAMPAIGN_CHANNELS)[number];
 export interface Persona {
   id: string; tenantId: string; orgId: string; name: string; role: string;
   buyerStage: BuyerStage; painPoints: string[]; objections: string[]; goals: string[];
+  /** CMP-04 — absent on a persona saved before these fields existed. */
+  proofNeeds?: string[]; language?: string[];
   demographics: string; brandId?: string; createdBy: string; createdAt: string; updatedAt: string;
 }
 export interface PersonaInput {
   orgId?: string; name?: string; role?: string; buyerStage?: BuyerStage;
-  painPoints?: string[]; objections?: string[]; goals?: string[]; demographics?: string; brandId?: string;
+  painPoints?: string[]; objections?: string[]; goals?: string[]; proofNeeds?: string[]; language?: string[]; demographics?: string; brandId?: string;
 }
 
 export interface BriefChannel { type: CampaignChannel; enabled: boolean; config: Record<string, unknown> }
@@ -39,19 +41,42 @@ export interface CampaignBrief {
   /** ADR 0355 P5 — names to differentiate against in generation. */
   competitors?: string[];
   productName: string; productDescription: string; industryVertical: string;
+  /** CMP-02 — the buying stage this campaign speaks to; absent = each persona's own. */
+  buyerStage?: BuyerStage;
   channels: BriefChannel[]; messaging: BriefMessaging; budget?: BriefBudget; utm?: BriefUtm; status: 'draft' | 'validated' | 'confirmed';
   kernel?: MessagingKernel; kernelStale: boolean; version?: number; createdBy: string; createdAt: string; updatedAt: string;
   /** ADR 1154 — a generated kernel waiting for its approval gate. */
   kernelReview?: { runId: string; requestedAt: string };
+  /** ADR 1246 D7 — the editor's autosaved working copy. Never the brief itself. */
+  draft?: BriefDraft;
+}
+type BriefDraftKey = 'name' | 'objective' | 'brandId' | 'personaIds' | 'kbCollectionId' | 'groundingPolicy' | 'competitors'
+  | 'productName' | 'productDescription' | 'industryVertical' | 'buyerStage' | 'channels' | 'messaging' | 'budget' | 'utm';
+export type BriefDraftFields = BriefDraft['fields'];
+/** ADR 1246 D7 — an autosaved working copy, written beside the brief. */
+export interface BriefDraft {
+  /** Every content field; one the editor cleared is null. */
+  fields: { [K in BriefDraftKey]?: CampaignBrief[K] | null };
+  /** The brief version the draft was written against. */
+  baseVersion: number;
+  savedAt: string;
 }
 export interface BriefInput {
   orgId?: string; name?: string; objective?: string; brandId?: string; personaIds?: string[]; kbCollectionId?: string;
   groundingPolicy?: GroundingPolicy;
   competitors?: string[];
   productName?: string; productDescription?: string; industryVertical?: string;
+  /** CMP-02 — null clears it. */
+  buyerStage?: BuyerStage | null;
   channels?: BriefChannel[]; messaging?: Partial<BriefMessaging>; budget?: BriefBudget | null; utm?: BriefUtm | null; status?: 'draft' | 'validated' | 'confirmed';
+  /** ADR 1246 D7 — null clears the autosaved draft in the same write (Save). */
+  draft?: null;
 }
-export interface ValidationResult { valid: boolean; issues: Array<{ field: string; message: string }>; enabledChannels: CampaignChannel[] }
+export interface ValidationResult {
+  valid: boolean; issues: Array<{ field: string; message: string }>; enabledChannels: CampaignChannel[];
+  /** CMP-02 — non-blocking findings (a claim with no source); absent when there are none. */
+  warnings?: Array<{ field: string; message: string }>;
+}
 
 export interface OrgRef { orgId: string; name: string }
 export interface BrandRef { id: string; name: string; orgId: string }
@@ -98,11 +123,24 @@ export async function getPendingKernelRun(briefId: string): Promise<string | nul
   const body = await asJson<{ pendingKernelRunId?: string }>(await fetch(`${base}/briefs/${encodeURIComponent(briefId)}`, fetchOpts({ headers: authedHeaders() })), 'getBrief');
   return typeof body.pendingKernelRunId === 'string' && body.pendingKernelRunId ? body.pendingKernelRunId : null;
 }
+/** ADR 1246 P6 — one brief by id (the campaign's Brief step). */
+export async function getBrief(id: string): Promise<CampaignBrief> {
+  return (await asJson<{ brief: CampaignBrief }>(await fetch(`${base}/briefs/${encodeURIComponent(id)}`, fetchOpts({ headers: authedHeaders() })), 'getBrief')).brief;
+}
 export async function createBrief(input: BriefInput): Promise<CampaignBrief> {
   return (await asJson<{ brief: CampaignBrief }>(await fetch(`${base}/briefs`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) })), 'createBrief')).brief;
 }
 export async function updateBrief(id: string, patch: BriefInput): Promise<CampaignBrief> {
   return (await asJson<{ brief: CampaignBrief }>(await fetch(`${base}/briefs/${encodeURIComponent(id)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) })), 'updateBrief')).brief;
+}
+/** ADR 1246 D7 — autosave: write the editor's working copy beside the brief.
+ *  The brief itself (content, status, version, kernel) is never changed by this. */
+export async function saveBriefDraft(id: string, fields: BriefInput): Promise<CampaignBrief> {
+  return (await asJson<{ brief: CampaignBrief }>(await fetch(`${base}/briefs/${encodeURIComponent(id)}/draft`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(fields) })), 'saveBriefDraft')).brief;
+}
+/** ADR 1246 D7 — drop the autosaved draft; the brief is untouched. */
+export async function discardBriefDraft(id: string): Promise<CampaignBrief> {
+  return (await asJson<{ brief: CampaignBrief }>(await fetch(`${base}/briefs/${encodeURIComponent(id)}/draft`, fetchOpts({ method: 'DELETE', headers: authedHeaders() })), 'discardBriefDraft')).brief;
 }
 export async function duplicateBrief(id: string, name?: string): Promise<CampaignBrief> {
   return (await asJson<{ brief: CampaignBrief }>(await fetch(`${base}/briefs/${encodeURIComponent(id)}/duplicate`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(name ? { name } : {}) })), 'duplicateBrief')).brief;

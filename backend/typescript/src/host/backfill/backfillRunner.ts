@@ -77,9 +77,22 @@ export interface BackfillJob {
    * picked up without a reboot (ADR 1190 grade W3WF-5).
    */
   reopen?(storage: Storage): Promise<boolean>;
+  /**
+   * ADR 1235 E1 — whether this conversion applies to THIS host (for example,
+   * only Postgres has the JSONB column; only a host with object storage can move
+   * media bytes). Every manifest conversion is registered on every host; when
+   * this answers false the runner records `not-applicable` (never `done`) and
+   * re-asks at every pass, so a host that later becomes applicable (a move to
+   * Postgres, object storage switched on) runs the job then. Absent = applies.
+   */
+  applies?(storage: Storage): boolean | Promise<boolean>;
+  /** One line for Data Health: why the job does not apply when `applies` is false. */
+  notApplicableReason?: string;
 }
 
-export type BackfillStatus = 'pending' | 'running' | 'done';
+/** ADR 1235 E1 — `not-applicable` is re-evaluated, never a terminal state: it
+ *  satisfies {@link assertBackfillsDone} only while `applies` is still false. */
+export type BackfillStatus = 'pending' | 'running' | 'done' | 'not-applicable';
 
 export interface BackfillState {
   id: string;
@@ -99,6 +112,8 @@ export interface BackfillState {
    *  the current pass (reset when a pass starts from the beginning), so a
    *  re-check pass reports what is true after it, not a double count. */
   counters: Record<string, number>;
+  /** ADR 1235 E1 — set while `status` is `not-applicable`. */
+  notApplicableReason?: string | null;
 }
 
 export interface BackfillOptions {
@@ -183,14 +198,28 @@ export async function isBackfillDone(storage: Storage, id: string): Promise<bool
 }
 
 export class BackfillIncompleteError extends Error {
-  constructor(public readonly pending: readonly string[]) {
+  /**
+   * @param finishOn ADR 1215 D4 — the required-stop release the conversions
+   *   finish on. The binary cannot read `releases.json` (it is not in the
+   *   image), so the caller passes a literal; a test pins every `finishOn`
+   *   literal in `src/` to a `requiredStop` release in the manifest.
+   */
+  constructor(public readonly pending: readonly string[], public readonly finishOn?: string) {
     super(
       `Refusing to continue: ${pending.length === 1 ? 'a data conversion has' : 'data conversions have'} not finished ` +
         `(${pending.join(', ')}). Removing the old data shape now would lose the rows not yet converted. ` +
-        `Run the previous release until its Data Health page shows every conversion complete, then upgrade.`,
+        (finishOn
+          ? `Run release ${finishOn} until its Data Health page shows every conversion complete, then upgrade.`
+          : `Run the previous release until its Data Health page shows every conversion complete, then upgrade.`),
     );
     this.name = 'BackfillIncompleteError';
   }
+}
+
+export interface AssertBackfillsDoneOptions {
+  /** ADR 1215 D4 — the required-stop release to name in the refusal. Omitted,
+   *  the message says "the previous release". */
+  finishOn?: string;
 }
 
 /**
@@ -198,10 +227,51 @@ export class BackfillIncompleteError extends Error {
  * or key shape calls this first with the backfills that moved data out of it.
  * Throws {@link BackfillIncompleteError} unless every one is marked done.
  */
-export async function assertBackfillsDone(storage: Storage, ids: readonly string[]): Promise<void> {
+export async function assertBackfillsDone(
+  storage: Storage,
+  ids: readonly string[],
+  opts: AssertBackfillsDoneOptions = {},
+): Promise<void> {
   const pending: string[] = [];
-  for (const id of ids) if (!(await isBackfillDone(storage, id))) pending.push(id);
-  if (pending.length > 0) throw new BackfillIncompleteError(pending);
+  for (const id of ids) {
+    const state = await readBackfillState(storage, id);
+    if (state.status === 'done') continue;
+    // ADR 1235 E1 — not-applicable counts only while the predicate STILL says so.
+    // An unregistered job, or a predicate that throws, fails closed.
+    if (state.status === 'not-applicable' && (await stillNotApplicable(storage, id))) continue;
+    pending.push(id);
+  }
+  if (pending.length > 0) throw new BackfillIncompleteError(pending, opts.finishOn);
+}
+
+/**
+ * ADR 1235 E1 (review) — predicates that answer correctly BEFORE the host has
+ * booted, so the removal gate can ask them from a schema migration, which runs
+ * before any job is registered. Declared at module load and never cleared. Only
+ * a predicate that reads the storage adapter alone belongs here: one that reads
+ * host configuration built during boot (the media blob backend under
+ * `OPENWOP_MEDIA_BYTES=auto`) could answer "does not apply" too early and let a
+ * removal through, so it stays out and the gate fails closed until the job is
+ * registered.
+ */
+const PRE_BOOT_APPLIES = new Map<string, (storage: Storage) => boolean>();
+
+export function declarePreBootApplicability(id: string, applies: (storage: Storage) => boolean): void {
+  PRE_BOOT_APPLIES.set(id, applies);
+}
+
+/** ADR 1235 E1 — true only when a predicate (the registered job's, else a
+ *  pre-boot one) answers false now. Anything else (no predicate, a throw) is
+ *  "applies", which fails closed everywhere this is asked. */
+async function stillNotApplicable(storage: Storage, id: string): Promise<boolean> {
+  const applies = JOBS.get(id)?.applies ?? PRE_BOOT_APPLIES.get(id);
+  if (!applies) return false;
+  try {
+    return (await applies(storage)) === false;
+  } catch (err) {
+    log.warn('backfill_applies_failed', { id, error: err instanceof Error ? err.message : String(err) });
+    return false;
+  }
 }
 
 export async function isBackfillPaused(storage: Storage): Promise<boolean> {
@@ -251,7 +321,7 @@ export interface BackfillSliceOutcome {
   /** `done`: finished. `yielded`: the slice ended with work left. `skipped`: a
    *  peer holds the lease. `paused`: the pause switch is on. `errored`: gave up
    *  for this slice after repeated failures. `lost-lease`: a peer took over. */
-  outcome: 'done' | 'yielded' | 'skipped' | 'paused' | 'errored' | 'lost-lease' | 'already-done';
+  outcome: 'done' | 'yielded' | 'skipped' | 'paused' | 'errored' | 'lost-lease' | 'already-done' | 'not-applicable';
   batches: number;
   processed: number;
 }
@@ -272,6 +342,29 @@ export async function runBackfillSlice(storage: Storage, job: BackfillJob, opts:
 
   let state = await readBackfillState(storage, job.id);
   let reopen = false;
+  // ADR 1235 E1 — asked at every pass. A done job stays done: applicability
+  // matters only for work not yet finished.
+  const notApplicable = state.status !== 'done' && (await stillNotApplicable(storage, job.id));
+  if (notApplicable) {
+    // Recorded only on a job that never started here or elsewhere, and under the
+    // lease. Two revisions can disagree (blob mode set on one only): the one that
+    // says "does not apply" must not reset a run the other has begun.
+    if (state.status === 'pending' && state.startedAt === null) {
+      const held = await acquireLease(storage, job.id, opts.leaseMs ?? 120_000, now());
+      if (held !== null) {
+        try {
+          const fresh = await readBackfillState(storage, job.id);
+          if (fresh.status === 'pending' && fresh.startedAt === null) {
+            await writeState(storage, { ...fresh, status: 'not-applicable', notApplicableReason: job.notApplicableReason ?? null, updatedAt: new Date(now()).toISOString() });
+            log.info('backfill_not_applicable', { id: job.id, reason: job.notApplicableReason ?? null });
+          }
+        } finally {
+          await releaseLease(storage, job.id, held);
+        }
+      }
+    }
+    return { ...out, outcome: 'not-applicable' };
+  }
   if (state.status === 'done') {
     reopen = job.reopen && opts.checkReopen !== false ? await job.reopen(storage) : false;
     if (!reopen) return { ...out, outcome: 'already-done' };
@@ -285,6 +378,12 @@ export async function runBackfillSlice(storage: Storage, job: BackfillJob, opts:
   try {
     // Re-read under the lease: the previous holder may have advanced or finished.
     state = await readBackfillState(storage, job.id);
+    if (state.status === 'not-applicable') {
+      // ADR 1235 E1 — it applies now (the host changed): run it from the top.
+      state = { ...state, status: 'pending', cursor: null, notApplicableReason: null, updatedAt: new Date(now()).toISOString() };
+      await writeState(storage, state);
+      log.info('backfill_now_applicable', { id: job.id });
+    }
     if (state.status === 'done') {
       if (!reopen) return { ...out, outcome: 'already-done' };
       // Clear the done marker under the lease and walk again from the top.
@@ -435,7 +534,7 @@ export function startBackfills(storage: Storage, opts: BackfillOptions & { inter
       // progress": it used to hold the runner on the fast cadence for good,
       // re-running a blocked job (whole-store scans) every 30 s until an
       // operator acted. It is backed off to the slow cadence instead.
-      const working = outcomes.some((o) => o.outcome !== 'done' && o.outcome !== 'already-done' && o.outcome !== 'errored');
+      const working = outcomes.some((o) => o.outcome !== 'done' && o.outcome !== 'already-done' && o.outcome !== 'errored' && o.outcome !== 'not-applicable');
       const errored = outcomes.some((o) => o.outcome === 'errored');
       if (timer === null) return; // reset while the pass ran
       if (working) {
@@ -477,6 +576,11 @@ export interface BackfillReport extends BackfillState {
   remaining: number | null;
   /** The job's named counts (`details`), when it has any. */
   details?: Record<string, number>;
+  /** ADR 1235 E1 (grade) — started under a revision where it applied, and does
+   *  not apply on this one: it is never advanced here, and the removal gate
+   *  still reads it as open, so it blocks the next required stop until it
+   *  applies again (or a release retires it). `status` stays the stored one. */
+  stalledHere?: { reason: string | null };
 }
 
 /** Status of every registered backfill, for Data Health and `scripts/doctor.mjs`.
@@ -486,6 +590,12 @@ export async function reportBackfills(storage: Storage, opts: { withRemaining?: 
   const jobs: BackfillReport[] = [];
   for (const job of listRegisteredBackfills()) {
     const state = await readBackfillState(storage, job.id);
+    // ADR 1235 E1 (review, then grade) — a job another revision started that does
+    // not apply on THIS one (blob mode turned off) is never advanced here. It is
+    // neither running (nothing runs it) nor not-applicable (the gate still reads
+    // it as open). Report it as stalled, with its stored status, so Data Health
+    // and the doctor say what the gate will do. The stored state is untouched.
+    const stalled = state.status !== 'done' && state.status !== 'not-applicable' && (await stillNotApplicable(storage, job.id));
     let remaining: number | null = null;
     if (state.status === 'done' && job.strictRemaining === true && job.remaining) {
       // grade-data BF-3 — a strict job's done-marker is not proof of zero: a row
@@ -493,7 +603,7 @@ export async function reportBackfills(storage: Storage, opts: { withRemaining?: 
       if (opts.withRemaining === true) {
         try { remaining = await job.remaining(storage); } catch { remaining = null; }
       }
-    } else if (opts.withRemaining === true && state.status !== 'done' && job.remaining) {
+    } else if (opts.withRemaining === true && !stalled && state.status !== 'done' && state.status !== 'not-applicable' && job.remaining) {
       try { remaining = await job.remaining(storage); } catch { remaining = null; }
     } else if (state.status === 'done') {
       remaining = 0;
@@ -504,7 +614,7 @@ export async function reportBackfills(storage: Storage, opts: { withRemaining?: 
     if (job.details) {
       try { details = await job.details(storage); } catch { details = undefined; }
     }
-    jobs.push({ ...state, description: job.description, remaining, ...(details ? { details } : {}) });
+    jobs.push({ ...state, description: job.description, remaining, ...(details ? { details } : {}), ...(stalled ? { stalledHere: { reason: job.notApplicableReason ?? null } } : {}) });
   }
   return { paused: await isBackfillPaused(storage), jobs };
 }

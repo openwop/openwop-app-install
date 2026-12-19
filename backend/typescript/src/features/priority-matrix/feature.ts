@@ -24,6 +24,7 @@
 
 import type { BackendFeature } from '../types.js';
 import { registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
+import { declarePurgeHook } from '../../host/dataCatalog.js';
 import { registerPriorityMatrixRoutes } from './routes.js';
 import { registerPriorityMatrixErasure } from './erasure.js';
 import { buildPriorityMatrixSurface } from './surface.js';
@@ -32,6 +33,7 @@ import { registerSubjectDependent } from '../../host/subjectDependents.js';
 import { registerPriorityMatrixAgentTools } from './agentTools.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportPriorityMatrixData } from './dataExport.js';
+import { priorityMatrixAppMigrations } from './appMigrations.js';
 
 export const priorityMatrixFeature: BackendFeature = {
   id: 'priority-matrix',
@@ -67,6 +69,18 @@ export const priorityMatrixFeature: BackendFeature = {
     // `purgeTenantHostExt` walk deletes, so the hook sweeps them FIRST.
     // Registered unconditionally, same reasoning as the eraser above.
     registerTenantPurgeHook('priority-matrix', purgeTenantPriorityMatrix);
+    // grade ENV-N4 — what that hook deletes: per list, the board (`deleteBoard`,
+    // which takes its cards, their work items with each item's audit, outbox and
+    // run-index rows, and the board's dismissals), then the score, schedule and
+    // vote overlays, the intake and evidence rows, and the score-change history.
+    declarePurgeHook({
+      id: 'priority-matrix', owner: 'priority-matrix',
+      covers: [
+        'kanban:board', 'kanban:card', 'kanban:work-item', 'kanban:work-item-audit', 'kanban:work-item-outbox', 'kanban:work-item-run', 'kanban:work-item-dismissal',
+        'priority-matrix:score', 'priority-matrix:schedule', 'priority-matrix:vote', 'priority:intake', 'priority:evidence', 'priority:score-change',
+      ],
+      description: "Each priority list's kanban board (its cards and their work items), then the list's scores, schedules, votes, intake and evidence rows and score-change history",
+    });
     // PMXWF-10 (ADR 0667 D5) — an idea IS a kanban card, so kanban's OWN delete doors
     // are co-owners of PM state. These register the overlay cascade (card delete) and
     // the board claim the delete ROUTE consults before emptying a priority list.
@@ -74,6 +88,7 @@ export const priorityMatrixFeature: BackendFeature = {
     registerPriorityMatrixKanbanHooks();
   },
   surface: { id: 'priority-matrix', build: buildPriorityMatrixSurface },
+  hostContributions: { appMigrations: priorityMatrixAppMigrations }, // ADR 1241 S4 — this feature's app-migration bodies
   toggleDefault: {
     id: 'priority-matrix',
     label: 'Priority Matrix',

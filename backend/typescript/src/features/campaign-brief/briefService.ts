@@ -20,8 +20,8 @@ import { deleteAnglesForBrief } from './angleService.js';
 import { deleteTargetingForBrief } from './targetingService.js';
 import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 import {
-  CAMPAIGN_CHANNELS, EMPTY_MESSAGING, defaultChannels,
-  type BriefBudget, type BriefChannel, type BriefMessaging, type BriefUtm, type BriefValidationResult, type BriefVersion, type CampaignBrief,
+  BUYER_STAGES, CAMPAIGN_CHANNELS, EMPTY_MESSAGING, defaultChannels,
+  type BuyerStage, type BriefBudget, type BriefChannel, type BriefMessaging, type BriefUtm, type BriefValidationResult, type BriefVersion, type CampaignBrief, type BriefDraftFields,
   type CampaignChannel, type MessagingKernel,
 } from './types.js';
 
@@ -105,7 +105,7 @@ async function snapshotBrief(brief: CampaignBrief, actor: string): Promise<void>
         kbCollectionId: brief.kbCollectionId, groundingPolicy: brief.groundingPolicy,
         ...(brief.competitors ? { competitors: [...brief.competitors] } : {}),
         productName: brief.productName, productDescription: brief.productDescription,
-        industryVertical: brief.industryVertical, channels: brief.channels.map((c) => ({ ...c, config: { ...c.config } })),
+        industryVertical: brief.industryVertical, ...(brief.buyerStage ? { buyerStage: brief.buyerStage } : {}), channels: brief.channels.map((c) => ({ ...c, config: { ...c.config } })),
         messaging: { ...brief.messaging, proofPoints: [...brief.messaging.proofPoints] },
         ...(brief.budget ? { budget: { ...brief.budget, ...(brief.budget.perChannel ? { perChannel: { ...brief.budget.perChannel } } : {}) } } : {}),
         ...(brief.utm ? { utm: { ...brief.utm } } : {}),
@@ -147,11 +147,16 @@ export interface BriefInput {
   productName?: unknown;
   productDescription?: unknown;
   industryVertical?: unknown;
+  /** CMP-02 — a buying stage; null or '' clears it. */
+  buyerStage?: unknown;
   channels?: unknown;
   messaging?: unknown;
   budget?: unknown;
   utm?: unknown;
   status?: unknown;
+  /** ADR 1246 D7 — `null` clears the autosaved draft in the same write (the
+   *  editor's explicit Save). Any other value is ignored here. */
+  draft?: unknown;
 }
 
 /** Sanitize a spend plan (C8): finite ≥0 integers (minor units), known channels only. */
@@ -181,6 +186,7 @@ function sanitizeBudget(raw: unknown): BriefBudget | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+const UTM_MAX = 120;
 /** Sanitize the UTM schema (C8): bounded values, url-safe-ish (no spaces kept as-is —
  *  callers URL-encode at stamp time). */
 function sanitizeUtm(raw: unknown): BriefUtm | undefined {
@@ -189,7 +195,11 @@ function sanitizeUtm(raw: unknown): BriefUtm | undefined {
   const r = raw as Record<string, unknown>;
   const out: BriefUtm = {};
   for (const k of ['source', 'medium', 'campaign', 'term', 'content'] as const) {
-    const v = cleanString(r[k], 120);
+    // Kept whole or refused, never rewritten: this value goes on the outbound links and is the
+    // attribution join key. `cleanString` turned a 40+ character name into a redaction marker.
+    const field = `utm.${k}`;
+    const v = cleanContent(r[k], UTM_MAX + 1, field);
+    if (v.length > UTM_MAX) throw new OpenwopError('validation_error', `\`${field}\` can be at most ${UTM_MAX} characters.`, 400, { field, reason: 'too_long', max: UTM_MAX });
     if (v) out[k] = v;
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -324,6 +334,7 @@ export async function createBrief(tenantId: string, orgId: string, createdBy: st
     productName: cleanString(input.productName, NAME_MAX),
     productDescription: cleanString(input.productDescription, TEXT_MAX),
     industryVertical: cleanString(input.industryVertical, NAME_MAX),
+    ...(parseBriefBuyerStage(input.buyerStage) ? { buyerStage: parseBriefBuyerStage(input.buyerStage)! } : {}),
     channels: sanitizeChannels(input.channels),
     messaging: sanitizeMessaging(input.messaging),
     ...(sanitizeBudget(input.budget) ? { budget: sanitizeBudget(input.budget) } : {}),
@@ -379,7 +390,13 @@ function parseCompetitors(v: unknown): string[] | undefined {
 
 // Generation consumes the evidence policy and competitors as well as the copy
 // inputs: changing either must invalidate kernels generated from the old context.
-const PROTECTED_CONTENT_FIELDS = ['name', 'objective', 'brandId', 'personaIds', 'kbCollectionId', 'groundingPolicy', 'competitors', 'productName', 'productDescription', 'industryVertical', 'channels', 'messaging', 'budget'] as const;
+/** CMP-02 — a brief's buying stage: one of the closed set, else none. The route
+ *  refuses an unknown value before this runs; here an unknown value reads as none. */
+export function parseBriefBuyerStage(raw: unknown): BuyerStage | undefined {
+  return typeof raw === 'string' && (BUYER_STAGES as readonly string[]).includes(raw) ? (raw as BuyerStage) : undefined;
+}
+
+const PROTECTED_CONTENT_FIELDS = ['name', 'objective', 'brandId', 'personaIds', 'kbCollectionId', 'groundingPolicy', 'competitors', 'productName', 'productDescription', 'industryVertical', 'buyerStage', 'channels', 'messaging', 'budget'] as const;
 
 export async function updateBrief(tenantId: string, briefId: string, input: BriefInput, actor = 'system'): Promise<CampaignBrief | null> {
   // ADR 1020 D11 (CS70WF-15) — a compare-and-swap, re-read on a lost race. The
@@ -394,10 +411,11 @@ export async function updateBrief(tenantId: string, briefId: string, input: Brie
   throw new OpenwopError('conflict', 'The brief was changed by someone else at the same time. Try again.', 409, { reason: 'brief_write_conflict', briefId });
 }
 
-/** One CAS attempt of `updateBrief`; `null` when another writer won the race. */
-async function tryUpdateBrief(existing: CampaignBrief, input: BriefInput, actor: string): Promise<CampaignBrief | null> {
-  const next: CampaignBrief = {
-    ...existing,
+/** The brief's content after applying `input`: each present field cleaned by
+ *  its own sanitizer, each absent one kept. One function for the update and the
+ *  autosaved draft (ADR 1246 D7), so a draft holds exactly what Save would write. */
+function applyBriefContent(existing: CampaignBrief, input: BriefInput): Required<Pick<CampaignBrief, 'name' | 'objective' | 'personaIds' | 'productName' | 'productDescription' | 'industryVertical' | 'channels' | 'messaging'>> & Partial<Pick<CampaignBrief, 'brandId' | 'kbCollectionId' | 'groundingPolicy' | 'competitors' | 'buyerStage' | 'budget' | 'utm'>> {
+  return {
     name: input.name !== undefined ? cleanString(input.name, NAME_MAX) || existing.name : existing.name,
     objective: input.objective !== undefined ? cleanString(input.objective, TEXT_MAX) : existing.objective,
     brandId: input.brandId !== undefined ? optionalCleanString(input.brandId, NAME_MAX) : existing.brandId,
@@ -408,13 +426,25 @@ async function tryUpdateBrief(existing: CampaignBrief, input: BriefInput, actor:
     productName: input.productName !== undefined ? cleanString(input.productName, NAME_MAX) : existing.productName,
     productDescription: input.productDescription !== undefined ? cleanString(input.productDescription, TEXT_MAX) : existing.productDescription,
     industryVertical: input.industryVertical !== undefined ? cleanString(input.industryVertical, NAME_MAX) : existing.industryVertical,
+    buyerStage: input.buyerStage !== undefined ? parseBriefBuyerStage(input.buyerStage) : existing.buyerStage,
     channels: input.channels !== undefined ? sanitizeChannels(input.channels) : existing.channels,
     messaging: input.messaging !== undefined ? sanitizeMessaging(input.messaging) : existing.messaging,
     budget: input.budget !== undefined ? sanitizeBudget(input.budget) : existing.budget,
     utm: input.utm !== undefined ? sanitizeUtm(input.utm) : existing.utm,
+  };
+}
+
+/** One CAS attempt of `updateBrief`; `null` when another writer won the race. */
+async function tryUpdateBrief(existing: CampaignBrief, input: BriefInput, actor: string): Promise<CampaignBrief | null> {
+  const next: CampaignBrief = {
+    ...existing,
+    ...applyBriefContent(existing, input),
     status: input.status === 'confirmed' || input.status === 'validated' || input.status === 'draft' ? input.status : existing.status,
     updatedAt: new Date().toISOString(),
   };
+  // ADR 1246 D7 — the editor's explicit Save clears its autosaved draft in the
+  // same write, so a saved draft never lingers as a second copy.
+  if (input.draft === null) delete next.draft;
   const contentChanged = PROTECTED_CONTENT_FIELDS.some(
     (f) => canonicalJson(existing[f] ?? null) !== canonicalJson(next[f] ?? null),
   );
@@ -454,6 +484,44 @@ async function tryUpdateBrief(existing: CampaignBrief, input: BriefInput, actor:
   return next;
 }
 
+/** The content fields an autosaved draft carries (the brief's editable content). */
+const DRAFT_FIELDS = [...PROTECTED_CONTENT_FIELDS, 'utm'] as const;
+
+/**
+ * ADR 1246 D7 — autosave writes a draft revision only. The draft sits beside the
+ * brief: the brief's content, status, version, kernel, kernelStale and updatedAt
+ * are copied from the stored row unchanged, so autosave can never demote a
+ * confirmed brief, mark its approved core message stale, or pin a revision.
+ * Applying the draft is the explicit `updateBrief` (with `draft: null`).
+ */
+export async function saveBriefDraft(tenantId: string, briefId: string, input: BriefInput): Promise<CampaignBrief | null> {
+  for (let attempt = 0; attempt < BRIEF_CAS_ATTEMPTS; attempt++) {
+    const existing = await getBrief(tenantId, briefId);
+    if (!existing) return null;
+    const content = applyBriefContent(existing, input);
+    const fields: BriefDraftFields = {};
+    // Every content field is held, a cleared one as null: laying the draft over
+    // the brief must clear what the editor cleared, not keep the old value.
+    for (const f of DRAFT_FIELDS) (fields as Record<string, unknown>)[f] = content[f] === undefined ? null : content[f];
+    const next: CampaignBrief = { ...existing, draft: { fields, baseVersion: existing.version ?? 1, savedAt: new Date().toISOString() } };
+    if (await briefs.compareAndSwap(existing, next)) return next;
+  }
+  throw new OpenwopError('conflict', 'The brief was changed by someone else at the same time. Try again.', 409, { reason: 'brief_write_conflict', briefId });
+}
+
+/** ADR 1246 D7 — drop the autosaved draft; the brief itself is untouched. */
+export async function discardBriefDraft(tenantId: string, briefId: string): Promise<CampaignBrief | null> {
+  for (let attempt = 0; attempt < BRIEF_CAS_ATTEMPTS; attempt++) {
+    const existing = await getBrief(tenantId, briefId);
+    if (!existing) return null;
+    if (!existing.draft) return existing;
+    const next: CampaignBrief = { ...existing };
+    delete next.draft;
+    if (await briefs.compareAndSwap(existing, next)) return next;
+  }
+  throw new OpenwopError('conflict', 'The brief was changed by someone else at the same time. Try again.', 409, { reason: 'brief_write_conflict', briefId });
+}
+
 /** Duplicate a brief as a fresh DRAFT (C8 "use as template"): copies the
  *  content fields, drops the kernel + status + version history. */
 export async function duplicateBrief(tenantId: string, briefId: string, actor: string, name?: string): Promise<CampaignBrief | null> {
@@ -473,6 +541,7 @@ export async function duplicateBrief(tenantId: string, briefId: string, actor: s
   };
   delete copy.kernel;
   delete copy.kernelReview; // the source's pending kernel run is not the copy's
+  delete copy.draft; // ADR 1246 D7 — an unsaved working copy is not template content
   await briefs.put(copy);
   recordBriefAction('created', copy, actor, { duplicatedFrom: src.id });
   return copy;
@@ -548,7 +617,23 @@ export function validateBrief(brief: CampaignBrief): BriefValidationResult {
   if (!brief.messaging.primaryValueProp.trim()) issues.push({ field: 'messaging.primaryValueProp', message: 'A primary value proposition is required.' });
   const enabledChannels: CampaignChannel[] = brief.channels.filter((c) => c.enabled).map((c) => c.type);
   if (enabledChannels.length === 0) issues.push({ field: 'channels', message: 'Enable at least one channel.' });
-  return { valid: issues.length === 0, issues, enabledChannels };
+  // CMP-02 — claims and their sources. A knowledge collection is the only approved
+  // source a brief has. Strict mode promises that every claim is checked against
+  // one, so strict with none bound cannot be kept and stops the brief here (the
+  // generators would refuse later with `grounding_insufficient`). In the other
+  // modes the brief's own claims going unchecked is said, not stopped.
+  const warnings: BriefValidationResult['issues'] = [];
+  const hasSource = typeof brief.kbCollectionId === 'string' && brief.kbCollectionId.trim() !== '';
+  if (!hasSource) {
+    const claims = brief.messaging.proofPoints.filter((p) => p.trim() !== '').length;
+    if (brief.groundingPolicy === 'strict') {
+      issues.push({ field: 'kbCollectionId', message: 'Strict evidence mode needs a knowledge collection: without one no claim can be checked against a source.' });
+    } else {
+      if (claims > 0) warnings.push({ field: 'messaging.proofPoints', message: `${claims === 1 ? '1 proof point has' : `${claims} proof points have`} no knowledge collection to be checked against, so generated copy can repeat ${claims === 1 ? 'it' : 'them'} unverified.` });
+      else if (brief.messaging.primaryValueProp.trim()) warnings.push({ field: 'kbCollectionId', message: 'No knowledge collection is chosen, so the value proposition and any generated claim have no approved source.' });
+    }
+  }
+  return { valid: issues.length === 0, issues, enabledChannels, ...(warnings.length > 0 ? { warnings } : {}) };
 }
 
 /** Test-only: drop every brief. */

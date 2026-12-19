@@ -16,6 +16,7 @@ import { useBuilderStore } from '../store/builderStore.js';
 import { TextField, TextareaField } from '../../ui/Field.js';
 import { SchemaInputForm } from '../../runs/SchemaInputForm.js';
 import { isRenderableSchema, type SchemaObject } from '../../runs/inputSchemaForm.js';
+import { JourneyEntrySlot } from '../journey/JourneySlots.js';
 
 export function WorkflowInspector() {
   const { t } = useTranslation('builder');
@@ -80,6 +81,8 @@ export function WorkflowInspector() {
       ) : (
         <p className="muted builder-inspector-desc">{t('inputSchemaNotRenderable')}</p>
       ))}
+      {/* ADR 1254 §3.4 — journey mode only (lazy; nothing loads otherwise). */}
+      <JourneyEntrySlot />
     </aside>
   );
 }

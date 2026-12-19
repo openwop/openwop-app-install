@@ -1,0 +1,10 @@
+--- a/backend/typescript/src/storage/kvJsonCopy.ts
++++ b/backend/typescript/src/storage/kvJsonCopy.ts
+@@ -52,7 +52,6 @@
+  * `src/` today, and pins this list.
+  */
+ export const KV_JSON_COPY_NEVER_READ_PREFIXES: readonly string[] = Object.freeze([
+-  'wfreg:',
+   'hostext:workflow:revision:',
+ ]);
+ 

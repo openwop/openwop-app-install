@@ -22,7 +22,7 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
-import { seedAdvisoryBoards, countAdvisors, clearAdvisoryBoards, mergeDuplicateSeededAdvisors } from '../src/host/advisoryBoardSeed.js';
+import { seedAdvisoryBoards, countAdvisors, clearAdvisoryBoards, mergeDuplicateSeededAdvisors } from '../src/features/advisory-board/advisoryBoardSeed.js';
 import { createRosterEntry, listRoster } from '../src/host/rosterService.js';
 import { createBoard } from '../src/features/advisory-board/service.js';
 import { exampleDataStatus } from '../src/host/exampleDataSeeders.js';

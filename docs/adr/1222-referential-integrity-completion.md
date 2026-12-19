@@ -1,6 +1,6 @@
 # ADR 1222 — Referential integrity completion: run-child foreign keys, orphan cleanup, discriminated references, org cascade
 
-Status: Proposed
+Status: Accepted (2026-12-10). P1–P3 and the D9 precondition (#6672) implemented; the rest open
 Date: 2026-12-03
 Plan tasks: ENG-4 (WS4), REF-3, REF-4 (step 2), REF-6, REF-8, REF-9 (WS12)
 
@@ -118,6 +118,37 @@ that outlives the run: `notifications`, `messaging_turns`,
 The kv children cannot have a foreign key (`host_ext_kv` keys are strings).
 They stay in the list, deleted in the same transaction, on both backends.
 
+> **Note 2026-12-10 (P1, where this section was silent):**
+> - **`dispatch_outbox` is `cascade`** (the open question below). Its claim
+>   path discharges a `pending` row whose run is missing, but a `dead` row is
+>   never claimed, so it outlived its run forever. It is in the list and is
+>   deleted at all three sites. It gets **no** foreign key (D3's analysis did
+>   not cover its write order; it is written inside the run's own insert
+>   transaction): `RUN_CHILD_FK_TIER.dispatch_outbox = null`.
+> - **Tenant teardown now deletes the kv children too.** It used to delete
+>   only the three exact keys, so a torn-down tenant's run artifacts and
+>   clarification checkpoints (no tenant index) survived the erasure. It now
+>   runs the per-run artifact and checkpoint patterns, plus the tenant's two
+>   tool-boundary prefixes in place of four patterns per run.
+> - **Note 2026-12-12 (the outbox tests, by D1):** the cascade stands.
+>   `dispatch-outbox` and `dispatch-outbox-observability` arranged "an intent
+>   whose run vanished" by calling `deleteRun`, which now removes the intent
+>   in the same transaction, so those cases described a state `deleteRun` can
+>   no longer produce. The flag does not change this: `OPENWOP_PG_RUN_CHILD_FK`
+>   gates the keys and the append check, never the cascade. They now assert
+>   the invariant (`deleteRun` removes a `pending` and a `dead` intent), and
+>   the sweeper's run-missing discharge and its metric keep their coverage
+>   against a raw-seeded run-less intent, which is what pre-1222 residue looks
+>   like. The atomic-rollback cases (SQLite and the testcontainers Postgres
+>   twin) seed their colliding intent the same way. Why not keep the outbox
+>   out of the cascade instead: a `dead` intent is never claimed, so it would
+>   outlive its run forever, which is the orphan this ADR exists to stop.
+> - The Postgres helper names each table in a literal statement
+>   (`RUN_CHILD_DELETE_SQL`, a `Record<RunChildTable, string>`), so a table
+>   added to the list is a compile error until it has its delete, and the
+>   ADR 1185 scope-map scan keeps seeing fixed tables. `deleteRun`'s scope-map
+>   entry gains the tables the list added to it.
+
 ### D2 — A nightly run-child orphan gauge
 
 `registerIntegrityGauge('run-children', …)`: per child table, walk distinct
@@ -127,6 +158,27 @@ most 5,000 distinct run ids per table per night, with a stored cursor that
 wraps. It reports `orphanRuns` and `complete` (the cursor has wrapped once
 since the last orphan). Same SQL on SQLite. Data Health shows it in a new
 `run-child-integrity` check.
+
+> **Note 2026-12-10 (P2, where this section was silent):**
+> - **`complete`, precisely.** A table is complete when a FULL cycle (cursor
+>   from the start to the wrap) found no orphan and none has been found since.
+>   Read literally, "wrapped once since the last orphan" would count the wrap
+>   that ends the very cycle that found the orphan, and call a table complete
+>   while the orphan is still in it. D3's validation needs the strict reading.
+> - The read is a new storage method, `walkRunChildRuns(table, after, limit)`:
+>   one recursive CTE whose every step is `ORDER BY run_id LIMIT 1` on the
+>   table's `run_id`-leading index (a loose index scan), the same text on both
+>   backends. It runs as the host job `run-child-integrity-gauge`.
+> - The state (per table: cursor, orphans in the cycle in progress, orphans in
+>   the last full cycle, cycles) is one kv row, `integrity:run-children:v1`.
+>   Counts and run-id cursors only, no tenant id.
+> - The check is `info` while orphans are found (`orphans`) or a table has not
+>   been read whole (`scanning`), and `ok` (`clean`) only when every table is
+>   complete. It stays `info` on orphans until cleanup (P7) exists, for the
+>   reason D5 gives for the reference scan. Each code names the enforcement:
+>   `keys` (Postgres, some table keyed) or `application` (SQLite always, D4).
+> - The gauge registers from the retention daemon (the host owns it; no
+>   feature does), on the same daily lease as the feature gauges.
 
 ### D3 — Postgres: foreign keys, `NOT VALID` first, by a reconciler
 
@@ -170,6 +222,24 @@ each `cascade` table. All eight already have an index leading with `run_id`.
   from the release that ships P3, `all` from the release after the bench
   passes. `off` drops the constraints (metadata only). Existing and new
   installs get the same default: it is a schema change that removes no data.
+
+> **Note 2026-12-10 (P3, where this section was silent):**
+> - An unknown value refuses the boot with a typed error
+>   (`run_child_fk_mode_refused`), as `OPENWOP_PG_RLS` does. `all` is accepted
+>   before P4 as an operator's explicit choice; the default stays `cold`.
+> - The 23503 mapping wraps every child write that could meet a key, the hot
+>   tables' too (`appendEvent`, `appendEventsBatch`, `putInvocation`,
+>   `claimInvocation`), so `all` never surfaces a raw 23503. A multi-run event
+>   batch names the run from the error's `detail`. The error is
+>   `RunChildRunMissingError` (`code: 'run_not_found'`), shared with SQLite.
+> - On a database whose catalog cannot answer (pg-mem) the reconciler reports
+>   `applicable: false` and issues no DDL.
+> - It is a reconciler, not a numbered migration, so P3 adds **no migration**:
+>   `check-migration-integrity` and the ADR 1215 ladder see nothing new.
+> - The reconciler shares the app migration try-lock with the ISO-6b
+>   reconciler: a busy lock is `pending`, retried, never a wait.
+> - Nothing validates. A test reads the module and fails on `VALIDATE
+>   CONSTRAINT` (that is P8).
 - With the keys validated, `DELETE FROM runs WHERE run_id = $1` alone removes
   every SQL child. The adapters keep the explicit deletes from D1 anyway: one
   code path for both backends and for `off`.
@@ -185,6 +255,11 @@ the evaluation profile, for a property one process already has. So:
 - the cascade is D1's list inside the adapter's single write transaction;
 - the append paths check the run row in that same transaction and raise the
   same `run_not_found` (one in-process primary-key read);
+
+  > **Note 2026-12-10 (P3):** the checked set follows the same switch as
+  > Postgres (`OPENWOP_PG_RUN_CHILD_FK`: the five cold tables by default, all
+  > eight under `all`, none under `off`), so one switch is the rollback on both
+  > backends. `dispatch_outbox` is not checked (no key on Postgres either).
 - D2's gauge runs unchanged;
 - Data Health labels it `application-enforced`, as the plan's evaluation
   profile requires.
@@ -404,6 +479,16 @@ From the plan, corrected:
   catalog test (ADR 1182 D5) plus D9's handler-store test and D7's cap.
 - The 14 days are **blocked on time and on the operator running P7**.
 
+## Implementation record
+
+| Phase | What landed | Tests (and the sabotage that reddened them) |
+|---|---|---|
+| P1 | `storage/runChildren.ts` (the list, the soft pointers, the kv keys and patterns, the FK tiers); `deleteRun`, `pruneTerminalRuns` and `deleteAllTenantData` read it on both adapters; `RUN_CHILD_TENANT_TABLES` is a typed subset re-exported by `auditTenant.ts` | `adr1222-run-children.test.ts` §1–2. Sabotage: `envelope_correlations` dropped from `RUN_CHILD_TABLES` reds the leftover cases on both adapters, tenant teardown included; an unclassified `run_id` table reds the ratchet |
+| P2 | `walkRunChildRuns` (both adapters), `host/runChildGauge.ts`, registered from the retention daemon; Data Health `run-child-integrity` (four locales) | `adr1222-run-child-gauge.test.ts`; Postgres half in the pg-live file. Sabotage: walk `events` only → the eight other tables' cases red |
+| P3 | `storage/postgres/runChildFks.ts` (cold set, `NOT VALID`, lock timeout, try-lock, retry), wired into the adapter's boot and close; 23503 → `RunChildRunMissingError`; SQLite D4 append check | `adr1222-run-child-fk-postgres-live.test.ts` (real Postgres) and `adr1222-run-children.test.ts` §3–4. Sabotage: drop `NOT VALID` → with an orphan present the ADD fails 23503 and case 1 reds |
+
+Commits, measured runs and the witness are listed in the PR.
+
 ## Evaluation matrix
 
 | Question | Answer |
@@ -478,15 +563,37 @@ the host, not a wire error code. No RFC.
   "Foreign keys — ADR 1222 D6: typed-to-typed references only, composite with
   `tenant_id`, deferred, written in the creating migration."
 
+## Implementation record
+
+| Part | Commit | What | Evidence |
+|---|---|---|---|
+| D9 precondition | `7e8ece44a` (#6672) | The transient-definition GC (`runRetentionSweeper.ts` `__runTransientDefGcOnce`) no longer collects an archived draft that a scheduler job of its owner names. Before this it was a delete path that skipped the RI-9 `workflow_scheduled` guard, so flipping `scheduler:job.workflowId → wfreg` from `keep` to `refuse` (D9) would have reported it as `refuse-violated` on every install. | `test/run-retention-sweep.test.ts`: the draft is kept while the job exists and collected after it is gone. Sabotage: removing the check turns the case red |
+
+Not built yet: D9's `keep` → `refuse` flip itself and its contact/company declarations, and D1–D8 and D10.
+
 ## Open questions
 
 - [ ] Is there a write path that appends a child row before its run row
       exists? **Not verified.** P3 runs the storage contract suite and the
       conformance suite with the keys on; any 23503 is an ordering bug to fix
-      first.
-- [ ] `dispatch_outbox` has `run_id` as its primary key and is not deleted by
+      first. **Partial answer 2026-12-12 (by reading, not a run):** the one
+      undiagnosed red, `work-twin-template-chains` ("suspends at its gate
+      under the BARE node id"), was a test fixture, not a write path. It
+      wired the event log and suspend manager to its own storage at
+      collection time; its file-level `beforeAll` (`createApp`) then
+      re-pointed both at the app's database, so the run row lived in one
+      database and the gate's interrupt was written to the other. The
+      executor writes interrupts through `getSuspendManager()`
+      (`executor.ts:1996`), never through the `storage` it is handed. In
+      production `createApp` wires one storage to both. Read alongside:
+      every production `runWithEffectContext` caller passes a stored run's
+      id (`executor.ts:1391`, `compensationRuntime.ts:1025`), and both
+      `recordRunAttribution` callers run after the insert
+      (`runStarter.ts:234`, `kanbanTriggerDelivery.ts:143-144`). The pg-live
+      lane is still the real answer.
+- [x] `dispatch_outbox` has `run_id` as its primary key and is not deleted by
       `deleteRun`. Assumed `cascade`; P1 reads its claim path before
-      classifying.
+      classifying. **Answered 2026-12-10:** `cascade`, no key (note under D1).
 - [ ] Orphan counts on any real install are **unknown — not measured**. The
       first D2 pass and the first full preview are the measurement.
 - [ ] Which `resourceType` values map to which of the seven

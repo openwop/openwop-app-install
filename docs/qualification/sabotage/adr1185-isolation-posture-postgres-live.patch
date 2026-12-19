@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/isolationPosture.ts
++++ b/backend/typescript/src/storage/isolationPosture.ts
+@@ -97,7 +97,7 @@ export async function readPgIsolationPosture(q: Pool, extra: { ambientMarker?: (
+       if (!r) { missingTables.push(t); continue; }
+       tables.push({
+         table: t, owner: r.owner, ownedByLogin: r.owns === true,
+-        rowSecurity: r.relrowsecurity === true, forceRowSecurity: r.relforcerowsecurity === true,
++        rowSecurity: r.relrowsecurity === true, forceRowSecurity: false,
+         enforcePolicy: r.enforce === true, otherPolicies: Number(r.other_policies ?? 0),
+       });
+     }

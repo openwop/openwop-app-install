@@ -89,6 +89,17 @@ const log = createLogger('byok.secretEnvelopeMigration');
 export const SECRET_ENVELOPE_JOB_ID = 'secret-envelope';
 
 /**
+ * ADR 1215 D4 — the required-stop release this conversion finishes on, which
+ * {@link LegacySecretsNotRetiredError} names as the release to go back to.
+ * `null` while the manifest has no required stop at or after the release that
+ * starts the job (0.24.0): the refusal then says "the previous release".
+ * The binary cannot read `releases.json`, so this is a literal, and
+ * `test/adr1215-release-manifest.test.ts` pins it to `finishOnFor(...)` for the
+ * next release: cutting a required stop reddens that test until this names it.
+ */
+export const SECRET_ENVELOPE_FINISH_ON: string | null = null;
+
+/**
  * `hold` keeps the job from registering, and keeps the ADR 1183 rotation job
  * from converting v1 rows (ADR 1190 §D6): an operator who may still roll back
  * below the ADR 1183 release holds the conversion, because that code cannot
@@ -616,14 +627,21 @@ export function registerSecretEnvelopeBackfill(env: NodeJS.ProcessEnv = process.
 
 /** The phase-2 gate refused. The message is the operator's exact next step. */
 export class LegacySecretsNotRetiredError extends BackfillIncompleteError {
-  constructor(public readonly counts: SecretEnvelopeCounts & { done: boolean }) {
-    super([`${SECRET_ENVELOPE_JOB_ID} (done: ${counts.done}, legacy: ${counts.legacy}, quarantined: ${counts.quarantined}, duplicate copies: ${counts.duplicateCopies})`]);
+  /** @param finishOn ADR 1215 D4 — the required-stop release to go back to;
+   *  omitted, step (1) says "the previous release". */
+  constructor(public readonly counts: SecretEnvelopeCounts & { done: boolean }, finishOn?: string) {
+    super(
+      [`${SECRET_ENVELOPE_JOB_ID} (done: ${counts.done}, legacy: ${counts.legacy}, quarantined: ${counts.quarantined}, duplicate copies: ${counts.duplicateCopies})`],
+      finishOn,
+    );
     this.name = 'LegacySecretsNotRetiredError';
     this.message =
       `secret_envelope_not_retired: this release has no reader for legacy (v1) secrets, and the store is not ready for it ` +
       `(${SECRET_ENVELOPE_JOB_ID} done: ${counts.done}; legacy secrets: ${counts.legacy}; quarantined originals: ${counts.quarantined}; ` +
       `duplicate copies: ${counts.duplicateCopies}). Nothing was changed. To upgrade: ` +
-      '(1) go back to the previous release; ' +
+      (finishOn
+        ? `(1) go back to release ${finishOn}, the required stop this conversion finishes on; `
+        : '(1) go back to the previous release; ') +
       '(2) stop every revision older than ADR 1183, because they still write legacy secrets; ' +
       `(3) remove ${SECRET_ENVELOPE_MIGRATION_ENV}=hold from every revision; ` +
       `(4) wait until Data Health shows "${SECRET_ENVELOPE_JOB_ID}" done with 0 remaining, 0 quarantined and 0 duplicate copies; ` +
@@ -650,6 +668,6 @@ export async function assertLegacySecretsRetired(storage: Storage): Promise<void
   }
   const counts = await countSecretEnvelopeWork(storage);
   if (!done || counts.legacy > 0 || counts.quarantined > 0 || counts.duplicateCopies > 0) {
-    throw new LegacySecretsNotRetiredError({ ...counts, done });
+    throw new LegacySecretsNotRetiredError({ ...counts, done }, SECRET_ENVELOPE_FINISH_ON ?? undefined);
   }
 }

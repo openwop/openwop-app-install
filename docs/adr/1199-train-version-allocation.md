@@ -176,3 +176,91 @@ one turns it red:
 The drop-the-before-tree-check row is why that check exists. The update's parent is
 `main`'s tip, so GitHub's merge takes the update's tree wholesale. Without the check, a
 peer's commit landed since the gate is erased, and the final tree comparison passes.
+
+## Amendment (2026-12-10): a clean merge GitHub would not reproduce lands by tree
+
+**What happened.** An adopter set `merge=union` on two files in its own `.gitattributes`. The train merges cars in a worktree, where git applies those attributes. GitHub's server-side merge does not apply them. In the adopter's T12e train, GitHub refused two cars at landing as "conflicting", although the train had merged them cleanly. Only allocated or resolved cars land by tree. A car with neither was landed by `gh pr merge` of its own head, so it was refused after a green gate, partway through landing the train.
+
+**Decision.** After each car merges cleanly, `build_train` redoes the merge the way GitHub does (`github_merges_alike`):
+- `git merge-tree --write-tree` of the train before the car and the car's head;
+- run in the repository's git directory with `core.bare=true`;
+- from inside that directory, because git 2.39 still reads in-tree attributes when the current directory is a worktree, even with `--git-dir`.
+
+If that merge conflicts or gives another tree, the car is marked as resolved. It then lands by tree through `land_allocated`: the gated commit is pushed to its branch, then `gh pr merge --match-head-commit`. This holds with or without the allocator hook. A car whose merge GitHub reproduces still lands as it stands, so nothing changes for a repo without merge attributes.
+
+**Test.** `test-merge-train-allocate.sh` changes in two ways:
+- Its fake `gh` now merges in the bare origin with `merge-tree`, as GitHub does, so in-tree attributes no longer hide the difference.
+- A new case covers pr14 and pr15, which each append a line to a `merge=union` file:
+  - both land, and main has both lines;
+  - main's tree is the gated tree;
+  - #15 lands through the gated commit;
+  - #14 lands as it stood.
+
+**Sabotage.** The unchanged `merge-train.sh` fails 5 of the new case's checks: #15 is refused at landing and main lacks its line. With the change, the suite passes (76/76), as do `test-merge-train-bisect.sh` (104/104) and `test-merge-train-flaky.sh` (143/143).
+
+### Amendment, part 2 (2026-12-10): a refusal is not taken as a conflict on GitHub's word
+
+**What happened.** In the same T12e train, #1108 was resolved by the hook and landed by tree, and #1145 came after it. GitHub refused #1145's merge: "GraphQL: Pull Request has merge conflicts (mergePullRequest)". Its `mergeable` stayed CONFLICTING/UNKNOWN for minutes. This was during GitHub's declared Pull Requests incident that day. Yet git merges #1145's gated head onto that main with no conflict, giving exactly the gated tree. The release manager landed it by hand with `commit-tree` and `--match-head-commit`. The train had stopped with "is OPEN after merge", and `gh`'s refusal text was swallowed.
+
+**Decision.** `land_plain` now lands every car the train didn't allocate for:
+- It shows what `gh` said.
+- On a refusal that leaves the PR OPEN, git redoes the merge of main's tip and the gated head the way GitHub would (`bare_merge_tree`).
+  - **A real conflict:** the train stops, as before.
+  - **A clean merge:** the train asks again, `OPENWOP_TRAIN_MERGE_RETRIES` times (default 3), `OPENWOP_TRAIN_MERGE_RETRY_S` seconds apart (default 30).
+- If GitHub still refuses, the car lands by tree through `land_allocated`. That push makes GitHub recompute, and its checks still hold: main's tree is the train's tree before the car, and the head is the gated one.
+
+To make that possible, `build_train` records every car's before-tree and last train commit in `CARS`, alongside `ALLOCS`. Both are carried through `save_state` and `restore_state`.
+
+**Test.** Three new cases in `test-merge-train-allocate.sh`. The fake `gh` holds a stale "has merge conflicts" verdict on a PR's original head:
+- **Refused once:** the retry lands the car as it stood.
+- **T12e:** a resolved car, a second car, then a clean car refused every time. All three land, main's tree is the gated tree, and the refused car lands through the gated commit after 1 + 3 requests.
+- **Real conflict:** a refusal while a peer lands a really conflicting file on main. The train stops and the branch is untouched.
+
+**Sabotage.** The unchanged `merge-train.sh` fails 15 of the new checks. With both parts of this amendment, the suite passes 88/88.
+
+**Correction (2026-12-14, review-lane block on `4e9807db5b`): a retry only onto the main the train expected.** As first written, a retry checked only that the gated head merges cleanly onto main's current tip. Suppose a peer landed a non-conflicting change between a refusal and the retry. The retry would then merge the car onto a tree nobody gated, and the final tree check would notice only once main was already ungated. Before this amendment, a refusal stopped the train.
+
+`merge_train` now tracks `MAIN_AT`, the main **commit** the train expects before each car:
+- It starts at `NOW_OID`, the main the train checked after the gate.
+- After each landing, it advances to the landing's merge commit, but only when that commit's first parent is `MAIN_AT`. Otherwise it is cleared.
+
+After any refusal, `land_plain` stops the train unless origin/main is `MAIN_AT`. That covers both a retry and the land-by-tree fallback. The real-conflict check still runs first. It compares commits, not trees: under ADR 1228 a train may legitimately sit on a main whose tree is not the gated before-tree.
+
+Two new cases in `test-merge-train-allocate.sh` cover this. In each, GitHub refuses #3 once while a peer lands a non-conflicting `peer.txt`:
+- **#3 alone:** the train stops after one request, #3 never reaches main, and its branch is untouched.
+- **After #12 and #13 have landed:** the same holds. This proves `MAIN_AT` advances car by car.
+
+Removing the check makes the cases red: GitHub accepts the retry, and #3 lands onto the peer's main.
+
+**Correction 2 (2026-12-15, review-lane block on `77966d90cf`): check again after the wait.** The first correction compared main to `MAIN_AT` only right after a refusal, before the `OPENWOP_TRAIN_MERGE_RETRY_S` sleep. A peer that landed during the sleep was not seen, and the next request landed the car on an ungated main.
+
+`land_plain` now calls `main_unmoved`, which fetches and then compares origin/main to `MAIN_AT`, at three points:
+- right after each refusal, as before;
+- after each wait, right before every retry request;
+- right before the land-by-tree fallback.
+
+Any mismatch stops the train with the car unmerged.
+
+What remains is the moment between that fetch and GitHub acting on the request. GitHub's merge API takes a head precondition (`--match-head-commit`) but no base precondition, so a host-side check cannot close it. The final tree check still reports it.
+
+A new case in `test-merge-train-allocate.sh` covers the wait. A fake `sleep` lands a non-conflicting peer commit during the train's first retry wait, after the refusal check has passed. The train must then:
+- stop with "seen after the wait, before retry 1";
+- keep #3 off main;
+- have asked GitHub only once.
+
+Removing the post-wait check makes the case red: the retry is accepted, and #3 lands onto the peer's main.
+
+**Correction 3 (2026-12-15, review-lane block on `f5a82f8334`): a failed fetch is a stop, not a stale pass.** `main_unmoved` ran `git fetch -q origin` unchecked. Every caller runs it under `|| return 1`, and `land_plain` itself runs under `|| exit 1`, where bash ignores `set -e`. So a failed fetch was skipped silently. origin/main kept its last good value, which was `MAIN_AT`, and the retry or fallback went ahead on a main the train could not see. Fetches fail most during the GitHub incidents this retry path exists for.
+
+Every fetch on the landing path now stops the train with the car unmerged when it fails:
+- the fetch in `main_unmoved`;
+- the fetch right after a refusal in `land_plain`;
+- both fetches in `land_allocated`.
+
+The fetch that advances `MAIN_AT` after a landing needs no guard. A stale read there gives the old `MAIN_AT`, whose first parent is not `MAIN_AT`, so `MAIN_AT` is cleared and any later refusal stops the train.
+
+Two new cases in `test-merge-train-allocate.sh` cover this. In each, GitHub refuses #3 once, and the train's origin URL is then broken:
+- **During the wait:** the train must stop with "could not fetch origin to re-check main (after the wait, before retry 1)", #3 must stay off main, and GitHub must be asked only once.
+- **At the refusal:** the same, stopping "right after the refusal".
+
+Removing `main_unmoved`'s guard makes the first case red: the stale origin/main passes, the retry is accepted, and #3 lands.

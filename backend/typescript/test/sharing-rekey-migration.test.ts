@@ -14,6 +14,7 @@
  * link's 404 burning a view · the lazy on-read migration removed.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
+import { registerDefaultShareResolvers } from './helpers/registerShareResolvers.js';
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence, DurableCollection } from '../src/host/hostExtPersistence.js';
 import { hashToken } from '../src/host/capabilityToken.js';
@@ -21,6 +22,7 @@ import { hashToken } from '../src/host/capabilityToken.js';
 const T = 'ws:rekey';
 
 beforeAll(async () => {
+  registerDefaultShareResolvers(); // core-shrink S2 — what each owning feature's feature.ts does at boot
   initHostExtPersistence(await openStorage('memory://'));
   // ADR 0887 D1 — `T` is a shared `ws:` workspace, where membership of its ROOT is
   // what presence means; the links' publisher must hold it or their links are dark.

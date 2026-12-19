@@ -76,6 +76,7 @@ describe('applyAutoTitle (ATU-1 / ADR 1019 D4)', () => {
     // for a persisted chat, only with the toggle on, and lands through the once-guard.
     const follow = src.slice(src.indexOf('followAutoTitle(titleSessionId') - 400, src.indexOf('followAutoTitle(titleSessionId') + 120);
     expect(follow).toMatch(/if \(firstOfChat && persist && autotitleOnRef\.current/);
-    expect(follow).toMatch(/followAutoTitle\(titleSessionId,\s*\(t\)\s*=>\s*applyTitleOnce\(t,\s*titleSessionId\)\)/);
+    // ADR 1149 — a late title for a chat this tab has since retired is dropped (`current()`).
+    expect(follow).toMatch(/followAutoTitle\(titleSessionId,\s*\(t\)\s*=>\s*\{\s*if\s*\(current\(\)\)\s*applyTitleOnce\(t,\s*titleSessionId\);\s*\}\)/);
   });
 });

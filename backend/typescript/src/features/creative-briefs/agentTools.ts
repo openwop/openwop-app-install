@@ -104,7 +104,7 @@ export function registerCreativeBriefsAgentTools(): void {
     def: {
       name: CREATIVE_BRIEFS_GET_TOOL_ID,
       description:
-        'Read one creative brief in full: scene, composition, camera, lighting, palette, messaging intent, platform spec, '
+        'Read one creative brief in full: scene, subject, composition, camera, lighting, palette, messaging intent, platform spec, '
         + 'the creative directions IN ORDER (a direction is cited by its 0-based `index`), the mood board (library asset ids '
         + 'and names), its status and version, and its completeness issues. Read it before giving direction on a brief. '
         + 'Read-only.',
@@ -138,6 +138,7 @@ export function registerCreativeBriefsAgentTools(): void {
             version: b.version,
             updatedAt: b.updatedAt,
             sceneDescription: b.sceneDescription,
+            ...(b.subject ? { subject: b.subject } : {}),
             ...(b.composition ? { composition: b.composition } : {}),
             ...(b.cameraAngle ? { cameraAngle: b.cameraAngle } : {}),
             ...(b.lighting ? { lighting: b.lighting } : {}),

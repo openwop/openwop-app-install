@@ -23,6 +23,7 @@ import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ChatSessionHeader } from '../../client/chatSessionsClient.js';
 import { MessageSearchResults } from './MessageSearchResults.js';
+import { CONVERSATION_SEARCH_FEATURE, useChannelsShown, useChatFeatureUsable } from '../chatFeatureGates.js';
 import {
   groupConversations,
   isUnread,
@@ -118,8 +119,8 @@ export function ConversationsRail({
   onDelete,
   onNewChat,
   onOpenWorkspace,
-  onCreateChannel,
-  onBrowseChannels,
+  onCreateChannel: onCreateChannelProp,
+  onBrowseChannels: onBrowseChannelsProp,
   mutedIds,
   liveStatusFor,
   onToggleMute,
@@ -128,6 +129,13 @@ export function ConversationsRail({
   onClose,
 }: Props): JSX.Element {
   const { t } = useTranslation('chat');
+  const messageSearchOn = useChatFeatureUsable(CONVERSATION_SEARCH_FEATURE);
+  // Core-shrink W3 (ADR 1241) — channels are a feature again: while its toggle
+  // resolves off (or plan-locked, or absent from this build) the rail drops the
+  // Channels section and its New/Browse actions instead of offering a 404.
+  const channelsShown = useChannelsShown();
+  const onCreateChannel = channelsShown ? onCreateChannelProp : undefined;
+  const onBrowseChannels = channelsShown ? onBrowseChannelsProp : undefined;
   const [query, setQuery] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -141,7 +149,10 @@ export function ConversationsRail({
     onSelect(sessionId);
   };
 
-  const grouped = useMemo(() => groupConversations(conversations, query), [conversations, query]);
+  const grouped = useMemo(() => {
+    const g = groupConversations(conversations, query);
+    return channelsShown ? g : { ...g, Channels: [] };
+  }, [conversations, query, channelsShown]);
   // Conversations blocked on the caller (an approval, a question) — pulled to
   // the top in "Needs you", in the rail's existing recency order.
   const needsYou = useMemo(
@@ -256,8 +267,14 @@ export function ConversationsRail({
       </div>
 
       {/* ADR 0112 / ADR 0997 D5 — message matches (snippets), distinct from the
-          title filter above, with loading, error, no-matches and a live count. */}
-      <MessageSearchResults query={query} titleMatches={titleMatches} onOpen={selectWithPulse} />
+          title filter above, with loading, error, no-matches and a live count.
+          Core-shrink W2 (ADR 1241): only while `conversation-search` is on; without
+          it the title filter stands alone and says when it found nothing. */}
+      {messageSearchOn ? (
+        <MessageSearchResults query={query} titleMatches={titleMatches} onOpen={selectWithPulse} />
+      ) : query.trim() && titleMatches === 0 ? (
+        <p className="muted u-fs-12 u-m-0 u-p-2">{t('searchNoMatches')}</p>
+      ) : null}
 
       <div className="u-flex-1 u-overflow-y-auto u-pad-4x0">
         {actionError && (

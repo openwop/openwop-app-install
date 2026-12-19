@@ -7,7 +7,7 @@ import { OpenwopError } from '../../types.js';
 import { paidListings, sellers, nowIso, type PaidListing, type ListingLane } from './stores.js';
 import { listingTombstones, listingState, platformRegion, assertFoldEligibleTenant, type ListingState } from './stores.js';
 import { hasPaidOrder } from './orders.js';
-import { toStripeMinorUnits, fromStripeMinorUnits } from '../billing/stripeApi.js';
+import { toStripeMinorUnits, fromStripeMinorUnits } from '../../host/stripe/stripeApi.js';
 
 /** ADR 0877 D7 — the ceiling a single pack price may carry (major units). */
 const MAX_LISTING_PRICE_MAJOR = 1_000_000;

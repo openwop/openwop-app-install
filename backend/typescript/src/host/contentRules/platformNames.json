@@ -1,0 +1,27 @@
+{
+  "note": "Every spelling of a platform name the app's UI, prompts, templates, CSV imports and models use, mapped to the platform id the channel spec table (channelSpecs.json) keys its limits by. Keys are already normalized the way `platformKey` in the campaign-channels pack does it: lower case, '&' read as 'and', every other symbol a space, and a trailing 'ad', 'ads', 'advertising', 'post' or 'posts' dropped (so 'Google Ads' is looked up as 'google'). Ads and posts differ on purpose: an ad on Facebook or Instagram is a Meta ad; a post is not. Packs read a GENERATED copy (scripts/gen-content-rules.mjs).",
+  "ads": {
+    "google": ["google", "adwords", "google adwords", "google search", "google search network", "google responsive search", "google display", "google display network", "google rsa"],
+    "meta": ["meta", "facebook", "fb", "instagram", "ig", "meta facebook and instagram", "meta facebook instagram", "meta facebook", "meta instagram", "facebook and instagram", "facebook instagram", "instagram and facebook", "instagram facebook", "meta feed", "facebook feed", "instagram feed", "meta stories", "facebook stories", "instagram stories", "meta reels", "facebook reels", "instagram reels"],
+    "linkedin": ["linkedin", "linked in", "linkedin feed", "linkedin sponsored content", "linkedin single image"],
+    "tiktok": ["tiktok", "tik tok", "tiktok feed", "tiktok in feed"],
+    "x": ["x", "twitter", "x twitter", "twitter x", "x formerly twitter", "twitter now x", "x com"],
+    "youtube": ["youtube", "you tube", "google youtube", "youtube shorts"],
+    "pinterest": ["pinterest"],
+    "snapchat": ["snapchat", "snap"],
+    "reddit": ["reddit"],
+    "amazon": ["amazon", "amazon dsp"]
+  },
+  "posts": {
+    "linkedin": ["linkedin", "linked in", "linkedin page", "linkedin company page", "linkedin feed"],
+    "x": ["x", "twitter", "x twitter", "twitter x", "x formerly twitter", "twitter now x", "x com", "tweet", "x tweet"],
+    "facebook": ["facebook", "fb", "facebook page", "facebook feed", "meta facebook"],
+    "instagram": ["instagram", "ig", "insta", "instagram feed", "instagram reels", "instagram stories", "instagram caption", "meta instagram"],
+    "tiktok": ["tiktok", "tik tok"],
+    "youtube": ["youtube", "you tube", "youtube shorts"],
+    "pinterest": ["pinterest"],
+    "reddit": ["reddit"],
+    "snapchat": ["snapchat", "snap"],
+    "threads": ["threads", "meta threads", "instagram threads"]
+  }
+}

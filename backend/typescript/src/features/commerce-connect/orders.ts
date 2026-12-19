@@ -8,7 +8,7 @@ import { OpenwopError } from '../../types.js';
 import { isTombstoned } from '../../host/packTombstones.js';
 import { resolveSecret } from '../../byok/secretResolver.js';
 import { STRIPE_KEY_REF } from '../billing/billingService.js';
-import { createStripeConnectCheckoutSession, toStripeMinorUnits, fromStripeMinorUnits } from '../billing/stripeApi.js';
+import { createStripeConnectCheckoutSession, toStripeMinorUnits, fromStripeMinorUnits } from '../../host/stripe/stripeApi.js';
 import {
   orders, orderSellerIndex, paidListings, sellers, payouts, feeConfigs,
   nowIso, clampFee, DEFAULT_FEE_PCT, platformRegion, orderIdFor,

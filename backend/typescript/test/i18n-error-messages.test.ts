@@ -3,8 +3,9 @@
  * `localizeErrorEnvelope`. The route-level wiring (Accept-Language → middleware
  * → Content-Language) is covered separately in i18n-error-envelope.test.ts.
  *
- * Tracker TST-DFE-2. Red when (w71g1, witnessed): existing details are dropped when
- * `locale` is merged; a no-op returns a copy instead of the same envelope.
+ * Tracker TST-DFE-2. Red when (w71g1, witnessed): a no-op returns a copy instead of
+ * the same envelope. (Dropping existing details when `locale` is merged is caught
+ * by i18n-error-envelope.test.ts, not here: tracker row PRN-20, 2026-12-19.)
  */
 
 import { describe, it, expect } from 'vitest';
@@ -29,14 +30,6 @@ describe('localizeErrorEnvelope (ADR 0143 / i18n.md)', () => {
     expect(envelope.details?.locale).toBe('pt-BR');
     // machine-readable code is NEVER localized
     expect(envelope.error).toBe('forbidden');
-  });
-
-  it('merges details.locale without dropping existing details', () => {
-    const { envelope } = localizeErrorEnvelope(
-      env({ error: 'validation_error', details: { field: 'name' } }),
-      'pt-BR',
-    );
-    expect(envelope.details).toEqual({ field: 'name', locale: 'pt-BR' });
   });
 
   it('is a no-op for the host default locale (no catalog entries → no markers)', () => {

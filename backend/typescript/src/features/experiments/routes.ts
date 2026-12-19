@@ -18,6 +18,8 @@
  *   POST   …/experiments/:id/promote     start the ADR 0950 governed promotion (sub-toggle `experiments.auto-promote`)
  *   GET    …/experiments/:id/results     the Decide verdict, or the Optimize model estimate
  *   GET    …/power                       sample size per arm for a plan
+ *   GET    …/serve-defaults              RTE-07: is this client serving default versions everywhere
+ *   PUT    …/serve-defaults              RTE-07: switch that on or off ({ on: boolean })
  */
 import type { Request, Response } from 'express';
 import { OpenwopError } from '../../types.js';
@@ -25,11 +27,11 @@ import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { authorizeOrgScope, launchSubjectOf, requireFeatureEnabled } from '../featureRoute.js';
 import { AUTO_PROMOTE_TOGGLE, startPromotion } from './promotionService.js';
 import { featureAccessRefusal, type LaunchSubject } from '../../host/workflowFeatureGate.js';
-import { powerCalc } from '../../host/experiments/decide.js';
+import { powerPlan } from '../../host/experiments/decide.js';
 import { checkPromotionGates } from '../../host/experiments/promotion.js';
+import { getServeDefaults, setServeDefaults } from '../../host/experiments/serveDefaults.js';
 import {
-  abandon, createDraft, deleteDraft, getExperiment, launch, listExperiments, lockPlan, optimizeEpoch, results, stop, updateDraft,
-} from './experimentsService.js';
+  abandon, createDraft, deleteDraft, getExperiment, launch, listExperiments, lockPlan, optimizeEpoch, results, stop, updateDraft, measuredTraffic } from './experimentsService.js';
 
 export const EXPERIMENTS_FEATURE = { toggleId: 'experiments', label: 'Experiments' };
 const BASE = '/host/openwop-app/experiments/orgs/:orgId';
@@ -50,6 +52,29 @@ async function assertResultsSource(kind: string, tenantId: string, subject: Laun
 
 export function registerExperimentsRoutes(deps: RouteDeps): void {
   const { app } = deps;
+
+  // RTE-07 — one switch for the whole client: every public page and funnel serves
+  // its default version while it is on. Reading it is a read; changing it is a
+  // write, as launching a test is. The body is `{ on: boolean }` and nothing else.
+  app.get(`${BASE}/serve-defaults`, async (req: Request, res: Response, next) => {
+    try {
+      const { orgId, tenantId } = await authorizeOrgScope(req, EXPERIMENTS_FEATURE, 'workspace:read');
+      res.json({ serveDefaults: await getServeDefaults(tenantId, orgId) });
+    } catch (err) { next(err); }
+  });
+
+  app.put(`${BASE}/serve-defaults`, async (req: Request, res: Response, next) => {
+    try {
+      const { orgId, tenantId, user } = await authorizeOrgScope(req, EXPERIMENTS_FEATURE, 'workspace:write');
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const extra = Object.keys(body).filter((k) => k !== 'on');
+      if (typeof body.on !== 'boolean' || extra.length > 0) {
+        throw new OpenwopError('validation_error', 'Send `on` as true or false, and nothing else.', 400, { field: extra[0] ?? 'on' });
+      }
+      const { changed, ...serveDefaults } = await setServeDefaults(tenantId, orgId, body.on, user.userId);
+      res.json({ serveDefaults, changed });
+    } catch (err) { next(err); }
+  });
 
   app.get(`${BASE}/experiments`, async (req: Request, res: Response, next) => {
     try {
@@ -147,11 +172,26 @@ export function registerExperimentsRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // Campaign Studio EXP-05 — the target's measured daily visitors, for the duration
+  // estimate. A page's come from Analytics, so it is gated as the results are.
+  app.get(`${BASE}/experiments/:experimentId/traffic`, async (req: Request, res: Response, next) => {
+    try {
+      const { orgId, tenantId } = await authorizeOrgScope(req, EXPERIMENTS_FEATURE, 'workspace:read');
+      const exp = (await getExperiment(tenantId, orgId, req.params.experimentId)) ?? notFound();
+      await assertResultsSource(exp.surface.kind, tenantId, launchSubjectOf(req));
+      res.json({ traffic: await measuredTraffic(tenantId, orgId, req.params.experimentId) });
+    } catch (err) { next(err); }
+  });
+
   app.get(`${BASE}/power`, async (req: Request, res: Response, next) => {
     try {
       await authorizeOrgScope(req, EXPERIMENTS_FEATURE, 'workspace:read');
       const n = (k: string): number => Number(req.query[k]);
-      res.json({ samplePerArm: powerCalc({ baselineRate: n('baselineRate'), mde: n('mde'), alpha: n('alpha'), power: n('power') }) });
+      // EXP-15 — with `dailyUnits`, the answer also says how long the test would take.
+      res.json(powerPlan({ baselineRate: n('baselineRate'), mde: n('mde'), alpha: n('alpha'), power: n('power'),
+        ...(req.query.fdrQ !== undefined ? { fdrQ: n('fdrQ') } : {}), ...(req.query.arms !== undefined ? { arms: n('arms') } : {}),
+        ...(req.query.dailyUnits !== undefined ? { dailyUnits: n('dailyUnits') } : {}),
+      }));
     } catch (err) { next(err); }
   });
 }

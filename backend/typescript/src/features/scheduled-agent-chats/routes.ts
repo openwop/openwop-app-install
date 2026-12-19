@@ -24,7 +24,9 @@ import { resolveAgentForTenant } from '../../host/agentVisibility.js';
 import { getConversationMeta } from '../../host/conversationStore.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { isVisibleToAsync } from '../../host/conversationVisibility.js';
-import { assertChannelManage, isChannelAgentMember, getChannel } from '../channels/channelService.js';
+// Core-shrink Wave 3 (ADR 1241 S10): the channel predicates are host code, so this
+// feature composes channels without importing the `channels` feature.
+import { assertChannelManage, isChannelAgentMember, getChannel } from '../../host/channelAccess.js';
 import { channelAuthorityOf } from '../../host/channelAuthority.js';
 import { deleteMyChatSchedule, listMyChatSchedules, setMyChatScheduleEnabled } from './chatToolSchedules.js';
 import { canSeeScheduledChat, createScheduledChat, deleteScheduledChat, deleteScheduledChatsForAgent, getScheduledChat, listScheduledChatsWithStatus, setScheduledChatEnabled, SCHEDULED_AGENT_CHATS_TOGGLE, type ScheduledChat } from './scheduledChatService.js';
@@ -180,6 +182,10 @@ export function registerScheduledChatRoutes(deps: RouteDeps): void {
   // posts in-channel — `conversationId` is forced to the channelId, never body-supplied.
   const channelCaller = async (req: Request): Promise<{ tenantId: string; userId: string; channelId: string }> => {
     await requireFeatureEnabled(req, FEATURE.toggleId, FEATURE.label); // ADR 0820 §8.2 — toggle + plan first
+    // Core-shrink W3 (ADR 1241): a channel schedule composes the `channels` feature, so
+    // its toggle and plan are asked too (404 when off). The id is a string, not an
+    // import: this feature does not need channels in its build.
+    await requireFeatureEnabled(req, 'channels', 'Channels');
     const user = await resolveCallerUser(req);
     // NOT org-scoped: the CHANNEL paths are membership-gated by `getChannel` /
     // `assertChannelManage` (ADR 0202 D3), not by `requireOrgScope`, so there is no

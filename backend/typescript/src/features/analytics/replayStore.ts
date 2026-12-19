@@ -20,6 +20,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection, registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
+import { declarePurgeHook } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { declareSubjectExportExempt, registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
@@ -443,13 +444,22 @@ async function erasureRows(tenantId: string): Promise<Recording[]> {
  *  an erasure that runs while the first chunk is in flight still finds it. Over-
  *  inclusive is safe: a pointer to a recording that never landed fences that id
  *  and is pruned. The key carries a digest of the identity, never the identity. */
-type SubjectPointer = { tenantId: string; subjectHash: string; orgId: string; sessionId: string; at: string };
+// `replayId` is the analytics:replay row's stored key (`sessionId(tenant, org, id)`),
+// the value the catalog reference below is declared against. `sessionId` alone is the
+// bare id, which never matches that key. A pointer written before the field existed
+// has none: the orphan scan reads it as unchecked, and retention drops it in 31 days.
+type SubjectPointer = { tenantId: string; subjectHash: string; orgId: string; sessionId: string; replayId?: string; at: string };
 const subjectHash = (tenantId: string, subjectKey: string): string =>
   createHash('sha256').update(`${tenantId}\u0000${subjectKey}`).digest('hex').slice(0, 32);
 const pointerId = (p: Pick<SubjectPointer, 'tenantId' | 'subjectHash' | 'orgId' | 'sessionId'>): string => `${p.tenantId}:${p.subjectHash}:${p.orgId}:${p.sessionId}`;
 const subjectPointers = new DurableCollection<SubjectPointer>('analytics:replay-subject', pointerId, undefined, (p) => p.tenantId);
 declareCollection('analytics:replay-subject', { // ADR 1169 P2
   owner: 'analytics', description: 'A pointer from a digest of a recorded identity to one replay session, read by erasure instead of a scan', tenantKey: 'indexed', pii: ['subjectHash'], erasure: 'eraser', retention: { kind: 'operational', days: 31 },
+  // ADR 1237 P5: the path erasure takes to analytics:replay. Deleted with its session, and pruned once no live session holds it.
+  // Declared against `replayId` (the replay row's full key), never the bare `sessionId`:
+  // analytics:replay keys rows `${tenantId}:${orgId}:${sessionId}`, so a bare id read every
+  // pointer as an orphan and the delete engine's compare could never match one.
+  references: [{ field: 'replayId', target: 'analytics:replay', onDelete: 'cascade' }],
 });
 // Census wave F — a pointer is a digest of the visitor's subject key; eraseSubjectReplays deletes it.
 declarePiiFields('analytics:replay-subject', ['subjectHash'], { maskGloballyByFieldName: false });
@@ -458,7 +468,7 @@ const identitiesOf = (row: Pick<ReplaySession, 'subjectKey' | 'sessionKey'>): st
 async function writeSubjectPointers(row: ReplaySession): Promise<void> {
   const at = new Date().toISOString();
   for (const key of identitiesOf(row)) {
-    await subjectPointers.put({ tenantId: row.tenantId, subjectHash: subjectHash(row.tenantId, key), orgId: row.orgId, sessionId: row.sessionId, at });
+    await subjectPointers.put({ tenantId: row.tenantId, subjectHash: subjectHash(row.tenantId, key), orgId: row.orgId, sessionId: row.sessionId, replayId: sessionId(row.tenantId, row.orgId, row.sessionId), at });
   }
 }
 async function deleteSubjectPointers(row: Pick<ReplaySession, 'tenantId' | 'orgId' | 'sessionId' | 'subjectKey' | 'sessionKey'>): Promise<void> {
@@ -1399,6 +1409,7 @@ registerToggleWriteListener('analytics-replay', onReplayToggleWrite);
 // ADR 0284 — tenant teardown: the generic walk deletes the index rows, but the
 // chunks live in blob, outside it. Runs FIRST (pre-hook), while the rows that
 // name the chunks still exist. Failures propagate.
+declarePurgeHook({ id: 'analytics-replay-blobs', owner: 'analytics', covers: ['analytics:replay', 'analytics:replay-subject', 'analytics:replay-playback-grant', 'external:replay-chunks'], description: "The tenant's session-replay recordings: chunk blobs in object storage, their subject pointers and playback grants, and an erased tombstone over each index row" });
 registerTenantPurgeHook('analytics-replay-blobs', async (tenantId) => {
   const rows = await erasureRows(tenantId);
   for (const row of rows) await deleteReplaySession(row);

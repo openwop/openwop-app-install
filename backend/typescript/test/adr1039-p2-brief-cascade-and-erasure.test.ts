@@ -29,6 +29,7 @@ import { PREAUTHORIZED_CALLER } from '../src/host/subjectAccess.js';
 import { eraseCreativeBriefsSubject, ERASED_SUBJECT } from '../src/features/creative-briefs/erasure.js';
 import { registeredSubjectEraserIds } from '../src/host/subjectErasure.js';
 import { hostExtStorage, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import { TWO_DIRECTIONS } from './creativeBriefFixture.js';
 
 let server: http.Server;
 beforeAll(async () => {
@@ -110,7 +111,7 @@ describe('ADR 1039 D7 — the subject eraser re-attributes, never deletes or edi
     const authored = await createBrief(T, ORG, subject, { title: 'Authored', sceneDescription: 'x' });
     await updateBrief(T, ORG, authored.briefId, 'user:peer', { title: 'Authored v2' });
     // Created by a peer, last edited by the subject under the doubled spelling.
-    const edited = await createBrief(T, ORG, 'user:peer', { title: 'Edited', sceneDescription: 'x' });
+    const edited = await createBrief(T, ORG, 'user:peer', { title: 'Edited', sceneDescription: 'x', directions: TWO_DIRECTIONS });
     await updateBrief(T, ORG, edited.briefId, `user:${subject}`, { title: 'Edited v2' });
     await transitionBrief(T, ORG, edited.briefId, `user:${subject}`, 'review');
     await transitionBrief(T, ORG, edited.briefId, `user:${subject}`, 'approved');

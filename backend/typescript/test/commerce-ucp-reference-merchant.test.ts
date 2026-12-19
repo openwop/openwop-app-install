@@ -16,7 +16,7 @@ import { listApprovals, resolveApproval } from '../src/host/approvalService.js';
 import { listConnections } from '../src/features/connections/connectionsService.js';
 import { getOrder } from '../src/features/commerce/commerceService.js';
 import type { UcpPurchase } from '../src/features/commerce/ucpBuyer/ucpBuyerService.js';
-import { seedUcpReferenceMerchant, countUcpReferenceMerchant } from '../src/host/ucpReferenceMerchantSeed.js';
+import { seedUcpReferenceMerchant, countUcpReferenceMerchant } from '../src/features/commerce/ucpReferenceMerchantSeed.js';
 import { REF_MERCHANT_TENANT, REF_MERCHANT_ORG, REF_MERCHANT_PROVIDER, handleUcpMerchantRpc } from '../src/features/commerce/ucp/referenceUcpMerchant.js';
 import { configureKmsClient, createLocalAesKmsClient } from '../src/byok/kmsEncryption.js';
 

@@ -138,7 +138,7 @@ describe('5. form card', () => {
 
   it('sets the 576px card column, the design fields and the first-pair rule', () => {
     expect(css).toContain('.fp-formcard__inner { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 576px);');
-    expect(css).toMatch(/\.fp-formcard__card \.form-card :is\(input[^{]*\{ min-height: 50px; border: 1\.5px solid var\(--rule-control\); border-radius: var\(--space-3\);/);
+    expect(css).toMatch(/\.fp-formcard__card \.form-card :is\(input[^{]*\{ min-height: 50px; border: 1\.5px solid var\(--rule-control, var\(--rule\)\); border-radius: var\(--space-3\);/);
     expect(css).toMatch(/\.fp-formcard__card \.form-card :is\(input[^{]*\):focus-visible \{ outline: none; border-color: var\(--clay-strong\); box-shadow: 0 0 0 4px color-mix\(in srgb, var\(--clay-strong\) 16%, transparent\); \}/);
     expect(css).toContain('.form-card > .form-card__short ~ .form-card__short ~ .form-card__short { grid-column: 1 / -1; }');
   });

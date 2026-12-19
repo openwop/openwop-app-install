@@ -12,6 +12,7 @@
  */
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AngleMatrixSection } from './AngleMatrix.js';
 import { useTranslation } from 'react-i18next';
 import { Notice } from '../../ui/Notice.js';
 import { StateCard } from '../../ui/StateCard.js';
@@ -44,11 +45,15 @@ export function IntelWorkspace({ brief, onError, onOpenStrategist }: {
   // The i18n gate resolves the namespace per file — own the hook here rather
   // than threading `t` from the page.
   const { t } = useTranslation('campaign-brief');
+  // GEN-10 — the matrix is re-read after an angle is deleted or a hook changes status.
+  const [matrixKey, setMatrixKey] = useState(0);
+  const bumpMatrix = useCallback(() => setMatrixKey((k) => k + 1), []);
   return (
     <div>
       <EvidenceSection t={t} briefId={brief.id} onError={onError} onOpenStrategist={onOpenStrategist} />
-      <AnglesSection t={t} briefId={brief.id} onError={onError} />
-      <HookBankSection t={t} orgId={brief.orgId} onError={onError} />
+      <AnglesSection t={t} briefId={brief.id} onError={onError} onChanged={bumpMatrix} />
+      <AngleMatrixSection briefId={brief.id} orgId={brief.orgId} refreshKey={matrixKey} />
+      <HookBankSection t={t} orgId={brief.orgId} onError={onError} onChanged={bumpMatrix} />
       <TargetingSection t={t} briefId={brief.id} onError={onError} />
     </div>
   );
@@ -127,7 +132,7 @@ function EvidenceSection({ t, briefId, onError, onOpenStrategist }: { t: TFn; br
   );
 }
 
-function AnglesSection({ t, briefId, onError }: { t: TFn; briefId: string; onError: (m: string) => void }): JSX.Element {
+function AnglesSection({ t, briefId, onError, onChanged }: { t: TFn; briefId: string; onError: (m: string) => void; onChanged: () => void }): JSX.Element {
   const [angles, setAngles] = useState<AdAngle[] | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<AdAngle | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -170,7 +175,7 @@ function AnglesSection({ t, briefId, onError }: { t: TFn; briefId: string; onErr
         <ConfirmDialog title={t('intelDeleteAngleTitle')} body={t('intelDeleteAngleBody')} confirmLabel={t('common:delete')} danger busy={deleting}
           onConfirm={async () => {
             setDeleting(true);
-            try { await deleteAngle(briefId, confirmDelete.id); setConfirmDelete(null); await refresh(); }
+            try { await deleteAngle(briefId, confirmDelete.id); setConfirmDelete(null); await refresh(); onChanged(); }
             catch (e) { setConfirmDelete(null); onError(e instanceof Error ? e.message : t('actionFailed')); }
             finally { setDeleting(false); }
           }}
@@ -180,7 +185,7 @@ function AnglesSection({ t, briefId, onError }: { t: TFn; briefId: string; onErr
   );
 }
 
-function HookBankSection({ t, orgId, onError }: { t: TFn; orgId: string; onError: (m: string) => void }): JSX.Element {
+function HookBankSection({ t, orgId, onError, onChanged }: { t: TFn; orgId: string; onError: (m: string) => void; onChanged: () => void }): JSX.Element {
   const [hooks, setHooks] = useState<Hook[] | null>(null);
   const [status, setStatus] = useState<'' | HookStatus>('');
   // INTEL-1 (UX pass): "Mark tested" captures the optional campaign-intel
@@ -198,7 +203,7 @@ function HookBankSection({ t, orgId, onError }: { t: TFn; orgId: string; onError
   useEffect(() => { void refresh(); }, [refresh]);
 
   const promote = async (hook: Hook, next: HookStatus, ref?: string): Promise<void> => {
-    try { await promoteHook(hook.id, orgId, next, ref?.trim() || undefined); toast.success(t('intelHookPromoted', { status: t(`hookStatus_${next}`) })); await refresh(); }
+    try { await promoteHook(hook.id, orgId, next, ref?.trim() || undefined); toast.success(t('intelHookPromoted', { status: t(`hookStatus_${next}`) })); await refresh(); onChanged(); }
     catch (e) { onError(e instanceof Error ? e.message : t('actionFailed')); }
   };
 

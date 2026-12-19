@@ -1642,7 +1642,10 @@ check "--backend-only does not red on a broken shell" 0 "$( ( cd "$REPO" && BASE
 # The arm must use a BROWSER user-agent: a bare curl reads the UA-branched bot
 # prerender, cached separately for an hour, so the default agent probes a
 # different document than a visitor gets and would pass while `/` is down.
-if grep -qE '^[^#]*UA=.*Mozilla' "$ROOT/scripts/verify-deploy.sh"; then
+# The shell probe moved to scripts/lib/spa-shell-probe.sh (ADR 1224 P2); the
+# user-agent rule follows it there.
+if grep -qE '^[^#]*\. .*lib/spa-shell-probe\.sh' "$ROOT/scripts/verify-deploy.sh" \
+   && grep -qE '^[^#]*ua=.*Mozilla' "$ROOT/scripts/lib/spa-shell-probe.sh"; then
   ok "the shell arm sends a browser user-agent (not the bot prerender)"
 else
   bad "the shell arm lost its browser user-agent — it now probes the bot prerender"

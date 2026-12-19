@@ -22,6 +22,11 @@ vi.mock('../../client/useEffectiveAccess.js', async (orig) => ({
 }));
 const listStoredRefs = vi.fn<typeof ByokClient.listStoredRefs>();
 const storeKey = vi.fn<typeof ByokClient.storeKey>();
+// ADR 1212 A3 — the page reads the host's speech-provider list; stub it (ADR 0661).
+vi.mock('../lib/speechProvidersClient.js', async (orig) => ({
+  ...(await orig<typeof import('../lib/speechProvidersClient.js')>()),
+  listSpeechProviders: async () => [],
+}));
 vi.mock('../lib/byokClient.js', async (orig) => ({
   ...(await orig<object>()),
   listStoredRefs: () => listStoredRefs(),

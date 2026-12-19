@@ -84,6 +84,25 @@ Extend `commerce` in place (the ADR 0276 precedent — no new package):
 | 3 | One-click chain route + child orders + SCA fallback + webhook parity | Stripe test-clock e2e; idempotency tests |
 | 4 | Analytics stamps + holdout wiring (with 0294 P3) | rollup join verified |
 
+## Correction 2026-12-16: an erased card stays erased
+
+Phase 2 said the eraser removes the saved payment method. It did, but the order kept its
+`pmSaveRequested` marker. Stripe delivers a payment more than once and can retry for days, so
+a delivery after an erasure, or after the CRM contact was deleted, saved the method again.
+
+- Erasing a person, and deleting a contact, now also withdraw the marker from that contact's
+  orders, before the saved rows are listed and deleted.
+- The capture writes its row and then reads the marker again. If it is gone, or cannot be
+  read, the row is deleted.
+- An order that cannot be rewritten makes the erasure report a failure, as ADR 1237 P5 does
+  for the other order fields. Run it again.
+
+Phase 3's child order copies the parent's visit (`Order.source`). That copy is now checked
+against the parent after the child is stored; see ADR 0956, the correction of the same date.
+
+Stripe's own copy of the customer and payment method is not deleted by this, before or after
+the correction.
+
 ## Open questions
 
 - Whether bumps apply to the UCP agentic checkout (0178) in v1 (leaning no —

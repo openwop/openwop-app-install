@@ -62,4 +62,15 @@ const routes: FeatureRoute[] = [
   },
 ];
 
-export const marketplaceFeature: FrontendFeature = { id: 'marketplace', routes };
+export const marketplaceFeature: FrontendFeature = {
+  id: 'marketplace',
+  routes,
+  // Core-shrink S8 — the locked-page upsell and the nav's lock targets, read by
+  // `featureToggles/LockedState` through the registry. Both go through ONE hop to
+  // `lockedUpsellSlot` (no static imports), so the entry's preload map gains no
+  // dependency list; the prompt's imports stay in a lazy chunk as before.
+  lockedUpsell: {
+    resolve: (featureId) => import('./lockedUpsellSlot.js').then((m) => m.resolve(featureId)),
+    targets: () => import('./lockedUpsellSlot.js').then((m) => m.targets()),
+  },
+};

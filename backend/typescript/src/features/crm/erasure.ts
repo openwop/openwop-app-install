@@ -50,7 +50,8 @@ import { scrubSenderStateResumer, senderResumesBy } from './senderHealth.js';
 import { scrubSmsSenderBinder, smsSendersBoundBy } from './smsSenders.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
-import { registerSubjectEraser, registerSubjectKeyResolver } from '../../host/subjectErasure.js';
+import { currentErasureRequest, currentSubjectRequest, registerSubjectEraser, registerSubjectKeyResolver, subjectEraserRowGuard } from '../../host/subjectErasure.js';
+import { unmergeContacts } from './crmMergeService.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
 import { onMemberAuthorityLost } from '../../host/accessControlService.js';
@@ -92,6 +93,8 @@ const idents = new DurableCollection<{ key: string; tenantId: string; type: stri
 const mergeEvents = new DurableCollection<{
   mergeEventId: string; tenantId: string; survivorId: string; sourceId: string;
   filledFields: Record<string, string>; absorbedIdentifiers: ContactIdentifier[];
+  survivorHeldIdentifiers?: ContactIdentifier[];
+  mergedAt?: string;
   unmergedAt?: string;
   actor?: string;
 }>('crm:merge-event', (e) => e.mergeEventId, undefined, (e) => e.tenantId);
@@ -149,6 +152,280 @@ async function tombstonesMergedInto(tenantId: string, contactId: string): Promis
   return out;
 }
 
+// ── ADR 1245 — an address that reached a contact ONLY through a merge ──────────
+//
+// A merge re-points the source's identifiers at the survivor (ADR 0263), so after
+// B (address b) is folded into A, `b` resolves to A. A DSAR filed for b — by a
+// spouse or an assistant whose record was merged into the client's — then erased A,
+// the client's whole record. The address is B's, not A's: the merge record says so.
+// So an erasure by such an address first UNMERGES (B is restored with its own
+// fields, identifiers and refs) and then erases only B. A's own addresses resolve
+// exactly as before.
+
+type AddressKeyType = 'email' | 'phone';
+
+function addressKeyType(subjectKey: string): AddressKeyType | null {
+  return subjectKey.includes('@') ? 'email' : subjectKey.startsWith('+') ? 'phone' : null;
+}
+
+/**
+ * The live (not unmerged) merge into `holderId` that brought `norm` onto it, or null
+ * when `norm` is the holder's own. A merge "brought" an address when the address is
+ * in the event's absorbed identifiers or is the email the merge filled in. The
+ * holder's own primary email, not filled by any merge, is always its own. The most
+ * recent such merge wins; a deeper one is found from its source on the next step.
+ */
+type MergeStep =
+  | { kind: 'merge'; mergeEventId: string; sourceId: string; survivorHeld: ContactIdentifier[] }
+  /** ADR 1245 D5 — both contacts held the address before the merge (or, on an event
+   *  recorded before D5, a non-email identifier whose sharing is unknown). Whose
+   *  request it is cannot be told, so nothing may be treated as the source's alone. */
+  | { kind: 'ambiguous'; mergeEventId: string };
+
+async function mergeThatBrought(
+  tenantId: string, holderId: string, keyType: AddressKeyType, norm: string,
+): Promise<MergeStep | null> {
+  const holder = await contacts.get(holderId);
+  if (!holder || holder.tenantId !== tenantId) return null;
+  const sameKey = (i: ContactIdentifier): boolean => i.type === keyType && normalizeIdentifierValue(i.type, i.value) === norm;
+  const filledHere = (ev: { filledFields?: Record<string, string> }): boolean =>
+    keyType === 'email' && !!ev.filledFields?.email && normalizeIdentifierValue('email', ev.filledFields.email) === norm;
+  const brought = (await mergeEvents.listForTenantIndexed(tenantId))
+    .filter((ev) => ev.tenantId === tenantId && !ev.unmergedAt && ev.survivorId === holderId)
+    .filter((ev) => filledHere(ev) || (ev.absorbedIdentifiers ?? []).some(sameKey));
+  if (brought.length === 0) return null;
+  const ownPrimary = keyType === 'email' && !!holder.email && normalizeIdentifierValue('email', holder.email) === norm;
+  if (ownPrimary && !brought.some(filledHere)) return null;
+  // ADR 1245 D5 (user decisions 2026-12-14). An address brought by a merge was the
+  // source's alone only when it is known the survivor did not hold it too.
+  // - An event recorded since D5 says so: `survivorHeldIdentifiers` lists every
+  //   absorbed identifier, and a filled-in primary email, that the survivor already
+  //   held (identifiers accept type 'email', so "blank primary email" is not enough).
+  // - An event recorded before D5 does not. A phone or other identifier is then
+  //   ambiguous. An email is the source's only when the survivor's own entry for it
+  //   is the one the merge appended (`source: 'merge'`): a union keeps the survivor's
+  //   entry when both held it, so any other source means the survivor had it first,
+  //   or that it cannot be told (both ambiguous; the safe direction).
+  const holderOwnEmailEntry = keyType === 'email' && (holder.identifiers ?? []).some((i) => sameKey(i) && i.source !== 'merge');
+  // Review of #6817 (third block): the unmerge an erasure triggers takes back EVERY
+  // absorbed identifier from the survivor. Since D5 the event lists the ones the
+  // survivor held first, and `unmergeRestore` leaves those on it. A pre-D5 event
+  // cannot say, so an unmerge would strip and re-point to the source any identifier
+  // the survivor held too (a shared phone), and hop 2 would erase the survivor's
+  // phone-keyed data on the source's request. Such an event is ambiguous for ANY
+  // key unless every absorbed identifier is attributable to the source: an email
+  // whose survivor entry is the merge's own (`source: 'merge'`).
+  const attributableToSource = (i: ContactIdentifier): boolean =>
+    i.type === 'email' && !(holder.identifiers ?? []).some((h) => h.type === 'email'
+      && normalizeIdentifierValue('email', h.value) === normalizeIdentifierValue('email', i.value) && h.source !== 'merge');
+  const sharedHere = (ev: { filledFields?: Record<string, string>; absorbedIdentifiers?: ContactIdentifier[]; survivorHeldIdentifiers?: ContactIdentifier[] }): boolean => {
+    if (ev.survivorHeldIdentifiers) return ev.survivorHeldIdentifiers.some(sameKey);
+    if (!(ev.absorbedIdentifiers ?? []).every(attributableToSource)) return true;
+    return holderOwnEmailEntry;
+  };
+  // The source must still be this holder's tombstone; a source unmerged or merged
+  // elsewhere since is not on this chain (the ADR 1024 D5.1 double guard).
+  const live: { mergeEventId: string; sourceId: string; mergedAt: string; shared: boolean; survivorHeld: ContactIdentifier[] }[] = [];
+  for (const ev of brought) {
+    const src = await contacts.get(ev.sourceId);
+    if (src && src.tenantId === tenantId && src.mergedInto === holderId) {
+      live.push({ mergeEventId: ev.mergeEventId, sourceId: ev.sourceId, mergedAt: ev.mergedAt ?? '', shared: sharedHere(ev), survivorHeld: ev.survivorHeldIdentifiers ?? [] });
+    }
+  }
+  if (live.length === 0) return null;
+  // Any live merge that shared the address makes it ambiguous, whichever is newest.
+  const shared = live.find((s) => s.shared);
+  if (shared) return { kind: 'ambiguous', mergeEventId: shared.mergeEventId };
+  // Two live merges into this holder that each brought the address: two merged-away
+  // contacts held it, so whose request it is cannot be told either.
+  if (live.length > 1) return { kind: 'ambiguous', mergeEventId: live[0]!.mergeEventId };
+  live.sort((a, b) => b.mergedAt.localeCompare(a.mergedAt) || b.mergeEventId.localeCompare(a.mergeEventId));
+  return { kind: 'merge', mergeEventId: live[0]!.mergeEventId, sourceId: live[0]!.sourceId, survivorHeld: live[0]!.survivorHeld };
+}
+
+/**
+ * The contacts an address names. The `cdp:contact-ident` index answers when it can. When
+ * it has no live contact for an EMAIL, the contact rows themselves are read: a process
+ * that died between writing a contact and its index entry, or a contact older than the
+ * index, must not make an erasure report success over a person it did not find (ADR 0464
+ * correction 2026-12-16). Exact match on the contact's own address, never a guess.
+ * Not for a phone: two people can list one number, and once the index entry of the one
+ * erased is gone, the rows would name the other.
+ *
+ * A contact found by its row may hold the address only because a merge brought it
+ * (ADR 1245 correction 2026-12-17). One such contact is returned: `addressHolder` hands
+ * it to the same merge walk as an indexed one, which steps down to the real owner. With
+ * another live contact beside it, the address is two people's, so this throws.
+ */
+async function contactIdsByAddress(tenantId: string, type: AddressKeyType, value: string): Promise<string[]> {
+  const indexed = await resolveContactIdByIdentifier(tenantId, type, value);
+  if (type === 'phone' || (indexed && await resolveContactSurvivor(tenantId, indexed))) return indexed ? [indexed] : [];
+  const wanted = normalizeIdentifierValue('email', value);
+  // A malformed row matches nothing and stops nothing (ADR 1237 P5).
+  const isTheirs = (v: unknown): boolean => typeof v === 'string' && normalizeIdentifierValue('email', v) === wanted;
+  const found = (await contacts.listForTenantIndexed(tenantId)).filter((c) => c.tenantId === tenantId && !c.mergedInto
+    && (isTheirs(c.email) || (Array.isArray(c.identifiers) && c.identifiers.some((i) => i?.type === 'email' && isTheirs(i.value)))));
+  if (found.length > 1) {
+    for (const c of found) {
+      const step = await mergeThatBrought(tenantId, c.contactId, 'email', wanted);
+      if (step) throw new CrmAmbiguousAddressError(step.mergeEventId);
+    }
+  }
+  // An index entry left on a merged-away contact whose survivor is gone still names a person.
+  return [...found.map((c) => c.contactId), ...(indexed ? [indexed] : [])];
+}
+
+/** The live contact an address-keyed subject resolves to today, or null. */
+async function addressHolder(tenantId: string, keyType: AddressKeyType, subjectKey: string): Promise<string | null> {
+  const [resolvedId] = await contactIdsByAddress(tenantId, keyType, subjectKey);
+  if (!resolvedId) return null;
+  return (await resolveContactSurvivor(tenantId, resolvedId))?.contactId ?? resolvedId;
+}
+
+/**
+ * READ ONLY (the access export, and the resolver outside an erasure). The contact an
+ * address really belongs to: walk the merges that brought it, survivor → source, to
+ * the contact that held it as its own. Null when the address is its holder's own
+ * (the answer is then the holder, as before) or no contact holds it.
+ */
+async function mergedAddressOwner(tenantId: string, keyType: AddressKeyType, subjectKey: string): Promise<{ owner: string; shared: Set<string> } | null> {
+  const norm = normalizeIdentifierValue(keyType, subjectKey);
+  let holder = await addressHolder(tenantId, keyType, subjectKey);
+  let owner: string | null = null;
+  // ADR 1245 D5 — the identifiers the survivors on the walked chain held too: the
+  // owner's tombstone still lists them, but they are not this person's alone.
+  const shared = new Set<string>();
+  for (let hops = 0; holder && hops < MAX_TOMBSTONE_HOPS; hops++) {
+    const step = await mergeThatBrought(tenantId, holder, keyType, norm);
+    if (!step) break;
+    // ADR 1245 D5 — an export must not hand either contact's record to a request that
+    // may be the other person's. Throwing makes the export report itself incomplete.
+    if (step.kind === 'ambiguous') throw new CrmAmbiguousAddressError(step.mergeEventId);
+    for (const i of step.survivorHeld) shared.add(normalizeIdentifierValue(i.type, i.value));
+    owner = step.sourceId;
+    holder = step.sourceId;
+  }
+  return owner ? { owner, shared } : null;
+}
+
+/** Thrown when an address reached its contact only through a merge and that merge
+ *  could not be reversed. CRM then erases nothing for the request (user decision,
+ *  ADR 1245 D3): erasing the holder would wipe another person's record. */
+export class CrmMergedAddressError extends Error {
+  constructor(readonly mergeEventId: string, cause: unknown) {
+    super(`crm erasure refused: the address reached its contact only through merge ${mergeEventId}, and the unmerge failed (${cause instanceof Error ? cause.message : String(cause)}). Resolve the conflict, then retry the erasure.`);
+    this.name = 'CrmMergedAddressError';
+  }
+}
+
+/**
+ * ADR 1245 D5 (review of #6817, fifth and sixth blocks) — the keys CRM ITSELF
+ * derived, per DSAR, from a contact it had already resolved: that contact's own
+ * phones and its merged-away contacts (`resolveCrmSubjectKeys`). Such a key belongs
+ * to the subject already resolved, so it is resolved and erased as before ADR 1245:
+ * a client's own shared phone must not turn the client's own clean erasure into
+ * `erasure_partial` (fifth block).
+ *
+ * Every OTHER key gets the full treatment (unmerge, ambiguity refusal, D4 owner
+ * walk): the address a person named, and any key another feature derived, such as
+ * the email `usersEmailKeyResolver` derives from a user id. That email is CRM's first
+ * sight of the person, not a key of a contact CRM resolved (sixth block: gating on
+ * "equals the requested key" reopened the original bug for an erasure by user id).
+ */
+const crmDerivedKeys = new WeakMap<object, Set<string>>();
+
+function markCrmDerived(keys: readonly string[]): void {
+  const request = currentSubjectRequest();
+  if (!request) return;
+  const set = crmDerivedKeys.get(request) ?? new Set<string>();
+  for (const k of keys) set.add(k);
+  crmDerivedKeys.set(request, set);
+}
+
+/**
+ * ADR 1245 D4/D5 (review of #6817, seventh block) — per DSAR, the identifiers a
+ * still-merged owner's survivors held too, keyed by the owner's contact id. The
+ * address walk finds them; the export is then ALSO asked for the owner by its contact
+ * id (a key CRM derived), where no walk runs. Recorded here, that call leaves the
+ * same shared identifiers out, so a row keyed by a shared phone (a suppression note)
+ * never reaches the other person's export.
+ */
+const crmSharedForOwner = new WeakMap<object, Map<string, Set<string>>>();
+
+function recordSharedForOwner(ownerId: string, shared: Set<string>): void {
+  const request = currentSubjectRequest();
+  if (!request || shared.size === 0) return;
+  const byOwner = crmSharedForOwner.get(request) ?? new Map<string, Set<string>>();
+  const set = byOwner.get(ownerId) ?? new Set<string>();
+  for (const v of shared) set.add(v);
+  byOwner.set(ownerId, set);
+  crmSharedForOwner.set(request, byOwner);
+}
+
+function sharedForOwner(ownerId: string): Set<string> | undefined {
+  const request = currentSubjectRequest();
+  return request ? crmSharedForOwner.get(request)?.get(ownerId) : undefined;
+}
+
+/** True unless CRM itself derived `subjectKey` in the current DSAR. Outside any DSAR
+ *  (a direct call) every key is treated as named. */
+function isRequestedKey(subjectKey: string): boolean {
+  const request = currentSubjectRequest();
+  if (!request) return true;
+  return !crmDerivedKeys.get(request)?.has(subjectKey);
+}
+
+/** ADR 1245 D5 — thrown when both contacts held the address before a merge (or, on a
+ *  merge recorded before D5, a non-email identifier whose sharing is unknown). The
+ *  request may be either person's, so CRM erases (or exports) nothing for it and the
+ *  run reports itself incomplete (user decision 2026-12-14). */
+export class CrmAmbiguousAddressError extends Error {
+  constructor(readonly mergeEventId: string) {
+    super(`crm erasure refused: both contacts of merge ${mergeEventId} held this address, so the request cannot be attributed to one of them. A person must decide which record to erase.`);
+    this.name = 'CrmAmbiguousAddressError';
+  }
+}
+
+/**
+ * ADR 1245 D1 — WRITES. Unmerge every merge that brought `subjectKey` onto the
+ * contact it resolves to, outermost first, until the address resolves to the contact
+ * that holds it as its own. Each unmerge re-points the restored source's identifiers
+ * back at it (`unmergeRestore` → `reindexContact`), so the next step resolves one
+ * level deeper. Idempotent: an address that is already its holder's own does nothing.
+ * A refused unmerge throws `CrmMergedAddressError` before anything is erased.
+ */
+export async function unmergeAddressForErasure(tenantId: string, subjectKey: string): Promise<number> {
+  const keyType = addressKeyType(subjectKey);
+  if (!tenantId || !keyType) return 0;
+  const norm = normalizeIdentifierValue(keyType, subjectKey);
+  // ADR 1245 D5 — walk the whole chain READ ONLY first: a shared address anywhere on
+  // it throws CrmAmbiguousAddressError here, before the first unmerge writes anything.
+  if (!(await mergedAddressOwner(tenantId, keyType, subjectKey))) return 0;
+  let unmerged = 0;
+  for (let hops = 0; hops < MAX_TOMBSTONE_HOPS; hops++) {
+    const holder = await addressHolder(tenantId, keyType, subjectKey);
+    const step = holder ? await mergeThatBrought(tenantId, holder, keyType, norm) : null;
+    if (!step) {
+      if (unmerged > 0) log.info('crm_erasure_unmerged_address', { tenantId, unmerged });
+      return unmerged;
+    }
+    if (step.kind === 'ambiguous') {
+      // ADR 1245 D5 (user decision 2026-12-14) — erase nothing in CRM and say so: the
+      // DSAR reports erasure_partial with this eraser named, and a person decides.
+      log.warn('crm_erasure_ambiguous_shared_address', { tenantId, mergeEventId: step.mergeEventId, unmergedBefore: unmerged });
+      throw new CrmAmbiguousAddressError(step.mergeEventId);
+    }
+    try {
+      await unmergeContacts(tenantId, step.mergeEventId, { actor: 'system:crm-erasure' });
+    } catch (err) {
+      log.error('crm_erasure_unmerge_refused', { tenantId, mergeEventId: step.mergeEventId, error: err instanceof Error ? err.message : String(err) });
+      throw new CrmMergedAddressError(step.mergeEventId, err);
+    }
+    unmerged += 1;
+  }
+  throw new CrmMergedAddressError('(chain)', new Error(`more than ${MAX_TOMBSTONE_HOPS} merges deep`));
+}
+
 /** The identifying fields, gone; the row and its relationship attributes, kept.
  *  Shared by the live-contact leg and the tombstone leg so the two cannot drift. */
 function anonymizedContact(contact: Contact): Contact {
@@ -158,6 +435,31 @@ function anonymizedContact(contact: Contact): Contact {
   delete next.address;
   delete next.title;
   return next;
+}
+
+/**
+ * ADR 1245 D5 — remove from `values` the identifiers a REVERSED merge records the
+ * survivor as holding first (`survivorHeldIdentifiers`), while that survivor still
+ * holds them: the unmerge left them on the survivor, so they are its rows, not the
+ * restored source's. Never removes `ownEmail` or `requested`. Shared by the eraser
+ * and the access export, so the export reaches exactly what the erasure would.
+ */
+async function leaveOutSurvivorHeld(
+  tenantId: string, chainIds: Set<string>, values: Set<string>, ownEmail: string | undefined, requested: string | undefined,
+): Promise<void> {
+  const keep = new Set<string>();
+  if (ownEmail?.trim()) keep.add(normalizeIdentifierValue('email', ownEmail));
+  if (requested) keep.add(requested);
+  for (const ev of await mergeEvents.listForTenantIndexed(tenantId)) {
+    if (ev.tenantId !== tenantId || !ev.unmergedAt || !chainIds.has(ev.sourceId) || !ev.survivorHeldIdentifiers?.length) continue;
+    const survivor = await contacts.get(ev.survivorId);
+    if (!survivor || survivor.tenantId !== tenantId) continue;
+    const survivorHolds = reachableValues(survivor);
+    for (const i of ev.survivorHeldIdentifiers) {
+      const v = normalizeIdentifierValue(i.type, i.value);
+      if (survivorHolds.has(v) && !keep.has(v)) values.delete(v);
+    }
+  }
 }
 
 /** The set of addresses/identifier values a contact is reachable at, normalized —
@@ -183,17 +485,28 @@ function reachableValues(contact: Contact): Set<string> {
  * email, `usersEmailKeyResolver`) and deliberately not two (ADR 0622's
  * over-erasure reasoning), so this eraser used to receive the email and match
  * nothing. Resolving here reaches the contact without widening the host fan-out.
- * Store-backed, never heuristic: an unindexed address resolves to nothing.
+ * Store-backed, never heuristic: an address on no contact resolves to nothing. When
+ * several unindexed contacts hold it, this takes the first and the resolver below hands
+ * the others over as keys of their own.
  */
 export async function eraseCrmSubject(tenantId: string, subjectKey: string): Promise<void> {
   if (!tenantId || !subjectKey) return; // fail-closed — never a tenant-wide sweep
-  const keyType = subjectKey.includes('@') ? 'email' : subjectKey.startsWith('+') ? 'phone' : null;
-  const resolvedId = keyType ? await resolveContactIdByIdentifier(tenantId, keyType, subjectKey) : null;
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  // ADR 1245 D1 — an address that reached its contact only through a merge belongs to
+  // the merged-away contact: unmerge first, so the resolution below lands on THAT
+  // contact and never on the survivor. Runs before any write; a refused unmerge
+  // throws here, so the survivor is never erased on another person's request. (Under
+  // a DSAR the resolver already did this, and this call finds nothing left to do.)
+  // D5 — never for a key CRM itself derived from a contact it already resolved.
+  if (isRequestedKey(subjectKey)) await unmergeAddressForErasure(tenantId, subjectKey);
+  const guard = subjectEraserRowGuard('eraseCrmSubject');
+  const keyType = addressKeyType(subjectKey);
+  const resolvedId = keyType ? (await contactIdsByAddress(tenantId, keyType, subjectKey))[0] ?? null : null;
   // CHAN-F19 — the sender-health bounce dedup rows are keyed by the bounced ADDRESS, which
   // need not be an indexed contact (a bounce can arrive for an address no contact holds
   // any more). So an email-keyed erasure reaches them before the no-contact return below.
   if (keyType === 'email') await eraseSenderHealthSeen(tenantId, [subjectKey]);
-  if (keyType && !resolvedId) return; // an address nobody is indexed at: nothing of ours to erase
+  if (keyType && !resolvedId) return; // an address no contact holds: nothing of ours to erase
   // Review N2 — an index key can point at a TOMBSTONE (last-writer-wins, never
   // pruned); follow `mergedInto` to the live survivor, the same way
   // `findContactByEmail` does. A dead chain falls back to the indexed id.
@@ -246,6 +559,14 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
   for (const row of identRows) {
     if (row.value?.trim()) values.add(normalizeIdentifierValue(row.type, row.value));
   }
+  // ADR 1245 D5 (review of #6817, third and fourth blocks) — a reversed merge whose
+  // record says the survivor held an identifier FIRST (`survivorHeldIdentifiers`)
+  // left that identifier on the survivor (`unmergeRestore`). Erasing the restored
+  // source must not sweep the survivor's rows keyed by it, while the survivor still
+  // holds it. Only that proven case is left out: never the contact's own primary
+  // email, never the requested address, and never an address merely because the
+  // last-writer-wins index points it elsewhere.
+  if (isOurs) await leaveOutSurvivorHeld(tenantId, chainIds, values, contact.email, keyType ? normalizeIdentifierValue(keyType, subjectKey) : undefined);
 
   // 1. crm:merge-event — the audit snapshot carries the SOURCE's email in
   //    `filledFields` and raw emails/phones in `absorbedIdentifiers[]`. The event
@@ -255,13 +576,18 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
   //    ADR 0627 D4 — an event anywhere on the tombstone chain counts (A→B's
   //    snapshot holds A's email even when the subject is C).
   for (const ev of await mergeEvents.listForTenantIndexed(tenantId)) {
-    if (ev.tenantId !== tenantId) continue;
-    if (!chainIds.has(ev.survivorId) && !chainIds.has(ev.sourceId)) continue;
-    const filled = Object.fromEntries(Object.keys(ev.filledFields ?? {}).map((k) => [k, ERASED_VALUE]));
-    const absorbed = (ev.absorbedIdentifiers ?? []).map((i) => ({ ...i, value: ERASED_VALUE }));
-    if (JSON.stringify(filled) === JSON.stringify(ev.filledFields) && JSON.stringify(absorbed) === JSON.stringify(ev.absorbedIdentifiers)) continue;
-    await mergeEvents.put({ ...ev, filledFields: filled, absorbedIdentifiers: absorbed });
-    touched += 1;
+    await guard.row(async () => {
+      if (ev.tenantId !== tenantId) return;
+      if (!chainIds.has(ev.survivorId) && !chainIds.has(ev.sourceId)) return;
+      const filled = Object.fromEntries(Object.keys(ev.filledFields ?? {}).map((k) => [k, ERASED_VALUE]));
+      const absorbed = (ev.absorbedIdentifiers ?? []).map((i) => ({ ...i, value: ERASED_VALUE }));
+      // ADR 1245 D5 — the shared-identifier record names the same values.
+      const held = ev.survivorHeldIdentifiers?.map((i) => ({ ...i, value: ERASED_VALUE }));
+      if (JSON.stringify(filled) === JSON.stringify(ev.filledFields) && JSON.stringify(absorbed) === JSON.stringify(ev.absorbedIdentifiers)
+        && JSON.stringify(held) === JSON.stringify(ev.survivorHeldIdentifiers)) return;
+      await mergeEvents.put({ ...ev, filledFields: filled, absorbedIdentifiers: absorbed, ...(held ? { survivorHeldIdentifiers: held } : {}) });
+      touched += 1;
+    }, ev.mergeEventId);
   }
 
   // 2. crm:booking — invitee name/email/note captured from a PUBLIC,
@@ -270,16 +596,18 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
   //    contactId at all, which is exactly the case a contactId-only match would
   //    miss). The slot, status and timings survive: they are the org's calendar.
   for (const b of await bookings.listForTenantIndexed(tenantId)) {
-    if (b.tenantId !== tenantId) continue;
-    const byId = !!b.contactId && chainIds.has(b.contactId);
-    const byAddress = !!b.inviteeEmail && values.has(normalizeIdentifierValue('email', b.inviteeEmail));
-    if (!byId && !byAddress) continue;
-    if (b.inviteeName === ERASED_VALUE && b.inviteeEmail === ERASED_VALUE && b.inviteeNote === undefined && b.cancelReason === undefined) continue;
-    const next: Booking = { ...b, inviteeName: ERASED_VALUE, inviteeEmail: ERASED_VALUE, updatedAt: new Date().toISOString() };
-    delete next.inviteeNote;
-    delete next.cancelReason; // ADR 0837 D4
-    await bookings.put(next);
-    touched += 1;
+    await guard.row(async () => {
+      if (b.tenantId !== tenantId) return;
+      const byId = !!b.contactId && chainIds.has(b.contactId);
+      const byAddress = !!b.inviteeEmail && values.has(normalizeIdentifierValue('email', b.inviteeEmail));
+      if (!byId && !byAddress) return;
+      if (b.inviteeName === ERASED_VALUE && b.inviteeEmail === ERASED_VALUE && b.inviteeNote === undefined && b.cancelReason === undefined) return;
+      const next: Booking = { ...b, inviteeName: ERASED_VALUE, inviteeEmail: ERASED_VALUE, updatedAt: new Date().toISOString() };
+      delete next.inviteeNote;
+      delete next.cancelReason; // ADR 0837 D4
+      await bookings.put(next);
+      touched += 1;
+    }, b.bookingId);
   }
 
   // 3. crm:sign-request + crm:signature-record — `signers[].email`/`.name` and the
@@ -289,29 +617,31 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
   //    because that is the org's legal record of its own transaction and holds no
   //    plaintext PII.
   for (const r of await signRequests.listForTenantIndexed(tenantId)) {
-    if (r.tenantId !== tenantId) continue;
-    const hit = (r.signers ?? []).some((s) => !!s.email && values.has(normalizeIdentifierValue('email', s.email)));
-    if (!hit) continue;
-    const signers = r.signers.map((s) => {
-      if (!s.email || !values.has(normalizeIdentifierValue('email', s.email))) return s;
-      const next = { ...s, email: ERASED_VALUE, name: ERASED_VALUE };
-      return next;
-    });
-    const requestedBy = r.requestedBy?.email && values.has(normalizeIdentifierValue('email', r.requestedBy.email))
-      ? { name: ERASED_VALUE, email: ERASED_VALUE }
-      : r.requestedBy;
-    await signRequests.put({ ...r, signers, ...(requestedBy ? { requestedBy } : {}), updatedAt: new Date().toISOString() });
-    touched += 1;
-
-    const erasedSignerIds = new Set(r.signers.filter((s) => !!s.email && values.has(normalizeIdentifierValue('email', s.email))).map((s) => s.signerId));
-    for (const rec of await signatureRecords.listForTenantIndexed(tenantId)) {
-      if (rec.tenantId !== tenantId || rec.signRequestId !== r.signRequestId) continue;
-      if (!erasedSignerIds.has(rec.signerId) || rec.typedName === undefined) continue;
-      const next: SignatureRecord = { ...rec };
-      delete next.typedName;
-      await signatureRecords.put(next);
+    await guard.row(async () => {
+      if (r.tenantId !== tenantId) return;
+      const hit = (r.signers ?? []).some((s) => !!s.email && values.has(normalizeIdentifierValue('email', s.email)));
+      if (!hit) return;
+      const signers = r.signers.map((s) => {
+        if (!s.email || !values.has(normalizeIdentifierValue('email', s.email))) return s;
+        const next = { ...s, email: ERASED_VALUE, name: ERASED_VALUE };
+        return next;
+      });
+      const requestedBy = r.requestedBy?.email && values.has(normalizeIdentifierValue('email', r.requestedBy.email))
+        ? { name: ERASED_VALUE, email: ERASED_VALUE }
+        : r.requestedBy;
+      await signRequests.put({ ...r, signers, ...(requestedBy ? { requestedBy } : {}), updatedAt: new Date().toISOString() });
       touched += 1;
-    }
+
+      const erasedSignerIds = new Set(r.signers.filter((s) => !!s.email && values.has(normalizeIdentifierValue('email', s.email))).map((s) => s.signerId));
+      for (const rec of await signatureRecords.listForTenantIndexed(tenantId)) {
+        if (rec.tenantId !== tenantId || rec.signRequestId !== r.signRequestId) continue;
+        if (!erasedSignerIds.has(rec.signerId) || rec.typedName === undefined) continue;
+        const next: SignatureRecord = { ...rec };
+        delete next.typedName;
+        await signatureRecords.put(next);
+        touched += 1;
+      }
+    }, r.signRequestId);
   }
 
   // 4. crm:suppression — the address is RETAINED on purpose (see the docblock: it
@@ -329,12 +659,14 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
   //    keyspace, keyed by an org this leg does not know, so they are read by that prefix
   //    (tenant-bounded, the DSAR path only) and matched on their own normalized address.
   for (const row of await listScopedSuppressions(tenantId)) {
-    if (!values.has(row.address ?? row.email)) continue;
-    if (row.actor === ERASED_VALUE && row.note === undefined) continue;
-    const next: SuppressionEntry = { ...row, actor: ERASED_VALUE };
-    delete next.note;
-    await suppressions.put(next);
-    touched += 1;
+    await guard.row(async () => {
+      if (!values.has(row.address ?? row.email)) return;
+      if (row.actor === ERASED_VALUE && row.note === undefined) return;
+      const next: SuppressionEntry = { ...row, actor: ERASED_VALUE };
+      delete next.note;
+      await suppressions.put(next);
+      touched += 1;
+    }, undefined);
   }
 
   // 5. crm:gmailsync — per-APP-USER mailbox sync state (cursor + the bound
@@ -369,6 +701,12 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
     touched += await redactCompaniesNamedAfter(tenantId, companyIds, names, ERASED_VALUE);
   }
 
+  // ADR 1237 P5 — from here on every leg removes something a RETRY needs to find
+  // the subject again: the contact row (its addresses and phone feed `values` and
+  // `resolveCrmSubjectKeys`), then the key claims and the identifier index. The legs
+  // above go on past a failed row; these run only once nothing above failed.
+  guard.done();
+
   // 6. The contact row itself — anonymized, never deleted (see the docblock). It
   //    runs LATE, after every address-keyed leg above, because it is one of the two
   //    sources `values` is derived from (fold-in B2).
@@ -385,9 +723,11 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
   //    pre-merge `updatedAt` (D4a), and an anonymized tombstone holds nothing a
   //    longer window could retain. Idempotent: an already-erased one is skipped.
   for (const t of tombstones) {
-    if (t.name === ERASED_VALUE) continue;
-    await contacts.put(anonymizedContact(t));
-    touched += 1;
+    await guard.row(async () => {
+      if (t.name === ERASED_VALUE) return;
+      await contacts.put(anonymizedContact(t));
+      touched += 1;
+    }, t.contactId);
   }
 
   // 6b. crm:contactkeyclaim — the ADR 0627 D6 primary-email claim, whose KEY
@@ -399,15 +739,17 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
   //     claim — a different person's record). A live holder outside the chain
   //     keeps its claim; the address itself is not this subject's anymore.
   for (const row of await keyClaims.listForTenantIndexed(tenantId)) {
-    if (row.tenantId !== tenantId) continue;
-    const addr = row.claimId.split('::').slice(2).join('::');
-    if (!chainIds.has(row.contactId)) {
-      if (!values.has(addr)) continue;
-      const holder = await contacts.get(row.contactId);
-      if (holder && holder.tenantId === tenantId && !holder.mergedInto) continue; // Z's — not ours to strip
-    }
-    await keyClaims.delete(row.claimId);
-    touched += 1;
+    await guard.row(async () => {
+      if (row.tenantId !== tenantId) return;
+      const addr = row.claimId.split('::').slice(2).join('::');
+      if (!chainIds.has(row.contactId)) {
+        if (!values.has(addr)) return;
+        const holder = await contacts.get(row.contactId);
+        if (holder && holder.tenantId === tenantId && !holder.mergedInto) return; // Z's — not ours to strip
+      }
+      await keyClaims.delete(row.claimId);
+      touched += 1;
+    }, row.claimId);
   }
 
   // 6c. crm:sender-health-seen (CHAN-F19) — the bounce/complaint dedup rows, whose KEY
@@ -427,21 +769,34 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
   //    to turn an email-shaped DSAR key back into this contactId. Delete them early
   //    and a partial failure leaves a retry that cannot even find the contact, let
   //    alone the addresses.
-  for (const row of identRows) {
-    await idents.delete(row.key);
-    touched += 1;
+  //
+  //    ADR 1237 P5 — the row guard lets the legs above go on past a failed row, so
+  //    "dead last" alone no longer means "only after everything else worked". If any
+  //    row above failed, stop here: the index stays, the eraser fails, and the retry
+  //    can still resolve the contact by address.
+  guard.done();
+  //    Listed again, now the contact is anonymized: `completeContactIndex` may have
+  //    written an entry since `identRows` was read. It re-reads the contact after its
+  //    write, so one of the two always removes the entry.
+  for (const row of await idents.listForTenantIndexed(tenantId)) {
+    if (row.tenantId !== tenantId || !chainIds.has(row.contactId)) continue;
+    await guard.row(async () => {
+      await idents.delete(row.key);
+      touched += 1;
+    }, row.key);
   }
 
   // Logged because a silent erasure is indistinguishable from one that never ran —
   // which is exactly how this package's absence went unnoticed.
   log.info('crm_subject_erased', { tenantId, rows: touched, matchedContact: isOurs });
+  guard.done();
 }
 
 /**
  * ADR 0381 subject-key resolver. Given an email/phone-shaped key, return the CRM
- * contactId it resolves to — through `cdp:contact-ident`, which is authoritative
- * and store-backed. MUST NOT be a heuristic match (that is what prevents
- * over-erasure), and it is not: an unindexed value resolves to nothing.
+ * contactId it resolves to (`contactIdsByAddress`: the `cdp:contact-ident` index, then
+ * for an email the contact rows). MUST NOT be a heuristic match (that is what prevents
+ * over-erasure), and it is not: a value no contact holds resolves to nothing.
  *
  * This is what replaces the "distinct DSAR-by-email path (its own route/ADR)" the
  * old opt-out promised and never built. A route would have been a second erasure
@@ -451,16 +806,39 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
 export async function resolveCrmSubjectKeys(tenantId: string, subjectKey: string): Promise<readonly string[]> {
   if (!tenantId || !subjectKey) return [];
   const out: string[] = [];
-  const type = subjectKey.includes('@') ? 'email' : subjectKey.startsWith('+') ? 'phone' : null;
-  let contactId: string | null = null;
+  const type = addressKeyType(subjectKey);
+  let contactIds: string[] = [];
   if (type) {
-    contactId = await resolveContactIdByIdentifier(tenantId, type, subjectKey);
-    if (contactId) out.push(contactId);
+    if (currentErasureRequest()) {
+      // ADR 1245 D2 — under an erasure, an address that reached its contact only
+      // through a merge is unmerged HERE, before any eraser runs, so every eraser is
+      // handed the restored contact (with its refs back) instead of the survivor.
+      // Resolvers run in registration order and CRM's runs first, so no adopter's
+      // resolver sees the merged state. A refused unmerge throws: the seam counts a
+      // resolver failure and the survivor is never among the keys.
+      // D5 — never for a key CRM itself derived from a contact it already resolved.
+      if (isRequestedKey(subjectKey)) await unmergeAddressForErasure(tenantId, subjectKey);
+    } else {
+      // ADR 1245 D4 — read only (the access export): the address's real owner, never
+      // the survivor it was merged into. D5 — never for a key CRM itself derived.
+      const found = isRequestedKey(subjectKey) ? await mergedAddressOwner(tenantId, type, subjectKey) : null;
+      if (found) {
+        out.push(found.owner);
+        for (const t of await tombstonesMergedInto(tenantId, found.owner)) out.push(t.contactId);
+        // Eighth block — every contact on the owner's chain is asked for by its own
+        // contact id too, so each carries the same shared set.
+        for (const id of out) recordSharedForOwner(id, found.shared);
+        markCrmDerived(out);
+        return out;
+      }
+    }
+    contactIds = await contactIdsByAddress(tenantId, type, subjectKey);
+    out.push(...contactIds);
   } else {
     // A contact-id key: expand it only when it IS a live contact of this tenant (a
     // userId, session key or any other shape matches nothing and adds nothing).
     const row = await contacts.get(subjectKey);
-    if (row && row.tenantId === tenantId && !row.mergedInto) contactId = subjectKey;
+    if (row && row.tenantId === tenantId && !row.mergedInto) contactIds.push(subjectKey);
   }
   // ADR 1024 D5.2 (`CDP2WF-7`) — and every contact merged INTO it. A merge re-points
   // the source's identifiers at the survivor, so a DSAR by email lands on the survivor
@@ -469,7 +847,7 @@ export async function resolveCrmSubjectKeys(tenantId: string, subjectKey: string
   // on it all survived an erasure that reported clean (prod: 2 real merges,
   // 2026-11-02). Returned here, the seam's hop 2 then expands each of them too.
   // The walk is CRM's own (`tombstonesMergedInto`, unmerge- and re-merge-aware).
-  if (contactId) for (const t of await tombstonesMergedInto(tenantId, contactId)) out.push(t.contactId);
+  for (const contactId of contactIds) for (const t of await tombstonesMergedInto(tenantId, contactId)) out.push(t.contactId);
   // Census wave E (user decision 2026-11-26) — and the contact's own phone numbers, so a
   // DSAR filed by email or contact id reaches the stores keyed by number (WhatsApp's
   // conversation and dispatch rows; before this only a phone-number DSAR reached them).
@@ -479,7 +857,10 @@ export async function resolveCrmSubjectKeys(tenantId: string, subjectKey: string
   // is the authority a phone-keyed DSAR already uses. A shared number indexed to someone
   // else is not reached (stated limit, ADR 0464 §9). Only E.164 values: they start with
   // `+`, which analytics' session-key grammar (ADR 0857 D1) refuses.
-  if (contactId) for (const phone of await contactPhoneKeys(tenantId, contactId)) if (phone !== subjectKey) out.push(phone);
+  for (const contactId of contactIds) for (const phone of await contactPhoneKeys(tenantId, contactId)) if (phone !== subjectKey) out.push(phone);
+  // ADR 1245 D5 — everything returned here was derived by CRM from a contact it has
+  // already resolved; hop 2 must not treat it as a newly named address.
+  markCrmDerived(out);
   return out;
 }
 
@@ -492,24 +873,60 @@ export async function resolveCrmSubjectKeys(tenantId: string, subjectKey: string
  */
 export async function exportCrmSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
   if (!tenantId || !subjectKey) return {};
-  const keyType = subjectKey.includes('@') ? 'email' : subjectKey.startsWith('+') ? 'phone' : null;
-  const resolvedId = keyType ? await resolveContactIdByIdentifier(tenantId, keyType, subjectKey) : null;
-  if (keyType && !resolvedId) return {};
-  const contactId = resolvedId ? ((await resolveContactSurvivor(tenantId, resolvedId))?.contactId ?? resolvedId) : subjectKey;
+  // ADR 1227 P2 (found by the PRV-5 harness) — the USER-ID lane. The eraser deletes
+  // the subject's Gmail syncs by `userId === subjectKey` (leg 5 of `eraseCrmSubject`)
+  // whether or not a contact resolves, so the export reads them the same way, before
+  // the contact lookup below can return early. It used to return `{}` for a user-id
+  // key, so a person could have their mailbox syncs deleted but never see them.
+  const gmailSyncs = (await listGmailSyncs(tenantId, { userId: subjectKey })).filter((s) => s.tenantId === tenantId);
+  const userLane: SubjectExportSections = gmailSyncs.length ? { gmailSyncs } : {};
+  const keyType = addressKeyType(subjectKey);
+  const resolvedId = keyType ? (await contactIdsByAddress(tenantId, keyType, subjectKey))[0] ?? null : null;
+  if (keyType && !resolvedId) return userLane;
+  // ADR 1245 D4 — an address that reached its contact only through a merge exports
+  // the contact it was merged FROM (still a tombstone: an export never unmerges),
+  // never the survivor's record. Its identifier row points at the survivor and is
+  // the survivor's index entry, so it is not part of this person's export.
+  const found = keyType && isRequestedKey(subjectKey) ? await mergedAddressOwner(tenantId, keyType, subjectKey) : null;
+  const owner = found?.owner ?? null;
+  const contactId = owner ?? (resolvedId ? ((await resolveContactSurvivor(tenantId, resolvedId))?.contactId ?? resolvedId) : subjectKey);
   const contact = await contacts.get(contactId);
-  if (!contact || contact.tenantId !== tenantId) return {};
+  if (!contact || contact.tenantId !== tenantId) return userLane;
   const tombstones = await tombstonesMergedInto(tenantId, contactId);
   const chainIds = new Set<string>([contactId, ...tombstones.map((t) => t.contactId)]);
   const identRows = (await idents.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId && chainIds.has(r.contactId));
   const values = reachableValues(contact);
   for (const t of tombstones) for (const v of reachableValues(t)) values.add(v);
   for (const r of identRows) if (r.value?.trim()) values.add(normalizeIdentifierValue(r.type, r.value));
+  if (found) {
+    // ADR 1245 D4/D5 — the owner is still a tombstone (an export never unmerges), so
+    // the index points ALL its identifiers at the survivor; the index cannot say what
+    // is its own. The merge events can: leave out what the survivors held too, and
+    // keep the requested address itself.
+    for (const v of found.shared) values.delete(v);
+    values.add(normalizeIdentifierValue(keyType!, subjectKey));
+    // Eighth block — for the owner AND every contact merged into it.
+    for (const id of chainIds) recordSharedForOwner(id, found.shared);
+  } else {
+    // ADR 1245 D5 — the eraser's rule for a merge already reversed.
+    await leaveOutSurvivorHeld(tenantId, chainIds, values, contact.email, keyType ? normalizeIdentifierValue(keyType, subjectKey) : undefined);
+    // Seventh and eighth blocks — a still-merged owner, or a contact merged into it,
+    // asked for by its contact id in the same export: leave out what the survivors
+    // held too (recorded by the walk for every contact on the owner's chain).
+    for (const id of chainIds) for (const v of sharedForOwner(id) ?? []) values.delete(v);
+  }
   const byEmail = (e: string | undefined): boolean => !!e && values.has(normalizeIdentifierValue('email', e));
   const bookingRows = (await bookings.listForTenantIndexed(tenantId))
     .filter((b) => b.tenantId === tenantId && ((!!b.contactId && chainIds.has(b.contactId)) || byEmail(b.inviteeEmail)));
   const signRows = (await signRequests.listForTenantIndexed(tenantId))
     .filter((r) => (r.signers ?? []).some((s) => byEmail(s.email)) || byEmail(r.requestedBy?.email))
     .map((r) => ({ ...r, signers: (r.signers ?? []).filter((s) => byEmail(s.email)) })); // only this person's signer entries
+  // ADR 1227 P2 (found by the PRV-5 harness) — the signature events of this person's
+  // signer entries: the typed name the eraser strips (`typedName`) and the signing
+  // metadata (when, hashed IP/UA, the content hash signed, the notice they accepted).
+  const signerKeys = new Set(signRows.flatMap((r) => r.signers.map((s) => `${r.signRequestId}:${s.signerId}`)));
+  const signatureRows = (await signatureRecords.listForTenantIndexed(tenantId))
+    .filter((rec) => rec.tenantId === tenantId && signerKeys.has(`${rec.signRequestId}:${rec.signerId}`));
   const suppressionRows: SuppressionEntry[] = [];
   for (const v of values) { const row = await suppressions.get(`${tenantId}::${v}`); if (row) suppressionRows.push(row); }
   for (const row of await listScopedSuppressions(tenantId)) if (values.has(row.address ?? row.email)) suppressionRows.push(row);
@@ -519,7 +936,9 @@ export async function exportCrmSubject(tenantId: string, subjectKey: string): Pr
     ...(identRows.length ? { identifiers: identRows } : {}),
     ...(bookingRows.length ? { bookings: bookingRows } : {}),
     ...(signRows.length ? { signatureRequests: signRows } : {}),
+    ...(signatureRows.length ? { signatureRecords: signatureRows } : {}),
     ...(suppressionRows.length ? { suppressions: suppressionRows } : {}),
+    ...userLane,
   };
 }
 
@@ -540,38 +959,43 @@ async function contactPhoneKeys(tenantId: string, contactId: string): Promise<st
  *  there). Matched against every form of the subject key; the task is kept. */
 export async function eraseCrmTaskAssignees(tenantId: string, subjectKey: string): Promise<void> {
   if (!tenantId || !subjectKey) return; // fail-closed — never a tenant-wide sweep
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseCrmTaskAssignees');
   const { forms } = subjectKeyForms(subjectKey);
-  await clearTaskAssignee(tenantId, (a) => forms.has(a), false);
+  await guard.row(() => clearTaskAssignee(tenantId, (a) => forms.has(a), false), 'clearTaskAssignee');
   // RI-3 (Data A+ assessment) — the member who created a task, and the member
   // who performed a merge, are named in those rows too. The rows stay (the org's
   // records); the person's id is redacted.
-  await scrubTaskCreator(tenantId, (c) => forms.has(c), ERASED_VALUE);
+  await guard.row(() => scrubTaskCreator(tenantId, (c) => forms.has(c), ERASED_VALUE), 'scrubTaskCreator');
   // RI-2 — the acting member named in company merges, deal stage history,
   // segments, sender resumes and SMS sender bindings. Company merges, stage
   // history, sender resumes and SMS bindings take `ERASED_USER_REF`, the member
   // marker census wave E (ADR 0464 §9, user decision 2026-11-26) chose for the same
   // four fields below; the wave E calls then find nothing left to rewrite.
   const isThem = (id: string): boolean => forms.has(id);
-  await scrubCompanyMergeActor(tenantId, isThem, ERASED_USER_REF);
-  await scrubStageHistoryActor(tenantId, isThem, ERASED_USER_REF);
-  await scrubSegmentCreator(tenantId, isThem, ERASED_VALUE);
-  await scrubSenderStateResumer(tenantId, isThem, ERASED_USER_REF);
-  await scrubSmsSenderBinder(tenantId, isThem, ERASED_USER_REF);
+  await guard.row(() => scrubCompanyMergeActor(tenantId, isThem, ERASED_USER_REF), 'scrubCompanyMergeActor');
+  await guard.row(() => scrubStageHistoryActor(tenantId, isThem, ERASED_USER_REF), 'scrubStageHistoryActor');
+  await guard.row(() => scrubSegmentCreator(tenantId, isThem, ERASED_VALUE), 'scrubSegmentCreator');
+  await guard.row(() => scrubSenderStateResumer(tenantId, isThem, ERASED_USER_REF), 'scrubSenderStateResumer');
+  await guard.row(() => scrubSmsSenderBinder(tenantId, isThem, ERASED_USER_REF), 'scrubSmsSenderBinder');
   for (const ev of await mergeEvents.listForTenantIndexed(tenantId)) {
-    if (ev.actor !== undefined && forms.has(ev.actor)) await mergeEvents.put({ ...ev, actor: ERASED_VALUE });
+    await guard.row(async () => {
+      if (ev.actor !== undefined && forms.has(ev.actor)) await mergeEvents.put({ ...ev, actor: ERASED_VALUE });
+    }, ev.mergeEventId);
   }
-  await eraseModelAttribution(tenantId, subjectKey);
-  await eraseLeadAttribution(tenantId, subjectKey);
-  await eraseRoutingPolicySubjects(tenantId, subjectKey);
-  await eraseSlaSettingsSubjects(tenantId, subjectKey);
-  await eraseLeadRoutingOwnerSubject(tenantId, subjectKey); // CHAN-F19 #7 — the owner's capacity pools
-  await eraseBookingLinkSubject(tenantId, forms); // CHAN-F19 follow-up B — their booking links
+  await guard.row(() => eraseModelAttribution(tenantId, subjectKey), 'eraseModelAttribution');
+  await guard.row(() => eraseLeadAttribution(tenantId, subjectKey), 'eraseLeadAttribution');
+  await guard.row(() => eraseRoutingPolicySubjects(tenantId, subjectKey), 'eraseRoutingPolicySubjects');
+  await guard.row(() => eraseSlaSettingsSubjects(tenantId, subjectKey), 'eraseSlaSettingsSubjects');
+  await guard.row(() => eraseLeadRoutingOwnerSubject(tenantId, subjectKey), 'eraseLeadRoutingOwnerSubject'); // CHAN-F19 #7 — the owner's capacity pools
+  await guard.row(() => eraseBookingLinkSubject(tenantId, forms), 'eraseBookingLinkSubject'); // CHAN-F19 follow-up B — their booking links
   // Census wave E (ADR 0464 §9, user decision 2026-11-26): four workspace records that name
   // the member who acted. The id becomes the erased marker; each row is kept.
-  await eraseCompanyMergeEventActors(tenantId, forms);
-  await eraseSenderStateResumers(tenantId, forms);
-  await eraseSmsSenderBinders(tenantId, forms);
-  await eraseStageHistoryActors(tenantId, forms);
+  await guard.row(() => eraseCompanyMergeEventActors(tenantId, forms), 'eraseCompanyMergeEventActors');
+  await guard.row(() => eraseSenderStateResumers(tenantId, forms), 'eraseSenderStateResumers');
+  await guard.row(() => eraseSmsSenderBinders(tenantId, forms), 'eraseSmsSenderBinders');
+  await guard.row(() => eraseStageHistoryActors(tenantId, forms), 'eraseStageHistoryActors');
+  guard.done();
 }
 
 /**
@@ -659,7 +1083,7 @@ export function registerCrmErasure(): void {
   // owner, so it can carry their name). `eraseBookingLinkSubject` handles both stores.
   declarePiiFields('crm:booking-link', ['ownerUserId', 'createdBy'], { maskGloballyByFieldName: false });
   declarePiiFields('crm:booking-link-slug', ['slug'], { maskGloballyByFieldName: false });
-  declarePiiFields('crm:merge-event', ['filledFields', 'absorbedIdentifiers']);
+  declarePiiFields('crm:merge-event', ['filledFields', 'absorbedIdentifiers', 'survivorHeldIdentifiers']);
   declarePiiFields('cdp:contact-ident', ['value']);
   declarePiiFields('crm:lead-model', ['createdBy']);
   declarePiiFields('crm:lead-model-active', ['activatedBy']);

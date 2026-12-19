@@ -37,4 +37,12 @@ export const messages = {
   costUnpriced: "—",
   costUnpricedHint: "No rate on file for this model, so its cost is unknown — not zero.",
   costIncomplete: "{{count}} model(s) have no rate on file, so their cost is unknown and the totals here are incomplete.",
+  // Core-shrink W2 (w2b1) — the AI spend and Cost by model dashboard tile bodies,
+  // moved here from the `dashboard` catalog with the tiles (their labels stay there).
+  tileError: 'This tile could not load.',
+  aiSpendEmpty: 'No AI usage recorded yet.',
+  aiSpendCost: 'Cost',
+  aiSpendCalls: 'Calls',
+  aiSpendTopModel: 'Top model',
+  costByModelEmpty: 'No AI cost recorded yet.',
 } as const;

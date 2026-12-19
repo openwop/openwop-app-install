@@ -1,6 +1,25 @@
 # ADR 1128 — Film narration, voice verification and clip reuse
 
-Status: Proposed (2026-11-15). Planning only. Part of ADR 1126.
+Status: Accepted (revised 2026-12-19, rebased on ADR 1240)
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** accept, rebased on ADR 1240: audio is decoded in the browser, and ADR 1240 P2 lands with this ADR. The `FilmSpec` audio field is defined here. This is part of the ADR 1126 film program: its phases are accepted as written, browser-first (ADR 1240), with an `/architect` pass and then `/feature-refinement` before the film builds. "Amazing UX" is a hard requirement.
+>
+> Prior Status line, kept for the record: Proposed (2026-11-15). Planning only. Part of ADR 1126.
+Status: Accepted (2026-12-19, the user: rebased on ADR 1240; refined by ADR 1255). Proposed 2026-11-15. Planning only. Part of ADR 1126.
+
+> **DECISION NOTE 2026-12-19 (ADR 1255).** Accepted, rebased on ADR 1240: browser decode, with
+> 1240 P2 (the editor stores the analysis with a track) landing in this ADR's first wave.
+> - **The FilmSpec `audio` field belongs to this ADR.** It is optional and closed, and films
+>   without it stay byte-identical. The analysis is a sidecar keyed by the audio asset's sha256,
+>   not inline.
+> - **Narration stays headless-pure.** Film TTS asks `dispatchSpeech` for WAV
+>   (`audioFormat:'wav'`; a provider that cannot is `speech_format_unsupported`). Recorded takes
+>   are canonicalised to WAV in the browser at record time. Duration, verification,
+>   canonicalisation and analysis then run on ADR 1240 D3's pure decoder, with no ffmpeg and no
+>   job.
+> - **The mix is one pure mixer** (ADR 1255 D4), so D4's two-backend parity test is dropped.
+>
+> Phases: N0 → W2∥, N1–N4 → W3, N5 → W4.
 
 ## Context
 
@@ -84,6 +103,10 @@ Each module produces a new clip with lineage to its source. Nothing is applied w
 person's choice in the Film tab.
 
 ### D4 — Mix and sound effects
+
+> **CORRECTION 2026-12-19 (ADR 1255 D4):** the mix renders with one pure TS mixer
+> (`contracts/filmMix.ts`), not with ffmpeg and `OfflineAudioContext` separately. The LUFS check
+> becomes a unit test of that mixer.
 
 A mix layer combines the narration clips at their beat offsets, optional music (a Media asset the
 workspace owns, with its usage recorded) and up to three synthesized cue sounds. DeckTalk's

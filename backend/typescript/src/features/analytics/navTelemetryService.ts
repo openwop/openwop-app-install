@@ -28,6 +28,7 @@
  * Pinned by `test/nav-telemetry-teardown-mechanism.test.ts`.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { createLogger } from '../../observability/logger.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 
@@ -103,7 +104,12 @@ registerRetentionPurger({
   },
 });
 
-export type RecordNavResult = 'recorded' | 'invalid' | 'capped';
+const log = createLogger('feature.analytics.nav');
+
+/** ADR 0695 sweep — the bound `usageRollup.ts` / `workflowBudgets.ts` use. */
+const CAS_ATTEMPTS = 8;
+
+export type RecordNavResult = 'recorded' | 'invalid' | 'capped' | 'contended';
 
 /** Validate + aggregate one navigation. Invalid input is DROPPED, never stored. */
 export async function recordNav(tenantId: string, route: unknown, source: unknown, now = new Date()): Promise<RecordNavResult> {
@@ -111,15 +117,25 @@ export async function recordNav(tenantId: string, route: unknown, source: unknow
   if (typeof route !== 'string' || !ROUTE_PATTERN.test(route)) return 'invalid';
   const week = isoWeek(now);
   const key = `${tenantId}::${week}::${source}::${route}`;
-  const existing = await counts.get(key);
-  if (!existing) {
-    const weekRows = await counts.listByPrefix(`${tenantId}::${week}::`);
-    if (weekRows.length >= DISTINCT_ROWS_CAP) return 'capped';
-    await counts.put({ tenantId, week, source: source as NavSource, route, count: 1 });
-    return 'recorded';
+  // ADR 0695 sweep (2026-12-19) — this was a plain get-then-put, the exact shape
+  // that lost 49 of 50 increments in the usage rollup: concurrent beacons for one
+  // route all read N and all wrote N+1. A bounded CAS loop that re-reads and
+  // rebuilds each attempt (`compareAndSwap` compares the whole row, so a stale
+  // row never wins). Exhaustion is reported as `contended`, never as `recorded`.
+  for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await new Promise((res) => setTimeout(res, Math.random() * 25));
+    const existing = (await counts.get(key)) ?? null;
+    if (!existing) {
+      const weekRows = await counts.listByPrefix(`${tenantId}::${week}::`);
+      if (weekRows.length >= DISTINCT_ROWS_CAP) return 'capped';
+    }
+    const next: NavCountRow = existing
+      ? { ...existing, count: existing.count + 1 }
+      : { tenantId, week, source: source as NavSource, route, count: 1 };
+    if (await counts.compareAndSwap(existing, next)) return 'recorded';
   }
-  await counts.put({ ...existing, count: existing.count + 1 });
-  return 'recorded';
+  log.warn('nav_count_contention', { key, attempts: CAS_ATTEMPTS });
+  return 'contended';
 }
 
 export interface NavReportRow { route: string; source: NavSource; count: number }

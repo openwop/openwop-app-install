@@ -21,7 +21,7 @@
  */
 import { resolveSecret } from '../../byok/secretResolver.js';
 import { STRIPE_KEY_REF } from '../billing/billingService.js';
-import type { StorefrontCharge } from '../billing/stripeApi.js';
+import type { StorefrontCharge } from '../../host/stripe/stripeApi.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { isListedSuperadminTenant } from '../../host/superadmin.js';
 import { isNonRootWorkspaceOrg } from '../../host/accessControlService.js';

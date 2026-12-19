@@ -16,6 +16,8 @@
 const CONTROL = /[\u0000-\u001f\u007f]/;
 /** One bare address: no display name, no list, no comment, no quoting. */
 const BARE_ADDRESS = /^[^\s@<>,;:"()[\]\\]+@[^\s@<>,;:"()[\]\\]+\.[^\s@<>,;:"()[\]\\]+$/;
+/** Is `s` exactly one bare address? */
+export const isBareAddress = (s: string): boolean => s.length <= 254 && !CONTROL.test(s) && BARE_ADDRESS.test(s);
 
 export const FROM_NAME_MAX = 100;
 
@@ -29,7 +31,7 @@ export function emailHeaderFieldProblem(fields: { fromName?: string | undefined;
   }
   if (fields.replyTo !== undefined) {
     const r = fields.replyTo;
-    if (CONTROL.test(r) || r.length > 254 || !BARE_ADDRESS.test(r)) return 'reply_to_invalid';
+    if (!isBareAddress(r)) return 'reply_to_invalid';
   }
   return null;
 }

@@ -1,6 +1,11 @@
 # ADR 0559 — Funnel resume links (cross-device visitor continuation)
 
-Status: Proposed
+Status: Accepted (decided 2026-12-19); build opt-in funnel resume links
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** accept and build funnel resume links, opt-in per funnel. Settle the privacy question in this ADR before code: a resume link carries the step position only, and no personal data is stored with or shown on resume.
+>
+> Prior Status line, kept for the record: Proposed
+
 Date: 2026-08-13
 Origin: UX_UPGRADE-funnels round 3 (/feature-refinement) over the R2 market
 note: "a persistent link is a differentiator (top unshipped GHL request)".

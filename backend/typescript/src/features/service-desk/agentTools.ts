@@ -144,7 +144,7 @@ export function registerServiceDeskAgentTools(): void {
           : typedError('not_found', 'ticket not found');
       }
       const ticket = loaded.ticket;
-      const { enqueueActionWithApproval } = await import('../assistant/actionApproval.js');
+      const { enqueueActionWithApproval } = await import('../../host/actionQueue/approval.js');
       const action = await enqueueActionWithApproval(scope.tenantId, {
         kind: 'servicedesk.reply',
         // `replyChannel` is on the CARD (ADR 0878, grade-ux SD2UX-2): the approver must

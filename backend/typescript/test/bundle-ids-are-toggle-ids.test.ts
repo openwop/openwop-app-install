@@ -19,6 +19,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { listToggleDefaults, registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { BACKEND_FEATURES } from '../src/features/index.js';
+import { isSellableBundleFeature } from '../src/host/featureBundles.js';
 
 const BUNDLES = join(import.meta.dirname, '../../../distributions/bundles.json');
 const SRC = join(import.meta.dirname, '../src');
@@ -44,12 +45,22 @@ describe('ADR 0820 — bundle ids are toggle ids', () => {
     for (const t of f.extraToggleDefaults ?? []) registerToggleDefault(t);
   }
   const registered = new Set([...listToggleDefaults().map((t) => t.id), ...imperativeToggleIds()]);
-  const catalog = JSON.parse(readFileSync(BUNDLES, 'utf8')) as { bundles: Record<string, { features: string[] }> };
-  const bundled = Object.entries(catalog.bundles).flatMap(([b, d]) => d.features.map((f) => [b, f] as const));
+  const catalog = JSON.parse(readFileSync(BUNDLES, 'utf8')) as { bundles: Record<string, { features: string[]; sellable?: unknown }> };
+  // ADR 1241 U7: a `sellable: false` grouping is build scope only, never priced or
+  // paywalled, so the paywall's toggle-id rule does not bind it. `monetization`
+  // (W2d2) holds `portability`, which is deliberately toggle-less (it serves the
+  // RFC 0098 export/import seam, which a per-tenant switch must not hide).
+  const bundled = Object.entries(catalog.bundles).filter(([, d]) => d.sellable !== false).flatMap(([b, d]) => d.features.map((f) => [b, f] as const));
+  const unsellable = Object.entries(catalog.bundles).filter(([, d]) => d.sellable === false);
 
   it('non-vacuity: the registry and the catalog are both populated', () => {
     expect(registered.size).toBeGreaterThan(50);
     expect(bundled.length).toBeGreaterThan(10);
+  });
+
+  it('a non-sellable grouping is never paywalled, so it is out of scope here', () => {
+    expect(unsellable.map(([b]) => b), 'non-vacuity: the U7 groupings exist').toContain('monetization');
+    for (const [b, d] of unsellable) for (const f of d.features) expect(isSellableBundleFeature(f), `'${f}' (non-sellable '${b}') is paywalled`).toBe(false);
   });
 
   it('every bundle feature names a registered toggle default (else it can never be paywalled)', () => {

@@ -295,6 +295,10 @@ export interface ToolbarExtrasProps {
    *  clicking its tab does. `false` when no frame has that id. The supported way
    *  for a type to open a remembered or linked frame; never click `cv-tab-<id>`. */
   selectFrame?: (frameId: string) => boolean;
+  /** Whether the caller may WRITE this canvas (the editor's own answer, from the
+   *  canvas read's `access`). A slot hides its write controls when false; the
+   *  server still refuses. Absent = unknown, treat as read-only. */
+  writeAccess?: boolean;
 }
 
 /** ADR 1196 D1 — props of the type's left-rail section: the same editor context

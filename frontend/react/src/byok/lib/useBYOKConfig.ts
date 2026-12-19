@@ -37,9 +37,10 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ProviderId } from './providers.js';
+import { findProvider, PROVIDERS, type ProviderId } from './providers.js';
 import { listStoredRefs, getActiveConfig, putActiveConfig, clearActiveConfig } from './byokClient.js';
 import { useStorageSubject } from '../../platform/useStorageSubject.js';
+import { refNamedProvider } from './credentialRef.js';
 
 export interface BYOKActiveConfig {
   provider: ProviderId;
@@ -62,7 +63,12 @@ export type BYOKStatus =
    *  an anonymous session. Offer sign-in, NEVER the key wizard. */
   | 'session-expired'
   /** The backend could not be reached. Never a reason to ask for a key again. */
-  | 'error';
+  | 'error'
+  /** ADR 0517 (2026-11-10 correction, rescued 2026-12-01): a saved binding names a
+   *  provider this build does not know (a newer server, or a removed provider). It is
+   *  NOT absent: never healed, re-saved, cached or replaced by the first-run wizard.
+   *  Replacing it is an explicit choice. */
+  | 'unsupported-config';
 
 const LS_KEY = 'openwop-app.byok.activeConfig';
 
@@ -85,6 +91,11 @@ function readLs(): BYOKActiveConfig | null {
   } catch {
     return null;
   }
+}
+
+/** A binding this build can use: its provider is in this build's catalog. */
+export function supportedConfig(cfg: BYOKActiveConfig): boolean {
+  return findProvider(cfg.provider) !== undefined;
 }
 
 function writeLs(cfg: BYOKActiveConfig | null): void {
@@ -144,6 +155,29 @@ export function preferredRefForProvider(refs: readonly string[], provider: strin
   return refsForProvider(refs, provider)[0] ?? null;
 }
 
+/**
+ * The saved refs the wizard's key step lets a member CHOOSE between for `provider`
+ * (ADR 0517 correction, 2026-12-16). `refsForProvider`, plus the currently bound
+ * ref when it names this provider but sits outside automatic adoption (a hyphen
+ * label bound from the Keys page). Only stored refs; names only, never values.
+ */
+export function savedRefChoices(refs: readonly string[], provider: string, boundRef?: string | null): string[] {
+  const list = refsForProvider(refs, provider);
+  // Named against the whole catalog, as the Keys page groups refs, so a longer
+  // provider id (`google-vertex`) never counts as `google`.
+  if (boundRef && !list.includes(boundRef) && refs.includes(boundRef)
+    && refNamedProvider(boundRef, PROVIDERS.map((p) => p.id)) === provider) {
+    list.unshift(boundRef);
+  }
+  return list;
+}
+
+/** The choice selected first: the bound ref when it is one of `choices`, else the
+ *  usual preference (`choices[0]`), else null. */
+export function initialSavedRef(choices: readonly string[], boundRef?: string | null): string | null {
+  return boundRef && choices.includes(boundRef) ? boundRef : choices[0] ?? null;
+}
+
 export interface UseBYOKConfigResult {
   /** The active binding, or null. Server-owned; cache-seeded for first paint. */
   config: BYOKActiveConfig | null;
@@ -189,6 +223,9 @@ export function useBYOKConfig(): UseBYOKConfigResult {
   // visibility effect and re-enter the heal path).
   const configRef = useRef<BYOKActiveConfig | null>(config);
   configRef.current = config;
+  // ADR 0517 — the unsupported binding last seen, so a later background refresh with
+  // no server pointer still recognizes it instead of falling through to the wizard.
+  const unsupportedRef = useRef<BYOKActiveConfig | null>(null);
 
   // ADR 0517 Phase E — the auth layer's own view, so a backend session that has merely
   // not caught up yet is never mistaken for a user who signed out. Read through
@@ -216,6 +253,20 @@ export function useBYOKConfig(): UseBYOKConfigResult {
       setStoredRefs(refs);
       setError(null);
       setSignInRequired(envelope.signInRequired === true);
+
+      // 0. ADR 0517 — a binding to a provider this build does not know is kept as
+      //    is: not rendered as ready, not healed, not cached, and not offered to the
+      //    first-run wizard (whose save would replace the user's newer choice).
+      const local = configRef.current ?? unsupportedRef.current;
+      const unsupported = envelope.config
+        ? (supportedConfig(envelope.config as BYOKActiveConfig) ? null : envelope.config as BYOKActiveConfig)
+        : (local !== null && !supportedConfig(local) ? local : null);
+      if (unsupported) {
+        unsupportedRef.current = unsupported;
+        setConfigState(null);
+        setStatus('unsupported-config');
+        return;
+      }
 
       // 1. The server has a binding it vouches for. Done — render it.
       if (envelope.config && envelope.valid) {
@@ -361,6 +412,7 @@ export function useBYOKConfig(): UseBYOKConfigResult {
   }, []);
 
   const setConfig = useCallback(async (cfg: BYOKActiveConfig | null) => {
+    unsupportedRef.current = null; // an explicit choice replaces an unsupported binding
     if (cfg === null) {
       await clearActiveConfig();
       // Nothing is stored any more; the next GET will report the effective default.

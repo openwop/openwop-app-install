@@ -256,6 +256,36 @@ const runs: PortCases = [
     expect(await s.hasRunForWorkflow(wf, { status: 'running' })).toBe(true);
     expect(await s.hasRunForWorkflow(wf, { status: 'completed' })).toBe(false);
   }],
+  // ADR 1254 §4.1 (B7) — the "here now" read.
+  ['countActiveRunsByNode counts non-terminal runs per revision, node and read projection, per tenant', async (s) => {
+    const wf = `wf.c-pop-${uid()}`;
+    const t = `c-pop-${uid()}`;
+    const keys = ['campaignOrchestration', 'kanban'];
+    const run = (n: string, o: Partial<RunRecord>): RunRecord => mkRun(`${t}-${n}`, { workflowId: wf, tenantId: t, ...o });
+    await s.insertRun(run('a1', { status: 'waiting-external', currentNodeId: 'wait', metadata: { definitionRevision: 'rev-a' } }));
+    await s.insertRun(run('a2', { status: 'waiting-external', currentNodeId: 'wait', metadata: { definitionRevision: 'rev-a', ignored: { x: 1 } } }));
+    await s.insertRun(run('a3', { status: 'running', currentNodeId: 'send', metadata: { definitionRevision: 'rev-a' } }));
+    await s.insertRun(run('b1', { status: 'waiting-external', currentNodeId: 'wait', metadata: { definitionRevision: 'rev-b', campaignOrchestration: { orgId: 'org-1' } } }));
+    await s.insertRun(run('done', { status: 'completed', currentNodeId: 'wait', metadata: { definitionRevision: 'rev-a' } }));
+    await s.insertRun(run('gone', { status: 'failed', currentNodeId: 'wait', metadata: { definitionRevision: 'rev-a' } }));
+    await s.insertRun(run('draft', { status: 'running', currentNodeId: 'wait', metadata: {} }));
+    // Another tenant's run of the SAME workflow id never counts.
+    await s.insertRun(mkRun(`${t}-other`, { workflowId: wf, tenantId: `${t}-x`, status: 'waiting-external', currentNodeId: 'wait', metadata: { definitionRevision: 'rev-a' } }));
+    const r = await s.countActiveRunsByNode({ tenantId: t, workflowId: wf, readKeys: keys });
+    expect(r.truncated).toBe(false);
+    const norm = [...r.groups].map((g) => `${g.revision ?? '-'}|${g.nodeId ?? '-'}|${g.status}|${JSON.stringify(g.readMeta)}|${g.count}`).sort();
+    expect(norm).toEqual([
+      '-|wait|running|{}|1',
+      'rev-a|send|running|{}|1',
+      'rev-a|wait|waiting-external|{}|2',
+      'rev-b|wait|waiting-external|{"campaignOrchestration":{"orgId":"org-1"}}|1',
+    ]);
+    // The cap: two groups asked for, four exist.
+    const capped = await s.countActiveRunsByNode({ tenantId: t, workflowId: wf, readKeys: keys, cap: 2 });
+    expect(capped.groups).toHaveLength(2);
+    expect(capped.truncated).toBe(true);
+    expect((await s.countActiveRunsByNode({ tenantId: `${t}-none`, workflowId: wf, readKeys: keys })).groups).toEqual([]);
+  }],
   ['listTenantActivity: run-anchored, scheduler runs are not human activity', async (s) => {
     const p = `c-act${uid()}-`;
     const t = `${p}a`;
@@ -392,6 +422,76 @@ const kv: PortCases = [
     expect(await s.kvCompareAndDelete(k, 'v2', ver2)).toBe(true);
     expect(await s.kvGet(k)).toBeNull();
     expect(await s.kvCompareAndDelete(k, 'v2')).toBe(false);
+  }],
+  // ADR 1223 P1 — the fenced write. One transaction: the fence row is read and
+  // compared, and only then the write runs. Sabotage (P1 row): an adapter that
+  // skips the comparison makes the stale and missing cases write.
+  ['kvFenced: a matching fence writes (set, delete, cas, cad), with the unfenced semantics', async (s) => {
+    expect(s.kvFenced).toBeTypeOf('function');
+    const f = `c-kvf:${uid()}:generation`;
+    const k = `c-kvf:${uid()}:row`;
+    await s.kvSet(f, '7');
+    expect(await s.kvFenced!({ key: f, expected: '7' }, { kind: 'set', key: k, value: '{"a":1}', meta: { ns: 'c-kvf', tenantId: 'tF' } }))
+      .toEqual({ fenced: false, result: true });
+    let ver = -1;
+    expect(await s.kvGet(k, (v) => { ver = v; })).toBe('{"a":1}');
+    // CAS: a wrong text and a wrong version refuse; the right ones swap and bump the version.
+    expect(await s.kvFenced!({ key: f, expected: '7' }, { kind: 'cas', key: k, expected: '{"a":0}', next: '{"a":2}' }))
+      .toEqual({ fenced: false, result: { swapped: false, actual: '{"a":1}' } });
+    expect(await s.kvFenced!({ key: f, expected: '7' }, { kind: 'cas', key: k, expected: '{"a":1}', next: '{"a":2}', expectedVersion: ver + 5 }))
+      .toEqual({ fenced: false, result: { swapped: false, actual: '{"a":1}' } });
+    expect(await s.kvFenced!({ key: f, expected: '7' }, { kind: 'cas', key: k, expected: '{"a":1}', next: '{"a":2}', expectedVersion: ver }))
+      .toEqual({ fenced: false, result: { swapped: true, actual: '{"a":2}' } });
+    let ver2 = -1;
+    expect(await s.kvGet(k, (v) => { ver2 = v; })).toBe('{"a":2}');
+    expect(ver2).toBe(ver + 1);
+    // CAD and delete.
+    expect(await s.kvFenced!({ key: f, expected: '7' }, { kind: 'cad', key: k, expected: '{"a":1}' })).toEqual({ fenced: false, result: false });
+    expect(await s.kvFenced!({ key: f, expected: '7' }, { kind: 'cad', key: k, expected: '{"a":2}', expectedVersion: ver2 })).toEqual({ fenced: false, result: true });
+    expect(await s.kvGet(k)).toBeNull();
+    await s.kvSet(k, 'again');
+    expect(await s.kvFenced!({ key: f, expected: '7' }, { kind: 'delete', key: k })).toEqual({ fenced: false, result: true });
+    expect(await s.kvFenced!({ key: f, expected: '7' }, { kind: 'delete', key: k })).toEqual({ fenced: false, result: false });
+    expect(await s.kvGet(k)).toBeNull();
+    // The fence row itself is only read.
+    expect(await s.kvGet(f)).toBe('7');
+  }],
+  ['kvFenced: a matching fence inserts if absent, once', async (s) => {
+    const f = `c-kvi:${uid()}:generation`;
+    const ins = `c-kvi:${uid()}:row`;
+    await s.kvSet(f, '3');
+    expect(await s.kvFenced!({ key: f, expected: '3' }, { kind: 'cas', key: ins, expected: null, next: 'x' }))
+      .toEqual({ fenced: false, result: { swapped: true, actual: 'x' } });
+    expect(await s.kvFenced!({ key: f, expected: '3' }, { kind: 'cas', key: ins, expected: null, next: 'y' }))
+      .toEqual({ fenced: false, result: { swapped: false, actual: 'x' } });
+    expect(await s.kvGet(ins)).toBe('x');
+  }],
+  ['kvFenced: a stale fence writes nothing, for every kind', async (s) => {
+    const f = `c-kvs:${uid()}:generation`;
+    const k = `c-kvs:${uid()}:row`;
+    await s.kvSet(f, '8'); // a newer holder advanced the generation past 7
+    await s.kvSet(k, 'kept');
+    let ver = -1;
+    await s.kvGet(k, (v) => { ver = v; });
+    const stale = { key: f, expected: '7' };
+    expect(await s.kvFenced!(stale, { kind: 'set', key: k, value: 'stale' })).toEqual({ fenced: true });
+    expect(await s.kvFenced!(stale, { kind: 'cas', key: k, expected: 'kept', next: 'stale' })).toEqual({ fenced: true });
+    expect(await s.kvFenced!(stale, { kind: 'cas', key: `${k}:new`, expected: null, next: 'stale' })).toEqual({ fenced: true });
+    expect(await s.kvFenced!(stale, { kind: 'cad', key: k, expected: 'kept' })).toEqual({ fenced: true });
+    expect(await s.kvFenced!(stale, { kind: 'delete', key: k })).toEqual({ fenced: true });
+    let after = -1;
+    expect(await s.kvGet(k, (v) => { after = v; })).toBe('kept');
+    expect(after).toBe(ver); // not even a version bump
+    expect(await s.kvGet(`${k}:new`)).toBeNull();
+    expect(await s.kvGet(f)).toBe('8');
+  }],
+  ['kvFenced: a missing fence row is fenced (fail closed)', async (s) => {
+    const k = `c-kvm:${uid()}:row`;
+    const absent = { key: `c-kvm:${uid()}:generation`, expected: '1' };
+    expect(await s.kvFenced!(absent, { kind: 'set', key: k, value: 'x' })).toEqual({ fenced: true });
+    expect(await s.kvFenced!(absent, { kind: 'cas', key: k, expected: null, next: 'x' })).toEqual({ fenced: true });
+    expect(await s.kvGet(k)).toBeNull();
+    expect(await s.kvGet(absent.key)).toBeNull();
   }],
   ['kvCountOlderThan counts by last write time under the prefix', async (s) => {
     const p = `c-kvo:${uid()}:`;
@@ -667,8 +767,13 @@ const agents: PortCases = [
     expect((await s.listAgentRunActivity({ tenantId: t, rosterId: 'ros1' })).map((r) => r.runId)).toEqual([r1.runId]);
     expect((await s.listAgentRunActivity({ tenantId: t, status: 'completed' })).map((r) => r.runId)).toEqual([r2.runId]);
     expect(await s.listAgentRunActivity({ tenantId: `${t}-x` })).toEqual([]);
-    await s.recordAgentRunAttribution({ runId: `gone-${uid()}`, tenantId: t, rosterId: 'ros3', source: 'heartbeat', createdAt: T0 });
-    expect(await s.deleteOrphanAgentRunActivity()).toBeGreaterThanOrEqual(1);
+    // ADR 1222 D3/D4: an attribution for a run that does not exist is refused
+    // (run_not_found) on both backends instead of writing an orphan. The sweep
+    // of orphans that predate the check is witnessed with the check off in
+    // `adr1222-run-children.test.ts`.
+    await expect(s.recordAgentRunAttribution({ runId: `gone-${uid()}`, tenantId: t, rosterId: 'ros3', source: 'heartbeat', createdAt: T0 }))
+      .rejects.toMatchObject({ code: 'run_not_found' });
+    await s.deleteOrphanAgentRunActivity();
     expect(await s.deleteOrphanAgentRunActivity()).toBe(0);
   }],
 ];
@@ -920,15 +1025,6 @@ const idempotency: PortCases = [
     expect((await s.claimOnce(`${p}new`, T0)).claimed).toBe(false);
     expect((await s.claimOnce(`${p.slice(0, -1)}X:old`, T0)).claimed).toBe(false);
   }],
-  ['envelope correlation: put → get; absent is null', async (s) => {
-    const r = `c-env-${uid()}`;
-    expect(await s.getEnvelopeCorrelation(r, 'c1')).toBeNull();
-    await s.putEnvelopeCorrelation(r, 'c1', { ok: true }, 'schema.request', T0);
-    const got = await s.getEnvelopeCorrelation(r, 'c1');
-    expect(got?.outcome).toEqual({ ok: true });
-    expect(got?.envelopeType).toBe('schema.request');
-    expect(await s.getEnvelopeCorrelation(r, 'c2')).toBeNull();
-  }],
   ['fire-once: claim inserts once, putOnce upgrades the placeholder', async (s) => {
     const key = `c-once-${uid()}`;
     const first = await s.claimOnce(key, T0);
@@ -961,6 +1057,24 @@ const invocations: PortCases = [
     ]);
     expect(await s.listRunEffects(`nope-${uid()}`)).toEqual([]);
   }],
+  // ADR 1002 native lane — a Google native-locator row is lane metadata, not an
+  // effect: listRunEffects leaves it out on every backend, and keeps everything else,
+  // including null, array and scalar results the kind test must not trip on. (A
+  // pending claim lives in invocation_claim, not here.) Sabotage-witnessed per backend: dropping the locator clause red.
+  ['run effects: one keyed row per native call, the locator excluded', async (s) => {
+    const runId = `c-inv-loc-${uid()}`;
+    const at = (invocationId: string) => ({ runId, nodeId: 'n', attempt: 1, invocationId });
+    await s.putInvocation(at('canonical'), { content: 'answer', tenantId: 't' }, { llmCacheKey: 'openwop-llm-key-2:abc' });
+    await s.putInvocation(at('locator'), { kind: 'openwop-app.google-native-locator', version: 1, tenantId: 't' });
+    await s.putInvocation(at('array'), [1, 2]);
+    await s.putInvocation(at('scalar'), 7);
+    await s.putInvocation(at('null'), null);
+    const effects = await s.listRunEffects(runId);
+    const byId = new Map(effects.map((e) => [e.invocationId, e]));
+    expect([...byId.keys()].sort()).toEqual(['array', 'canonical', 'null', 'scalar']);
+    expect(byId.get('canonical')).toMatchObject({ llmCacheKey: 'openwop-llm-key-2:abc', completed: true });
+    expect([byId.get('array')?.completed, byId.get('scalar')?.completed]).toEqual([true, true]);
+  }],
   ['invocation claim: one winner, takeover only when stale and unresolved, release', async (s) => {
     const key = { runId: `c-ic-${uid()}`, nodeId: 'n', invocationId: 'inv' };
     expect(await s.claimInvocation(key, { nowMs: 1_000, staleAfterMs: 10_000 })).toBe(true);
@@ -973,6 +1087,7 @@ const invocations: PortCases = [
   }],
   ['effect escapes are counted per invocation identity', async (s) => {
     const runId = `c-esc-${uid()}`;
+    await s.insertRun(mkRun(runId)); // ADR 1222 D3/D4: a child row needs its run
     await s.appendEffectEscape({ runId, nodeId: 'a', invocationId: 'i1', effectKind: 'http', createdAt: T0 });
     await s.appendEffectEscape({ runId, nodeId: 'a', invocationId: 'i1', effectKind: 'http', createdAt: T0 });
     await s.appendEffectEscape({ runId, nodeId: 'b', invocationId: 'i2', effectKind: 'http', createdAt: T0 });
@@ -1128,6 +1243,64 @@ const notifications: PortCases = [
     expect((await s.getNotification(`${t}-a`))?.metadata).toEqual({ kind, resolution: { state: 'withdrawn', at: T0 } });
     expect((await s.getNotification(`${t}-b`))?.metadata).toEqual({ kind: 'other' });
     expect((await s.listUnstampedRequestRows!({ after: { tenantId: t, runId: '', notificationId: '' }, limit: 1 })).map((r) => r.notificationId)).toEqual([`${t}-b`]);
+  }],
+  ['retention candidates by age: keyset pages, held tenants skipped, guarded delete (ADR 0566)', async (s) => {
+    const t = `c-nr-${uid()}`;
+    // Year-1999 rows: no other case writes before 2000, so the age query sees only these.
+    const at = (d: number): string => new Date(Date.UTC(1999, 0, 1) + d * 86_400_000).toISOString();
+    const n = (id: string, day: number, over: Record<string, unknown> = {}) => ({ notificationId: `${t}-${id}`, tenantId: t, type: 'system', priority: 'normal' as const, status: 'read' as const, title: 't', message: 'm', createdAt: at(day), ...over });
+    await s.insertNotification(n('a', 1, { interruptId: 'i-a' }));
+    await s.insertNotification(n('b', 2, { metadata: { approvalId: 'appr:b' } }));
+    await s.insertNotification(n('c', 3, { status: 'unread' }));
+    await s.insertNotification(n('fresh', 300));
+    await s.insertNotification({ ...n('held', 1), tenantId: `${t}-held` });
+    const mine = <R extends { tenantId: string }>(rows: R[]): R[] => rows.filter((r) => r.tenantId.startsWith(t));
+    const cutoff = at(100);
+    const page1 = mine(await s.listNotificationRetentionCandidates({ mode: 'age', cutoffIso: cutoff, excludeTenantIds: [`${t}-held`], limit: 2 }));
+    expect(page1.map((r) => r.notificationId)).toEqual([`${t}-a`, `${t}-b`]);
+    expect(page1[0]).toMatchObject({ tenantId: t, status: 'read', createdAt: at(1), interruptId: 'i-a', recipientUserId: null });
+    expect(page1[1]!.approvalId).toBe('appr:b');
+    const page2 = mine(await s.listNotificationRetentionCandidates({ mode: 'age', cutoffIso: cutoff, excludeTenantIds: [`${t}-held`], limit: 2, after: { createdAt: page1[1]!.createdAt, notificationId: page1[1]!.notificationId } }));
+    expect(page2.map((r) => r.notificationId)).toEqual([`${t}-c`]);
+    // Unheld, the held tenant's row is a candidate too.
+    expect(mine(await s.listNotificationRetentionCandidates({ mode: 'age', cutoffIso: cutoff, excludeTenantIds: [], limit: 50 })).length).toBe(4);
+    // The guard: a row no longer older than `createdBefore`, or not in `statuses`, is kept.
+    expect(await s.deleteNotificationsForRetention({ notificationIds: [] })).toBe(0);
+    expect(await s.deleteNotificationsForRetention({ notificationIds: [`${t}-fresh`], createdBefore: cutoff })).toBe(0);
+    expect(await s.deleteNotificationsForRetention({ notificationIds: [`${t}-c`], statuses: ['read', 'archived'] })).toBe(0);
+    expect(await s.deleteNotificationsForRetention({ notificationIds: [`${t}-a`, `${t}-c`, `${t}-held`], createdBefore: cutoff })).toBe(3);
+    expect(await s.getNotification(`${t}-a`)).toBeNull();
+    expect(await s.getNotification(`${t}-fresh`)).not.toBeNull();
+    expect(await s.getNotification(`${t}-b`)).not.toBeNull();
+    // Leave no year-1999 row behind for a re-run on a shared database.
+    expect(await s.deleteAllTenantNotifications(t)).toBe(2);
+  }],
+  ['retention candidates by cap: archived then read past the overflow, never unread (ADR 0566)', async (s) => {
+    const t = `c-nc-${uid()}`;
+    const at = (d: number): string => new Date(Date.UTC(2001, 0, 1) + d * 86_400_000).toISOString();
+    const n = (id: string, day: number, status: 'unread' | 'read' | 'archived', over: Record<string, unknown> = {}) => ({ notificationId: `${t}-${id}`, tenantId: t, recipientUserId: 'u1', type: 'system', priority: 'normal' as const, status, title: 't', message: 'm', createdAt: at(day), ...over });
+    await s.insertNotification(n('u-1', 1, 'unread'));
+    await s.insertNotification(n('u-2', 2, 'unread'));
+    await s.insertNotification(n('r-old', 3, 'read'));
+    await s.insertNotification(n('r-new', 9, 'read'));
+    await s.insertNotification(n('a-new', 8, 'archived'));
+    await s.insertNotification(n('a-old', 4, 'archived'));
+    await s.insertNotification(n('other', 1, 'read', { recipientUserId: 'u2' }));
+    const mine = <R extends { tenantId: string }>(rows: R[]): R[] => rows.filter((r) => r.tenantId === t);
+    // u1 holds 6 rows; cap 3 → overflow 3. Eviction order: a-old, a-new, r-old, r-new.
+    const exact = mine(await s.listNotificationRetentionCandidates({ mode: 'cap', maxPerRecipient: 3, lookahead: 0, excludeTenantIds: [], limit: 10_000 }));
+    expect(exact.map((r) => r.notificationId)).toEqual([`${t}-a-old`, `${t}-a-new`, `${t}-r-old`]);
+    expect(exact.map((r) => [r.rank, r.overflow, r.recipientUserId])).toEqual([[1, 3, 'u1'], [2, 3, 'u1'], [3, 3, 'u1']]);
+    const ahead = mine(await s.listNotificationRetentionCandidates({ mode: 'cap', maxPerRecipient: 3, lookahead: 5, excludeTenantIds: [], limit: 10_000 }));
+    expect(ahead.map((r) => r.notificationId)).toEqual([`${t}-a-old`, `${t}-a-new`, `${t}-r-old`, `${t}-r-new`]);
+    // Cap 1: overflow 5, but only the four read/archived rows are ever returned.
+    expect(mine(await s.listNotificationRetentionCandidates({ mode: 'cap', maxPerRecipient: 1, lookahead: 0, excludeTenantIds: [], limit: 10_000 })).every((r) => r.status !== 'unread')).toBe(true);
+    // A held tenant is skipped; a group at or under the cap yields nothing.
+    expect(mine(await s.listNotificationRetentionCandidates({ mode: 'cap', maxPerRecipient: 1, lookahead: 0, excludeTenantIds: [t], limit: 10_000 }))).toEqual([]);
+    expect(mine(await s.listNotificationRetentionCandidates({ mode: 'cap', maxPerRecipient: 6, lookahead: 9, excludeTenantIds: [], limit: 10_000 }))).toEqual([]);
+    expect(await s.deleteNotificationsForRetention({ notificationIds: [`${t}-u-1`, `${t}-a-old`], statuses: ['read', 'archived'] })).toBe(1);
+    expect(await s.getNotification(`${t}-u-1`)).not.toBeNull();
+    expect(await s.deleteAllTenantNotifications(t)).toBe(6);
   }],
   ['push subscriptions: by endpoint, delete one, delete all for a tenant', async (s) => {
     const t = `c-ps-${uid()}`;
@@ -1336,6 +1509,20 @@ const maintenance: PortCases = [
     expect(JSON.parse((await s.kvGet(`hostext:access-orgs:${from}`))!)).toEqual({ tenantId: from, orgId: from });
     const again = await s.reassignTenant(from, to);
     expect([again.runs, again.hostExt]).toEqual([0, 0]);
+  }],
+  ['walkRunChildRuns walks distinct run ids in order from a cursor, each with whether its run exists (ADR 1222 D2)', async (s) => {
+    const a = mkRun(`c-walk-${uid()}-a`); const b = mkRun(`${a.runId.slice(0, -2)}-b`);
+    await s.insertRun(a); await s.insertRun(b);
+    for (const r of [a, b]) {
+      await s.insertAnnotation({ annotationId: `${r.runId}-1`, runId: r.runId, tenantId: r.tenantId, payload: {}, createdAt: T0 });
+      await s.insertAnnotation({ annotationId: `${r.runId}-2`, runId: r.runId, tenantId: r.tenantId, payload: {}, createdAt: T0 });
+    }
+    const from = (after: string, n: number) => s.walkRunChildRuns('annotations', after, n);
+    // Two rows per run, one entry per run: DISTINCT, in order, from the cursor.
+    const walked = (await from(a.runId.slice(0, -2), 1000)).filter((w) => w.runId === a.runId || w.runId === b.runId);
+    expect(walked).toEqual([{ runId: a.runId, live: true }, { runId: b.runId, live: true }]);
+    expect(await from(a.runId, 1)).toEqual([{ runId: b.runId, live: true }]);
+    expect((await from('', 1)).length).toBe(1);
   }],
   ['pruneTerminalRuns retires old terminal runs with their children; holds and live runs stay', async (s) => {
     const t = `c-pr-${uid()}`; const held = `c-pr-${uid()}`;

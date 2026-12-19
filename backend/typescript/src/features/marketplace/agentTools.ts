@@ -18,7 +18,7 @@ import { resolveFeatureToggle } from '../../host/agentToolKit.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { listListings, type Listing } from './listingService.js';
 import { resolveListingPricing } from './listingPricingHook.js';
-import { disabledPacks } from './packEnablementService.js';
+import { disabledPacks } from '../../host/packEnablementStore.js';
 
 export const MARKETPLACE_SEARCH_TOOL_ID = 'openwop:marketplace.search';
 

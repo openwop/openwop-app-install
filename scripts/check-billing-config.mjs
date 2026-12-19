@@ -97,7 +97,13 @@ const tokenPacks = parse('OPENWOP_BILLING_TOKEN_PACK_PRICES', env.OPENWOP_BILLIN
 const tokenPackDisplay = parse('OPENWOP_BILLING_TOKEN_PACK_DISPLAY', env.OPENWOP_BILLING_TOKEN_PACK_DISPLAY);
 const oneTime = parse('OPENWOP_BILLING_BUNDLE_ONETIME', env.OPENWOP_BILLING_BUNDLE_ONETIME) ?? [];
 const catalog = JSON.parse(readFileSync(join(ROOT, 'distributions', 'bundles.json'), 'utf8'));
-const bundles = catalog.bundles ?? {};
+// ADR 1241 U7 — a `"sellable": false` grouping is build scope only, and the host
+// leaves it out of every billing read (`host/featureBundles.ts`). Mirror that here,
+// so a price, plan `bundle:` entry, trial or standalone entry naming one is the same
+// "not a bundle" ERROR the host's silent ignore would otherwise hide.
+const bundles = Object.fromEntries(
+  Object.entries(catalog.bundles ?? {}).filter(([, def]) => def.sellable !== false),
+);
 
 const errors = [];
 const warns = [];

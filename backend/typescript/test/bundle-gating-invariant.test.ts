@@ -58,7 +58,7 @@ import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { detectRequestSubjectSelfGate } from './helpers/detectSelfGate.js';
 import { join } from 'node:path';
 import { bundleForPrice } from '../src/features/billing/billingService.js';
-import { knownBundleIds } from '../src/host/featureBundles.js';
+import { isSellableBundleFeature, knownBundleIds } from '../src/host/featureBundles.js';
 import { declaredIdTable } from './helpers/featureRatchetTables.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
@@ -145,9 +145,27 @@ describe('#6009 — declared gate-helper ids cannot widen the gate pattern', () 
 
 describe('ADR 0419 — priced ⟹ gated (structural)', () => {
   const c = catalog();
+  // ADR 1241 U7: a `sellable: false` grouping is build scope only. It can never be
+  // priced (check-billing-config refuses it) and its features are never entitlement-
+  // gated (host/featureBundles.ts leaves them out), so "priced ⟹ gated" does not
+  // apply to it. Billing's own monetization grouping (W2d2) is one: billing resolves
+  // its own toggle, which would be a dishonest paywall only if it could be priced.
+  // So only the bypass check skips it (the other checks still cover every bundle),
+  // and the case below pins that such a grouping really is never gated.
   const bundleFeatures = Object.entries(c.bundles).flatMap(([bundle, def]) =>
     (def.features ?? []).map((f) => [bundle, f] as const),
   );
+  const pricedBundleFeatures = bundleFeatures.filter(([bundle]) => (c.bundles[bundle] as { sellable?: unknown }).sellable !== false);
+  const unsellable = Object.entries(c.bundles).filter(([, def]) => (def as { sellable?: unknown }).sellable === false);
+
+  it('a sellable: false grouping is never entitlement-gated (so it is out of scope above; check-billing-config refuses pricing it)', () => {
+    expect(unsellable.map(([b]) => b), 'non-vacuity: the U7 groupings exist').toContain('monetization');
+    for (const [bundle, def] of unsellable) {
+      for (const f of def.features ?? []) {
+        expect(isSellableBundleFeature(f), `'${f}' (non-sellable '${bundle}') is entitlement-gated`).toBe(false);
+      }
+    }
+  });
 
   it('every bundle has at least one feature (no empty sellable SKU)', () => {
     for (const [bundle, def] of Object.entries(c.bundles)) {
@@ -155,7 +173,7 @@ describe('ADR 0419 — priced ⟹ gated (structural)', () => {
     }
   });
 
-  it.each(bundleFeatures)('bundle %s: feature %s does not bypass the central entitlement choke', (bundle, feature) => {
+  it.each(pricedBundleFeatures)('bundle %s: feature %s does not bypass the central entitlement choke', (bundle, feature) => {
     const bypass = hasRequestSubjectSelfGate(feature);
     if (BYPASS_ALLOWLIST[feature]) {
       expect(bypass, `'${feature}' is allowlisted but no longer bypasses — remove the allowlist entry`).not.toBeNull();

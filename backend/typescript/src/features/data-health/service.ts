@@ -26,7 +26,16 @@ import { countInlineMediaBytes, mediaBytesTarget } from '../../host/inMemorySurf
 import { assetScopeMode } from '../../host/assetAccess.js';
 import { readAssetScopeBackfillProgress } from '../../host/assetOwnerBackfill.js';
 import { readLastOrphanReport } from '../../host/orphanScan.js';
-import { readDeleteEngineSummary, daysWithoutDiff, daysSinceLastDiff, REF2B_MIN_COMPLETE_COMPARES } from '../../host/deleteEngine.js';
+import { readRunChildGaugeState, runChildTableComplete, runChildTableOrphans } from '../../host/runChildGauge.js';
+import { RUN_CHILD_TABLES } from '../../storage/runChildren.js';
+import { lastRunChildFkReconcile } from '../../storage/postgres/runChildFks.js';
+import { countRowsByKeyId, LEGACY_V1_UNOPENED } from '../../byok/localKeyRewrap.js';
+import { getLocalKeyring } from '../../byok/secretResolver.js';
+import {
+  readDeleteEngineSummary, daysWithoutDiff, daysSinceLastDiff, deleteEngineCompareEnabled, ref2bReadiness, ref2bState, REF2B_MIN_COMPLETE_COMPARES, REF2B_REASON_KIND,
+  ref2bOwnedRegressions, logOwnedRegressions, DELETE_ENGINE_SWITCHED_SEAMS,
+  type Ref2bReasonCode, type Ref2bReasonKind,
+} from '../../host/deleteEngine.js';
 import { measureStoreShape, type StoreShapeSection } from '../../host/storeShape.js';
 import { loadAnalyticsEngine } from '../../host/analytics/analyticsEngine.js';
 import { analyticsExportSettings, analyticsExportSwitch, readAnalyticsExportState } from '../../host/analytics/analyticsExporter.js';
@@ -42,30 +51,156 @@ import { listOrgDeletedHooks, ORG_DELETE_OWN_CASCADE } from '../../host/accessCo
 import { createLogger } from '../../observability/logger.js';
 import { dbTenantContextSwitchOn, tenantContextLatch, tenantTxCounts } from '../../storage/tenantTxContext.js';
 import { tenantRowShadowSnapshot, type TenantRowShadowSnapshot } from '../../storage/tenantRowShadow.js';
-import { dbShadowSnapshot, lastRlsShadowReconcile, readPgRlsMode, type DbShadowSnapshot, type PgRlsMode, type RlsShadowReconcileResult } from '../../storage/postgres/rlsShadowPolicies.js';
+import { dbShadowSnapshot, effectivePgRlsMode, lastRlsShadowReconcile, readPgRlsMode, rlsShadowGroup1, targetEnforceTables, targetShadowTables, type DbShadowSnapshot, type PgRlsMode, type RlsShadowReconcileResult } from '../../storage/postgres/rlsShadowPolicies.js';
+import { parsePersistedCensus, parseRlsEnforceState, readinessKnobs, RLS_CENSUS_META_KEY, RLS_STATE_META_KEY, rlsEnforceReadiness, type PersistedCensus, type RlsEnforceState, type TableReadiness } from '../../storage/rlsEnforce.js';
 import type { DbIsolationPosture } from '../../storage/isolationPosture.js';
-import { resolveRecoveryTier, type RecoveryTargets, type RecoveryTier } from '../../host/recoveryTier.js';
+import { resolveRecoveryTier, type RecoveryTargets, type RecoveryTier, type ResolvedRecoveryTier } from '../../host/recoveryTier.js';
 import { hostExtSchemaSnapshot, type HostExtSchemaSnapshot } from '../../host/hostExtSchema.js';
+import { readLatestNamespaceSnapshot, storageGrowthGaugeOff, BUDGETS_PROVISIONAL, type NamespaceOverBudget } from '../../host/storageGrowthGauge.js';
+import { DRILL_OVERDUE_DAYS, readAlertTestObservation, readRecoveryObservations, type AlertTestObservation, type RecoveryObservations } from './recoveryObservations.js';
+import { instanceAlertsReport, type InstanceAlertsReport } from './instanceAlertState.js';
+import { ALERT_INSTALL_STATE_KEY, DEFAULT_INTERVAL_MIN, alertIntervalMs, firingEdges, parseInstallState, type InstallAlertState } from './alertState.js';
+import type { AlertSeverity } from './alertCatalog.js';
 
 const log = createLogger('data-health');
 
 export type DataHealthStatus = 'ok' | 'attention' | 'unknown' | 'info';
 
-export interface DataHealthCheck {
-  id: string;
+/**
+ * ADR 1242 D9 item 1 — every check id this service reports, every code each id
+ * can take, and the status (or statuses, when the status is computed) each code
+ * is reported with. `DataHealthCheck` is a union over this map, so `tsc`
+ * refuses a code its id does not declare. `test/adr1242-alert-coverage.test.ts`
+ * also parses this file and asserts the map equals the `id` / `code` / `status`
+ * literals the checks actually build, ternaries included, so a declared code
+ * nothing builds is red too.
+ *
+ * A new code here is a new UI string AND, when it can be `attention`, a new
+ * alert-catalog entry or exemption (`alertCatalog.ts`, ADR 1242 D5).
+ */
+export const CHECK_CODES = {
+  database: { postgres: ['ok'], sqlite: ['attention'] },
+  backups: {
+    'unobservable-targets': ['unknown'], unobservable: ['unknown'], 'reported-fresh': ['info'],
+    // ADR 1242 D4 (P0b): "the backup is old" and "the report stopped" are different facts.
+    'backup-stale': ['attention'], 'report-stale': ['attention'],
+  },
+  // ADR 1242 D4 (P0b): the drill is its own check, so a failed drill never hides a stale backup.
+  'restore-drill': { 'drill-failed': ['attention'], 'drill-overdue': ['attention'], 'none-reported': ['info'], fresh: ['info'] },
+  'object-storage': { configured: ['ok'], none: ['attention'] },
+  'secret-wrapping': { kms: ['ok'], local: ['attention'] },
+  'run-retention': { 'bounded-default': ['ok'], bounded: ['ok'], forever: ['info'] },
+  conversions: { paused: ['attention'], failing: ['attention'], stalled: ['attention'], running: ['info'], none: ['ok'], done: ['ok'] },
+  'media-bytes': { 'all-external': ['ok'], 'none-stored': ['info'], moving: ['info'], 'in-database': ['attention'], 'target-blob': ['info'], 'target-inline': ['info'] },
+  'tenant-keys': { complete: ['ok'], filling: ['info'] },
+  'secret-keys': { failed: ['unknown'], 'missing-key': ['attention'], unreadable: ['attention'], none: ['info'], complete: ['ok'] },
+  'asset-owner-scope': { unreadable: ['unknown'], off: ['info'], running: ['info'], residue: ['info'], complete: ['ok'] },
+  orphans: { 'not-run': ['info'], found: ['info'], 'cross-tenant': ['info'], unchecked: ['info'], clean: ['ok'] },
+  'analytics-export': {
+    off: ['info'], 'outbox-off': ['info'], 'store-ephemeral': ['attention'], 'engine-unavailable': ['attention', 'info'],
+    behind: ['attention'], 'dead-lettered': ['attention'], current: ['ok'], unreadable: ['unknown'],
+  },
+  'delete-engine': { 'not-run': ['info'], diff: ['info'], clean: ['info'], unverified: ['info'], 'owned-regressed': ['attention'] },
+  'tenant-context': { 'not-applicable': ['info'], off: ['info'], 'latched-off': ['attention'], deferred: ['attention'], counting: ['info'] },
+  'collection-schemas': { off: ['info'], invalid: ['attention', 'info'], unchecked: ['info'], clean: ['ok'], none: ['info'] },
+  'db-isolation-posture': { 'not-applicable': ['info'], unreadable: ['unknown'], superuser: ['attention'], bypassrls: ['attention'], observed: ['info'] },
+  'rls-shadow': { violations: ['attention'], 'not-observable': ['attention'], failed: ['attention'], pending: ['attention'], shadow: ['info'], off: ['info'] },
+  'rls-enforce': {
+    'not-applicable': ['info'], unreadable: ['unknown'], 'marker-ambient': ['attention'], 'other-login-has-access': ['attention'],
+    'other-policies': ['attention'], 'probe-unreadable': ['unknown'], mixed: ['attention'], blocked: ['attention'],
+    enforcing: ['ok'], off: ['info'], ready: ['info'], rehearsing: ['info'],
+  },
+  'teardown-walk': { 'not-run': ['info'], leftover: ['info'], clean: ['info'], unverified: ['info'] },
+  'teardown-progress': {
+    unreadable: ['unknown'], stalled: ['attention'], 'failed-permanent': ['attention'], retrying: ['info'], 'stalled-old': ['info'],
+    running: ['ok'], none: ['ok'],
+  },
+  'org-subscribers': { diff: ['info'], clean: ['info'], unreadable: ['unknown'] },
+  'recovery-tier': { evaluation: ['info'], 'production-unmet': ['attention'], 'small-team-sqlite': ['attention'], assumed: ['info'], declared: ['info'] },
+  'run-child-integrity': { 'not-run': ['info'], orphans: ['info'], scanning: ['info'], clean: ['ok'] },
+  // over-budget is info while the budgets are provisional (ADR 1221 D8), attention after.
+  'storage-growth': { off: ['info'], unmeasured: ['info', 'unknown'], 'within-budget': ['ok'], 'over-budget': ['attention', 'info'] },
+  // ADR 1242 D7. `tested` and `test-stale` arrive with P5's alert-test report.
+  alerting: { off: ['info'], unobservable: ['unknown'], declared: ['info'], tested: ['info'], 'test-stale': ['attention'], 'evaluator-stalled': ['attention'] },
+} as const satisfies Readonly<Record<string, Readonly<Record<string, readonly DataHealthStatus[]>>>>;
+
+/** Every check id this service reports (ADR 1242 D9 item 1). */
+export type DataHealthCheckId = keyof typeof CHECK_CODES;
+/** The codes one check id may report. */
+export type DataHealthCheckCode<I extends DataHealthCheckId> = keyof (typeof CHECK_CODES)[I] & string;
+
+/** The fields every check carries, whatever its id. */
+export interface DataHealthCheckFields {
   /** Short name, in the operator's words. */
   label: string;
   status: DataHealthStatus;
-  /** Stable machine code for WHICH outcome this is, per check id. The page
-   *  localizes from `id` + `code` + `params`; `detail`/`action` are the English
-   *  rendering the doctor script prints. A new code is a new UI string. */
-  code: string;
-  /** Values the localized text interpolates. Numbers and plain identifiers only. */
-  params?: Record<string, string | number>;
+  /** Values the localized text interpolates. Numbers and plain identifiers only.
+   *  Never a composed sentence or a list: a list is its own typed field (`seams`). */
+  params?: Record<string, string | number | boolean>;
+  /** `delete-engine` only (ADR 1188 P2 / REF-2b): every bespoke delete path and
+   *  whether it meets the evidence bar. Codes and names from the code, no ids;
+   *  the page localizes each code. */
+  seams?: DataHealthSeam[];
+  /** `storage-growth` only (ADR 1221 D8): the namespaces over their class
+   *  budget, at most five, most bytes first. Namespace names, never tenant ids. */
+  overBudget?: NamespaceOverBudget[];
   /** One sentence: what was observed. */
   detail: string;
   /** What to do about it. Present for `attention` and `unknown`. */
   action?: string;
+}
+
+/**
+ * One check. `id` is one of `CHECK_CODES`' keys and `code` one of that id's
+ * codes: a stable machine code for WHICH outcome this is. The page localizes
+ * from `id` + `code` + `params`; `detail`/`action` are the English rendering
+ * the doctor script prints. A new code is a new UI string, and a new
+ * `CHECK_CODES` entry (ADR 1242 D9 item 1).
+ */
+export type DataHealthCheck = {
+  [I in DataHealthCheckId]: { id: I; code: DataHealthCheckCode<I> } & DataHealthCheckFields;
+}[DataHealthCheckId];
+
+/** One delete path's standing against the REF-2b evidence bar. */
+export interface DataHealthSeam {
+  /** The collection (namespace) the delete path owns. */
+  collection: string;
+  /** `ready`; `ready-vacuous` (ADR 1235 A1: no reason holds it back, but no row
+   *  on this install references it yet, so it is ready on CI evidence only); or
+   *  the most blocking kind among `reasons`. */
+  state: 'ready' | 'ready-vacuous' | Ref2bReasonKind;
+  reasons: Array<{
+    code: Ref2bReasonCode;
+    kind: Ref2bReasonKind;
+    /** `source.field` of each reference the reason is about; empty when it is
+     *  about the whole collection. */
+    references: string[];
+  }>;
+  /** ADR 1235 A3 — present and true only on a seam already moved to the
+   *  engine that no longer meets the bar (the `owned-regressed` rows). */
+  regressed?: true;
+}
+
+const CENSUS_BLOCKED: readonly Ref2bReasonCode[] = ['census-blind', 'census-polymorphic'];
+const CENSUS_ACTION: readonly Ref2bReasonCode[] = ['census-orphans', 'census-sampled', 'census-unchecked'];
+const CENSUS_WAIT: readonly Ref2bReasonCode[] = ['census-missing', 'census-not-read', 'census-stale', 'census-unverified'];
+
+/**
+ * The census part of the REF-2b bar, ONE count per seam, the most blocking
+ * first, so a seam no scan can clear is never said to be "waiting for the scan".
+ *  - `blocked`: cannot be checked yet; needs a code change.
+ *  - `needsAction`: the scan looked and an operator can act (clean up orphans,
+ *    or raise the row cap).
+ *  - `waitingOnScan`: only the nightly scan settles it.
+ */
+export function censusBuckets(seams: readonly DataHealthSeam[]): { blocked: number; needsAction: number; waitingOnScan: number } {
+  const has = (c: DataHealthSeam, codes: readonly Ref2bReasonCode[]): boolean => c.reasons.some((r) => codes.includes(r.code));
+  const open = seams.filter((c) => c.state !== 'ready' && c.state !== 'ready-vacuous');
+  return {
+    blocked: open.filter((c) => has(c, CENSUS_BLOCKED)).length,
+    needsAction: open.filter((c) => !has(c, CENSUS_BLOCKED) && has(c, CENSUS_ACTION)).length,
+    waitingOnScan: open.filter((c) => !has(c, CENSUS_BLOCKED) && !has(c, CENSUS_ACTION) && has(c, CENSUS_WAIT)).length,
+  };
 }
 
 /** ADR 1180 P1 — the feature store (`host_ext_kv`) per namespace, measured on
@@ -90,6 +225,19 @@ export interface DataHealthReport {
   recovery: RecoveryReport;
   /** Present on the deep pass only. */
   storeShape?: StoreShapeReport;
+  /** ADR 1242 D2 — the last install alert pass, read from its stored state,
+   *  never recomputed ("readers see the last pass"). */
+  alerts: AlertsReport;
+}
+
+export interface AlertsReport {
+  /** When the last pass finished; null if none has run. */
+  lastPassAt: string | null;
+  intervalMinutes: number;
+  firing: Array<{ signal: string; alertSeverity: AlertSeverity; checkId: string; code: string; since: string | null }>;
+  /** ADR 1242 D2 (P1c) — the serving instance's own instance-scoped state
+   *  (scope: instance), from process memory. Another instance may differ. */
+  instance: InstanceAlertsReport;
 }
 
 export interface RecoveryReport {
@@ -110,12 +258,27 @@ export interface DataHealthDeps {
   storage: Storage;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
+  /** ADR 1235 A3 — the seams already moved to the engine. Defaults to
+   *  `DELETE_ENGINE_SWITCHED_SEAMS`; a test passes its own. */
+  deleteEngineSwitched?: readonly string[];
 }
 
 const storageKind = (env: NodeJS.ProcessEnv): 'postgres' | 'sqlite' => {
   const dsn = env.OPENWOP_STORAGE_DSN ?? '';
   return dsn.startsWith('postgres://') || dsn.startsWith('postgresql://') ? 'postgres' : 'sqlite';
 };
+/** The storage kind from the environment (ADR 1242 P1c: the instance tick reads no storage). */
+export const storageKindOf = storageKind;
+
+/**
+ * ADR 1242 P1c — the isolation posture this process last read for a report, so
+ * the instance tick (which reads no storage) can still say `not-observable`
+ * once a report has run here. Undefined before the first report.
+ */
+let lastPosture: DbIsolationPosture | undefined;
+export function lastReadIsolationPosture(): DbIsolationPosture | undefined {
+  return lastPosture;
+}
 
 /** Measure the feature store without letting a failure take the report down. */
 export async function readStoreShape(storage: Storage): Promise<StoreShapeReport> {
@@ -144,27 +307,14 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
 
   // ── recovery: NOT observable from inside the app ──
   // ADR 1201 — the check still never turns green; it now carries the tier's
-  // targets so the operator knows what the drill must show.
+  // targets so the operator knows what the drill must show. ADR 1218 D4 — an
+  // operator's report of a backup or a drill moves it to `info` or `attention`,
+  // never to `ok`.
   const recovery = resolveRecoveryTier(env);
-  const rt = recovery.targets;
-  checks.push(rt
-    ? {
-      id: 'backups',
-      label: 'Backups and restore',
-      status: 'unknown',
-      code: 'unobservable-targets',
-      params: { tier: recovery.tier, rpoMinutes: Math.round(rt.rpoSeconds / 60), rtoMinutes: rt.rtoMinutes, drillBudgetMinutes: rt.drillRestoreBudgetMinutes, ...(recovery.tier === 'small-team' ? { pitr: recovery.pitr ? 'on' : 'off' } : {}) },
-      detail: `The app cannot see whether your database is backed up, or whether a restore works. The ${recovery.tier} tier targets at most ${formatMinutes(Math.round(rt.rpoSeconds / 60))} of lost data and serving again within ${formatMinutes(rt.rtoMinutes)}.`,
-      action: `Run scripts/restore-drill.sh --tier ${recovery.tier}${recovery.tier === 'small-team' ? ` --pitr ${recovery.pitr ? 'on' : 'off'}` : ''} against a scratch database and keep the report. It fails if the restore takes longer than ${formatMinutes(rt.drillRestoreBudgetMinutes)}. See deploy/RESTORE.md.`,
-    }
-    : {
-      id: 'backups',
-      label: 'Backups and restore',
-      status: 'unknown',
-      code: 'unobservable',
-      detail: 'The app cannot see whether your database is backed up, or whether a restore works.',
-      action: 'Run scripts/restore-drill.sh against a scratch database and keep the report. See deploy/RESTORE.md.',
-    });
+  const observations = recovery.targets ? await readRecoveryObservations(deps.storage) : { backup: null, drill: null };
+  checks.push(backupsCheck(recovery, observations, now));
+  // ADR 1242 D4 — only a tier with targets has a drill schedule to check against.
+  if (recovery.targets) checks.push(restoreDrillCheck(recovery, observations, now));
 
   // ── object storage ──
   checks.push(durableBlob
@@ -191,16 +341,26 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
 
   // ── conversions (ADR 1164) ──
   const conversions = await reportBackfills(deps.storage, { withRemaining: opts.deep === true });
-  const open = conversions.jobs.filter((j) => j.status !== 'done');
+  // ADR 1235 E1 — a `not-applicable` job is neither open nor done: it does not
+  // apply to this install, and the runner re-asks at every pass.
+  const notApplicable = conversions.jobs.filter((j) => j.status === 'not-applicable');
+  const open = conversions.jobs.filter((j) => j.status !== 'done' && j.status !== 'not-applicable');
   const failing = open.filter((j) => j.lastError !== null);
+  // ADR 1235 E1 (grade) — started under a revision where it applied, not applicable
+  // here: nothing advances it, and the removal gate still reads it as open.
+  const stalled = open.filter((j) => j.stalledHere !== undefined);
   if (conversions.paused) {
     checks.push({ id: 'conversions', label: 'Data conversions', status: 'attention', code: 'paused', detail: 'Data conversions are paused.', action: 'Resume them here, or clear OPENWOP_BACKFILL_PAUSED.' });
   } else if (failing.length > 0) {
     checks.push({ id: 'conversions', label: 'Data conversions', status: 'attention', code: 'failing', params: { count: failing.length, ids: failing.map((j) => j.id).join(', ') }, detail: `${failing.length} conversion(s) are failing: ${failing.map((j) => j.id).join(', ')}.`, action: 'Check the server log for backfill_batch_failed. They retry automatically.' });
+  } else if (stalled.length > 0) {
+    checks.push({ id: 'conversions', label: 'Data conversions', status: 'attention', code: 'stalled', params: { count: stalled.length, ids: stalled.map((j) => j.id).join(', ') }, detail: `${stalled.length} conversion(s) started under an earlier setup and do not apply to this install now, so nothing advances them: ${stalled.map((j) => j.id).join(', ')}.`, action: 'They block the next required upgrade stop until they apply again (restore the setting they need, such as object storage) and finish, or a release retires them.' });
   } else if (open.length > 0) {
-    checks.push({ id: 'conversions', label: 'Data conversions', status: 'info', code: 'running', params: { open: open.length, total: conversions.jobs.length }, detail: `${open.length} of ${conversions.jobs.length} conversion(s) are still running in the background.`, action: 'Do not upgrade past a required stop until they finish.' });
+    const applicable = conversions.jobs.length - notApplicable.length;
+    checks.push({ id: 'conversions', label: 'Data conversions', status: 'info', code: 'running', params: { open: open.length, total: applicable }, detail: `${open.length} of ${applicable} conversion(s) are still running in the background.`, action: 'Do not upgrade past a required stop until they finish.' });
   } else {
-    checks.push({ id: 'conversions', label: 'Data conversions', status: 'ok', code: conversions.jobs.length === 0 ? 'none' : 'done', params: { total: conversions.jobs.length }, detail: conversions.jobs.length === 0 ? 'No conversions are registered.' : `All ${conversions.jobs.length} conversion(s) are complete.` });
+    const done = conversions.jobs.length - notApplicable.length;
+    checks.push({ id: 'conversions', label: 'Data conversions', status: 'ok', code: conversions.jobs.length === 0 ? 'none' : 'done', params: { total: done, notApplicable: notApplicable.length }, detail: conversions.jobs.length === 0 ? 'No conversions are registered.' : notApplicable.length > 0 ? `All ${done} conversion(s) that apply here are complete; ${notApplicable.length} do not apply to this install.` : `All ${done} conversion(s) are complete.` });
   }
 
   // ── media placement ──
@@ -221,12 +381,19 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
     checks.push(total === 0
       ? { id: 'tenant-keys', label: 'Tenant keys on run data', status: 'ok', code: 'complete', detail: 'Every run record and audit record carries its tenant.' }
       : { id: 'tenant-keys', label: 'Tenant keys on run data', status: 'info', code: 'filling', params: { total }, detail: `${total} older record(s) are still being tagged with their tenant.` });
+
+    // ── secrets under a removed key (grade KEY-2): ids and counts, never material ──
+    const secretKeys = await secretKeysCensusCheck(deps.storage);
+    if (secretKeys !== null) checks.push(secretKeys);
   } else {
     checks.push({ id: 'media-bytes', label: 'Media files', status: 'info', code: target === 'blob' ? 'target-blob' : 'target-inline', detail: target === 'blob' ? 'New media files go to object storage.' : 'New media files are stored in the database.', ...(target === 'blob' ? {} : { action: 'Configure object storage to move them out.' }) });
   }
 
   // ── asset owner scope (ADR 1211 D6): the backfill's progress, one host row ──
   checks.push(await assetOwnerScopeCheck());
+
+  // ── namespace growth (ADR 1221 D8 / P6): the last daily snapshot, one kv row ──
+  checks.push(await storageGrowthCheck(deps.storage, env, now));
 
   // ── references (ADR 1181): the last nightly orphan scan, read from one kv row ──
   const orphans = await readLastOrphanReport(deps.storage);
@@ -257,44 +424,112 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
           : { id: 'orphans', label: 'Dangling references', status: 'ok', code: 'clean', params, detail: `The last scan (${orphans.generatedAt}) found no rows pointing at missing records in ${checkedRefs} checked reference(s).${extra} ${unchecked}${sampled}` });
   }
 
+  // ── run children (ADR 1222 D2–D4): the nightly run-child gauge, one kv row ──
+  checks.push(await runChildIntegrityCheck(deps.storage, kind));
+
   // ── analytics export (ADR 1192): engine, backlog, last export ──
   checks.push(await analyticsExportCheck(deps.storage, env, now));
 
   // ── deletes (ADR 1188): the catalog delete engine in COMPARE mode, one kv row ──
   // Info-level only: compare mode deletes nothing, so a diff is evidence for the
-  // REF-2b switch-over (14 days with zero diff per collection), not an alarm.
+  // REF-2b switch-over, not an alarm.
   const del = await readDeleteEngineSummary(deps.storage);
+  // ADR 1188 P2 / REF-2b (correction 2026-12-03) — the switch-over bar is
+  // evidence, not a calendar: per seam collection, the reference scan's census
+  // is whole, clean and fresh, and no compare since has differed or stayed
+  // incomplete. `orphans` is the report read above. The third part of the bar
+  // (the CI edge-coverage test) is carried by the build as REF2B_EDGE_COVERED.
+  const readiness = ref2bReadiness(buildDataCatalog().entries, orphans, del, now.getTime(), deleteEngineCompareEnabled(env));
+  const seams: DataHealthSeam[] = readiness.collections.map((c) => ({
+    collection: c.collection, state: ref2bState(c),
+    reasons: c.reasons.map((r) => ({ code: r.code, kind: REF2B_REASON_KIND[r.code], references: r.references })),
+  }));
+  const notReady = seams.filter((c) => c.state !== 'ready' && c.state !== 'ready-vacuous');
+  const having = (test: (code: Ref2bReasonCode) => boolean): number => notReady.filter((c) => c.reasons.some((r) => test(r.code))).length;
+  const { blocked, needsAction, waitingOnScan } = censusBuckets(notReady);
+  // The other parts of the bar; a seam can be in several of these.
+  const waitingOnCompare = having((code) => code === 'live-diff' || code === 'live-incomplete');
+  const waitingOnCoverage = having((code) => code === 'edge-uncovered');
+  const needsDecision = having((code) => code === 'behaviour-change');
+  // Compare mode off: no delete is observed, so no path can be ready.
+  const compareEnabled = having((code) => code === 'live-unobserved') === 0;
+  const readyParams = {
+    seams: readiness.collections.length, ready: readiness.ready.length, vacuous: readiness.vacuous.length, blocked, needsAction, waitingOnScan, waitingOnCompare, waitingOnCoverage, needsDecision, compareEnabled,
+    censusMaxAgeHours: readiness.censusMaxAgeHours,
+  };
+  // The doctor script prints `detail`, so the per-path result is said here too.
+  const notReadyTail = notReady.length > 0
+    ? ` Not ready: ${notReady.map((c) => `${c.collection} (${c.state}: ${c.reasons.map((r) => r.code).join(', ')})`).join('; ')}.`
+    : '';
+  const readyTail = ` Ready to move to the catalog delete engine: ${readiness.ready.length} of ${readiness.collections.length} delete path(s).`
+    // ADR 1235 A1 — ready on CI evidence alone; the switch needs the operator's list.
+    + `${readiness.vacuous.length > 0 ? ` ${readiness.vacuous.length} more pass(es) every check, but no row on this install references it yet, so it is ready on the delete tests that ship with this build alone; moving it needs it listed in OPENWOP_DELETE_ENGINE_ACCEPT_VACUOUS.` : ''}`
+    + `${!compareEnabled ? ' Delete comparing is off (OPENWOP_DELETE_ENGINE_COMPARE=false), so no delete path can be ready.' : ''}`
+    + `${blocked > 0 ? ` ${blocked} cannot be checked yet and need(s) a code change.` : ''}`
+    + `${needsAction > 0 ? ` ${needsAction} need(s) action: remove the rows the reference scan found pointing at missing records, or raise OPENWOP_ORPHAN_SCAN_ROWS_PER_REF so the scan reads every row.` : ''}`
+    + `${waitingOnScan > 0 ? ` ${waitingOnScan} wait for the nightly reference scan to read every reference in full within the last ${readiness.censusMaxAgeHours} hours.` : ''}`
+    + `${waitingOnCompare > 0 ? ` ${waitingOnCompare} had a compared delete that left rows or could not be fully checked since that scan.` : ''}`
+    + `${waitingOnCoverage > 0 ? ` ${waitingOnCoverage} have a reference the automated delete test does not show handled in this version.` : ''}`
+    + `${needsDecision > 0 ? ` ${needsDecision} would delete differently under the catalog engine and need(s) a decision first.` : ''}`
+    + notReadyTail;
   if (!del) {
-    checks.push({ id: 'delete-engine', label: 'Delete cascades', status: 'info', code: 'not-run', detail: 'No delete has been compared against the data catalog on this install yet. Each delete is compared after it finishes; OPENWOP_DELETE_ENGINE_COMPARE=false turns it off.' });
+    checks.push({ id: 'delete-engine', label: 'Delete cascades', status: 'info', code: 'not-run', params: readyParams, seams, detail: `No delete has been compared against the data catalog on this install yet. Each delete is compared after it finishes; OPENWOP_DELETE_ENGINE_COMPARE=false turns it off.${readyTail}` });
   } else {
     const days = daysSinceLastDiff(del, now.getTime());
     const references = Object.keys(del.byReference).length;
     // Review HIGH-1: how many compares actually finished. An incomplete compare
     // (a reference not reached, suspect, or cut short) is never evidence of a
-    // clean cascade, and `cleanDays` (the REF-2b bar) stays 0 until
-    // REF2B_MIN_COMPLETE_COMPARES complete compares land in its window.
+    // clean cascade, and `cleanDays` (the FIRST REF-2b bar, display only since
+    // 2026-12-03) stays 0 until REF2B_MIN_COMPLETE_COMPARES complete compares
+    // land in its window.
     const cleanDays = daysWithoutDiff(del, now.getTime());
     const params = {
       compares: del.compares, withDiff: del.withDiff, references, days, since: del.since, skipped: del.skipped,
       complete: del.complete, incomplete: del.incomplete, completeInWindow: del.completeInWindow, cleanDays,
       minComplete: REF2B_MIN_COMPLETE_COMPARES, ...(del.lastIncompleteAt ? { lastIncompleteAt: del.lastIncompleteAt } : {}),
       unverified: del.withUnverified, ...(del.lastUnverifiedAt ? { lastUnverifiedAt: del.lastUnverifiedAt } : {}),
+      ...readyParams,
     };
     // ADR 1188 grade fix — a reference the nightly orphan scan has not marked
     // verified keeps its compare incomplete; say why, only when it happened.
     const unverifiedTail = del.withUnverified > 0
       ? ` ${del.withUnverified} compare(s) had references not yet marked verified; they stay incomplete until the nightly orphan scan has marked those references verified.`
       : '';
-    const finished = ` ${del.complete} of them fully checked, ${del.incomplete} incomplete (a reference not reached, suspect or cut short), which never count as clean.${unverifiedTail}`;
+    const finished = ` ${del.complete} of them fully checked, ${del.incomplete} incomplete (a reference not reached, suspect or cut short), which never count as clean.${unverifiedTail}${readyTail}`;
     // DEL-11 — `clean` only when a compare actually finished a full check, and
     // none was incomplete since (the TDW-3 rule): zero diffs over compares that
     // never fully checked is `unverified`, never `clean`.
     const fullyChecked = del.complete > 0 && del.completeInWindow > 0;
     checks.push(del.withDiff > 0
-      ? { id: 'delete-engine', label: 'Delete cascades', status: 'info', code: 'diff', params, detail: `${del.withDiff} of ${del.compares} compared delete(s) since ${del.since} left rows the data catalog says should have been deleted, cleared or refused, across ${references} reference(s). Last difference ${days} day(s) ago.${finished}`, action: 'Nothing was deleted. Read the delete_engine_compare log lines (ADR 1188).' }
+      ? { id: 'delete-engine', label: 'Delete cascades', status: 'info', code: 'diff', params, seams, detail: `${del.withDiff} of ${del.compares} compared delete(s) since ${del.since} left rows the data catalog says should have been deleted, cleared or refused, across ${references} reference(s). Last difference ${days} day(s) ago.${finished}`, action: 'Nothing was deleted. Read the delete_engine_compare log lines (ADR 1188).' }
       : fullyChecked
-        ? { id: 'delete-engine', label: 'Delete cascades', status: 'info', code: 'clean', params, detail: `${del.compares} compared delete(s) since ${del.since} left nothing the data catalog's declared cascades forbid.${finished}` }
-        : { id: 'delete-engine', label: 'Delete cascades', status: 'info', code: 'unverified', params, detail: `${del.compares} compared delete(s) since ${del.since} found no difference, but none was fully checked since the last incomplete one, so they do not count as clean.${finished}` });
+        ? { id: 'delete-engine', label: 'Delete cascades', status: 'info', code: 'clean', params, seams, detail: `${del.compares} compared delete(s) since ${del.since} left nothing the data catalog's declared cascades forbid.${finished}` }
+        : { id: 'delete-engine', label: 'Delete cascades', status: 'info', code: 'unverified', params, seams, detail: `${del.compares} compared delete(s) since ${del.since} found no difference, but none was fully checked since the last incomplete one, so they do not count as clean.${finished}` });
+  }
+
+  // ADR 1235 A3 (EVB-6) — a seam already moved to the engine that no longer
+  // meets the bar is the post-switch mismatch signal: warn, name the flag to
+  // turn off, never revert by itself. No seam is moved yet (P2), so this is
+  // empty until the switch PR fills DELETE_ENGINE_SWITCHED_SEAMS.
+  const regressions = ref2bOwnedRegressions(readiness, deps.deleteEngineSwitched ?? DELETE_ENGINE_SWITCHED_SEAMS, env);
+  if (regressions.length > 0) {
+    // Emitted when Data Health is built (the page, the doctor). The P2 switch PR
+    // also emits it from the nightly pass, so an alert does not wait for a reader.
+    logOwnedRegressions(regressions);
+    const regressedSet = new Set(regressions.map((r) => r.collection));
+    for (const seam of seams) if (regressedSet.has(seam.collection)) seam.regressed = true;
+    const i = checks.findIndex((c) => c.id === 'delete-engine');
+    const prior = checks[i];
+    if (prior) {
+      // ADR 1242 D9 item 1 — `id` is restated so the typed union accepts the new
+      // code; `prior` is the delete-engine check (found by that id above), so the
+      // value is unchanged.
+      checks[i] = {
+        ...prior, id: 'delete-engine', status: 'attention', code: 'owned-regressed', params: { ...(prior.params ?? {}), regressed: regressions.length },
+        detail: `${regressions.length} delete path(s) already moved to the catalog delete engine no longer meet the evidence bar: ${regressions.map((r) => `${r.collection} (${r.reasons.map((x) => x.code).join(', ')})`).join('; ')}. ${prior.detail}`,
+        action: 'Remove those paths from OPENWOP_DELETE_ENGINE_OWNS (scripts/update-env.sh), which restores their own delete, then read the delete_engine_owned_regressed log line.',
+      };
+    }
   }
 
   // ── tenant context on transactions (ADR 1189, ISO-5) ──
@@ -305,10 +540,22 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
   // ── database isolation posture (ADR 1185 ISO-12, observe half): catalog only ──
   // One catalog read serves both checks below.
   const posture: DbIsolationPosture = deps.storage.dbIsolationPosture ? await deps.storage.dbIsolationPosture() : { backend: 'sqlite' };
+  lastPosture = posture;
   checks.push(await dbIsolationPostureCheck({ dbIsolationPosture: async () => posture }));
 
   // ── tenant isolation shadow (ADR 1185 ISO-6): log-only, changes no result ──
   checks.push(rlsShadowCheck(kind, { posture, env }));
+
+  // ── tenant isolation enforcement (ADR 1185 correction 2026-12-03): the entry bar, per table ──
+  let census: PersistedCensus | null = null;
+  let rlsState: RlsEnforceState | null = null;
+  try {
+    census = kind === 'postgres' ? parsePersistedCensus(await deps.storage.getAppMeta(RLS_CENSUS_META_KEY)) : null;
+    rlsState = kind === 'postgres' ? parseRlsEnforceState(await deps.storage.getAppMeta(RLS_STATE_META_KEY)) : null;
+  } catch {
+    census = null;
+  }
+  checks.push(rlsEnforceCheck(kind, { posture, env, census, state: rlsState, now: new Date() }));
 
   // ── tenant teardown (ADR 1191): the catalog walk in COMPARE mode, one kv row ──
   // Info-level: the hand-sequenced teardown stays authoritative, so a leftover is
@@ -427,6 +674,17 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
   }
 
   const profile: DataHealthReport['profile'] = kind === 'postgres' && durableBlob && kms ? 'production' : 'evaluation';
+
+  // ── alerting (ADR 1242 D7): what delivery is declared, and whether the passes run ──
+  let alertState: InstallAlertState;
+  try {
+    alertState = parseInstallState(await deps.storage.kvGet(ALERT_INSTALL_STATE_KEY)).state;
+  } catch {
+    alertState = parseInstallState(null).state;
+  }
+  let intervalMs = DEFAULT_INTERVAL_MIN * 60_000;
+  try { intervalMs = alertIntervalMs(env); } catch { /* the boot check refuses a bad interval */ }
+  checks.push(alertingCheck(env, alertState, now, intervalMs, await readAlertTestObservation(deps.storage)));
   // ── recovery tier (ADR 1201 D2a): declared vs observed vs targets. Never `ok`. ──
   checks.push(recoveryTierCheck(recovery, { kind, profile, durableBlob, kms: kms !== '' }));
 
@@ -445,8 +703,69 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
       tier: recovery.tier, declared: recovery.declared, pitr: recovery.pitr, pitrDeclared: recovery.pitrDeclared,
       targets: recovery.targets, observed: { database: kind, profile }, limits: recovery.limits,
     },
+    alerts: {
+      lastPassAt: alertState.passAt === null ? null : new Date(alertState.passAt).toISOString(),
+      intervalMinutes: intervalMs / 60_000,
+      firing: firingEdges(alertState.edges).map(({ cond, firedAt }) => ({
+        signal: cond.signal, alertSeverity: cond.severity, checkId: cond.checkId, code: cond.code,
+        since: firedAt === undefined ? null : new Date(firedAt).toISOString(),
+      })),
+      instance: instanceAlertsReport(),
+    },
     ...(opts.deep ? { storeShape: await readStoreShape(deps.storage) } : {}),
   };
+}
+
+/** How many over-budget namespaces the `storage-growth` check names. */
+export const STORAGE_GROWTH_TOP = 5;
+/** A latest snapshot older than this many days means the daily pass is not running. */
+const STORAGE_GROWTH_STALE_DAYS = 2;
+
+/**
+ * ADR 1221 D8 / P6 — rows and bytes per namespace against the class budgets,
+ * from the last daily snapshot (`storageGrowthGauge.ts`). Never throws. While
+ * the budgets are provisional an over-budget namespace is `info`, not
+ * `attention`. A day that could not be measured is `unmeasured`, never a pass.
+ */
+export async function storageGrowthCheck(storage: Storage, env: NodeJS.ProcessEnv, now: Date): Promise<DataHealthCheck> {
+  const label = 'Feature store growth';
+  if (storageGrowthGaugeOff(env)) {
+    return { id: 'storage-growth', label, status: 'info', code: 'off', detail: 'The daily namespace measurement is switched off (OPENWOP_STORAGE_GROWTH_GAUGE=false).', action: 'Unset OPENWOP_STORAGE_GROWTH_GAUGE to measure rows and bytes per namespace once a day.' };
+  }
+  let snap;
+  try {
+    snap = await readLatestNamespaceSnapshot(storage);
+  } catch (err) {
+    log.error('storage_growth_check_failed', { error: err instanceof Error ? err.message : String(err) });
+    return { id: 'storage-growth', label, status: 'unknown', code: 'unmeasured', params: { reason: 'unreadable' }, detail: 'The last namespace measurement could not be read.', action: 'Read storage_growth_check_failed in the server log.' };
+  }
+  if (!snap) {
+    return { id: 'storage-growth', label, status: 'info', code: 'unmeasured', params: { reason: 'not-run' }, detail: 'Rows and bytes per namespace have not been measured on this install yet. The retention loop measures them once a day.' };
+  }
+  const ageDays = Math.floor((now.getTime() - Date.parse(`${snap.day}T00:00:00Z`)) / 86_400_000);
+  if (ageDays > STORAGE_GROWTH_STALE_DAYS) {
+    return { id: 'storage-growth', label, status: 'unknown', code: 'unmeasured', params: { reason: 'stale', day: snap.day, days: ageDays }, detail: `The last namespace measurement is from ${snap.day}, ${ageDays} day(s) ago.`, action: 'Check that the retention loop is running (namespace_growth_gauge in the server log).' };
+  }
+  if (snap.status === 'unmeasured') {
+    return snap.reason === 'unsupported'
+      ? { id: 'storage-growth', label, status: 'info', code: 'unmeasured', params: { reason: 'unsupported', day: snap.day }, detail: 'This database cannot measure rows and bytes per namespace.' }
+      : { id: 'storage-growth', label, status: 'unknown', code: 'unmeasured', params: { reason: snap.reason, day: snap.day }, detail: `The namespace measurement on ${snap.day} did not finish (${snap.reason}), so that day has no counts.`, action: 'Read namespace_growth_unmeasured in the server log. The next day measures again.' };
+  }
+  const rows = snap.groups.reduce((n, g) => n + g.rows, 0);
+  const bytes = snap.groups.reduce((n, g) => n + g.bytes, 0);
+  const params = { day: snap.day, namespaces: snap.groups.length, rows, bytes, provisional: snap.provisional };
+  if (snap.overBudget.length > 0) {
+    const top = snap.overBudget.slice(0, STORAGE_GROWTH_TOP);
+    return {
+      id: 'storage-growth', label,
+      // Provisional budgets are a signal, not a finding (ADR 1221 D8).
+      status: snap.provisional || BUDGETS_PROVISIONAL ? 'info' : 'attention',
+      code: 'over-budget', params: { ...params, over: snap.overBudget.length }, overBudget: top,
+      detail: `${snap.overBudget.length} namespace(s) are over their retention class's budget on ${snap.day}: ${top.map((o) => o.namespace).join(', ')}. The budgets are provisional.`,
+      action: 'Nothing was deleted. Read the namespace_over_budget log lines (ADR 1221).',
+    };
+  }
+  return { id: 'storage-growth', label, status: 'ok', code: 'within-budget', params, detail: `Every measured namespace was within its retention class's budget on ${snap.day} (${snap.groups.length} group(s), ${rows} row(s)).` };
 }
 
 /**
@@ -459,6 +778,76 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
  * an install that records no analytics events never loads the native engine
  * just to render this page.
  */
+/**
+ * grade KEY-2 — stored secrets counted by the key id that sealed them
+ * (`countRowsByKeyId`), against the keys this process has. A row under an id the
+ * keyring lacks cannot be decrypted; it used to show only as a boot-time log line.
+ * A legacy v1 row names no key, so the census trial-opens it against the keyring:
+ * one no configured key opens arrives as `legacy-v1-unopened` and counts as
+ * missing under the id `legacy-v1`; one that opens arrives as `legacy-v1` and is
+ * present. Zero rows is `info`/`none`, never an `ok` "All 0" (grade KEY-W4-1). Pure.
+ */
+export function secretKeysCheck(counts: Readonly<Record<string, number>>, configured: readonly string[]): DataHealthCheck {
+  const have = new Set(configured);
+  let missingRows = 0; const missingKeys: string[] = []; let total = 0;
+  for (const [kid, n] of Object.entries(counts)) {
+    total += n;
+    if (kid === 'unreadable' || kid === 'legacy-v1') continue;
+    if (kid === LEGACY_V1_UNOPENED) { missingRows += n; missingKeys.push('legacy-v1'); continue; }
+    if (!have.has(kid)) { missingRows += n; missingKeys.push(kid); }
+  }
+  const unreadable = counts.unreadable ?? 0;
+  const label = 'Encryption keys for stored secrets';
+  if (missingRows > 0) {
+    // Review LOW — unreadable rows are reported here too, not hidden behind the missing key.
+    return { id: 'secret-keys', label, status: 'attention', code: 'missing-key', params: { rows: missingRows, keys: missingKeys.length, ids: missingKeys.sort().join(', '), unreadable },
+      detail: `${missingRows} stored secret(s) are sealed under ${missingKeys.length} key(s) this server no longer has (${missingKeys.join(', ')}), so they cannot be decrypted.${unreadable > 0 ? ` ${unreadable} more row(s) are not a readable sealed record.` : ''}`,
+      action: 'Put the old key back in OPENWOP_BYOK_ENCRYPTION_KEY_PREVIOUS so the re-wrap job can move them, or re-enter those secrets.' };
+  }
+  if (unreadable > 0) {
+    return { id: 'secret-keys', label, status: 'attention', code: 'unreadable', params: { rows: unreadable },
+      detail: `${unreadable} stored secret row(s) are not a readable sealed record.`, action: 'Re-enter or delete those secrets.' };
+  }
+  if (total === 0) {
+    return { id: 'secret-keys', label, status: 'info', code: 'none', params: { rows: 0 }, detail: 'No secrets are stored on this server yet, so there is nothing to check.' };
+  }
+  return { id: 'secret-keys', label, status: 'ok', code: 'complete', params: { rows: total }, detail: `All ${total} stored secret(s) are sealed under a key this server has.` };
+}
+
+/**
+ * ADR 1222 D2–D4 — the run-child orphan gauge, and how the cascade is enforced.
+ * Info until cleanup exists (P7): an orphan here is old debt the operator has
+ * not yet been offered a way to remove, not an alarm. `ok` only when every
+ * table has been read whole with no orphan (`runChildTableComplete`).
+ * `enforcement` is `keys` when Postgres carries at least one run-child foreign
+ * key (NOT VALID), else `application` (SQLite always: ADR 1222 D4).
+ */
+export async function runChildIntegrityCheck(storage: Pick<Storage, 'kvGet'>, kind: 'postgres' | 'sqlite'): Promise<DataHealthCheck> {
+  const fk = kind === 'postgres' ? lastRunChildFkReconcile() : null;
+  const keyedTables = fk?.applicable ? fk.tables.filter((t) => t.present).length : 0;
+  const enforcement = keyedTables > 0 ? 'keys' : 'application';
+  const enforced = enforcement === 'keys'
+    ? ` ${keyedTables} table(s) carry a database foreign key to runs (NOT VALID: new rows are checked, existing rows are not validated yet).`
+    : ' The cascade is enforced by the application, not by database foreign keys.';
+  const label = 'Run history integrity';
+  const state = await readRunChildGaugeState(storage);
+  if (!state) {
+    return { id: 'run-child-integrity', label, status: 'info', code: 'not-run', params: { enforcement, keyedTables }, detail: `The nightly run-child check has not run on this install yet. It runs once a day with the retention sweep.${enforced}` };
+  }
+  const tables = RUN_CHILD_TABLES.map((t) => state.tables[t]);
+  const orphanRuns = tables.reduce((a, t) => a + runChildTableOrphans(t), 0);
+  const orphanTables = tables.filter((t) => runChildTableOrphans(t) > 0).length;
+  const completeTables = tables.filter(runChildTableComplete).length;
+  const params = { enforcement, keyedTables, orphanRuns, orphanTables, completeTables, tables: RUN_CHILD_TABLES.length, at: state.at };
+  if (orphanRuns > 0) {
+    return { id: 'run-child-integrity', label, status: 'info', code: 'orphans', params, detail: `The last check (${state.at}) found ${orphanRuns} deleted run(s) whose rows remain in ${orphanTables} table(s).${enforced}`, action: 'Nothing was deleted. Cleanup is a later phase (ADR 1222 P7).' };
+  }
+  if (completeTables < RUN_CHILD_TABLES.length) {
+    return { id: 'run-child-integrity', label, status: 'info', code: 'scanning', params, detail: `No leftover rows found so far (last check ${state.at}). ${completeTables} of ${RUN_CHILD_TABLES.length} tables have been read whole; the rest are read a little each night.${enforced}` };
+  }
+  return { id: 'run-child-integrity', label, status: 'ok', code: 'clean', params, detail: `Every run-child table was read whole with no leftover rows (last check ${state.at}).${enforced}` };
+}
+
 export async function analyticsExportCheck(storage: Storage, env: NodeJS.ProcessEnv, now: Date): Promise<DataHealthCheck> {
   const label = 'Analytics export';
   try {
@@ -691,6 +1080,190 @@ export function rlsShadowCheck(kind: 'postgres' | 'sqlite', inputs: RlsShadowInp
   };
 }
 
+export interface RlsEnforceInputs {
+  posture?: DbIsolationPosture;
+  env?: NodeJS.ProcessEnv;
+  /** The stored rehearsal census; null when it could not be read. */
+  census: PersistedCensus | null;
+  /** The cluster-wide enforcement record (`rls-enforce-state:v1`): each table's last rollback. */
+  state?: RlsEnforceState | null;
+  reconcile?: RlsShadowReconcileResult | null;
+  now: Date;
+}
+
+/**
+ * ADR 1185, correction 2026-12-03 — whether each table can be ENFORCED, and why
+ * not. The bar is evidence an install can produce in hours:
+ *
+ *  1. the build classifies every storage method on the table and has run each
+ *     under enforcement on a real Postgres in CI (`unclassified-methods`,
+ *     `replay-uncovered`: read from the build, the same on every install);
+ *  2. this install has rehearsed the table (`OPENWOP_PG_RLS=rehearse`): every
+ *     statement sent with its scope, every call enforcement would refuse
+ *     counted, for at least the minimum window with none, with real traffic
+ *     seen, and still reporting (`census-*`);
+ *  3. the login is one row-level security applies to.
+ *
+ * Codes, first match wins: `not-applicable` (SQLite, or a database with no
+ * row-level security: isolation is the app's own checks), `unreadable` (the
+ * census row could not be read), `blocked` (attention: `enforce` is asked for
+ * and a table's gate does not pass, so it is still only rehearsed),
+ * `enforcing` (ok: every targeted table carries the enforcing policy),
+ * `ready` (info: every rehearsed table passes; the operator may set
+ * `enforce`), `rehearsing` (info), `off` (info).
+ *
+ * `tables` is `<table>=<state>[:<blocker>+<blocker>]` joined by `;`, where
+ * state is `enforced`, `ready` or `blocked`. `progress` is
+ * `<table> <clean hours>/<min hours> h <seen>/<methods>` for the page.
+ */
+export function rlsEnforceCheck(kind: 'postgres' | 'sqlite', inputs: RlsEnforceInputs): DataHealthCheck {
+  const id = 'rls-enforce';
+  const label = 'Tenant isolation enforcement';
+  if (kind !== 'postgres') {
+    return { id, label, status: 'info', code: 'not-applicable', params: { backend: kind }, detail: 'SQLite has no row-level security. Tenant isolation is enforced by the app only, on every install that uses it.' };
+  }
+  const env = inputs.env ?? process.env;
+  const reconcile = inputs.reconcile === undefined ? lastRlsShadowReconcile() : inputs.reconcile;
+  if (reconcile && !reconcile.applicable) {
+    return { id, label, status: 'info', code: 'not-applicable', params: { backend: kind }, detail: 'This database has no row-level security. Tenant isolation is enforced by the app only.' };
+  }
+  let asked: PgRlsMode = 'off';
+  let mode: PgRlsMode = 'off';
+  try { asked = readPgRlsMode(env); mode = effectivePgRlsMode(env); } catch { /* refused at boot; an instance running here has a valid mode */ }
+  const posture = inputs.posture;
+  const observed = posture?.backend === 'postgres' && posture.observable ? posture : null;
+  // Review MEDIUM-7: what the DATABASE enforces, read from its catalog on every
+  // Data Health read, not what this instance's last reconcile thought. Only when
+  // the catalog cannot be read does the reconcile's view stand in.
+  const fromCatalog = observed !== null && observed.tables.some((t) => t.enforcePolicy !== undefined);
+  const enforcedNow = new Set(fromCatalog
+    ? (observed?.tables ?? []).filter((t) => t.enforcePolicy === true).map((t) => t.table)
+    : (reconcile?.tables ?? []).filter((t) => t.enforcedInDb === true).map((t) => t.table));
+  if (inputs.census === null) {
+    // Computed first, so a census that cannot be read never hides what IS enforced.
+    const dbEnforced = [...enforcedNow].sort().join(',');
+    return {
+      id, label, status: 'unknown', code: 'unreadable', params: { mode, dbEnforced, enforced: enforcedNow.size },
+      detail: `The rehearsal census (one row in __app_meta) could not be read, so readiness is not known.${enforcedNow.size > 0 ? ` The database enforces ${enforcedNow.size} table(s): ${dbEnforced}.` : ''}`,
+      action: 'Check the database connection and reload. Nothing is enforced on the strength of a census that cannot be read.',
+    };
+  }
+  // RLS-3: a probe that could not be read is UNKNOWN, never "none". The posture
+  // itself unread (a postgres backend that is not observable) means none of the
+  // three probes is known; otherwise each absent field is one probe not read.
+  const postureUnread = posture?.backend === 'postgres' && !posture.observable;
+  const ambientUnread = postureUnread || (observed !== null && observed.ambientMarker === undefined);
+  const othersUnread = (table: string): boolean => postureUnread || (observed !== null && observed.tables.find((t) => t.table === table)?.otherLogins === undefined);
+  const loginBypassesRls = observed !== null && (observed.superuser || observed.bypassRls);
+  const knobs = readinessKnobs(env);
+  const ambient = observed?.ambientMarker ?? '';
+  const othersOf = (table: string): string[] => observed?.tables.find((t) => t.table === table)?.otherLogins ?? [];
+  const otherPoliciesOf = (table: string): number => observed?.tables.find((t) => t.table === table)?.otherPolicies ?? 0;
+  let targeted: string[] = [];
+  let enforceAsked: string[] = [];
+  try { targeted = targetShadowTables(env).tables; enforceAsked = targetEnforceTables(env); } catch { targeted = []; enforceAsked = []; }
+  const consider = [...new Set([...(mode === 'off' || mode === 'shadow' ? rlsShadowGroup1() : targeted), ...enforcedNow])].sort();
+  const rows: TableReadiness[] = consider.map((t) => rlsEnforceReadiness(t, inputs.census ?? { v: 1, tables: {} }, inputs.now, {
+    tenantContextOn: tenantContextLatch() === null && dbTenantContextSwitchOn(env), loginBypassesRls,
+    ambientMarker: ambient !== '', otherLogins: othersOf(t), otherPolicies: otherPoliciesOf(t),
+    probeUnreadable: ambientUnread || othersUnread(t),
+    ...(inputs.state?.escapedAt[t] !== undefined ? { escapedAt: inputs.state.escapedAt[t] } : {}),
+  }, knobs));
+  // Review LOW-12: under `enforce`, a table OPENWOP_PG_RLS_ENFORCE_TABLES leaves
+  // out is rehearsed on purpose. It is reported as rehearsing, never blocked.
+  const stateOf = (r: TableReadiness): string => enforcedNow.has(r.table) ? 'enforced'
+    : r.ready ? 'ready'
+      : mode === 'enforce' && !enforceAsked.includes(r.table) ? 'rehearsing' : 'blocked';
+  const tables = rows.map((r) => `${r.table}=${stateOf(r)}${stateOf(r) === 'blocked' || stateOf(r) === 'rehearsing' ? `:${r.blockers.join('+')}` : ''}`).join(';');
+  const progress = rows.filter((r) => !enforcedNow.has(r.table))
+    .map((r) => `${r.table} ${r.cleanHours ?? 0}/${r.minHours} h ${r.observedMethods}/${r.methods}`).join('; ');
+  const denials = rows.flatMap((r) => r.lastDenials.map((d) => `${r.table}: ${d.key} (${d.count})`)).slice(0, RLS_SHADOW_TOP).join(' | ');
+  const enforced = rows.filter((r) => stateOf(r) === 'enforced').length;
+  const ready = rows.filter((r) => stateOf(r) === 'ready').length;
+  const blocked = rows.filter((r) => stateOf(r) === 'blocked').length;
+  const params: Record<string, string | number> = {
+    backend: kind, mode, asked, tables, progress, denials, enforced, ready, blocked, total: rows.length,
+    minHours: knobs.minHours, minCoveragePct: knobs.minCoveragePct,
+    dbEnforced: [...enforcedNow].sort().join(','),
+  };
+  const summary = `${enforced} of ${rows.length} table(s) enforced, ${ready} ready, ${blocked} blocked (${tables}).`;
+  const how = 'A table is ready when the build has classified and replayed every storage method on it, and this install has rehearsed it with no call enforcement would refuse'
+    + ` for ${knobs.minHours} hour(s), with at least ${knobs.minCoveragePct}% of its methods seen.`;
+  if (enforcedNow.size > 0 && ambient !== '') {
+    return {
+      id, label, status: 'attention', code: 'marker-ambient', params,
+      detail: `${enforcedNow.size} table(s) are enforced, and a new database session already carries app.tenant_bypass. Every statement without a tenant then sees every row, so enforcement protects nothing it was meant to. ${summary}`,
+      action: 'Find where the marker is set by default (ALTER DATABASE / ALTER ROLE … SET app.tenant_bypass, or PGOPTIONS / options in the DSN) and remove it, then reload (ADR 1185 condition b).',
+    };
+  }
+  const othersEnforced = [...enforcedNow].flatMap((t) => othersOf(t).map((r) => `${t}: ${r}`));
+  if (othersEnforced.length > 0) {
+    params.otherLogins = othersEnforced.slice(0, RLS_SHADOW_TOP).join(' | ');
+    return {
+      id, label, status: 'attention', code: 'other-login-has-access', params,
+      detail: `${enforcedNow.size} table(s) are enforced, and a role other than this login and the owner holds privileges on them (${params.otherLogins}). The host scope is a session setting, so that role can set it as well: marker-based enforcement supports exactly one database login. ${summary}`,
+      action: 'Revoke the other role\'s privileges on these tables, or roll back (OPENWOP_PG_RLS_ESCAPE=1) until the separate host login (ADR 1185 ISO-5b) exists.',
+    };
+  }
+  // RLS-2: permissive policies OR together; another one on an enforced table cancels enforcement.
+  const policiesEnforced = [...enforcedNow].filter((t) => otherPoliciesOf(t) > 0).sort();
+  if (policiesEnforced.length > 0) {
+    params.otherPolicies = policiesEnforced.map((t) => `${t} (${otherPoliciesOf(t)})`).join(', ');
+    return {
+      id, label, status: 'attention', code: 'other-policies', params,
+      detail: `${enforcedNow.size} table(s) carry the enforcing policy, and another permissive policy is on ${params.otherPolicies}. Permissive policies combine with OR, so every row the other policy admits is visible to any tenant: enforcement protects nothing on those tables. ${summary}`,
+      action: 'List them with SELECT polname FROM pg_policy WHERE polrelid = \'<table>\'::regclass; drop the other policy, or make it AS RESTRICTIVE, then reload (ADR 1185 RLS-2).',
+    };
+  }
+  // RLS-3: enforcement in place, but a probe that would show it is undermined could not be read.
+  const unreadProbes = [...(ambientUnread ? ['ambient-marker'] : []), ...([...enforcedNow].some(othersUnread) || (postureUnread && enforcedNow.size > 0) ? ['other-logins'] : [])];
+  if (enforcedNow.size > 0 && unreadProbes.length > 0) {
+    params.unreadProbes = unreadProbes.join(',');
+    return {
+      id, label, status: 'unknown', code: 'probe-unreadable', params,
+      detail: `${enforcedNow.size} table(s) are enforced, and ${unreadProbes.join(' and ')} could not be read, so whether something undermines enforcement is not known. ${summary}`,
+      action: 'Check the database connection and the login\'s catalog access, then reload. A probe that cannot be read is never reported as none.',
+    };
+  }
+  if (enforcedNow.size > 0 && (mode !== 'enforce' || [...enforcedNow].some((t) => !enforceAsked.includes(t)))) {
+    return {
+      id, label, status: 'attention', code: 'mixed', params,
+      detail: `The database enforces ${[...enforcedNow].sort().join(', ')}, and this instance runs OPENWOP_PG_RLS=${mode}${mode === 'enforce' ? ' with some of those tables not asked for' : ''}. The tables stay enforced: only OPENWOP_PG_RLS_ESCAPE=1 rolls a table back, and this instance binds them from the catalog. ${summary}`,
+      action: 'Set every instance to the same OPENWOP_PG_RLS (and OPENWOP_PG_RLS_ENFORCE_TABLES). To roll back on purpose, set OPENWOP_PG_RLS_ESCAPE=1 and restart.',
+    };
+  }
+  if (mode === 'enforce' && blocked > 0) {
+    return {
+      id, label, status: 'attention', code: 'blocked', params,
+      detail: `OPENWOP_PG_RLS=enforce is set, and ${blocked} table(s) are still only rehearsed because their gate does not pass. ${summary}${denials ? ` Last would-be refusals: ${denials}.` : ''}`,
+      action: 'Read the blocker next to each table. census-* clears by itself as rehearsal runs clean; a would-be refusal names the storage method to fix (rls_enforce_would_refuse in the log); unclassified-methods and replay-uncovered need a newer build.',
+    };
+  }
+  if (mode === 'enforce' && enforced > 0 && blocked === 0) {
+    return { id, label, status: 'ok', code: 'enforcing', params, detail: `Row-level security is enforced on ${enforced} table(s): a statement sees only its tenant's rows, and a call with no tenant is refused. ${summary} OPENWOP_PG_RLS_ESCAPE=1 turns it back into rehearsal at the next restart.` };
+  }
+  if (mode === 'off' || mode === 'shadow') {
+    return {
+      id, label, status: 'info', code: 'off', params,
+      detail: `Row-level security is not enforced, and no rehearsal is running (OPENWOP_PG_RLS=${mode}). Tenant isolation is enforced by the app. ${how}`,
+      action: 'Set OPENWOP_PG_RLS=rehearse and restart to start the census. Rehearsal blocks nothing and changes no result; it sends each statement on the rehearsed tables in its own short transaction, which costs up to three more round trips per statement.',
+    };
+  }
+  if (rows.length > 0 && blocked === 0 && mode === 'rehearse' && ready === rows.length) {
+    return {
+      id, label, status: 'info', code: 'ready', params,
+      detail: `Every rehearsed table passes the entry bar. ${summary}`,
+      action: asked === 'enforce'
+        ? 'OPENWOP_PG_RLS_ESCAPE is holding enforcement back. Unset it and restart to enforce.'
+        : 'Set OPENWOP_PG_RLS=enforce and restart. To go one table at a time, name them in OPENWOP_PG_RLS_ENFORCE_TABLES. OPENWOP_PG_RLS_ESCAPE=1 turns enforcement back into rehearsal.',
+    };
+  }
+  return {
+    id, label, status: 'info', code: 'rehearsing', params,
+    detail: `Rehearsing (${progress || 'no table targeted'}). ${summary}${denials ? ` Last would-be refusals: ${denials}.` : ''} ${how}`,
+  };
+}
+
 /** How many untenanted call sites the tenant-context check names. */
 export const TENANT_CONTEXT_TOP_SITES = 10;
 
@@ -811,6 +1384,126 @@ export function collectionSchemaCheck(snap: HostExtSchemaSnapshot): DataHealthCh
 }
 
 /** "5 minutes", "24 hours", "4 hours", "90 minutes". */
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+
+/**
+ * ADR 1167 D2 + ADR 1201 + ADR 1218 D4 + ADR 1242 D4 — the `backups` check.
+ *
+ * With no report (or on the evaluation tier, which has no targets) it is
+ * today's `unknown`. With an operator's backup report it is `info`
+ * (`reported-fresh`) or `attention`: `report-stale` when no report has arrived
+ * within the tier's window (the reporting job stopped, so the backup is
+ * unobservable), else `backup-stale` when the reported backup is too old. It is
+ * NEVER `ok`: a report is the operator's statement, not something this process
+ * observed. Drills are the separate `restore-drill` check (ADR 1242 D4), so a
+ * failed drill can no longer hide a stale backup.
+ */
+export function backupsCheck(recovery: ResolvedRecoveryTier, obs: RecoveryObservations, now: Date): DataHealthCheck {
+  const rt = recovery.targets;
+  const label = 'Backups and restore';
+  if (!rt) {
+    return {
+      id: 'backups', label, status: 'unknown', code: 'unobservable',
+      detail: 'The app cannot see whether your database is backed up, or whether a restore works.',
+      action: 'Run scripts/restore-drill.sh against a scratch database and keep the report. See deploy/RESTORE.md.',
+    };
+  }
+  const drillCommand = restoreDrillCommand(recovery);
+  const maxAgeHours = rt.newestBackupMaxAgeHours;
+  const hoursSince = (iso: string): number => Math.floor((now.getTime() - Date.parse(iso)) / HOUR_MS);
+  const { backup } = obs;
+
+  if (backup) {
+    const ageHours = hoursSince(backup.newestBackupAt);
+    const reportAgeHours = hoursSince(backup.reportedAt);
+    const backupOld = now.getTime() - Date.parse(backup.newestBackupAt) > maxAgeHours * HOUR_MS;
+    const reportOld = now.getTime() - Date.parse(backup.reportedAt) > maxAgeHours * HOUR_MS;
+    // A report that stopped arriving is named first: it means the scheduled
+    // check itself stopped, and the backup's age is then only as old as the
+    // last report (a backup is never newer than the report that carried it).
+    if (reportOld) {
+      return {
+        id: 'backups', label, status: 'attention', code: 'report-stale',
+        params: { ageHours, reportAgeHours, maxAgeHours, source: backup.source, newestBackupAt: backup.newestBackupAt },
+        detail: `No backup has been reported for ${reportAgeHours} hours. The last report named a backup from ${backup.newestBackupAt}, and the ${recovery.tier} tier allows at most ${maxAgeHours} hours.`,
+        action: `Check that the daily scripts/backup-age.sh --pack ${backup.source} --report-to job still runs.`,
+      };
+    }
+    if (backupOld) {
+      return {
+        id: 'backups', label, status: 'attention', code: 'backup-stale',
+        params: { ageHours, reportAgeHours, maxAgeHours, source: backup.source, newestBackupAt: backup.newestBackupAt },
+        detail: `The newest backup reported (by ${backup.source}) is ${ageHours} hours old. The ${recovery.tier} tier allows at most ${maxAgeHours} hours.`,
+        action: 'Check that your backups are still being taken, then run scripts/backup-age.sh --report-to again.',
+      };
+    }
+    return {
+      id: 'backups', label, status: 'info', code: 'reported-fresh',
+      params: { ageHours, maxAgeHours, source: backup.source, newestBackupAt: backup.newestBackupAt },
+      detail: `You reported a backup (by ${backup.source}) taken ${ageHours} hours ago, within the ${maxAgeHours} hours the ${recovery.tier} tier allows. This is your report; the app cannot see backups itself.`,
+    };
+  }
+  // No backup report. A drill report alone says nothing about how old the newest backup is.
+  return {
+    id: 'backups', label, status: 'unknown', code: 'unobservable-targets',
+    params: { tier: recovery.tier, rpoMinutes: Math.round(rt.rpoSeconds / 60), rtoMinutes: rt.rtoMinutes, drillBudgetMinutes: rt.drillRestoreBudgetMinutes, ...(recovery.tier === 'small-team' ? { pitr: recovery.pitr ? 'on' : 'off' } : {}) },
+    detail: `The app cannot see whether your database is backed up, or whether a restore works. The ${recovery.tier} tier targets at most ${formatMinutes(Math.round(rt.rpoSeconds / 60))} of lost data and serving again within ${formatMinutes(rt.rtoMinutes)}.`,
+    action: `Run ${drillCommand} against a scratch database and keep the report. It fails if the restore takes longer than ${formatMinutes(rt.drillRestoreBudgetMinutes)}. See deploy/RESTORE.md.`,
+  };
+}
+
+/** The drill command for this tier; a command is code, never translated. */
+function restoreDrillCommand(recovery: ResolvedRecoveryTier): string {
+  const pitrFlag = recovery.tier === 'small-team' ? ` --pitr ${recovery.pitr ? 'on' : 'off'}` : '';
+  return `scripts/restore-drill.sh --tier ${recovery.tier}${pitrFlag}`;
+}
+
+/**
+ * ADR 1242 D4 — the `restore-drill` check, split out of `backups`. Reported only
+ * on a tier with targets (the evaluation tier has no drill schedule). A failed
+ * newest drill is `drill-failed`; a drill older than DRILL_OVERDUE_DAYS is
+ * `drill-overdue`; a recent passing drill is `fresh`; no report is
+ * `none-reported`. It is never `ok`: a drill report is the operator's statement.
+ */
+export function restoreDrillCheck(recovery: ResolvedRecoveryTier, obs: RecoveryObservations, now: Date): DataHealthCheck {
+  const label = 'Restore drill';
+  const drillCommand = restoreDrillCommand(recovery);
+  // The page builds the same command from these.
+  const commandParams = { tier: recovery.tier, ...(recovery.tier === 'small-team' ? { pitr: recovery.pitr ? 'on' : 'off' } : {}) };
+  const { drill } = obs;
+  if (!drill) {
+    return {
+      id: 'restore-drill', label, status: 'info', code: 'none-reported',
+      params: { ...commandParams, overdueDays: DRILL_OVERDUE_DAYS },
+      detail: 'No restore drill has been reported. Drills are due every quarter.',
+      action: `Run ${drillCommand} --newest-backup --report-to <url>. See deploy/RESTORE.md.`,
+    };
+  }
+  if (drill.verdict === 'FAIL') {
+    return {
+      id: 'restore-drill', label, status: 'attention', code: 'drill-failed',
+      params: { ...commandParams, drillAt: drill.at, drillTier: drill.tier },
+      detail: `The last restore drill you reported, on ${drill.at}, failed.`,
+      action: `Read that drill's report, fix what it names, and run ${drillCommand} --newest-backup again. See deploy/RESTORE.md.`,
+    };
+  }
+  const days = Math.floor((now.getTime() - Date.parse(drill.at)) / DAY_MS);
+  if (now.getTime() - Date.parse(drill.at) > DRILL_OVERDUE_DAYS * DAY_MS) {
+    return {
+      id: 'restore-drill', label, status: 'attention', code: 'drill-overdue',
+      params: { ...commandParams, drillAt: drill.at, days, overdueDays: DRILL_OVERDUE_DAYS },
+      detail: `The last restore drill you reported was ${days} days ago. Drills are due every quarter.`,
+      action: `Run ${drillCommand} --newest-backup --report-to <url>. See deploy/RESTORE.md.`,
+    };
+  }
+  return {
+    id: 'restore-drill', label, status: 'info', code: 'fresh',
+    params: { ...commandParams, drillAt: drill.at, days, overdueDays: DRILL_OVERDUE_DAYS, ...(drill.targetsMet ? { targetsMet: drill.targetsMet } : {}) },
+    detail: `You reported a passing restore drill ${days} days ago. This is your report; the app did not observe the drill.`,
+  };
+}
+
 export function formatMinutes(min: number): string {
   if (min >= 60 && min % 60 === 0) return `${min / 60} hour${min === 60 ? '' : 's'}`;
   return `${min} minute${min === 1 ? '' : 's'}`;
@@ -898,4 +1591,102 @@ export async function assetOwnerScopeCheck(): Promise<DataHealthCheck> {
   return residue > 0
     ? { id: 'asset-owner-scope', label, status: 'info', code: 'residue', params, detail: `The last pass (completed ${last.completedAt}) stamped ${stamped} file(s) (${c.stamped.library} from the library, ${c.stamped.run} from runs, ${c.stamped.refs} from references); ${c.unresolved} could not be resolved and ${c.ambiguous} were ambiguous. Those stay readable by the whole workspace.` }
     : { id: 'asset-owner-scope', label, status: 'ok', code: 'complete', params, detail: `The last pass (completed ${last.completedAt}) stamped ${stamped} file(s); none was left unresolved or ambiguous.` };
+}
+
+/**
+ * The `secret-keys` census (grade KEY-2): reads and opens every stored secret,
+ * so it is deep-only on the page. The alert pass runs it on its own, longer
+ * cadence (ADR 1242 P1b, `alertPass.ts`). Null when no local keyring is
+ * configured: there is nothing to check.
+ */
+export async function secretKeysCensusCheck(storage: Storage): Promise<DataHealthCheck | null> {
+  let ring: ReturnType<typeof getLocalKeyring> | null = null;
+  try { ring = getLocalKeyring(); } catch { /* resolver not configured: no check */ }
+  if (ring === null) return null;
+  try {
+    return secretKeysCheck(await countRowsByKeyId(storage, ring), [...ring.keys.keys()]);
+  } catch (err) {
+    log.warn('data_health_secret_keys_failed', { error: err instanceof Error ? err.message : String(err) });
+    return { id: 'secret-keys', label: 'Encryption keys for stored secrets', status: 'unknown', code: 'failed', detail: 'The stored secrets could not be counted by key.', action: 'Read the server log (data_health_secret_keys_failed).' };
+  }
+}
+
+/** ADR 1242 D6/D7 — the delivery forms an install may declare. */
+export const ALERT_DELIVERY_FORMS = ['gcp-monitoring', 'cloudwatch', 'azure-monitor', 'notifier', 'notifier-home', 'otel'] as const;
+
+/** The declared delivery, or null when unset. Throws on a value that is not a
+ *  known form, so the boot check fails closed rather than reporting a guess. */
+export function parseAlertDelivery(env: NodeJS.ProcessEnv): (typeof ALERT_DELIVERY_FORMS)[number] | null {
+  const raw = env.OPENWOP_ALERT_DELIVERY?.trim() ?? '';
+  if (raw === '') return null;
+  const form = ALERT_DELIVERY_FORMS.find((f) => f === raw);
+  if (form === undefined) throw new Error(`OPENWOP_ALERT_DELIVERY must be one of ${ALERT_DELIVERY_FORMS.join(', ')}; got "${raw}" (ADR 1242 D7).`);
+  return form;
+}
+
+/** A test receipt older than this is stale (D7): ADR 1218 D4's quarterly line. */
+export const ALERT_TEST_STALE_DAYS = DRILL_OVERDUE_DAYS;
+
+/** Passes older than this many intervals mean the driver stopped (D7). */
+export const EVALUATOR_STALL_INTERVALS = 3;
+
+/**
+ * ADR 1242 D7 — the `alerting` check. Never `ok`: the app cannot see whether a
+ * platform policy exists or whether anyone received an alert.
+ */
+export function alertingCheck(
+  env: NodeJS.ProcessEnv,
+  state: Pick<InstallAlertState, 'passAt'>,
+  now: Date,
+  intervalMs: number,
+  alertTest: AlertTestObservation | null = null,
+): DataHealthCheck {
+  const label = 'Alerting';
+  if (env.OPENWOP_DATA_ALERTS === 'off') {
+    return { id: 'alerting', label, status: 'info', code: 'off', detail: 'Data alerts are switched off (OPENWOP_DATA_ALERTS=off), so no alert lines are written.' };
+  }
+  let delivery: (typeof ALERT_DELIVERY_FORMS)[number] | null = null;
+  try { delivery = parseAlertDelivery(env); } catch { /* the boot check refuses an unknown form */ }
+  if (delivery === null) {
+    return { id: 'alerting', label, status: 'unknown', code: 'unobservable', detail: 'No alert delivery is declared, so nobody is told when a check here needs attention.', action: 'Run your deploy pack\'s alert step, then set OPENWOP_ALERT_DELIVERY to the delivery it set up.' };
+  }
+  const intervalMinutes = Math.round(intervalMs / 60_000);
+  if (state.passAt !== null && now.getTime() - state.passAt > EVALUATOR_STALL_INTERVALS * intervalMs) {
+    const minutes = Math.floor((now.getTime() - state.passAt) / 60_000);
+    return {
+      id: 'alerting', label, status: 'attention', code: 'evaluator-stalled',
+      params: { delivery, lastPassAt: new Date(state.passAt).toISOString(), minutes, intervalMinutes },
+      detail: `The last alert pass ran ${minutes} minute(s) ago; passes are due every ${intervalMinutes} minute(s).`,
+      action: 'Check the scheduler that calls the alerts evaluate endpoint.',
+    };
+  }
+  // P5 — a person's report that both test alerts arrived. The older of the two
+  // receipts dates the test: both must be recent for `tested`.
+  if (alertTest !== null) {
+    const receivedAt = Math.min(Date.parse(alertTest.receivedAt.page), Date.parse(alertTest.receivedAt.ticket));
+    const days = Math.floor((now.getTime() - receivedAt) / 86_400_000);
+    const params = {
+      delivery, intervalMinutes, testedAt: new Date(receivedAt).toISOString(), days,
+      pageSeconds: Math.round((Date.parse(alertTest.receivedAt.page) - Date.parse(alertTest.at)) / 1000),
+      ticketSeconds: Math.round((Date.parse(alertTest.receivedAt.ticket) - Date.parse(alertTest.at)) / 1000),
+    };
+    if (days > ALERT_TEST_STALE_DAYS) {
+      return {
+        id: 'alerting', label, status: 'attention', code: 'test-stale', params,
+        detail: `The last test alert was reported received ${days} day(s) ago; tests are due every quarter.`,
+        action: 'Run scripts/alert-test.sh, then report when each alert arrived.',
+      };
+    }
+    return {
+      id: 'alerting', label, status: 'info', code: 'tested', params,
+      detail: `An operator reported receiving both test alerts ${days} day(s) ago (page after ${params.pageSeconds} s, ticket after ${params.ticketSeconds} s). This is their report: the app has not seen an alert arrive.`,
+    };
+  }
+  return {
+    id: 'alerting', label, status: 'info', code: 'declared',
+    params: { delivery, intervalMinutes, ...(state.passAt !== null ? { lastPassAt: new Date(state.passAt).toISOString() } : {}) },
+    detail: state.passAt === null
+      ? `Alerts are declared as delivered by ${delivery}. No alert pass has run yet.`
+      : `Alerts are declared as delivered by ${delivery}. This is your declaration: the app has not seen an alert arrive.`,
+  };
 }

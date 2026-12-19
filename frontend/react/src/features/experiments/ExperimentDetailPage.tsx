@@ -25,11 +25,14 @@ import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { useFormat } from '../../i18n/useFormat.js';
 import { listPages, listVersions } from '../cms/cmsClient.js';
 import {
-  ExperimentsRequestError, deleteExperiment, getExperiment, getGates, getResults, lockPlan, powerCalc, reallocate, transition, updateExperiment,
-  type DecideResults, type Experiment, type OptimizeConfig, type OptimizeResults, type PlanInput,
+  ExperimentsRequestError, deleteExperiment, feasibilityEstimate, getExperiment, getGates, getResults, lockPlan, measuredTraffic, powerCalc, reallocate, transition, updateExperiment,
+  type DecideResults, type Experiment, type ExperimentRationale, type Feasibility, type MeasuredTraffic, type OptimizeConfig, type OptimizeResults, type PlanInput,
 } from './experimentsClient.js';
+import { armOutcome, isLoss, relativeLift } from './resultReading.js';
 import { ExperimentStatusChip } from './ExperimentStatusChip.js';
 import { OptimizeConfigForm, OptimizeResultsPanel } from './OptimizePanel.js';
+import { GoalField } from './GoalField.js';
+import { HypothesisForm, missingHypothesis } from './HypothesisForm.js';
 import { GateChecklist, type GateReport } from './GateChecklist.js';
 
 /** The plan form holds percentages as the user types them. */
@@ -116,15 +119,44 @@ export function ExperimentDetailPage(): JSX.Element {
   // Live sample size while the plan is being edited (a pure server calculation).
   const isOptimize = exp?.mode === 'optimize';
   const editable = !!exp && !exp.legacy && !isOptimize && exp.status === 'draft' && !exp.plan;
+  const armCount = exp?.arms.length ?? 0;
+  const hypothesisMissing = exp ? missingHypothesis(exp) : [];
   useEffect(() => {
     if (!editable || !orgId) return;
     const p = planFromForm(form);
     const timer = setTimeout(() => {
-      void powerCalc(orgId, { baselineRate: p.baselineRate, mde: p.mde, alpha: p.alpha, power: p.power })
+      void powerCalc(orgId, { baselineRate: p.baselineRate, mde: p.mde, alpha: p.alpha, power: p.power, fdrQ: p.fdrQ, arms: armCount })
         .then(setSample, (err: unknown) => setSample(err instanceof ExperimentsRequestError && err.status === 400 ? 'invalid' : 'failed'));
     }, 300);
     return () => clearTimeout(timer);
-  }, [editable, orgId, form]);
+  }, [editable, orgId, form, armCount]);
+
+  // EXP-15 — with a daily visitor figure, how long the plan would take. The figure is a
+  // planning aid: it is not saved with the plan, and nothing here blocks the lock.
+  const [daily, setDaily] = useState('');
+  const [feasibility, setFeasibility] = useState<Feasibility | 'failed' | null>(null);
+  const dailyUnits = /^\d+(\.\d+)?$/.test(daily.trim()) && Number(daily) > 0 ? Number(daily) : null;
+  useEffect(() => {
+    if (!editable || !orgId || dailyUnits === null) { setFeasibility(null); return; }
+    const p = planFromForm(form);
+    let live = true;
+    const timer = setTimeout(() => {
+      void feasibilityEstimate(orgId, { baselineRate: p.baselineRate, mde: p.mde, alpha: p.alpha, power: p.power, fdrQ: p.fdrQ, arms: armCount, dailyUnits })
+        .then((f) => { if (live) setFeasibility(f); }, (err: unknown) => { if (live) setFeasibility(err instanceof ExperimentsRequestError && err.status === 400 ? null : 'failed'); });
+    }, 300);
+    return () => { live = false; clearTimeout(timer); };
+  }, [editable, orgId, form, armCount, dailyUnits]);
+
+  // EXP-05 — the page's own measured traffic, offered as that figure. A reading only:
+  // a failed read, an older host, or a workspace without Analytics offers nothing, and
+  // the field above still takes a typed figure.
+  const [traffic, setTraffic] = useState<MeasuredTraffic | null>(null);
+  useEffect(() => {
+    if (!editable || !orgId || !experimentId) { setTraffic(null); return; }
+    let live = true;
+    void measuredTraffic(orgId, experimentId).then((m) => { if (live) setTraffic(m); }, () => { if (live) setTraffic(null); });
+    return () => { live = false; };
+  }, [editable, orgId, experimentId]);
 
   const act = useCallback(async (fn: () => Promise<unknown>, ok: string) => {
     setBusy(true);
@@ -143,6 +175,7 @@ export function ExperimentDetailPage(): JSX.Element {
     } catch (e) { toast.error(e instanceof Error ? e.message : t('actionFailed')); }
     finally { setBusy(false); }
   };
+  const saveHypothesis = (hypothesis: string, rationale: ExperimentRationale): void => { void act(() => updateExperiment(orgId, experimentId, { hypothesis, rationale }), t('hypothesisSaved')); };
   const savePlan = (): void => { void act(() => updateExperiment(orgId, experimentId, { plan: planFromForm(form) }), t('planSaved')); };
   const lock = async (): Promise<void> => {
     if (!(await confirm({ title: t('lockConfirmTitle'), body: t('lockConfirmBody'), confirmLabel: t('lockPlan') }))) return;
@@ -171,10 +204,12 @@ export function ExperimentDetailPage(): JSX.Element {
   const back = <Link to={`/experiments${orgId ? `?org=${encodeURIComponent(orgId)}` : ''}`}>{t('backToList')}</Link>;
   const pct = useCallback((r: number) => fmt.percent(r, { maximumFractionDigits: 2 }), [fmt]);
   const pts = useCallback((d: number) => `${d >= 0 ? '+' : ''}${fmt.number(d * 100, { maximumFractionDigits: 2 })}`, [fmt]);
+  const rel = useCallback((d: number) => `${d > 0 ? '+' : ''}${fmt.percent(d, { maximumFractionDigits: 1 })}`, [fmt]);
   const verdictText = useMemo(() => {
     if (!results) return '';
     const v = results.verdict;
-    if (v.kind === 'winner') return t('verdict_winner', { arm: v.arm });
+    // EXP-08 — the original winning is a loss for the test, and is said so.
+    if (v.kind === 'winner') return isLoss(results) ? t('verdict_loss', { arm: v.arm }) : t('verdict_winner', { arm: v.arm });
     if (v.kind === 'insufficient_data') return t(`verdict_insufficient_${v.reason ?? 'no_units'}`);
     return t(`verdict_${v.kind}`);
   }, [results, t]);
@@ -225,11 +260,14 @@ export function ExperimentDetailPage(): JSX.Element {
       {/* Remount on every server change, so the form never shows stale settings. */}
       {!exp.legacy && isOptimize ? <OptimizeConfigForm key={exp.updatedAt} experiment={exp} busy={busy} onSaveConfig={saveConfig} /> : null}
 
+      {/* EXP-01 — remounted on every server change, like the config form above. */}
+      {!exp.legacy && !isOptimize ? <HypothesisForm key={`h:${exp.updatedAt}`} experiment={exp} editable={editable} busy={busy} onSave={saveHypothesis} /> : null}
+
       {!exp.legacy && !isOptimize ? (
         <form className="surface-card u-p-4 surface-form" aria-label={t('planTitle')} onSubmit={(e) => { e.preventDefault(); savePlan(); }}>
           <h2 className="u-m-0">{t('planTitle')}</h2>
           {exp.plan ? <p className="u-label-sm muted u-m-0">{t('planLockedAt', { when: fmt.dateTime(exp.plan.lockedAt) })}</p> : <p className="u-label-sm muted u-m-0">{t('planLede')}</p>}
-          {field('metric', t('fieldMetric'), t('fieldMetricHelp'))}
+          <GoalField label={t('fieldMetric')} value={form.metric} onChange={(metric) => setForm({ ...form, metric })} disabled={!editable} surfaceKind={exp.surface.kind} />
           {field('baselinePct', t('fieldBaseline'), t('fieldBaselineHelp'))}
           {field('mdePts', t('fieldMde'), t('fieldMdeHelp'))}
           {field('alpha', t('fieldAlpha'))}
@@ -243,10 +281,40 @@ export function ExperimentDetailPage(): JSX.Element {
               : typeof sample === 'number' ? t('sampleNeeded', { n: fmt.number(sample) }) : sample === 'failed' ? t('sampleFailed') : sample === 'invalid' ? t('sampleInvalid') : ''}
           </p>
           {editable ? (
+            <label className="u-grid u-gap-1">
+              <span className="u-label-sm">{t('fieldDailyVisitors')}</span>
+              <input inputMode="decimal" value={daily} onChange={(e) => setDaily(e.target.value)} />
+              <span className="u-label-sm muted">{t('fieldDailyVisitorsHelp')}</span>
+            </label>
+          ) : null}
+          {editable && traffic?.available ? (
+            <div className="u-flex u-flex-col u-gap-1" data-testid="measured-traffic">
+              <p className="u-m-0">{t('measuredTraffic', { count: traffic.days, daily: fmt.number(traffic.dailyUnits), units: fmt.number(traffic.units) })}</p>
+              <p className="u-m-0 u-label-sm muted">{t('measuredTrafficNote')}</p>
+              <span className="action-bar">
+                <Button type="button" variant="secondary" disabled={daily.trim() === String(traffic.dailyUnits)} onClick={() => setDaily(String(traffic.dailyUnits))}>{t('useMeasuredTraffic')}</Button>
+              </span>
+            </div>
+          ) : null}
+          {editable && traffic && !traffic.available && traffic.reason === 'no_visitors' ? (
+            <p className="u-m-0 u-label-sm muted" data-testid="measured-traffic-none">{t('measuredTrafficNone')}</p>
+          ) : null}
+          {editable && feasibility === 'failed' ? <p className="u-m-0 muted" data-testid="feasibility-failed">{t('feasibilityFailed')}</p> : null}
+          {editable && feasibility && feasibility !== 'failed' ? (
+            <div data-testid="feasibility" data-verdict={feasibility.verdict}>
+              <Notice variant={feasibility.verdict === 'feasible' ? 'info' : 'warning'}>
+                {t(`feasibility_${feasibility.advice}`, { count: feasibility.days, daily: fmt.number(feasibility.dailyUnits), needed: fmt.number(feasibility.needed) })}
+              </Notice>
+            </div>
+          ) : null}
+          {editable ? (
             <span className="action-bar">
               <Button type="submit" variant="secondary" disabled={busy}>{t('savePlan')}</Button>
-              <Button type="button" variant="primary" disabled={busy || typeof sample !== 'number'} onClick={() => void lock()}>{t('lockPlan')}</Button>
+              <Button type="button" variant="primary" disabled={busy || typeof sample !== 'number' || hypothesisMissing.length > 0} onClick={() => void lock()}>{t('lockPlan')}</Button>
             </span>
+          ) : null}
+          {editable && hypothesisMissing.length > 0 ? (
+            <p className="u-label-sm muted u-m-0" data-testid="lock-needs-hypothesis">{t('lockNeedsHypothesis', { fields: hypothesisMissing.map((k) => t(`hypothesisField_${k}`)).join(', ') })}</p>
           ) : null}
         </form>
       ) : null}
@@ -260,6 +328,15 @@ export function ExperimentDetailPage(): JSX.Element {
         </span>
       ) : null}
 
+      {/* EXP-09 — say that the split watch stopped this test, when, and on what
+          counts, so nobody reads "Stopped" as a person's decision. */}
+      {exp.autoStop ? (
+        <Notice variant="warning">
+          <span data-testid="experiment-auto-stop">
+            {t('autoStopNotice', { when: fmt.dateTime(exp.autoStop.at), counts: exp.arms.map((a) => t('autoStopArm', { arm: a.key, units: fmt.number(exp.autoStop?.units[a.key] ?? 0), weight: fmt.number(a.weight) })).join(', ') })}
+          </span>
+        </Notice>
+      ) : null}
       {resultsError ? <Notice variant="error" announce={resultsError}>{resultsError}</Notice> : null}
       {!isOptimize && gates ? (
         <div className="surface-card u-p-4 u-grid u-gap-2">
@@ -278,6 +355,9 @@ export function ExperimentDetailPage(): JSX.Element {
             <h2 className="u-m-0">{t('resultsTitle')}</h2>
             <Button variant="quiet" disabled={busy} onClick={() => void load()}>{t('refreshResults')}</Button>
           </span>
+          {/* EXP-06 — the plan or the split was changed after it was locked, outside
+              this screen. The verdict below was computed against the changed plan. */}
+          {results.planIntegrity === 'changed' ? <div data-testid="plan-changed"><Notice variant="error">{t('planChangedNotice')}</Notice></div> : null}
           {results.verdict.kind === 'srm_halt' ? <Notice variant="warning">{t('srmHaltNotice')}</Notice> : null}
           {results.coverage.status === 'partial' ? <Notice variant="warning">{t('coverageNotice')}</Notice> : null}
           <p className="u-m-0"><strong>{t('verdictLabel')}</strong> {verdictText}</p>
@@ -288,7 +368,8 @@ export function ExperimentDetailPage(): JSX.Element {
             <caption>{t('captionResults')}</caption>
             <thead><tr>
               <th scope="col">{t('colArm')}</th><th scope="col">{t('colVisitors')}</th><th scope="col">{t('colConversions')}</th>
-              <th scope="col">{t('colRate')}</th><th scope="col">{t('colLift')}</th><th scope="col">{t('colRange')}</th>
+              <th scope="col">{t('colRate')}</th><th scope="col">{t('colLift')}</th><th scope="col">{t('colRelative')}</th><th scope="col">{t('colRange')}</th>
+              {results.verdict.kind === 'winner' ? <th scope="col">{t('colOutcome')}</th> : null}
             </tr></thead>
             <tbody>{results.arms.map((a, i) => (
               <tr key={a.key}>
@@ -297,11 +378,18 @@ export function ExperimentDetailPage(): JSX.Element {
                 <td>{fmt.number(a.conversions)}</td>
                 <td>{pct(a.rate)}</td>
                 <td>{a.delta !== undefined ? t('liftPts', { v: pts(a.delta) }) : '—'}</td>
+                <td>{(() => { const lift = relativeLift(a, results.arms[0]); return lift === null ? '—' : rel(lift); })()}</td>
                 <td>{a.confidenceSequence && Number.isFinite(a.confidenceSequence[0]) ? t('rangePts', { lo: pts(a.confidenceSequence[0]), hi: pts(a.confidenceSequence[1]) }) : '—'}</td>
+                {results.verdict.kind === 'winner' ? <td>{(() => {
+                  const outcome = armOutcome(results, i);
+                  if (outcome === 'winner') return <span className="chip chip--success">{t('outcomeWinner')}</span>;
+                  return outcome === 'lost' ? <span className="chip chip--danger">{t('outcomeLost')}</span> : '—';
+                })()}</td> : null}
               </tr>
             ))}</tbody>
           </table>
           <p className="u-label-sm muted u-m-0">{t('rangeHelp', { level: fmt.percent(1 - (exp.plan?.alpha ?? 0.05)) })}</p>
+          <p className="u-label-sm muted u-m-0">{t('relativeHelp')}</p>
           <p className="u-label-sm muted u-m-0">{t('computedAt', { when: fmt.dateTime(results.computedAt) })}</p>
         </div>
       ) : null}

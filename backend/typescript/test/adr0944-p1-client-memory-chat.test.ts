@@ -32,7 +32,7 @@ import { composeChatContext } from '../src/host/chatContext.js';
 import { getConversationMeta } from '../src/host/conversationStore.js';
 import { buildCampaignOpsSurface, CAMPAIGN_OPS_RUN_STAMP } from '../src/features/campaign-ops/surface.js';
 import { clientRunStamp, runClientStamp } from '../src/host/runClientOrg.js';
-import { eraseSubjectMemory, listSubjectNotes } from '../src/host/subjectMemory.js';
+import { addSubjectNote, createSubjectMemoryPort, eraseSubjectMemory, listSubjectNotes, subjectMemoryScope } from '../src/host/subjectMemory.js';
 import { orgSubject } from '../src/host/subject.js';
 import { ERASED_USER_REF } from '../src/host/subjectErasureRedaction.js';
 import { decideClientNoteProposal, getClientNoteProposal, proposeClientNote } from '../src/features/campaign-ops/clientMemory.js';
@@ -255,6 +255,50 @@ describe('ADR 0944 D4 — client notes and agent proposals', () => {
     expect(await call<Refusal>('viewerA', 'DELETE', `/campaign-ops/clients/${orgA}/memory/notes/${created.body.noteId}`)).toMatchObject({ status: 403, body: { error: 'forbidden_scope' } });
     expect((await call('onlyA', 'DELETE', `/campaign-ops/clients/${orgA}/memory/notes/${created.body.noteId}`)).status).toBe(204);
     expect(await call<Refusal>('onlyA', 'DELETE', `/campaign-ops/clients/${orgA}/memory/notes/${created.body.noteId}`)).toMatchObject({ status: 404, body: { error: 'not_found', message: 'Note not found.' } });
+  });
+
+  // Campaign Studio AGT-15 — a note is edited in place. Sabotages (each run, each
+  // red): the route on `workspace:read`; no `expectedContent` check; the old text
+  // left in recall; an untrusted note made editable; the author not updated.
+  it('AGT-15: a note is edited in place, by a writer of THAT client, and never over a newer edit', async () => {
+    type Note = { id: string; content: string; contentTrust: string; authoredBy?: string; createdAt: string; updatedAt?: string };
+    const path = (org: string, id: string): string => `/campaign-ops/clients/${org}/memory/notes/${id}`;
+    const created = await call<{ noteId: string }>('onlyA', 'POST', `/campaign-ops/clients/${orgA}/memory/notes`, { content: 'NOTE-EDIT-OLD: launch is in May' });
+    const id = created.body.noteId;
+    const before = (await listSubjectNotes(TENANT, orgSubject(orgA))).find((n) => n.id === id)!;
+
+    // Who may edit: a reader is refused, a non-member cannot tell the note exists,
+    // and the same id under another client is not found.
+    expect(await call<Refusal>('viewerA', 'PATCH', path(orgA, id), { content: 'x' })).toMatchObject({ status: 403, body: { error: 'forbidden_scope' } });
+    expect(await call<Refusal>('onlyA', 'PATCH', path(orgB, id), { content: 'x' })).toMatchObject({ status: 404, body: { message: 'Client not found.' } });
+    expect(await call<Refusal>('both', 'PATCH', path(orgB, id), { content: 'x' })).toMatchObject({ status: 404, body: { message: 'Note not found.' } });
+    expect(await call<Refusal>('onlyA', 'PATCH', path(orgA, id), { content: '   ' })).toMatchObject({ status: 400, body: { error: 'validation_error' } });
+    expect((await listSubjectNotes(TENANT, orgSubject(orgA))).find((n) => n.id === id)?.content).toBe('NOTE-EDIT-OLD: launch is in May');
+
+    // A stale editor is refused and changes nothing.
+    expect(await call<Refusal>('onlyA', 'PATCH', path(orgA, id), { content: 'stale write', expectedContent: 'something else' }))
+      .toMatchObject({ status: 409, body: { error: 'conflict' } });
+    expect((await listSubjectNotes(TENANT, orgSubject(orgA))).find((n) => n.id === id)?.content).toBe('NOTE-EDIT-OLD: launch is in May');
+
+    // The edit: same id and creation time, new text, the editor as author.
+    const edited = await call<{ note: Note; recallUpdated: boolean }>('both', 'PATCH', path(orgA, id), { content: '  NOTE-EDIT-NEW: launch moved to June  ', expectedContent: 'NOTE-EDIT-OLD: launch is in May' });
+    expect(edited.status).toBe(200);
+    expect(edited.body.recallUpdated).toBe(true);
+    expect(edited.body.note).toMatchObject({ id, content: 'NOTE-EDIT-NEW: launch moved to June', contentTrust: 'trusted', authoredBy: both, createdAt: before.createdAt });
+    expect(typeof edited.body.note.updatedAt).toBe('string');
+    const after = await listSubjectNotes(TENANT, orgSubject(orgA));
+    expect(after.filter((n) => n.id === id)).toHaveLength(1);
+    expect(after.filter((n) => n.content.startsWith('NOTE-EDIT-'))).toHaveLength(1);
+
+    // Recall serves the new text and no longer the old one.
+    const recalled = (await createSubjectMemoryPort(TENANT).read(subjectMemoryScope(orgSubject(orgA)), 'when is the launch moved')).map((e) => e.content).join('\n');
+    expect(recalled).toContain('NOTE-EDIT-NEW');
+    expect(recalled).not.toContain('NOTE-EDIT-OLD');
+
+    // A note a model inferred stays untrusted and is not editable into a trusted one.
+    const inferred = await addSubjectNote(TENANT, orgSubject(orgA), 'NOTE-INFERRED: the client dislikes blue', { source: 'auto-extract' });
+    expect(await call<Refusal>('onlyA', 'PATCH', path(orgA, inferred.id), { content: 'now trusted?' })).toMatchObject({ status: 409, body: { error: 'conflict' } });
+    expect((await listSubjectNotes(TENANT, orgSubject(orgA))).find((n) => n.id === inferred.id)).toMatchObject({ content: 'NOTE-INFERRED: the client dislikes blue', contentTrust: 'untrusted' });
   });
 
   it('test 2: a run stamped A whose arguments name B is refused before anything is read', async () => {

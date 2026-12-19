@@ -14,7 +14,7 @@ import { memo, useEffect, useState, type ReactNode } from 'react';
 import { Handle, NodeToolbar, Position, useUpdateNodeInternals, type NodeProps } from '@xyflow/react';
 import { useTranslation } from 'react-i18next';
 import { catalogEntry } from '../../palette/catalogRegistry.js';
-import { formatUsd } from '../../../i18n/format.js';
+import { formatNumber, formatUsd } from '../../../i18n/format.js';
 import type { NodeRunStatus } from '../../store/builderStore.js';
 import { useCanvasStore, useCanvasStoreApi } from '../../store/canvasStore.js';
 import { CircleIcon, CheckIcon, XIcon, PauseIcon, AlertIcon, LinkIcon, PinIcon, MessageCircleIcon } from '../../../ui/icons/index.js';
@@ -23,6 +23,7 @@ import { QuickAsk } from '../../pair/QuickAsk.js';
 import { runFromNode } from '../../debugSession.js';
 import { toast } from '../../../ui/toast.js';
 import { GripVerticalIcon, WandIcon } from '../../../ui/icons/index.js';
+import { renderNodeSummary } from './nodeSummary.js';
 
 /** ADR 0773 G-02d — the native drag payload a node's cite handle carries. */
 export const NODE_CITE_MIME = 'application/openwop-node-id';
@@ -53,6 +54,8 @@ interface NodeData extends Record<string, unknown> {
   /** ADR 0482 §6 — this node's USD from the latest terminal run's costByNode
    *  stamp, painted by the cost-heatmap mode (undefined = off/none). */
   costUsd?: number;
+  /** ADR 1254 P1 — in-flight runs at this node now (the "here now" overlay). */
+  populationCount?: number;
   /** ADR 0481 D5 — live-session peers with this node selected (quiet dots
    *  beside the pin corner; `color` is a design-token var() reference;
    *  `clientId` is the stable render key — names can collide, ux-H3). */
@@ -142,6 +145,16 @@ function BaseNodeImpl({ id, data, selected }: NodeProps) {
   useEffect(() => {
     if (handleLayout !== null) updateNodeInternals(id);
   }, [id, handleLayout, updateNodeInternals]);
+  // ADR 1254 §3.1 — the one-line summary from the pack's `x-summary`, filled in
+  // from THIS node's values (a string, so the selector is render-stable). Null
+  // whenever any placeholder cannot be filled in. Read through the canvas store,
+  // so a read-only run view shows it too.
+  const summaryTemplate = entry && !entry.clientOnly ? entry.summary : undefined;
+  const summary = useCanvasStore((s) => {
+    if (!summaryTemplate) return null;
+    const node = s.nodes.find((n) => n.id === id);
+    return node ? renderNodeSummary(summaryTemplate, { config: node.config, inputs: node.inputs }) : null;
+  });
   if (!entry) {
     return <div className="builder-node builder-node-unknown">{t('unknownNodePrefix', { kind: d.kind })}</div>;
   }
@@ -206,6 +219,17 @@ function BaseNodeImpl({ id, data, selected }: NodeProps) {
           aria-label={t('costBadgeAria', { usd: formatUsd(d.costUsd) })}
         >
           {formatUsd(d.costUsd)}
+        </span>
+      )}
+      {/* ADR 1254 P1 — "here now": the third mode of the one heat slice. */}
+      {typeof d.populationCount === 'number' && d.populationCount > 0 && (
+        <span
+          className="builder-node-heat-badge builder-node-heat-badge--population"
+          role="img"
+          title={t('populationBadgeTitle', { count: d.populationCount, n: formatNumber(d.populationCount) })}
+          aria-label={t('populationBadgeTitle', { count: d.populationCount, n: formatNumber(d.populationCount) })}
+        >
+          {t('populationBadge', { n: formatNumber(d.populationCount) })}
         </span>
       )}
       {d.pinned && (
@@ -334,6 +358,7 @@ function BaseNodeImpl({ id, data, selected }: NodeProps) {
           </Button>
         ) : null}
       </div>
+      {summary ? <div className="node-summary" title={summary}>{summary}</div> : null}
       <div className="builder-node-ports">
         <div className="builder-node-ports-col">
           {entry.inputs.map((p) => (

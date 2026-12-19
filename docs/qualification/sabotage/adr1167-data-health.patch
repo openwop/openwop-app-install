@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/features/data-health/service.ts
++++ b/backend/typescript/src/features/data-health/service.ts
+@@ -1403,7 +1403,7 @@ export function backupsCheck(recovery: ResolvedRecoveryTier, obs: RecoveryObserv
+   }
+   // No backup report. A drill report alone says nothing about how old the newest backup is.
+   return {
+-    id: 'backups', label, status: 'unknown', code: 'unobservable-targets',
++    id: 'backups', label, status: 'ok', code: 'unobservable-targets',
+     params: { tier: recovery.tier, rpoMinutes: Math.round(rt.rpoSeconds / 60), rtoMinutes: rt.rtoMinutes, drillBudgetMinutes: rt.drillRestoreBudgetMinutes, ...(recovery.tier === 'small-team' ? { pitr: recovery.pitr ? 'on' : 'off' } : {}) },
+     detail: `The app cannot see whether your database is backed up, or whether a restore works. The ${recovery.tier} tier targets at most ${formatMinutes(Math.round(rt.rpoSeconds / 60))} of lost data and serving again within ${formatMinutes(rt.rtoMinutes)}.`,
+     action: `Run ${drillCommand} against a scratch database and keep the report. It fails if the restore takes longer than ${formatMinutes(rt.drillRestoreBudgetMinutes)}. See deploy/RESTORE.md.`,

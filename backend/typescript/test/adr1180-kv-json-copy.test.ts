@@ -121,7 +121,7 @@ describe('ADR 1180 P7 — sqlite keeps v only (mig 58 is a lockstep marker)', ()
     expect(columns()).toEqual(before);
   });
 
-  it('writes behave as before, JSON or not, and the backfill is not registered', async () => {
+  it('writes behave as before, JSON or not, and the backfill does not apply (ADR 1235 E1: registered, not-applicable)', async () => {
     await storage.kvSet('adr1180json:a', 'opaque');
     await storage.kvSet('adr1180json:b', '{"a":1}');
     expect(await storage.kvGet('adr1180json:a')).toBe('opaque');

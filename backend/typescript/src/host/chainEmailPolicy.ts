@@ -19,7 +19,9 @@
  * D2 purpose — `transactional` is honoured only when the run has an acting user who
  *    holds `host:members:manage` on the workspace root (the scope that sets the
  *    sender). Anyone else, and an actorless run, is DEMOTED to `marketing`, never
- *    refused: demotion only adds the consent leg.
+ *    refused. A demoted send is then marketing in every way: it needs consent, it
+ *    carries an unsubscribe link, several recipients get one message each, and with no
+ *    public https address it fails `email_unsubscribe_base_missing` (ADR 0848 D7).
  * D3 meter — a per-tenant recipient budget per clock hour
  *    (`OPENWOP_EMAIL_CHAIN_RECIPIENTS_PER_HOUR`, default 300, `0` = off). Spent after
  *    the ledger short-circuit and the egress guard, so a replay or a refused send

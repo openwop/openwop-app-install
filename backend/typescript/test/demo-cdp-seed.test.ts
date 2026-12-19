@@ -19,8 +19,10 @@ import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { openStorage } from '../src/storage/index.js';
 import { seedDemoPeople } from '../src/host/demoPeopleSeed.js';
-import { seedDemoCrm } from '../src/host/demoCrmSeed.js';
-import { seedDemoCdp, clearDemoCdp, countDemoCdp } from '../src/host/demoCdpSeed.js';
+import { seedDemoCrm } from '../src/features/crm/demoCrmSeed.js';
+import { seedDemoCdp, clearDemoCdp, countDemoCdp } from '../src/features/cdp/demoCdpSeed.js';
+import { seedDemoConsent, clearDemoConsent, countDemoConsent, demoConsentSeeder } from '../src/features/consent/exampleData.js';
+import { listContacts } from '../src/features/crm/contactsService.js';
 import { listEventSchemas } from '../src/features/cdp/eventSchemaService.js';
 import { listConsent } from '../src/features/consent/consentService.js';
 import { listDestinationSyncs } from '../src/features/destination-sync/destinationSyncService.js';
@@ -63,9 +65,15 @@ describe('demo-cdp seeder', () => {
     expect(analytics.length).toBe(1800);
     expect((await identityStore.listForTenantIndexed(tenantId)).filter((l) => l.sessionKey.startsWith('demo-cdp-sess-'))).toHaveLength(40);
 
-    // Consent — 40 records incl. opted-out marketing.
+    // Consent — core-shrink W2d1: the host CDP seeder writes none; the consent
+    // feature's own `demo-consent` step (after demo-cdp) writes 40 records incl.
+    // opted-out marketing.
+    expect((await listConsent(tenantId)).filter((c) => c.subjectKey.startsWith('demo-cdp-sess-'))).toHaveLength(0);
+    expect(demoConsentSeeder.dependsOn).toEqual(['demo-cdp']);
+    expect((await seedDemoConsent(tenantId)).created).toBe(40);
     const consent = (await listConsent(tenantId)).filter((c) => c.subjectKey.startsWith('demo-cdp-sess-'));
     expect(consent).toHaveLength(40);
+    expect(await countDemoConsent(tenantId)).toBe(40);
     expect(consent.some((c) => c.categories.marketing === false)).toBe(true);
 
     // Destination syncs (CDC + event) + journey enrollments (with holdout < segment).
@@ -95,14 +103,21 @@ describe('demo-cdp seeder', () => {
     const second = await seedDemoCdp(tenantId);
     expect(second.created).toBe(0);
     expect(await countDemoCdp(tenantId)).toBe(before);
+    expect((await seedDemoConsent(tenantId)).created).toBe(0);
 
     // A demo-session link with NO consent record (the seed links sessions 0–39, which all
-    // carry consent; analytics sessions run to 399). The clear's consent loop erases its
-    // 40 subjects, and that DSAR fan-out (`eraseSubjectLinks`) also removes their links, so
-    // only this row shows that the clear's own identity-link delete runs (w113 ds-clearlinks).
+    // carry consent; analytics sessions run to 399), so the clear's own identity-link
+    // delete is witnessed on a row nothing else could remove (w113 ds-clearlinks).
     await identityStore.put({ key: `${tenantId}::demo-cdp-sess-399`, tenantId, sessionKey: 'demo-cdp-sess-399' });
 
-    // Clear — everything demo-scoped removed.
+    // Clear in the order a clear-all walks (reverse registry: the feature's demo-consent
+    // step first, while the identity links still map sessions 0–39 to demo contacts).
+    // The consent clear deletes RECORDS only: a DSAR fan-out here would resolve each
+    // session to its linked contact and erase the contact (core-shrink W2d1).
+    const contactsBefore = (await listContacts(tenantId)).length;
+    expect(contactsBefore).toBeGreaterThan(0);
+    expect((await clearDemoConsent(tenantId)).cleared).toBe(40);
+    expect((await listContacts(tenantId)).length, 'clearing demo consent erased no CRM contact').toBe(contactsBefore);
     await clearDemoCdp(tenantId);
     expect(await countDemoCdp(tenantId)).toBe(0);
     expect((await analyticsStore.listForTenantIndexed(tenantId)).filter((e) => e.eventId.startsWith('evt:demo-cdp-a-'))).toHaveLength(0);
@@ -117,6 +132,7 @@ describe('demo-cdp seeder', () => {
     // Round-trips.
     const third = await seedDemoCdp(tenantId);
     expect(third.created).toBeGreaterThan(2000);
+    expect((await seedDemoConsent(tenantId)).created, 'no tombstone refuses the re-seed').toBe(40);
   });
 });
 

@@ -14,6 +14,8 @@
  * the read to settle before asserting, but cannot tell "loaded empty" from
  * "still loading" until that row is fixed. The FAILED cases are the load-bearing
  * ones (sabotage: drop `setOrgsFailed(true)` or the `orgsFailed ?` branch).
+ * CampaignIntelPage has its own loading state since ANL-05 (pinned in
+ * campaign-intel/__tests__/taggedLinks.test.tsx); CampaignConnectorsPage does not yet.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, screen, waitFor, act } from '@testing-library/react';

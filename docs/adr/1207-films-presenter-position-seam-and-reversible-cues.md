@@ -113,6 +113,18 @@ direction:
 | Moving in reverse | **resume forward from the current t** | complete the reversal (cut to step k-1 at 1) |
 | Reduced motion | cut | cut |
 
+> **CORRECTED 2026-12-12 (row "Held on a step with `durationMs = 0` (scene start)"):** that
+> row equated "scene start" with a 0 ms step, which was true when this ADR was written.
+> Since ADR 1208 D6, a scene with an `enter` transition has a scene-start step whose
+> `durationMs` is the transition's duration. Such a step is reversible like any animated
+> step: Back held on it plays the enter transition backwards from 1 to 0 at
+> `FILM_REVERSE_RATE`, then rests on the previous step (the previous scene's last step)
+> at `progress: 1`. Reduced motion still cuts. A scene start with no `enter` is still a
+> 0 ms step and still cuts. The decision rule below is unchanged; only the row's
+> "scene start" label was too broad. The first scene can never carry `enter`
+> (`validateFilm` refuses it), so step 0 is unaffected. Pinned by "scene starts after
+> ADR 1208" in `frontend/react/src/features/films/filmReversal.test.tsx`.
+
 The rule in one line: *a press in the direction of motion completes it; a press
 against it reverses from where it is.* That keeps ADR 1075's completion-first rule
 and is symmetric. It answers the adopter's "pressed again it carries on from the
@@ -227,6 +239,37 @@ DeckTalk releases migrate without clamping.
 | P2 | Contract: `delayMs`/`holdMs` in `FILM_SCHEMA` and `FilmCue`; `filmSteps`, `evaluateFilm`, `filmTimeline` with delays and holds | **Every existing fixture film (unit fixtures, `blankFilm`, the e2e `localFilm`) produces byte-identical `filmSteps` and `evaluateFilm` output at sampled `(index, progress)`** (snapshot taken before the change); out-of-range values refused by `validateFilm` on both sides; `filmTimeline(holds:false)` sums to the sum of step totals |
 | P3 | Transport + `moveFilm`: reverse direction, rate constant, completion/reversal table; take `reverse` field | Every row of the D3 table as a `playback.test.ts`/`useFilmTransport.test.tsx` case; `evaluate(k,0) === evaluate(k-1,1)` for every step; reduced motion never animates in either direction; existing v1 takes still validate and replay identically; a reversal round-trips through capture → replay |
 | P4 | `contracts/filmControls.ts` key map | Presenter's key handling unchanged for existing keys (existing tests green) |
+
+> **CORRECTED 2026-12-02 (P2 implementation):** two precisions, no change of decision.
+> (1) "the e2e `localFilm`" does not exist as a film: `e2e/support/localFilm.ts` serves the
+> front-page intro poster. The e2e acceptance film is `blankFilm('A live visual story')` with
+> notes (`e2e/films.acceptance.ts:16`), and that is the fixture the byte-identity golden uses,
+> beside `blankFilm` and a multi-scene unit fixture (`frontend/react/src/features/films/testFilms.ts`).
+> The golden was committed in P1, before any contract change, and is never regenerated.
+> (2) `filmTimeline` entries keep `endMs` as the step's motion end in both modes; with
+> `holds: true` a step's `holdMs` moves the NEXT step's `startMs`. A trailing hold on the
+> last step is therefore read from `filmSteps(film).at(-1).holdMs`, not from the timeline.
+
+> **CORRECTED 2026-12-02 (P3 implementation):** four deviations from the text above.
+> (1) **`moveFilm`'s signature is extended, not kept.** The table's "moving in reverse" rows
+> need the current direction, which a `FilmPosition` cannot carry, and the result must say
+> which way the transport now moves. So `moveFilm(film, position, command, reducedMotion,
+> motion?)` takes an optional fifth argument (default: forward while `progress < 1`, else
+> held) and returns `FilmMove = { position, direction }`. The four leading parameters are
+> unchanged; the transport is the only in-repo caller. The adopter's runtime copy must follow
+> (same obligation as H6). `FilmPosition` and the audience snapshot are unchanged.
+> (2) **The rate constant lives in the contract.** `FILM_REVERSE_RATE` is defined in
+> `contracts/filmPerformance.ts`, because `compileFilmPerformance` replays reversals and a
+> contract cannot import from `frontend/`; `playback.ts` re-exports it, so the adopter
+> still imports one number from one place.
+> (3) **`evaluate(k, 0) = evaluate(k-1, 1)` holds to float rounding, not bit for bit.** An
+> active cue at `p = 1` computes `from + (to - from) * 1` (e.g. `-0.5 + 0.6 =
+> 0.09999999999999998`), while the next step assigns `to`. Making them bit-equal would change
+> every existing film's evaluation at `progress = 1`, which the byte-identity golden
+> forbids. The P3 witness asserts the same scene and every pose key within 1e-12, for every
+> in-scene step of every fixture film. ADR 1208's continuity rule should cite it the same way.
+> (4) `PerformancePosition` gains an optional `reverse: true` so a replay can report its
+> direction; the transport turns it into `direction` and never puts it in a position.
 
 Each phase is a separate PR with its own targeted tests; no full suite is claimed
 from them. New backend tests go under `backend/typescript/test/` (ADR 1176), not

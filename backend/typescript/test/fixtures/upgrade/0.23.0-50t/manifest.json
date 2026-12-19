@@ -1,0 +1,1313 @@
+{
+  "adr": "ADR 1215 D5",
+  "fixture": "0.23.0-50t",
+  "version": "0.23.0",
+  "variant": "50t",
+  "tag": "v0.23.0",
+  "commit": "358a11bc8d60d43ecead2f1e9ce409298c5770f1",
+  "built": true,
+  "builtOn": "2026-12-09",
+  "builder": "scripts/build-upgrade-fixture.sh",
+  "toolchain": {
+    "node": "v22.23.5",
+    "npm": "10.9.8"
+  },
+  "schemaVersion": {
+    "sqlite": 54,
+    "postgres": 52
+  },
+  "appMeta": {
+    "sqlite": {
+      "app_bg_job:clear-frozen-legacy-default-typography": "done",
+      "app_bg_job:internal-seed-retract": "done",
+      "app_bg_job:retire-conversation-requests": "done",
+      "app_bg_job:retired-alias-seed-retract": "done",
+      "app_migration_version": "27",
+      "app_version": "0.23.0"
+    },
+    "postgres": {
+      "app_bg_job:clear-frozen-legacy-default-typography": "done",
+      "app_bg_job:internal-seed-retract": "done",
+      "app_bg_job:retire-conversation-requests": "done",
+      "app_bg_job:retired-alias-seed-retract": "done",
+      "app_migration_version": "27",
+      "app_version": "0.23.0"
+    }
+  },
+  "postgres": {
+    "major": 15,
+    "server": "15.20 (Postgres.app)",
+    "pgDump": "pg_dump (PostgreSQL) 15.20 (Postgres.app)"
+  },
+  "config": {
+    "note": "Synthetic, public values. They protect nothing; a test derives them again to read the fixture.",
+    "byokEncryptionKey": "sha256 hex of the string openwop-upgrade-fixture-byok (OPENWOP_BYOK_ENCRYPTION_KEY)",
+    "byokEphemeral": false,
+    "oidcIssuer": "https://issuer.upgrade-fixture.invalid"
+  },
+  "seeded": {
+    "sqlite": {
+      "variant": "50t",
+      "oidcIssuer": "https://issuer.upgrade-fixture.invalid",
+      "owner": {
+        "subject": "oidc:fixture-user-owner",
+        "userId": "user:c42ab7b54bd80368b8ddb33aa2bb585e",
+        "email": "fixture-user-owner@upgrade-fixture.invalid",
+        "personalTenant": "user:912d4bcf8e99ce28f33092b9266bc5f5"
+      },
+      "workspaces": [
+        {
+          "workspaceId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "kind": "personal"
+        },
+        {
+          "workspaceId": "ws:3dfdfeab-ede3-400f-85d3-e0354febf4d6",
+          "kind": "shared",
+          "name": "Fixture shared workspace"
+        }
+      ],
+      "projects": [
+        {
+          "projectId": "project-91b9513c-2c2",
+          "tenantId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "name": "Fixture project A"
+        },
+        {
+          "projectId": "project-3a1f5f96-c75",
+          "tenantId": "ws:3dfdfeab-ede3-400f-85d3-e0354febf4d6",
+          "name": "Fixture project B"
+        }
+      ],
+      "ownerSteps": [
+        "demo-people",
+        "demo-media",
+        "agents",
+        "demo-crm"
+      ],
+      "workforceHistory": {
+        "runsPerWorkforce": 3,
+        "workforces": 5,
+        "runs": 15
+      },
+      "lightSteps": [
+        "cms-homepage"
+      ],
+      "tenants": [
+        {
+          "tenantId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "kind": "owner",
+          "userId": "user:c42ab7b54bd80368b8ddb33aa2bb585e",
+          "seed": {
+            "steps": "demo-people,demo-media,agents,demo-crm",
+            "created": 4,
+            "skipped": 0,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:284c34bbeafd3f2b944710f90b57e9ec",
+          "kind": "active",
+          "userId": "user:9555de4ab94462346938a26d328577d2",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:28d804d5365c105083600af292fc783e",
+          "kind": "active",
+          "userId": "user:75bf1202f9dee2ebaeda7f76927e5340",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:53b310e4165479c7f36f91945614af97",
+          "kind": "active",
+          "userId": "user:407dedc248ecdfca143a4bab7ca2cc7d",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:76369c393a1ed086ef53a144c1004ca4",
+          "kind": "active",
+          "userId": "user:b88698902e6ee1829c7eb97fabe702bb",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:dc47d87c98b157896984ad77ef4dbc4a",
+          "kind": "active",
+          "userId": "user:69be5a67e0f9c49dd746ae29c5dccc08",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:26c41a15a860972b4ef3a2985c858495",
+          "kind": "active",
+          "userId": "user:5ee209a82a4dc91c1178c59ebd52a7e6",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:f2ebe3fb5ed6b2a05466f5f0a0293933",
+          "kind": "active",
+          "userId": "user:f4839fa4202f75b3072bf0de3dbd17fd",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:58239d65202602d35b4f5ea94be7135f",
+          "kind": "active",
+          "userId": "user:df303760c50dca4539cd02d8a121e872",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:9f975eacd7a12348bbde0402d952d3bb",
+          "kind": "active",
+          "userId": "user:f44dac40dc5f0e428c76321b172e0999",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:222fbb98cb40667eedb3f52c4bd78282",
+          "kind": "active",
+          "userId": "user:73f4effb8674ac1813d243342a8990e5",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:5ab5b4ad4edcdccf6af32a9c22c439b6",
+          "kind": "active",
+          "userId": "user:4055cfd861732936d9f79f9289e7853f",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:010bf5f006c3388e429b0925a3f7445e",
+          "kind": "active",
+          "userId": "user:9d4bc924d1f20028b046a3101d68468a",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:bb37d3c0a3f39427e4c26b41be0c42d5",
+          "kind": "active",
+          "userId": "user:f624f8e23eecad8f97ef4b812069d707",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:867952ed5c8884b3eb9a31153e9579ce",
+          "kind": "active",
+          "userId": "user:e883128ab2373841e87ea1b4ea344450",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:c4b23841d933f5495e92b5771365b6ed",
+          "kind": "active",
+          "userId": "user:75222865e69893992b77a5c9c5afd8da",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:689aefbb92f3ef137b0ef6d6cb2a1c82",
+          "kind": "active",
+          "userId": "user:174cc1ceb3a8ed5b5caeee1c65956bc6",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:886d7cf6b4bef74dbbfc5c69d04a522f",
+          "kind": "active",
+          "userId": "user:061ee3c963410a63eaa86b7c894ff223",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:14cab25447ee7cfd4c956e79245a5bd7",
+          "kind": "active",
+          "userId": "user:da15db5f16991f2f0ca87f2b92fc2bb2",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:b626ce86cf00af8d2eb719335f3359af",
+          "kind": "active",
+          "userId": "user:b298a2db34debd6b9959e6a020521502",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:fac9226c81f50aa36d6f61a3caff4701",
+          "kind": "active",
+          "userId": "user:7ca55ab50316c486534f011f27ee0c89",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:40af2b8127a7d90d13b13f413b992230",
+          "kind": "active",
+          "userId": "user:d901f11b657cb2046fa536b45940418a",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:c066bbfbf4abe73a58c71b85100ce5db",
+          "kind": "active",
+          "userId": "user:b8482af38be585d8cacb50d3b5367035",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:f6f78c2365fa3a211f9d1bbecaea3bc1",
+          "kind": "active",
+          "userId": "user:98f18b7723d24d5137449d1c0d88f1c7",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:62299b9cc804fbb826032218b62ed1f2",
+          "kind": "active",
+          "userId": "user:4cc65a49f77fc1d47b4f8dc57d5e29a3",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:c875bedf0b9db07398bd8dc2e921f231",
+          "kind": "active",
+          "userId": "user:c665d980086b7a6d9cf999366143c0e3",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:0a0fba78bf0d27633ba163833dc9aac2",
+          "kind": "active",
+          "userId": "user:17bd302abe3afc82f471bff8dc3933be",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:aa56327646d518fc99a1aeb3b4cdf14a",
+          "kind": "active",
+          "userId": "user:04fc36cf2ec9976f345cdb8ad32997cb",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:f14e3e28bca8f0feb4c5886eaaa4a5c6",
+          "kind": "active",
+          "userId": "user:348dec3306b40ab2225f769adf80296e",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:899edfab3d87112c868d2d44dfb4b746",
+          "kind": "active",
+          "userId": "user:cbeb11732cdbc33a4a6358e4cdb7fcf0",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:4143a8293a20d0570dd47a13407a6b49",
+          "kind": "idle",
+          "userId": "user:1d96e8f06a9d1f3577e560554d040243"
+        },
+        {
+          "tenantId": "user:e2247b4c9f38d844ef32d1d15240f80c",
+          "kind": "idle",
+          "userId": "user:422a3f3d124a9fbfa92a6d49818374bd"
+        },
+        {
+          "tenantId": "user:5d331c49fe0ddf2098bbfe2690c351ae",
+          "kind": "idle",
+          "userId": "user:7c716dec621fe322997d5c5f8cca1238"
+        },
+        {
+          "tenantId": "user:022b3b6f26f9aefb43628825b8947ac2",
+          "kind": "idle",
+          "userId": "user:07ba9bed1cf96d1c5cd17c4f8c4a79b5"
+        },
+        {
+          "tenantId": "user:4e9f98e33932a3e33389b96798b9730b",
+          "kind": "idle",
+          "userId": "user:52c12446b70996b7759171f304ae1430"
+        },
+        {
+          "tenantId": "user:33b0e1b827ca6a66e112ebcc500f602d",
+          "kind": "idle",
+          "userId": "user:c179d9f4efa9d26bf78e2cc8b77a522c"
+        },
+        {
+          "tenantId": "user:772ec6fedfe3280f27d84abbc3d6e3e9",
+          "kind": "idle",
+          "userId": "user:1d0f5ec35393e111db7c7fb2678e67fc"
+        },
+        {
+          "tenantId": "user:969b9ea8eccd4c728f8918521e2ba81b",
+          "kind": "idle",
+          "userId": "user:7f1d68ef929272230be13c32148f423b"
+        },
+        {
+          "tenantId": "user:34b003c1c15ee84ffeb18dd1b0fd84b0",
+          "kind": "idle",
+          "userId": "user:1a76a6dd16bb300ed205a93fcd3c94ce"
+        },
+        {
+          "tenantId": "user:d25417b65d418c7bf34d4d6a1e8d8feb",
+          "kind": "idle",
+          "userId": "user:e6241ed1d1f27d2ceacf5e478f90f5c3"
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-41",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-42",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-43",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-44",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-45",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-46",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-47",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-48",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-49",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-50",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        }
+      ],
+      "secrets": [
+        {
+          "ref": "fixture-tenant-key",
+          "scope": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "written": false,
+          "error": "signed-in tenant cannot set secret: KMS not configured"
+        },
+        {
+          "ref": "fixture-host-key",
+          "scope": "host-global",
+          "written": true
+        }
+      ]
+    },
+    "postgres": {
+      "variant": "50t",
+      "oidcIssuer": "https://issuer.upgrade-fixture.invalid",
+      "owner": {
+        "subject": "oidc:fixture-user-owner",
+        "userId": "user:c42ab7b54bd80368b8ddb33aa2bb585e",
+        "email": "fixture-user-owner@upgrade-fixture.invalid",
+        "personalTenant": "user:912d4bcf8e99ce28f33092b9266bc5f5"
+      },
+      "workspaces": [
+        {
+          "workspaceId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "kind": "personal"
+        },
+        {
+          "workspaceId": "ws:26df19ab-c702-491e-a984-eafe31cbfc40",
+          "kind": "shared",
+          "name": "Fixture shared workspace"
+        }
+      ],
+      "projects": [
+        {
+          "projectId": "project-6e1baad9-aeb",
+          "tenantId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "name": "Fixture project A"
+        },
+        {
+          "projectId": "project-abc70643-9a7",
+          "tenantId": "ws:26df19ab-c702-491e-a984-eafe31cbfc40",
+          "name": "Fixture project B"
+        }
+      ],
+      "ownerSteps": [
+        "demo-people",
+        "demo-media",
+        "agents",
+        "demo-crm"
+      ],
+      "workforceHistory": {
+        "runsPerWorkforce": 3,
+        "workforces": 5,
+        "runs": 15
+      },
+      "lightSteps": [
+        "cms-homepage"
+      ],
+      "tenants": [
+        {
+          "tenantId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "kind": "owner",
+          "userId": "user:c42ab7b54bd80368b8ddb33aa2bb585e",
+          "seed": {
+            "steps": "demo-people,demo-media,agents,demo-crm",
+            "created": 4,
+            "skipped": 0,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:284c34bbeafd3f2b944710f90b57e9ec",
+          "kind": "active",
+          "userId": "user:9555de4ab94462346938a26d328577d2",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:28d804d5365c105083600af292fc783e",
+          "kind": "active",
+          "userId": "user:75bf1202f9dee2ebaeda7f76927e5340",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:53b310e4165479c7f36f91945614af97",
+          "kind": "active",
+          "userId": "user:407dedc248ecdfca143a4bab7ca2cc7d",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:76369c393a1ed086ef53a144c1004ca4",
+          "kind": "active",
+          "userId": "user:b88698902e6ee1829c7eb97fabe702bb",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:dc47d87c98b157896984ad77ef4dbc4a",
+          "kind": "active",
+          "userId": "user:69be5a67e0f9c49dd746ae29c5dccc08",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:26c41a15a860972b4ef3a2985c858495",
+          "kind": "active",
+          "userId": "user:5ee209a82a4dc91c1178c59ebd52a7e6",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:f2ebe3fb5ed6b2a05466f5f0a0293933",
+          "kind": "active",
+          "userId": "user:f4839fa4202f75b3072bf0de3dbd17fd",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:58239d65202602d35b4f5ea94be7135f",
+          "kind": "active",
+          "userId": "user:df303760c50dca4539cd02d8a121e872",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:9f975eacd7a12348bbde0402d952d3bb",
+          "kind": "active",
+          "userId": "user:f44dac40dc5f0e428c76321b172e0999",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:222fbb98cb40667eedb3f52c4bd78282",
+          "kind": "active",
+          "userId": "user:73f4effb8674ac1813d243342a8990e5",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:5ab5b4ad4edcdccf6af32a9c22c439b6",
+          "kind": "active",
+          "userId": "user:4055cfd861732936d9f79f9289e7853f",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:010bf5f006c3388e429b0925a3f7445e",
+          "kind": "active",
+          "userId": "user:9d4bc924d1f20028b046a3101d68468a",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:bb37d3c0a3f39427e4c26b41be0c42d5",
+          "kind": "active",
+          "userId": "user:f624f8e23eecad8f97ef4b812069d707",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:867952ed5c8884b3eb9a31153e9579ce",
+          "kind": "active",
+          "userId": "user:e883128ab2373841e87ea1b4ea344450",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:c4b23841d933f5495e92b5771365b6ed",
+          "kind": "active",
+          "userId": "user:75222865e69893992b77a5c9c5afd8da",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:689aefbb92f3ef137b0ef6d6cb2a1c82",
+          "kind": "active",
+          "userId": "user:174cc1ceb3a8ed5b5caeee1c65956bc6",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:886d7cf6b4bef74dbbfc5c69d04a522f",
+          "kind": "active",
+          "userId": "user:061ee3c963410a63eaa86b7c894ff223",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:14cab25447ee7cfd4c956e79245a5bd7",
+          "kind": "active",
+          "userId": "user:da15db5f16991f2f0ca87f2b92fc2bb2",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:b626ce86cf00af8d2eb719335f3359af",
+          "kind": "active",
+          "userId": "user:b298a2db34debd6b9959e6a020521502",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:fac9226c81f50aa36d6f61a3caff4701",
+          "kind": "active",
+          "userId": "user:7ca55ab50316c486534f011f27ee0c89",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:40af2b8127a7d90d13b13f413b992230",
+          "kind": "active",
+          "userId": "user:d901f11b657cb2046fa536b45940418a",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:c066bbfbf4abe73a58c71b85100ce5db",
+          "kind": "active",
+          "userId": "user:b8482af38be585d8cacb50d3b5367035",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:f6f78c2365fa3a211f9d1bbecaea3bc1",
+          "kind": "active",
+          "userId": "user:98f18b7723d24d5137449d1c0d88f1c7",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:62299b9cc804fbb826032218b62ed1f2",
+          "kind": "active",
+          "userId": "user:4cc65a49f77fc1d47b4f8dc57d5e29a3",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:c875bedf0b9db07398bd8dc2e921f231",
+          "kind": "active",
+          "userId": "user:c665d980086b7a6d9cf999366143c0e3",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:0a0fba78bf0d27633ba163833dc9aac2",
+          "kind": "active",
+          "userId": "user:17bd302abe3afc82f471bff8dc3933be",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:aa56327646d518fc99a1aeb3b4cdf14a",
+          "kind": "active",
+          "userId": "user:04fc36cf2ec9976f345cdb8ad32997cb",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:f14e3e28bca8f0feb4c5886eaaa4a5c6",
+          "kind": "active",
+          "userId": "user:348dec3306b40ab2225f769adf80296e",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:899edfab3d87112c868d2d44dfb4b746",
+          "kind": "active",
+          "userId": "user:cbeb11732cdbc33a4a6358e4cdb7fcf0",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "user:4143a8293a20d0570dd47a13407a6b49",
+          "kind": "idle",
+          "userId": "user:1d96e8f06a9d1f3577e560554d040243"
+        },
+        {
+          "tenantId": "user:e2247b4c9f38d844ef32d1d15240f80c",
+          "kind": "idle",
+          "userId": "user:422a3f3d124a9fbfa92a6d49818374bd"
+        },
+        {
+          "tenantId": "user:5d331c49fe0ddf2098bbfe2690c351ae",
+          "kind": "idle",
+          "userId": "user:7c716dec621fe322997d5c5f8cca1238"
+        },
+        {
+          "tenantId": "user:022b3b6f26f9aefb43628825b8947ac2",
+          "kind": "idle",
+          "userId": "user:07ba9bed1cf96d1c5cd17c4f8c4a79b5"
+        },
+        {
+          "tenantId": "user:4e9f98e33932a3e33389b96798b9730b",
+          "kind": "idle",
+          "userId": "user:52c12446b70996b7759171f304ae1430"
+        },
+        {
+          "tenantId": "user:33b0e1b827ca6a66e112ebcc500f602d",
+          "kind": "idle",
+          "userId": "user:c179d9f4efa9d26bf78e2cc8b77a522c"
+        },
+        {
+          "tenantId": "user:772ec6fedfe3280f27d84abbc3d6e3e9",
+          "kind": "idle",
+          "userId": "user:1d0f5ec35393e111db7c7fb2678e67fc"
+        },
+        {
+          "tenantId": "user:969b9ea8eccd4c728f8918521e2ba81b",
+          "kind": "idle",
+          "userId": "user:7f1d68ef929272230be13c32148f423b"
+        },
+        {
+          "tenantId": "user:34b003c1c15ee84ffeb18dd1b0fd84b0",
+          "kind": "idle",
+          "userId": "user:1a76a6dd16bb300ed205a93fcd3c94ce"
+        },
+        {
+          "tenantId": "user:d25417b65d418c7bf34d4d6a1e8d8feb",
+          "kind": "idle",
+          "userId": "user:e6241ed1d1f27d2ceacf5e478f90f5c3"
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-41",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-42",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-43",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-44",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-45",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-46",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-47",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-48",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-49",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        },
+        {
+          "tenantId": "anon:upgrade-fixture-50",
+          "kind": "anonymous",
+          "seed": {
+            "steps": "cms-homepage",
+            "created": 0,
+            "skipped": 1,
+            "errors": 0,
+            "failed": []
+          }
+        }
+      ],
+      "secrets": [
+        {
+          "ref": "fixture-tenant-key",
+          "scope": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "written": false,
+          "error": "signed-in tenant cannot set secret: KMS not configured"
+        },
+        {
+          "ref": "fixture-host-key",
+          "scope": "host-global",
+          "written": true
+        }
+      ]
+    }
+  },
+  "rowCounts": {
+    "sqlite": {
+      "__app_meta": 6,
+      "__schema_version": 1,
+      "agent_run_activity": 0,
+      "annotations": 0,
+      "audit_log": 1104,
+      "byok_chat_usage": 0,
+      "byok_secrets": 1,
+      "byok_tenant_secrets": 0,
+      "chat_messages": 0,
+      "chat_sessions": 0,
+      "dispatch_outbox": 0,
+      "effect_escape_ledger": 0,
+      "envelope_correlations": 0,
+      "events": 135,
+      "host_ext_kv": 2485,
+      "idempotency": 0,
+      "idempotent_response": 0,
+      "interrupts": 0,
+      "invocation_claim": 0,
+      "invocation_log": 0,
+      "managed_provider_usage": 0,
+      "media_provider_usage": 0,
+      "messaging_allowlist": 0,
+      "messaging_connectors": 0,
+      "messaging_delivery_log": 0,
+      "messaging_identities": 0,
+      "messaging_pairings": 0,
+      "messaging_policies": 0,
+      "messaging_routing_rules": 0,
+      "messaging_sessions": 0,
+      "messaging_turns": 0,
+      "notifications": 0,
+      "push_subscriptions": 0,
+      "relay_devices": 0,
+      "relay_outbound": 0,
+      "run_budget": 0,
+      "runs": 15,
+      "user_agents": 10,
+      "webhook_deliveries": 0,
+      "webhooks": 0,
+      "workflows": 0,
+      "workspace_files": 0
+    },
+    "postgres": {
+      "__app_meta": 6,
+      "__schema_version": 1,
+      "agent_run_activity": 0,
+      "annotations": 0,
+      "audit_log": 1104,
+      "byok_chat_usage": 0,
+      "byok_secrets": 1,
+      "chat_messages": 0,
+      "chat_sessions": 0,
+      "dispatch_outbox": 0,
+      "effect_escape_ledger": 0,
+      "envelope_correlations": 0,
+      "events": 135,
+      "host_ext_kv": 2485,
+      "idempotency": 0,
+      "idempotent_response": 0,
+      "interrupts": 0,
+      "invocation_claim": 0,
+      "invocation_log": 0,
+      "managed_provider_usage": 0,
+      "media_provider_usage": 0,
+      "messaging_allowlist": 0,
+      "messaging_connectors": 0,
+      "messaging_delivery_log": 0,
+      "messaging_identities": 0,
+      "messaging_pairings": 0,
+      "messaging_policies": 0,
+      "messaging_routing_rules": 0,
+      "messaging_sessions": 0,
+      "messaging_turns": 0,
+      "notifications": 0,
+      "push_subscriptions": 0,
+      "relay_devices": 0,
+      "relay_outbound": 0,
+      "run_budget": 0,
+      "runs": 15,
+      "user_agents": 10,
+      "webhook_deliveries": 0,
+      "webhooks": 0,
+      "workflows": 0,
+      "workspace_files": 0
+    }
+  },
+  "files": {
+    "sqlite.db.gz": {
+      "bytes": 584393,
+      "sha256": "240a52280d598c70f9675872b68eb1a95527b8605136f80b0eeb55cc72b8efe8"
+    },
+    "postgres.sql.gz": {
+      "bytes": 450765,
+      "sha256": "36ae10b9994fa234f7fffc9176f946eeb80e11a723b51510d2959af6dc8f6084"
+    }
+  }
+}

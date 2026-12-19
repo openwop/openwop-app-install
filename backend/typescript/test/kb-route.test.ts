@@ -12,6 +12,10 @@
  * document rows, an unbounded listing scan, and an unvalidated mode each turn the
  * matching case red.
  *
+ * KNO-08 (2026-12-18): the rag relevance-floor case. Sabotages, each red: the floor
+ * read but not passed to the query; a malformed floor read as no floor; an
+ * out-of-range floor accepted.
+ *
  * CORRECTED (wave 6): the retrieval case used to send the viewer's write as a POST to
  * a PATCH-only route — a 404 that `.not.toBe(200)` accepted whether or not the write
  * gate existed — and its "search honors it" leg ran over a one-document collection
@@ -132,6 +136,37 @@ describe('kb — collections + ingest + search', () => {
     expect(rag.body.citations[0].title).toBe('Cats');
     expect(rag.body.augmentedPrompt).toContain('kitten');
     expect(rag.body.augmentedPrompt).toContain('Question: what do kittens do');
+  });
+
+  // KNO-08 — the optional relevance floor behind the page's coverage check.
+  it('rag: a relevance floor decides coverage (none / thin / ok), and a malformed floor is refused', async () => {
+    type Rag = { coverage: string; contexts: Array<{ title: string; relevance: number }> };
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const cid = (await owner.post<Col>(u(orgId, '/collections'), { name: 'KB' })).body.collectionId;
+    await owner.post(u(orgId, `/collections/${cid}/documents`), { title: 'Cats', text: FELINE });
+    const ask = (body: Record<string, unknown>) => owner.post<Rag>(u(orgId, `/collections/${cid}/rag`), { query: 'what do kittens do', ...body });
+    // No floor: unchanged, every hit counts.
+    const open = await ask({});
+    expect(open.status, JSON.stringify(open.body)).toBe(200);
+    const relevances = open.body.contexts.map((c) => c.relevance);
+    expect(relevances.length).toBeGreaterThan(0);
+    expect(relevances.every((r) => typeof r === 'number' && r >= 0 && r <= 1)).toBe(true);
+    expect(open.body.coverage).toBe(relevances.length >= 2 ? 'ok' : 'thin');
+    // A floor above every hit: nothing is left, and the coverage says none.
+    const best = Math.max(...relevances);
+    expect(best).toBeLessThan(1);
+    const over = await ask({ minScore: 1 });
+    expect(over.body).toMatchObject({ coverage: 'none', contexts: [] });
+    // A floor at the best hit keeps exactly the hits at or above it.
+    const at = await ask({ minScore: best });
+    const kept = relevances.filter((r) => r >= best).length;
+    expect(at.body.contexts).toHaveLength(kept);
+    expect(at.body.coverage).toBe(kept >= 2 ? 'ok' : 'thin');
+    expect(at.body.contexts.every((c) => c.relevance >= best)).toBe(true);
+    // Not a number from 0 to 1: refused, never read as "no floor".
+    for (const minScore of ['0.25', -0.1, 1.5, null, true]) {
+      expect((await ask({ minScore })).status, JSON.stringify(minScore)).toBe(400);
+    }
   });
 
   it('empty collection search returns [] (never an error)', async () => {

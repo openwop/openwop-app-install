@@ -39,6 +39,7 @@ import {
   createEntry, listEntries, listEntriesUnfiltered, getEntry, updateEntry,
 } from '../src/features/prompts/promptLibraryService.js';
 import { applyImport, buildExportBundle } from '../src/features/portability/portabilityService.js';
+import { registerPromptsPortabilityProvider } from '../src/features/prompts/portabilityProvider.js';
 import { createOrg } from '../src/host/accessControlService.js';
 import { MANIFEST_SIDE_EFFECT_FLOOR, MANIFEST_FAST_PATH_SERVED, MANIFEST_DECLARED_TYPE_IDS } from '../src/executor/sideEffectFloor.generated.js';
 import { isSideEffectingNode } from '../src/executor/sideEffects.js';
@@ -60,6 +61,9 @@ async function seed(id: string, tenant: string = T): Promise<void> {
 
 beforeAll(async () => {
   initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-plvis-')) });
+  // Core-shrink W2 (ADR 1241) — portability reads the `prompt-template` kind through the
+  // host seam the prompts feature fills at boot; this suite never boots, so it fills it.
+  registerPromptsPortabilityProvider();
 });
 beforeEach(async () => { initHostExtPersistence(await openStorage('memory://')); ORG = `vorg-${orgN++}`; });
 

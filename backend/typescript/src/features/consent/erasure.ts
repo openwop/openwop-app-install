@@ -19,20 +19,17 @@
  * calls `eraseSubject` (no recursion), and reads no consent verdict, so eraser order does
  * not change behaviour.
  */
-import { registerSubjectEraser, currentErasureRequest, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
-import { deleteConsentRecordForErasure, writeErasureTombstone, tombstoneId, exportConsentSubject } from './consentService.js';
+import { consentSubjectEraser, exportConsentSubject } from './consentService.js';
 
-export async function consentSubjectEraser(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
-  const req = currentErasureRequest();
-  const dsarHash = tombstoneId(tenantId, req?.requestedKey ?? subjectKey);
-  await writeErasureTombstone(tenantId, subjectKey, dsarHash);
-  const deleted = await deleteConsentRecordForErasure(tenantId, subjectKey);
-  return { rowsTouched: deleted ? 1 : 0 };
-}
+/** The eraser now lives (and registers on load) beside its store in `consentService.ts`
+ *  (core-shrink W2d1), so a build that bundles the store always erases it. */
+export { consentSubjectEraser };
 
-/** Registered from `consentFeature.registerRoutes`, toggle-independently (the ADR 0655 D1
- *  precedent): erasure is a floor, not a capability a tenant buys. Idempotent. */
+/** Registered toggle-independently (the ADR 0655 D1 precedent): erasure is a floor, not a
+ *  capability a tenant buys. Idempotent: `consentService.ts` already registered both on
+ *  load; `feature.ts` and the Q5 `subjectData.ts` entry call this for clarity. */
 export function registerConsentErasure(): void {
   registerSubjectEraser(consentSubjectEraser);
   // ADR 1170 P2 — the access-export mirror: the same record, the same exact key.

@@ -38,6 +38,7 @@
  * `RESOURCE_TYPES`; a resolver naming an unregistered toggle; `kb` declaring one.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { registerDefaultShareResolvers } from './helpers/registerShareResolvers.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -75,6 +76,7 @@ async function setToggle(id: string, status: 'on' | 'off'): Promise<void> {
 }
 
 beforeAll(async () => {
+  registerDefaultShareResolvers(); // core-shrink S2 — what each owning feature's feature.ts does at boot
   initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-sharegate-')) });
   initHostExtPersistence(await openStorage('memory://'));
   // No app boot in a service test — declare the two toggles under test.
@@ -326,10 +328,11 @@ describe('SHARE-1 — the structural guards', () => {
     expect(unregistered, 'a resolver names a toggle no feature declares — the public lane for that type would fail closed forever').toEqual([]);
   });
 
-  it('exactly FOUR types are deliberately ungated, plus the surface-gated collab_invite, and they are named', () => {
-    // The honest half of SHARE-1: `cms`, `kb` and `prompts` graduated to
-    // always-on and conversations are the core chat store, so no toggle exists
-    // to consult for these four. Pinned by NAME so a fifth ungated type is a
+  it('exactly THREE types are deliberately ungated, plus the surface-gated collab_invite, and they are named', () => {
+    // The honest half of SHARE-1: `cms` and `kb` graduated to always-on and
+    // conversations are the core chat store, so no toggle exists to consult for
+    // these three. `prompt` left this list in core-shrink W2 (ADR 1241): `prompts`
+    // has a toggle again and its resolver gates on it. Pinned by NAME so a fifth ungated type is a
     // deliberate, reviewable edit rather than a silent omission.
     const ungated = Object.entries(__resolverToggleIds())
       .filter(([, id]) => id === null)
@@ -338,7 +341,8 @@ describe('SHARE-1 — the structural guards', () => {
     // `collab_invite` is the fifth `null`, and it is NOT ungated: ADR 1099 P0b moved
     // it from the campaign-ops toggle to the collaboration surfaces, checked in its
     // resolver (`anySurfaceAdmits`), because no single feature owns an invite.
-    expect(ungated).toEqual(['cms_page', 'collab_invite', 'conversation', 'kb_collection', 'prompt']);
+    expect(ungated).toEqual(['cms_page', 'collab_invite', 'conversation', 'kb_collection']);
+    expect(__resolverToggleIds().prompt, 'prompts has its toggle back, and its links gate on it').toBe('prompts');
   });
 
   it('DRIFT GUARD, the OTHER direction: the ungated types still declare NO toggle', () => {
@@ -350,7 +354,9 @@ describe('SHARE-1 — the structural guards', () => {
     // public lane behind a `toggleId: null` whose source comment asserts no
     // toggle exists. This test is the tripwire for that direction. (The full
     // feature registry is booted by this describe's `beforeAll`.)
-    for (const id of ['cms', 'kb', 'prompts']) {
+    // `prompts` re-introduced its toggle in core-shrink W2 and its resolver now names it
+    // (pinned in the case above), which is exactly the edit this guard asks for.
+    for (const id of ['cms', 'kb']) {
       expect(
         getToggleDefault(id),
         `'${id}' now declares a toggle default — its share resolver must stop claiming \`toggleId: null\` and start gating on it`,

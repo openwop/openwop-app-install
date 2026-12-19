@@ -35,10 +35,10 @@ const WHOLE_CATALOG_WALKERS: Record<string, string> = {
   'features/campaign-connectors/catalogFeed.ts': 'the ad-platform feed: streamed by batch to the feed fetcher, walked by an operator push',
   'features/discovery/productEmbeddingIndex.ts': 'the embedding rebuild: inside a request only for catalogs of SYNC_REBUILD_MAX or fewer, else the background refresh',
   'features/commerce/ucp/referenceUcpMerchant.ts': 'reference merchant seed (its own fixture catalog)',
-  'host/commerceShowcaseSeed.ts': 'demo seed, keeps only its own actor’s rows',
-  'host/demoCommerceDepthSeed.ts': 'demo seed, keeps only its own actor’s rows',
-  'host/demoContentMarketingSeed.ts': 'demo seed, keeps only its own actor’s rows',
-  'host/demoMerchandisingSeed.ts': 'demo seed, keeps only its own actor’s rows',
+  'features/commerce/commerceShowcaseSeed.ts': 'demo seed, keeps only its own actor’s rows',
+  'features/commerce/demoCommerceDepthSeed.ts': 'demo seed, keeps only its own actor’s rows',
+  'features/email/demoContentMarketingSeed.ts': 'demo seed, keeps only its own actor’s rows',
+  'features/commerce/demoMerchandisingSeed.ts': 'demo seed, keeps only its own actor’s rows',
 };
 
 describe('ADR 1110 P3 — no whole-catalog read', () => {

@@ -12,6 +12,10 @@
  * no tenant or user names, no interpolation.
  */
 export const LOG_REASON_CODES = [
+  // ADR 1224 D3 — why the cached SPA shell changed bundle
+  // (`host/siteShell.ts`), logged on `spa_shell_changed`.
+  'shell_changed_bundle_gone',
+  'shell_changed_ttl',
   'speech_seam_not_admitted',
   'speech_seam_anonymous',
   'speech_seam_insufficient_scope',
@@ -40,6 +44,14 @@ export const LOG_REASON_CODES = [
   'ai_replay_lookup_failed',
   'ai_replay_recipe_mismatch',
   'ai_replay_record_missing',
+  // ADR 1238 D3 — a background chat turn hit its overall deadline
+  // (`host/exchange/backgroundTurn.ts`), logged on `chat_turn_deadline_exceeded`.
+  'turn_deadline_exceeded',
+  // ADR 1238 D7 — why a provider's 429 was returned instead of waited out
+  // (`providers/dispatch.ts` `fetchWith429Retry`), logged on `provider_rate_limited`.
+  'rate_limit_attempts_exhausted',
+  'rate_limit_wait_over_budget',
+  'rate_limit_wait_past_deadline',
 ] as const;
 
 /**

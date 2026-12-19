@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/rlsEnforce.ts
++++ b/backend/typescript/src/storage/rlsEnforce.ts
+@@ -600,7 +600,7 @@ export function rlsEnforceReadiness(
+     observedMethods = Object.entries(c.observed).filter(([m, at]) => classified.has(m) && Date.parse(at) >= since).length;
+     if (now.getTime() - Date.parse(c.lastFlushAt) > RLS_CENSUS_GAP_MS) blockers.push('census-stale');
+     if (escapedAt > 0 && (now.getTime() - escapedAt) / 3_600_000 < knobs.minHours) blockers.push('census-escaped');
+-    if (cleanHours < knobs.minHours) blockers.push('census-short');
++    if (false && cleanHours < knobs.minHours) blockers.push('census-short');
+     if (observedMethods === 0) blockers.push('census-no-traffic');
+     else if (methods.length > 0 && (observedMethods / methods.length) * 100 < knobs.minCoveragePct) blockers.push('census-coverage');
+   }

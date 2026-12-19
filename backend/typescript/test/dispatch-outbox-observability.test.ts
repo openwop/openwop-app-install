@@ -35,6 +35,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { RunRecord } from '../src/types.js';
@@ -101,6 +102,31 @@ function depthFor(state: 'pending' | 'dead'): MetricEmission | undefined {
 }
 
 let storage: Storage;
+
+/**
+ * ADR 1222 D1 — `deleteRun` removes a run's intent with it (`dispatch_outbox` is
+ * a cascade child), so the Storage API can no longer leave an intent whose run
+ * is gone; these legs used to arrange one by deleting the run, and would now
+ * observe an empty queue. Such a row exists only as pre-1222 residue, so they
+ * switch `storage` to a file database and seed it raw, due at `NOW`.
+ */
+async function useStorageWithResidueIntents(...runIds: string[]): Promise<void> {
+  const file = join(mkdtempSync(join(tmpdir(), 'openwop-outbox-obs-residue-')), 'outbox.db');
+  storage = await openStorage(`sqlite://${file}`);
+  setEventLogBackend(storage);
+  setSuspendBackend(storage);
+  const raw = new Database(file);
+  try {
+    const ins = raw.prepare(
+      `INSERT INTO dispatch_outbox (run_id, tenant_id, workflow_id, status, attempts, next_attempt_at, created_at, updated_at)
+       VALUES (?, 't1', 'wf-1', 'pending', 0, ?, ?, ?)`,
+    );
+    for (const runId of runIds) ins.run(runId, NOW, nowIso, nowIso);
+  } finally {
+    raw.close();
+  }
+}
+
 beforeEach(async () => {
   storage = await openStorage('memory://');
   setEventLogBackend(storage);
@@ -145,21 +171,12 @@ describe('ADR 0551 P2 — backlog depth and oldest age', () => {
     // is the backlog that existed — which is the number an operator is asking
     // about. Taken at the END of the pass it would be 0 on every healthy tick,
     // and a queue that is never observed to be non-empty is unmonitorable.
-    await insertRunWithStartContext(storage, makeRun({ runId: 'r1' }), { admission: { plan: 'exempt:test-fixture' }, enqueueDispatch: true });
-    await insertRunWithStartContext(storage, makeRun({ runId: 'r2' }), { admission: { plan: 'exempt:test-fixture' }, enqueueDispatch: true });
-    // The LATER of the two due times, not the first row's. Each row's grace
-    // window runs from its OWN insert, so under load the two land in different
-    // milliseconds and a `now` taken from r1 leaves r2 not yet due — one row
-    // claimed, one left pending. This test was green in isolation and failed in
-    // the full suite for exactly that reason.
-    const due = Math.max(
-      (await storage.getDispatchOutbox('r1'))!.nextAttemptAt,
-      (await storage.getDispatchOutbox('r2'))!.nextAttemptAt,
-    );
-    await storage.deleteRun('r1');
-    await storage.deleteRun('r2');
+    // Both are run-less intents (pre-1222 residue, see the helper), seeded due
+    // at the same `NOW`, so one pass claims both.
+    await useStorageWithResidueIntents('r1', 'r2');
+    expect((await storage.dispatchOutboxStats()).pending).toBe(2);
 
-    await sweepDispatchOutbox({ storage, hostSuite: stubHostSuite() }, 'w1', due);
+    await sweepDispatchOutbox({ storage, hostSuite: stubHostSuite() }, 'w1', NOW);
     await flush();
 
     expect(depthFor('pending')?.value).toBe(2);
@@ -234,11 +251,13 @@ describe('ADR 0551 P2 — lease.recovered classifies what the worker DID', () =>
   });
 
   it('counts an intent whose run vanished', async () => {
-    await insertRunWithStartContext(storage, makeRun({ runId: 'gone' }), { admission: { plan: 'exempt:test-fixture' }, enqueueDispatch: true });
-    const due = (await storage.getDispatchOutbox('gone'))!.nextAttemptAt;
-    await storage.deleteRun('gone');
+    // ADR 1222 D1: `deleteRun` no longer leaves the intent behind (that half is
+    // asserted in dispatch-outbox.test.ts), so the run-less intent is seeded raw.
+    await useStorageWithResidueIntents('gone');
+    expect(await storage.getRun('gone')).toBeNull();
+    expect(await storage.getDispatchOutbox('gone')).not.toBeNull();
 
-    await sweepDispatchOutbox({ storage, hostSuite: stubHostSuite() }, 'w1', due);
+    await sweepDispatchOutbox({ storage, hostSuite: stubHostSuite() }, 'w1', NOW);
     expect(recoveries()).toEqual([{ lane: 'outbox', outcome: 'run-missing' }]);
   });
 

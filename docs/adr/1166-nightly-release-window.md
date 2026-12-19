@@ -118,6 +118,12 @@ on 2026-11-27, and it is what keeps the night green.
 
 ### D3. One nightly release window
 
+> **CORRECTED 2026-12-02 (user decision): the night release window is retired; trains, merges and deploys run 24/7 whenever the heavy slot is free.** This supersedes D3's window, D4's "deploys wait for the window" and D13's
+> cutoff; `OPENWOP_RELEASE_SCHEDULE` is ignored by the scripts. A deploy still needs the
+> user's go (his standing `~/.config/openwop/approvals/<repo>` file or his yes in the
+> deploying session). The 2026-11-30 correction at the top recorded the decision; this
+> one records that the window is gone from the scripts too.
+
 **23:00–06:00 ET** (04:00–11:00 UTC while the US is on EST; 03:00–10:00 UTC on EDT), unattended,
 on the machine that holds the deployment role (D10; by default the build machine, D8):
 
@@ -207,6 +213,8 @@ machines, and each machine runs its own window, in parallel with the others:
 5. **Each machine is ready before its window:** gcloud signed in (the 2026-11-27 expiry blocked
    both deploys for hours: check `gcloud auth print-access-token` at 22:30 ET), `deploy.env`
    present, on AC, sleep disabled for the window, and no full gate or deploy started outside it.
+
+   > **CORRECTED 2026-12-19 (user decision, ADR 1253 D6): there is no coordinator session any more.** The drain, heartbeat and deploy-queue scripts do this per machine; the `release-manager` skill is an exceptions handbook.
 
 6. **A new machine introduces itself on the bus, then works independently** (user direction
    2026-11-27). Its coordinator's first act is one note to everyone:

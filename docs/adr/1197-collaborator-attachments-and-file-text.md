@@ -1,6 +1,6 @@
 # ADR 1197 — Collaborator attachments and shared file-to-text extraction
 
-Status: Accepted (2026-11-29; scope decided by the user that day, see Decisions). P1–P3 implemented (#6453, #6478, #6626); P4 in progress (#6633).
+Status: implemented (accepted 2026-11-29, scope decided by the user that day, see Decisions; P1–P4 shipped in #6453, #6478, #6626 and #6633, live in prod by 2026-12-06).
 
 Extends [ADR 1099](1099-project-scoped-client-collaboration.md) (project-scoped client
 collaboration: the collaborator turn, client tools, the portal). Asked for by CasaVoga

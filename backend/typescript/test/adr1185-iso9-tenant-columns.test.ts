@@ -51,7 +51,7 @@ describe('ADR 1185 ISO-9 — SQLite migration 60', () => {
 
       applyMigrations(db);
 
-      expect((db.prepare(`SELECT version FROM __schema_version WHERE id = 1`).get() as { version: number }).version).toBe(61); // 61 once #6516 (messaging_routing_rules.workflow_id nullable) is on top
+      expect((db.prepare(`SELECT version FROM __schema_version WHERE id = 1`).get() as { version: number }).version).toBe(63); // 61 once #6516 (messaging_routing_rules.workflow_id nullable) is on top; 62/63 with ADR 1008 (envelope_correlations dropped)
       for (const t of PARENT_TENANT_TABLES) expect(hasCol(db, t), t).toEqual({ notnull: 0 });
       expect(db.prepare(`SELECT count, tenant_id FROM run_budget`).all()).toEqual([{ count: 3, tenant_id: null }]);
       expect(db.prepare(`SELECT tenant_id FROM effect_escape_ledger`).all()).toEqual([{ tenant_id: null }]);
@@ -110,6 +110,7 @@ describe('ADR 1185 ISO-9 — SQLite adapter (file database)', () => {
   });
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     raw.close();
     await storage.close?.();
     rmSync(dir, { recursive: true, force: true });
@@ -123,6 +124,34 @@ describe('ADR 1185 ISO-9 — SQLite adapter (file database)', () => {
       st.run(...params);
       return [];
     },
+    // ADR 1222 D4: the SQLite append check runs in the write transaction, so a
+    // missing run is refused deterministically under the default `cold`.
+    orphanRunChild: 'refused',
+    // SQLite has no foreign key on the ledger (D4), so a legacy orphan row can
+    // still exist; it goes in raw, past the adapter's check.
+    insertLegacyOrphanEscape: async ({ runId, createdAt }) => {
+      raw.prepare(`INSERT INTO effect_escape_ledger (run_id, node_id, invocation_id, effect_kind, created_at) VALUES (?, 'n', 'i', 'http', ?)`).run(runId, createdAt);
+      return true;
+    },
+  });
+
+  it('S2. with the run-child check off, an escape for a missing run is written with a NULL tenant, never a guess', async () => {
+    // ADR 1222: under the default the append is refused (spec 1). With
+    // OPENWOP_PG_RUN_CHILD_FK=off the pre-1222 writer behaviour stands, and its
+    // stamp must still be NULL rather than a guessed tenant.
+    const offFile = join(dir, 'off.sqlite');
+    // The adapter reads the flag once, when it opens.
+    vi.stubEnv('OPENWOP_PG_RUN_CHILD_FK', 'off');
+    const off = openSqliteStorage(offFile);
+    vi.unstubAllEnvs();
+    const offRaw = new Database(offFile);
+    try {
+      await off.appendEffectEscape({ runId: 'run-gone', nodeId: 'n', invocationId: 'i', effectKind: 'http', createdAt: 'T' });
+      expect(offRaw.prepare(`SELECT tenant_id FROM effect_escape_ledger WHERE run_id = ?`).all('run-gone')).toEqual([{ tenant_id: null }]);
+    } finally {
+      offRaw.close();
+      await off.close?.();
+    }
   });
 
   it('S1. the fold and teardown never address a parent-tenant table BY tenant_id', async () => {

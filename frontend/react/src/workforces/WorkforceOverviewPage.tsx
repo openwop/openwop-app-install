@@ -301,7 +301,11 @@ export function WorkforceOverviewPage(): JSX.Element {
             const telemetry: KeyFigureItem[] = [
               { key: 'runs', label: t('telemetryRunsLabel', { count: metrics.openApprovals }), value: String(metrics.totalRuns) },
               { key: 'cycle', label: t('telemetryCycleLabel'), value: duration(metrics.cycleTimeP50Ms) },
-              { key: 'cost', label: t('telemetryCostLabel'), value: usd(metrics.costPerClearedUsd) },
+              {
+                key: 'cost', label: t('telemetryCostLabel'), value: usd(metrics.costPerClearedUsd),
+                // ADR 1235 D2 — say when older forked runs were left out, never silently.
+                ...((metrics.excludedV1Forks ?? 0) > 0 ? { sub: t('telemetryCostOlderForks', { count: metrics.excludedV1Forks }), subTone: 'neutral' as const } : {}),
+              },
               { key: 'escalation', label: t('telemetryEscalationLabel'), value: pct(metrics.escalationRate) },
               { key: 'override', label: t('telemetryOverrideLabel'), value: pct(metrics.overrideRate) },
               { key: 'fp', label: t('telemetryFalsePositiveLabel'), value: pct(metrics.falsePositiveRate) },

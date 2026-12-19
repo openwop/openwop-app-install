@@ -20,7 +20,7 @@ import type { Storage } from '../src/storage/storage.js';
 import { APP_MIGRATIONS } from '../src/host/appMigrations.js';
 import { initHostExtPersistence, __resetHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { getNodeRegistry } from '../src/executor/nodeRegistry.js';
-import { registerWalkthroughNodes, WALKTHROUGH_STEP_TYPE_ID, WALKTHROUGH_CHECKPOINT_TYPE_ID, LEGACY_STEP_TYPE_ID, LEGACY_CHECKPOINT_TYPE_ID } from '../src/features/walkthroughs/walkthroughNodes.js';
+import { registerWalkthroughNodes, WALKTHROUGH_STEP_TYPE_ID, WALKTHROUGH_CHECKPOINT_TYPE_ID, LEGACY_STEP_TYPE_ID, LEGACY_CHECKPOINT_TYPE_ID } from '../src/host/walkthroughNodes.js';
 
 let store: Storage | null = null;
 afterEach(async () => { await store?.close(); store = null; __resetHostExtPersistence(); });

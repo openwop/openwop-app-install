@@ -50,4 +50,10 @@ export const messages = {
   tierTrusted: 'De confianza (firmado)',
   tierCommunity: 'Comunidad (en sandbox)',
   trustedLiveExplainer: 'Este plugin está firmado con una clave fijada por el operador y se ejecuta en el marco principal con integración completa. La firma y la revocación se verifican en cada carga.',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'No se pudo cargar este mosaico.',
+  pluginsEmpty: 'No hay plugins servidos.',
+  pluginsServed: 'Servidos',
+  pluginsTrusted: 'De confianza',
+  pluginsCommunity: 'Comunidad',
 } as const;

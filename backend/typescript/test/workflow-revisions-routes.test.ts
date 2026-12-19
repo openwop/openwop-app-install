@@ -25,7 +25,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
-import { recordRevision } from '../src/host/workflowRevisions.js';
+import { recordRevision, getRevision } from '../src/host/workflowRevisions.js';
 import { bareRunId } from './support/bareRunId.js';
 
 interface RevisionItem { revisionHash: string; isHead: boolean; published: boolean; nodeCount: number; supersedes?: string }
@@ -123,6 +123,22 @@ describe('workflow revisions routes (sqlite memory app)', () => {
     const items = await revisions(wf);
     expect(items.filter((r) => r.published).map((r) => r.revisionHash)).toEqual([head!.revisionHash]);
     expect(items.find((r) => r.published)?.isHead).toBe(true);
+  });
+
+  it('ADR 1254 §3.0 — promote marks the revision ever-published, once; rollback + re-promote keeps the first mark', async () => {
+    const wf = freshWf('mark');
+    const [v2, v1] = await seedTwoRevisions(wf);
+    await completeOneRun(wf);
+    expect(await promote(wf)).toBe(v2!.revisionHash);
+    const first = (await getRevision(wf, v2!.revisionHash))?.publishedAt;
+    expect(first, 'promote did not mark the published revision').toMatch(/^\d{4}-/);
+    expect((await getRevision(wf, v1!.revisionHash))?.publishedAt).toBeUndefined();
+    // Roll back to v1, then forward to v2 again and re-promote: the mark stays put.
+    expect((await call('POST', `${API}/${wf}/rollback`, { revisionHash: v1!.revisionHash })).status).toBe(200);
+    expect((await call('POST', `${API}/${wf}/rollback`, { revisionHash: v2!.revisionHash })).status).toBe(200);
+    await new Promise((res) => setTimeout(res, 5));
+    expect(await promote(wf)).toBe(v2!.revisionHash);
+    expect((await getRevision(wf, v2!.revisionHash))?.publishedAt).toBe(first);
   });
 
   it('rollback restores a prior revision as the new head (history stays append-only)', async () => {

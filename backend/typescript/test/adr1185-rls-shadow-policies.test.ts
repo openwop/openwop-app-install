@@ -48,18 +48,33 @@ describe('ISO-6b — mode and tables', () => {
     expect(readPgRlsMode({ OPENWOP_PG_RLS: 'shadow' })).toBe('shadow');
   });
 
-  it('enforce is refused with a typed error, and so is an unknown value', () => {
-    const refused = (v: string): unknown => { try { readPgRlsMode({ OPENWOP_PG_RLS: v }); return null; } catch (e) { return e; } };
-    const e = refused('enforce');
+  // ADR 1185 correction 2026-12-03: `rehearse` and `enforce` parse now (the gate
+  // that decides whether a table actually moves is in rlsEnforce.ts).
+  it('an unknown value is refused with a typed error; rehearse and enforce parse', () => {
+    const refused = (env: NodeJS.ProcessEnv): unknown => { try { readPgRlsMode(env); return null; } catch (e) { return e; } };
+    const e = refused({ OPENWOP_PG_RLS: 'shdow' });
     expect(e).toBeInstanceOf(PgRlsModeRefusedError);
     expect(e instanceof PgRlsModeRefusedError ? e.code : '').toBe('pg_rls_mode_refused');
-    expect(String(e)).toContain('ISO-8');
-    expect(refused('shdow')).toBeInstanceOf(PgRlsModeRefusedError);
+    expect(readPgRlsMode({ OPENWOP_PG_RLS: 'rehearse' })).toBe('rehearse');
+    expect(readPgRlsMode({ OPENWOP_PG_RLS: ' Enforce ' })).toBe('enforce');
   });
 
-  it('enforce is refused by the adapter at open, before it connects', async () => {
+  it('rehearse and enforce are refused when the tenant setting is switched off', async () => {
+    const refused = (env: NodeJS.ProcessEnv): unknown => { try { readPgRlsMode(env); return null; } catch (e) { return e; } };
+    for (const mode of ['rehearse', 'enforce']) {
+      const e = refused({ OPENWOP_PG_RLS: mode, OPENWOP_DB_TENANT_CONTEXT: 'off' });
+      expect(e, mode).toBeInstanceOf(PgRlsModeRefusedError);
+      expect(String(e)).toContain('OPENWOP_DB_TENANT_CONTEXT');
+    }
+    expect(refused({ OPENWOP_PG_RLS: 'shadow', OPENWOP_DB_TENANT_CONTEXT: 'off' })).toBeNull();
+    // The adapter refuses it at open, before it connects.
     process.env.OPENWOP_PG_RLS = 'enforce';
-    await expect(openPostgresStorage('postgres://test/test')).rejects.toBeInstanceOf(PgRlsModeRefusedError);
+    process.env.OPENWOP_DB_TENANT_CONTEXT = 'off';
+    try {
+      await expect(openPostgresStorage('postgres://test/test')).rejects.toBeInstanceOf(PgRlsModeRefusedError);
+    } finally {
+      delete process.env.OPENWOP_DB_TENANT_CONTEXT;
+    }
   });
 
   it('group 1 is exactly the five tables the ruling names', () => {

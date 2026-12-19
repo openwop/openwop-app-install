@@ -413,3 +413,25 @@ describe('the transition table (ADR 1005 D3)', () => {
     expect(targetState('active', { transition: 'adjust-canary' })).toBe('active');
   });
 });
+
+describe('an operator-advertised subset of states (RFC 0254 §B)', () => {
+  it('a transition into a state outside OPENWOP_AGENT_DEPLOYMENT_STATES is 400 before the state machine, record unchanged', async () => {
+    // `paused` is one of the seven, so without the operator subset this request never
+    // meets the advertisement refusal; with it, 0254's "checked before the state machine"
+    // refusal becomes observable on a host that implements every state.
+    const before = await list(KEY_B);
+    const version = before[0]!.version;
+    const prev = process.env.OPENWOP_AGENT_DEPLOYMENT_STATES;
+    process.env.OPENWOP_AGENT_DEPLOYMENT_STATES = 'draft,test,staged,active';
+    try {
+      const r = await call(KEY_B, 'POST', DEP, { version, transition: 'promote', toState: 'paused' });
+      expect(r.status, JSON.stringify(r.body)).toBe(400);
+      expect(r.body.error).toBe('validation_error');
+      expect(r.body.details).toMatchObject({ field: 'toState' });
+      expect(r.body.message).toMatch(/paused is not one this host advertises/);
+    } finally {
+      if (prev === undefined) delete process.env.OPENWOP_AGENT_DEPLOYMENT_STATES; else process.env.OPENWOP_AGENT_DEPLOYMENT_STATES = prev;
+    }
+    expect(await list(KEY_B)).toEqual(before);
+  });
+});

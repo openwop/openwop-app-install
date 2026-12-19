@@ -60,6 +60,7 @@ import { appendAudit, AUDIT_KIND_GOVERNANCE_DECISION } from './auditChainService
 import { registerDefaultWindowSweep } from './retentionPurger.js';
 import { getRetentionHold } from './retentionHold.js';
 import { afterEntityDeleted } from './entityDeleted.js';
+import { recordEntry } from './tracegateEntry.js';
 
 const accessLog = createLogger('host.accessControl');
 
@@ -1232,12 +1233,16 @@ export interface MemberAuthorityLost {
   actor?: string;
 }
 export type MemberAuthorityLostHook = (lost: MemberAuthorityLost) => Promise<number>;
-const memberAuthorityLostHooks: Array<{ id: string; hook: MemberAuthorityLostHook }> = [];
+// ADR 1237 P2 — LAST registration wins (it was first-wins): most hooks close over
+// the storage of the boot that registered them, so a repeat boot in one process
+// (a warm test worker) kept running every cascade against the FIRST boot's storage.
+// A Map keeps each id's first position, so the run order is unchanged.
+const memberAuthorityLostHooks = new Map<string, MemberAuthorityLostHook>();
 export function onMemberAuthorityLost(id: string, hook: MemberAuthorityLostHook): void {
-  if (!memberAuthorityLostHooks.some((h) => h.id === id)) memberAuthorityLostHooks.push({ id, hook });
+  memberAuthorityLostHooks.set(id, hook);
 }
 export async function runMemberAuthorityLostHooks(lost: MemberAuthorityLost): Promise<void> {
-  for (const { id, hook } of memberAuthorityLostHooks) {
+  for (const [id, hook] of memberAuthorityLostHooks) {
     try {
       const n = await hook(lost);
       if (n > 0) accessLog.info('member_authority_lost_cascade', { hook: id, reason: lost.reason, tenantId: lost.tenantId, orgId: lost.orgId, count: n });
@@ -1291,6 +1296,7 @@ export function onOrgDeleted(id: string, hook: OrgDeletedHook, opts: OrgDeletedH
 /** ADR 1191 — the registered hooks' ids, declared collections and keyed-by-org
  *  marks (no functions). */
 export function listOrgDeletedHooks(): OrgDeletedHookInfo[] {
+  recordEntry('manifest:orgDelete', '*');
   return orgDeletedHooks.map((h) => ({
     id: h.id,
     ...(h.collections ? { collections: h.collections } : {}),

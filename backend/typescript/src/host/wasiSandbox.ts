@@ -449,11 +449,22 @@ async function runWasiSandbox(req: SandboxExecRequest): Promise<SandboxExecResul
           }
         }).finally(() => { measuring = false; });
       }, WATCHDOG_INTERVAL_MS);
+      // A short-lived guest can finish before the first watchdog tick. Check its
+      // final scratch usage before accepting the result or deleting the evidence.
+      let completing = false;
       worker.on('message', (m: { exitCode?: number; stdout?: string; stderr?: string }) => {
-        done({ exitCode: m.exitCode ?? 1, stdout: m.stdout ?? '', stderr: m.stderr ?? '', timedOut: false, files: [] });
+        if (settled || completing) return;
+        completing = true;
+        void Promise.all([scratchUsage(scratch, byteCap), unlinkedOpenBytes(scratch)]).then(([u, hidden]) => {
+          if (u.bytes + hidden > byteCap || u.entries > MAX_SCRATCH_ENTRIES) {
+            done({ exitCode: 1, stdout: '', stderr: 'sandbox_disk_limit', timedOut: false, files: [] });
+          } else {
+            done({ exitCode: m.exitCode ?? 1, stdout: m.stdout ?? '', stderr: m.stderr ?? '', timedOut: false, files: [] });
+          }
+        }).catch(() => done({ exitCode: 1, stdout: '', stderr: 'sandbox_error', timedOut: false, files: [] }));
       });
       worker.on('error', () => done({ exitCode: 1, stdout: '', stderr: 'sandbox_error', timedOut: false, files: [] }));
-      worker.on('exit', (code) => { if (!settled) done({ exitCode: 1, stdout: '', stderr: code === 0 ? 'sandbox_exit' : 'sandbox_resource_exhausted', timedOut: false, files: [] }); });
+      worker.on('exit', (code) => { if (!settled && !completing) done({ exitCode: 1, stdout: '', stderr: code === 0 ? 'sandbox_exit' : 'sandbox_resource_exhausted', timedOut: false, files: [] }); });
       worker.postMessage({ code: req.code, mod, maxOutput: maxOutputBytes(), ...paths });
     });
     await cleanup();

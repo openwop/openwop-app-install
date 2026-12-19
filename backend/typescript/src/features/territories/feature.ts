@@ -27,9 +27,11 @@ import { registerTerritoryTransitionGate } from './modelTransitionApproval.js';
 import { registerTerritoryErasure } from './erasure.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportTerritoriesData } from './dataExport.js';
+import { territoriesDemo } from './demoSeeders.js';
 
 export const territoriesFeature: BackendFeature = {
   id: 'territories',
+  demo: territoriesDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
     registerFeatureDataExporter('territories', exportTerritoriesData); // ADR 0820 §7 — read-only export, served after a plan lapse
     registerTerritoryRoutes(deps);

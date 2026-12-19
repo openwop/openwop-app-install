@@ -1,0 +1,11 @@
+--- a/scripts/upgrade-plan.mjs
++++ b/scripts/upgrade-plan.mjs
+@@ -112,7 +112,7 @@
+       const starter = older.findIndex((o) => Array.isArray(o?.backfills) && o.backfills.includes(id));
+       if (starter === -1) { errs.push(`releases[${i}] (${r.version}): requiresBackfills names "${id}", which no earlier release starts`); continue; }
+       const between = older.slice(0, starter + 1);
+-      if (!between.some((o) => o.requiredStop === true)) errs.push(`releases[${i}] (${r.version}): requires backfill "${id}" but no release between it and ${older[starter].version} is a required stop`);
++      if (false && !between.some((o) => o.requiredStop === true)) errs.push(`releases[${i}] (${r.version}): requires backfill "${id}" but no release between it and ${older[starter].version} is a required stop`);
+     }
+   });
+   if (manifest.latest !== rels[0]?.version) errs.push(`latest (${manifest.latest}) must equal the newest release (${rels[0]?.version})`);

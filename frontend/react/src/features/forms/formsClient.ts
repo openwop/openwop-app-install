@@ -6,8 +6,10 @@
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 
 export interface Org { orgId: string; name: string }
-export type FieldType = 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox';
-export const FIELD_TYPES: readonly FieldType[] = ['text', 'email', 'number', 'textarea', 'select', 'checkbox'];
+export type FieldType = 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox' | 'tel' | 'date' | 'pageBreak';
+/** ADR 0558 — `pageBreak` is a step MARKER, not a question (mirrors the service). */
+export const FIELD_TYPES: readonly FieldType[] = ['text', 'email', 'number', 'textarea', 'select', 'checkbox', 'tel', 'date', 'pageBreak'];
+export const isPageBreak = (f: { type: string }): boolean => f.type === 'pageBreak';
 /** Issue 6237 — mirrors `formsService.FIELD_AUTOCOMPLETE_TOKENS` (no payment or credential tokens). */
 export const FIELD_AUTOCOMPLETE_TOKENS = [
   'name', 'given-name', 'family-name', 'email', 'tel', 'organization', 'organization-title',
@@ -16,6 +18,8 @@ export const FIELD_AUTOCOMPLETE_TOKENS = [
 export type FieldAutocomplete = typeof FIELD_AUTOCOMPLETE_TOKENS[number];
 export interface FormField { key: string; label: string; type: FieldType; required: boolean; options?: string[]; /** UX_UPGRADE-forms F-G1 — optional per-field help text. */ description?: string; /** F9 — number-only authored constraints. */ min?: number; max?: number; step?: number; /** ADR 0808 — conditional visibility (edge-condition grammar over an earlier field). */ when?: { type: 'equals' | 'notEquals' | 'contains' | 'truthy' | 'falsy'; left: string; right?: unknown }; /** ADR 0951 D2 — a page carrying one is never session-recorded. */ sensitivity?: 'payment' | 'health' | 'credential' | undefined; /** Issue 6237 — HTML autofill token (server-validated closed list). */ autocomplete?: FieldAutocomplete | undefined }
 export type FormStatus = 'draft' | 'published';
+/** FRM-03 — what a visitor sees after submitting, chosen by an answer; first match wins. */
+export interface FormEnding { when: NonNullable<FormField['when']>; message: string; linkUrl?: string }
 
 /** ADR 0246 — routes this form's submissions to a priority-matrix intake list. */
 export interface IntakeBinding { listId: string; titleField: string; requesterField?: string; notesField?: string }
@@ -29,8 +33,14 @@ export interface FormDef {
   createToContact: boolean;
   /** ADR 0850 D1 — file a service-desk ticket per submission, in this form's own org (default off). */
   createTicket?: boolean;
+  /** FRM-11 — notify the form's creator in the app for each clean response. */
+  alertOnSubmission?: boolean;
+  /** FRM-06 — also hold a submission that arrives with no valid timing token (default off). */
+  strictSpamCheck?: boolean;
   emailOptInField?: string;
   submitMessage?: string;
+  /** FRM-03 — endings chosen by answer; absent means every visitor gets `submitMessage`. */
+  endings?: FormEnding[];
   intakeBinding?: IntakeBinding;
   /** ADR 0516 §Provenance — server-stamped at from-template instantiation
    *  (registry-sourced, forgery-refused). Absent on hand-authored forms.
@@ -46,6 +56,11 @@ export interface Submission {
   values: Record<string, string | number | boolean>;
   contactId?: string;
   error?: string;
+  /** The lead has not reached CRM. `nextAt` is the next automatic attempt; without it
+   *  the attempts are over (ADR 0330 correction 2026-12-15). */
+  sinkRetry?: { attempts: number; nextAt?: string };
+  /** Erased on request: nothing can be delivered from it. */
+  erasedAt?: string;
   createdAt: string;
   /** R2 FRM2-8 — the attribution the server has always stored and the client
    *  type used to STRIP: where the lead came from. */
@@ -62,7 +77,7 @@ export interface Submission {
    *  still advances, deliberately (a false positive must not be walled into a
    *  step they cannot leave), so what is suppressed is the analytics event —
    *  which is the half that inflates conversion. */
-  flagged?: 'honeypot' | 'guard' | 'burst';
+  flagged?: 'honeypot' | 'guard' | 'burst' | 'timing';
   /** ADR 0850 D3 — an operator released this row from quarantine. */
   releasedAt?: string;
 }
@@ -171,7 +186,7 @@ export async function createFormFromTemplate(orgId: string, templateId: string, 
   return asJson<FormDef>(res, 'createFormFromTemplate');
 }
 
-export async function updateForm(orgId: string, formId: string, patch: { title?: string; fields?: FormField[]; createToContact?: boolean; createTicket?: boolean; emailOptInField?: string | null; submitMessage?: string; intakeBinding?: IntakeBinding | null }): Promise<FormDef> {
+export async function updateForm(orgId: string, formId: string, patch: { title?: string; fields?: FormField[]; createToContact?: boolean; createTicket?: boolean; alertOnSubmission?: boolean; strictSpamCheck?: boolean; emailOptInField?: string | null; submitMessage?: string; endings?: FormEnding[] | null; intakeBinding?: IntakeBinding | null }): Promise<FormDef> {
   const res = await fetch(`${base(orgId)}/${encodeURIComponent(formId)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) }));
   return asJson<FormDef>(res, 'updateForm');
 }
@@ -180,10 +195,9 @@ export async function updateForm(orgId: string, formId: string, patch: { title?:
  *  0246). FE-composition — the backend features stay import-independent. */
 export async function listIntakeLists(orgId: string): Promise<Array<{ id: string; name: string }>> {
   const res = await fetch(`${root}/priority-matrix/lists`, fetchOpts({ headers: authedHeaders() }));
-  // R2 FRM2-6 — feature-off/no-access (403/404) stays fail-soft (no picker);
-  // a 5xx is a FAILED read and must throw so the page's failed flag fires
-  // instead of rendering "no lists yet — create one" over a server error.
-  if (res.status === 403 || res.status === 404) return [];
+  // A refused/unavailable lookup is not an empty organization. Let the
+  // existing page-local failure state explain it while form editing stays
+  // available; only a successful lists response may claim there are no lists.
   if (!res.ok) throw new FormsRequestError('listIntakeLists', res.status);
   const { lists } = (await res.json()) as { lists: Array<{ id: string; name: string; orgId: string }> };
   return lists.filter((l) => l.orgId === orgId).map((l) => ({ id: l.id, name: l.name }));
@@ -224,6 +238,13 @@ export async function deleteSubmission(orgId: string, formId: string, submission
 export async function releaseSubmission(orgId: string, formId: string, submissionId: string): Promise<{ released: boolean; submission: Submission }> {
   const res = await fetch(`${base(orgId)}/${encodeURIComponent(formId)}/submissions/${encodeURIComponent(submissionId)}/release`, fetchOpts({ method: 'POST', headers: authedHeaders() }));
   return asJson(res, 'releaseSubmission');
+}
+
+/** Try a failed CRM delivery again (`workspace:write`). `delivered: false` ⇒ it failed
+ *  again, or CRM delivery is off; the returned row says where it stands. */
+export async function retrySubmissionContact(orgId: string, formId: string, submissionId: string): Promise<{ delivered: boolean; submission: Submission }> {
+  const res = await fetch(`${base(orgId)}/${encodeURIComponent(formId)}/submissions/${encodeURIComponent(submissionId)}/retry-contact`, fetchOpts({ method: 'POST', headers: authedHeaders() }));
+  return asJson(res, 'retrySubmissionContact');
 }
 
 /** FRMB-PAGE — paged variant (the channels idiom): newest-first `limit` page +

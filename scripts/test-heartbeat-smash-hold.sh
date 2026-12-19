@@ -44,7 +44,8 @@ EOF
 chmod +x "$TMP/bin/curl"
 export PATH="$TMP/bin:$PATH"
 export OPENWOP_GATE_NODE_BIN="$TMP/no-such-node"
-export OPENWOP_RELEASE_SCHEDULE=always
+# Deliberately a retired setting: the heartbeat must ignore it and still act (24/7).
+export OPENWOP_RELEASE_SCHEDULE=night
 unset OPENWOP_HEARTBEAT_SKIP
 
 # --- a repo: origin (bare), the working clone, and its -deploy clone ---

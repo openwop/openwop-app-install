@@ -327,6 +327,44 @@
    * (the mismatch between a narrow welcome island and a full-width composer is
    * what read as "broken"). Editorial column, not a full-bleed stretch. */
   --chat-content-width: min(1040px, 100%);
+
+  /* ── App-scoped aliases (ADR 1107 D4) ──
+   * The type and radius tokens serve both the signed-in app and the public site
+   * (the .fp-* rules). Each alias below falls back to its shared token, and the
+   * app shell maps the shared token onto the alias (global.css, the
+   * `body:has(.app-shell)` block). So a brand sets an app alias to restyle the
+   * app only, or the shared token to move both. Unset, the app reads exactly the
+   * shared value, so a stock install does not change. */
+  --app-serif: var(--serif);
+  --app-sans: var(--sans);
+  --app-mono: var(--mono);
+  --app-text-display: var(--text-display);
+  --app-text-title: var(--text-title);
+  --app-text-subtitle: var(--text-subtitle);
+  --app-text-lg: var(--text-lg);
+  --app-text-body: var(--text-body);
+  --app-text-sm: var(--text-sm);
+  --app-text-eyebrow: var(--text-eyebrow);
+  --app-radius: var(--radius);
+  --app-radius-lg: var(--radius-lg);
+  --app-radius-pill: var(--radius-pill);
+
+  /* ── App shell tokens (ADR 1107 D4, ADR 1236 PR 4) — brand-facing, all unset.
+   * App rules read a base token (the same name without `app-`) with today's
+   * value as its fallback, e.g. `var(--focus-ring-color, var(--clay-text))`.
+   * The base token is defined only in the `body:has(.app-shell, .app-gate)`
+   * block (global.css), from the alias below. So: unset, every rule keeps its
+   * old value; set here or in brand.css, the app changes and the public site,
+   * whose rules never see the base token, does not. Declare these on :root only. */
+  --app-page-title-font: initial;       /* unset = the sans */
+  --app-page-title-weight: initial;     /* unset = the marquee weight (700) */
+  --app-label-font: initial;            /* unset = the mono: field labels, nav group names */
+  --app-label-case: initial;            /* unset = uppercase */
+  --app-chip-radius: initial;           /* unset = 999px, the .chip pill */
+  --app-focus-ring-color: initial;      /* unset = the clay text colour; needs 3:1 on paper and paper-2 */
+  --app-focus-ring-width: initial;      /* unset = 2px; floored at 2px by every rule */
+  --app-focus-ring-offset: initial;     /* unset = 2px */
+  --app-control-height: initial;        /* unset = 36px; floored at 24px by every rule */
 }
 
 /* ── Warm-dark mode (DESIGN.md §3, DESIGN.md §3 rule 2) ───────────────

@@ -44,6 +44,10 @@ const ALLOWLIST = [
   // not theme colors; they must never follow tokens/dark mode.
   'features/media/EditImageDialog.tsx',
 ];
+// ADR 1208 D3a: an adopter's film scene modules (`adopter/features/<id>/film-scenes/`) paint a canvas
+// with the film's own palette. Those colours are pinned film pixel data (sourceSha256), and a theme
+// change must not recolour a rendered film, so they are artifact data like the CAD materials above.
+const FILM_MODULE_RE = /^adopter\/features\/[^/]+\/film-scenes\//;
 
 // Hex colors (#abc / #aabbcc / #aabbccdd) and functional color literals.
 // `var(--token)` references and CSS files are out of scope (the css-token
@@ -74,7 +78,7 @@ function walk(dir) {
     // color inputs as fixtures (e.g. brand/applyBrand.test.ts), so skip them.
     if (!/\.(ts|tsx)$/.test(name) || /\.(d|test|spec)\.tsx?$/.test(name)) continue;
     const rel = relative(SRC, p).replaceAll('\\', '/');
-    if (ALLOWLIST.some((a) => rel === a || rel.startsWith(a))) continue;
+    if (ALLOWLIST.some((a) => rel === a || rel.startsWith(a)) || FILM_MODULE_RE.test(rel)) continue;
     const source = readFileSync(p, 'utf8');
     const lines = source.split('\n');
     lines.forEach((line, i) => {

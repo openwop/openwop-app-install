@@ -52,6 +52,7 @@ import { PairEdge } from '../pair/PairEdge.js';
 import { SelectionToolbar } from '../pair/SelectionToolbar.js';
 import type { EditOp, WorkflowEditSuggestion } from '../pair/suggestionModel.js';
 import { prefersReducedMotion } from '../../ui/motion.js';
+import { edgeConditionLabel } from './edgeConditionLabel.js';
 
 const NODE_TYPES = { builder: BaseNode, ghost: GhostNode };
 const FIT_VIEW_OPTIONS = { maxZoom: 1 } as const;
@@ -315,6 +316,8 @@ function BuilderCanvasInner({ pairEnabled }: { pairEnabled: boolean }) {
           // (the latest terminal run's costByNode stamp) instead of counts.
           failureCount: failureHeatMode === 'failures' ? failureHeat?.[n.id] : undefined,
           costUsd: failureHeatMode === 'cost' ? failureHeat?.[n.id] : undefined,
+          // ADR 1254 P1 — the same slice in 'population' mode: runs at this node now.
+          populationCount: failureHeatMode === 'population' ? failureHeat?.[n.id] : undefined,
           // ADR 0481 D5 — live-session peers with this node selected.
           peers: peersByNode?.get(n.id),
           // ADR 0773 — the numbered suggestion marks on an existing node, and
@@ -368,6 +371,9 @@ function BuilderCanvasInner({ pairEnabled }: { pairEnabled: boolean }) {
         target: e.target,
         sourceHandle: projectSourceOutputForKind(e, nodeKindById.get(e.source)).handleId,
         targetHandle: e.targetPort,
+        // ADR 1254 §3.2 — a conditional edge reads its branch on the canvas. Set
+        // BEFORE the Pair spreads below, so a suggestion's numbered label wins.
+        ...((label) => (label ? { label } : {}))(e.label ?? edgeConditionLabel(e.condition, (k, o) => t(k, o))),
         // Liveness: an edge whose target node is currently running carries the
         // marching-dash "data in flight" treatment (CSS .edge-running, §6).
         ...(overlay?.nodeStatus[e.target] === 'running' ? { className: 'edge-running' } : {}),

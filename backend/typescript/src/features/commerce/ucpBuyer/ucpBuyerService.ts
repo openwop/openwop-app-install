@@ -24,7 +24,7 @@ import { getNotificationEmitter } from '../../../notifications/emitter.js';
 import { appendAudit } from '../../../host/auditChainService.js';
 import { createLogger } from '../../../observability/logger.js';
 import { recordCommerceAction } from '../telemetry.js';
-import { toStripeMinorUnits } from '../../billing/stripeApi.js';
+import { toStripeMinorUnits } from '../../../host/stripe/stripeApi.js';
 import { CURRENCIES } from '../commerceService.js';
 import { registerRetentionPurger } from '../../../host/retentionPurger.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
@@ -282,6 +282,15 @@ export type MerchantOp = 'discover' | 'search' | 'checkout' | 'order-status';
 /** A merchant-call failure that carries whether the outcome is AMBIGUOUS (a transport
  *  timeout/unreachable — the merchant MAY have acted) vs definitive (it responded without
  *  acting). checkout uses this to choose `unknown` (block re-checkout) vs `failed`. */
+/** FAIL-SAFE for money: is an MCP merchant-call failure DEFINITELY not a placed order?
+ *  Only a pre-flight refusal (the request never left the host) or a JSON-RPC error (the
+ *  server answered without acting). Anything else stays ambiguous, which blocks a blind
+ *  re-checkout. ADR 1214 P2 adds `upstream_unavailable`: the credential could not be
+ *  refreshed, so nothing was sent. */
+export function mcpFailureDefinitelyNotPlaced(code: string): boolean {
+  return code === 'mcp_error' || ['server_not_found', 'insecure_mcp_endpoint', 'connector_not_allowed', 'mcp_not_connected', 'upstream_unavailable'].includes(code);
+}
+
 class MerchantCallError extends OpenwopError {
   constructor(message: string, readonly ambiguous: boolean, status = 502, details: Record<string, unknown> = {}) {
     super('validation_error', message, status, details);
@@ -346,8 +355,7 @@ async function merchantCall(
       // safe) ONLY for a pre-flight gate error (the request never egressed) or a JSON-RPC
       // error (the server responded without acting). A post-send read failure (bad/oversized
       // response) stays ambiguous — the merchant may have placed before the body went wrong.
-      const definitelyNotPlaced = code === 'mcp_error' || ['server_not_found', 'insecure_mcp_endpoint', 'connector_not_allowed', 'mcp_not_connected'].includes(code);
-      throw new MerchantCallError(err instanceof Error ? err.message : 'MCP call failed', !definitelyNotPlaced, 502, { serverId: ref.serverId, op });
+      throw new MerchantCallError(err instanceof Error ? err.message : 'MCP call failed', !mcpFailureDefinitelyNotPlaced(code), 502, { serverId: ref.serverId, op });
     }
     if (out.isError) throw new MerchantCallError('The merchant tool returned an error.', false, 502, { serverId: ref.serverId, op }); // responded, didn't act ⇒ definitive
     return (out.result && typeof out.result === 'object' && !Array.isArray(out.result)) ? out.result as Record<string, unknown> : { result: out.result };

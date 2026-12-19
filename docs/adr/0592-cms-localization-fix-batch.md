@@ -289,3 +289,27 @@ Witness deltas: FE +3 (translator payload/editors born-red pair, preview
 withheld component), backend +4 (composed translator save, kind-independent
 reviewer redaction, stamp strip/forge matrix, double-conflict disclosure),
 unit +1 (withheld strip incl. family-fallback block).
+
+### Addition: the editor keeps unsaved changes in the browser (Campaign Studio PAG-01, part) — 2026-12-19
+
+A draft page saves itself. A live page, or one under review, does not, because
+saving it changes the live site or makes its approval stale. Until Save, the
+changes existed only in the open tab: a closed tab or a crash lost them.
+
+- **The copy.** `frontend/react/src/features/cms/unsavedCopy.ts` writes the
+  editor's content, the search record when it has changes, and the page version
+  the changes were made on, to the browser's local storage, one second after the
+  last change, per org and page. Kept seven days; at most 400,000 characters.
+- **It never touches the page.** Reopening the page shows an offer: restore the
+  changes into the editor, or discard them. Restoring saves nothing; Save does.
+- **Removed** when the changes are saved, when the text is typed back to what is
+  saved, and when the person leaves and confirms the discard.
+- **An older base is named.** If the page has been saved since, the offer says
+  so, with both version numbers, before restoring puts older changes on top.
+- **Not on the translator surface.**
+
+Not built: a server-side working draft of a live page (so changes follow the
+person to another device, and a teammate can see them); undo history across
+sessions; a browser test of edit, save and publish; removing kept copies on
+sign-out (a shared computer keeps them for seven days).
+

@@ -22,10 +22,10 @@
 import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
-import { DEMO_WALKTHROUGHS, seedDemoWalkthroughs, clearDemoWalkthroughs, countDemoWalkthroughs } from '../src/host/demoWalkthroughsSeed.js';
-import { WALKTHROUGH_WORKFLOWS } from '../src/features/walkthroughs/feature.js';
+import { DEMO_WALKTHROUGHS, seedDemoWalkthroughs, clearDemoWalkthroughs, countDemoWalkthroughs } from '../src/features/walkthroughs/demoSeed.js';
+import { WALKTHROUGH_WORKFLOWS, walkthroughsFeature } from '../src/features/walkthroughs/feature.js';
 import { WALKTHROUGH_STEP_TYPE_ID, WALKTHROUGH_CHECKPOINT_TYPE_ID, CAMPAIGN_STUDIO_WALKTHROUGH_ID, CHAT_WALKTHROUGH_ID, LEGACY_CAMPAIGN_STUDIO_ID } from '../src/features/walkthroughs/walkthroughIds.js';
-import { WALKTHROUGH_STEP_TYPE_ID as NODE_STEP_ID, WALKTHROUGH_CHECKPOINT_TYPE_ID as NODE_CHECKPOINT_ID } from '../src/features/walkthroughs/walkthroughNodes.js';
+import { WALKTHROUGH_STEP_TYPE_ID as NODE_STEP_ID, WALKTHROUGH_CHECKPOINT_TYPE_ID as NODE_CHECKPOINT_ID } from '../src/host/walkthroughNodes.js';
 import { getRegisteredWorkflow } from '../src/host/workflowsRegistry.js';
 import { getOwned, recordOwnership } from '../src/host/workflowOwnership.js';
 import { EXAMPLE_DATA_SEEDERS } from '../src/host/exampleDataSeeders.js';
@@ -46,8 +46,12 @@ describe('sample walkthroughs are seeded demo data (ADR 0435)', () => {
     expect(builtinIds()).toContain(LEGACY_CAMPAIGN_STUDIO_ID);
   });
 
-  it('ships a `demo-walkthroughs` step on the example-data dashboard', () => {
-    expect(EXAMPLE_DATA_SEEDERS.map((s) => s.id)).toContain('demo-walkthroughs');
+  it('ships a `demo-walkthroughs` step on the example-data dashboard, contributed by the feature', () => {
+    // Core-shrink Wave 4 (U14): the step rides `walkthroughsFeature.demo.seeders`
+    // (ADR 1031), which the dashboard composes after the host list, instead of the
+    // host list itself, so a build without the feature drops it.
+    expect(walkthroughsFeature.demo?.seeders?.map((s) => s.id)).toEqual(['demo-walkthroughs']);
+    expect(EXAMPLE_DATA_SEEDERS.map((s) => s.id)).not.toContain('demo-walkthroughs');
   });
 
   it('carries both sample definitions with real steps (no vacuous pass)', () => {

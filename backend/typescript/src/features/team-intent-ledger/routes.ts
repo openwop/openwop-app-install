@@ -21,7 +21,8 @@
 import type { Request } from 'express';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { OpenwopError } from '../../types.js';
-import { tenantOf } from '../featureRoute.js';
+import { requireFeatureEnabled, tenantOf } from '../featureRoute.js';
+import { TEAM_LEDGER_LABEL, TEAM_LEDGER_TOGGLE } from './toggle.js';
 import { resolveProjectAccess, type Project } from '../projects/projectsService.js';
 import { ledgerAccess } from './access.js';
 import { cleanOpaqueToken } from '../../host/boundedStrings.js';
@@ -44,6 +45,7 @@ const route = (suffix = ''): string => vendorPath(`${BASE}${suffix}`);
 const actingUserOf = (req: Request): string | undefined => req.userId ?? req.principal?.principalId;
 
 async function requireProjectAccess(req: Request, need: 'read' | 'write'): Promise<Project> {
+  await requireFeatureEnabled(req, TEAM_LEDGER_TOGGLE, TEAM_LEDGER_LABEL); // core-shrink W2c — 404 while off
   const access = await ledgerAccess(tenantOf(req), req.params.id, actingUserOf(req));
   if (!access) throw new OpenwopError('not_found', 'Project not found.', 404, { id: req.params.id });
   if (need === 'write' && access.level !== 'write') {
@@ -75,6 +77,7 @@ export function registerTeamLedgerRoutes(deps: RouteDeps): void {
   // OMITTED, never 403'd, so the list is no existence oracle.
   app.get(vendorPath('/team-ledger/summaries'), async (req, res, next) => {
     try {
+      await requireFeatureEnabled(req, TEAM_LEDGER_TOGGLE, TEAM_LEDGER_LABEL); // core-shrink W2c — 404 while off
       const raw = typeof req.query.projectIds === 'string' ? req.query.projectIds : '';
       const ids = [...new Set(raw.split(',').map((x) => cleanOpaqueToken(x, 128)).filter((x): x is string => !!x))];
       if (ids.length > SUMMARY_MAX) {

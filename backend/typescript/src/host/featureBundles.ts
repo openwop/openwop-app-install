@@ -21,13 +21,19 @@ export interface RawBundleCatalog {
   core: string[];
   /** ADR 0820 §7 UI — the ordered store goal-group ids (empty when undeclared). */
   groups: string[];
+  /** The SELLABLE bundles only. A `"sellable": false` entry is not here. */
   bundles: Record<string, RawBundle>;
+  /** ADR 1241 U7 — the `"sellable": false` groupings: build scope only. A
+   *  distribution manifest selects one like a bundle (gen-distribution reads the
+   *  file itself), but billing, the paywall and the store never see it, so its
+   *  features stay ungated exactly as they were while they were core. */
+  groupings: Record<string, RawBundle>;
 }
 
 interface BundlesFile {
   core?: unknown;
   groups?: unknown;
-  bundles?: Record<string, { label?: unknown; group?: unknown; features?: unknown }>;
+  bundles?: Record<string, { label?: unknown; group?: unknown; sellable?: unknown; features?: unknown }>;
 }
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -59,14 +65,20 @@ function loadBundleCatalog(): RawBundleCatalog | null {
     return null;
   }
   const bundles: Record<string, RawBundle> = {};
+  const groupings: Record<string, RawBundle> = {};
   for (const [id, def] of Object.entries(parsed.bundles ?? {})) {
-    bundles[id] = {
+    const entry: RawBundle = {
       ...(typeof def.label === 'string' ? { label: def.label } : {}),
       ...(typeof def.group === 'string' ? { group: def.group } : {}),
       features: stringArray(def.features),
     };
+    // ADR 1241 U7: only the literal `false` makes a grouping non-sellable
+    // (gen-distribution --check refuses any other value), so a typo can never
+    // quietly un-paywall a priced bundle.
+    if (def.sellable === false) groupings[id] = entry;
+    else bundles[id] = entry;
   }
-  return { core: stringArray(parsed.core), groups: stringArray(parsed.groups), bundles };
+  return { core: stringArray(parsed.core), groups: stringArray(parsed.groups), bundles, groupings };
 }
 
 /** Parse `distributions/bundles.json` (memoized per process), or `null` when the

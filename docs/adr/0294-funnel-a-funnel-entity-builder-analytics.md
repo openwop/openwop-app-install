@@ -133,3 +133,54 @@ wire capability changes; no RFC is required. Actual client transport and real
 detail-route regression cover an empty new entity, public links and foreign-org
 refusal. Root owns canonical composition gate and deployed persisted-funnel
 acceptance; focused diagnostics alone do not establish deployment.
+
+### Addition: a returning visitor is offered the step they left (Campaign Studio FUN-03, part) — 2026-12-19
+
+A visitor who opened a funnel's entry link again started over, however far they had got.
+
+- **The place.** `frontend/react/src/features/funnels/viewer/funnelResume.ts` keeps
+  the step index (and the funnel's step count) in the visitor's own browser, per
+  org and funnel, for 30 days. It is never sent anywhere.
+- **Within consent.** It is written only when the visitor's decision allows device
+  storage, the rule the visitor key follows (ADR 0860). A refusal removes it,
+  and so does an unanswered opt-in visitor. An unreadable consent rule writes nothing.
+- **An offer, never a redirect.** The entry link still opens the entry step, with
+  "You were on step 3 of 5 last time", a Continue button and a Start again
+  button. Continue uses the existing step link, so the server decides as for any
+  deep link.
+- **Not offered** on a link that names a step, a registration or a payment
+  return; for a funnel whose step count changed; or after the funnel is finished.
+  An upsell or downsell step is never saved, because it only makes sense right
+  after a purchase in that tab.
+
+Not built: answers and past choices kept on the server; the place following a
+visitor to another device or browser; funnels served on a custom domain
+(`CUSTOM_DOMAIN_FUNNELS_SERVED` is still false).
+### Addition: a step split can share another step's visitor groups (Campaign Studio EXP-04, part) — 2026-12-19
+
+Each step split hashed a visitor on its own step and salt, so a visitor in `b` at
+step 1 was in `b` at step 2 only by chance. A test of one idea across several
+steps could not hold a visitor in one group.
+
+- **The request.** `POST …/steps/:stepId/experiment` takes an optional
+  `sameVisitorsAs: <stepId>`. The new split copies that split's salt and hashes
+  on its scope (`funnel:<funnelId>:step:<that step>`), so every visitor gets the
+  same arm key at both steps. No lookup and no stored assignment.
+- **Only when the arms line up.** Same keys, same order, same weights, same hash.
+  Refused (400, `details.reason`) for the step itself, a step not in the funnel,
+  a step with no running split, a split Experiments manages or whose weights
+  move (Optimize, a promotion ramp), and a split on the old hash.
+- **Followed to the source.** Sharing with a split that itself shares records the
+  first step, so a chain of steps hashes on one scope.
+- **Fixed at creation.** The sharing split keeps its groups if the other is
+  stopped or replaced. A replacement on the other step is a new grouping.
+- **Where it lives.** `StepExperiment.sameVisitorsAsStepId`; on the engine row it
+  is the `assignmentScope`, and `stepFromEngine` reads it back from there, so a
+  step that stores only the pointer shows it too.
+- **The funnel page** offers it when another step has a running control/b 50/50
+  split, and says that each step's result then measures both changes together.
+
+Not built: one experiment record spanning several steps with one result; the same
+for CMS page experiments; holding a visitor across devices or after sign-in (the
+unit is still the visitor key); sharing with a managed experiment.
+

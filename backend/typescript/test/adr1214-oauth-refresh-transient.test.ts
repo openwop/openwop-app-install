@@ -82,6 +82,7 @@ async function connect(userId: string, inMs: number) {
   });
 }
 const resolve = (userId: string) => resolveConnectionCredential({ egress: FIXED, tenantId: TENANT, provider: 'slack', actingUserId: userId });
+const secretOf = (r: Awaited<ReturnType<typeof resolve>>): string | undefined => (r && 'secret' in r ? r.secret : undefined);
 
 describe('D1 — each token-request outcome is classified', () => {
   const rows: Array<{ name: string; arm: () => void; transient: boolean; reason?: string; oauthError?: string }> = [
@@ -120,16 +121,18 @@ describe('D2/D3 — a transient failure keeps the connection', () => {
     // Inside the 60 s refresh skew: due for a refresh, still usable.
     const c = await connect('u-1214-valid', 30_000);
     fail(() => fetchFailed(new Error('ECONNRESET')));
-    expect((await resolve('u-1214-valid'))?.secret).toBe('at-old');
+    expect(secretOf(await resolve('u-1214-valid'))).toBe('at-old');
     const row = await getConnection(TENANT, c.connectionId);
     expect(row?.status).toBe('active');
     expect(row?.lastRefreshFailure).toMatchObject({ attempts: 1, reason: 'network' });
   });
 
-  it('an expired token resolves to nothing, but the row stays active and the status is `unavailable`', async () => {
+  // ADR 1214 P2 — this case used to expect `null`; the resolver now names the outage
+  // (`{ unavailable }`) so callers can stop reporting "not connected". Same row state.
+  it('an expired token resolves to `unavailable`, the row stays active and the status is `unavailable`', async () => {
     const c = await connect('u-1214-expired', -60_000);
     respond(() => html(503));
-    expect(await resolve('u-1214-expired')).toBeNull();
+    expect(await resolve('u-1214-expired')).toEqual({ unavailable: expect.objectContaining({ connectionId: c.connectionId, provider: 'slack' }) });
     expect((await getConnection(TENANT, c.connectionId))?.status).toBe('active');
     expect(await credentialStatusFor({ tenantId: TENANT, provider: 'slack', actingUserId: 'u-1214-expired', scopes: ['chat:write'] }))
       .toEqual({ status: 'unavailable', connectionId: c.connectionId });
@@ -163,7 +166,7 @@ describe('D2/D3 — a transient failure keeps the connection', () => {
     const second = await getConnection(TENANT, c.connectionId);
     vi.setSystemTime(new Date(second!.lastRefreshFailure!.nextAttemptAt).getTime() + 1);
     respond(ok);
-    expect((await resolve('u-1214-recover'))?.secret).toMatch(/^at-new-/);
+    expect(secretOf(await resolve('u-1214-recover'))).toMatch(/^at-new-/);
     const row = await getConnection(TENANT, c.connectionId);
     expect(row?.status).toBe('active');
     expect(row?.lastRefreshFailure, 'a successful refresh ends the episode').toBeUndefined();

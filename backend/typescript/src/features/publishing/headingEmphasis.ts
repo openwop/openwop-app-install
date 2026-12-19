@@ -6,7 +6,7 @@
  * fallbacks (meta description) read the text without them.
  *
  * MIRROR: the rule is byte-equal to `EMPHASIS` in
- * `frontend/react/src/features/cms/headingEmphasis.tsx` — a run is matched only
+ * `frontend/react/src/lib/headingEmphasis.ts` — a run is matched only
  * when non-empty, without whitespace just inside, and not part of a `**double**`
  * run; `**bold**`, `* x *`, `**` and a lone `*` stay literal.
  */

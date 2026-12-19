@@ -111,6 +111,21 @@ describe('ADR 0464 — kanban card erasure (anonymize the subject\'s cards)', ()
     expect((await kanban.getBoard(theirs.id))?.ownerUserId).toBe(B_RAW);
   });
 
+  // ADR 1237 P5 (Proofline probe triage) — `entity:sysidx` markers are DERIVED from the
+  // card: a kanban marker carries the assignee id in its key. No eraser reads the
+  // markers; the card eraser's rewrite re-syncs them. This proves the derived path.
+  it('the card rewrite re-derives its index markers, so no marker keeps the subject', async () => {
+    const board = await kanban.createBoard({ tenantId: T, name: 'Board' });
+    await kanban.createCard({ boardId: board.id, columnId: 'todo', title: 'Ship', assigneeId: A_RAW, createdBy: A_RAW });
+    const naming = async (): Promise<string[]> => (await storage.kvList(`hostext:entity:sysidx:${T}:`))
+      .filter((r) => r.key.includes(A_RAW) || r.value.includes(A_RAW)).map((r) => r.key);
+    expect(await naming(), 'non-vacuity: a kanban marker names the assignee').not.toEqual([]);
+
+    await kanban.eraseSubjectKanban(T, A);
+
+    expect(await naming()).toEqual([]);
+  });
+
   it('is idempotent and no-ops on falsy input', async () => {
     const board = await kanban.createBoard({ tenantId: T, name: 'Board' });
     const c = await kanban.createCard({ boardId: board.id, columnId: 'todo', title: 'x', assigneeId: A_RAW });
@@ -463,10 +478,19 @@ describe('ADR 0464 — host fan-out wiring (eraseSubject reaches host stores)', 
     // the delivery log, ADR 1040 D7 F3 the chat tool summaries, and CHAN-F19 #12 the
     // feature-toggle beta cohorts, and ADR 1178 the DSAR request log, and ADR
     // 1169/1170 CAT-10 the operator-attribution eraser
-    // (eraseOperatorAttributionSubject): exactly 40 erasers `registerHostSubjectErasers` registers (host/hostSubjectErasers.ts).
+    // (eraseOperatorAttributionSubject), and core-shrink S10 (ADR 1241) the
+    // tool-approval ledger once it became a host store
+    // (eraseConversationToolApprovalsSubject), and core-shrink S10 the pending-action
+    // queue once it became a host store (eraseActionQueueSubject), and core-shrink
+    // Wave 2 the content kernel's attribution eraser (registerEntitiesErasure) and the
+    // pack deny store's (registerPackEnablementErasure), both moved to host when their
+    // features left core, and core-shrink Wave 4 (ADR 1241 U13) the intent-ledger
+    // store's eraser (registerIntentLedgerErasure → eraseIntentLedgerSubject), moved to
+    // host with its store when the product half left for chat-extras: exactly 45 erasers
+    // `registerHostSubjectErasers` registers (host/hostSubjectErasers.ts).
     // Adding or removing one there must update this number — a dropped eraser is
     // no longer silently tolerated.
-    expect(res.total).toBe(40);
+    expect(res.total).toBe(45);
     expect(res.failed).toBe(0);
 
     expect((await kanban.getCard(card.id))?.assigneeId).toBe(ERASED);

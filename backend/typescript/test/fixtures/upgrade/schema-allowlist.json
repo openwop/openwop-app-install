@@ -1,0 +1,5 @@
+{
+  "note": "ADR 1215 D6: known, reasoned schema differences between an upgraded fixture and a fresh install. Shrink-only.",
+  "sqlite": [],
+  "postgres": []
+}

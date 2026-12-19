@@ -12,7 +12,7 @@ import type { Dispatch, FormEvent, SetStateAction } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { OrgMember, EffectiveAccess } from '../client/accessClient.js';
 import { StateCard } from '../ui/StateCard.js';
-import { InvitesSection } from './InvitesSection.js';
+import { featureOrgMemberSections } from '../features/featureExtensions.js';
 import { UserIcon, ShieldIcon, PencilIcon, TrashIcon } from '../ui/icons/index.js';
 import { NEUTRAL_CHIP } from './orgUi.js';
 import { AddExistingPersonSection, LinkAccountControl } from './AddExistingPersonSection.js';
@@ -71,10 +71,14 @@ export function MembersPanel({
         <UserIcon size={15} /> {t('membersHeading')}
       </h3>
       {hasLockedOwner ? <p className="members-muted u-mb-2">{t('ownerRowsLockedNote')}</p> : null}
-      {/* Email invitations (ADR 0004; AUTH-3): the enterprise on-ramp. Renders
-          only when the `orgs` invitation feature is enabled + caller can manage
-          members; the direct-add form below stays for service/local accounts. */}
-      <InvitesSection orgId={orgId} canManage={can('host:members:manage')} assignableRoleIds={assignableRoleIds} roleLabel={roleLabel} />
+      {/* Feature sections (core-shrink Wave 1, ADR 1241): the `orgs` feature's email
+          invitations (ADR 0004; AUTH-3), the enterprise on-ramp, which renders only
+          when that feature is enabled + the caller can manage members. A build
+          without the feature has none; the direct-add form below stays for
+          service/local accounts. */}
+      {featureOrgMemberSections().map(({ id, component: Section }) => (
+        <Section key={id} orgId={orgId} canManage={can('host:members:manage')} assignableRoleIds={assignableRoleIds} roleLabel={roleLabel} />
+      ))}
       {/* ADR 1123 — someone who already has an account: bound at once, no email. */}
       <AddExistingPersonSection orgId={orgId} canManage={can('host:members:manage')} isSuperadmin={isSuperadmin} assignableRoleIds={assignableRoleIds} roleLabel={roleLabel} onChanged={onMembersChanged} />
       <form onSubmit={onCreateMember} className="action-bar u-wrap u-mb-3">

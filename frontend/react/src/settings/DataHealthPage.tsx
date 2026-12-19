@@ -31,9 +31,11 @@ import {
   type DataConversion,
   type DataHealthCheck,
   type DataHealthReport,
+  type DataHealthSeam,
   type DataHealthStatus,
   type StoreShapeGroup,
   type StoreShapeReport,
+  type AlertFiring, type AlertsReport,
   type RecoveryReport,
   type RecoveryTier,
 } from '../client/dataHealthClient.js';
@@ -49,8 +51,19 @@ const CHIP: Record<DataHealthStatus, string> = {
   info: 'chip',
 };
 
+/** ADR 1235 E1 — why a conversion does not apply, per job (the backend's reason is English-only). */
+const NOT_APPLICABLE_HELP: Readonly<Record<string, string>> = {
+  'kv-json-copy': 'dhJobNaHelpKvJsonCopy',
+  'media-bytes-to-object-storage': 'dhJobNaHelpMediaBytes',
+};
+
+/** ADR 1235 E1 — done, or does not apply to this install: nothing left to do. */
+const settled = (j: DataConversion): boolean => j.status === 'done' || j.status === 'not-applicable';
+
 function jobChip(j: DataConversion): string {
+  if (j.stalledHere) return 'chip chip--warning'; // an operator can act (ADR 1235 E1)
   if (j.status === 'done') return 'chip chip--success';
+  if (j.status === 'not-applicable') return 'chip chip--muted';
   if (j.lastError) return 'chip chip--warning';
   return j.status === 'running' ? 'chip chip--accent' : 'chip chip--muted';
 }
@@ -106,6 +119,13 @@ function orphanCaveats(p: Record<string, unknown>, t: T): string[] {
   return out;
 }
 
+/** ADR 1222 D3/D4 — how the run-child cascade is enforced on this install. */
+function runChildEnforcement(p: Record<string, unknown>, t: T): string {
+  return p.enforcement === 'keys'
+    ? t('dhRunChildrenEnforcedKeys', { count: Number(p.keyedTables) })
+    : t('dhRunChildrenEnforcedApp');
+}
+
 /** ADR 1188 review HIGH-1: how many delete compares actually finished. Absent
  *  from a report written before the counters existed. */
 function deleteEngineExtras(p: Record<string, unknown>, t: T): string {
@@ -113,7 +133,108 @@ function deleteEngineExtras(p: Record<string, unknown>, t: T): string {
   // ADR 1188 grade fix — why a compare stayed incomplete, only when one did.
   const unverified = Number(p.unverified ?? 0);
   return ` ${t('dhDeleteEngineCompleteness', { complete: n(p.complete), incomplete: n(p.incomplete) })}`
-    + `${unverified > 0 ? ` ${t('dhDeleteEngineUnverifiedRefs', { count: unverified })}` : ''}`;
+    + `${unverified > 0 ? ` ${t('dhDeleteEngineUnverifiedRefs', { count: unverified })}` : ''}`
+    + deleteEngineReadiness(p, t);
+}
+
+/** ADR 1188 P2 / REF-2b (2026-12-03): how many delete paths meet the evidence
+ *  bar to move to the catalog engine, and what the others wait for. Absent from
+ *  a report written before the bar existed. */
+function deleteEngineReadiness(p: Record<string, unknown>, t: T): string {
+  if (typeof p.seams !== 'number' || typeof p.ready !== 'number') return '';
+  // Review (2026-12-03): three census sentences, not one. A path no scan can
+  // clear (`blocked`) or one an operator must act on (`needsAction`) is never
+  // said to be waiting for the scan.
+  const blocked = Number(p.blocked ?? 0);
+  const action = Number(p.needsAction ?? 0);
+  const scan = Number(p.waitingOnScan ?? 0);
+  const compare = Number(p.waitingOnCompare ?? 0);
+  const coverage = Number(p.waitingOnCoverage ?? 0);
+  const decision = Number(p.needsDecision ?? 0);
+  const vacuous = Number(p.vacuous ?? 0);
+  return ` ${t('dhDeleteEngineReady', { ready: n(p.ready), total: n(p.seams) })}`
+    + `${vacuous > 0 ? ` ${t('dhDeleteEngineVacuous', { count: vacuous })}` : ''}`
+    + `${p.compareEnabled === false ? ` ${t('dhDeleteEngineCompareOff')}` : ''}`
+    + `${blocked > 0 ? ` ${t('dhDeleteEngineBlocked', { count: blocked })}` : ''}`
+    + `${action > 0 ? ` ${t('dhDeleteEngineNeedsAction', { count: action })}` : ''}`
+    + `${scan > 0 ? ` ${t('dhDeleteEngineWaitScan', { count: scan, hours: n(p.censusMaxAgeHours) })}` : ''}`
+    + `${compare > 0 ? ` ${t('dhDeleteEngineWaitCompare', { count: compare })}` : ''}`
+    + `${coverage > 0 ? ` ${t('dhDeleteEngineWaitCoverage', { count: coverage })}` : ''}`
+    + `${decision > 0 ? ` ${t('dhDeleteEngineNeedsDecision', { count: decision })}` : ''}`;
+}
+
+// A delete path's state. Same tones as the checks above (DESIGN.md §5.3):
+// success = ready, warning = an operator can act, muted = nothing to do here
+// until the code changes, plain = waiting or ready on CI evidence only (ADR 1235
+// A1: an info state; accent means "running" on this page). Every chip carries
+// its label.
+function seamChip(state: string): string {
+  return state === 'ready' ? 'chip chip--success' : state === 'needs-action' ? 'chip chip--warning' : state === 'blocked' ? 'chip chip--muted' : 'chip';
+}
+
+function seamStateLabel(state: string, t: T): string {
+  return state === 'ready' ? t('dhSeamReady') : state === 'ready-vacuous' ? t('dhSeamReadyVacuous') : state === 'needs-action' ? t('dhSeamNeedsAction') : state === 'blocked' ? t('dhSeamBlocked') : t('dhSeamWaiting');
+}
+
+/** Why a delete path is not ready. Literal keys so the i18n gate checks them;
+ *  a code this page predates is shown as is. */
+function seamReason(code: string, hours: string, t: T): string {
+  switch (code) {
+    case 'census-missing': return t('dhSeamReasonCensusMissing');
+    case 'census-not-read': return t('dhSeamReasonCensusNotRead');
+    case 'census-stale': return t('dhSeamReasonCensusStale', { hours });
+    case 'census-unverified': return t('dhSeamReasonCensusUnverified');
+    case 'census-orphans': return t('dhSeamReasonCensusOrphans');
+    case 'census-sampled': return t('dhSeamReasonCensusSampled');
+    case 'census-unchecked': return t('dhSeamReasonCensusUnchecked');
+    case 'census-blind': return t('dhSeamReasonCensusBlind');
+    case 'census-polymorphic': return t('dhSeamReasonCensusPolymorphic');
+    case 'edge-uncovered': return t('dhSeamReasonEdgeUncovered');
+    case 'behaviour-change': return t('dhSeamReasonBehaviourChange');
+    case 'live-diff': return t('dhSeamReasonLiveDiff');
+    case 'live-incomplete': return t('dhSeamReasonLiveIncomplete');
+    case 'live-unobserved': return t('dhSeamReasonLiveUnobserved');
+    default: return code;
+  }
+}
+
+/** At most this many reference names per reason; the rest are counted. */
+const SEAM_REFS_SHOWN = 3;
+
+/** The references a reason is about (`source.field`, names from the code). */
+function seamReferences(references: readonly string[], t: T): string {
+  if (references.length === 0) return '';
+  const shown = formatList(references.slice(0, SEAM_REFS_SHOWN), { type: 'unit' });
+  const more = references.length - SEAM_REFS_SHOWN;
+  return ` ${t('dhSeamRefs', { references: more > 0 ? t('dhSeamRefsMore', { count: more, list: shown }) : shown })}`;
+}
+
+/**
+ * ADR 1188 P2 / REF-2b — every bespoke delete path and where it stands against
+ * the evidence bar, as the backend sent it (`check.seams`). The collection is a
+ * code name; the state is a chip with its label; each reason is localized.
+ */
+function SeamList({ seams, hours, t }: { seams: readonly DataHealthSeam[]; hours: string; t: T }): JSX.Element {
+  return (
+    <>
+      <p id="dh-seams" className="u-text-sm muted u-mt-2">{t('dhSeamsHeading')}</p>
+      <ul role="list" aria-labelledby="dh-seams" className="u-list-plain u-m-0 u-p-0 u-grid u-gap-1">
+        {seams.map((s) => (
+          <li key={s.collection} className="u-text-sm">
+            <code>{s.collection}</code>{' '}
+            {/* A moved path that regressed shows that, not a plain state chip that under-sells it. */}
+            {s.regressed
+              ? <span className="chip chip--warning">{t('dhSeamRegressed')}</span>
+              : <span className={seamChip(s.state)}>{seamStateLabel(s.state, t)}</span>}
+            {s.state === 'ready-vacuous' ? <span>{' '}{t('dhSeamReadyVacuousWhy')}</span> : null}
+            {s.state === 'ready' || s.state === 'ready-vacuous' ? null : s.reasons.map((r) => (
+              <span key={r.code}>{' '}{seamReason(r.code, hours, t)}{seamReferences(r.references, t)}</span>
+            ))}
+          </li>
+        ))}
+      </ul>
+    </>
+  );
 }
 
 /** ADR 1189 review: the most frequent untenanted call sites (names from the
@@ -169,6 +290,54 @@ function rlsShadowDetail(p: Record<string, unknown>, t: T): string {
     if (nullRow > 0) parts.push(t('dhRlsShadowDbNullRow', { count: nullRow }));
   }
   parts.push(t('dhRlsShadowOnlyCounts'));
+  return parts.join(' ');
+}
+
+/** ADR 1185 correction 2026-12-03: one blocker code from the backend, in words. */
+function rlsEnforceBlocker(code: string, t: T): string {
+  switch (code) {
+    case 'not-eligible': return t('dhRlsEnforceBlockerNotEligible');
+    case 'unclassified-methods': return t('dhRlsEnforceBlockerUnclassified');
+    case 'replay-uncovered': return t('dhRlsEnforceBlockerReplay');
+    case 'tenant-context-off': return t('dhRlsEnforceBlockerTenantContext');
+    case 'login-bypasses-rls': return t('dhRlsEnforceBlockerLogin');
+    case 'census-missing': return t('dhRlsEnforceBlockerCensusMissing');
+    case 'census-stale': return t('dhRlsEnforceBlockerCensusStale');
+    case 'census-short': return t('dhRlsEnforceBlockerCensusShort');
+    case 'census-no-traffic': return t('dhRlsEnforceBlockerNoTraffic');
+    case 'census-coverage': return t('dhRlsEnforceBlockerCoverage');
+    case 'census-escaped': return t('dhRlsEnforceBlockerEscaped');
+    case 'marker-ambient': return t('dhRlsEnforceBlockerMarker');
+    case 'other-login-has-access': return t('dhRlsEnforceBlockerOtherLogin');
+    case 'other-policies': return t('dhRlsEnforceBlockerOtherPolicies');
+    case 'probe-unreadable': return t('dhRlsEnforceBlockerProbeUnreadable');
+    case 'no-gate':
+    case 'gate-unreadable': return t('dhRlsEnforceBlockerNoGate');
+    default: return code;
+  }
+}
+
+/** B6UX-3: a table's blockers in words, joined by the locale's list format (as the delete-path list is). */
+function rlsEnforceReasons(blockers: string, t: T): string {
+  return formatList(blockers.split('+').filter((b) => b.length > 0).map((b) => rlsEnforceBlocker(b, t)), { type: 'unit' });
+}
+
+/** ADR 1185 correction 2026-12-03: the enforce entry bar, per table. `tables`
+ *  arrives as `<table>=<state>[:<blocker>+<blocker>]` joined by `;`. */
+function rlsEnforceDetail(p: Record<string, unknown>, t: T, lead: string): string {
+  const parts: string[] = [lead];
+  parts.push(t('dhRlsEnforceSummary', { count: Number(p.total ?? 0), enforced: Number(p.enforced ?? 0), ready: Number(p.ready ?? 0), blocked: Number(p.blocked ?? 0) }));
+  for (const item of String(p.tables ?? '').split(';').filter((x) => x.length > 0)) {
+    const [table = '', rest = ''] = item.split('=');
+    const [state = '', blockers = ''] = rest.split(':');
+    if (state === 'enforced') parts.push(t('dhRlsEnforceTableEnforced', { table }));
+    else if (state === 'ready') parts.push(t('dhRlsEnforceTableReady', { table }));
+    else if (state === 'rehearsing') parts.push(t('dhRlsEnforceTableRehearsing', { table, reasons: rlsEnforceReasons(blockers, t) }));
+    else parts.push(t('dhRlsEnforceTableBlocked', { table, reasons: rlsEnforceReasons(blockers, t) }));
+  }
+  if (p.progress) parts.push(t('dhRlsEnforceProgress', { progress: String(p.progress) }));
+  if (p.denials) parts.push(t('dhRlsEnforceDenials', { denials: String(p.denials) }));
+  parts.push(t('dhRlsEnforceBar', { hours: formatNumber(Number(p.minHours ?? 0)), pct: formatNumber(Number(p.minCoveragePct ?? 0)) }));
   return parts.join(' ');
 }
 
@@ -257,6 +426,66 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
         budget: minutes(Number(p.drillBudgetMinutes), t),
       }),
     };
+    // ADR 1218 D4 — an operator's report of a backup or a drill. Never `ok`.
+    case 'backups/reported-fresh': return {
+      label: t('dhBackups'),
+      detail: `${t('dhBackupsReportedFresh', { when: formatDateTime(String(p.newestBackupAt)), age: hoursText(p.ageHours, t), max: hoursText(p.maxAgeHours, t) })} ${t('dhBackupsReportNote')}`,
+    };
+    // ADR 1242 D4 — two age facts, two codes.
+    case 'backups/report-stale': return {
+      label: t('dhBackups'),
+      detail: t('dhBackupsStaleReport', { age: hoursText(p.reportAgeHours, t), when: formatDateTime(String(p.newestBackupAt)), max: hoursText(p.maxAgeHours, t) }),
+      action: t('dhBackupsStaleReportAction', { command: `scripts/backup-age.sh --pack ${String(p.source)} --report-to` }),
+    };
+    case 'backups/backup-stale': return {
+      label: t('dhBackups'),
+      detail: t('dhBackupsStaleBackup', { when: formatDateTime(String(p.newestBackupAt)), age: hoursText(p.ageHours, t), max: hoursText(p.maxAgeHours, t) }),
+      action: t('dhBackupsStaleBackupAction'),
+    };
+    // ADR 1242 D4 — the restore drill is its own check, so a failed drill never hides a stale backup.
+    case 'restore-drill/none-reported': return {
+      label: t('dhRestoreDrill'),
+      detail: t('dhRestoreDrillNone'),
+      action: t('dhBackupsDrillOverdueAction', { command: drillCommand(p) }),
+    };
+    // ADR 1242 D7 — never ok: the app cannot see a platform policy or a delivered alert.
+    case 'alerting/off': return { label: t('dhAlerting'), detail: t('dhAlertingOff') };
+    case 'alerting/unobservable': return { label: t('dhAlerting'), detail: t('dhAlertingUnobservable'), action: t('dhAlertingUnobservableAction') };
+    case 'alerting/declared': return {
+      label: t('dhAlerting'),
+      detail: p.lastPassAt === undefined
+        ? t('dhAlertingDeclaredNoPass', { delivery: String(p.delivery) })
+        : t('dhAlertingDeclared', { delivery: String(p.delivery), when: formatDateTime(String(p.lastPassAt)) }),
+    };
+    // P5 — an operator's report of receiving both test alerts, never the app's observation.
+    case 'alerting/tested': return {
+      label: t('dhAlerting'),
+      detail: t('dhAlertingTested', { count: Number(p.days), page: Number(p.pageSeconds), ticket: Number(p.ticketSeconds) }),
+    };
+    case 'alerting/test-stale': return {
+      label: t('dhAlerting'),
+      detail: t('dhAlertingTestStale', { count: Number(p.days) }),
+      action: t('dhAlertingTestStaleAction'),
+    };
+    case 'alerting/evaluator-stalled': return {
+      label: t('dhAlerting'),
+      detail: t('dhAlertingStalled', { count: Number(p.minutes), interval: Number(p.intervalMinutes) }),
+      action: t('dhAlertingStalledAction'),
+    };
+    case 'restore-drill/fresh': return {
+      label: t('dhRestoreDrill'),
+      detail: `${t('dhRestoreDrillFresh', { when: formatDateTime(String(p.drillAt)), count: Number(p.days) })} ${t('dhRestoreDrillReportNote')}`,
+    };
+    case 'restore-drill/drill-overdue': return {
+      label: t('dhRestoreDrill'),
+      detail: t('dhBackupsDrillOverdue', { when: formatDateTime(String(p.drillAt)), count: Number(p.days) }),
+      action: t('dhBackupsDrillOverdueAction', { command: drillCommand(p) }),
+    };
+    case 'restore-drill/drill-failed': return {
+      label: t('dhRestoreDrill'),
+      detail: t('dhBackupsDrillFailed', { when: formatDateTime(String(p.drillAt)) }),
+      action: t('dhBackupsDrillFailedAction', { command: drillCommand(p) }),
+    };
     case 'recovery-tier/declared': return {
       label: t('dhRecoveryTier'),
       detail: `${t('dhRecoveryDeclared', { tier: tierNameInline(String(p.tier), t) })} ${t('dhRecoveryUnobservable')}`,
@@ -279,8 +508,15 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
     case 'run-retention/forever': return { label: t('dhRunRetention'), detail: t('dhRunRetentionForever'), action: t('dhRunRetentionForeverAction') };
     case 'conversions/paused': return { label: t('dhConversions'), detail: t('dhConversionsPaused'), action: t('dhConversionsPausedAction') };
     case 'conversions/failing': return { label: t('dhConversions'), detail: t('dhConversionsFailing', { count: Number(p.count), ids: p.ids }), action: t('dhConversionsFailingAction') };
+    case 'conversions/stalled': return { label: t('dhConversions'), detail: t('dhConversionsStalled', { count: Number(p.count), ids: p.ids }), action: t('dhConversionsStalledAction') };
     case 'conversions/running': return { label: t('dhConversions'), detail: t('dhConversionsRunning', { open: n(p.open), total: n(p.total) }), action: t('dhConversionsRunningAction') };
-    case 'conversions/done': return { label: t('dhConversions'), detail: t('dhConversionsDone', { count: Number(p.total) }) };
+    case 'conversions/done': return {
+      label: t('dhConversions'),
+      // Grade-ux: with some not applicable, the first sentence says "that apply here".
+      detail: Number(p.notApplicable ?? 0) > 0
+        ? `${Number(p.total) > 0 ? `${t('dhConversionsDoneApplicable', { count: Number(p.total) })} ` : ''}${t('dhConversionsNa', { count: Number(p.notApplicable) })}`
+        : t('dhConversionsDone', { count: Number(p.total) }),
+    };
     case 'conversions/none': return { label: t('dhConversions'), detail: t('dhConversionsNone') };
     case 'media-bytes/all-external': return { label: t('dhMedia'), detail: t('dhMediaAllExternal', { count: Number(p.external) }) };
     case 'media-bytes/none-stored': return { label: t('dhMedia'), detail: t('dhMediaNoneStored') };
@@ -290,6 +526,20 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
     case 'media-bytes/target-inline': return { label: t('dhMedia'), detail: t('dhMediaTargetInline'), action: t('dhMediaTargetInlineAction') };
     case 'tenant-keys/complete': return { label: t('dhTenantKeys'), detail: t('dhTenantKeysComplete') };
     case 'tenant-keys/filling': return { label: t('dhTenantKeys'), detail: t('dhTenantKeysFilling', { count: Number(p.total) }) };
+    // grade KEY-2 — stored secrets sealed under a key this server no longer has.
+    case 'secret-keys/complete': return { label: t('dhSecretKeys'), detail: Number(p.rows) === 0 ? t('dhSecretKeysNone') : t('dhSecretKeysComplete', { count: Number(p.rows) }) };
+    // KEY-W4-1 — no stored secrets is its own code; an older backend sent complete with 0 rows.
+    case 'secret-keys/none': return { label: t('dhSecretKeys'), detail: t('dhSecretKeysNone') };
+    case 'secret-keys/missing-key': {
+      const missing = t('dhSecretKeysMissing', { count: Number(p.rows), ids: String(p.ids) });
+      const unreadable = Number(p.unreadable ?? 0);
+      // B6UX-4 — damaged rows ride along with the missing key, so their action does too.
+      return unreadable > 0
+        ? { label: t('dhSecretKeys'), detail: `${missing} ${t('dhSecretKeysUnreadable', { count: unreadable })}`, action: `${t('dhSecretKeysMissingAction')} ${t('dhSecretKeysUnreadableAction')}` }
+        : { label: t('dhSecretKeys'), detail: missing, action: t('dhSecretKeysMissingAction') };
+    }
+    case 'secret-keys/unreadable': return { label: t('dhSecretKeys'), detail: t('dhSecretKeysUnreadable', { count: Number(p.rows) }), action: t('dhSecretKeysUnreadableAction') };
+    case 'secret-keys/failed': return { label: t('dhSecretKeys'), detail: t('dhSecretKeysFailed'), action: t('dhSecretKeysFailedAction') };
     // ADR 1181 — the nightly reference (orphan) scan. Report only: nothing is deleted.
     case 'orphans/not-run': return { label: t('dhOrphans'), detail: t('dhOrphansNotRun') };
     case 'orphans/clean': return {
@@ -324,6 +574,22 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
       detail: [t('dhOrphansNoneMissing', { at: formatDateTime(String(p.at)) }), ...orphanCaveats(p, t)].join(' '),
       action: t('dhOrphansCrossTenantAction'),
     };
+    // ADR 1222 D2–D4 — the nightly run-child gauge, and how the cascade is enforced.
+    case 'run-child-integrity/not-run': return { label: t('dhRunChildren'), detail: [t('dhRunChildrenNotRun'), runChildEnforcement(p, t)].join(' ') };
+    case 'run-child-integrity/scanning': return {
+      label: t('dhRunChildren'),
+      detail: [t('dhRunChildrenScanning', { at: formatDateTime(String(p.at)), complete: n(p.completeTables), total: n(p.tables) }), runChildEnforcement(p, t)].join(' '),
+    };
+    case 'run-child-integrity/orphans': return {
+      label: t('dhRunChildren'),
+      detail: [
+        t('dhRunChildrenOrphans', { count: Number(p.orphanRuns), at: formatDateTime(String(p.at)) }),
+        t('dhRunChildrenOrphanTables', { count: Number(p.orphanTables) }),
+        runChildEnforcement(p, t),
+      ].join(' '),
+      action: t('dhRunChildrenOrphansAction'),
+    };
+    case 'run-child-integrity/clean': return { label: t('dhRunChildren'), detail: [t('dhRunChildrenClean', { at: formatDateTime(String(p.at)) }), runChildEnforcement(p, t)].join(' ') };
     // ADR 1192 — the analytics tier (exporter + embedded engine).
     case 'analytics-export/off': return { label: t('dhAnalytics'), detail: t('dhAnalyticsOff', { count: Number(p.pending) }), action: t('dhAnalyticsOffAction') };
     case 'analytics-export/outbox-off': return { label: t('dhAnalytics'), detail: t('dhAnalyticsOutboxOff'), action: t('dhAnalyticsOutboxOffAction') };
@@ -338,13 +604,44 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
         : t('dhAnalyticsCurrentNone', { count: Number(p.pending) })}${analyticsError(p, t)}`,
     };
     case 'analytics-export/unreadable': return { label: t('dhAnalytics'), detail: t('dhAnalyticsUnreadable'), action: t('dhAnalyticsUnreadableAction') };
+    // ADR 1221 D8 — rows and bytes per namespace against the class budgets
+    // (provisional, so over-budget is info). Namespace names come from the code.
+    case 'storage-growth/within-budget': return {
+      label: t('dhStorageGrowth'),
+      detail: t('dhStorageGrowthWithin', { count: Number(p.namespaces), day: String(p.day ?? ''), rows: n(p.rows), bytes: formatBytes(Number(p.bytes ?? 0)) }),
+    };
+    case 'storage-growth/over-budget': return {
+      label: t('dhStorageGrowth'),
+      detail: t('dhStorageGrowthOver', { count: Number(p.over), day: String(p.day ?? ''), names: formatList((c.overBudget ?? []).map((o) => o.namespace), { type: 'unit' }) }),
+      action: t('dhStorageGrowthOverAction'),
+    };
+    case 'storage-growth/unmeasured':
+      switch (p.reason) {
+        case 'not-run': return { label: t('dhStorageGrowth'), detail: t('dhStorageGrowthNotRun') };
+        case 'unsupported': return { label: t('dhStorageGrowth'), detail: t('dhStorageGrowthUnsupported') };
+        case 'stale': return { label: t('dhStorageGrowth'), detail: t('dhStorageGrowthStale', { count: Number(p.days), day: String(p.day ?? '') }), action: t('dhStorageGrowthStaleAction') };
+        case 'unreadable': return { label: t('dhStorageGrowth'), detail: t('dhStorageGrowthUnreadable'), action: t('dhStorageGrowthUnreadableAction') };
+        default: return { label: t('dhStorageGrowth'), detail: t('dhStorageGrowthFailed', { day: String(p.day ?? '') }), action: t('dhStorageGrowthFailedAction') };
+      }
+    case 'storage-growth/off': return { label: t('dhStorageGrowth'), detail: t('dhStorageGrowthOff'), action: t('dhStorageGrowthOffAction') };
     // ADR 1188 — the catalog delete engine in compare mode. Info only: nothing is deleted.
-    case 'delete-engine/not-run': return { label: t('dhDeleteEngine'), detail: t('dhDeleteEngineNotRun') };
+    case 'delete-engine/not-run': return { label: t('dhDeleteEngine'), detail: `${t('dhDeleteEngineNotRun')}${deleteEngineReadiness(p, t)}` };
     case 'delete-engine/clean': return { label: t('dhDeleteEngine'), detail: `${t('dhDeleteEngineClean', { count: Number(p.compares), since: formatDateTime(String(p.since)) })}${deleteEngineExtras(p, t)}` };
     case 'delete-engine/diff': return {
       label: t('dhDeleteEngine'),
       detail: `${t('dhDeleteEngineDiff', { count: Number(p.withDiff), compares: n(p.compares), references: n(p.references), days: n(p.days), since: formatDateTime(String(p.since)) })}${deleteEngineExtras(p, t)}`,
       action: t('dhDeleteEngineDiffAction'),
+    };
+    // ADR 1235 A3 — a path already moved to the engine no longer meets the bar.
+    // A diff the override replaced is still said.
+    case 'delete-engine/owned-regressed': return {
+      label: t('dhDeleteEngine'),
+      detail: `${t('dhDeleteEngineOwnedRegressed', { count: Number(p.regressed) })}`
+        + `${Number(p.withDiff ?? 0) > 0 ? ` ${t('dhDeleteEngineDiff', { count: Number(p.withDiff), compares: n(p.compares), references: n(p.references), days: n(p.days), since: formatDateTime(String(p.since)) })}` : ''}`
+        // With no compare counters (not-run, unverified) the extras are empty:
+        // keep the readiness summary either way.
+        + (deleteEngineExtras(p, t) || deleteEngineReadiness(p, t)),
+      action: t('dhDeleteEngineOwnedRegressedAction'),
     };
     // TDW-3 — compares that found nothing but were never fully checked: not `clean`.
     case 'delete-engine/unverified': return { label: t('dhDeleteEngine'), detail: `${t('dhDeleteEngineUnverified', { count: Number(p.compares), since: formatDateTime(String(p.since)) })}${deleteEngineExtras(p, t)}` };
@@ -430,6 +727,31 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
     case 'rls-shadow/not-observable': return { label: t('dhRlsShadow'), detail: rlsShadowDetail(p, t), action: t('dhRlsShadowNotObservableAction') };
     case 'rls-shadow/pending': return { label: t('dhRlsShadow'), detail: rlsShadowDetail(p, t), action: t('dhRlsShadowPendingAction') };
     case 'rls-shadow/failed': return { label: t('dhRlsShadow'), detail: rlsShadowDetail(p, t), action: t('dhRlsShadowFailedAction') };
+    // ADR 1185 correction 2026-12-03 — the enforce entry bar. Table names, env
+    // names and storage method names come from the code and stay as they are.
+    case 'rls-enforce/not-applicable': return { label: t('dhRlsEnforce'), detail: p.backend === 'postgres' ? t('dhRlsEnforceNoRls') : t('dhRlsEnforceNotApplicable') };
+    // A census that cannot be read never hides what the database already enforces.
+    case 'rls-enforce/unreadable': return {
+      label: t('dhRlsEnforce'),
+      detail: p.dbEnforced ? `${t('dhRlsEnforceUnreadable')} ${t('dhRlsEnforceUnreadableEnforced', { tables: formatList(String(p.dbEnforced).split(','), { type: 'unit' }) })}` : t('dhRlsEnforceUnreadable'),
+      action: t('dhRlsEnforceUnreadableAction'),
+    };
+    case 'rls-enforce/off': return {
+      label: t('dhRlsEnforce'),
+      detail: `${t('dhRlsEnforceOff', { mode: String(p.mode ?? 'off') })} ${t('dhRlsEnforceBar', { hours: formatNumber(Number(p.minHours ?? 0)), pct: formatNumber(Number(p.minCoveragePct ?? 0)) })}`,
+      action: t('dhRlsEnforceOffAction'),
+    };
+    case 'rls-enforce/rehearsing': return { label: t('dhRlsEnforce'), detail: rlsEnforceDetail(p, t, t('dhRlsEnforceRehearsing')) };
+    case 'rls-enforce/ready': return { label: t('dhRlsEnforce'), detail: rlsEnforceDetail(p, t, t('dhRlsEnforceReady')), action: p.asked === 'enforce' ? t('dhRlsEnforceReadyEscapeAction') : t('dhRlsEnforceReadyAction') };
+    case 'rls-enforce/blocked': return { label: t('dhRlsEnforce'), detail: rlsEnforceDetail(p, t, t('dhRlsEnforceBlockedLead')), action: t('dhRlsEnforceBlockedAction') };
+    case 'rls-enforce/enforcing': return { label: t('dhRlsEnforce'), detail: rlsEnforceDetail(p, t, t('dhRlsEnforceEnforcing')) };
+    // ADR 1185 correction 2026-12-03, review: the database's own state disagrees with this instance, or enforcement is void.
+    case 'rls-enforce/mixed': return { label: t('dhRlsEnforce'), detail: rlsEnforceDetail(p, t, t('dhRlsEnforceMixed', { tables: String(p.dbEnforced ?? ''), mode: String(p.mode ?? 'off') })), action: t('dhRlsEnforceMixedAction') };
+    case 'rls-enforce/marker-ambient': return { label: t('dhRlsEnforce'), detail: rlsEnforceDetail(p, t, t('dhRlsEnforceMarkerAmbient')), action: t('dhRlsEnforceMarkerAmbientAction') };
+    case 'rls-enforce/other-login-has-access': return { label: t('dhRlsEnforce'), detail: rlsEnforceDetail(p, t, t('dhRlsEnforceOtherLogin', { roles: String(p.otherLogins ?? '') })), action: t('dhRlsEnforceOtherLoginAction') };
+    // RLS-2: another permissive policy cancels enforcement. RLS-3: a probe that could not be read is unknown, not none.
+    case 'rls-enforce/other-policies': return { label: t('dhRlsEnforce'), detail: rlsEnforceDetail(p, t, t('dhRlsEnforceOtherPolicies', { tables: String(p.otherPolicies ?? '') })), action: t('dhRlsEnforceOtherPoliciesAction') };
+    case 'rls-enforce/probe-unreadable': return { label: t('dhRlsEnforce'), detail: rlsEnforceDetail(p, t, t('dhRlsEnforceProbeUnreadable')), action: t('dhRlsEnforceProbeUnreadableAction') };
     // ADR 1191 — tenant teardown compared against the catalog walk. Info only.
     case 'teardown-walk/not-run': return { label: t('dhTeardown'), detail: t('dhTeardownNotRun') };
     case 'teardown-walk/clean': return { label: t('dhTeardown'), detail: `${t('dhTeardownClean', { count: Number(p.compares), since: formatDateTime(String(p.since)) })}${teardownExtras(p, t)}` };
@@ -509,6 +831,16 @@ function tierNameInline(tier: RecoveryTier | string, t: T): string {
 }
 
 /** A duration in whole hours when it is one, else minutes. Plural-aware. */
+/** ADR 1218 D4 — a whole number of hours, pluralized. */
+function hoursText(h: unknown, t: T): string {
+  return t('dhDurationHours', { count: Number(h) });
+}
+
+/** ADR 1218 D4 — the drill command for the install's tier. Code, never translated. */
+function drillCommand(p: Record<string, unknown>): string {
+  return `scripts/restore-drill.sh --tier ${String(p.tier)}${p.pitr === 'on' || p.pitr === 'off' ? ` --pitr ${p.pitr}` : ''}`;
+}
+
 function minutes(min: number, t: T): string {
   return min >= 60 && min % 60 === 0 ? t('dhDurationHours', { count: min / 60 }) : t('dhDurationMinutes', { count: min });
 }
@@ -522,6 +854,55 @@ function limitText(code: string, t: T): string | null {
     case 'no-targets': return t('dhLimitNoTargets');
     default: return null;
   }
+}
+
+function AlertList({ firing, t }: { firing: AlertFiring[]; t: T }): JSX.Element {
+  return (
+    <ul className="u-text-sm u-mt-2">
+      {firing.map((f) => (
+        <li key={f.signal}>
+          <span className="chip">{f.alertSeverity === 'page' ? t('dhAlertsPage') : t('dhAlertsTicket')}</span>{' '}
+          <code>{f.signal}</code>
+          {f.since ? <>{' '}{t('dhAlertsSince', { when: formatDateTime(f.since) })}</> : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * ADR 1242 D2 — the alerts the last pass left firing, read from its stored
+ * state, never recomputed here, then the serving instance's own (P1c). Hidden
+ * until either has evaluated.
+ */
+function AlertsSection({ alerts, t }: { alerts: AlertsReport | undefined; t: T }): JSX.Element | null {
+  const inst = alerts?.instance;
+  if (!alerts || (alerts.lastPassAt === null && (inst === undefined || inst.evaluatedAt === null))) return null;
+  return (
+    <section className="surface-card u-mt-3" aria-labelledby="dh-alerts">
+      <h2 id="dh-alerts">{t('dhAlertsHeading')}</h2>
+      {alerts.lastPassAt !== null ? (
+        <>
+          <p className="u-text-sm">{t('dhAlertsLastPass', { when: formatDateTime(alerts.lastPassAt), interval: alerts.intervalMinutes })}</p>
+          {alerts.firing.length === 0
+            ? <p className="u-text-sm u-mt-2">{t('dhAlertsNoneFiring')}</p>
+            : <AlertList firing={alerts.firing} t={t} />}
+        </>
+      ) : null}
+      {inst !== undefined ? (
+        inst.evaluatedAt === null
+          ? <p className="u-text-sm u-mt-2 muted">{t('dhAlertsInstanceNotYet')}</p>
+          : (
+            <>
+              <p className="u-text-sm u-mt-2">{t('dhAlertsInstance', { when: formatDateTime(inst.evaluatedAt) })}</p>
+              {inst.firing.length === 0
+                ? <p className="u-text-sm u-mt-2">{t('dhAlertsNoneFiring')}</p>
+                : <AlertList firing={inst.firing} t={t} />}
+            </>
+          )
+      ) : null}
+    </section>
+  );
 }
 
 /**
@@ -702,6 +1083,8 @@ function StoreShapeSection({ shape, loading, t }: { shape: StoreShapeReport | un
 }
 
 function conversionStatus(j: DataConversion, t: T): string {
+  if (j.stalledHere) return t('dhJobStalled');
+  if (j.status === 'not-applicable') return t('dhJobNotApplicable');
   return j.status === 'done' ? t('dhJobDone') : j.status === 'running' ? t('dhJobRunning') : t('dhJobPending');
 }
 
@@ -860,6 +1243,9 @@ export function DataHealthPage(): JSX.Element {
                     <strong>{d.label}</strong>
                     <p className="u-text-sm">{d.detail}</p>
                     {d.action ? <p className="u-text-sm muted">{d.action}</p> : null}
+                    {c.id === 'delete-engine' && c.seams && c.seams.length > 0
+                      ? <SeamList seams={c.seams} hours={n(c.params?.censusMaxAgeHours)} t={tt} />
+                      : null}
                   </li>
                 );
               })}
@@ -890,9 +1276,13 @@ export function DataHealthPage(): JSX.Element {
                     <span className={jobChip(j)}>{conversionStatus(j, tt)}</span>{' '}
                     <strong>{conversionName(j, tt)}</strong>
                     <p className="u-text-sm">
-                      {j.remaining === null
-                        ? t('dhJobProgress', { count: j.processed })
-                        : t('dhJobProgressRemaining', { count: j.processed, remaining: formatNumber(j.remaining) })}
+                      {j.stalledHere
+                        ? t('dhJobStalledHelp')
+                        : j.status === 'not-applicable'
+                        ? t(NOT_APPLICABLE_HELP[j.id] ?? 'dhJobNotApplicableHelp')
+                        : j.remaining === null
+                          ? t('dhJobProgress', { count: j.processed })
+                          : t('dhJobProgressRemaining', { count: j.processed, remaining: formatNumber(j.remaining) })}
                     </p>
                     {conversionDetails(j, tt).map((line) => <p key={line} className="u-text-sm">{line}</p>)}
                     {j.lastError ? <p className="u-text-sm muted">{t('dhJobLastError', { error: j.lastError })}</p> : null}
@@ -903,16 +1293,19 @@ export function DataHealthPage(): JSX.Element {
             <div className="action-bar u-mt-3">
               {report.conversions.paused ? (
                 <Button variant="accent-solid" className={busy ? 'is-disabled' : undefined} aria-disabled={busy} aria-busy={busy} aria-describedby="dh-pause-help" onClick={() => void onTogglePause(false)}>{t('dhResume')}</Button>
-              ) : report.conversions.jobs.every((j) => j.status === 'done') ? null : (
+              ) : report.conversions.jobs.every(settled) ? null : (
                 <Button variant="secondary" className={busy ? 'is-disabled' : undefined} aria-disabled={busy} aria-busy={busy} aria-describedby="dh-pause-help" onClick={() => void onTogglePause(true)}>{t('dhPause')}</Button>
               )}
               <span id="dh-pause-help" className="u-text-sm muted">
-                {!report.conversions.paused && report.conversions.jobs.every((j) => j.status === 'done') ? t('dhNothingToPause') : t('dhPauseHelp')}
+                {!report.conversions.paused && report.conversions.jobs.every(settled)
+                  ? t(report.conversions.jobs.some((j) => j.status === 'not-applicable') ? 'dhNothingToPauseNa' : 'dhNothingToPause')
+                  : t('dhPauseHelp')}
               </span>
             </div>
           </section>
 
           <RecoverySection recovery={report.recovery} t={tt} />
+          <AlertsSection alerts={report.alerts} t={tt} />
 
           <StoreShapeSection shape={report.storeShape} loading={loading} t={tt} />
 

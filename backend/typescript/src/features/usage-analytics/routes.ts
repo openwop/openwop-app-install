@@ -4,7 +4,7 @@
  */
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { authorizeOrgScope } from '../featureRoute.js';
-import { getUsageRollupWithCost } from './usageRollupService.js';
+import { getUsageRollupWithCost } from '../../host/usageRollup.js';
 import { listFeatureSpendForTenant } from '../../host/managedCredits.js';
 
 /** ADR 0821 D4 — the window of managed (platform-paid) spend returned beside the

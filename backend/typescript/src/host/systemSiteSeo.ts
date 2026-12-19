@@ -24,6 +24,7 @@ import { ensureFeaturesPage } from './featuresPage.js';
 import { ensureComparisonPage } from './comparisonPage.js';
 import { ensureMarketingContentPages } from './marketingContentPages.js';
 import { systemSiteSeedEnabled } from './systemSiteConfig.js';
+import { StorageScopedOnce } from './storageScopedOnce.js';
 
 const log = createLogger('host.systemSiteSeo');
 const SYSTEM_ACTOR = 'system';
@@ -98,15 +99,15 @@ async function doEnsure(): Promise<void> {
   }
 }
 
-let ensuring: Promise<void> | null = null;
+// ADR 1237 P2 — once per bound storage, not per process (storageScopedOnce.ts).
+const ensuring = new StorageScopedOnce<void>();
 
 /** Idempotent, concurrency-collapsed boot ensure (the ensureSystemSite shape). */
 export function ensureSystemSiteSeo(): Promise<void> {
-  if (!ensuring) ensuring = doEnsure().catch((err) => { ensuring = null; throw err; });
-  return ensuring;
+  return ensuring.run(doEnsure);
 }
 
 /** Test-only: forget the collapsed promise so a fresh store re-runs the ensure. */
 export function __resetSystemSiteSeoForTests(): void {
-  ensuring = null;
+  ensuring.reset();
 }

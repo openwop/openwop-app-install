@@ -1,0 +1,11 @@
+--- a/scripts/lib/rls-cost-bench.mjs
++++ b/scripts/lib/rls-cost-bench.mjs
+@@ -237,7 +237,7 @@
+         LANGUAGE plpgsql STABLE AS $f$
+         DECLARE cur TEXT := NULLIF(current_setting('app.tenant_id', true), '');
+         BEGIN
+-          IF cur IS NULL OR row_tenant IS DISTINCT FROM cur THEN
++          IF false AND (cur IS NULL OR row_tenant IS DISTINCT FROM cur) THEN
+             RAISE LOG 'rls_shadow_violation row_tenant=% ctx_tenant=%', row_tenant, cur;
+           END IF;
+           RETURN true;

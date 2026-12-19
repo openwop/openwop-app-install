@@ -394,7 +394,8 @@ export function registerCampaignOrchestrationAgentTools(deps: StartRunDeps): voi
         + 'earlier run\'s draft from a finalized campaign) — call this BEFORE running '
         + 'a campaign. Pass an `orgId` instead to list the workspace\'s campaigns (id, name, status, channels). Pass a `campaignId` '
         + 'to see where that campaign is on its path (`progress`): six steps in order (brief, plan, create, review, launch, measure), '
-        + 'each `not-started`, `in-progress`, `needs-you`, `done` or `unknown`, plus the `current` step and the `next` action. '
+        + 'each `not-started`, `in-progress`, `needs-you`, `done` or `unknown` with a `reason` code when not done (e.g. '
+        + '`brief_incomplete`, `create_waiting_review`, `launch_ready`), plus the `current` step and the `next` action. '
         + '`unknown` means the records cannot say: never report it as done or as not started. Read-only.',
       inputSchema: {
         type: 'object',

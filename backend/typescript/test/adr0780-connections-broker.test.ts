@@ -116,6 +116,9 @@ import type { HostAdapterSuite } from '../src/host/index.js';
 import { createHmac } from 'node:crypto';
 import { beginAuthorization, consumePendingAuth } from '../src/features/connections/oauthFlow.js';
 
+/** ADR 1214 P2 — the resolver may answer `{ unavailable }`; these cases expect a credential. */
+const cred = <T,>(r: T): Exclude<T, { unavailable: unknown }> | null => (r !== null && typeof r === 'object' && 'unavailable' in r ? null : (r as Exclude<T, { unavailable: unknown }>));
+
 /** ADR 1035 — these cases test selection, not a destination: a host-fixed egress. */
 const FIXED = { fixedEndpoint: 'test: selection only' } as const;
 
@@ -305,7 +308,7 @@ describe('ADR 0780 D2 — the same human by every spelling, and nobody else', ()
     expect(org.status, JSON.stringify(org.body)).toBe(201);
     // The member row is keyed `user:<id>`; the run carries the legacy principal.
     const r = await resolveConnectionCredential({ egress: FIXED,  tenantId: WS, provider: 'sendgrid', actingUserId: ADMIN });
-    expect(r?.secret).toBe('SG.org-key-12345');
+    expect(cred(r)?.secret).toBe('SG.org-key-12345');
     // Refuse side: a non-holder under the same shape gets nothing.
     expect(await resolveConnectionCredential({ egress: FIXED,  tenantId: WS, provider: 'sendgrid', actingUserId: VIEWER })).toBeNull();
   });
@@ -320,7 +323,7 @@ describe('ADR 0780 D2 — the same human by every spelling, and nobody else', ()
     expect(await resolveConnectionCredential({ egress: FIXED,  tenantId: WS, provider: 'openai-images', actingUserId: userId })).toBeNull();
     // In its HOME tenant the alias still holds (#4215).
     await createSecretConnection({ tenantId: home, provider: 'openai-images', kind: 'api_key', secret: 'el-home-key-123', scope: 'user', userId: principal });
-    expect((await resolveConnectionCredential({ egress: FIXED,  tenantId: home, provider: 'openai-images', actingUserId: userId }))?.secret).toBe('el-home-key-123');
+    expect(cred(await resolveConnectionCredential({ egress: FIXED,  tenantId: home, provider: 'openai-images', actingUserId: userId }))?.secret).toBe('el-home-key-123');
   });
 
   it('leg 7b: two IdPs, one `scim:jsmith` string, a shared workspace — X never gets T\'s jsmith', async () => {
@@ -400,7 +403,7 @@ describe('ADR 0780 D3 — revoke means revoked', () => {
     egress.gate = null;
     await resolving;
     const now = await resolveConnectionCredential({ egress: FIXED,  tenantId: WS, provider: 'slack', actingUserId: owner });
-    expect(now?.secret).toBe('at-reconsented');
+    expect(cred(now)?.secret).toBe('at-reconsented');
   });
 
   it('leg 9b: a refresh never writes over a NEWER secret (a re-consent between its secret write and its row swap)', async () => {
@@ -432,7 +435,7 @@ describe('ADR 0780 D3 — revoke means revoked', () => {
     const owner = 'user:b780-gen-new';
     const conn = await upsertOAuthConnection({ tenantId: WS, provider: 'slack', userId: owner, tokens: { ...expiredOAuth('at-x'), expiresAt: new Date(Date.now() + 3_600_000).toISOString() } });
     await setSecret(`connection:${conn.connectionId}`, JSON.stringify({ accessToken: 'at-newer', tokenType: 'Bearer', scopes: [], generation: 'zzzzzzzzzz.newer' }), { tenantId: WS });
-    expect((await resolveConnectionCredential({ egress: FIXED,  tenantId: WS, provider: 'slack', actingUserId: owner }))?.secret).toBe('at-newer');
+    expect(cred(await resolveConnectionCredential({ egress: FIXED,  tenantId: WS, provider: 'slack', actingUserId: owner }))?.secret).toBe('at-newer');
     expect((await getConnection(WS, conn.connectionId))?.status).toBe('active');
   });
 
@@ -440,7 +443,7 @@ describe('ADR 0780 D3 — revoke means revoked', () => {
     const owner = 'user:b780-gen-legacy';
     const conn = await upsertOAuthConnection({ tenantId: WS, provider: 'slack', userId: owner, tokens: { ...expiredOAuth('at-x'), expiresAt: new Date(Date.now() + 3_600_000).toISOString() } });
     await setSecret(`connection:${conn.connectionId}`, JSON.stringify({ accessToken: 'at-legacy', tokenType: 'Bearer', scopes: [] }), { tenantId: WS });
-    expect((await resolveConnectionCredential({ egress: FIXED,  tenantId: WS, provider: 'slack', actingUserId: owner }))?.secret).toBe('at-legacy');
+    expect(cred(await resolveConnectionCredential({ egress: FIXED,  tenantId: WS, provider: 'slack', actingUserId: owner }))?.secret).toBe('at-legacy');
   });
 
   it('leg 10d: an EXPIRED newer secret on an older row refreshes against the secret\'s generation (CONNCD-11)', async () => {
@@ -449,7 +452,7 @@ describe('ADR 0780 D3 — revoke means revoked', () => {
     // A re-consent that crashed between its secret write and its row swap.
     await setSecret(`connection:${conn.connectionId}`, JSON.stringify({ ...expiredOAuth('at-orphaned'), refreshToken: 'rt-newer', scopes: ['chat:write', 'files:read'], generation: 'zzzzzzzzzz.crashed' }), { tenantId: WS });
     const r = await resolveConnectionCredential({ egress: FIXED,  tenantId: WS, provider: 'slack', actingUserId: owner });
-    expect(r?.secret, 'the refresh must land, not be discarded as "a newer secret exists"').toMatch(/^at-refreshed-/);
+    expect(cred(r)?.secret, 'the refresh must land, not be discarded as "a newer secret exists"').toMatch(/^at-refreshed-/);
     expect((await getConnection(WS, conn.connectionId))?.generation).toBe('zzzzzzzzzz.crashed');
     expect((await getConnection(WS, conn.connectionId))?.scopes, 'the row describes the adopted grant').toEqual(['chat:write', 'files:read']);
     const stored = JSON.parse((await resolveSecret(`connection:${conn.connectionId}`, { tenantId: WS }))!) as { accessToken: string };

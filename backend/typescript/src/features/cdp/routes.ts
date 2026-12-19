@@ -96,11 +96,14 @@ function maskCollectedEventForRead<T extends { payload: Record<string, unknown>;
   return { ...e, payload };
 }
 
-function maskMergeEventForRead<T extends { filledFields: Record<string, string>; absorbedIdentifiers: Array<{ type: string; value: string }> }>(e: T): T {
+function maskMergeEventForRead<T extends { filledFields: Record<string, string>; absorbedIdentifiers: Array<{ type: string; value: string }>; survivorHeldIdentifiers?: Array<{ type: string; value: string }> }>(e: T): T {
+  const mask = (ids: Array<{ type: string; value: string }>) => ids.map((i) => (PII_IDENTIFIER_TYPES.has(i.type) ? { ...i, value: maskPiiValue(i.value) } : i));
   return {
     ...e,
     filledFields: Object.fromEntries(Object.entries(e.filledFields).map(([k, v]) => [k, maskPiiValue(String(v))])),
-    absorbedIdentifiers: e.absorbedIdentifiers.map((i) => (PII_IDENTIFIER_TYPES.has(i.type) ? { ...i, value: maskPiiValue(i.value) } : i)),
+    absorbedIdentifiers: mask(e.absorbedIdentifiers),
+    // ADR 1245 D5 — the same values, the same mask.
+    ...(e.survivorHeldIdentifiers ? { survivorHeldIdentifiers: mask(e.survivorHeldIdentifiers) } : {}),
   };
 }
 

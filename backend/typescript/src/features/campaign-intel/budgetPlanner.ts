@@ -6,6 +6,7 @@
  */
 
 import type { CampaignPerformanceRecord } from '../campaign-connectors/types.js';
+import { summarizePerformance } from '../campaign-connectors/performanceService.js';
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
@@ -24,6 +25,9 @@ export interface PlatformPlan {
   allocationMinor: number;
   expectedConversions: number;
   dataPoints: number;
+  /** INT-04 — the platform's best and worst cost per conversion over its full
+   *  recorded weeks. Absent with fewer than two such weeks. */
+  cpaRangeMinor?: { best: number; worst: number };
 }
 
 /**
@@ -39,7 +43,15 @@ export interface BudgetPlan {
   impliedCpaMinor: number;
   blendedHistoricalCpaMinor: number;
   expectedConversions: number;
+  /** INT-04 — what the same split would produce at each platform's worst and best
+   *  recorded week. Absent when no platform has two full weeks on record: a range
+   *  that could not be measured is not shown as a point pretending to be one. */
+  expectedRange?: { low: number; high: number };
   confidence: 'high' | 'medium' | 'low';
+  /** INT-04 — the days of history the confidence rests on: each platform's own
+   *  days, weighted by its share of the budget. Days are never added across
+   *  platforms (three platforms with 20 days each is 20 days, not 60). */
+  confidenceDays: number;
   platforms: PlatformPlan[];
   /** Weekly pacing over the horizon, proportional to the days in each week
    *  (a partial last week gets a partial share — CC-PERF-1): minor units per
@@ -58,17 +70,38 @@ export interface BudgetPlan {
 }
 
 /** Aggregate per-platform history → CPA/CVR + volume. */
-function platformStats(records: CampaignPerformanceRecord[]): Map<string, { spend: number; conversions: number; clicks: number; days: Set<string> }> {
-  const by = new Map<string, { spend: number; conversions: number; clicks: number; days: Set<string> }>();
+type DayTotals = Map<string, { spend: number; conversions: number }>;
+interface PlatformStats { spend: number; conversions: number; clicks: number; days: Set<string>; byDay: DayTotals }
+function platformStats(records: CampaignPerformanceRecord[]): Map<string, PlatformStats> {
+  const by = new Map<string, PlatformStats>();
   for (const r of records) {
     // A row without conversion data (ADR 0907 D3 `null`) cannot inform CPA:
     // counting its spend against zero conversions would inflate CPA.
     if (r.conversions === null) continue;
-    const p = by.get(r.platform) ?? { spend: 0, conversions: 0, clicks: 0, days: new Set<string>() };
+    const p = by.get(r.platform) ?? { spend: 0, conversions: 0, clicks: 0, days: new Set<string>(), byDay: new Map() };
     p.spend += r.spend; p.conversions += r.conversions; p.clicks += r.clicks; p.days.add(r.date);
+    const day = p.byDay.get(r.date) ?? { spend: 0, conversions: 0 };
+    day.spend += r.spend; day.conversions += r.conversions; p.byDay.set(r.date, day);
     by.set(r.platform, p);
   }
   return by;
+}
+
+/**
+ * INT-04 — a platform's best and worst cost per conversion across its FULL
+ * recorded weeks (seven recorded days each, in date order; a short last week is
+ * left out, since two days are not a week). Null with fewer than two such weeks
+ * that had a conversion.
+ */
+function weeklyCpaRange(byDay: DayTotals): { best: number; worst: number } | null {
+  const dates = [...byDay.keys()].sort();
+  const cpas: number[] = [];
+  for (let i = 0; i + 7 <= dates.length; i += 7) {
+    let spend = 0; let conversions = 0;
+    for (const d of dates.slice(i, i + 7)) { const x = byDay.get(d)!; spend += x.spend; conversions += x.conversions; }
+    if (conversions > 0 && spend > 0) cpas.push(Math.round((spend / conversions) * 100));
+  }
+  return cpas.length < 2 ? null : { best: Math.min(...cpas), worst: Math.max(...cpas) };
 }
 
 /**
@@ -87,13 +120,14 @@ export function planBudget(records: CampaignPerformanceRecord[], goal: BudgetGoa
       cvr: s.clicks > 0 ? s.conversions / s.clicks : 0,
       conversions: s.conversions,
       days: s.days.size,
+      weekly: weeklyCpaRange(s.byDay),
     }))
     .filter((s) => Number.isFinite(s.cpaMinor) && s.cpaMinor > 0);
 
   if (stats.length === 0) {
     return {
       verdict: 'infeasible', impliedCpaMinor: 0, blendedHistoricalCpaMinor: 0, expectedConversions: 0,
-      confidence: 'low', platforms: [], pacing: [],
+      confidence: 'low', confidenceDays: 0, platforms: [], pacing: [],
       note: 'No conversion history to plan from — import performance data or run a discovery campaign first.',
       noteCode: 'no_history',
     };
@@ -121,6 +155,8 @@ export function planBudget(records: CampaignPerformanceRecord[], goal: BudgetGoa
       allocationMinor,
       expectedConversions: Math.floor(allocationMinor / p.cpaMinor),
       dataPoints: p.days,
+      // The whole-history figure always sits inside the range it is shown beside.
+      ...(p.weekly ? { cpaRangeMinor: { best: Math.min(p.weekly.best, p.cpaMinor), worst: Math.max(p.weekly.worst, p.cpaMinor) } } : {}),
     };
   });
 
@@ -130,8 +166,17 @@ export function planBudget(records: CampaignPerformanceRecord[], goal: BudgetGoa
   const ratio = expected / Math.max(1, goal.targetConversions);
   const verdict: BudgetPlan['verdict'] = ratio >= 1 ? 'feasible' : ratio >= 0.7 ? 'stretch' : 'infeasible';
 
-  const totalDays = platforms.reduce((s, p) => s + p.dataPoints, 0);
-  const confidence: BudgetPlan['confidence'] = totalDays >= 60 ? 'high' : totalDays >= 21 ? 'medium' : 'low';
+  // INT-04 — each platform's own days of history, weighted by its share of the
+  // budget. Adding days across platforms called three thin histories a deep one.
+  const allocated = platforms.reduce((s, p) => s + p.allocationMinor, 0);
+  const confidenceDays = allocated > 0
+    ? Math.round(platforms.reduce((s, p) => s + p.allocationMinor * p.dataPoints, 0) / allocated)
+    : Math.min(...platforms.map((p) => p.dataPoints));
+  const confidence: BudgetPlan['confidence'] = confidenceDays >= 60 ? 'high' : confidenceDays >= 21 ? 'medium' : 'low';
+  const expectedRange = platforms.some((p) => p.cpaRangeMinor) ? {
+    low: platforms.reduce((s, p) => s + Math.floor(p.allocationMinor / (p.cpaRangeMinor?.worst ?? p.historicalCpaMinor)), 0),
+    high: platforms.reduce((s, p) => s + Math.floor(p.allocationMinor / (p.cpaRangeMinor?.best ?? p.historicalCpaMinor)), 0),
+  } : undefined;
 
   const weeks = Math.max(1, Math.ceil(goal.horizonDays / 7));
   // Pacing ∝ days in each weekly bucket (CC-PERF-1): a 30-day horizon is
@@ -159,7 +204,7 @@ export function planBudget(records: CampaignPerformanceRecord[], goal: BudgetGoa
     expectedConversions: convShares[i]!,
   }));
 
-  return { verdict, impliedCpaMinor, blendedHistoricalCpaMinor: blended, expectedConversions: expected, confidence, platforms, pacing };
+  return { verdict, impliedCpaMinor, blendedHistoricalCpaMinor: blended, expectedConversions: expected, ...(expectedRange ? { expectedRange } : {}), confidence, confidenceDays, platforms, pacing };
 }
 
 /** Scenario modeling: shift a % of one platform's allocation to another and
@@ -251,14 +296,13 @@ export function detectAnomalies(records: CampaignPerformanceRecord[]): Anomaly[]
 
 // ── ADR 0357 P4 — funnel + top/bottom performers (read models) ──────────────
 
+/** ADR 1246 D2.5 — the per-platform sums come from the ONE aggregation
+ *  (`summarizePerformance`), never a private loop, so the funnel and the KPI
+ *  summary cannot disagree. Conversions are the REPORTED ones (ADR 0907 D3). */
 export function funnelByPlatform(records: CampaignPerformanceRecord[]): Array<{ platform: string; impressions: number; clicks: number; conversions: number }> {
-  const by = new Map<string, { impressions: number; clicks: number; conversions: number }>();
-  for (const r of records) {
-    const p = by.get(r.platform) ?? { impressions: 0, clicks: 0, conversions: 0 };
-    p.impressions += r.impressions; p.clicks += r.clicks; p.conversions += r.conversions ?? 0;
-    by.set(r.platform, p);
-  }
-  return [...by.entries()].map(([platform, v]) => ({ platform, ...v })).sort((a, b) => b.impressions - a.impressions);
+  return summarizePerformance(records).byPlatform
+    .map(({ platform, impressions, clicks, conversions }) => ({ platform, impressions, clicks, conversions }))
+    .sort((a, b) => b.impressions - a.impressions);
 }
 
 /** Top/bottom campaigns by ROAS (min-spend guarded so tiny spends don't rank). */

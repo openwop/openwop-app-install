@@ -16,9 +16,9 @@ import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { surfaceStr as str, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { assertRunScopeOrg } from '../../host/accessControlService.js';
 import { OpenwopError } from '../../types.js';
-import { powerCalc } from '../../host/experiments/decide.js';
+import { powerPlan } from '../../host/experiments/decide.js';
 import type { Experiment } from '../../host/experiments/types.js';
-import { createDraft, getExperiment, listExperiments, lockPlan, optimizeEpoch, results, stop, updateDraft } from './experimentsService.js';
+import { createDraft, getExperiment, listExperiments, lockPlan, optimizeEpoch, results, stop, stopBrokenSplits, updateDraft } from './experimentsService.js';
 import { stickyAssign } from '../../host/experiments/sticky.js';
 import { checkPromotionAdmission, checkPromotionGates } from '../../host/experiments/promotion.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
@@ -45,7 +45,7 @@ async function assignmentInstant(scope: BundleScope): Promise<{ asOf: string; fr
 /** The fields a run sees: no tenant, no salt (the salt is what makes assignment
  *  unpredictable to a client; nothing in a workflow needs it). */
 function project(e: Experiment): Record<string, unknown> {
-  const { tenantId: _t, salt: _s, ...rest } = e;
+  const { tenantId: _t, salt: _s, assignmentHash: _h, ...rest } = e;
   return rest;
 }
 
@@ -100,23 +100,25 @@ export function buildExperimentsSurface(scope: BundleScope): FeatureSurface {
         return { ...(await checkPromotionGates(e, new Date().toISOString())) };
       });
     },
-    powerCalc: async ({ orgId, baselineRate, mde, alpha, power }) => {
+    powerCalc: async ({ orgId, baselineRate, mde, alpha, power, fdrQ, arms, dailyUnits }) => {
       await read(orgId);
-      return { samplePerArm: powerCalc({ baselineRate, mde, alpha, power }) };
+      // EXP-15 — `dailyUnits` (optional) adds the duration and feasibility estimate.
+      return { ...powerPlan({ baselineRate, mde, alpha, power, fdrQ, arms, ...(dailyUnits !== undefined ? { dailyUnits } : {}) }) };
     },
-    createDraft: async ({ orgId, name, hypothesis, surface, arms, plan, mode, optimize }) => {
+    createDraft: async ({ orgId, name, hypothesis, rationale, surface, arms, plan, mode, optimize }) => {
       const o = await write(orgId);
       const e = await createDraft(tenantId, o, authorOf(scope), {
-        name, surface, arms, ...(hypothesis !== undefined ? { hypothesis } : {}), ...(mode !== undefined ? { mode } : {}), ...(optimize !== undefined ? { optimize } : {}),
+        name, surface, arms, ...(hypothesis !== undefined ? { hypothesis } : {}), ...(rationale !== undefined ? { rationale } : {}), ...(mode !== undefined ? { mode } : {}), ...(optimize !== undefined ? { optimize } : {}),
       });
       const withPlan = plan !== undefined ? await updateDraft(tenantId, o, e.experimentId, { plan }) : e;
       return { experiment: project(withPlan), proposed: true };
     },
-    updateDraft: async ({ orgId, experimentId, name, hypothesis, arms, plan }) => {
+    updateDraft: async ({ orgId, experimentId, name, hypothesis, rationale, arms, plan }) => {
       const o = await write(orgId);
       const patch: Record<string, unknown> = {};
       if (name !== undefined) patch.name = name;
       if (hypothesis !== undefined) patch.hypothesis = hypothesis;
+      if (rationale !== undefined) patch.rationale = rationale;
       if (arms !== undefined) patch.arms = arms;
       if (plan !== undefined) patch.plan = plan;
       return { experiment: project(await updateDraft(tenantId, o, required(experimentId, 'experimentId'), patch)) };
@@ -150,6 +152,13 @@ export function buildExperimentsSurface(scope: BundleScope): FeatureSurface {
     stop: async ({ orgId, experimentId }) => {
       const o = await write(orgId);
       return { experiment: project(await stop(tenantId, o, required(experimentId, 'experimentId'), authorOf(scope))) };
+    },
+
+    // Campaign Studio EXP-09 — stop every running Decide experiment of this client
+    // whose split is broken. A write: it needs the org's write floor.
+    splitWatch: async ({ orgId }) => {
+      const o = await write(orgId);
+      return { ...(await stopBrokenSplits(tenantId, o, authorOf(scope))) };
     },
 
     // ── ADR 0950 P2 — the `experiments.promote` chain's steps ──────────────────

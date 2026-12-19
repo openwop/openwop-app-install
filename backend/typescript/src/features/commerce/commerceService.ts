@@ -30,10 +30,12 @@ import { getContact } from '../crm/contactsService.js';
 import { createActivity, createDeal, makeLinkValidators } from '../crm/crmEntitiesService.js';
 import { sendTransactional } from '../../host/transactionalEmail.js';
 import { ORDER_CONFIRMED_KIND, type OrderConfirmedData } from './transactionalTemplates.js';
-import { getStripePaymentIntent, createStripeRefund, toStripeMinorUnits, fromStripeMinorUnits } from '../billing/stripeApi.js';
+import { getStripePaymentIntent, createStripeRefund, toStripeMinorUnits, fromStripeMinorUnits } from '../../host/stripe/stripeApi.js';
 import { quoteTaxAndShipping } from './taxShipping.js';
 import { validateProductCustomFields, __clearProductFieldDefs } from './productFields.js';
-import { recordEvent } from '../analytics/analyticsService.js';
+import { subjectEraserRowGuard, type SubjectEraserRowGuard } from '../../host/subjectErasure.js';
+import { clearOrderEventVisits, ORDER_PAID_EVENT, recordEvent } from '../analytics/analyticsService.js';
+import { eventFieldsOf, type OrderSource } from './orderSource.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import { isAnonTenantId } from '../../host/requestSubject.js';
 import { resolveSecret } from '../../byok/secretResolver.js';
@@ -336,12 +338,12 @@ export function refuseUnlistedProduct(p: Pick<Product, 'productId' | 'unlisted'>
 // stock ledger stays authoritative by construction (money-truth).
 import {
   mintSystemType, getSystemEntities, countSystemEntities, iterateSystemEntities, listSystemTypeTenants, type EntityRecord,
-} from '../entities/entitiesService.js';
-import { makeKernelAdapter } from '../entities/kernelAdapter.js';
+} from '../../host/contentKernel/entitiesService.js';
+import { makeKernelAdapter } from '../../host/contentKernel/kernelAdapter.js';
 import {
   afterSystemWrite, beforeSystemWrite, ensureSystemIndexBuilt, indexedCount, indexedFamilyCount,
   indexedTenantCount, listIndexPage, pendingIntentCount, queuedBuildCount, queueSystemIndexBuild, registerStoreIndex, registerSystemIndex,
-} from '../entities/systemIndex.js';
+} from '../../host/contentKernel/systemIndex.js';
 import {
   PRODUCT_INDEX, foldText, nameKeyOf, readRowProjection, readSearchProjection, searchProjection, tokensOf, type ProductRowProjection, type ProductSearchProjection,
 } from './productIndex.js';
@@ -785,7 +787,7 @@ async function searchPage(tenantId: string, orgId: string, q: string, query: Pro
 /** ADR 1110 D1 — commerce's own hourly index step: queue a background build for each
  *  product tenant whose index was never built. The generic upkeep (intent repair, queued
  *  builds, the hourly drift check of every indexed type) is the entities sweep's
- *  (`features/entities/systemIndexSweep.ts`, ADR 1155 P3a); commerce no longer runs its
+ *  (`host/contentKernel/systemIndexSweep.ts`, ADR 1155 P3a); commerce no longer runs its
  *  own copy of it. Run by `catalogIndexSweep.ts`. */
 const catalogIndexDay = new DurableCollection<{ k: string; day: number }>('commerce:catalog-index-day', (r) => r.k);
 declareCollection('commerce:catalog-index-day', { // ADR 1169 P2
@@ -1050,6 +1052,9 @@ export interface Order {
    *  step produced this order. Additive provenance, snapshot at create; a later
    *  funnel/step deletion tolerates on read (never re-resolved). */
   funnelRef?: { funnelId: string; stepId: string };
+  /** Which visit bought this (consented visitor key, campaign tags, referrer), kept so
+   *  the paid conversion can be credited. Absent without analytics consent. */
+  source?: OrderSource;
   /** ADR 0296 P3 — a one-click upsell child links its parent purchase (the
    *  transaction-graph edge). Children refund independently; a parent refund
    *  never cascades. */
@@ -1147,6 +1152,31 @@ export async function createCoupon(input: { tenantId: string; orgId: string; cod
   recordCommerceAction('coupon.created', c, input.actor ?? 'system', { couponId: c.couponId, code: c.code, type: c.type, value: c.value });
   return c;
 }
+/**
+ * COM-01 — switch a coupon off or back on. Off means the code stops resolving at
+ * once (`couponByCode` reads only active coupons), so no new order can use it;
+ * orders already placed keep the discount they were given. Nothing is deleted, so
+ * past orders that carry the code still explain themselves.
+ *
+ * Switching ON is refused (409) while another active coupon holds the same code:
+ * the resolver takes the first active match, so two would make one of them dead.
+ * `null` when the coupon is not this org's.
+ */
+export async function setCouponActive(input: { tenantId: string; orgId: string; couponId: string; active: boolean; actor?: string }): Promise<Coupon | null> {
+  const c = await coupons.get(input.couponId);
+  if (!c || c.tenantId !== input.tenantId || c.orgId !== input.orgId) return null;
+  if (c.active === input.active) return c;
+  if (input.active) {
+    const holder = await couponByCode(input.tenantId, input.orgId, c.code);
+    if (holder && holder.couponId !== c.couponId) {
+      throw new OpenwopError('validation_error', 'Another active coupon already uses that code. Switch it off first.', 409, { code: c.code, reason: 'code_in_use' });
+    }
+  }
+  const next: Coupon = { ...c, active: input.active };
+  await coupons.put(next);
+  recordCommerceAction(input.active ? 'coupon.switched_on' : 'coupon.switched_off', next, input.actor ?? 'system', { couponId: next.couponId, code: next.code });
+  return next;
+}
 /** Internal/seeder use (no route exposes coupon deletion) — tenant+org guarded. */
 export async function deleteCoupon(tenantId: string, orgId: string, couponId: string): Promise<boolean> {
   const c = await coupons.get(couponId);
@@ -1178,7 +1208,7 @@ function couponDiscount(coupon: Coupon, subtotal: number, currency: string): num
 }
 const orderRows = new DurableCollection<Order>('commerce:order', (o) => o.orderId, undefined, (o) => o.tenantId);
 declareCollection('commerce:order', { // ADR 1169 P2
-  owner: 'commerce', description: 'A commerce order: CRM contact, line snapshots, totals, tax, shipping address, payment and fulfillment status, refunds and the creating user', tenantKey: 'indexed', pii: ['contactId', 'shippingAddress', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a financial record kept for tax law and never deleted by a route; erasure and the guest-shipping retention pass anonymize the shipping address, but createdBy is not scrubbed' },
+  owner: 'commerce', description: 'A commerce order: CRM contact, line snapshots, totals, tax, shipping address, payment and fulfillment status, refunds and the creating user', tenantKey: 'indexed', pii: ['contactId', 'shippingAddress', 'createdBy', 'source'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a financial record kept for tax law and never deleted by a route; erasure and the guest-shipping retention pass anonymize the shipping address, but createdBy is not scrubbed' },
 });
 
 // ── ADR 1110 P5 — the declared order index (systemIndex over commerce's own store) ──
@@ -1422,6 +1452,22 @@ async function casOrder(expect: Order, mutate: (o: Order) => Order): Promise<Ord
   return (await orders.compareAndSwap(expect, next)) ? next : null;
 }
 
+const ORDER_WRITE_ATTEMPTS = 8;
+/** Change one order without losing a write that lands at the same time (the
+ *  `tombstoneContact` shape): a CAS loop on a FRESH read, never a `put` of an earlier
+ *  one. A `put` of a listed copy over a payment turned a paid order back to pending and
+ *  dropped its payment intent. `change` sees the current row and returns null when there
+ *  is nothing to do. Returns the stored row, or null when nothing was written. */
+async function rewriteOrder(tenantId: string, orderId: string, change: (o: Order) => Order | null): Promise<Order | null> {
+  for (let attempt = 0; attempt < ORDER_WRITE_ATTEMPTS; attempt += 1) {
+    const cur = await orders.get(orderId);
+    const next = cur && cur.tenantId === tenantId ? change(cur) : null;
+    if (!cur || !next) return null;
+    if (await orders.compareAndSwap(cur, next)) return next;
+  }
+  throw new OpenwopError('conflict', 'The order kept changing while it was being updated. Try again.', 409, { orderId });
+}
+
 /** DEF-1 (ADR 0238) — the ONE amount a customer is actually charged: goods-after-
  *  discount (`total`) plus tax plus shipping, MAJOR units. Byte-identical to `total`
  *  when no tax/shipping is set (the pre-0237 posture). This is the single source of
@@ -1480,7 +1526,7 @@ async function createOrderInner(input: Parameters<typeof createOrderCore>[0]): P
   return order;
 }
 
-async function createOrderCore(input: { tenantId: string; orgId: string; createdBy: string; contactId?: string; /** ADR 0875 D1 — `false` on the PUBLIC lanes: the contact came from a typed email nobody verified, so it is LINKED (CRM, receipt) but never used to price, to unlock an exclusive assortment, or to target a promotion. Default `true` (every authenticated lane). */ buyerVerified?: boolean; /** ADR 0875 D7 — the public storefront sells only ACTIVE, LISTED products (ADR 1098; operator lanes may still order an archived or unlisted one, and a quote converts without it). */ activeOnly?: boolean; couponCode?: string; affiliateCode?: string; funnelRef?: { funnelId?: unknown; stepId?: unknown }; parentOrderId?: string; pmSaveRequested?: boolean; /** ADR 0877 M5 — ROUTE-derived from `resolveStorefrontSettlement`, never client input. */ settlement?: OrderSettlementStamp; lines: { productId: string; quantity: number; /** INTERNAL (quote conversion, C3): honor a negotiated snapshot price instead of resolving. Route callers never populate this. */ unitPriceOverride?: number; /** ADR 0296 — line provenance; ROUTE-derived (from the separate `bumps` array / the one-click path), never client-marked. */ origin?: 'bump' | 'upsell' }[]; requireApprovalOverThreshold?: boolean; shippingAddress?: { name?: unknown; line1?: unknown; line2?: unknown; city?: unknown; region?: unknown; postalCode?: unknown; country?: unknown } }, holds: { ids: string[] } = { ids: [] }): Promise<Order> {
+async function createOrderCore(input: { tenantId: string; orgId: string; createdBy: string; contactId?: string; /** ADR 0875 D1 — `false` on the PUBLIC lanes: the contact came from a typed email nobody verified, so it is LINKED (CRM, receipt) but never used to price, to unlock an exclusive assortment, or to target a promotion. Default `true` (every authenticated lane). */ buyerVerified?: boolean; /** ADR 0875 D7 — the public storefront sells only ACTIVE, LISTED products (ADR 1098; operator lanes may still order an archived or unlisted one, and a quote converts without it). */ activeOnly?: boolean; couponCode?: string; affiliateCode?: string; funnelRef?: { funnelId?: unknown; stepId?: unknown }; /** ROUTE-derived, consent already decided (`checkoutSourceOf`). */ source?: OrderSource; parentOrderId?: string; pmSaveRequested?: boolean; /** ADR 0877 M5 — ROUTE-derived from `resolveStorefrontSettlement`, never client input. */ settlement?: OrderSettlementStamp; lines: { productId: string; quantity: number; /** INTERNAL (quote conversion, C3): honor a negotiated snapshot price instead of resolving. Route callers never populate this. */ unitPriceOverride?: number; /** ADR 0296 — line provenance; ROUTE-derived (from the separate `bumps` array / the one-click path), never client-marked. */ origin?: 'bump' | 'upsell' }[]; requireApprovalOverThreshold?: boolean; shippingAddress?: { name?: unknown; line1?: unknown; line2?: unknown; city?: unknown; region?: unknown; postalCode?: unknown; country?: unknown } }, holds: { ids: string[] } = { ids: [] }): Promise<Order> {
   // ADR 0875 D7 — the cap counts LIVE orders. Counting canceled rows let ~5000
   // abandoned public checkouts disable a store for good.
   await assertOrderCap(input.tenantId, input.orgId); // ADR 1110 P5 — counted, never a list
@@ -1678,6 +1724,7 @@ async function createOrderCore(input: { tenantId: string; orgId: string; created
     // ADR 0294 P3 — funnel provenance stamp (both ids or nothing; bounded).
     ...(typeof input.funnelRef?.funnelId === 'string' && input.funnelRef.funnelId.trim() && typeof input.funnelRef?.stepId === 'string' && input.funnelRef.stepId.trim()
       ? { funnelRef: { funnelId: input.funnelRef.funnelId.trim().slice(0, 100), stepId: input.funnelRef.stepId.trim().slice(0, 100) } } : {}),
+    ...(input.source ? { source: input.source } : {}),
     // ADR 0296 — one-click child linkage + the consent-to-save marker.
     ...(typeof input.parentOrderId === 'string' && input.parentOrderId.trim() ? { parentOrderId: input.parentOrderId.trim().slice(0, 100) } : {}),
     ...(input.pmSaveRequested === true ? { pmSaveRequested: true as const } : {}),
@@ -1708,7 +1755,25 @@ async function createOrderCore(input: { tenantId: string; orgId: string; created
       log.warn('commerce order-gate consume failed', { gateKey: consumeGateKey, error: e instanceof Error ? e.message : String(e) }));
   }
   recordCommerceAction('order.created', order, input.createdBy, { orderId: order.orderId, total: order.total, currency: order.currency, itemCount: order.items.length, status: order.status });
-  return order;
+  return dropVisitTheParentLost(order);
+}
+
+/** A one-click child copies the visit of its parent order, which its caller read earlier.
+ *  The parent is read again AFTER the child is stored: an erasure in between has cleared
+ *  the parent, and then the visit comes off the child too. A re-read that fails also
+ *  removes it. No charge has been attempted yet, so a removal that fails fails the order. */
+async function dropVisitTheParentLost(order: Order): Promise<Order> {
+  if (!order.source || !order.parentOrderId) return order;
+  const visitorKey = order.source.visitorKey;
+  const kept = await getOrder(order.tenantId, order.orgId, order.parentOrderId)
+    .then((parent) => parent?.source?.visitorKey === visitorKey, () => false);
+  if (kept) return order;
+  const { source: _gone, ...rest } = order;
+  return (await rewriteOrder(order.tenantId, order.orderId, (cur) => {
+    if (!cur.source) return null;
+    const { source: _visit, ...keep } = cur;
+    return keep;
+  })) ?? rest;
 }
 
 /**
@@ -1908,6 +1973,11 @@ export async function liveStripeKeyFor(tenantId: string): Promise<string | null>
   return resolveSecret(STRIPE_KEY_REF);
 }
 
+/** Whether two reads of an order charge the same thing for the same lines. */
+function sameCharge(a: Order, b: Order): boolean {
+  return orderChargeMinor(a) === orderChargeMinor(b) && a.currency === b.currency && JSON.stringify(a.items) === JSON.stringify(b.items);
+}
+
 export async function markAsPaid(
   tenantId: string, orgId: string, orderId: string, paymentIntentId: string,
   opts: { stripeKey?: string | null; actor?: string } = {},
@@ -1940,18 +2010,33 @@ export async function markAsPaid(
   // CAS pending→paid (grade-code B4): a concurrent cancel/sweep must not be able to
   // cancel an order this call is flipping paid. A lost CAS means someone moved it —
   // re-read and honour the terminal state (idempotent for a re-delivered webhook).
+  //
+  // A write that leaves the order pending and changes nothing about the charge (an
+  // erasure of the visit or the address) must not lose the payment: the webhook
+  // acknowledges a `validation_error`, so Stripe would not send it again. Only then is
+  // the swap tried again, on the row just read. What was verified above still holds,
+  // because the amount, the currency and the lines are the ones it was verified against.
   const paidTs = nowIso();
-  const next = await casOrder(o, (cur) => ({ ...cur, status: 'paid', paymentIntentId: cleanStr(paymentIntentId, MAX.short), paidAt: paidTs, updatedAt: paidTs }));
-  if (next) await notifyObservers(orderPaidObservers, next, 'paid');
-  if (!next) {
+  let from = o;
+  let next: Order | null = null;
+  for (let attempt = 0; attempt < ORDER_WRITE_ATTEMPTS && !next; attempt += 1) {
+    next = await casOrder(from, (cur) => ({ ...cur, status: 'paid', paymentIntentId: cleanStr(paymentIntentId, MAX.short), paidAt: paidTs, updatedAt: paidTs }));
+    if (next) break;
     const fresh = await getOrder(tenantId, orgId, orderId);
     if (fresh?.status === 'paid') return fresh; // idempotent — already paid
-    throw new OpenwopError('validation_error', `Order state changed concurrently (is '${fresh?.status ?? 'gone'}').`, 409, { status: fresh?.status });
+    if (fresh?.status !== 'pending' || !sameCharge(fresh, o)) {
+      throw new OpenwopError('validation_error', `Order state changed concurrently (is '${fresh?.status ?? 'gone'}').`, 409, { status: fresh?.status });
+    }
+    from = fresh;
   }
+  // Still pending after every attempt. NOT a `validation_error`: the commerce webhook must answer
+  // 500 so Stripe delivers the payment again.
+  if (!next) throw new OpenwopError('conflict', 'The order kept changing while its payment was being recorded. Try again.', 409, { orderId });
+  await notifyObservers(orderPaidObservers, next, 'paid');
   // C5 — a reserved-at-create order's stock was already taken (the reservation is
   // simply consumed); a pre-C5 order (no reservation stamp) keeps the legacy
   // decrement-at-paid so upgrades never double-count.
-  if (!o.reservationExpiresAt) await adjustInventory(o, -1, 'legacy-paid-decrement', opts.actor ?? 'system');
+  if (!from.reservationExpiresAt) await adjustInventory(from, -1, 'legacy-paid-decrement', opts.actor ?? 'system');
   await clearReservationDue(next.orderId); // DEF-5 — paid ⇒ no longer expirable
   recordCommerceAction('order.paid', next, opts.actor ?? 'system', { orderId: next.orderId, total: next.total, currency: next.currency, paymentVerification: opts.stripeKey ? 'stripe' : 'none', status: next.status });
   // Affiliate commission accrual (deferred P5) — best-effort; only fires on this
@@ -1990,8 +2075,12 @@ export async function markAsPaid(
   // campaign attribution can finally join spend to revenue. FIRST-PARTY operator
   // data (the merchant's own order), not visitor tracking — the beacon's consent
   // gate governs visitor sessions, not the merchant's ledger (ADR notes). Best-effort.
+  // The visitor key and campaign come from the order, where checkout put them only under
+  // the shopper's consent; an order without them records the same event with no session.
+  // Read again here: an erasure since the swap has cleared them from the stored order.
   try {
-    await recordEvent({ tenantId: next.tenantId, orgId: next.orgId, raw: { type: 'conversion', name: 'commerce.order.paid', path: '/store', props: { orderId: next.orderId, total: next.total, currency: next.currency, itemCount: next.items.length } } });
+    const visit = (await getOrder(next.tenantId, next.orgId, next.orderId))?.source;
+    await recordEvent({ tenantId: next.tenantId, orgId: next.orgId, raw: { type: 'conversion', name: ORDER_PAID_EVENT, path: '/store', ...eventFieldsOf(visit), props: { orderId: next.orderId, total: next.total, currency: next.currency, itemCount: next.items.length } } });
   } catch { /* best-effort — analytics off/unwired never blocks payment */ }
   // Order ↔ CRM linkage (B6): a deterministic-id Activity on the contact's timeline
   // (the ADR 0162 idempotency pattern — a webhook re-delivery can't duplicate it).
@@ -2145,8 +2234,9 @@ export async function refundOrder(tenantId: string, orgId: string, orderId: stri
     }
   }
   // Persist the terminal state WITH the refundId + full refundedAmount on the order.
-  const refundedRow: Order = { ...claimed, status: 'refunded', refundedAmount: chargeTotal, refundProvider, ...(refundId ? { refundId } : {}), updatedAt: nowIso() };
-  await orders.put(refundedRow);
+  // On the CURRENT row: an erasure that landed while Stripe answered must not be undone.
+  const refunded = (row: Order): Order => ({ ...row, status: 'refunded', refundedAmount: chargeTotal, refundProvider, ...(refundId ? { refundId } : {}), updatedAt: nowIso() });
+  const refundedRow = (await rewriteOrder(tenantId, orderId, refunded)) ?? refunded(claimed);
   await notifyObservers(orderRefundObservers, refundedRow, 'refunded'); // ADR 0420 P1
   // ADR 0447 P2 — affiliate clawback (best-effort, idempotent mirror; the old
   // running-balance lane never clawed back a refunded order's commission).
@@ -2582,13 +2672,18 @@ const savedPmKey = (tenantId: string, orgId: string, orderId: string): string =>
 /**
  * ADR 1170 P2 — the commerce data the commerce eraser reaches, for the access
  * export: orders the person placed (as contact) or created (as user), their
- * carts, and the payment methods saved for them. Read only. A saved payment
+ * carts, and the payment methods saved for them. An order found ONLY by the
+ * visitor key gives its id and that visit: a shared browser's key does not prove
+ * whose name and address are on the order. Read only. A saved payment
  * method is shown without its provider ids (the person sees that a method was
  * saved and when they consented, not the Stripe references).
  */
-export async function exportCommerceSubject(tenantId: string, subjectKey: string): Promise<{ orders?: Order[]; carts?: Cart[]; savedPaymentMethods?: Array<Omit<SavedPaymentMethod, 'stripeCustomerId' | 'paymentMethodId'>> }> {
+export async function exportCommerceSubject(tenantId: string, subjectKey: string): Promise<{ orders?: Array<Order | Pick<Order, 'orderId' | 'source'>>; carts?: Cart[]; savedPaymentMethods?: Array<Omit<SavedPaymentMethod, 'stripeCustomerId' | 'paymentMethodId'>> }> {
   if (!tenantId || !subjectKey) return {};
-  const orderRows = (await orders.listForTenantIndexed(tenantId)).filter((o) => o.contactId === subjectKey || o.createdBy === subjectKey);
+  const orderRows = (await orders.listForTenantIndexed(tenantId)).flatMap((o): Array<Order | Pick<Order, 'orderId' | 'source'>> => {
+    if (o.contactId === subjectKey || o.createdBy === subjectKey) return [o];
+    return o.source?.visitorKey === subjectKey ? [{ orderId: o.orderId, source: o.source }] : [];
+  });
   const cartRows = (await carts.listForTenantIndexed(tenantId)).filter((c) => c.userId === subjectKey);
   const pmRows = (await savedPms.listForTenantIndexed(tenantId))
     .filter((r) => r.contactId === subjectKey)
@@ -2606,11 +2701,31 @@ export async function getSavedPaymentMethodForOrder(tenantId: string, orgId: str
   return row && row.tenantId === tenantId && row.orgId === orgId && row.sourceOrderId === orderId ? row : null;
 }
 
-export async function deleteSavedPaymentMethodsForContact(tenantId: string, contactId: string): Promise<number> {
+/** Delete the person's saved payment methods, and withdraw the request to save one from
+ *  their orders (ADR 0296 correction 2026-12-16): Stripe can deliver a payment again for
+ *  days, and a request left on the order would save the method again. The requests go
+ *  FIRST, then the rows are listed: `captureSavedPmFromPaidIntent` writes its row and then
+ *  re-reads the request, so one of the two always removes a row written in between.
+ *  Returns how many saved methods were deleted. */
+export async function deleteSavedPaymentMethodsForContact(tenantId: string, contactId: string, guard?: SubjectEraserRowGuard): Promise<number> {
+  if (!tenantId || !contactId) return 0;
+  const own = guard ?? subjectEraserRowGuard('deleteSavedPaymentMethodsForContact');
+  await own.row(async () => {
+    for (const o of await orders.listForTenantIndexed(tenantId)) {
+      if (o.contactId !== contactId || !o.pmSaveRequested) continue;
+      await own.row(() => rewriteOrder(tenantId, o.orderId, (cur) => {
+        if (cur.contactId !== contactId || !cur.pmSaveRequested) return null;
+        const { pmSaveRequested: _withdrawn, ...rest } = cur;
+        return rest; // `updatedAt` is left alone, as in `clearOrderSourceForSubject`
+      }), o.orderId);
+    }
+  }, 'withdrawSaveRequests');
   let n = 0;
   for (const row of await savedPms.listForTenantIndexed(tenantId)) {
-    if (row.contactId === contactId) { await savedPms.delete(row.id); n += 1; }
+    if (row.contactId !== contactId) continue;
+    await own.row(async () => { await savedPms.delete(row.id); n += 1; }, row.id);
   }
+  if (!guard) own.done();
   return n;
 }
 
@@ -2624,6 +2739,20 @@ export async function deleteSavedPaymentMethodsForContact(tenantId: string, cont
  * Idempotent (a re-run finds the fields already cleared). Best-effort, tenant-scoped.
  */
 const REDACTED_ADDRESS = '[redacted]'; // `line1` is required on the type, so it also marks an already-anonymized address (idempotency guard).
+/** The order with its address down to coarse geography (region/country, kept for tax and
+ *  reporting), or null when there is no address or it is already redacted. `line1` is
+ *  required on the type, so it carries the redaction marker. */
+function withAddressRedacted(o: Order): Order | null {
+  const s = o.shippingAddress;
+  if (!s || s.line1 === REDACTED_ADDRESS) return null;
+  const shippingAddress: NonNullable<Order['shippingAddress']> = {
+    line1: REDACTED_ADDRESS,
+    ...(s.region !== undefined ? { region: s.region } : {}),
+    ...(s.country !== undefined ? { country: s.country } : {}),
+  };
+  return { ...o, shippingAddress, updatedAt: nowIso() };
+}
+
 /** R3 I1 (retention half) — GUEST shipping snapshots have NO subject key: a
  *  contactId-less order (ensureContact failed / anonymous checkout) can never
  *  be reached by `eraseSubject`, so its name+street PII would live forever.
@@ -2641,58 +2770,92 @@ export const GUEST_SHIPPING_RETENTION_DAYS = (() => {
 export async function purgeStaleGuestShipping(now = Date.now(), maxPerPass = 200): Promise<number> {
   const cutoff = now - GUEST_SHIPPING_RETENTION_DAYS * 24 * 60 * 60 * 1000;
   let purged = 0;
+  // Guest-only, and past the window.
+  const due = (o: Order): boolean => !o.contactId && !!o.shippingAddress && !(Date.parse(o.updatedAt ?? o.createdAt) > cutoff);
   for (const o of await orders.list()) {
     if (purged >= maxPerPass) break;
-    if (o.contactId || !o.shippingAddress) continue;             // guest-only
-    if (o.shippingAddress.line1 === REDACTED_ADDRESS) continue;  // idempotent
-    if (Date.parse(o.updatedAt ?? o.createdAt) > cutoff) continue; // inside the window
-    const sAddr = o.shippingAddress;
-    const anonymized: NonNullable<Order['shippingAddress']> = {
-      line1: REDACTED_ADDRESS,
-      ...(sAddr.region !== undefined ? { region: sAddr.region } : {}),
-      ...(sAddr.country !== undefined ? { country: sAddr.country } : {}),
-    };
-    await orders.put({ ...o, shippingAddress: anonymized, updatedAt: nowIso() });
-    purged += 1;
+    if (due(o) && await rewriteOrder(o.tenantId, o.orderId, (cur) => (due(cur) ? withAddressRedacted(cur) : null))) purged += 1;
   }
   return purged;
 }
 
-export async function anonymizeOrderShippingForContacts(tenantId: string, contactIds: ReadonlySet<string>): Promise<number> {
+export async function anonymizeOrderShippingForContacts(tenantId: string, contactIds: ReadonlySet<string>, guard?: SubjectEraserRowGuard): Promise<number> {
   if (!tenantId || contactIds.size === 0) return 0;
+  const own = guard ?? subjectEraserRowGuard('anonymizeOrderShippingForContacts');
   let n = 0;
   for (const o of await orders.listForTenantIndexed(tenantId)) {
-    if (!o.contactId || !contactIds.has(o.contactId) || !o.shippingAddress) continue;
-    const s = o.shippingAddress;
-    if (s.line1 === REDACTED_ADDRESS) continue; // already anonymized
-    // Keep coarse geography (region/country) for tax/reporting; strip the direct
-    // identifiers (name/street/city/postalCode). line1 is required → redaction marker.
-    const anonymized: NonNullable<Order['shippingAddress']> = {
-      line1: REDACTED_ADDRESS,
-      ...(s.region !== undefined ? { region: s.region } : {}),
-      ...(s.country !== undefined ? { country: s.country } : {}),
-    };
-    await orders.put({ ...o, shippingAddress: anonymized, updatedAt: nowIso() });
-    n += 1;
+    if (!o.contactId || !contactIds.has(o.contactId)) continue;
+    if (await own.row(() => rewriteOrder(tenantId, o.orderId, (cur) => (cur.contactId && contactIds.has(cur.contactId) ? withAddressRedacted(cur) : null)), o.orderId)) n += 1;
   }
+  if (!guard) own.done();
+  return n;
+}
+
+/** Erasure of `Order.source`: the visitor key and campaign go from every order of the
+ *  contact or of the visitor key itself, and from those orders' paid events. The order
+ *  stays (a financial record). `updatedAt` is left alone: a guest order's address is
+ *  purged a fixed time after it (`purgeStaleGuestShipping`), and an erasure must not
+ *  restart that clock. The order is cleared BEFORE its event, and `markAsPaid` re-reads
+ *  the visit just before it writes the event, so a payment landing in between almost
+ *  always records no visit. A few milliseconds remain: when this lists the events after
+ *  that re-read and before that write, the event keeps the visit. Running the erasure
+ *  again by the contact's id removes it.
+ *  The orders are listed AGAIN once their visits are gone: a one-click child stored since
+ *  the first listing copied its parent's, and `dropVisitTheParentLost` re-reads the parent
+ *  after storing the child, so one of the two always clears it. */
+export async function clearOrderSourceForSubject(tenantId: string, subjectKey: string, guard?: SubjectEraserRowGuard): Promise<number> {
+  if (!tenantId || !subjectKey) return 0;
+  const own = guard ?? subjectEraserRowGuard('clearOrderSourceForSubject');
+  const theirs = (o: Order): boolean => o.contactId === subjectKey || o.source?.visitorKey === subjectKey;
+  const orderIds = new Set<string>();
+  const clearListed = async (): Promise<number> => {
+    let cleared = 0;
+    for (const o of await orders.listForTenantIndexed(tenantId)) {
+      if (!theirs(o)) continue;
+      orderIds.add(o.orderId);
+      if (!o.source) continue;
+      const written = await own.row(() => rewriteOrder(tenantId, o.orderId, (cur) => {
+        if (!cur.source || !theirs(cur)) return null;
+        const { source: _gone, ...rest } = cur;
+        return rest;
+      }), o.orderId);
+      if (written) cleared += 1;
+    }
+    return cleared;
+  };
+  let n = await clearListed();
+  if (n > 0) n += await clearListed();
+  await own.row(() => clearOrderEventVisits(tenantId, orderIds), 'clearOrderEventVisits');
+  if (!guard) own.done();
   return n;
 }
 
 /** Webhook-side capture: when a paid order requested pm-save and the intent
  *  carries the customer + payment_method ids, persist the reference row.
- *  Idempotent (fixed key); never throws (payment success must not depend on it). */
+ *  Idempotent (fixed key); never throws (payment success must not depend on it).
+ *  The request is read again AFTER the write: an erasure in between has withdrawn it, and
+ *  then the row goes too. A re-read that fails also removes it, because a method is kept
+ *  only while the request to keep it is known to stand. */
 export async function captureSavedPmFromPaidIntent(order: Order, intent: { customer?: unknown; payment_method?: unknown }): Promise<boolean> {
   try {
     if (!order.pmSaveRequested || !order.contactId) return false;
     const customer = typeof intent.customer === 'string' ? intent.customer : '';
     const pm = typeof intent.payment_method === 'string' ? intent.payment_method : '';
     if (!customer || !pm) return false;
+    const id = savedPmKey(order.tenantId, order.orgId, order.orderId);
     await savedPms.put({
-      id: savedPmKey(order.tenantId, order.orgId, order.orderId),
+      id,
       tenantId: order.tenantId, orgId: order.orgId, contactId: order.contactId, sourceOrderId: order.orderId,
       stripeCustomerId: customer, paymentMethodId: pm, consentAt: new Date().toISOString(),
     });
-    return true;
+    let kept = false;
+    try {
+      const now = await getOrder(order.tenantId, order.orgId, order.orderId);
+      kept = now?.pmSaveRequested === true && now.contactId === order.contactId;
+    } finally {
+      if (!kept) await savedPms.delete(id);
+    }
+    return kept;
   } catch {
     return false;
   }
@@ -2704,16 +2867,18 @@ export async function captureSavedPmFromPaidIntent(order: Order, intent: { custo
  *  canceled order (the operator-refund path). Extends the child's reservation
  *  deadline to at least now + the SCA window (never shortens). */
 export async function extendReservationForSca(tenantId: string, orgId: string, orderId: string): Promise<string | null> {
-  const order = await orders.get(orderId);
-  if (!order || order.tenantId !== tenantId || order.orgId !== orgId || order.status !== 'pending' || !order.reservationExpiresAt) return null;
   const windowMs = (() => {
     const raw = Number(process.env.OPENWOP_COMMERCE_SCA_RESERVATION_MS);
     return Number.isFinite(raw) && raw >= 60_000 ? raw : 2 * 60 * 60 * 1000; // default 2h
   })();
   const target = new Date(Date.now() + windowMs).toISOString();
-  if (order.reservationExpiresAt >= target) return order.reservationExpiresAt;
-  const next = { ...order, reservationExpiresAt: target, updatedAt: new Date().toISOString() };
-  await orders.put(next);
+  const open = (o: Order | null): o is Order & { reservationExpiresAt: string } => o !== null && o.orgId === orgId && o.status === 'pending' && !!o.reservationExpiresAt;
+  // Never over a payment that lands meanwhile (a `put` here could undo one).
+  const extended = await rewriteOrder(tenantId, orderId, (o) => (open(o) && o.reservationExpiresAt < target ? { ...o, reservationExpiresAt: target, updatedAt: nowIso() } : null));
+  if (!extended) {
+    const cur = await getOrder(tenantId, orgId, orderId);
+    return open(cur) ? cur.reservationExpiresAt : null; // already long enough, or no longer pending
+  }
   try { await reservationDue.put({ orderId, tenantId, orgId, dueAt: target }); } catch { /* sweep falls back to the order row */ }
   return target;
 }
@@ -2726,12 +2891,14 @@ export async function listChildOrders(tenantId: string, orgId: string, parentOrd
 
 /** Data A+ assessment — redact an erased person's user id in `createdBy`; the row
  *  stays (the org's commercial record). Called by the commerce subject eraser. */
-export async function scrubOrderCreator(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+export async function scrubOrderCreator(tenantId: string, matches: (id: string) => boolean, marker: string, guard?: SubjectEraserRowGuard): Promise<number> {
+  const own = guard ?? subjectEraserRowGuard('scrubOrderCreator');
   let n = 0;
-  for (const row of await orderRows.listForTenantIndexed(tenantId)) {
-    const v = row.createdBy;
-    if (typeof v === 'string' && v !== marker && matches(v)) { await orderRows.put({ ...row, createdBy: marker }); n += 1; }
+  const theirs = (o: Order): boolean => typeof o.createdBy === 'string' && o.createdBy !== marker && matches(o.createdBy);
+  for (const row of await orders.listForTenantIndexed(tenantId)) {
+    if (theirs(row) && await own.row(() => rewriteOrder(tenantId, row.orderId, (cur) => (theirs(cur) ? { ...cur, createdBy: marker } : null)), row.orderId)) n += 1;
   }
+  if (!guard) own.done();
   return n;
 }
 

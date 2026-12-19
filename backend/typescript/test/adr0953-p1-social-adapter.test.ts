@@ -112,6 +112,11 @@ describe('ADR 0953 P1a — Facebook Page posting', () => {
     expect(JSON.stringify(out)).not.toContain('PAGE-TOK');
   });
 
+  it('posts without the [src_N] source markers the reviewer saw (ADR 0355, 2026-12-15)', async () => {
+    await social().publishPost(args({ text: 'Spring is here [src_1, src_2]. [Read more]' }));
+    expect(JSON.parse(posts()[0].body).message).toBe('Spring is here. [Read more]');
+  });
+
   it('a double fire posts once, sequentially and concurrently', async () => {
     const a = args();
     const first = await social().publishPost(a);

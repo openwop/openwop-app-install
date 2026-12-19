@@ -24,6 +24,7 @@
  * bearer-authed probes still group consistently.
  */
 
+import { normalizeFailedAttempt, reservedFailure, refuseFailureEdit, branchedFailureMeta } from '../host/failedConversationAttempt.js';
 import { isChannelIngressConversation } from '../host/channelConversationGuard.js';
 import { chatAuthorSubject } from '../host/chatAuthorSubject.js';
 import { assertClientBindable } from '../host/runClientOrg.js';
@@ -807,7 +808,7 @@ export function registerChatSessionRoutes(app: Express, deps: { storage: Storage
       const prefix = allMessages.slice(0, fromSeq);
       for (let i = 0; i < prefix.length; i++) {
         const m = prefix[i]!;
-        await storage.appendChatMessage({ messageId: `${childId}-m${i}`, sessionId: childId, role: m.role, content: m.content, meta: m.meta, authorSubject: m.authorSubject, createdAt: m.createdAt });
+        await storage.appendChatMessage({ messageId: `${childId}-m${i}`, sessionId: childId, role: m.role, content: m.content, meta: branchedFailureMeta(m, parentId) ?? null, authorSubject: m.authorSubject, createdAt: m.createdAt });
       }
       const meta = await ensureConversationMeta(tenantId, childId, {
         type: parentMeta?.type ?? 'agent',
@@ -836,7 +837,18 @@ export function registerChatSessionRoutes(app: Express, deps: { storage: Storage
       if (convMeta?.type === 'channel') {
         throw new OpenwopError('validation_error', 'Channel messages MUST be posted via /host/openwop-app/channels/:id/messages.', 400);
       }
-      const body = (req.body ?? {}) as AppendMessageRequest;
+      let body = (req.body ?? {}) as AppendMessageRequest;
+      const normalizedFailure = await normalizeFailedAttempt({ storage, tenantId, sessionId: req.params.sessionId, caller: actingUserOf(req), body });
+      if (normalizedFailure) {
+        body = normalizedFailure;
+        const existing = await storage.getChatMessage(req.params.sessionId, normalizedFailure.messageId);
+        if (existing) {
+          if (existing.role !== normalizedFailure.role || existing.content !== normalizedFailure.content || existing.meta !== normalizedFailure.meta || !reservedFailure(existing.meta)) {
+            throw new OpenwopError('conflict', 'This failed attempt already has a different or deleted presentation.', 409);
+          }
+          res.status(200).json(existing); return;
+        }
+      }
       if (typeof body !== 'object' || body === null) {
         throw new OpenwopError('validation_error', 'Request body MUST be a JSON object.', 400);
       }
@@ -892,6 +904,12 @@ export function registerChatSessionRoutes(app: Express, deps: { storage: Storage
       } catch (err) {
         const code = (err as { code?: string }).code;
         if (code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || code === '23505') {
+          if (normalizedFailure) {
+            const existing = await storage.getChatMessage(req.params.sessionId, body.messageId);
+            if (existing && existing.role === body.role && existing.content === body.content && existing.meta === body.meta) {
+              res.status(200).json(existing); return;
+            }
+          }
           throw new OpenwopError(
             'idempotency_key_conflict',
             `chat_message "${body.messageId}" already exists.`,
@@ -995,6 +1013,7 @@ export function registerChatSessionRoutes(app: Express, deps: { storage: Storage
       if (typeof storedMeta.deletedAt === 'string' && existingMsg.role !== 'workflow_run') {
         throw new OpenwopError('validation_error', 'A deleted message cannot be edited.', 400);
       }
+      refuseFailureEdit(existingMsg, body);
       // ADR 0195 D1 — server-derived editedAt: `role !== 'workflow_run'` (the
       // run-card re-persist is the ONLY legitimate non-edit caller) AND the
       // content actually changed. Never client-attested — an author can't hide

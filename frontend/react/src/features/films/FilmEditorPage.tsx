@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { blankFilm, validateFilm, type FilmSpec } from '../../../../../contracts/films.js';
+import { blankFilm, type FilmSpec } from '../../../../../contracts/films.js';
+import { filmReadIssues } from './filmValidation.js';
 import { CanvasEditorPage } from '../../canvas/CanvasEditorPage.js';
 import type { CanvasTypeDefinition, EditorSurfaceProps, ToolbarExtrasProps } from '../../canvas/types.js';
 import { useHistoryState } from '../../ui/useHistoryState.js';
@@ -11,7 +12,7 @@ import { FilmStage } from './FilmStage.js';
 export function FilmPreview({ content }: { content: string }): JSX.Element {
   const { t } = useTranslation('films');
   let film: FilmSpec;
-  try { film = JSON.parse(content) as FilmSpec; if (validateFilm(film).length) throw new Error(); }
+  try { film = JSON.parse(content) as FilmSpec; if (filmReadIssues(film).length) throw new Error(); }
   catch { return <p role="alert">{t('invalid')}</p>; }
   return <FilmStage film={film} position={{ step: 0, progress: 1, blank: false }} />;
 }
@@ -60,7 +61,7 @@ export const filmDefinition: CanvasTypeDefinition<FilmSpec> = {
   // Invalid persisted state is not silently rewritten; server rejects invalid writes.
   coerceDoc: state => {
     if (Object.keys(state).length === 0) return blankFilm('');
-    if (validateFilm(state).length) throw new Error('Invalid film timeline');
+    if (filmReadIssues(state).length) throw new Error('Invalid film timeline');
     return state as unknown as FilmSpec;
   },
 };

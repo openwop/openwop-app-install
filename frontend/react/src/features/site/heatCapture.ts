@@ -8,24 +8,27 @@
  * that does not collect.
  *
  * What leaves the browser: page-relative click coordinates (fractions of the
- * document), an author-given element id when the click landed on one
- * (`data-owx-id`, else `id`, in a markup-safe alphabet), the deepest scroll
- * fraction, and visible time per section (`data-owx-section`, else a `section`'s
- * id). Never text, input values, keystrokes, URLs with queries or the visitor's
- * screen contents. The session key and consent token ride along only so the
- * server can re-check consent; the server stores neither.
+ * document) for every click, with the id of the nearest named element or section it
+ * landed on when there is one (`data-owx-id`, `id` or `data-owx-section`, in a
+ * markup-safe alphabet; never a wrapper around the whole page), the deepest scroll
+ * fraction, and visible time per section (`data-owx-section`, which both page
+ * renderers put on every section, else a `section`'s id). Never text, input
+ * values, keystrokes, URLs with queries or the visitor's screen contents. The
+ * session key and consent token ride along only so the server can re-check
+ * consent; the server stores neither.
  *
  * The visitor withdrawing analytics stops capture: every flush re-reads the
  * decision, and a non-`allowed` decision drops the queue and detaches.
  */
 import { visitorApiBase } from './visitorApi.js';
 import { consentTokenFor, decisionFor } from './visitorConsent.js';
+import { sectionAnchorId } from '../../lib/sectionAnchorId.js';
 
 const FLUSH_MS = 10_000;
 const BATCH_MAX = 50;
 const ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
-type HeatEvent = { t: 'click'; x: number; y: number; sel?: string } | { t: 'scroll'; depth: number } | { t: 'attn'; section: string; ms: number };
+type HeatEvent = { t: 'click'; x: number; y: number; sel?: string } | { t: 'scroll'; depth: number; fold?: number } | { t: 'attn'; section: string; ms: number };
 
 export interface HeatCaptureOptions { orgId: string; visitorKey: string; page: string; experimentId?: string }
 
@@ -34,12 +37,39 @@ function deviceClass(): 'mobile' | 'tablet' | 'desktop' {
   return w < 768 ? 'mobile' : w < 1024 ? 'tablet' : 'desktop';
 }
 
-function stableId(el: Element | null): string | undefined {
-  const hit = el?.closest('[data-owx-id], [id]');
-  if (!hit) return undefined;
-  const id = hit.getAttribute('data-owx-id') ?? hit.id;
-  return id && ID_RE.test(id) ? id : undefined;
+/** An element around the whole page, or around its sections, says nothing about
+ *  where a click landed (the app shell's `<main id="site-main">` holds them all). */
+const PAGE_WRAPPER = 'html, body, main, [role="main"]';
+const isPageWrapper = (el: Element): boolean => el.matches(PAGE_WRAPPER) || el.querySelector(`${PAGE_WRAPPER}, [data-owx-section]`) !== null;
+
+/** The nearest named element at or above the click, then its section. An id that is
+ *  not a stable name (React's `:r1:`) is passed over, not taken as the answer. */
+function clickedId(target: Element | null): string | undefined {
+  for (let el = target; el && !isPageWrapper(el); el = el.parentElement) {
+    // getAttribute, not `.id`: a form's `.id` is its field named "id".
+    for (const id of [el.getAttribute('data-owx-id'), el.getAttribute('id')]) if (id && ID_RE.test(id)) return id;
+    const section = sectionAnchorId(el.getAttribute('data-owx-section'));
+    if (section) return section;
+  }
+  return undefined;
 }
+
+/** Where the click landed, in page pixels. A click made with the keyboard or by
+ *  script carries no position, so it counts at the middle of what it activated. */
+function clickPoint(e: MouseEvent, target: Element | null): { x: number; y: number } {
+  if (target && e.detail === 0 && e.clientX === 0 && e.clientY === 0) {
+    const r = target.getBoundingClientRect();
+    return { x: r.left + window.scrollX + r.width / 2, y: r.top + window.scrollY + r.height / 2 };
+  }
+  return { x: e.pageX, y: e.pageY };
+}
+
+/** A section is in view when half of it is, or when it fills half the window: a
+ *  section taller than two windows can never show half of itself. Reported in 2%
+ *  steps so the second case is noticed while such a section scrolls. */
+const VIEW_STEPS = Array.from({ length: 51 }, (_, i) => i / 50);
+const inView = (en: IntersectionObserverEntry): boolean =>
+  en.isIntersecting && (en.intersectionRatio >= 0.5 || en.intersectionRect.height >= window.innerHeight / 2);
 
 const clamp01 = (n: number): number => Math.min(1, Math.max(0, Number.isFinite(n) ? n : 0));
 
@@ -60,13 +90,14 @@ export async function startHeatCapture(opts: HeatCaptureOptions): Promise<() => 
   const doc = document.documentElement;
   const queue: HeatEvent[] = [];
   let maxDepth = 0;
+  // BEH-02 — the first screen as a share of the page, as this visit first saw it. Read
+  // once: a page that grows later (a lazy section) must not turn a visit that never
+  // scrolled into one that "went past the first screen".
+  const fold = clamp01(window.innerHeight / Math.max(doc.scrollHeight, 1));
   let stopped = false;
   const visibleSince = new Map<Element, number>();
   const attentionMs = new Map<string, number>();
-  const sectionOf = (el: Element): string | undefined => {
-    const id = el.getAttribute('data-owx-section') ?? el.id;
-    return id && ID_RE.test(id) ? id : undefined;
-  };
+  const sectionOf = (el: Element): string | null => sectionAnchorId(el.getAttribute('data-owx-section') ?? el.id);
 
   const send = (events: HeatEvent[]): void => {
     if (events.length === 0) return;
@@ -115,18 +146,21 @@ export async function startHeatCapture(opts: HeatCaptureOptions): Promise<() => 
     if (ended || !stillAllowed()) return;
     ended = true;
     accrueVisible(performance.now());
-    queue.push({ t: 'scroll', depth: clamp01(maxDepth) });
+    queue.push({ t: 'scroll', depth: clamp01(maxDepth), ...(fold > 0 ? { fold } : {}) });
     for (const [section, ms] of attentionMs) if (ms > 0) queue.push({ t: 'attn', section, ms: Math.round(ms) });
     flush();
   };
 
   const onClick = (e: MouseEvent): void => {
     const target = e.target instanceof Element ? e.target : null;
-    if (target?.closest('.visitor-consent')) return; // the consent banner is not the page
-    const sel = stableId(target);
+    // The consent banner is not the page. On a custom domain it sits in a shadow
+    // root, so the click is seen on its host element.
+    if (target?.closest('.visitor-consent, [data-owp-consent]')) return;
+    const sel = clickedId(target);
+    const at = clickPoint(e, target);
     const w = Math.max(doc.scrollWidth, 1);
     const h = Math.max(doc.scrollHeight, 1);
-    queue.push({ t: 'click', x: clamp01(e.pageX / w), y: clamp01(e.pageY / h), ...(sel ? { sel } : {}) });
+    queue.push({ t: 'click', x: clamp01(at.x / w), y: clamp01(at.y / h), ...(sel ? { sel } : {}) });
     if (queue.length >= BATCH_MAX) flush();
   };
   const onScroll = (): void => {
@@ -140,15 +174,23 @@ export async function startHeatCapture(opts: HeatCaptureOptions): Promise<() => 
   const io = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver((entries) => {
     const now = performance.now();
     for (const en of entries) {
-      if (en.isIntersecting && document.visibilityState === 'visible') { if (!visibleSince.has(en.target)) visibleSince.set(en.target, now); }
+      if (inView(en) && document.visibilityState === 'visible') { if (!visibleSince.has(en.target)) visibleSince.set(en.target, now); }
       else if (visibleSince.has(en.target)) {
         const id = sectionOf(en.target);
         if (id) attentionMs.set(id, (attentionMs.get(id) ?? 0) + (now - visibleSince.get(en.target)!));
         visibleSince.delete(en.target);
       }
     }
-  }, { threshold: 0.5 });
-  document.querySelectorAll('[data-owx-section], main section[id]').forEach((el) => { if (sectionOf(el)) io?.observe(el); });
+  }, { threshold: VIEW_STEPS });
+  // Sections can arrive after capture starts (a lazy part of the page, the catalog
+  // filter putting one back), so look again when the page changes. Observing a
+  // section twice is a no-op.
+  const watchSections = (): void => {
+    document.querySelectorAll('[data-owx-section], main section[id]').forEach((el) => { if (sectionOf(el)) io?.observe(el); });
+  };
+  const added = io ? new MutationObserver(watchSections) : null;
+  watchSections();
+  added?.observe(document.body, { childList: true, subtree: true });
 
   document.addEventListener('click', onClick, { capture: true, passive: true });
   window.addEventListener('scroll', onScroll, { passive: true });
@@ -162,6 +204,7 @@ export async function startHeatCapture(opts: HeatCaptureOptions): Promise<() => 
     stopped = true;
     queue.length = 0;
     io?.disconnect();
+    added?.disconnect();
     document.removeEventListener('click', onClick, { capture: true });
     window.removeEventListener('scroll', onScroll);
     document.removeEventListener('visibilitychange', onVisibility);

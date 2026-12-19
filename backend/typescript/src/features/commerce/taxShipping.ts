@@ -22,7 +22,7 @@
 // parcel a quote needs — never the customer's contact details or internal ids.
 
 import { resolveConnectionCredential } from '../connections/connectionsService.js';
-import { toStripeMinorUnits } from '../billing/stripeApi.js';
+import { toStripeMinorUnits } from '../../host/stripe/stripeApi.js';
 import { getGovernancePolicy } from '../../host/governanceService.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -240,7 +240,7 @@ async function easypostRate(secret: string, shipFrom: ShipFrom, address: TaxShip
 async function resolveCred(provider: string, scope: { tenantId: string; actingUserId?: string; orgId: string }): Promise<string | null> {
   try {
     const resolved = await resolveConnectionCredential({ egress: { fixedEndpoint: 'the tax or shipping provider fixed API host' }, tenantId: scope.tenantId, provider, actingUserId: scope.actingUserId, orgId: scope.orgId });
-    return resolved?.secret ?? null;
+    return resolved && 'secret' in resolved ? resolved.secret : null; // ADR 1214 P2: unavailable falls back to flat, like none
   } catch { return null; }
 }
 

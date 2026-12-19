@@ -45,4 +45,7 @@ export const messages = {
   consentError: 'Could not update the memory-learning setting.',
   consentLoadFailed: 'Could not read whether memory-learning is on. It may be ON — this is not confirmation that it is off.',
   consentRetry: 'Try again',
+  // My Profile tab labels (the `profileTabs` slot, core-shrink W2; moved from `profiles`)
+  tabMemory: 'Memory',
+  tabKnowledge: 'Knowledge',
 } as const;

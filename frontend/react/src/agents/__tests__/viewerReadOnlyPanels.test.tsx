@@ -38,6 +38,11 @@ vi.mock('../../client/useEffectiveAccess.js', async (orig) => ({
   },
 }));
 vi.mock('../rosterClient.js', async (orig) => ({ ...(await orig<RosterClient>()), getAgentProfile }));
+// ADR 1212 A3 — the page reads the host's speech-provider list; stub it (ADR 0661).
+vi.mock('../../byok/lib/speechProvidersClient.js', async (orig) => ({
+  ...(await orig<typeof import('../../byok/lib/speechProvidersClient.js')>()),
+  listSpeechProviders: async () => [],
+}));
 vi.mock('../../byok/lib/byokClient.js', async (orig) => ({
   ...(await orig<ByokClient>()),
   listStoredRefs: vi.fn<ByokClient['listStoredRefs']>(async () => []),

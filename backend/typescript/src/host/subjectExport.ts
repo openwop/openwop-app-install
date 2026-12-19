@@ -28,7 +28,8 @@
  *    return them in the first place.
  */
 import { createLogger } from '../observability/logger.js';
-import { registeredSubjectEraserIds, resolveLinkedSubjectKeys } from './subjectErasure.js';
+import { excludedSubjectErasers, registeredSubjectEraserIds, resolveLinkedSubjectKeys, runUnderExportRequest } from './subjectErasure.js';
+import { recordEntry } from './tracegateEntry.js';
 
 const log = createLogger('host.subjectExport');
 
@@ -60,6 +61,7 @@ export function registerSubjectExporter(fn: SubjectExporter, opts: SubjectExport
 }
 
 export function registeredSubjectExporterIds(): string[] {
+  recordEntry('manifest:dsar', '*');
   return exporters.map((e) => e.fn.name);
 }
 
@@ -91,6 +93,7 @@ export function subjectExportCoverage(): {
   erasers: number; covered: string[]; uncovered: string[];
   exempt: { eraser: string; reason: string }[]; unknownExemptions: string[];
 } {
+  recordEntry('manifest:dsar', '*');
   const mirrored = new Set(exporters.flatMap((e) => e.mirrors));
   const ids = [...new Set(registeredSubjectEraserIds())].sort();
   const registered = new Set(ids);
@@ -172,6 +175,11 @@ export interface SubjectExportResult {
   secretFieldsDropped: number;
   /** True when every exporter answered and none returned a row. */
   foundNothing: boolean;
+  /** ADR 0586 D6 correction (ADR 0366) — the erasers, and so the exporters that
+   *  mirror them, this BUILD does not contain: no module of their feature is in
+   *  the bundle, so no store of theirs exists here. The same build-measured list
+   *  the erasure fan-out reports; always empty on the default build. */
+  excludedErasers: string[];
 }
 
 /**
@@ -182,6 +190,16 @@ export async function exportSubject(
   tenantId: string,
   subjectKey: string,
   opts: { timeoutMs?: number; maxRows?: number; now?: () => Date } = {},
+): Promise<SubjectExportResult> {
+  // ADR 1245 D5 — record which key was requested, so a resolver or exporter handed a
+  // key derived along the way can tell it from the address a person named.
+  return runUnderExportRequest(tenantId, subjectKey, () => exportSubjectUnderRequest(tenantId, subjectKey, opts));
+}
+
+async function exportSubjectUnderRequest(
+  tenantId: string,
+  subjectKey: string,
+  opts: { timeoutMs?: number; maxRows?: number; now?: () => Date },
 ): Promise<SubjectExportResult> {
   const timeoutMs = opts.timeoutMs ?? (Number(process.env.OPENWOP_SUBJECT_EXPORT_TIMEOUT_MS) || SUBJECT_EXPORT_TIMEOUT_MS);
   const maxRows = opts.maxRows ?? SUBJECT_EXPORT_MAX_ROWS;
@@ -239,8 +257,19 @@ export async function exportSubject(
     rowCount,
     secretFieldsDropped,
     foundNothing: failed === 0 && rowCount === 0,
+    excludedErasers: excludedSubjectErasers(),
   };
 }
 
 /** Test seam. */
 export function __resetSubjectExporters(): void { exporters.length = 0; exemptions.clear(); }
+
+/** ADR 1237 E3 — every registered exporter with the erasers it mirrors, and every
+ *  exemption, for the host manifest. Read-only copies. */
+export function listSubjectExporters(): { exporters: Array<{ id: string; mirrors: string[] }>; exemptions: Array<{ eraser: string; reason: string }> } {
+  recordEntry('manifest:dsar', '*');
+  return {
+    exporters: exporters.map((e) => ({ id: e.fn.name, mirrors: [...e.mirrors] })),
+    exemptions: [...exemptions].map(([eraser, reason]) => ({ eraser, reason })),
+  };
+}

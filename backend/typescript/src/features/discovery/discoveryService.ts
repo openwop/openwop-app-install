@@ -22,7 +22,7 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
-import { bucketOf } from '../../host/variantAssignment.js';
+import { ASSIGNMENT_HASH, bucketOf, type AssignmentHash } from '../../host/variantAssignment.js';
 import { ensureProductEmbeddingsFresh, queryProductEmbeddingMatches } from './productEmbeddingIndex.js';
 
 /** Issue 6217 (ADR 1110 P2 correction) — the least cosine similarity a product found only
@@ -319,6 +319,9 @@ export interface MerchRule {
   scope: string;
   actions: MerchAction[];
   holdoutPct?: number;
+  /** The holdout's assignment hash, set with it (absent ⇒ legacy djb2, so an
+   *  existing holdout keeps its cohort). */
+  assignmentHash?: AssignmentHash;
   active: boolean;
   /** ADR 1025 (grade MCHUX-1) — an agent created this (chat or run) and no person has
    *  activated it yet; cleared on first activation. Otherwise a proposal and a rule a
@@ -367,7 +370,7 @@ export async function createMerchRule(input: { tenantId: string; orgId: string; 
   const now = nowIso();
   const r: MerchRule = {
     ruleId: `mrl:${randomUUID()}`, tenantId: input.tenantId, orgId: input.orgId, name, scope, actions,
-    ...(holdoutPct !== undefined ? { holdoutPct } : {}),
+    ...(holdoutPct !== undefined ? { holdoutPct, assignmentHash: ASSIGNMENT_HASH } : {}),
     active: input.active !== false,
     ...(input.active === false ? { proposed: true as const } : {}),
     createdBy: input.createdBy, createdAt: now, updatedAt: now,
@@ -423,7 +426,7 @@ export function applyMerchRules(ranked: Product[], rules: MerchRule[], scope: st
   let list = [...ranked];
   for (const rule of applicable) {
     // Holdout: a control-cohort caller sees the unmodified ranking (no rule).
-    if (rule.holdoutPct && sessionKey && bucketOf(sessionKey, rule.ruleId, HOLDOUT_SALT) < rule.holdoutPct * 100) continue;
+    if (rule.holdoutPct && sessionKey && bucketOf(sessionKey, rule.ruleId, HOLDOUT_SALT, rule.assignmentHash) < rule.holdoutPct * 100) continue;
     if (rule.actions.some(isUninterpretable)) {
       // Skipped AND reported — a rule that stopped working must not do so in silence.
       degradedRuleIds.push(rule.ruleId);

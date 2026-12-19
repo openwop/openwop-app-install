@@ -23,7 +23,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initHostExtPersistence, DurableCollection } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
-import { recordUsage, getUsageRollup } from '../src/features/usage-analytics/usageRollupService.js';
+import { recordUsage, getUsageRollup } from '../src/host/usageRollup.js';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const SRC = join(REPO, 'backend', 'typescript', 'src');
@@ -87,7 +87,7 @@ describe('ADR 0695 — concurrent increments are not lost', () => {
     }
     expect(await getUsageRollup('uroll-x'), 'nothing was persisted').toEqual([]);
 
-    const src = code(join(SRC, 'features', 'usage-analytics', 'usageRollupService.ts'));
+    const src = code(join(SRC, 'host', 'usageRollup.ts'));
     expect(src, 'the write goes through compareAndSwap').toContain('compareAndSwap');
     expect(src, 'a bare put would reintroduce the lost update').not.toMatch(/await rollups\.put\(/);
     // Returning the last computed row after the loop would be success-with-wrong-data.

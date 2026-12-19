@@ -41,7 +41,7 @@ interface Props {
 }
 
 export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived, onLeft }: Props): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatChannels']);
   const { t: tc } = useTranslation('common');
   const [detail, setDetail] = useState<ChannelDetail | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -96,7 +96,7 @@ export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived,
       await reload();
       await onChanged();
     } catch (e) {
-      setError(channelErrorCopy(e, (k) => t(k), 'chat:manageError'));
+      setError(channelErrorCopy(e, (k) => t(k), 'chatChannels:manageError'));
     } finally {
       setBusy(false);
     }
@@ -136,7 +136,7 @@ export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived,
         onArchived();
         onClose();
       } catch (e) {
-        setError(channelErrorCopy(e, (k) => t(k), 'chat:manageError'));
+        setError(channelErrorCopy(e, (k) => t(k), 'chatChannels:manageError'));
         setBusy(false);
         setConfirmingArchive(false);
       }
@@ -164,8 +164,8 @@ export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived,
   // `loading` only covers the in-flight fetch).
   if (loadFailed) {
     return (
-      <Modal onClose={onClose} label={t('channelDetailsTitle')} showClose error={t('manageError')}>
-        <h2 className="u-mt-0 u-fs-16">{t('channelDetailsTitle')}</h2>
+      <Modal onClose={onClose} label={t('chatChannels:channelDetailsTitle')} showClose error={t('chatChannels:manageError')}>
+        <h2 className="u-mt-0 u-fs-16">{t('chatChannels:channelDetailsTitle')}</h2>
         <div className="u-flex u-justify-end u-gap-2 u-mt-3">
           <Button variant="secondary" onClick={onClose}>{tc('close')}</Button>
           <Button variant="primary" onClick={() => void reload()}>{tc('retry')}</Button>
@@ -178,27 +178,27 @@ export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived,
   const agentIdsInChannel = roster.filter((r) => r.kind === 'agent').map((r) => r.subjectRef.slice('agent:'.length));
 
   return (
-    <Modal onClose={onClose} label={t('channelDetailsTitle')} showClose loading={detail === null} {...(error ? { error } : {})}>
-      <h2 className="u-mt-0 u-fs-16">{t('channelDetailsTitle')}</h2>
+    <Modal onClose={onClose} label={t('chatChannels:channelDetailsTitle')} showClose loading={detail === null} {...(error ? { error } : {})}>
+      <h2 className="u-mt-0 u-fs-16">{t('chatChannels:channelDetailsTitle')}</h2>
 
       {/* Name + description — the owner edits; everyone else reads. */}
       {canManage ? (
         <>
           <label className="field">
-            <span className="field-label">{t('renameChannelLabel')}</span>
+            <span className="field-label">{t('chatChannels:renameChannelLabel')}</span>
             <input value={name} onChange={(e) => setName(e.target.value)} disabled={busy} maxLength={80} />
           </label>
           {/* Live normalized preview — parity with the create dialog (names are
               lowercase slugs; the server is authoritative). */}
           {normalizeChannelName(name) && normalizeChannelName(name) !== name.trim() && (
-            <p className="muted u-fs-11 u-mt-0 u-mb-1">{t('channelNamePreview', { name: `#${normalizeChannelName(name)}` })}</p>
+            <p className="muted u-fs-11 u-mt-0 u-mb-1">{t('chatChannels:channelNamePreview', { name: `#${normalizeChannelName(name)}` })}</p>
           )}
           <div className="u-flex u-justify-end u-mb-2">
             <Button variant="secondary" size="sm" disabled={busy || !name.trim() || name.trim() === detail?.channel?.name} onClick={onRename}>{tc('save')}</Button>
           </div>
           <label className="field">
-            <span className="field-label">{t('channelDescriptionLabel')}</span>
-            <textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t('channelDescriptionPlaceholder')} rows={2} maxLength={1000} disabled={busy} />
+            <span className="field-label">{t('chatChannels:channelDescriptionLabel')}</span>
+            <textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t('chatChannels:channelDescriptionPlaceholder')} rows={2} maxLength={1000} disabled={busy} />
           </label>
           <div className="u-flex u-justify-end u-mb-2">
             <Button variant="secondary" size="sm" disabled={busy || description.trim() === (detail?.channel?.description ?? '')} onClick={onSaveDescription}>{tc('save')}</Button>
@@ -207,7 +207,7 @@ export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived,
       ) : (
         <>
           <p className="u-fs-13 u-mb-1">
-            <span className="field-label">{t('renameChannelLabel')}: </span>
+            <span className="field-label">{t('chatChannels:renameChannelLabel')}: </span>
             <span>#{detail?.channel?.name}</span>
           </p>
           {detail?.channel?.description && <p className="muted u-fs-12 u-mb-2">{detail.channel.description}</p>}
@@ -218,22 +218,22 @@ export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived,
       {canManage ? (
         <>
           <label className="field">
-            <span className="field-label">{t('channelProjectLabel')}</span>
+            <span className="field-label">{t('chatChannels:channelProjectLabel')}</span>
             <select value={projectId} onChange={(e) => setProjectId(e.target.value)} disabled={busy || projects === null || projectsFailed}>
-              <option value="">{t('channelProjectNone')}</option>
+              <option value="">{t('chatChannels:channelProjectNone')}</option>
               {(projects ?? []).filter((p) => p.canWrite === true && (p.visibility ?? 'org') === 'org').map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               {projectId && projects && !projects.some((p) => p.id === projectId) ? <option value={projectId}>{t(projectsFailed ? 'channelProjectUnknown' : 'channelProjectUnavailable')}</option> : null}
             </select>
           </label>
-          {projectsFailed ? <p className="u-fs-11 u-text-warning u-mt-0 u-mb-1">{t('channelProjectsLoadFailed')}</p> : null}
-          <p className="muted u-fs-11 u-mt-0 u-mb-1">{t('channelProjectHint')}</p>
+          {projectsFailed ? <p className="u-fs-11 u-text-warning u-mt-0 u-mb-1">{t('chatChannels:channelProjectsLoadFailed')}</p> : null}
+          <p className="muted u-fs-11 u-mt-0 u-mb-1">{t('chatChannels:channelProjectHint')}</p>
           <div className="u-flex u-justify-end u-mb-2">
             <Button variant="secondary" size="sm" disabled={busy || projectId === (detail?.channel?.boundProjectId ?? '')} onClick={() => void run(() => setChannelProject(channelId, projectId || null))}>{tc('save')}</Button>
           </div>
         </>
       ) : detail?.channel?.boundProjectId ? (
         <p className="u-fs-12 u-mb-2">
-          <span className="field-label">{t('channelProjectLabel')}: </span>
+          <span className="field-label">{t('chatChannels:channelProjectLabel')}: </span>
           <span>{projects?.find((p) => p.id === detail.channel?.boundProjectId)?.name ?? t(projectsFailed ? 'channelProjectUnknown' : 'channelProjectUnavailable')}</span>
         </p>
       ) : null}
@@ -242,22 +242,22 @@ export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived,
           channel). Managers edit; everyone else reads. */}
       {canManage ? (
         <label className="field">
-          <span className="field-label">{t('postingPolicyLabel')}</span>
+          <span className="field-label">{t('chatChannels:postingPolicyLabel')}</span>
           <select
             aria-describedby={`${channelId}-posting-hint`}
             value={detail?.channel?.postingPolicy ?? 'everyone'}
             disabled={busy || detail === null}
             onChange={(e) => void run(() => setChannelPostingPolicy(channelId, e.target.value === 'managers' ? 'managers' : 'everyone'))}
           >
-            <option value="everyone">{t('postingPolicyEveryone')}</option>
-            <option value="managers">{t('postingPolicyManagers')}</option>
+            <option value="everyone">{t('chatChannels:postingPolicyEveryone')}</option>
+            <option value="managers">{t('chatChannels:postingPolicyManagers')}</option>
           </select>
-          <span id={`${channelId}-posting-hint`} className="muted u-fs-11">{t('postingPolicyHint')}</span>
+          <span id={`${channelId}-posting-hint`} className="muted u-fs-11">{t('chatChannels:postingPolicyHint')}</span>
         </label>
       ) : detail?.channel?.postingPolicy === 'managers' ? (
         <p className="u-fs-12 u-mb-2">
-          <span className="field-label">{t('postingPolicyLabel')}: </span>
-          <span className="muted">{t('postingPolicyManagers')}</span>
+          <span className="field-label">{t('chatChannels:postingPolicyLabel')}: </span>
+          <span className="muted">{t('chatChannels:postingPolicyManagers')}</span>
         </p>
       ) : null}
 
@@ -268,19 +268,19 @@ export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived,
       </p>
 
       {/* Members — the RESOLVED roster (ADR 0192 D2): names + avatars, never raw refs. */}
-      <h3 className="u-fs-13 u-mb-1">{t('membersLabel')}</h3>
+      <h3 className="u-fs-13 u-mb-1">{t('chatChannels:membersLabel')}</h3>
       <ul className="u-list-none u-m-0 u-p-0 u-mb-2">
         {roster.map((m) => {
           const isAgent = m.kind === 'agent';
           const isSelf = viewerRef !== null && m.subjectRef === viewerRef;
-          const roleLabel = m.role === 'owner' ? t('roleOwner') : isAgent ? t('roleAgent') : t('roleMember');
+          const roleLabel = m.role === 'owner' ? t('chatChannels:roleOwner') : isAgent ? t('roleAgent') : t('chatChannels:roleMember');
           return (
             <li key={m.subjectRef} className="u-flex u-items-center u-justify-between u-gap-2 u-fs-12 u-pad-1-2">
               <span className="u-flex u-items-center u-gap-1-5">
                 <Avatar name={m.displayName} size={22} kind={isAgent ? 'agent' : 'user'} />
                 <span className="u-truncate">{m.displayName}</span>
                 {isAgent && <span className="msgbubble-bot-badge">{t('botBadge')}</span>}
-                {isSelf && <span className="chip chip--muted u-fs-10">{t('rosterYou')}</span>}
+                {isSelf && <span className="chip chip--muted u-fs-10">{t('chatChannels:rosterYou')}</span>}
                 <span className="muted">· {isAgent && m.mentionSlug ? `@${m.mentionSlug}` : roleLabel}</span>
               </span>
               {/* ADR 0202 D1/D4 — the agent's reply policy, visible + owner-editable
@@ -288,20 +288,20 @@ export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived,
               {isAgent && (
                 canManage ? (
                   <label className="u-flex u-items-center u-gap-1 u-fs-11 muted">
-                    {t('responsePolicyLabel')}
+                    {t('chatChannels:responsePolicyLabel')}
                     <select
                       className="chanroster-policy-select"
                       value={m.responsePolicy ?? 'mention'}
                       disabled={busy}
                       onChange={(e) => void run(() => setChannelAgentPolicy(channelId, m.subjectRef.slice('agent:'.length), e.target.value === 'all' ? 'all' : 'mention'))}
-                      aria-label={t('responsePolicyAria', { agent: m.displayName })}
+                      aria-label={t('chatChannels:responsePolicyAria', { agent: m.displayName })}
                     >
-                      <option value="all">{t('responsePolicyAll')}</option>
-                      <option value="mention">{t('responsePolicyMention')}</option>
+                      <option value="all">{t('chatChannels:responsePolicyAll')}</option>
+                      <option value="mention">{t('chatChannels:responsePolicyMention')}</option>
                     </select>
                   </label>
                 ) : (
-                  <span className="muted u-fs-11">{t('responsePolicyLabel')}: {m.responsePolicy === 'all' ? t('responsePolicyAll') : t('responsePolicyMention')}</span>
+                  <span className="muted u-fs-11">{t('chatChannels:responsePolicyLabel')}: {m.responsePolicy === 'all' ? t('chatChannels:responsePolicyAll') : t('chatChannels:responsePolicyMention')}</span>
                 )
               )}
               {/* The owner can remove any non-owner member — a user or an agent. */}
@@ -334,7 +334,7 @@ export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived,
           <MemberPicker selectedIds={addUserIds} onChange={setAddUserIds} excludeUserIds={memberIdsInChannel} />
           <AgentPicker selectedIds={addAgentIds} onChange={setAddAgentIds} excludeAgentIds={agentIdsInChannel} />
           <div className="u-flex u-justify-end u-mb-2">
-            <Button variant="secondary" size="sm" disabled={busy || (!addUserIds.length && !addAgentIds.length)} onClick={onAddSelected}>{t('addMemberSubmit')}</Button>
+            <Button variant="secondary" size="sm" disabled={busy || (!addUserIds.length && !addAgentIds.length)} onClick={onAddSelected}>{t('chatChannels:addMemberSubmit')}</Button>
           </div>
 
           {/* ADR 0202 D3 — recurring agent posts, bound to a channel-member agent. */}
@@ -346,15 +346,15 @@ export function ChannelManageDialog({ channelId, onClose, onChanged, onArchived,
           {confirmingArchive ? (
             <div className="u-mt-3">
               {/* Archive is reversible → no danger treatment (ConfirmDialog convention). */}
-              <p className="u-fs-12 u-mb-1">{t('archiveChannelConfirm')}</p>
+              <p className="u-fs-12 u-mb-1">{t('chatChannels:archiveChannelConfirm')}</p>
               <div className="u-flex u-gap-2 u-justify-end">
                 <Button variant="secondary" disabled={busy} onClick={() => setConfirmingArchive(false)}>{tc('cancel')}</Button>
-                <Button variant="primary" size="sm" disabled={busy} onClick={doArchive}>{t('archiveChannelCta')}</Button>
+                <Button variant="primary" size="sm" disabled={busy} onClick={doArchive}>{t('chatChannels:archiveChannelCta')}</Button>
               </div>
             </div>
           ) : (
             <div className="u-flex u-justify-between u-items-center u-mt-3">
-              <Button variant="secondary" size="sm" disabled={busy} onClick={() => setConfirmingArchive(true)}>{t('archiveChannelCta')}</Button>
+              <Button variant="secondary" size="sm" disabled={busy} onClick={() => setConfirmingArchive(true)}>{t('chatChannels:archiveChannelCta')}</Button>
               {/* An admin managing a room it does not own can still leave it. */}
               {!isOwner && viewerRef !== null && roster.some((r) => r.subjectRef === viewerRef) && (
                 <Button variant="secondary" size="sm" disabled={busy} onClick={() => setConfirmingLeave(true)}>{t('leaveChannelCta')}</Button>

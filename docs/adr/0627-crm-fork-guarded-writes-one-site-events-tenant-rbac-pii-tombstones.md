@@ -114,3 +114,18 @@ Renumbered 0625 → 0627 at merge time: the RFC 0165 host-leg ADR landed on `mai
 | P7 closeout | this commit | trackers ticked; `FEATURE-LOOP-2026-09.md` row 4 |
 
 Review rounds: six adversarial passes (frontend ×2, X1, Y ×2, Z, stamp wiring), each of which found at least one real defect that was folded before merge — recorded in the correction notes above. **Owed:** registry republish of `feature.crm.nodes@1.10.0` (real-executor witnesses need the local mount until then); `executor/types.ts` `ctx.connectors.invoke` request type does not yet declare `connectionId` (the `.mjs` node passes it untyped); `create-contact`'s pack description lists fields the node does not forward; `cdp` pt-BR "Estágio" vs `crm` "etapa".
+
+## Correction 2026-12-16: a contact is never left out of its own index
+
+D6's create writes the claim, the row and then the `cdp:contact-ident` entries. A failed
+index write is cleaned up, but a process that dies there runs no cleanup. The contact then
+had no index entry, and a repeat at the same id returned it as finished.
+
+- A repeat at a caller-given id now writes the missing entries
+  (`completeContactIndex`). They come from the row as it stands, not from the repeated
+  input, so a person's later edit is kept. An entry another live contact holds is left
+  alone. No event is emitted, because the first attempt may still be running.
+- The row is read again after the write. If the address changed, or the contact was erased
+  or deleted, the entry is removed. Also when the row cannot be read.
+- A contact with a random id has no repeat. Erasure finds it without the index: ADR 0464
+  §10.

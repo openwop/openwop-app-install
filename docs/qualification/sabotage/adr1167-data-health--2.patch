@@ -1,0 +1,10 @@
+--- a/backend/typescript/src/features/data-health/routes.ts
++++ b/backend/typescript/src/features/data-health/routes.ts
+@@ -24,7 +24,6 @@
+ 
+   app.get(BASE, async (req, res, next) => {
+     try {
+-      requireSuperadmin(req, 'Data health');
+       res.json(await buildDataHealthReport({ storage }, { deep: req.query.deep === 'true' }));
+     } catch (err) {
+       next(err);

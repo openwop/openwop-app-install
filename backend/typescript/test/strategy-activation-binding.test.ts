@@ -445,8 +445,8 @@ describe('ADR 0845 D3 — strategy:record writer ratchet', () => {
     'features/strategy/routes.ts': 11,
     'features/strategy/activationApproval.ts': 1,
     'features/strategy/strategyService.ts': 11,
-    'host/strategyShowcaseSeed.ts': 1,
-    'host/demoOpsPlanningSeed.ts': 2,
+    'features/strategy/strategyShowcaseSeed.ts': 1,
+    'features/strategy/demoOpsPlanningSeed.ts': 2,
   };
   it('pins every writer call site', () => {
     const found: Record<string, number> = {};

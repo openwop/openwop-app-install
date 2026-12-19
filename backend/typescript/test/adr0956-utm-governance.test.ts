@@ -75,6 +75,9 @@ describe('ADR 0956 D5 — buildTrackedUrl / lintTrackedUrl (pure)', () => {
     expect(() => parseUtmPolicy({ required: ['utm_nope'] })).toThrow(/required/);
     expect(() => parseUtmPolicy({ case: 'upper' })).toThrow(/case/);
     expect(parseUtmPolicy({ sources: ['Meta', 'Meta'] }).sources).toEqual(['meta']); // deduped + lowered
+    // Two spellings of one value are one value once lowered (ANL-05).
+    expect(parseUtmPolicy({ sources: ['Meta', 'meta'], mediums: ['CPC', 'cpc'] })).toMatchObject({ sources: ['meta'], mediums: ['cpc'] });
+    expect(parseUtmPolicy({ sources: ['Meta', 'meta'], case: 'any' }).sources).toEqual(['Meta', 'meta']);
   });
 });
 
@@ -246,6 +249,42 @@ describe('ADR 0956 D5 — UTM governance over HTTP + the publish path', () => {
     expect((await owner.call('DELETE', `${base}/Launch_2026`)).status).toBe(200);
     expect((await owner.call('DELETE', `${base}/Launch_2026`)).status).toBe(404);
     expect((await buildAttribution(tenantId, orgId)).rows.find((r) => r.campaignId === mine.campaignId)?.webConversions).toBe(1);
+  });
+
+  // ANL-05 — the screen says "view only" from the server's own answer, and the
+  // writes refuse the same person whatever the screen says.
+  it('the policy and alias reads say who may edit, with the predicate the writes enforce', async () => {
+    const { orgId, peerId, owner, peer } = await seedOrg();
+    const org = `/host/openwop-app/campaign-intel/orgs/${orgId}`;
+    const added = await owner.call('POST', `/host/openwop-app/test/orgs/${orgId}/members`, { displayName: 'Viewer', subject: peerId, roles: ['viewer'] });
+    expect(added.status).toBeLessThan(300);
+    for (const path of ['utm-policy', 'utm-aliases']) {
+      expect((await owner.call('GET', `${org}/${path}`)).body).toMatchObject({ canEdit: true });
+      const asViewer = await peer.call('GET', `${org}/${path}`);
+      expect(asViewer.status).toBe(200);
+      expect(asViewer.body).toMatchObject({ canEdit: false });
+    }
+    expect((await peer.call('PUT', `${org}/utm-policy`, { mediums: ['cpc'], expectedVersion: 0 })).status).toBe(403);
+  });
+
+  // ANL-05 — an alias is a join key. A long name used to be saved as a redaction
+  // marker (or cut at the cap), so the save succeeded and the alias matched nothing.
+  it('aliases: a long campaign name is stored as it is on the conversion, or refused, never rewritten', async () => {
+    const { tenantId, orgId, owner } = await seedOrg();
+    const mine = await makeCampaign(tenantId, orgId, 'Launch', { campaign: 'launch' });
+    const base = `/host/openwop-app/campaign-intel/orgs/${orgId}/utm-aliases`;
+    const long = 'Spring_2026_Newsletter_Launch_EMEA_Segment_A';
+    expect(long.length).toBeGreaterThan(40);
+    await recordEvent({ tenantId, orgId, raw: { type: 'conversion', path: '/thanks', sessionKey: 'long-0', utm: { campaign: long } } });
+    const saved = await owner.call<{ alias: { utmCampaign: string } }>('PUT', base, { utmCampaign: long, campaignId: mine.campaignId });
+    expect(saved.status).toBe(200);
+    expect(saved.body.alias.utmCampaign).toBe(long);
+    expect((await buildAttribution(tenantId, orgId)).rows.find((r) => r.campaignId === mine.campaignId)?.webConversions).toBe(1);
+
+    const over = await owner.call<{ details: { reason: string; field: string } }>('PUT', base, { utmCampaign: 'x'.repeat(201), campaignId: mine.campaignId });
+    expect(over.status).toBe(400);
+    expect(over.body.details).toMatchObject({ reason: 'utm_alias_invalid', field: 'utmCampaign' });
+    expect((await listAliases(tenantId, orgId)).map((a) => a.utmCampaign)).toEqual([long]);
   });
 
   it('trackedUrl: unlinted while campaign-intel is off; linted against the brief org policy when on', async () => {

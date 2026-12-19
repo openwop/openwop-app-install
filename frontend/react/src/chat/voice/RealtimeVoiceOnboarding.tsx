@@ -31,31 +31,31 @@ export function markRealtimeOnboardingSeen(): void {
 }
 
 export function RealtimeVoiceOnboarding({ onClose, onUseRecorded }: { onClose: () => void; onUseRecorded: () => void }): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatVoice']);
   const navigate = useNavigate();
   return (
-    <Modal label={t('voiceRtOnbTitle')} onClose={onClose} showClose>
-      <h2 className="u-mt-0 u-flex u-items-center u-gap-2"><MicIcon size={18} aria-hidden /> {t('voiceRtOnbTitle')}</h2>
-      <p className="u-fs-14">{t('voiceRtOnbBody')}</p>
+    <Modal label={t('chatVoice:voiceRtOnbTitle')} onClose={onClose} showClose>
+      <h2 className="u-mt-0 u-flex u-items-center u-gap-2"><MicIcon size={18} aria-hidden /> {t('chatVoice:voiceRtOnbTitle')}</h2>
+      <p className="u-fs-14">{t('chatVoice:voiceRtOnbBody')}</p>
 
-      <h3 className="u-fs-14 u-fw-600 u-mb-1">{t('voiceRtOnbProviders')}</h3>
+      <h3 className="u-fs-14 u-fw-600 u-mb-1">{t('chatVoice:voiceRtOnbProviders')}</h3>
       <ul className="u-fs-13 u-flex u-flex-col u-gap-1 u-mt-0">
-        <li>{t('voiceRtOnbOpenai')}<ProviderKeyLink id="openai" label={t('voiceRtOnbGetKey')} /></li>
-        <li>{t('voiceRtOnbGemini')}<ProviderKeyLink id="google" label={t('voiceRtOnbGetKey')} /></li>
+        <li>{t('chatVoice:voiceRtOnbOpenai')}<ProviderKeyLink id="openai" label={t('chatVoice:voiceRtOnbGetKey')} /></li>
+        <li>{t('chatVoice:voiceRtOnbGemini')}<ProviderKeyLink id="google" label={t('chatVoice:voiceRtOnbGetKey')} /></li>
       </ul>
 
-      <h3 className="u-fs-14 u-fw-600 u-mb-1">{t('voiceRtOnbHow')}</h3>
+      <h3 className="u-fs-14 u-fw-600 u-mb-1">{t('chatVoice:voiceRtOnbHow')}</h3>
       <ol className="u-fs-13 u-flex u-flex-col u-gap-1 u-mt-0">
-        <li>{t('voiceRtOnbStep1')}</li>
-        <li>{t('voiceRtOnbStep2')}</li>
+        <li>{t('chatVoice:voiceRtOnbStep1')}</li>
+        <li>{t('chatVoice:voiceRtOnbStep2')}</li>
       </ol>
 
       <div className="action-bar u-justify-end u-mt-3">
         <Button variant="secondary" size="sm" onClick={() => { onClose(); onUseRecorded(); }}>
-          {t('voiceRtOnbLater')}
+          {t('chatVoice:voiceRtOnbLater')}
         </Button>
         <Button variant="primary" size="sm" onClick={() => { onClose(); navigate('/keys'); }}>
-          {t('voiceRtOnbSetup')}
+          {t('chatVoice:voiceRtOnbSetup')}
         </Button>
       </div>
     </Modal>

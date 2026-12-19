@@ -37,7 +37,7 @@ function PickerList({
   selected: ReadonlyMap<string, PickerRow>;
   onToggle: (row: PickerRow) => void;
 }): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatChannels']);
   const { t: tc } = useTranslation('common');
   const [query, setQuery] = useState('');
   const matches = useMemo(() => {
@@ -64,16 +64,16 @@ function PickerList({
         type="search"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        placeholder={t('channelPickerSearchPlaceholder')}
+        placeholder={t('chatChannels:channelPickerSearchPlaceholder')}
         aria-label={label}
       />
       <ul className="chanpicker-list" aria-busy={loading}>
         {loading ? (
           <li className="muted u-fs-12 u-pad-1-2">{tc('loading')}</li>
         ) : error ? (
-          <li className="u-fs-12 u-pad-1-2 chanpicker-error">{t('channelPickerError')}</li>
+          <li className="u-fs-12 u-pad-1-2 chanpicker-error">{t('chatChannels:channelPickerError')}</li>
         ) : matches.length === 0 ? (
-          <li className="muted u-fs-12 u-pad-1-2">{t('channelPickerEmpty')}</li>
+          <li className="muted u-fs-12 u-pad-1-2">{t('chatChannels:channelPickerEmpty')}</li>
         ) : matches.map((r) => (
           <li key={r.id}>
             <label className="chanpicker-row">
@@ -91,7 +91,7 @@ function PickerList({
           </li>
         ))}
       </ul>
-      <span className="sr-only" id={`${idPrefix}-count`} aria-live="polite">{t('channelPickerSelectedCount', { count: selected.size })}</span>
+      <span className="sr-only" id={`${idPrefix}-count`} aria-live="polite">{t('chatChannels:channelPickerSelectedCount', { count: selected.size })}</span>
     </div>
   );
 }
@@ -107,7 +107,7 @@ export function MemberPicker({
   /** Already-member ids to hide (manage dialog). */
   excludeUserIds?: readonly string[];
 }): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatChannels']);
   const [users, setUsers] = useState<User[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   useEffect(() => {
@@ -127,7 +127,7 @@ export function MemberPicker({
   return (
     <PickerList
       idPrefix="member-picker"
-      label={t('channelMembersPickerLabel')}
+      label={t('chatChannels:channelMembersPickerLabel')}
       rows={rows}
       loading={users === null}
       error={loadFailed}
@@ -147,7 +147,7 @@ export function AgentPicker({
   onChange: (agentIds: string[]) => void;
   excludeAgentIds?: readonly string[];
 }): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatChannels']);
   const { entries, isLoading, error: agentsError } = useAgentMentions();
   const rows = useMemo<PickerRow[]>(() => {
     const excluded = new Set(excludeAgentIds ?? []);
@@ -159,7 +159,7 @@ export function AgentPicker({
   return (
     <PickerList
       idPrefix="agent-picker"
-      label={t('channelAgentsPickerLabel')}
+      label={t('chatChannels:channelAgentsPickerLabel')}
       rows={rows}
       loading={isLoading}
       error={agentsError !== null}

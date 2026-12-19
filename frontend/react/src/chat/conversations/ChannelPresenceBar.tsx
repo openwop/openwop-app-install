@@ -23,7 +23,7 @@ interface Props {
 }
 
 export function ChannelPresenceBar({ channelId }: Props): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatChannels']);
   const [presence, setPresence] = useState<{ present: string[]; typing: string[] }>({ present: [], typing: [] });
   const [connected, setConnected] = useState(true);
   const everConnected = useRef(false);
@@ -48,7 +48,7 @@ export function ChannelPresenceBar({ channelId }: Props): JSX.Element {
   const liveText = reconnecting
     ? t('reconnecting')
     : hasPresence
-      ? `${t('presentCount', { count: presence.present.length })}${presence.typing.length > 0 ? ` · ${t('typingCount', { count: presence.typing.length })}` : ''}`
+      ? `${t('chatChannels:presentCount', { count: presence.present.length })}${presence.typing.length > 0 ? ` · ${t('chatChannels:typingCount', { count: presence.typing.length })}` : ''}`
       : '';
 
   return (

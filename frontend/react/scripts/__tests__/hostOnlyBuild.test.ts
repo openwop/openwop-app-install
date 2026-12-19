@@ -51,6 +51,15 @@ describe('stripAdopter — the rewrite', () => {
     expect(out).not.toContain('/src/adopter/');
   });
 
+  // ADR 1106 D2 — red if GLOB_LITERAL loses its `menu.ts` arm: the adopter's menu
+  // would reach the host-only bundle and fail its leak check.
+  it('also points the adopter menu glob (src/adopter/menu.ts) at a file that cannot exist', () => {
+    const code = "import.meta.glob('/src/adopter/menu.ts', { eager: true })";
+    const out = stripAdopter(code, '/r/src/chrome/navConfig/adopterMenu.ts');
+    expect(out).toBe(`import.meta.glob('${NO_ADOPTER_DIR}menu.ts', { eager: true })`);
+    expect(stripAdopter("import.meta.glob('/src/adopter/menu.tsx')", '/r/src/x.ts')).toBeNull();
+  });
+
   it('rewrites every adopter literal in a module, whatever the quote', () => {
     const code = 'import.meta.glob("/src/adopter/features/*/a.ts"); import.meta.glob(`/src/adopter/features/*/b.ts`);';
     expect(stripAdopter(code, '/r/src/x.ts')).not.toContain('/src/adopter/');

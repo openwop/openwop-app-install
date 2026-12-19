@@ -56,6 +56,10 @@ const INPUT = {
 async function freshHost(): Promise<Storage> {
   const dir = mkdtempSync(join(tmpdir(), 'adr0591-dd-'));
   const storage = await openStorage(`sqlite://${join(dir, 'dd.db')}`);
+  // ADR 1222 D4 — the emit appends to the effect escape ledger, a keyed run
+  // child, so CTX's run exists (as it does in the executor); an orphan is refused.
+  const at = new Date().toISOString();
+  await storage.insertRun({ runId: CTX.runId, workflowId: 'wf.adr0591-dd', tenantId: CTX.tenantId, status: 'running', inputs: {}, metadata: {}, configurable: {}, createdAt: at, updatedAt: at });
   setNotificationBackend(storage);
   setEffectEscapeBackend(storage);
   setInvocationBackend(storage);

@@ -16,6 +16,7 @@ import { registerSlidesDesignWorkflow } from './designWorkflow.js';
 import { registerSlidesPresentOutline } from './presentOutline.js';
 import { buildSlidesSurface } from './surface.js';
 import { registerSlidesAgentTools } from './agentTools.js';
+import { registerSlidesShareResolvers } from './shareResolver.js';
 
 export const slidesFeature: BackendFeature = {
   id: 'slides',
@@ -26,6 +27,7 @@ export const slidesFeature: BackendFeature = {
   // schema is served at /schemas/artifacts/canvas.slides.schema.json, plus the
   // full-screen editor routes (ADR 0310 Phase B — the shared canvas-editor factory).
   registerRoutes: (deps) => {
+    registerSlidesShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerSlidesDesignWorkflow(); // ADR 0472 P4 — slides.design migrated to chain-backed
     registerSlidesArtifactType();
     registerSlideBlocks(); // ADR 0328 P3 — the closed block catalog (palette + validation)

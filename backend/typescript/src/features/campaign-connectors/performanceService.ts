@@ -54,6 +54,8 @@ export async function listRecords(tenantId: string, orgId: string, campaignId?: 
  *  replaced, not duplicated). Returns counts. */
 export async function persistRecords(
   tenantId: string, orgId: string, rows: ParsedRow[], source: 'csv' | 'api', campaignId?: string,
+  /** INT-01 — count what WOULD be new and what would replace a stored row, and write nothing. */
+  opts: { dryRun?: boolean } = {},
 ): Promise<{ imported: number; deduped: number }> {
   const existing = await records.listByPrefix(`${tenantId}::`);
   const byKey = new Map<string, CampaignPerformanceRecord>();
@@ -84,7 +86,7 @@ export async function persistRecords(
       createdAt: prior?.createdAt ?? now,
     };
     if (prior) deduped++; else imported++;
-    await records.put(rec);
+    if (opts.dryRun !== true) await records.put(rec);
     byKey.set(key, rec);
   }
   return { imported, deduped };
@@ -111,15 +113,18 @@ export async function deleteLegacyDispatchedRows(
 /** Import a CSV blob: parse → map (autodetect unless overridden) → validate → persist. */
 export async function importCsv(
   tenantId: string, orgId: string, csv: string,
-  opts: { mapping?: ColumnMapping; defaultPlatform?: AdPlatform; campaignId?: string; preset?: string } = {},
+  opts: { mapping?: ColumnMapping; defaultPlatform?: AdPlatform; campaignId?: string; preset?: string; dryRun?: boolean } = {},
 ): Promise<ImportResult> {
   requireOrg(orgId);
   const { headers, rows } = parseCsv(csv);
   const mapping = opts.mapping ?? (opts.preset ? mappingWithPreset(headers, opts.preset) : autodetectMapping(headers));
   const today = new Date().toISOString().slice(0, 10);
   const { records: parsed, issues } = mapAndValidate(headers, rows, mapping, opts.defaultPlatform ?? 'google', today);
-  const { imported, deduped } = await persistRecords(tenantId, orgId, parsed, 'csv', opts.campaignId);
+  const { imported, deduped } = await persistRecords(tenantId, orgId, parsed, 'csv', opts.campaignId, { dryRun: opts.dryRun === true });
   const invalid = issues.filter((i) => i.severity === 'error').length;
+  // Campaign Studio INT-01 — a preview also says which of the file's columns were read
+  // as which field, so a wrong match is seen before anything is saved.
+  if (opts.dryRun === true) return { imported, deduped, invalid, issues, dryRun: true, headers, mapping: { ...mapping } };
   return { imported, deduped, invalid, issues };
 }
 
@@ -172,6 +177,14 @@ export async function kpiSummary(tenantId: string, orgId: string, campaignId?: s
   const all = await listRecords(tenantId, orgId, campaignId);
   const recordCurrencies = new Set(all.map((r) => r.currency).filter((v): v is string => !!v));
   const { currency, mixed: currencyMixed, known: currencyKnown } = await resolveKpiCurrency(tenantId, recordCurrencies, orgId, campaignId);
+  return { ...summarizePerformance(all), currency, currencyMixed, currencyKnown };
+}
+
+/** ADR 1246 D2.5 — THE aggregation of performance records: every per-campaign or
+ *  per-platform total the app shows (`kpiSummary`, campaign-intel's funnel, the
+ *  campaign results read) comes from here, so two screens cannot disagree about
+ *  the same records. Pure; currency is resolved by the caller. */
+export function summarizePerformance(all: CampaignPerformanceRecord[]): Omit<KpiSummary, 'currency' | 'currencyMixed' | 'currencyKnown'> {
   // ADR 0907 D3 — a `null` conversions/revenue is UNREPORTED, not zero. Totals
   // sum the reported values; each ratio divides by the spend/clicks of the rows
   // that reported its numerator (`spendR`, `spendC`, `clicksC`), so a platform
@@ -208,9 +221,6 @@ export async function kpiSummary(tenantId: string, orgId: string, campaignId?: s
     recordCount: all.length,
     ...(unreported.conversions > 0 || unreported.revenue > 0 ? { unreported } : {}),
     dateRange: start ? { start, end } : null,
-    currency,
-    currencyMixed,
-    currencyKnown,
   };
 }
 

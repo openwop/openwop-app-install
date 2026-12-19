@@ -113,6 +113,28 @@ describe('data health page', () => {
     expect(text).toContain('Nothing was deleted.');
   });
 
+  it('the run-child integrity check is localized in all four codes, with its enforcement (ADR 1222 D2–D4)', async () => {
+    const at = '2026-12-10T03:00:00.000Z';
+    const cases: Array<[string, Record<string, string | number>, string[]]> = [
+      ['not-run', { enforcement: 'application', keyedTables: 0 }, ['has not run on this install yet', 'through the application, not through database foreign keys']],
+      ['scanning', { enforcement: 'keys', keyedTables: 5, completeTables: 3, tables: 9, at }, ['3 of 9 tables have been read whole', '5 tables have a database foreign key to their run']],
+      ['orphans', { enforcement: 'keys', keyedTables: 1, orphanRuns: 4, orphanTables: 1, completeTables: 0, tables: 9, at }, ['found 4 deleted runs whose rows remain', '1 table is affected.', '1 table has a database foreign key to its run', 'Nothing was deleted.']],
+      ['clean', { enforcement: 'application', keyedTables: 0, completeTables: 9, tables: 9, at }, ['read whole with no leftover rows']],
+    ];
+    for (const [code, params, wants] of cases) {
+      getDataHealth.mockResolvedValue({
+        ...REPORT,
+        checks: [{ id: 'run-child-integrity', label: 'Run history integrity', status: code === 'clean' ? 'ok' : 'info', code, params, detail: 'BACKEND ENGLISH run children', ...(code === 'orphans' ? { action: 'BACKEND ENGLISH action' } : {}) }],
+        summary: { ok: code === 'clean' ? 1 : 0, attention: 0, unknown: 0, info: code === 'clean' ? 0 : 1 },
+      });
+      await mount();
+      const text = document.body.textContent ?? '';
+      expect(text, code).not.toContain('BACKEND ENGLISH');
+      for (const w of wants) expect(text, `${code}: ${w}`).toContain(w);
+      cleanup();
+    }
+  });
+
   it('a clean scan with nothing unchecked does not end in "0 references could not be checked" (DH-4)', async () => {
     getDataHealth.mockResolvedValue({
       ...REPORT,
@@ -284,6 +306,127 @@ describe('data health page', () => {
     expect(text).toContain('Read the delete_engine_compare log lines.');
   });
 
+  it('the delete-engine check says how many delete paths meet the evidence bar, and what the rest wait for (ADR 1188 P2 / REF-2b)', async () => {
+    const since = '2026-11-20T03:00:00.000Z';
+    const base = { compares: 7, complete: 7, incomplete: 0, since };
+    const seen: string[] = [];
+    for (const params of [
+      { ...base, seams: 10, ready: 2, blocked: 4, needsAction: 1, waitingOnScan: 3, waitingOnCompare: 1, waitingOnCoverage: 5, needsDecision: 1, compareEnabled: true, censusMaxAgeHours: 48 },
+      { ...base, seams: 10, ready: 10, blocked: 0, needsAction: 0, waitingOnScan: 0, waitingOnCompare: 0, censusMaxAgeHours: 48 },
+      base, // a report written before the bar existed: no sentence
+      { ...base, seams: 10, ready: 0, compareEnabled: false, censusMaxAgeHours: 48 },
+    ]) {
+      getDataHealth.mockResolvedValue({
+        ...REPORT,
+        checks: [{ id: 'delete-engine', label: 'x', status: 'info', code: 'clean', params, detail: 'BACKEND ENGLISH' }],
+        summary: { ok: 0, attention: 0, unknown: 0, info: 1 },
+      });
+      await mount();
+      seen.push(document.body.textContent ?? '');
+      cleanup();
+    }
+    for (const text of seen) expect(text).not.toContain('BACKEND ENGLISH');
+    expect(seen[0]).toContain('Ready to move to the catalog delete engine: 2 of 10 delete paths.');
+    expect(seen[0]).toContain('5 have a reference the automated delete test does not show handled in this version.');
+    // Review M1: three census sentences. A blocked path is never "waiting for the scan".
+    expect(seen[0]).toContain('4 cannot be checked yet and need a code change.');
+    expect(seen[0]).toContain('1 needs action: remove the rows the scan found pointing at missing records, or raise OPENWOP_ORPHAN_SCAN_ROWS_PER_REF');
+    expect(seen[0]).toContain('3 are waiting for the nightly reference scan');
+    expect(seen[0]).toContain('within the last 48 hours');
+    expect(seen[0]).toContain('1 had a compared delete that left rows or was not fully checked since that scan.');
+    expect(seen[0]).toContain('1 would delete differently under the catalog engine and needs a decision first.');
+    expect(seen[0]).not.toContain('Delete comparing is off');
+    expect(seen[1]).toContain('Ready to move to the catalog delete engine: 10 of 10 delete paths.');
+    expect(seen[1]).not.toContain('waiting for the nightly reference scan');
+    expect(seen[1]).not.toContain('automated delete test');
+    expect(seen[1]).not.toContain('cannot be checked yet');
+    expect(seen[2]).toContain('7 compared deletes since');
+    expect(seen[2]).not.toContain('Ready to move');
+    // Review M4: compare mode off is said once, with the setting.
+    expect(seen[3]).toContain('Delete comparing is off (OPENWOP_DELETE_ENGINE_COMPARE=false), so no delete path can be ready.');
+  });
+
+  it('the delete-engine check lists every delete path with its state as a labelled chip and a localized reason (ADR 1188 P2 / REF-2b)', async () => {
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [{
+        id: 'delete-engine', label: 'x', status: 'info', code: 'not-run', detail: 'BACKEND ENGLISH',
+        params: { seams: 5, ready: 1, blocked: 2, needsAction: 1, waitingOnScan: 1, censusMaxAgeHours: 48 },
+        seams: [
+          { collection: 'roster', state: 'ready', reasons: [] },
+          { collection: 'crm:company', state: 'blocked', reasons: [{ code: 'census-blind', kind: 'blocked', references: [] }, { code: 'census-not-read', kind: 'waiting', references: ['csm:account.crmRef.companyId'] }] },
+          { collection: 'crm:contact', state: 'needs-action', reasons: [{ code: 'census-orphans', kind: 'needs-action', references: ['a:one.contactId', 'b:two.contactId', 'c:three.contactId', 'd:four.contactId', 'e:five.contactId'] }] },
+          { collection: 'wfreg', state: 'waiting', reasons: [{ code: 'census-stale', kind: 'waiting', references: ['workflow:budget.workflowId'] }] },
+          { collection: 'access-orgs', state: 'blocked', reasons: [{ code: 'behaviour-change', kind: 'blocked', references: [] }, { code: 'a-code-this-page-predates', kind: 'waiting', references: [] }] },
+        ],
+      }],
+      summary: { ok: 0, attention: 0, unknown: 0, info: 1 },
+    });
+    await mount();
+    expect(document.body.textContent).not.toContain('BACKEND ENGLISH');
+    const list = screen.getByRole('list', { name: 'Delete paths' });
+    const rows = Array.from(list.querySelectorAll('li'));
+    expect(rows.map((li) => li.querySelector('code')?.textContent)).toEqual(['roster', 'crm:company', 'crm:contact', 'wfreg', 'access-orgs']);
+    // The state is a chip WITH its label, never colour alone.
+    const chips = rows.map((li) => li.querySelector('.chip'));
+    expect(chips.map((c) => c?.textContent)).toEqual(['Ready', 'Blocked', 'Needs action', 'Waiting', 'Blocked']);
+    expect(chips.map((c) => c?.className)).toEqual(['chip chip--success', 'chip chip--muted', 'chip chip--warning', 'chip', 'chip chip--muted']);
+    // A ready path says nothing more.
+    expect(rows[0]?.textContent).toBe('roster Ready');
+    expect(rows[1]?.textContent).toContain('The scan cannot see rows this delete misses. This needs a code change.');
+    expect(rows[1]?.textContent).toContain('The scan has not read every row of these references yet. References: csm:account.crmRef.companyId.');
+    // More than three references: the first three, then a count.
+    expect(rows[2]?.textContent).toContain('The scan found rows pointing at missing records. Remove them. References: a:one.contactId, b:two.contactId, c:three.contactId and 2 more.');
+    expect(rows[2]?.textContent).not.toContain('d:four.contactId');
+    expect(rows[3]?.textContent).toContain('The last full clean scan is older than 48 hours.');
+    expect(rows[4]?.textContent).toContain('The catalog engine would delete differently here. This needs a decision first.');
+    // A reason code this page predates is shown as is, not as a missing-key string.
+    expect(rows[4]?.textContent).toContain('a-code-this-page-predates');
+  });
+
+  it('a path ready on CI evidence alone is its own labelled chip and sentence, and a moved path that regressed asks for its flag off (ADR 1235 A1, A3)', async () => {
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [{
+        id: 'delete-engine', label: 'x', status: 'attention', code: 'owned-regressed', detail: 'BACKEND ENGLISH', action: 'BACKEND ACTION',
+        params: { compares: 3, complete: 3, incomplete: 0, since: '2026-11-20T03:00:00.000Z', seams: 3, ready: 1, vacuous: 1, waitingOnScan: 1, censusMaxAgeHours: 48, regressed: 1 },
+        seams: [
+          { collection: 'roster', state: 'ready', reasons: [] },
+          { collection: 'wfreg', state: 'ready-vacuous', reasons: [] },
+          { collection: 'crm:contact', state: 'waiting', reasons: [{ code: 'census-stale', kind: 'waiting', references: [] }], regressed: true },
+        ],
+      }],
+      summary: { ok: 0, attention: 1, unknown: 0, info: 0 },
+    });
+    await mount();
+    const text = document.body.textContent ?? '';
+    expect(text).not.toContain('BACKEND');
+    expect(text).toContain('1 delete path already moved to the catalog delete engine no longer meets the evidence bar.');
+    expect(text).toContain('Remove those paths from OPENWOP_DELETE_ENGINE_OWNS');
+    expect(text).toContain('1 more passes every check, but no row on this install references it yet');
+    expect(text).toContain('Moving it needs it listed in OPENWOP_DELETE_ENGINE_ACCEPT_VACUOUS.');
+    const rows = Array.from(screen.getByRole('list', { name: 'Delete paths' }).querySelectorAll('li'));
+    const chip = rows[1]?.querySelector('.chip');
+    expect(chip?.textContent).toBe('Ready, build tests only');
+    // An info state: the neutral chip (accent means running on this page).
+    expect(chip?.className).toBe('chip');
+    expect(rows[1]?.textContent).toContain('ready on the delete tests that ship with this build alone');
+    // The moved path that regressed carries its own labelled warning chip.
+    const flagged = Array.from(rows[2]?.querySelectorAll('.chip') ?? []);
+    expect(flagged.map((c) => [c.textContent, c.className])).toEqual([['Moved, regressed', 'chip chip--warning']]);
+  });
+
+  it('a delete-engine check from a backend without the per-path list renders no list', async () => {
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [{ id: 'delete-engine', label: 'x', status: 'info', code: 'not-run', params: { seams: 10, ready: 0, waitingOnScan: 10, censusMaxAgeHours: 48 }, detail: 'BACKEND ENGLISH' }],
+      summary: { ok: 0, attention: 0, unknown: 0, info: 1 },
+    });
+    await mount();
+    expect(screen.queryByRole('list', { name: 'Delete paths' })).toBeNull();
+    expect(document.body.textContent).toContain('10 are waiting for the nightly reference scan');
+  });
+
   it('the tenant-context check is localized in all four states (ADR 1189)', async () => {
     const checks: DataHealthReport['checks'] = [
       { id: 'tenant-context', label: 'BACKEND ENGLISH label', status: 'info', code: 'not-applicable', detail: 'BACKEND ENGLISH na' },
@@ -335,6 +478,48 @@ describe('data health page', () => {
     expect(counting).toContain('Most frequent: getRun=15, listRuns=5.');
     expect(counting).toContain('3 ran after their request\'s response had finished and 1 carried a tenant id with a NUL byte');
     expect(seen.counting!.chip).not.toContain('chip--success');
+  });
+
+  it('the secret-keys check is localized in every code; a missing key with damaged rows carries both actions (KEY-2, B6UX-4/5/10)', async () => {
+    const label = 'BACKEND ENGLISH label';
+    const cases: Array<[string, DataHealthReport['checks'][number]]> = [
+      ['none', { id: 'secret-keys', label, status: 'info', code: 'none', params: { rows: 0 }, detail: 'BACKEND ENGLISH none' }],
+      ['complete', { id: 'secret-keys', label, status: 'ok', code: 'complete', params: { rows: 3 }, detail: 'BACKEND ENGLISH complete' }],
+      ['complete-0', { id: 'secret-keys', label, status: 'ok', code: 'complete', params: { rows: 0 }, detail: 'BACKEND ENGLISH complete 0' }],
+      ['missing', { id: 'secret-keys', label, status: 'attention', code: 'missing-key', params: { rows: 4, keys: 2, ids: 'k0, legacy-v1', unreadable: 0 }, detail: 'BACKEND ENGLISH missing', action: 'BACKEND ENGLISH missing action' }],
+      ['missing-unreadable', { id: 'secret-keys', label, status: 'attention', code: 'missing-key', params: { rows: 4, keys: 1, ids: 'k0', unreadable: 2 }, detail: 'BACKEND ENGLISH both', action: 'BACKEND ENGLISH both action' }],
+      ['unreadable', { id: 'secret-keys', label, status: 'attention', code: 'unreadable', params: { rows: 1 }, detail: 'BACKEND ENGLISH unreadable', action: 'BACKEND ENGLISH unreadable action' }],
+      ['failed', { id: 'secret-keys', label, status: 'unknown', code: 'failed', detail: 'BACKEND ENGLISH failed', action: 'BACKEND ENGLISH failed action' }],
+    ];
+    const seen: Record<string, { text: string; chip: string }> = {};
+    for (const [name, check] of cases) {
+      getDataHealth.mockResolvedValue({ ...REPORT, checks: [check], summary: { ok: 0, attention: 0, unknown: 0, info: 0, [check.status]: 1 } });
+      await mount();
+      seen[name] = { text: document.body.textContent ?? '', chip: chipFor('Encryption keys for stored secrets').className };
+      cleanup();
+    }
+    for (const { text } of Object.values(seen)) expect(text).not.toContain('BACKEND ENGLISH');
+    const missingAction = 'Put the old key back in OPENWOP_BYOK_ENCRYPTION_KEY_PREVIOUS';
+    const unreadableAction = 'Re-enter or delete those secrets.';
+    // KEY-W4-1 — no secrets is a note, never an "All 0" line or the fine chip.
+    expect(seen.none!.text).toContain('No secrets are stored yet, so no key is needed.');
+    expect(seen.none!.text).not.toContain('All 0');
+    expect(seen.none!.chip).not.toContain('chip--success');
+    expect(seen['complete-0']!.text).toContain('No secrets are stored yet');
+    expect(seen.complete!.text).toContain('All 3 stored secrets are sealed under a key this server has.');
+    // B6UX-5 — the count is of secrets, not of keys.
+    expect(seen.missing!.text).toContain('This server no longer has the key that 4 stored secrets were sealed under (key IDs: k0, legacy-v1), so they cannot be decrypted.');
+    expect(seen.missing!.text).toContain(missingAction);
+    expect(seen.missing!.text).not.toContain(unreadableAction);
+    // B6UX-4 — damaged rows reported with a missing key get their own action too.
+    expect(seen['missing-unreadable']!.text).toContain('2 stored secret rows are not readable sealed records.');
+    expect(seen['missing-unreadable']!.text).toContain(missingAction);
+    expect(seen['missing-unreadable']!.text).toContain(unreadableAction);
+    expect(seen.unreadable!.text).toContain('1 stored secret row is not a readable sealed record.');
+    expect(seen.unreadable!.text).toContain(unreadableAction);
+    expect(seen.failed!.text).toContain('The stored secrets could not be counted by key.');
+    expect(seen.failed!.text).toContain('data_health_secret_keys_failed');
+    for (const name of ['missing', 'missing-unreadable', 'unreadable']) expect(seen[name]!.chip, name).toContain('chip--warning');
   });
 
   it('the collection-schemas check is localized in every code, and an invalid count is a warning only under enforce (ADR 1182 P5, CS-3)', async () => {
@@ -488,6 +673,88 @@ describe('data health page', () => {
     expect(at('violations-one').text).not.toContain('Statements:');
   });
 
+  it('the rls-enforce check is localized in every code (ADR 1185 correction 2026-12-03)', async () => {
+    const base = { backend: 'postgres', mode: 'rehearse', asked: 'rehearse', minHours: 4, minCoveragePct: 25, total: 2, enforced: 0, ready: 0, blocked: 2, progress: '', denials: '' };
+    const checks: Array<DataHealthReport['checks'][number] & { key: string }> = [
+      { key: 'sqlite', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'info', code: 'not-applicable', params: { backend: 'sqlite' }, detail: 'BACKEND ENGLISH' },
+      { key: 'no-rls', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'info', code: 'not-applicable', params: { backend: 'postgres' }, detail: 'BACKEND ENGLISH' },
+      { key: 'unreadable', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'unknown', code: 'unreadable', params: { mode: 'rehearse' }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' },
+      // RLS fix 10: a census that cannot be read never hides what the database enforces.
+      { key: 'unreadable-enforced', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'unknown', code: 'unreadable', params: { mode: 'enforce', dbEnforced: 'chat_sessions,runs', enforced: 2 }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' },
+      { key: 'off', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'info', code: 'off', params: { ...base, mode: 'shadow', asked: 'shadow', tables: 'runs=blocked:census-missing' }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' },
+      {
+        key: 'rehearsing', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'info', code: 'rehearsing', detail: 'BACKEND ENGLISH',
+        params: { ...base, tables: 'runs=blocked:census-short+replay-uncovered+some-new-code;chat_sessions=blocked:not-eligible+unclassified-methods+tenant-context-off+login-bypasses-rls+census-missing+census-stale+census-no-traffic+census-coverage+no-gate+census-escaped+marker-ambient+other-login-has-access+other-policies+probe-unreadable', progress: 'runs 1.5/4 h 12/40', denials: 'runs: scope-missing:getRun (3)' },
+      },
+      { key: 'ready', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'info', code: 'ready', params: { ...base, total: 1, ready: 1, blocked: 0, tables: 'runs=ready' }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' },
+      { key: 'ready-escape', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'info', code: 'ready', params: { ...base, asked: 'enforce', total: 1, ready: 1, blocked: 0, tables: 'runs=ready' }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' },
+      { key: 'blocked', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'attention', code: 'blocked', params: { ...base, mode: 'enforce', asked: 'enforce', enforced: 1, blocked: 1, tables: 'runs=enforced;chat_sessions=blocked:census-short' }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' },
+      { key: 'enforcing', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'ok', code: 'enforcing', params: { ...base, mode: 'enforce', asked: 'enforce', total: 2, enforced: 1, blocked: 0, tables: 'runs=enforced;chat_sessions=rehearsing:census-short' }, detail: 'BACKEND ENGLISH' },
+      // Review 2026-12-03: the database's own state, and enforcement made void.
+      { key: 'mixed', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'attention', code: 'mixed', params: { ...base, mode: 'off', asked: 'off', total: 1, enforced: 1, blocked: 0, tables: 'runs=enforced', dbEnforced: 'runs' }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' },
+      { key: 'marker', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'attention', code: 'marker-ambient', params: { ...base, mode: 'enforce', asked: 'enforce', total: 1, enforced: 1, blocked: 0, tables: 'runs=enforced' }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' },
+      { key: 'other-login', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'attention', code: 'other-login-has-access', params: { ...base, mode: 'enforce', asked: 'enforce', total: 1, enforced: 1, blocked: 0, tables: 'runs=enforced', otherLogins: 'runs: reporting' }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' },
+      // RLS-2 and RLS-3 (grade 2026-12-06).
+      { key: 'other-policies', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'attention', code: 'other-policies', params: { ...base, mode: 'enforce', asked: 'enforce', total: 1, enforced: 1, blocked: 0, tables: 'runs=enforced', otherPolicies: 'runs (1)' }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' },
+      { key: 'probe-unreadable', id: 'rls-enforce', label: 'BACKEND ENGLISH label', status: 'unknown', code: 'probe-unreadable', params: { ...base, mode: 'enforce', asked: 'enforce', total: 1, enforced: 1, blocked: 0, tables: 'runs=enforced', unreadProbes: 'ambient-marker' }, detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH' },
+    ];
+    const seen: Record<string, { text: string; chip: string }> = {};
+    for (const { key, ...check } of checks) {
+      getDataHealth.mockResolvedValue({ ...REPORT, checks: [check], summary: { ok: 0, attention: 0, unknown: 0, info: 0, [check.status]: 1 } });
+      await mount();
+      seen[key] = { text: document.body.textContent ?? '', chip: chipFor('Tenant isolation enforcement').className };
+      cleanup();
+    }
+    const at = (k: string): { text: string; chip: string } => {
+      const v = seen[k];
+      if (!v) throw new Error(`no render recorded for ${k}`);
+      return v;
+    };
+    for (const { text } of Object.values(seen)) expect(text).not.toContain('BACKEND ENGLISH');
+    expect(at('sqlite').text).toContain('SQLite has no row-level security. Tenant isolation is enforced by the app only.');
+    expect(at('no-rls').text).toContain('This database has no row-level security.');
+    expect(at('unreadable').text).toContain('The rehearsal census could not be read');
+    expect(at('off').text).toContain('no rehearsal is running (OPENWOP_PG_RLS=shadow)');
+    expect(at('off').text).toContain('Set OPENWOP_PG_RLS=rehearse and restart');
+    expect(at('off').text).toContain('rehearsed it for 4 h');
+    expect(at('rehearsing').text).toContain('Rehearsal is running');
+    expect(at('rehearsing').text).toContain('0 of 2 tables enforced, 0 ready, 2 blocked.');
+    // B6UX-3: the locale's list format, not a hard-coded '; '.
+    expect(at('rehearsing').text).toContain('runs: blocked (the clean rehearsal window is still too short, this build has not run every storage method on it under enforcement, some-new-code).');
+    for (const words of [
+      'this table cannot carry a policy yet', 'with no declared scope', 'transactions do not carry the tenant', 'bypasses row-level security',
+      'never rehearsed on this install', 'more than an hour ago', 'rolled back less than a full rehearsal window ago',
+      'already carries the host marker (app.tenant_bypass)', 'another database role holds privileges on it',
+      'another permissive row-security policy is on it', 'a probe of the database (the host marker or other roles) could not be read', 'no call was seen during rehearsal', 'too few of its storage methods', 'the readiness gate could not be read',
+    ]) expect(at('rehearsing').text).toContain(words);
+    expect(at('rehearsing').text).toContain('storage methods seen): runs 1.5/4 h 12/40.');
+    expect(at('rehearsing').text).toContain('Last calls that enforcement would refuse: runs: scope-missing:getRun (3).');
+    expect(at('ready').text).toContain('0 of 1 table enforced, 1 ready, 0 blocked.');
+    expect(at('ready').text).toContain('runs: ready.');
+    expect(at('ready').text).toContain('Set OPENWOP_PG_RLS=enforce and restart.');
+    expect(at('ready-escape').text).toContain('OPENWOP_PG_RLS_ESCAPE is holding enforcement back.');
+    expect(at('blocked').text).toContain('some tables are still only rehearsed');
+    expect(at('blocked').text).toContain('runs: enforced.');
+    expect(at('blocked').chip).toContain('chip--warning');
+    expect(at('enforcing').text).toContain('Row-level security is enforced');
+    expect(at('enforcing').chip).not.toContain('chip--warning');
+    expect(at('enforcing').text).toContain('chat_sessions: rehearsed on purpose, not named in OPENWOP_PG_RLS_ENFORCE_TABLES (the clean rehearsal window is still too short).');
+    expect(at('mixed').text).toContain('The database enforces some tables (runs) that this instance does not ask to enforce (OPENWOP_PG_RLS=off).');
+    expect(at('mixed').text).toContain('only OPENWOP_PG_RLS_ESCAPE=1 rolls a table back');
+    expect(at('mixed').chip).toContain('chip--warning');
+    expect(at('marker').text).toContain('already carries the host marker');
+    expect(at('marker').chip).toContain('chip--warning');
+    expect(at('other-login').text).toContain('(runs: reporting)');
+    expect(at('other-login').text).toContain('exactly one database login');
+    expect(at('unreadable-enforced').text).toContain('The database enforces chat_sessions, runs.');
+    expect(at('unreadable').text).not.toContain('The database enforces');
+    expect(at('other-policies').text).toContain('another permissive policy is on runs (1)');
+    expect(at('other-policies').text).toContain('AS RESTRICTIVE');
+    expect(at('other-policies').chip).toContain('chip--warning');
+    expect(at('probe-unreadable').text).toContain('could not be read. Whether anything undermines it is not known.');
+    expect(at('probe-unreadable').text).toContain('never reported as none');
+  });
+
   it('the rls-shadow database layer is localized in every state, with plural forms (ADR 1185 ISO-6b)', async () => {
     const app = { backend: 'postgres', appLayer: 'log', since: '2026-11-30T10:00:00.000Z', inspected: 10, crossTenant: 0, globalRead: 0, tables: '', statements: '', lastAt: '' };
     const db = { dbShadowed: 5, dbShadowedTables: 'chat_sessions, dispatch_outbox, idempotent_response, runs, workspace_files', dbPending: 0, dbPendingTables: '', dbSince: '2026-11-30T09:00:00.000Z', dbCrossTenant: 0, dbNullRow: 0, dbTables: '', dbSites: '', dbLastAt: '' };
@@ -635,6 +902,18 @@ describe('data health page', () => {
     await mount();
     expect(screen.queryByRole('button', { name: 'Pause conversions' })).toBeNull();
     expect(screen.getByText('Every conversion is complete, so there is nothing to pause.')).toBeTruthy();
+  });
+
+  it('a conversion that does not apply here is a muted chip with its own words, and does not keep Pause on screen (ADR 1235 E1)', async () => {
+    const job = REPORT.conversions.jobs[0]!;
+    getDataHealth.mockResolvedValue({ ...REPORT, conversions: { paused: false, jobs: [{ ...job, status: 'done', remaining: 0 }, { ...job, id: 'kv-json-copy', status: 'not-applicable', remaining: null, processed: 0 }] } });
+    await mount();
+    const chip = screen.getByText('Doesn’t apply here');
+    expect(chip.className).toContain('chip--muted');
+    expect(screen.getByText(/Only Postgres has the JSON copy column/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Pause conversions' })).toBeNull();
+    expect(screen.getByText('Every conversion that applies to this install is complete, so there is nothing to pause.')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('Every conversion is complete');
   });
 
   it('a running conversion uses the running chip and its localized name (DESIGN.md §5.3)', async () => {
@@ -1122,6 +1401,108 @@ describe('ADR 1201 — the recovery tier', () => {
     expect(section.querySelector('.chip--success')).toBeNull();
   });
 
+  it('ADR 1218 D4 — an operator\'s backup and drill reports are localized, and none shows a success chip', async () => {
+    const at = '2026-12-09T04:00:00.000Z';
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      recovery: SMALL_TEAM,
+      checks: [
+        { id: 'backups', label: 'Backups and restore', status: 'info', code: 'reported-fresh', params: { ageHours: 3, maxAgeHours: 25, source: 'gcp', newestBackupAt: at }, detail: 'BACKEND ENGLISH fresh' },
+        { id: 'backups', label: 'Backups and restore', status: 'attention', code: 'backup-stale', params: { ageHours: 26, reportAgeHours: 0, maxAgeHours: 25, source: 'gcp', newestBackupAt: at }, detail: 'BACKEND ENGLISH stale', action: 'BACKEND ENGLISH act' },
+        { id: 'backups', label: 'Backups and restore', status: 'attention', code: 'report-stale', params: { ageHours: 30, reportAgeHours: 27, maxAgeHours: 25, source: 'compose', newestBackupAt: at }, detail: 'BACKEND ENGLISH report', action: 'BACKEND ENGLISH act' },
+        { id: 'restore-drill', label: 'Restore drill', status: 'attention', code: 'drill-overdue', params: { tier: 'small-team', pitr: 'off', drillAt: at, days: 120, overdueDays: 100 }, detail: 'BACKEND ENGLISH overdue', action: 'BACKEND ENGLISH act' },
+        { id: 'restore-drill', label: 'Restore drill', status: 'attention', code: 'drill-failed', params: { tier: 'small-team', pitr: 'off', drillAt: at, drillTier: 'small-team' }, detail: 'BACKEND ENGLISH failed', action: 'BACKEND ENGLISH act' },
+        { id: 'restore-drill', label: 'Restore drill', status: 'info', code: 'fresh', params: { tier: 'small-team', pitr: 'off', drillAt: at, days: 10, overdueDays: 100 }, detail: 'BACKEND ENGLISH drill fresh' },
+        { id: 'restore-drill', label: 'Restore drill', status: 'info', code: 'none-reported', params: { tier: 'production', drillAt: at, overdueDays: 100 }, detail: 'BACKEND ENGLISH none', action: 'BACKEND ENGLISH act' },
+      ],
+      summary: { ok: 0, attention: 4, unknown: 0, info: 3 },
+    });
+    await mount();
+    const text = document.body.textContent ?? '';
+    expect(text).not.toContain('BACKEND ENGLISH');
+    // ADR 1242 D4 — the drill has its own check and label.
+    expect(text).toMatch(/You reported a passing restore drill on .*, 10 days ago\. This is your report: the app did not observe the drill\./);
+    expect(text).toContain('No restore drill has been reported. Run one every quarter.');
+    expect(text).toContain('Run scripts/restore-drill.sh --tier production --newest-backup and report it with --report-to.');
+    expect(text).toMatch(/You reported a backup from .*, 3 hours ago\. That is within the 25 hours your tier allows\. This is your report: the app cannot see backups itself\./);
+    expect(text).toMatch(/The newest backup you reported is from .*, 26 hours ago\. Your tier allows at most 25 hours\./);
+    expect(text).toContain('No backup report has arrived for 27 hours.');
+    expect(text).toContain('Check that the daily scripts/backup-age.sh --pack compose --report-to job still runs.');
+    expect(text).toMatch(/The last restore drill you reported was on .*, 120 days ago\. Run one every quarter\./);
+    expect(text).toContain('Run scripts/restore-drill.sh --tier small-team --pitr off --newest-backup and report it with --report-to.');
+    expect(text).toMatch(/The last restore drill you reported, on .*, failed\./);
+    expect(document.querySelector('.chip--success')).toBeNull();
+  });
+
+  it('ADR 1242 D7 — the alerting check is localized and the alerts section reads the last pass', async () => {
+    const at = '2026-12-17T12:00:00.000Z';
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [
+        { id: 'alerting', label: 'Alerting', status: 'unknown', code: 'unobservable', detail: 'BACKEND ENGLISH none', action: 'BACKEND ENGLISH act' },
+        { id: 'alerting', label: 'Alerting', status: 'attention', code: 'evaluator-stalled', params: { delivery: 'notifier-home', lastPassAt: at, minutes: 46, intervalMinutes: 15 }, detail: 'BACKEND ENGLISH stalled', action: 'BACKEND ENGLISH act' },
+        { id: 'alerting', label: 'Alerting', status: 'info', code: 'declared', params: { delivery: 'gcp-monitoring', intervalMinutes: 15 }, detail: 'BACKEND ENGLISH declared' },
+      ],
+      summary: { ok: 0, attention: 1, unknown: 1, info: 1 },
+      alerts: { lastPassAt: at, intervalMinutes: 15, firing: [{ signal: 'data.secrets.unreadable', alertSeverity: 'page', checkId: 'secret-keys', code: 'unreadable', since: at }] },
+    });
+    await mount();
+    const text = document.body.textContent ?? '';
+    expect(text).not.toContain('BACKEND ENGLISH');
+    expect(text).toContain('No alert delivery is declared, so nobody is told when a check here needs attention.');
+    expect(text).toContain('The last alert pass ran 46 minutes ago; passes are due every 15 minutes.');
+    expect(text).toContain('Alerts are declared as delivered by gcp-monitoring. No alert pass has run yet.');
+    const section = screen.getByRole('region', { name: 'Alerts' });
+    expect(section.textContent).toContain('data.secrets.unreadable');
+    expect(section.textContent).toContain('Page');
+    expect(document.querySelector('.chip--success')).toBeNull();
+    cleanup();
+
+    getDataHealth.mockResolvedValue({ ...REPORT, alerts: { lastPassAt: null, intervalMinutes: 15, firing: [] } });
+    await mount();
+    expect(screen.queryByRole('region', { name: 'Alerts' })).toBeNull();
+    cleanup();
+
+    getDataHealth.mockResolvedValue({ ...REPORT, alerts: { lastPassAt: null, intervalMinutes: 15, firing: [], instance: { evaluatedAt: null, firing: [] } } });
+    await mount();
+    expect(screen.queryByRole('region', { name: 'Alerts' })).toBeNull();
+  });
+
+  it('ADR 1242 P5 — tested and test-stale are localized and say whose report it is', async () => {
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [
+        { id: 'alerting', label: 'Alerting', status: 'info', code: 'tested', params: { delivery: 'gcp-monitoring', intervalMinutes: 15, testedAt: '2026-12-10T12:00:00.000Z', days: 7, pageSeconds: 42, ticketSeconds: 310 }, detail: 'BACKEND ENGLISH tested' },
+        { id: 'alerting', label: 'Alerting', status: 'attention', code: 'test-stale', params: { delivery: 'gcp-monitoring', intervalMinutes: 15, testedAt: '2026-08-01T12:00:00.000Z', days: 138, pageSeconds: 5, ticketSeconds: 5 }, detail: 'BACKEND ENGLISH stale', action: 'BACKEND ENGLISH act' },
+      ],
+      summary: { ok: 0, attention: 1, unknown: 0, info: 1 },
+    });
+    await mount();
+    const text = document.body.textContent ?? '';
+    expect(text).not.toContain('BACKEND ENGLISH');
+    expect(text).toContain('Someone reported receiving both test alerts 7 days ago (the page after 42 s, the ticket after 310 s). This is their report: the app has not seen an alert arrive.');
+    expect(text).toContain('The last test alerts were reported received 138 days ago; a test is due every quarter.');
+    expect(text).toContain('Run scripts/alert-test.sh, then report when each alert arrived.');
+  });
+
+  it('ADR 1242 P1c — the serving instance\'s own alerts show even before an install pass', async () => {
+    const at = '2026-12-17T12:00:00.000Z';
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      alerts: {
+        lastPassAt: null, intervalMinutes: 15, firing: [],
+        instance: { evaluatedAt: at, firing: [{ signal: 'data.tenant.context-latched', alertSeverity: 'page', checkId: 'tenant-context', code: 'latched-off', since: at }] },
+      },
+    });
+    await mount();
+    const section = screen.getByRole('region', { name: 'Alerts' });
+    expect(section.textContent).toContain('This server instance');
+    expect(section.textContent).toContain('data.tenant.context-latched');
+    expect(section.textContent).toContain('Page');
+    expect(section.textContent).not.toContain('Last alert pass');
+    expect(section.querySelector('.chip--success')).toBeNull();
+  });
+
   it('a declared production tier shows failover and minutes; evaluation shows no targets', async () => {
     getDataHealth.mockResolvedValue({
       ...REPORT,
@@ -1175,5 +1556,36 @@ describe('ADR 1201 — the recovery tier', () => {
     getDataHealth.mockResolvedValue(REPORT);
     await mount();
     expect(screen.queryByRole('region', { name: 'Recovery tier' })).toBeNull();
+  });
+  it('ADR 1221 P6 — storage-growth renders localized, names the over-budget namespaces, and never the backend English', async () => {
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [{
+        id: 'storage-growth', label: 'x', status: 'info', code: 'over-budget',
+        params: { day: '2026-12-01', namespaces: 40, rows: 1000, bytes: 5000, provisional: true, over: 2 },
+        overBudget: [
+          { namespace: 'chat:scratch', class: 'scratch', rows: 200_000, bytes: 1, rule: 'rows' },
+          { namespace: 'audit:events', class: 'event', rows: 1, bytes: 2_000_000_000, rule: 'bytes' },
+        ],
+        detail: 'BACKEND ENGLISH', action: 'BACKEND ENGLISH',
+      }],
+      summary: { ok: 0, attention: 0, unknown: 0, info: 1 },
+    });
+    await mount();
+    let text = document.body.textContent ?? '';
+    expect(text).toContain('2 namespaces are over their retention class\'s budget on 2026-12-01');
+    expect(text).toContain('chat:scratch');
+    expect(text).toContain('audit:events');
+    expect(text).not.toContain('BACKEND ENGLISH');
+    cleanup();
+    getDataHealth.mockResolvedValue({
+      ...REPORT,
+      checks: [{ id: 'storage-growth', label: 'x', status: 'unknown', code: 'unmeasured', params: { reason: 'timeout', day: '2026-12-01' }, detail: 'BACKEND ENGLISH', action: 'x' }],
+      summary: { ok: 0, attention: 0, unknown: 1, info: 0 },
+    });
+    await mount();
+    text = document.body.textContent ?? '';
+    expect(text).toContain('The namespace measurement on 2026-12-01 did not finish, so that day has no counts.');
+    expect(text).not.toContain('BACKEND ENGLISH');
   });
 });

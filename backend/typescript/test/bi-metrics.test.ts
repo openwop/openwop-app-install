@@ -23,7 +23,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
-import { createEntityType, createEntity, mintSystemType } from '../src/features/entities/entitiesService.js';
+import { createEntityType, createEntity, mintSystemType } from '../src/host/contentKernel/entitiesService.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createDeal } from '../src/features/crm/entities/deals.js';

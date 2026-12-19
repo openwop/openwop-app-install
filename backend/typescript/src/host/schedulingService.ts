@@ -106,6 +106,11 @@ export type ScheduleSkipReason =
   /** ADR 0985 D2 — a scheduled chat's cadence fires more often than hourly (the
    *  floor every door shares). Re-cadencing it coarser resumes it. */
   | 'cadence-too-frequent'
+  /** ADR 1246 D5 — a scheduled campaign launch came due and the campaign could
+   *  not launch: its launch plan has blockers, it is closed or live already, or
+   *  a launch run is going. Asked before the run; the job is spent, and the
+   *  Launch step shows the plan's blockers so the person can fix and reschedule. */
+  | 'launch-not-ready'
   | 'no-next-fire';
 
 export interface ScheduledJob {

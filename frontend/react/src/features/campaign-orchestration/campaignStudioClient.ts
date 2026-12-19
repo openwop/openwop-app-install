@@ -25,9 +25,42 @@ export interface MarketingCampaign {
   productRefs?: CampaignProductRef[];
   /** ADR 0941 D3 — system flags needing a person (e.g. a linked product was deleted). */
   attention?: CampaignAttention[];
+  /** ADR 0941 D2b — the campaign's goal; the ADR 1154 Plan step needs one. */
+  goal?: CampaignGoal;
+  /** CMP-01 — planned start and end dates (`YYYY-MM-DD`). Planning only: nothing runs on them. */
+  schedule?: CampaignSchedule;
+  /** CMP-01 — the owning member's user id, when the campaign has an owner. */
+  ownerUserId?: string;
+  /** What pausing or archiving did to the campaign's ads. Absent on a stopped
+   *  campaign: it was stopped before its ads were paused with it. */
+  adPause?: CampaignAdPause;
+  /** Paused or archived before it became `draft` / `completed`: still stopped. */
+  stoppedFrom?: 'paused' | 'archived';
 }
+/** Ads the server could not confirm paused. MIRRORS the backend's `AdPauseReason`
+ *  (`campaign-orchestration/types.ts`). */
+export type AdPauseReason = 'not_connected' | 'not_supported' | 'refused' | 'timed_out' | 'no_ad_account' | 'failed' | 'not_attempted' | 'activated_late';
+export interface CampaignAdPause {
+  at: string;
+  unconfirmed: Array<{ platform: string; platformCampaignId: string; adAccountId?: string; name?: string; reason: AdPauseReason }>;
+}
+/** ADR 0941 D2b — the closed set of goal metrics. MIRRORS the backend's
+ *  `GOAL_METRICS` (`campaign-orchestration/routes.ts`); a parity test pins it. */
+export const CAMPAIGN_GOAL_METRICS = ['conversions', 'purchases', 'revenue', 'leads', 'qualified_leads', 'roas', 'cpa', 'cpl'] as const;
+export type CampaignGoalMetric = (typeof CAMPAIGN_GOAL_METRICS)[number];
+export interface CampaignGoal {
+  outcome: { metric: CampaignGoalMetric; target: number; by?: string };
+  mediaBudget?: { totalMinor: number; currency: string; dailyCapMinor?: number };
+  guardrails?: Array<{ metric: string; op: '<=' | '>='; value: number }>;
+  version: number;
+}
+/** What a goal edit sends: the server assigns the version; null clears the goal. */
+export type CampaignGoalInput = Omit<CampaignGoal, 'version'> | null;
 export interface CampaignProductRef { productId: string; role: 'primary' | 'secondary' }
-export interface CampaignAttention { reason: 'product_deleted'; productId: string; at: string }
+export type CampaignAttention =
+  | { reason: 'product_deleted'; productId: string; at: string }
+  /** ADR 0571 D6 — the platform rejected or limited one of the campaign's ads. */
+  | { reason: 'ad_delivery_issue'; platform: string; platformCampaignId: string; platformAdId?: string; state: 'rejected' | 'limited'; at: string };
 
 /** ADR 0941 D1 — one section of `GET …/campaigns/:id/links`. A failed read is
  *  `failed` and a feature that is off is `unavailable`: neither is "not linked". */
@@ -58,8 +91,12 @@ export interface AdDispatch {
    *  it (`DispatchLedgerRow`); without it an operator who needs to act on the
    *  platform has an opaque campaign id and nowhere to take it. */
   adAccountId?: string;
+  /** ADR 0571 D4 — the last delivery status this app asked the platform for
+   *  (Go Live, a spend cap, an operator), and when. Absent: unchanged since dispatch. */
+  requested?: DeliveryRequest;
 }
-export interface BriefRef { id: string; name: string; status: string; kernel?: MessagingKernel }
+export interface DeliveryRequest { status: 'paused' | 'active'; by: 'launch' | 'cap' | 'pacing' | 'operator' | 'promotion'; at: string }
+export interface BriefRef { id: string; name: string; status: string; kernel?: MessagingKernel; kernelStale?: boolean }
 export interface OrgRef { orgId: string; name: string }
 
 export class FeatureDisabledError extends Error {}
@@ -81,11 +118,36 @@ export async function listCampaigns(orgId?: string): Promise<MarketingCampaign[]
   const suffix = orgId ? `/campaigns?orgId=${encodeURIComponent(orgId)}` : '/campaigns';
   return (await asJson<{ campaigns: MarketingCampaign[] }>(await fetch(`${base}${suffix}`, fetchOpts({ headers: authedHeaders() })), 'listCampaigns')).campaigns;
 }
+/** ADR 1154 D3 — "New campaign": the brief and its draft campaign, created together. */
+export async function createCampaignWithBrief(input: { orgId: string; name: string; productName?: string }): Promise<MarketingCampaign> {
+  return (await asJson<{ campaign: MarketingCampaign }>(await fetch(`${base}/campaigns`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) })), 'createCampaign')).campaign;
+}
+/** ADR 1154 D3 — the campaign for a brief that has none yet (create-or-return). */
+export async function campaignForBrief(briefId: string): Promise<MarketingCampaign> {
+  return (await asJson<{ campaign: MarketingCampaign }>(await fetch(`${base}/campaigns/for-brief`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ briefId }) })), 'campaignForBrief')).campaign;
+}
 export async function finalizeBrief(briefId: string): Promise<MarketingCampaign> {
   return (await asJson<{ campaign: MarketingCampaign }>(await fetch(`${base}/finalize`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ briefId }) })), 'finalize')).campaign;
 }
-export async function updateCampaign(id: string, patch: { name?: string; status?: CampaignStatus; productRefs?: CampaignProductRef[]; attention?: [] }): Promise<MarketingCampaign> {
+/** CMP-01 — a campaign's planned dates. Either may be set alone. */
+export interface CampaignSchedule { startDate?: string; endDate?: string }
+export async function updateCampaign(id: string, patch: { name?: string; status?: CampaignStatus; productRefs?: CampaignProductRef[]; attention?: []; goal?: CampaignGoalInput; schedule?: CampaignSchedule | null; ownerUserId?: string | null }): Promise<MarketingCampaign> {
   return (await asJson<{ campaign: MarketingCampaign }>(await fetch(`${base}/campaigns/${encodeURIComponent(id)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) })), 'updateCampaign')).campaign;
+}
+/** CMP-01 — a campaign's owner by name. `member: false` is an owner who has since
+ *  left the client. `options` (who can be made the owner) is present only for
+ *  someone who can edit the campaign. */
+export interface CampaignOwnerOption { userId: string; displayName: string }
+export interface CampaignOwnerInfo {
+  owner: { userId: string; displayName: string; member: boolean } | null;
+  canAssign: boolean;
+  options?: CampaignOwnerOption[];
+}
+export async function getCampaignOwner(id: string): Promise<CampaignOwnerInfo> {
+  const body = await asJson<Partial<CampaignOwnerInfo>>(await fetch(`${base}/campaigns/${encodeURIComponent(id)}/owner`, fetchOpts({ headers: authedHeaders() })), 'getCampaignOwner');
+  // An answer without the two fields every answer has is a failed read, not "no owner".
+  if (body.owner === undefined || typeof body.canAssign !== 'boolean') throw new Error('getCampaignOwner: unreadable answer');
+  return { owner: body.owner, canAssign: body.canAssign, ...(Array.isArray(body.options) ? { options: body.options } : {}) };
 }
 /** ADR 0852 — one campaign, with its linked `projectId` when it has one. */
 export async function getCampaign(id: string): Promise<MarketingCampaign> {
@@ -99,8 +161,33 @@ export async function ensureCampaignProject(id: string): Promise<string> {
 export async function getCampaignLinks(id: string): Promise<CampaignLinks> {
   return (await asJson<{ links: CampaignLinks }>(await fetch(`${base}/campaigns/${encodeURIComponent(id)}/links`, fetchOpts({ headers: authedHeaders() })), 'getCampaignLinks')).links;
 }
-export async function deleteCampaign(id: string): Promise<void> {
-  await asJson<{ deleted: boolean }>(await fetch(`${base}/campaigns/${encodeURIComponent(id)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() })), 'deleteCampaign');
+/** ADR 0356 P2 — the brief fields the overview's "Decided so far" reads. */
+export interface WorkspaceBrief {
+  id: string; name: string; status: string; productName?: string; personaIds?: string[];
+  messaging?: { primaryValueProp?: string }; kernel?: MessagingKernel; kernelStale?: boolean;
+}
+/** ADR 0356 P2 / ADR 1246 D6 — the campaign workspace: campaign + brief + linked
+ *  production plan in one read (`GET …/campaigns/:id/workspace`). A missing brief
+ *  or plan is `null`; a plan whose feature is off is `null` too. */
+export interface CampaignWorkspace { campaign: MarketingCampaign; brief: WorkspaceBrief | null; productionPlan: { name?: string } | null }
+export async function getCampaignWorkspace(id: string): Promise<CampaignWorkspace> {
+  return asJson<CampaignWorkspace>(await fetch(`${base}/campaigns/${encodeURIComponent(id)}/workspace`, fetchOpts({ headers: authedHeaders() })), 'getCampaignWorkspace');
+}
+export type UnconfirmedAd = CampaignAdPause['unconfirmed'][number];
+/** The delete was refused: these ads could not be confirmed paused. The campaign is still there, stopped. */
+export class CampaignAdsRunningError extends Error {
+  constructor(message: string, readonly ads: UnconfirmedAd[]) { super(message); }
+}
+/** Pauses the campaign's ads, then deletes it. `keepRunning` names the ads the person
+ *  accepted may keep running; any other unconfirmed ad refuses the delete. */
+export async function deleteCampaign(id: string, keepRunning: readonly UnconfirmedAd[] = []): Promise<void> {
+  const query = keepRunning.length > 0 ? `?keepRunning=${encodeURIComponent(keepRunning.map((a) => `${a.platform}:${a.platformCampaignId}`).join(','))}` : '';
+  const res = await fetch(`${base}/campaigns/${encodeURIComponent(id)}${query}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() }));
+  if (res.status === 409) {
+    const body = (await res.clone().json().catch(() => null)) as { message?: string; details?: { reason?: string; ads?: UnconfirmedAd[] } } | null;
+    if (body?.details?.reason === 'campaign_ads_running' && Array.isArray(body.details.ads)) throw new CampaignAdsRunningError(body.message ?? '', body.details.ads);
+  }
+  await asJson<{ deleted: boolean }>(res, 'deleteCampaign');
 }
 export async function listBriefs(orgId?: string): Promise<BriefRef[]> {
   // R2 CO-SP-2 — this used to `catch { return [] }`, so a failed/forbidden/
@@ -112,6 +199,19 @@ export async function listBriefs(orgId?: string): Promise<BriefRef[]> {
 export async function listDispatches(campaignId: string): Promise<AdDispatch[]> {
   return (await asJson<{ dispatches: AdDispatch[] }>(await fetch(`${base}/campaigns/${encodeURIComponent(campaignId)}/dispatches`, fetchOpts({ headers: authedHeaders() })), 'listDispatches')).dispatches;
 }
+/** ADS-08 — one recorded change to a campaign's ads. `from` is absent when no earlier record says what the value was. */
+export interface AdChange {
+  at: string; actor: string;
+  kind: 'published' | 'budget' | 'paused' | 'activated' | 'ceiling' | 'approval-requested' | 'launch-not-undone';
+  platform: string; platformCampaignId: string; campaignName?: string;
+  budget?: { from?: number; to: number };
+  delivery?: { from?: 'paused' | 'active'; to: 'paused' | 'active' };
+  reason?: string;
+}
+export interface AdChangeHistory { changes: AdChange[]; truncated: boolean; campaignsNotRead: number }
+export async function listAdChanges(campaignId: string): Promise<AdChangeHistory> {
+  return asJson<AdChangeHistory>(await fetch(`${base}/campaigns/${encodeURIComponent(campaignId)}/ad-changes`, fetchOpts({ headers: authedHeaders() })), 'listAdChanges');
+}
 export async function listOrgs(): Promise<OrgRef[]> {
   return (await asJson<{ orgs: OrgRef[] }>(await fetch(`${config.baseUrl}/host/openwop-app/orgs`, fetchOpts({ headers: authedHeaders() })), 'listOrgs')).orgs;
 }
@@ -119,8 +219,10 @@ export async function listOrgs(): Promise<OrgRef[]> {
 /** ADR 0960 D1 — the campaign command snapshot (runs, live nodes, open gates). */
 export interface CommandSnapshot {
   campaign: { id: string; orgId: string; name: string; status: CampaignStatus; goalVersion?: number };
-  runs: Array<{ runId: string; workflowId: string; role: string; status: string; startedAt: string; definitionRevision?: string; parentRunId?: string }>;
+  runs: Array<{ runId: string; workflowId: string; role: string; status: string; startedAt: string; definitionRevision?: string; parentRunId?: string; costUsd?: number }>;
   runsTruncated: boolean;
+  /** AGT-02 — AI cost of the listed runs. Absent from a backend older than this field. */
+  aiCost?: { usd: number | null; pricedRuns: number; unpricedRuns: number; liveRuns: number };
   nodes: Array<{ runId: string; nodeId: string; status: 'running' | 'completed' | 'failed' | 'suspended' }>;
   nodesTruncated: boolean;
   gates: Array<{ interruptId: string; runId: string; nodeId: string; kind: string; createdAt: string; ageMs: number }>;
@@ -139,6 +241,8 @@ export async function getCommandRunDefinition(campaignId: string, runId: string)
 export const CAMPAIGN_STATUSES: ReadonlyArray<CampaignStatus> = ['draft', 'active', 'paused', 'completed', 'archived'];
 /** The Campaign Strategist agent the chat deep-link scopes to (ADR 0058). */
 export const CAMPAIGN_STRATEGIST_AGENT = 'vendor.openwop-app.campaign-orchestration.agents.campaign-strategist';
+/** ADR 1246 D7 — the Create step's "Ask the Creative Director" (the one chat, scoped). */
+export const CREATIVE_DIRECTOR_AGENT = 'vendor.openwop-app.campaign-studio.agents.creative-director';
 
 /** ADR 0941 D5 — the deep-linkable campaign detail. */
 export const campaignDetailPath = (id: string): string => `/campaign-studio/campaigns/${encodeURIComponent(id)}`;

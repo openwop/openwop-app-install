@@ -21,7 +21,10 @@ import {
   getCollection,
   getDocument,
   ingestDocument,
+  refreshUrlDocument,
   ingestMediaCollection,
+  bulkUpdateDocumentLabels,
+  updateDocumentLabels,
   listCollections,
   listDocuments,
   ragQuery, searchDetailed,
@@ -32,6 +35,7 @@ import {
   cancelReindex,
   getReindexJob,
 } from './kbService.js';
+import { parseDocumentFilter, parseFilterQuery, parseNewLabels } from './documentLabels.js';
 
 
 /**
@@ -195,7 +199,9 @@ export function registerKbRoutes(deps: RouteDeps): void {
   app.get(`${BASE}/collections/:collectionId/documents`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await requireOrgScope(req, 'workspace:read');
-      res.json({ documents: await listDocuments(tenantId, orgId, req.params.collectionId, kbCaller(req)) });
+      // ADR 1250 — `?folder=…&product=a&product=b`; nothing sent ⇒ every document.
+      const filter = parseFilterQuery(req.query);
+      res.json({ documents: await listDocuments(tenantId, orgId, req.params.collectionId, kbCaller(req), filter) });
     } catch (err) { next(err); }
   });
 
@@ -216,6 +222,7 @@ export function registerKbRoutes(deps: RouteDeps): void {
       const raw = (req.body ?? {}) as Record<string, unknown>;
       const doc = await ingestDocument(tenantId, orgId, user.userId, req.params.collectionId, {
         title: raw.title, text: raw.text, mediaToken: raw.mediaToken, contentBase64: raw.contentBase64, contentType: raw.contentType, url: raw.url,
+        folder: raw.folder, tags: raw.tags,
       }, {}, kbCaller(req));
       res.status(201).json(doc);
     } catch (err) { next(err); }
@@ -227,11 +234,12 @@ export function registerKbRoutes(deps: RouteDeps): void {
     try {
       const { user, orgId, tenantId } = await requireOrgScope(req, 'workspace:write');
       await assertNotManaged(tenantId, orgId, req.params.collectionId);
-      const mediaCollectionId = (req.body as { mediaCollectionId?: unknown })?.mediaCollectionId;
+      const raw = (req.body ?? {}) as Record<string, unknown>;
+      const mediaCollectionId = raw.mediaCollectionId;
       if (typeof mediaCollectionId !== 'string' || mediaCollectionId.length === 0) {
         throw new OpenwopError('validation_error', '`mediaCollectionId` (non-empty string) is required.', 400, { field: 'mediaCollectionId' });
       }
-      const result = await ingestMediaCollection(tenantId, orgId, user.userId, req.params.collectionId, mediaCollectionId, kbCaller(req));
+      const result = await ingestMediaCollection(tenantId, orgId, user.userId, req.params.collectionId, mediaCollectionId, kbCaller(req), parseNewLabels({ folder: raw.folder, tags: raw.tags }));
       res.json(result);
     } catch (err) { next(err); }
   });
@@ -282,6 +290,36 @@ export function registerKbRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // ADR 1250 D2 — folder and tags. The same gates as the other document writes: the mounted
+  // subject guard, `workspace:write` in the org, and the managed refusal (in the service).
+  app.patch(`${BASE}/collections/:collectionId/documents/:documentId`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await requireOrgScope(req, 'workspace:write');
+      const raw = (req.body ?? {}) as Record<string, unknown>;
+      // KNO-10 — `reviewBy` and `expiresAt` (YYYY-MM-DD; null clears) ride the same edit.
+      res.json(await updateDocumentLabels(tenantId, orgId, req.params.collectionId, req.params.documentId, { folder: raw.folder, tags: raw.tags, reviewBy: raw.reviewBy, expiresAt: raw.expiresAt }, kbCaller(req)));
+    } catch (err) { next(err); }
+  });
+
+  app.post(`${BASE}/collections/:collectionId/documents/labels`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await requireOrgScope(req, 'workspace:write');
+      const raw = (req.body ?? {}) as Record<string, unknown>;
+      res.json(await bulkUpdateDocumentLabels(tenantId, orgId, req.params.collectionId, {
+        documentIds: raw.documentIds, folder: raw.folder, addTags: raw.addTags, removeTags: raw.removeTags,
+      }, kbCaller(req)));
+    } catch (err) { next(err); }
+  });
+
+  // KNO-02 — read a web-page document's address again; replace the text only if it changed.
+  app.post(`${BASE}/collections/:collectionId/documents/:documentId/refresh`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireOrgScope(req, 'workspace:write');
+      await assertNotManaged(tenantId, orgId, req.params.collectionId);
+      res.json(await refreshUrlDocument(tenantId, orgId, req.params.collectionId, req.params.documentId, user.userId, kbCaller(req)));
+    } catch (err) { next(err); }
+  });
+
   app.delete(`${BASE}/collections/:collectionId/documents/:documentId`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await requireOrgScope(req, 'workspace:write');
@@ -295,14 +333,15 @@ export function registerKbRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/collections/:collectionId/search`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await requireOrgScope(req, 'workspace:read');
-      const body = (req.body ?? {}) as { query?: unknown; topK?: unknown; mode?: unknown };
+      const body = (req.body ?? {}) as { query?: unknown; topK?: unknown; mode?: unknown; folder?: unknown; tags?: unknown };
+      const filter = parseDocumentFilter({ folder: body.folder, tags: body.tags }); // ADR 1250
       // Honor the collection's configured retrieval mode (ADR 0113); a request MAY
       // override per-call (e.g. the KB UI previewing a mode before saving).
       const override = body.mode === 'dense' || body.mode === 'hybrid' || body.mode === 'hybrid+rerank' ? body.mode : undefined;
       const col = await getCollection(tenantId, orgId, req.params.collectionId, kbCaller(req));
       const mode = override ?? (col ? resolveRetrievalMode(col) : 'dense');
-      const { hits, embedding, rerank } = await searchDetailed(tenantId, orgId, req.params.collectionId, body.query, body.topK, mode, kbCaller(req));
-      res.json({ results: hits, embedding, ...(rerank ? { rerank } : {}) });
+      const { hits, embedding, rerank, skippedExpired } = await searchDetailed(tenantId, orgId, req.params.collectionId, body.query, body.topK, mode, kbCaller(req), filter);
+      res.json({ results: hits, embedding, ...(rerank ? { rerank } : {}), ...(skippedExpired ? { skippedExpired } : {}) }); // KNO-10
     } catch (err) { next(err); }
   });
 
@@ -324,8 +363,20 @@ export function registerKbRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/collections/:collectionId/rag`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await requireOrgScope(req, 'workspace:read');
-      const body = (req.body ?? {}) as { query?: unknown; topK?: unknown };
-      res.json(await ragQuery(tenantId, orgId, req.params.collectionId, body.query, body.topK, undefined, kbCaller(req)));
+      const body = (req.body ?? {}) as { query?: unknown; topK?: unknown; folder?: unknown; tags?: unknown; minScore?: unknown };
+      // KNO-08 — an optional relevance floor (0 to 1, on the calibrated relevance),
+      // so a caller can ask "would a strict draft find this?" and read the
+      // `coverage` this service decides. Absent keeps the route as it was. A value
+      // that is not such a number is refused: read as "no floor", it would report
+      // coverage for a question the caller did not ask.
+      let floor: { minScore: number } | undefined;
+      if (body.minScore !== undefined) {
+        if (typeof body.minScore !== 'number' || !Number.isFinite(body.minScore) || body.minScore < 0 || body.minScore > 1) {
+          throw new OpenwopError('validation_error', 'minScore must be a number from 0 to 1.', 400, { field: 'minScore' });
+        }
+        floor = { minScore: body.minScore };
+      }
+      res.json(await ragQuery(tenantId, orgId, req.params.collectionId, body.query, body.topK, floor, kbCaller(req), parseDocumentFilter({ folder: body.folder, tags: body.tags })));
     } catch (err) { next(err); }
   });
 }

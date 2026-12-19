@@ -444,3 +444,86 @@ written while the heavy slot was held: not run when committed.**
 > The tests for these were written while a peer's merge train held the shared
 > heavy slot and were NOT run in the PR that carries them.
 
+
+## Correction — purge hooks declare what they delete (2026-12-02, grade ENV-N4)
+
+> **CORRECTED 2026-12-02.** A tenant purge hook's deletions are reported as
+> `purge-hook:<id>`, and the compare listed every one as undeclared unless `<id>`
+> was itself a catalog namespace. None was. So `undeclared` always carried
+> `purge-hook:byok-secret-envelope-quarantine`, `purge-hook:media:blob-bytes`
+> and the rest, and a real undeclared store had to be picked out of that noise.
+> ADR 1190 left this "for ADR 1169/1191".
+>
+> **Decision.** A hook declares what it deletes, next to where it registers:
+> `declarePurgeHook({ id, owner, description, covers })` in `dataCatalog.ts`.
+> Each `covers` item is one of:
+> - a catalog namespace;
+> - `sql:<table>`;
+> - `external:<store>`, for data outside the feature store (a raw kv prefix,
+>   object storage, files).
+>
+> `undeclaredTouched` counts a hook as declared only when every item it covers
+> is, and a namespace counts only if the catalog declares it.
+>
+> The catalog lists the declarations in a separate `purgeHooks` section. They are
+> not `entries`, so a raw store never reads as a mistyped namespace (grade-code
+> CAT-1 still holds: no entry may be `registered: false`).
+>
+> **Declared now:** ten of the eleven hooks.
+> - `byok-secret-envelope-quarantine` (ENV-N4 itself): `external:secret-envelope-quarantine`.
+> - `media:blob-bytes`: `external:media-blobs`.
+> - `analytics:parquet-files`: `external:analytics-files` and `sql:analytics_event_outbox`.
+> - `analytics-replay-blobs`: `analytics:replay` and `external:replay-chunks`.
+> - `postgres-sql`: `external:postgres-tenant-schema`, declared only where that
+>   hook registers (a Postgres SQL DSN is set).
+> - `assistant`, `chat-widget`, `knowledge-sync`, `connections` and
+>   `profiles:ws-share`: the catalog namespaces they delete from.
+>
+> `priority-matrix` stays undeclared. It calls `deleteBoard`, which reaches into
+> the kanban stores, so its owner names those stores before it is declared.
+>
+> > **CORRECTED 2026-12-06 (grade follow-up).** `priority-matrix` is declared:
+> > `kanban:board`, `kanban:card`, the four `kanban:work-item*` stores and
+> > `kanban:work-item-dismissal` (what `deleteBoard` deletes), and its own
+> > `priority-matrix:score|schedule|vote`, `priority:intake|evidence|score-change`.
+> > A booted app's registered hooks are all declared (`adr1169-data-catalog`
+> > test 2c). Second change: "an external store or SQL table by its own
+> > declaration" let any hook mark any store covered by naming it. Such a cover
+> > must now be on the closed `PURGE_HOOK_EXTERNAL_STORES` list in
+> > `dataCatalog.ts`: `declarePurgeHook` throws for one that is not, and
+> > `undeclaredTouched` counts only listed ones.
+>
+> **Alternatives weighed.**
+> - Declaring the quarantine prefix as a catalog namespace fails CAT-1: there is
+>   no live collection behind it.
+> - Renaming each hook id to a namespace mislabels hooks that delete from several
+>   stores.
+> - Trusting every registered hook would hide the undeclared ones this compare
+>   exists to find.
+
+> > **CORRECTED 2026-12-09 (post-merge follow-up) — the hook list above is out
+> > of date.** It says "ten of the eleven hooks". MEASURED on `380e819f5` by
+> > grepping `registerTenantPurgeHook(` and `declarePurgeHook(` under
+> > `backend/typescript/src`: **thirteen** hooks register. Eleven carry a
+> > `declarePurgeHook`. The other two need none, because each hook id is itself a
+> > declared catalog namespace (`adr1169-data-catalog` test 2c accepts that).
+> > Also, `analytics-replay-blobs` now covers four stores, not two.
+> >
+> > Declared with `declarePurgeHook` (registration, then declaration):
+> > - `byok-secret-envelope-quarantine`: `src/byok/secretResolver.ts:660`, `:662`; covers `external:secret-envelope-quarantine`.
+> > - `media:blob-bytes`: `src/host/inMemorySurfaces.ts:2555`, `:2556`; covers `external:media-blobs`.
+> > - `analytics:parquet-files`: `src/host/analytics/analyticsExporter.ts:739`, `:740`; covers `external:analytics-files`, `sql:analytics_event_outbox`.
+> > - `analytics-replay-blobs`: `src/features/analytics/replayStore.ts:1413`, `:1412`; covers `analytics:replay`, `analytics:replay-subject`, `analytics:replay-playback-grant`, `external:replay-chunks`.
+> > - `postgres-sql`: `src/host/sql/pgSql.ts:113`, `:116` (only when a Postgres SQL DSN is set); covers `external:postgres-tenant-schema`.
+> > - `assistant`: `src/features/assistant/feature.ts:69`, `:70`; covers `assistant:commitment:by-tenant`, `assistant:commitment:by-status`.
+> > - `knowledge-sync`: `src/features/knowledge-sync/feature.ts:57`, `:58`; covers `knowledge-sync:filestate`.
+> > - `connections`: `src/features/connections/feature.ts:66`, `:67`; covers `connections:pairing`, `connections:inbound-session`.
+> > - `chat-widget`: `src/features/chat-widget/feature.ts:64`, `:65`; covers `chatwidget:tokenidx`.
+> > - `profiles:ws-share`: `src/features/profiles/profilesService.ts:947`, `:946`; covers `profiles:ws-share`.
+> > - `priority-matrix`: `src/features/priority-matrix/feature.ts:70`, `:75`; covers the 13 stores the 2026-12-06 note lists.
+> >
+> > Declared by their own namespace (no `declarePurgeHook`):
+> > - `host-event-log`: `src/host/hostEventLog.ts:71` (namespace declared at `:57`).
+> > - `eval-counter`: `src/host/evals/evalCounter.ts:45` (namespace declared at `:39`).
+> >
+> > Line numbers are state, not facts: re-grep before citing them.

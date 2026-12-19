@@ -7,7 +7,8 @@
  *
  * Reading needs the transition's membership scope. Writing needs the stricter
  * org scope: a caller who can deploy must not be able to remove the gate on
- * their own promotion. All three answer 404 while the facet is unadvertised.
+ * their own promotion. All three answer 404 while the facet is unadvertised or
+ * the workspace's `agent-deployments` toggle is off (core-shrink Wave 1, ADR 1241).
  * `If-Match: "<revision>"` makes a write conditional (ETag is the revision).
  */
 import type { Request, Response, NextFunction } from 'express';
@@ -15,7 +16,7 @@ import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { callerSubject, tenantOf } from '../../host/requestSubject.js';
 import { callerHoldsTenantScope } from '../featureRoute.js';
-import { gate, holdsMemberScope, MEMBER_SCOPE } from './v2Routes.js';
+import { gateEnabled, holdsMemberScope, MEMBER_SCOPE } from './v2Routes.js';
 import { audit, isReservedAgent } from './service.js';
 import { deletePolicy, effectivePolicy, getStoredPolicy, isFixedPolicy, parsePolicy, putPolicy } from './policy.js';
 import { resolveAgentForTenant } from '../../host/agentVisibility.js';
@@ -53,7 +54,7 @@ export function registerAgentDeploymentPolicyRoutes(deps: RouteDeps): void {
     };
 
   app.get(BASE, wrap(async (req, res) => {
-    const agentId = gate(req);
+    const agentId = await gateEnabled(req);
     if (!(await holdsMemberScope(req))) {
       throw new OpenwopError('forbidden', `This needs the \`${MEMBER_SCOPE}\` scope in this workspace.`, 403, { requiredScope: MEMBER_SCOPE });
     }
@@ -65,7 +66,7 @@ export function registerAgentDeploymentPolicyRoutes(deps: RouteDeps): void {
   }));
 
   app.put(BASE, wrap(async (req, res) => {
-    const agentId = gate(req);
+    const agentId = await gateEnabled(req);
     await requireOrgScope(req);
     await requireVisibleAgent(req, agentId);
     const policy = parsePolicy(req.body);
@@ -78,7 +79,7 @@ export function registerAgentDeploymentPolicyRoutes(deps: RouteDeps): void {
   }));
 
   app.delete(BASE, wrap(async (req, res) => {
-    const agentId = gate(req);
+    const agentId = await gateEnabled(req);
     await requireOrgScope(req);
     await requireVisibleAgent(req, agentId);
     const tenant = tenantOf(req);

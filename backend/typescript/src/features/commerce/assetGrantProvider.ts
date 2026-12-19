@@ -13,8 +13,8 @@
  */
 import { registerPublicAssetRefProvider } from '../../host/assetGrants.js';
 import { storefrontOwnerServes } from './routes.js';
-import { systemTypeTenantsPage } from '../entities/entitiesService.js';
-import { listIndexPage } from '../entities/systemIndex.js';
+import { systemTypeTenantsPage } from '../../host/contentKernel/entitiesService.js';
+import { listIndexPage } from '../../host/contentKernel/systemIndex.js';
 import { publicAssetTokensForProduct } from './commerceService.js';
 
 const PRODUCT_TYPE = 'commerce.product';

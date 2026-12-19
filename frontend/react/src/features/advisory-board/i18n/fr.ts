@@ -100,4 +100,8 @@ export const messages = {
   moderatorOutOfCohort: "{{persona}} — préside, hors de ce collège",
   boardContextStaleBody: "Nous n’avons pas pu actualiser l’enregistrement des plans transmis à ce conseil : il est donc périmé. Vos conseillers restent ancrés dans les plans que vous pouvez lire, vérifiés à chaque tour.",
   boardContextStaleOpen: "Ouvrir le conseil quand même",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  advisorCount: '{{n}} conseillers',
+  advisoryEmpty: 'Aucun conseil consultatif pour l’instant.',
 } as const;

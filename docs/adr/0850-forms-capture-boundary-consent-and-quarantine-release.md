@@ -132,6 +132,12 @@ ticket creation, and the flag ships alone, default false. No dormant migration p
   write time (for a release, the release time). The submission's `createdAt` and its `optIn`
   snapshot carry the time and the wording of the tick.
 
+  > **CORRECTED 2026-12-16:** there is no fallback to the live form any more. The sink also runs
+  > after a retried delivery (ADR 0330 correction 2026-12-15), where the fallback's guard
+  > (`releasedAt`) did not apply: a box ticked for something else could be made the opt-in before
+  > the retry, and consent was recorded for it. Capture stamps the snapshot whenever the form has
+  > an opt-in, so a row without one records nothing, at any time.
+
 ### D3 — An operator can release a held submission
 
 `POST …/forms/:formId/submissions/:submissionId/release` (`workspace:write`, the same tier as
@@ -184,6 +190,32 @@ submission. It is metered against the 1 000-row quarantine budget and can be rel
 > the flood from unbounded to the window's rate, and it makes its casualties **recoverable**
 > (held, releasable) for as long as the quarantine budget lasts. The window map holds only resolved, published
 forms and is bounded (oldest entry evicted beyond 10 000 forms).
+
+> **ADDED 2026-12-18 (Campaign Studio FRM-06): a second signal that asks nothing of
+> the visitor.** The guard seam (ADR 0338 D4) still has no provider, and a visible
+> challenge is what blocks assistive technology. `forms/submitTiming.ts` adds a
+> timing signal instead. The server signs the time it hands a form out (in the
+> public schema, and as a hidden input in the no-script form). A submission that
+> comes back sooner than `OPENWOP_FORMS_MIN_FILL_MS` (default 2 000, 0 turns it
+> off) is **held** as `flagged: 'timing'`: the same 201, the same body, metered
+> against the same quarantine budget, releasable (D3). It is judged after the
+> honeypot and the guards and before validation, and only for a submission
+> nothing else held.
+>
+> It has a lower bound only. Being slow never holds anyone, so it costs a screen
+> reader, switch or voice user nothing.
+>
+> What it does not do. By default a submission with no token, a forged one, or
+> one more than 24 hours old is delivered: a page cached longer than a token
+> lives, or an older copy of the app in an open tab, sends exactly that. A form
+> can opt into `strictSpamCheck`, which holds those too; the editor says the
+> trade beside the box. A sender that fetches a token and waits two seconds
+> passes. Held rows share the 1 000-row budget above, so a flood of them leads to
+> the same 429 once it is full. An unreadable signing secret issues no token and
+> holds nothing, strict or not.
+>
+> Tests that post a form the instant it renders set the minimum to 0
+> (`custom-domain-form`, `page-test-conversions`).
 
 ### D6 — The agent's submission read is bounded and excludes held rows by default
 

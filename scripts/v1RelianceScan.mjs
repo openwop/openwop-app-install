@@ -6,7 +6,7 @@
  * ADR 0786 — ONE third-party exemption, and its reach is deliberate:
  *   - Stripe's REST API is versioned `/v1/…`. Those paths are STRIPE's, not the
  *     OpenWOP wire, and no OpenWOP cutover moves them. Stripe HTTP has ONE owner
- *     (`features/billing/stripeApi.ts`) and ONE choke (`stripeRequest(`), so a line
+ *     (`host/stripe/stripeApi.ts`) and ONE choke (`stripeRequest(`), so a line
  *     is exempt only when it is IN that file AND calls `stripeRequest(` on the same
  *     line. Keying on the choke beats a path allowlist that drifts.
  *   - The scan is LINE-based, so a multi-line call whose `/v1/…` argument sits on
@@ -22,7 +22,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 
-export const STRIPE_CHOKE_FILE = 'features/billing/stripeApi.ts';
+export const STRIPE_CHOKE_FILE = 'host/stripe/stripeApi.ts';
 export const V1_PATH = '/v1/[a-zA-Z0-9._{}$/-]*';
 
 /**

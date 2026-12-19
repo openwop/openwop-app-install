@@ -107,7 +107,7 @@ const log = createLogger('run-dispatch');
 // `planExemptPersonalTenant` (ADR 1108 D7) is a sub-workflow child's record of its
 // operator's personal tenant, read ONLY by the exemption's re-check; the dispatcher
 // writes it from the parent row. Reserved so no caller can pick that person.
-const RESERVED_RUN_METADATA_KEYS = ['definitionRevision', 'definitionResolvedFrom', 'launchResolved', 'costUsd', 'costTokens', 'costByNode', 'debug', 'eval', 'redriveOf', 'onlineEvalScored', 'compaction', 'personalTenant', 'owner', 'traceContext', 'nodePinMismatches', 'teamLedger', 'orgScopeSubject', 'intentLedger', 'intentLedgerApprovals', 'campaignGoal', 'campaignAutonomy', 'campaignForkPosture', 'openwop-app.experiments', 'openwop-app.agentBindings', 'clientContext', 'openwop-app.playbook', 'openwop-app.clientReportPeriod', 'openwop-app.agentClarification', 'planExempt', 'planExemptPersonalTenant'] as const;
+const RESERVED_RUN_METADATA_KEYS = ['definitionRevision', 'definitionResolvedFrom', 'launchResolved', 'costUsd', 'costTokens', 'costByNode', 'costStampV', 'costInheritedUsd', 'costByModel', 'debug', 'eval', 'redriveOf', 'onlineEvalScored', 'compaction', 'personalTenant', 'owner', 'traceContext', 'nodePinMismatches', 'teamLedger', 'orgScopeSubject', 'intentLedger', 'intentLedgerApprovals', 'campaignGoal', 'campaignAutonomy', 'campaignForkPosture', 'openwop-app.experiments', 'openwop-app.agentBindings', 'clientContext', 'openwop-app.playbook', 'openwop-app.clientReportPeriod', 'openwop-app.agentClarification', 'planExempt', 'planExemptPersonalTenant'] as const;
 /**
  * The run-attribution blocks (`heartbeat`/`schedule`/`kanban`/`approval`) are
  * host-written: the scheduler, the kanban trigger, the heartbeat and approval

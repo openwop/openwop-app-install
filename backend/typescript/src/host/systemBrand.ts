@@ -24,6 +24,7 @@ import { ensureBrand, getBrand, updateBrand, type BrandInput } from '../features
 import { OpenwopError } from '../types.js';
 import { SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, ensureSystemSiteOrg } from './systemSite.js';
 import type { Brand } from '../features/brand/types.js';
+import { StorageScopedOnce } from './storageScopedOnce.js';
 
 const log = createLogger('host.systemBrand');
 
@@ -35,7 +36,8 @@ const SYSTEM_ACTOR = 'system';
 /** Run-once-per-process dedupe of concurrent in-instance callers (the common race).
  *  A cross-instance first-boot race is benign — the fixed id upserts to the same
  *  record with identical sparse content. */
-let ensuring: Promise<Brand> | null = null;
+// ADR 1237 P2 — once per bound storage, not per process (storageScopedOnce.ts).
+const ensuring = new StorageScopedOnce<Brand>();
 
 async function doEnsure(): Promise<Brand> {
   // Reuse the reserved host-site org via the shared single-owner helper (idempotent;
@@ -52,14 +54,13 @@ async function doEnsure(): Promise<Brand> {
 
 /** Ensure the reserved app-brand record exists (idempotent). */
 export function ensureSystemBrand(): Promise<Brand> {
-  if (!ensuring) ensuring = doEnsure().catch((err) => { ensuring = null; throw err; });
-  return ensuring;
+  return ensuring.run(doEnsure);
 }
 
 /** Test-only: drop the run-once ensure cache so a fresh in-memory store re-seeds
  *  (mirrors `brandService.__clearBrands`). No effect in a real single-store process. */
 export function __resetSystemBrand(): void {
-  ensuring = null;
+  ensuring.reset();
 }
 
 /** The current app brand — ensures it exists, then RE-READS fresh (the cached

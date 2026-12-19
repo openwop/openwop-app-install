@@ -33,9 +33,9 @@
  *
  * OFF BY DEFAULT. `OPENWOP_PG_RLS` unset or `off` issues no DDL on a fresh
  * install; on one that had shadow on, the reconciler removes the policy, the
- * flags and the two functions. `enforce` (ISO-8) and any unknown value are
- * REFUSED with a typed boot error: an enforce switch before the scoped ports
- * (ISO-5c) would turn every unported read into an empty result.
+ * flags and the two functions. An unknown value is REFUSED with a typed boot
+ * error. `rehearse` and `enforce` (ADR 1185 correction 2026-12-03) are described
+ * at `PgRlsMode`; `enforce` is applied per table and only past its gate.
  * `OPENWOP_PG_RLS_TABLES=<a,b>` narrows the set; set and EMPTY means none (the
  * rollback lever that needs no deploy).
  *
@@ -56,7 +56,8 @@ import { createLogger } from '../../observability/logger.js';
 import { RLS_SHAPE_MAP } from './rlsShapeMap.js';
 import { APP_MIGRATION_LOCK_ID, MIGRATION_LOCK_CLASS } from './schema.js';
 import { setTxSiteStamping } from '../tenantRowShadow.js';
-import { beginTenantTx } from '../tenantTxContext.js';
+import { beginTenantTx, dbTenantContextSwitchOn } from '../tenantTxContext.js';
+import { addRlsBoundTables, nextRlsEnforceState, parseRlsEnforceState, RLS_STATE_META_KEY, setRlsRuntimeTables } from '../rlsEnforce.js';
 
 const log = createLogger('storage.rls-shadow');
 
@@ -80,25 +81,80 @@ export function rlsShadowGroup1(): string[] {
 
 // ── the mode ────────────────────────────────────────────────────────────────
 
-export type PgRlsMode = 'off' | 'shadow';
+/**
+ * `off` and `shadow` are as ISO-6b built them. ADR 1185 correction 2026-12-03:
+ *  - `rehearse` keeps the shadow policy (every row admitted, mismatches warned)
+ *    and turns on everything enforcement needs in the adapter: every statement
+ *    of a storage method that touches a rehearsed table runs in a transaction
+ *    that carries the method's scope, and a call with no scope or the wrong
+ *    tenant is COUNTED. It is enforcement without the consequences, and its
+ *    counts are the live census the enforce gate reads.
+ *  - `enforce` swaps a table's shadow policy for the enforcing one, per table,
+ *    only when that table's gate passes (`rlsEnforce.ts`); a table whose gate
+ *    does not pass stays in rehearsal and is reported `blocked`.
+ */
+export type PgRlsMode = 'off' | 'shadow' | 'rehearse' | 'enforce';
 
-/** `OPENWOP_PG_RLS` is `enforce` or a value this host does not know. */
+/** The policy that enforces (ADR 1185 D1, in the CASE form the D5 correction measured). */
+export const ENFORCE_POLICY = 'openwop_tenant';
+/** v2: tenant first (architect condition a). A v1 policy on a table is replaced at the next reconcile. */
+export const ENFORCE_POLICY_VERSION = 'openwop-tenant v2';
+
+/** `OPENWOP_PG_RLS` is a value this host does not know, or one its other settings contradict. */
 export class PgRlsModeRefusedError extends Error {
   readonly code = 'pg_rls_mode_refused';
-  constructor(readonly value: string) {
-    super(value === 'enforce'
-      ? 'OPENWOP_PG_RLS=enforce is not available yet (ADR 1185 ISO-8): it needs the scoped storage ports first. Use off or shadow.'
-      : `OPENWOP_PG_RLS=${JSON.stringify(value.slice(0, 40))} is not a known value. Use off or shadow.`);
+  constructor(readonly value: string, why?: string) {
+    super(why ?? `OPENWOP_PG_RLS=${JSON.stringify(value.slice(0, 40))} is not a known value. Use off, shadow, rehearse or enforce.`);
     this.name = 'PgRlsModeRefusedError';
   }
 }
 
-/** Parse `OPENWOP_PG_RLS`. Throws `PgRlsModeRefusedError` on `enforce` or an unknown value. */
+/**
+ * Parse `OPENWOP_PG_RLS`. Throws `PgRlsModeRefusedError` on an unknown value,
+ * and on `rehearse` / `enforce` with `OPENWOP_DB_TENANT_CONTEXT=off`: both need
+ * every statement to carry its tenant, so that pair can only mean a mistake,
+ * and under `enforce` it would read as an empty database.
+ */
 export function readPgRlsMode(env: NodeJS.ProcessEnv = process.env): PgRlsMode {
   const v = (env.OPENWOP_PG_RLS ?? '').trim().toLowerCase();
   if (v === '' || v === 'off') return 'off';
   if (v === 'shadow') return 'shadow';
+  if (v === 'rehearse' || v === 'enforce') {
+    if (!dbTenantContextSwitchOn(env)) {
+      throw new PgRlsModeRefusedError(v, `OPENWOP_PG_RLS=${v} needs transactions to carry the tenant, and OPENWOP_DB_TENANT_CONTEXT=off turns that off. Unset one of them.`);
+    }
+    return v;
+  }
   throw new PgRlsModeRefusedError(v);
+}
+
+/**
+ * The mode after the rollback lever: `OPENWOP_PG_RLS_ESCAPE=1` turns `enforce`
+ * back into `rehearse` (ADR 1185 D6). The adapter keeps sending every scope, so
+ * the switch is a policy swap and nothing else; the census keeps running.
+ */
+export function effectivePgRlsMode(env: NodeJS.ProcessEnv = process.env): PgRlsMode {
+  const mode = readPgRlsMode(env);
+  return mode === 'enforce' && rlsRollbackAllowed(env) ? 'rehearse' : mode;
+}
+
+/**
+ * Review HIGH-1 — enforcement is ONE decision for the whole database, not one
+ * per process. A boot that does not ask for `enforce` (an operator script, a
+ * superseded revision still alive, a table left out of
+ * `OPENWOP_PG_RLS_ENFORCE_TABLES`) never drops an enforcing policy on its own:
+ * it binds the table from the catalog, logs `pg_rls_enforce_kept`, and leaves
+ * the policy. Only `OPENWOP_PG_RLS_ESCAPE=1` rolls a table back, whatever
+ * `OPENWOP_PG_RLS` says. The flag is the one rollback lever (no second flag).
+ */
+export function rlsRollbackAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  const esc = (env.OPENWOP_PG_RLS_ESCAPE ?? '').trim().toLowerCase();
+  return esc === '1' || esc === 'true' || esc === 'on';
+}
+
+/** Whether the adapter binds a scope to every statement of a method on these tables. */
+export function rlsModeBinds(mode: PgRlsMode): boolean {
+  return mode === 'rehearse' || mode === 'enforce';
 }
 
 /** The group-1 tables the env asks to shadow (empty when off). */
@@ -109,6 +165,21 @@ export function targetShadowTables(env: NodeJS.ProcessEnv = process.env): { tabl
   if (raw === undefined) return { tables: group1, ignored: [] };
   const named = raw.split(',').map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0);
   return { tables: group1.filter((t) => named.includes(t)), ignored: named.filter((t) => !group1.includes(t)) };
+}
+
+/**
+ * The tables `enforce` is asked for: every targeted table, or the ones
+ * `OPENWOP_PG_RLS_ENFORCE_TABLES=<a,b>` names (the per-table stage; set and
+ * empty = none). The rest of the targeted tables stay in rehearsal. Empty
+ * unless the effective mode is `enforce`.
+ */
+export function targetEnforceTables(env: NodeJS.ProcessEnv = process.env): string[] {
+  if (effectivePgRlsMode(env) !== 'enforce') return [];
+  const { tables } = targetShadowTables(env);
+  const raw = env.OPENWOP_PG_RLS_ENFORCE_TABLES;
+  if (raw === undefined) return tables;
+  const named = raw.split(',').map((x) => x.trim().toLowerCase()).filter((x) => x.length > 0);
+  return tables.filter((t) => named.includes(t));
 }
 
 // ── the SQL ─────────────────────────────────────────────────────────────────
@@ -166,6 +237,41 @@ function ident(table: string): string {
   return table;
 }
 
+/**
+ * The enforcing policy (ADR 1185 D1). A row is visible, and writable, when the
+ * transaction carries its tenant, or carries NO tenant and the host-job marker.
+ * No tenant and no marker means no rows. It calls no function, so it needs no
+ * EXECUTE grant.
+ *
+ * TENANT FIRST (architect condition a, review 2026-12-03): when `app.tenant_id`
+ * is set, only the tenant is checked and the marker is ignored. A transaction
+ * that carries both (`{ tenantId, hostJob }`: teardown, a worker naming its
+ * tenant, a host scope naming one) stays held to that tenant; the marker opens
+ * every row only to a transaction that names no tenant at all.
+ *
+ * The CASE form is the one ISO-6b measured: `tenant_id = <setting> OR <marker>`
+ * would be estimated at about a third of the table (the marker test has no
+ * statistics), which is the estimate that moved `listRuns` to a bitmap scan
+ * plus a full sort. `… <> 0` is estimated at 0.995, so plans stay as they are
+ * without a policy; the app's own `tenant_id = $n` filter still picks the index.
+ *
+ * The marker is ADR 1189's `app.tenant_bypass`, not ADR 1185 D2's host ROLE
+ * (correction 2026-12-03 says why, and what the roles still add).
+ */
+export const ENFORCE_PREDICATE = `(CASE WHEN NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+               THEN CASE WHEN tenant_id = NULLIF(current_setting('app.tenant_id', true), '') THEN 1 ELSE 0 END
+             WHEN current_setting('app.tenant_bypass', true) = 'on' THEN 1 ELSE 0 END) <> 0`;
+
+export function createEnforcePolicySql(table: string): string[] {
+  const t = ident(table);
+  return [
+    `CREATE POLICY ${ENFORCE_POLICY} ON ${t} AS PERMISSIVE FOR ALL TO PUBLIC
+       USING      (${ENFORCE_PREDICATE})
+       WITH CHECK (${ENFORCE_PREDICATE})`,
+    `COMMENT ON POLICY ${ENFORCE_POLICY} ON ${t} IS '${ENFORCE_POLICY_VERSION}'`,
+  ];
+}
+
 export function createShadowPolicySql(table: string): string[] {
   const t = ident(table);
   return [
@@ -178,11 +284,17 @@ export function createShadowPolicySql(table: string): string[] {
 
 // ── state, per process ──────────────────────────────────────────────────────
 
-export type ShadowTableState = 'shadow' | 'off' | 'pending' | 'failed';
+export type ShadowTableState = 'shadow' | 'enforce' | 'off' | 'pending' | 'failed';
 
 export interface ShadowTableStatus {
   table: string;
   state: ShadowTableState;
+  /** `enforce` was asked for this table and its gate refused: the blocker codes. It stays in rehearsal. */
+  blocked?: string[];
+  /** The enforcing policy is on the table right now, whatever `state` says (a pending or failed swap). */
+  enforcedInDb?: true;
+  /** This boot did not ask to enforce the table and left its enforcing policy in place (review HIGH-1). */
+  kept?: true;
   /** The SQLSTATE (or a short reason) of the last failed change. Never a driver message. */
   error?: string;
   at: string;
@@ -225,7 +337,29 @@ export interface ReconcilePool {
   connect(): Promise<ReconcileClient>;
 }
 
-interface TableCatalog { rls: boolean; force: boolean; ours: boolean; version: string | null; others: number }
+interface TableCatalog { rls: boolean; force: boolean; ours: boolean; version: string | null; enforce: boolean; enforceVersion: string | null; others: number; otherPermissive: number }
+
+/**
+ * Decides, per table, whether `enforce` may be applied NOW. Returns the blocker
+ * codes (empty = go). Called only for a table that is not enforced yet: a table
+ * already enforced stays enforced, because the census a gate reads cannot be
+ * produced under enforcement.
+ */
+export type EnforceGate = (client: ReconcileClient, table: string) => Promise<string[]>;
+
+export interface ReconcileOptions {
+  /** Absent means no table may move to `enforce` (blocker `no-gate`). */
+  enforceGate?: EnforceGate;
+  /**
+   * Review HIGH-2 — called with the tables about to be enforced, BEFORE their
+   * DDL. The adapter publishes them to every instance and waits a few seconds,
+   * so an instance that booted before enforcement binds them before any of its
+   * statements can read an empty table.
+   */
+  announce?: (tables: string[]) => Promise<void>;
+  /** Called after a pass that changed which tables are enforced, with the new set. */
+  enforcedChanged?: (enforced: string[]) => void;
+}
 
 const sqlstate = (err: unknown): string => {
   const code = typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : undefined;
@@ -236,18 +370,24 @@ async function readCatalog(c: ReconcileClient, tables: string[]): Promise<{ tabl
   const rels = await c.query(
     `SELECT c.relname::text AS t, c.relrowsecurity AS rls, c.relforcerowsecurity AS force,
             (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = $2) AS ours,
-            (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname <> $2) AS others,
+            (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = $3) AS enforce,
+            (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname NOT IN ($2, $3)) AS others,
+            (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname NOT IN ($2, $3) AND p.polpermissive) AS other_permissive,
             (SELECT d.description FROM pg_policy p JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass
-              WHERE p.polrelid = c.oid AND p.polname = $2) AS version
+              WHERE p.polrelid = c.oid AND p.polname = $2) AS version,
+            (SELECT d.description FROM pg_policy p JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass
+              WHERE p.polrelid = c.oid AND p.polname = $3) AS enforce_version
        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND c.relname = ANY($1::text[])`,
-    [tables, SHADOW_POLICY],
+    [tables, SHADOW_POLICY, ENFORCE_POLICY],
   );
   const out = new Map<string, TableCatalog>();
   for (const r of rels.rows) {
     out.set(String(r.t), {
       rls: r.rls === true, force: r.force === true, ours: Number(r.ours) > 0,
-      version: typeof r.version === 'string' ? r.version : null, others: Number(r.others),
+      version: typeof r.version === 'string' ? r.version : null,
+      enforce: Number(r.enforce) > 0, enforceVersion: typeof r.enforce_version === 'string' ? r.enforce_version : null,
+      others: Number(r.others), otherPermissive: Number(r.other_permissive),
     });
   }
   const fns = await c.query(
@@ -261,13 +401,14 @@ async function readCatalog(c: ReconcileClient, tables: string[]): Promise<{ tabl
 }
 
 /** One short transaction under the lock timeout and the migration try-lock. */
-async function inLockedTx(c: ReconcileClient, statements: string[]): Promise<'done' | 'busy'> {
+async function inLockedTx(c: ReconcileClient, statements: string[], also?: (c: ReconcileClient) => Promise<void>): Promise<'done' | 'busy'> {
   // ADR 1189 TXC-N6 — a host job; the lock timeout rides the BEGIN message.
   await beginTenantTx(c, 'rlsShadowReconcile', { hostJob: 'rls-shadow-reconcile' }, { alsoInBegin: `SET LOCAL lock_timeout = '${SHADOW_LOCK_TIMEOUT}'` });
   try {
     const got = await c.query('SELECT pg_try_advisory_xact_lock($1, $2) AS locked', [MIGRATION_LOCK_CLASS, APP_MIGRATION_LOCK_ID]);
     if (got.rows[0]?.locked !== true) { await c.query('ROLLBACK'); return 'busy'; }
     for (const s of statements) await c.query(s);
+    if (also) await also(c);
     await c.query('COMMIT');
     return 'done';
   } catch (err) {
@@ -277,14 +418,37 @@ async function inLockedTx(c: ReconcileClient, statements: string[]): Promise<'do
 }
 
 /**
+ * The enforcement record (`rls-enforce-state:v1`), updated inside the swap's own
+ * transaction: the row is locked for the read-modify-write, and it commits or
+ * rolls back with the policy change it describes.
+ */
+async function recordEnforceChange(c: ReconcileClient, table: string, to: 'enforce' | 'not-enforced', desired: string): Promise<void> {
+  const now = new Date();
+  await c.query(`INSERT INTO __app_meta (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING`, [RLS_STATE_META_KEY, '', now.toISOString()]);
+  const cur = await c.query(`SELECT value FROM __app_meta WHERE key = $1 FOR UPDATE`, [RLS_STATE_META_KEY]);
+  const raw: unknown = cur.rows[0]?.value;
+  const next = nextRlsEnforceState(parseRlsEnforceState(typeof raw === 'string' ? raw : null), { table, to, desired, now });
+  await c.query(`UPDATE __app_meta SET value = $2, updated_at = $3 WHERE key = $1`, [RLS_STATE_META_KEY, JSON.stringify(next), now.toISOString()]);
+}
+
+/**
  * Bring each group-1 table to the state the env asks for. Compare-first: an
  * unchanged env issues no DDL. Never throws for a table (it is `pending` or
  * `failed`); throws only `PgRlsModeRefusedError` (before it connects).
+ *
+ * Per table the target is `off`, `shadow` (also what `rehearse` wants: the
+ * difference is in the adapter) or `enforce`. `enforce` is applied to a table
+ * only when it is enforced already or `opts.enforceGate` returns no blocker;
+ * otherwise the table gets (or keeps) the shadow policy and its status carries
+ * `blocked`. The swap between the two policies is one transaction, so a table
+ * is never without a policy while its flags are on.
  */
-export async function reconcileRlsShadow(pool: ReconcilePool, env: NodeJS.ProcessEnv = process.env): Promise<RlsShadowReconcileResult> {
+export async function reconcileRlsShadow(pool: ReconcilePool, env: NodeJS.ProcessEnv = process.env, opts: ReconcileOptions = {}): Promise<RlsShadowReconcileResult> {
   const mode = readPgRlsMode(env);
+  const effective = effectivePgRlsMode(env);
   const { tables: want, ignored } = targetShadowTables(env);
-  if (ignored.length > 0) log.warn('pg_rls_tables_ignored', { ignored, note: 'only group-1 tables can be shadowed in this release (ADR 1185 ISO-6b)' });
+  if (ignored.length > 0) log.warn('pg_rls_tables_ignored', { ignored, note: 'only group-1 tables can carry a policy in this release (ADR 1185 ISO-6b)' });
+  const enforceWant = targetEnforceTables(env);
   const group1 = rlsShadowGroup1();
   const at = (): string => new Date().toISOString();
   const c = await pool.connect();
@@ -300,72 +464,136 @@ export async function reconcileRlsShadow(pool: ReconcilePool, env: NodeJS.Proces
       // error, an emulation that sends no SQLSTATE, such as pg-mem) is a failed
       // read: the tables it would change are `failed`, and it is retried.
       if (code === '42P01' || code === '42883') {
-        if (mode === 'shadow') log.warn('pg_rls_shadow_not_applicable', { sqlstate: code, note: 'the database catalog has no row-level security; the database shadow layer is off on this instance' });
+        if (mode !== 'off') log.warn('pg_rls_shadow_not_applicable', { sqlstate: code, note: 'the database catalog has no row-level security; the database layer is off on this instance' });
         const result: RlsShadowReconcileResult = { mode, applicable: false, tables: [], ddl: 0, ignoredTables: ignored };
         dbState.last = result;
         setTxSiteStamping(false);
+        setRlsRuntimeTables({ bind: [], enforced: [] });
         return result;
       }
       // Off, an unreadable catalog only delays removing a policy that may not exist: info, not warn.
-      (mode === 'shadow' ? log.warn : log.info)('pg_rls_shadow_failed', { stage: 'catalog', sqlstate: code, error: err instanceof Error ? err.message.slice(0, 300) : String(err) });
-      return finish({ mode, applicable: true, tables: want.map((t) => ({ table: t, state: 'failed', error: code, at: at() })), ddl: 0, ignoredTables: ignored, catalogUnreadable: true }, pool, env);
+      (mode !== 'off' ? log.warn : log.info)('pg_rls_shadow_failed', { stage: 'catalog', sqlstate: code, error: err instanceof Error ? err.message.slice(0, 300) : String(err) });
+      return finish({ mode, applicable: true, tables: want.map((t) => ({ table: t, state: 'failed', error: code, at: at() })), ddl: 0, ignoredTables: ignored, catalogUnreadable: true }, pool, env, opts);
     }
     let ddl = 0;
     const statuses: ShadowTableStatus[] = [];
-    const needFns = want.length > 0;
+    const rollback = rlsRollbackAllowed(env);
+    // Per-table target. A table that is enforced already never asks the gate again.
+    const target = new Map<string, { want: 'off' | 'shadow' | 'enforce'; blocked?: string[]; kept?: true }>();
+    const keep = (table: string, cur: TableCatalog, otherwise: 'off' | 'shadow'): boolean => {
+      // Review HIGH-1: only the rollback flag takes an enforcing policy off.
+      if (!cur.enforce || rollback) return false;
+      target.set(table, { want: 'enforce', kept: true });
+      log.warn('pg_rls_enforce_kept', { table, mode, wanted: otherwise, note: 'this boot does not ask to enforce the table, and only OPENWOP_PG_RLS_ESCAPE=1 removes an enforcing policy; the table stays enforced and is bound here (ADR 1185 correction 2026-12-03, review)' });
+      return true;
+    };
+    for (const table of group1) {
+      const cur = catalog.tables.get(table);
+      if (!cur) continue; // the migrations did not create it (cannot happen on a migrated database)
+      if (!want.includes(table)) { if (!keep(table, cur, 'off')) target.set(table, { want: 'off' }); continue; }
+      if (effective !== 'enforce' || !enforceWant.includes(table)) { if (!keep(table, cur, 'shadow')) target.set(table, { want: 'shadow' }); continue; }
+      if (cur.enforce) { target.set(table, { want: 'enforce' }); continue; }
+      let blockers: string[];
+      try {
+        blockers = opts.enforceGate ? await opts.enforceGate(c, table) : ['no-gate'];
+      } catch (err) {
+        // A gate that cannot be read is a blocker, never a pass.
+        log.warn('pg_rls_enforce_gate_failed', { table, error: err instanceof Error ? err.message.slice(0, 300) : String(err) });
+        blockers = ['gate-unreadable'];
+      }
+      // RLS-2: permissive policies OR together, so any other permissive policy on
+      // the table admits whatever it admits, and the enforcing one protects nothing.
+      if (cur.otherPermissive > 0 && !blockers.includes('other-policies')) blockers = [...blockers, 'other-policies'];
+      if (blockers.length === 0) target.set(table, { want: 'enforce' });
+      else {
+        target.set(table, { want: 'shadow', blocked: blockers });
+        log.warn('pg_rls_enforce_blocked', { table, blockers, note: 'OPENWOP_PG_RLS=enforce was asked for this table and its gate did not pass; it stays in rehearsal (ADR 1185 correction 2026-12-03)' });
+      }
+    }
+    const needFns = [...target.values()].some((t) => t.want === 'shadow');
+    // Review HIGH-2: tell every instance first, give them a moment to bind, then apply.
+    const toEnforce = group1.filter((t) => target.get(t)?.want === 'enforce' && catalog.tables.get(t)?.enforce !== true);
+    if (toEnforce.length > 0 && opts.announce) {
+      try {
+        await opts.announce(toEnforce);
+      } catch (err) {
+        log.warn('pg_rls_enforce_announce_failed', { tables: toEnforce, error: err instanceof Error ? err.message.slice(0, 300) : String(err), note: 'other instances learn of it at their next catalog read (at most 60 s)' });
+      }
+    }
     // Functions first (no table lock): only when missing or different.
     const fnsCurrent = catalog.fns.get(SHADOW_OK_FN) === SHADOW_OK_BODY && catalog.fns.get(SHADOW_REPORT_FN) === SHADOW_REPORT_BODY;
     if (needFns && !fnsCurrent) {
       const r = await inLockedTx(c, CREATE_SHADOW_FUNCTIONS_SQL);
       if (r === 'busy') {
-        const result: RlsShadowReconcileResult = { mode, applicable: true, tables: want.map((t) => ({ table: t, state: 'pending', error: 'migration-lock-busy', at: at() })), ddl, ignoredTables: ignored };
-        return finish(result, pool, env);
+        const result: RlsShadowReconcileResult = {
+          mode, applicable: true, ddl, ignoredTables: ignored,
+          tables: want.map((t) => ({ table: t, state: 'pending', error: 'migration-lock-busy', at: at(), ...(catalog.tables.get(t)?.enforce ? { enforcedInDb: true as const } : {}) })),
+        };
+        return finish(result, pool, env, opts);
       }
       ddl += CREATE_SHADOW_FUNCTIONS_SQL.length;
     }
     for (const table of group1) {
       const cur = catalog.tables.get(table);
-      if (!cur) continue; // the migrations did not create it (cannot happen on a migrated database)
-      const shadow = want.includes(table);
+      const tgt = target.get(table);
+      if (!cur || !tgt) continue;
+      const t = ident(table);
       const stmts: string[] = [];
-      if (shadow) {
+      if (tgt.want === 'shadow') {
+        if (cur.enforce) stmts.push(`DROP POLICY IF EXISTS ${ENFORCE_POLICY} ON ${t}`);
         if (!cur.ours || cur.version !== SHADOW_POLICY_VERSION) {
-          if (cur.ours) stmts.push(`DROP POLICY IF EXISTS ${SHADOW_POLICY} ON ${ident(table)}`);
+          if (cur.ours) stmts.push(`DROP POLICY IF EXISTS ${SHADOW_POLICY} ON ${t}`);
           stmts.push(...createShadowPolicySql(table));
         }
-        if (!cur.rls) stmts.push(`ALTER TABLE ${ident(table)} ENABLE ROW LEVEL SECURITY`);
-        if (!cur.force) stmts.push(`ALTER TABLE ${ident(table)} FORCE ROW LEVEL SECURITY`);
-      } else if (cur.ours) {
-        stmts.push(`DROP POLICY IF EXISTS ${SHADOW_POLICY} ON ${ident(table)}`);
-        // The flags are ours to clear only when no other policy relies on them.
-        if (cur.others === 0) {
-          if (cur.rls) stmts.push(`ALTER TABLE ${ident(table)} DISABLE ROW LEVEL SECURITY`);
-          if (cur.force) stmts.push(`ALTER TABLE ${ident(table)} NO FORCE ROW LEVEL SECURITY`);
+      } else if (tgt.want === 'enforce') {
+        if (!cur.enforce || cur.enforceVersion !== ENFORCE_POLICY_VERSION) {
+          if (cur.enforce) stmts.push(`DROP POLICY IF EXISTS ${ENFORCE_POLICY} ON ${t}`);
+          stmts.push(...createEnforcePolicySql(table));
         }
+        // The shadow policy is permissive and admits every row: it must go in the same transaction.
+        if (cur.ours) stmts.push(`DROP POLICY IF EXISTS ${SHADOW_POLICY} ON ${t}`);
       }
+      if (tgt.want !== 'off') {
+        if (!cur.rls) stmts.push(`ALTER TABLE ${t} ENABLE ROW LEVEL SECURITY`);
+        if (!cur.force) stmts.push(`ALTER TABLE ${t} FORCE ROW LEVEL SECURITY`);
+      } else if (cur.ours || cur.enforce) {
+        // The flags come off BEFORE the policies go: with the flags on and no
+        // policy, a table denies every row (the default-deny of row security).
+        if (cur.others === 0) {
+          if (cur.force) stmts.push(`ALTER TABLE ${t} NO FORCE ROW LEVEL SECURITY`);
+          if (cur.rls) stmts.push(`ALTER TABLE ${t} DISABLE ROW LEVEL SECURITY`);
+        }
+        if (cur.ours) stmts.push(`DROP POLICY IF EXISTS ${SHADOW_POLICY} ON ${t}`);
+        if (cur.enforce) stmts.push(`DROP POLICY IF EXISTS ${ENFORCE_POLICY} ON ${t}`);
+      }
+      const blocked = tgt.blocked ? { blocked: tgt.blocked } : {};
+      const kept = tgt.kept ? { kept: true as const } : {};
       if (stmts.length === 0) {
-        if (shadow) statuses.push({ table, state: 'shadow', at: at() });
+        if (tgt.want !== 'off') statuses.push({ table, state: tgt.want, at: at(), ...blocked, ...kept, ...(tgt.want === 'enforce' ? { enforcedInDb: true as const } : {}) });
         continue;
       }
+      const stillEnforced = cur.enforce ? { enforcedInDb: true as const } : {};
+      // The record changes with the policy, in the same transaction.
+      const change: 'enforce' | 'not-enforced' | null = tgt.want === 'enforce' && !cur.enforce ? 'enforce' : tgt.want !== 'enforce' && cur.enforce ? 'not-enforced' : null;
       try {
-        const r = await inLockedTx(c, stmts);
+        const r = await inLockedTx(c, stmts, change ? (tx) => recordEnforceChange(tx, table, change, mode) : undefined);
         if (r === 'busy') {
-          statuses.push({ table, state: 'pending', error: 'migration-lock-busy', at: at() });
+          statuses.push({ table, state: 'pending', error: 'migration-lock-busy', at: at(), ...blocked, ...stillEnforced });
           log.warn('pg_rls_shadow_pending', { table, reason: 'migration-lock-busy', note: 'another instance holds the migration lock; retrying in the background' });
           continue;
         }
         ddl += stmts.length;
-        statuses.push({ table, state: shadow ? 'shadow' : 'off', at: at() });
-        log.info(shadow ? 'pg_rls_shadow_applied' : 'pg_rls_shadow_removed', { table, statements: stmts.length });
+        statuses.push({ table, state: tgt.want, at: at(), ...blocked, ...kept, ...(tgt.want === 'enforce' ? { enforcedInDb: true as const } : {}) });
+        log.info(tgt.want === 'enforce' ? 'pg_rls_enforce_applied' : tgt.want === 'shadow' ? 'pg_rls_shadow_applied' : 'pg_rls_shadow_removed', { table, statements: stmts.length, ...(cur.enforce && tgt.want !== 'enforce' ? { rolledBackFrom: 'enforce' } : {}) });
       } catch (err) {
         const code = sqlstate(err);
         // 55P03 lock_not_available: the 2 s lock_timeout. Retried in the background.
         const state: ShadowTableState = code === '55P03' ? 'pending' : 'failed';
-        statuses.push({ table, state, error: code, at: at() });
+        statuses.push({ table, state, error: code, at: at(), ...blocked, ...stillEnforced });
         log.warn(state === 'pending' ? 'pg_rls_shadow_pending' : 'pg_rls_shadow_failed', { table, stage: 'ddl', sqlstate: code, error: err instanceof Error ? err.message.slice(0, 300) : String(err) });
       }
     }
-    // Off with no shadow policy left anywhere: drop the functions too, so off leaves no trace.
+    // No shadow policy wanted or left anywhere: drop the functions too, so off leaves no trace.
     if (!needFns && catalog.fns.size > 0 && !statuses.some((s) => s.state === 'pending' || s.state === 'failed')) {
       const still = await c.query(`SELECT count(*)::int AS n FROM pg_policy WHERE polname = $1`, [SHADOW_POLICY]);
       if (Number(still.rows[0]?.n ?? 0) === 0) {
@@ -376,7 +604,10 @@ export async function reconcileRlsShadow(pool: ReconcilePool, env: NodeJS.Proces
         }
       }
     }
-    return finish({ mode, applicable: true, tables: statuses, ddl, ignoredTables: ignored }, pool, env);
+    const before = group1.filter((t) => catalog.tables.get(t)?.enforce === true);
+    const after = statuses.filter((s) => s.enforcedInDb === true).map((s) => s.table).sort();
+    if (opts.enforcedChanged && (before.length !== after.length || before.some((t) => !after.includes(t)))) opts.enforcedChanged(after);
+    return finish({ mode, applicable: true, tables: statuses, ddl, ignoredTables: ignored }, pool, env, opts);
   } catch (err) {
     broken = true;
     throw err;
@@ -385,10 +616,23 @@ export async function reconcileRlsShadow(pool: ReconcilePool, env: NodeJS.Proces
   }
 }
 
-function finish(result: RlsShadowReconcileResult, pool: ReconcilePool, env: NodeJS.ProcessEnv): RlsShadowReconcileResult {
+function finish(result: RlsShadowReconcileResult, pool: ReconcilePool, env: NodeJS.ProcessEnv, opts: ReconcileOptions): RlsShadowReconcileResult {
   dbState.last = result;
-  // The adapter stamps a transaction's site on its client only while a table is shadowed.
-  setTxSiteStamping(result.tables.some((t) => t.state === 'shadow' || t.state === 'pending'));
+  // The adapter stamps a transaction's site on its client only while a table carries a policy.
+  setTxSiteStamping(result.tables.some((t) => t.state === 'shadow' || t.state === 'enforce' || t.state === 'pending'));
+  // What the adapter binds and what it refuses. A table whose enforcing policy
+  // is still on (a pending or failed swap back) keeps being bound: an unbound
+  // statement on it would read as an empty table.
+  const binds = rlsModeBinds(effectivePgRlsMode(env));
+  const next = {
+    bind: result.tables.filter((t) => t.enforcedInDb === true || (binds && t.state !== 'off')).map((t) => t.table),
+    enforced: result.tables.filter((t) => t.enforcedInDb === true).map((t) => t.table),
+  };
+  // Review HIGH-3: a pass that could not read the catalog does not know what is
+  // enforced, so it may only ADD to what this instance binds and refuses. Only a
+  // successful read may narrow it.
+  if (result.catalogUnreadable) addRlsBoundTables(next.bind, next.enforced);
+  else setRlsRuntimeTables(next);
   // A lock wait retries until it clears; an unreadable catalog a bounded number
   // of times. A failed DDL (for example 42501, the login does not own the table)
   // needs a fix and a restart, so it is not retried.
@@ -398,11 +642,54 @@ function finish(result: RlsShadowReconcileResult, pool: ReconcilePool, env: Node
   if (retry && dbState.retry === null && !dbState.closed) {
     dbState.retry = setTimeout(() => {
       dbState.retry = null;
-      void startRlsShadowReconcile(pool, env);
+      void startRlsShadowReconcile(pool, env, opts);
     }, SHADOW_RETRY_MS);
     dbState.retry.unref?.();
   }
   return result;
+}
+
+/** Only "no such relation / function" means this database has no row-level security catalog. */
+function catalogAbsent(err: unknown): boolean {
+  const code = typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : undefined;
+  if (code === '42P01' || code === '42883') return true;
+  // pg-mem (the unit tests' emulator) sends no SQLSTATE; it names the missing
+  // catalog relation instead. A real server always sends one, and a dropped
+  // connection's message never matches this, so it still rethrows.
+  return code === undefined && err instanceof Error && /^relation "pg_policy" does not exist/.test(err.message);
+}
+
+type CatalogQuery = { query(sql: string, params?: unknown[]): Promise<{ rows: Array<Record<string, unknown>> }> };
+
+/**
+ * The tables that carry the ENFORCING policy right now (one catalog read), and
+ * whether this database has a row-level security catalog at all.
+ * `applicable: false` only for a missing catalog (42P01 / 42883). Any other
+ * failure THROWS (review HIGH-3): a boot that cannot tell whether a table is
+ * enforced must not serve as if none were.
+ */
+export async function readEnforcedCatalog(pool: CatalogQuery): Promise<{ applicable: boolean; tables: string[] }> {
+  try {
+    const r = await pool.query(
+      `SELECT c.relname::text AS t FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema() AND p.polname = $1`,
+      [ENFORCE_POLICY],
+    );
+    return { applicable: true, tables: r.rows.map((x) => String(x.t)).filter((t) => Object.prototype.hasOwnProperty.call(RLS_SHAPE_MAP, t)).sort() };
+  } catch (err) {
+    if (catalogAbsent(err)) return { applicable: false, tables: [] };
+    throw err;
+  }
+}
+
+/**
+ * The tables that carry the ENFORCING policy right now. The adapter awaits this
+ * before it serves anything, so a boot that follows an enforcing one binds those
+ * tables from its first statement, whatever its own env says. Empty only on a
+ * database with no row-level security catalog; any other error is thrown.
+ */
+export async function enforcedTablesInCatalog(pool: CatalogQuery): Promise<string[]> {
+  return (await readEnforcedCatalog(pool)).tables;
 }
 
 /**
@@ -410,10 +697,10 @@ function finish(result: RlsShadowReconcileResult, pool: ReconcilePool, env: Node
  * returned promise never rejects; a refused mode is thrown by `readPgRlsMode`
  * at boot, before this is called.
  */
-export function startRlsShadowReconcile(pool: ReconcilePool, env: NodeJS.ProcessEnv = process.env): Promise<RlsShadowReconcileResult | null> {
+export function startRlsShadowReconcile(pool: ReconcilePool, env: NodeJS.ProcessEnv = process.env, opts: ReconcileOptions = {}): Promise<RlsShadowReconcileResult | null> {
   if (dbState.inFlight) return dbState.inFlight;
   dbState.closed = false;
-  const safe: Promise<RlsShadowReconcileResult | null> = reconcileRlsShadow(pool, env).then((r) => r, (err: unknown) => {
+  const safe: Promise<RlsShadowReconcileResult | null> = reconcileRlsShadow(pool, env, opts).then((r) => r, (err: unknown) => {
     log.error('pg_rls_shadow_reconcile_failed', { error: err instanceof Error ? err.message.slice(0, 300) : String(err) });
     return null;
   }).finally(() => { if (dbState.inFlight === safe) dbState.inFlight = null; });
@@ -516,4 +803,5 @@ export function resetRlsShadowStateForTests(): void {
   notices.since = Date.now();
   notices.tables = new Map();
   setTxSiteStamping(false);
+  setRlsRuntimeTables({ bind: [], enforced: [] });
 }

@@ -4,7 +4,9 @@
  * the GRADE-D1 light merge-refresh of the newest persisted page.
  */
 
-import { useCallback } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
+import { onAuthChange } from '../../../client/config.js';
+import { reconcileFailedRead } from '../../lib/failedConversationAttempt.js';
 import i18n from '../../../i18n/index.js';
 import { listChatSessionMessagesPage } from '../../../client/chatSessionsClient.js';
 import { chatSessionReducer } from '../../lib/chatSessionReducer.js';
@@ -15,7 +17,16 @@ export function useTranscriptSync(
   core: ChatSessionCore,
   deps: { persistMessage: (sessionId: string, title: string, msg: import('../../types.js').ChatMessage) => Promise<void> },
 ) {
-  const { setSession, sessionRef, persistedIdsRef } = core;
+  const { setSession, sessionRef, persistedIdsRef, loadEpochRef } = core;
+  // Different lifecycle targets may walk older pages concurrently; only auth,
+  // load/session or unmount retirement invalidates these independent reads.
+  const readOwner = useRef({ mounted: true, epoch: 0 });
+  useEffect(() => {
+    const ownerRef = readOwner;
+    ownerRef.current.mounted = true;
+    const unbind = onAuthChange(() => { ownerRef.current.epoch++; });
+    return () => { ownerRef.current.mounted = false; ownerRef.current.epoch++; unbind(); };
+  }, []);
   const { persistMessage } = deps;
 
   // RT-9c — a LIVE transcript turn from a realtime voice session (a display bubble,
@@ -62,18 +73,23 @@ export function useTranscriptSync(
   /** GRADE-D1 — the LIGHT refresh: fetch the newest persisted page and MERGE it
    *  into the live thread. Unlike `loadSessionFromBackend` (the conversation-
    *  SWITCH primitive) this closes NO subscriptions, resets NO run/accumulator/
-   *  pagination state, and never removes or reorders what's on screen — so a
+   *  pagination state, and normally never removes or reorders what's on screen — so a
    *  voice-transcript frame arriving mid-typed-turn no longer severs that
    *  turn's SSE or un-disables the composer. Merge rules (architect ruling):
    *  the feed renders in ARRAY order — preserve it; append unseen persisted
    *  messages at the END (createdAt-ordered among themselves); update content
    *  only on settled (non-streaming) rows whose content changed; never touch
-   *  `olderCursorRef`/`hasOlderMessages` (the pagination owners). */
+   *  `olderCursorRef`/`hasOlderMessages` (the pagination owners). The only
+   *  removal is an exact live ROW/event/text proof replacing its own local
+   *  unconfirmed failed pair, once at that pair's existing anchor. */
   const refreshNewestMessages = useCallback(async (sessionId: string, targetMessageIds?: readonly string[]) => {
+    const owner = { epoch: readOwner.current.epoch, load: loadEpochRef.current };
+    const owns = () => readOwner.current.mounted && readOwner.current.epoch === owner.epoch && loadEpochRef.current === owner.load && sessionRef.current.id === sessionId;
+    if (!owns()) return;
     try {
       const page = await listChatSessionMessagesPage(sessionId, { limit: MESSAGE_PAGE_SIZE });
-      if (sessionRef.current.id !== sessionId) return; // switched away — stale refresh
-      let fetched = parsePersistedMessages(page.messages);
+      if (!owns()) return; // switched away — stale refresh
+      let fetched = parsePersistedMessages(page.messages.filter(row => row.sessionId === sessionId));
       // Only NEWEST-page rows may append as additions — a cursor-walked older
       // row that isn't on screen belongs to pagination, not to the feed tail.
       const newestPageIds = new Set(fetched.map((m) => m.id));
@@ -91,16 +107,17 @@ export function useTranscriptSync(
       let missing = (targetMessageIds ?? []).filter((id) => onScreen.has(id) && !fetched.some((m) => m.id === id));
       for (let walked = 0; missing.length > 0 && cursor && walked < MAX_EXTRA_PAGES; walked += 1) {
         const older = await listChatSessionMessagesPage(sessionId, { limit: MESSAGE_PAGE_SIZE, before: cursor });
-        if (sessionRef.current.id !== sessionId) return; // switched mid-walk
-        fetched = [...parsePersistedMessages(older.messages), ...fetched];
+        if (!owns()) return; // switched mid-walk
+        fetched = [...parsePersistedMessages(older.messages.filter(row => row.sessionId === sessionId)), ...fetched];
         cursor = older.nextCursor;
         missing = missing.filter((id) => !fetched.some((m) => m.id === id));
       }
       // A target beyond the walk cap degrades to today's behavior (the durable
       // store reconciles on the next real load) — bounded work, documented.
+      if (!owns()) return;
       for (const m of fetched) persistedIdsRef.current.add(m.id); // server rows need no re-persist
       setSession((s) => {
-        if (s.id !== sessionId) return s;
+        if (!owns() || s.id !== sessionId) return s;
         const haveIds = new Set(s.messages.map((m) => m.id));
         const fetchedById = new Map(fetched.map((m) => [m.id, m]));
         const additions = fetched.filter((m) => !haveIds.has(m.id) && newestPageIds.has(m.id))
@@ -127,10 +144,12 @@ export function useTranscriptSync(
           }
           return m;
         });
-        return changed ? { ...s, messages: [...merged, ...additions] } : s;
+        const next = changed ? [...merged, ...additions] : s.messages;
+        const reconciled = reconcileFailedRead(next, fetched, sessionId);
+        return changed || reconciled !== next ? { ...s, messages: reconciled } : s;
       });
     } catch { /* best-effort — the durable store reconciles on the next real load */ }
-  }, [persistedIdsRef, sessionRef, setSession]);
+  }, [persistedIdsRef, sessionRef, setSession, loadEpochRef]);
 
   return { upsertTranscriptTurn, refreshNewestMessages };
 }

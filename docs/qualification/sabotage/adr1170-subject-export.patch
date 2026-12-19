@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/subjectExport.ts
++++ b/backend/typescript/src/host/subjectExport.ts
+@@ -220,7 +220,7 @@
+     part.rowCount = Object.values(part.sections).reduce((n, rows) => n + rows.length, 0);
+     parts.push(part);
+   }
+-  const failedExporters = parts.filter((p) => !p.ok).map((p) => p.exporter);
++  const failedExporters = parts.filter((p) => !p.ok && false).map((p) => p.exporter);
+   for (let i = 0; i < resolverFailures; i += 1) failedExporters.push('identity-link-resolution');
+   const failed = failedExporters.length;
+   const rowCount = parts.reduce((n, p) => n + p.rowCount, 0);

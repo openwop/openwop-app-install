@@ -6,7 +6,8 @@
  * creation through `nulSafe`, but four other jsonb writes still passed a raw
  * object (node-pg stringifies it with no replacer) or a bare `JSON.stringify`:
  * `updateRun` (inputs / metadata / configurable), `mergeRunMetadata`,
- * `insertAnnotation` and `putEnvelopeCorrelation`. Web text cut by UTF-16 code
+ * `insertAnnotation` and `putEnvelopeCorrelation`. (ADR 1008 deleted
+ * `putEnvelopeCorrelation` with its table, so three remain here.) Web text cut by UTF-16 code
  * units (`slice`) can carry half an emoji into any of them, and Postgres `jsonb`
  * rejects the lone escape with `invalid input syntax for type json` — the same
  * failure that dead-lettered `outreach.researched-firsttouch` on 373d4863a.
@@ -17,7 +18,7 @@
  * `npm run ci` (OPENWOP_SKIP_TESTCONTAINERS=1) — a skip there is not a pass; the
  * pure sibling `cc-search-1b-jsonb-writes.test.ts` pins the serializer in CI.
  *
- * Red when: any of the four writes stringifies without `nulSafe` — Postgres
+ * Red when: any of the remaining writes stringifies without `nulSafe` — Postgres
  * throws `invalid input syntax for type json` (witnessed against PG 15).
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -80,11 +81,12 @@ describe.skipIf(!available)('CC-SEARCH-1b — runs-path jsonb writes accept a lo
     expect((await storage!.getRun(RUN))?.metadata).toMatchObject({ lowOnly: '�x' });
   });
 
-  it('insertAnnotation and putEnvelopeCorrelation persist instead of throwing', async () => {
+  it('insertAnnotation stores the payload with U+FFFD in place of the half emoji', async () => {
     const at = new Date().toISOString();
-    await expect(storage!.insertAnnotation({
+    await storage!.insertAnnotation({
       annotationId: `${RUN}-a1`, runId: RUN, tenantId: T, payload: { comment: HALF }, createdAt: at,
-    } as Parameters<Storage['insertAnnotation']>[0])).resolves.not.toThrow();
-    await expect(storage!.putEnvelopeCorrelation(RUN, `${RUN}-c1`, { text: HALF } as never, 'cc-test', at)).resolves.not.toThrow();
+    } as Parameters<Storage['insertAnnotation']>[0]);
+    const got = (await storage!.listAnnotations(RUN)).find((a) => a.annotationId === `${RUN}-a1`);
+    expect(got?.payload).toEqual({ comment: SAFE });
   });
 });

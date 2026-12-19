@@ -96,4 +96,10 @@ export const messages = {
   adoptTitle: "Déplacer cette métrique dans cette organisation ?",
   adoptBody: "« {{title}} » appartiendra uniquement à cette organisation. Les autres organisations ne pourront plus la voir ni l’exécuter.",
   adoptConfirm: "Déplacer la métrique",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  biMetricEmpty: "Aucun deal ouvert ne se clôture dans les 12 prochains mois. Les deals en retard (date de clôture dépassée) ne sont pas comptés ici.",
+  biMetricLabel: "Pipeline ouvert à clôturer ce mois-ci",
+  biMetricAheadLabel: "12 prochains mois",
+  biMetricAria: "Pipeline ouvert à clôturer par mois sur les {{months}} prochains mois, ce mois-ci {{latest}}",
 };

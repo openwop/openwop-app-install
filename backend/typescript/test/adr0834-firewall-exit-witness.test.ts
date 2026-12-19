@@ -41,10 +41,10 @@ import type { CapabilityRule } from '../src/features/capability-firewall/types.j
 import { registerFeatureAgentTool } from '../src/host/agentToolProvider.js';
 import { buildLaneFirewall } from '../src/host/laneFirewall.js';
 import { toolAuthorityHolds } from '../src/host/conversationVisibility.js';
-import { listToolApprovals, recordToolApprovalRequested, resolveToolApproval } from '../src/features/conversation-tools/approvalLedger.js';
+import { listToolApprovals, recordToolApprovalRequested, resolveToolApproval } from '../src/host/conversationTools/approvalLedger.js';
 import { runConversationAgentToolTurn } from '../src/host/conversationToolLoop.js';
 import { setConversationCapabilityScope, ensureConversationMeta } from '../src/host/conversationStore.js';
-import { saveLedger } from '../src/features/intent-ledger/ledgerStore.js';
+import { saveLedger } from '../src/host/intentLedger/store.js';
 import { runAnonReadTurn } from '../src/host/anonymousActor.js';
 import { executeRealtimeToolCall } from '../src/features/voice/realtime/toolBridge.js';
 import { getAgentRegistry, type ResolvedAgentManifest } from '../src/executor/agentRegistry.js';
@@ -406,5 +406,28 @@ describe('CHAN-F2 — the ADR 0132 scope gate on a channel turn uses only per-ca
     expect(executed).toEqual([PROBE_READ]);
     await chatTurn(ch2('r-cs5'), PROBE_READ, {});
     expect(executed, 'spent: the next call is held again').toEqual([]);
+  });
+});
+
+
+describe('private approval occurrence voice compatibility', () => {
+  it('one actual sensitive voice invocation shares its grant across scope and firewall, while the next is held', async () => {
+    const tenantId = 't-0834-voice-occurrence'; const conversationId = 'voice-occurrence-both-gates';
+    const agentId = 'adr0834.voice-occurrence';
+    getAgentRegistry().register({ agentId, persona: 'Voice', modelClass: 'chat', systemPrompt: 'v', toolAllowlist: [CODE_EXEC], packName: 'test.adr0834', packVersion: '0.0.1' });
+    __clearAgentIdentityCache();
+    await ensureConversationMeta(tenantId, conversationId, { type: 'agent', ownerUserId: 'owner-1' });
+    await setConversationCapabilityScope(tenantId, conversationId, { mode: 'restricted', enabled: [CODE_EXEC], requireApproval: [CODE_EXEC] });
+    const args = { language: 'python', code: 'print(1)' };
+    await recordToolApprovalRequested(tenantId, conversationId, CODE_EXEC, { input: args, origin: 'baseline' });
+    const asked = (await listToolApprovals(tenantId, conversationId)).find((row) => row.toolName === CODE_EXEC);
+    if (!asked) throw new Error('Missing actual voice approval');
+    expect((await resolveToolApproval(tenantId, conversationId, CODE_EXEC, 'approved', 'owner-1', asked.requestedAt)).ok).toBe(true);
+    executed.length = 0;
+    const first = await executeRealtimeToolCall({ tenantId, agentId, conversationId, sessionId: 'voice-occurrence-1', name: CODE_EXEC, args, actingUserId: 'owner-1' });
+    expect(first.status).toBe('ok'); expect(executed).toEqual([CODE_EXEC]);
+    const second = await executeRealtimeToolCall({ tenantId, agentId, conversationId, sessionId: 'voice-occurrence-2', name: CODE_EXEC, args: { ...args, code: 'print(2)' }, actingUserId: 'owner-1' });
+    expect(second.status).toBe('requires_approval'); expect(executed).toEqual([CODE_EXEC]);
+    expect((await listToolApprovals(tenantId, conversationId)).find((row) => row.toolName === CODE_EXEC)?.status).toBe('pending');
   });
 });

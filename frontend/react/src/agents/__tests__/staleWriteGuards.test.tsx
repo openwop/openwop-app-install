@@ -22,6 +22,11 @@ const { getAgentProfile, putAgentProfile, listStoredRefs } = vi.hoisted(() => ({
   putAgentProfile: vi.fn<RosterClient['putAgentProfile']>(),
   listStoredRefs: vi.fn<typeof import('../../byok/lib/byokClient.js')['listStoredRefs']>(),
 }));
+// ADR 1212 A3 — the page reads the host's speech-provider list; stub it (ADR 0661).
+vi.mock('../../byok/lib/speechProvidersClient.js', async (orig) => ({
+  ...(await orig<typeof import('../../byok/lib/speechProvidersClient.js')>()),
+  listSpeechProviders: async () => [],
+}));
 vi.mock('../../byok/lib/byokClient.js', async (orig) => ({
   ...(await orig<typeof import('../../byok/lib/byokClient.js')>()),
   listStoredRefs,

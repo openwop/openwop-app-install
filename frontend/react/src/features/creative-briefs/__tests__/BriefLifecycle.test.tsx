@@ -28,6 +28,7 @@ const getBrief = vi.fn();
 const listBriefs = vi.fn();
 const updateBrief = vi.fn();
 const transitionBrief = vi.fn();
+const downloadPdf = vi.fn();
 const calls: string[] = [];
 
 vi.mock('../creativeBriefsClient.js', async (orig) => {
@@ -46,6 +47,7 @@ vi.mock('../creativeBriefsClient.js', async (orig) => {
     // RendersSection's mount reads — unmocked, they were live fetches.
     listRenderTemplates: vi.fn(async () => []),
     listRenders: vi.fn(async () => []),
+    downloadPdf: (...a: unknown[]) => downloadPdf(...a),
   };
 });
 vi.mock('../../media/mediaClient.js', async (orig) => ({
@@ -186,3 +188,114 @@ describe('issue severity survives to the screen', () => {
     expect(screen.queryByText(/suggestion/i)).toBeNull();
   });
 });
+
+// Campaign Studio CRV-01 — subject, an exact size and an editable palette.
+// Sabotage (CreativeBriefsPage `saveFields`): dropping the `!size.ok` refusal reds the
+// half-size case; sending `brief.brandPalette` in place of the typed palette reds the
+// palette cases; dropping `subject` from the write reds the first case.
+describe('CRV-01 — subject, exact size and palette are edited and saved', () => {
+  const save = (): HTMLElement => screen.getByRole('button', { name: /^save$/i });
+
+  it('saves the subject, both sides of the size and the typed palette', async () => {
+    await openDetail(brief({ status: 'draft', brandPalette: ['#102030'], platformSpec: { platform: 'meta', textRulePct: 20 } }));
+    fireEvent.change(screen.getByLabelText('Subject'), { target: { value: 'A picker robot' } });
+    fireEvent.change(screen.getByLabelText('Width (px)'), { target: { value: '1080' } });
+    fireEvent.change(screen.getByLabelText('Height (px)'), { target: { value: '1350' } });
+    fireEvent.change(screen.getByLabelText('Palette'), { target: { value: '#aabbcc, navy , #aabbcc' } });
+    expect(screen.getByTestId('palette-notes').textContent).toContain('navy');
+    fireEvent.click(save());
+    await waitFor(() => expect(updateBrief).toHaveBeenCalled());
+    expect(updateBrief).toHaveBeenCalledWith('org-1', 'cb-1', expect.objectContaining({
+      subject: 'A picker robot',
+      brandPalette: ['#aabbcc', 'navy'],
+      platformSpec: { textRulePct: 20, platform: 'meta', widthPx: 1080, heightPx: 1350 },
+    }));
+  });
+
+  it('a half size is refused before anything is written', async () => {
+    await openDetail(brief({ status: 'draft' }));
+    fireEvent.change(screen.getByLabelText('Width (px)'), { target: { value: '1080' } });
+    expect(screen.getByText('Enter both width and height as whole pixels from 16 to 16384, or leave both empty.')).toBeTruthy();
+    fireEvent.click(save());
+    await act(async () => {});
+    expect(updateBrief).not.toHaveBeenCalled();
+  });
+
+  it('emptying the palette sends an empty list, and emptying the size drops it from the spec', async () => {
+    await openDetail(brief({ status: 'draft', brandPalette: ['#102030', '#ffffff'], platformSpec: { platform: 'meta', widthPx: 1080, heightPx: 1350 } }));
+    expect((screen.getByLabelText('Palette') as HTMLInputElement).value).toBe('#102030, #ffffff');
+    expect((screen.getByLabelText('Width (px)') as HTMLInputElement).value).toBe('1080');
+    fireEvent.change(screen.getByLabelText('Palette'), { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText('Width (px)'), { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText('Height (px)'), { target: { value: '' } });
+    fireEvent.click(save());
+    await waitFor(() => expect(updateBrief).toHaveBeenCalled());
+    expect(updateBrief).toHaveBeenCalledWith('org-1', 'cb-1', expect.objectContaining({ brandPalette: [], platformSpec: { platform: 'meta' } }));
+  });
+
+  it('an untouched brief is not dirty: approving does not write first', async () => {
+    await openDetail(brief({ brandPalette: ['#102030', 'navy'], subject: 'A robot', platformSpec: { platform: 'meta', widthPx: 1080, heightPx: 1350 } }));
+    fireEvent.click(screen.getByRole('button', { name: /^approve$/i }));
+    await waitFor(() => expect(transitionBrief).toHaveBeenCalled());
+    expect(updateBrief).not.toHaveBeenCalled();
+  });
+});
+
+// Campaign Studio CRV-02 — approval needs two directions, each with a reason.
+// Sabotage (`directionsShortOfApproval`): `< 1` in place of `< 2` reds the first case;
+// dropping the reason check reds the second.
+describe('CRV-02 — the editor says when the directions would block approval', () => {
+  it('none or one direction: the note shows', async () => {
+    await openDetail(brief({ status: 'draft' }));
+    expect(screen.getByTestId('directions-needed').textContent).toBe('A brief needs at least two directions, each with a reason, before it can be approved.');
+    cleanup();
+    await openDetail(brief({ status: 'draft', directions: [{ label: 'Product in use', rationale: 'Outcome first' }] }));
+    expect(screen.getByTestId('directions-needed')).toBeTruthy();
+  });
+
+  it('two directions, one without a reason: the note shows; with both reasons it is gone', async () => {
+    await openDetail(brief({ status: 'draft', directions: [{ label: 'Product in use', rationale: 'Outcome first' }, { label: 'Before and after' }] }));
+    expect(screen.getByTestId('directions-needed')).toBeTruthy();
+    cleanup();
+    await openDetail(brief({ status: 'draft', directions: [{ label: 'Product in use', rationale: 'Outcome first' }, { label: 'Before and after', rationale: 'Shows the change' }] }));
+    expect(screen.queryByTestId('directions-needed')).toBeNull();
+  });
+});
+
+// Campaign Studio PRO-05 (part) — the PDF is asked for by reader.
+// Red when: the chosen reader is not sent; the team's copy is not the default; the
+// note for an outside reader is missing, wrong, or shown for the team's copy; an
+// unapproved brief does not say the PDF will be marked.
+describe('PRO-05 — the PDF is written for a reader', () => {
+  const pick = (): HTMLSelectElement => screen.getByLabelText('PDF written for') as HTMLSelectElement;
+  const exportNow = async (): Promise<unknown[]> => {
+    downloadPdf.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /PDF/ }));
+    await waitFor(() => expect(downloadPdf).toHaveBeenCalledTimes(1));
+    return downloadPdf.mock.calls[0]!;
+  };
+
+  it('the team’s copy by default, with no note; each outside reader is sent and explained', async () => {
+    downloadPdf.mockResolvedValue(undefined);
+    await openDetail(brief({ status: 'approved' }));
+    expect(within(pick()).getAllByRole('option').map((o) => o.textContent)).toEqual(['For the team', 'For a contractor', 'For an agency']);
+    expect(pick().value).toBe('internal');
+    expect(screen.queryByTestId('pdf-audience-note')).toBeNull();
+    expect(await exportNow()).toEqual(['org-1', 'cb-1', 'Spring hero', 'internal']);
+    fireEvent.change(pick(), { target: { value: 'contractor' } });
+    expect(screen.getByTestId('pdf-audience-note').textContent).toBe('Leaves out the messaging strategy and the reasons behind each direction.');
+    expect(await exportNow()).toEqual(['org-1', 'cb-1', 'Spring hero', 'contractor']);
+    fireEvent.change(pick(), { target: { value: 'agency' } });
+    expect(screen.getByTestId('pdf-audience-note').textContent).toBe('The whole brief, without the team’s working notes.');
+    expect(await exportNow()).toEqual(['org-1', 'cb-1', 'Spring hero', 'agency']);
+  });
+
+  it('a brief nobody approved says the outside PDF will be marked', async () => {
+    await openDetail(brief({ status: 'review' }));
+    fireEvent.change(pick(), { target: { value: 'agency' } });
+    expect(screen.getByTestId('pdf-audience-note').textContent).toBe('This brief is not approved. The PDF will say so.');
+    fireEvent.change(pick(), { target: { value: 'internal' } });
+    expect(screen.queryByTestId('pdf-audience-note')).toBeNull();
+  });
+});
+

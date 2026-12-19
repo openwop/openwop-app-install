@@ -80,7 +80,7 @@ import { advertisedByokProviders } from '../aiProviders/aiProvidersHost.js';
 import { createLogger } from '../observability/logger.js';
 import { refuseRunAdmission, runAdmissionFor, runQuotaMiddleware } from '../middleware/rateLimit.js';
 import { isProtocolRequest, v2ErrorCode, vendorPath } from '../middleware/protocolVersion.js';
-import { RUN_LIST, mintRunListCursor, parseRunListCursor } from '../host/runList.js';
+import { RUN_LIST, hostRunListTenantFilter, mintRunListCursor, parseRunListCursor } from '../host/runList.js';
 import { requestOrigin } from '../host/requestOrigin.js';
 import { fromWireRunId, toWireRunId } from '../host/v2Ids.js';
 import { v2ConfigurableViolation } from '../host/v2Configurable.js';
@@ -1065,12 +1065,14 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
         res.json({ runs, ...(nextCursor !== undefined ? { nextCursor } : {}) });
         return;
       }
-      const requestedTenant = typeof req.query.tenantId === 'string' ? req.query.tenantId : undefined;
-      const principalTenants = req.principal?.tenants ?? [];
-      const principalIsWildcard = principalTenants.includes('*');
-      const tenantFilter = principalIsWildcard
-        ? requestedTenant
-        : (req.tenantId ?? undefined);
+      // Only a wildcard principal may list across tenants; anyone else lists
+      // its own tenant, and a caller with no tenant is refused (never the
+      // all-tenant read `listRuns` gives with no filter).
+      const tenantFilter = hostRunListTenantFilter({
+        principalTenants: req.principal?.tenants ?? [],
+        activeTenantId: req.tenantId,
+        requestedTenantId: typeof req.query.tenantId === 'string' ? req.query.tenantId : undefined,
+      });
       const status = typeof req.query.status === 'string' ? req.query.status : undefined;
       // ADR 0482 review M2 — a server-side workflow filter so "this
       // workflow's recent runs" never depends on the tenant's global page
@@ -1078,7 +1080,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       const workflowId = typeof req.query.workflowId === 'string' ? req.query.workflowId : undefined;
       const limit = Math.min(Number(req.query.limit) || 50, 200);
       const runs = await filterClientReadableRuns(req, await storage.listRuns({
-        ...(tenantFilter ? { tenantId: tenantFilter } : {}),
+        ...(tenantFilter !== undefined ? { tenantId: tenantFilter } : {}),
         ...(status ? { status } : {}),
         ...(workflowId ? { workflowId } : {}),
         limit,
@@ -2146,11 +2148,14 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
         error: undefined,
         // ADR 0476 — a fork's cost is its OWN: the copied stamp would freeze
         // the source's spend under the terminal stamp's never-overwrite rule.
+        // ADR 1226 D4 — the v2 keys (`costStampV`, `costInheritedUsd`,
+        // `costByModel`) too: the fork's stamp writes only the keys it has, so a
+        // copied one would survive beside it and describe the source.
         // Grade-data M8 — debug/eval/redrive provenance is the SOURCE run's
         // story, not the fork's; carrying it would poison stats segmentation.
         metadata: (() => {
           const m: Record<string, unknown> = { ...((sourceRun.metadata as Record<string, unknown> | undefined) ?? {}), actingUserId: forkingUserId };
-          delete m.costUsd; delete m.costTokens; delete m.costByNode; delete m.debug; delete m.eval; delete m.redriveOf; delete m.onlineEvalScored;
+          delete m.costUsd; delete m.costTokens; delete m.costByNode; delete m.costStampV; delete m.costInheritedUsd; delete m.costByModel; delete m.debug; delete m.eval; delete m.redriveOf; delete m.onlineEvalScored;
           // ADR 0627 D3 (review S2) — the personal tenant is the FORKING caller's
           // too (the same confused-deputy rule as `actingUserId`): a copied value
           // would let user B's fork hold A's implicit-owner authority in A's sandbox.

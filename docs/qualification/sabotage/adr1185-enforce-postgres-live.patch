@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/postgres/rlsShadowPolicies.ts
++++ b/backend/typescript/src/storage/postgres/rlsShadowPolicies.ts
+@@ -504,7 +504,7 @@ export async function reconcileRlsShadow(pool: ReconcilePool, env: NodeJS.Proces
+       // RLS-2: permissive policies OR together, so any other permissive policy on
+       // the table admits whatever it admits, and the enforcing one protects nothing.
+       if (cur.otherPermissive > 0 && !blockers.includes('other-policies')) blockers = [...blockers, 'other-policies'];
+-      if (blockers.length === 0) target.set(table, { want: 'enforce' });
++      if (blockers.length >= 0) target.set(table, { want: 'enforce' });
+       else {
+         target.set(table, { want: 'shadow', blocked: blockers });
+         log.warn('pg_rls_enforce_blocked', { table, blockers, note: 'OPENWOP_PG_RLS=enforce was asked for this table and its gate did not pass; it stays in rehearsal (ADR 1185 correction 2026-12-03)' });

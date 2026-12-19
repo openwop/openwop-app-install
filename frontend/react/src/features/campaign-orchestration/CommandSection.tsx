@@ -15,7 +15,7 @@ import type { RunEventDoc } from '@openwop/openwop';
 import { Button } from '../../ui/Button.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { Notice } from '../../ui/Notice.js';
-import { formatDateTime, formatRelativeTime } from '../../i18n/format.js';
+import { formatDateTime, formatRelativeTime, formatUsd } from '../../i18n/format.js';
 import { RunHandoffMap } from '../../runs/RunHandoffMap.js';
 import { RunStepInspector } from '../../runs/RunStepInspector.js';
 import { getCommand, getCommandRunDefinition, type CommandSnapshot } from './campaignStudioClient.js';
@@ -34,6 +34,27 @@ function chipFor(status: string): string {
   if (status === 'failed' || status === 'cancelled') return 'chip chip--danger';
   if (status.startsWith('waiting') || status === 'suspended' || status === 'paused') return 'chip chip--warning';
   return 'chip chip--muted';
+}
+
+/**
+ * AGT-02 — what the campaign's AI work has cost so far. The sum covers finished runs
+ * with a recorded cost only, so each thing it leaves out is said beside it: runs still
+ * going, finished runs with no recorded cost, and older runs past the list's limit.
+ * No recorded cost is "not recorded", never $0.
+ */
+function AiCostLine({ cost, truncated }: { cost: NonNullable<CommandSnapshot['aiCost']>; truncated: boolean }): JSX.Element | null {
+  const { t } = useTranslation('campaign-orchestration');
+  if (cost.pricedRuns + cost.unpricedRuns + cost.liveRuns === 0) return null;
+  return (
+    <p className="u-mt-0 u-mb-3" data-testid="campaign-ai-cost">
+      {cost.usd === null
+        ? t('aiCostNone')
+        : t('aiCostSoFar', { amount: formatUsd(cost.usd), count: cost.pricedRuns })}
+      {cost.liveRuns > 0 ? <span className="muted"> {t('aiCostLive', { count: cost.liveRuns })}</span> : null}
+      {cost.unpricedRuns > 0 ? <span className="muted"> {t('aiCostUnpriced', { count: cost.unpricedRuns })}</span> : null}
+      {truncated ? <span className="muted"> {t('aiCostTruncated')}</span> : null}
+    </p>
+  );
 }
 
 export function CommandSection({ campaignId }: { campaignId: string }): JSX.Element {
@@ -112,6 +133,7 @@ function CommandForCampaign({ campaignId }: { campaignId: string }): JSX.Element
             </ul>
           )}
           <h4 className="u-mb-1">{t('commandRuns')}</h4>
+          {load.snap.aiCost ? <AiCostLine cost={load.snap.aiCost} truncated={load.snap.runsTruncated} /> : null}
           {load.snap.runs.length === 0 ? <p className="muted u-mt-0">{t('commandNoRuns')}</p> : (
             <ul className="u-list-none u-p-0 u-m-0 u-mb-3" aria-label={t('commandRuns')}>
               {load.snap.runs.map((r) => (
@@ -120,6 +142,7 @@ function CommandForCampaign({ campaignId }: { campaignId: string }): JSX.Element
                   <span className="chip chip--muted">{t(`commandRole_${r.role}`, { defaultValue: r.role })}</span>
                   <span className="u-truncate">{r.workflowId}</span>
                   <span className="muted u-fs-13">{formatDateTime(r.startedAt)}</span>
+                  {typeof r.costUsd === 'number' ? <span className="muted u-fs-13">{t('aiCostRun', { amount: formatUsd(r.costUsd) })}</span> : null}
                   <Button variant="secondary" size="sm" aria-pressed={picked?.runId === r.runId} onClick={() => void pick(r.runId)}>
                     {t('commandShowGraph')}
                   </Button>

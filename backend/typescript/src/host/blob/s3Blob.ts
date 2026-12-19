@@ -24,7 +24,8 @@
  *   OPENWOP_BLOB_S3_PRESIGN_TTL_SECONDS (default 300)
  */
 
-import { blobListLimit, type BundleScope, type BlobSurface } from '../inMemorySurfaces.js';
+import { blobListLimit, type BundleScope, type HostBlobSurface } from '../inMemorySurfaces.js';
+import { checkRange, rangeHeader, readRangeResponse } from './blobRange.js';
 import { registerSurfaceAdapter, resolveBackendId } from '../surfaceBackends.js';
 import { presignS3Url } from './s3SigV4.js';
 import { BLOB_BOOT_CHECK_TENANT, blobBootRoundTrip } from './blobBootCheck.js';
@@ -126,7 +127,7 @@ export function parseListObjectsV2(xml: string): { objects: Array<{ key: string;
   return { objects, ...(truncated && token ? { nextToken: xmlText(token) } : {}) };
 }
 
-export function createS3Blob(scope: BundleScope, deps: S3BlobDeps = {}): BlobSurface {
+export function createS3Blob(scope: BundleScope, deps: S3BlobDeps = {}): HostBlobSurface {
   const fetchFn = deps.fetch ?? fetch;
   const clock = deps.now ?? (() => new Date());
   const cfg = deps.config ?? loadS3ConfigFromEnv().config;
@@ -186,6 +187,16 @@ export function createS3Blob(scope: BundleScope, deps: S3BlobDeps = {}): BlobSur
         contentBase64: buf.toString('base64'),
         contentType: res.headers.get('content-type') ?? undefined,
       };
+    },
+
+    // ADR 1219 D5 — host-internal ranged read (not a `storage.blob` verb). The
+    // `Range` header is not in the presigned signature's signed headers, which
+    // SigV4 query signing allows. Same not-found statuses as `get`.
+    async getRange(args) {
+      const { start, length } = checkRange(args);
+      if (length === 0) return { found: true, bytes: Buffer.alloc(0) };
+      const res = await fetchFn(sign('GET', args.key, 60), { headers: { range: rangeHeader(start, length) } });
+      return readRangeResponse(res, start, length, { notFound: [404, 403], what: 's3 blob' });
     },
 
     // S3 DELETE is idempotent (204 whether or not the object existed), so

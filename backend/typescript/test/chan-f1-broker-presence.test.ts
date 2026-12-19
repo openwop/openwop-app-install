@@ -41,6 +41,9 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { configureKmsClient, createLocalAesKmsClient, _resetKmsForTesting } from '../src/byok/kmsEncryption.js';
 
+/** ADR 1214 P2 — the resolver may answer `{ unavailable }`; these cases expect a credential. */
+const cred = <T,>(r: T): Exclude<T, { unavailable: unknown }> | null => (r !== null && typeof r === 'object' && 'unavailable' in r ? null : (r as Exclude<T, { unavailable: unknown }>));
+
 const { openSqliteStorage } = await import('../src/storage/sqlite/index.js');
 const { initHostExtPersistence, __resetHostExtPersistence } = await import('../src/host/hostExtPersistence.js');
 const { configureSecretResolver } = await import('../src/byok/secretResolver.js');
@@ -73,7 +76,7 @@ async function memberWithConnection(name: string): Promise<{ subject: string; me
 }
 
 const secretOf = async (input: { tenantId: string; actingUserId?: string; connectionId?: string }): Promise<string | null> =>
-  (await resolveConnectionCredential({ egress: FIXED, provider: 'telegram', ...input }))?.secret ?? null;
+  cred(await resolveConnectionCredential({ egress: FIXED, provider: 'telegram', ...input }))?.secret ?? null;
 
 describe('CHAN-F1 — a departed member draws no connection in a shared workspace', () => {
   it('leg 1: a current member resolves their own connection', async () => {

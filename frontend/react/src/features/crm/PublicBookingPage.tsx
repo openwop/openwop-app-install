@@ -136,10 +136,13 @@ export function PublicBookingPage({ slug }: { slug: string }): JSX.Element {
       setResult({ ...res, slotStartUtcMs: res.slotStartUtcMs ?? selectedSlot });
       setPhase('done');
     } catch (e) {
-      // A slot that was just taken → re-fetch availability, back to picking.
       setPhase('picking');
-      setSelectedSlot(null);
       const err = e as Error & { status?: number; reason?: string };
+      // The host's calendar was busy with another booking: the time may well still be
+      // free, so keep it selected with the details typed, and say to try again.
+      if (err.reason === 'calendar_busy') { setFormError(t('bookingPubBusy')); return; }
+      // A slot that was just taken → re-fetch availability, back to picking.
+      setSelectedSlot(null);
       // Review F8 — typed reasons (and any 409) map to LOCALIZED copy; raw
       // server English must not reach a non-English invitee.
       setFormError(err.reason === 'slot_taken' || err.status === 409 ? t('bookingPubGenericError') : t('bookingPubClaimFailed'));

@@ -67,6 +67,15 @@ export function classifyChatError(error: { code: string; message: string; reason
   // The free tier's DAILY allowance. It reaches the chat as a generic failure
   // code with this reason; retrying cannot help until 00:00 UTC, so the card
   // offers the one thing that does: the user's own key.
+  // ADR 1238 — the turn produced no reply in time: the server's deadline fired
+  // (`turn_deadline_exceeded`), or the client stopped waiting (`reply_timed_out`).
+  if (error.reason === 'turn_deadline_exceeded' || error.code === 'reply_timed_out') {
+    return {
+      title: i18n.t('chat:errReplyTimedOutTitle'),
+      detail: i18n.t('chat:errReplyTimedOutDetail'),
+      action: retryAction(),
+    };
+  }
   if (error.reason === 'daily_limit_reached') {
     return {
       title: i18n.t('chat:errDailyLimitTitle'),

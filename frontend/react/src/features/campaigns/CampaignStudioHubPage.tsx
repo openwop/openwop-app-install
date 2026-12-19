@@ -48,17 +48,23 @@ export function CampaignStudioHubPage(): JSX.Element {
 
   // ADR 1154 D9 — with the guided flow on, this page is the home, not six tabs.
   // The home is one read under the campaign-orchestration toggle, so it needs
-  // that feature too. The Library is projected from the SAME hub routes the
-  // tabs are (no second registry); each stays reachable at its own path.
+  // that feature too.
+  //
+  // ADR 1246 D7 (P4) — the Library is five described cards for what is set up
+  // once per client. The old hub pages (briefs, campaigns, performance, …) are
+  // NOT repeated: the guided flow replaces them, and each keeps its own path.
+  // A card whose page is a hub route shows only while that route is visible
+  // (the same projection the tabs use, no second registry); Brand, the team
+  // and Connections are always-on pages.
   const guided = isVisible('campaigns.guided') && isVisible('campaign-orchestration');
+  const hubHas = (path: string): boolean => routes.some((r) => r.path === path);
   const library: HomeLibraryLink[] = [
-    ...routes.map((r, i) => ({ to: r.path, label: labels[i] ?? tabIdOf(r) })),
-    // Personas are a tab of the brief page, so they get their own Library link
-    // whenever that page is one of the hub's routes.
-    ...(routes.some((r) => r.path === '/campaign-brief') ? [{ to: '/campaign-brief?tab=personas', label: t('libraryPersonas') }] : []),
-    { to: '/brand', label: t('libraryBrand') },
-    { to: '/team', label: t('libraryTeam') },
-    { to: '/connections', label: t('libraryConnections') },
+    { to: '/brand', label: t('libraryBrand'), description: t('libraryBrandDesc') },
+    // Personas are a tab of the brief page.
+    ...(hubHas('/campaign-brief') ? [{ to: '/campaign-brief?tab=personas', label: t('libraryPersonas'), description: t('libraryPersonasDesc') }] : []),
+    ...(hubHas('/campaign-playbooks') ? [{ to: '/campaign-playbooks', label: t('libraryPlaybooks'), description: t('libraryPlaybooksDesc') }] : []),
+    { to: '/team', label: t('libraryTeam'), description: t('libraryTeamDesc') },
+    { to: '/connections', label: t('libraryConnections'), description: t('libraryConnectionsDesc') },
   ];
   if (guided) {
     return (

@@ -37,6 +37,7 @@ import { finalizeFromBrief } from '../src/features/campaign-orchestration/campai
 import { registerGrantResourceKind, type CollaboratorGrant, type ExternalCollaborator } from '../src/host/externalCollaborators.js';
 import { createBrief, transitionBrief } from '../src/features/creative-briefs/creativeBriefsService.js';
 import { createMember } from '../src/host/accessControlService.js';
+import { TWO_DIRECTIONS } from './creativeBriefFixture.js';
 
 let BASE: string;
 let server: http.Server;
@@ -103,11 +104,11 @@ type Kind = { kind: string; actions: string[]; items: Array<{ id: string; title:
 describe('ADR 0958 matrix row 10 — what the Collaborators panel may offer', () => {
   it('offers live campaigns and approved briefs of this client only, never a system-only kind', async () => {
     const s = await setup();
-    const approved = await createBrief(s.tenantId, s.orgId, 'seed', { title: 'Hero bottle shot', sceneDescription: 'A bottle', directions: [{ name: 'Morning', description: 'Warm light' }] });
+    const approved = await createBrief(s.tenantId, s.orgId, 'seed', { title: 'Hero bottle shot', sceneDescription: 'A bottle', directions: TWO_DIRECTIONS });
     await transitionBrief(s.tenantId, s.orgId, approved.briefId, 'seed', 'review');
     await transitionBrief(s.tenantId, s.orgId, approved.briefId, 'seed', 'approved');
     const draft = await createBrief(s.tenantId, s.orgId, 'seed', { title: 'Draft only', sceneDescription: 'Not yet', directions: [{ name: 'A', description: 'B' }] });
-    const elsewhere = await createBrief(s.tenantId, s.otherOrgId, 'seed', { title: 'Other client brief', sceneDescription: 'x', directions: [{ name: 'A', description: 'B' }] });
+    const elsewhere = await createBrief(s.tenantId, s.otherOrgId, 'seed', { title: 'Other client brief', sceneDescription: 'x', directions: TWO_DIRECTIONS });
     await transitionBrief(s.tenantId, s.otherOrgId, elsewhere.briefId, 'seed', 'review');
     await transitionBrief(s.tenantId, s.otherOrgId, elsewhere.briefId, 'seed', 'approved');
     const otherCampaign = await finalizeFromBrief(s.tenantId, await createCampaignBrief(s.tenantId, s.otherOrgId, 'seed', { name: 'Other launch', objective: 'x' }), 'seed');

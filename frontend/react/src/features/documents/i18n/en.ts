@@ -176,4 +176,9 @@ export const messages = {
   invalidTransition: "That status change is not allowed from the current status.",
   readOnlyNotice: "You can read this document. Editing it needs write access to this organization.",
   saving: "Saving…",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  untitledDocument: 'Untitled document',
+  continueEmpty: 'Nothing to resume yet.',
+  documentsEmpty: 'No documents yet.',
 } as const;

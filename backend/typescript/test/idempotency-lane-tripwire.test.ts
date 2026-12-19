@@ -81,6 +81,11 @@ const HOST_MUTEX_ALLOWLIST = new Set<string>([
   // poll-slot number, both machine-generated, never caller-supplied. It fences N
   // instances to one check per row per slot, the `cms/publishSweep.ts` shape.
   'host/customDomainSweep.ts',
+  // PLT-14 (#6916) — the revoked ad-connection notice. Its one claim is
+  // `<prefix><tenantId>:<connectionId>`, both from the connection-revoked event the host
+  // emits (machine-generated, never caller-supplied), so N handlers send one notice per
+  // revoked connection. Same shape as `features/connections/expiryNotice.ts`.
+  'features/campaign-connectors/revokedConnectionNotice.ts',
   // NOTE: the Storage interface and the two adapters are deliberately ABSENT.
   // They DECLARE and IMPLEMENT these methods (`async claimOnce(...)`) rather
   // than invoking them on a storage handle, so the call-site predicate does

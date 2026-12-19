@@ -434,3 +434,46 @@ review. Two smaller items are recorded here rather than inline:
    unused), **FORM-8** (the inbox N+1 over the tenant's entire submission slice) and
    **FORM-9** (rows read back with no runtime validator) — all recorded in
    `CODEBASE-ASSESSMENT.md`, none touched here.
+
+
+### Correction — optional intake-list refusal is not an empty organization (2026-11-10)
+
+The forms client returned an empty list for every Priority Matrix HTTP 403/404.
+The detail page then claimed that the organization had no lists and invited the
+operator to create one, although the lookup had not succeeded. An optional
+feature or entitlement refusal can be intentional; it supplies no evidence that
+the organization is empty.
+
+Reuse the existing `intakeListsFailed` state and its four localized read-error
+messages for every unsuccessful lookup. This remains a local routing lookup
+problem: ordinary form editing and Save stay available, and an existing intake
+binding is preserved. Its saved list option becomes “unavailable” after failure,
+rather than retaining a loading label forever. A successful HTTP 200 with an
+empty filtered list still gets the existing empty-state guidance. No feature,
+plan, role, authentication, routing-write or backend policy changes.
+
+Prospective mounted HTTP controls exercise the real forms client and page for
+403/404, genuine empty/nonempty success, 500 and transport failure, including
+unchanged stored routing on an ordinary title Save. All are authored NOT_RUN;
+source review is not build, typecheck, test or deployed qualification. The
+zero-submission CSV button remains intentionally absent; no export is claimed.
+
+### Correction: an erased submission's event keeps no visit (2026-12-16)
+
+A form submission with an allowed visitor key is also recorded as a `form.submitted`
+analytics event (ADR 0236). When the email was already a contact, no link from the visitor
+key to that contact is made (ADR 0860 D7), so an erasure by email cleared the submission
+and left the visitor key, campaign and referrer on the event. The same was true of a form
+that makes no contact.
+
+- The forms eraser now clears the visit from the events of the erased submissions, the way
+  ADR 0956 does for a paid order, with the same function in `analyticsService.ts`. The
+  event stays, with the form and submission ids, so conversion totals do not move. An event
+  the analytics eraser used to delete through a visitor link is now kept without its visit.
+- It names every erased submission of the workspace, so running an erasure again finishes
+  one that failed half-way, and events left by earlier erasures are cleared by the next.
+- `recordFormConversion` reads the submission again after it writes the event, and clears
+  the visit if the submission was erased, is gone or cannot be read.
+- **Not closed:** a submission deleted by an operator or by retention takes the only link
+  to its event with it, so a later erasure by email cannot find that event. A funnel form's
+  `funnel.step_completed` event (ADR 0332) also keeps its visitor key and campaign.

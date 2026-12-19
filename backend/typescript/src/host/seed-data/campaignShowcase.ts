@@ -6,7 +6,7 @@
  * messaging kernel (ADR 0156), the finalized MarketingCampaign (ADR 0158), and a
  * two-platform, 14-day ad-performance series feeding the KPI/intelligence
  * surfaces (ADR 0159/0160). Static content only — the seeder
- * (`host/campaignShowcaseSeed.ts`) owns ids, gating, and idempotency.
+ * (`features/campaign-orchestration/campaignShowcaseSeed.ts`) owns ids, gating, and idempotency.
  */
 import type { BriefChannel, BriefMessaging, BuyerStage, MessagingKernel } from '../../features/campaign-brief/types.js';
 

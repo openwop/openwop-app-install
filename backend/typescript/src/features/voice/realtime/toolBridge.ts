@@ -24,7 +24,8 @@ import { sanitizeToolName } from '../../../providers/dispatchProviderTools.js';
 import { buildLaneFirewall } from '../../../host/laneFirewall.js';
 import { resolveConversationToolGate } from '../../../host/conversationToolScope.js';
 import { toolAuthorityHolds } from '../../../host/conversationVisibility.js';
-import { listToolApprovals, dropApprovalsWithoutAuthority, recordToolApprovalRequested, makeApprovalGrant, deleteSpentCallApprovals, scopeFoldRows, type ApprovalGrant } from '../../conversation-tools/approvalLedger.js';
+import { APPROVAL_GONE_MESSAGE } from '../../../host/heldCallCard.js';
+import { listToolApprovals, dropApprovalsWithoutAuthority, recordToolApprovalRequested, makeApprovalGrant, scopeFoldRows, type ApprovalGrant } from '../../../host/conversationTools/approvalLedger.js';
 import type { RealtimeToolDecl } from './types.js';
 import { createLogger } from '../../../observability/logger.js';
 import { ASK_USER_TOOL } from '../../../host/clarificationLift.js';
@@ -256,10 +257,14 @@ export async function executeRealtimeToolCall(input: {
     ...(input.conversationId ? { conversationId: input.conversationId } : {}),
     ...(input.personalTenant ? { personalTenant: input.personalTenant } : {}),
   });
+  // ADR 0834 (2026-12-17) — a one-call approval this call uses is taken out of the ledger
+  // BEFORE the tool runs, so two calls at once cannot both run on it.
+  if (ledgerGrant && !(await ledgerGrant.claimForRun(callKey))) {
+    log.info('tool_approval_claim_lost', { agentId: identity?.agentId, toolName: name, lane: 'voice' });
+    return { status: 'denied', reason: `Tool "${name}" did not run: ${APPROVAL_GONE_MESSAGE} Tell the user; do not retry it now.` };
+  }
   const out = await executeTool({ name, input: input.args });
   seen(input.sessionId).add(name);
-  // FW2-D1 — a one-call approval this call used is spent.
-  if (ledgerGrant) await deleteSpentCallApprovals(ledgerGrant.spent()).catch(() => undefined);
   // RFC 0137 §F1 — this result goes to a realtime MODEL, and this path does NOT
   // go through `runChatToolLoop`, so it needs the fence explicitly. Applied
   // before the stringify so the fence wraps the text the model reads.

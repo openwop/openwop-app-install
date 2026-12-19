@@ -168,7 +168,7 @@ export async function pushCatalogFeed(ctx) {
   // must approve this exact content. Under a campaign policy the run WAITS on that
   // approval (the publish-ad-variants pattern); its decision resumes this node,
   // which re-runs the push under the same content key (approved ⇒ pushed).
-  if (out.outcome === 'refused') return { status: 'failed', error: { code: out.error, message: out.error === 'autonomy_blocked' ? 'The campaign autonomy policy blocks publishing this catalog.' : `The publishing policy refuses this catalog push (${out.error}).` } };
+  if (out.outcome === 'refused') return { status: 'failed', error: { code: out.error, message: out.error === 'autonomy_blocked' ? 'The campaign autonomy policy blocks publishing this catalog.' : String(out.error).startsWith('campaign_') ? `The catalog was not published: its campaign is ${String(out.error).slice('campaign_'.length)}.` : `The publishing policy refuses this catalog push (${out.error}).` } };
   if (out.outcome === 'requires_approval') {
     if (out.autonomy && typeof ctx.suspend === 'function') {
       await ctx.suspend({ kind: 'external-event', key: `approval:${out.approvalId}`, approvalId: out.approvalId });

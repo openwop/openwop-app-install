@@ -40,6 +40,9 @@ import type { CampaignBrief } from '../src/features/campaign-brief/types.js';
 import { CHANNEL_WORKFLOW_IDS } from '../src/features/campaign-channels/channelWorkflows.js';
 import { setKernel } from '../src/features/campaign-brief/briefService.js';
 import { buildCampaignStudioSurface } from '../src/features/campaign-orchestration/surface.js';
+import { __putDispatchRecordForTests } from '../src/host/adsAdapter.js';
+import { hostExtStorage } from '../src/host/hostExtPersistence.js';
+import { AD_CHANGE_ROWS_PER_CAMPAIGN, listCampaignAdChanges, type AdChangeHistory } from '../src/features/campaign-orchestration/adChangeHistory.js';
 
 const REPO_ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', '..');
 let BASE: string;
@@ -194,6 +197,84 @@ describe('campaign-studio — finalize route', () => {
     const stranger = client();
     await stranger.post('/host/openwop-app/test/login', { email: uniqEmail() });
     expect((await stranger.get(`/host/openwop-app/campaign-orchestration/campaigns/${id}/dispatches`)).status).toBe(404);
+  });
+
+  // Campaign Studio ADS-08 (part). Red when: another platform's campaign with the same
+  // id, another client's row, another tenant's row or another campaign's ad is listed;
+  // the value before a change is not the value the previous change left, or is invented
+  // for the first one; a budget row without an amount is listed; the order is not newest
+  // first; a non-member or a stranger can read it; a full read is not flagged.
+  it('ADS-08: a campaign’s ad change history is its own, newest first, with the value before each change', async () => {
+    const { owner, orgId, tenantId } = await ownerWithOrg();
+    const brief = await owner.post<{ brief: CampaignBrief }>('/host/openwop-app/campaign-brief/briefs', { orgId, name: 'History', productName: 'X' });
+    await setKernel(tenantId, brief.body.brief.id, FINALIZE_KERNEL);
+    const id = (await owner.post<CampaignRes>('/host/openwop-app/campaign-orchestration/finalize', { briefId: brief.body.brief.id })).body.campaign.id;
+    const url = `/host/openwop-app/campaign-orchestration/campaigns/${id}/ad-changes`;
+    expect((await owner.get<AdChangeHistory>(url)).body).toEqual({ changes: [], truncated: false, campaignsNotRead: 0 });
+
+    const pc = `pc-${Date.now()}-${n++}`;
+    await __putDispatchRecordForTests({ tenantId, platform: 'meta', platformCampaignId: pc, platformAdSetId: 'as', platformAdId: `ad-${pc}`, createdAt: '2026-07-01T00:00:00.000Z', campaignId: id, orgId, campaignName: 'Spring', dailyBudgetMinor: 4000 });
+    const audit = async (at: string, action: string, payload: Record<string, unknown>, who = 'user:ana', resource = pc): Promise<void> =>
+      hostExtStorage().appendAudit({ timestamp: at, principalId: who, action: `campaign.ads.${action}`, resource, outcome: 'success', payload: { tenantId, orgId, platform: 'meta', platformCampaignId: resource, ...payload } });
+    await audit('2026-07-01T10:00:00.000Z', 'dispatched', { dailyBudgetMinor: 4000, paused: true });
+    await audit('2026-07-02T10:00:00.000Z', 'delivery-activated', { status: 'ACTIVE', reason: 'operator' });
+    await audit('2026-07-03T10:00:00.000Z', 'budget-updated', { dailyBudgetMinor: 6000 });
+    await audit('2026-07-04T10:00:00.000Z', 'budget-updated', { dailyBudgetMinor: 9000 }, 'user:ben');
+    await audit('2026-07-05T10:00:00.000Z', 'delivery-paused', { status: 'PAUSED', reason: 'cap', reasonRef: 'cap-1' }, 'system');
+    // None of these is this campaign's:
+    await audit('2026-07-06T10:00:00.000Z', 'budget-updated', { dailyBudgetMinor: 1, platform: 'google' });           // same id, another platform
+    await audit('2026-07-06T11:00:00.000Z', 'budget-updated', { dailyBudgetMinor: 2, orgId: 'org:someone-else' });     // another client
+    await audit('2026-07-06T12:00:00.000Z', 'budget-updated', { dailyBudgetMinor: 3, tenantId: 'user:someone-else' }); // another tenant
+    await audit('2026-07-06T13:00:00.000Z', 'budget-updated', { dailyBudgetMinor: 4 }, 'user:ana', `${pc}-other`);     // another ad campaign
+    await audit('2026-07-06T14:00:00.000Z', 'budget-updated', {});                                                     // no amount: says nothing
+    await audit('2026-07-06T15:00:00.000Z', 'audience-synced', { uploaded: 5 });                                       // not a change to this ad
+
+    const got = await owner.get<AdChangeHistory>(url);
+    expect(got.status).toBe(200);
+    const row = { platform: 'meta', platformCampaignId: pc, campaignName: 'Spring' };
+    expect(got.body).toEqual({ truncated: false, campaignsNotRead: 0, changes: [
+      { ...row, at: '2026-07-05T10:00:00.000Z', actor: 'system', kind: 'paused', delivery: { from: 'active', to: 'paused' }, reason: 'cap' },
+      { ...row, at: '2026-07-04T10:00:00.000Z', actor: 'user:ben', kind: 'budget', budget: { from: 6000, to: 9000 } },
+      { ...row, at: '2026-07-03T10:00:00.000Z', actor: 'user:ana', kind: 'budget', budget: { from: 4000, to: 6000 } },
+      { ...row, at: '2026-07-02T10:00:00.000Z', actor: 'user:ana', kind: 'activated', delivery: { from: 'paused', to: 'active' }, reason: 'operator' },
+      { ...row, at: '2026-07-01T10:00:00.000Z', actor: 'user:ana', kind: 'published', budget: { to: 4000 }, delivery: { to: 'paused' } },
+    ] });
+
+    // A same-tenant non-member and a stranger are refused like the campaign itself.
+    const peer = client();
+    await peer.post('/host/openwop-app/test/login', { email: uniqEmail(), tenantId });
+    expect((await peer.get<ErrBody>(url)).status).toBe(404);
+    const stranger = client();
+    await stranger.post('/host/openwop-app/test/login', { email: uniqEmail() });
+    expect((await stranger.get<ErrBody>(url)).status).toBe(404);
+  });
+
+  it('ADS-08: with no earlier record the value before is absent, and a full read says older changes are missing', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const row = (i: number, action: string, payload: Record<string, unknown>) => ({ auditId: `a${i}`, timestamp: `2026-08-01T00:00:${String(i).padStart(2, '0')}.000Z`, principalId: 'user:ana', action: `campaign.ads.${action}`, resource: 'pc-1', outcome: 'success', payload: { tenantId: 't', platform: 'meta', ...payload } });
+    const storage = (rows: ReturnType<typeof row>[]): Parameters<typeof listCampaignAdChanges>[0] => ({ listAudit: async (filter) => { calls.push({ ...filter }); return rows; } });
+    const dispatch = (platformCampaignId: string, platformAdId = 'ad') => ({ platform: 'meta' as const, platformCampaignId, platformAdSetId: 'as', platformAdId, createdAt: '2026-08-01T00:00:00.000Z' });
+
+    // The window opens on a budget change and a pause: nothing says what came before.
+    const first = await listCampaignAdChanges(storage([row(1, 'budget-updated', { dailyBudgetMinor: 500 }), row(2, 'delivery-paused', { reason: 'operator' })]), 't', 'org', [dispatch('pc-1'), dispatch('pc-1', 'ad-2')]);
+    expect(first.changes.map((c) => [c.kind, c.budget, c.delivery])).toEqual([['paused', undefined, { to: 'paused' }], ['budget', { to: 500 }, undefined]]);
+    expect(first.truncated).toBe(false);
+    // Two ads in one platform campaign are one read, scoped to the tenant and the id.
+    expect(calls).toEqual([{ actionPrefix: 'campaign.ads.', resource: 'pc-1', tenantId: 't', limit: AD_CHANGE_ROWS_PER_CAMPAIGN }]);
+
+    const full = Array.from({ length: AD_CHANGE_ROWS_PER_CAMPAIGN }, (_, i) => row(i % 60, 'budget-updated', { dailyBudgetMinor: i + 1 }));
+    expect((await listCampaignAdChanges(storage(full), 't', 'org', [dispatch('pc-1')])).truncated).toBe(true);
+    expect((await listCampaignAdChanges(storage(full.slice(1)), 't', 'org', [dispatch('pc-1')])).truncated).toBe(false);
+
+    // Belt and braces: a row naming another tenant is left out even if the store returns it.
+    const leaked = await listCampaignAdChanges(storage([row(1, 'budget-updated', { dailyBudgetMinor: 7, tenantId: 'other' }), row(2, 'budget-updated', { dailyBudgetMinor: 8 })]), 't', 'org', [dispatch('pc-1')]);
+    expect(leaked.changes.map((c) => c.budget)).toEqual([{ to: 8 }]);
+
+    // More platform campaigns than the cap: the rest are counted, not silently dropped.
+    const many = Array.from({ length: 43 }, (_, i) => dispatch(`pc-${i}`));
+    calls.length = 0;
+    expect((await listCampaignAdChanges(storage([]), 't', 'org', many)).campaignsNotRead).toBe(3);
+    expect(calls).toHaveLength(40);
   });
 
   it('a SAME-tenant non-member gets 404 on the campaign, its dispatches and its PATCH, and the list omits it', async () => {

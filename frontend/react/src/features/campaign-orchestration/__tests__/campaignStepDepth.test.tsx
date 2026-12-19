@@ -38,12 +38,18 @@ import type { CampaignProgress, StepProgress } from '../progressClient.js';
 const h = vi.hoisted(() => ({ getCampaignProgress: vi.fn(), listReviews: vi.fn(), decide: vi.fn(), visible: new Set<string>() }));
 vi.mock('../campaignStudioClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
+  getCampaignOwner: vi.fn(async () => ({ owner: null, canAssign: false })),
   getCampaign: vi.fn(async () => CAMPAIGN),
   getCampaignLinks: vi.fn(async () => LINKS),
+  // ADR 1246 P5 — the Create step's core-message banner reads the workspace.
+  getCampaignWorkspace: vi.fn(async () => ({ campaign: CAMPAIGN, brief: { id: 'b1', name: 'B', status: 'confirmed', messaging: { primaryValueProp: 'Refill, do not rebuy.' } }, productionPlan: null })),
   listOrgs: vi.fn(async () => [{ orgId: 'org-a', name: 'Acme' }]),
   listDispatches: vi.fn(async () => []),
 }));
-vi.mock('../progressClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getCampaignProgress: h.getCampaignProgress }));
+// GEN-04 — the page also reads the brief's personas for the retry dialog; none here.
+vi.mock('../progressClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getCampaignProgress: h.getCampaignProgress, listCampaignPersonas: async () => [] }));
+// ADR 1246 P1b — the results panel has its own test (campaignResultsPanel.test.tsx).
+vi.mock('../CampaignResultsPanel.js', () => ({ CampaignResultsPanel: (p: { campaign: { id: string }; intelVisible: boolean }) => <div>results:{p.campaign.id}:{String(p.intelVisible)}</div> }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
   useFeatureVisible: () => (id?: string) => !id || h.visible.has(id),
@@ -97,6 +103,7 @@ beforeEach(() => {
   h.listReviews.mockResolvedValue([]);
   h.decide.mockResolvedValue({ ok: true });
   h.visible.clear();
+  h.visible.add('team-intent-ledger'); // core-shrink W2c — the ledger section follows its own toggle (default ON)
 });
 afterEach(cleanup);
 
@@ -147,13 +154,18 @@ describe('ADR 1154 P5 — Create', () => {
     h.getCampaignProgress.mockResolvedValue(progress({ create: { state: 'needs-you', channels } }, { channelRuns: { status: 'ok', value: { ended: [] } } }));
     open('create');
     expect(await screen.findByRole('heading', { name: 'Channel drafts' })).toBeTruthy();
-    const rows = screen.getAllByRole('listitem').filter((li) => li.className.includes('list-row')).map((li) => li.textContent);
+    // ADR 1246 P5 — one card per channel (was one list row).
+    const rows = screen.getAllByTestId('channel-card').map((li) => li.textContent);
+    expect(rows).toHaveLength(2);
     expect(rows[0]).toContain('Email sequence');
     expect(rows[0]).toContain('Awaiting review');
     expect(rows[1]).toContain('Social posts');
     expect(rows[1]).toContain('Not started');
     expect(hrefOf('Review it')).toBe('/campaign-studio/campaigns/cmp_a/review');
     expect(hrefOf('Open the run')).toBe('/runs/r-1');
+    // ADR 1246 P5 — the page reads the brief for the banner, and Change in Brief leads to the Brief step.
+    expect(await screen.findByText('Refill, do not rebuy.')).toBeTruthy();
+    expect(hrefOf('Change in Brief')).toBe('/campaign-studio/campaigns/cmp_a/brief');
   });
 
   it('a run that ended before approval says so, in place of the stale state', async () => {
@@ -192,23 +204,48 @@ describe('ADR 1154 P5 — Launch, Brief and Measure', () => {
     { id: 'goal', status: 'warn' as const, blocking: false },
   ] } };
 
-  it('Launch shows the server checklist when the autopilot section is not on the page, and not beside it', async () => {
+  it('Launch is ONE checklist (failing first) and Go Live; Autopilot is not on the guided Launch step (ADR 1246 D5)', async () => {
     guided();
     h.getCampaignProgress.mockResolvedValue(progress({}, { preflight }));
     open('launch');
     expect(await screen.findByRole('heading', { name: 'Launch checklist' })).toBeTruthy();
-    const items = screen.getAllByRole('list', { name: 'Launch checklist' })[0]!.textContent;
-    expect(items).toContain('ReadyBrief linked to this campaign');
+    const list = screen.getAllByRole('list', { name: 'Launch checklist' })[0]!;
+    const items = list.textContent;
+    expect(items).toContain('Brief linked to this campaign');
     expect(items).toContain('MissingBrief is complete · required before launch— value proposition');
     expect(items).toContain('RecommendedCampaign goal set');
+    // Failing first: the blocking miss, then the advice, then what is in place.
+    const order = [...list.querySelectorAll('li')].map((li) => li.getAttribute('data-testid'));
+    expect(order).toEqual(['preflight-row-brief-complete', 'preflight-row-goal', 'preflight-row-brief']);
     expect(screen.getByText('Something required before launch is still missing.')).toBeTruthy();
     cleanup();
     h.visible.add('campaign-autopilot');
     open('launch');
-    expect(await screen.findByText('autopilot-section')).toBeTruthy();
-    // ADR 1154 D8 — Go live sits on the Launch step with the autopilot section.
     expect(await screen.findByText('go-live-section')).toBeTruthy();
-    expect(screen.queryByRole('heading', { name: 'Launch checklist' })).toBeNull();
+    expect(await screen.findByRole('heading', { name: 'Launch checklist' })).toBeTruthy();
+    expect(screen.queryByText('autopilot-section'), 'one launch button: Autopilot leaves the guided Launch step').toBeNull();
+  });
+
+  it('Launch rows name their step, link what is not in place to its fix, and show the advisory checks (ADR 1246 D5)', async () => {
+    guided();
+    const withChecks = { status: 'ok' as const, value: { ...preflight.value, items: [
+      { id: 'brief', status: 'ok' as const, blocking: true, source: 'brief' as const },
+      { id: 'goal', status: 'warn' as const, blocking: false, source: 'plan' as const },
+    ], checks: [
+      { id: 'spend-cap', status: 'warn' as const, blocking: false as const, missing: ['no_spend_cap'], source: 'launch' as const, fixPath: '/campaign-intelligence' },
+      { id: 'pixel', status: 'warn' as const, blocking: false as const, missing: ['error:meta'], source: 'launch' as const, fixPath: '/campaign-performance' },
+    ] } };
+    h.getCampaignProgress.mockResolvedValue(progress({}, { preflight: withChecks }));
+    open('launch');
+    const goal = await screen.findByTestId('preflight-row-goal');
+    expect(goal.textContent).toContain('from');
+    expect(goal.querySelector('a')!.getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_a/plan');
+    const cap = screen.getByTestId('preflight-row-spend-cap');
+    expect(cap.textContent).toContain('A spend cap protects this campaign');
+    expect(cap.textContent).toContain('no spend cap');
+    expect(cap.querySelector('a')!.getAttribute('href')).toBe('/campaign-intelligence');
+    expect(screen.getByTestId('preflight-row-pixel').textContent).toContain('is reporting errors');
+    expect(screen.getByTestId('preflight-row-brief').querySelector('a'), 'nothing to fix on a row that is in place').toBeNull();
   });
 
   it('Launch: a checklist the server could not read is a failure, never an empty checklist', async () => {
@@ -228,6 +265,15 @@ describe('ADR 1154 P5 — Launch, Brief and Measure', () => {
     // No single section owns these, so they open the brief itself.
     expect(hrefOf('brand')).toBe('/campaign-brief?brief=b1');
     expect(hrefOf('core message')).toBe('/campaign-brief?brief=b1');
+  });
+
+  it('Brief lists a thing once when the brief check and the setup check both name it (local walk, 2026-12-05)', async () => {
+    guided();
+    h.getCampaignProgress.mockResolvedValue(progress({ brief: { state: 'in-progress', missing: ['personaIds', 'channels', 'brand', 'persona'] } }));
+    open('brief');
+    expect(await screen.findByText('The brief still needs:')).toBeTruthy();
+    expect(screen.getAllByRole('link', { name: 'persona' })).toHaveLength(1);
+    expect(hrefOf('persona')).toBe('/campaign-brief?brief=b1#audience');
   });
 
   // ADR 1154 correction (2026-12-04) — MEASURED in production: the Brief step
@@ -266,10 +312,13 @@ describe('ADR 1154 P5 — Launch, Brief and Measure', () => {
     open('measure');
     expect(await screen.findByText('ledger-section')).toBeTruthy();
     expect(screen.queryByText(/^plans:/)).toBeNull();
+    // ADR 1246 P1b — the results panel shows with intel off too (the base layer).
+    expect(screen.getByText('results:cmp_a:false')).toBeTruthy();
     cleanup();
     h.visible.add('campaign-intel');
     open('measure');
     expect(await screen.findByText('plans:org-a:cmp_a')).toBeTruthy();
+    expect(screen.getByText('results:cmp_a:true')).toBeTruthy();
   });
 
   it('with the guided flow off, none of the step panels is drawn and no review is read', async () => {
@@ -282,5 +331,15 @@ describe('ADR 1154 P5 — Launch, Brief and Measure', () => {
     expect(screen.queryByRole('heading', { name: 'Launch checklist' })).toBeNull();
     expect(screen.queryByText(/^plans:/)).toBeNull();
     expect(screen.getByRole('heading', { name: 'Channels' })).toBeTruthy();
+  });
+});
+
+describe('ADR 1154 bug 6 — Plan', () => {
+  it('"Set the goal" lands on the goal panel the Plan step draws', async () => {
+    guided();
+    h.getCampaignProgress.mockResolvedValue({ ...progress({ brief: { state: 'done' }, plan: { state: 'in-progress' } }), current: 'plan', next: 'set-goal' });
+    open('plan');
+    expect(await screen.findByRole('heading', { name: 'Campaign goal' })).toBeTruthy();
+    await waitFor(() => expect(hrefOf('Set the goal')).toBe('/campaign-studio/campaigns/cmp_a/plan#goal'));
   });
 });

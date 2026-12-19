@@ -51,7 +51,7 @@ const client = vi.hoisted(() => ({
   listTopics: async () => ({ topics: [], max: 20 }),
   // ADR 0955 — the sending-health card and the SMS segment hint.
   getSendingHealth: async () => ({ state: null, window: { sent: 0, hardBounces: 0, complaints: 0 }, thresholds: { minSends: 500, complaintRate: 0.001, hardBounceRate: 0.02 }, canResume: false }),
-  smsSegments: () => 1,
+  smsSegments: () => ({ kind: 'counted' as const, segments: 1 }),
   listTemplateVersions: vi.fn<typeof EC.listTemplateVersions>(async () => []),
   diffTemplateVersion: vi.fn<typeof EC.diffTemplateVersion>(), restoreTemplateVersion: vi.fn<typeof EC.restoreTemplateVersion>(),
   TemplateVersionConflictError: class extends Error {},

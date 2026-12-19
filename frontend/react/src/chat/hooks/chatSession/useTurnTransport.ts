@@ -1,3 +1,5 @@
+import { onAuthChange } from '../../../client/config.js';
+import { boundedFailureWait, failureEvidence, mergeFailedPresentations, retryFailedPresentation, failedPresentation, type FailureEvidence, type FailedSaveOutcome } from '../../lib/failedConversationAttempt.js';
 /**
  * Turn transport for the chat session (ADR 0327 P2 — the ADR's
  * `useTurnTransport`). Owns the RFC 0005 conversation exchange lifecycle:
@@ -34,15 +36,49 @@ export function useTurnTransport(
   deps: {
     persistMessage: (sessionId: string, title: string, msg: ChatMessage) => Promise<void>;
     ensureSessionInBackend: (sessionId: string, title: string) => Promise<void>;
+    persistFailedAttempt: (input: { sessionId: string; messageId: string; text: string; evidence: FailureEvidence; signal: AbortSignal; isCurrent: () => boolean }) => Promise<FailedSaveOutcome>;
   },
 ) {
   const {
     persist, session, setSession, isSending, setIsSending, setThinkingAgentIdState,
     setError, sessionRef, subRef, inFlightRunIdRef, inFlightAssistantIdRef,
-    conversationRef, conversationTurnsRef, conversationCursorRef, mountLoadRef,
-    animation, rehydrateWorkflowRunsRef,
+    conversationRef, conversationTurnsRef, conversationCursorRef, mountLoadRef, loadEpochRef,
+    animation, rehydrateWorkflowRunsRef, captureLifetime,
   } = core;
-  const { persistMessage, ensureSessionInBackend } = deps;
+  const { reset: resetAnimation } = animation;
+  const { persistMessage, ensureSessionInBackend, persistFailedAttempt } = deps;
+  const failureOwner = useRef({ mounted: true, epoch: 0 });
+  const sendOperation = useRef(0);
+  const activeConversationSend = useRef<{ operation: number; sessionId: string; load: number; thinkingId?: string; close?: () => void } | null>(null);
+  const failedSaveControllers = useRef(new Set<AbortController>());
+  const continuity = useRef<{ sessionId: string; runId: string; result: Promise<boolean> } | null>(null);
+  // ADR 1238 D5 — Stop for an in-flight CHAT turn: ends this client's wait for
+  // the reply. Set by the send that owns the wait, cleared in its finally.
+  const stopConversationWait = useRef<{ operation: number; stop: () => void } | null>(null);
+  useEffect(() => {
+    const ownerRef = failureOwner;
+    const abortFailureSaves = () => { for (const controller of failedSaveControllers.current) controller.abort(); failedSaveControllers.current.clear(); };
+    ownerRef.current.mounted = true;
+    const unbind = onAuthChange(() => {
+      ownerRef.current.epoch++;
+      abortFailureSaves();
+      const active = activeConversationSend.current;
+      if (!active || sendOperation.current !== active.operation) return;
+      active.close?.(); // This subscription belongs to this operation, never a newer run.
+      const ownsView = () => sendOperation.current === active.operation && sessionRef.current.id === active.sessionId && loadEpochRef.current === active.load && !inFlightRunIdRef.current;
+      if (inFlightAssistantIdRef.current === active.thinkingId) { resetAnimation(); inFlightAssistantIdRef.current = null; }
+      setSession(current => !ownsView() || current.id !== active.sessionId ? current : ({ ...current, messages: current.messages.filter(m => m.id !== active.thinkingId) }));
+      setIsSending(current => ownsView() ? false : current);
+    });
+    return () => {
+      ownerRef.current.mounted = false; ownerRef.current.epoch++; abortFailureSaves();
+      const active = activeConversationSend.current;
+      active?.close?.();
+      if (active && inFlightAssistantIdRef.current === active.thinkingId) { resetAnimation(); inFlightAssistantIdRef.current = null; }
+      unbind();
+    };
+  // The animation handle is a fresh object; reset itself is stable.
+  }, [resetAnimation, inFlightAssistantIdRef, inFlightRunIdRef, loadEpochRef, sessionRef, setIsSending, setSession]);
   // ADR 1019 D4 — the auto-title follow. Only when the person's `chat-autotitle`
   // toggle is on (the server would not title otherwise); one follow per chat; the
   // in-exchange SSE event and the follow both land through `applyAutoTitle` once.
@@ -135,7 +171,8 @@ export function useTurnTransport(
     }
   };
 
-  const mergeConversationTurns = useCallback((incoming: readonly ConversationTurn[], orchestrated = false, recallUsed = false, degradedBlocks: string[] | null = null, contextOmittedTurns: number | null = null): ChatMessage[] => {
+  const mergeConversationTurns = useCallback((incoming: readonly ConversationTurn[], orchestrated = false, recallUsed = false, degradedBlocks: string[] | null = null, contextOmittedTurns: number | null = null, owns: () => boolean = () => true): ChatMessage[] => {
+    if (!owns()) return [];
     // The ids new to THIS merge (the exchange delta), in the canonical scheme.
     const incomingIds = new Set(
       incoming.map((t) => t?.messageId).filter((id): id is string => typeof id === 'string').map(conversationMessageId),
@@ -280,7 +317,8 @@ export function useTurnTransport(
         }
       }
     }
-    setSession((s) => ({ ...s, messages: mapped }));
+    const mergedSessionId = sessionRef.current.id;
+    setSession(s => !owns() || s.id !== mergedSessionId ? s : ({ ...s, messages: mergeFailedPresentations(mapped, s.messages, sorted.map(t => ({ messageId: conversationMessageId(t.messageId), turnIndex: t.turnIndex })), conversationRunId, s.id) }));
     // Attach the live stream to any run bubble this merge introduced. Without
     // this the bubble renders once and then FREEZES at "running" — it would
     // never show completion, failure, or an approval gate, which is the same
@@ -303,16 +341,29 @@ export function useTurnTransport(
   // could land the agent turn before its user turn (a reopened thread would show
   // the reply above the prompt). `msgs` is turnIndex-sorted, so awaiting in order
   // keeps the timestamps monotonic. persistMessage never rejects.
-  const persistTurns = useCallback((msgs: readonly ChatMessage[]): void => {
+  const persistTurns = useCallback((msgs: readonly ChatMessage[], owns: () => boolean = () => true): void => {
+    const lifetime = captureLifetime();
+    if (!lifetime.isCurrent()) return;
     if (msgs.length === 0) return;
     const sid = sessionRef.current.id;
     const stitle = sessionRef.current.title;
     void (async () => {
-      for (const m of msgs) await persistMessage(sid, stitle, m);
+      for (const m of msgs) { if (!owns() || !lifetime.isCurrent()) return; await persistMessage(sid, stitle, m); }
     })();
-  }, [persistMessage, sessionRef]);
+  }, [persistMessage, sessionRef, captureLifetime]);
 
   const sendViaConversation = useCallback(async (text: string, config: BYOKActiveConfig, opts?: SendOptions): Promise<void> => {
+    // ADR 1149 lifetime (session lease) AND ADR 0327 operation/epoch ownership.
+    const lifetime = captureLifetime(), current = lifetime.isCurrent;
+    if (!current()) return;
+    const initiating = { sessionId: sessionRef.current.id, epoch: failureOwner.current.epoch, load: loadEpochRef.current, operation: sendOperation.current };
+    const isCurrent = (runId?: string) => current() && failureOwner.current.mounted && sendOperation.current === initiating.operation && failureOwner.current.epoch === initiating.epoch && loadEpochRef.current === initiating.load && sessionRef.current.id === initiating.sessionId && (!runId || conversationRef.current?.runId === runId);
+    const ownedSetSession: typeof setSession = update => setSession(current => {
+      if (!isCurrent() || current.id !== initiating.sessionId) return current;
+      return typeof update === 'function' ? update(current) : update;
+    });
+    const failedEvent: { value: FailureEvidence | null } = { value: null };
+    let attemptedRunId: string | undefined;
     // Multimodal turn: attachments ride the exchange as ContentPart[] (turn content
     // is opaque on the RFC 0005 wire; the backend passes real parts to dispatch).
     // Text-only stays a plain string. An attachment-only send (voice clip, image,
@@ -331,6 +382,8 @@ export function useTurnTransport(
     // replaced by the real turn on success (mergeConversationTurns rebuilds from
     // the wire) and removed in the catch on failure.
     const thinkingId = crypto.randomUUID();
+    const active = activeConversationSend.current;
+    if (active?.operation === initiating.operation) active.thinkingId = thinkingId;
     const thinkingRow = opts?.activeAgentId ? sessionRef.current.activeAgents?.lineup.find((a) => a.agentId === opts.activeAgentId) : undefined;
     const thinking: ChatMessage = {
       id: thinkingId, role: 'assistant', content: '', isStreaming: true, createdAt: new Date().toISOString(),
@@ -342,7 +395,7 @@ export function useTurnTransport(
     // turn (the only one the server titles).
     const titleSessionId = sessionRef.current.id;
     const firstOfChat = sessionRef.current.messages.length === 0;
-    setSession((s) => ({ ...s, title: s.messages.length === 0 ? text.slice(0, 60) : s.title, messages: [...s.messages, optimistic, thinking] }));
+    ownedSetSession((s) => ({ ...s, title: s.messages.length === 0 ? text.slice(0, 60) : s.title, messages: [...s.messages, optimistic, thinking] }));
     // Stable idempotency key for THIS send: a double-submit / retry reuses it so
     // the backend returns the existing turns instead of duplicating them (ADR 0067).
     const exchangeKey = crypto.randomUUID();
@@ -354,7 +407,19 @@ export function useTurnTransport(
     // The SSE→poll fallback's timer (cleared in finally; `stopped` ends the loop).
     let pollTimer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
+    let disposed = false;
+    let cancelWait: (() => void) | undefined;
+    const dispose = (): void => {
+      if (disposed) return;
+      disposed = true;
+      stopped = true;
+      if (settleTimer !== undefined) clearTimeout(settleTimer);
+      if (pollTimer !== undefined) clearTimeout(pollTimer);
+      try { streamSub?.close(); } finally { cancelWait?.(); }
+    };
+    const disown = lifetime.own(dispose);
     try {
+      if (!current()) return;
       // Reuse this session's open conversation run across reloads (the suspended
       // run survives restarts) so the agent keeps server-side context. Only open
       // a NEW one when neither the in-memory ref nor the persisted id exists —
@@ -369,7 +434,8 @@ export function useTurnTransport(
           // visible until the exchange rebuilds it from the wire.
           if (conversationCursorRef.current === 0 && conversationTurnsRef.current.size === 0) {
             try {
-              const hydrated = await fetchTurns(persistedRunId, 0);
+              const hydrated = await fetchTurns(persistedRunId, 0, lifetime);
+              if (!isCurrent(persistedRunId)) return;
               absorbClarification(hydrated.clarification);
               conversationCursorRef.current = hydrated.lastSeq;
               for (const t of hydrated.turns) {
@@ -378,11 +444,13 @@ export function useTurnTransport(
             } catch { /* best-effort hydration — a fresh exchange still works */ }
           }
         } else {
-          conversationRef.current = await openConversationSession({ provider: config.provider, model: config.model, credentialRef: config.credentialRef, chatSessionId: sessionRef.current.id, ...(opts?.webSearch ? { webSearch: true } : {}), ...(opts?.activeAgentId ? { agentScope: opts.activeAgentId } : {}) });
-          const openedRunId = conversationRef.current.runId;
+          const opened = await openConversationSession({ provider: config.provider, model: config.model, credentialRef: config.credentialRef, chatSessionId: sessionRef.current.id, ...(opts?.webSearch ? { webSearch: true } : {}), ...(opts?.activeAgentId ? { agentScope: opts.activeAgentId } : {}) }, lifetime);
+          if (!isCurrent()) return;
+          conversationRef.current = opened;
+          const openedRunId = opened.runId;
           conversationTurnsRef.current = new Map();
           conversationCursorRef.current = 0;
-          setSession((s) => ({ ...s, conversationRunId: openedRunId }));
+          ownedSetSession((s) => ({ ...s, conversationRunId: openedRunId }));
           // Persist the run id server-side (ADR 0067 continuity) so reopening the
           // chat on another device / after the local blob is gone reuses THIS
           // suspended run instead of orphaning it. Ensure the session row exists
@@ -391,19 +459,21 @@ export function useTurnTransport(
           if (persist) {
             const sid = sessionRef.current.id;
             const stitle = sessionRef.current.title;
-            void (async () => {
+            const result = (async () => {
+              if (!isCurrent(openedRunId)) return false;
               await ensureSessionInBackend(sid, stitle);
-              await setConversationRun(sid, openedRunId).catch((e) => {
-                // Continuity silently degrades to "fresh run per reopen" (pre-#586
-                // behavior) if this never lands — surface it for diagnosis rather
-                // than failing the turn.
-                console.warn('[chat] failed to persist conversationRunId (reopen continuity degraded)', e);
-              });
+              if (!isCurrent(openedRunId)) return false;
+              try { await setConversationRun(sid, openedRunId, () => { if (!isCurrent(openedRunId)) throw new Error('chat_session_work_retired'); }); return true; }
+              catch (e) { console.warn('[chat] failed to persist conversationRunId (reopen continuity degraded)', e); return false; }
             })();
+            continuity.current = { sessionId: sid, runId: openedRunId, result };
           }
         }
       }
+      if (!isCurrent()) return;
       const { runId, nodeId } = conversationRef.current;
+      if (!current()) return;
+      attemptedRunId = runId;
       // Stream this exchange's deltas into the optimistic thinking bubble. The
       // animation batcher flushes into `inFlightAssistantIdRef`; point it at the
       // placeholder. Guard on `sequence > startSeq` because the run SSE replays
@@ -417,15 +487,23 @@ export function useTurnTransport(
       // acks BEFORE the reply is emitted (so it rides the SSE past the ~60s CDN
       // ceiling). Resolve `settled` when the agent's authoritative turn — or a
       // terminal error — lands on the stream; the post-ack branch awaits it.
-      let resolveSettle: ((s: 'agent' | 'error') => void) | null = null;
-      const settled = new Promise<'agent' | 'error'>((res) => { resolveSettle = (v) => { stopped = true; res(v); }; });
+      let resolveSettle: ((s: 'agent' | 'error' | 'cancelled') => void) | null = null;
+      const settled = new Promise<'agent' | 'error' | 'cancelled'>((res) => { resolveSettle = (v) => { stopped = true; res(v); }; });
+      cancelWait = () => { resolveSettle?.('error'); };
+      // ADR 1238 D5 — Stop pressed during this turn (before or after the ack).
+      const stopRequested = { value: false };
+      stopConversationWait.current = {
+        operation: initiating.operation,
+        stop: () => { stopRequested.value = true; resolveSettle?.('cancelled'); },
+      };
       // Holder (not a bare `let`) so control-flow analysis re-widens it after the
       // `await` below — a bare let assigned only inside the closure narrows to `null`.
-      const asyncErr: { value: { code?: string; message?: string } | null } = { value: null };
+      const asyncErr: { value: { code?: string; message?: string; reason?: string } | null } = { value: null };
       // ISS-021 — an error at or below the floor was already shown for an earlier exchange.
       const errorFloor = consumedErrorRef.current?.runId === runId ? consumedErrorRef.current.seq : -1;
       const takeError = (ev: { type?: string; sequence?: number; payload?: unknown }): boolean => {
         if (typeof ev.sequence !== 'number' || ev.sequence <= errorFloor) return false;
+        failedEvent.value = failureEvidence(ev, runId, nodeId, startSeq);
         asyncErr.value = exchangeErrorPayload(ev);
         consumedErrorRef.current = { runId, seq: ev.sequence };
         return true;
@@ -461,6 +539,7 @@ export function useTurnTransport(
       streamSub = subscribeToRun(runId, {
         modes: ['updates'],
         onEvent: (ev) => {
+          if (stopped || !isCurrent(runId)) return;
           const delta = streamDeltaFromEvent(ev, startSeq);
           if (delta !== null) { animation.push(delta); return; }
           // RCL-UX-1 — this exchange drew on the caller's shared memories.
@@ -472,7 +551,7 @@ export function useTurnTransport(
           // ADR 0089 Phase 2 — render the agent's live tool progress into the
           // in-flight bubble's existing `agentEvents.toolCalls` cards.
           const activity = toolActivityFromEvent(ev, startSeq);
-          if (activity) { applyToolActivity(thinkingId, activity, setSession); return; }
+          if (activity) { applyToolActivity(thinkingId, activity, ownedSetSession); return; }
           // ADR 0151 — the auto-titler named this conversation; swap the substring
           // placeholder live. A manual rename ('user' provenance) is never emitted,
           // so this only ever replaces a default/auto title.
@@ -497,12 +576,16 @@ export function useTurnTransport(
         // ran the full 180 s into "The reply timed out". Same fallback.
         onTimeout: () => { startPollFallback(); },
       });
+      if (!current()) { streamSub.close(); return; }
+      if (active?.operation === initiating.operation) { active.close = dispose; } // one idempotent shutdown (ADR 1149 dispose) for A1's auth/unmount paths
       // Tail from the cursor: fetch only events past what we've folded, then merge.
       const { turns, lastSeq, notice, clarification } = await sendConversationTurn(
         runId, nodeId,
         { content: turnContent, exchangeKey, ...(opts?.activeAgentId ? { to: opts.activeAgentId } : {}), ...(opts?.webSearch !== undefined ? { webSearch: opts.webSearch } : {}), ...(opts?.model ? { model: opts.model } : {}), ...(opts?.provider ? { provider: opts.provider } : {}), ...(opts?.permissionMode ? { permissionMode: opts.permissionMode } : {}), ...(opts?.clarificationAnswer ? { clarificationAnswer: opts.clarificationAnswer } : {}) },
         conversationCursorRef.current,
+        lifetime,
       );
+      if (!isCurrent(runId)) return;
       absorbClarification(clarification);
       // The answer is in flight: hide its card at once (the wire confirms it).
       if (opts?.clarificationAnswer) clarifyAnsweredRef.current.add(opts.clarificationAnswer.askId);
@@ -538,7 +621,7 @@ export function useTurnTransport(
         // the wire; reconcile immediately.
         animation.flush();
         conversationCursorRef.current = lastSeq;
-        persistTurns(mergeConversationTurns(turns, opts?.orchestrated === true, recallUsed.value, degraded.value, budgeted.value));
+        persistTurns(mergeConversationTurns(turns, opts?.orchestrated === true, recallUsed.value, degraded.value, budgeted.value, () => isCurrent(runId)), () => isCurrent(runId));
       } else {
         // Async ack — the reply lands later on the SSE. Wait for the settle
         // signal (or a generous timeout matching the backend dispatch budget)
@@ -547,17 +630,45 @@ export function useTurnTransport(
         // deliberately NOT advanced here — the refetch below must restart from the
         // SAME cursor so it re-reads past the transient chunk events and captures
         // the authoritative `conversation.exchanged` turns.
-        const outcome = await Promise.race([
+        let outcome = stopRequested.value ? 'cancelled' as const : await Promise.race([
           settled,
           new Promise<'timeout'>((res) => { settleTimer = setTimeout(() => res('timeout'), ASYNC_SETTLE_TIMEOUT_MS); }),
         ]);
+        if (!isCurrent(runId)) return;
         animation.flush();
+        if (outcome === 'timeout') {
+          // ADR 1238 D4 — no terminal event reached this client in time. Read the
+          // run's events once before giving up: a typed failure the stream never
+          // delivered (the server deadline writes one) is the better answer.
+          try {
+            const page = await pollEvents(runId, startSeq);
+            for (const ev of page.events) {
+              if (exchangeSettleSignal(ev, startSeq) === 'error' && takeError(ev)) { outcome = 'error'; break; }
+            }
+          } catch { /* fall through to the timeout below */ }
+          if (!isCurrent(runId)) return;
+        }
+        if (outcome === 'cancelled') {
+          // ADR 1238 D5 — Stop ends this client's wait. The server turn is bounded
+          // by its own deadline; nothing on the wire can abort it (see the ADR).
+          ownedSetSession((s) => ({
+            ...s,
+            messages: s.messages.map((m) => m.id === thinkingId ? {
+              ...m, isStreaming: false,
+              meta: { ...(m.meta ?? {}), error: { code: 'cancelled', message: i18n.t('chat:stoppedByUser') }, runId },
+            } : m),
+          }));
+          return;
+        }
         if (outcome === 'error') {
           // No POST 4xx to catch — rethrow the terminal event so the shared
-          // catch below renders the classified error bubble (preserving the code).
-          throw Object.assign(new Error(asyncErr.value?.message ?? i18n.t('chat:replyFailed')), { code: asyncErr.value?.code });
+          // catch below renders the classified error bubble (preserving the code
+          // and, ADR 1238, the reason the card keys on).
+          const reason = asyncErr.value?.reason;
+          throw Object.assign(new Error(asyncErr.value?.message ?? i18n.t('chat:replyFailed')), { code: asyncErr.value?.code, ...(reason ? { details: { reason } } : {}) });
         }
-        const tail = await fetchTurns(runId, conversationCursorRef.current);
+        const tail = await fetchTurns(runId, conversationCursorRef.current, lifetime);
+        if (!isCurrent(runId)) return;
         absorbClarification(tail.clarification);
         // A newer sequence may contain only tool/chunk progress, or a replay
         // of a reply already folded. Neither makes this exchange canonical.
@@ -567,10 +678,11 @@ export function useTurnTransport(
           (turn) => turn.role === 'agent' && !conversationTurnsRef.current.has(turn.messageId),
         );
         if (tail.lastSeq <= conversationCursorRef.current || !hasFreshReply) {
-          throw new Error(i18n.t('chat:replyTimedOut'));
+          // ADR 1238 D4 — typed, so the card offers Retry instead of "went wrong".
+          throw Object.assign(new Error(i18n.t('chat:replyTimedOut')), { code: 'reply_timed_out' });
         }
         conversationCursorRef.current = tail.lastSeq;
-        persistTurns(mergeConversationTurns(tail.turns, opts?.orchestrated === true, recallUsed.value, degraded.value, budgeted.value));
+        persistTurns(mergeConversationTurns(tail.turns, opts?.orchestrated === true, recallUsed.value, degraded.value, budgeted.value, () => isCurrent(runId)), () => isCurrent(runId));
       }
       // ADR 1019 D4 — the server names a chat AFTER its first exchange is durable, so
       // the title usually arrives after this exchange's stream has closed. Follow the
@@ -578,9 +690,12 @@ export function useTurnTransport(
       // has no server row).
       if (firstOfChat && persist && autotitleOnRef.current
           && !titledSessionsRef.current.has(titleSessionId) && !titleFollowsRef.current.has(titleSessionId)) {
-        titleFollowsRef.current.set(titleSessionId, followAutoTitle(titleSessionId, (t) => applyTitleOnce(t, titleSessionId)));
+        const cancelTitle = followAutoTitle(titleSessionId, (t) => { if (current()) applyTitleOnce(t, titleSessionId); });
+        titleFollowsRef.current.set(titleSessionId, cancelTitle);
+        lifetime.own(cancelTitle);
       }
     } catch (err) {
+      if (!isCurrent(attemptedRunId)) return;
       const message = err instanceof Error ? err.message : String(err);
       // Preserve the wire error CODE so the ErrorCard classifier fires the right
       // card + CTA (e.g. credential_unavailable → "Open BYOK settings"). Without
@@ -592,7 +707,7 @@ export function useTurnTransport(
         : (err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
             ? (err as { code: string }).code
             : undefined);
-      setError(message);
+      setError(current => isCurrent() ? message : current);
       // Self-heal ONLY when the run itself is dead (closed/cancelled/gone) so the
       // NEXT send opens fresh. Gate on the actual wire CODE — not a message regex:
       // a credential_unavailable message literally contains "expired", which the
@@ -608,7 +723,7 @@ export function useTurnTransport(
         conversationRef.current = null;
         conversationTurnsRef.current = new Map();
         conversationCursorRef.current = 0;
-        setSession((s) => ({ ...s, conversationRunId: undefined }));
+        ownedSetSession((s) => ({ ...s, conversationRunId: undefined }));
       }
       // Mirror the per-turn path's error UX: keep the user's message and append
       // an assistant error bubble (ErrorCard classifies the code, e.g. a BYOK
@@ -621,35 +736,64 @@ export function useTurnTransport(
         createdAt: new Date().toISOString(),
         // The envelope's machine-readable cause (e.g. the free tier's daily
         // allowance), so the card can say what happened instead of "went wrong".
-        meta: { error: { code: code ?? 'conversation_exchange_failed', message, ...(reason ? { reason } : {}) } },
+        meta: { kind: 'failed-attempt-unsaved', failedAttemptDraft: { pairId: optimistic.id, part: 'error', ...(attemptedRunId ? { runId: attemptedRunId } : {}), ...(failedEvent.value ? { turnIndex: failedEvent.value.reference.turnIndex, sequence: failedEvent.value.reference.sequence, ...(persist && !opts?.attachments?.length && typeof turnContent === 'string' ? { sessionId: initiating.sessionId, evidence: failedEvent.value } : {}) } : {}) }, error: { code: code ?? 'conversation_exchange_failed', message, ...(reason ? { reason } : {}) } },
       };
       // Drop the optimistic "thinking" bubble (the reply never landed) and append
       // the error bubble, keeping the user's message.
-      setSession((s) => {
+      ownedSetSession((s) => {
         const progress = s.messages.find(m => m.id === thinkingId)?.agentEvents;
-        return { ...s, messages: [...s.messages.filter(m => m.id !== thinkingId), { ...errBubble, ...(progress ? { agentEvents: progress } : {}) }] };
+        return { ...s, messages: [...s.messages.filter(m => m.id !== thinkingId).map(m => m.id === optimistic.id ? { ...m, meta: { ...m.meta, kind: 'failed-attempt-unsaved', failedAttemptDraft: { ...errBubble.meta?.failedAttemptDraft, pairId: optimistic.id, part: 'prompt' as const } } } : m), { ...errBubble, ...(progress ? { agentEvents: progress } : {}) }] };
       });
+      // Only confirmed durable async failures are eligible. No timeout/no-event inference.
+      const evidence = failedEvent.value;
+      if (persist && evidence && attemptedRunId && !opts?.attachments?.length && typeof turnContent === 'string') {
+        const saveController = new AbortController();
+        failedSaveControllers.current.add(saveController);
+        try {
+          const bound = continuity.current;
+          const ready = !bound || bound.sessionId !== initiating.sessionId || bound.runId !== attemptedRunId ? true : await boundedFailureWait(bound.result, saveController.signal);
+          if (ready && isCurrent(attemptedRunId)) {
+            const outcome = await persistFailedAttempt({ sessionId: initiating.sessionId, messageId: optimistic.id, text: turnContent, evidence, signal: saveController.signal, isCurrent: () => isCurrent(attemptedRunId) });
+            if (outcome.kind === 'saved' && isCurrent(attemptedRunId)) {
+              ownedSetSession(current => {
+                if (current.id !== initiating.sessionId || !isCurrent(attemptedRunId)) return current;
+                if (current.messages.some(m => (m.id === optimistic.id || m.id === outcome.message.id) && m.meta?.deletedAt)) return current;
+                const messages = current.messages.filter(m => m.id !== optimistic.id && m.id !== thinkingId && m.id !== errBubble.id && m.id !== outcome.message.id);
+                return { ...current, messages: [...messages, outcome.message] };
+              });
+            }
+          }
+        } finally { saveController.abort(); failedSaveControllers.current.delete(saveController); }
+      }
     } finally {
       // Always tear down the delta stream + release the animation target.
-      if (settleTimer !== undefined) clearTimeout(settleTimer);
-      stopped = true;
-      if (pollTimer !== undefined) clearTimeout(pollTimer);
-      streamSub?.close();
-      inFlightAssistantIdRef.current = null;
+      if (stopConversationWait.current?.operation === initiating.operation) stopConversationWait.current = null;
+      dispose(); disown();
+      if (current() && inFlightAssistantIdRef.current === thinkingId && sendOperation.current === initiating.operation) inFlightAssistantIdRef.current = null;
     }
     // `animation` is the token batcher from useApplyAnimation; its push/flush are
     // stable useCallbacks and the object is only used synchronously during a send,
     // so it's intentionally not a dependency (adding the fresh-each-render object
     // would recreate this handler every render for no behavioral gain).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mergeConversationTurns, persistTurns, persist, ensureSessionInBackend, applyTitleOnce]);
+  }, [mergeConversationTurns, persistTurns, persist, ensureSessionInBackend, persistFailedAttempt, applyTitleOnce, captureLifetime]);
 
   const send = useCallback(async (text: string, config: BYOKActiveConfig, opts?: SendOptions) => {
+    const lifetime = captureLifetime();
+    if (!lifetime.isCurrent()) return;
     // Backend-keyed tab (ADR 0140): if a turn is fired before the one-shot mount-load
     // has hydrated the thread, wait for it. Otherwise this send would open a fresh
     // conversation run that `loadSessionFromBackend` then resets (it nulls
     // `conversationRef`), stranding the turn against the wrong run.
-    if (mountLoadRef.current) await mountLoadRef.current;
+    const intent = { sessionId: sessionRef.current.id, load: loadEpochRef.current, epoch: failureOwner.current.epoch, operation: sendOperation.current };
+    const ownsIntent = () => failureOwner.current.mounted && failureOwner.current.epoch === intent.epoch && loadEpochRef.current === intent.load && sessionRef.current.id === intent.sessionId && sendOperation.current === intent.operation;
+    if (!ownsIntent()) return;
+    const hydration = mountLoadRef.current;
+    if (hydration) await hydration;
+    if (!ownsIntent() || !lifetime.isCurrent()) return;
+    const owner = { operation: ++sendOperation.current, sessionId: intent.sessionId, load: intent.load };
+    activeConversationSend.current = owner;
+    resetAnimation(); // No previous operation's buffered tail may acquire this new target.
     setIsSending(true);
     setThinkingAgentIdState(opts?.activeAgentId ?? null);
     setError(null);
@@ -658,18 +802,25 @@ export function useTurnTransport(
     // per-turn `openwop-app.chat.turn` fallback was retired in ADR 0067 Phase 6
     // (parity + telemetry clean); the backend workflow is kept ONLY so historical
     // per-turn runs still replay/fork (the wire contract), not for new sends.
-    await sendViaConversation(text, config, opts);
-    setIsSending(false);
-  }, [sendViaConversation, mountLoadRef, setError, setIsSending, setThinkingAgentIdState]);
+    try { await sendViaConversation(text, config, opts); }
+    finally {
+      const ownsBusy = () => lifetime.isCurrent() && failureOwner.current.mounted && sendOperation.current === owner.operation && sessionRef.current.id === owner.sessionId && loadEpochRef.current === owner.load && !inFlightRunIdRef.current;
+      setIsSending(current => ownsBusy() ? false : current);
+      if (activeConversationSend.current?.operation === owner.operation) activeConversationSend.current = null;
+    }
+  }, [sendViaConversation, mountLoadRef, setError, setIsSending, setThinkingAgentIdState, resetAnimation, sessionRef, loadEpochRef, inFlightRunIdRef, captureLifetime]);
 
   const cancel = useCallback(async () => {
+    const lifetime = captureLifetime();
+    if (!lifetime.isCurrent()) return;
     // NOTE: `inFlightRunIdRef` is populated only by the @mention workflow-run path
     // (`runWorkflowMention`); `sendViaConversation` does not set it (cancelling the
     // long-lived conversation run would tear down the whole thread, not the one
-    // in-flight exchange). So Stop is a no-op mid-chat-exchange — aborting a single
-    // conversation `exchange` is a tracked follow-up (ADR 0067), not part of Phase 6.
+    // in-flight exchange). ADR 1238 D5 — for a chat turn, Stop ends the client's
+    // wait instead (the send renders the stopped bubble); the server turn stays
+    // bounded by its own deadline.
     const runId = inFlightRunIdRef.current;
-    if (!runId) return;
+    if (!runId) { stopConversationWait.current?.stop(); return; }
     // Close the SSE subscription immediately so further deltas don't
     // arrive after the user clicked Stop. Flush any buffered animation
     // tail first so it lands in the bubble. The BE's cancelRun call
@@ -680,10 +831,12 @@ export function useTurnTransport(
     try {
       await cancelRun(runId, 'cancelled by user from chat');
     } catch (err) {
+      if (!lifetime.isCurrent()) return;
       // Cancel failed (run already terminal, network blip, etc.) —
       // still surface a friendly cancellation in the bubble.
       setError(err instanceof Error ? err.message : String(err));
     }
+    if (!lifetime.isCurrent()) return;
     const assistantId = inFlightAssistantIdRef.current;
     if (assistantId) {
       setSession((s) => ({
@@ -701,7 +854,7 @@ export function useTurnTransport(
     // animation's methods are ref-backed useCallbacks (stable); cancel reads
     // only refs + setIsSending. No reactive deps. (GAP-ANALYSIS code-review)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [captureLifetime]);
 
   const emitSystem = useCallback((content: string) => {
     const msg: ChatMessage = {
@@ -729,6 +882,12 @@ export function useTurnTransport(
   // separate future feature, not this button.)
   const regenerate = useCallback(async (messageId: string, config: BYOKActiveConfig) => {
     if (isSending) return; // a turn is already in flight
+    const candidate = session.messages.find(m => m.id === messageId);
+    if (candidate?.meta?.deletedAt) return;
+    if (candidate && failedPresentation(candidate)) {
+      if (retryFailedPresentation(candidate)) await send(messageText(candidate), config);
+      return;
+    }
     const idx = session.messages.findIndex((m) => m.id === messageId);
     if (idx < 1) return;
     const assistant = session.messages[idx];

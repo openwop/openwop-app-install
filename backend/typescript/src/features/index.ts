@@ -13,6 +13,7 @@
  */
 
 import { createLogger } from '../observability/logger.js';
+import { assertPricingHasBilling } from '../host/pricingRequiresBilling.js';
 import { registerFeatureDependencies, registerFeaturePacks, registerFeatureRecommends, registerToggleDefault } from '../host/featureToggles/registry.js';
 import { retireToggleOverrides } from '../host/featureToggles/service.js';
 import { registerFeatureSurface } from '../host/featureSurfaces.js';
@@ -28,7 +29,7 @@ import { composeBackendFeatures } from './composeFeatures.js';
 import { sealFeatureSecurity } from './featureSecurity.js';
 import { recordFeatureHostContributions } from '../host/featureContributions.js';
 import { registerDeclaredComputeProjections } from '../host/agentToolProvider.js';
-import { registerFeatureDemo } from '../host/featureDemoContributions.js';
+import { registerFeatureDemo, recordFeatureDemoContributions } from '../host/featureDemoContributions.js';
 import { crmFeature } from './crm/feature.js';
 import { kanbanDueRemindersFeature } from './kanban-due-reminders/feature.js';
 import { cdpFeature } from './cdp/feature.js';
@@ -74,7 +75,6 @@ import { documentEditorFeature } from './document-editor/feature.js';
 import { collaborationFeature } from '../host/collab/collabServer.js';
 import { workflowCollabFeature } from '../host/collab/workflowCollabResource.js';
 import { modelRouterFeature } from './model-router/feature.js';
-import { conversationToolsFeature } from './conversation-tools/feature.js';
 import { taskDeckFeature } from './task-deck/feature.js';
 import { capabilityFirewallFeature } from './capability-firewall/feature.js';
 import { intentLedgerFeature } from './intent-ledger/feature.js';
@@ -191,18 +191,34 @@ const log = createLogger('features');
  * reconcile is idempotent and documents the retirement.
  */
 const RETIRED_TOGGLE_IDS = [
-  'cms', 'media', 'publishing', 'connections', 'users', 'profiles', 'profile-memory', 'projects', 'agent-knowledge', 'project-collab', 'workflow-author',
+  'cms', 'media', 'publishing', 'connections', 'users', 'profiles', 'projects', 'agent-knowledge', 'project-collab', 'workflow-author',
   // ADR 0134 — the AI-chat feature set graduated to always-on (toggles removed); retire any stale per-tenant overrides at boot.
   // ADR 0820 §8.2 — `model-router`, `scheduled-agent-chats`, `evals`, `chat-widget` and
   // `code-exec` left this list: each has a toggle again (default ON) so it can be sold in
   // a bundle. Leaving an id here would DELETE every tenant's override of the restored
   // toggle at each boot — an admin's "off" would silently come back on.
-  'conversation-search', 'conversation-tools', 'interactive-artifacts', 'prompts', 'chat-export',
-  'memory-auto-extract', 'task-deck', 'kb', 'channels',
+  // Core-shrink W2 (ADR 1241, ADR 0820 §8.2) — `chat-export` and `conversation-search`
+  // left this list: each has a toggle again (default ON) so it can join `chat-extras`.
+  // Core-shrink W4 (ADR 1241 U12): `conversation-tools` is no longer a feature id at
+  // all (its routes folded into host/routes), but it STAYS here, so a stale override
+  // from before the graduation is still deleted at boot.
+  'conversation-tools',
+  // Core-shrink W1c (ADR 1241, ADR 0820 §8.2) — `task-deck` left this list: it has a
+  // toggle again (default ON) so it can be sold in the `agents` bundle.
+  // Core-shrink W2 (w2b1, same procedure) — `interactive-artifacts` left it too: its
+  // producer half (the Visualizer's tools and packs) has a default-ON toggle again and
+  // is sold in the `canvases` bundle. The `interactive.*` types stay host substrate.
+  // Core-shrink W2 (w2a2): `prompts`, `profile-memory` and `memory-auto-extract` left
+  // it too (default ON), so they can leave core for `chat-extras`.
+  // Core-shrink W3 (w3ch, same procedure): `channels` left it too (default ON), so it
+  // can leave core for the sellable `team-collaboration` bundle.
+  'kb',
   // 2026-06-24 — the three governance/automation features graduated to always-on
   // (ADR 0135 firewall ships rule-less; 0136 ledger user-initiated; 0137 work-graph
   // page + on-demand scan; the work-graph background sweep stays env-gated).
-  'capability-firewall', 'intent-ledger', 'ambient-work-graph',
+  // Core-shrink W4 (w4b, ADR 1241 U13, same procedure): `intent-ledger` left it too
+  // (default ON), so its product half can leave core for `chat-extras`.
+  'capability-firewall', 'ambient-work-graph',
   // ADR 0170 — brand graduated to always-on/core (no toggleDefault); retire
   // stale stored rows so getEffectiveConfig ghosts prune at boot (grade-data
   // DG-DOC-4 closure — the code already matched the ADR; only this retirement
@@ -232,13 +248,15 @@ const RETIRED_TOGGLE_IDS = [
 /** Every backend feature the app composes. Append a new feature here.
  *  ADR 1031 — an adopter's features (`src/adopter/features/<id>/`) are appended
  *  after these by `composeBackendFeatures`, which fails the boot on a duplicate id. */
-export const BACKEND_FEATURES: BackendFeature[] = composeBackendFeatures([crmFeature, cdpFeature, destinationSyncFeature, developerKeysFeature, csmFeature, usersFeature, orgsFeature, profilesFeature, profileMemoryFeature, mediaFeature, cmsFeature, notificationsFeature, kbFeature, publishingFeature, sharingFeature, formsFeature, consentFeature, analyticsFeature, assistantFeature, connectionsFeature, emailFeature, commentsFeature, marketplaceFeature, agentKnowledgeFeature, advisoryBoardFeature, proposalsFeature, agentDeploymentsFeature, goalsFeature, portabilityFeature, twinRecallFeature, projectsFeature, documentsFeature, priorityMatrixFeature, strategyFeature, brandFeature, campaignBriefFeature, creativeBriefsFeature, campaignChannelsFeature, campaignOrchestrationFeature, campaignAutopilotFeature, campaignOpsFeature, campaignPlaybooksFeature, socialPublishingFeature, campaignConnectorsFeature, campaignIntelFeature, campaignJourneysFeature, campaignsFeature, workflowAuthorFeature, builderPairFeature, agentAuthorFeature, insightsSuiteFeature, toolOutputCompactionFeature, notebooksFeature, podcastsFeature, knowledgeSyncFeature, conversationSearchFeature, codeExecFeature, promptsFeature, memoryAutoExtractFeature, scheduledAgentChatsFeature, channelsFeature, chatWidgetFeature, interactiveArtifactsFeature, slidesFeature, filmsFeature, appBuilderFeature, campaignStudioFeature, drawingsFeature, cadFeature, documentEditorFeature, modelRouterFeature, conversationToolsFeature, taskDeckFeature, capabilityFirewallFeature, intentLedgerFeature, ambientWorkGraphFeature, chatExportFeature, evalsFeature, usageAnalyticsFeature, voiceFeature, navigationSettingsFeature, chatDeploymentFeature, multiTabChatFeature, chatAutotitleFeature, productionFeature, accessibilityFeature, billingFeature, commerceFeature, recommendationsFeature, promotionsFeature, discoveryFeature, funnelsFeature, experimentsFeature, customDomainsFeature, manualTestsFeature, developerToolsFeature, territoriesFeature, salesCommissionsFeature, dealersFeature, salesMapsFeature, uiPluginsFeature, canvasPacksFeature, heartbeatAdminFeature, managedTierAdminFeature, runtimePostureFeature, dataHealthFeature, collaborationFeature, workflowCollabFeature, walkthroughsFeature, tutorialsFeature, dashboardFeature, commerceConnectFeature, docsFeature, entitiesFeature, environmentsFeature, whatsappFeature, channelIngressFeature, webinarsFeature, creativeVideoFeature, operationsFeature, settingsFeature, biFeature, computerUseFeature, serviceDeskFeature, workSelectionFeature, jobSearchFeature, claudeCodeFeature, structuredHandoffsFeature, kanbanDueRemindersFeature, teamIntentLedgerFeature, accessHubFeature, agentClarificationFeature], ADOPTER_BACKEND_FEATURES, ADOPTER_FEATURE_DIRS);
+export const BACKEND_FEATURES: BackendFeature[] = composeBackendFeatures([crmFeature, cdpFeature, destinationSyncFeature, developerKeysFeature, csmFeature, usersFeature, orgsFeature, profilesFeature, profileMemoryFeature, mediaFeature, cmsFeature, notificationsFeature, kbFeature, publishingFeature, sharingFeature, formsFeature, consentFeature, analyticsFeature, assistantFeature, connectionsFeature, emailFeature, commentsFeature, marketplaceFeature, agentKnowledgeFeature, advisoryBoardFeature, proposalsFeature, agentDeploymentsFeature, goalsFeature, portabilityFeature, twinRecallFeature, projectsFeature, documentsFeature, priorityMatrixFeature, strategyFeature, brandFeature, campaignBriefFeature, creativeBriefsFeature, campaignChannelsFeature, campaignOrchestrationFeature, campaignAutopilotFeature, campaignOpsFeature, campaignPlaybooksFeature, socialPublishingFeature, campaignConnectorsFeature, campaignIntelFeature, campaignJourneysFeature, campaignsFeature, workflowAuthorFeature, builderPairFeature, agentAuthorFeature, insightsSuiteFeature, toolOutputCompactionFeature, notebooksFeature, podcastsFeature, knowledgeSyncFeature, conversationSearchFeature, codeExecFeature, promptsFeature, memoryAutoExtractFeature, scheduledAgentChatsFeature, channelsFeature, chatWidgetFeature, interactiveArtifactsFeature, slidesFeature, filmsFeature, appBuilderFeature, campaignStudioFeature, drawingsFeature, cadFeature, documentEditorFeature, modelRouterFeature, taskDeckFeature, capabilityFirewallFeature, intentLedgerFeature, ambientWorkGraphFeature, chatExportFeature, evalsFeature, usageAnalyticsFeature, voiceFeature, navigationSettingsFeature, chatDeploymentFeature, multiTabChatFeature, chatAutotitleFeature, productionFeature, accessibilityFeature, billingFeature, commerceFeature, recommendationsFeature, promotionsFeature, discoveryFeature, funnelsFeature, experimentsFeature, customDomainsFeature, manualTestsFeature, developerToolsFeature, territoriesFeature, salesCommissionsFeature, dealersFeature, salesMapsFeature, uiPluginsFeature, canvasPacksFeature, heartbeatAdminFeature, managedTierAdminFeature, runtimePostureFeature, dataHealthFeature, collaborationFeature, workflowCollabFeature, walkthroughsFeature, tutorialsFeature, dashboardFeature, commerceConnectFeature, docsFeature, entitiesFeature, environmentsFeature, whatsappFeature, channelIngressFeature, webinarsFeature, creativeVideoFeature, operationsFeature, settingsFeature, biFeature, computerUseFeature, serviceDeskFeature, workSelectionFeature, jobSearchFeature, claudeCodeFeature, structuredHandoffsFeature, kanbanDueRemindersFeature, teamIntentLedgerFeature, accessHubFeature, agentClarificationFeature], ADOPTER_BACKEND_FEATURES, ADOPTER_FEATURE_DIRS);
 // ADR 1031 P2 (security) — record every composed feature's `security` declaration
 // (scopes, activation roles, public routes, log reason codes), then seal: any later
 // registration throws. Census: test/feature-security-census.test.ts.
 sealFeatureSecurity(BACKEND_FEATURES);
 // ADR 1031 P2 — the composed features' rows in small host tables (host/featureContributions.ts).
 recordFeatureHostContributions(BACKEND_FEATURES);
+// ADR 1241 S4 — the composed features' demo seeders, known before any route boots.
+recordFeatureDemoContributions(BACKEND_FEATURES);
 // ADR 1031 round 3 — declared pure compute nodes become live agent tools, once and add-only.
 registerDeclaredComputeProjections();
 
@@ -370,6 +388,8 @@ export function featureDefaultOrgs(): { featureId: string; orgId: string; tenant
 }
 
 export function registerBackendFeatures(deps: RouteDeps): void {
+  // Core-shrink W2d2 (ADR 1241 U3) — fail closed: a priced host must ship billing.
+  assertPricingHasBilling(BACKEND_FEATURES.map((f) => f.id));
   for (const feature of BACKEND_FEATURES) {
     if (feature.toggleDefault) registerToggleDefault(feature.toggleDefault);
     // ADR 0404 §P4 — a feature's sub-toggles (nested capabilities), registered the

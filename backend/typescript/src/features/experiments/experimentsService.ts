@@ -12,17 +12,17 @@ import { randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { experimentSurface } from '../../host/experiments/adapters.js';
-import { lockPlan as buildLockedPlan, parsePlanInput, type DecideResult } from '../../host/experiments/decide.js';
+import { lockPlan as buildLockedPlan, MAX_ARMS, parsePlanInput, planIsIntact, type DecideResult } from '../../host/experiments/decide.js';
 import { deleteExperimentRollup } from '../../host/experiments/rollup.js';
 import { deleteExperimentRow, getExperimentRow, insertExperimentRowIfAbsent, listExperimentRows, mutateExperimentRow } from '../../host/experiments/store.js';
-import type { Arm, Experiment, ExperimentStatus, PlanInput } from '../../host/experiments/types.js';
+import type { Arm, Experiment, ExperimentRationale, ExperimentStatus, PlanInput } from '../../host/experiments/types.js';
 import { thompsonWeights } from '../../host/experiments/stats.js';
 import { observeExperiment, verdictFromCells } from '../../host/experiments/observe.js';
-import { hashString } from '../../host/variantAssignment.js';
+import { ASSIGNMENT_HASH, hashString } from '../../host/variantAssignment.js';
 import { epochAt } from '../../host/experiments/runFreeze.js';
 import { countFirstExposures, deleteFirstExposures, FIRST_EXPOSURE_CAP } from '../../host/experiments/sticky.js';
 
-export const MAX = { arms: 8, name: 120, hypothesis: 1000, armKey: 40, ref: 200 } as const;
+export const MAX = { arms: MAX_ARMS, name: 120, hypothesis: 1000, rationale: 1000, armKey: 40, ref: 200 } as const;
 
 const nowIso = (): string => new Date().toISOString();
 const bad = (field: string, message: string, extra: Record<string, unknown> = {}): never => {
@@ -55,13 +55,41 @@ export function parseArms(raw: unknown): Arm[] {
   return arms;
 }
 
+const RATIONALE_KEYS = ['evidence', 'change', 'audience', 'expectedEffect'] as const;
+
+/** Closed-world rationale (EXP-01): four text fields, unknown keys refused. A blank
+ *  field is stored as absent text, so a draft can be saved half-written; `lockPlan`
+ *  is where the required ones are demanded. Sent whole: it replaces the stored one. */
+export function parseRationale(raw: unknown): ExperimentRationale {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) bad('rationale', 'rationale must be an object.');
+  const o = raw as Record<string, unknown>;
+  for (const k of Object.keys(o)) if (!(RATIONALE_KEYS as readonly string[]).includes(k)) bad('rationale', `Unknown rationale field \`${k}\`.`);
+  const text = (k: typeof RATIONALE_KEYS[number]): string => {
+    const v = o[k];
+    if (v === undefined || v === null) return '';
+    if (typeof v !== 'string') bad(`rationale.${k}`, `rationale.${k} must be text.`);
+    return cleanString(v as string, MAX.rationale);
+  };
+  const expectedEffect = text('expectedEffect');
+  return { evidence: text('evidence'), change: text('change'), audience: text('audience'), ...(expectedEffect ? { expectedEffect } : {}) };
+}
+
+/** What a Decide experiment must say before its plan can be locked (EXP-01), in the
+ *  order the form shows them. Empty ⇒ complete. */
+export function missingHypothesisFields(e: Pick<Experiment, 'hypothesis' | 'rationale'>): string[] {
+  const missing: string[] = [];
+  if (!e.hypothesis.trim()) missing.push('hypothesis');
+  for (const k of ['evidence', 'change', 'audience'] as const) if (!(e.rationale?.[k] ?? '').trim()) missing.push(`rationale.${k}`);
+  return missing;
+}
+
 function adapterFor(kind: string) {
   const a = experimentSurface(kind);
   if (!a) bad('surface.kind', `Experiments cannot run on \`${kind}\`.`, { reason: 'unsupported_surface' });
   return a!;
 }
 
-const CREATE_KEYS = new Set(['name', 'hypothesis', 'surface', 'arms', 'mode', 'optimize']);
+const CREATE_KEYS = new Set(['name', 'hypothesis', 'rationale', 'surface', 'arms', 'mode', 'optimize']);
 const OPTIMIZE_KEYS = new Set(['rewardMetric', 'floorPct', 'epochMinutes']);
 
 /** ADR 0949 P4 — closed-world Optimize config. The floor keeps every arm at or
@@ -87,6 +115,7 @@ export async function createDraft(tenantId: string, orgId: string, actor: string
   const name = typeof o.name === 'string' ? cleanString(o.name, MAX.name) : '';
   if (!name) bad('name', 'An experiment needs a name.');
   const hypothesis = typeof o.hypothesis === 'string' ? cleanString(o.hypothesis, MAX.hypothesis) : '';
+  const rationale = o.rationale !== undefined ? parseRationale(o.rationale) : undefined;
   const surface = o.surface as { kind?: unknown; ref?: unknown } | undefined;
   if (!surface || typeof surface.kind !== 'string' || typeof surface.ref !== 'string' || !surface.ref.trim()) bad('surface', 'surface needs a kind and a ref.');
   const kind = String(surface!.kind);
@@ -101,8 +130,9 @@ export async function createDraft(tenantId: string, orgId: string, actor: string
   const ts = nowIso();
   const exp: Experiment = {
     experimentId: `exp:${randomUUID()}`, tenantId, orgId, name, hypothesis,
+    ...(rationale ? { rationale } : {}),
     surface: { kind, ref }, unit: adapter.unit ?? 'visitor', design: { type: arms.length > 2 ? 'abn' : 'ab' },
-    arms, mode: mode as Experiment['mode'], status: 'draft', salt: `exp-salt:${randomUUID()}`, epochs: [],
+    arms, mode: mode as Experiment['mode'], status: 'draft', salt: `exp-salt:${randomUUID()}`, assignmentHash: ASSIGNMENT_HASH, epochs: [],
     ...(optimize ? { optimize } : {}),
     createdBy: actor, createdAt: ts, updatedAt: ts,
   };
@@ -135,9 +165,9 @@ function assertEditable(e: Experiment): void {
   if (e.status !== 'draft') conflict('not_draft', `Only a draft can be edited (status: ${e.status}).`, { status: e.status });
 }
 
-const PATCH_KEYS = new Set(['name', 'hypothesis', 'arms', 'plan', 'optimize']);
+const PATCH_KEYS = new Set(['name', 'hypothesis', 'rationale', 'arms', 'plan', 'optimize']);
 
-/** Edit a draft: name, hypothesis, arms, and the unlocked plan (`planDraft`). */
+/** Edit a draft: name, hypothesis, rationale, arms, and the unlocked plan (`planDraft`). */
 export async function updateDraft(tenantId: string, orgId: string, experimentId: string, raw: unknown): Promise<Experiment> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) bad('body', 'Body must be an object.');
   const o = raw as Record<string, unknown>;
@@ -155,12 +185,14 @@ export async function updateDraft(tenantId: string, orgId: string, experimentId:
   const name = o.name !== undefined ? (typeof o.name === 'string' ? cleanString(o.name, MAX.name) : '') : undefined;
   if (name === '') bad('name', 'An experiment needs a name.');
   const hypothesis = o.hypothesis !== undefined ? (typeof o.hypothesis === 'string' ? cleanString(o.hypothesis, MAX.hypothesis) : '') : undefined;
+  const rationale = o.rationale !== undefined ? parseRationale(o.rationale) : undefined;
   const next = await mutateExperimentRow(tenantId, orgId, experimentId, (cur) => {
     assertEditable(cur);
     return {
       ...cur,
       ...(name !== undefined ? { name } : {}),
       ...(hypothesis !== undefined ? { hypothesis } : {}),
+      ...(rationale ? { rationale } : {}),
       ...(arms ? { arms, design: { type: arms.length > 2 ? 'abn' as const : 'ab' as const } } : {}),
       ...(planDraft ? { planDraft } : {}),
       ...(optimizePatch ? { optimize: optimizePatch } : {}),
@@ -179,6 +211,13 @@ export async function lockPlan(tenantId: string, orgId: string, experimentId: st
     assertEditable(cur);
     const plan = input ?? cur.planDraft;
     if (!plan) bad('plan', 'There is no plan to lock.', { reason: 'plan_missing' });
+    // EXP-01 — a plan is a pre-registration: it cannot be locked before the test says
+    // what it expects and why. Checked on the stored row, inside the mutation, so a
+    // concurrent edit cannot slip a blank one past it. Refused, never defaulted.
+    const missing = missingHypothesisFields(cur);
+    if (missing.length > 0) {
+      bad(missing[0]!, 'Write the hypothesis, the evidence behind it, the change being tested and the audience before locking the plan.', { reason: 'hypothesis_incomplete', missing });
+    }
     assertGuardrailsSupported(cur.surface.kind, plan!);
     const locked = buildLockedPlan(plan!, cur.arms, at);
     const out: Experiment = { ...cur, plan: locked, updatedAt: at };
@@ -199,7 +238,9 @@ export async function launch(tenantId: string, orgId: string, experimentId: stri
   if (cur!.mode === 'optimize' && !cur!.optimize) conflict('optimize_required', 'An Optimize experiment needs its optimize config before launch.');
   // ADR 0942 (campaign autonomy policy) adds its launch gate here once it lands;
   // until then the surface's own start checks are the gate (the adapter).
-  const started = await adapterFor(cur!.surface.kind).launch(cur!, actor);
+  // A draft from before `sha256-v1` takes it now: nobody has been assigned yet.
+  const draft = await mutateExperimentRow(tenantId, orgId, experimentId, (row) => (row.status !== 'draft' || row.startedAt || row.assignmentHash ? null : { ...row, assignmentHash: ASSIGNMENT_HASH })) ?? cur!;
+  const started = await adapterFor(draft.surface.kind).launch(draft, actor);
   const next = await mutateExperimentRow(tenantId, orgId, experimentId, (row) => (row.status !== 'running' || row.epochs.length > 0 ? null : {
     ...row, epochs: [{ epoch: 0, weights: Object.fromEntries(row.arms.map((a) => [a.key, a.weight])), at: row.startedAt ?? started.startedAt ?? nowIso(), reason: 'launch' }],
   }));
@@ -246,6 +287,9 @@ export interface DecideResults extends DecideResult {
   status: ExperimentStatus;
   mode: 'decide';
   planHash: string | null;
+  /** EXP-06 — `changed` when the stored plan or arms no longer match the fingerprint
+   *  taken at lock; `unlocked` when there is no locked plan. */
+  planIntegrity: 'intact' | 'changed' | 'unlocked';
   coverage: { status: 'complete' | 'partial'; retainedSince: string | null };
   computedAt: string;
 }
@@ -331,8 +375,96 @@ async function optimizeResults(exp: Experiment, now: string): Promise<OptimizeRe
   };
 }
 
+/** Campaign Studio EXP-05 — how far back measured traffic looks: whole UTC days, not today. */
+export const TRAFFIC_WINDOW_DAYS = 14;
+
+export type MeasuredTraffic =
+  | { available: true; units: number; days: number; dailyUnits: number; since: string; until: string }
+  /** `unsupported`: this kind of target keeps no traffic of its own. `no_visitors`:
+   *  nobody who allowed analytics came in the window. */
+  | { available: false; reason: 'unsupported' | 'no_visitors' };
+
+const DAY_MS = 86_400_000;
+const utcMidnight = (iso: string): number => Date.parse(`${iso.slice(0, 10)}T00:00:00.000Z`);
+
+/**
+ * Campaign Studio EXP-05 — the daily rate of new visitors on the experiment's target,
+ * for the duration estimate (EXP-15) in place of a typed guess. Over the last
+ * `TRAFFIC_WINDOW_DAYS` whole UTC days; a target first visited inside the window is
+ * averaged from that day, so a new page is not diluted by days before it existed.
+ * A reading, never stored, and never a gate.
+ */
+export async function measuredTraffic(tenantId: string, orgId: string, experimentId: string, now = nowIso()): Promise<MeasuredTraffic> {
+  const exp = await getExperimentRow(tenantId, orgId, experimentId);
+  if (!exp) notFound();
+  const read = adapterFor(exp!.surface.kind).recentTraffic;
+  if (!read) return { available: false, reason: 'unsupported' };
+  const until = utcMidnight(now);
+  const since = until - TRAFFIC_WINDOW_DAYS * DAY_MS;
+  const seen = await read(exp!, new Date(since).toISOString(), new Date(until).toISOString());
+  if (seen.units <= 0 || !seen.firstAt) return { available: false, reason: 'no_visitors' };
+  const from = Math.max(since, utcMidnight(seen.firstAt));
+  const days = Math.max(1, Math.round((until - from) / DAY_MS));
+  return {
+    available: true, units: seen.units, days,
+    // One decimal: a quiet page's 0.4 a day must not round to zero. With at least one
+    // visitor in at most TRAFFIC_WINDOW_DAYS days the smallest value is 0.1.
+    dailyUnits: Math.round((seen.units / days) * 10) / 10,
+    since: new Date(from).toISOString(), until: new Date(until).toISOString(),
+  };
+}
+
 /** Rebuild the rollup through the surface adapter and compute the result:
  *  a Decide verdict, or an Optimize model estimate (never a verdict). */
+export interface SplitWatchOutcome {
+  /** Running Decide experiments whose split was judged. */
+  checked: number;
+  stopped: Array<{ experimentId: string; name: string; chiSquare: number; pValue: number; units: Record<string, number> }>;
+  /** Running experiments the watch left alone, with why. */
+  skipped: Array<{ experimentId: string; reason: 'optimize' | 'legacy' | 'promoting' | 'no_plan' | 'error' }>;
+}
+
+/**
+ * Campaign Studio EXP-09 — stop every running Decide experiment of one client
+ * whose traffic split no longer matches its plan.
+ *
+ * The verdict is the SAME one the results page shows (`srm_halt`): the page has
+ * always called such a test "halted", but nothing stopped it, so visitors kept
+ * being sent into a split that is known to be broken. This acts on that verdict.
+ * A stop is the ordinary `stop` (the surface serves its own content again), and
+ * the row records what the check saw (`autoStop`).
+ *
+ * Left alone, each with its reason: an Optimize experiment (its split moves by
+ * design), a legacy test, one without a plan, and one being promoted (the
+ * promotion's own recheck rolls a broken stage back). A verdict that needs
+ * complete data is never `srm_halt` on partial coverage, so partial data stops
+ * nothing. One experiment that cannot be read does not stop the rest being checked.
+ *
+ * Safe to run again, and by a replay: a stopped experiment is no longer running,
+ * so it is not judged twice and `autoStop` is written once.
+ */
+export async function stopBrokenSplits(tenantId: string, orgId: string, actor: string, now = nowIso()): Promise<SplitWatchOutcome> {
+  const out: SplitWatchOutcome = { checked: 0, stopped: [], skipped: [] };
+  const running = (await listExperimentRows(tenantId, orgId)).filter((e) => e.status === 'running').sort((a, b) => a.experimentId.localeCompare(b.experimentId));
+  for (const exp of running) {
+    const skip = exp.legacy === true ? 'legacy' : exp.mode !== 'decide' ? 'optimize' : exp.promotion ? 'promoting' : !exp.plan ? 'no_plan' : null;
+    if (skip) { out.skipped.push({ experimentId: exp.experimentId, reason: skip }); continue; }
+    try {
+      const { cells, coverage } = await observeTotals(exp, now);
+      const decided = verdictFromCells(exp, cells, coverage, now);
+      out.checked += 1;
+      if (decided.verdict.kind !== 'srm_halt' || !decided.srm) continue;
+      const seen = { chiSquare: decided.srm.chiSquare, pValue: decided.srm.pValue, units: Object.fromEntries(decided.arms.map((a) => [a.key, a.units])) };
+      await stop(tenantId, orgId, exp.experimentId, actor);
+      await mutateExperimentRow(tenantId, orgId, exp.experimentId, (row) => (row.status !== 'stopped' || row.autoStop ? null : { ...row, autoStop: { reason: 'sample_ratio_mismatch', at: now, ...seen } }));
+      out.stopped.push({ experimentId: exp.experimentId, name: exp.name, ...seen });
+    } catch {
+      out.skipped.push({ experimentId: exp.experimentId, reason: 'error' });
+    }
+  }
+  return out;
+}
+
 export async function results(tenantId: string, orgId: string, experimentId: string, now = nowIso()): Promise<DecideResults | OptimizeResults> {
   const exp = await getExperimentRow(tenantId, orgId, experimentId);
   if (!exp) notFound();
@@ -342,6 +474,7 @@ export async function results(tenantId: string, orgId: string, experimentId: str
   const decided = verdictFromCells(exp!, cells, coverage, now);
   return {
     experimentId, status: exp!.status, mode: 'decide', planHash: exp!.plan?.planHash ?? null,
+    planIntegrity: !exp!.plan ? 'unlocked' : planIsIntact(exp!.plan, exp!.arms) ? 'intact' : 'changed',
     ...decided,
     coverage: { status: coverage, retainedSince },
     computedAt: now,

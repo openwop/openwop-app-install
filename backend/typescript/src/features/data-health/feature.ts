@@ -13,5 +13,10 @@ import { registerDataHealthRoutes } from './routes.js';
 
 export const dataHealthFeature: BackendFeature = {
   id: 'data-health',
+  // ADR 1242 D8 — exactly the alerts subtree is public: its routes take the
+  // alerts token (OPENWOP_ALERTS_TOKEN) and nothing else, and answer the app's
+  // own 404 to anything else. `/data-health` and `/data-health/test-alert`
+  // stay session-authenticated.
+  publicPaths: ['/host/openwop-app/data-health/alerts'],
   registerRoutes: (deps) => registerDataHealthRoutes(deps),
 };

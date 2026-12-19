@@ -39,8 +39,11 @@ export interface PlanInput {
   minDays: number; maxDays: number;
 }
 export interface LockedPlan extends PlanInput { minSamplePerArm: number; lockedAt: string; planHash: string }
+/** EXP-01 — why the test is run. The server requires evidence, change and audience (and the hypothesis) before a plan locks. */
+export interface ExperimentRationale { evidence: string; change: string; audience: string; expectedEffect?: string }
 export interface Experiment {
   experimentId: string; orgId: string; name: string; hypothesis: string;
+  rationale?: ExperimentRationale;
   surface: { kind: string; ref: string };
   arms: Arm[];
   mode: 'decide' | 'optimize';
@@ -51,6 +54,9 @@ export interface Experiment {
   optimize?: OptimizeConfig;
   stickinessCapped?: boolean;
   epochs: Array<{ epoch: number; weights: Record<string, number>; at: string; reason: string }>;
+  /** EXP-09 — set when the split watch stopped this test because its traffic
+   *  split no longer matched the plan, with the visitor counts it saw. */
+  autoStop?: { reason: 'sample_ratio_mismatch'; at: string; chiSquare: number; pValue: number; units: Record<string, number> };
   /** A pre-engine CMS page or funnel step test: read-only here. */
   legacy?: true;
   createdAt: string; updatedAt: string; startedAt?: string; stoppedAt?: string;
@@ -73,12 +79,29 @@ export interface Verdict { kind: VerdictKind; arm?: string; metric?: string; rea
 export interface ArmInference { key: string; units: number; conversions: number; rate: number; delta?: number; confidenceSequence?: [number, number]; pValue?: number; qValue?: number }
 export interface DecideResults {
   experimentId: string; status: ExperimentStatus; mode: 'decide'; planHash: string | null;
+  /** EXP-06 — `changed`: the stored plan or split no longer matches the fingerprint
+   *  taken at lock. Absent from an older backend. */
+  planIntegrity?: 'intact' | 'changed' | 'unlocked';
   verdict: Verdict;
   arms: ArmInference[];
   srm: { chiSquare: number; pValue: number; mismatch: boolean; alpha: number } | null;
   gates: { minDays: number; daysElapsed: number; minSamplePerArm: number; smallestArm: number; met: boolean };
   coverage: { status: 'complete' | 'partial'; retainedSince: string | null };
   computedAt: string;
+}
+
+/** RTE-07 — whether this client is serving the default version of every public
+ *  page and funnel (its tests and tag rules switched off), and when that changed. */
+export interface ServeDefaults { on: boolean; changedAt?: string }
+
+export async function getServeDefaults(orgId: string): Promise<ServeDefaults> {
+  const res = await fetch(`${base(orgId)}/serve-defaults`, { headers: authedHeaders(), ...fetchOpts() });
+  return (await parse<{ serveDefaults: ServeDefaults }>(res)).serveDefaults;
+}
+
+export async function setServeDefaults(orgId: string, on: boolean): Promise<ServeDefaults> {
+  const res = await fetch(`${base(orgId)}/serve-defaults`, { method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ on }), ...fetchOpts() });
+  return (await parse<{ serveDefaults: ServeDefaults }>(res)).serveDefaults;
 }
 
 export async function listExperiments(orgId: string): Promise<Experiment[]> {
@@ -91,12 +114,12 @@ export async function getExperiment(orgId: string, experimentId: string): Promis
   return (await parse<{ experiment: Experiment }>(res)).experiment;
 }
 
-export async function createExperiment(orgId: string, body: { name: string; hypothesis?: string; surface: { kind: SurfaceKind; ref: string }; arms: Arm[]; mode?: 'decide' | 'optimize'; optimize?: OptimizeConfig }): Promise<Experiment> {
+export async function createExperiment(orgId: string, body: { name: string; hypothesis?: string; rationale?: ExperimentRationale; surface: { kind: SurfaceKind; ref: string }; arms: Arm[]; mode?: 'decide' | 'optimize'; optimize?: OptimizeConfig }): Promise<Experiment> {
   const res = await fetch(`${base(orgId)}/experiments`, { method: 'POST', headers: jsonHeaders(), body: JSON.stringify(body), ...fetchOpts() });
   return (await parse<{ experiment: Experiment }>(res)).experiment;
 }
 
-export async function updateExperiment(orgId: string, experimentId: string, patch: { name?: string; hypothesis?: string; arms?: Arm[]; plan?: PlanInput; optimize?: OptimizeConfig }): Promise<Experiment> {
+export async function updateExperiment(orgId: string, experimentId: string, patch: { name?: string; hypothesis?: string; rationale?: ExperimentRationale; arms?: Arm[]; plan?: PlanInput; optimize?: OptimizeConfig }): Promise<Experiment> {
   const res = await fetch(`${base(orgId)}/experiments/${encodeURIComponent(experimentId)}`, { method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch), ...fetchOpts() });
   return (await parse<{ experiment: Experiment }>(res)).experiment;
 }
@@ -133,7 +156,31 @@ export async function getGates(orgId: string, experimentId: string): Promise<Gat
   return parse<GateReport>(res);
 }
 
-export async function powerCalc(orgId: string, q: { baselineRate: number; mde: number; alpha: number; power: number }): Promise<number> {
+/** EXP-15 — how long a planned test would take at a stated number of daily visitors. */
+export interface Feasibility {
+  needed: number; dailyUnits: number; days: number;
+  verdict: 'feasible' | 'slow' | 'not_feasible';
+  advice: 'run' | 'simplify' | 'research';
+}
+export async function feasibilityEstimate(orgId: string, q: { baselineRate: number; mde: number; alpha: number; power: number; fdrQ: number; arms: number; dailyUnits: number }): Promise<Feasibility | null> {
+  const params = new URLSearchParams(Object.entries(q).map(([k, v]) => [k, String(v)]));
+  const res = await fetch(`${base(orgId)}/power?${params.toString()}`, { headers: authedHeaders(), ...fetchOpts() });
+  // An older host answers with the sample alone: no estimate, not an error.
+  return (await parse<{ samplePerArm: number; feasibility?: Feasibility }>(res)).feasibility ?? null;
+}
+
+/** Campaign Studio EXP-05 — the experiment's page, as measured: new visitors a day over
+ *  the last whole days (each visitor once). `unsupported` for a target that keeps no
+ *  traffic of its own. */
+export type MeasuredTraffic =
+  | { available: true; units: number; days: number; dailyUnits: number; since: string; until: string }
+  | { available: false; reason: 'unsupported' | 'no_visitors' };
+export async function measuredTraffic(orgId: string, experimentId: string): Promise<MeasuredTraffic> {
+  const res = await fetch(`${base(orgId)}/experiments/${encodeURIComponent(experimentId)}/traffic`, { headers: authedHeaders(), ...fetchOpts() });
+  return (await parse<{ traffic: MeasuredTraffic }>(res)).traffic;
+}
+
+export async function powerCalc(orgId: string, q: { baselineRate: number; mde: number; alpha: number; power: number; fdrQ: number; arms: number }): Promise<number> {
   const params = new URLSearchParams(Object.entries(q).map(([k, v]) => [k, String(v)]));
   const res = await fetch(`${base(orgId)}/power?${params.toString()}`, { headers: authedHeaders(), ...fetchOpts() });
   return (await parse<{ samplePerArm: number }>(res)).samplePerArm;

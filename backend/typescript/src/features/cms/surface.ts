@@ -22,6 +22,7 @@ import { queueContentApproval } from './contentApproval.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { runOrgScopeSubject } from '../../host/accessControlService.js';
 import { assertEffectAllowed } from '../../host/runEffectContext.js';
+import { writeDraftPageDescription } from '../../host/draftPageDescription.js';
 
 export function buildCmsSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
@@ -51,7 +52,21 @@ export function buildCmsSurface(scope: BundleScope): FeatureSurface {
         ...(slug ? { slug } : {}),
         ...(pageId ? { pageId } : {}),
       });
-      return { pageId: page.pageId, slug: page.slug, status: page.status, title: page.title };
+      // GEN-02 — a generated search description. It fills an empty slot on a DRAFT
+      // only (see `seedDraftPageDescription`), and what happened is returned so the
+      // caller can say it: `set`, `kept`, `none`, `unavailable`, or `failed` when the
+      // store refused it. The page exists either way; a refused description never
+      // fails or undoes the page. Absent from the result when none was given.
+      const description = optStr(args.metaDescription);
+      let metaDescription: string | undefined;
+      if (description) {
+        try {
+          metaDescription = await writeDraftPageDescription({ tenantId, orgId: page.orgId, pageId: page.pageId, actor: scope.runId ?? 'workflow', description });
+        } catch {
+          metaDescription = 'failed';
+        }
+      }
+      return { pageId: page.pageId, slug: page.slug, status: page.status, title: page.title, ...(metaDescription ? { metaDescription } : {}) };
     },
 
     // A DRAFT/in-review page's RAW sections (base data + overlay locales) so a

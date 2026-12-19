@@ -24,12 +24,17 @@ export interface InboundMessage {
 }
 
 type Observer = (m: InboundMessage) => Promise<void>;
-const observers: Observer[] = [];
+// ADR 1237 P2 — keyed, so a repeat boot REPLACES its observer instead of appending
+// a second one bound to the previous boot's storage (which leaked every booted app
+// and ran each event against every earlier storage in the process).
+const observers = new Map<string, Observer>();
 
-export function registerInboundMessageObserver(fn: Observer): void { observers.push(fn); }
+export function registerInboundMessageObserver(key: string, fn: Observer): void {
+  observers.set(key, fn);
+}
 
 export async function notifyInboundMessage(m: InboundMessage): Promise<void> {
-  for (const fn of observers) {
+  for (const fn of observers.values()) {
     try { await fn(m); } catch (err) {
       log.warn('inbound_message_observer_failed', { provider: m.provider, error: err instanceof Error ? err.message : String(err) });
     }

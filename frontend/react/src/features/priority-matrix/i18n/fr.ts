@@ -385,4 +385,7 @@ export const messages = {
   orgsLoadFailed: "Les espaces de travail n'ont pas pu être chargés : impossible de créer une liste pour l'instant.",
   orgsUnavailable: "Espaces indisponibles",
   noWorkspaces: "Aucun espace de travail",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  prioritiesEmpty: 'Aucune idée priorisée pour l’instant.',
 } as const;

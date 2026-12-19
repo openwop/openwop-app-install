@@ -57,7 +57,13 @@ export function nodeOAuthDeclarationOf(config: unknown): NodeOAuthDeclaration | 
 
 /** A typed node failure the executor surfaces with its own code. */
 export class CredentialGateError extends Error {
-  constructor(readonly code: 'connector_auth_declined' | 'connector_auth_expired' | 'upstream_unavailable', message: string) {
+  constructor(
+    readonly code: 'connector_auth_declined' | 'connector_auth_expired' | 'upstream_unavailable',
+    message: string,
+    /** Carried to `node.failed.error.details`. The v2 registry requires `service` on
+     *  `upstream_unavailable` (spec/v2/errors.json). */
+    readonly details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = 'CredentialGateError';
   }
@@ -128,5 +134,5 @@ export async function runCredentialGate(args: {
 /** ADR 1214 D7 — the provider could not be reached to refresh a credential whose grant
  *  is still valid. A retryable step failure, never a credential ask. */
 function unavailable(provider: string): CredentialGateError {
-  return new CredentialGateError('upstream_unavailable', `${provider} could not be reached to refresh the credential. The connection is still valid; the step can be retried.`);
+  return new CredentialGateError('upstream_unavailable', `${provider} could not be reached to refresh the credential. The connection is still valid; the step can be retried.`, { service: 'httpClient', provider });
 }

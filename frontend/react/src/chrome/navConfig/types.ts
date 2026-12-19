@@ -4,8 +4,14 @@
  * The navigation is declared by `FEATURES[].nav` (chrome/features.tsx) — the
  * SUGGESTED defaults. A `MenuConfig` is a SPARSE overlay that re-groups
  * / re-orders / hides those declared items and renames/reorders/adds headers.
- * Two layers stack (`tenant` ← `user`); empty layers reproduce today's menu
- * exactly (see `resolveNav` + its regression test).
+ * Three layers stack (`adopter` ← `tenant` ← `user`, ADR 1106 D2); empty
+ * layers reproduce today's menu exactly (see `resolveNav` + its regression test).
+ *
+ * The `adopter` layer is build-time DATA from the adopter seam file
+ * `src/adopter/menu.ts` (ADR 1031; loaded by `adopterMenu.ts`, absent upstream),
+ * never a stored row. It alone may rename entries and give headers a catalog key
+ * (`AdopterItemOverride` / `AdopterHeaderDef`); the stored layers stay closed to
+ * those fields both server-side (`validateMenuConfig`) and in the resolver.
  *
  * Stored host-side under `/host/openwop-app/menu-config` (ADR 0139 Phase 2):
  * the `tenant` layer is superadmin-edited + shared; the `user` layer is the
@@ -38,7 +44,8 @@ export interface HeaderDef {
   id: string;
   /** Which menu the header belongs to. */
   tier: FeatureTier;
-  /** Display label override. When set, the literal wins over the i18n lookup. */
+  /** Display label override. When set, the literal wins over the i18n lookup
+   *  (and over an adopter `labelKey`). */
   label?: string;
   /** Position among headers in its tier (falls back to GROUP_ORDER rank). */
   order?: number;
@@ -52,7 +59,36 @@ export interface MenuConfig {
   headers: HeaderDef[];
 }
 
-/** Both layers as returned by the combined GET. */
+/**
+ * ADR 1106 D2 — an adopter-layer item override. The stored fields plus the
+ * entry's words, which only the adopter layer may change. A rename replaces the
+ * declared words as a pair: setting `label` and/or `labelKey` drops the declared
+ * ones (a host `labelKey` would otherwise beat the adopter's literal), and the
+ * same for `hint`/`hintKey`. Keys resolve in the `nav` namespace, where an
+ * adopter feature's `navMessages` already land (`<feature id>.<key>`, ADR 0916).
+ */
+export interface AdopterItemOverride extends Omit<ItemOverride, 'tier'> {
+  label?: string;
+  labelKey?: string;
+  hint?: string;
+  hintKey?: string;
+}
+
+/** ADR 1106 D2 — an adopter-layer header. Adds a catalog key for the header's
+ *  title (`nav` namespace, as for items); a literal `label` from any layer wins. */
+export interface AdopterHeaderDef extends HeaderDef {
+  labelKey?: string;
+}
+
+/** The adopter layer: `ADOPTER_MENU` in `src/adopter/menu.ts`. */
+export interface AdopterMenuConfig {
+  items: Record<string, AdopterItemOverride>;
+  headers: AdopterHeaderDef[];
+}
+
+export const EMPTY_ADOPTER_MENU: AdopterMenuConfig = { items: {}, headers: [] };
+
+/** Both stored layers as returned by the combined GET. */
 export interface MenuConfigBundle {
   tenant: MenuConfig;
   user: MenuConfig;

@@ -89,8 +89,10 @@ describe('ADR 0366 P3 — marketplace feature-bundles', () => {
     expect(body.bundles.map((b) => b.id)).toContain('crm');
     // …a non-core, non-bundled feature is individually selectable (standalone)…
     expect(body.standalone.map((f) => f.id)).toContain('voice');
-    // …and the substrate is core, read-only (kb + orgs graduated to always-on).
-    expect(body.core.map((f) => f.id)).toContain('orgs');
+    // Core-shrink Wave 1 (ADR 1241 U1) — org invitations left core and are opt-in.
+    expect(body.standalone.map((f) => f.id)).toContain('orgs');
+    // …and the substrate is core, read-only (kb graduated to always-on).
+    expect(body.core.map((f) => f.id)).toContain('users');
     expect(body.core.map((f) => f.id)).toContain('kb');
     // the three tiers are disjoint (a feature belongs to exactly one place).
     const bundled = new Set(body.bundles.flatMap((b) => b.features.map((f) => f.id)));

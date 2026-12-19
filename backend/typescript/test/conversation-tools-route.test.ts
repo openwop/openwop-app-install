@@ -18,7 +18,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
-import { recordToolApprovalRequested } from '../src/features/conversation-tools/approvalLedger.js';
+import { recordToolApprovalRequested } from '../src/host/conversationTools/approvalLedger.js';
 
 let BASE: string;
 let server: http.Server;

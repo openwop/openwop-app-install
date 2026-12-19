@@ -11,6 +11,20 @@
  * Faces: REST (routes) + ctx.features.assistant (surface) + the
  * feature.assistant.{nodes,agents} packs.
  *
+ * § Correction (2026-12-17, core-shrink Wave 2, ADR 1241 P5 / ADR 0820 §8.2): the
+ * toggle is BACK (`assistant`, default ON, tenant bucket). The feature left `core`
+ * for the sellable `agents` bundle, and a bundle member must be a toggle id
+ * (ADR 0820 §1). Its substrate half (the pending-action queue and approval gate)
+ * moved to `host/actionQueue/` first, so the service desk's replies do not depend
+ * on this toggle. Every lane that reaches the feature resolves it (ADR 1106 D3.5):
+ * the routes through `requireFeatureEnabled` (404 when off, the plan check when
+ * sold), the six chat tools through `resolveFeatureAccess`, the loop workflows
+ * through the run-start gate (a scheduled fire is refused while off, and resumes
+ * when it is on again), and `ctx.features.assistant` through the surface gate. The
+ * id was never on `RETIRED_TOGGLE_IDS`, and the boot prune already removed the old
+ * stored rows, so no stale override comes back. The 2026-06-12 note below is the
+ * history it overrides.
+ *
  * § Correction (2026-06-12): NO toggle (graduated below). The three
  * prioritization PROFILES (ADR 0023 §4) were originally pitched as toggle
  * variants stamped into `run.metadata.featureVariant`, but nothing in the
@@ -26,15 +40,19 @@ import { registerAssistantRoutes } from './routes.js';
 import { buildAssistantSurface } from './surface.js';
 import { onLoopRunTerminal, registerAssistantLoopWorkflows } from './loops.js';
 import { onAnyRunTerminal } from '../../executor/runLifecycle.js';
-import { registerAssistantActionApproval } from './actionApproval.js';
 import { registerAssistantActionExecutions } from './actionExecution.js';
+import { registerAssistantApprovalOwner } from './capability.js';
 import { registerAssistantAgentTools } from './agentTools.js';
 import { backfillCommitmentIndexes, purgeTenantAssistantIndexes } from './assistantService.js';
-import { eraseAssistantSubject, exportAssistantSubject } from './erasure.js';
+import { eraseAssistantSubject, exportAssistantSubject, subjectCommitmentIdsFor } from './erasure.js';
+import { registerPendingActionSubjectLinker } from '../../host/actionQueue/erasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
+import { declarePurgeHook } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
+import { assistantDemo } from './demoSeeders.js';
+import { ASSISTANT_LABEL } from './access.js';
 
 const log = createLogger('features.assistant');
 
@@ -45,11 +63,14 @@ export const assistantFeature: BackendFeature = {
     // ADR 0023 §12 T2 — the loop workflow definitions enter the catalog at
     // boot (tenant-agnostic; activation is the per-tenant scheduler job).
     registerAssistantLoopWorkflows();
-    // ADR 0023 §12 T4/T6 — the single approval loop: the core approvals
-    // routes decide assistant actions through this handler (core owns the
-    // hook), and the winning claim dispatches execution via runStarter with
-    // these deps (T6).
-    registerAssistantActionApproval({ storage: deps.storage, hostSuite: deps.hostSuite });
+    // ADR 0023 §12 T4/T6 — the single approval loop. Core-shrink S10 (ADR 1241
+    // P5): the queue and its approval wiring are host substrate now
+    // (`host/actionQueue/`, registered at host boot). The assistant registers
+    // what is its own: the agent its approvals are attributed to, and the
+    // executor for its provider kinds (the chain-backed send workflows).
+    // Every kind: with the assistant in the build, its capability agent owns the
+    // service desk's replies too, exactly as before the seam.
+    registerAssistantApprovalOwner();
     registerAssistantActionExecutions();
     // CFP-1 (CHAT-FIRST-PORT-AUDIT #1) — restore the personas' agency in the ONE
     // chat: register the assistant-owned capabilities as real chat tools (ADR
@@ -61,11 +82,16 @@ export const assistantFeature: BackendFeature = {
     // toggle, and this feature has no toggle to depend on anyway.
     registerSubjectEraser(eraseAssistantSubject);
     registerSubjectExporter(exportAssistantSubject, { mirrors: ['eraseAssistantSubject'] });
+    // Core-shrink S10 — the pending-action queue's eraser and exporter are host
+    // code now; they reach an action through the commitment it was drafted from
+    // via this read-only linker.
+    registerPendingActionSubjectLinker('assistant', subjectCommitmentIdsFor);
     // PMXWF-1 (ADR 0590) — tenant-teardown pre-hook: the commitment secondary
     // indexes key `${tenantId}:…` with no top-level `tenantId`, so the generic
     // purgeTenantHostExt walk cannot reach them (they would orphan on account
     // deletion). Registered unconditionally, like the eraser above.
     registerTenantPurgeHook('assistant', purgeTenantAssistantIndexes);
+    declarePurgeHook({ id: 'assistant', owner: 'assistant', covers: ['assistant:commitment:by-tenant', 'assistant:commitment:by-status'], description: "The tenant's commitment index rows, which the collection walk cannot attribute to a tenant" });
     // ADR 0862 — a loop refused by its connection AUTH_PAUSE_AFTER times in a row pauses
     // itself and tells its owner once, instead of failing every tick (1,233 runs in prod).
     onAnyRunTerminal('assistant-loop-auth-pause', (runId, status) => onLoopRunTerminal(runId, status).catch((err) => {
@@ -87,6 +113,8 @@ export const assistantFeature: BackendFeature = {
       })
       .catch((err) => log.warn('assistant index backfill failed', { error: String(err) }));
   },
+  // ADR 1241 S4 — the assistant graph's example data (moved out of `demo-ops-planning`).
+  demo: assistantDemo,
   // Face 2 (ADR 0014): `ctx.features.assistant` — the typed graph surface the
   // loop node-pack calls (reads + idempotent role:action writes).
   surface: { id: 'assistant', build: buildAssistantSurface },
@@ -101,7 +129,19 @@ export const assistantFeature: BackendFeature = {
   // § Correction (2026-06-11) — graduated OFF the feature toggle. The Chief of
   // Staff is now a real roster agent (capability.ts) and its surfaces live on
   // the generic agent-workspace page (the standalone /assistant page is
-  // removed) — there is no separate product to A/B. The graph + loops + the
-  // ctx.features.assistant surface are always-on substrate, like Connections
-  // (ADR 0024 § Correction). No `toggleDefault`; routes serve unconditionally.
+  // removed) — there is no separate product to A/B.
+  // § Correction (2026-12-17, core-shrink Wave 2) — the toggle is back so the
+  // assistant can be sold in the `agents` bundle (see the header). Default ON, so
+  // no workspace changes. The id is spelled literally (= ASSISTANT_TOGGLE) so
+  // gen-distribution's toggle catalog, which reads string literals only, sees it.
+  toggleDefault: {
+    id: 'assistant',
+    label: ASSISTANT_LABEL,
+    description:
+      'The operating-rhythm assistant: commitments, decisions, meetings and stakeholders it tracks, recurring perception loops, the morning briefing, and drafting outbound email and calendar actions for your approval. Turn OFF to refuse its routes, chat tools and loops and to hide its panels on the agent workspace; drafts already waiting in the approvals inbox can still be decided, and support replies are not affected.',
+    category: 'Agents',
+    status: 'on',
+    bucketUnit: 'tenant',
+    salt: 'assistant',
+  },
 };

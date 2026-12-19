@@ -18,11 +18,11 @@ import { builtinAgentTool } from '../../../host/agentToolProvider.js';
 import { SCHEMA_READ_EXEMPT_TOOLS } from '../../../host/toolResultTransform.js';
 import { ENTITIES_DESCRIBE_TYPE_TOOL_ID, ENTITIES_QUERY_TOOL_ID, registerEntitiesAgentTools } from '../agentTools.js';
 import { projectType } from '../surface.js';
-import type { EntityTypeRecord } from '../entitiesService.js';
+import type { EntityTypeRecord } from '../../../host/contentKernel/entitiesService.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const agentToolsSrc = readFileSync(join(here, '..', 'agentTools.ts'), 'utf8');
-const serviceSrc = readFileSync(join(here, '..', 'entitiesService.ts'), 'utf8');
+const serviceSrc = readFileSync(join(here, '..', '..', '..', 'host', 'contentKernel', 'entitiesService.ts'), 'utf8') // core-shrink W2c — moved to the host kernel;
 
 registerEntitiesAgentTools();
 

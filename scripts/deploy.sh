@@ -194,6 +194,19 @@ export OPENWOP_DEPLOY_PROJECT OPENWOP_DEPLOY_REGION
 cd "$ROOT"
 SHA="$(git rev-parse HEAD)"
 
+# ADR 1241 Q5 — a SLIMMED backend image (the Dockerfile builds a named
+# distribution) deploys only with a committed shipped-feature ledger that already
+# records what it builds, so a later image that drops a feature keeps its DSAR
+# eraser + exporter. An image that builds 'default' (today, every repo) ships
+# every eraser and passes. Before any build. (Guarded: a test fixture may copy
+# this script without the generator.)
+if [ -f "$ROOT/scripts/gen-distribution.mjs" ]; then
+  if ! node "$ROOT/scripts/gen-distribution.mjs" --deploy-check "$OPENWOP_DISTRIBUTION"; then
+    echo "deploy: the shipped-feature check failed for distribution '$OPENWOP_DISTRIBUTION' (ADR 1241 Q5) — refusing to deploy." >&2
+    exit 1
+  fi
+fi
+
 # Bake the commit into the IMAGE before the source upload. The
 # --update-env-vars stamp later still runs, but it is no longer the only
 # provenance: a bare `gcloud run deploy` preserves the env var from the PREVIOUS

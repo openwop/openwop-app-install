@@ -50,6 +50,7 @@ import {
   PlanError,
   type ReleaseEntry,
   type ReleaseManifest,
+  retiredBackfillProblems,
 } from '../../../scripts/upgrade-plan.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -169,7 +170,8 @@ describe('the real releases.json', () => {
 describe('required stops and validation rules (fixtures)', () => {
   const rel = (version: string, over: Partial<ReleaseEntry> = {}): ReleaseEntry => ({
     version, date: '2026-01-01', requiredStop: false, requiredStopReason: null, rollingSafe: true, rollingUnsafeReason: null,
-    schemaVersion: { sqlite: 1, postgres: 1 }, appMigrationVersion: 0, breakingConfig: [], notes: '', ...over,
+    // ADR 1215 D9: a release newer than 0.23.0 keeps sqlite exactly 2 above postgres.
+    schemaVersion: { sqlite: 3, postgres: 1 }, appMigrationVersion: 0, breakingConfig: [], notes: '', ...over,
   });
   const manifest = (...rs: ReleaseEntry[]): ReleaseManifest => ({ latest: rs[0]!.version, releases: rs });
 
@@ -217,7 +219,7 @@ describe('required stops and validation rules (fixtures)', () => {
     expect(validateReleases(manifest(rel('1.1.0', { requiredStop: true }), rel('1.0.0')))).toEqual([expect.stringMatching(/requiredStopReason/)]);
     expect(validateReleases(manifest(rel('1.1.0', { rollingSafe: false }), rel('1.0.0')))).toEqual([expect.stringMatching(/rollingUnsafeReason/)]);
     expect(validateReleases(manifest(rel('1.0.0'), rel('1.1.0')))).toEqual([expect.stringMatching(/newest-first/)]);
-    expect(validateReleases(manifest(rel('1.1.0', { schemaVersion: { sqlite: 1, postgres: 0 } }), rel('1.0.0')))).toEqual([expect.stringMatching(/postgres went backwards/)]);
+    expect(validateReleases(manifest(rel('1.1.0', { schemaVersion: { sqlite: 4, postgres: 0 } }), rel('1.0.0')))).toEqual([expect.stringMatching(/ladders out of step/), expect.stringMatching(/postgres went backwards/)]);
     expect(validateReleases({ ...manifest(rel('1.1.0'), rel('1.0.0')), latest: '1.0.0' })).toEqual([expect.stringMatching(/latest/)]);
   });
 });
@@ -241,10 +243,12 @@ describe('the CLI', () => {
 describe('ADR 1201 D8 — the upgrade fixture set', () => {
   it('is the oldest, every migration-path change, and the three newest, oldest first', () => {
     const set = fixtureSet(real);
-    const sorted = [...real.releases].sort((a, b) => compareVersions(a.version, b.version)).map((r) => r.version);
+    // The release being cut (`latest`) is the upgrade target, never a starting point (ADR 1215 D5 correction).
+    const prior = real.releases.filter((r) => r.version !== real.latest);
+    const sorted = [...prior].sort((a, b) => compareVersions(a.version, b.version)).map((r) => r.version);
     const expected = new Set<string>([
       sorted[0]!,
-      ...real.releases.filter((r) => r.rollingSafe === false || r.requiredStop === true || (typeof r.migrationRunnerChange === 'string' && r.migrationRunnerChange.trim() !== '')).map((r) => r.version),
+      ...prior.filter((r) => r.rollingSafe === false || r.requiredStop === true || (typeof r.migrationRunnerChange === 'string' && r.migrationRunnerChange.trim() !== '')).map((r) => r.version),
       ...sorted.slice(-3),
     ]);
     expect(set.map((f) => f.version)).toEqual(sorted.filter((v) => expected.has(v)));
@@ -252,6 +256,23 @@ describe('ADR 1201 D8 — the upgrade fixture set', () => {
     expect(set.map((f) => f.version)).toEqual(expect.arrayContaining(['0.1.0', '0.2.0', '0.11.0', '0.14.0']));
     expect(set.find((f) => f.version === '0.1.0')!.reasons).toContain('oldest published release');
     expect(set.find((f) => f.version === '0.14.0')!.reasons).toContain('required stop');
+  });
+
+  it('never names the release being cut, whatever marks it, and names it once a newer release is cut', () => {
+    // v0.25.0 (#6837): latest was in the set as "one of the three newest" and for its migrationRunnerChange, so the
+    // cut needed a fixture built from a tag that cannot exist until the cut merges.
+    const m = clone();
+    const latest = m.releases.find((r) => r.version === m.latest)!;
+    latest.requiredStop = true;
+    latest.migrationRunnerChange = 'a runner change in the release being cut';
+    expect(fixtureSet(m).map((f) => f.version)).not.toContain(m.latest);
+    // A newer release is cut: the previous latest is now a starting point and joins, with its reasons.
+    const next = { ...latest, version: '999.0.0', requiredStop: false, migrationRunnerChange: undefined };
+    m.releases.unshift(next);
+    m.latest = next.version;
+    const joined = fixtureSet(m).find((f) => f.version === latest.version);
+    expect(joined?.reasons).toEqual(expect.arrayContaining(['required stop', 'one of the three newest']));
+    expect(fixtureSet(m).map((f) => f.version)).not.toContain('999.0.0');
   });
 
   it('follows the manifest: a migration-runner change joins, and a bad value is refused', () => {
@@ -263,5 +284,91 @@ describe('ADR 1201 D8 — the upgrade fixture set', () => {
     (bad.releases[1] as { migrationRunnerChange?: unknown }).migrationRunnerChange = '  ';
     expect(validateReleases(bad)).toEqual([expect.stringMatching(/migrationRunnerChange/)]);
     expect(execFileSync('node', [SCRIPT, '--fixture-set'], { encoding: 'utf8' })).toMatch(/^0\.1\.0 +oldest published release/m);
+  });
+});
+
+/**
+ * ADR 1215 D4 (P2) — the planner prints what a release requires. A hop whose
+ * release names `requiresBackfills` carries `requires` (id, the release that
+ * requires it, and the required stop it finishes on), and the printed plan says
+ * so BEFORE the new binary starts, naming the stop. Red when `planUpgrade` drops
+ * `requires`, when the stop is computed from the wrong end (the starter instead
+ * of the newest stop below the requirer), or when the text omits the stop.
+ *
+ * ADR 1215 D9 (P3) — every release newer than 0.23.0 records schema versions
+ * whose SQLite ladder ends exactly 2 above Postgres's. Red when a release adds
+ * a step to one ladder only.
+ */
+describe('ADR 1215 — requires per hop, and the ladder rule', () => {
+  const rel = (version: string, over: Partial<ReleaseEntry> = {}): ReleaseEntry => ({
+    version, date: '2026-12-01', requiredStop: false, requiredStopReason: null, rollingSafe: true, rollingUnsafeReason: null,
+    schemaVersion: { sqlite: 63, postgres: 61 }, appMigrationVersion: 27, breakingConfig: [], notes: '', ...over,
+  });
+  const manifest = (...rs: ReleaseEntry[]): ReleaseManifest => ({ latest: rs[0]!.version, releases: rs });
+  const contract = manifest(
+    rel('1.4.0', { requiresBackfills: ['doc-shape', 'blob-move'], rollingSafe: false, rollingUnsafeReason: 'removes the old columns' }),
+    rel('1.3.0', { requiredStop: true, requiredStopReason: 'conversion stop' }),
+    rel('1.2.0', { requiredStop: true, requiredStopReason: 'an older stop' }),
+    rel('1.1.0', { backfills: ['doc-shape', 'blob-move'] }),
+    rel('1.0.0'),
+  );
+
+  it('a hop carries the conversions its release requires and the newest stop they finish on', () => {
+    expect(validateReleases(contract)).toEqual([]);
+    const plan = planUpgrade(contract, '1.0.0');
+    expect(plan.steps.map((s) => s.to)).toEqual(['1.2.0', '1.3.0', '1.4.0']);
+    expect(plan.steps.slice(0, 2).map((s) => s.requires)).toEqual([[], []]);
+    expect(plan.steps[2]!.requires).toEqual([
+      { id: 'doc-shape', requiredBy: '1.4.0', finishOn: '1.3.0' },
+      { id: 'blob-move', requiredBy: '1.4.0', finishOn: '1.3.0' },
+    ]);
+    // Starting on the stop itself: same requirement, same stop.
+    expect(planUpgrade(contract, '1.3.0').steps[0]!.requires.map((r) => r.finishOn)).toEqual(['1.3.0', '1.3.0']);
+  });
+
+  it('the printed plan names the conversions and the stop, before the new binary starts', () => {
+    const text = formatPlan(planUpgrade(contract, '1.3.0'));
+    const needs = 'Needs these conversions complete before it starts: doc-shape, blob-move. They finish on 1.3.0.';
+    expect(text).toContain(needs);
+    expect(text.indexOf(needs)).toBeLessThan(text.indexOf('Start 1.4.0.'));
+    expect(text.indexOf(needs)).toBeGreaterThan(text.indexOf('STOP every 1.3.0 instance'));
+    // A plan with no requirement prints no such line.
+    expect(formatPlan(planUpgrade(contract, '1.0.0', '1.3.0'))).not.toMatch(/Needs these conversions/);
+  });
+
+  it('ADR 1235 E2 — a retired conversion: finishOn is its stop, retiredIn is above it, and nothing at or after it requires it', () => {
+    const after = manifest(rel('1.5.0'), ...contract.releases);
+    const retire = (x: object, m: ReleaseManifest = after): ReleaseManifest => ({ ...m, retiredBackfills: [{ id: 'doc-shape', retiredIn: '1.5.0', finishOn: '1.3.0', ...x }] });
+    expect(retiredBackfillProblems(retire({}))).toEqual([]);
+    expect(validateReleases(retire({}))).toEqual([]);
+    // The planner stops at finishOn on the way past retiredIn.
+    expect(planUpgrade(retire({}), '1.0.0').steps.map((s) => s.to)).toContain('1.3.0');
+    expect(retiredBackfillProblems(retire({ finishOn: '1.2.0' }))).toEqual([expect.stringMatching(/finishOn 1\.2\.0 should be 1\.3\.0/)]);
+    expect(retiredBackfillProblems(retire({ id: 'never-started' })).join()).toMatch(/no required stop/);
+    expect(retiredBackfillProblems(retire({ retiredIn: '1.1.5', finishOn: '1.1.5' })).join()).toMatch(/no required stop below 1\.1\.5/);
+    // 1.4.0 requires doc-shape, so it cannot be retired in 1.4.0 (or earlier).
+    expect(retiredBackfillProblems(retire({ retiredIn: '1.4.0' })).join()).toMatch(/1\.4\.0 requires it, but it is retired in 1\.4\.0/);
+    expect(retiredBackfillProblems({ ...after, retiredBackfills: [{ id: 'doc-shape', retiredIn: '1.5.0', finishOn: '1.3.0' }, { id: 'doc-shape', retiredIn: '1.5.0', finishOn: '1.3.0' }] }).join()).toMatch(/listed twice/);
+    expect(retiredBackfillProblems({ ...after, retiredBackfills: 'x' })).toEqual(['retiredBackfills must be an array when present']);
+    // retiredIn names a release: published, or the in-flight next one after latest (1.5.0).
+    expect(retiredBackfillProblems(retire({ retiredIn: '1.6.0' }))).toEqual([]);
+    expect(retiredBackfillProblems(retire({ retiredIn: '1.5.1' }))).toEqual([]);
+    expect(retiredBackfillProblems(retire({ retiredIn: '1.9.0' })).join()).toMatch(/retiredIn 1\.9\.0 is neither a release in this manifest nor the next one after 1\.5\.0/);
+    // The real manifest retires nothing yet, and validates.
+    expect(retiredBackfillProblems(real)).toEqual([]);
+  });
+
+  it('a release that adds a step to one ladder only is refused; 0.23.0 and older are exempt', () => {
+    expect(validateReleases(manifest(rel('1.1.0'), rel('1.0.0')))).toEqual([]);
+    expect(validateReleases(manifest(rel('1.1.0', { schemaVersion: { sqlite: 64, postgres: 61 } }), rel('1.0.0')))).toEqual([
+      expect.stringMatching(/1\.1\.0.*schema ladders out of step: sqlite 64 − postgres 61 = 3, must be 2/),
+    ]);
+    expect(validateReleases(manifest(rel('1.1.0', { schemaVersion: { sqlite: 63, postgres: 62 } }), rel('1.0.0', { schemaVersion: { sqlite: 63, postgres: 61 } })))).toEqual([
+      expect.stringMatching(/1\.1\.0.*= 1, must be 2/),
+    ]);
+    // 0.1.0 shipped with an offset of 3, before the rule; the real manifest validates.
+    const v010 = real.releases.find((r) => r.version === '0.1.0')!;
+    expect(v010.schemaVersion.sqlite - v010.schemaVersion.postgres).toBe(3);
+    expect(validateReleases(real)).toEqual([]);
   });
 });

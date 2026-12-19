@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/features/data-health/service.ts
++++ b/backend/typescript/src/features/data-health/service.ts
+@@ -589,7 +589,7 @@
+   const pending = reconcile?.tables.some((t) => t.state === 'pending') ?? false;
+   if (mode === 'off') return failed ? 'failed' : pending ? 'pending' : 'off';
+   if (reconcile && !reconcile.applicable) return 'not-applicable';
+-  if (posture?.backend === 'postgres' && posture.observable && (posture.superuser || posture.bypassRls)) return 'not-observable';
++  if (posture?.backend === 'postgres' && posture.observable && false) return 'not-observable';
+   if (failed) return 'failed';
+   if (!reconcile || pending) return 'pending';
+   return 'shadow';

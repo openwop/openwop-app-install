@@ -30,6 +30,9 @@ the one axis the whole field is weak on; extend it into a moat).
    > **UPDATED 2026-12-03 (ADR 1226 D4, Proposed, not built):** the spend-day counter
    > is to consume the stamp's own-spend figure, so a fork stops charging the daily
    > budget for its parent's spend.
+   >
+   > **UPDATED 2026-12-05 (ADR 1226 P1):** built. `stampRunCostOnTerminal` returns the own
+   > figure, which every terminal seam already hands to `foldWorkflowSpendOnTerminal`.
 
 3. **Budgets.** `workflow:budget` (`${tenantId}:${enc(workflowId)}` →
    `{dailyUsd, hardCap, updatedBy, updatedAt}`) with owner-gated

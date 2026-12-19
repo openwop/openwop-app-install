@@ -1,0 +1,73 @@
+# Alerts for the Compose stack: the notifier sidecar — an OVERRIDE file.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.alerts.yml up -d
+#   (with backups: add -f docker-compose.backup.yml as well)
+#
+# What it does (ADR 1242 D6): every OPENWOP_ALERT_NOTIFY_INTERVAL_S seconds
+# (default 15 minutes) it asks the backend for an alert pass, reads what is
+# firing, and posts each alert that starts or stops to OPENWOP_ALERT_WEBHOOK_URL
+# once: ntfy, a Slack-compatible incoming webhook, or any HTTP(S) endpoint you
+# own. A backend that does not answer is posted as a page
+# (notifier.backend-unreachable). It costs nothing.
+#
+# Set in .env:
+#   OPENWOP_ALERTS_TOKEN        generate with: openssl rand -hex 32
+#   OPENWOP_ALERT_WEBHOOK_URL   e.g. https://ntfy.sh/<a topic only you know>
+#
+# What it does NOT do, stated plainly:
+#   - It runs on THIS host. If the host is down, so is the notifier, and
+#     nothing is posted. Watch the host from somewhere else too (an uptime
+#     check on your public URL).
+#   - It cannot see your backups. scripts/backup-age.sh does (README "Backup
+#     and restore").
+#   - Nothing proves delivery until you run scripts/alert-test.sh and report
+#     when the two test alerts arrived. Until then Data Health's Alerting check
+#     says the delivery is declared, not tested.
+#
+# Silence a signal (acknowledge it) for a while:
+#   docker compose -f docker-compose.yml -f docker-compose.alerts.yml run --rm alert-notify \
+#     node /notify/alert-notify.mjs --silence data.pool.pressure --for 24h
+# The app keeps recording it; only the posts stop.
+
+services:
+  backend:
+    environment:
+      # ADR 1242 D8 — the token the notifier presents. Unset, the alerts
+      # routes answer 404 to everyone.
+      OPENWOP_ALERTS_TOKEN: ${OPENWOP_ALERTS_TOKEN:?generate with - openssl rand -hex 32}
+      # ADR 1242 D7 — what Data Health's Alerting check reports as the delivery.
+      OPENWOP_ALERT_DELIVERY: notifier
+
+  alert-notify:
+    image: node:22-alpine
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      OPENWOP_ALERTS_URL: http://backend:8080
+      OPENWOP_ALERTS_TOKEN: ${OPENWOP_ALERTS_TOKEN:?generate with - openssl rand -hex 32}
+      OPENWOP_ALERT_WEBHOOK_URL: ${OPENWOP_ALERT_WEBHOOK_URL:?set the webhook alerts are posted to}
+      OPENWOP_ALERT_STATE_FILE: /state/alert-notify-state.json
+      OPENWOP_ALERT_SILENCES: /state/silences.json
+      NOTIFY_INTERVAL_S: ${OPENWOP_ALERT_NOTIFY_INTERVAL_S:-900}
+    volumes:
+      - ../../scripts/alert-notify.mjs:/notify/alert-notify.mjs:ro
+      - alertstate:/state
+    # No `entrypoint:` here on purpose: the image's own entrypoint runs the
+    # command as given, so `docker compose run --rm alert-notify node
+    # /notify/alert-notify.mjs --silence …` reaches the script with its
+    # arguments (an `sh -c` entrypoint would swallow them).
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -u
+        echo "[alert-notify] every $${NOTIFY_INTERVAL_S}s"
+        while true; do
+          node /notify/alert-notify.mjs || echo "[alert-notify] run exited $$?" >&2
+          sleep "$${NOTIFY_INTERVAL_S}"
+        done
+    networks: [internal]
+
+volumes:
+  alertstate:

@@ -62,6 +62,15 @@ cannot fail, on this host, since #3679.
    `Retry-After` and never alters a request or body) publishes the latest
    deadline; `RateLimitBanner` in the app shell counts it down. One banner
    replaces twelve red surfaces.
+   > **Correction (2026-11-22, RLB-A11Y-1; source proposal, qualification pending):**
+   > the conditional banner's inline status region can arrive with its text already
+   > present. Route onset and changed live deadlines through the existing mounted
+   > GlobalLiveRegion, and remove the banner's own live role. Keep one announcement
+   > per live deadline; countdown ticks and unchanged/shorter signals stay silent.
+   > A fresh later onset may repeat the same localized copy through the shared
+   > repeat-safe announcer. Retry-After parsing, deadline extension, visible seconds,
+   > translated copy, theme classes and backend budgets are unchanged. DOM/native,
+   > real assistive-technology speech and Campaign fixture qualification remain owed.
 4. **FORCE suspends the discovery exemption.** Under `OPENWOP_FORCE_RATE_LIMIT`
    both tiers drop to 3/min *and* the `/.well-known/openwop` exemption does not
    apply, so the suite can induce the 429 it exists to check. Production

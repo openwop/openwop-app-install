@@ -49,8 +49,8 @@ vi.mock('../visitorConsent.js', () => ({ consentTokenFor: () => undefined, loadP
 vi.mock('../VisitorConsentBanner.js', () => ({ VisitorConsentBanner: () => null }));
 vi.mock('../visitorBeacon.js', () => ({
   getVisitorKey: () => null,
-  sendExperimentPageview: () => {},
 }));
+vi.mock('../visitorSignal.js', () => ({ trackPageview: () => () => {}, trackCtaClick: () => () => {} }));
 vi.mock('../webVitalsBeacon.js', () => ({ reportWebVitals: () => {} }));
 vi.mock('../../../client/useDemoMode.js', () => ({ useDemoMode: () => demoMode }));
 

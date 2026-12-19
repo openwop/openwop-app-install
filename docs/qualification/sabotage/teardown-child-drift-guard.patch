@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/runChildren.ts
++++ b/backend/typescript/src/storage/runChildren.ts
+@@ -73,7 +73,7 @@ export const RUN_CHILD_FK_TIER: Readonly<Record<RunChildTable, 'cold' | 'hot' |
+ 
+ /** The run's child tables that carry a denormalised `tenant_id` (ADR 1165),
+  *  in the order the `run-children-tenant-column` conversion fills them. */
+-export const RUN_CHILD_TENANT_TABLES = ['events', 'interrupts', 'invocation_log', 'invocation_claim'] as const satisfies readonly RunChildTable[];
++export const RUN_CHILD_TENANT_TABLES = ['events', 'interrupts', 'invocation_log', 'invocation_claim', 'agent_run_activity'] as const satisfies readonly RunChildTable[];
+ 
+ /** Is `table` one of the cascade children (a trusted constant for SQL text)? */
+ export function isRunChildTable(table: string): table is RunChildTable {

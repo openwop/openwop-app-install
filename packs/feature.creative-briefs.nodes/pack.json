@@ -1,6 +1,6 @@
 {
   "name": "feature.creative-briefs.nodes",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "kind": "node",
   "description": "Creative-briefs feature node pack — full ctx.features.creative-briefs surface: list/get reads, a create WRITE that calls the SAME service function the HTTP route calls (the CRM v1.4 write-node precedent), and the ADR 0399 ad-layout renderer: brief.render (one template) + brief.render-variants (template family fan-out), each a deterministic brief→composed-PNG projection stored as a hash-deduped Media asset with safe-zone warnings. Tenant+org-guarded. The generating nodes are role:side-effect + side-effectful, so a :fork serves the recorded asset or verdict instead of rendering or paying again (ADR 0945 D8). v1.2.0 adds generate-reel (ADR 0411 P3 — text-to-video via ctx.callVideoGenerator → durable Media asset → reel render; deterministic renderId for replay/fork idempotency). v1.3.0 (ADR 0945 P1) adds compose-product-shot (composite mode: the product photo, background-removed and placed on a generated scene by the deterministic renderer, then checked) and fidelity-check (stage-A perceptual and colour check against the product source), behind the creative-briefs.product-grounded sub-toggle, and reclassifies render, render-variants and generate-reel as side-effect. v1.4.0 (ADR 0945 P2) adds edit-product-scene (edit mode: the product photo's surroundings repainted under a protection mask from its own cut-out, judged, repaired once) and gives fidelity-check the stage-B vision judge. v1.5.0 (ADR 1039 D3/D4) makes generate-reel pay only for a render it can keep (a retry returns the stored render, a brief at its cap is refused, both before the video call) and sends the requested aspect ratio as the width/height the host reads; an unknown ratio is refused before any spend.",
   "author": "OpenWOP App",
@@ -19,7 +19,7 @@
       "typeId": "feature.creative-briefs.nodes.create",
       "version": "1.0.0",
       "label": "Creative Briefs: Create",
-      "description": "Creates a creative brief over ctx.features.creative-briefs.create (same service path as the HTTP route). Inputs: { orgId, title, assetType, sceneDescription?, composition?, cameraAngle?, lighting?, brandPalette?, messagingIntent?, platformSpec?, directions?, moodBoard?, campaignBriefId? }. Output: { brief }.",
+      "description": "Creates a creative brief over ctx.features.creative-briefs.create (same service path as the HTTP route). Inputs: { orgId, title, assetType, sceneDescription?, subject?, composition?, cameraAngle?, lighting?, brandPalette?, messagingIntent?, platformSpec?, directions?, moodBoard?, campaignBriefId? }. Output: { brief }.",
       "category": "integration",
       "role": "action",
       "capabilities": []

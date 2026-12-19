@@ -39,8 +39,6 @@ vi.mock('../rosterClient.js', async (orig) => ({
   ...(await orig<typeof import('../rosterClient.js')>()),
   getAgentProfile, checkAgent: vi.fn(), deleteRosterEntry: vi.fn(), updateRosterEntry: vi.fn(),
 }));
-vi.mock('../RecurringTasksPanel.js', () => ({ RecurringTasksPanel: () => null }));
-vi.mock('../AgentHealthPanel.js', () => ({ AgentHealthPanel: () => null }));
 vi.mock('../../ui/confirm.js', () => ({ confirm }));
 vi.mock('../../featureToggles/FeatureAccessContext.js', async (orig) => ({
   ...(await orig<typeof import('../../featureToggles/FeatureAccessContext.js')>()),

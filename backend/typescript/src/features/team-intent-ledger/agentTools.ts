@@ -13,6 +13,8 @@
  * acting user, and are allowlisted for the chief of staff — not default-on.
  */
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
+import { featureUnavailable, resolveFeatureAccess } from '../../host/agentToolKit.js';
+import { TEAM_LEDGER_LABEL, TEAM_LEDGER_TOGGLE } from './toggle.js';
 import { OpenwopError } from '../../types.js';
 import { ledgerAccess } from './access.js';
 import { cleanWhy, currentState, getLedger, LEDGER_LIMITS, proposeDelta, requireBaseVersion, validatePatch } from './ledgerStore.js';
@@ -48,6 +50,9 @@ export function registerTeamLedgerAgentTools(): void {
       const projectId = typeof input.projectId === 'string' ? input.projectId.trim() : '';
       if (!projectId) return toolError('validation_error', '`projectId` is required.');
       if (!scope.actingUserId) return toolError('acting_user_required', 'Team-ledger reads run on behalf of a signed-in user.');
+      // Core-shrink W2c (ADR 1106 D3.5) — the route's toggle, as a typed refusal.
+      const feature = await resolveFeatureAccess(TEAM_LEDGER_TOGGLE, scope);
+      if (feature?.enabled !== true) return featureUnavailable(feature, TEAM_LEDGER_LABEL);
       // One indistinguishable not_found for missing / invisible / no ledger (the route's 404 posture).
       const notFound = untrustedToolError('not_found', 'No team ledger was found for that project id (below).', projectId);
       const access = await ledgerAccess(scope.tenantId, projectId, scope.actingUserId);
@@ -103,6 +108,8 @@ export function registerTeamLedgerAgentTools(): void {
     },
     async run(input, scope) {
       if (!scope.actingUserId) return toolError('acting_user_required', 'Proposing a ledger change runs on behalf of a signed-in user.');
+      const feature = await resolveFeatureAccess(TEAM_LEDGER_TOGGLE, scope); // core-shrink W2c
+      if (feature?.enabled !== true) return featureUnavailable(feature, TEAM_LEDGER_LABEL);
       const projectId = typeof input.projectId === 'string' ? input.projectId.trim() : '';
       if (!projectId) return toolError('validation_error', '`projectId` is required.');
       const notFound = untrustedToolError('not_found', 'No team ledger was found for that project id (below).', projectId);

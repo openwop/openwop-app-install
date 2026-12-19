@@ -1,9 +1,23 @@
 # ADR 0269 — CDP-G: Event schema registry, collection SDKs, ingest-time PII tagging & source-health
 
-**Status:** in-progress (schema registry + collect + ingest PII + collection SDK + batch import shipped; streaming-ingest UNBLOCKED — upstream RFC **0127** (Streaming & CDC trigger sources) authored as Draft with both open questions resolved, host consumer work gated on it reaching Accepted. *Correction note: originally cited as RFC 0123; renumbered to 0127 when 0123 was reserved for connection-pack vendor-grouping and 0124–0126 landed upstream.*)
+**Status:** implemented (decided 2026-12-19); RFC 0127 is Accepted and streaming ingest is carried by ADR 0286
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** implemented. The streaming-ingest gate in the prior Status line has cleared: RFC 0127 is Accepted, and streaming ingest is carried by ADR 0286 (the streaming and CDC consumer). Follow-up: a focused PII-tagging audit before any graduation of this surface.
+>
+> Prior Status line, kept for the record: in-progress (schema registry + collect + ingest PII + collection SDK + batch import shipped; streaming-ingest UNBLOCKED — upstream RFC **0127** (Streaming & CDC trigger sources) authored as Draft with both open questions resolved, host consumer work gated on it reaching Accepted. *Correction note: originally cited as RFC 0123; renumbered to 0127 when 0123 was reserved for connection-pack vendor-grouping and 0124–0126 landed upstream.*)
+
 **Date:** 2026-07-05
 **Depends on:** ADR 0262 (CDP program + rulings), ADR 0018 (analytics), ADR 0034 (trigger ingestion) + `host/triggerIngestionService.ts`/`triggerBridgeService.ts`, ADR 0055 (host artifact-type registry), ADR 0077 (PII classification), ADR 0168 (headless + `@openwop/cli` — extend, never fork), ADR 0010 (notifications), RFC 0099 (`TriggerEvent.source` — streaming gate)
 **Part of:** CDP program (ADR 0262). CDP-G, Phases 0/2/4.
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** PII-tagging audit before
+> graduation — see [`docs/steward/CDP-PII-TAGGING-AUDIT.md`](../steward/CDP-PII-TAGGING-AUDIT.md)
+> (gaps `CDPPII-1`…`CDPPII-13`, tracked in `docs/steward/TODO.md`). Two HIGH gaps
+> (nested/unlisted PII escapes DSAR erasure and export; the API-key `masked:true` read
+> returns untagged PII clear) block graduation. The audit also corrects §1: `cdp/collect`
+> writes `cdp:collected-event` directly and does NOT land through `ingestExternalEvent`,
+> and the §5 stream/change ingress is neither schema-checked nor PII-tagged. Open
+> question 1's "quarantine + alert" default was never built (`CDPPII-3`).
 
 ## Why this exists
 

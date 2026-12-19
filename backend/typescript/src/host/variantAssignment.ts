@@ -11,7 +11,21 @@
  * Generalizes myndhyve's dev-only `hashString(userId + flagName) % 100` to
  * weighted variants over a `% 10000` space (accurate 50/50, small allocations,
  * and 1%→5%→50% ramps).
+ *
+ * TWO hashes, chosen by the RECORD (ADR 0949, correction 2026-12-15). The
+ * original djb2 hash mixes badly: with ids of equal length its value is a sum of
+ * one term per string, so two scopes only SHIFT each other's buckets and a unit's
+ * arms in two tests are strongly correlated. `sha256-v1` has no such structure.
+ * A record created before it carries no `assignmentHash` and keeps djb2 for life,
+ * so nobody in a running test, toggle split or holdout changes group. Pass the
+ * record's own `assignmentHash`; never pick one at the call site.
  */
+import { createHash } from 'node:crypto';
+
+/** The hash new records are stamped with. A changed algorithm is a NEW name. */
+export const ASSIGNMENT_HASH = 'sha256-v1' as const;
+/** A record's assignment hash; absent ⇒ the legacy djb2 hash. */
+export type AssignmentHash = typeof ASSIGNMENT_HASH;
 
 /** The minimal weighted-variant shape both consumers satisfy structurally. */
 export interface WeightedVariant {
@@ -21,7 +35,8 @@ export interface WeightedVariant {
   weight: number;
 }
 
-/** djb2-style 32-bit string hash (matches myndhyve's featureFlags.ts). */
+/** djb2-style 32-bit string hash (matches myndhyve's featureFlags.ts). Legacy for
+ *  bucketing (see the module note); still the Optimize epoch seed. */
 export function hashString(str: string): number {
   let hash = 0;
   for (let i = 0; i < str.length; i++) {
@@ -31,9 +46,13 @@ export function hashString(str: string): number {
   return Math.abs(hash);
 }
 
-/** The 0..9999 bucket a subject falls into for a given scope (toggle/experiment). */
-export function bucketOf(unitId: string, scopeId: string, salt: string): number {
-  return hashString(`${unitId}:${scopeId}:${salt}`) % 10_000;
+/** The 0..9999 bucket a subject falls into for a given scope (toggle/experiment),
+ *  under the record's `assignmentHash` (absent ⇒ legacy djb2). */
+export function bucketOf(unitId: string, scopeId: string, salt: string, hash?: AssignmentHash): number {
+  const key = `${unitId}:${scopeId}:${salt}`;
+  // 48 bits: exact in a double, and the modulo bias is below 1e-10.
+  if (hash === ASSIGNMENT_HASH) return createHash('sha256').update(key).digest().readUIntBE(0, 6) % 10_000;
+  return hashString(key) % 10_000;
 }
 
 /**
@@ -48,11 +67,12 @@ export function assignWeightedVariant<V extends WeightedVariant>(
   scopeId: string,
   salt: string,
   variants: readonly V[],
+  hash?: AssignmentHash,
 ): string | null {
   if (!variants || variants.length === 0) return null;
   const total = variants.reduce((s, v) => s + v.weight, 0);
   if (total <= 0) return null;
-  const bucket = bucketOf(unitId, scopeId, salt);
+  const bucket = bucketOf(unitId, scopeId, salt, hash);
   let cumulative = 0;
   for (const v of variants) {
     // ×10000/total normalizes whether or not weights sum to 100.

@@ -22,8 +22,31 @@ import { listOrgs, listPages, listVersions, type Org, type Page, type PageVersio
 import { listFunnels, type Funnel } from '../funnels/funnelsClient.js';
 import { createExperiment, listExperiments, type Experiment, type SurfaceKind } from './experimentsClient.js';
 import { ExperimentStatusChip } from './ExperimentStatusChip.js';
+import { ServeDefaultsSwitch } from './ServeDefaultsSwitch.js';
 
 const SKELETON = ['40%', '20%', '15%', '15%'];
+
+/** EXP-20 — where a test stands, as the list filter groups it. */
+export const EXPERIMENT_GROUPS = ['all', 'not_started', 'running', 'finished', 'promoted', 'rolled_back', 'abandoned'] as const;
+export type ExperimentGroup = typeof EXPERIMENT_GROUPS[number];
+const GROUP_STATUSES: Record<Exclude<ExperimentGroup, 'all'>, ReadonlyArray<Experiment['status']>> = {
+  not_started: ['proposed', 'draft'],
+  running: ['running'],
+  finished: ['stopped', 'concluded', 'promoting'],
+  promoted: ['promoted'],
+  rolled_back: ['rolled_back'],
+  abandoned: ['abandoned'],
+};
+
+/** Every word typed must appear in the name or the hypothesis (any case, any order). */
+export function filterExperiments(rows: Experiment[], query: string, group: ExperimentGroup): Experiment[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  return rows.filter((e) => {
+    if (group !== 'all' && !GROUP_STATUSES[group].includes(e.status)) return false;
+    const text = `${e.name} ${e.hypothesis ?? ''}`.toLowerCase();
+    return words.every((w) => text.includes(w));
+  });
+}
 
 export function ExperimentsPage(): JSX.Element {
   const { t } = useTranslation('experiments');
@@ -43,6 +66,12 @@ export function ExperimentsPage(): JSX.Element {
     try { setRows(await listExperiments(org)); } catch { setRowsFailed(true); }
   }, []);
   useEffect(() => { if (orgId) void load(orgId); }, [orgId, load]);
+
+  // EXP-20 — the list's own search and status filter. Reset with the workspace.
+  const [query, setQuery] = useState('');
+  const [group, setGroup] = useState<ExperimentGroup>('all');
+  useEffect(() => { setQuery(''); setGroup('all'); }, [orgId]);
+  const shown = useMemo(() => filterExperiments(rows ?? [], query, group), [rows, query, group]);
 
   // The create form: a name, a target (page or funnel step) and the variant B ref.
   const [name, setName] = useState('');
@@ -119,6 +148,7 @@ export function ExperimentsPage(): JSX.Element {
       <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} />
       <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs} emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')}>
         {pickerFailed ? <Notice variant="error" announce={t('pickerFailed')}>{t('pickerFailed')}</Notice> : null}
+        <ServeDefaultsSwitch orgId={orgId} />
         <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }} aria-label={t('createFormLabel')}>
           <label className="u-grid u-gap-1">
             <span className="u-label-sm">{t('ui:orgPickerLabel')}</span>
@@ -178,7 +208,24 @@ export function ExperimentsPage(): JSX.Element {
         ) : rows === null ? <SkeletonRows rows={4} columns={SKELETON} /> : rows.length === 0 ? (
           <StateCard title={t('noneTitle')} body={t('noneBody')} />
         ) : (
-          <DataTable caption={t('captionExperiments')} columns={columns} rows={rows} rowKey={(e) => e.experimentId} />
+          <>
+            {/* EXP-20 — find a past test: by words in its name or hypothesis, and by
+                where it ended. Filtering is over the rows already loaded. */}
+            <div className="filterbar" role="group" aria-label={t('filterGroup')}>
+              <input type="search" className="ui-input filterbar-search" value={query} onChange={(e) => setQuery(e.target.value)}
+                placeholder={t('filterSearchPlaceholder')} aria-label={t('filterSearchLabel')} />
+              <select value={group} onChange={(e) => setGroup(e.target.value as ExperimentGroup)} aria-label={t('filterStatusLabel')} className="u-w-auto">
+                {EXPERIMENT_GROUPS.map((g) => <option key={g} value={g}>{t(`filterGroup_${g}`)}</option>)}
+              </select>
+              <span className="u-fs-12 muted" role="status" data-testid="experiments-count">{t('filterCount', { shown: shown.length, total: rows.length })}</span>
+            </div>
+            {shown.length === 0 ? (
+              <StateCard title={t('filterNoneTitle')} body={t('filterNoneBody')}
+                action={<Button variant="secondary" onClick={() => { setQuery(''); setGroup('all'); }}>{t('filterClear')}</Button>} />
+            ) : (
+              <DataTable caption={t('captionExperiments')} columns={columns} rows={shown} rowKey={(e) => e.experimentId} />
+            )}
+          </>
         )}
       </OrgSelectionState>
     </section>

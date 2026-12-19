@@ -25,8 +25,8 @@ const { fetchUsageRollup, listOrgs, useFeatureAccess } = vi.hoisted(() => ({
 // Both come from usageAnalyticsClient — the page imports `listOrgs` from there,
 // not from accessClient. Mocking the wrong module leaves the real one in place
 // and the page renders with no data.
-vi.mock('../../../client/usageAnalyticsClient.js', async (orig) => ({
-  ...(await orig<typeof import('../../../client/usageAnalyticsClient.js')>()),
+vi.mock('../usageAnalyticsClient.js', async (orig) => ({
+  ...(await orig<typeof import('../usageAnalyticsClient.js')>()),
   fetchUsageRollup, listOrgs,
 }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
@@ -35,7 +35,7 @@ vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
 }));
 
 import { UsageDashboardPage } from '../UsageDashboardPage.js';
-import type { UsageRollupRow } from '../../../client/usageAnalyticsClient.js';
+import type { UsageRollupRow } from '../usageAnalyticsClient.js';
 
 const PRICED: UsageRollupRow = { provider: 'openai', model: 'gpt-4o', inputTokens: 1_000_000, outputTokens: 1_000_000, calls: 10, costUsd: 12.5, updatedAt: '2026-01-01T00:00:00.000Z' };
 const UNPRICED: UsageRollupRow = { provider: 'mystery', model: 'mystery-model-9000', inputTokens: 5_000_000, outputTokens: 5_000_000, calls: 99, updatedAt: '2026-01-01T00:00:00.000Z' };

@@ -25,7 +25,8 @@
  *   OPENWOP_BLOB_S3_MAX_GET_BYTES         (shared read cap, default 64 MiB)
  */
 import { createHash } from 'node:crypto';
-import { blobListLimit, type BundleScope, type BlobSurface } from '../inMemorySurfaces.js';
+import { blobListLimit, type BundleScope, type HostBlobSurface } from '../inMemorySurfaces.js';
+import { checkRange, rangeHeader, readRangeResponse } from './blobRange.js';
 import { registerSurfaceAdapter, resolveBackendId } from '../surfaceBackends.js';
 import { BLOB_BOOT_CHECK_TENANT, blobBootRoundTrip } from './blobBootCheck.js';
 import { createGcpMetadataClient, gcpMetadata, type GcpMetadataClient } from '../gcpAdc.js';
@@ -121,7 +122,7 @@ export function gcsV4StringToSign(args: {
   return { url: `${API}${path}`, canonicalQuery, stringToSign };
 }
 
-export function createGcsBlob(scope: BundleScope, deps: GcsBlobDeps = {}): BlobSurface {
+export function createGcsBlob(scope: BundleScope, deps: GcsBlobDeps = {}): HostBlobSurface {
   const fetchFn = deps.fetch ?? fetch;
   const clock = deps.now ?? (() => new Date());
   const cfg = deps.config ?? loadGcsConfigFromEnv().config;
@@ -180,6 +181,15 @@ export function createGcsBlob(scope: BundleScope, deps: GcsBlobDeps = {}): BlobS
       const buf = Buffer.from(await res.arrayBuffer());
       if (buf.byteLength > cap) throw new Error(`gcs blob get refused: object ${buf.byteLength} bytes exceeds cap ${cap}`);
       return { found: true, contentBase64: buf.toString('base64'), contentType: res.headers.get('content-type') ?? undefined };
+    },
+
+    // ADR 1219 D5 — host-internal ranged read (not a `storage.blob` verb): the
+    // JSON API's `alt=media` honours an HTTP `Range` header.
+    async getRange(args) {
+      const { start, length } = checkRange(args);
+      if (length === 0) return { found: true, bytes: Buffer.alloc(0) };
+      const res = await fetchFn(`${objUrl(args.key)}?alt=media`, { headers: { ...(await auth()), range: rangeHeader(start, length) } });
+      return readRangeResponse(res, start, length, { notFound: [404], what: 'gcs blob' });
     },
 
     // Idempotent like S3: a 404 means "absent now".

@@ -187,7 +187,7 @@ describe('ADR 0824 D4/D5 — root robots.txt, sitemap.xml, llms.txt', () => {
   });
 
   it('/robots.txt without a site org omits the Sitemap line', () => {
-    expect(rootRobotsTxt('https://x.example', false)).not.toContain('Sitemap:');
+    expect(rootRobotsTxt('https://x.example', false, false)).not.toContain('Sitemap:');
   });
 
   it('/sitemap.xml lists public page URLs, never the JSON read', async () => {
@@ -221,7 +221,7 @@ describe('CMS heading *emphasis* in crawler HTML (mirror of the SPA parser)', ()
     const literal = (rel: string): string | undefined => /const EMPHASIS = (\/.+\/g);/.exec(readFileSync(join(__dirname, rel), 'utf8'))?.[1];
     const backendRe = literal('../src/features/publishing/headingEmphasis.ts');
     expect(backendRe, 'backend EMPHASIS literal found').toMatch(/^\//);
-    expect(literal('../../../frontend/react/src/features/cms/headingEmphasis.tsx')).toBe(backendRe);
+    expect(literal('../../../frontend/react/src/lib/headingEmphasis.ts')).toBe(backendRe);
 
     expect(parseHeadingEmphasis('watch, pause, and *rewind.*')).toEqual([
       { text: 'watch, pause, and ', em: false }, { text: 'rewind.', em: true },

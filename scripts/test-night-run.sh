@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Behaviour test for scripts/night-run.sh (ADR 1166 P4).
 #
-# The window runner is the difference between "the window" as a convention and as
-# a mechanism, so the parts that matter are the ones a happy path hides: does it
-# refuse to work outside the window, does it pick PRs in risk order, does a
-# dry-run actually run nothing, and does it refuse to deploy without the user's
-# approval file.
+# The release pass runs 24/7 (the night window was retired 2026-11-30/2026-12-02 by
+# user decision), so the parts that matter are the ones a happy path hides: does it
+# run at any hour even when an old night-window setting is present, does it pick PRs
+# in risk order, does a dry-run actually run nothing, and does it refuse to deploy
+# without the user's approval file.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/nightrun.XXXXXX")"
@@ -48,20 +48,19 @@ chmod +x "$TMP/heavy"; export OPENWOP_HEAVY="$TMP/heavy"
 printf 'demo=%s\n' "$TMP/repo" > "$TMP/repos"
 export OPENWOP_NIGHT_CONFIG="$TMP/repos" OPENWOP_NIGHT_REPORTS="$TMP/reports"
 export OPENWOP_RELEASE_ENV="$TMP/no-such-env"      # exercises the "no release.env" warning
-unset OPENWOP_RELEASE_SCHEDULE                       # an "always" schedule from the caller would open the window
 export OPENWOP_NIGHT_APPROVALS="$TMP/approvals"
 mkdir -p "$OPENWOP_NIGHT_REPORTS"
 
-echo "night-run: the window is a mechanism, not a convention"
+echo "night-run: one release pass, any hour (no night window)"
 
-# 1. Outside the window it does nothing and says why.
-out=$(OPENWOP_NIGHT_START=03:00 OPENWOP_NIGHT_END=03:01 bash "$ROOT/scripts/night-run.sh" 2>&1)
-case "$out" in *"outside the window"*) ok "refuses to work outside the window (03:00–03:01)" ;; *) bad "refuses to work outside the window — got: $out" ;; esac
-[ -e "$TMP/train-called" ] && bad "ran no train outside the window" || ok "ran no train outside the window"
+# 1. An old night-window setting is ignored: a 03:00–03:01 window and
+#    schedule=night (what used to keep it shut) still produce a pass, no --now.
+out=$(OPENWOP_RELEASE_SCHEDULE=night OPENWOP_NIGHT_START=03:00 OPENWOP_NIGHT_END=03:01 bash "$ROOT/scripts/night-run.sh" --dry-run 2>&1)
+case "$out" in *"outside the window"*) bad "runs at any hour — still refused: $out" ;; *"demo"*) ok "runs at any hour; old window/schedule settings are ignored" ;; *) bad "runs at any hour — got: $out" ;; esac
 
-# 2. --now overrides the window.
+# 2. --now is still accepted (old callers pass it) and means the same pass.
 out=$(bash "$ROOT/scripts/night-run.sh" --now --dry-run 2>&1)
-case "$out" in *"demo"*) ok "--now covers the configured repo" ;; *) bad "--now covers the configured repo — got: $out" ;; esac
+case "$out" in *"demo"*) ok "--now is accepted and covers the configured repo" ;; *) bad "--now is accepted — got: $out" ;; esac
 
 # 3. PR selection is smallest-first and skips non-mergeable.
 #    9(400f) 3(2f) 5(10f) 7(CONFLICTING) → expected: 3 5 9
@@ -75,14 +74,14 @@ case "$out" in *"need your approval"*) ok "no approval file → deploy waits for
 
 # 6. With an approval file present, the dry-run reports it WOULD deploy.
 mkdir -p "$OPENWOP_NIGHT_APPROVALS"; echo nightly > "$OPENWOP_NIGHT_APPROVALS/demo"
-out=$(bash "$ROOT/scripts/night-run.sh" --now --dry-run 2>&1)
+out=$(bash "$ROOT/scripts/night-run.sh" --dry-run 2>&1)
 case "$out" in *"then deploy (approved)"*) ok "approval file present → would deploy" ;; *) bad "approval file present → would deploy — got: $(printf '%s' "$out" | tail -2)" ;; esac
 
 # 7. A real (non-dry) run invokes the repo's merge-train with those PRs, and the
 #    report names the repo. The train is the stub, so this is cheap.
-out=$(bash "$ROOT/scripts/night-run.sh" --now 2>&1)
+out=$(bash "$ROOT/scripts/night-run.sh" 2>&1)
 case "$(cat "$TMP/train-called" 2>/dev/null)" in *"3 5 9"*) ok "a real run gates with the selected PRs" ;; *) bad "a real run gates with the selected PRs (train-called: $(cat "$TMP/train-called" 2>/dev/null))" ;; esac
-grep -q "demo" "$OPENWOP_NIGHT_REPORTS"/*.md 2>/dev/null && ok "writes the morning report" || bad "writes the morning report"
+grep -q "demo" "$OPENWOP_NIGHT_REPORTS"/*.md 2>/dev/null && ok "writes the release report" || bad "writes the release report"
 
 echo
 if [ "$fail" -eq 0 ]; then echo "night-run: ${pass}/${pass} passed"; else echo "night-run: ${pass} passed, ${fail} FAILED"; fi

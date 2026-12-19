@@ -21,7 +21,7 @@
  * §5.5 "every top-level nav page leads with <PageHeader>" rule explicitly exempts
  * the public shell. The hero section carries the page's primary heading instead.
  */
-import { Suspense, useEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import i18n from '../../i18n/index.js';
@@ -34,7 +34,9 @@ import { RenderSections } from '../cms/SectionRenderer.js';
 import type { Section } from '../cms/cmsClient.js';
 import { fetchPublicPageResult, type PublicPage } from './siteClient.js';
 import { applySeo } from './siteSeo.js';
-import { getVisitorKey, sendExperimentPageview } from './visitorBeacon.js';
+import { getVisitorKey } from './visitorBeacon.js';
+import { trackCtaClick, trackPageview } from './visitorSignal.js';
+import { FormEmbedProvider } from './formEmbed.js';
 import { consentTokenFor, loadPosture, replayAllowedFor } from './visitorConsent.js';
 import { VisitorConsentBanner } from './VisitorConsentBanner.js';
 import { reportWebVitals } from './webVitalsBeacon.js';
@@ -163,6 +165,8 @@ export function FrontPage({ orgId, slug, surface, embed }: { orgId: string; slug
   const demo = useDemoMode();
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   const [attempt, setAttempt] = useState(0);
+  // A form on this page belongs to this site's visitor (its submission can convert them).
+  const formEmbed = useMemo(() => (orgId ? { orgId } : null), [orgId]);
   // Latest-ref so the canonicalizing navigate reads the CURRENT query/hash
   // without making them fetch-effect deps (a hash change must not refetch).
   const locRef = useRef(location);
@@ -180,6 +184,8 @@ export function FrontPage({ orgId, slug, surface, embed }: { orgId: string; slug
     let undoSeo: (() => void) | null = null;
     let stopHeat: (() => void) | null = null;
     let stopReplay: (() => void) | null = null;
+    let stopPageview: (() => void) | null = null;
+    let stopCta: (() => void) | null = null;
     setState({ kind: 'loading' });
     // ADR 0236 (D1): send the anonymous visitor key so a RUNNING page
     // experiment can assign a variant (consent enforced server-side — no
@@ -213,9 +219,12 @@ export function FrontPage({ orgId, slug, surface, embed }: { orgId: string; slug
         const rejected = surface === 'slug' && Boolean(embedRef.current?.isKnownSlug) && !embedRef.current!.isKnownSlug!(r.page.slug);
         if (rejected) return;
         undoSeo = applySeo(r.page);
-        // Assigned a variant ⇒ stamp ONE pageview on the beacon so the results
-        // projection can attribute this exposure. No experiment ⇒ no beacon.
-        if (r.page.experiment && vk) sendExperimentPageview(orgId, vk, r.page.experiment);
+        // ONE pageview per page opened, with the visit's campaign tags and referrer,
+        // stamped when this visitor was assigned a variant so the results projection
+        // can attribute the exposure. Sent when the decision allows it, which may be
+        // after the visitor answers the banner.
+        stopPageview = trackPageview(orgId, r.page.experiment);
+        stopCta = trackCtaClick(orgId, r.page.experiment);
         // ADR 0018 CWV fold-in — report real-user Core Web Vitals for this public
         // page (consent enforced server-side at the beacon, like the pageview).
         // ADR 0860 D5 — or as soon as the posture/choice allows it.
@@ -246,6 +255,7 @@ export function FrontPage({ orgId, slug, surface, embed }: { orgId: string; slug
         // default page is a full, correct answer for '/'.)
         setState({ kind: 'default' });
         undoSeo = applyDefaultTitle();
+        stopPageview = trackPageview(orgId);
         return;
       }
       setState({ kind: r.status === 'notFound' ? 'notFound' : 'error' });
@@ -255,7 +265,7 @@ export function FrontPage({ orgId, slug, surface, embed }: { orgId: string; slug
         undoSeo = () => { document.title = prev; };
       }
     });
-    return () => { live = false; if (undoSeo) undoSeo(); if (stopHeat) stopHeat(); if (stopReplay) stopReplay(); };
+    return () => { live = false; if (undoSeo) undoSeo(); if (stopHeat) stopHeat(); if (stopReplay) stopReplay(); if (stopPageview) stopPageview(); if (stopCta) stopCta(); };
   }, [orgId, slug, surface, navigate, attempt]);
 
   // The built-in page also sets a sensible title.
@@ -338,11 +348,13 @@ export function FrontPage({ orgId, slug, surface, embed }: { orgId: string; slug
             too, so give them the way back into the product. Root surface only. */}
         {surface === 'root' ? <OpenAppLink /> : null}
       </PublicHeaderActions>
-      <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}>
-        {surface === 'slug' && hasLargeCatalog(sections)
-          ? <CatalogView sections={sections} />
-          : <RenderSections sections={sections} mode="public" />}
-      </Suspense>
+      <FormEmbedProvider value={formEmbed}>
+        <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}>
+          {surface === 'slug' && hasLargeCatalog(sections)
+            ? <CatalogView sections={sections} pageTitle />
+            : <RenderSections sections={sections} mode="public" pageTitle />}
+        </Suspense>
+      </FormEmbedProvider>
       {/* ADR 0860 D6 — after the content, so it never precedes the page in Tab order. */}
       {orgId ? <VisitorConsentBanner orgId={orgId} /> : null}
     </div>

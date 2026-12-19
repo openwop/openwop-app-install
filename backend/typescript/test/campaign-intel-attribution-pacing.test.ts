@@ -64,6 +64,54 @@ function row(campaignName: string, date: string, spend: number, conversions: num
   return { platform: 'meta' as const, campaignName, adSet: 'a', date, ...base, ...computeDerived(base) };
 }
 
+// Campaign Studio ANL-17 — a figure nobody reported is `null`, never 0.
+// Sabotage (attribution.ts), applied together: `: 0` in place of `: null` for revenue
+// and platform conversions, and an unguarded `div(spend, mine.length)`, red all four.
+describe('ANL-17 — unreported attribution figures are unknown, not zero', () => {
+  const find = async (org: string, id: string) => {
+    const mine = (await buildAttribution(T, org)).rows.find((r) => r.campaignId === id);
+    if (!mine) throw new Error('campaign row missing');
+    return mine;
+  };
+  const conversion = (org: string, key: string, n: number) =>
+    recordEvent({ tenantId: T, orgId: org, raw: { type: 'conversion', path: '/thanks', sessionKey: `anl17-${key}-${n}`, utm: { campaign: key } } });
+
+  it('rows that report neither revenue nor conversions: both are null, and so is the return on spend', async () => {
+    const O = 'org-anl17-unreported';
+    const id = await makeCampaignIn(O, 'Unreported', 'unreported-key');
+    await persistRecords(T, O, [{ ...row('Unreported', '2026-07-01', 100, 0, 0), conversions: null, revenue: null }, { ...row('Unreported', '2026-07-02', 50, 0, 0), conversions: null, revenue: null }], 'csv', id);
+    await conversion(O, 'unreported-key', 1);
+    const mine = await find(O, id);
+    expect(mine).toMatchObject({ spend: 150, revenue: null, platformConversions: null, reportedRoas: null, webConversions: 1, attributedCpa: 150 });
+  });
+
+  it('one row reports and one does not: the reported value is the total, not null', async () => {
+    const O = 'org-anl17-partial';
+    const id = await makeCampaignIn(O, 'Partial', 'partial-key');
+    await persistRecords(T, O, [row('Partial', '2026-07-01', 100, 4, 300), { ...row('Partial', '2026-07-02', 50, 0, 0), conversions: null, revenue: null }], 'csv', id);
+    const mine = await find(O, id);
+    expect(mine).toMatchObject({ spend: 150, revenue: 300, platformConversions: 4, reportedRoas: 2, webConversions: 0, attributedCpa: null });
+  });
+
+  it('a reported zero stays a zero', async () => {
+    const O = 'org-anl17-zero';
+    const id = await makeCampaignIn(O, 'Zero', 'zero-key');
+    await persistRecords(T, O, [row('Zero', '2026-07-01', 100, 0, 0)], 'csv', id);
+    const mine = await find(O, id);
+    expect(mine).toMatchObject({ spend: 100, revenue: 0, platformConversions: 0, reportedRoas: 0, attributedCpa: null });
+  });
+
+  it('conversions with no spend row at all: the cost per result is unknown, not free', async () => {
+    const O = 'org-anl17-nospend';
+    const id = await makeCampaignIn(O, 'No spend', 'nospend-key');
+    await conversion(O, 'nospend-key', 1);
+    await conversion(O, 'nospend-key', 2);
+    const mine = await find(O, id);
+    expect(mine).toMatchObject({ spend: 0, revenue: null, platformConversions: null, webConversions: 2, attributedCpa: null, reportedRoas: null });
+    expect(mine.lineage.spendRows).toBe(0);
+  });
+});
+
 describe('ADR 0219 — attribution join', () => {
   it('joins spend to web conversions on the utm key, keeps platform vs web separate, surfaces unattributed', async () => {
     // Its OWN org so the report-level counts are exact (no other case's events).

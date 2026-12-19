@@ -19,6 +19,7 @@
  */
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
+import { isBlockedCode } from '../../host/autonomyPolicy/index.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { OpenwopError, type RunRecord } from '../../types.js';
 import { getCampaign, listCampaigns } from '../campaign-orchestration/campaignService.js';
@@ -238,8 +239,8 @@ export async function mcpExplain(scope: BundleScope, clientId: string, runId: st
     const p = (e.payload ?? {}) as { outputs?: { decision?: unknown; ruleId?: unknown; layer?: unknown }; error?: { code?: unknown } };
     if (e.type === 'node.completed' && typeof p.outputs?.decision === 'string' && typeof p.outputs.ruleId === 'string') {
       decisions.push({ step: e.nodeId, decision: p.outputs.decision, ruleId: p.outputs.ruleId, ...(typeof p.outputs.layer === 'string' ? { layer: p.outputs.layer } : {}) });
-    } else if (e.type === 'node.failed' && (p.error?.code === 'autonomy_blocked' || p.error?.code === 'autonomy_rejected')) {
-      decisions.push({ step: e.nodeId, decision: p.error.code === 'autonomy_blocked' ? 'blocked' : 'rejected' });
+    } else if (e.type === 'node.failed' && (isBlockedCode(p.error?.code) || p.error?.code === 'autonomy_rejected')) {
+      decisions.push({ step: e.nodeId, decision: isBlockedCode(p.error?.code) ? 'blocked' : 'rejected' });
     }
   }
   const open = await hostExtStorage().listOpenInterrupts(run.runId);

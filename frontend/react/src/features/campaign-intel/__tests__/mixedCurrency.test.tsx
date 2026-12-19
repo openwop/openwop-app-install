@@ -53,6 +53,7 @@ vi.mock('../campaignIntelClient.js', async (orig) => {
 
 import { CampaignIntelPage } from '../CampaignIntelPage.js';
 import { listOrgs } from '../campaignIntelClient.js';
+import i18n from '../../../i18n/index.js';
 
 // R2 CI-SP-11 — full literals, no `as`-casts: a cast fixture missing SSoT
 // fields (totalSpend, changePercent, computedAt) meant SSoT drift never failed
@@ -211,8 +212,8 @@ describe('R2 CI-SP-3 — the localized noteCode path (not just the prose fallbac
     render(<MemoryRouter><CampaignIntelPage /></MemoryRouter>);
     await act(async () => {});
     // The localized template, with the amount through the org money rule —
-    // never the raw backend prose.
-    expect(await screen.findByText(/Shift about £7,655 from meta to google\./)).toBeTruthy();
+    // never the raw backend prose. CS-012: platform codes show their names.
+    expect(await screen.findByText(/Shift about £7,655 from Meta Ads to Google Ads\./)).toBeTruthy();
     expect(screen.queryByText(/Shift ~7655/)).toBeNull();
   });
 });
@@ -266,5 +267,43 @@ describe('R3 CI-SP-8 remainder — the anomaly detector gets its reader', () => 
     await mountWithOrg();
     expect(await screen.findByText('Could not load: Anomalies. The other sections are current.')).toBeTruthy();
     expect(screen.queryByText(/spend spike/)).toBeNull();
+  });
+});
+
+// Campaign Studio ANL-17 — an attribution figure the platform did not report is shown
+// as "not reported", never as 0.
+// Sabotage (CampaignIntelPage attribution table): rendering `platformConversions ?? 0`
+// reds the first case; dropping the `attributedCpa !== null` guard reds the second.
+describe('ANL-17: unreported is not zero in the attribution table', () => {
+  const row = (over: Partial<AttributionReport['rows'][number]>): AttributionReport['rows'][number] => ({
+    campaignId: 'c1', name: 'Spring launch', joinKey: 'spring', currency: 'USD', spend: 150, revenue: 500,
+    platformConversions: 7, webConversions: 3, attributedCpa: 50, reportedRoas: 3.3333, ...over,
+  }) as AttributionReport['rows'][number];
+  const cells = (): string[] => {
+    const tr = screen.getByText('Spring launch').closest('tr');
+    if (!tr) throw new Error('no attribution row');
+    return [...tr.querySelectorAll('td')].map((td) => td.textContent ?? '');
+  };
+
+  it('platform conversions the platform did not report read "Not reported", and a reported 0 reads 0', async () => {
+    getAttribution.mockResolvedValue({ ...attribution('USD', false), rows: [row({ platformConversions: null })] });
+    await view();
+    expect(cells()[2]).toBe('Platform conv.—Not reported'.replace('Platform conv.', i18n.t('campaign-intel:colPlatformConv')));
+    cleanup();
+    getAttribution.mockResolvedValue({ ...attribution('USD', false), rows: [row({ platformConversions: 0 })] });
+    await view();
+    expect(cells()[2]).toBe(`${i18n.t('campaign-intel:colPlatformConv')}0`);
+  });
+
+  it('a cost per result with nothing to divide is a dash, not $0.00; a real one is money', async () => {
+    getAttribution.mockResolvedValue({ ...attribution('USD', false), rows: [row({ attributedCpa: null })] });
+    await view();
+    const last = cells().at(-1) ?? '';
+    expect(last).toContain('—');
+    expect(last).not.toContain('$');
+    cleanup();
+    getAttribution.mockResolvedValue({ ...attribution('USD', false), rows: [row({})] });
+    await view();
+    expect(cells().at(-1)).toBe(`${i18n.t('campaign-intel:colCpa')}$50`);
   });
 });

@@ -29,7 +29,7 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import {
-  __resetEmailStore, createTemplate, createCampaign, sendCampaign, sendTestEmail, listSends, setSenderAddress, deleteSubjectSends,
+  __resetEmailStore, createTemplate, createCampaign, sendCampaign, sendTestEmail, listSends, setEmailSender, deleteSubjectSends,
 } from '../src/features/email/emailService.js';
 import { createContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
 import { __resetConsentStore } from '../src/features/consent/consentService.js';
@@ -158,7 +158,7 @@ describe('Honest-failure ordering on /send', () => {
     expect(noSender.status).toBe(501);
     expect(noSender.body.error).toBe('capability_not_provided');
 
-    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test' });
+    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' });
     const noConn = await owner.post<SendBody>(`${E(orgId)}/campaigns/${cmp.body.campaignId}/send`);
     expect(noConn.status).toBe(409);
     expect(noConn.body.error).toBe('credential_required');
@@ -170,7 +170,7 @@ describe('End-to-end route send via the brokered SendGrid spine', () => {
     sgRequests = []; sgStatus = 202;
     const { owner, orgId, tenantId, userId } = await ownerWithOrg();
     await createSecretConnection({ tenantId, provider: 'sendgrid', kind: 'api_key', secret: 'SG.route-key', scope: 'user', userId });
-    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test' });
+    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' });
     await createContact({ tenantId, name: 'Alice', email: 'alice@x.com', company: 'Acme', stage: 'lead' });
     await createContact({ tenantId, name: 'NoMail', stage: 'lead' }); // skipped
 
@@ -210,7 +210,7 @@ describe('End-to-end route send via the brokered SendGrid spine', () => {
     sgRequests = []; sgStatus = 202;
     const { owner, orgId, tenantId, userId } = await ownerWithOrg();
     await createSecretConnection({ tenantId, provider: 'sendgrid', kind: 'api_key', secret: 'SG.resend-key', scope: 'user', userId });
-    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test' });
+    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' });
     await createContact({ tenantId, name: 'Rita', email: 'rita@x.com', stage: 'lead' });
 
     const tpl = await owner.post<{ templateId: string }>(`${E(orgId)}/templates`, { name: 'R', subject: 'S', body: 'B' });
@@ -245,7 +245,7 @@ describe('End-to-end route send via the brokered SendGrid spine', () => {
     sgRequests = []; sgStatus = 202;
     const { owner, orgId, tenantId, userId } = await ownerWithOrg();
     await createSecretConnection({ tenantId, provider: 'sendgrid', kind: 'api_key', secret: 'SG.dedup-key', scope: 'user', userId });
-    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test' });
+    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' });
     const dee = await createContact({ tenantId, name: 'Dee', email: 'dee@x.com', stage: 'lead' });
     const eli = await createContact({ tenantId, name: 'Eli', email: 'eli@x.com', stage: 'lead' });
 
@@ -283,11 +283,34 @@ describe('End-to-end route send via the brokered SendGrid spine', () => {
     expect(to).toContain('eli@x.com');
   });
 
+  it('a test send with no https public address answers like the campaign send: a typed 501, nothing sent', async () => {
+    sgRequests = []; sgStatus = 202;
+    const { owner, orgId, tenantId, userId } = await ownerWithOrg();
+    await createSecretConnection({ tenantId, provider: 'sendgrid', kind: 'api_key', secret: 'SG.test-key', scope: 'user', userId });
+    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' });
+    const tpl = await owner.post<{ templateId: string }>(`${E(orgId)}/templates`, { name: 'T', subject: 'S', body: 'B' });
+    const cmp = await owner.post<{ campaignId: string }>(`${E(orgId)}/campaigns`, { templateId: tpl.body.templateId });
+    const path = `${E(orgId)}/campaigns/${cmp.body.campaignId}/test-send`;
+    const saved = process.env.OPENWOP_EMAIL_LINK_BASE_URL;
+    process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'http://app.example';
+    try {
+      const refused = await owner.post<{ error?: string; details?: { field?: string } }>(path, { to: 'me@tester.dev' });
+      expect(refused.status, JSON.stringify(refused.body)).toBe(501);
+      expect(refused.body).toMatchObject({ error: 'capability_not_provided', details: { field: 'linkBase' } });
+      expect(sgRequests).toHaveLength(0);
+    } finally { process.env.OPENWOP_EMAIL_LINK_BASE_URL = saved; }
+    expect((await owner.post(path, { to: 'me@tester.dev' })).status).toBeLessThan(300);
+    expect(sgRequests).toHaveLength(1);
+    // Longer than any real address: refused on length, before the pattern that is slow on long input.
+    expect((await owner.post(path, { to: `me@${'a'.repeat(300)}.dev` })).status).toBe(400);
+    expect(sgRequests).toHaveLength(1);
+  });
+
   it('provider failure surfaces per-recipient as failed stats (partial-failure isolation)', async () => {
     sgRequests = []; sgStatus = 400;
     const { owner, orgId, tenantId, userId } = await ownerWithOrg();
     await createSecretConnection({ tenantId, provider: 'sendgrid', kind: 'api_key', secret: 'SG.k2', scope: 'user', userId });
-    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test' });
+    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' });
     await createContact({ tenantId, name: 'A', email: 'a@x.com', stage: 'lead' });
 
     const tpl = await owner.post<{ templateId: string }>(`${E(orgId)}/templates`, { name: 'W', subject: 'S', body: 'B' });
@@ -310,7 +333,7 @@ describe('Ledger + batching (service level, injected provider)', () => {
   beforeEach(async () => {
     await __resetEmailStore(); await __resetCrmStore(); await __resetConsentStore();
     delivered = [];
-    await setSenderAddress(T, 'o1', 'sender@acme.test', 'u1');
+    await setEmailSender(T, 'o1', { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
   });
 
   async function threeContactCampaign(): Promise<string> {
@@ -498,7 +521,7 @@ describe('campaign provider fallback — postmark-only user', () => {
   it('sends via Postmark when the user has only a Postmark connection (no SendGrid)', async () => {
     const { owner, orgId, tenantId, userId } = await ownerWithOrg();
     await createSecretConnection({ tenantId, provider: 'postmark', kind: 'api_key', secret: 'pm-server-token-1', scope: 'user', userId });
-    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test' });
+    await owner.put(`${E(orgId)}/settings`, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' });
     await createContact({ tenantId, name: 'Pia', email: 'pia@x.com', stage: 'lead' });
 
     const tpl = await owner.post<{ templateId: string }>(`${E(orgId)}/templates`, { name: 'P', subject: 'Hi {{contact.name}}', body: 'Hello' });
@@ -532,7 +555,7 @@ describe('ADR 0211 — segment audiences + email→activity bridge', () => {
     await __resetEmailStore(); await __resetCrmStore(); await __resetConsentStore();
     await __resetCrmSegments(); await __resetCrmEntities();
     delivered = [];
-    await setSenderAddress(T, 'o1', 'sender@acme.test', 'u1');
+    await setEmailSender(T, 'o1', { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
   });
 
   it('a campaign with segmentId sends to exactly the segment members; each sent contact gets a deterministic-id `email` activity; a resend does not duplicate activities', async () => {
@@ -636,7 +659,7 @@ describe('B5 — an unreadable suppression store refuses the send WITHOUT a term
   beforeEach(async () => {
     await __resetEmailStore(); await __resetCrmStore(); await __resetConsentStore();
     delivered = [];
-    await setSenderAddress(T, 'o1', 'sender@acme.test', 'u1');
+    await setEmailSender(T, 'o1', { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
   });
 
   /** Run `fn` with a storage layer whose reads of the suppression store throw. */

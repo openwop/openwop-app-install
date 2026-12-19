@@ -325,4 +325,10 @@ export const messages = {
   priorityContextLoadFailed: "We could not load the priority details, so linked ideas may show their id instead of their title, and their rank and score are missing — this does not mean they are unranked.",
   chipsLoadFailed: "Strategy alignment could not be loaded — this does not mean this project is aligned to nothing.",
   strategiesLoadFailed: "Strategies could not be loaded, so this list may be incomplete.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  strategyEmpty: 'No strategies yet.',
+  strategyOnTrack: 'On track',
+  strategyAtRisk: 'At risk',
+  strategyOffTrack: 'Off track',
 } as const;

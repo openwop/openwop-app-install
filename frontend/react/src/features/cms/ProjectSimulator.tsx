@@ -18,6 +18,8 @@
  * milestone and every one after it. A decision whose lead time is unknown is dated to its
  * lock and labelled, never left out (ADR 1112 D1).
  */
+import { SectionTitle } from './SectionTitle.js';
+import { useSectionAnchor } from './sectionAnchor.js';
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useFormat } from '../../i18n/useFormat.js';
@@ -264,6 +266,7 @@ export function monthTicks(start: number, scale: number): { day: number; month: 
 }
 
 export function ProjectSimulator({ d, sx }: { d: Raw; sx: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const { t } = useTranslation('cms');
   const fmt = useFormat();
   const { milestones, decisions, presets, phases, categories, roles } = useMemo(() => readProject(d), [d]);
@@ -527,12 +530,12 @@ export function ProjectSimulator({ d, sx }: { d: Raw; sx: string }): JSX.Element
   };
 
   return (
-    <section ref={rootRef} className={`cms-public-section fp-section fp-psim${sx}`}>
+    <section {...anchor} ref={rootRef} className={`cms-public-section fp-section fp-psim${sx}`}>
       <div className="fp-shell">
         {str(d.eyebrow) || str(d.heading) || str(d.lede) ? (
           <header className="fp-head">
             {str(d.eyebrow) ? <p className="fp-eyebrow">{str(d.eyebrow)}</p> : null}
-            {str(d.heading) ? <h2 id={headingSlug(stripHeadingEmphasis(str(d.heading)))} className="fp-head__title"><HeadingText text={str(d.heading)} /></h2> : null}
+            {str(d.heading) ? <SectionTitle id={headingSlug(stripHeadingEmphasis(str(d.heading)))} className="fp-head__title"><HeadingText text={str(d.heading)} /></SectionTitle> : null}
             {str(d.lede) ? <p className="fp-head__lede">{str(d.lede)}</p> : null}
           </header>
         ) : null}

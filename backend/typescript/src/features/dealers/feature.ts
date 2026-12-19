@@ -21,9 +21,12 @@ import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { eraseSubjectDealers, exportSubjectDealers } from './entities/registration.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportDealersData } from './dataExport.js';
+import { dealersAppMigrations } from './appMigrations.js';
+import { dealersDemo } from './demoSeeders.js';
 
 export const dealersFeature: BackendFeature = {
   id: 'dealers',
+  demo: dealersDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
     registerFeatureDataExporter('dealers', exportDealersData); // ADR 0820 §7 — read-only export, served after a plan lapse
     registerDealerRoutes(deps);
@@ -46,6 +49,7 @@ export const dealersFeature: BackendFeature = {
   },
   // Face 2 (ADR 0014) — the ctx.features.dealers workflow surface (P3).
   surface: { id: 'dealers', build: buildDealerSurface },
+  hostContributions: { appMigrations: dealersAppMigrations }, // ADR 1241 S4 — this feature's app-migration bodies
   toggleDefault: {
     id: 'dealers',
     label: 'Dealer Network',

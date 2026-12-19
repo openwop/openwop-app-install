@@ -34,6 +34,9 @@ import { ChevronRightIcon, ChevronDownIcon, XIcon } from '../../ui/icons/index.j
 
 const CATEGORY_ORDER: NodeCategory[] = ['flow', 'data', 'control', 'ai', 'integration', 'journey'];
 
+/** ADR 1254 §3.4 — journey mode's order: the journey group first, the rest unchanged. */
+export const JOURNEY_FIRST_CATEGORY_ORDER: readonly NodeCategory[] = ['journey', ...CATEGORY_ORDER.filter((c) => c !== 'journey')];
+
 const BUILTIN_SUBSECTION = '__builtin__';
 
 /**
@@ -89,7 +92,7 @@ function filterAndGroup(catalog: NodeCatalogEntry[], query: string): Filtered {
   return { byCategory, totalMatches, aliasedBrands: brands };
 }
 
-export function NodePalette() {
+export function NodePalette({ categoryOrder = CATEGORY_ORDER }: { categoryOrder?: readonly NodeCategory[] } = {}) {
   const { t } = useTranslation('builder');
   useEffect(() => {
     loadDynamicCatalog();
@@ -201,7 +204,7 @@ export function NodePalette() {
         </div>
       ) : null}
 
-      {CATEGORY_ORDER.map((cat) => {
+      {categoryOrder.map((cat) => {
         const subsections = byCategory.get(cat);
         if (!subsections || subsections.size === 0) return null;
         const total = [...subsections.values()].reduce((n, arr) => n + arr.length, 0);

@@ -8,6 +8,11 @@
  * release frees the thief's lock (3); a logged event's body rides NOTIFY (4); the
  * re-check's stated limit changes without the ADR saying so (5); a heartbeat
  * renew landing during `stillHeld`'s read reports a false "lost" (6, STO-3).
+ *
+ * CORRECTED 2026-12-10 (ADR 1223 P2): case 5 is FLIPPED. It pinned "a holder
+ * that passes the re-check and then loses the lock still writes"; under a
+ * fenced lock the write is now refused. The unfenced, after-release and
+ * flag-off behaviours are pinned in `adr1223-lock-fence.test.ts`.
  */
 import { describe, expect, it } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
@@ -16,6 +21,7 @@ import {
   withTenantOpLock, assertTenantOpLeaseHeld, currentTenantOpLease, TenantOpLockLostError,
 } from '../src/host/tenantOpLock.js';
 import { ensureHostEventStreamSubscribed, publishHostEventToStream } from '../src/host/hostEventStream.js';
+import { DurableCollection, __resetHostExtPersistence, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import type { HostEventEnvelope } from '../src/host/hostEventTypes.js';
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -68,26 +74,35 @@ describe('ADR 1173 — leases and the lost-lock re-check', () => {
 });
 
 describe('ADR 1173 — what the re-check does not do, and the renew interleaving', () => {
-  it('5. THE STATED LIMIT: a holder that passes the re-check and then loses the lock still writes (it is not a fencing token)', async () => {
-    // Pinned on purpose. No write compares the generation and Storage has no
-    // multi-key transaction, so a pause between assertHeld and the write is not
-    // covered. If a real fence lands (ADR 1173 P4), this case flips and the ADR
-    // correction must be updated with it.
+  it('5. FLIPPED (ADR 1223 P2): a FENCED holder that passes the re-check and then loses the lock cannot write', async () => {
+    // This case used to pin the stated limit: the holder passed assertHeld, lost
+    // the lock, and its write still landed ("it is not a fencing token"). ADR
+    // 1223 adds the fence: a fenced lease's DurableCollection writes compare the
+    // generation inside the write's own transaction (Storage.kvFenced). The
+    // re-check keeps its point-in-time limit; the WRITE no longer does.
+    // Sabotage (ADR 1223 P2 row): the write helper ignoring the lease reds this.
     const storage = await openStorage('memory://');
+    initHostExtPersistence(storage);
+    const rows = new DurableCollection<{ id: string; by: string }>('adr1173:limit', (r) => r.id);
     let wrote = false;
-    const run = withTenantOpLock(storage, 'f:limit', 60_000, async (lease) => {
+    const run = withTenantOpLock(storage, 'f:limit', 60_000, async () => {
       await assertTenantOpLeaseHeld('crm-merge.contact.tombstone'); // passes
-      // The pause: another holder takes the lock between the check and the write.
+      // The pause: another holder takes the lock (a steal mints a new token AND
+      // advances the generation) between the check and the write.
       const cur = await storage.kvGet('f:limit');
       await storage.kvCompareAndSwap('f:limit', cur, `${Date.now()}:someone-else`);
-      await storage.kvSet('f:limit:row', 'stale holder wrote'); // nothing refuses it
+      const gen = await storage.kvGet('f:limit:generation');
+      await storage.kvCompareAndSwap('f:limit:generation', gen, `${Number((gen ?? '0').split(':')[0]) + 1}:thief`);
+      await rows.put({ id: 'r', by: 'stale holder' }); // the fence refuses it
       wrote = true;
-      // Only the NEXT re-check sees the loss.
-      await expect(lease.assertHeld('the next write')).rejects.toBeInstanceOf(TenantOpLockLostError);
-    });
-    await run;
-    expect(wrote).toBe(true);
-    expect(await storage.kvGet('f:limit:row')).toBe('stale holder wrote');
+    }, { fenced: true });
+    const err = await run.then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(TenantOpLockLostError);
+    expect((err as TenantOpLockLostError).step).toBe('write:adr1173:limit');
+    expect(wrote).toBe(false);
+    expect(await rows.get('r')).toBeNull();
+    expect(await storage.kvGet('f:limit')).toMatch(/:someone-else$/); // release did not free it
+    __resetHostExtPersistence();
   });
 
   it('6. STO-3: a heartbeat renew that lands while stillHeld reads the lock still reads as held', async () => {

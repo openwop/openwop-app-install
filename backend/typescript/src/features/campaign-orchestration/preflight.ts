@@ -23,6 +23,7 @@ import { adAccountsForOrg } from '../../host/adsAdapter.js';
 import { NODE_FEATURE_REQUIREMENTS } from '../../host/nodeFeatureRequirements.js';
 import { getToggleDefault } from '../../host/featureToggles/registry.js';
 import type { CampaignChannel } from '../campaign-brief/types.js';
+import { runRegisteredPreflightChecks, type PreflightSourceStep, type RegisteredPreflightItem } from '../../host/campaignPreflight.js';
 
 /** The closed set of checklist item ids (P0; `ad-account` P1). */
 export const PREFLIGHT_ITEM_IDS = ['brief', 'brief-complete', 'brief-setup', 'ad-account', 'channel-features', 'goal'] as const;
@@ -35,14 +36,27 @@ export interface PreflightItem {
   blocking: boolean;
   /** Machine codes naming what is missing (brief field names, setup slots). */
   missing?: string[];
+  /** ADR 1246 D5 — the guided-flow step where this item is set (the Launch screen
+   *  tags each passed item with it and links each failing one to it). */
+  source?: PreflightSourceStep;
 }
 
 export interface PreflightResult {
   campaignId: string;
-  /** True when no blocking item is outstanding. */
+  /** True when no blocking item is outstanding. Decided by `items` only. */
   ready: boolean;
   items: PreflightItem[];
+  /** ADR 1246 D5 — advisory checks sibling features register (pixel, spend cap,
+   *  tracking tags): never blocking, each with its step and a fix link. Absent
+   *  when none applies. */
+  checks?: RegisteredPreflightItem[];
 }
+
+/** ADR 1246 D5 — the step each built-in item is set in. */
+const ITEM_SOURCE: Readonly<Record<PreflightItemId, PreflightSourceStep>> = {
+  'brief': 'brief', 'brief-complete': 'brief', 'brief-setup': 'brief',
+  'ad-account': 'launch', 'channel-features': 'create', 'goal': 'plan',
+};
 
 /**
  * ISS-060 (setup leg) — the node each channel chain runs AFTER its approval gate
@@ -145,5 +159,14 @@ export async function runPreflight(tenantId: string, campaign: MarketingCampaign
     }
   }
   items.push(campaign.goal ? { id: 'goal', status: 'ok', blocking: false } : { id: 'goal', status: 'warn', blocking: false });
-  return { campaignId: campaign.id, ready: items.every((i) => !i.blocking || i.status === 'ok'), items };
+  for (const i of items) i.source = ITEM_SOURCE[i.id];
+  // ADR 1246 D5 — the registered advisory checks. Non-blocking by contract, so they
+  // never change `ready` (which gates the launch run).
+  const checks = await runRegisteredPreflightChecks({ tenantId, orgId: campaign.orgId, campaignId: campaign.id, channels: campaign.channels ?? [] }, isEnabled);
+  return {
+    campaignId: campaign.id,
+    ready: items.every((i) => !i.blocking || i.status === 'ok'),
+    items,
+    ...(checks.length > 0 ? { checks } : {}),
+  };
 }

@@ -12,7 +12,7 @@
  * literal — nothing compared the two, so dropping an id from BOTH the FE list and
  * its registration stayed green everywhere (probe wc-backend-def was vacuous). The
  * campaign and chat cases now READ the shipped definitions
- * (`backend/typescript/src/host/demoWalkthroughsSeed.ts`) and pin the FE canonical
+ * (`backend/typescript/src/features/walkthroughs/demoSeed.ts`, moved from host in core-shrink Wave 4) and pin the FE canonical
  * lists to the ids those definitions reference.
  *
  * Re-probed w110 (`w110g3-wc-*`): a renamed or missing registration, an orphan registration,
@@ -34,12 +34,12 @@ import {
   CHAT_WALKTHROUGH_CHECKPOINT_IDS,
 } from '../../chat/walkthroughActions.js';
 
-const SEED = readFileSync(join(process.cwd(), '../../backend/typescript/src/host/demoWalkthroughsSeed.ts'), 'utf8');
+const SEED = readFileSync(join(process.cwd(), '../../backend/typescript/src/features/walkthroughs/demoSeed.ts'), 'utf8');
 
 /** The step `actionId`s and checkpoint `expect`s one shipped definition references, in order. */
 function shippedIds(constName: string, nextConst: string | null): { actions: string[]; checkpoints: string[] } {
   const from = SEED.indexOf(`const ${constName}: WorkflowDefinition`);
-  expect(from, `${constName} is gone from demoWalkthroughsSeed.ts — this test is reading nothing`).toBeGreaterThan(-1);
+  expect(from, `${constName} is gone from features/walkthroughs/demoSeed.ts — this test is reading nothing`).toBeGreaterThan(-1);
   const to = nextConst ? SEED.indexOf(`const ${nextConst}: WorkflowDefinition`, from) : SEED.length;
   const block = SEED.slice(from, to > from ? to : SEED.length);
   return {

@@ -34,12 +34,11 @@ import { getJob, resetScheduling } from '../src/host/schedulingService.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import {
   __resetAssistantStore,
-  listPendingActions,
   listDecisions,
   listMeetings,
   listStakeholders,
-  enqueuePendingAction,
 } from '../src/features/assistant/assistantService.js';
+import { listPendingActions, enqueuePendingAction } from '../src/host/actionQueue/store.js';
 import { enableLoop, disableLoop } from '../src/features/assistant/loops.js';
 
 let BASE: string;

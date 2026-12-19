@@ -365,3 +365,16 @@ Four claims above were false against the code, and one was false against Stripe:
   balance draw"). ADR 0786 D6 resolves it for the balance only — the cap keeps full
   weight, per the first sentence's reasoning — and ships it with the fix that made
   prepaid live.
+
+## Correction 2026-12-10 — account self-delete reaches billing through a hook (core-shrink S9, ADR 1241 Wave 0)
+
+`routes/account.ts` called `cancelTenantStripeSubscriptions` directly, which made
+billing reachable from every build. It now runs the host account-deletion hooks
+(`host/accountDeletion.ts`); billing registers its hook from `billing/feature.ts`
+(`billing/accountDeletionHook.ts`). Same call, same place in the delete (before
+the row disable, the delegation revocation and the wipe), same failure
+semantics: a hook's throw (billing's 503) refuses the delete unchanged and later
+hooks do not run. The subscription counts still feed `stripeSubscriptionsCanceled`,
+`…AlreadyEnded` and `…Unknown` in the reply and the `account.delete` audit row.
+A build without billing runs no hook and reports zero. `hashSubjectKey` moved to
+`host/subjectKeyHash.ts` for the same reason; `consentService` re-exports it.

@@ -195,7 +195,7 @@ export interface ProductionKbSweep {
  *       and the mirror was kept (fixed here; historical rows remain);
  *   (b) a KB removal that FAILED — `removeVendor` returns `false` and the vendor row
  *       is already gone. Still live by design: CRUD must not break on a KB fault;
- *   (c) `clearDemoProduction` (`host/demoProductionSeed.ts:164`) calls `deleteVendor`
+ *   (c) `clearDemoProduction` (`features/production/demoProductionSeed.ts:164`) calls `deleteVendor`
  *       DIRECTLY and never calls `removeVendor`, so demo teardown strands every
  *       mirrored demo vendor. Still live, and outside this feature's files — filed,
  *       not silently fixed here.

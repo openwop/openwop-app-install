@@ -24,7 +24,7 @@
  */
 import { OpenwopError } from '../../../types.js';
 import { collectCatalog, createOrder, createProduct, getOrder, listProductsPage, orderChargeTotal } from '../commerceService.js';
-import { toStripeMinorUnits } from '../../billing/stripeApi.js';
+import { toStripeMinorUnits } from '../../../host/stripe/stripeApi.js';
 
 /** The fixed namespace the reference merchant's catalog + orders live under (a demo tenant, so
  *  its secrets/data take the ephemeral/demo path — never a signed-in `user:`/`ws:` tenant). */

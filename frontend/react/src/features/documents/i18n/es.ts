@@ -176,4 +176,9 @@ export const messages = {
   invalidTransition: "Ese cambio de estado no está permitido desde el estado actual.",
   readOnlyNotice: "Puedes leer este documento. Para editarlo necesitas acceso de escritura a esta organización.",
   saving: "Guardando…",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'No se pudo cargar este mosaico.',
+  untitledDocument: 'Documento sin título',
+  continueEmpty: 'Nada que retomar aún.',
+  documentsEmpty: 'Aún no hay documentos.',
 } as const;

@@ -15,30 +15,9 @@
  * (what prerender, aria and the docs TOC read) is the text without them.
  */
 import type { ReactNode } from 'react';
+import { parseHeadingEmphasis } from '../../lib/headingEmphasis.js';
 
-export type HeadingPart = { text: string; em: boolean };
-
-/** `*run*` — no adjacent `*` either side, no edge whitespace inside. */
-const EMPHASIS = /(?<!\*)\*(?!\s)([^*]+?)(?<!\s)\*(?!\*)/g;
-
-/** Split a heading into plain and emphasized runs. */
-export function parseHeadingEmphasis(text: string): HeadingPart[] {
-  const parts: HeadingPart[] = [];
-  let last = 0;
-  for (const m of text.matchAll(EMPHASIS)) {
-    const at = m.index ?? 0;
-    if (at > last) parts.push({ text: text.slice(last, at), em: false });
-    parts.push({ text: m[1] ?? '', em: true });
-    last = at + m[0].length;
-  }
-  if (last < text.length) parts.push({ text: text.slice(last), em: false });
-  return parts;
-}
-
-/** The heading as plain text, matched markers removed (ids, aria-labels). */
-export function stripHeadingEmphasis(text: string): string {
-  return parseHeadingEmphasis(text).map((p) => p.text).join('');
-}
+export { parseHeadingEmphasis, stripHeadingEmphasis, type HeadingPart } from '../../lib/headingEmphasis.js';
 
 /** Render a heading string, emphasized runs as `<em>`. With `struck` (a hero
  *  whose emphasis style is `strike`, ADR 1038 D2) the run is `<em><s>…</s></em>`,

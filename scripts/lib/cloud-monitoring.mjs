@@ -7,7 +7,9 @@
  *
  *   requests   all requests            run.googleapis.com/request_count (sum)
  *   r5xx       5xx responses           ...request_count, response_code_class="5xx"
- *   p95Ms      p95 request latency     run.googleapis.com/request_latencies
+ *   p95Ms      p95 request latency     the request log, live streams left out;
+ *                                      run.googleapis.com/request_latencies if that
+ *                                      cannot be read (p95Source says which)
  *   errorLogs  ERROR+ log entries      logging.googleapis.com/log_entry_count
  *
  * Two implementations behind it, chosen by `monitoringClientFromEnv`:
@@ -33,6 +35,63 @@ import { readFileSync } from 'node:fs';
 import { isEntryModule } from './entry-module.mjs';
 
 const API = 'https://monitoring.googleapis.com/v3';
+const LOGGING_API = 'https://logging.googleapis.com/v2/entries:list';
+
+/**
+ * Routes that hold a connection open on purpose (SSE). Their "latency"
+ * is how long the client stayed, so it says nothing about how fast the host answers.
+ *
+ * WHY. request_latencies has no path label, so streams cannot be filtered out of it.
+ * MEASURED on openwop-app: 2026-12-17 two ~290 s notification streams closed at t+7m
+ * and moved the p95 of 130 requests from 434 to 574 ms, over the 500 ms floor, and a
+ * healthy release was rolled back. The other direction is worse: a baseline read
+ * 270,693 ms the same way, and no real slowdown can exceed 1.5x that.
+ *
+ * Name routes exactly: a pattern that also matches an ordinary page hides that page's
+ * slowdown. `/runs/:id/events/poll` answers at once, and `/events` is an ordinary list
+ * on some features. The list is middleware/rateLimit.ts's SSE_STREAM_PATHS plus
+ * /host/events; test-healthy-deploys.mjs fails if they drift.
+ *
+ * KNOWN BLIND SPOT: GET /runs/:id/events also has a JSON mode, chosen by the Accept
+ * header, which the request log does not carry. A slowdown of only that mode is not seen.
+ */
+const STREAM_PATHS = [
+  /^\/host\/openwop-app\/notifications\/stream$/,
+  /^\/host\/openwop-app\/kanban\/boards\/[^/]+\/events$/,
+  /^\/runs\/[^/]+\/events$/,
+  /^\/host\/openwop-app\/channels\/[^/]+\/stream$/,
+  /^\/host\/openwop-app\/channels\/[^/]+\/presence$/,
+  /^\/host\/openwop-app\/voice\/realtime\/messages\/stream$/,
+  /^\/host\/openwop-app\/present\/[^/]+\/events$/,
+  /^\/host\/events$/,
+];
+/** No ordinary request lasts this long (the host's request timeout is 30 s), so a p95
+ *  above it, read from the metric, is a stream's and not a baseline for anything. */
+const STREAM_ONLY_MS = 30_000;
+/** Cloud Run ends any request at 60 minutes; a log entry's timestamp is its START. */
+const MAX_REQUEST_S = 3600;
+export function isStreamRequest(httpRequest) {
+  if (Number(httpRequest?.status) === 101) return true; // a WebSocket upgrade
+  let path;
+  if (httpRequest?.requestMethod !== 'GET') return false;
+  try { path = new URL(httpRequest?.requestUrl ?? '', 'http://x').pathname.replace(/^\/api(?=\/)/, ''); } catch { return false; }
+  return STREAM_PATHS.some((re) => re.test(path));
+}
+
+/** Nearest-rank p95 in ms of the non-stream requests, and how many there were. */
+export function p95OfRequests(entries) {
+  const ms = [];
+  let streams = 0;
+  for (const e of entries) {
+    const h = e?.httpRequest;
+    if (!h) continue;
+    if (isStreamRequest(h)) { streams++; continue; }
+    const s = Number(String(h.latency ?? '').replace(/s$/, ''));
+    if (h.latency && Number.isFinite(s)) ms.push(s * 1000);
+  }
+  ms.sort((a, b) => a - b);
+  return { p95Ms: ms.length ? ms[Math.ceil(ms.length * 0.95) - 1] : null, samples: ms.length, streams };
+}
 
 /** Defaults for the thresholds. Every one is overridable from the environment. */
 export const DEFAULT_THRESHOLDS = Object.freeze({
@@ -78,7 +137,11 @@ export function judgeCanary({ baseline, canary, baselineMin, canaryMin, threshol
   const notes = [];
   const pct = (x) => `${(x * 100).toFixed(2)}%`;
   if (!canary) return { healthy: false, breaches: ['the new revision\'s metrics could not be read'], notes };
-  const base = baseline ?? null;
+  let base = baseline ?? null;
+  if (base?.p95Source === 'metric-with-streams' && Number(base.p95Ms) > STREAM_ONLY_MS) {
+    notes.push(`the baseline p95 (${Math.round(Number(base.p95Ms))} ms) is live streams, not pages: p95 judged against the floor only`);
+    base = { ...base, p95Ms: null };
+  }
   if (!base) notes.push('no baseline for the previous revision: judged against the absolute floors only');
 
   // 5xx
@@ -102,7 +165,9 @@ export function judgeCanary({ baseline, canary, baselineMin, canaryMin, threshol
   if (errRate > errLimit) breaches.push(`error logs ${errRate.toFixed(2)}/min > limit ${errLimit.toFixed(2)}/min (baseline ${baseErr.toFixed(2)}/min)`);
 
   // p95, only with enough traffic to have one
-  if (req >= t.minRequests && canary.p95Ms != null) {
+  const p95Samples = canary.p95Samples ?? req;
+  if (req >= t.minRequests && p95Samples < t.minRequests) notes.push(`only ${p95Samples} requests were not live streams (< ${t.minRequests}): p95 not judged`);
+  if (req >= t.minRequests && p95Samples >= t.minRequests && canary.p95Ms != null) {
     const p95 = Number(canary.p95Ms);
     const baseP95 = base && base.p95Ms != null ? Number(base.p95Ms) : null;
     const over = baseP95 != null ? p95 > t.p95Ratio * baseP95 : true;
@@ -144,6 +209,35 @@ export function createMonitoringClient({ project, service, account, fetchImpl = 
     if (!res.ok) throw new Error(`timeSeries.list ${res.status}: ${(await res.text()).slice(0, 200)}`);
     return (await res.json()).timeSeries ?? [];
   }
+  // The request log, complete or not at all: a partial read would be a biased p95.
+  // The metric counts a request when it ENDS and the log stamps its START, so read from
+  // an hour earlier and keep what ended inside the window.
+  async function requestLog(revision, startS, endS, maxPages = 10) {
+    const entries = [];
+    let pageToken;
+    for (let page = 0; page < maxPages; page++) {
+      const res = await fetchImpl(LOGGING_API, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${getToken()}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          resourceNames: [`projects/${project}`],
+          filter: `${rev(revision)} AND logName="projects/${project}/logs/run.googleapis.com%2Frequests" AND timestamp>="${iso(startS - MAX_REQUEST_S)}" AND timestamp<"${iso(endS)}"`,
+          pageSize: 1000,
+          ...(pageToken ? { pageToken } : {}),
+        }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!res.ok) throw new Error(`entries.list ${res.status}`);
+      const body = await res.json();
+      for (const e of body.entries ?? []) {
+        const endedS = Date.parse(e.timestamp) / 1000 + (Number.parseFloat(e.httpRequest?.latency) || 0);
+        if (endedS >= startS && endedS < endS) entries.push(e);
+      }
+      pageToken = body.nextPageToken;
+      if (!pageToken) return entries;
+    }
+    throw new Error(`more than ${maxPages * 1000} requests`);
+  }
   const rev = (r) => `resource.type="cloud_run_revision" AND resource.labels.service_name="${service}" AND resource.labels.revision_name="${r}"`;
   return {
     kind: 'cloud-monitoring',
@@ -159,18 +253,30 @@ export function createMonitoringClient({ project, service, account, fetchImpl = 
         requests += n;
         if (s.metric?.labels?.response_code_class === '5xx') r5xx += n;
       }
-      const lat = await series(`metric.type="run.googleapis.com/request_latencies" AND ${rev(revision)}`, startS, endS, {
-        'aggregation.perSeriesAligner': 'ALIGN_DELTA',
-        'aggregation.crossSeriesReducer': 'REDUCE_PERCENTILE_95',
-      });
-      const latPoints = lat.flatMap((s) => s.points ?? []).map(pointValue).filter((x) => Number.isFinite(x));
-      const p95Ms = latPoints.length ? Math.max(...latPoints) : null;
+      let p95 = null;
+      if (requests > 0) {
+        try {
+          const log = p95OfRequests(await requestLog(revision, startS, endS));
+          // Ingestion lags: a log that holds far fewer requests than the metric counted
+          // is not the whole window yet, so it must not be the one that judges.
+          if (log.samples + log.streams >= requests * 0.9) p95 = { p95Ms: log.p95Ms, p95Samples: log.samples, streams: log.streams, p95Source: 'request-log' };
+        } catch { /* no logging.viewer, too many requests, or an outage: the metric below judges */ }
+      }
+      if (!p95) {
+        const lat = await series(`metric.type="run.googleapis.com/request_latencies" AND ${rev(revision)}`, startS, endS, {
+          'aggregation.perSeriesAligner': 'ALIGN_DELTA',
+          'aggregation.crossSeriesReducer': 'REDUCE_PERCENTILE_95',
+        });
+        const latPoints = lat.flatMap((s) => s.points ?? []).map(pointValue).filter((x) => Number.isFinite(x));
+        const p95Ms = latPoints.length ? Math.max(...latPoints) : null;
+        p95 = { p95Ms, p95Source: 'metric-with-streams' };
+      }
       const logs = await series(`metric.type="logging.googleapis.com/log_entry_count" AND metric.labels.severity=one_of("ERROR","CRITICAL","ALERT","EMERGENCY") AND ${rev(revision)}`, startS, endS, {
         'aggregation.perSeriesAligner': 'ALIGN_DELTA',
         'aggregation.crossSeriesReducer': 'REDUCE_SUM',
       });
       const errorLogs = logs.flatMap((s) => s.points ?? []).reduce((a, p) => a + pointValue(p), 0);
-      return { requests, r5xx, p95Ms, errorLogs };
+      return { requests, r5xx, errorLogs, ...p95 };
     },
   };
 }

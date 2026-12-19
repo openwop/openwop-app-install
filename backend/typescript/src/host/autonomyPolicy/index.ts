@@ -26,8 +26,8 @@ export { decideGate, parseGateArgs, type AutonomyGateBlock, type GateVerdict } f
 export { isAutonomyGateData, isAutonomyRequester } from './selfApproval.js';
 export { NODE_ACTION_CLASSES, actionClassOf, type ActionClassEntry } from './actionClasses.js';
 export {
-  CHOKEPOINT_CLASSES, contentHashOf, enforceCampaignAction, noticeAfterEffect, setAutonomyCampaignStatusResolver, setAutonomyClientResolver, setAutonomyToggleResolver,
-  type AutonomyCampaignStatusResolver, type AutonomyClientResolver, type EnforceVerdict,
+  CHOKEPOINT_CLASSES, blockedCode, campaignStopReason, contentHashOf, enforceCampaignAction, isBlockedCode, noticeAfterEffect, runCampaignStopReason, setAutonomyCampaignStatusResolver, setAutonomyClientResolver, setAutonomyToggleResolver,
+  type AutonomyCampaignStatusResolver, type AutonomyClientResolver, type CampaignStopReason, type EnforceVerdict,
 } from './enforce.js';
 export { factsCovered, findCoveringGrant } from './grants.js';
 export { APPROVAL_WAIT_KEY_PREFIX, recordApprovalWaiter, reconcileApprovalWaits, resumeRunsAwaitingApproval, setApprovalResumeDeps } from './waiters.js';

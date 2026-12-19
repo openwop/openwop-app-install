@@ -84,8 +84,10 @@ function classifyProviderStatus(provider: string, status: number): ClassifiedErr
     return {
       category: 'rate_limit',
       action: 'wait',
-      retryAfterMs: 2000,
-      userMessage: `${provider} is rate-limiting requests. Try again in a few seconds.`,
+      // No `retryAfterMs`: the provider's wait is not carried this far, and short
+      // waits were already retried in `providers/dispatch.ts` (ADR 1238 D7), so a
+      // 429 that gets here can mean minutes or hours. Never invent a number.
+      userMessage: `${provider} is rate-limiting requests. Wait a while before trying again.`,
     };
   }
   if (status === 401 || status === 403) {
@@ -269,8 +271,8 @@ function classifyAiProviderError(err: AiProviderError): ClassifiedError {
       return {
         category: 'rate_limit',
         action: 'wait',
-        retryAfterMs: 2000,
-        userMessage: 'The upstream provider is rate-limiting. Try again in a few seconds.',
+        // No `retryAfterMs`, for the reason in `classifyProviderStatus`.
+        userMessage: 'The upstream provider is rate-limiting. Wait a while before trying again.',
       };
     case 'provider_unavailable':
       return {
@@ -372,6 +374,16 @@ const STATED_REFUSAL_MAX = 200;
  * The caller scrubs secrets from `message` first.
  */
 export function classifyTerminalFailure(error: { code: string; message: string }): ClassifiedError {
+  // An approval gate a person rejected, or one that timed out and auto-rejected
+  // (both `approval_rejected`, executor / interrupts / approvalGateTimeout). It is a
+  // decision, not a fault, so "Check the server logs" sent owners hunting for a
+  // bug that did not exist (casavoga-d8, run bb1435ce). The sentence is the
+  // host's: the gate's message and any reject note are never echoed here.
+  if (error.code === 'approval_rejected') {
+    return /timed out/i.test(error.message)
+      ? { category: 'timeout', action: 'abort', userMessage: 'Nobody decided this approval in time, so it was rejected and the run stopped.' }
+      : { category: 'unknown', action: 'abort', userMessage: 'An approver rejected this step, so the run stopped.' };
+  }
   const stated = error.message.replace(/\s+/g, ' ').trim();
   if ((STATED_REFUSAL_CODES.has(error.code) || PACK_STATED_REFUSAL_CODES.has(error.code)) && stated) {
     return {

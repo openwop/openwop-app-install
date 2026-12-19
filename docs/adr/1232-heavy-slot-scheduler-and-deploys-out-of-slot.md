@@ -118,6 +118,69 @@ When the slot frees, the next waiter is chosen by:
    longer jump a waiting train;
 4. FIFO.
 
+> **CORRECTED 2026-12-09 (ADR 1237, user decision): a `prove` class now sits
+> between `pre-pr` and `agent`** — `train` > `pre-pr` > `prove` > `agent` >
+> `health`. It is the Tracegate daemon's speculative prover (ADR 1237 P4), which
+> queues its proofs through `heavy.sh --class prove` (owners named `*:prove` map
+> to it). It ranks ahead of agent jobs so a READY head is proven before ad-hoc
+> agent work, and below `pre-pr` so it never delays a PR's own checks. While it
+> holds the slot the daemon gives the slot back after its current batch when a
+> `train` or `pre-pr` waiter queues (`yield_mid_run` / `higher_class_waiting` in
+> `scripts/tracegate-daemon.sh`), and a live gate still skips the tick. No class
+> pre-empts a running holder; the prover's yield is voluntary.
+
+> **CORRECTED 2026-12-07 — "among those, class then first-come-first-served"
+> starved exactly the waiters aging exists for.** Aging only worked while the
+> trains were young. Once trains also waited past 60 min, every waiter was aged,
+> class order applied again among them, and trains always won. MEASURED on
+> MacBook-Pro-48: a myndhyve `ci:quick` (pre-pr) waited from 13:14Z to past
+> 16:26Z; two agent jobs of a few minutes each (a backend `npm ci` and a
+> `ci:quick`) hit the 2 h agent max wait and gave up with exit 75 (`gave-up` in
+> `history.tsv`); meanwhile 45–120-minute trains were granted one after another.
+>
+> **Decision:** among aged waiters, the longest-waiting goes first (FIFO by
+> enqueue time); class only breaks a tie at the same second. Class, then
+> `--light`, then FIFO still order the waiters below the bound, so a young train
+> still beats a young agent. A short job does **not** get to beat an equally
+> aged train: heavy.sh cannot know a job is short (`--light` is self-declared,
+> and on 2026-12-03 light jobs that jumped the queue starved trains), and pure
+> FIFO among the aged bounds every aged waiter's wait by the holds of the older
+> aged waiters ahead of it, which is the guarantee aging exists to give.
+>
+> **The max wait is held for an aged `pre-pr` or `agent` waiter** while it waits
+> only for this slot's holder or an older aged waiter: that work is bounded by
+> its own max hold, and giving up there throws away the turn aging earned. A
+> waiter still gives up at its bound before it ages, and while it waits on
+> memory pressure or another repo's slot, or while an older copy is queued
+> (there the aged are still ranked by class, so its bound is what stops it).
+> `train` and `health` keep their 4 h bound unchanged.
+>
+> > **CORRECTED 2026-12-07 (review lane, same PR) — "that work is bounded by its
+> > own max hold" is false, so the hold has a ceiling.** A ticket ahead is pruned
+> > only when its pid is gone. A waiter stopped with SIGSTOP or Ctrl-Z, or a
+> > SIGKILLed one whose pid was reused, keeps a live pid and never takes the slot,
+> > so under aged FIFO it is next forever. A lease-less holder (an older copy,
+> > judged by pid alone) or a `--max-hold 0` holder never expires. Reproduced: a
+> > free slot, an older live `class=agent` ticket, `MAX_WAIT_AGENT=3` → `main`
+> > gives up at 3 s, the first head of this PR waited indefinitely. **Decision:**
+> > the held wait ends at `OPENWOP_HEAVY_AGED_WAIT_X` (default 3) times the class
+> > max wait (6 h for an agent, 12 h for pre-pr), then the waiter gives up as
+> > before (exit 75), saying it reached the ceiling. The alternative, holding on
+> > `turn` only while the ticket ahead shows progress (each waiter refreshing its
+> > ticket mtime every poll), was rejected: old copies do not refresh their
+> > tickets, so every old waiter would read as stuck during the rollout, and it
+> > does not cover the lease-less holder. A ceiling needs nothing from any other
+> > copy. Witnessed by arms 19f (stuck live ticket) and 19g (lease-less holder),
+> > both red with the ceiling removed.
+>
+> **Mixed versions:** a ticket from a copy that knows this rule carries
+> ` aged=fifo`. While any `class=` ticket lacks it, every copy ranks the aged by
+> class as before, for the same reason as the D2 deferral below: an old copy
+> holding an aged train and a new copy holding an older aged agent would each
+> wait for the other with the slot free. Every repo that vendors heavy.sh must
+> re-copy it (D6). Witnessed by `test-heavy.sh` arms 19b (red on the old
+> selection), 19c, 19d and 19e.
+
 The class comes from `--class` / `OPENWOP_HEAVY_CLASS`, or from a **fixed table
 of owner names** so every existing caller keeps working unedited:
 `drain:*`, `night:*`, `heartbeat:*`, `rm:*`, `smash-gate:*`, `*:train*` → train;
@@ -146,6 +209,7 @@ Witnessed by `test-heavy.sh` arm 18b (red without the deferral).
 |--------|---------:|---------:|
 | train  |  4 h | 12 h (a bisecting train runs several gates under one hold) |
 | pre-pr |  4 h |  3 h |
+| prove  |  1 h |  2 h (ADR 1237: the daemon's speculative prover; added 2026-12-09, see the D2 correction) |
 | agent  |  2 h |  2 h (a full backend vitest outside a gate, `vitest:full-backend`, is agent class) |
 | health |  4 h | 1.5 h |
 

@@ -1,0 +1,11 @@
+--- a/frontend/react/src/settings/DataHealthPage.tsx
++++ b/frontend/react/src/settings/DataHealthPage.tsx
+@@ -650,7 +650,7 @@
+ 
+   let body: JSX.Element;
+   if (shape === undefined) {
+-    body = loading ? <SkeletonRows rows={3} columns={['40%', '20%', '20%', '20%']} /> : <p className="u-text-sm">{t('dhStoreNotMeasured')}</p>;
++    body = loading ? <SkeletonRows rows={3} columns={['40%', '20%', '20%', '20%']} /> : <p className="u-text-sm">{formatNumber(0)}</p>;
+   } else if (shape.status === 'unsupported') {
+     body = <p className="u-text-sm">{t('dhStoreUnsupported')}</p>;
+   } else if (shape.status === 'failed') {

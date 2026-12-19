@@ -118,6 +118,11 @@ doctrine — a journey re-evaluates against current state).
   eligibility/enrollment before each send (ADR 0222 nodes already fail-closed on
   `enrolled:false`); cancelling live runs is out of scope here and belongs to the
   ADR 0267 runtime work if wanted.
+
+  > **Correction 2026-12-18 (ADR 1254).** The run of a displaced journey is to be stopped by the shared
+  > `stopJourneyRun` primitive in ADR 1254 P3. Note that the sentence "a well-behaved journey re-checks
+  > eligibility/enrollment before each send" is only half true: eligibility is re-checked, enrollment is
+  > not, so a displaced run keeps sending until P3.
 - **Ledger retains superseded challengers only as the slot's prior state**, not as
   a history log. That matches the "state IS the ledger" model; an audit trail of
   every arbitration decision is a separate (deferred) concern.
@@ -142,4 +147,5 @@ doctrine — a journey re-evaluates against current state).
 - [x] Deterministic tie-break (priority, then smaller journeyId).
 - [x] Backward-compatible: no `exclusivityGroup` ⇒ ADR 0222 verbatim.
 - [ ] Cancel a displaced journey's live run (deferred to ADR 0267 runtime).
+  (ADR 1254 P3 — `stopJourneyRun`; still open.)
 - [ ] Arbitration-decision audit log (deferred).

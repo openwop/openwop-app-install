@@ -21,11 +21,13 @@ import type { Express, Request, Response } from 'express';
 import type { Storage } from '../storage/storage.js';
 import type { HostAdapterSuite } from '../host/index.js';
 import type { Principal } from '../types.js';
-import { dispatch } from '../host/mcpServerRouter.js';
+import { dispatch, dispatchAnonymous } from '../host/mcpServerRouter.js';
 import { dispatchCurrent } from '../host/mcpCurrentCodec.js';
 import { MCP_ERR_UNSUPPORTED_VERSION, MCP_PROTOCOL_VERSION_HEADER, MCP_SUPPORTED_VERSIONS, selectMcpCodec } from '../host/mcpProfile.js';
 import { parseRequest, rpcError, RPC_INTERNAL_ERROR } from '../host/mcpJsonRpc.js';
-import { enforceMcpPrincipalRateLimit } from '../middleware/rateLimit.js';
+import { enforceMcpAnonIpRateLimit, enforceMcpPrincipalRateLimit } from '../middleware/rateLimit.js';
+import { anonymousMcpDocsEnabled, anonymousMcpTools } from '../host/mcpAnonymousTools.js';
+import { clientIp } from '../host/clientIp.js';
 import { sendError, sendErrorBody } from '../middleware/errorEnvelope.js';
 import { vendorPath } from '../middleware/protocolVersion.js';
 import { anonymousActorAdvertised } from '../host/anonymousActor.js';
@@ -97,6 +99,20 @@ async function handleMcpRequest(req: Request, res: Response, deps: Deps): Promis
     // version-refused peer have very different profiles.
     const startedAtMs = Date.now();
     const principal = principalFromReq(req);
+    // ADR 0557 (REVISED 2026-12-19) — the ONE exception to the two anonymous
+    // refusals below: when the operator has switched the public-docs lane on and
+    // it is open, an anonymous caller gets `docs_search` / `docs_get` over the
+    // public site's published docs, and nothing else. The predicate is EXACTLY
+    // "this request would be refused as anonymous below", so an authenticated
+    // caller, the test seam, and an advertised-anonymousActor host all keep
+    // today's path byte-for-byte. When the lane is closed this returns false and
+    // the refusals run unchanged.
+    const refusedAsAnonymous = !principal || (
+      req.anonymousPrincipal === true
+      && !anonymousActorAdvertised()
+      && process.env.OPENWOP_TEST_SEAM_ENABLED !== 'true'
+    );
+    if (refusedAsAnonymous && (await serveAnonymousDocsLane(req, res))) return;
     if (!principal) {
       // ADR 0553 P0 — fail CLOSED. No principal, no MCP. Returned before the
       // body is even parsed, so an unauthenticated caller learns nothing about
@@ -205,6 +221,42 @@ async function handleMcpRequest(req: Request, res: Response, deps: Deps): Promis
     const response = await dispatch(parsed, semanticDeps);
     res.status(200).json(response);
   }
+}
+
+/**
+ * ADR 0557 (REVISED 2026-12-19) — serve an anonymous caller on the public-docs
+ * lane, or return `false` (nothing sent) so the caller takes the existing
+ * anonymous refusal.
+ *
+ * Order matters, and each step is a guard:
+ *  1. The operator switch (`OPENWOP_MCP_ANON_DOCS_ENABLED`, default OFF).
+ *  2. The LEGACY profile only. RFC 0153 §E: an anonymous principal on the
+ *     current (2026-07-28) profile must be refused unless the host advertises
+ *     RFC 0132 `anonymousActor`, and this lane does not advertise it. So a
+ *     current-profile anonymous request keeps its 401, and the conformance leg
+ *     `mcp-current-auth-boundary` stays true with the lane on.
+ *  3. The per-IP anonymous budget, BEFORE any storage read, so a prober pays the
+ *     limiter, not the database. Over budget ⇒ the canonical 429 + `Retry-After`.
+ *  4. The lane is open: at least one allowlisted tool's public resource is
+ *     (`docs` toggle on for the public site org's tenant). Closed ⇒ refusal.
+ *
+ * No audit-chain row, for the H53 reason documented below: this branch is
+ * reachable by anyone, and a durable chain append per anonymous request would
+ * hand an anonymous caller unbounded writes. The structured log records it.
+ */
+async function serveAnonymousDocsLane(req: Request, res: Response): Promise<boolean> {
+  if (!anonymousMcpDocsEnabled()) return false;
+  if (selectMcpCodec(req.headers[MCP_PROTOCOL_VERSION_HEADER]).kind !== 'legacy') return false;
+  if (enforceMcpAnonIpRateLimit(res, clientIp(req))) return true;
+  if ((await anonymousMcpTools()).length === 0) return false;
+  const parsed = parseRequest(req.body);
+  if ('error' in parsed) {
+    res.status(200).json(parsed);
+    return true;
+  }
+  log.info('mcp_anonymous_docs_request', { method: parsed.method });
+  res.status(200).json(await dispatchAnonymous(parsed));
+  return true;
 }
 
 /**

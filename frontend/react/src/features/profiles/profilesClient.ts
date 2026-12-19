@@ -77,6 +77,8 @@ export interface TeamProfile {
   equipment: string[];
   availability?: ProfileAvailability;
   interests: string[];
+  /** What the person wants to grow into (ADR 0356 P6). Absent on an older row. */
+  growthInterests?: string[];
   /** ADR 0025 — the user's assigned-workflow portfolio (workflow ids). Empty in a
    *  shared-workspace view: home-tenant workflow ids do not resolve there. */
   workflows: string[];
@@ -190,6 +192,7 @@ export interface ProfilePatch {
   contact?: ProfileContact | null;
   equipment?: string[];
   interests?: string[];
+  growthInterests?: string[];
   availability?: ProfileAvailability | null;
 }
 

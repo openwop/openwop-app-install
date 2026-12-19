@@ -3,15 +3,21 @@
  * bucketed pending/running/blocked/delegated/completed/failed. No new store, no
  * tasks table ([[no-parallel-architecture]]); a task is a view of an existing run.
  *
- * ALWAYS-ON (ADR 0820 §8.6 / core-audit M8 correction): the `task-deck` toggle this header
- * used to describe was removed when the feature graduated (ADR 0134 / 2026-06-24);
- * there is no per-tenant switch. Gating is RBAC and visibility only.
+ * Core-shrink W1c (ADR 1241 P5 Wave 1, ADR 1106 Q5): task-deck left core for the
+ * `agents` bundle. It has a toggle again (`task-deck`, default ON), because a bundle
+ * member must be a toggle id (ADR 0820 §1). The id came OFF `RETIRED_TOGGLE_IDS`
+ * (ADR 0820 §8.2): leaving it there would delete every stored override of the
+ * restored toggle at each boot. The stock distribution keeps it ON. Every lane that
+ * reaches it resolves that toggle (ADR 1106 D3.5): the route through
+ * `requireFeatureEnabled` (404 when off, the plan check when sellable) and the
+ * `openwop:tasks.deck` chat tool through `resolveFeatureAccess`. The frontend shows
+ * the chat-header button and the dashboard tile only while it is on and entitled.
  *
  * @see docs/adr/0133-run-task-deck.md
  */
 import type { BackendFeature } from '../types.js';
 import { registerTaskDeckAgentTools } from './agentTools.js';
-import { registerTaskDeckRoutes } from './routes.js';
+import { registerTaskDeckRoutes, TASK_DECK_LABEL } from './routes.js';
 
 export const taskDeckFeature: BackendFeature = {
   id: 'task-deck',
@@ -19,5 +25,18 @@ export const taskDeckFeature: BackendFeature = {
     registerTaskDeckRoutes(deps);
     registerTaskDeckAgentTools(deps.storage, deps.hostSuite.workflowCatalog); // XCH-HOLE-4 (Wave 4) — openwop:tasks.deck (ADR 0308 seam)
   },
-  // No toggleDefault → always-on (ADR 0010/0024 graduation; toggle removed, gates open).
+  // Core-shrink W1c (ADR 1241) — the toggle that lets the run deck be sold in the
+  // `agents` bundle and switched off live. Default ON (ADR 1106 Q4), so no workspace
+  // changes. The id is spelled literally (= TASK_DECK_TOGGLE) so gen-distribution's
+  // toggle catalog, which reads string literals only, sees it.
+  toggleDefault: {
+    id: 'task-deck',
+    label: TASK_DECK_LABEL,
+    description:
+      'A read-only board of your runs and the work they delegated, by state: pending, running, blocked, delegated, completed and failed. Turn OFF to hide the chat-header button and the dashboard tile and to refuse the run-deck route and chat tool; runs are not affected.',
+    category: 'Agents',
+    status: 'on',
+    bucketUnit: 'tenant',
+    salt: 'task-deck',
+  },
 };

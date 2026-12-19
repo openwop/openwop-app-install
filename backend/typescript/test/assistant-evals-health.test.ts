@@ -21,13 +21,9 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
-import {
-  __resetAssistantStore,
-  editPendingAction,
-  listCommitments,
-  upsertCommitmentBySource,
-} from '../src/features/assistant/assistantService.js';
-import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/features/assistant/actionApproval.js';
+import { __resetAssistantStore, listCommitments, upsertCommitmentBySource } from '../src/features/assistant/assistantService.js';
+import { editPendingAction } from '../src/host/actionQueue/store.js';
+import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/host/actionQueue/approval.js';
 import { buildAssistantHealth } from '../src/features/assistant/health.js';
 import { buildAssistantSurface } from '../src/features/assistant/surface.js';
 import {

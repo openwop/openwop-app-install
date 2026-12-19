@@ -143,7 +143,7 @@ export {
   listBookings,
   listBookingsForLink,
   claimBooking,
-  putBooking,
+  swapBooking,
   countBookingsCreatedOn,
 } from './entities/bookings.js';
 

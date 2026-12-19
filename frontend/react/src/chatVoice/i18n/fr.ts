@@ -1,0 +1,22 @@
+export const messages = {
+  voiceRtOnbGetKey: 'Obtenir une clé',
+  voiceRtOnbTitle: "Parlez à l’IA en temps réel",
+  voiceRtOnbBody: "La voix en temps réel est une conversation parlée naturelle — vous parlez, l’assistant répond, et vous pouvez l’interrompre. Elle utilise un fournisseur d’IA en temps réel avec votre propre clé API (BYOK) ; votre clé reste sur le serveur et n’est jamais partagée.",
+  voiceRtOnbProviders: "Choisissez un fournisseur",
+  voiceRtOnbOpenai: "OpenAI Realtime — voix à faible latence via WebRTC.",
+  voiceRtOnbGemini: "Gemini Live — la voix en direct de Google via WebSocket.",
+  voiceRtOnbHow: "Pour l’activer",
+  voiceRtOnbStep1: "Ajoutez la clé API de votre fournisseur sur la page Clés.",
+  voiceRtOnbStep2: "Choisissez le fournisseur et la clé sous « Voix en temps réel ».",
+  voiceRtOnbSetup: "Configurer",
+  voiceRtOnbLater: "Utiliser la voix enregistrée pour l’instant",
+
+  voiceContextCollapsed: 'La voix a démarré sans le contexte de votre assistant — les réponses peuvent être génériques.',
+  voiceApprovalTitle: 'Approuver cette action\u202f?',
+  voicePickerTitle: 'À qui voulez-vous parler ?',
+  voicePickerLede: 'Une conversation vocale fonctionne mieux avec l’un de vos agents — il apporte son rôle, ses mémoires, ses workflows et ses outils. Vous pouvez aussi utiliser l’assistant général de l’espace de travail.',
+  voicePickerNoneTitle: 'Aucun agent pour le moment',
+  voicePickerNoneBody: 'Créez un agent pour donner aux conversations vocales un rôle, des mémoires et des outils — ou continuez avec l’assistant de l’espace de travail.',
+  voicePickerGeneric: 'Utiliser l’assistant de l’espace de travail',
+  voicePickerBoardsLabel: 'Conseils de conseillers',
+} as const;

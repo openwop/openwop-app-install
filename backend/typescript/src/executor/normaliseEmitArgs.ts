@@ -22,6 +22,21 @@ import { OpenwopError } from '../types.js';
  * log stops being readable. The refusal is a TYPED error so it surfaces as a
  * node failure rather than a silent gap.
  */
+/**
+ * ADR 1235 D1 (RCOST-1) — event types only the host writes. `provider.usage` is
+ * spend: the run's cost stamp folds it, and the host emits it only behind the
+ * replay gate. A node (a registry pack is third-party code) emitting it would
+ * charge spend the host never made, including inside a replay fork. Refused, so
+ * ADR 1226's residual is closed rather than recorded.
+ */
+export const HOST_RESERVED_EMIT_TYPES: ReadonlySet<string> = new Set(['provider.usage']);
+
+function refuseHostReserved(type: string): void {
+  if (HOST_RESERVED_EMIT_TYPES.has(type)) {
+    throw new OpenwopError('validation_error', `ctx.emit: "${type}" is written by the host only (ADR 1235 D1); a node cannot emit it.`, 400, { type });
+  }
+}
+
 export function normaliseEmitArgs(
   type: unknown,
   payload: unknown,
@@ -30,12 +45,14 @@ export function normaliseEmitArgs(
     if (type.length === 0) {
       throw new OpenwopError('validation_error', 'ctx.emit: the event type must be a non-empty string.', 400);
     }
+    refuseHostReserved(type);
     return { type, payload };
   }
   if (type !== null && typeof type === 'object') {
     const o = type as Record<string, unknown>;
     const named = typeof o.type === 'string' ? o.type : typeof o.kind === 'string' ? o.kind : undefined;
     if (named !== undefined && named.length > 0) {
+      refuseHostReserved(named);
       // The object form carries its own payload; a second positional argument
       // alongside it is a caller confusion, so the object's own wins and the
       // stray is dropped rather than silently merged.

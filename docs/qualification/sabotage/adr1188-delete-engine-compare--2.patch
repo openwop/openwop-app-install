@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/campaignLifecycle.ts
++++ b/backend/typescript/src/host/campaignLifecycle.ts
+@@ -41,7 +41,7 @@
+   }
+   // ADR 1188 compare mode. Grade fix DEL-6: a re-run of the cleanup for a
+   // campaign that was already retired (`removed: false`) deleted nothing now.
+-  if (opts.removed !== false) afterEntityDeleted('campaign-orchestration:campaign', e.tenantId, e.campaignId);
++  if (opts.removed === 'never') afterEntityDeleted('campaign-orchestration:campaign', e.tenantId, e.campaignId);
+   return ran;
+ }
+ 

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { GROUP_LABEL_KEYS, type NavGroup, type NavItem } from '../chrome/features.js';
+import type { NavGroup, NavItem } from '../chrome/features.js';
 import { useFeatureBadge, useFeatureLocked } from '../featureToggles/FeatureAccessContext.js';
 import { useLockedNav } from '../featureToggles/lockedTargets.js';
 import { PageHeader } from '../ui/PageHeader.js';
@@ -13,7 +13,7 @@ import { setNavSource } from '../chrome/navSource.js';
 import { useReviewList, useReviewStatusStore } from '../chat/reviews/reviewStatusStore.js';
 import { getHealthSummary, OperationsRequestError } from '../client/operationsClient.js';
 import { ActivityIcon, AlertIcon, CheckIcon, ClockIcon, InboxIcon, LockIcon, SearchIcon } from '../ui/icons/index.js';
-import { navHint, navLabel } from '../chrome/navText.js';
+import { navGroupTitle, navHint, navLabel } from '../chrome/navText.js';
 
 
 type HealthState = 'idle' | 'loading' | 'ready' | 'degraded' | 'restricted' | 'unavailable';
@@ -57,9 +57,7 @@ export function AdminOverviewPage(): JSX.Element {
     return () => { active = false; };
   }, [operationsPath]);
 
-  const translatedGroup = (group: NavGroup): string => group.custom
-    ? group.label
-    : tn(GROUP_LABEL_KEYS[group.id] ?? '', { defaultValue: group.label });
+  const translatedGroup = (group: NavGroup): string => navGroupTitle(group, tn);
   const translatedLabel = (item: NavItem): string => navLabel(item, tn);
   const translatedHint = (item: NavItem): string => navHint(item, tn);
 

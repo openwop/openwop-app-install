@@ -15,11 +15,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { StateCard } from '../ui/index.js';
 import { HistoryIcon, RotateCcwIcon, XIcon } from '../ui/icons/index.js';
-import { formatDate } from '../i18n/format.js';
+import { formatDate, formatNumber } from '../i18n/format.js';
 import { drawerEscapeHandler } from './builderShellHelpers.js';
 import { listWorkflowRevisions, rollbackWorkflow, type WorkflowRevisionRow, type RollbackOutcome } from '../workflows/workflowsClient.js';
 
-export function HistoryDrawer({ workflowId, open, onClose, onRestored }: {
+export function HistoryDrawer({ workflowId, open, onClose, onRestored, inFlight }: {
   workflowId: string;
   open: boolean;
   onClose(): void;
@@ -27,6 +27,9 @@ export function HistoryDrawer({ workflowId, open, onClose, onRestored }: {
   /** ADR 0789 — the rollback's outcome: on a shared (seeded) workflow it names the
    *  fork the restore landed on, which the shell adopts before reloading. */
   onRestored(outcome: RollbackOutcome): void;
+  /** ADR 1254 P1 — contacts in flight per revision (from the population read),
+   *  shown on each row; absent when the read has not happened. */
+  inFlight?: Readonly<Record<string, number>>;
 }): JSX.Element | null {
   const { t } = useTranslation('builder');
   const rootRef = useRef<HTMLElement | null>(null);
@@ -105,6 +108,9 @@ export function HistoryDrawer({ workflowId, open, onClose, onRestored }: {
                   <code className="builder-history-drawer__hash" title={r.revisionHash}>{r.revisionHash.slice(0, 8)}</code>
                   {r.isHead ? <span className="chip chip--accent u-fs-10">{t('historyCurrent')}</span> : null}
                   {r.published ? <span className="chip chip--muted u-fs-10">{t('historyPublished')}</span> : null}
+                  {/* ADR 1254 P1 — the version number, and who is still on it. */}
+                  {typeof r.version === 'number' ? <span className="chip chip--muted u-fs-10">{t('historyVersion', { version: r.version })}</span> : null}
+                  {inFlight?.[r.revisionHash] ? <span className="muted u-fs-11">{t('historyInFlight', { count: inFlight[r.revisionHash], n: formatNumber(inFlight[r.revisionHash]!) })}</span> : null}
                   <span className="muted u-fs-11">{formatDate(r.createdAt)}</span>
                 </div>
                 <div className="u-flex u-items-center u-gap-2 u-wrap u-fs-12">

@@ -33,7 +33,7 @@ if node --test --test-concurrency=1 "$SRC/scripts/test-deploy-smoke.mjs"; then o
 
 # ── fixture root: the REAL libs, a fake verify-deploy.sh ─────────────────────
 FX="$TMP/root"; mkdir -p "$FX/scripts/lib" "$FX/frontend/react"
-for f in deploy-rollback.sh deploy-smoke.mjs deploy-timing.mjs entry-module.mjs cloud-monitoring.mjs deploy-ledger.mjs release-bus.mjs; do cp "$SRC/scripts/lib/$f" "$FX/scripts/lib/$f"; done
+for f in deploy-rollback.sh deploy-smoke.mjs deploy-timing.mjs entry-module.mjs cloud-monitoring.mjs deploy-ledger.mjs release-bus.mjs gcloud-storage.mjs; do cp "$SRC/scripts/lib/$f" "$FX/scripts/lib/$f"; done
 # The ADR 1169 F5 canary judge + notifier: deploy_canary_gate and rollback_run call it.
 cp "$SRC/scripts/deploy-canary.mjs" "$FX/scripts/deploy-canary.mjs"
 export OPENWOP_DEPLOY_LEDGER="$TMP/ledger.jsonl"

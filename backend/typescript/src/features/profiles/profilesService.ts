@@ -15,6 +15,7 @@
  */
 
 import { DurableCollection, registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
+import { declarePurgeHook } from '../../host/dataCatalog.js';
 import { onWorkflowForked } from '../../host/workflowsRegistry.js';
 import { casRepoint, repointList } from '../../host/forkRepoint.js';
 import { OpenwopError } from '../../types.js';
@@ -942,6 +943,7 @@ registerSubjectExporter(exportProfileSubject, { mirrors: ['profileEraser'] });
 // (the only record of which workspaces hold a row) still exist. The directory read
 // also re-checks the profile, so a stranded row is hidden either way; this removes
 // the person's id from the workspace's index instead of leaving it there.
+declarePurgeHook({ id: 'profiles:ws-share', owner: 'profiles', covers: ['profiles:ws-share'], description: "The workspace-share rows of the tenant's profiles" });
 registerTenantPurgeHook('profiles:ws-share', async (tenantId) => {
   let n = 0;
   for (const p of await store.listForTenantIndexed(tenantId)) {

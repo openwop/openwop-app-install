@@ -1,12 +1,13 @@
 /**
- * Walkthrough identifier constants — a LEAF module (no imports), so both the
- * feature (`feature.ts`, which registers routes/nodes/surface) and the host demo
- * seeder (`host/demoWalkthroughsSeed.ts`, which owns the seeded sample
- * definitions since ADR 0435) can share them without a host↔feature import
- * cycle.
+ * Walkthrough identifier constants, shared by the feature (`feature.ts`, which
+ * registers routes/nodes/surface) and its demo seeder (`demoSeed.ts`, which owns the
+ * seeded sample definitions since ADR 0435). Its only import is the host leaf
+ * `host/retiredChainAliases.ts`, which owns the Campaign Studio ids and the
+ * retired-chain map since core-shrink Wave 4 (U14): host modules read that map, so
+ * it cannot live in this package.
  *
  * The node type ids are re-declared here rather than imported from
- * `walkthroughNodes.ts` for the same reason — that module pulls the node
+ * `walkthroughNodes.ts` because that module pulls the node
  * registration machinery, which the seeder has no business importing. The
  * `walkthroughNodeIds.test.ts` pins the two copies together so they cannot
  * drift.
@@ -16,21 +17,9 @@
 export const WALKTHROUGH_STEP_TYPE_ID = 'ui.walkthrough.step';
 export const WALKTHROUGH_CHECKPOINT_TYPE_ID = 'ui.walkthrough.checkpoint';
 
-/** The Campaign Studio reference walkthrough (ADR 0368 P4; seeded since 0429). */
-export const CAMPAIGN_STUDIO_WALKTHROUGH_ID = 'walkthrough.campaign-studio.first-brief';
-
-/** ADR 0376 Phase 2 — the pre-rename id. Kept REGISTERED as a builtin alias
- *  (same definition) so runs + progress rows created before the rename still
- *  resolve on replay / `:fork`. Excluded from every user-facing listing so it
- *  never double-shows next to the seeded walkthrough. */
-export const LEGACY_CAMPAIGN_STUDIO_ID = 'tour.campaign-studio.first-brief';
-
-/** CC-CHAIN-4 — retired chain ids → their replacement. The chain-pack catalog
- *  (`GET /workflow-chains`) omits these and `from-chain` refuses to mint them;
- *  they stay registered so old runs still replay/fork. */
-export const RETIRED_CHAIN_ALIASES: ReadonlyMap<string, string> = new Map([
-  [LEGACY_CAMPAIGN_STUDIO_ID, CAMPAIGN_STUDIO_WALKTHROUGH_ID],
-]);
+/** The Campaign Studio ids and the retired-chain map live in host (core-shrink
+ *  Wave 4, U14); re-exported so feature code and tests keep one import. */
+export { CAMPAIGN_STUDIO_WALKTHROUGH_ID, LEGACY_CAMPAIGN_STUDIO_ID, RETIRED_CHAIN_ALIASES } from '../../host/retiredChainAliases.js';
 
 /** The chat first-message walkthrough (ADR 0378 P4; seeded since 0429). */
 export const CHAT_WALKTHROUGH_ID = 'walkthrough.chat.first-message';

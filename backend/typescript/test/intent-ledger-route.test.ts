@@ -24,7 +24,7 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { addParticipant, userRef } from '../src/host/conversationStore.js';
-import type { IntentLedger } from '../src/features/intent-ledger/types.js';
+import type { IntentLedger } from '../src/host/intentLedger/types.js';
 import { detailOf } from './helpers/errorEnvelope.js';
 
 let BASE: string; let server: http.Server;

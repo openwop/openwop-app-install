@@ -13,6 +13,7 @@
 import { useTranslation } from 'react-i18next';
 import type { ReactNode } from 'react';
 import { DataTable, IconButton, type DataColumn } from '../ui/index.js';
+import { Button } from '../ui/Button.js';
 import { TrashIcon } from '../ui/icons/index.js';
 
 export interface CredentialEntry {
@@ -24,7 +25,27 @@ export interface CredentialEntry {
   masked?: string;
 }
 
-export function CredentialCard({ entry: e, onDelete }: { entry: CredentialEntry; onDelete?: (ref: string) => void }): JSX.Element {
+/** Which ref the workspace's chat is bound to, and how to bind another (ADR 0517
+ *  correction, 2026-12-16). `onUseForChat` is absent for a member without write
+ *  access, so only the indicator renders. */
+export interface ChatKeyProps {
+  chatRef?: string | null;
+  onUseForChat?: (ref: string) => void;
+  chatBusy?: boolean;
+}
+
+function ChatKeyCell({ entry: e, chatRef, onUseForChat, chatBusy }: { entry: CredentialEntry } & ChatKeyProps): JSX.Element | null {
+  const { t } = useTranslation('byok');
+  if (chatRef === e.ref) return <span className="chip chip--success">{t('chatKeyInUse')}</span>;
+  if (!onUseForChat) return null;
+  return (
+    <Button size="sm" variant="secondary" aria-label={t('useForChatLabel', { ref: e.ref })} disabled={chatBusy} onClick={() => onUseForChat(e.ref)}>
+      {t('useForChat')}
+    </Button>
+  );
+}
+
+export function CredentialCard({ entry: e, onDelete, ...chat }: { entry: CredentialEntry; onDelete?: (ref: string) => void } & ChatKeyProps): JSX.Element {
   const { t } = useTranslation('byok');
   return (
     <div className="surface-card u-flex u-flex-col u-gap-2">
@@ -37,6 +58,7 @@ export function CredentialCard({ entry: e, onDelete }: { entry: CredentialEntry;
       ) : (
         <span className="muted u-fs-12">—</span>
       )}
+      <ChatKeyCell entry={e} {...chat} />
     </div>
   );
 }
@@ -45,18 +67,21 @@ export function CredentialCard({ entry: e, onDelete }: { entry: CredentialEntry;
  *  DataTable (List/Table) — the two views of the same rows, sharing the same
  *  ref/masked/delete shape so they never diverge. No `onDelete` (ADR 0779 D7 —
  *  the caller cannot manage keys here) renders no delete control at all. */
-export function CredentialList({ list, viewMode, caption, onDelete, empty }: {
+export function CredentialList({ list, viewMode, caption, onDelete, empty, chat }: {
   list: CredentialEntry[];
   viewMode: 'grid' | 'list';
   caption: string;
   onDelete?: (ref: string) => void;
   empty: ReactNode;
+  /** The chat-key indicator + "Use for chat" action; omitted where a key cannot
+   *  back the chat (the unscoped bucket). */
+  chat?: ChatKeyProps;
 }): JSX.Element {
   const { t } = useTranslation('byok');
   if (viewMode === 'grid') {
     return list.length === 0 ? <>{empty}</> : (
       <div className="card-grid">
-        {list.map((e) => <CredentialCard key={e.ref} entry={e} {...(onDelete ? { onDelete } : {})} />)}
+        {list.map((e) => <CredentialCard key={e.ref} entry={e} {...(onDelete ? { onDelete } : {})} {...(chat ?? {})} />)}
       </div>
     );
   }
@@ -66,6 +91,10 @@ export function CredentialList({ list, viewMode, caption, onDelete, empty }: {
       key: 'masked', header: t('maskedValueColumn'), cellClassName: 'muted',
       render: (e) => e.masked ? <span title={t('maskedRenderingTitle')}>{e.masked}</span> : <span className="muted">—</span>,
     },
+    ...(chat ? [{
+      key: 'chat', header: t('chatColumn'),
+      render: (e: CredentialEntry) => <ChatKeyCell entry={e} {...chat} />,
+    }] : []),
     ...(onDelete ? [{
       key: 'actions', header: '', align: 'right' as const, width: '64px',
       render: (e: CredentialEntry) => <IconButton label={t('deleteRefLabel', { ref: e.ref })} icon={<TrashIcon size={15} />} onClick={() => onDelete(e.ref)} />,

@@ -3,12 +3,13 @@
  * retrieval change helped: `features/evals` is the model arena and
  * `host/workflowEvalSets.ts` grades workflow runs. This measures RETRIEVAL on a checked-in,
  * labelled corpus (`test/fixtures/kb-eval/corpus.json` — 110 documents in the app's four
- * locales, 60 graded queries) through the REAL `kbService` path, so a number here is the
+ * locales, 200 graded queries since ADR 1225 P2) through the REAL `kbService` path, so a number here is the
  * number a user gets, not a re-implementation's.
  *
  * Relevance is labelled per DOCUMENT (chunk ids are a chunker artefact and change with
  * it), so each ranked chunk list is collapsed to documents by first occurrence before
- * scoring. Metrics: recall@5 (any-grade relevant docs found in the top 5 / all relevant),
+ * scoring. Metrics: recall@5 and recall@10 (any-grade relevant docs found in the top k /
+ * all relevant; @10 added by ADR 1225 D3, and the committed floor is set on it),
  * MRR (reciprocal rank of the first relevant doc), nDCG@10 with gain 2^grade − 1.
  *
  * Lanes:
@@ -25,15 +26,52 @@
  */
 import { readFileSync } from 'node:fs';
 import { formatFor, ingestInput, type EvalFormat } from './renderFormats.js';
-import { createCollection, ingestDocument, searchDetailed, setRetrievalConfig, tenantRetrieve, KB_MAINTENANCE_CALLER, type RetrievalMode } from '../../src/features/kb/kbService.js';
+import { createCollection, ingestDocument, listCollections, resolveRetrievalMode, searchDetailed, setRetrievalConfig, tenantRetrieve, KB_MAINTENANCE_CALLER, type RetrievalMode } from '../../src/features/kb/kbService.js';
 
 export interface EvalDoc { id: string; locale: string; format: 'md' | 'text'; title: string; text: string }
 export interface EvalQuery { id: string; locale: string; kind: 'exact-term' | 'keyword' | 'paraphrase'; query: string; relevant: Array<{ doc: string; grade: 1 | 2 }> }
 export interface EvalCorpus { version: number; documents: EvalDoc[]; queries: EvalQuery[] }
 
-export interface Metrics { n: number; recallAt5: number; mrr: number; ndcgAt10: number }
+export interface Metrics { n: number; recallAt5: number; recallAt10: number; mrr: number; ndcgAt10: number }
 export interface LaneReport { overall: Metrics; byLocale: Record<string, Metrics>; byKind: Record<string, Metrics> }
-export interface EvalReport { embedder: string; corpus: { documents: number; queries: number; formats: Record<string, number> }; single: Record<RetrievalMode, LaneReport>; multi: LaneReport }
+export interface EvalReport {
+  embedder: string;
+  corpus: { documents: number; queries: number; formats: Record<string, number> };
+  /** ADR 1225 D3 — the mode a collection that chose none resolves to, and what it scores
+   *  through `tenantRetrieve` (the path `ctx.knowledge` and the chat tool take). */
+  default: { mode: RetrievalMode; lane: LaneReport };
+  single: Record<RetrievalMode, LaneReport>;
+  multi: LaneReport;
+}
+
+/** ADR 1225 D3 — the committed `baseline.json`: the report the equality pin compares,
+ *  plus `floors`, the minimum a person may not lower without a note in ADR 1225. The pin
+ *  says "this changed"; the floor says "this is no longer good enough". */
+export interface EvalFloors { hybrid: { recallAt10: number } }
+export interface EvalBaseline extends EvalReport { floors: EvalFloors }
+
+/** Split a committed baseline into the pinned report and its floors. A baseline without
+ *  `floors` is refused: the floor is the assertion that must not silently disappear. */
+export function splitBaseline(raw: unknown): { pinned: EvalReport; floors: EvalFloors } {
+  const b = raw as Partial<EvalBaseline>;
+  const floor = b.floors?.hybrid?.recallAt10;
+  if (typeof floor !== 'number' || !(floor > 0 && floor <= 1)) throw new Error('baseline.json: floors.hybrid.recallAt10 must be a number in (0, 1]');
+  const { floors, ...pinned } = b as EvalBaseline;
+  return { pinned, floors };
+}
+
+/** The floor check, shared by the CLI and the vitest gate. The hybrid floor holds for the
+ *  explicit `hybrid` lane AND for the default lane: D2 makes hybrid the default, so a
+ *  default that stops being hybrid (or stops scoring like it) is below the floor too. */
+export function floorFailures(report: EvalReport, floors: EvalFloors): string[] {
+  const want = floors.hybrid.recallAt10;
+  const out: string[] = [];
+  const hybrid = report.single.hybrid.overall.recallAt10;
+  if (!(hybrid >= want)) out.push(`single/hybrid recall@10 ${hybrid} < floor ${want}`);
+  const dflt = report.default.lane.overall.recallAt10;
+  if (!(dflt >= want)) out.push(`default (${report.default.mode}) recall@10 ${dflt} < floor ${want}`);
+  return out;
+}
 
 export const MODES: readonly RetrievalMode[] = ['dense', 'hybrid', 'hybrid+rerank'];
 /** The multi-collection lane's per-locale modes: deliberately MIXED, so a scale-unfair
@@ -53,25 +91,27 @@ export function docRanking(fixtureIds: readonly string[]): string[] {
 }
 
 /** Score one ranked document list against one query's labels. Pure. */
-export function scoreQuery(ranked: readonly string[], relevant: EvalQuery['relevant']): { recallAt5: number; rr: number; ndcgAt10: number } {
+export function scoreQuery(ranked: readonly string[], relevant: EvalQuery['relevant']): { recallAt5: number; recallAt10: number; rr: number; ndcgAt10: number } {
   const grade = new Map(relevant.map((r) => [r.doc, r.grade]));
-  const top5 = ranked.slice(0, 5);
-  const recallAt5 = relevant.length === 0 ? 0 : top5.filter((d) => grade.has(d)).length / relevant.length;
+  const recallAt = (k: number) => (relevant.length === 0 ? 0 : ranked.slice(0, k).filter((d) => grade.has(d)).length / relevant.length);
+  const recallAt5 = recallAt(5);
+  // ADR 1225 D3 — recall@10, the number the floor is set on.
+  const recallAt10 = recallAt(10);
   const first = ranked.findIndex((d) => grade.has(d));
   const rr = first < 0 ? 0 : 1 / (first + 1);
   const dcg = (gains: number[]) => gains.reduce((s, g, i) => s + (2 ** g - 1) / Math.log2(i + 2), 0);
   const actual = dcg(ranked.slice(0, 10).map((d) => grade.get(d) ?? 0));
   const ideal = dcg([...relevant.map((r) => r.grade)].sort((a, b) => b - a).slice(0, 10));
-  return { recallAt5, rr, ndcgAt10: ideal > 0 ? actual / ideal : 0 };
+  return { recallAt5, recallAt10, rr, ndcgAt10: ideal > 0 ? actual / ideal : 0 };
 }
 
 const round = (n: number) => Math.round(n * 10_000) / 10_000;
 
 function aggregate(rows: Array<{ q: EvalQuery; s: ReturnType<typeof scoreQuery> }>): Metrics {
   const n = rows.length;
-  if (n === 0) return { n: 0, recallAt5: 0, mrr: 0, ndcgAt10: 0 };
+  if (n === 0) return { n: 0, recallAt5: 0, recallAt10: 0, mrr: 0, ndcgAt10: 0 };
   const sum = (f: (s: ReturnType<typeof scoreQuery>) => number) => rows.reduce((a, r) => a + f(r.s), 0) / n;
-  return { n, recallAt5: round(sum((s) => s.recallAt5)), mrr: round(sum((s) => s.rr)), ndcgAt10: round(sum((s) => s.ndcgAt10)) };
+  return { n, recallAt5: round(sum((s) => s.recallAt5)), recallAt10: round(sum((s) => s.recallAt10)), mrr: round(sum((s) => s.rr)), ndcgAt10: round(sum((s) => s.ndcgAt10)) };
 }
 
 function laneReport(rows: Array<{ q: EvalQuery; s: ReturnType<typeof scoreQuery> }>): LaneReport {
@@ -109,6 +149,18 @@ export async function runKbEval(corpus: EvalCorpus, opts: { tenantPrefix?: strin
     const doc = await ingestDocument(tenantA, orgId, actor, col.collectionId, await ingestInput(d, formatOf.get(d.id)!), { documentId: d.id, silent: true });
     fixtureIdOf.set(doc.documentId, d.id);
   }
+  // ── default lane (ADR 1225 D3) — BEFORE any mode is set on the collection, so it
+  // gets whatever a collection that never chose a mode gets. ──
+  if (opts.provider) await setRetrievalConfig(tenantA, orgId, col.collectionId, actor, embedderCfg);
+  const stored = (await listCollections(tenantA, orgId, KB_MAINTENANCE_CALLER)).find((c) => c.collectionId === col.collectionId);
+  if (!stored) throw new Error('kb-eval: the eval collection is not listed');
+  const defaultMode = resolveRetrievalMode(stored);
+  const defaultRows: Array<{ q: EvalQuery; s: ReturnType<typeof scoreQuery> }> = [];
+  for (const q of corpus.queries) {
+    const r = await tenantRetrieve(tenantA, { query: q.query, resultLimit: 50 }, KB_MAINTENANCE_CALLER);
+    defaultRows.push({ q, s: scoreQuery(docRanking((r?.chunks ?? []).map((c) => fixtureIdOf.get(c.assetId) ?? '')), q.relevant) });
+  }
+
   const single = {} as Record<RetrievalMode, LaneReport>;
   for (const mode of MODES) {
     await setRetrievalConfig(tenantA, orgId, col.collectionId, actor, { mode, ...embedderCfg });
@@ -146,6 +198,7 @@ export async function runKbEval(corpus: EvalCorpus, opts: { tenantPrefix?: strin
   return {
     embedder: embedderLabel,
     corpus: { documents: corpus.documents.length, queries: corpus.queries.length, formats: Object.fromEntries(['text', 'docx', 'pdf'].map((f) => [f, [...formatOf.values()].filter((x) => x === f).length])) },
+    default: { mode: defaultMode, lane: laneReport(defaultRows) },
     single,
     multi: laneReport(multiRows),
   };
@@ -153,8 +206,9 @@ export async function runKbEval(corpus: EvalCorpus, opts: { tenantPrefix?: strin
 
 /** A compact fixed-width table for the CLI. */
 export function formatReport(r: EvalReport): string {
-  const line = (label: string, m: Metrics) => `${label.padEnd(28)} n=${String(m.n).padStart(2)}  recall@5=${m.recallAt5.toFixed(3)}  MRR=${m.mrr.toFixed(3)}  nDCG@10=${m.ndcgAt10.toFixed(3)}`;
+  const line = (label: string, m: Metrics) => `${label.padEnd(28)} n=${String(m.n).padStart(3)}  recall@5=${m.recallAt5.toFixed(3)}  recall@10=${m.recallAt10.toFixed(3)}  MRR=${m.mrr.toFixed(3)}  nDCG@10=${m.ndcgAt10.toFixed(3)}`;
   const out = [`KB retrieval eval — embedder ${r.embedder}, ${r.corpus.documents} docs, ${r.corpus.queries} queries`];
+  out.push('', line(`default (resolves to ${r.default.mode})`, r.default.lane.overall));
   for (const mode of MODES) {
     const lane = r.single[mode];
     out.push('', line(`single / ${mode}`, lane.overall));

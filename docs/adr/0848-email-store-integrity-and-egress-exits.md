@@ -378,3 +378,49 @@ surface policy, an adapter field the integration pack does not see, and response
 turn: every one turned its named test RED, and every `-t` pattern was confirmed to match and
 pass on the unsabotaged tree (so no red came from "no tests found").
 
+> **CORRECTED 2026-12-15: D7 covered broadcasts only.** Journeys and every other chain send
+> marketing mail by default through `core.openwop.integration.email-send`, which passed no
+> unsubscribe link and no `List-Unsubscribe` header, so that mail went out with no way to leave
+> the list. The host now adds both in `makeEmailAdapter` (`host/marketingUnsubscribe.ts`), so no
+> chain author can forget them. It is the broadcast's own mint (`mintUnsubscribeLinks`), public
+> route and suppression store, reached through a minter the email feature registers at boot.
+>
+> - **One person per message.** A token belongs to one address, so a marketing message with
+>   several to/cc/bcc recipients is split into one message each (`host/marketingGroupSend.ts`).
+>   The recipients no longer see each other.
+> - **One person's opt-out is theirs alone.** People already delivered are passed over, then each
+>   remaining person is checked and sent to separately. A suppressed, erased or non-consenting
+>   person is skipped and listed in the adapter's result by position and reason (never by
+>   address); the others still get the message. If nobody is left and nobody was delivered, the
+>   send is refused with that person's code, as before. Suppression and consent are read again
+>   immediately before each person's egress, and an unreadable store refuses. The hourly meter
+>   counts only the people about to be sent to. (The first cut of this change refused the whole
+>   message, so one opt-out stranded a retry and ended a recurring send for everyone.)
+>   The email node's published output has no field for the skipped list, so a run shows the send
+>   as successful and the skips are in the log (`email_recipients_skipped`).
+> - **A stop stops.** The split loop ends when the run is aborted and on any failure that would
+>   repeat for everyone (no connection, a timeout, an unreadable store). People not reached hold
+>   no ledger row, so a retry reaches them and nobody twice.
+> - **Addresses are read strictly.** An entry that is not exactly one plain address, with an
+>   optional display name, refuses the message (`email_recipient_invalid`): a mail library could
+>   otherwise send to somebody who was never checked. The field can come from a webhook payload,
+>   so reading it takes time linear in its length and an entry over 400 characters is refused.
+> - **No second footer.** A broadcast brings its own link and is sent as written. A host
+>   opt-out link already in a chain's body is re-pointed at that recipient, and no footer is added.
+> - **No link, no send.** The base is the first `https` one of `OPENWOP_EMAIL_LINK_BASE_URL`,
+>   `OPENWOP_OAUTH_CALLBACK_BASE_URL` and `OPENWOP_PUBLIC_BASE_URL`. With none, the node fails
+>   `email_unsubscribe_base_missing` (not retried) and a campaign test send answers the campaign
+>   send's own 501; a failed mint is `email_unsubscribe_unavailable` (retryable). **This stops
+>   every chain that sends marketing mail on a server with no public https address.** The link is
+>   minted last, after the reservation and the connection, so a refused attempt stores no address.
+> - **What counts as transactional.** Mail that is transactional after the ADR 0895 D2 check is
+>   unchanged. A `transactional` mark on a run with no acting user, or one who may not manage the
+>   workspace, is treated as marketing, so that mail gets the link and needs the https address.
+> - **An address the CRM does not know** gets a token with no contact: following it suppresses
+>   the address. There is no consent record to revoke and no preferences page to offer.
+> - **Not covered:** approved one-off sends from a person's own Gmail or Outlook
+>   (`core.email.send`) do not pass through this adapter and carry no link. Broadcasts print no sender postal address, so this mail prints none either.
+>   A broadcast on a plain-`http` base still sends with its body link and no header, as before.
+>
+> Tests: `marketing-unsubscribe-every-send.test.ts`, and the chain path in
+> `workflow-chain-campaign-journeys-execution.test.ts`.

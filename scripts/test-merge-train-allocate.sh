@@ -5,13 +5,16 @@
 # (scripts/train-allocate-versions.sh): one pack, packs/p/, with a `version`
 # file, and a derived pins.txt that must name the same version. PRs change the
 # pack and leave its version alone. A fake `gh` merges for real into the
-# throwaway origin and reports a PR MERGED once its head is on main (as GitHub
-# does for a pushed merge). A fake `npm run ci` records the tree it gated and is
+# throwaway origin, as GitHub does: in the bare repository, where the repo's
+# in-tree .gitattributes (merge=union) are not applied, and reports a PR MERGED
+# once its head is on main (as GitHub does for a pushed merge). A fake `npm run ci` records the tree it gated and is
 # red when BREAK is in the tree or pins.txt disagrees with the pack.
 #
 # What must hold: both PRs land, each under its own version; main's tree is the
 # tree that was gated; a car the hook did not touch still lands through
-# `gh pr merge`; a moved main, a moved head or a failing hook lands nothing
+# `gh pr merge`; a car that merged cleanly only under the repo's merge=union is
+# landed by the train, by tree, not refused by GitHub after the gate; a moved
+# main, a moved head or a failing hook lands nothing
 # ungated; without the hook (or with OPENWOP_TRAIN_ALLOCATE=off) nothing changes.
 #
 # MT_UNDER_TEST=<path> runs the cases against another copy of merge-train.sh
@@ -38,6 +41,8 @@ G() { git -c user.email=t@t -c user.name=t "$@"; }
 #   pr8 and pr9 each add a pack file and rewrite digest.txt (they conflict on it)
 #   pr10 and pr11 each rewrite packs/p/base.txt differently (a real conflict)
 #   pr12 and pr13 conflict only in notes.lock (derived; nothing to allocate)
+#   pr14 and pr15 each append a line to union.txt (merge=union in .gitattributes:
+#      clean in the train's worktree, a conflict in GitHub's merge)
 setup() {
   cd "$TMP"
   rm -rf "$TMP/origin.git" "$TMP/repo" "$TMP/repo-train" "$TMP/repo-train.lock" "$TMP/bin" "$TMP/fake" "$TMP"/orig-pr*
@@ -88,10 +93,12 @@ HOOK
   echo 1.0.0 > packs/p/version
   echo 'p 1.0.0' > pins.txt
   echo base > packs/p/base.txt
+  echo 'union.txt merge=union' > .gitattributes
+  echo first > union.txt
   [ "${2:-0}" = 0 ] || cat packs/p/*.txt | shasum | cut -c1-12 > digest.txt
   G add -A && G commit -qm base && G push -q origin main
   local n
-  for n in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
+  for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     G checkout -q -b "pr$n" main
     case "$n" in
       1) echo a > packs/p/a.txt ;;
@@ -103,6 +110,7 @@ HOOK
       8|9) echo "$n" > "packs/p/d$n.txt"; cat packs/p/*.txt | shasum | cut -c1-12 > digest.txt ;;
       10|11) echo "$n" > packs/p/base.txt ;;
       12|13) echo "$n" > notes.lock; echo "$n" > "f$n.txt" ;;
+      14|15) echo "line $n" >> union.txt ;;
     esac
     G add -A && G commit -qm "pr$n" && G push -q origin "pr$n"
     G rev-parse HEAD > "$TMP/orig-pr$n"
@@ -134,6 +142,12 @@ git -C "$w" -c user.email=t@t -c user.name=t commit -qm 'peer advances PR head'
 git -C "$w" push -q origin "pr$n"
 touch "$FAKE_DIR/head-moved-$n"
 FAKE
+  # break-fetch: from now on the train's repo cannot fetch origin (GitHub unreachable).
+  cat > "$TMP/bin/break-fetch" <<'FAKE'
+#!/usr/bin/env bash
+git -C "$FAKE_DIR/../repo" remote set-url origin "$FAKE_DIR/no-such-origin.git"
+touch "$FAKE_DIR/fetch-broken"
+FAKE
   # fake gh: PR n is branch prN. MERGED once its head is on main, whoever put it there.
   cat > "$TMP/bin/gh" <<'FAKE'
 #!/usr/bin/env bash
@@ -162,13 +176,35 @@ case "$1 $2" in
   "pr merge")
     echo "$n" >> "$FAKE_DIR/merge-requests"
     [ "${FAKE_MOVE_HEAD_AT_MERGE:-0}" != "$n" ] || move-head "$n"
+    # A stale "has merge conflicts" verdict, held on the PR's original head
+    # (GitHub recomputes it on a push), for the first N requests: n:N.
+    if [ "${FAKE_REFUSE_MERGE%%:*}" = "$n" ] && [ "$(git --git-dir="$FAKE_ORIGIN" rev-parse "refs/heads/pr$n")" = "$(cat "$FAKE_DIR/../orig-pr$n")" ]; then
+      r=$(( $(cat "$FAKE_DIR/refusals-$n" 2>/dev/null || echo 0) + 1 )); echo "$r" > "$FAKE_DIR/refusals-$n"
+      if [ "$r" -le "${FAKE_REFUSE_MERGE#*:}" ]; then
+        # ...and, once, a peer lands a change on main that really conflicts with it.
+        if [ "${FAKE_PEER_CONFLICT:-0}" = "$n" ] && [ ! -f "$FAKE_DIR/peer-conflict" ]; then
+          w="$FAKE_DIR/peer-conflict-wt"; git clone -q "$FAKE_ORIGIN" "$w" 2>/dev/null
+          echo peer > "$w/f$n.txt"; git -C "$w" add "f$n.txt"
+          git -C "$w" -c user.email=t@t -c user.name=t commit -qm "peer adds its own f$n.txt"
+          git -C "$w" push -q origin main; touch "$FAKE_DIR/peer-conflict"
+        fi
+        # ...or, once, the train's next fetch of origin starts failing.
+        if [ "${FAKE_BREAK_FETCH_AT_REFUSAL:-0}" = "$n" ]; then break-fetch; fi
+        # ...or, once, a peer lands a change on main that does NOT conflict with it.
+        if [ "${FAKE_PEER_PUSH_AT_REFUSAL:-0}" = "$n" ] && [ ! -f "$FAKE_DIR/peer-at-refusal" ]; then
+          peer-push; touch "$FAKE_DIR/peer-at-refusal"
+        fi
+        echo 'GraphQL: Pull Request has merge conflicts (mergePullRequest)' >&2; exit 1
+      fi
+    fi
     expected=""; shift 3
     while [ "$#" -gt 0 ]; do case "$1" in --match-head-commit) expected="$2"; shift 2 ;; *) shift ;; esac; done
     [ -z "$expected" ] || [ "$(git --git-dir="$FAKE_ORIGIN" rev-parse "refs/heads/pr$n")" = "$expected" ] || { echo 'API refused: head changed' >&2; exit 1; }
-    w="$FAKE_DIR/mergewt"; rm -rf "$w"
-    git clone -q "$FAKE_ORIGIN" "$w" 2>/dev/null
-    git -C "$w" -c user.email=t@t -c user.name=t merge -q --no-ff --no-edit -m "Merge pr$n" "origin/pr$n" || { echo 'API refused: conflict' >&2; exit 1; }
-    git -C "$w" push -q origin main
+    # GitHub's merge: in the bare repository, so in-tree .gitattributes are not applied.
+    g() { ( cd "$FAKE_ORIGIN" && git --git-dir="$FAKE_ORIGIN" -c user.email=t@t -c user.name=t "$@" ); }
+    tree=$(g merge-tree --write-tree refs/heads/main "refs/heads/pr$n") || { echo 'API refused: conflict' >&2; exit 1; }
+    c=$(g commit-tree "$tree" -p refs/heads/main -p "refs/heads/pr$n" -m "Merge pr$n")
+    g update-ref refs/heads/main "$c"
     [ "${FAKE_PEER_PUSH_AFTER_MERGE:-0}" != "$n" ] || peer-push ;;
 esac
 FAKE
@@ -187,12 +223,22 @@ case "$*" in
 esac
 FAKE
   printf '#!/usr/bin/env bash\ncase "$*" in "-y npm@10.9.8 ci") shift 2; exec npm "$@" ;; *) echo "unexpected npx: $*" >&2; exit 2 ;; esac\n' > "$TMP/bin/npx"
+  # fake sleep: with FAKE_PEER_PUSH_AT_SLEEP=1, a peer lands on main during the
+  # FIRST sleep of the run (the train's retry wait), then it really sleeps.
+  cat > "$TMP/bin/sleep" <<'FAKE'
+#!/usr/bin/env bash
+if [ "${FAKE_PEER_PUSH_AT_SLEEP:-0}" = 1 ] && [ ! -f "$FAKE_DIR/peer-at-sleep" ]; then
+  touch "$FAKE_DIR/peer-at-sleep"; peer-push
+fi
+if [ "${FAKE_BREAK_FETCH_AT_SLEEP:-0}" = 1 ]; then break-fetch; fi
+exec /bin/sleep "$@"
+FAKE
   chmod +x "$TMP/bin/"*
 }
 
 run_train() {
   ( cd "$TMP/repo" && PATH="$TMP/bin:$PATH" FAKE_DIR="$TMP/fake" FAKE_ORIGIN="$TMP/origin.git" \
-      OPENWOP_TRAIN_DIR="$TMP/repo-train" bash scripts/merge-train.sh "$@" > "$TMP/out" 2>&1; echo $? )
+      OPENWOP_TRAIN_DIR="$TMP/repo-train" OPENWOP_TRAIN_MERGE_RETRY_S=0 bash scripts/merge-train.sh "$@" > "$TMP/out" 2>&1; echo $? )
 }
 main_ref() { git --git-dir="$TMP/origin.git" rev-parse refs/heads/main; }
 on_main() { git --git-dir="$TMP/origin.git" show "refs/heads/main:$1" 2>/dev/null; }
@@ -260,6 +306,87 @@ rc=$(run_train 12 13)
 [ "$rc" = 0 ] && merged 12 && merged 13 && ok "both land" || bad "exit $rc: $(tail -4 "$TMP/out")"
 ! updated 12 && updated 13 && ok "#13 (resolved) was landed through its updated branch; GitHub would refuse its own conflict" || bad "updates wrong for #12/#13"
 gated_is_main && ok "main's tree is the gated tree" || bad "main's tree is not the gated tree"
+
+echo "▶ merge-train landing: cars that merge cleanly only under merge=union land by tree"
+setup
+rc=$(run_train 14 15)
+[ "$rc" = 0 ] && ok "the train exits 0" || bad "exit $rc: $(tail -6 "$TMP/out")"
+grep -q '#15  merged cleanly only under the repo' "$TMP/out" && ok "...and says #15 lands by tree, since GitHub's merge would differ" || bad "no parity note: $(grep -E '#1[45]' "$TMP/out" | head -4)"
+[ "$(on_main union.txt | tr '\n' ' ')" = "first line 14 line 15 " ] && ok "main has both lines" || bad "union.txt on main: $(on_main union.txt | tr '\n' ' ')"
+[ "$(git --git-dir="$TMP/origin.git" rev-parse 'refs/heads/main^{tree}')" = "$(tail -1 "$TMP/fake/gated-trees")" ] && ok "main's tree is the gated tree" || bad "main's tree is not the gated tree"
+git --git-dir="$TMP/origin.git" log -1 --format=%s refs/heads/pr15 | grep -q '^Merge main into pr15' && ok "#15 landed through the gated commit pushed to its branch" || bad "pr15 head: $(git --git-dir="$TMP/origin.git" log -1 --format=%s refs/heads/pr15)"
+[ "$(git --git-dir="$TMP/origin.git" rev-parse refs/heads/pr14)" = "$(cat "$TMP/orig-pr14")" ] && ok "#14, which GitHub merges alike, landed as it stood" || bad "pr14 was rewritten"
+
+echo "▶ merge-train landing: GitHub refuses a clean car once (a stale mergeable verdict); the retry lands it"
+setup
+rc=$(FAKE_REFUSE_MERGE=3:1 run_train 3)
+[ "$rc" = 0 ] && ok "the train exits 0" || bad "exit $rc: $(tail -6 "$TMP/out")"
+grep -q 'GitHub refused the merge (GraphQL: Pull Request has merge conflicts' "$TMP/out" && ok "...and shows GitHub's refusal, with git's clean merge, before asking again" || bad "no retry note: $(grep -F '#3' "$TMP/out" | head -3)"
+has_on_main f3.txt && [ "$(git --git-dir="$TMP/origin.git" rev-parse refs/heads/pr3)" = "$(cat "$TMP/orig-pr3")" ] && ok "#3 landed as it stood" || bad "pr3 not landed as it stood"
+
+echo "▶ merge-train landing: T12e — a resolved car, then a clean car GitHub keeps refusing, both land by tree"
+setup
+rc=$(FAKE_REFUSE_MERGE=3:99 run_train 12 13 3)
+[ "$rc" = 0 ] && ok "the train exits 0" || bad "exit $rc: $(tail -6 "$TMP/out")"
+grep -q '#3  still refused after 3 retries though git merges it cleanly; landing it by its gated tree' "$TMP/out" && ok "...and says #3 lands by its gated tree after 3 retries" || bad "no fallback note: $(grep -F '#3' "$TMP/out" | head -4)"
+has_on_main f3.txt && has_on_main f12.txt && has_on_main f13.txt && ok "all three cars are on main" || bad "missing cars on main"
+[ "$(git --git-dir="$TMP/origin.git" rev-parse 'refs/heads/main^{tree}')" = "$(tail -1 "$TMP/fake/gated-trees")" ] && ok "main's tree is the gated tree" || bad "main's tree is not the gated tree"
+git --git-dir="$TMP/origin.git" log -1 --format=%s refs/heads/pr3 | grep -q '^Merge main into pr3' && ok "#3 landed through the gated commit pushed to its branch" || bad "pr3 head: $(git --git-dir="$TMP/origin.git" log -1 --format=%s refs/heads/pr3)"
+[ "$(cat "$TMP/fake/refusals-3")" = 4 ] && ok "GitHub was asked 4 times at the gated head (1 + 3 retries), then once at the update" || bad "refusals: $(cat "$TMP/fake/refusals-3" 2>/dev/null)"
+
+echo "▶ merge-train landing: a refusal with a real conflict on main stops the train, landing nothing by tree"
+setup
+rc=$(FAKE_REFUSE_MERGE=3:99 FAKE_PEER_CONFLICT=3 run_train 3)
+[ "$rc" != 0 ] && ok "the train stops (exit $rc)" || bad "exit 0"
+grep -q 'git also finds a conflict between main' "$TMP/out" && ok "...and says git finds the conflict too" || bad "no conflict note: $(tail -4 "$TMP/out")"
+[ "$(git --git-dir="$TMP/origin.git" rev-parse refs/heads/pr3)" = "$(cat "$TMP/orig-pr3")" ] && ok "#3's branch is untouched" || bad "pr3 was rewritten"
+
+echo "▶ merge-train landing: a refusal, then a peer lands a NON-conflicting change; no retry (GitHub would accept it), the car stays off main"
+setup
+rc=$(FAKE_REFUSE_MERGE=3:1 FAKE_PEER_PUSH_AT_REFUSAL=3 run_train 3)
+[ "$rc" != 0 ] && ok "the train stops (exit $rc)" || bad "exit 0"
+grep -q '#3 was refused, and main moved since the train expected it' "$TMP/out" && ok "...and says main moved since the train expected it" || bad "no moved-main note: $(tail -4 "$TMP/out")"
+has_on_main peer.txt && ok "the peer's change is on main" || bad "the peer's change is not on main"
+has_on_main f3.txt && bad "#3 reached main onto a tree nobody gated" || ok "#3 never reached main"
+[ "$(git --git-dir="$TMP/origin.git" rev-parse refs/heads/pr3)" = "$(cat "$TMP/orig-pr3")" ] && ok "#3's branch is untouched" || bad "pr3 was rewritten"
+[ "$(cat "$TMP/fake/refusals-3")" = 1 ] && ok "GitHub was asked once: no retry onto the moved main" || bad "refusals: $(cat "$TMP/fake/refusals-3" 2>/dev/null)"
+
+echo "▶ merge-train landing: the same, after two cars landed (the expected main advances car by car)"
+setup
+rc=$(FAKE_REFUSE_MERGE=3:1 FAKE_PEER_PUSH_AT_REFUSAL=3 run_train 12 13 3)
+[ "$rc" != 0 ] && ok "the train stops (exit $rc)" || bad "exit 0"
+grep -q '#3 was refused, and main moved since the train expected it' "$TMP/out" && ok "...and says main moved since the train expected it" || bad "no moved-main note: $(tail -4 "$TMP/out")"
+has_on_main f12.txt && has_on_main f13.txt && ok "#12 and #13 landed before it" || bad "#12/#13 not on main"
+has_on_main f3.txt && bad "#3 reached main onto a tree nobody gated" || ok "#3 never reached main"
+[ "$(git --git-dir="$TMP/origin.git" rev-parse refs/heads/pr3)" = "$(cat "$TMP/orig-pr3")" ] && ok "#3's branch is untouched" || bad "pr3 was rewritten"
+
+echo "▶ merge-train landing: a refusal, then a peer lands a NON-conflicting change DURING the retry wait; the train stops before asking again"
+setup
+rc=$(FAKE_REFUSE_MERGE=3:1 FAKE_PEER_PUSH_AT_SLEEP=1 run_train 3)
+[ "$rc" != 0 ] && ok "the train stops (exit $rc)" || bad "exit 0"
+[ -f "$TMP/fake/peer-at-sleep" ] && ok "the peer landed during the train's wait (after the first refusal was checked)" || bad "the fake sleep never ran: $(tail -4 "$TMP/out")"
+grep -q 'main moved since the train expected it .*seen after the wait, before retry 1' "$TMP/out" && ok "...and says main moved during the wait, before the retry" || bad "no post-wait note: $(tail -4 "$TMP/out")"
+has_on_main peer.txt && ok "the peer's change is on main" || bad "the peer's change is not on main"
+has_on_main f3.txt && bad "#3 reached main onto a tree nobody gated" || ok "#3 never reached main"
+[ "$(grep -cx 3 "$TMP/fake/merge-requests")" = 1 ] && ok "GitHub was asked once: no retry onto the moved main" || bad "merge requests for #3: $(grep -cx 3 "$TMP/fake/merge-requests")"
+[ "$(git --git-dir="$TMP/origin.git" rev-parse refs/heads/pr3)" = "$(cat "$TMP/orig-pr3")" ] && ok "#3's branch is untouched" || bad "pr3 was rewritten"
+
+echo "▶ merge-train landing: a refusal, then origin cannot be fetched during the wait; a stale main is not a pass"
+setup
+rc=$(FAKE_REFUSE_MERGE=3:1 FAKE_BREAK_FETCH_AT_SLEEP=1 run_train 3)
+[ "$rc" != 0 ] && ok "the train stops (exit $rc)" || bad "exit 0"
+[ -f "$TMP/fake/fetch-broken" ] && ok "the fetch broke during the train's wait" || bad "the fake sleep never broke the fetch: $(tail -4 "$TMP/out")"
+grep -q 'could not fetch origin to re-check main (after the wait, before retry 1)' "$TMP/out" && ok "...and says it could not re-check main" || bad "no fetch-failure note: $(tail -4 "$TMP/out")"
+has_on_main f3.txt && bad "#3 landed on a main the train could not see" || ok "#3 never reached main"
+[ "$(grep -cx 3 "$TMP/fake/merge-requests")" = 1 ] && ok "GitHub was asked once: no retry on a stale read" || bad "merge requests for #3: $(grep -cx 3 "$TMP/fake/merge-requests")"
+
+echo "▶ merge-train landing: a refusal, and origin cannot be fetched right after it"
+setup
+rc=$(FAKE_REFUSE_MERGE=3:1 FAKE_BREAK_FETCH_AT_REFUSAL=3 run_train 3)
+[ "$rc" != 0 ] && ok "the train stops (exit $rc)" || bad "exit 0"
+grep -q 'could not fetch origin to re-check main (right after the refusal)' "$TMP/out" && ok "...and says it could not re-check main" || bad "no fetch-failure note: $(tail -4 "$TMP/out")"
+has_on_main f3.txt && bad "#3 landed on a main the train could not see" || ok "#3 never reached main"
+[ "$(grep -cx 3 "$TMP/fake/merge-requests")" = 1 ] && ok "GitHub was asked once" || bad "merge requests for #3: $(grep -cx 3 "$TMP/fake/merge-requests")"
 
 echo "▶ merge-train allocation: a real conflict is not the hook's to resolve"
 setup

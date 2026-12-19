@@ -90,7 +90,7 @@ const heat = <T = unknown>(orgId: string, body: Record<string, unknown>, ua = BR
   pub.post<T>(`/host/openwop-app/public-analytics/${orgId}/heat`, { sessionKey: SESSION_SENTINEL, page: '/pricing', device: 'desktop', ...body }, { 'user-agent': ua, 'x-forwarded-for': IP_SENTINEL });
 const EVENTS = [
   { t: 'click', x: 0.5, y: 0.1 },
-  { t: 'click', sel: 'cta-buy' },
+  { t: 'click', x: 0.9, y: 0.2, sel: 'cta-buy' },
   { t: 'scroll', depth: 0.6 },
   { t: 'attn', section: 'hero', ms: 4000 },
 ];
@@ -101,7 +101,7 @@ describe('ADR 0951 P1 — no identifier in analytics:heat (exit criterion)', () 
     // `pageKey` is the page, not a person — the only `*Key` field, named explicitly.
     const offenders = HEAT_ROW_FIELDS.filter((f) => f !== 'pageKey' && forbidden.test(f));
     expect(offenders).toEqual([]);
-    expect([...HEAT_ROW_FIELDS].sort()).toEqual(['arm', 'attention', 'bots', 'clicks', 'day', 'dayStart', 'device', 'orgId', 'pageKey', 'scroll', 'tenantId', 'updatedAt', 'views'].sort());
+    expect([...HEAT_ROW_FIELDS].sort()).toEqual(['arm', 'attention', 'bots', 'clicks', 'day', 'dayStart', 'device', 'fold', 'named', 'orgId', 'pageKey', 'scroll', 'tenantId', 'updatedAt', 'views'].sort());
   });
 
   it('a real ingest with a session key, token, IP and UA stores none of them', async () => {
@@ -115,8 +115,13 @@ describe('ADR 0951 P1 — no identifier in analytics:heat (exit criterion)', () 
     for (const s of [SESSION_SENTINEL, IP_SENTINEL, 'Safari/605']) expect(json).not.toContain(s);
     for (const row of stored) expect(Object.keys(row).sort()).toEqual([...HEAT_ROW_FIELDS].sort());
     expect(stored[0]).toMatchObject({ pageKey: '/pricing', device: 'desktop', views: 1, bots: 0, arm: '' });
-    expect(stored[0]!.clicks).toEqual({ [gridCell(0.5, 0.1)]: 1, 's:cta-buy': 1 });
+    // Each click is a square, so it can be drawn; the one on a named element is named too.
+    expect(stored[0]!.clicks).toEqual({ [gridCell(0.5, 0.1)]: 1, [gridCell(0.9, 0.2)]: 1 });
+    expect(stored[0]!.named).toEqual({ 's:cta-buy': 1 });
     expect(stored[0]!.attention).toEqual({ hero: { ms: 4000, views: 1 } });
+    // BEH-02 — the first screen arrives over HTTP as three totals.
+    expect((await heat(orgId, { events: [{ t: 'scroll', depth: 0.8, fold: 0.25 }] })).status).toBe(204);
+    expect((await __listHeatRowsForTests())[0]!.fold).toEqual({ sum: 0.25, views: 1, past: 1 });
   });
 });
 
@@ -178,9 +183,13 @@ describe('ADR 0951 P1 — closed-world input', () => {
     [{ events: [] }, 'events'],
     [{ events: new Array(51).fill({ t: 'scroll', depth: 0.1 }) }, 'events'],
     [{ events: [{ t: 'click', x: 2, y: 0 }] }, 'events[0]'],
-    [{ events: [{ t: 'click', sel: 'has space' }] }, 'events[0].sel'],
+    [{ events: [{ t: 'click', x: 0.1, y: 0.1, sel: 'has space' }] }, 'events[0].sel'],
+    [{ events: [{ t: 'click' }] }, 'events[0]'], // neither a position nor an element
+    [{ events: [{ t: 'click', x: 0.1, sel: 'cta-buy' }] }, 'events[0]'], // half a position is malformed, not old
     [{ events: [{ t: 'attn', section: 'a@b.com', ms: 1 }] }, 'events[0].section'],
     [{ events: [{ t: 'keypress', key: 'a' }] }, 'events[0].t'],
+    [{ events: [{ t: 'scroll', depth: 0.5, fold: 1.5 }] }, 'events[0].fold'],
+    [{ events: [{ t: 'scroll', depth: 0.5, fold: '0.3' }] }, 'events[0].fold'],
   ])('%j is a typed 400 naming %s', async (body, field) => {
     const { orgId } = await ownerWithOrg();
     await setToggle('analytics.heatmaps', 'on');
@@ -188,6 +197,22 @@ describe('ADR 0951 P1 — closed-world input', () => {
     expect(r.status).toBe(400);
     expect(r.body.error?.details?.field ?? r.body.details?.field).toBe(field);
     expect(await __listHeatRowsForTests()).toEqual([]);
+  });
+
+  it("an old tab's click with an element and no position is left out; the rest of its batch counts", async () => {
+    const { orgId } = await ownerWithOrg();
+    await setToggle('analytics.heatmaps', 'on');
+    expect((await heat(orgId, { events: [{ t: 'click', sel: 'cta-buy' }] })).status, 'a batch of only old clicks is accepted').toBe(204);
+    expect(await __listHeatRowsForTests()).toEqual([]);
+    expect((await heat(orgId, { events: [{ t: 'click', sel: 'cta-buy' }, ...EVENTS] })).status).toBe(204);
+    const mixed = await __listHeatRowsForTests();
+    const { orgId: other } = await ownerWithOrg();
+    expect((await heat(other, { events: EVENTS })).status).toBe(204);
+    const plain = (await __listHeatRowsForTests()).find((r) => r.orgId === other)!;
+    expect(mixed).toHaveLength(1);
+    expect({ clicks: mixed[0]!.clicks, named: mixed[0]!.named, scroll: mixed[0]!.scroll, attention: mixed[0]!.attention })
+      .toEqual({ clicks: plain.clicks, named: plain.named, scroll: plain.scroll, attention: plain.attention });
+    expect(Object.keys(plain.clicks).length).toBeGreaterThan(0);
   });
 
   it('a page key loses its query and fragment', async () => {
@@ -259,23 +284,26 @@ describe('ADR 0951 P1 — bounds and k-anonymity', () => {
   it('a row keeps at most 500 cells; the rest fold into `other`', async () => {
     expect(MAX_CELLS_PER_ROW).toBe(500);
     const clicks = [];
-    for (let i = 0; i < MAX_CELLS_PER_ROW + 20; i++) clicks.push({ t: 'click' as const, cell: `s:c${i}` });
+    for (let i = 0; i < MAX_CELLS_PER_ROW + 20; i++) clicks.push({ t: 'click' as const, cell: `g${i % 50}.${Math.floor(i / 50)}`, sel: `s:c${i}` });
     await recordHeat(base, clicks);
     const [row] = await __listHeatRowsForTests();
     expect(Object.keys(row!.clicks)).toHaveLength(MAX_CELLS_PER_ROW + 1);
     expect(row!.clicks[OTHER_CELL]).toBe(20);
+    expect(Object.keys(row!.named!)).toHaveLength(MAX_CELLS_PER_ROW + 1);
+    const v = await readHeatmap({ ...base, device: 'all', days: 7 });
+    expect(v.totalClicks).toBe(MAX_CELLS_PER_ROW + 20); // named or not, a click counts once
   });
 
   it('an experiment arm below the view floor is suppressed and its cells are not returned', async () => {
     expect(MIN_ARM_VIEWS).toBe(30);
-    for (let i = 0; i < MIN_ARM_VIEWS - 1; i++) await recordHeat({ ...base, arm: 'exp/b' }, [{ t: 'scroll', depth: 1 }, { t: 'click', cell: 's:only-b' }]);
+    for (let i = 0; i < MIN_ARM_VIEWS - 1; i++) await recordHeat({ ...base, arm: 'exp/b' }, [{ t: 'scroll', depth: 1 }, { t: 'click', cell: 'g3.4', sel: 's:only-b' }]);
     const v = await readHeatmap({ ...base, device: 'all', days: 30, arm: 'exp/b' });
     expect(v.arms).toEqual([{ arm: 'exp/b', views: MIN_ARM_VIEWS - 1, suppressed: true }]);
     expect(v.clicks).toEqual([]);
     await recordHeat({ ...base, arm: 'exp/b' }, [{ t: 'scroll', depth: 1 }]);
     const v2 = await readHeatmap({ ...base, device: 'all', days: 30, arm: 'exp/b' });
     expect(v2.arms[0]!.suppressed).toBe(false);
-    expect(v2.clicks[0]).toEqual({ cell: 's:only-b', count: MIN_ARM_VIEWS - 1 });
+    expect(v2.clicks).toEqual([{ cell: 'g3.4', count: MIN_ARM_VIEWS - 1 }, { cell: 's:only-b', count: MIN_ARM_VIEWS - 1 }]);
   });
 
   it('rows age out at 13 months on the kv lane; a recent row stays', async () => {
@@ -295,6 +323,53 @@ describe('ADR 0951 P1 — bounds and k-anonymity', () => {
     expect(v.scrollReach[10]).toBe(1);
     expect(v.scrollReach[11]).toBe(0.5);
     expect(v.scrollReach[20]).toBe(0.5);
+  });
+
+  // BEH-02 — the first screen ("the fold").
+  it('the first screen is averaged over the page views that reported one, with the share that went past it', async () => {
+    await recordHeat(base, [
+      { t: 'scroll', depth: 0.2, fold: 0.2 },   // never scrolled
+      { t: 'scroll', depth: 0.9, fold: 0.4 },   // went past
+      { t: 'scroll', depth: 0.304, fold: 0.3 }, // inside the margin: not past
+      { t: 'scroll', depth: 0.7 },              // an old tab: no first screen, still a page view
+      { t: 'scroll', depth: 0.5, fold: 0 },     // a page with no height: not averaged
+    ]);
+    const v = await readHeatmap({ ...base, device: 'desktop', days: 7 });
+    expect(v.views).toBe(5);
+    expect(v.fold!.views).toBe(3);
+    expect(v.fold!.avg).toBeCloseTo(0.3, 10);
+    expect(v.fold!.past).toBeCloseTo(1 / 3, 10);
+    expect(v.foldByDevice).toBeUndefined(); // one device was asked for
+    const [row] = await __listHeatRowsForTests();
+    expect(row!.fold).toEqual({ sum: expect.closeTo(0.9, 10), views: 3, past: 1 });
+  });
+
+  it('all devices: one average over every report, and each device on its own', async () => {
+    await recordHeat(base, [{ t: 'scroll', depth: 1, fold: 0.5 }, { t: 'scroll', depth: 0.5, fold: 0.5 }]);
+    await recordHeat({ ...base, device: 'mobile' }, [{ t: 'scroll', depth: 0.1, fold: 0.1 }, { t: 'scroll', depth: 0.1, fold: 0.1 }, { t: 'scroll', depth: 0.6, fold: 0.1 }, { t: 'scroll', depth: 0.1, fold: 0.1 }]);
+    await recordHeat({ ...base, device: 'tablet' }, [{ t: 'scroll', depth: 0.4 }]); // reported none
+    const v = await readHeatmap({ ...base, device: 'all', days: 7 });
+    expect(v.fold).toEqual({ avg: expect.closeTo(1.4 / 6, 10), views: 6, past: expect.closeTo(2 / 6, 10) });
+    expect(v.foldByDevice).toEqual([
+      { device: 'mobile', avg: expect.closeTo(0.1, 10), views: 4, past: 0.25 },
+      { device: 'desktop', avg: 0.5, views: 2, past: 0.5 },
+    ]);
+  });
+
+  it('page views that reported no first screen give no average at all, and a row from before it still reads', async () => {
+    await recordHeat(base, [{ t: 'scroll', depth: 0.7 }]);
+    const v = await readHeatmap({ ...base, device: 'all', days: 7 });
+    expect(v.views).toBe(1);
+    expect('fold' in v).toBe(false);
+    expect('foldByDevice' in v).toBe(false);
+  });
+
+  it('a day already begun keeps its totals when the next batch arrives', async () => {
+    await recordHeat(base, [{ t: 'scroll', depth: 0.9, fold: 0.4 }]);
+    await recordHeat(base, [{ t: 'click', cell: 'g1.1' }]);
+    await recordHeat(base, [{ t: 'scroll', depth: 0.2, fold: 0.2 }]);
+    const [row] = await __listHeatRowsForTests();
+    expect(row!.fold).toEqual({ sum: expect.closeTo(0.6, 10), views: 2, past: 1 });
   });
 });
 

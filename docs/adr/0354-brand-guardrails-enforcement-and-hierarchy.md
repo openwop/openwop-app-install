@@ -122,3 +122,36 @@ audit rows read = `workspace:read`.
 | 3 | `resolveEffectiveBrandRules` — additive-ban cascade (cycle-guarded, depth ≤5) + scorer `extraBannedPhrases` | same |
 | 4 | `ChannelVoiceRule.personaId` + persona-preferred `resolveVoice` + surface/pack passthrough (channels pack 1.5.0) | same |
 | 5 | `brand:audit` append-only guardrail diffs (cap 500) + GET `/brands/:id/audit` | same |
+
+### Addition: a brand check a person can run, with each match located (Campaign Studio BRD-05) — 2026-12-18
+
+The scorer's report reached workflows and the brand agent, and no screen. A
+writer could not ask "does this draft break this brand's rules, and where?".
+
+- **Located issues.** Each `ComplianceIssue` now also carries `rule` (`banned`,
+  `banned-inherited`, `avoid`, `channel-avoid`, `casual`, `length`), the `phrase`
+  or `words` it names, and `spans`: `[start, end)` offsets into the checked text,
+  in order, at most 50 per issue. Matching is `phraseSpans`, the same rule as
+  `containsPhrase` (whole words when the phrase starts and ends in a word
+  character, any case). The length rule's span is the part past the limit. The
+  fields are additive: `category`, `severity`, `description` and the score are
+  unchanged, so a workflow or an agent reading an older shape reads the same.
+- **Alternatives are the brand's own.** An avoid-phrase issue lists up to three
+  of the brand's sample phrases, and its `suggestion` names them. A brand with no
+  sample phrases gets the old sentence and no list. Nothing is generated.
+- **The route.** `POST /host/openwop-app/brand/brands/:brandId/check` with
+  `{ content, channel? }` answers `{ report, checked }`. It is a read: the brand
+  GET's gate (`loadBrandScoped(req, 'workspace:read')`, a uniform 404 otherwise),
+  no audit row, no write. It scores over the effective rules, a parent brand's
+  bans included, exactly as `checkComplianceDeterministic` does for a workflow.
+  `checked` says which channel was applied, whether the brand has a rule for it,
+  and how many bans were inherited. Text is capped at 20,000 characters.
+- **The screen.** "Check a draft" on a brand's row opens a dialog: paste text,
+  choose a channel, and read the verdict, the score, the text with each match
+  marked, and one line per rule. Editing the text or the channel takes the answer
+  down. The dialog states that the check does not judge tone or accuracy.
+
+Not built: showing a workflow run's own `complianceReport` beside the asset it
+produced (the channel node still returns it and no screen reads it); the model
+leg of the score; a generated rewrite of the flagged sentence.
+

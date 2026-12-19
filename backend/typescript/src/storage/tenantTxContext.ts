@@ -24,7 +24,13 @@
  * NUL byte (Postgres text cannot hold one) is never bound; it is counted apart.
  * A request's tenant ends with its response: work still running afterwards is
  * counted `after-response` and binds nothing. Detached work must enter
- * `runUnderWorkerContract` with its own scope.
+ * `runUnderWorkerContract` with its own scope. One exception (ADR 1238): the
+ * async chat turn (`host/conversationExchange.ts`) is a continuation of a
+ * protocol request, not a worker, so it enters `withTenantScope(run.tenantId)`
+ * instead. That keeps the request's negotiated contract (2) for the turn's
+ * event reads, which `runUnderWorkerContract` would reset to the worker
+ * contract (1), and rebinds only the tenant, without the request's `ended`.
+ * The site is pinned in `test/adr1185-storage-scope-map.test.ts`.
  *
  * THE SCOPE. There is no second `AsyncLocalStorage`: the scope rides the event
  * seat's context (`eventEraAdapter.ts`), which the negotiator enters for every
@@ -55,7 +61,27 @@ export function dbTenantContextSwitchOn(env: NodeJS.ProcessEnv = process.env): b
  *  could not reach the database keeps the feature off until a re-probe
  *  succeeds, so an unverified setting never aborts a transaction). */
 export function dbTenantContextEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  // ADR 1185 correction 2026-12-03 — while a table is bound for row-level
+  // security, only a REFUSAL by the database turns the setting off. A deferred
+  // probe (a transient connect failure at boot) must not: with the enforcing
+  // policy on a table, a statement that carries no setting reads as an empty
+  // table, so "off until a re-probe" would be an outage. If the database then
+  // does refuse the setting, the statement fails loudly, which is fail-closed.
+  if (requiredByRls) return latch === null;
   return latch === null && deferred === null && dbTenantContextSwitchOn(env);
+}
+
+let requiredByRls = false;
+/** Set by `storage/rlsEnforce.ts` while any table is bound. */
+export function setTenantContextRequired(on: boolean): void {
+  requiredByRls = on;
+}
+
+/** The scope a bound storage method declared for the call in progress
+ *  (`storage/rlsEnforce.ts`). A provider, not an import: that module imports this one. */
+let methodDeclaredScope: () => DeclaredTxScope | undefined = () => undefined;
+export function setMethodDeclaredScopeProvider(fn: () => DeclaredTxScope | undefined): void {
+  methodDeclaredScope = fn;
 }
 
 // ── the boot probe and its latch (ADR 1189 review, MEDIUM) ──────────────────
@@ -323,7 +349,11 @@ export function resolveTxScope(declared: DeclaredTxScope = {}, opts: { countMism
   return scope.hostJob !== undefined ? { hostJob: scope.hostJob } : { untenanted: 'unbindable-tenant-id' };
 }
 
-function resolveRaw(declared: DeclaredTxScope, countMismatch: boolean): DbTxScope {
+function resolveRaw(own: DeclaredTxScope, countMismatch: boolean): DbTxScope {
+  // A transaction that declares nothing itself inherits what the storage method
+  // running it declared (ADR 1185 correction 2026-12-03). Its own declaration,
+  // when it has one, still wins.
+  const declared = own.hostJob === undefined && !own.tenantId ? (methodDeclaredScope() ?? own) : own;
   if (declared.hostJob !== undefined) {
     return declared.tenantId ? { tenantId: declared.tenantId, hostJob: declared.hostJob } : { hostJob: declared.hostJob };
   }

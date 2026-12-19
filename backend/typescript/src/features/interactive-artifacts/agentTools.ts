@@ -33,6 +33,7 @@
 import { createHash } from 'node:crypto';
 import { getNodeRegistry } from '../../executor/nodeRegistry.js';
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
+import { featureUnavailable, resolveFeatureAccess } from '../../host/agentToolKit.js';
 import { persistRunArtifact, getRunArtifact, runArtifactKey, checkTypedArtifact } from '../../host/runArtifactStore.js';
 import { chatArtifactRunId } from '../../host/chatArtifactScope.js';
 import { canReadChatToolArtifact } from '../../host/artifactProjection.js';
@@ -40,6 +41,9 @@ import type { NodeContext } from '../../executor/types.js';
 
 export const INTERACTIVE_ARTIFACTS_RENDER_TOOL_ID = 'openwop:interactive-artifacts.render';
 export const INTERACTIVE_ARTIFACTS_GET_TOOL_ID = 'openwop:interactive-artifacts.get';
+/** Core-shrink W2 (w2b1) — the producer's toggle id (sold in the `canvases` bundle). */
+export const INTERACTIVE_ARTIFACTS_TOGGLE = 'interactive-artifacts';
+export const INTERACTIVE_ARTIFACTS_LABEL = 'Interactive artifacts';
 
 const RENDER_NODE_TYPE_ID = 'feature.interactive-artifacts.nodes.render';
 /** The model-facing handle prefix: the node id the render tool persists under. */
@@ -73,6 +77,10 @@ export function registerInteractiveArtifactAgentTools(): void {
       if (!scope.actingUserId) {
         return { content: JSON.stringify({ error: 'auth_required', message: 'rendering requires an acting user' }), isError: true };
       }
+      // Core-shrink W2 (ADR 1106 D3.5) — toggle + plan through `resolveOne`, as a typed
+      // refusal the model can relay, never a rendered claim.
+      const access = await resolveFeatureAccess(INTERACTIVE_ARTIFACTS_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, INTERACTIVE_ARTIFACTS_LABEL);
       const node = await getNodeRegistry().resolve(RENDER_NODE_TYPE_ID);
       if (!node) {
         return { content: JSON.stringify({ error: 'node_unavailable', message: `node not available: ${RENDER_NODE_TYPE_ID}` }), isError: true };
@@ -171,6 +179,11 @@ export function registerInteractiveArtifactAgentTools(): void {
     async run(input, scope) {
       // Read tool: fails EMPTY without an acting user (never leaks existence).
       if (!scope.actingUserId) return { content: JSON.stringify({ artifact: null }) };
+      // Core-shrink W2 (ADR 1106 D3.5) — the feature-OFF answer is a typed refusal (the
+      // CFPT-1c majority posture), checked after the no-user empty so a system turn
+      // learns nothing.
+      const access = await resolveFeatureAccess(INTERACTIVE_ARTIFACTS_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, INTERACTIVE_ARTIFACTS_LABEL);
       const key = resolveRenderKey(typeof input.artifactKey === 'string' ? input.artifactKey.trim() : '', scope);
       const record = key ? await getRunArtifact(key) : null;
       // ADR 1017 D4 (B3) — the Library's questions, the run-lane way. Hidden reads

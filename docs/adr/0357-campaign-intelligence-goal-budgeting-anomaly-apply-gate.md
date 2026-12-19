@@ -132,3 +132,27 @@ never a silent success.
 | 4 | `funnelByPlatform` + `topBottomPerformers` (+ `/overview` route) | same |
 | 5 | 9 `PLATFORM_CSV_PRESETS` layered over autodetect (`mappingWithPreset`, `preset` on import) | `campaign-connectors/csvImport.ts` |
 | 6 | Circuit breaker (broker-owned, adsAdapter-consulted) | `connections/connectionsService.ts`, `host/adsAdapter.ts` |
+
+### Addition: a likely range, and confidence that does not add days (Campaign Studio INT-04, part) — 2026-12-19
+
+`budgetPlanner.ts` `planBudget`. Two additive fields on the plan, and one
+correction to how confidence is reached.
+
+- **Correction: confidence no longer adds days across platforms.** It summed each
+  platform's days of history, so three platforms with 20 days each read as 60 days
+  and "high". `confidenceDays` is now each platform's own days weighted by its
+  share of the budget; the 21-day and 60-day bands are unchanged. A plan across
+  several platforms can therefore drop a band. That is the point of the change.
+- **`expectedRange { low, high }`.** The same split at each platform's worst and
+  best cost per conversion across its full recorded weeks (seven recorded days;
+  a short last week is left out; a week with no conversion is not a week). A
+  platform with fewer than two such weeks counts at its whole-history figure. With
+  no platform measured, the field is absent and the page says there is no range
+  yet. The whole-history figure always sits inside the range.
+- The verdict still rests on the whole-history figure, so no verdict moves.
+- Deterministic, as before: no model computes any of it.
+
+Not built: goals other than conversions (demos, pipeline); a statistical interval
+(this is the observed best and worst week, and is labelled so); the analyst tool's
+description and prompt do not yet explain the two new fields.
+

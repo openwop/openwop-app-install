@@ -38,7 +38,7 @@
 
 import { buildCurrentUserTurn } from './currentUserTurn.js';
 import { maybeCaptureExecuteTool } from './evals/toolBoundary.js';
-import { createAiProvidersAdapter, providerSupportsToolCalling, toolRoundResult, AiProviderError, CREDENTIAL_PROVIDERS } from '../aiProviders/aiProvidersHost.js';
+import { createHostToolRoundSession, type HostToolRoundSession, createAiProvidersAdapter, providerSupportsToolCalling, toolRoundResult, AiProviderError, CREDENTIAL_PROVIDERS } from '../aiProviders/aiProvidersHost.js';
 import { explicitRefNamesOtherProvider } from '../aiProviders/credentialRefLadder.js';
 import { createScopedAgentToolProvider, builtinAgentToolIds, builtinAgentTool, approvalDescriberFor } from './agentToolProvider.js';
 import { resolveToolCapability } from '../features/capability-firewall/toolCapabilityResolver.js';
@@ -47,19 +47,18 @@ import { createTurnRunDispatchCollector, type TurnRunDispatch } from './turnRunD
 import { createChatClarificationCollector, isChatAskEnabled, type ChatClarificationAsk } from './clarificationChat.js';
 import { ASK_USER_TOOL } from './clarificationLift.js';
 import type { ServedModel } from './turnAttribution.js';
-import { compileAgentTools, runChatToolLoop, type AgentEvent, managedLimitCode } from './agentDispatch.js';
+import { compileAgentTools, runChatToolLoop, type AgentEvent, type ToolLoopCarry, managedLimitCode } from './agentDispatch.js';
 import { resolveAgentToolPermissionSet } from './agentProfileService.js';
 import { resolveAgentIdentity } from './agentIdentity.js';
 import { agentOffersToolBaseline, effectiveToolAllowlist, resolveAgentToolAllowlistOverride } from './agentToolAllowlistService.js';
 import { isManagedCredentialRef, managedProviderIdFromRef, dispatchManagedToolsRound } from '../providers/managedProvider.js';
 import { featureForToolName } from './managedCredits.js';
 import { dietToolSurface } from '../providers/toolSchemaCompaction.js';
-import { resolveConversationModelTarget, unchosenModelTarget, type ConversationModelTierInput, type ConversationModelTargetInput } from '../features/model-router/applyRoute.js';
-import type { RoutingTarget } from '../features/model-router/routeTurn.js';
+import { resolveConversationModelTarget, unchosenModelTarget, type ConversationModelTierInput, type ConversationModelTargetInput, type RoutingTarget } from './conversationModelTarget.js';
 import { resolveUserNamedSecret } from '../byok/userNamedSecret.js';
 import { createLogger } from '../observability/logger.js';
 import { scrubSecretShaped } from './redactSecrets.js';
-import { listToolApprovals, dropApprovalsWithoutAuthority, recordToolApprovalRequested, claimApprovedToolApprovals, claimApprovedCallsToRun, dropLapsedSealedInputs, returnUnspentToolApprovals, makeApprovalGrant, deleteSpentCallApprovals, scopeFoldRows, type ApprovalGrant, type ApprovalLine, type ToolApprovalRecord } from '../features/conversation-tools/approvalLedger.js';
+import { listToolApprovals, dropApprovalsWithoutAuthority, recordToolApprovalRequested, claimApprovedToolApprovals, claimApprovedCallsToRun, dropLapsedSealedInputs, returnUnspentToolApprovals, makeApprovalGrant, deleteSpentCallApprovals, scopeFoldRows, type ApprovalGrant, type ApprovalLine, type ToolApprovalRecord } from './conversationTools/approvalLedger.js';
 import { computeFirewallStamp } from '../features/capability-firewall/firewallHook.js';
 import { buildLaneFirewall, safeModeBaseline } from './laneFirewall.js';
 import { resolveConversationToolGate } from './conversationToolScope.js';
@@ -67,7 +66,7 @@ import { toolAuthorityHolds } from './conversationVisibility.js';
 import type { ResolvedAgentManifest } from '../executor/agentRegistry.js';
 import { readCompactionDecision } from '../executor/compaction.js';
 import type { AiCallMessage, AiToolCallRequest, AiToolCallResult } from '../executor/types.js';
-import { isStreamIncompleteError, type ChatMessage, type ContentPart } from '../providers/dispatch.js';
+import { contentToTextWithNotes, isStreamIncompleteError, type ChatMessage, type ContentPart } from '../providers/dispatch.js';
 import type { ProviderPolicyResolver } from './index.js';
 import type { RunRecord } from '../types.js';
 import type { Storage } from '../storage/storage.js';
@@ -76,10 +75,12 @@ import { planExemptOfRunMetadata } from './operatorPlanExemption.js';
 
 const log = createLogger('host.conversationToolLoop');
 
-/** Map a loop message to the managed dispatch's ChatMessage shape (text — the
- *  conversation tool path is text; non-text parts degrade to empty). */
+/** Map a loop message to the managed dispatch's ChatMessage shape. The managed
+ *  tool path carries text only: ADR 1195 P2 flattens parts to text with a note
+ *  per part it cannot carry. It used to map any message with parts to `''`, so
+ *  an attachment erased the person's own words on this lane. */
 function toChatMessage(m: AiCallMessage): ChatMessage {
-  return { role: m.role, content: typeof m.content === 'string' ? m.content : '' };
+  return { role: m.role, content: contentToTextWithNotes(m.content) };
 }
 
 export interface AgentToolTurnResult {
@@ -209,6 +210,9 @@ export function turnToolAllowlist(
 
 export interface AgentToolTurnParams {
   run: RunRecord;
+  /** ADR 1238 — true once this turn's deadline fired; the adapter then records
+   *  no late invocation result (a replay must refuse, not serve it). */
+  turnAbandoned?: () => boolean;
   /** ADR 1195 D1 — the content of the user turn this tool turn answers (the
    *  stored turn's text or parts). Becomes `scope.userTurn` only when the caller
    *  is the acting principal on an in-app, non-fork turn. */
@@ -375,12 +379,20 @@ export function withRateLimitRetry(
   waitMs?: number,
 ): (r: AiToolCallRequest) => Promise<AiToolCallResult> {
   const backoffMs = rateLimitBackoffMs(waitMs);
-  if (backoffMs === 0) return call;
   return async (r) => {
     try {
       return await call(r);
     } catch (err) {
-      if (!isTransientProviderFailure(err)) throw err;
+      // ADR 1238 D2 — a failure that is NOT retried used to leave no line at all,
+      // so a `provider_timed_out` (or any non-transient code) ended the turn
+      // silently. Codes and status only: this line also sees 401s, whose
+      // provider-controlled `upstreamMessage` has been observed echoing the
+      // credential (see mapDispatchErrors), so it is left off here.
+      if (backoffMs === 0 || !isTransientProviderFailure(err)) {
+        const { upstreamMessage: _upstream, ...fields } = providerFailureFields(err);
+        log.warn('provider_call_failed', { provider: r.provider, model: r.model, ...fields });
+        throw err;
+      }
       log.warn(isProviderRateLimited(err) ? 'provider_rate_limited_retrying_once' : 'provider_unavailable_retrying_once',
         { backoffMs, ...providerFailureFields(err) });
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
@@ -492,12 +504,13 @@ function plainToolMessage(text: string): string | undefined {
 }
 
 /** ADR 1156 D5 — what the call each spent one-call approval let through did, read from
- *  the loop's own `agent.toolReturned` events (matched by call id, the grant's key). */
-export function settledFromSpent(spent: ReadonlyArray<{ row: ToolApprovalRecord; callKey: string }>, events: readonly AgentEvent[]): SettledApproval[] {
+ *  the loop's own `agent.toolReturned` events, matched by the grant's private key for the
+ *  call (ADR 0834: the event's `callId` can repeat within a turn). */
+export function settledFromSpent(spent: ReadonlyArray<{ row: ToolApprovalRecord; callKey: string }>, returned: ReadonlyMap<string, AgentEvent>): SettledApproval[] {
   const out: SettledApproval[] = [];
   for (const { row, callKey } of spent) {
     if (row.grain !== 'call' || !row.askId) continue;
-    const ret = events.find((e) => e.type === 'agent.toolReturned' && e.callId === callKey);
+    const ret = returned.get(callKey);
     if (!ret) continue;
     if (ret.status === 'ok') { out.push({ askId: row.askId, toolName: row.toolName, outcome: 'ran' }); continue; }
     const err = ret.error && typeof ret.error === 'object' ? (ret.error as { message?: unknown }).message : undefined;
@@ -530,23 +543,24 @@ export function settledUnspent(row: ToolApprovalRecord, events: readonly AgentEv
  *
  *  - Not acting as the conversation's owner: nothing is usable (ADR 0834 D3).
  *  - An in-app turn: tool-wide (`conversation`) approvals cover any call of the tool; a
- *    `call` approval covers the one call whose arguments it was shown, and is DELETED
- *    after the turn spends it.
+ *    `call` approval covers the one call whose arguments it was shown, and is CLAIMED
+ *    (compare-and-delete) right before that call runs (`claimForRun`). `claimed` names the
+ *    rows this turn took before its loop (ADR 1156 P2), so they are not claimed twice.
  *  - A channel-ingress turn: only `call` approvals count (exact arguments), each covers
  *    ONE call. The rows are CLAIMED (compare-and-delete) before the loop, so two
  *    instances cannot both spend one; `settle()` hands back the claims not spent.
  */
 export async function approvalsForTurn(input: {
-  channelTurn: boolean; actsAsOwner: boolean; approvals: readonly ToolApprovalRecord[];
+  channelTurn: boolean; actsAsOwner: boolean; approvals: readonly ToolApprovalRecord[]; claimed?: readonly ToolApprovalRecord[];
 }): Promise<{ grant: ApprovalGrant; settle: () => Promise<void> }> {
   const none = async (): Promise<void> => undefined;
   if (!input.actsAsOwner) return { grant: makeApprovalGrant([], { singleUse: true, requireDigest: true }), settle: none };
   if (!input.channelTurn) {
-    const grant = makeApprovalGrant(input.approvals, { singleUse: false, requireDigest: false });
+    const grant = makeApprovalGrant(input.approvals, { singleUse: false, requireDigest: false, ...(input.claimed ? { claimed: input.claimed } : {}) });
     return { grant, settle: () => deleteSpentCallApprovals(grant.spent()) };
   }
   const claimed = await claimApprovedToolApprovals(input.approvals);
-  const grant = makeApprovalGrant(claimed, { singleUse: true, requireDigest: true });
+  const grant = makeApprovalGrant(claimed, { singleUse: true, requireDigest: true, claimed });
   return {
     grant,
     settle: () => (claimed.length ? returnUnspentToolApprovals(claimed, new Set(grant.spent().map((r) => r.toolName))) : none()),
@@ -674,6 +688,7 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
   // id as provider/model so the underlying managed provider never reaches an
   // event (the `agent.reasoned` summary names provider/model).
   let callAIWithTools: (r: AiToolCallRequest) => Promise<AiToolCallResult>;
+  let openNativeSession: (() => HostToolRoundSession) | undefined;
   let loopProvider: string;
   let loopModel: string;
   // The tenant's UN-bumped selection, when a reasoning-class bump moved the
@@ -736,11 +751,16 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
     if (explicitRefNamesOtherProvider(provider, credentialRef, CREDENTIAL_PROVIDERS) !== null) return null;
     const apiKey = await resolveUserNamedSecret(credentialRef, { tenantId: run.tenantId });
     if (!apiKey) return null;
-    const adapter = createAiProvidersAdapter({
+    const adapterScope = {
       runId, nodeId, tenantId: run.tenantId, attempt: 1,
       secrets: { [credentialRef]: apiKey },
       policyResolver,
-    });
+      ...(params.turnAbandoned ? { turnAbandoned: params.turnAbandoned } : {}),
+    };
+    const adapter = createAiProvidersAdapter(adapterScope);
+    // ADR 0975/1002: direct BYOK Google ONLY. Each fallback owns a fresh epoch;
+    // executor/live-dispatch callers keep their existing replay/abort wrappers.
+    if (provider === 'google') openNativeSession = () => createHostToolRoundSession(adapterScope);
     callAIWithTools = adapter.callAIWithTools;
     loopProvider = provider;
     loopModel = model;
@@ -814,7 +834,7 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
     : { toRun: [], lost: [] };
   const lostClaims = new Set(approvedRun.lost);
   const approvedCalls = approvedRun.toRun.map(({ row, input }) => ({ id: approvedCallId(row), name: row.toolName, input }));
-  const turnApprovals = await approvalsForTurn({ channelTurn, actsAsOwner, approvals: lostClaims.size ? approvals.filter((r) => !lostClaims.has(r)) : approvals });
+  const turnApprovals = await approvalsForTurn({ channelTurn, actsAsOwner, approvals: lostClaims.size ? approvals.filter((r) => !lostClaims.has(r)) : approvals, claimed: approvedRun.toRun.map(({ row }) => row) });
 
   // ADR 0150 / ADR 0834 D3 — `bypass` is honoured only for the principal the tools ACT
   // AS (`run.metadata.actingUserId`). A participant can read and post in a shared
@@ -871,7 +891,14 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
   });
   const chatExecuteTool = await maybeCaptureExecuteTool(summaryStrippedExecuteTool, { tenantId: run.tenantId, runId, agentId: agent.agentId, segment: nodeId, lane: 'chat' });
 
-  const runOnce = (model: string) => runChatToolLoop(
+  // ADR 0834 (2026-12-16) — what the turn already did, across a model fallback. A failed
+  // attempt's calls and results go on to the fallback model, and each call's result is kept
+  // under its private key, so a card reports the call its approval let through.
+  let carried: ToolLoopCarry | undefined;
+  const returned = new Map<string, AgentEvent>();
+  const runOnce = async (model: string) => {
+    const native = openNativeSession?.();
+    const attempt = await runChatToolLoop(
     {
       // ADR 0680 D3 — attribute the compaction savings telemetry.
       tenantId: run.tenantId,
@@ -888,11 +915,17 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
       ...(capabilityScope ? { capabilityScope } : {}),
       firewall, // decisions are logged by the hook itself (ADR 0834 D1)
       approvalGrant: turnApprovals.grant, // FW2-D1 — the same grant answers the ADR 0132 scope gate
-      ...(approvedCalls.length ? { approvedCalls } : {}),
+      // The host runs the approved calls once, in the first attempt (which always finishes
+      // them before its model is asked); a fallback reads their results.
+      ...(carried ? { carried } : approvedCalls.length ? { approvedCalls } : {}),
+      onCallReturned: (key, event) => { returned.set(key, event); },
       ...(onEvent ? { onEvent } : {}),
     },
-    { callAIWithTools, executeTool: chatExecuteTool },
-  );
+    { callAIWithTools: native ? withRateLimitRetry(native.callAIWithTools) : callAIWithTools, executeTool: chatExecuteTool, ...(native ? { toolRoundObserver: native } : {}) },
+    );
+    carried = attempt.carry;
+    return attempt;
+  };
   // A class-bumped model that can't serve this key (429 quota / 404 preview
   // access) degrades to the tenant's own selection instead of failing the turn.
   const loopRun = runLoopWithBumpFallback(runOnce, loopModel, loopFallbackModel);
@@ -911,12 +944,12 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
   // ADR 1156 — the cards: which held calls now wait (and on which turn), and what became
   // of earlier cards' approvals (ran, refused, or overtaken by a different ask).
   const heldCalls: HeldCallAsk[] = [];
-  const settledApprovals: SettledApproval[] = actsAsOwner ? settledFromSpent(turnApprovals.grant.spentCalls?.() ?? [], loop.events) : [];
+  const settledApprovals: SettledApproval[] = actsAsOwner ? settledFromSpent(turnApprovals.grant.spentCalls?.() ?? [], returned) : [];
   // ADR 1156 P2 — an approved call a gate refused before it could spend its approval still
   // settles its card: it did not run, and the card says why.
   for (const { row } of approvedRun.toRun) {
     if (!row.askId || settledApprovals.some((a) => a.askId === row.askId && a.toolName === row.toolName)) continue;
-    settledApprovals.push(settledUnspent(row, loop.events));
+    settledApprovals.push(settledUnspent(row, [...returned.values()]));
   }
   for (const p of actsAsOwner ? pendingApprovals : []) {
     try {

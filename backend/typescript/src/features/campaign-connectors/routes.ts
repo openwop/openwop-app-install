@@ -394,6 +394,16 @@ export function registerCampaignConnectorsRoutes(deps: RouteDeps): void {
       const mapping = body.mapping && typeof body.mapping === 'object' ? (body.mapping as ColumnMapping) : undefined;
       const campaignId = typeof body.campaignId === 'string' && body.campaignId.length > 0 ? body.campaignId : undefined;
       const preset = typeof body.preset === 'string' && body.preset ? body.preset : undefined; // ADR 0357 P5
+      // Campaign Studio INT-01 — `dryRun: true` checks the file and saves nothing. It needs
+      // the same right as the import (it reads which stored rows a file would replace).
+      if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') throw new OpenwopError('validation_error', '`dryRun` must be true or false.', 400, { field: 'dryRun' });
+      if (body.dryRun === true) {
+        res.json(await importCsv(tenantOf(req), orgId, csv, {
+          ...(mapping ? { mapping } : {}), ...(preset ? { preset } : {}), ...(defaultPlatform ? { defaultPlatform } : {}), ...(campaignId ? { campaignId } : {}),
+          dryRun: true,
+        }));
+        return;
+      }
       const result = await importCsv(tenantOf(req), orgId, csv, {
         ...(mapping ? { mapping } : {}),
         ...(preset ? { preset } : {}),

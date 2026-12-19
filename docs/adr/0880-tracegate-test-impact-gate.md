@@ -673,3 +673,24 @@ even when it already loaded the target. Type-only imports and unrelated cold
 function changes retain their existing reuse behavior. This is a conservative
 correctness repair; finer binding-aware reuse needs separate observed evidence.
 No ledger history, audit policy or entry-bar threshold is changed.
+
+### Correction — optional raw-run retention (2026-11-21)
+
+`OPENWOP_CI_KEEP_RUN_ARTIFACTS=1` opts out of owned temporary-artifact cleanup
+for background-lane logs, the fork's selection/run directories, red/recheck
+inputs, clock-shift JSON and the auxiliary package shadow-selection directory.
+Unset/0 keeps the existing
+cleanup. Actual paths are printed when allocated, before a producer can fail;
+recheck logs are registered but retain their existing lifetime. Only literal `1`
+enables retention. Selection, reporters, ingest, MISS rechecks/triage, assertions,
+command exits, worker sizing and process teardown are unchanged.
+
+Retained paths can contain incomplete or malformed output. A path announcement
+is not terminal evidence; no missing result is synthesized. After a naturally
+closed run a caller can read/hash the actual files without racing deletion.
+Interruption, disk failure or a killed worker can still lose data. This option
+does not certify complete collection or relax an `UNAVAILABLE` refusal, and it
+does not change the canonical gate or merge-train acceptance boundary. Retaining
+entire run directories can consume significant disk; export/cleanup must remain
+bounded and task-owned. Source review and actual positive/causal/full-gate
+qualification of this correction are separate; no runtime result is claimed here.

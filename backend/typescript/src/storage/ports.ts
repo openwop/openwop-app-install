@@ -30,7 +30,7 @@ export const STORAGE_PORT_METHODS = {
   runs: [
     'insertRun', 'getRun', 'getRunsByIds', 'updateRun', 'mergeRunMetadata',
     'listRuns', 'listRunSummaries', 'listRunsByParent', 'listTenantActivity',
-    'hasRunForWorkflow', 'listRunsPastRemoval', 'listRunIdsWithLiveDependents',
+    'hasRunForWorkflow', 'countActiveRunsByNode', 'listRunsPastRemoval', 'listRunIdsWithLiveDependents',
     'clearRunRemoval', 'deleteRun', 'countAdmissionHolding',
   ],
   /** Run dispatch lease and the durable dispatch outbox (ADR 0551). */
@@ -67,12 +67,11 @@ export const STORAGE_PORT_METHODS = {
     'claimDueWebhookDeliveries', 'markWebhookDeliveryDelivered',
     'rescheduleWebhookDelivery', 'listWebhookDeliveries', 'retryWebhookDelivery',
   ],
-  /** Fire-once mutex, the HTTP idempotency ledger, envelope correlation. */
+  /** Fire-once mutex and the HTTP idempotency ledger. */
   idempotency: [
     'claimOnce', 'putOnce', 'pruneOnceByPrefix', 'claimIdempotentResponse',
     'completeIdempotentResponse', 'releaseIdempotentResponse',
-    'pruneIdempotentResponses', 'getEnvelopeCorrelation',
-    'putEnvelopeCorrelation',
+    'pruneIdempotentResponses',
   ],
   /** Engine-side invocation log, claims and effect escapes. */
   invocations: [
@@ -117,7 +116,8 @@ export const STORAGE_PORT_METHODS = {
     'resolveRequestNotifications', 'resolveRequestNotificationsOfKind',
     'listUnstampedRequestRows', 'deleteNotification',
     'deleteAllTenantNotifications', 'deleteNotificationsForSubject',
-    'listNotificationsForSubject', 'insertPushSubscription',
+    'listNotificationsForSubject', 'listNotificationRetentionCandidates',
+    'deleteNotificationsForRetention', 'insertPushSubscription',
     'listPushSubscriptions', 'getPushSubscriptionByEndpoint',
     'deletePushSubscription', 'deleteAllTenantPushSubscriptions',
   ],
@@ -156,7 +156,7 @@ export const STORAGE_PORT_METHODS = {
     'kvListUnstamped', 'kvStampBatch', 'kvCountUnstamped',
     'kvListWithoutJsonCopy', 'kvCountJsonCopyTooLarge', 'kvFillJsonCopyBatch',
     'kvCountWithoutJsonCopy', 'kvDelete', 'kvCompareAndDelete',
-    'kvCompareAndSwap', 'listHostExtTenantActivity',
+    'kvCompareAndSwap', 'kvFenced', 'listHostExtTenantActivity',
   ],
   /** ADR 1203 — typed tables: every `defineTable` table, through one port so
    *  ISO-5a scopes it once and every typed table inherits the executor. */
@@ -170,7 +170,7 @@ export const STORAGE_PORT_METHODS = {
    *  delete and reassignment, the ADR 1165 tenant backfills, per-surface row
    *  statistics. */
   maintenance: [
-    'pruneTerminalRuns', 'pruneWebhookDeliveries', 'countPrunableEngineRows',
+    'pruneTerminalRuns', 'walkRunChildRuns', 'pruneWebhookDeliveries', 'countPrunableEngineRows',
     'deleteAllTenantData', 'reassignTenant', 'backfillAuditTenant',
     'backfillRunChildrenTenant', 'backfillParentTenant', 'countRowsMissingTenant', 'surfaceRowStats',
   ],

@@ -55,7 +55,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createTemplate } from '../src/features/documents/documentsService.js';
 import { createContact } from '../src/features/crm/contactsService.js';
 import { ensureConversationMeta } from '../src/host/conversationStore.js';
-import { saveLedger } from '../src/features/intent-ledger/ledgerStore.js';
+import { saveLedger } from '../src/host/intentLedger/store.js';
 
 const TENANT = 'default';
 let server: http.Server;

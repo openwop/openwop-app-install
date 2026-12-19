@@ -29,7 +29,7 @@ import { onCampaignDeleted } from '../../host/campaignLifecycle.js';
 import { CAMPAIGN_RUN_TAG_KEY, readCampaignRunTag, registerCampaignRefResolver } from '../../host/campaignRefs.js';
 import { createLogger } from '../../observability/logger.js';
 import type { RunRecord } from '../../types.js';
-import { getCampaign, getCampaignByBrief } from './campaignService.js';
+import { campaignOfBriefRecord, getCampaign, getCampaignByBrief } from './campaignService.js';
 import type { CampaignRunIndexRow, CampaignRunRole, CampaignRunTag, MarketingCampaign } from './types.js';
 
 const log = createLogger('campaign-orchestration.run-tag');
@@ -146,6 +146,7 @@ export function registerCampaignRunTagHooks(): void {
       const c = await getCampaignByBrief(tenantId, briefId);
       return c ? { campaignId: c.id, orgId: c.orgId, briefId } : null;
     },
+    ofBriefRecord: campaignOfBriefRecord,
     runTagForBrief: async (tenantId, briefId, opts) => {
       const c = await getCampaignByBrief(tenantId, briefId);
       return c ? stampCampaignRun(c, opts) : null;

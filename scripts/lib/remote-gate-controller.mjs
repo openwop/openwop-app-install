@@ -36,7 +36,9 @@ export function sshConnector({ trust, privateDir }) {
     child.stderr.setEncoding('utf8'); child.stderr.on('data', d => { if (stderr.length < 4096) stderr += d; });
     const exit = new Promise(resolve => child.once('close', code => resolve(code ?? WORKER_EXIT.ssh)));
     return { stdin: child.stdin, stdout: child.stdout, exit,
-      authenticatedHostKey: exit.then(code => (code === WORKER_EXIT.ssh ? null : plan.pinnedHostKey)), stderr: () => stderr };
+      authenticatedHostKey: exit.then(code => (code === WORKER_EXIT.ssh ? null : plan.pinnedHostKey)), stderr: () => stderr,
+      // For a caller's own deadline (the static host's 30 s reach bound); unused on the GCE path.
+      kill: () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); } };
   };
 }
 

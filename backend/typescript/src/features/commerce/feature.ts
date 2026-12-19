@@ -29,21 +29,26 @@ import { startCatalogIndexSweep } from './catalogIndexSweep.js';
 import { backfillAffiliateLedger } from './affiliate.js';
 import { registerSubscriptionRecurrence, registerProductDeletionCleanup } from './subscriptions.js';
 import { onCrmRecordDeleted } from '../../host/crmRecordLifecycle.js';
-import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectEraser, subjectEraserRowGuard } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { exportCommerceSubject } from './commerceService.js';
-import { deleteSavedPaymentMethodsForContact, anonymizeOrderShippingForContacts, deleteCartsForUser, catalogIndexGauge } from './commerceService.js';
+import { deleteSavedPaymentMethodsForContact, anonymizeOrderShippingForContacts, clearOrderSourceForSubject, deleteCartsForUser, catalogIndexGauge } from './commerceService.js';
 import { registerIntegrityGauge } from '../../host/integrityGauges.js';
 import { registerCommerceAssetGrantProvider } from './assetGrantProvider.js';
 import { registerFeatureDataPagedExporter } from '../../host/featureDataExport.js';
 import { exportCommerceDataPage } from './dataExport.js';
+import { commerceAppMigrations } from './appMigrations.js';
+import { registerCommerceShareResolvers } from './shareResolver.js';
+import { commerceDemo } from './demoSeeders.js';
 
 /** The marker an erased person's acting-user id becomes (same as CRM's ERASED_VALUE). */
 const ERASED_ACTOR = 'erased:subject';
 
 export const commerceFeature: BackendFeature = {
   id: 'commerce',
+  demo: commerceDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
+    registerCommerceShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerProductSourceVerifier(isProductSource); // ADR 0945 P2 — media's product-hint check asks the catalog
     registerFeatureDataPagedExporter('commerce', exportCommerceDataPage); // ADR 0820 §7 + ADR 1110 P3 — read-only, paged export, served after a plan lapse
     registerIntegrityGauge('commerce-catalog-index', catalogIndexGauge); // ADR 1110 D1 — drift + pending intents, daily
@@ -91,17 +96,23 @@ export const commerceFeature: BackendFeature = {
     registerSubjectExporter(exportCommerceSubject, { mirrors: ['eraseCommerce'] });
     registerSubjectEraser(async function eraseCommerce(tenantId, subjectKey) {
       const contactIds = new Set<string>([subjectKey]);
-      await anonymizeOrderShippingForContacts(tenantId, contactIds);
-      await deleteSavedPaymentMethodsForContact(tenantId, subjectKey);
-      await deleteCartsForUser(tenantId, subjectKey);
+      // ADR 1237 P5 — one order that cannot be rewritten must not keep the person's
+      // other orders, cards and carts. Every leg runs; `done()` then reports the failure.
+      const guard = subjectEraserRowGuard('eraseCommerce');
+      await guard.row(() => anonymizeOrderShippingForContacts(tenantId, contactIds, guard), 'anonymizeOrderShippingForContacts');
+      await guard.row(() => clearOrderSourceForSubject(tenantId, subjectKey, guard), 'clearOrderSourceForSubject');
+      await guard.row(() => deleteSavedPaymentMethodsForContact(tenantId, subjectKey, guard), 'deleteSavedPaymentMethodsForContact');
+      await guard.row(() => deleteCartsForUser(tenantId, subjectKey), 'deleteCartsForUser');
       // Data A+ assessment — the person's user id as the acting user on orders,
       // refunds, stock movements, quotes, quote revisions, subscriptions and price
       // lists. Rows stay (commercial and accounting records); the id is redacted.
       const { forms } = subjectKeyForms(subjectKey);
       const isThem = (id: string): boolean => forms.has(id);
-      for (const scrub of [scrubOrderCreator, scrubRefundCreator, scrubStockMovementActor, scrubQuoteCreator, scrubQuoteRevisionActor, scrubProductSubCreator, scrubPriceListCreator]) {
-        await scrub(tenantId, isThem, ERASED_ACTOR);
+      await guard.row(() => scrubOrderCreator(tenantId, isThem, ERASED_ACTOR, guard), 'scrubOrderCreator');
+      for (const scrub of [scrubRefundCreator, scrubStockMovementActor, scrubQuoteCreator, scrubQuoteRevisionActor, scrubProductSubCreator, scrubPriceListCreator]) {
+        await guard.row(() => scrub(tenantId, isThem, ERASED_ACTOR), scrub.name);
       }
+      guard.done();
     });
     // ADR 0905 D6 — the transactional transport (the brokered spine) is registered by
     // the `email` feature now, which owns it; commerce only sends through the host seam,
@@ -150,6 +161,7 @@ export const commerceFeature: BackendFeature = {
     'feature.commerce.buyer.nodes',
     'vendor.openwop-app.commerce.buyer.agents',
   ],
+  hostContributions: { appMigrations: commerceAppMigrations }, // ADR 1241 S4 — this feature's app-migration bodies
   toggleDefault: {
     id: 'commerce',
     label: 'E-Commerce',
@@ -164,6 +176,12 @@ export const commerceFeature: BackendFeature = {
   // (`../crm`), so E-Commerce cannot function without the CRM core (ADR 0194
   // disable-lock).
   dependsOn: ['crm'],
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d2; user decision U3) — billing left core.
+  // This package reads billing's Stripe secret ref and signature check and registers
+  // on its subscription-invoice hook, and its Stripe events arrive only on billing's ONE webhook. So every
+  // build that ships it must ship billing: without it the charge path compiles while
+  // nothing applies the events. Build scope only: no disable-lock on billing's toggle.
+  buildRequires: ['billing'],
   // ADR 0877 — SOFT: live storefront checkout for a non-operator tenant settles
   // through its Commerce Connect account. With commerce-connect OFF the store is
   // demo (no charge), never broken — so this is a recommendation, not a lock.

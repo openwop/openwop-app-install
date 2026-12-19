@@ -260,6 +260,13 @@ its own verdict, so the quarterly evidence is self-describing.
      says so;
   3. **the 3 latest** releases.
   Today that is 0.1.0, 0.2.0, 0.11.0, 0.14.0, 0.21.0, 0.22.0, 0.23.0.
+
+  > **CORRECTED 2026-12-16 (ADR 1215 D5 correction):** every rule above applies
+  > to the releases BEFORE the current one. The current release
+  > (`releases.json` `latest`) is the upgrade target, not a starting point, and
+  > its fixture can only be built from its tag after it is cut, so it joins the
+  > set at the next cut. At the v0.25.0 cut the set is 0.1.0, 0.2.0, 0.11.0,
+  > 0.14.0, 0.22.0, 0.23.0, 0.24.0.
 - **Forward policy, from 1.0:** an install on any release published in the last
   12 months upgrades directly. An older install upgrades through a named
   **upgrade stop**: a release marked `requiredStop` with that reason. The release

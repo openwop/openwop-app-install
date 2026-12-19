@@ -19,6 +19,20 @@
  */
 import { describe, it, expect } from 'vitest';
 import { ALL_DASHBOARD_TILES, HOST_DASHBOARD_TILES, defaultLayoutFrom } from '../allTiles.js';
+import { FRONTEND_FEATURES } from '../../registry.js';
+import { ADOPTER_FRONTEND_FEATURES } from '../../adopterFeatures.js';
+import { loadFeatureExtensions } from '../../featureExtensions.js';
+import { FEATURE_DASHBOARD_TILES } from '../../dashboardTiles.registry.js';
+
+/** The tiles this repo ships: the host's plus those its own features contribute
+ *  (core-shrink S8 moved 28 product tiles onto their features). An adopter's
+ *  features declare their own tiers beside their pages, which this table cannot see. */
+const FIRST_PARTY_TILES = [
+  ...HOST_DASHBOARD_TILES,
+  ...FEATURE_DASHBOARD_TILES.flatMap((f) => f.tiles),
+  ...(await loadFeatureExtensions(FRONTEND_FEATURES.filter((f) => !ADOPTER_FRONTEND_FEATURES.includes(f))))
+    .flatMap(({ feature, ext }) => [...(feature.dashboardTiles ?? []), ...(ext.dashboardTiles ?? [])]),
+];
 
 /** ADR 0377 pin — tile tier mirrors the nav tier of the page each tile links to
  *  (verified against chrome/features.tsx + each feature's routes.tsx). A change
@@ -66,19 +80,20 @@ describe('dashboard catalog invariants', () => {
     expect(new Set(orders).size).toBe(orders.length);
   });
 
-  // ADR 1031 — the HOST tiles: a tile a feature contributes
-  // (`FrontendFeature.dashboardTiles`, e.g. from an adopter repo) declares its own
-  // tier beside the page it links to, which this table cannot see or pin.
-  it('every host tile has a pinned tier matching its deep-link page (ADR 0377)', () => {
-    for (const t of HOST_DASHBOARD_TILES) {
+  // ADR 1031 — the FIRST-PARTY tiles (host + this repo's features): a tile an
+  // adopter's feature contributes declares its own tier beside the page it links
+  // to, which this table cannot see or pin.
+  it('every first-party tile has a pinned tier matching its deep-link page (ADR 0377)', () => {
+    for (const t of FIRST_PARTY_TILES) {
       expect(TIER_BY_TILE[t.id], `${t.id} missing from TIER_BY_TILE — add it with the linked page's tier`).toBeDefined();
       expect(t.requiredTier, `${t.id} tier must match its page`).toBe(TIER_BY_TILE[t.id]);
     }
-    // TWO-SIDED (grade-tests w116): the pin names exactly the host tiles. A host
+    // TWO-SIDED (grade-tests w116): the pin names exactly the first-party tiles. A
     // tile that is deleted or renamed must leave the table too, or a stale pin
     // reads as a live guarantee; it also proves the loop above was not over an
-    // empty list (55 host tiles at 63e4c73654).
-    expect(Object.keys(TIER_BY_TILE).sort()).toEqual(HOST_DASHBOARD_TILES.map((t) => t.id).sort());
+    // empty list (55 host tiles at 63e4c73654; since core-shrink S8, 27 host + 28
+    // feature-contributed).
+    expect(Object.keys(TIER_BY_TILE).sort()).toEqual(FIRST_PARTY_TILES.map((t) => t.id).sort());
   });
 
   it('the default-ON set is EXACTLY the pinned launchpad (everything else opt-in)', () => {

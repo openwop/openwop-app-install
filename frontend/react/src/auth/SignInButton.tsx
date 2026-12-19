@@ -20,7 +20,6 @@ import { getFormatLocale } from '../i18n/format.js';
 import { BuildingIcon, DownloadIcon, EyeIcon, GlobeIcon, LogOutIcon, TrashIcon, UserIcon } from '../ui/icons/index.js';
 import { toast } from '../ui/toast.js';
 import { announce } from '../ui/announce.js';
-import { downloadMyData } from './downloadMyData.js';
 import { localeOptionCount } from '../i18n/LanguageSwitcher.js';
 import { publishAccountPresence } from './accountPresence.js';
 import { refreshBackendSession, setBackendSessionUser, useBackendSession } from './backendSession.js';
@@ -421,6 +420,8 @@ export function SignInButton() {
                   // so say it once through the shared polite region (DMD-2).
                   announce(t('downloadMyDataPreparing'));
                   try {
+                    // Loaded on click: the export is rare, and this menu is entry chrome.
+                    const { downloadMyData } = await import('./downloadMyData.js');
                     const r = await downloadMyData();
                     if (r.ok) {
                       if (r.complete) toast.success(t('downloadMyDataDone'));

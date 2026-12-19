@@ -12,9 +12,13 @@
 
 import type { BackendFeature } from '../types.js';
 import { registerCampaignConnectorsRoutes } from './routes.js';
+import { registerCampaignConnectorsPreflightChecks } from './preflightChecks.js';
+import { registerCampaignConnectorsResultsSections } from './resultsSections.js';
 import { buildCampaignConnectorsSurface, CAMPAIGN_CONNECTORS_SURFACE_POLICY } from './surface.js';
 import { registerCampaignConnectorsErasure } from './erasure.js';
 import { SCHEDULED_CONVERSIONS_TOGGLE } from './conversionDelivery.js';
+import { onConnectionRevoked } from '../../host/connectionLifecycle.js';
+import { noticeRevokedAdConnection } from './revokedConnectionNotice.js';
 
 export const campaignConnectorsFeature: BackendFeature = {
   id: 'campaign-connectors',
@@ -22,6 +26,13 @@ export const campaignConnectorsFeature: BackendFeature = {
     // ADR 0907 D8 — the relay-queue DSAR eraser, registered unconditionally.
     registerCampaignConnectorsErasure();
     registerCampaignConnectorsRoutes(deps);
+    // ADR 1246 D2.3 — the base layer of the campaign results read.
+    registerCampaignConnectorsResultsSections();
+    // ADR 1246 D5 — the advisory pixel check on the campaign launch checklist.
+    registerCampaignConnectorsPreflightChecks();
+    // PLT-14 — tell the workspace admins when an ad platform connection is removed
+    // (keyed: a repeated boot overwrites the slot).
+    onConnectionRevoked('campaign-connectors-notice', async (e) => { await noticeRevokedAdConnection(deps.storage, e); });
   },
   surface: { id: 'campaign-connectors', build: buildCampaignConnectorsSurface, orgPolicy: CAMPAIGN_CONNECTORS_SURFACE_POLICY },
   // ADR 0907 D7 (lead amendment) — the SCHEDULED conversions delivery
@@ -51,4 +62,10 @@ export const campaignConnectorsFeature: BackendFeature = {
     bucketUnit: 'tenant',
     salt: 'campaign-connectors',
   },
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d1; user decision Q15) — consent left core.
+  // Audience upload and the pixel service import the consent store,
+  // so every build that ships this feature must ship consent: without it the store
+  // would compile unregistered, and it reads an unregistered toggle as OFF
+  // (permissive). Build scope only: no disable-lock, no bundle pull-in.
+  buildRequires: ['consent'],
 };

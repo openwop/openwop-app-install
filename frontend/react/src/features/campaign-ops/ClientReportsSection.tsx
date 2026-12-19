@@ -12,6 +12,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
+import { ConfirmDialog } from '../../ui/ConfirmDialog.js';
+import { copyToClipboard } from '../../ui/copyToClipboard.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { Notice } from '../../ui/Notice.js';
 import { SelectField, TextField } from '../../ui/Field.js';
@@ -19,8 +21,8 @@ import { formatDateTime } from '../../i18n/format.js';
 import { ReportFiguresTable } from './reportFigures.js';
 import { CampaignOpsError } from './campaignOpsClient.js';
 import {
-  computeReport, createDefinition, listDefinitions, listReports, sendReportForReview,
-  type ClientReport, type ReportDefinition, type ReportPeriodKind,
+  computeReport, createDefinition, listDefinitions, listReports, sendReportForReview, sendReportLinks, withdrawReport,
+  type ClientReport, type ReportDefinition, type ReportPeriodKind, type SentReportLink,
 } from './reportsClient.js';
 
 type Load = { kind: 'loading' } | { kind: 'off' } | { kind: 'failed' } | { kind: 'ready'; definitions: ReportDefinition[]; reports: ClientReport[] };
@@ -30,7 +32,7 @@ function isOff(e: unknown): boolean {
   return e instanceof CampaignOpsError && e.status === 404 && /not enabled/i.test(e.message);
 }
 
-function ReportView({ report, t }: { report: ClientReport; t: TFn }): JSX.Element {
+function ReportView({ report, t, orgId, onChanged }: { report: ClientReport; t: TFn; orgId: string; onChanged: () => Promise<void> }): JSX.Element {
   return (
     <div className="u-mt-3">
       <p className="u-fs-13 u-mt-0">
@@ -38,6 +40,86 @@ function ReportView({ report, t }: { report: ClientReport; t: TFn }): JSX.Elemen
         {t('reportsPeriodRange', { start: report.periodStart, end: report.periodEnd })} · {t('reportsFingerprint')} <code title={report.snapshotHash}>{report.snapshotHash.slice(0, 10)}</code>
       </p>
       <ReportFiguresTable metrics={report.snapshot.metrics} title={report.title} />
+      {report.status === 'published' ? <PublishedReportActions orgId={orgId} report={report} t={t} onChanged={onChanged} /> : null}
+    </div>
+  );
+}
+
+/** The reasons the server gives for refusing to send; anything else is a plain failure. */
+const SEND_REASONS = ['portal_off', 'client_inactive', 'report_not_published', 'no_client_contact'];
+
+/**
+ * ANL-14 — what can be done with a PUBLISHED report: send it to the client's
+ * contacts, or withdraw it. The server built both in ADR 0957 P2; no screen
+ * called them. A link is returned once, so a contact who was not emailed keeps a
+ * "Copy link" button until the section is closed.
+ */
+function PublishedReportActions({ orgId, report, t, onChanged }: { orgId: string; report: ClientReport; t: TFn; onChanged: () => Promise<void> }): JSX.Element {
+  const [busy, setBusy] = useState<'send' | 'withdraw' | null>(null);
+  const [links, setLinks] = useState<SentReportLink[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [withdrawError, setWithdrawError] = useState<string | null>(null);
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+
+  const send = async (): Promise<void> => {
+    setBusy('send'); setError(null);
+    try {
+      const sent = await sendReportLinks(orgId, report.reportId);
+      if (alive.current) setLinks(sent);
+    } catch (e) {
+      if (!alive.current) return;
+      const reason = e instanceof CampaignOpsError ? e.reason : undefined;
+      setError(reason && SEND_REASONS.includes(reason) ? t(`reportsSendRefused_${reason}`) : e instanceof CampaignOpsError && e.status === 403 ? t('reportsSendForbidden') : t('reportsSendLinksFailed'));
+    } finally { if (alive.current) setBusy(null); }
+  };
+  const withdraw = async (): Promise<void> => {
+    setBusy('withdraw'); setWithdrawError(null);
+    try {
+      await withdrawReport(orgId, report.reportId);
+      if (!alive.current) return;
+      setConfirming(false); setLinks(null);
+      await onChanged();
+    } catch (e) {
+      if (alive.current) setWithdrawError(e instanceof CampaignOpsError && e.status === 403 ? t('reportsWithdrawForbidden') : t('reportsWithdrawFailed'));
+    } finally { if (alive.current) setBusy(null); }
+  };
+
+  return (
+    <div className="u-mt-2" data-testid="report-actions">
+      <div className="action-bar u-flex u-gap-2">
+        <Button variant="secondary" size="sm" disabled={busy !== null} onClick={() => void send()}>{t(links ? 'reportsSendAgain' : 'reportsSendToClient')}</Button>
+        <Button variant="quiet" size="sm" disabled={busy !== null} onClick={() => { setWithdrawError(null); setConfirming(true); }}>{t('reportsWithdraw')}</Button>
+      </div>
+      {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
+      {links ? (
+        <div className="u-mt-2">
+          <Notice variant="success" announce={t('reportsLinksSent', { count: links.length })}>{t('reportsLinksSent', { count: links.length })}</Notice>
+          <ul className="u-m-0 u-fs-13" aria-label={t('reportsLinksListLabel')}>
+            {links.map((l) => (
+              <li key={l.collaboratorId} data-testid="report-link">
+                {l.displayName} ({l.email}) · {l.emailed ? t('reportsLinkEmailed') : t('reportsLinkNotEmailed')}
+                {l.expiresAt ? <> · {t('reportsLinkExpires', { when: formatDateTime(l.expiresAt) })}</> : null}{' '}
+                <Button variant="link" aria-label={t('reportsCopyLinkAria', { name: l.displayName })} onClick={() => void copyToClipboard(l.url, t('reportsLinkCopied'))}>{t('reportsCopyLink')}</Button>
+              </li>
+            ))}
+          </ul>
+          <p className="muted u-fs-12 u-mb-0">{t('reportsLinksOnce')}</p>
+        </div>
+      ) : null}
+      {confirming ? (
+        <ConfirmDialog
+          title={t('reportsWithdrawTitle')}
+          body={t('reportsWithdrawBody')}
+          confirmLabel={t('reportsWithdraw')}
+          danger
+          busy={busy === 'withdraw'}
+          {...(withdrawError ? { error: withdrawError } : {})}
+          onConfirm={() => void withdraw()}
+          onCancel={() => setConfirming(false)}
+        />
+      ) : null}
     </div>
   );
 }
@@ -131,7 +213,7 @@ function ClientReportsForOrg({ orgId }: { orgId: string }): JSX.Element | null {
                             <Button variant="link" aria-expanded={open === r.reportId} onClick={() => setOpen(open === r.reportId ? null : r.reportId)}>
                               {t('reportsComputedAt', { when: formatDateTime(r.generatedAt) })}
                             </Button>
-                            {open === r.reportId ? <ReportView report={r} t={t} /> : null}
+                            {open === r.reportId ? <ReportView report={r} t={t} orgId={orgId} onChanged={refresh} /> : null}
                           </li>
                         ))}
                       </ul>

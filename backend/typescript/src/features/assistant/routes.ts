@@ -20,17 +20,16 @@ import {
   listMeetings,
   getMeeting,
   listStakeholders,
-  listPendingActions,
-  getPendingAction,
-  editPendingAction,
   type CommitmentStatus,
 } from './assistantService.js';
+import { listPendingActions, getPendingAction } from '../../host/actionQueue/store.js';
 import { listLoopStatuses, enableLoop, disableLoop } from './loops.js';
 import { composeBriefing } from './briefing.js';
-import { contentHashOf, decideActionViaApproval, mayActOnAction, projectActionCard, type ActionActor } from './actionApproval.js';
+import { decideActionViaApproval, mayActOnAction, type ActionActor } from '../../host/actionQueue/approval.js';
 import { buildAssistantHealth } from './health.js';
 import { requireSuperadmin } from '../../host/superadmin.js';
-import { callerSubjectSpellings, requireTenantScope } from '../featureRoute.js';
+import { callerSubjectSpellings, requireFeatureEnabled, requireTenantScope } from '../featureRoute.js';
+import { ASSISTANT_LABEL, ASSISTANT_TOGGLE } from './access.js';
 import { isOwnPersonalWorkspace } from '../../host/requestSubject.js';
 import { findAssistantAgent } from './capability.js';
 import { randomUUID } from 'node:crypto';
@@ -40,9 +39,10 @@ import { createLogger } from '../../observability/logger.js';
 
 const log = createLogger('features.assistant.routes');
 
-// Graduated off the feature toggle (2026-06-11, feature.ts § Correction) — the
-// Chief of Staff is a real roster agent and its surfaces serve unconditionally
-// as always-on substrate (the standalone /assistant page is removed).
+// Core-shrink Wave 2 (ADR 1241, feature.ts § Correction 2026-12-17): every route
+// below resolves the `assistant` toggle first (404 when off, the plan check when
+// the `agents` bundle is sold), through the shared `wrap`. Until then they served
+// unconditionally as always-on substrate.
 const tenantOf = (req: Request): string => req.tenantId ?? 'default';
 
 export function registerAssistantRoutes(deps: RouteDeps): void {
@@ -50,6 +50,7 @@ export function registerAssistantRoutes(deps: RouteDeps): void {
   const wrap = (h: (req: Request, res: import('express').Response) => Promise<void>) =>
     async (req: Request, res: import('express').Response, next: import('express').NextFunction) => {
       try {
+        await requireFeatureEnabled(req, ASSISTANT_TOGGLE, ASSISTANT_LABEL);
         await h(req, res);
       } catch (err) {
         next(err);
@@ -273,52 +274,10 @@ export function registerAssistantRoutes(deps: RouteDeps): void {
   app.post('/host/openwop-app/assistant/pending-actions/:id/approve', decideRoute('approved'));
   app.post('/host/openwop-app/assistant/pending-actions/:id/reject', decideRoute('rejected'));
 
-  // §12 T4 — edit a still-pending draft. Kind/sources/taint are immutable;
-  // the card surfaces `editedAt` so the approver knows they approve an edit.
-  app.patch('/host/openwop-app/assistant/pending-actions/:id', wrapWrite(async (req, res) => {
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const editedByUserId = req.userId ?? req.principal?.principalId;
-    const recipientDiff =
-      body.recipientDiff && typeof body.recipientDiff === 'object' &&
-      Array.isArray((body.recipientDiff as Record<string, unknown>).before) &&
-      Array.isArray((body.recipientDiff as Record<string, unknown>).after)
-        ? (body.recipientDiff as { before: string[]; after: string[] })
-        : undefined;
-    // ADR 0862 D2 — you edit the version you read: the editor's displayed hash is required
-    // and compared INSIDE the CAS, on the row being swapped.
-    const expectedContentHash = typeof body.expectedContentHash === 'string' && body.expectedContentHash.trim().length > 0 ? body.expectedContentHash.trim() : undefined;
-    // ADR 0878 D6 — another org's action is not yours to edit (uniform 404: no oracle).
-    const target = await getPendingAction(tenantOf(req), req.params.id);
-    if (target && !(await mayActOnAction(tenantOf(req), target, await actorOf(req)))) {
-      throw new OpenwopError('not_found', 'Pending action not found.', 404, { actionId: req.params.id });
-    }
-    // A support reply's target ticket is fixed at draft time (ADR 0878 D6); the
-    // service drops a payload change, and the route SAYS so rather than answering
-    // 200 for an edit that did not happen (grade-code SD2CD-12).
-    if (target?.kind === 'servicedesk.reply' && body.payload !== undefined) {
-      throw new OpenwopError('validation_error', 'A support reply\'s ticket cannot be changed — edit the reply text, or draft a new reply on the other ticket.', 422, { field: 'payload' });
-    }
-    if (expectedContentHash === undefined) {
-      throw new OpenwopError('validation_error', 'This draft is out of date. Reload it before editing.', 400, { field: 'expectedContentHash', reason: 'content_hash_required' });
-    }
-    const edited = await editPendingAction(tenantOf(req), req.params.id, {
-      ...(typeof body.draft === 'string' ? { draft: body.draft } : {}),
-      ...(body.payload && typeof body.payload === 'object' ? { payload: body.payload as Record<string, unknown> } : {}),
-      ...(recipientDiff !== undefined ? { recipientDiff } : {}),
-      ...(editedByUserId !== undefined ? { editedByUserId } : {}),
-    }, (current) => contentHashOf(current) === expectedContentHash);
-    if (!edited.ok) {
-      if (edited.reason === 'content_changed') {
-        throw new OpenwopError('conflict', 'This draft changed since you opened it. Re-read it before editing.', 409, {
-          reason: 'action_changed', actionId: req.params.id, ...(edited.current ? { contentHash: contentHashOf(edited.current) } : {}),
-        });
-      }
-      throw new OpenwopError('conflict', 'Action is missing or no longer pending — a decided action is re-drafted, not edited.', 409, { actionId: req.params.id });
-    }
-    // The projected CARD (with its new `contentHash`), so the editor's next approve binds to
-    // the bytes they just wrote — the edit-then-approve binding.
-    res.json(projectActionCard(edited.action));
-  }));
+  // §12 T4 — the draft EDIT (`PATCH …/pending-actions/:id`) is a host route now
+  // (`routes/actionQueueEdit.ts`, same path): editing a queued draft is queue
+  // substrate, like deciding it, and must not go through the assistant toggle,
+  // because the service desk's replies are edited there too (core-shrink, ADR 1241).
 
   // ── Briefing (ADR 0023 §12 T3 — loop 5's read surface) ──
   // ONE batched read (commitments + meetings + approvals composed server-side)

@@ -24,7 +24,7 @@
  */
 import type { ConfigDomain, ConfigDomainDiff } from '../../../host/configDomains.js';
 import { listOwned, getOwned, setPublishedRevision, isAuthoredByOtherTenant } from '../../../host/workflowOwnership.js';
-import { getRevision } from '../../../host/workflowRevisions.js';
+import { getRevision, markRevisionPublished } from '../../../host/workflowRevisions.js';
 import { workflowRoomLive } from '../../../host/collab/workflowCollabResource.js';
 
 type PinPayload = Record<string, string>;
@@ -102,6 +102,10 @@ export const workflowPinsDomain: ConfigDomain = {
         }
         if (!(await setPublishedRevision(tenantId, workflowId, revisionHash))) {
           failed.push(`${workflowId} (concurrent edits kept winning — retry the apply)`);
+        } else {
+          // ADR 1254 §3.0 — a restored pin is a publish: mark the row so the
+          // keep-N prune never deletes it under a waiting run.
+          await markRevisionPublished(tenantId, workflowId, revisionHash);
         }
       } catch (err) {
         failed.push(`${workflowId} (${err instanceof Error ? err.message : String(err)})`);

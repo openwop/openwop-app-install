@@ -24,7 +24,7 @@ vi.mock('../src/providers/catalog.js', async (importOriginal) => {
   };
 });
 
-import { listedModelCapabilities } from '../src/features/model-router/routableProviders.js';
+import { listedModelCapabilities } from '../src/host/routableProviders.js';
 
 describe('listedModelCapabilities', () => {
   it('a vision model of a vision provider carries vision-input', () => {

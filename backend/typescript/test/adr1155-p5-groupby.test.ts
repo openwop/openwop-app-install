@@ -22,7 +22,7 @@ import {
   KANBAN_CARD_TYPE, __listBoardCardsPageFromRows, __resetKanbanStore, createBoard, createCard, listBoardCardsPage, listCards,
   setBoardGroupBy, updateCardFields, type KanbanBoard, type KanbanBoardPageQuery, type KanbanCard,
 } from '../src/host/kanbanService.js';
-import { __forgetVerifiedIndexes } from '../src/features/entities/systemIndex.js';
+import { __forgetVerifiedIndexes } from '../src/host/contentKernel/systemIndex.js';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';

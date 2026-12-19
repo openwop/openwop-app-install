@@ -40,6 +40,7 @@ import { logIsolationMemoryBudgetAtBoot } from './host/isolation/childProcessAda
 import { isEntryModule } from './host/entryModule.js';
 import { traceContextMiddleware } from './middleware/traceContext.js';
 import { httpMetricsMiddleware } from './middleware/httpMetrics.js';
+import { requestTickMiddleware } from './observability/requestTicks.js';
 import { authMiddleware, isPublicPath } from './middleware/auth.js';
 import { workloadIdentityMiddleware } from './middleware/workloadIdentity.js';
 import { wireAuthorityRunStamping } from './host/authorityContext.js';
@@ -59,6 +60,8 @@ import { attachCollabWebSocket } from './host/collab/collabServer.js';
 import { attachRegisteredUpgradeHandlers } from './host/upgradeRegistry.js';
 import { errorEnvelopeMiddleware } from './middleware/errorEnvelope.js';
 import { isSessionAuthorityRegistered } from './host/sessionAuthority.js';
+import { assertDiscoveryFacetsBacked } from './host/discoveryFacets.js';
+import { assertAgentServingBacked } from './host/agentServing.js';
 import { subjectLinkRealmAlignment } from './host/auth/subjectLinkService.js';
 import { requestTimeoutMiddleware } from './middleware/requestTimeout.js';
 import { jsonGzipMiddleware } from './middleware/jsonGzip.js';
@@ -88,7 +91,9 @@ import { registerHostSurfacesV2Extension, seedDefaultHostSurfaces } from './boot
 import { registerExtFamilyRecords } from './host/extFamilyRecords.js';
 import { registerAiProvidersV2Extension } from './routes/discovery.js';
 import { seedHostArtifactTypes } from './host/artifactTypes.js';
+import { registerInteractiveArtifactTypes } from './host/interactiveArtifactTypes.js';
 import { loadArtifactTypePacks, defaultArtifactTypePackRoots } from './host/artifactTypePackLoader.js';
+import { checkFilmScenePackPins } from './features/filmSceneRegistry.js';
 import { seedShowcaseWorkforces } from './host/workforceService.js';
 import { withinBootBudget } from './host/bootBudget.js';
 import { demoMode } from './host/demoMode.js';
@@ -102,7 +107,6 @@ import { registerPgSqlAdapter, verifyPgSqlBackend } from './host/sql/pgSql.js';
 import { processLocalStorageFamilies } from './host/storageFamilyAdvert.js';
 import { setChatStorage } from './host/chatSurface.js';
 import { setKanbanTriggerDeliveryDeps } from './host/kanbanTriggerDelivery.js';
-import { setWarehouseLoadStorage } from './features/destination-sync/warehouseLoadService.js';
 import { openStorage, storageDurability } from './storage/index.js';
 import type { Storage } from './storage/storage.js';
 import { createHostAdapterSuite, type HostAdapterSuite } from './host/index.js';
@@ -115,21 +119,12 @@ import { startScheduleDaemon } from './host/scheduleDaemon.js';
 import { backfillApprovalIndexes } from './host/approvalService.js';
 import { pruneOrphanedConfigs } from './host/featureToggles/service.js';
 import { startConnectionsRefreshDaemon } from './features/connections/refreshDaemon.js';
-// WF-KB-3 / KSWF-1 — the recurring knowledge sync is now a per-source scheduler job
-// firing the `knowledge-sync.run` workflow (the gmailSync twin); the bespoke daemon
-// is deleted. `backfillKnowledgeSyncJobs` migrates pre-existing sources once at boot.
 import { startTimerSweepDaemon } from './host/timerSweepDaemon.js';
 import { startDsarDeadlineWatch } from './host/dsarRequestLog.js';
-import { startSegmentEntryDaemon } from './features/cdp/segmentEntryDaemon.js';
 import { timerResumeContinuation } from './routes/interrupts.js';
-import { startWorkGraphDaemon } from './features/ambient-work-graph/workGraphSweep.js';
-import { backfillKnowledgeSyncJobs } from './features/knowledge-sync/knowledgeSyncService.js';
-import { startCrmSnapshotDaemon } from './features/crm/snapshotDaemon.js';
-import { startFunnelWeeklySummaryDaemon, weeklySummaryEnabled } from './features/billing/funnelWeeklySummary.js';
 import { startOperatorAccessSweepDaemon } from './host/operatorAccess.js';
-import { listCrmOrgScopes } from './features/crm/crmEntitiesService.js';
 import { shouldStartRetentionSweep, startRetentionSweepDaemon } from './host/retentionSweepDaemon.js';
-import { configureDeleteEngine } from './host/deleteEngine.js';
+import { configureDeleteEngine, drainDeleteEngineWithin } from './host/deleteEngine.js';
 import { startHeartbeatDaemon } from './host/heartbeatService.js';
 import { listRosterTenants } from './host/rosterService.js';
 import { getInstanceId } from './host/instanceId.js';
@@ -407,6 +402,10 @@ export async function createApp(config: AppConfig): Promise<Express> {
   // family cannot carry (its `authModes` is a flat vocabulary).
   registerAiProvidersV2Extension();
   seedHostArtifactTypes(); // ADR 0055 — host-native artifact types (RFC 0071/0075)
+  // Core-shrink S10 (ADR 1241) — the `interactive.*` types are substrate: BI emits
+  // `interactive.chart` and the renderers are core chat, so every build registers them,
+  // with or without the interactive-artifacts producer (the Visualizer's tools + packs).
+  registerInteractiveArtifactTypes();
 
   // Wire host surfaces (kv/table/cache/blob/queue/fs/sql/vector/messaging
   // /observability) so pack-authored nodes delegating to ctx.storage / ctx.db
@@ -442,11 +441,8 @@ export async function createApp(config: AppConfig): Promise<Express> {
   // its one durable trigger delivery adapter here so moves from a workflow use
   // the exact RFC 0083 path as moves from the HTTP board route.
   setKanbanTriggerDeliveryDeps({ storage, hostSuite });
-  // ADR 0292 / CDP-D §6 — the destination-sync `warehouseLoad` surface verb runs the
-  // governed BigQuery insert through brokeredEgress, which types a `Storage`; a feature
-  // surface is built from a BundleScope with no storage handle, so inject it here
-  // (the setChatStorage precedent).
-  setWarehouseLoadStorage(storage);
+  // (The destination-sync `warehouseLoad` Storage injection moved into that feature's
+  // `registerRoutes` — core-shrink S7, ADR 1241.)
 
   // RFC 0027 + RFC 0028 — boot-time prompt-store init. Loads the
   // host-built-in PromptTemplate fixtures shipped under
@@ -631,6 +627,9 @@ export async function createApp(config: AppConfig): Promise<Express> {
   // ADR 0055 Phase 3 — register kind:'artifact-type' packs (after mount, so the
   // repo's vendored packs are symlinked into the pack dir). Registers through the
   // SAME host registry as native types.
+  // ADR 1208 D3a — compare mounted packs' inlined film renderers with their pins
+  // (export status only; live presenting never waits on it). A no-op upstream.
+  void checkFilmScenePackPins().catch((error: unknown) => log.error('film_scene_pin_check_failed', { error: error instanceof Error ? error.message : String(error) }));
   const artifactTypePackResults = loadArtifactTypePacks({ roots: defaultArtifactTypePackRoots() });
   if (artifactTypePackResults.registered.length > 0) log.info('artifact_type_packs_registered', { count: artifactTypePackResults.registered.length });
 
@@ -787,6 +786,12 @@ export async function createApp(config: AppConfig): Promise<Express> {
   // reports a host as healthy while it is refusing everyone.
   app.use(httpMetricsMiddleware());
 
+  // ADR 1242 D2 (P1c) — features' per-request ticks (bounded, in memory, never
+  // failing the request): today the instance-scoped alert evaluation, which
+  // runs on the first request after each interval. Before auth, so a process
+  // that refuses everyone still evaluates its own isolation signals.
+  app.use(requestTickMiddleware());
+
   // Bearer-token auth — stub: any non-empty token resolves to a synthetic
   // principal. Replace with Firebase / OIDC / your IdP for real deploys.
   app.use(authMiddleware());
@@ -863,6 +868,12 @@ export async function createApp(config: AppConfig): Promise<Express> {
   if (!isSessionAuthorityRegistered()) {
     throw new Error('ADR 0621: no session authority registered after feature registration — the users feature must call registerSessionAuthority at init.');
   }
+
+  // ADR 1241 S6 (D-viii) — advertisement requires registration: refuse to boot when
+  // an env flag enables a discovery facet whose serving feature is not composed.
+  assertDiscoveryFacetsBacked();
+  // ADR 1241 W1 — likewise OPENWOP_AGENT_VERSIONS, whose resolver only agent-deployments registers.
+  assertAgentServingBacked();
 
   // USERS-13 (ADR 0613 / RFC 0159) + RFC 0164 (ADR 0623) — the combined leaver
   // contract needs the production SAML SP and every SCIM lane to key the
@@ -1052,18 +1063,6 @@ async function main(): Promise<void> {
   // OPENWOP_ASSET_ACCESS is off.
   assetAccessBootWarnings(); // ADR 1211 D3 — the two asset switches, read once at boot
   const assetGrantReconciler = startAssetGrantReconciler();
-  // ADR 0107 Phase 3b / WF-KB-3 / KSWF-1 — a SyncSource's cadence fires as a
-  // per-source scheduler job running the `knowledge-sync.run` workflow (the
-  // gmailSync twin), on the ONE host scheduler. The bespoke `knowledgeSyncDaemon`
-  // is DELETED (the parallel infra KSWF-1 named). Backfill migrates pre-existing
-  // sources (registering a job + owned workflow for any without a `jobId`) once at
-  // boot — after the chain packs are loaded (line ~509). Best-effort: a backfill
-  // failure must not fail the boot; the per-tenant spend gate (WF-KB-4) now lives
-  // in the `knowledge-sync` surface, fail-closed, so a disabled tenant's fired job
-  // does zero egress.
-  void backfillKnowledgeSyncJobs().catch((err) =>
-    log.warn('knowledge_sync_backfill_failed', { error: err instanceof Error ? err.message : String(err) }),
-  );
   // ADR 0267 / CDP-E — self-advancing timed waits: resolve due `timer` interrupts
   // by RESUMING their runs (the injected `resolveAndResume` continuation). Unblocks
   // "wait N days then send" journeys; CAS-guarded fire-once across the fleet.
@@ -1073,33 +1072,20 @@ async function main(): Promise<void> {
     storage,
     resume: timerResumeContinuation(storage, hostSuite), // ADR 0778 C1 — preclaimed
   });
-  // ADR 0267 / CDP-E — segment-entered trigger: diff watched-segment membership
-  // and emit `crm.segment.entered` per newly-entered contact (fires bound journeys
-  // via the existing HostEventBinding path — no parallel trigger source).
-  const segmentEntryDaemon = startSegmentEntryDaemon({ storage });
-  // ADR 0137 — opt-in ambient work-graph sweep (env-gated; per-tenant toggle checked
-  // inside; the GET route reads stored suggestions, an explicit refresh sweeps on demand).
-  const workGraphDaemon = process.env.OPENWOP_WORKGRAPH_SWEEP_ENABLED === 'true'
-    ? startWorkGraphDaemon({ storage }, listRosterTenants)
-    : null;
-  // ADR 0210 §2 — weekly CRM pipeline snapshots (env-gated; default OFF like
-  // the other opt-in sweep daemons above).
-  const crmSnapshotDaemon = process.env.OPENWOP_CRM_SNAPSHOT_ENABLED === 'true'
-    ? startCrmSnapshotDaemon({ storage }, listCrmOrgScopes)
-    : null;
-  // ADR 0820 §7 (funnel digest) — the operator's weekly paywall-funnel notice
-  // (env-gated `OPENWOP_BILLING_FUNNEL_WEEKLY_SUMMARY`, default OFF; the pass
-  // re-checks it, and claims one slot per ISO week fleet-wide).
-  const funnelWeeklySummaryDaemon = weeklySummaryEnabled()
-    ? startFunnelWeeklySummaryDaemon({ storage })
-    : null;
   // ADR 0910 D7.3 — operator-access boot pass + hourly sweep: audits expiry and
   // eligibility review, notifies the other superadmins, deletes ended rows. It
   // decides no authority (D4 checks every activation at use time).
   const operatorAccessSweepDaemon = startOperatorAccessSweepDaemon();
   // ADR 1031 — features' own background work (`BackendFeature.onStart`), last,
   // after the host's daemons: e.g. kicktodo-metrics' verifier-sample igniter
-  // (ADR 0432 P3), which this file used to import and start by name.
+  // (ADR 0432 P3), which this file used to import and start by name. Core-shrink S7
+  // (ADR 1241) moved five more here, each with its gate unchanged: the cdp
+  // segment-entry daemon, the knowledge-sync boot backfill, the ambient work-graph
+  // sweep (OPENWOP_WORKGRAPH_SWEEP_ENABLED), the crm snapshot daemon
+  // (OPENWOP_CRM_SNAPSHOT_ENABLED) and the billing funnel weekly summary
+  // (OPENWOP_BILLING_FUNNEL_WEEKLY_SUMMARY). All start synchronously in this same
+  // tick as before, no daemon runs a tick at start (each arms an unref'd timer), and
+  // the backfill stays fire-and-forget, so the move reorders only log lines.
   const featureDaemons = startFeatureDaemons({ storage, hostSuite, listRosterTenants });
   // SHUTDOWN-1 — this handler used to stop the daemons and drain the pool but
   // never close the HTTP server and never exit, so the `app.listen` handle held
@@ -1149,10 +1135,6 @@ async function main(): Promise<void> {
       assetGrantReconciler.stop();
       timerSweepDaemon.stop();
       dsarDeadlineWatch.stop();
-      segmentEntryDaemon.stop();
-      workGraphDaemon?.stop();
-      crmSnapshotDaemon?.stop();
-      funnelWeeklySummaryDaemon?.stop();
       operatorAccessSweepDaemon.stop();
       for (const d of featureDaemons) d.handle.stop();
       // Flush buffered OTel spans before exit (DATA-4). Best-effort; don't
@@ -1170,7 +1152,13 @@ async function main(): Promise<void> {
       // instance's pool connections, which accumulate across churn and pin the
       // db-f1-micro `max_connections` ceiling (→ intermittent 500/503 storms
       // when the pool can no longer acquire a connection). Best-effort.
-      void storage.close();
+      // DEL-N3 — let running compares and any held-skip flush finish, then fold
+      // what is still held (in memory only, so it would leave with the
+      // instance). Bounded so a wedged store cannot hold the pool open past a
+      // couple of seconds; when the cap wins, the skips it leaves behind are
+      // logged (`delete_engine_shutdown_cap_hit`), not lost silently, and so
+      // are they when the drain rejects (`delete_engine_shutdown_drain_failed`).
+      void drainDeleteEngineWithin(2000).finally(() => { void storage.close(); });
 
       // BOUNDED FORCE-EXIT — the backstop, not the mechanism.
       //
@@ -1253,10 +1241,10 @@ async function main(): Promise<void> {
     // leased to one instance, and re-entered on a timer until every one is done.
     if (storage) {
       registerTenantKeyBackfills(); // ADR 1165
-      registerMediaBytesBackfill(); // ADR 1168 — only where object storage is selected
+      registerMediaBytesBackfill(); // ADR 1168 — applies only where object storage is selected (ADR 1235 E1: registered everywhere)
       registerMediaLegacyRowsBackfill(); // RI-1 — legacy rows out of the media library namespace, every host
       registerKvNamespaceBackfill(storage); // ADR 1180 P3 — ns / tenant_id stamps on pre-column feature-store rows
-      registerKvJsonCopyBackfill(storage); // ADR 1180 P7 — JSONB copy of pre-column feature-store values (Postgres only)
+      registerKvJsonCopyBackfill(storage); // ADR 1180 P7 — JSONB copy of pre-column feature-store values (applies on Postgres only)
       startBackfills(storage);
       // ADR 1192 (ANA-3) — drain the analytics outbox into Parquet. A no-op tick
       // while the outbox is empty; the optional engine loads only when there is work.

@@ -43,7 +43,12 @@ const CTX = { runId: 'run-1', replaying: false, nodeId: 'notify', tenantId: 't1'
 
 async function freshStorage() {
   const dir = mkdtempSync(join(tmpdir(), 'adr0591-p2-'));
-  return openStorage(`sqlite://${join(dir, 'ledger.db')}`);
+  const storage = await openStorage(`sqlite://${join(dir, 'ledger.db')}`);
+  // ADR 1222 D4 — the ledger is a keyed run child: an escape for a run that
+  // does not exist is refused, so CTX's run exists, as it does in the executor.
+  const at = new Date().toISOString();
+  await storage.insertRun({ runId: CTX.runId, workflowId: 'wf.adr0591', tenantId: CTX.tenantId, status: 'running', inputs: {}, metadata: {}, configurable: {}, createdAt: at, updatedAt: at });
+  return storage;
 }
 
 beforeEach(() => {

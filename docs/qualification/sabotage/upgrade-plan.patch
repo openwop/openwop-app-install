@@ -1,0 +1,11 @@
+--- a/scripts/upgrade-plan.mjs
++++ b/scripts/upgrade-plan.mjs
+@@ -196,7 +196,7 @@
+   for (const r of rels) {
+     if (r.rollingSafe === false) add(r.version, 'not rolling-safe');
+     if (r.requiredStop === true) add(r.version, 'required stop');
+-    if (typeof r.migrationRunnerChange === 'string' && r.migrationRunnerChange.trim()) add(r.version, `migration runner changed: ${r.migrationRunnerChange}`);
++    if (false && typeof r.migrationRunnerChange === 'string' && r.migrationRunnerChange.trim()) add(r.version, `migration runner changed: ${r.migrationRunnerChange}`);
+   }
+   for (const r of rels.slice(-3)) add(r.version, 'one of the three newest');
+   return rels.filter((r) => why.has(r.version)).map((r) => ({ version: r.version, reasons: why.get(r.version) ?? [] }));

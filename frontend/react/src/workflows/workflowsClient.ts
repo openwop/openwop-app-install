@@ -144,6 +144,10 @@ export interface WorkflowRevisionRow {
   /** ADR 0773 G-03g — the author's display name, when the host could resolve it. */
   createdByName?: string;
   published: boolean;
+  /** ADR 1254 P1 — when this revision was first published (absent = never). */
+  publishedAt?: string;
+  /** ADR 1254 P1 — its version number: the order of first publication. */
+  version?: number;
   isHead: boolean;
 }
 

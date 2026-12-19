@@ -1,0 +1,10 @@
+--- a/backend/typescript/src/host/workflowOwnership.ts
++++ b/backend/typescript/src/host/workflowOwnership.ts
+@@ -198,6 +198,7 @@
+       key,
+       tenantId,
+       workflowId,
++      ownerTenant: tenantId,
+       ...(meta.name !== undefined ? { name: meta.name } : {}),
+       ...(meta.transient !== undefined ? { transient: meta.transient } : {}),
+       ...(meta.archivedAt !== undefined ? { archivedAt: meta.archivedAt } : {}),

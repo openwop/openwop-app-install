@@ -1,0 +1,20 @@
+{
+  "at": "2026-12-17T12:58:06Z",
+  "verdict": "PASS",
+  "backupSeconds": 13,
+  "restoreSeconds": 20,
+  "totalSeconds": 46,
+  "schemaVersion": "59",
+  "sourceSchemaVersion": "59",
+  "tables": 46,
+  "tablesDifferingFromSource": 1,
+  "comparedToSource": true,
+  "tier": "small-team",
+  "pitr": false,
+  "targets": {"key":"small-team","drillRestoreBudgetMinutes":120,"rtoMinutes":240,"rpoSeconds":86400,"newestBackupMaxAgeHours":25},
+  "targetChecks": [{"target":"restore-time","verdict":"pass","detail":"20s within the 120-min budget"},{"target":"newest-backup-age","verdict":"not-measured","detail":"pass --newest-backup with your newest backup to check its age"}],
+  "targetsMet": "partial",
+  "appVersion": "0.25.0",
+  "postgresMajor": 15,
+  "databaseBytes": 525548903
+}

@@ -7,7 +7,7 @@
  * Tenant-scoped only: a principal id is not issuer-qualified, so it is never
  * matched in another tenant.
  */
-import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectEraser, subjectEraserRowGuard, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { eraseSpendCapCreators, spendCapsCreatedBy } from './spendCaps.js';
@@ -23,10 +23,15 @@ declarePiiFields('campaign-intel:utm-policy', ['updatedBy'], { maskGloballyByFie
 export async function eraseCampaignIntelSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
   if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 }; // never an unscoped sweep
   const { forms } = subjectKeyForms(subjectKey);
-  return { rowsTouched: (await eraseSpendCapCreators(tenantId, forms, ERASED_USER_REF))
-    + (await erasePlanCreators(tenantId, forms, ERASED_USER_REF))
-    + (await eraseUtmGovernanceActors(tenantId, forms, ERASED_USER_REF))
-    + (await eraseAttributionSettingsActors(tenantId, forms, ERASED_USER_REF)) };
+  // ADR 1237 P5 — each store is a step: one that fails is recorded, and the next still runs.
+  const guard = subjectEraserRowGuard('eraseCampaignIntelSubject');
+  let rowsTouched = 0;
+  rowsTouched += (await guard.row(() => eraseSpendCapCreators(tenantId, forms, ERASED_USER_REF), 'eraseSpendCapCreators')) ?? 0;
+  rowsTouched += (await guard.row(() => erasePlanCreators(tenantId, forms, ERASED_USER_REF), 'erasePlanCreators')) ?? 0;
+  rowsTouched += (await guard.row(() => eraseUtmGovernanceActors(tenantId, forms, ERASED_USER_REF), 'eraseUtmGovernanceActors')) ?? 0;
+  rowsTouched += (await guard.row(() => eraseAttributionSettingsActors(tenantId, forms, ERASED_USER_REF), 'eraseAttributionSettingsActors')) ?? 0;
+  guard.done();
+  return { rowsTouched };
 }
 
 /**

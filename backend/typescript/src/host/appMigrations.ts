@@ -28,12 +28,9 @@ import { MigrationLockTimeoutError, type Storage } from '../storage/storage.js';
 import type { BackendFeature } from '../features/types.js';
 import { createLogger } from '../observability/logger.js';
 import { backfillProfileReadPermissions } from './agentProfileService.js';
-import { backfillCompanySizeFromEmployees } from '../features/crm/entities/companies.js';
 import { migratePagesToKernel } from '../features/cms/cmsService.js';
-import { migrateCompaniesToKernel } from '../features/crm/entities/companies.js';
-import { migrateDealsToKernel } from '../features/crm/entities/deals.js';
-import { migrateProductsToKernel } from '../features/commerce/commerceService.js';
 import { builtinToolNamespaces } from './agentToolProvider.js';
+import { featureAppMigration, featureComposed, featureCompositionHoles, featureHostContributionsRecorded } from './featureContributions.js';
 
 const log = createLogger('host.appMigrations');
 
@@ -42,11 +39,17 @@ const log = createLogger('host.appMigrations');
 // only for a collection that declares `tenantOf` (`walkthrough-progress`, at
 // its call site). `roster`, `agent-profile` and `feature-toggle` declare none,
 // so they get `ns` only: a tenant is never guessed from the JSON.
-const TOGGLE_META = { ns: 'feature-toggle' } as const;
+export const TOGGLE_META = { ns: 'feature-toggle' } as const;
 const ROSTER_META = { ns: 'roster' } as const;
 const AGENT_PROFILE_META = { ns: 'agent-profile' } as const;
 
 export const APP_MIGRATION_KEY = 'app_migration_version';
+/** ADR 1241 S4 review — the (slot, owner) pairs an owned slot skipped because the owner
+ *  was not composed. JSON `PendingOwnerPair[]`, next to the counter in `__app_meta`. */
+export const APP_MIGRATION_PENDING_OWNERS_KEY = 'app_migration_pending_owners';
+
+/** One skipped owner body, replayed once its owner is composed again. */
+export interface PendingOwnerPair { version: number; name: string; owner: string; }
 
 /** A single app-tier migration. `version` is its position in the monotonic
  *  sequence; `run` MUST be idempotent. */
@@ -64,6 +67,14 @@ export interface AppMigration {
   /** For a `contract`: the expand it completes, `'pg:N'` or `'app:N'`. The guard
    *  requires that expand live and healthy for 7 days first. */
   expands?: string;
+  /**
+   * ADR 1241 S4 — the features whose contributed body (`hostContributions.
+   * appMigrations[name]`) this slot runs, in this order. Absent for a host-owned
+   * entry. The slot stays here whatever is composed, so the numbering and the
+   * derived latest version never change; an owner that is not composed is skipped
+   * with a log line (it has no rows to migrate).
+   */
+  owners?: readonly string[];
   /**
    * MUST be idempotent, and MUST tolerate a CONCURRENT second execution.
    *
@@ -95,6 +106,110 @@ export interface AppMigration {
    * > The counter is also written after each entry now, not once at the end.
    */
   run(storage: Storage): Promise<void>;
+}
+
+/**
+ * ADR 1241 S4 — a slot whose body the owning feature(s) contribute. The host keeps
+ * `version` + `name` + `owners`; `run` calls each owner's body in `owners` order.
+ *
+ * Never runs against an unrecorded registry: without the contributions every owned
+ * slot would silently no-op and the counter would move past it for good. In the app
+ * the registry is loaded long before `createApp` migrates; a bare caller (a script,
+ * a test) gets it loaded here, as entry 23 already did before S4. If it still is not
+ * recorded after that, the slot throws.
+ *
+ * Per owner (S4 review correction — "an excluded owner has no rows" is not something
+ * the runner can know, and the counter moves past the slot regardless):
+ *  - composed, with a body → run it;
+ *  - composed, WITHOUT a body → throw (fail closed: a dropped declaration or a broken
+ *    import must not let the counter skip the slot);
+ *  - not composed → log `app_migration_owner_absent` and RECORD the pair durably
+ *    (`APP_MIGRATION_PENDING_OWNERS_KEY`). `runAppMigrations` replays it, once, on the
+ *    first boot that composes the owner again.
+ * A composed list with an import-cycle hole fails closed too: a hole has no id, so an
+ * absent owner cannot be told from a broken one.
+ */
+async function ensureRegistryRecorded(what: string): Promise<void> {
+  if (!featureHostContributionsRecorded()) await import('../features/index.js');
+  if (!featureHostContributionsRecorded()) {
+    throw new Error(`${what} ran before the feature registry recorded its contributions (ADR 1241 S4)`);
+  }
+  if (featureCompositionHoles() > 0) {
+    throw new Error(`${what}: the composed feature list has ${featureCompositionHoles()} import-cycle hole(s), so an absent owner cannot be told from a broken one (ADR 1241 S4)`);
+  }
+}
+
+function ownerBodyOrThrow(version: number, name: string, owner: string): AppMigrationRunFn {
+  const body = featureAppMigration(name, owner);
+  if (!body) throw new Error(`app migration ${version} '${name}': feature '${owner}' is composed but contributes no body for it (ADR 1241 S4) — refusing to advance past it`);
+  return body;
+}
+type AppMigrationRunFn = (storage: Storage) => Promise<void>;
+
+async function readPendingOwners(storage: Storage): Promise<PendingOwnerPair[]> {
+  const raw = await storage.getAppMeta(APP_MIGRATION_PENDING_OWNERS_KEY);
+  if (!raw) return [];
+  const parsed = JSON.parse(raw) as unknown;
+  if (!Array.isArray(parsed)) throw new Error(`${APP_MIGRATION_PENDING_OWNERS_KEY} is not an array`);
+  return parsed as PendingOwnerPair[];
+}
+async function writePendingOwners(storage: Storage, pairs: readonly PendingOwnerPair[]): Promise<void> {
+  await storage.setAppMeta(APP_MIGRATION_PENDING_OWNERS_KEY, JSON.stringify(pairs));
+}
+const samePair = (a: PendingOwnerPair, b: PendingOwnerPair): boolean => a.version === b.version && a.name === b.name && a.owner === b.owner;
+
+function owned(slot: { version: number; name: string; owners: readonly string[] }): AppMigration {
+  return {
+    ...slot,
+    async run(storage: Storage): Promise<void> {
+      await ensureRegistryRecorded(`app migration ${slot.version} '${slot.name}'`);
+      for (const owner of slot.owners) {
+        if (!featureComposed(owner)) {
+          log.info('app_migration_owner_absent', { version: slot.version, name: slot.name, feature: owner });
+          // Recorded BEFORE the runner advances the counter past this slot. A union
+          // (idempotent): a re-run, or a concurrent boot, adds the same pair once.
+          const pair: PendingOwnerPair = { version: slot.version, name: slot.name, owner };
+          const pending = await readPendingOwners(storage);
+          if (!pending.some((p) => samePair(p, pair))) await writePendingOwners(storage, [...pending, pair]);
+          continue;
+        }
+        await ownerBodyOrThrow(slot.version, slot.name, owner)(storage);
+      }
+    },
+  };
+}
+
+/** Slot order: version, then the owner's position in that slot's `owners`. */
+function pendingOrder(migrations: readonly AppMigration[]): (a: PendingOwnerPair, b: PendingOwnerPair) => number {
+  const pos = (p: PendingOwnerPair): number => {
+    const owners = migrations.find((m) => m.version === p.version)?.owners ?? [];
+    const i = owners.indexOf(p.owner);
+    return i < 0 ? Number.MAX_SAFE_INTEGER : i;
+  };
+  return (a, b) => a.version - b.version || pos(a) - pos(b);
+}
+
+/**
+ * ADR 1241 S4 review — run every recorded (slot, owner) pair whose owner is composed
+ * NOW, in slot order, each once: the body runs, then its pair is cleared (a crash in
+ * between re-runs an idempotent body, never skips it). Pairs whose owner is still
+ * absent stay recorded. Same logger and `app_migration_apply` event as a slot, with the
+ * feature and `replay: true`.
+ */
+async function replayPendingOwners(storage: Storage, migrations: readonly AppMigration[]): Promise<PendingOwnerPair[]> {
+  const pending = await readPendingOwners(storage);
+  if (pending.length === 0) return [];
+  await ensureRegistryRecorded('app-migration owner replay');
+  const due = pending.filter((p) => featureComposed(p.owner)).sort(pendingOrder(migrations));
+  const replayed: PendingOwnerPair[] = [];
+  for (const p of due) {
+    log.info('app_migration_apply', { version: p.version, name: p.name, feature: p.owner, replay: true });
+    await ownerBodyOrThrow(p.version, p.name, p.owner)(storage);
+    const left = (await readPendingOwners(storage)).filter((q) => !samePair(q, p));
+    await writePendingOwners(storage, left);
+    replayed.push(p);
+  }
+  return replayed;
 }
 
 /** The ordered app-migration set. Append-only — the first real entry lands with
@@ -186,18 +301,15 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
       log.info('app_migration_orphan_agent_run_activity', { deleted });
     },
   },
-  {
+  owned({
     // ADR 0383 (CRM-2) — the company `size` field was promoted from
     // `customFields.employees`. Lift existing rows' numeric `employees` onto the
     // first-class `size` and drop the customField. Idempotent (a row already
     // carrying `size`, or with no numeric `employees`, is skipped); forward-only.
     version: 4,
     name: 'backfill-company-size-from-employees',
-    async run(): Promise<void> {
-      const updated = await backfillCompanySizeFromEmployees();
-      log.info('app_migration_backfill_company_size', { companiesUpdated: updated });
-    },
-  },
+    owners: ['crm'],
+  }),
   {
     // ADR 0379 P2 (PR-A) — rekey roster rows to the tenant-qualified key
     // scheme (`hostext:roster:<rosterId>` → `hostext:roster:<tenant>:<rosterId>`).
@@ -337,7 +449,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
       await migratePagesToKernel();
     },
   },
-  {
+  owned({
     // ADR 0409 Phase 2 — companies move into the content kernel: every legacy
     // `crm:company` row becomes a `crm.company` system-type row, id-preserving
     // (companyId = entityId — deal.companyId refs + key-claims + merge-events
@@ -347,11 +459,9 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
     // firmographics are already promoted before the move.
     version: 10,
     name: 'crm-companies-to-content-kernel',
-    async run(): Promise<void> {
-      await migrateCompaniesToKernel();
-    },
-  },
-  {
+    owners: ['crm'],
+  }),
+  owned({
     // ADR 0409 Phase 3 — deals move into the content kernel: every legacy
     // `crm:deal` row becomes a `crm.deal` system-type row, id-preserving
     // (dealId = entityId — stage-history + pipeline refs untouched).
@@ -359,11 +469,9 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
     // release. Stage history (`crm:stagehistory`) stays its own façade store.
     version: 11,
     name: 'crm-deals-to-content-kernel',
-    async run(): Promise<void> {
-      await migrateDealsToKernel();
-    },
-  },
-  {
+    owners: ['crm'],
+  }),
+  owned({
     // ADR 0410 Phase 1 — the product CATALOG moves into the content kernel:
     // every legacy `commerce:product` row becomes a `commerce.product`
     // system-type row, id-preserving (productId = entityId — order/cart/
@@ -374,11 +482,9 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
     // read-dark one release.
     version: 12,
     name: 'commerce-products-to-content-kernel',
-    async run(): Promise<void> {
-      await migrateProductsToKernel();
-    },
-  },
-  {
+    owners: ['commerce'],
+  }),
+  owned({
     // ADR 0409 Phase 2 correction — re-run the employees→size promotion AFTER
     // the companies are in the kernel. APP_MIGRATION 4
     // (`backfillCompanySizeFromEmployees`) reads the kernel via
@@ -391,10 +497,8 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
     // promoted correctly re-run it to a no-op.
     version: 13,
     name: 'crm-company-size-backfill-post-kernel',
-    async run(): Promise<void> {
-      await backfillCompanySizeFromEmployees();
-    },
-  },
+    owners: ['crm'],
+  }),
   {
     // ADR 0507 — re-expand the seeded chain definitions in RFC 0124 deferred mode.
     //
@@ -585,7 +689,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
       log.info('app_migration_profile_media_promoted', { examined: r.examined, promoted: r.promoted, cleared: r.cleared, failed: r.failed });
     },
   },
-  {
+  owned({
     // ADR 0508 fold-in (B3) — re-tenant the CRM rows the shared-workspace defect
     // misfiled. ADR 0508 concluded "no migration" on the premise that the 404
     // prevented a handler from writing `user.tenantId` while authorized in `ws:`.
@@ -604,38 +708,8 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
     // invariant-4 lesson).
     version: 19,
     name: 'retenant-misfiled-crm-org-rows',
-    async run(storage: Storage): Promise<void> {
-      const { retenantMisfiledCrmRows } = await import('../features/crm/orgScopeRetenant.js');
-      const r = await retenantMisfiledCrmRows(storage);
-      log.info('app_migration_crm_retenant', {
-        examined: r.examined, rewritten: r.rewritten, skippedNoOrg: r.skippedNoOrg,
-        skippedOrgMissing: r.skippedOrgMissing, skippedCorrect: r.skippedCorrect,
-        skippedWorkspaceTenant: r.skippedWorkspaceTenant, casLost: r.casLost,
-        failed: r.failed, byNamespace: r.byNamespace,
-      });
-      // The uncovered class, NAMED. Companies/deals live in the content kernel,
-      // where the primary key embeds the tenant, so moving one is a re-key across
-      // five collections — its own migration, with its own ADR. Counting it here is
-      // what keeps the gap a number an operator can act on instead of a silence
-      // (the failure mode APP_MIGRATION 14 shipped with).
-      if (r.kernelResidue > 0) {
-        log.warn('app_migration_crm_retenant_kernel_residue', {
-          rows: r.kernelResidue,
-          note: 'content-kernel crm.company/crm.deal rows are misfiled the same way but are NOT moved here — '
-            + 'their key embeds the tenant, so a move is a re-key across entity:record/type/count/ref-idx/term-idx.',
-        });
-      }
-      // This runner is ONE-SHOT, so a row that lost three CAS attempts is NOT
-      // picked up by a later boot. Say that plainly rather than implying a self-heal
-      // that does not exist: closing these needs a follow-up sweep version.
-      if (r.casLost > 0 || r.failed > 0) {
-        log.error('app_migration_crm_retenant_incomplete', {
-          casLost: r.casLost, failed: r.failed,
-          note: 'these rows are still misfiled and this migration is one-shot — ship a follow-up sweep version to close them.',
-        });
-      }
-    },
-  },
+    owners: ['crm'],
+  }),
   {
     // ADR 0622 D7 review S2 — `User.emailProvenance` landed with "a row with no
     // provenance PASSES the invitation gate", which made every pre-D7 row (and
@@ -714,7 +788,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
       });
     },
   },
-  {
+  owned({
     // ADR 0892 — CRM's compiled default moved `on` → `off` (an opt-in bundle). An
     // install that already USES CRM but never saved a `crm` toggle row was riding
     // the old default and would lose its CRM UI and API on upgrade, and any
@@ -725,78 +799,18 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
     // a concurrent boot) always wins; a fresh install has neither and stays off.
     version: 23,
     name: 'grandfather-crm-on-for-existing-users',
-    async run(storage: Storage): Promise<void> {
-      const KEY = 'hostext:feature-toggle:crm';
-      if ((await storage.kvGet(KEY)) !== null) {
-        log.info('app_migration_crm_grandfather', { outcome: 'row-exists' });
-        return;
-      }
-      const hasContacts = await hasAnyKey(storage, 'hostext:crm:contact:');
-      let enabledDependent: string | null = null;
-      const { BACKEND_FEATURES } = await import('../features/index.js');
-      for (const id of crmDependentToggles(BACKEND_FEATURES)) {
-        if (await storedToggleEnables(storage, id)) { enabledDependent = id; break; }
-      }
-      if (!hasContacts && enabledDependent === null) {
-        log.info('app_migration_crm_grandfather', { outcome: 'not-in-use' });
-        return;
-      }
-      const { crmFeature } = await import('../features/crm/feature.js');
-      const def = crmFeature.toggleDefault;
-      if (!def) throw new Error('crm toggleDefault missing');
-      const row = {
-        id: 'crm',
-        status: 'on',
-        bucketUnit: def.bucketUnit,
-        salt: def.salt,
-        ...(def.variants !== undefined ? { variants: def.variants } : {}),
-        updatedAt: new Date().toISOString(),
-        updatedBy: 'app-migration:23',
-        overriddenDefaultStatus: def.status,
-      };
-      if ((await storage.kvGet(KEY)) !== null) return; // first write wins
-      await storage.kvSet(KEY, JSON.stringify(row), TOGGLE_META);
-      log.info('app_migration_crm_grandfather', { outcome: 'kept-on', hasContacts, enabledDependent });
-    },
-  },
-  {
+    owners: ['crm'],
+  }),
+  owned({
     // ADR 0892 (extension) — `strategy`, `priority-matrix` and `advisory-board` also
     // moved `on` → `off` (ADR 0229 had made them default-on). Same shape as
     // migration 23, per toggle: an install with data for that feature and no saved
     // row keeps it on; a fresh install, or one with a saved row, is unchanged.
     version: 24,
     name: 'grandfather-planning-on-for-existing-users',
-    async run(storage: Storage): Promise<void> {
-      const targets: Array<{ id: string; dataPrefixes: string[]; load: () => Promise<{ toggleDefault?: { bucketUnit?: unknown; salt?: unknown; variants?: unknown; status: string } }> }> = [
-        { id: 'strategy', dataPrefixes: ['hostext:strategy:record:'], load: async () => (await import('../features/strategy/feature.js')).strategyFeature },
-        { id: 'priority-matrix', dataPrefixes: ['hostext:priority-matrix:list:'], load: async () => (await import('../features/priority-matrix/feature.js')).priorityMatrixFeature },
-        { id: 'advisory-board', dataPrefixes: ['hostext:advisory:board:'], load: async () => (await import('../features/advisory-board/feature.js')).advisoryBoardFeature },
-      ];
-      for (const t of targets) {
-        const key = `hostext:feature-toggle:${t.id}`;
-        if ((await storage.kvGet(key)) !== null) { log.info('app_migration_planning_grandfather', { id: t.id, outcome: 'row-exists' }); continue; }
-        let inUse = false;
-        for (const prefix of t.dataPrefixes) { if (await hasAnyKey(storage, prefix)) { inUse = true; break; } }
-        if (!inUse) { log.info('app_migration_planning_grandfather', { id: t.id, outcome: 'not-in-use' }); continue; }
-        const def = (await t.load()).toggleDefault;
-        if (!def) throw new Error(`${t.id} toggleDefault missing`);
-        const row = {
-          id: t.id,
-          status: 'on',
-          bucketUnit: def.bucketUnit,
-          salt: def.salt,
-          ...(def.variants !== undefined ? { variants: def.variants } : {}),
-          updatedAt: new Date().toISOString(),
-          updatedBy: 'app-migration:24',
-          overriddenDefaultStatus: def.status,
-        };
-        if ((await storage.kvGet(key)) !== null) continue; // first write wins
-        await storage.kvSet(key, JSON.stringify(row), TOGGLE_META);
-        log.info('app_migration_planning_grandfather', { id: t.id, outcome: 'kept-on' });
-      }
-    },
-  },
-  {
+    owners: ['strategy', 'priority-matrix', 'advisory-board'],
+  }),
+  owned({
     // ADR 1034 D9 — partner-portal tokens were stored in PLAINTEXT as the row key, so a
     // database or backup read yielded working partner links, and they never expired.
     // Re-key every legacy row to `ptokh:<sha256>` with an expiry (createdAt + 180 d, else
@@ -805,22 +819,16 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
     // of the exact legacy row).
     version: 25,
     name: 'rekey-partner-tokens-hashed',
-    async run(): Promise<void> {
-      const { rekeyLegacyPartnerTokens } = await import('../features/dealers/entities/registration.js');
-      log.info('app_migration_partner_tokens_hashed', { rekeyed: await rekeyLegacyPartnerTokens() });
-    },
-  },
-  {
+    owners: ['dealers'],
+  }),
+  owned({
     // ADR 1034 D11 — the geocode cache key was `${tenantId}:${orgId}:${address}`, ambiguous
     // because tenant ids contain `:`. Move every row to the length-prefixed key. Same
     // idempotent, concurrency-safe shape as entry 25.
     version: 26,
     name: 'rekey-geocode-cache',
-    async run(): Promise<void> {
-      const { rekeyLegacyGeocodes } = await import('../features/sales-maps/entities/geocode.js');
-      log.info('app_migration_geocode_rekeyed', { rekeyed: await rekeyLegacyGeocodes() });
-    },
-  },
+    owners: ['sales-maps'],
+  }),
   {
     // Roster autonomy now defaults to `review` and every write persists the level.
     // Before that, `auto` was stored as ABSENT, so stamp an explicit `auto` on every
@@ -859,7 +867,7 @@ export function crmDependentToggles(features: readonly Pick<BackendFeature, 'id'
   return [...deps.keys()].filter((id) => id !== 'crm' && reaches(id, new Set()));
 }
 
-async function hasAnyKey(storage: Storage, prefix: string): Promise<boolean> {
+export async function hasAnyKey(storage: Storage, prefix: string): Promise<boolean> {
   if (storage.kvListPage) return (await storage.kvListPage(prefix, { limit: 1 })).length > 0;
   if (storage.kvCount) return (await storage.kvCount(prefix)) > 0;
   return (await storage.kvList(prefix)).length > 0;
@@ -867,7 +875,7 @@ async function hasAnyKey(storage: Storage, prefix: string): Promise<boolean> {
 
 /** A stored toggle row enables its feature globally (`on`/`beta`, not killed) or
  *  for at least one tenant. */
-async function storedToggleEnables(storage: Storage, id: string): Promise<boolean> {
+export async function storedToggleEnables(storage: Storage, id: string): Promise<boolean> {
   const raw = await storage.kvGet(`hostext:feature-toggle:${id}`);
   if (raw === null) return false;
   let cfg: { status?: unknown; killed?: unknown; tenantOverrides?: Record<string, { status?: unknown }> };
@@ -875,6 +883,39 @@ async function storedToggleEnables(storage: Storage, id: string): Promise<boolea
   if (cfg.killed === true) return false;
   if (cfg.status === 'on' || cfg.status === 'beta') return true;
   return Object.values(cfg.tenantOverrides ?? {}).some((o) => o?.status === 'on' || o?.status === 'beta');
+}
+
+/**
+ * ADR 0892 (extension) — APP_MIGRATION 24's step for ONE planning toggle, unchanged:
+ * a feature with data and no saved toggle row keeps its feature on. ADR 1241 S4 —
+ * the loop over the three targets became the slot's `owners` order
+ * (strategy, priority-matrix, advisory-board); each owner calls this with its own
+ * target, so an excluded feature's step leaves with it.
+ */
+export async function grandfatherPlanningToggle(
+  storage: Storage,
+  t: { id: string; dataPrefixes: string[]; load: () => Promise<{ toggleDefault?: { bucketUnit?: unknown; salt?: unknown; variants?: unknown; status: string } }> },
+): Promise<void> {
+  const key = `hostext:feature-toggle:${t.id}`;
+  if ((await storage.kvGet(key)) !== null) { log.info('app_migration_planning_grandfather', { id: t.id, outcome: 'row-exists' }); return; }
+  let inUse = false;
+  for (const prefix of t.dataPrefixes) { if (await hasAnyKey(storage, prefix)) { inUse = true; break; } }
+  if (!inUse) { log.info('app_migration_planning_grandfather', { id: t.id, outcome: 'not-in-use' }); return; }
+  const def = (await t.load()).toggleDefault;
+  if (!def) throw new Error(`${t.id} toggleDefault missing`);
+  const row = {
+    id: t.id,
+    status: 'on',
+    bucketUnit: def.bucketUnit,
+    salt: def.salt,
+    ...(def.variants !== undefined ? { variants: def.variants } : {}),
+    updatedAt: new Date().toISOString(),
+    updatedBy: 'app-migration:24',
+    overriddenDefaultStatus: def.status,
+  };
+  if ((await storage.kvGet(key)) !== null) return; // first write wins
+  await storage.kvSet(key, JSON.stringify(row), TOGGLE_META);
+  log.info('app_migration_planning_grandfather', { id: t.id, outcome: 'kept-on' });
 }
 
 /** Highest version present in `migrations` (0 when empty). */
@@ -891,13 +932,19 @@ export function latestAppMigration(migrations: readonly AppMigration[] = APP_MIG
 export async function runAppMigrations(
   storage: Storage,
   migrations: readonly AppMigration[] = APP_MIGRATIONS,
-): Promise<{ applied: number[] }> {
+): Promise<{ applied: number[]; replayed?: PendingOwnerPair[] }> {
   // Cheap unlocked pre-check: the common boot has nothing pending and must not
-  // open a lock connection for it.
+  // open a lock connection for it. ADR 1241 S4 review: "nothing pending" also means
+  // no recorded owner pair whose owner is composed now.
   const before = Number((await storage.getAppMeta(APP_MIGRATION_KEY)) ?? '0');
-  if (!migrations.some((m) => m.version > before)) return { applied: [] };
+  if (!migrations.some((m) => m.version > before)) {
+    const pairs = await readPendingOwners(storage);
+    if (pairs.length === 0) return { applied: [] };
+    await ensureRegistryRecorded('app-migration owner replay');
+    if (!pairs.some((p) => featureComposed(p.owner))) return { applied: [] };
+  }
 
-  const runPending = async (): Promise<{ applied: number[] }> => {
+  const runPending = async (): Promise<{ applied: number[]; replayed?: PendingOwnerPair[] }> => {
     // RE-READ inside the lock: a peer that held it may have applied everything
     // while this instance waited. Without the re-read the wait would be pointless.
     const recorded = Number((await storage.getAppMeta(APP_MIGRATION_KEY)) ?? '0');
@@ -914,7 +961,9 @@ export async function runAppMigrations(
       await storage.setAppMeta(APP_MIGRATION_KEY, String(m.version));
       applied.push(m.version);
     }
-    return { applied };
+    // ADR 1241 S4 review — then the skipped owner bodies whose owner is back.
+    const replayed = await replayPendingOwners(storage, migrations);
+    return replayed.length > 0 ? { applied, replayed } : { applied };
   };
 
   if (!storage.withMigrationLock) return runPending();

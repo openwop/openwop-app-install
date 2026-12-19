@@ -18,6 +18,37 @@
  * recency is stable.
  */
 
+/** Local UI intent for a plain, unsent agent-link tab; never server membership
+ * or an agent grant. The surrounding bookmark supplies uid/workspace/session. */
+export interface DraftAgentIntent {
+  readonly v: 1;
+  readonly headerIds: readonly string[];
+  readonly selectedAgent: string | null;
+  readonly clientOrgId: string | null;
+}
+export const MAX_DRAFT_AGENT_IDS = 32;
+export const MAX_DRAFT_AGENT_ID_LENGTH = 256;
+
+/** Closed, bounded cache shape. Unknown fields can never carry prompt/config data. */
+export function readDraftAgentIntent(value: unknown): DraftAgentIntent | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const v = value as Record<string, unknown>;
+  const keys = Object.keys(v);
+  if (keys.length !== 4 || keys.some((key) => !['v', 'headerIds', 'selectedAgent', 'clientOrgId'].includes(key))) return undefined;
+  const validId = (id: unknown): id is string => typeof id === 'string' && id.length > 0 && id.length <= MAX_DRAFT_AGENT_ID_LENGTH && id.trim() === id;
+  if (v.v !== 1 || !Array.isArray(v.headerIds) || v.headerIds.length > MAX_DRAFT_AGENT_IDS || !v.headerIds.every(validId)) return undefined;
+  const ids: string[] = v.headerIds;
+  if (new Set(ids).size !== ids.length || (v.selectedAgent !== null && (!validId(v.selectedAgent) || !ids.includes(v.selectedAgent)))) return undefined;
+  if (v.clientOrgId !== null && (typeof v.clientOrgId !== 'string' || !v.clientOrgId || v.clientOrgId.length > 200)) return undefined;
+  return { v: 1, headerIds: [...ids], selectedAgent: v.selectedAgent, clientOrgId: v.clientOrgId };
+}
+
+/** Property insertion order is irrelevant; chip order is meaningful. */
+export function sameDraftAgentIntent(a: DraftAgentIntent | undefined, b: DraftAgentIntent | undefined): boolean {
+  return a === b || (!!a && !!b && a.v === b.v && a.selectedAgent === b.selectedAgent && a.clientOrgId === b.clientOrgId
+    && a.headerIds.length === b.headerIds.length && a.headerIds.every((id, i) => id === b.headerIds[i]));
+}
+
 export interface DeckTab {
   sessionId: string;
   /** Eviction protection (tab-scoped, ephemeral). Pinned-idle tabs are sacrificed
@@ -34,6 +65,8 @@ export interface DeckTab {
    *  before this field existed restores unchanged. The id is still `sessionId`
    *  (a tab id); for a kind tab it names no conversation. */
   kind?: string;
+  /** Optional actual committed local choice, only before a first saved turn. */
+  draftAgentIntent?: DraftAgentIntent;
 }
 
 export interface TabDeckState {
@@ -68,7 +101,8 @@ export type TabDeckAction =
   /** Replace a tab's id IN PLACE (same slot/pin/recency/active) — when a session
    *  mints a new id (`/clear` in a tab; ADR 0140), so the working set doesn't
    *  strand the old id. No-op if `from` is absent or `to` already open. */
-  | { type: 'rekey'; fromSessionId: string; toSessionId: string };
+  | { type: 'rekey'; fromSessionId: string; toSessionId: string; preserveDraftAgentIntent?: boolean }
+  | { type: 'setDraftAgentIntent'; sessionId: string; intent?: DraftAgentIntent };
 
 /** What `open` would evict to make room (for the hook to `log()` — no silent
  *  truncation). `null` when nothing is evicted (room available, or soft overflow
@@ -180,13 +214,17 @@ function reorderTab(state: TabDeckState, fromSessionId: string, toIndex: number)
   return { ...state, tabs };
 }
 
-function rekeyTab(state: TabDeckState, fromSessionId: string, toSessionId: string): TabDeckState {
+function rekeyTab(state: TabDeckState, fromSessionId: string, toSessionId: string, preserveDraftAgentIntent: boolean): TabDeckState {
   if (fromSessionId === toSessionId) return state;
   if (!state.tabs.some((t) => t.sessionId === fromSessionId)) return state; // unknown
   if (state.tabs.some((t) => t.sessionId === toSessionId)) return state; // collision
   return {
     ...state,
-    tabs: state.tabs.map((t) => (t.sessionId === fromSessionId ? { ...t, sessionId: toSessionId } : t)),
+    tabs: state.tabs.map((t) => {
+      if (t.sessionId !== fromSessionId) return t;
+      const { draftAgentIntent, ...tab } = t;
+      return { ...tab, sessionId: toSessionId, ...(preserveDraftAgentIntent && draftAgentIntent ? { draftAgentIntent } : {}) };
+    }),
     activeSessionId: state.activeSessionId === fromSessionId ? toSessionId : state.activeSessionId,
   };
 }
@@ -201,6 +239,20 @@ function setTitle(state: TabDeckState, sessionId: string, title: string): TabDec
   const tab = state.tabs.find((t) => t.sessionId === sessionId);
   if (!tab || tab.lastTitle === title || !title) return state; // unknown / unchanged / empty — preserve identity
   return { ...state, tabs: state.tabs.map((t) => (t.sessionId === sessionId ? { ...t, lastTitle: title } : t)) };
+}
+
+function setDraftAgentIntent(state: TabDeckState, sessionId: string, value: DraftAgentIntent | undefined): TabDeckState {
+  const tab = state.tabs.find((item) => item.sessionId === sessionId);
+  if (!tab || tab.kind) return state;
+  const intent = value === undefined ? undefined : readDraftAgentIntent(value);
+  if (value !== undefined && !intent) return state;
+  if (sameDraftAgentIntent(tab.draftAgentIntent, intent)) return state;
+  return { ...state, tabs: state.tabs.map((item) => {
+    if (item.sessionId !== sessionId) return item;
+    const { draftAgentIntent: oldIntent, ...rest } = item;
+    void oldIntent;
+    return intent ? { ...rest, draftAgentIntent: intent } : rest;
+  }) };
 }
 
 export function tabDeckReducer(state: TabDeckState, action: TabDeckAction): TabDeckState {
@@ -218,7 +270,9 @@ export function tabDeckReducer(state: TabDeckState, action: TabDeckAction): TabD
     case 'setTitle':
       return setTitle(state, action.sessionId, action.title);
     case 'rekey':
-      return rekeyTab(state, action.fromSessionId, action.toSessionId);
+      return rekeyTab(state, action.fromSessionId, action.toSessionId, action.preserveDraftAgentIntent === true);
+    case 'setDraftAgentIntent':
+      return setDraftAgentIntent(state, action.sessionId, action.intent);
     default:
       return state;
   }

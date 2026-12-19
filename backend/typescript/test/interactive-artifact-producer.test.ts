@@ -16,7 +16,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
-import { registerInteractiveArtifactTypes } from '../src/features/interactive-artifacts/artifactTypes.js';
+import { registerInteractiveArtifactTypes } from '../src/host/interactiveArtifactTypes.js';
 import { registerArtifactType } from '../src/host/artifactTypes.js';
 import {
   detectTypedArtifact,

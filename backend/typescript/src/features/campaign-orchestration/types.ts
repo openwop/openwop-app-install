@@ -12,6 +12,31 @@ import type { BriefBudget, BriefUtm, CampaignChannel, MessagingKernel } from '..
 
 export type CampaignStatus = 'draft' | 'active' | 'paused' | 'completed' | 'archived';
 
+/** The statuses the live policy overlay treats as stopped (`autonomyPolicy/resolve.ts`
+ *  layer 5): no sending, posting or spending. `completed` is not one of them. */
+export function isStoppedStatus(status: CampaignStatus): status is 'paused' | 'archived' {
+  return status === 'paused' || status === 'archived';
+}
+
+/** The stop a campaign is under, or null. Only `active` ends one: a campaign paused and
+ *  then marked draft or complete is still stopped (`stoppedFrom`), so that move neither
+ *  releases the email it held nor forgets the ads that may still be running. */
+export function stopOf(c: Pick<MarketingCampaign, 'status' | 'stoppedFrom'>): 'paused' | 'archived' | null {
+  return isStoppedStatus(c.status) ? c.status : c.stoppedFrom ?? null;
+}
+
+/** Why an ad could not be confirmed paused. `not_attempted` is what a pass writes
+ *  before its first call, so it remains only when the pass never finished.
+ *  `activated_late`: a launch already under way turned the ad on after the stop. */
+export type AdPauseReason = 'not_connected' | 'not_supported' | 'refused' | 'timed_out' | 'no_ad_account' | 'failed' | 'not_attempted' | 'activated_late';
+
+/** The last attempt to pause a stopped campaign's ads. */
+export interface CampaignAdPause {
+  at: string;
+  /** Ads that may still be running. Empty: every one was confirmed paused. */
+  unconfirmed: Array<{ platform: string; platformCampaignId: string; adAccountId?: string; name?: string; reason: AdPauseReason }>;
+}
+
 export interface MarketingCampaign {
   id: string;
   tenantId: string;
@@ -52,6 +77,12 @@ export interface MarketingCampaign {
   /** ADR 0941 D1/D2b — the outcome target, media budget and guardrails, frozen
    *  into each run as `run.metadata.campaignGoal` at run start. */
   goal?: CampaignGoal;
+  /** CMP-01 — when the campaign runs. Planning dates a person sets; nothing starts
+   *  or stops on them. Absent: no dates set. */
+  schedule?: CampaignSchedule;
+  /** CMP-01 — the person who answers for this campaign: a member of its client
+   *  (org), by user id. Absent: no owner. Not an access rule; it grants nothing. */
+  ownerUserId?: string;
   /** ADR 0941 D3 — catalog products (ADR 0410) of the SAME org this campaign
    *  sells; at most one `primary`. Validated against commerce on write. */
   productRefs?: CampaignProductRef[];
@@ -66,6 +97,14 @@ export interface MarketingCampaign {
    *  workflow surface). A fact for the guided flow's derived step; it is never
    *  a stage, and no read writes it. Absent for a channel no run has recorded. */
   channelState?: Partial<Record<CampaignChannel, ChannelOutcome>>;
+  /** What pausing (or archiving) did to this campaign's ads. Written only by
+   *  `campaignPause.ts`, dropped when the campaign is made active.
+   *  Absent on a stopped campaign: it was stopped before its ads were paused
+   *  with it, so they may still be running. */
+  adPause?: CampaignAdPause;
+  /** Set while the status is `draft` or `completed` and the campaign was paused or
+   *  archived before that: the stop still holds (`stopOf`). */
+  stoppedFrom?: 'paused' | 'archived';
   /** The last goal version before the goal was cleared, so a later goal never
    *  reuses a version a run may already name. */
   goalVersionFloor?: number;
@@ -89,6 +128,14 @@ export interface CampaignGoal {
   version: number;
 }
 
+/** CMP-01 — a campaign's planned run, as calendar dates (`YYYY-MM-DD`, no time and
+ *  no zone: "starts on the 3rd" means the 3rd wherever the reader is). Either date
+ *  may be set alone; when both are, the end is on or after the start. */
+export interface CampaignSchedule {
+  startDate?: string;
+  endDate?: string;
+}
+
 /** ADR 1154 D4 — the closed set of states a channel run records. */
 export const CHANNEL_OUTCOME_STATES = ['drafting', 'awaiting-review', 'approved', 'rejected', 'published'] as const;
 export type ChannelOutcomeState = (typeof CHANNEL_OUTCOME_STATES)[number];
@@ -107,11 +154,11 @@ export interface CampaignProductRef {
 }
 
 /** ADR 0941 D3 — a flag the system raised on a campaign. */
-export interface CampaignAttention {
-  reason: 'product_deleted';
-  productId: string;
-  at: string;
-}
+export type CampaignAttention =
+  | { reason: 'product_deleted'; productId: string; at: string }
+  /** ADR 0571 D6 — the platform reported one of this campaign's ads (or the
+   *  platform campaign) rejected or limited, observed by the connectors sync. */
+  | { reason: 'ad_delivery_issue'; platform: string; platformCampaignId: string; platformAdId?: string; state: 'rejected' | 'limited'; at: string };
 
 /** ADR 0941 D2b — the run tag and its roles are host types (`host/campaignRefs.ts`). */
 export type { CampaignRunRole, CampaignRunTag } from '../../host/campaignRefs.js';

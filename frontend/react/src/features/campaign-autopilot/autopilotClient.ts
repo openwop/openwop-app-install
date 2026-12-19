@@ -48,7 +48,9 @@ export type LaunchChannel = 'landing_page' | 'ad_variants' | 'email_sequence' | 
 export type ChannelOutcomeState = 'drafting' | 'awaiting-review' | 'approved' | 'rejected' | 'published';
 export type LaunchBlocker =
   | { reason: 'campaign-closed'; status: string }
-  | { reason: 'channel-not-approved'; channel: LaunchChannel; state: ChannelOutcomeState };
+  | { reason: 'channel-not-approved'; channel: LaunchChannel; state: ChannelOutcomeState }
+  /** ADR 1154 D2 — a blocking preflight item that is not ok (an incomplete brief, …). */
+  | { reason: 'preflight'; item: string; missing?: string[] };
 export interface LaunchPlan {
   ready: boolean;
   blockers: LaunchBlocker[];
@@ -58,10 +60,32 @@ export interface LaunchPlan {
 }
 export interface GoLiveResult { runId: string; campaignId: string; reused: boolean }
 
-/** The launch plan, plus whether the caller may launch (advisory; go-live re-checks). */
-export async function getLaunchPlan(campaignId: string): Promise<{ plan: LaunchPlan; canLaunch: boolean }> {
-  const out = await asJson<{ plan: LaunchPlan; canLaunch?: boolean }>(await fetch(`${base}/${encodeURIComponent(campaignId)}/launch-plan`, fetchOpts({ headers: authedHeaders() })), 'launch plan');
-  return { plan: out.plan, canLaunch: out.canLaunch === true };
+/** ADR 1246 D5 — a launch set for later. The checks run when it comes due. */
+export interface ScheduledLaunch {
+  launchAt: string;
+  scheduledBy: string;
+  /** `pending`: not due yet. `started`: the launch run started. `skipped`: due, and not started. */
+  state: 'pending' | 'started' | 'skipped';
+  runId?: string;
+  skipReason?: string;
+}
+
+/** The launch plan, plus whether the caller may launch (advisory; go-live re-checks), and any launch set for later. */
+export async function getLaunchPlan(campaignId: string): Promise<{ plan: LaunchPlan; canLaunch: boolean; scheduled: ScheduledLaunch | null }> {
+  const out = await asJson<{ plan: LaunchPlan; canLaunch?: boolean; scheduled?: ScheduledLaunch | null }>(await fetch(`${base}/${encodeURIComponent(campaignId)}/launch-plan`, fetchOpts({ headers: authedHeaders() })), 'launch plan');
+  return { plan: out.plan, canLaunch: out.canLaunch === true, scheduled: out.scheduled ?? null };
+}
+
+/** Set or move the launch time (an ISO instant). */
+export async function scheduleLaunch(campaignId: string, launchAt: string): Promise<ScheduledLaunch> {
+  const out = await asJson<{ scheduled: ScheduledLaunch }>(await fetch(`${base}/${encodeURIComponent(campaignId)}/launch-schedule`, fetchOpts({ method: 'PUT', headers: authedHeaders({ 'content-type': 'application/json' }), body: JSON.stringify({ launchAt }) })), 'schedule launch');
+  return out.scheduled;
+}
+
+/** Clear the launch time. */
+export async function cancelScheduledLaunch(campaignId: string): Promise<boolean> {
+  const out = await asJson<{ cancelled: boolean }>(await fetch(`${base}/${encodeURIComponent(campaignId)}/launch-schedule`, fetchOpts({ method: 'DELETE', headers: authedHeaders() })), 'cancel scheduled launch');
+  return out.cancelled === true;
 }
 
 export async function goLive(campaignId: string): Promise<GoLiveResult> {

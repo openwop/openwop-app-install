@@ -1,6 +1,10 @@
 # ADR 0539 — a job-search vertical: compose the primitives, don't rebuild the app
 
-Status: Proposed
+Status: implemented via child ADRs 0540–0546 (#3116; decided 2026-12-19). D4 is amended by ADR 0785
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** implemented through its child ADRs 0540–0546 (#3116). D4's "PTY terminal host + agent dock — deliberately NOT ported" is amended by ADR 0785 D1: the host is adopted as a user-owned RFC 0122 runner and MCP client, never as an executor. See the 2026-09-29 correction at that bullet.
+>
+> Prior Status line, kept for the record: Proposed
 
 Prior art: a studied external job-application agent (multi-user web app + a local host
 driving a browser). Referenced throughout as **the prior art**; nothing is vendored.

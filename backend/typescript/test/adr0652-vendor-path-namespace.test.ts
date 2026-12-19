@@ -18,7 +18,7 @@ import { VENDOR_ROOT, isVendorPath, preferredVersion, v2MountedRootPrefixes } fr
  * stops excluding vendor paths (a browser Accept then gets the SHELL), `isVendorPath`
  * matches a prefix instead of a segment, or discovery's `openwop-app.host` record
  * changes its root or rfc. The browser-Accept case is held by the SHELL ROUTE's
- * exclusion (`features/publishing/routes.ts`, `if (isVendorPath(req.path)) next()`),
+ * exclusion (`host/siteShell.ts`, `if (isVendorPath(req.path)) next()`),
  * not by the negotiator branch — /grade-tests w58 probe `0652-branch` left it green.
  */
 let server: Server;

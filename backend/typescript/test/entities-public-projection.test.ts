@@ -16,7 +16,7 @@
  *   never reaches the wire either way).
  */
 import { describe, it, expect } from 'vitest';
-import { toPublicEntity, type EntityRecord } from '../src/features/entities/entitiesService.js';
+import { toPublicEntity, type EntityRecord } from '../src/host/contentKernel/entitiesService.js';
 
 const rec: EntityRecord = {
   recordKey: 'tenantX:proj:post|e1',

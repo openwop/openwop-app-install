@@ -24,6 +24,7 @@ import { promotionsFeature } from './promotions/routes.js';
 import { funnelsFeature } from './funnels/routes.js';
 import { experimentsFeature } from './experiments/routes.js';
 import { tutorialsFeature } from './tutorials/routes.js';
+import { walkthroughsFeature } from './walkthroughs/routes.js';
 import { customDomainsFeature } from './custom-domains/routes.js';
 import { discoveryFeature } from './product-discovery/routes.js';
 import { usersFeature } from './users/routes.js';
@@ -100,11 +101,32 @@ import { computerUseFeature } from './computer-use/routes.js';
 import { salesCommissionsFeature } from './sales-commissions/routes.js';
 import { dealersFeature } from './dealers/routes.js';
 import { salesMapsFeature } from './sales-maps/routes.js';
+import { docsFeature } from './docs/routes.js';
+import { podcastsFeature } from './podcasts/routes.js';
+import { assistantFeature } from './assistant/routes.js';
+import { toolOutputCompactionFeature } from './tool-output-compaction/routes.js';
+import { heartbeatAdminFeature } from './heartbeat-admin/routes.js';
+import { managedTierAdminFeature } from './managed-tier-admin/routes.js';
+import { runtimePostureFeature } from './runtime-posture/routes.js';
+import { orgsFeature } from './orgs/routes.js';
+import { taskDeckFeature } from './task-deck/routes.js';
+import { intentLedgerFeature } from './intent-ledger/routes.js';
+import { teamIntentLedgerFeature } from './team-intent-ledger/routes.js';
+import { promptsFeature } from './prompts/routes.js';
+import { profileMemoryFeature } from './profile-memory/routes.js';
+import { operationsFeature } from './operations/routes.js';
+import { dataHealthFeature } from './data-health/routes.js';
 import { i18n } from '../i18n/index.js';
 // ADR 1031 — the adopter seam: features an adopter repo ships under
 // `src/adopter/features/<id>/routes.tsx` (none in openwop-app), and the two
 // shared surfaces a feature contributes to without the host naming it.
 import { ADOPTER_FRONTEND_FEATURES, composeFrontendFeatures } from './adopterFeatures.js';
+import type { FilmSceneModuleDeclaration, FilmTransitionModuleDeclaration } from '../filmScenes/types.js';
+// ADR 1208 D3 — keep film modules adopter-only, checked at boot. The closed film
+// registry itself (filmScenes/registry.ts) is composed, and throws on a bad or
+// unpaired descriptor, when a films surface loads: importing it here would put the
+// film contracts in the entry chunk (check-bundle-budget).
+import { assertAdopterOnlyFilmModules } from '../filmScenes/adopterOnly.js';
 import type { DashboardTileDef } from './dashboard/tileTypes.js';
 import type { Project } from './projects/projectsClient.js';
 import type { ReviewArtifactRendererProps } from '../chat/reviews/reviewArtifactRenderers.js';
@@ -124,9 +146,14 @@ export interface FrontendFeature {
    * ADR 0630 — PUBLIC pages a feature owns above the auth gate (rendered in the bare
    * PublicShell by App.tsx). Declared here so App.tsx never imports a feature module
    * directly: a distribution that excludes the feature excludes its public page too.
-   * `match` is a pure pathname test; `render` returns the (lazy) element.
+   * `match` is a pure pathname test; `render` returns the (lazy) element for the
+   * matched location (core-shrink S8: it receives the location so a page can read
+   * its own params, or redirect to a canonical spelling, without App.tsx knowing it).
+   * Keep matcher modules zero-dependency and pages `lazy(...)`: this ships in the
+   * entry chunk. Two features' matchers must never accept the same path
+   * (`chrome/__tests__/featurePublicRoutes.test.tsx`).
    */
-  publicRoutes?: { match: (pathname: string) => boolean; render: () => ReactNode }[];
+  publicRoutes?: FeaturePublicRoute[];
   /**
    * #6288 (ADR 0630 note of 2026-11-27) — public pages whose header contents and
    * footer this feature replaces, e.g. capability-token pages a white-label serves
@@ -137,6 +164,14 @@ export interface FrontendFeature {
    * `Footer` `lazy(...)`: this metadata ships in the entry chunk.
    */
   publicChrome?: PublicChrome[];
+  /**
+   * Core-shrink S8 (SYNTHESIS D-iii) — app-wide overlays this feature mounts in the
+   * signed-in shell (a tutorial hint, a walkthrough host), rendered by App.tsx after
+   * the shell's own roots, in registry order, each under its own
+   * `<Suspense fallback={null}>`. Declared here so the shell never imports a feature
+   * module for them. Keep `render`'s content `lazy(...)`: this ships in the entry chunk.
+   */
+  globalOverlays?: readonly GlobalOverlay[];
   /**
    * ADR 0873 D1 — offline declaration. Set it to the `offline` export of the
    * feature's data-only `offline.ts` sibling (the build reads that file);
@@ -196,8 +231,14 @@ export interface FrontendFeature {
    * sorts after every known one. An unknown anchor or a label already in the
    * order fails a test over the shipped features (chrome/__tests__/features.test.ts),
    * not code here: the splice runs in the entry chunk.
+   *
+   * ADR 1236 N1 — `labelKey` translates the group header. It resolves in the
+   * feature's own slice of the `nav` namespace, the same rule as its nav entries,
+   * so it MUST start with `<feature id>.` and its translations ride `navMessages`.
+   * The literal `label` stays the group's id and the English fallback. A key
+   * outside the feature's prefix is ignored (it could rename a host group).
    */
-  navGroups?: readonly { label: string; after: string }[];
+  navGroups?: readonly { label: string; labelKey?: string; after: string }[];
   /**
    * ADR 1031 P2 — declarations that only LAZY surfaces read (the review card, the
    * chat run header, the Keys page, the dashboard), loaded with them instead of
@@ -205,6 +246,67 @@ export interface FrontendFeature {
    * `features/featureExtensions.ts`, which every such surface reads through.
    */
   lazyExtensions?: () => Promise<FeatureLazyExtensions>;
+  /**
+   * ADR 1208 D3 — ADOPTER features only: the scene renderer and transition modules
+   * this feature supplies, each paired with a descriptor under
+   * `contracts/adopter/film-scenes/<feature-id>/`. Composed by the shell
+   * (`filmScenes/registry.ts`), which refuses an unpaired id at boot. Keep `load` a
+   * dynamic `import()`: this ships in the entry chunk.
+   */
+  filmScenes?: readonly FilmSceneModuleDeclaration[];
+  filmTransitions?: readonly FilmTransitionModuleDeclaration[];
+  /**
+   * Core-shrink S8 (SYNTHESIS D-iii) — the upsell a LOCKED page and locked nav items
+   * show (ADR 0419 §8 / ADR 0820 §7). `featureToggles/LockedState` reads the first
+   * composed feature that declares it, so the shell never imports the feature that
+   * sells bundles. With none composed, a locked page keeps the generic copy and a
+   * locked nav item keeps its `?feature=` link. Keep both members dynamic `import()`s:
+   * this ships in the entry chunk, and `LockedState` is lazy so it never adds entry bytes.
+   */
+  lockedUpsell?: FeatureLockedUpsell;
+}
+
+/** Core-shrink S8 — what a locked page renders once a feature names the bundle that sells it. */
+export interface LockedUpsellView {
+  bundleId: string;
+  /** A checkout would be accepted (server `purchasable`). */
+  purchasable: boolean;
+  /** The prompt, plus anything that rides it (e.g. the "Export your data" button). */
+  render: (p: { featureId: string; onUpsellClick: (target: 'bundle' | 'compare') => void }) => ReactNode;
+}
+
+/** Core-shrink S8 — where a locked nav item links, and what its lock says (ADR 0419 R3). */
+export interface LockedNavTargets {
+  href(featureId?: string): string | undefined;
+  label(featureId?: string): string | undefined;
+}
+
+/** Core-shrink S8 — a feature's locked-state upsell (`FrontendFeature.lockedUpsell`). */
+export interface FeatureLockedUpsell {
+  /** The upsell for `featureId`, or null when no bundle sells it. A rejection reads as null. */
+  resolve: (featureId: string) => Promise<LockedUpsellView | null>;
+  /** The nav's lock targets (a rejection keeps the `?feature=` fallback). */
+  targets: () => Promise<LockedNavTargets>;
+}
+
+/** The location a public route renders for (ADR 0630 `publicRoutes`). */
+export interface PublicRouteLocation {
+  pathname: string;
+  search: string;
+  hash: string;
+}
+
+/** ADR 0630 — one feature-declared public page, rendered in the bare PublicShell. */
+export interface FeaturePublicRoute {
+  match: (pathname: string) => boolean;
+  render: (location: PublicRouteLocation) => ReactNode;
+}
+
+/** Core-shrink S8 — one feature-declared overlay in the signed-in shell. */
+export interface GlobalOverlay {
+  /** Stable React key, unique across features. */
+  id: string;
+  render: () => ReactNode;
 }
 
 /** ADR 1031 P2 — what a feature's `lazyExtensions` module may declare. */
@@ -234,6 +336,147 @@ export interface FeatureLazyExtensions {
    *  sections a grant gets, their order and what each one holds; a component here
    *  only renders its own section's data. */
   portalSections?: readonly FeaturePortalSection[];
+  /** Core-shrink Wave 1 (ADR 1241) — panels this feature adds to the agent workspace's
+   *  Instructions tab, after the host's own (instructions, voice). The page shows each
+   *  only while the feature is visible and not plan-locked for the caller, and never
+   *  imports the panel, so a distribution that excludes the feature ships none of it. */
+  agentInstructionsPanels?: readonly AgentInstructionsPanel[];
+  /** Core-shrink Wave 2 (ADR 1241) — panels this feature adds to the agent workspace's
+   *  Overview tab, after the host's own. Same rules as `agentInstructionsPanels`: the
+   *  page shows each only while the feature is visible and not plan-locked, and never
+   *  imports the panel. Keep the component `lazy(...)`. */
+  agentOverviewPanels?: readonly AgentOverviewPanel[];
+  /** Core-shrink Wave 1 (ADR 1241) — sections this feature adds to an org's members
+   *  panel (`orgs/MembersPanel`), above the host's own add-member controls. The org
+   *  admin UI is core; a feature's section (org invitations) leaves the build with
+   *  the feature instead of being imported by the panel. */
+  orgMemberSections?: readonly FeatureOrgMemberSection[];
+  /** Core-shrink Wave 1 (ADR 1241) — actions this feature adds to the chat header,
+   *  after the host's own. `chat/ChatHeaderFeatureActions` renders each only while
+   *  the feature is visible and not plan-locked for the caller, and never imports the
+   *  action, so a distribution that excludes the feature ships none of it. Keep the
+   *  component `lazy(...)`: the header renders each action in its own `<Suspense>`. */
+  chatHeaderActions?: readonly FeatureChatHeaderAction[];
+  /** Core-shrink W2c (ADR 1241) — tabs this feature adds to the project page, read
+   *  by `ProjectDetailPage` with the eager `projectTabs` (same rules). Declared here,
+   *  not eagerly, so the entry chunk carries none of it. */
+  projectTabs?: readonly ProjectTab[];
+  /** Core-shrink W2c (ADR 1241) — "Record as decision" on a chat message. The chat
+   *  offers the action through `chat/decisions/useRecordDecision` (the first recorder
+   *  whose feature is visible and not plan-locked) and never imports the recorder. */
+  chatDecisionRecorders?: readonly FeatureChatDecisionRecorder[];
+  /** Core-shrink W2c (ADR 1241) — panels this feature adds to a channel's members
+   *  pane (`chat/conversations/MembersPane`), above the roster, while it is visible
+   *  and not plan-locked. Keep the component `lazy(...)`. */
+  channelMemberPanels?: readonly FeatureChannelMemberPanel[];
+  /** Core-shrink Wave 2 (ADR 1241, S8 `profileTabs`) — tabs this feature adds to My
+   *  Profile (`features/profiles/ProfilePage`), after the host's own and before the
+   *  twin tab. The page lists each only while the feature is on and not plan-locked
+   *  (a still-resolving or failed toggle read keeps it listed, so `?tab=` never
+   *  bounces), and never imports the tab, so a distribution that excludes the
+   *  feature ships none of it. Keep `render`'s component `lazy(...)`. */
+  profileTabs?: readonly FeatureProfileTab[];
+  /** Core-shrink Wave 2 (ADR 1241) — components this feature mounts with the chat
+   *  surface once chat is ready, for work that belongs to the chat session but has no
+   *  UI of its own (registering slash commands). `chat/ChatFeatureMounts` renders each
+   *  only while the feature is visible and not plan-locked, and unmounts it when that
+   *  stops being true, so a mount cleans up in its effect's return. The chat never
+   *  imports a mount, so a distribution that excludes the feature ships none of it. */
+  chatMounts?: readonly FeatureChatMount[];
+}
+
+/** Core-shrink W2c — the conversation a "Record as decision" action is offered in. */
+export interface ChatDecisionContext {
+  sessionId: string;
+  /** The conversation's project when the chat already knows it (a project chat). */
+  projectIdHint: string | null;
+  isChannel: boolean;
+}
+
+/** Core-shrink W2c — what the record dialog receives from the chat. */
+export interface ChatDecisionDialogProps {
+  /** What `resolveTarget` returned for this conversation (the recorder's own shape). */
+  target: unknown;
+  /** The message being recorded, as plain text. */
+  message: { id: string; text: string };
+  sessionId: string;
+  onClose: () => void;
+}
+
+/** Core-shrink W2c — one feature-contributed "Record as decision" recorder. */
+export interface FeatureChatDecisionRecorder {
+  id: string;
+  /** Where a message from this conversation would be recorded, or null when nothing
+   *  is (the action is then not offered). A rejection offers nothing too. */
+  resolveTarget: (ctx: ChatDecisionContext) => Promise<unknown>;
+  /** The record dialog. Keep it `lazy(...)`: the chat renders it in `<Suspense>`. */
+  Dialog: ComponentType<ChatDecisionDialogProps>;
+}
+
+/** Core-shrink W2c — one feature-contributed channel members-pane panel. */
+export interface FeatureChannelMemberPanel {
+  id: string;
+  component: ComponentType<{ channelId: string }>;
+}
+
+/** Core-shrink Wave 2 — one feature-contributed chat mount. */
+export interface FeatureChatMount {
+  /** Stable React key, unique within the feature. */
+  id: string;
+  render: () => ReactNode;
+}
+
+/** Core-shrink Wave 2 — one feature-contributed My Profile tab. */
+export interface FeatureProfileTab {
+  /** The `?tab=` value. Unique across features, and never one of the host's own keys. */
+  key: string;
+  /** English fallback; `labelKey` resolves in `labelNamespace` (default: the feature's own namespace). */
+  label: string;
+  labelKey?: string;
+  labelNamespace?: string;
+  render: () => ReactNode;
+}
+
+/** Core-shrink Wave 4 — what the chat tells a header action about its conversation. */
+export interface ChatHeaderActionContext {
+  /** The chat session id (= the conversation id). */
+  sessionId: string;
+  /** The conversation exists server-side: it has at least one turn. */
+  hasTurns: boolean;
+  /** The most recent user message, when there is one. */
+  lastUserMessage?: string;
+}
+
+/** Core-shrink Wave 1 — one feature-contributed chat-header action. */
+export interface FeatureChatHeaderAction {
+  /** Stable React key, unique within the feature. */
+  id: string;
+  /** Core-shrink Wave 4 — receives the conversation context (an action may ignore it). */
+  render: (ctx: ChatHeaderActionContext) => ReactNode;
+  /** Core-shrink Wave 4 — the same action in the multi-tab deck, which has no header:
+   *  an entry in each tab's ⋯ menu (`useChatHeaderMenuActions`). `label` may read the
+   *  feature's own catalog; `when` filters per conversation (absent = always); `Dialog`
+   *  opens on select, so keep it `lazy(...)`. Absent = no deck form. */
+  menu?: {
+    label: ReactNode;
+    when?: (ctx: ChatHeaderActionContext) => boolean;
+    Dialog: ComponentType<ChatHeaderActionContext & { onClose: () => void }>;
+  };
+}
+
+/** What an org-members section receives from `orgs/MembersPanel`. */
+export interface OrgMemberSectionProps {
+  orgId: string;
+  /** The caller holds `host:members:manage` on this org. */
+  canManage: boolean;
+  assignableRoleIds: string[];
+  roleLabel: (id: string) => string;
+}
+
+/** Core-shrink Wave 1 — one feature-contributed org-members section. */
+export interface FeatureOrgMemberSection {
+  id: string;
+  component: ComponentType<OrgMemberSectionProps>;
 }
 
 /** ADR 1099 D10 — what a portal section component receives: its own section's
@@ -280,6 +523,9 @@ export interface ProjectTab {
   labelNamespace?: string;
   /** Ascending among contributed tabs; ties by key. */
   order?: number;
+  /** Core-shrink W2c — show the tab right after this HOST tab (e.g. `'overview'`)
+   *  instead of after all of them. Unknown or hidden host key ⇒ after all of them. */
+  afterHostTab?: string;
   /** ADR 1095 — show only to callers whose project role is listed (a caller with
    *  write access always sees it). PRESENTATION ONLY: a role is a label, never a
    *  scope (ADR 0054 D2); the tab's own reads keep their backend checks. */
@@ -295,11 +541,27 @@ export interface AgentWorkspaceTab {
   render: (p: { agentId: string; persona: string; canWrite: boolean; onDirtyChange?: (dirty: boolean) => void }) => ReactNode;
 }
 
+/** A feature-contributed panel in the agent workspace's Instructions tab. `rosterId`
+ *  is the workspace's roster entry (the agent-profile key), not the registry agent id. */
+export interface AgentInstructionsPanel {
+  key: string;
+  render: (p: { rosterId: string }) => ReactNode;
+}
+
+/** A feature-contributed panel on the agent workspace's Overview tab. `rosterId` is
+ *  the roster entry; `roleKey` and `persona` are the entry's, for panels that gate
+ *  or label on them. */
+export interface AgentOverviewPanel {
+  key: string;
+  render: (p: { rosterId: string; roleKey: string | undefined; persona: string }) => ReactNode;
+}
+
 /** Every frontend feature the app composes. Append a new feature here.
  *  ADR 1031 — an adopter's features (`src/adopter/features/<id>/routes.tsx`) are
  *  appended after these by `composeFrontendFeatures`, which throws on a duplicate id. */
-export const FRONTEND_FEATURES: FrontendFeature[] = composeFrontendFeatures([crmFeature, cdpFeature, csmFeature, usersFeature, profilesFeature, mediaFeature, cmsFeature, notificationsFeature, kbFeature, publishingFeature, sharingFeature, formsFeature, consentFeature, analyticsFeature, connectionsFeature, emailFeature, commentsFeature, marketplaceFeature, agentKnowledgeFeature, advisoryBoardFeature, projectsFeature, documentsFeature, priorityMatrixFeature, strategyFeature, brandFeature, campaignBriefFeature, creativeBriefsFeature, campaignOrchestrationFeature, campaignOpsFeature, collabFeature, campaignPlaybooksFeature, campaignConnectorsFeature, webinarsFeature, creativeVideoFeature, campaignIntelFeature, campaignsFeature, usageAnalyticsFeature, evalsFeature, agentDeploymentsFeature, scheduledAgentChatsFeature, channelsFeature, chatWidgetFeature, capabilityFirewallFeature, modelRouterFeature, ambientWorkGraphFeature, navigationSettingsFeature, accessHubFeature, channelIngressFeature, chatDeploymentFeature, appBuilderFeature, slidesFeature, filmsFeature, drawingsFeature, cadFeature, documentEditorFeature, campaignStudioFeature, canvasPacksFeature, productionFeature, billingFeature, commerceConnectFeature, commerceFeature, commerceUcpFeature, commerceUcpBuyerFeature, recommendationsFeature, promotionsFeature, funnelsFeature, experimentsFeature, tutorialsFeature, customDomainsFeature, discoveryFeature, manualTestsFeature, designSystemGalleryFeature, territoriesFeature, jobSearchFeature, salesCommissionsFeature, dealersFeature, salesMapsFeature, uiPluginsFeature, dashboardFeature, entitiesFeature, environmentsFeature, biFeature, serviceDeskFeature, showcaseFeature, claudeCodeFeature, computerUseFeature,
+export const FRONTEND_FEATURES: FrontendFeature[] = composeFrontendFeatures([crmFeature, cdpFeature, csmFeature, usersFeature, profilesFeature, mediaFeature, cmsFeature, notificationsFeature, kbFeature, publishingFeature, sharingFeature, formsFeature, consentFeature, analyticsFeature, connectionsFeature, emailFeature, commentsFeature, marketplaceFeature, agentKnowledgeFeature, advisoryBoardFeature, projectsFeature, documentsFeature, priorityMatrixFeature, strategyFeature, brandFeature, campaignBriefFeature, creativeBriefsFeature, campaignOrchestrationFeature, campaignOpsFeature, collabFeature, campaignPlaybooksFeature, campaignConnectorsFeature, webinarsFeature, creativeVideoFeature, campaignIntelFeature, campaignsFeature, usageAnalyticsFeature, evalsFeature, agentDeploymentsFeature, scheduledAgentChatsFeature, channelsFeature, chatWidgetFeature, capabilityFirewallFeature, modelRouterFeature, ambientWorkGraphFeature, navigationSettingsFeature, accessHubFeature, channelIngressFeature, chatDeploymentFeature, appBuilderFeature, slidesFeature, filmsFeature, drawingsFeature, cadFeature, documentEditorFeature, campaignStudioFeature, canvasPacksFeature, productionFeature, billingFeature, commerceConnectFeature, commerceFeature, commerceUcpFeature, commerceUcpBuyerFeature, recommendationsFeature, promotionsFeature, funnelsFeature, experimentsFeature, tutorialsFeature, customDomainsFeature, discoveryFeature, manualTestsFeature, designSystemGalleryFeature, territoriesFeature, jobSearchFeature, salesCommissionsFeature, dealersFeature, salesMapsFeature, uiPluginsFeature, dashboardFeature, entitiesFeature, environmentsFeature, biFeature, serviceDeskFeature, showcaseFeature, claudeCodeFeature, computerUseFeature, docsFeature, podcastsFeature, toolOutputCompactionFeature, assistantFeature, orgsFeature, taskDeckFeature, heartbeatAdminFeature, managedTierAdminFeature, runtimePostureFeature, teamIntentLedgerFeature, promptsFeature, profileMemoryFeature, operationsFeature, dataHealthFeature, intentLedgerFeature, walkthroughsFeature,
 ], ADOPTER_FRONTEND_FEATURES);
+assertAdopterOnlyFilmModules(FRONTEND_FEATURES.filter(f => !ADOPTER_FRONTEND_FEATURES.includes(f)));
 
 /** ADR 0916 — merge each feature's `navMessages` into the `nav` namespace,
  *  keeping only keys under the feature's own `<id>.` prefix (so a feature can
@@ -324,8 +586,25 @@ applyFeatureNavMessages(FRONTEND_FEATURES, (locale, messages) => i18n.addResourc
 setTimeout(() => { for (const f of FRONTEND_FEATURES) void f.lazyExtensions?.().catch(() => undefined); }, 0);
 
 /** ADR 1031 P2 — the nav groups the composed features introduce, in registry order. */
-export function featureNavGroups(): Array<{ label: string; after: string }> {
+export function featureNavGroups(): Array<{ label: string; labelKey?: string; after: string }> {
   return FRONTEND_FEATURES.flatMap((f) => [...(f.navGroups ?? [])]);
+}
+
+/**
+ * ADR 1236 N1 — group label → `nav` key for the groups features introduce. A key
+ * is kept only inside its feature's own `<id>.` prefix (the `applyFeatureNavMessages`
+ * rule), so a feature can never retarget a host group's header.
+ */
+export function featureNavGroupLabelKeys(
+  features: readonly Pick<FrontendFeature, 'id' | 'navGroups'>[] = FRONTEND_FEATURES,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const f of features) {
+    for (const g of f.navGroups ?? []) {
+      if (g.labelKey?.startsWith(`${f.id}.`)) out[g.label] = g.labelKey;
+    }
+  }
+  return out;
 }
 
 /** Flatten every feature's routes for the manifest. */
@@ -341,6 +620,24 @@ export function featureRoutes(): FeatureRoute[] {
     ownerFeatureId: f.id,
     ...(f.offline?.entitlement ? { ownerOfflineEntitlement: f.offline.entitlement } : {}),
   })));
+}
+
+/** ADR 0630 — the first feature-declared public page whose matcher accepts
+ *  `pathname`, in registry order, with its owner; undefined when none does. */
+export function findFeaturePublicRoute(
+  pathname: string,
+  features: readonly Pick<FrontendFeature, 'id' | 'publicRoutes'>[] = FRONTEND_FEATURES,
+): (FeaturePublicRoute & { featureId: string }) | undefined {
+  for (const f of features) {
+    const r = (f.publicRoutes ?? []).find((x) => x.match(pathname));
+    if (r) return { ...r, featureId: f.id };
+  }
+  return undefined;
+}
+
+/** Core-shrink S8 — every composed feature's global overlays, in registry order. */
+export function featureGlobalOverlays(): Array<GlobalOverlay & { featureId: string }> {
+  return FRONTEND_FEATURES.flatMap((f) => (f.globalOverlays ?? []).map((o) => ({ ...o, featureId: f.id })));
 }
 
 /** ADR 0889 — the agent-workspace tabs contributed by the composed features, with their owner. */

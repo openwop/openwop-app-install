@@ -2,9 +2,9 @@
 # One heartbeat: drain a little, deploy what is owed, publish the queue, exit.
 #
 # WHY A SCRIPT AND NOT A SESSION. An agent session ends when its turn ends; it cannot
-# keep itself awake. A timer plus a bounded script can, and ADR 1166 P4 says the window
-# is a script for exactly that reason. The agent's job on a heartbeat is judgement
-# (read a red), not liveness.
+# keep itself awake. A timer plus a bounded script can, and ADR 1166 P4 made the release
+# pass a script for exactly that reason (it runs 24/7; there is no night window).
+# The agent's job on a heartbeat is judgement (read a red), not liveness.
 #
 # BOUNDED BY CONSTRUCTION: one small batch per repo per tick, one deploy, then exit.
 # launchd runs it again. Nothing here loops, so a stuck gate cannot wedge the timer.
@@ -43,12 +43,9 @@ NVM_NODE="${OPENWOP_GATE_NODE_BIN:-$HOME/.nvm/versions/node/v22.13.1/bin}"
 [ -d "$NVM_NODE" ] && PATH="$NVM_NODE:$PATH"
 PATH="$PATH:/usr/sbin:/sbin"
 export PATH
-# OPENWOP_RELEASE_SCHEDULE (release.env): "always" or "night" (23:00–06:00 ET).
-in_schedule() {
-  [ "${OPENWOP_RELEASE_SCHEDULE:-night}" = always ] && return 0
-  local h; h=$((10#$(TZ=America/New_York date +%H)))
-  [ "$h" -ge 23 ] || [ "$h" -lt 6 ]
-}
+# No release window: trains, merges and deploys run 24/7 whenever the heavy slot is
+# free (user decision 2026-11-30; 2026-12-02 "a 24/7 deploy cycle").
+# OPENWOP_RELEASE_SCHEDULE, if release.env still sets it, is IGNORED.
 
 cd "$ROOT" || exit 1
 
@@ -59,7 +56,7 @@ report_status() {
   holder=$(bash scripts/heavy.sh --status 2>/dev/null | sed -n 's/^holder: //p' | head -1)
   reds=$(awk -F'\t' 'NF>=2{print $1"#"$2}' "$CFG/night-reports/drain-red.tsv" 2>/dev/null | sort -u | paste -sd ' ' -)
   fails=$(awk -F'\t' 'NF>=2{print $1"@"$2" (exit "$3")"}' "$CFG/night-reports/deploy-failed.tsv" 2>/dev/null | sort -u | paste -sd ' ' -)
-  body="RELEASE STATUS — schedule ${OPENWOP_RELEASE_SCHEDULE:-night}; slot ${holder:-?}."
+  body="RELEASE STATUS — 24/7; slot ${holder:-?}."
   if [ -n "$reds" ]; then
     body="$body ACTION NEEDED (PR owners): red and left open at their current heads, skipped until you push a fix: $reds. Read the pr-issue note for each."
   fi
@@ -67,7 +64,7 @@ report_status() {
     body="$body ACTION NEEDED (repo sessions): deploy FAILED for $fails; the log is night-reports/heartbeat-deploy-<repo>.log on $(hostname -s)."
   fi
   [ -z "$reds$fails" ] && body="$body Nothing red, no failed deploys."
-  h=$(printf '%s' "$reds|$fails|${OPENWOP_RELEASE_SCHEDULE:-}" | shasum | cut -c1-12)
+  h=$(printf '%s' "$reds|$fails" | shasum | cut -c1-12)
   last=$(cat "$CFG/night-reports/.status-hash" 2>/dev/null)
   [ "$h" = "$last" ] && return 0
   [ "$DRY" -eq 1 ] && { say "would post: $body"; return 0; }
@@ -86,6 +83,16 @@ scripts/bus-actions.sh >/dev/null 2>&1 || true
 #     on the stale claim wastes a gate, and a stale HOLD outliving a merge is worse.
 scripts/bus-reconcile.sh --post >/dev/null 2>&1 || true
 
+# ADR 1253 P0: share this machine's per-stage gate timings, so any machine can read
+# the baseline. merge-train.sh pushes when a train starts, but a hand-run landing
+# never calls it, and on 2026-12-19 nothing had ever been pushed. Once an hour;
+# push always exits 0, and the tick does not wait on its result.
+SHARE_STAMP="$CFG/night-reports/.stage-times-pushed"
+if [ "$DRY" -eq 0 ] && [ -z "$(find "$SHARE_STAMP" -mmin -60 2>/dev/null)" ]; then
+  node "$ROOT/scripts/stage-times-share.mjs" push >/dev/null 2>&1 || true
+  touch "$SHARE_STAMP"
+fi
+
 # 1c. REPORT: post the release status and every action a repo session owes (a red
 #     PR left open, a failed deploy) to the bus. Throttled: posts only on change.
 report_status
@@ -101,10 +108,6 @@ case "$slot_status" in
   *"holder: free"*) ;;
   *) say "slot busy — no train this tick"; ONLY_DEPLOY=1 ;;
 esac
-if ! in_schedule; then
-  say "schedule=${OPENWOP_RELEASE_SCHEDULE:-night}: outside the window — no trains or deploys this tick"
-  exit 0
-fi
 # The continuous drain (launchd dev.openwop.drain) owns trains while it is alive;
 # the heartbeat then only reads, reports and deploys.
 drain_pid=$(cat "$CFG/night-reports/drain.lock/pid" 2>/dev/null)
@@ -177,6 +180,84 @@ started=0
   bash scripts/bus-queue.sh --reason "$name heartbeat: $([ "$rc" -eq 0 ] && echo green || echo red)" >/dev/null 2>&1 || true
   bash scripts/prune-logs.sh >/dev/null 2>&1 || true
 done < "$CONFIG"
+
+# 2b. GATE a smash-held repo (ADR 1210 D3). smash-gate.sh lifts a deploy hold on
+#     green, but nothing ran it, so bookai's hold stood from 2026-11-30 on. At most
+#     ONE gate per tick, only when this tick would also have been free to train
+#     (slot free, no drain loop, no train started above), oldest hold first.
+#     A hold written by a PERSON ("held by …") is a decision, not a pending gate:
+#     it is never gated or cleared here. A red gate keeps the hold, is reported
+#     once, and is not retried until the repo's main moves (smash-gate-red.tsv).
+SMASH_HOLDS="$CFG/night-reports/smash-hold"
+SMASH_RED="$CFG/night-reports/smash-gate-red.tsv"
+smash_pick=""; smash_pick_dir=""; smash_pick_at=""; smash_pick_tip=""
+while IFS='=' read -r name dir; do
+  case "$name" in ''|'#'*) continue ;; esac
+  [ -n "${dir:-}" ] || continue
+  [ -n "$ONLY" ] && [ "$name" != "$ONLY" ] && continue
+  hold="$SMASH_HOLDS/$name"
+  [ -f "$hold" ] || continue
+  content=$(cat "$hold" 2>/dev/null)
+  case "$content" in
+    "smash "*) ;;
+    *) say "$name: manual hold — not auto-gated"; continue ;;
+  esac
+  [ -e "$dir/.git" ] || continue
+  base=$(git -C "$dir" rev-parse --abbrev-ref origin/HEAD 2>/dev/null | sed 's#^origin/##')
+  [ -n "$base" ] || continue
+  git -C "$dir" fetch -q origin 2>/dev/null || true
+  tip=$(git -C "$dir" rev-parse "origin/$base" 2>/dev/null)
+  [ -n "$tip" ] || continue
+  if awk -F'\t' -v n="$name" -v t="$tip" '$1==n && $2==t {f=1} END {exit !f}' "$SMASH_RED" 2>/dev/null; then
+    say "$name: smash gate red at ${tip:0:9} — not retried until main moves"
+    continue
+  fi
+  # Oldest first: the hold's own "smash <ISO time>", else the file's mtime.
+  at=$(printf '%s' "$content" | awk 'NR==1{print $2}')
+  case "$at" in [0-9][0-9][0-9][0-9]-*) ;; *) at=$(date -u -r "$hold" +%FT%TZ 2>/dev/null) ;; esac
+  if [ -z "$smash_pick" ] || [[ "$at" < "$smash_pick_at" ]]; then
+    smash_pick="$name"; smash_pick_dir="$dir"; smash_pick_at="$at"; smash_pick_tip="$tip"
+  fi
+done < "$CONFIG"
+
+if [ -n "$smash_pick" ]; then
+  if [ "${OPENWOP_HEARTBEAT_SMASH_GATE:-on}" = off ]; then
+    say "$smash_pick: smash hold — auto-gate off (OPENWOP_HEARTBEAT_SMASH_GATE=off)"
+  elif [ "${ONLY_DEPLOY:-0}" -eq 1 ] || [ "$started" -gt 0 ]; then
+    say "$smash_pick: smash hold — gate waits for a free tick"
+  elif [ "$DRY" -eq 1 ]; then
+    say "$smash_pick: would gate the smashed main at ${smash_pick_tip:0:9}"
+  else
+    say "$smash_pick: gating the smashed main at ${smash_pick_tip:0:9} (smash hold since $smash_pick_at)"
+    mkdir -p "$CFG/night-reports/smash"
+    sl="$CFG/night-reports/heartbeat-smash-gate-$smash_pick.log"
+    bash scripts/bus-queue.sh --reason "heartbeat smash-gating $smash_pick" >/dev/null 2>&1 || true
+    OPENWOP_CFG_DIR="$CFG" bash scripts/heavy.sh "heartbeat:smash-gate:$smash_pick" -- \
+      bash "$ROOT/scripts/smash-gate.sh" "$smash_pick" "$smash_pick_dir" > "$sl" 2>&1
+    rc=$?
+    started=$((started+1))
+    if [ "$rc" -eq 0 ] && [ ! -e "$SMASH_HOLDS/$smash_pick" ]; then
+      say "$smash_pick: smash gate GREEN — deploy hold lifted"
+      if [ -f "$SMASH_RED" ]; then
+        awk -F'\t' -v n="$smash_pick" '$1!=n' "$SMASH_RED" > "$SMASH_RED.tmp" && mv "$SMASH_RED.tmp" "$SMASH_RED"
+      fi
+      node "$ROOT/scripts/lib/release-bus.mjs" note --from "$OPENWOP_SESSION_NAME" --to '*' --re "smash-gate:$smash_pick" \
+        -- "SMASH GATE GREEN on $smash_pick via heartbeat: deploy hold lifted" >/dev/null 2>&1 || true
+    else
+      # Gated sha: what smash-gate printed it gated, else the tip we read. Keyed on
+      # main's sha, so the same red is reported once and retried only on a new main.
+      gsha=$(sed -n 's/.*GATING \([0-9a-f]\{7,\}\).*/\1/p' "$CFG/night-reports/smash/$smash_pick.gate.log" 2>/dev/null | head -1)
+      [ -n "$gsha" ] || gsha="$smash_pick_tip"
+      [ "$rc" -eq 0 ] && why="green but the hold is still there" || why="exit $rc"
+      say "$smash_pick: smash gate RED ($why) at ${gsha:0:9} — hold kept, reported now, not retried until main moves"
+      printf '%s\t%s\t%s\n' "$smash_pick" "$smash_pick_tip" "$(date -u +%FT%TZ)" >> "$SMASH_RED"
+      [ "$gsha" != "$smash_pick_tip" ] && printf '%s\t%s\t%s\n' "$smash_pick" "$gsha" "$(date -u +%FT%TZ)" >> "$SMASH_RED"
+      node "$ROOT/scripts/lib/release-bus.mjs" note --from "$OPENWOP_SESSION_NAME" --to '*' --re "smash-gate:$smash_pick" \
+        -- "SMASH GATE RED on $smash_pick at ${gsha:0:9} ($why): deploys stay held. Retried when main moves. Logs: night-reports/smash/$smash_pick.gate.log and $sl on $(hostname -s)." >/dev/null 2>&1 || true
+    fi
+    bash scripts/bus-queue.sh --reason "$smash_pick smash gate: $([ "$rc" -eq 0 ] && echo green || echo red)" >/dev/null 2>&1 || true
+  fi
+fi
 
 # 3. DEPLOY what is owed — only where the USER wrote an approval file. Holding a
 #    slot, a role or a queue position is not an approval, so an agent must never

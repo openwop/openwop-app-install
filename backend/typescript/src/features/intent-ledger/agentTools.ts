@@ -21,12 +21,13 @@
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import { getConversationMeta } from '../../host/conversationStore.js';
 import { isVisibleToAsync } from '../../host/conversationVisibility.js';
-import { getLedger, ledgerDigest, ledgerRevision, newLedgerId, validateLedgerInput, writeLedger } from './ledgerStore.js';
-import type { IntentLedger } from './types.js';
+import { getLedger, ledgerDigest, ledgerRevision, newLedgerId, validateLedgerInput, writeLedger } from '../../host/intentLedger/store.js';
+import type { IntentLedger } from '../../host/intentLedger/types.js';
 import { assertTransition, ledgerAuthorityOf } from './authority.js';
 import { OpenwopError } from '../../types.js';
 import { assertKeepsInherited, missionInheritanceFor, withInheritedDefaults } from './inheritance.js';
-import { untrustedToolError } from '../../host/agentToolKit.js';
+import { featureUnavailable, resolveFeatureAccess, untrustedToolError } from '../../host/agentToolKit.js';
+import { INTENT_LEDGER_LABEL, INTENT_LEDGER_TOGGLE } from './routes.js';
 
 export const INTENT_LEDGER_GET_TOOL_ID = 'openwop:intent-ledger.get';
 export const INTENT_LEDGER_DRAFT_TOOL_ID = 'openwop:intent-ledger.draft-contract';
@@ -63,6 +64,10 @@ export function registerIntentLedgerAgentTools(): void {
       },
     },
     async run(input, scope) {
+      // Core-shrink Wave 4 (ADR 1106 D3.5) — the toggle, as the routes ask it: a typed
+      // refusal the model can relay. A mission already approved still restricts tools.
+      const access = await resolveFeatureAccess(INTENT_LEDGER_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, INTENT_LEDGER_LABEL);
       const conversationId = typeof input.conversationId === 'string' ? input.conversationId.trim() : '';
       if (!conversationId) return toolError('validation_error', '`conversationId` is required.');
       // By-id GET convention (documents.get): a turn without a human subject
@@ -127,6 +132,10 @@ export function registerIntentLedgerAgentTools(): void {
       },
     },
     async run(input, scope) {
+      // Core-shrink Wave 4 (ADR 1106 D3.5) — the toggle, as the routes ask it: a typed
+      // refusal the model can relay. A mission already approved still restricts tools.
+      const access = await resolveFeatureAccess(INTENT_LEDGER_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, INTENT_LEDGER_LABEL);
       // ACTION tool — owner-gated write, so a turn without a human subject fails
       // TYPED (never a silent empty like the read tool).
       if (!scope.actingUserId) {

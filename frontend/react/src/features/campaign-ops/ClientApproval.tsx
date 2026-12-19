@@ -17,6 +17,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
 import { TextField } from '../../ui/Field.js';
 import { Notice } from '../../ui/Notice.js';
+import { AgencyApproverRoles } from './AgencyApproverRoles.js';
 import {
   addApprover, listApprovers, removeApprover, sendApprovalLinks, updateClient, CampaignOpsError,
   type ApprovalPolicyMode, type ClientAccount, type ClientApprover, type SentApprovalLink,
@@ -108,6 +109,8 @@ export function ClientApproversPanel({ client, onClientChanged }: { client: Clie
         ))}
       </div>
       <p className="u-m-0 u-fs-12 u-text-muted">{t('policyChangeClosesReviews')}</p>
+      {/* GOV-01 — only a both-party client has an agency vote to hand to a role. */}
+      {policy === 'client_and_agency' ? <AgencyApproverRoles key={client.orgId} client={client} onClientChanged={onClientChanged} /> : null}
       {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
     </details>
   );

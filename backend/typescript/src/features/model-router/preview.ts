@@ -13,7 +13,7 @@
  */
 import { OpenwopError } from '../../types.js';
 import { getRouterConfig } from './configService.js';
-import { isRoutableProvider, listedModelCapabilities } from './routableProviders.js';
+import { isRoutableProvider, listedModelCapabilities } from '../../host/routableProviders.js';
 import { routeTurn, type RoutingTarget, type TurnFeatures } from './routeTurn.js';
 
 /** Bound the text an admin can submit for a preview (it is only measured). */

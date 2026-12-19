@@ -29,16 +29,20 @@ export interface StepRule {
 
 export interface RoutingContext {
   outcome?: StepOutcome;
-  utm?: Record<string, string>;
+  utm?: Readonly<Record<string, string | undefined>>;
 }
 
 interface RoutableStep { stepId: string; routing?: StepRule[] }
+
+/** A rule's key as the tags are held: `source`. An operator who types the name they see
+ *  in a link, `utm_source`, means the same tag. */
+const tagName = (key: string): string => key.trim().toLowerCase().replace(/^utm_/, '');
 
 function ruleMatches(rule: StepRule, ctx: RoutingContext): boolean {
   const when = rule.when;
   if (!when) return true;
   if (when.outcome !== undefined && when.outcome !== ctx.outcome) return false;
-  if (when.utm !== undefined && (ctx.utm?.[when.utm.key] ?? null) !== when.utm.value) return false;
+  if (when.utm !== undefined && (ctx.utm?.[tagName(when.utm.key)] ?? null) !== when.utm.value) return false;
   return true;
 }
 
@@ -53,14 +57,31 @@ export function resolveNextStepIx(
   fromStepId: string,
   ctx: RoutingContext,
 ): { ix: number } | { complete: true } | { error: 'unknown_step' } {
+  const via = resolveNextStepVia(steps, fromStepId, ctx);
+  return 'ix' in via ? { ix: via.ix } : via;
+}
+
+/**
+ * The same decision, with HOW it was made: `rule` is the 0-based index of the rule
+ * that routed the visitor, absent when they went to the next step in order. The one
+ * implementation; `resolveNextStepIx` is this without the reason (FUN-12: a test run
+ * must explain a path with the router's own answer, never a second reading of rules).
+ */
+export function resolveNextStepVia(
+  steps: readonly RoutableStep[],
+  fromStepId: string,
+  ctx: RoutingContext,
+): { ix: number; rule?: number } | { complete: true } | { error: 'unknown_step' } {
   const fromIx = steps.findIndex((s) => s.stepId === fromStepId);
   if (fromIx === -1) return { error: 'unknown_step' };
-  for (const rule of steps[fromIx].routing ?? []) {
+  const rules = steps[fromIx].routing ?? [];
+  for (let ruleIx = 0; ruleIx < rules.length; ruleIx += 1) {
+    const rule = rules[ruleIx]!;
     if (ruleMatches(rule, ctx)) {
       const targetIx = steps.findIndex((s) => s.stepId === rule.goto);
       // A dangling goto is prevented at write; if one slips through (e.g. a
       // partial future edit), fall through to sequential rather than crash.
-      if (targetIx !== -1) return { ix: targetIx };
+      if (targetIx !== -1) return { ix: targetIx, rule: ruleIx };
     }
   }
   const nextIx = fromIx + 1;

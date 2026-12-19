@@ -22,6 +22,7 @@ import { getEventLog } from '../../executor/eventLog.js';
 import type { Storage } from '../../storage/storage.js';
 import type { RunRecord } from '../../types.js';
 import { listCampaignRuns, readCampaignRunTag } from './campaignRunTag.js';
+import { campaignAiCost, finishedRunCostUsd, type CampaignAiCost } from './aiCost.js';
 import type { CampaignRunRole, MarketingCampaign } from './types.js';
 
 export const COMMAND_LIMITS = { runs: 25, nodes: 100, gates: 50, eventsPerRun: 2000 } as const;
@@ -30,8 +31,11 @@ export type CommandNodeStatus = 'running' | 'completed' | 'failed' | 'suspended'
 
 export interface CampaignCommandSnapshot {
   campaign: { id: string; orgId: string; name: string; status: MarketingCampaign['status']; goalVersion?: number };
-  runs: Array<{ runId: string; workflowId: string; role: CampaignRunRole | 'fork' | 'unknown'; status: string; startedAt: string; definitionRevision?: string; parentRunId?: string }>;
+  runs: Array<{ runId: string; workflowId: string; role: CampaignRunRole | 'fork' | 'unknown'; status: string; startedAt: string; definitionRevision?: string; parentRunId?: string; costUsd?: number }>;
   runsTruncated: boolean;
+  /** AGT-02 — the AI cost of the LISTED runs. When `runsTruncated`, older runs are
+   *  not in it, so it is a floor, and the page says so. */
+  aiCost: CampaignAiCost;
   nodes: Array<{ runId: string; nodeId: string; status: CommandNodeStatus }>;
   nodesTruncated: boolean;
   gates: Array<{ interruptId: string; runId: string; nodeId: string; kind: string; createdAt: string; ageMs: number }>;
@@ -63,6 +67,7 @@ export async function buildCommandSnapshot(storage: Storage, campaign: Marketing
   const tenantId = campaign.tenantId;
   const indexed = await listCampaignRuns(tenantId, campaign.id); // newest first
   const runs: CampaignCommandSnapshot['runs'] = [];
+  const listed: RunRecord[] = [];
   const live: string[] = [];
   let runsTruncated = false;
   for (const row of indexed) {
@@ -73,6 +78,8 @@ export async function buildCommandSnapshot(storage: Storage, campaign: Marketing
     try { tag = readCampaignRunTag(run.metadata as Record<string, unknown> | undefined); } catch { tag = null; }
     if (!tag || tag.campaignId !== campaign.id || tag.orgId !== campaign.orgId) continue;
     const revision = (run.metadata as Record<string, unknown> | undefined)?.definitionRevision;
+    const costUsd = finishedRunCostUsd(run);
+    listed.push(run);
     runs.push({
       runId: run.runId,
       workflowId: run.workflowId,
@@ -81,6 +88,7 @@ export async function buildCommandSnapshot(storage: Storage, campaign: Marketing
       startedAt: run.createdAt,
       ...(typeof revision === 'string' && revision ? { definitionRevision: revision } : {}),
       ...(run.parentRunId ? { parentRunId: run.parentRunId } : {}),
+      ...(costUsd !== null ? { costUsd } : {}),
     });
     if (!isTerminalRunStatus(run.status)) live.push(run.runId);
   }
@@ -111,7 +119,7 @@ export async function buildCommandSnapshot(storage: Storage, campaign: Marketing
       id: campaign.id, orgId: campaign.orgId, name: campaign.name, status: campaign.status,
       ...(campaign.goal ? { goalVersion: campaign.goal.version } : {}),
     },
-    runs, runsTruncated, nodes, nodesTruncated, gates, gatesTruncated,
+    runs, runsTruncated, aiCost: campaignAiCost(listed), nodes, nodesTruncated, gates, gatesTruncated,
     unavailable: { autonomy: 'campaign-orchestration.autonomy', playbook: 'campaign-playbooks', spend: 'campaign-intel.caps', experiments: 'experiments' },
     generatedAt: new Date(now).toISOString(),
   };

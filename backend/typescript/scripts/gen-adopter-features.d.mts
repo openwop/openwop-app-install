@@ -2,6 +2,10 @@
 export const ADOPTER_FEATURE_ID_RE: RegExp;
 export const GENERATED_FEATURES_REL: string;
 export const GENERATED_PINS_REL: string;
+export const GENERATED_FILM_SCENES_REL: string;
+export const ADOPTER_FILM_SCENES_REL: string;
+export function scanAdopterFilmDescriptors(pkgRoot?: string): Array<{ path: string; importPath: string }>;
+export function renderFilmScenesModule(descriptors: Array<{ path: string; importPath: string }>, featureDirs?: string[]): string;
 export const ADOPTER_FEATURES_REL: string;
 export const ADOPTER_PACK_PINS_REL: string;
 export function adopterExportName(id: string): string;
@@ -13,7 +17,9 @@ export function renderPinsModule(withPins: boolean): string;
 export function generateAdopterFeatures(opts?: { pkgRoot?: string; write?: boolean }): {
   features: string[];
   withPins: boolean;
+  filmDescriptors: string[];
   featuresSource: string;
   pinsSource: string;
+  filmScenesSource: string;
   changed: boolean;
 };

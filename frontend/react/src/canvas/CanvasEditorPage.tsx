@@ -2086,7 +2086,7 @@ export function CanvasEditorPage<
         </Button>
         ) : null}
         {ToolbarExtras && orgId && canvasId ? (
-          <ToolbarExtras orgId={orgId} canvasId={canvasId} docName={docName} dirty={dirty} activeFrame={frame ? { id: frame.id, name: frame.name, saved: collab.enabled || savedFrameIds.has(frame.id) } : null} selectFrame={selectFrame} />
+          <ToolbarExtras orgId={orgId} canvasId={canvasId} docName={docName} dirty={dirty} activeFrame={frame ? { id: frame.id, name: frame.name, saved: collab.enabled || savedFrameIds.has(frame.id) } : null} selectFrame={selectFrame} writeAccess={writeAccess} />
         ) : null}
         {/* Grade pass UX-CV-7: the destructive Delete lives at the FAR END,
             separated (`cv-editor__delete-sep` pushes it clear of the neutral

@@ -25,7 +25,7 @@ import { createLogger } from '../../observability/logger.js';
 import {
   __clearSystemIndexType, afterSystemWrite, beforeSystemWrite, ensureSystemIndexBuilt,
   indexedFamilyCount, indexedTenantTotals, indexedTotals, listIndexPage, registerStoreIndex,
-} from '../entities/systemIndex.js';
+} from '../../host/contentKernel/systemIndex.js';
 
 const log = createLogger('features.media');
 
@@ -1655,7 +1655,7 @@ export async function listUsageForAsset(tenantId: string, orgId: string, assetId
 }
 
 // The media indexes' upkeep (intent repair, queued builds, the hourly counter drift
-// check) is the entities sweep's: `features/entities/systemIndexSweep.ts` (ADR 1155 P3a).
+// check) is the entities sweep's: `host/contentKernel/systemIndexSweep.ts` (ADR 1155 P3a).
 
 // ── Test-only reset ─────────────────────────────────────────────────────────
 export async function __resetMedia(): Promise<void> {

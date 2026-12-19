@@ -135,3 +135,107 @@ All four phases implemented 2026-07-17 on `feat/adr-0403-market-intel`.
 5. **Referential integrity addition:** evidence curation-delete is a typed **409 `evidence_cited`** while an angle or targeting pack cites it; brief-delete cascades evidence + angles + targeting while the org hook bank deliberately survives.
 6. **Chain home (§ Phase 4):** the research chain registers as **`BackendFeature.builtinWorkflows`** (`campaign-studio.market-intel`, the CHANNEL_WORKFLOWS/ADR 0072 seam), not a `tmpl.*` entry — `tmpl.*` stays deterministic-stub-only per the established rule.
 7. **`contentHash` validation:** strict hex (`/^[a-f0-9]{16,128}$/`), not `cleanString` — the shared secret-shape scrub redacts any ≥40-char opaque blob, which every sha256 digest is.
+
+### Correction — 2026-11-10: source provenance and hook policy apply before review
+
+> **Rescue note — 2026-12-01 (what actually landed).** These two 2026-11-10 corrections were
+> written by Codex against pack 1.7.0 and landed by hand onto main's `fenceBlock` (#6244, which
+> had already fenced the evidence quotes) as `feature.campaign-brief.nodes` **1.7.3**. Landed:
+> the brief context in angle prompts (16k cap), the shared finite provenance projection
+> (`numberedStoredEvidence`) for angles and targeting, the fenced stored persona, and the
+> corrected angle/targeting wording. Not landed: Codex's separate `fenceStoredMarketData`
+> helper. `fenceBlock` stays byte-identical to the host's matchers (#6244 parity), so it
+> neutralizes the UNTRUSTED markers but not `<SOURCE>`, which is not structure in these
+> prompts. Witness: `campaign-brief-angles.test.ts` (mutation-checked on the persona fence).
+
+A private live market-intel run reached its review gate with valid stored evidence
+references but unacceptable candidate copy: an unsupported personal-outcome
+assurance and an invented first-person experience. Its evidence was explicitly
+labelled competitor/public-forum material, not product-customer testimony. The
+approved kernel **already contained** the no-guarantees/no-medical-claims rule;
+missing brief text therefore does not alone explain that model output.
+
+`generate-angles` had omitted the assembled brief text and each stored evidence
+row's `personaHint`/`sourceRef`, described all evidence as real customer language,
+and required evidence indexes for angles without expressly applying the same
+claim limits to every hook. This finite correction carries up to 16,000 characters
+of existing brief context (with an explicit truncation notice), keeps the entire
+approved kernel, and passes a bounded, explicit provenance projection per quote.
+Competitor/category/public-forum/synthetic descriptions are not product-customer
+verification. The generation instruction applies brief/kernel constraints to
+angles **and** hooks, disallows invented experiences/numbers/outcome guarantees or
+medical benefits, and requires a story to be clearly hypothetical rather than a
+purported customer experience. No response schema, public wire, model binding,
+agent, storage ownership or approval semantics change.
+
+This is a prompt/data-flow correction, **not** a semantic verifier or proof of
+model compliance. Referential validation proves that a cited evidence ID exists;
+it does not prove the quote entails an advertising claim. Candidate hooks remain
+untested and human review remains necessary. A rejected research gate still does
+not roll back earlier research writes (ADR 1020 correction); the observed bad
+candidates must remain as failure evidence rather than be promoted or deleted to
+make a later result look clean. Request-seam tests use the real node and real
+persistence surface with only `callAI` stubbed: they prove supplied constraints,
+provenance, bounds and closed references, not the model's semantic judgement.
+Actual content acceptance requires a later authorized live readback and review.
+The existing stored-quote fencing witnesses remain a separate open boundary.
+
+
+Deployment metadata for this repair (source addendum 1389): release the
+repo-owned `feature.campaign-brief.nodes` pack as patch **1.7.1**, with the
+matching central `features/packPins.ts` pin and only this pack's committed
+steward digest regenerated from its final two files. The normal backend image
+ships the local feature pack; no external registry publication or live pin-env
+change is needed for that declared route. Runtime overrides still require
+post-deploy readback. Pack release version is distinct from unchanged node
+contract versions / chain pins; no port, schema or chain graph changed. The
+manifest-only version checker does not cover `index.mjs`-only changes; the
+steward check and runtime trust gate do. A stale attestation refuses dispatch
+before import. Data-only reproduction here is not an executed official
+generator, gate, deployment, or live semantic qualification.
+
+
+### Dated correction 2026-11-10 — stored VOC/provenance remains untrusted (CB-UNTRUSTED-1; source proposal1454)
+
+The earlier downstream source-provenance repair did not fence stored quotes. This
+proposal fences the finite numbered quote/personaHint/sourceRef projection in
+BOTH generate-angles and build-targeting, and the optional stored persona in
+generate-angles, with the existing host data-only block semantics. The pack-local
+form deliberately has no leading word boundary before BEGIN/END (JSON-escaped
+newlines) and defangs SOURCE/UNTRUSTED tags as well. It imports no host/cross-feature
+implementation. Only outbound text is defanged; evidence rows, indexes, source
+identities, model index→stored ID grounding, persistence and candidate status do
+not change. Targeting no longer calls all source text verified customer language.
+The original two CB-UNTRUSTED-1 assertions become ordinary expectations without
+changing setup/assertions; first+repair, hostile provenance, ordinary source and
+actual optional-persona witnesses supplement them. No test or real model ran;
+prompt structure is not proof of model obedience or a semantic refusal guarantee.
+
+Release metadata proposal: implementation pack1.7.2, matching central pin and this
+pack's final two-file steward digest only. Node contracts/chain pins/wire are
+unchanged. This uses the local bundled feature-pack/backend-deploy route described
+in the1389 note; it neither publishes a registry pack nor changes live pins.
+Official generator parity, statics, meaningful original-vs-fixed causal controls,
+exact-composition gate/deployment and live acceptance remain owed. Historical
+outputs and failed qualification evidence are preserved; no issue is closed here.
+
+### Addition: angles by hook format (Campaign Studio GEN-10, part) — 2026-12-19
+
+`frontend/react/src/features/campaign-brief/AngleMatrix.tsx`, in the brief's intel
+workspace between the angle list and the hook bank. A table of each ad angle
+against each hook format in use.
+
+- **Counted, never generated.** A cell shows how many hook variants the angle has
+  in that format, and how many bank hooks tied to the angle (`angleId`) in that
+  format a person has marked tested or retired.
+- **Gap.** Nothing written and no bank hook still in use. A retired hook is not
+  cover. The summary counts the gaps.
+- **Formats are free text.** Case and surrounding spaces do not split a column.
+- **Honest reads.** If the hook bank cannot be read, the written counts still show
+  and the page says tested and retired hooks are missing.
+- The matrix is re-read after an angle is deleted or a hook changes status.
+
+Not built: the persona axis (an angle records no persona, so that needs a model
+change); hook status set from real test results (it is still a person's mark);
+filling a gap from the matrix (generation stays in the one chat, ADR 0058).
+

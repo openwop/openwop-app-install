@@ -193,4 +193,7 @@ export const messages = {
   field_company: "Company name",
   field_score: "Lead score",
   managerOnlyLifecycle: 'Only a territory manager can activate or archive models.',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  attainmentEmpty: 'No active territory model yet.',
 } as const;

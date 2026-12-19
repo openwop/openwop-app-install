@@ -56,6 +56,19 @@ export function localEmbedderId(dim: number): string {
   return formatEmbedderId({ provider: 'local', model: LOCAL_EMBEDDING_MODEL, dim });
 }
 
+/** ADR 1225 D1 (VEC-5) — whether an embedder's vectors carry MEANING or only words.
+ *  `local-hash-v1` is feature hashing (`aiProviders/localEmbedding.ts`): a token hashes
+ *  to a bucket, so cosine tracks word overlap — a keyword signal stored as a vector.
+ *  Every other provider (BYOK `openai`/`google`/`cohere`, the operator's `host-<provider>`)
+ *  is a learned model. The answer is the id's provider, so the KB quality report, the
+ *  page chip and anything else that labels search read ONE function. */
+export function embedderIsSemantic(embedderId: string): boolean {
+  const id = readEmbedderId(embedderId) as string;
+  const colon = id.indexOf(':');
+  const provider = colon < 0 ? id : id.slice(0, colon);
+  return provider !== 'local';
+}
+
 /** Validate an `embedderId` argument. Absent (undefined/null) means "legacy caller". */
 export function readEmbedderId(raw: unknown): string | undefined {
   if (raw === undefined || raw === null) return undefined;

@@ -8,12 +8,12 @@
  * run, or a malformed stamp is read.
  */
 import { describe, it, expect } from 'vitest';
-import { resolveCapabilityScope, isNarrowing } from '../src/features/conversation-tools/scopeResolver.js';
+import { resolveCapabilityScope, isNarrowing } from '../src/host/conversationTools/scopeResolver.js';
 import {
   computeCapabilityScopeStamp,
   readCapabilityScopeStamp,
   CAPABILITY_SCOPE_KEY,
-} from '../src/features/conversation-tools/capabilityScopeStamp.js';
+} from '../src/host/conversationTools/capabilityScopeStamp.js';
 import type { ConversationCapabilityScope } from '../src/host/conversationStore.js';
 
 const CEILING = ['crm.contact.read', 'crm.contact.update', 'kb.search', 'email.draft'];

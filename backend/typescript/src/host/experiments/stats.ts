@@ -19,7 +19,8 @@
  *     eqs. (4), (5) and (7).
  *   - Power: the two-proportion sample size with a pooled-variance null
  *     (Fleiss, Statistical Methods for Rates and Proportions, without the
- *     continuity correction).
+ *     continuity correction) for a test read once at the end, and
+ *     `msprtSampleSizePerArm` for the mSPRT a Decide test is called by.
  *
  * The special functions (normal CDF and quantile, regularized incomplete gamma)
  * are implemented here rather than imported: the backend has no numerical
@@ -335,7 +336,9 @@ export interface PowerOptions {
 }
 
 /** Units per arm to detect `baseline` → `baseline + mde` (absolute) for two
- *  proportions, pooled-variance null, no continuity correction. */
+ *  proportions, pooled-variance null, no continuity correction. For a z-test read
+ *  ONCE at that size. A Decide test is called by the mSPRT, which needs about twice
+ *  as many: plan those with `msprtSampleSizePerArm`. */
 export function sampleSizePerArm(baseline: number, mde: number, opts: PowerOptions): number {
   const p1 = baseline;
   const p2 = baseline + mde;
@@ -345,6 +348,42 @@ export function sampleSizePerArm(baseline: number, mde: number, opts: PowerOptio
   const pbar = (p1 + p2) / 2;
   const n = (za * Math.sqrt(2 * pbar * (1 - pbar)) + zb * Math.sqrt(p1 * (1 - p1) + p2 * (1 - p2))) ** 2 / (mde * mde);
   return Math.ceil(n);
+}
+
+/**
+ * Units per arm for the mSPRT to call `baseline` → `baseline + mde` (absolute) with
+ * probability `power` at its first look, at level `alpha` and mixing variance `tau2`.
+ *
+ * `msprtDifference` rejects when |δ̂| ≥ c(V), with V = (p₁q₁ + p₂q₂)/n and
+ *   c(V) = sqrt( V (V + τ²)/τ² · (ln((V + τ²)/V) − 2 ln α) ).
+ * With δ̂ ~ N(mde, V), that happens in the direction of the lift with probability
+ * Φ((mde − c(V))/√V), so n is the smallest size where (mde − c(V))/√V ≥ z_power.
+ * Later looks only add power. Checked by simulation through `decideVerdict` in
+ * `test/adr0949-decide-power.test.ts`.
+ */
+export function msprtSampleSizePerArm(baseline: number, mde: number, opts: { alpha: number; power: number; tau2?: number }): number {
+  const p1 = baseline;
+  const p2 = baseline + mde;
+  if (!(p1 > 0 && p1 < 1 && p2 > 0 && p2 < 1) || mde === 0) throw new RangeError('msprtSampleSizePerArm: rates must be in (0, 1) and differ');
+  if (!(opts.alpha > 0 && opts.alpha < 1)) throw new RangeError('msprtSampleSizePerArm: alpha must be in (0, 1)');
+  const lift = Math.abs(mde);
+  const tau2 = opts.tau2 ?? defaultMixingVariance(lift);
+  if (!(tau2 > 0)) throw new RangeError('msprtSampleSizePerArm: tau2 must be positive');
+  const zb = normalQuantile(opts.power);
+  const unitVariance = p1 * (1 - p1) + p2 * (1 - p2);
+  const enough = (n: number): boolean => {
+    const v = unitVariance / n;
+    const critical = Math.sqrt(((v * (v + tau2)) / tau2) * (Math.log((v + tau2) / v) - 2 * Math.log(opts.alpha)));
+    return (lift - critical) / Math.sqrt(v) >= zb;
+  };
+  let lo = 0;
+  let hi = 1;
+  while (!enough(hi)) { lo = hi; hi *= 2; }
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (enough(mid)) hi = mid; else lo = mid;
+  }
+  return hi;
 }
 
 /** The smallest absolute lift detectable with `unitsPerArm` per arm (the

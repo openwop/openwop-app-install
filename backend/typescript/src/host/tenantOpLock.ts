@@ -41,12 +41,31 @@
  * writes after a new holder took the lock. The heartbeat makes that window
  * short, not zero. The residual race is stated in ADR 1173 and pinned by
  * `adr1173-lock-fencing.test.ts` case 5.
+ *
+ * > CORRECTED 2026-12-10 (ADR 1223 P2): a lock taken with `{ fenced: true }`
+ * > now HAS a fence. Every `DurableCollection` write made under its open lease
+ * > runs through `Storage.kvFenced`: one transaction that reads the
+ * > `<key>:generation` row (`FOR SHARE` on Postgres) and writes only while the
+ * > generation is still this holder's. A new holder cannot start work until its
+ * > generation bump has committed, so a stale holder's write is either ordered
+ * > before the new holder's reads or refused (`TenantOpLockLostError`). Case 5
+ * > now asserts the refusal. The paragraph above still describes an UNFENCED
+ * > lock, and writes that do not go through `DurableCollection` (ADR 1223 D3).
+ * >
+ * > The two callers (ADR 1223 CON-1): the CRM merge (`crm-merge:<tenant>`)
+ * > is FENCED. The demo seed (`demo-seed-lock:<tenant>`, `seedLock.ts`) is
+ * > deliberately UNFENCED: a stale seed holder can only duplicate demo rows in
+ * > a workspace the user asked to fill with demo data, and a fence would turn
+ * > each of a seed's thousands of writes into a four-round-trip transaction.
+ * > `OPENWOP_TENANT_OP_FENCE=off` (read once per process, one release) turns
+ * > every lock back into re-check-only.
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import type { Storage } from '../storage/storage.js';
+import type { KvWriteMeta, Storage } from '../storage/storage.js';
 import { createLogger } from '../observability/logger.js';
+import { recordTenantOpLockFenced } from '../observability/metricSeams.js';
 import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
 
 const log = createLogger('host.tenantOpLock');
@@ -58,22 +77,22 @@ function heldSinceMs(token: string): number {
 }
 
 /** Claim `key`. Returns the held token, or null when a live holder has it. */
-async function acquire(storage: Storage, key: string, ttlMs: number): Promise<string | null> {
+async function acquire(storage: Storage, key: string, ttlMs: number, meta: KvWriteMeta | undefined): Promise<string | null> {
   const nowMs = Date.now();
   const token = `${nowMs}:${randomUUID()}`;
-  const fresh = await storage.kvCompareAndSwap(key, null, token);
+  const fresh = await storage.kvCompareAndSwap(key, null, token, meta);
   if (fresh.swapped) return token;
   const actual = fresh.actual;
   if (actual === null) {
     // Lost a race with a releaser that then vanished — one more insert attempt.
-    return (await storage.kvCompareAndSwap(key, null, token)).swapped ? token : null;
+    return (await storage.kvCompareAndSwap(key, null, token, meta)).swapped ? token : null;
   }
   // Free (a released sentinel) or stale (its holder was killed): take it by a CAS
   // on the exact value observed, so a holder that just took it is never stomped.
   const heldMs = heldSinceMs(actual);
   const stale = actual !== RELEASED && Number.isFinite(heldMs) && nowMs - heldMs > ttlMs;
   if (actual !== RELEASED && !stale) return null;
-  const taken = await storage.kvCompareAndSwap(key, actual, token);
+  const taken = await storage.kvCompareAndSwap(key, actual, token, meta);
   if (!taken.swapped) return null;
   if (stale) log.warn('tenant_op_lock_stolen', { key, ageMs: nowMs - heldMs });
   return token;
@@ -84,26 +103,47 @@ function holderIdOf(token: string): string {
   return token.slice(token.indexOf(':') + 1);
 }
 
+/** ADR 1223 — the row holding `key`'s generation: the fence a fenced lease's
+ *  writes are conditional on. */
+export function tenantOpGenerationKey(key: string): string {
+  return `${key}:generation`;
+}
+
+/** ADR 1223 N1 (2026-12-10) — the generation number in a generation row. The
+ *  row holds `<n>:<holderId>`; a row written before N1 holds a bare `<n>`. */
+export function generationNumberOf(raw: string | null): number {
+  if (raw === null) return 0;
+  const n = Number(raw.split(':')[0]);
+  return Number.isFinite(n) ? n : 0;
+}
+
 /** ADR 1173 — the next generation number for `key`. Strictly increasing across
  *  every acquisition, on every instance (a CAS loop on a counter beside the
- *  lock). Diagnostic only: nothing compares it at a write. */
-async function nextGeneration(storage: Storage, key: string): Promise<number> {
-  const counterKey = `${key}:generation`;
+ *  lock). ADR 1223: for a fenced lock the ROW VALUE is the fence — a fenced
+ *  write compares it inside its own transaction (`Storage.kvFenced`).
+ *
+ *  ADR 1223 N1 (2026-12-10): the row is `<n>:<holderId>`, not `<n>`. Tenant
+ *  teardown deletes the row, and the next holder then restarts at 1; with a bare
+ *  number a holder paused since before the teardown that also held generation 1
+ *  would match it. The holder id (a fresh uuid per acquisition) makes the fence
+ *  value unique per holder, so it never can. Returns the number and the value. */
+async function nextGeneration(storage: Storage, key: string, meta: KvWriteMeta | undefined, holderId: string): Promise<{ n: number; value: string }> {
+  const counterKey = tenantOpGenerationKey(key);
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const cur = await storage.kvGet(counterKey);
-    const n = cur === null ? 0 : Number(cur);
-    const next = (Number.isFinite(n) ? n : 0) + 1;
-    if ((await storage.kvCompareAndSwap(counterKey, cur, String(next))).swapped) return next;
+    const n = generationNumberOf(cur) + 1;
+    const value = `${n}:${holderId}`;
+    if ((await storage.kvCompareAndSwap(counterKey, cur, value, meta)).swapped) return { n, value };
   }
   throw new Error(`tenantOpLock: could not advance the generation for ${key}`);
 }
 
 /** Renew a held token in place: same holder (uuid), fresh timestamp. Returns the
  *  new token, or null when the lock is no longer this holder's. */
-async function renew(storage: Storage, key: string, token: string): Promise<string | null> {
+async function renew(storage: Storage, key: string, token: string, meta: KvWriteMeta | undefined): Promise<string | null> {
   const next = `${Date.now()}:${holderIdOf(token)}`;
   if (next === token) return token;
-  return (await storage.kvCompareAndSwap(key, token, next)).swapped ? next : null;
+  return (await storage.kvCompareAndSwap(key, token, next, meta)).swapped ? next : null;
 }
 
 /** ADR 1173 — thrown when a holder finds, before a write, that its lock was taken. */
@@ -118,8 +158,19 @@ export class TenantOpLockLostError extends Error {
 export interface TenantOpLease {
   readonly key: string;
   /** Strictly greater than every earlier holder's generation for this key.
-   *  Diagnostic only: no write compares it, so it is not a fencing token. */
+   *  For a FENCED lease it is the fence every feature-store write compares
+   *  (ADR 1223); for an unfenced one it is diagnostic only. */
   readonly generation: number;
+  /** ADR 1223 — the exact value this holder wrote to the generation row
+   *  (`<generation>:<holderId>`, N1): what a fenced write compares. */
+  readonly fenceValue: string;
+  /** ADR 1223 D3 — the lock was taken `{ fenced: true }` and the fence is not
+   *  switched off (`OPENWOP_TENANT_OP_FENCE=off`). */
+  readonly fenced: boolean;
+  /** ADR 1223 D3 — true until `withTenantOpLock` releases. A write made after
+   *  release (detached work the locked function started and did not await) is
+   *  not part of the operation and is not fenced. */
+  readonly open: boolean;
   /** True while the lock is still this holder's. */
   stillHeld(): Promise<boolean>;
   /** Throw `TenantOpLockLostError` unless the lock is still this holder's. Call
@@ -142,14 +193,85 @@ export async function assertTenantOpLeaseHeld(step: string): Promise<void> {
   await currentLease.getStore()?.assertHeld(step);
 }
 
-async function release(storage: Storage, key: string, token: string): Promise<void> {
+// ── ADR 1223 — the fence switch, the refusal signal ───────────────────────────
+
+let fenceFlag: boolean | null = null;
+
+/** ADR 1223 D6 — `OPENWOP_TENANT_OP_FENCE=off` restores re-check-only locks for
+ *  one release. Read once per process. */
+export function tenantOpFenceEnabled(): boolean {
+  if (fenceFlag === null) fenceFlag = (process.env.OPENWOP_TENANT_OP_FENCE ?? '').trim().toLowerCase() !== 'off';
+  return fenceFlag;
+}
+
+/** Test-only: forget the cached fence switch (it is read once per process). */
+export function __resetTenantOpFenceFlag(): void {
+  fenceFlag = null;
+}
+
+let fencedRefusals = 0;
+let unsupportedLogged = false;
+
+/** ADR 1223 D4 — the lock family of a key, the metric's only label: the part
+ *  before the first `:` (`crm-merge`), never the tenant. */
+function lockFamilyOf(key: string): string {
+  const i = key.indexOf(':');
+  return i > 0 ? key.slice(0, i) : key;
+}
+
+/** ADR 1223 D4 — a stale holder's write was refused by the fence. Logs
+ *  `tenant_op_lock_fenced` (key, namespace, generation; no row id), counts
+ *  `openwop.tenant_op_lock.fenced`, and returns the error the write throws. */
+export function tenantOpLockFenced(lease: TenantOpLease, namespace: string): TenantOpLockLostError {
+  fencedRefusals += 1;
+  log.warn('tenant_op_lock_fenced', { key: lease.key, namespace, generation: lease.generation });
+  recordTenantOpLockFenced(lockFamilyOf(lease.key));
+  return new TenantOpLockLostError(lease.key, `write:${namespace}`, lease.generation);
+}
+
+/** ADR 1223 D2 — a fenced lease met a backend without `kvFenced`: the write
+ *  runs unfenced (the re-check stays), logged once per process. */
+export function tenantOpLockFenceUnsupported(lease: TenantOpLease): void {
+  if (unsupportedLogged) return;
+  unsupportedLogged = true;
+  log.warn('tenant_op_lock_fence_unsupported', { key: lease.key });
+}
+
+/** ADR 1223 D4 — fenced refusals in this process (Data Health, P5). */
+export function tenantOpFenceStats(): { refused: number } {
+  return { refused: fencedRefusals };
+}
+
+/** Test-only: zero the per-process refusal count and the once-only log. */
+export function __resetTenantOpFenceStats(): void {
+  fencedRefusals = 0;
+  unsupportedLogged = false;
+}
+
+async function release(storage: Storage, key: string, token: string, meta: KvWriteMeta | undefined): Promise<void> {
   try {
-    const out = await storage.kvCompareAndSwap(key, token, RELEASED);
+    const out = await storage.kvCompareAndSwap(key, token, RELEASED, meta);
     if (!out.swapped) log.warn('tenant_op_lock_lost', { key });
   } catch (err) {
     log.warn('tenant_op_lock_release_failed', { key, error: err instanceof Error ? err.message : String(err) });
   }
 }
+
+/** ADR 1223 D3/D5 — how a lock is taken. */
+export interface TenantOpLockOptions {
+  /** Fence every `DurableCollection` write made under the lease (ADR 1223). */
+  fenced?: boolean;
+  /** The lock's tenant. The lock and generation rows are then stamped
+   *  `ns: 'tenant-op-lock'` + `tenant_id` (ADR 1180 columns), so a fenced read
+   *  under row-level security sees the generation row (an unstamped row is
+   *  host-only there, and a missing fence row is refused). Existing rows are
+   *  stamped on their next acquisition. Tenant teardown removes them through
+   *  the `tenant-op-lock` purge hook (`tenantOpLockPurge.ts`), not the stamp. */
+  tenantId?: string;
+}
+
+/** ADR 1223 D5 — the `ns` the lock and generation rows are stamped with. */
+export const TENANT_OP_LOCK_NS = 'tenant-op-lock';
 
 /**
  * Run `fn` holding `key`. Returns `{ held: false }` without running `fn` when a
@@ -161,22 +283,29 @@ export async function withTenantOpLock<T>(
   key: string,
   ttlMs: number,
   fn: (lease: TenantOpLease) => Promise<T>,
+  opts: TenantOpLockOptions = {},
 ): Promise<{ held: true; value: T } | { held: false }> {
-  const acquired = await acquire(storage, key, ttlMs);
+  const meta: KvWriteMeta | undefined = opts.tenantId ? { ns: TENANT_OP_LOCK_NS, tenantId: opts.tenantId } : undefined;
+  const acquired = await acquire(storage, key, ttlMs, meta);
   if (acquired === null) return { held: false };
   let token: string | null = acquired;
   let renewing: Promise<void> | null = null;
   const holderId = holderIdOf(acquired);
   let generation = 0;
+  let fenceValue = '';
   try {
-    generation = await nextGeneration(storage, key);
+    ({ n: generation, value: fenceValue } = await nextGeneration(storage, key, meta, holderId));
   } catch (err) {
-    await release(storage, key, acquired);
+    await release(storage, key, acquired, meta);
     throw err;
   }
+  let open = true;
   const lease: TenantOpLease = {
     key,
     generation,
+    fenceValue,
+    fenced: opts.fenced === true && tenantOpFenceEnabled(),
+    get open() { return open; },
     // STO-3 — compare the holder id, never the full token. A heartbeat renew
     // rotates the timestamp half, and one can START after this check began: its
     // CAS lands while our kvGet is in flight, so the stored token is already the
@@ -203,7 +332,7 @@ export async function withTenantOpLock<T>(
     const held = token;
     // ADR 0650: an interval tick enters storage under the named worker contract.
     // ADR 1189 grade fix TXC-1: with its own job name (never `worker:index`).
-    renewing = runUnderWorkerContract(() => renew(storage, key, held), { job: 'tenant-op-lock-renew' })
+    renewing = runUnderWorkerContract(() => renew(storage, key, held, meta), { job: 'tenant-op-lock-renew' })
       .then((next) => { if (token === held) token = next; if (next === null) log.warn('tenant_op_lock_renew_lost', { key, generation }); })
       .catch((err) => { log.warn('tenant_op_lock_renew_failed', { key, error: err instanceof Error ? err.message : String(err) }); })
       .finally(() => { renewing = null; });
@@ -212,9 +341,10 @@ export async function withTenantOpLock<T>(
   try {
     return { held: true, value: await currentLease.run(lease, () => fn(lease)) };
   } finally {
+    open = false; // ADR 1223 D3 — the lease closes at release
     clearInterval(beat);
     if (renewing) await renewing;
-    if (token !== null) await release(storage, key, token);
+    if (token !== null) await release(storage, key, token, meta);
     else log.warn('tenant_op_lock_lost', { key, generation });
   }
 }

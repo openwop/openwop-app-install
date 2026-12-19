@@ -1,7 +1,7 @@
 # ADR 1214 — OAuth refresh: a transient failure is retried, not a reconnect
 
 **Status:** Accepted (2026-12-03). David chose D1–D4 in openwop-app-88's session; see
-"Decisions record". No code yet.
+"Decisions record". P1 live (#6624). P3 merged (#6720). P2 in review (#6716).
 **Feature:** `connections` (always-on, ADR 0024). Builds on ADR 0024 §4 (refresh) and
 ADR 0780 D3.4 (guarded write-back).
 **Asked by:** CasaVoga (`casavoga/TODO.md`, QuickBooks): "Ask openwop-app-88 for a retry on
@@ -259,6 +259,75 @@ advertised. No RFC is needed.
 | P2 | D3 daemon backoff from `lastRefreshFailure`; single-flight unchanged | Fake clock with a seeded random: each attempt lands inside its `[base/2, base]` window, capped at 30 min. A successful refresh clears the record. Sabotage: drop the backoff check (the tick-count assertion goes red) |
 | P3 | D4 Access Hub "Can't reach <provider>" derived read (expired + 3 transient attempts), plus a "retry now" action that shares the refresh route's access predicate. Copy in all 4 locales | Summary-derivation test; route authz test (a non-owner can't trigger a refresh); i18n parity |
 | P4 | CasaVoga: test against the Intuit sandbox (a forced timeout, a 5xx through a proxy, a revoked grant), then change the Intuit form answer to "Yes" | CasaVoga's own T-checks |
+
+> **CORRECTED 2026-12-09 (P2): the phases above no longer match what shipped.** P1 (#6624)
+> also built this table's P2: the D3 backoff gates both `liveSecretFor` and the daemon's
+> due-list, with the fake-clock and sabotage tests listed. What P1 left out is the D2
+> correction's last step: callers still turned an expired-and-unreachable credential into
+> "not connected". David approved that work as P2 on 2026-12-09, and the Access Hub notice
+> (this table's P3) as P3, in openwop-app-82's session.
+
+### P2 — callers say "provider unavailable", not "not connected"
+
+- `resolveConnectionCredential` returns `{ unavailable: { connectionId, provider,
+  nextAttemptAt? } }` instead of `null` when the chosen row is `active` and carries a
+  `lastRefreshFailure`. A refused refresh, a missing secret and every other `null` are
+  unchanged. Because it is a new member of the return type, the compiler makes every
+  caller handle it.
+- `brokeredPost`, `brokeredDerivedPost` and `brokeredFetch` answer a new outcome,
+  `provider_unavailable`, without dialling.
+- The callers:
+
+  | Caller | Before | Now |
+  |---|---|---|
+  | `connectionInjection` (injected token) | sent the request without a token | refuses with `upstream_unavailable` (502, `details.service: 'httpClient'`); the tool return is recorded as an error; nothing is sent |
+  | `mcpClient` | `mcp_not_connected` | `upstream_unavailable` with `details.service: 'mcp'` (not a gate code, so a retry is allowed); UCP checkout treats it as "definitely not placed" |
+  | email (HTTP and SMTP), notification, SMS, Slack | `*_not_connected` | `*_provider_unavailable`; email still releases its idempotency key |
+  | WhatsApp (Twilio and Cloud API) | `wa_not_connected` | `wa_request_failed`, with a message that says the connection is valid and nothing was sent; the send key is released |
+  | connector invoker | `connector_no_connection` | `connector_provider_unavailable` |
+  | ads, warehouse load | `no_connection` | a failure with `provider_unavailable` |
+  | Box and other knowledge-source imports | `credential_required` (409, "connect your account") | `upstream_unavailable` (502, `details.service: 'httpClient'`, "still connected; try again") |
+  | `credentialStatusFor` | `unavailable` only for the acting user's own row | `unavailable` for whichever row the resolver chose (a workspace or org row too) |
+  | image provider key, tax and shipping quotes | fell back | unchanged: they fall back (env key, flat rate) |
+  | GitHub PR drift, app-builder publish | `egress_blocked` 502 naming the outcome | unchanged: the outcome name is now `provider_unavailable` |
+
+- `upstream_unavailable` joins the host's `OpenwopErrorCode` union. It is already in the v2
+  error registry, which fixes it at HTTP 502 with a required `details.service` (the
+  host-service family key), so this is not a wire change.
+  > **CORRECTED in review (2026-12-09):** the first P2 head sent it as 503 with only
+  > `{ provider }`, which breaks the registered contract (`spec/v2/core/errors.md`: a host
+  > MUST answer with the registered status). The review lane caught it. Every raise now
+  > uses 502 and `details.service` (`httpClient` or `mcp`), with `provider` alongside,
+  > and the P2 test pins both.
+- Tests: `test/adr1214-p2-provider-unavailable.test.ts`; P1's
+  `test/adr1214-oauth-refresh-transient.test.ts` now expects `{ unavailable }` where it
+  expected `null` for the expired case.
+
+### P3 — Access Hub: "Can't reach <provider>" and "Retry now"
+
+Approved by David on 2026-12-09. P2's record, a separate PR, also corrects the phase
+table above.
+
+- `unreachableOf(c)` is the D4 derived read. It applies to an `active` `oauth2` row whose
+  `expiresAt` has passed and whose `lastRefreshFailure.attempts` is at least 3
+  (`UNREACHABLE_AFTER_ATTEMPTS`). `GET /connections` adds `unreachable: { lastFailureAt,
+  attempts, nextAttemptAt? }` to such a row, beside ADR 1204's `reconnectBy`. It is not a
+  status, so no status handler changes.
+- **Retry now is the existing Test action.** `POST /connections/:id/test` already checks
+  `authorizeManage` and runs the refresh. A separate route would have needed its own copy
+  of that check. The probe now passes `manualRetry`, so it makes a real attempt even while
+  D3's backoff runs, but at most once per `MANUAL_RETRY_FLOOR_MS` (15 s), so a click loop
+  cannot hammer the provider. A failed attempt still advances the backoff.
+- The probe reports `providerUnavailable: true` when no credential came back but the row
+  is still `active` with a failure record. The page used to show "needs to reconnect" for
+  every failed test. It now says the provider could not be reached and the connection is
+  still valid. The row shows a warning chip, "Can't reach <provider> (last tried <time>)",
+  and the Test button reads "Retry now". Reconnect is not offered. Copy is in en, es, fr
+  and pt-BR.
+- Tests: `test/adr1214-p3-unreachable.test.ts` covers the derivation table, three retries
+  making three real calls through the backoff, the list field and its clearing, the
+  floor, and another member being refused. The frontend case is in
+  `ConnectionsManager.test.tsx`.
 
 ## Decisions record
 

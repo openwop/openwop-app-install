@@ -27,7 +27,9 @@ describe('shared film presenter', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Complete animation' }));
     expect(screen.getByText(/Cue 2 of 2/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
-    expect(screen.getByText(/Cue 1 of 2/)).toBeTruthy();
+    expect(screen.getByText(/Cue 2 of 2 · Reversing/)).toBeTruthy(); // ADR 1207 D3: Back plays the cue backwards
+    act(() => vi.advanceTimersByTime(250));
+    expect(screen.getByText(/Cue 1 of 2 · Holding/)).toBeTruthy();
     fireEvent.keyDown(window, { key: 'ArrowRight' });
     act(() => vi.advanceTimersByTime(700));
     expect(screen.getByText(/Holding/)).toBeTruthy();

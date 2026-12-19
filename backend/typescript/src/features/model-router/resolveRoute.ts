@@ -22,7 +22,8 @@
  */
 import { getRouterConfig } from './configService.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
-import { dispatchableProviderOf, isRoutableProvider, listedModelCapabilities, type DispatchInputs } from './routableProviders.js';
+import { dispatchableProviderOf, isRoutableProvider, listedModelCapabilities } from '../../host/routableProviders.js';
+import type { TurnRouteInput } from '../../host/conversationModelRouteSeam.js';
 import { routeTurn, type RouteDecision, type RouteState, type RoutingTarget, type TurnFeatures } from './routeTurn.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -48,7 +49,7 @@ export async function resolveModelRoute(
   // from a config that somehow bypassed the write-time allowlist (`asTarget`), so a
   // fresh stamp is never created from one. This does NOT guard an ALREADY-durable
   // `run.metadata.modelRoute` stamp (legacy/tampered/forked) — that read is guarded
-  // at dispatch by `effectiveModelTarget` (`applyRoute.ts`), which ignores a stamp
+  // at dispatch by `effectiveModelTarget` (`host/conversationModelTarget.ts`), which ignores a stamp
   // naming a non-routable provider. The two together cover create + read.
   if (decision && !isRoutableProvider(decision.target.provider)) {
     log.warn('model_route_rejected_nonroutable_provider', { tenantId, provider: decision.target.provider, reason: decision.reason });
@@ -70,21 +71,6 @@ export async function resolveModelRoute(
     log.warn('model_route_declined_no_vision_target', { tenantId });
   }
   return decision;
-}
-
-/** What a chat exchange knows about its turn. */
-export interface TurnRouteInput {
-  tenantId: string;
-  /** The run's inputs (`provider`, `credentialRef`) — the conversation's own binding. */
-  runInputs: DispatchInputs;
-  /** The provider list the BYOK dispatch guard judges (`CREDENTIAL_PROVIDERS`),
-   *  passed in so this pure-leaf feature never imports the provider host. */
-  credentialProviders: readonly string[];
-  userText: string;
-  /** SERVER-derived (`ConversationMeta.type`), never client-asserted (Phase 6). */
-  conversationKind?: string | undefined;
-  /** The turn's REAL attachment presence (image/file parts). */
-  hasAttachment?: boolean;
 }
 
 /**

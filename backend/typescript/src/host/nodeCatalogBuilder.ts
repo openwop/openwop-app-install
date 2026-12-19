@@ -68,7 +68,13 @@ export interface CatalogNode {
    *  the manifest entry's `x-localizations` (RFC 0138 hatch), keyed by BCP-47
    *  tag. The catalog route resolves them for the request's `Accept-Language`
    *  ({@link localizeCatalogNode}); the base fields stay the pack's own text. */
-  localizations?: Record<string, { label?: string; description?: string }>;
+  localizations?: Record<string, { label?: string; description?: string; summary?: string }>;
+  /** ADR 1254 §3.1 — the one-line card summary template from the manifest's
+   *  `x-summary` (RFC 0138 hatch, non-normative). `{{config.k}}` /
+   *  `{{inputs.k}}` placeholders with an optional closed-set filter; the builder
+   *  renders it against the node's own values. Absent when undeclared or
+   *  invalid ({@link isValidSummaryTemplate}). */
+  summary?: string;
   /** RFC 0031 §B — model-capability identifiers this NodeModule depends on. */
   requiredModelCapabilities?: string[];
   /** RFC 0031 §B — host-substitution coordinates when the active model can't
@@ -97,6 +103,8 @@ interface PackManifestNode {
   'x-usesConnections'?: unknown;
   /** ADR 0937 — per-locale label/description (RFC 0138 `x-` hatch). */
   'x-localizations'?: unknown;
+  /** ADR 1254 §3.1 — the card summary template (RFC 0138 `x-` hatch). */
+  'x-summary'?: unknown;
   role?: string;
   capabilities?: string[];
   requiredModelCapabilities?: string[];
@@ -188,6 +196,7 @@ export function buildNodeCatalog(): CatalogNode[] {
           inputSchema: readSchemaInline(packDir, entry, n.inputSchemaRef),
           outputSchema: readSchemaInline(packDir, entry, n.outputSchemaRef),
           ...(n['x-ports'] === 'single' ? { ports: 'single' as const } : {}),
+          ...(isValidSummaryTemplate(n['x-summary']) ? { summary: n['x-summary'] } : {}),
           ...((): { localizations?: CatalogNode['localizations'] } => {
             const localizations = readNodeLocalizations(n['x-localizations']);
             return localizations ? { localizations } : {};
@@ -426,6 +435,36 @@ const LOCALE_TAG_RE = /^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|[0-9]{3}))?
 const MAX_LABEL = 120;
 const MAX_DESCRIPTION = 2000;
 
+/**
+ * ADR 1254 §3.1 — the `x-summary` grammar. A template is at most 120 characters;
+ * each `{{…}}` is `config.<key>` or `inputs.<key>`, optionally `|<filter>` from
+ * the closed set below. Any other `{{` (or a stray `}}`) makes the whole
+ * template invalid, and an invalid template is DROPPED, never thrown — a pack
+ * typo must not take the node catalog down. The builder's renderer
+ * (`builder/canvas/nodes/nodeSummary.ts`) implements the same grammar.
+ */
+export const SUMMARY_FILTERS = ['duration', 'list', 'percent'] as const;
+export const MAX_SUMMARY = 120;
+const SUMMARY_PLACEHOLDER_RE = /\{\{\s*(config|inputs)\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\|\s*([a-z]+)\s*)?\}\}/g;
+
+/** The placeholders of a VALID template (empty for a placeholder-free one). */
+export function summaryPlaceholders(template: string): Array<{ scope: 'config' | 'inputs'; key: string; filter?: string }> {
+  const out: Array<{ scope: 'config' | 'inputs'; key: string; filter?: string }> = [];
+  for (const m of template.matchAll(SUMMARY_PLACEHOLDER_RE)) {
+    out.push({ scope: m[1] as 'config' | 'inputs', key: m[2]!, ...(m[3] ? { filter: m[3] } : {}) });
+  }
+  return out;
+}
+
+export function isValidSummaryTemplate(raw: unknown): raw is string {
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > MAX_SUMMARY) return false;
+  for (const m of raw.matchAll(SUMMARY_PLACEHOLDER_RE)) {
+    if (m[3] && !(SUMMARY_FILTERS as readonly string[]).includes(m[3])) return false;
+  }
+  const rest = raw.replace(SUMMARY_PLACEHOLDER_RE, '');
+  return !rest.includes('{{') && !rest.includes('}}');
+}
+
 /** ADR 0937 — read a manifest entry's `x-localizations`, keeping only
  *  well-formed tags and non-empty, bounded `label`/`description` strings. */
 export function readNodeLocalizations(raw: unknown): CatalogNode['localizations'] | undefined {
@@ -433,11 +472,13 @@ export function readNodeLocalizations(raw: unknown): CatalogNode['localizations'
   const out: NonNullable<CatalogNode['localizations']> = {};
   for (const [tag, v] of Object.entries(raw as Record<string, unknown>)) {
     if (!LOCALE_TAG_RE.test(tag) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
-    const { label, description } = v as { label?: unknown; description?: unknown };
-    const entry: { label?: string; description?: string } = {};
+    const { label, description, summary } = v as { label?: unknown; description?: unknown; summary?: unknown };
+    const entry: { label?: string; description?: string; summary?: string } = {};
     if (typeof label === 'string' && label.trim() && label.length <= MAX_LABEL) entry.label = label;
     if (typeof description === 'string' && description.trim() && description.length <= MAX_DESCRIPTION) entry.description = description;
-    if (entry.label !== undefined || entry.description !== undefined) out[tag] = entry;
+    // ADR 1254 §3.1 — a localized summary obeys the base template's grammar.
+    if (isValidSummaryTemplate(summary)) entry.summary = summary;
+    if (entry.label !== undefined || entry.description !== undefined || entry.summary !== undefined) out[tag] = entry;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -453,11 +494,11 @@ export function localizeCatalogNode(node: CatalogNode, locale: string, baseLocal
   const { localizations, ...rest } = node;
   const servedTag = matchedLocalizationTag(localizations, locale, baseLocale);
   if (!localizations || servedTag === null) return { node: rest, servedTag: null };
-  const values = resolveLocalizedValues(
-    { label: node.label, description: node.description },
-    localizations,
-    locale,
-    baseLocale,
-  );
-  return { node: { ...rest, label: values.label, description: values.description }, servedTag };
+  const base: Record<string, string> = { label: node.label, description: node.description };
+  if (node.summary !== undefined) base.summary = node.summary; // ADR 1254 §3.1
+  const values = resolveLocalizedValues(base, localizations as Record<string, Partial<Record<string, string>>>, locale, baseLocale);
+  return {
+    node: { ...rest, label: values.label ?? node.label, description: values.description ?? node.description, ...(typeof values.summary === 'string' ? { summary: values.summary } : {}) },
+    servedTag,
+  };
 }

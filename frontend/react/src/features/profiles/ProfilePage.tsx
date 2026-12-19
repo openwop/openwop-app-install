@@ -15,7 +15,7 @@
  * surface unconditionally to any signed-in caller.
  */
 import { Button } from '../../ui/Button.js';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { useFormat } from '../../i18n/useFormat.js';
 import { PageHeader } from '../../ui/PageHeader.js';
@@ -34,10 +34,10 @@ import { useOAuthCallbackToast } from '../connections/useOAuthCallback.js';
 import { ProfileWorkflowsTab } from './ProfileWorkflowsTab.js';
 import { ProfileSchedulesTab } from './ProfileSchedulesTab.js';
 import { ProfileActivityTab } from './ProfileActivityTab.js';
-import { ProfileMemoryTab } from '../profile-memory/ProfileMemoryTab.js';
-import { ProfileKnowledgeTab } from '../profile-memory/ProfileKnowledgeTab.js';
 import { ProfileTwinGrantsTab } from '../twin/ProfileTwinGrantsTab.js';
-import { useAllFeatureAccess, useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
+import { useAllFeatureAccess, useFeatureAccess, useFeatureLocked } from '../../featureToggles/FeatureAccessContext.js';
+import { featureProfileTabs } from '../featureExtensions.js';
+import { contributedPanelState, listedProfileTabs, type ProfileTabAccess } from './contributedProfileTabs.js';
 import { ApprovalsInbox } from '../../notifications/ApprovalsInbox.js';
 import {
   addPortfolio,
@@ -111,17 +111,28 @@ interface SkillRow { id: number; name: string; proficiency: number }
  *  "dirty" is a comparison against the seeded snapshot, not a per-field flag. */
 function formSnapshot(f: {
   displayName: string; preferredName: string; jobTitle: string; department: string; bio: string;
-  equipment: string; interests: string; timezone: string; hours: string; status: string;
+  equipment: string; interests: string; growthInterests: string; timezone: string; hours: string; status: string;
   skills: readonly SkillRow[];
 }): string {
   return JSON.stringify([
-    f.displayName, f.preferredName, f.jobTitle, f.department, f.bio, f.equipment, f.interests,
+    f.displayName, f.preferredName, f.jobTitle, f.department, f.bio, f.equipment, f.interests, f.growthInterests,
     f.timezone, f.hours, f.status, f.skills.map((s) => [s.name, s.proficiency]),
   ]);
 }
 
-type ProfileTab = 'profile' | 'board' | 'workflows' | 'schedules' | 'activity' | 'connections' | 'memory' | 'knowledge' | 'twin';
-const PROFILE_TABS: readonly ProfileTab[] = ['profile', 'board', 'workflows', 'schedules', 'activity', 'connections', 'memory', 'knowledge', 'twin'];
+// `memory` and `knowledge` are Personal Memory's, contributed through `profileTabs`
+// (core-shrink W2): the page no longer imports them.
+type HostProfileTab = 'profile' | 'board' | 'workflows' | 'schedules' | 'activity' | 'connections' | 'twin';
+/** A host tab, or the key of a feature-contributed one (core-shrink S8 `profileTabs`). */
+type ProfileTab = HostProfileTab | (string & {});
+const PROFILE_TABS: readonly HostProfileTab[] = ['profile', 'board', 'workflows', 'schedules', 'activity', 'connections', 'twin'];
+
+/** Core-shrink Wave 2 (ADR 1241, S8) — the tabs features contribute (registry order),
+ *  read once: the page never imports a feature's tab, so a distribution that excludes
+ *  the feature ships none of it. Each label resolves in its own namespace, loaded with
+ *  the page's. */
+const CONTRIBUTED_TABS = featureProfileTabs();
+const CONTRIBUTED_NAMESPACES = [...new Set(CONTRIBUTED_TABS.map((tb) => tb.labelNamespace ?? tb.featureId))];
 
 /**
  * TWIN-UX-1 — the ONE list that decides whether a tab exists.
@@ -137,13 +148,16 @@ const PROFILE_TABS: readonly ProfileTab[] = ['profile', 'board', 'workflows', 's
  *   - every panel conditional is false, so the region renders EMPTY.
  * Deriving the accepted set FROM the rendered set makes the mismatch unwritable.
  */
-function visibleProfileTabs(twinVisible: boolean): readonly ProfileTab[] {
-  return PROFILE_TABS.filter((k) => k !== 'twin' || twinVisible);
+function visibleProfileTabs(twinVisible: boolean, contributed: readonly string[] = []): readonly ProfileTab[] {
+  const host = PROFILE_TABS.filter((k) => k !== 'twin' || twinVisible);
+  // Contributed tabs sit after the host's own and before the twin tab.
+  const twinAt = host.indexOf('twin');
+  return twinAt === -1 ? [...host, ...contributed] : [...host.slice(0, twinAt), ...contributed, ...host.slice(twinAt)];
 }
 
 export function ProfilePage(): JSX.Element {
   // issue 5775 — the twin tab borrows `twin:` copy, so this page loads that namespace too.
-  const { t } = useTranslation(['profiles', 'twin']);
+  const { t } = useTranslation(['profiles', 'twin', ...CONTRIBUTED_NAMESPACES]);
   const f = useFormat();
   // Profiles graduated to always-on (§ Correction 2026-06-12) — no feature gate;
   // the page serves to any signed-in caller. The Connections tab is likewise a
@@ -156,7 +170,17 @@ export function ProfilePage(): JSX.Element {
   const twinAccess = useFeatureAccess('twin-recall');
   // TWIN-UX-1 (failed-read leg) — the retry on the twin tab's "couldn't check"
   // state re-resolves assignments through the context's ONE reload path.
-  const { reload: reloadFeatureAccess } = useAllFeatureAccess();
+  const { reload: reloadFeatureAccess, byId: accessById, loading: accessLoading, resolutionFailed: accessFailed } = useAllFeatureAccess();
+  const featureLocked = useFeatureLocked();
+  // Core-shrink S8 — a contributed tab is listed while its feature is on and not
+  // plan-locked, and also while the toggle read is unknown (TWIN-UX-1, below).
+  const tabAccess: ProfileTabAccess = {
+    enabled: (id) => accessById[id]?.enabled === true,
+    locked: featureLocked,
+    loading: accessLoading,
+    resolutionFailed: accessFailed,
+  };
+  const contributedTabs = listedProfileTabs(CONTRIBUTED_TABS, PROFILE_TABS, tabAccess);
   // PROF-UX-5 — the active tab is BOUND to `?tab=` (read-write, replaceState via
   // `useUrlTab`), so refresh/share/back keep the tab; the OAuth return path rides
   // the same param.
@@ -169,7 +193,7 @@ export function ProfilePage(): JSX.Element {
   // fetch too (TWIN-UX-1's third leg): a failed read is "unknown", not "off", and
   // without it `?tab=twin` silently bounced to the profile tab.
   const twinVisible = twinAccess.enabled || twinAccess.loading || twinAccess.resolutionFailed;
-  const twinTabs = visibleProfileTabs(twinVisible);
+  const twinTabs = visibleProfileTabs(twinVisible, contributedTabs.map((tb) => tb.key));
   const [tab, setTab] = useUrlTab<ProfileTab>('tab', twinTabs, 'profile');
   // Surface + strip the OAuth callback params after returning from consent.
   useOAuthCallbackToast();
@@ -192,6 +216,8 @@ export function ProfilePage(): JSX.Element {
   const [bio, setBio] = useState('');
   const [equipment, setEquipment] = useState('');
   const [interests, setInterests] = useState('');
+  // PRO-01 / PRO-07 — what the person wants to grow into. Staffing prefers it over `interests`.
+  const [growthInterests, setGrowthInterests] = useState('');
   const [timezone, setTimezone] = useState('');
   const [hours, setHours] = useState('');
   const [status, setStatus] = useState<AvailabilityStatus | ''>('');
@@ -230,6 +256,7 @@ export function ProfilePage(): JSX.Element {
     setBio(p.bio ?? '');
     setEquipment(p.equipment.join(', '));
     setInterests(p.interests.join(', '));
+    setGrowthInterests((p.growthInterests ?? []).join(', '));
     setTimezone(p.availability?.timezone ?? '');
     const hoursStr = p.availability?.hoursPerWeek !== undefined ? String(p.availability.hoursPerWeek) : '';
     setHours(hoursStr);
@@ -240,7 +267,7 @@ export function ProfilePage(): JSX.Element {
     setSeededSnapshot(formSnapshot({
       displayName: p.displayName ?? '', preferredName: p.preferredName ?? '', jobTitle: p.jobTitle ?? '',
       department: p.department ?? '', bio: p.bio ?? '', equipment: p.equipment.join(', '),
-      interests: p.interests.join(', '), timezone: p.availability?.timezone ?? '', hours: hoursStr,
+      interests: p.interests.join(', '), growthInterests: (p.growthInterests ?? []).join(', '), timezone: p.availability?.timezone ?? '', hours: hoursStr,
       status: p.availability?.status ?? '', skills: rows,
     }));
   }, []);
@@ -248,7 +275,7 @@ export function ProfilePage(): JSX.Element {
   // PROF-UX-19 — tab-close / reload with unsaved edits gets the native "Leave
   // site?" prompt (the ui/ hook; in-app links are not blocked — see its docblock).
   const dirty = me !== null && formSnapshot({
-    displayName, preferredName, jobTitle, department, bio, equipment, interests, timezone, hours, status, skills,
+    displayName, preferredName, jobTitle, department, bio, equipment, interests, growthInterests, timezone, hours, status, skills,
   }) !== seededSnapshot;
   useUnsavedChangesWarning(dirty);
 
@@ -315,6 +342,7 @@ export function ProfilePage(): JSX.Element {
         bio: bio.trim() || null,
         equipment: splitList(equipment),
         interests: splitList(interests),
+        growthInterests: splitList(growthInterests),
         availability: availabilitySet
           ? {
               ...(timezone.trim() ? { timezone: timezone.trim() } : {}),
@@ -330,7 +358,7 @@ export function ProfilePage(): JSX.Element {
     } finally {
       setSavingFields(false);
     }
-  }, [displayName, preferredName, me, jobTitle, department, bio, equipment, interests, timezone, hours, status, seed, t]);
+  }, [displayName, preferredName, me, jobTitle, department, bio, equipment, interests, growthInterests, timezone, hours, status, seed, t]);
 
   const saveSkills = useCallback(async () => {
     setSavingSkills(true);
@@ -422,8 +450,10 @@ export function ProfilePage(): JSX.Element {
     { key: 'schedules', label: t('tabSchedules') },
     { key: 'activity', label: t('tabActivity') },
     { key: 'connections', label: t('tabConnections') },
-    { key: 'memory', label: t('tabMemory') },
-    { key: 'knowledge', label: t('tabKnowledge') },
+    ...contributedTabs.map((tb) => ({
+      key: tb.key,
+      label: tb.labelKey ? t(`${tb.labelNamespace ?? tb.featureId}:${tb.labelKey}`, { defaultValue: tb.label }) : tb.label,
+    })),
     ...(twinVisible ? [{ key: 'twin' as ProfileTab, label: t('tabTwin') }] : []),
   ];
 
@@ -551,6 +581,7 @@ export function ProfilePage(): JSX.Element {
                 <TextareaField label={t('bioLabel')} className="u-mb-0" value={bio} onChange={(e) => setBio(e.target.value)} rows={3} placeholder={t('bioPlaceholder')} />
                 <TextField label={t('equipmentLabel')} className="u-mb-0" value={equipment} onChange={(e) => setEquipment(e.target.value)} placeholder={t('equipmentPlaceholder')} />
                 <TextField label={t('interestsLabel')} className="u-mb-0" value={interests} onChange={(e) => setInterests(e.target.value)} placeholder={t('interestsPlaceholder')} />
+                <TextField label={t('growthInterestsLabel')} className="u-mb-0" value={growthInterests} onChange={(e) => setGrowthInterests(e.target.value)} placeholder={t('growthInterestsPlaceholder')} help={t('growthInterestsHint')} />
                 <div className="profile-grid-160">
                   <TextField label={t('timezoneLabel')} className="u-mb-0" value={timezone} onChange={(e) => setTimezone(e.target.value)} placeholder={t('timezonePlaceholder')} />
                   <TextField
@@ -731,9 +762,19 @@ export function ProfilePage(): JSX.Element {
             <ConnectionsManager returnPath="/profile?tab=connections" />
           ) : null}
 
-          {tab === 'memory' ? <ProfileMemoryTab /> : null}
-
-          {tab === 'knowledge' ? <ProfileKnowledgeTab /> : null}
+          {/* Core-shrink S8 — a feature's tab. Same three answers as the twin tab:
+              ready, still checking, or could not check (never an empty panel). */}
+          {contributedTabs.filter((tb) => tb.key === tab).map((tb) => {
+            const state = contributedPanelState(tb, tabAccess);
+            return state === 'ready'
+              ? <Suspense key={`${tb.featureId}:${tb.key}`} fallback={<Skeleton />}>{tb.render()}</Suspense>
+              : state === 'failed'
+                ? <StateCard key={`${tb.featureId}:${tb.key}`} announce icon={<UserIcon />}
+                    title={t('featureTabReadFailedTitle')}
+                    body={t('featureTabReadFailedBody')}
+                    action={<Button variant="secondary" size="sm" onClick={reloadFeatureAccess}>{t('retry')}</Button>} />
+                : <Skeleton key={`${tb.featureId}:${tb.key}`} />;
+          })}
 
           {/* TWIN-UX-1 — a resolving toggle renders the LOADING state and a
               FAILED assignments read renders an announced error state with retry:

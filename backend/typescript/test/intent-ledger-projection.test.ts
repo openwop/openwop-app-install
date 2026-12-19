@@ -9,8 +9,8 @@
  * another conversation) inherit a legacy stamp.
  */
 import { describe, it, expect } from 'vitest';
-import { ledgerToScope, readApprovalStamp, readIntentLedgerStamp, withApprovalStamp, INTENT_LEDGER_KEY, INTENT_LEDGER_APPROVALS_KEY } from '../src/features/intent-ledger/ledgerProjection.js';
-import type { IntentLedger } from '../src/features/intent-ledger/types.js';
+import { ledgerToScope, readApprovalStamp, readIntentLedgerStamp, withApprovalStamp, INTENT_LEDGER_KEY, INTENT_LEDGER_APPROVALS_KEY } from '../src/host/intentLedger/projection.js';
+import type { IntentLedger } from '../src/host/intentLedger/types.js';
 
 const base: IntentLedger = {
   ledgerId: 'l1', tenantId: 't', conversationId: 'c', goal: 'Draft the Q3 report',

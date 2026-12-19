@@ -51,7 +51,7 @@ vi.mock('../src/features/memory-auto-extract/memoryExtractor.js', () => ({
 }));
 
 const { maybeExtractMemoryOnClose, memoryExtractionBudgetMs } =
-  await import('../src/host/exchange/persistExchange.js');
+  await import('../src/features/memory-auto-extract/closeObserver.js');
 
 // Real timers with a tiny budget, NOT fake timers. The first cut used
 // `vi.useFakeTimers()` here; when leg 2's assertion failed, its `finally` restore did
@@ -157,10 +157,14 @@ describe('ADR 0699 D1 — extraction finishes IN-REQUEST', () => {
 // behaviourally needs a `handleConversationResolve` harness (the conversation stack), which costs
 // far more than the claim. `void maybeExtractMemoryOnClose(...)` reds it (probe witnessed).
 describe('ADR 0699 D1 — the shape, pinned', () => {
+  // Core-shrink S1 (ADR 1241): the call site now awaits the close-observer notifier, which
+  // awaits each observer (this lane is memory-auto-extract's registered observer).
   it('leg 5: the close-hook call site AWAITS — a bare call would restore the defect', () => {
     const src = codeOf(join(SRC, 'host', 'conversationExchange.ts'));
-    expect(src, 'the fire-and-forget shape must not return').toMatch(/await maybeExtractMemoryOnClose\(/);
-    expect(src, 'and must not be called un-awaited').not.toMatch(/^\s*maybeExtractMemoryOnClose\(/m);
+    expect(src, 'the fire-and-forget shape must not return').toMatch(/await notifyConversationClosed\(/);
+    expect(src, 'and must not be called un-awaited').not.toMatch(/^\s*notifyConversationClosed\(/m);
+    const seam = codeOf(join(SRC, 'host', 'exchange', 'persistExchange.ts'));
+    expect(seam, 'the notifier awaits each close observer').toMatch(/await o\.onConversationClose\(/);
   });
   // leg 6 (a source grep for `logger.warn(...)`) was replaced in wave 12 by the behavioural
   // log-line assertions in legs 2 and 3.

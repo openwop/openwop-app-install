@@ -79,6 +79,9 @@ import {
 } from '../src/features/crm/gmailSyncService.js';
 import { getSetCookies } from './headerCookies.js';
 
+/** ADR 1214 P2 — the resolver may answer `{ unavailable }`; these cases expect a credential. */
+const cred = <T,>(r: T): Exclude<T, { unavailable: unknown }> | null => (r !== null && typeof r === 'object' && 'unavailable' in r ? null : (r as Exclude<T, { unavailable: unknown }>));
+
 /** ADR 1035 — these cases test selection, not a destination: a host-fixed egress. */
 const FIXED = { fixedEndpoint: 'test: selection only' } as const;
 
@@ -146,7 +149,7 @@ describe('broker — a pin is EXACT; the user→org→workspace fall-through is 
 
     // The OLD behaviour, still correct for an UNPINNED caller: fall through to the workspace credential.
     const unpinned = await resolveConnectionCredential({ egress: FIXED,  tenantId: T, provider: 'google', actingUserId: 'user:u1' });
-    expect(unpinned?.connection.connectionId).toBe(ws.connectionId);
+    expect(cred(unpinned)?.connection.connectionId).toBe(ws.connectionId);
 
     // The pinned lane: the dead row is refused and NOTHING is substituted.
     expect(await connectionExists({ tenantId: T, provider: 'google', actingUserId: 'user:u1', connectionId: dead.connectionId })).toBe(false);
@@ -161,18 +164,18 @@ describe('broker — a pin is EXACT; the user→org→workspace fall-through is 
     const pin = (connectionId: string, actingUserId?: string, provider = 'google') =>
       resolveConnectionCredential({ egress: FIXED,  tenantId: T, provider, ...(actingUserId ? { actingUserId } : {}), connectionId });
 
-    expect((await pin(mine.connectionId, 'user:u1'))?.connection.connectionId).toBe(mine.connectionId);
-    expect((await pin(mine.connectionId, 'user:u1'))?.provenance.connectionId).toBe(mine.connectionId);
+    expect(cred(await pin(mine.connectionId, 'user:u1'))?.connection.connectionId).toBe(mine.connectionId);
+    expect(cred(await pin(mine.connectionId, 'user:u1'))?.provenance.connectionId).toBe(mine.connectionId);
     expect(await pin(theirs.connectionId, 'user:u1'), 'another user\'s mailbox').toBeNull();
     expect(await pin(mine.connectionId, undefined), 'a system run cannot claim a user row').toBeNull();
     expect(await pin(mine.connectionId, 'user:u1', 'slack'), 'provider mismatch').toBeNull();
     // ADR 0783 D3 widened ADR 0627 D5: a workspace row is pin-addressable, EXACTLY
     // (the unpinned lane already self-authorizes it for any run in the tenant).
-    expect((await pin(ws.connectionId, 'user:u1'))?.connection.connectionId, 'a workspace pin is that row').toBe(ws.connectionId);
+    expect(cred(await pin(ws.connectionId, 'user:u1'))?.connection.connectionId, 'a workspace pin is that row').toBe(ws.connectionId);
     expect(await pin('conn:does-not-exist', 'user:u1')).toBeNull();
     // …and a pin never widens: with the pin refused, the unpinned lane would have
     // found `mine` — proving the refusal is the pin, not the tenant.
-    expect((await resolveConnectionCredential({ egress: FIXED,  tenantId: T, provider: 'google', actingUserId: 'user:u1' }))?.connection.connectionId).toBe(mine.connectionId);
+    expect(cred(await resolveConnectionCredential({ egress: FIXED,  tenantId: T, provider: 'google', actingUserId: 'user:u1' }))?.connection.connectionId).toBe(mine.connectionId);
   });
 
   it('invoker: a refused pin is `connector_pinned_connection_unusable` — distinct from `connector_no_connection`, before any dial', async () => {
@@ -434,7 +437,7 @@ describe("an EMPTY pin is a refusal, not an un-pin (review SHOULD-1) — all thr
   it("broker: connectionId '' → null even though the unpinned lane finds the actor's row; invoker: → connector_pinned_connection_unusable", async () => {
     const T = tenant();
     const mine = await liveGoogleConnection(T, 'user:u1');
-    expect((await resolveConnectionCredential({ egress: FIXED,  tenantId: T, provider: 'google', actingUserId: 'user:u1' }))?.connection.connectionId).toBe(mine.connectionId);
+    expect(cred(await resolveConnectionCredential({ egress: FIXED,  tenantId: T, provider: 'google', actingUserId: 'user:u1' }))?.connection.connectionId).toBe(mine.connectionId);
     expect(await resolveConnectionCredential({ egress: FIXED,  tenantId: T, provider: 'google', actingUserId: 'user:u1', connectionId: '' })).toBeNull();
     expect(await connectionExists({ tenantId: T, provider: 'google', actingUserId: 'user:u1', connectionId: '' })).toBe(false);
     await storage.insertRun({ runId: 'run-empty-pin', workflowId: 'w', tenantId: T, status: 'pending', inputs: null, metadata: {}, configurable: {}, createdAt: 'x', updatedAt: 'x' });

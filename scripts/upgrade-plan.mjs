@@ -20,7 +20,7 @@
  *
  *   node scripts/upgrade-plan.mjs <from> [<to>]   # <to> defaults to `latest`
  *   node scripts/upgrade-plan.mjs <from> <to> --json
- *   node scripts/upgrade-plan.mjs --check         # validate releases.json only
+ *   node scripts/upgrade-plan.mjs --check         # validate releases.json and releases.next.json only
  *   node scripts/upgrade-plan.mjs --fixture-set   # the releases upgrade fixtures must cover (ADR 1201 D8)
  *
  * Exit 0 = plan printed (or manifest valid); 1 = invalid manifest; 2 = a plan
@@ -54,6 +54,24 @@ export function compareVersions(a, b) {
 const ROLLING_UNSAFE_PROSE = /not rolling-safe|stop the [\d.]+ binary/i;
 
 /**
+ * ADR 1215 D9 — the two schema ladders move in step. SQLite's ends exactly
+ * `LADDER_OFFSET` above Postgres's (it has been 2 since 0.2.0). A schema change
+ * adds a step to BOTH ladders; where one backend needs nothing it adds a
+ * commented no-op (SQLite 58 is the precedent). Checked for every release newer
+ * than `LADDER_RULE_AFTER`, the last one cut before the rule existed. It counts
+ * steps, not meaning: equivalence of the two stores is the contract suite's job.
+ */
+export const LADDER_OFFSET = 2;
+export const LADDER_RULE_AFTER = '0.23.0';
+
+/** @returns {string | null} the problem, or null when the ladders are in step. */
+export function ladderProblem(sqlite, postgres) {
+  if (!Number.isInteger(sqlite) || !Number.isInteger(postgres)) return null;
+  if (sqlite - postgres === LADDER_OFFSET) return null;
+  return `schema ladders out of step: sqlite ${sqlite} − postgres ${postgres} = ${sqlite - postgres}, must be ${LADDER_OFFSET} (ADR 1215 D9: add the step to both ladders, a commented no-op where one backend needs nothing)`;
+}
+
+/**
  * Validate the manifest. Returns the list of problems (empty = valid).
  * @param {any} manifest
  * @returns {string[]}
@@ -75,6 +93,10 @@ export function validateReleases(manifest) {
     if (!Number.isInteger(sv?.sqlite) || !Number.isInteger(sv?.postgres)) errs.push(`${at}: schemaVersion.{sqlite,postgres} must be integers`);
     if (!Number.isInteger(r?.appMigrationVersion)) errs.push(`${at}: appMigrationVersion must be an integer`);
     if (!Array.isArray(r?.breakingConfig)) errs.push(`${at}: breakingConfig must be an array`);
+    if (parse(r?.version ?? '') && compareVersions(r.version, LADDER_RULE_AFTER) > 0) {
+      const ladder = ladderProblem(sv?.sqlite, sv?.postgres);
+      if (ladder) errs.push(`${at}: ${ladder}`);
+    }
     // ADR 1164 — optional. `backfills`: ids of the data conversions this release
     // STARTS (they finish in the background after boot). `operatorActions`:
     // things only the operator can do (apply a deploy-pack change, opt in to a
@@ -116,6 +138,63 @@ export function validateReleases(manifest) {
     }
   });
   if (manifest.latest !== rels[0]?.version) errs.push(`latest (${manifest.latest}) must equal the newest release (${rels[0]?.version})`);
+  errs.push(...retiredBackfillProblems(manifest));
+  return errs;
+}
+
+/**
+ * ADR 1235 E2 (MAN-W4-2) — a contract release deletes a finished conversion's
+ * code, so its id stops being registered. It is listed in top-level
+ * `retiredBackfills: [{ id, retiredIn, finishOn }]`, and:
+ *   - some earlier release started it, and `finishOn` is the required stop it
+ *     finishes on below `retiredIn` (`finishOnFor`), so any plan that crosses
+ *     from below `finishOn` to `retiredIn` or above stops there;
+ *   - `retiredIn` is above `finishOn`;
+ *   - no release at or above `retiredIn` names it in `requiresBackfills`.
+ * The two-way manifest test accepts a listed, unregistered id only when it is here.
+ * @param {any} manifest
+ * @returns {string[]}
+ */
+/** The versions the in-flight release can take: the next patch, minor or major after `latest`. */
+function nextVersions(latest) {
+  const v = parse(String(latest ?? ''));
+  if (!v) return [];
+  const [major, minor, patch] = v;
+  return [`${major}.${minor}.${patch + 1}`, `${major}.${minor + 1}.0`, `${major + 1}.0.0`];
+}
+
+export function retiredBackfillProblems(manifest) {
+  const retired = manifest?.retiredBackfills;
+  if (retired === undefined) return [];
+  if (!Array.isArray(retired)) return ['retiredBackfills must be an array when present'];
+  const errs = [];
+  const rels = Array.isArray(manifest.releases) ? manifest.releases : [];
+  const oldestFirst = [...rels].filter((r) => parse(r?.version ?? '')).sort((a, b) => compareVersions(a.version, b.version));
+  const seen = new Set();
+  retired.forEach((x, i) => {
+    const at = `retiredBackfills[${i}] (${x?.id ?? '?'})`;
+    if (typeof x?.id !== 'string' || !x.id.trim()) { errs.push(`${at}: id must be a non-empty string`); return; }
+    if (seen.has(x.id)) errs.push(`${at}: listed twice`);
+    seen.add(x.id);
+    if (typeof x.retiredIn !== 'string' || !parse(x.retiredIn)) { errs.push(`${at}: retiredIn must be X.Y.Z`); return; }
+    // Grade (ADR 1235 E2): retiredIn names a release, published or the one in
+    // flight (the next patch, minor or major after latest). A far-future
+    // version would let the parity test accept dropping the code before any
+    // release says so.
+    if (!rels.some((r) => r?.version === x.retiredIn) && !nextVersions(manifest.latest).includes(x.retiredIn)) {
+      errs.push(`${at}: retiredIn ${x.retiredIn} is neither a release in this manifest nor the next one after ${manifest.latest}`);
+    }
+    if (typeof x.finishOn !== 'string' || !parse(x.finishOn)) { errs.push(`${at}: finishOn must be X.Y.Z`); return; }
+    const want = finishOnFor(oldestFirst, x.retiredIn, x.id);
+    if (want === null) errs.push(`${at}: no required stop below ${x.retiredIn} at or above the release that starts it, so an upgrade could skip the conversion`);
+    else if (want !== x.finishOn) errs.push(`${at}: finishOn ${x.finishOn} should be ${want} (finishOnFor)`);
+    if (compareVersions(x.retiredIn, x.finishOn) <= 0) errs.push(`${at}: retiredIn ${x.retiredIn} must be above finishOn ${x.finishOn}`);
+    for (const r of rels) {
+      if (parse(r?.version ?? '') && compareVersions(r.version, x.retiredIn) >= 0 && Array.isArray(r.requiresBackfills) && r.requiresBackfills.includes(x.id)) {
+        errs.push(`${at}: ${r.version} requires it, but it is retired in ${x.retiredIn}`);
+      }
+    }
+  });
   return errs;
 }
 
@@ -163,6 +242,9 @@ export function planUpgrade(manifest, from, to = manifest.latest) {
         // ADR 1164 — data conversions that start during this hop and finish in
         // the background. At a required stop, wait for them before continuing.
         backfills: batch.flatMap((b) => (b.backfills ?? []).map((id) => `${b.version}: ${id}`)),
+        // ADR 1215 D4 — conversions a release in this hop requires DONE before
+        // it boots, and the required stop they finish on.
+        requires: batch.flatMap((b) => (b.requiresBackfills ?? []).map((id) => ({ id, requiredBy: b.version, finishOn: finishOnFor(rels, b.version, id) }))),
         releaseNotes: batch.map((b) => b.notes).filter(Boolean),
       });
       start = r.version;
@@ -175,6 +257,24 @@ export function planUpgrade(manifest, from, to = manifest.latest) {
 export class PlanError extends Error {}
 
 /**
+ * ADR 1215 D4 — the required stop on which `id` must finish before
+ * `requiredBy` boots: the newest required stop at or above the nearest older
+ * release that starts `id`, and below `requiredBy`. `null` when the manifest has
+ * none (`validateReleases` refuses that manifest).
+ * @param {any[]} rels releases, oldest first
+ * @param {string} requiredBy
+ * @param {string} id
+ * @returns {string | null}
+ */
+export function finishOnFor(rels, requiredBy, id) {
+  const older = rels.filter((r) => compareVersions(r.version, requiredBy) < 0);
+  const starterIdx = older.map((r) => Array.isArray(r.backfills) && r.backfills.includes(id)).lastIndexOf(true);
+  if (starterIdx === -1) return null;
+  const stops = older.slice(starterIdx).filter((r) => r.requiredStop === true);
+  return stops.at(-1)?.version ?? null;
+}
+
+/**
  * ADR 1201 D8 — the releases an upgrade fixture test must start from. The
  * promise is that every published release upgrades to the current one; these
  * are the ones that exercise a different path:
@@ -184,11 +284,20 @@ export class PlanError extends Error {}
  *   - the three newest.
  * Computed from the manifest, so the fixture plan cannot drift from it.
  * Oldest first, each with why it is in the set.
+ *
+ * The release being cut (`manifest.latest`) is never in the set (ADR 1215 D5
+ * correction, 2026-12-16). A fixture is an upgrade STARTING point, and the newest
+ * release is only the target: nothing upgrades from it yet. Its fixture is built
+ * from its tag, so it cannot exist before the release merges; including it made
+ * every cut red (v0.25.0, #6837). It joins at the next cut, from the tag that by
+ * then exists, which is exactly when an upgrade from it first needs proving.
  * @param {any} manifest
  * @returns {{ version: string, reasons: string[] }[]}
  */
 export function fixtureSet(manifest) {
-  const rels = [...manifest.releases].sort((a, b) => compareVersions(a.version, b.version));
+  const rels = [...manifest.releases]
+    .filter((r) => r.version !== manifest.latest)
+    .sort((a, b) => compareVersions(a.version, b.version));
   /** @type {Map<string, string[]>} */
   const why = new Map();
   const add = (v, reason) => why.set(v, [...(why.get(v) ?? []), reason]);
@@ -207,18 +316,30 @@ export function formatPlan(plan) {
   if (plan.steps.length === 0) return `Already on ${plan.to}; nothing to do.`;
   const out = [`Upgrade ${plan.from} → ${plan.to}: ${plan.steps.length} step(s).`];
   plan.steps.forEach((s, i) => {
+    let n = 0;
+    const num = () => `  ${++n}.`;
     out.push('', `Step ${i + 1}: ${s.from} → ${s.to}${s.requiredStop ? `  (REQUIRED STOP: ${s.requiredStopReason})` : ''}`);
-    out.push('  1. Back up the database (and object store) — rollback is a restore, not a downgrade.');
+    out.push(`${num()} Back up the database (and object store) — rollback is a restore, not a downgrade.`);
     out.push(s.stopOldBinary
-      ? `  2. STOP every ${s.from} instance before starting ${s.to} — not rolling-safe:\n${s.stopOldBinaryBecause.map((b) => `       - ${b}`).join('\n')}`
-      : `  2. The schema permits ${s.from} instances during ${s.to} migrations; complete any configuration and data-transition prerequisites below before deploying.`);
+      ? `${num()} STOP every ${s.from} instance before starting ${s.to} — not rolling-safe:\n${s.stopOldBinaryBecause.map((b) => `       - ${b}`).join('\n')}`
+      : `${num()} The schema permits ${s.from} instances during ${s.to} migrations; complete any configuration and data-transition prerequisites below before deploying.`);
     // Breaking configuration can be a boot prerequisite (ADR 0981 P3). Apply
     // it after any required old-binary stop and before starting the new binary.
-    if (s.operatorActions.length) out.push('  3. Configure the upgrade before starting the new version:', ...s.operatorActions.map((a) => `       - ${a}`));
-    out.push(`  ${s.operatorActions.length ? 4 : 3}. Start ${s.to}. Migrations replay on boot: sqlite ${s.schema.sqlite.join(' → ')}, postgres ${s.schema.postgres.join(' → ')}, app ${s.schema.app.join(' → ')}.`);
-    out.push(`  ${s.operatorActions.length ? 5 : 4}. Check /readiness reports version ${s.to}.`);
+    if (s.operatorActions.length) out.push(`${num()} Configure the upgrade before starting the new version:`, ...s.operatorActions.map((a) => `       - ${a}`));
+    // ADR 1215 D4 — the new binary refuses to boot until these are done, and
+    // the error names the same stop. One line per stop they finish on.
+    const requires = s.requires ?? [];
+    if (requires.length) {
+      const byStop = new Map();
+      for (const r of requires) byStop.set(r.finishOn, [...(byStop.get(r.finishOn) ?? []), r.id]);
+      for (const [stop, ids] of byStop) {
+        out.push(`${num()} Needs these conversions complete before it starts: ${ids.join(', ')}. They finish on ${stop ?? '(no required stop: the manifest is invalid)'}.`);
+      }
+    }
+    out.push(`${num()} Start ${s.to}. Migrations replay on boot: sqlite ${s.schema.sqlite.join(' → ')}, postgres ${s.schema.postgres.join(' → ')}, app ${s.schema.app.join(' → ')}.`);
+    out.push(`${num()} Check /readiness reports version ${s.to}.`);
     if (s.backfills.length) {
-      out.push(`  ${s.operatorActions.length ? 6 : 5}. Data conversions start in the background and keep running until done:`, ...s.backfills.map((b) => `       - ${b}`));
+      out.push(`${num()} Data conversions start in the background and keep running until done:`, ...s.backfills.map((b) => `       - ${b}`));
       out.push(s.requiredStop
         ? '     WAIT here until the Data Health page (or `node scripts/doctor.mjs`) shows every one complete. The next step refuses to start otherwise.'
         : '     The app is fully usable while they run. Progress is on the Data Health page.');
@@ -229,6 +350,100 @@ export function formatPlan(plan) {
 
 export function readManifest(path = join(ROOT, 'releases.json')) {
   return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+/**
+ * ADR 1215 D3 — `releases.next.json` holds the manifest fields of the release
+ * that has not been cut yet: `backfills`, `operatorActions`,
+ * `requiresBackfills` and `migrationRunnerChange`. `after` names the newest
+ * release when it was written. The release cut (`/cut-app-release` step 3)
+ * copies the fields into the new entry and resets the fragment to
+ * `after: <new version>` with empty lists, so a fragment whose `after` is not
+ * `latest` is content a cut forgot to merge.
+ */
+export function readNextFragment(path = join(ROOT, 'releases.next.json')) {
+  return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+const NEXT_FIELDS = new Set(['_comment', 'after', 'backfills', 'operatorActions', 'requiresBackfills', 'migrationRunnerChange']);
+
+/**
+ * The entry the fragment would become: one minor above `latest`, schema and
+ * app-migration versions carried from `latest` (the cut fills the real ones).
+ * @param {any} manifest
+ * @param {any} fragment
+ */
+export function previewNextRelease(manifest, fragment) {
+  const top = manifest.releases.find((r) => r.version === manifest.latest) ?? manifest.releases[0];
+  const [maj, min] = top.version.split('.').map(Number);
+  const entry = {
+    version: `${maj}.${min + 1}.0`, date: top.date, requiredStop: false, requiredStopReason: null,
+    rollingSafe: true, rollingUnsafeReason: null, schemaVersion: { ...top.schemaVersion },
+    appMigrationVersion: top.appMigrationVersion, breakingConfig: [], notes: '',
+  };
+  for (const k of ['backfills', 'operatorActions', 'requiresBackfills']) if (fragment?.[k] !== undefined) entry[k] = fragment[k];
+  if (fragment?.migrationRunnerChange !== undefined) entry.migrationRunnerChange = fragment.migrationRunnerChange;
+  return { ...manifest, latest: entry.version, releases: [entry, ...manifest.releases] };
+}
+
+/**
+ * ADR 1215 D3 — did the cut carry the fragment into the release it became? The
+ * fragment written after release A becomes the oldest release above A. Returns
+ * one problem per `backfills` / `requiresBackfills` id the entry does not carry,
+ * one when it has fewer `operatorActions` (prose may be reworded at the cut, so
+ * only the count is compared), and one when a `migrationRunnerChange` was
+ * dropped. Empty when no release is
+ * above A yet (nothing was cut). A cut that resets the fragment in the same
+ * commit hides the old one, so check-migration-integrity also runs this on the
+ * fragment as it was before the change (`--before-fragment`, or origin/main's).
+ * @param {any} manifest
+ * @param {any} before the fragment as written before the cut
+ * @returns {string[]}
+ */
+export function fragmentMergeProblems(manifest, before) {
+  if (!before || typeof before.after !== 'string') return [];
+  const entry = [...manifest.releases]
+    .sort((a, b) => compareVersions(a.version, b.version))
+    .find((r) => compareVersions(r.version, before.after) > 0);
+  if (!entry) return [];
+  const errs = [];
+  // Ids are names: each must be carried as is.
+  for (const k of ['backfills', 'requiresBackfills']) {
+    for (const v of Array.isArray(before[k]) ? before[k] : []) {
+      if (!(Array.isArray(entry[k]) && entry[k].includes(v))) {
+        errs.push(`releases.json ${entry.version}: ${k} is missing ${JSON.stringify(v)} from releases.next.json (written after ${before.after}); the cut dropped it`);
+      }
+    }
+  }
+  // Prose may be reworded at the cut, so only its presence is checked.
+  const had = Array.isArray(before.operatorActions) ? before.operatorActions.length : 0;
+  const has = Array.isArray(entry.operatorActions) ? entry.operatorActions.length : 0;
+  if (has < had) {
+    errs.push(`releases.json ${entry.version}: ${has} operatorActions, but releases.next.json (written after ${before.after}) held ${had}; the cut dropped some`);
+  }
+  if (before.migrationRunnerChange != null && entry.migrationRunnerChange == null) {
+    errs.push(`releases.json ${entry.version}: no migrationRunnerChange, but releases.next.json (written after ${before.after}) held one; the cut dropped it`);
+  }
+  return errs;
+}
+
+/**
+ * Validate the fragment against the manifest. Returns the list of problems.
+ * @param {any} manifest
+ * @param {any} fragment
+ * @returns {string[]}
+ */
+export function validateNextFragment(manifest, fragment) {
+  if (!fragment || typeof fragment !== 'object' || Array.isArray(fragment)) return ['releases.next.json must be an object'];
+  const errs = [];
+  for (const k of Object.keys(fragment)) if (!NEXT_FIELDS.has(k)) errs.push(`releases.next.json: unknown field "${k}" (allowed: ${[...NEXT_FIELDS].join(', ')})`);
+  if (fragment.after !== manifest.latest) {
+    errs.push(`releases.next.json: written after ${fragment.after}, but the newest release is ${manifest.latest}. Copy its fields into the ${manifest.latest} entry of releases.json, then reset it to after: "${manifest.latest}" with empty lists (/cut-app-release step 3, ADR 1215 D3).`);
+    errs.push(...fragmentMergeProblems(manifest, fragment));
+    return errs;
+  }
+  for (const e of validateReleases(previewNextRelease(manifest, fragment))) if (e.startsWith('releases[0]')) errs.push(`releases.next.json: ${e.replace(/^releases\[0\] \([^)]*\): /, '')}`);
+  return errs;
 }
 
 if (isEntryModule(import.meta.url)) {
@@ -245,7 +460,12 @@ if (isEntryModule(import.meta.url)) {
     process.exit(0);
   }
   if (args.includes('--check')) {
-    console.log(`releases.json OK (${manifest.releases.length} releases, latest ${manifest.latest}).`);
+    const nextErrs = validateNextFragment(manifest, readNextFragment());
+    if (nextErrs.length) {
+      console.error(`releases.next.json is invalid (ADR 1215 D3):\n${nextErrs.map((e) => `  - ${e}`).join('\n')}`);
+      process.exit(1);
+    }
+    console.log(`releases.json OK (${manifest.releases.length} releases, latest ${manifest.latest}); releases.next.json OK.`);
     process.exit(0);
   }
   const [from, to] = args.filter((a) => !a.startsWith('--'));

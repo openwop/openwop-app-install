@@ -85,3 +85,41 @@ films: {
 Tests: `test/adr1082-films-section.test.ts` (validator, prerender, JSON-LD) and
 `frontend/react/src/features/cms/__tests__/filmsSection.test.tsx` (render, chips),
 both sabotage-witnessed (see the PR).
+
+
+## Accepted correction (2026-11-11): filter selection belongs to current film data
+
+A same-section data refresh can remove the selected category while leaving only
+one category. The original local string selection still hid every film, but the
+filter controls were absent, so All could no longer be selected. A changed facet
+could also interpret the previous value in a different domain. These are source
+counterexamples, not observed runtime failures or deployed prevalence claims.
+
+Store the originating facet with the selected value in the existing local UI
+state. Derive the effective selection from that pair and the current data: it is
+eligible only while the facet matches and its value is still present. Otherwise
+render All immediately. Cards, count and chip aria-pressed share that effective
+selection; a valid same-facet selection survives a refresh. The existing fewer-
+than-two-values/no-filter behavior still omits chips and their count. No delayed
+reset effect, new global state, auth model, schema or publication action is added.
+
+The five original cases are retained. Four additional real RenderSection tests
+rerender the same section id for removal/no chips, disabled facet, a changed
+facet with an overlapping value, and a valid same-facet refresh positive. New
+copy queries use the existing localized keys. A selected original-source removed-
+category witness is proposed separately; it has not been executed. Source,
+tests, statics, full gate and deployment qualification remain UNRUN for this
+repair; this accepted correction is not an implemented or green claim.
+
+
+### Source review clarification (2026-11-11): availability of All controls
+
+A named selected category can remain present while another valid film has no
+facet value. With only one distinct nonempty value, the existing UI deliberately
+omits filter controls; retaining that selection would hide the untagged film
+without an All action. Eligibility therefore also requires the filter UI to be
+available (more than one distinct value). Otherwise All includes every current
+film immediately. The valid same-facet multi-value positive remains required;
+a fifth added rerender case covers the untagged-film residual. The preceding
+source proposal and its unrun history are preserved; whole-file count is now
+10 ordinary cases (five original, five added), all UNRUN.

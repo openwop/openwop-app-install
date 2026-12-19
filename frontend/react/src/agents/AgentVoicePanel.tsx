@@ -17,23 +17,25 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getAgentProfile, putAgentProfile, type AgentProfile, type AgentProfileInput } from './rosterClient.js';
 import { listStoredRefs } from '../byok/lib/byokClient.js';
+import { refNamesProvider } from '../byok/lib/credentialRef.js';
+import { listSpeechProviders, type SpeechProviderDescriptor } from '../byok/lib/speechProvidersClient.js';
 import { Notice } from '../ui/Notice.js';
 import { SelectField, TextField } from '../ui/Field.js';
 import { MicIcon } from '../ui/icons/index.js';
 import { writeErrorMessage, useAgentWriteAccess } from './agentWriteAccess.js';
 
-/** Providers whose key is BYOK (no managed host key) — they need a credentialRef. */
-const BYOK_PROVIDERS = new Set(['elevenlabs', 'openai', 'google']);
+/** ADR 1212 A3 — the providers come from the host's ONE speech-provider list
+ *  (`GET /host/openwop-app/speech/providers`), not a copy kept here. Brand labels
+ *  are proper nouns (not translated); hints are i18n keys named after the id. */
+const hintKeyFor = (id: string): string => (id ? `voiceHint${id.charAt(0).toUpperCase()}${id.slice(1)}` : 'voiceHintDefault');
 
-/** TTS providers the voice reply can use (matches the host `callSpeechSynthesizer` set).
- *  Brand labels are proper nouns (not translated); the default label + hints are i18n keys. */
-const VOICE_PROVIDERS: Array<{ id: string; label?: string; hintKey: string }> = [
-  { id: '', hintKey: 'voiceHintDefault' },
-  { id: 'elevenlabs', label: 'ElevenLabs', hintKey: 'voiceHintElevenlabs' },
-  { id: 'openai', label: 'OpenAI', hintKey: 'voiceHintOpenai' },
-  { id: 'google', label: 'Google', hintKey: 'voiceHintGoogle' },
-  { id: 'minimax', label: 'MiniMax', hintKey: 'voiceHintMinimax' },
-];
+/** Does this provider need the user's own key? Unknown (the list failed to load)
+ *  counts as yes: the picker is optional, so offering it is the safe side. */
+function needsUserKey(provider: string, list: readonly SpeechProviderDescriptor[] | null): boolean {
+  if (!provider) return false;
+  const d = list?.find((x) => x.id === provider);
+  return d ? !d.managed : true;
+}
 
 interface VoiceConfig { provider?: string; voiceId?: string; credentialRef?: string }
 
@@ -59,7 +61,7 @@ function buildInput(profile: AgentProfile | null, voice: VoiceConfig | undefined
 export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element {
   // ADR 0775 P3 (`ARUX-18`) — a viewer sees the voice, not a form it cannot save.
   const canWrite = useAgentWriteAccess();
-  const { t } = useTranslation('agents');
+  const { t, i18n } = useTranslation('agents');
   const [profile, setProfile] = useState<AgentProfile | null>(null);
   const [provider, setProvider] = useState('');
   const [voiceId, setVoiceId] = useState('');
@@ -72,6 +74,13 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
   // names by example. The read stays soft-failing on purpose — the rest of the
   // panel is usable without it — but the CLAIM has to know the difference.
   const [refsFailed, setRefsFailed] = useState(false);
+  // ADR 1212 A3 — null until read; 'failed' is a stated state, never an empty list.
+  const [speechProviders, setSpeechProviders] = useState<readonly SpeechProviderDescriptor[] | 'failed' | null>(null);
+  const loadSpeechProviders = useCallback(async (): Promise<void> => {
+    try { setSpeechProviders((await listSpeechProviders()).filter((d) => !d.testOnly)); }
+    catch { setSpeechProviders('failed'); }
+  }, []);
+  useEffect(() => { void loadSpeechProviders(); }, [loadSpeechProviders]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -116,7 +125,7 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
   const save = async (): Promise<void> => {
     setBusy(true); setError(null); setNotice(null);
     try {
-      const needsCred = BYOK_PROVIDERS.has(provider);
+      const needsCred = needsUserKey(provider, known);
       const voice: VoiceConfig = {
         ...(provider ? { provider } : {}),
         ...(voiceId.trim() ? { voiceId: voiceId.trim() } : {}),
@@ -132,7 +141,19 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
     }
   };
 
-  const hintKey = VOICE_PROVIDERS.find((p) => p.id === provider)?.hintKey;
+  const known = Array.isArray(speechProviders) ? speechProviders : null;
+  // The saved provider stays selectable even when the list is unknown or no
+  // longer names it, so loading the panel never silently changes the config.
+  const options: Array<{ id: string; label: string }> = [
+    ...(known ?? []).map((d) => ({ id: d.id, label: d.label })),
+    ...(provider && !known?.some((d) => d.id === provider) ? [{ id: provider, label: provider }] : []),
+  ];
+  const hintKey = hintKeyFor(provider);
+  const example = known?.find((d) => d.id === provider)?.voiceIdExample;
+  // Only keys that name the chosen provider: a Google key paired with ElevenLabs
+  // was offered here and refused only at synthesis. The saved ref stays listed.
+  const providerRefs = storedRefs.filter((ref) => refNamesProvider(ref, provider));
+  const refOptions = credentialRef && !providerRefs.includes(credentialRef) ? [...providerRefs, credentialRef] : providerRefs;
 
   return (
     <section className="surface-card u-flex u-flex-col u-gap-3" aria-labelledby="agent-voice-h">
@@ -145,22 +166,29 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
       {!canWrite ? <p className="muted u-fs-13 u-m-0">{t('viewerPanelReadOnly')}</p> : null}
       <div className="u-flex u-gap-3 u-flex-wrap u-items-end">
         <SelectField label={t('voiceProvider')} value={provider} onChange={(e) => setProvider(e.target.value)} disabled={!canWrite} className="u-flex-1">
-          {VOICE_PROVIDERS.map((p) => <option key={p.id || 'default'} value={p.id}>{p.label ?? t('voiceProviderDefault')}</option>)}
+          <option value="">{t('voiceProviderDefault')}</option>
+          {options.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
         </SelectField>
         <TextField
           label={t('voiceVoiceId')}
           value={voiceId}
           onChange={(e) => setVoiceId(e.target.value)}
-          placeholder={provider === 'elevenlabs' ? 'e.g. 21m00Tcm4TlvDq8ikWAM' : t('voiceIdPlaceholder')}
+          placeholder={example ? t('voiceIdExample', { example }) : t('voiceIdPlaceholder')}
           disabled={!provider || !canWrite}
           className="u-flex-2"
         />
       </div>
-      {BYOK_PROVIDERS.has(provider) ? (
+      {speechProviders === 'failed' ? (
+        <p className="muted u-fs-12 u-m-0">
+          {t('voiceProvidersUnknown')}{' '}
+          <Button variant="quiet" size="sm" onClick={() => void loadSpeechProviders()}>{t('common:retry')}</Button>
+        </p>
+      ) : null}
+      {needsUserKey(provider, known) ? (
         <div className="u-flex u-flex-col u-gap-1">
           <SelectField label={t('voiceKey')} value={credentialRef} onChange={(e) => setCredentialRef(e.target.value)} disabled={!canWrite}>
             <option value="">{t('voiceKeySelect')}</option>
-            {storedRefs.map((ref) => <option key={ref} value={ref}>{ref}</option>)}
+            {refOptions.map((ref) => <option key={ref} value={ref}>{ref}</option>)}
           </SelectField>
           {/* Three states, and the failed one is a state rather than the absence
               of one. The select stays ENABLED: its placeholder ("no key") is a
@@ -171,14 +199,14 @@ export function AgentVoicePanel({ rosterId }: { rosterId: string }): JSX.Element
               {t('voiceKeysUnknown')}{' '}
               <Button variant="quiet" size="sm" onClick={() => void reloadRefs()}>{t('common:retry')}</Button>
             </p>
-          ) : storedRefs.length === 0 ? (
+          ) : providerRefs.length === 0 ? (
             <p className="muted u-fs-12 u-m-0">{t('voiceNoKeys')}</p>
           ) : credentialRef ? null : (
             <p className="muted u-fs-12 u-m-0">{t('voiceNeedsKey')}</p>
           )}
         </div>
       ) : null}
-      {hintKey ? <p className="muted u-fs-12 u-m-0">{t(hintKey)}</p> : null}
+      {i18n.exists(hintKey, { ns: 'agents' }) ? <p className="muted u-fs-12 u-m-0">{t(hintKey)}</p> : null}
       {canWrite ? (
         <div className="action-bar">
           <Button variant="primary" size="sm" disabled={busy} onClick={() => void save()}>

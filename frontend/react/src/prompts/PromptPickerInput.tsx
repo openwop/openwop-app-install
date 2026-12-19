@@ -32,7 +32,7 @@ export interface PromptPickerInputProps {
 }
 
 export function PromptPickerInput({ value, onChange, promptKind, required, id, label }: PromptPickerInputProps) {
-  const { t } = useTranslation('prompts');
+  const { t } = useTranslation('builder');
   const [prompts, setPrompts] = useState<PromptTemplate[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -51,7 +51,7 @@ export function PromptPickerInput({ value, onChange, promptKind, required, id, l
   }, [promptKind]);
 
   if (error) {
-    return <Notice variant="error">{t('pickerFailedToLoad', { error })}</Notice>;
+    return <Notice variant="error">{t('promptPickerFailedToLoad', { error })}</Notice>;
   }
   if (prompts === null) {
     return <Skeleton />;
@@ -66,12 +66,12 @@ export function PromptPickerInput({ value, onChange, promptKind, required, id, l
         required={required}
         onChange={(e) => onChange(e.target.value === '' ? undefined : e.target.value)}
       >
-        <option value="">{t('pickerNone')}</option>
+        <option value="">{t('promptPickerNone')}</option>
         {prompts.map((p) => {
           const ref = refToString(p);
           return (
             <option key={ref} value={ref}>
-              {p.name ? t('pickerOptionWithName', { name: p.name, ref }) : ref}
+              {p.name ? t('promptPickerOptionWithName', { name: p.name, ref }) : ref}
             </option>
           );
         })}
@@ -82,7 +82,7 @@ export function PromptPickerInput({ value, onChange, promptKind, required, id, l
 }
 
 function PromptPreview({ ref }: { ref: string }) {
-  const { t } = useTranslation('prompts');
+  const { t } = useTranslation('builder');
   const [preview, setPreview] = useState<PromptTemplate | null>(null);
   useEffect(() => {
     let cancelled = false;
@@ -104,11 +104,11 @@ function PromptPreview({ ref }: { ref: string }) {
   return (
     <div className="prompt-picker-preview">
       <details>
-        <summary className="muted">{t('pickerShowBody')}</summary>
+        <summary className="muted">{t('promptPickerShowBody')}</summary>
         <pre className="prompt-preview">{preview.text}</pre>
         {preview.variables && preview.variables.length > 0 && (
           <div className="muted prompt-picker-preview-vars">
-            {t('pickerVariables', { vars: preview.variables.map((v) => v.name).join(', ') })}
+            {t('promptPickerVariables', { vars: preview.variables.map((v) => v.name).join(', ') })}
           </div>
         )}
       </details>

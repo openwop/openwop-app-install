@@ -23,7 +23,7 @@ interface Props {
 }
 
 export function ChannelCreateDialog({ onClose, onCreated }: Props): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatChannels']);
   const { t: tc } = useTranslation('common');
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -59,21 +59,21 @@ export function ChannelCreateDialog({ onClose, onCreated }: Props): JSX.Element 
   };
 
   return (
-    <Modal onClose={onClose} label={t('createChannelTitle')} showClose {...(error ? { error } : {})}>
-      <h2 className="u-mt-0 u-fs-16">{t('createChannelTitle')}</h2>
+    <Modal onClose={onClose} label={t('chatChannels:createChannelTitle')} showClose {...(error ? { error } : {})}>
+      <h2 className="u-mt-0 u-fs-16">{t('chatChannels:createChannelTitle')}</h2>
       <form onSubmit={(e) => { e.preventDefault(); void submit(); }}>
         <label className="field">
-          <span className="field-label">{t('channelNameLabel')}</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder={t('channelNamePlaceholder')} autoFocus maxLength={80} disabled={busy} />
+          <span className="field-label">{t('chatChannels:channelNameLabel')}</span>
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder={t('chatChannels:channelNamePlaceholder')} autoFocus maxLength={80} disabled={busy} />
         </label>
         {/* Live normalized preview — names are lowercase slugs (`#ops-oncall`);
             showing the real result beats rejecting it after submit. */}
         {normalized && normalized !== name.trim() && (
-          <p className="muted u-fs-11 u-mt-0 u-mb-2">{t('channelNamePreview', { name: `#${normalized}` })}</p>
+          <p className="muted u-fs-11 u-mt-0 u-mb-2">{t('chatChannels:channelNamePreview', { name: `#${normalized}` })}</p>
         )}
         <label className="field">
-          <span className="field-label">{t('channelDescriptionLabel')}</span>
-          <textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t('channelDescriptionPlaceholder')} rows={2} maxLength={1000} disabled={busy} />
+          <span className="field-label">{t('chatChannels:channelDescriptionLabel')}</span>
+          <textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t('chatChannels:channelDescriptionPlaceholder')} rows={2} maxLength={1000} disabled={busy} />
         </label>
         <label className="field u-w-auto">
           <span className="field-label">{t('visibilityLabel')}</span>
@@ -82,12 +82,12 @@ export function ChannelCreateDialog({ onClose, onCreated }: Props): JSX.Element 
             <option value="private">{t('visibilityPrivate')}</option>
           </select>
         </label>
-        <p className="muted u-fs-12 u-mt-1">{visibility === 'private' ? t('visibilityPrivateHint') : t('visibilityPublicHint')}</p>
+        <p className="muted u-fs-12 u-mt-1">{visibility === 'private' ? t('chatChannels:visibilityPrivateHint') : t('chatChannels:visibilityPublicHint')}</p>
         {/* ADR 0192 D4 — invite people + agents in the SAME flow, so the room
             is alive from message one. */}
         <MemberPicker selectedIds={memberUserIds} onChange={setMemberUserIds} />
         <AgentPicker selectedIds={agentIds} onChange={setAgentIds} />
-        {overCap && <p className="u-fs-12 chanpicker-error">{t('channelInviteCap')}</p>}
+        {overCap && <p className="u-fs-12 chanpicker-error">{t('chatChannels:channelInviteCap')}</p>}
         <div className="u-flex u-gap-2 u-justify-end u-mt-3">
           <Button variant="secondary" onClick={onClose} disabled={busy}>{tc('cancel')}</Button>
           <Button variant="primary" type="submit" disabled={!normalized || busy || overCap}>{tc('create')}</Button>

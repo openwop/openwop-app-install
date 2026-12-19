@@ -10,27 +10,27 @@
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { orgPickerLabels } from '../../client/orgLabels.js';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { Notice } from '../../ui/Notice.js';
 import { StateCard } from '../../ui/StateCard.js';
-import { Modal } from '../../ui/Modal.js';
 import { confirm } from '../../ui/confirm.js';
 import { toast } from '../../ui/toast.js';
 import { TextField, TextareaField, SelectField } from '../../ui/Field.js';
 import { ActivityIcon, PlusIcon } from '../../ui/icons/index.js';
 import { formatNumber, formatCurrency, formatTime, formatDateTime } from '../../i18n/format.js';
 import {
-  importCsv, getKpi, listOrgs, syncNow, AD_PLATFORMS, FeatureDisabledError,
+  getKpi, listOrgs, syncNow, FeatureDisabledError,
   listPixels, upsertPixel, removePixel, PIXEL_PLATFORMS, type PixelConfig, type PixelPlatform,
   getSyncStatus, listConversions, dispatchConversions, getPlatformStatus, getConversionHealth, type LiveSyncPlatform, type ConversionHealth,
-  type KpiSummary, type AdPlatform, type ImportResult, type OrgRef, type SyncResult, type SyncStatus,
+  type KpiSummary, type ImportResult, type OrgRef, type SyncResult, type SyncStatus,
 } from './campaignConnectorsClient.js';
+import { ImportModal } from './ImportModal.js';
 import { SyncSettingsCard } from './SyncSettingsCard.js';
 import { syncReasonText, syncFailureHint } from './syncReason.js';
 import { CatalogFeedCard } from './CatalogFeedCard.js';
 import { TableScroll } from '../../ui/DataTable.js';
 
-type TFn = ReturnType<typeof useTranslation>['t'];
 const fmt = (n: number): string => formatNumber(Math.round(n));
 // CMPUX-15: currency is threaded from the KPI read model (no hardcoded USD).
 const money = (n: number, currency: string): string => formatCurrency(n, currency, { maximumFractionDigits: 0 });
@@ -52,6 +52,8 @@ export function CampaignConnectorsPage(): JSX.Element {
   const revenueRoas = (value: number, reportedCount: number | undefined): string =>
     reportedCount === 0 ? t('notReported') : roas(value);
   const [orgs, setOrgs] = useState<OrgRef[]>([]);
+  // CS-012: the root and the house client share the workspace's name.
+  const orgLabels = orgPickerLabels(orgs, (name) => t('orgWholeWorkspace', { name }));
   const [orgsFailed, setOrgsFailed] = useState(false);
   const [orgId, setOrgId] = useState('');
   const [kpi, setKpi] = useState<KpiSummary | null>(null);
@@ -205,7 +207,7 @@ export function CampaignConnectorsPage(): JSX.Element {
           {orgs.length > 1 ? (
             <div className="u-mb-4">
               <SelectField label={t('fieldOrg')} value={orgId} onChange={(e) => setOrgId(e.target.value)}>
-                {orgs.map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
+                {orgs.map((o) => <option key={o.orgId} value={o.orgId}>{orgLabels.get(o.orgId) ?? o.name}</option>)}
               </SelectField>
             </div>
           ) : null}
@@ -279,7 +281,7 @@ export function CampaignConnectorsPage(): JSX.Element {
       )}
 
       {importOpen ? (
-        <ImportModal t={t} orgId={orgId}
+        <ImportModal orgId={orgId}
           onClose={() => setImportOpen(false)}
           onDone={async (r) => { setImportOpen(false); setLastImport(r); await refresh(orgId); }}
           onError={setError} />
@@ -294,33 +296,6 @@ function KpiCard({ label, value }: { label: string; value: string }): JSX.Elemen
       <div className="u-fs-13 muted">{label}</div>
       <div className="u-fw-600 u-fs-18">{value}</div>
     </div>
-  );
-}
-
-function ImportModal({ t, orgId, onClose, onDone, onError }: { t: TFn; orgId: string; onClose: () => void; onDone: (r: ImportResult) => void; onError: (m: string) => void }): JSX.Element {
-  const [csv, setCsv] = useState('');
-  const [platform, setPlatform] = useState<AdPlatform>('google');
-  const [busy, setBusy] = useState(false);
-  const submit = async (): Promise<void> => {
-    setBusy(true);
-    try { onDone(await importCsv(orgId, csv, platform)); }
-    catch (e) { onError(e instanceof Error ? e.message : t('actionFailed')); setBusy(false); }
-  };
-  return (
-    <Modal label={t('importCsv')} onClose={onClose} showClose>
-      <h2 className="u-mt-0">{t('importCsv')}</h2>
-      <p className="muted">{t('importHint')}</p>
-      <form onSubmit={(e) => { e.preventDefault(); if (csv.trim() && !busy) void submit(); }}>
-        <SelectField label={t('defaultPlatform')} value={platform} onChange={(e) => setPlatform(e.target.value as AdPlatform)}>
-          {AD_PLATFORMS.map((p) => <option key={p} value={p}>{t(`platform_${p}`, { defaultValue: p })}</option>)}
-        </SelectField>
-        <TextareaField label={t('csvLabel')} help={t('csvHelp')} value={csv} rows={8} onChange={(e) => setCsv(e.target.value)} required />
-        <div className="action-bar u-flex u-gap-2 u-justify-end">
-          <Button variant="secondary" size="sm" onClick={onClose}>{t('common:cancel')}</Button>
-          <Button type="submit" variant="primary" size="sm" disabled={!csv.trim() || busy}>{t('import')}</Button>
-        </div>
-      </form>
-    </Modal>
   );
 }
 

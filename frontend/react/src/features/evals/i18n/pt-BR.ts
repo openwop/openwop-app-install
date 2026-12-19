@@ -322,4 +322,9 @@ export const messages = {
   aeReason_in_flight: 'Essa execução já está começando. Aguarde e depois confira o histórico.',
   aeLane_chat: 'Do chat',
   aeLane_run: 'De uma execução',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Não foi possível carregar este bloco.',
+  leaderboardTileMeta_one: '{{score}} de confiança · {{count}} avaliador',
+  leaderboardTileMeta_other: '{{score}} de confiança · {{count}} avaliadores',
+  leaderboardEmpty: 'Nenhum feedback de modelos ainda.',
 } as const;

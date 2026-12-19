@@ -4,7 +4,7 @@
  * Phases 0/5; CC-6 split). All callers are superadmin-route-gated.
  */
 import { OpenwopError } from '../../types.js';
-import { createStripeRefund } from '../billing/stripeApi.js';
+import { createStripeRefund } from '../../host/stripe/stripeApi.js';
 import {
   orders, disputes, sellers, accountIndex, nowIso, requireStripeKey, isFoldEligibleTenant,
   ENTITLED_ORDER_STATUSES,

@@ -19,7 +19,7 @@ import { OpenwopError } from '../../types.js';
 import { assertTenantScope } from '../../host/accessControlService.js';
 import { toolAuthorityHolds } from '../../host/conversationVisibility.js';
 import type { ConversationMeta } from '../../host/conversationStore.js';
-import type { IntentLedgerStatus } from './types.js';
+import type { IntentLedgerStatus } from '../../host/intentLedger/types.js';
 
 /** Whether a subject holds a tenant scope — `assertTenantScope`, the ONE predicate,
  *  read as a boolean. `ctx` carries the request facts the route lane threads

@@ -32,7 +32,7 @@ import {
   createBrand, updateBrand, deleteBrand, resolveEffectiveBrandRules, buildAdsComplianceChecker, listBrandAudit,
 } from '../src/features/brand/brandService.js';
 import { buildBrandSurface } from '../src/features/brand/surface.js';
-import { resolveVoice } from '../src/features/brand/scoring.js';
+import { resolveVoice, scoreComplianceDeterministic, channelRuleFor } from '../src/features/brand/scoring.js';
 import type { Brand, ComplianceReport } from '../src/features/brand/types.js';
 import { makeAdsAdapter, setAdsComplianceChecker, isBreakerReportableFailure } from '../src/host/adsAdapter.js';
 import { getApproval, __resetApprovalStore } from '../src/host/approvalService.js';
@@ -80,6 +80,52 @@ describe('persona voice (P4)', () => {
     expect(persona).toContain('numbers-first');
     expect(generic).toContain('thought leadership');
     expect(unknown).toContain('thought leadership'); // fallback, never empty
+  });
+});
+
+// Campaign Studio BRD-03 — one rule choice for the prompt and the scorer. Sabotages
+// (each run, each red): the scorer taking the first rule for the channel reds 1, 2
+// and 3; the "any rule for the channel" fallback restored reds 3; the persona
+// ignored reds 1 and 3.
+describe('BRD-03 — a channel rule is never borrowed from another persona', () => {
+  const rules = [
+    { channel: 'ad_variants' as const, personaId: 'founder', tone: 'punchy', samplePhrases: [], avoidPhrases: ['synergy'], maxLength: 20 },
+    { channel: 'ad_variants' as const, tone: 'plain', samplePhrases: [], avoidPhrases: ['leverage'], maxLength: 200 },
+    { channel: 'ad_variants' as const, personaId: 'cfo', tone: 'sober', samplePhrases: [], avoidPhrases: ['hype'], maxLength: 60 },
+  ];
+  const text = 'We leverage synergy and hype to grow revenue.'; // 45 characters
+  const found = (r: { issues: Array<{ category: string; description: string }> }) => r.issues.map((i) => i.description).join(' | ');
+
+  it('1. the scorer holds content to the named persona’s rule, not the first one listed', async () => {
+    const brand = await mkBrand('Personas', { channelVoiceRules: rules });
+    const cfo = scoreComplianceDeterministic(text, brand, { channel: 'ad_variants', personaId: 'cfo' });
+    expect(found(cfo)).toContain('"hype"');
+    expect(found(cfo)).not.toContain('"synergy"');
+    expect(found(cfo)).not.toMatch(/limit is 20/);
+    const founder = scoreComplianceDeterministic(text, brand, { channel: 'ad_variants', personaId: 'founder' });
+    expect(found(founder)).toContain('"synergy"');
+    expect(found(founder)).toMatch(/limit is 20/);
+  });
+
+  it('2. with no persona, or an unknown one, the generic rule applies, never the founder’s', async () => {
+    const brand = await mkBrand('Personas2', { channelVoiceRules: rules });
+    for (const opts of [{ channel: 'ad_variants' as const }, { channel: 'ad_variants' as const, personaId: 'nobody' }]) {
+      const out = scoreComplianceDeterministic(text, brand, opts);
+      expect(found(out)).toContain('"leverage"');
+      expect(found(out)).not.toContain('"synergy"');
+      expect(found(out)).not.toMatch(/limit is/);
+      expect(channelRuleFor(brand, opts.channel, 'personaId' in opts ? opts.personaId : undefined)?.tone).toBe('plain');
+    }
+  });
+
+  it('3. a channel with only persona rules gives nobody else a rule, in the prompt or the score', async () => {
+    const brand = await mkBrand('Personas3', { channelVoiceRules: [rules[0]!] });
+    expect(channelRuleFor(brand, 'ad_variants')).toBeUndefined();
+    expect(channelRuleFor(brand, 'ad_variants', 'cfo')).toBeUndefined();
+    expect(channelRuleFor(brand, 'ad_variants', ' founder ')?.tone).toBe('punchy');
+    expect(resolveVoice(brand, { channel: 'ad_variants' })).not.toContain('punchy');
+    expect(resolveVoice(brand, { channel: 'ad_variants', personaId: 'founder' })).toContain('punchy');
+    expect(found(scoreComplianceDeterministic(text, brand, { channel: 'ad_variants' }))).not.toMatch(/limit is 20|"synergy"/);
   });
 });
 
@@ -272,6 +318,20 @@ describe('audit trail (P5)', () => {
     const archived = await updateBrand(T, b.id, { status: 'archived' }, 'editor-9');
     expect(archived?.status).toBe('archived'); // the edit landed
     expect((await listBrandAudit(T, b.id)).length).toBe(2);
+  });
+
+  // BRD-12 — a parent change alters which bans the brand inherits, so it is a
+  // guardrail change. Sabotage (run, red): `parentBrandId` dropped from AUDIT_FIELDS.
+  it('records a parent brand being set and cleared', async () => {
+    const parent = await mkBrand('Parent');
+    const child = await mkBrand('Child');
+    await updateBrand(T, child.id, { parentBrandId: parent.id }, 'editor-9');
+    const set = (await listBrandAudit(T, child.id)).find((r) => r.actor === 'editor-9');
+    expect(set?.changes).toEqual([{ field: 'parentBrandId', from: undefined, to: parent.id }]);
+    await updateBrand(T, child.id, { parentBrandId: null }, 'editor-10');
+    const cleared = (await listBrandAudit(T, child.id)).find((r) => r.actor === 'editor-10');
+    expect(cleared?.changes.map((c) => [c.field, c.from])).toEqual([['parentBrandId', parent.id]]);
+    expect(cleared?.changes[0]?.to ?? null).toBeNull();
   });
 
   it('audits the REAL actor on create and update (BRAND-CODE-3)', async () => {

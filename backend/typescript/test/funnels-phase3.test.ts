@@ -24,12 +24,12 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createProduct, createOrder, cancelOrder, markAsPaid, partialRefundOrder } from '../src/features/commerce/commerceService.js';
-import { rebuildFunnelStats, getFunnelStats } from '../src/features/funnels/funnelStats.js';
+import { rebuildFunnelStats, getFunnelStats, funnelStatsSince } from '../src/features/funnels/funnelStats.js';
 
 let BASE: string; let server: http.Server; let n = 0;
 
@@ -75,11 +75,12 @@ const row = (stats: Res<StatsBody>, stepId: string): StepRow => {
 /** Major → integer minor units, read off the RESPONSE (never computed by the rollup). */
 const cents = (major: number): number => Math.round(major * 100);
 
-async function marketer(): Promise<{ user: ReturnType<typeof client>; orgId: string; tenantId: string }> {
+async function marketer(): Promise<{ user: ReturnType<typeof client>; orgId: string; tenantId: string; email: string }> {
   const user = client();
-  const login = await user.post<{ user?: { tenantId: string } }>('/host/openwop-app/test/login', { email: `fp3-${Date.now()}-${n++}@acme.test` });
+  const email = `fp3-${Date.now()}-${n++}@acme.test`;
+  const login = await user.post<{ user?: { tenantId: string } }>('/host/openwop-app/test/login', { email });
   const org = await user.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Funnel Co' });
-  return { user, orgId: org.body.orgId, tenantId: login.body.user?.tenantId ?? '' };
+  return { user, orgId: org.body.orgId, tenantId: login.body.user?.tenantId ?? '', email };
 }
 
 const authed = (orgId: string, suffix = ''): string => `/host/openwop-app/funnels/orgs/${encodeURIComponent(orgId)}/funnels${suffix}`;
@@ -93,7 +94,7 @@ async function publishedPage(user: ReturnType<typeof client>, orgId: string, tit
 
 describe('funnels Phase 3 — rollups + revenue join', () => {
   it('derives step views/completions from events and revenue from funnelRef orders; route computes conversion', async () => {
-    const { user, orgId, tenantId } = await marketer();
+    const { user, orgId, tenantId, email } = await marketer();
     const landing = await publishedPage(user, orgId, 'P3 Landing');
     const checkout = await publishedPage(user, orgId, 'P3 Checkout');
     const created = await user.post<FunnelBody>(authed(orgId), {
@@ -156,6 +157,36 @@ describe('funnels Phase 3 — rollups + revenue join', () => {
     expect(rb.status).toBe(200);
     const again = await user.get<StatsBody>(authed(orgId, `/${funnelId}/stats`));
     expect(cents(row(again, 'p3-checkout').revenue)).toBe(12461);
+
+    // Campaign Studio FUN-07 — a period. Today's rows are inside the last 7 days.
+    const week = await user.get<StatsBody & { period: { days: number | null; since: string | null } }>(authed(orgId, `/${funnelId}/stats?days=7`));
+    expect(week.status).toBe(200);
+    expect(row(week, 'p3-landing').views).toBe(2);
+    expect(week.body.period).toEqual({ days: 7, since: funnelStatsSince(7) });
+    expect((again.body as unknown as { period: unknown }).period).toEqual({ days: null, since: null });
+    // A value that is not an offered period is refused, never read as "all time".
+    for (const bad of ['5', '7x', '0', '-7', '']) {
+      const r = await user.get<{ error: string; details?: { field?: string } }>(authed(orgId, `/${funnelId}/stats?days=${bad}`));
+      expect(r.status, bad).toBe(400);
+      expect(r.body).toMatchObject({ error: 'validation_error', details: { field: 'days' } });
+    }
+    // Eight days on, the same rows are outside the last 7 days: the period is empty,
+    // every step still has its row at zero, and the rollup's freshness is unchanged.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 8 * 86_400_000);
+      // A session lasts a day, so the same person signs in again on the later date.
+      const next = client();
+      expect((await next.post('/host/openwop-app/test/login', { email })).status).toBe(201);
+      const later = await next.get<StatsBody & { days: unknown[]; rebuiltAt: string | null }>(authed(orgId, `/${funnelId}/stats?days=7`));
+      expect(later.status).toBe(200);
+      expect(later.body.days).toEqual([]);
+      expect(row(later, 'p3-landing')).toMatchObject({ views: 0, completions: 0, conversion: null });
+      expect(row(later, 'p3-checkout')).toMatchObject({ orders: 0, revenue: 0 });
+      expect(later.body.rebuiltAt).toBe((again.body as unknown as { rebuiltAt: string }).rebuiltAt);
+      const all = await next.get<StatsBody>(authed(orgId, `/${funnelId}/stats`));
+      expect(row(all, 'p3-landing').views).toBe(2); // all time still has them
+    } finally { vi.useRealTimers(); }
   });
 
   it('full recompute drops stale day rows and tolerates removed steps; cross-tenant 404', async () => {

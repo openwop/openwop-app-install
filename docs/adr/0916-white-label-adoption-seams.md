@@ -78,7 +78,7 @@ offers one button per vendor.
 
 | Part | Where |
 | --- | --- |
-| D1, D2 | `frontend/react/src/styles/global.css`; test `src/styles/__tests__/brandHookTokens.test.ts` |
+| D1, D2 | `frontend/react/src/styles/global.css`; test `src/styles/__tests__/brandHookTokens.test.ts` **CORRECTED 2026-12-18:** that test now holds only the every-stylesheet scan for a bare `var(--rule-control)`. Its three named-rule text pins (the D1 field border, the D2 `--ink-muted-recess` chips, More-contrast) were deleted as source-text pins in the test-pruning pass; no test asserts D2. |
 | D3 | `frontend/react/src/features/registry.ts`; test `src/features/__tests__/featureNavMessages.test.ts` |
 | D4 | `frontend/react/src/byok/keyPrefix.ts`, `KeysPage.tsx`, `byok/i18n/{en,es,fr,pt-BR}.ts`; test `src/byok/__tests__/KeysPage.keyBelongsTo.test.tsx` |
 | D5 | `scripts/preflight-deploy.sh`, `scripts/publish-evidence.sh`, `scripts/deploy.env.example`; cases in `scripts/test-deploy-gates.sh` |

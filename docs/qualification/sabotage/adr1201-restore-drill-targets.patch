@@ -1,0 +1,11 @@
+--- a/scripts/restore-drill.sh
++++ b/scripts/restore-drill.sh
+@@ -247,7 +247,7 @@
+ add_target() { TARGET_JSON="${TARGET_JSON:+$TARGET_JSON,}{\"target\":\"$1\",\"verdict\":\"$2\",\"detail\":\"$3\"}"; }
+ if [ -n "$TARGET_KEY" ]; then
+   echo "step 3b: check against the $TIER targets"
+-  BUDGET_S=$(( BUDGET_MIN * 60 ))
++  BUDGET_S=$(( BUDGET_MIN * 60 * 2 ))
+   if [ "$FAIL" -ne 0 ]; then
+     add_target restore-time not-measured "the restore did not complete"
+     note "restore time: not judged, the restore did not complete"

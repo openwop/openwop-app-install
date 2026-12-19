@@ -17,6 +17,7 @@ import { contentUrl, optionalCleanContent, escapeXml } from '../../host/boundedS
 import { getOrg } from '../../host/accessControlService.js';
 import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
 import { createLogger } from '../../observability/logger.js';
+import { stripSourceMarkersDeep } from '../../host/contentRules/sourceMarkers.js';
 import { getPage, getPublishedBySlug, getVersion, listPages, getContentLanguageSettings, localizePage, resolveSharedRefs, type Page, type PageListFilter, type PageSiteNav, type Section, type SiteNavFeatured } from '../cms/cmsService.js';
 // ADR 0593 D1 — the ONE approval-gate predicate (see the class-enumeration note
 // in `putSeo`). Publishing already depends on cms for its page reads.
@@ -30,7 +31,7 @@ import { userRef } from '../../host/conversationStore.js';
 // Publishing COMPOSES the CMS experiment config (read-only) and the ONE consent
 // rule (ADR 0020, the analytics beacon's gate) — it never stores anything.
 import { assignVisitorArm, findRunningExperiment } from '../cms/pageExperimentsService.js';
-import { visitorAnalyticsAllowed, type VisitorConsentContext } from '../consent/visitorConsent.js';
+import { visitorAnalyticsAllowed, type VisitorConsentContext } from '../../host/consentSeam.js';
 import { TtlLruCache, publicListTtlMs } from './publicReadCache.js';
 import { vendorPublicBase } from '../featureRoute.js';
 import { stripHeadingEmphasis } from './headingEmphasis.js';
@@ -39,8 +40,29 @@ import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subje
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
+import { llmsTxtAnswers } from '../../host/llmsTxtAnswers.js';
+import { servingDefaults } from '../../host/experiments/serveDefaults.js';
 
 const log = createLogger('features.publishing');
+
+// ── RTE-08 — a time limit on the public page's experiment assignment ──
+const EXPERIMENT_TIMED_OUT = Symbol('experiment-timed-out');
+/** How long the public page read waits for an experiment assignment before it
+ *  serves the published page instead. `OPENWOP_PAGE_EXPERIMENT_TIMEOUT_MS`,
+ *  default 800, held to 50–5000 (an unparsable value is the default). */
+export function experimentTimeLimitMs(): number {
+  const n = Number(process.env.OPENWOP_PAGE_EXPERIMENT_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? Math.min(5000, Math.max(50, Math.floor(n))) : 800;
+}
+/** Run `work` under the limit. A late result is discarded and a late failure is
+ *  swallowed (it has nobody left to tell), so neither becomes an unhandled rejection. */
+async function withinExperimentTimeLimit<T>(work: () => Promise<T>): Promise<T | typeof EXPERIMENT_TIMED_OUT> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<typeof EXPERIMENT_TIMED_OUT>((resolve) => { timer = setTimeout(() => resolve(EXPERIMENT_TIMED_OUT), experimentTimeLimitMs()); });
+  const running = work();
+  running.catch(() => { /* reported by the caller when it wins the race */ });
+  try { return await Promise.race([running, limit]); } finally { if (timer) clearTimeout(timer); }
+}
 
 const MAX = {
   metaTitle: 200,
@@ -169,6 +191,28 @@ export async function putSeo(
   return next;
 }
 
+/**
+ * Campaign Studio GEN-02 — store a generated search description on a page a
+ * workflow has just created as a DRAFT (the `host/draftPageDescription` writer).
+ *
+ * It only ever fills an empty slot: a page that is past draft, or that already has
+ * a search-settings row (a person's edit, a cleared form, or an earlier run's
+ * write), is left exactly as it is. So a replay or fork of the same run cannot
+ * overwrite what a person changed afterwards, and nothing here can touch a page
+ * that is in review or live. Goes through `putSeo`, so the same cleaning, length
+ * cap and credential refusal apply as on the settings form.
+ */
+export async function seedDraftPageDescription(tenantId: string, orgId: string, pageId: string, actor: string, description: string): Promise<'set' | 'kept' | 'none'> {
+  const text = typeof description === 'string' ? description.replace(/\s+/g, ' ').trim() : '';
+  if (!text) return 'none';
+  const page = await getPage(tenantId, orgId, pageId);
+  if (!page) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId });
+  if (page.status !== 'draft') return 'kept';
+  if (await seoStore.get(`${tenantId}:${orgId}:${pageId}`)) return 'kept';
+  await putSeo(tenantId, orgId, pageId, actor, { metaDescription: text });
+  return 'set';
+}
+
 // ─── public surface (unauthed — org→tenant from URL, toggle-gated) ────────────
 
 /** Resolve the org's tenant for the public surface. ADR 0027: Publishing is
@@ -238,24 +282,35 @@ export async function publicPageBySlug(
     // down: it serves the published page with no experiment exposure, which is exactly
     // what a visitor without analytics consent gets.
     try {
-      const experiment = await findRunningExperiment(tenantId, orgId, hit.page.pageId);
-      if (experiment && (await visitorAnalyticsAllowed(tenantId, visitorKey, visitorConsent ?? { tokenSubject: undefined, region: null }))) {
+      // RTE-08 — the whole assignment (experiment, consent, arm and snapshot reads)
+      // runs under one time limit. A slow store must not hold a PUBLIC page: past
+      // the limit the visitor gets the published page with no experiment exposure.
+      const resolved = await withinExperimentTimeLimit(async (): Promise<{ page: Page; stamp?: { experimentId: string; variant: string } } | null> => {
+        const experiment = await findRunningExperiment(tenantId, orgId, hit.page.pageId);
+        // RTE-07 — an org on defaults serves the published page: no variant, no stamp.
+        if (!experiment || (await servingDefaults(tenantId, orgId)) || !(await visitorAnalyticsAllowed(tenantId, visitorKey, visitorConsent ?? { tokenSubject: undefined, region: null }))) return null;
         const variant = await assignVisitorArm(experiment, visitorKey);
-        if (variant && variant.versionId === null) {
-          experimentStamp = { experimentId: experiment.experimentId, variant: variant.key };
-        } else if (variant && variant.versionId !== null) {
-          const version = await getVersion(tenantId, orgId, hit.page.pageId, variant.versionId);
-          if (version) {
-            // The snapshot read mirrors restoreVersion (title + sections; the
-            // LIVE slug/status stay). Shared refs resolve like any delivery.
-            servedPage = await resolveSharedRefs({ ...hit.page, title: version.snapshot.title, sections: version.snapshot.sections });
-            experimentStamp = { experimentId: experiment.experimentId, variant: variant.key };
-          } else {
-            // Snapshot aged out mid-experiment — degrade to the published page
-            // WITHOUT a stamp (never attribute content the visitor didn't see).
-            log.warn('experiment_variant_version_missing', { orgId, pageId: hit.page.pageId, experimentId: experiment.experimentId, variant: variant.key });
-          }
+        if (!variant) return null;
+        if (variant.versionId === null) return { page: hit.page, stamp: { experimentId: experiment.experimentId, variant: variant.key } };
+        const version = await getVersion(tenantId, orgId, hit.page.pageId, variant.versionId);
+        if (!version) {
+          // Snapshot aged out mid-experiment — degrade to the published page
+          // WITHOUT a stamp (never attribute content the visitor didn't see).
+          log.warn('experiment_variant_version_missing', { orgId, pageId: hit.page.pageId, experimentId: experiment.experimentId, variant: variant.key });
+          return null;
         }
+        // The snapshot read mirrors restoreVersion (title + sections; the
+        // LIVE slug/status stay). Shared refs resolve like any delivery.
+        return {
+          page: stripSourceMarkersDeep(await resolveSharedRefs({ ...hit.page, title: version.snapshot.title, sections: version.snapshot.sections })),
+          stamp: { experimentId: experiment.experimentId, variant: variant.key },
+        };
+      });
+      if (resolved === EXPERIMENT_TIMED_OUT) {
+        log.warn('page_experiment_degraded', { orgId, pageId: hit.page.pageId, error: 'timeout', limitMs: experimentTimeLimitMs() });
+      } else if (resolved) {
+        servedPage = resolved.page;
+        experimentStamp = resolved.stamp;
       }
     } catch (err) {
       servedPage = hit.page;
@@ -362,7 +417,7 @@ async function listPublishedWithSeo(orgId: string, filter?: PageListFilter, opts
   for (const s of await seoStore.list()) {
     if (s.tenantId === tenantId && s.orgId === orgId) seoByPage.set(s.pageId, s);
   }
-  const result: PublishedWithSeo = { tenantId, rows: published.map((page) => ({ page, seo: seoByPage.get(page.pageId) ?? null })) };
+  const result: PublishedWithSeo = { tenantId, rows: published.map((page) => ({ page: stripSourceMarkersDeep(page), seo: seoByPage.get(page.pageId) ?? null })) };
   publishedListCache.set(cacheKey, result);
   return result;
 }
@@ -415,19 +470,23 @@ function capPublic<T>(rows: T[], orgId: string, surface: string): T[] {
   return rows.slice(0, MAX.publicListUrls);
 }
 
-export async function sitemapXml(orgId: string, baseUrl: string): Promise<string> {
+/** `siteOrigin` (Campaign Studio PAG-09): the custom domain this sitemap is served
+ *  on (`https://<host>`). Every `<loc>` is then the page's address ON that domain, at
+ *  the paths the domain serves (`customDomainPageUrl`), and docs pages are left out:
+ *  a custom domain has no `/docs/<slug>` door, so listing one would list a 404. */
+export async function sitemapXml(orgId: string, baseUrl: string, siteOrigin?: string | null): Promise<string> {
   // ADR 1057 D2 — docs pages are in the sitemap only where they have a crawlable
   // home: the configured site org's `/docs/<slug>` door, and only while the docs
   // lane is open (the door's own predicate, so this never lists a URL it 404s).
   // Any other org's docs have no door here (`publicPageUrl` gives them a JSON read).
   const siteOrg = process.env.OPENWOP_PUBLIC_SITE_ORG_ID?.trim();
-  const includeDocs = Boolean(siteOrg && siteOrg === orgId && (await publicDocsTenant(orgId)));
+  const includeDocs = Boolean(!siteOrigin && siteOrg && siteOrg === orgId && (await publicDocsTenant(orgId)));
   const rows = capPublic(
     (await listPublishedWithSeo(orgId, undefined, { includeDocs })).rows.filter(({ seo }) => !seo?.noindex).sort((a, b) => (a.page.slug < b.page.slug ? -1 : 1)),
     orgId, 'sitemap',
   );
   const urls = rows
-    .map(({ page }) => `  <url>\n    <loc>${escapeXml(publicPageUrl(baseUrl, orgId, page))}</loc>\n    <lastmod>${escapeXml(page.updatedAt)}</lastmod>\n  </url>`)
+    .map(({ page }) => `  <url>\n    <loc>${escapeXml(siteOrigin ? customDomainPageUrl(siteOrigin, page) : publicPageUrl(baseUrl, orgId, page))}</loc>\n    <lastmod>${escapeXml(page.updatedAt)}</lastmod>\n  </url>`)
     .join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`;
 }
@@ -513,8 +572,10 @@ export function robotsAllow(): string[] {
 }
 
 /** The platform-origin `/robots.txt`. `withSitemap` ⇔ a public site org is
- *  configured (else there is no sitemap to advertise — honest omission). */
-export function rootRobotsTxt(baseUrl: string, withSitemap: boolean): string {
+ *  configured (else there is no sitemap to advertise — honest omission).
+ *  `withLlms` ⇔ that org's `/llms.txt` door would answer (issue 6236: robots
+ *  advertised a door that answered 404 on a site with no docs). */
+export function rootRobotsTxt(baseUrl: string, withSitemap: boolean, withLlms: boolean): string {
   const origin = baseUrl.replace(/\/+$/, '');
   const lines = [
     'User-agent: *',
@@ -524,22 +585,29 @@ export function rootRobotsTxt(baseUrl: string, withSitemap: boolean): string {
     '',
     ...(withSitemap ? [`Sitemap: ${origin}/sitemap.xml`] : []),
     // R2-D11 — llms.txt has no robots directive; a comment advertises the root door.
-    `# llms.txt: ${origin}/llms.txt`,
+    ...(withLlms ? [`# llms.txt: ${origin}/llms.txt`] : []),
   ];
   return `${lines.join('\n')}\n`;
 }
 
-export async function robotsTxt(orgId: string, baseUrl: string): Promise<string> {
+export async function robotsTxt(orgId: string, baseUrl: string, siteOrigin?: string | null): Promise<string> {
   // Touch the toggle gate so robots.txt for a publishing-off org 404s too.
   await resolvePublicOrg(orgId);
+  // PAG-09 — on a custom domain the robots file is that domain's own: it names the
+  // domain's sitemap, never an app URL (a crawler ignores a Sitemap on another host's
+  // internal path, and it leaks the platform behind a white-label site). No llms.txt
+  // line: a custom domain has no such door.
+  if (siteOrigin) return `User-agent: *\nAllow: /\nSitemap: ${siteOrigin.replace(/\/+$/, '')}/sitemap.xml\n`;
   // ADR 0824 D4 — the platform site org's robots IS the origin's robots.
-  if (process.env.OPENWOP_PUBLIC_SITE_ORG_ID?.trim() === orgId) return rootRobotsTxt(baseUrl, true);
+  if (process.env.OPENWOP_PUBLIC_SITE_ORG_ID?.trim() === orgId) return rootRobotsTxt(baseUrl, true, await llmsTxtAnswers(orgId));
   const sitemap = `${vendorPublicBase(baseUrl)}/public/${encodeURIComponent(orgId)}/sitemap.xml`;
   // R2-D11 — advertise the docs' llms.txt to the agents that read robots first.
   // A comment line (llms.txt has no robots directive); the real door is the
   // root path the hosting rewrite serves.
+  // Issue 6236 — only when that door would answer (docs or a preamble).
   const llms = `${vendorPublicBase(baseUrl)}/public/${encodeURIComponent(orgId)}/llms.txt`;
-  return `User-agent: *\nAllow: /\nSitemap: ${sitemap}\n# llms.txt: ${llms}\n`;
+  const llmsLine = (await llmsTxtAnswers(orgId)) ? `# llms.txt: ${llms}\n` : '';
+  return `User-agent: *\nAllow: /\nSitemap: ${sitemap}\n${llmsLine}`;
 }
 
 /** The generic published-pages RSS feed (ADR 0012). */

@@ -31,6 +31,9 @@ export interface PlatformSpec {
   format?: string;
   /** e.g. Meta's 20%-text guidance — advisory number, not enforced here. */
   textRulePct?: number;
+  /** CRV-01 — the exact size to produce, in pixels. Both or neither. */
+  widthPx?: number;
+  heightPx?: number;
 }
 
 export interface CreativeBrief {
@@ -42,6 +45,8 @@ export interface CreativeBrief {
   title: string;
   assetType: string;
   sceneDescription: string;
+  /** CRV-01 — who or what the picture is OF, apart from the scene around it. */
+  subject?: string;
   composition?: string;
   cameraAngle?: string;
   lighting?: string;
@@ -70,7 +75,7 @@ export interface CreativeBriefVersion {
   tenantId: string;
   orgId: string;
   version: number;
-  snapshot: Pick<CreativeBrief, 'title' | 'assetType' | 'sceneDescription' | 'composition' | 'cameraAngle' | 'lighting' | 'brandPalette' | 'messagingIntent' | 'platformSpec' | 'directions' | 'moodBoard'>;
+  snapshot: Pick<CreativeBrief, 'title' | 'assetType' | 'sceneDescription' | 'subject' | 'composition' | 'cameraAngle' | 'lighting' | 'brandPalette' | 'messagingIntent' | 'platformSpec' | 'directions' | 'moodBoard'>;
   capturedAt: string;
   capturedBy: string;
 }

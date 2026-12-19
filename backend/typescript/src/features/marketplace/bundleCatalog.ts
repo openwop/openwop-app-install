@@ -102,7 +102,10 @@ export function featureBundleCatalog(): FeatureBundleCatalog {
   }
 
   // Standalone = every registered feature that is neither core nor bundled.
-  // Derived (not enumerated) so a NEW feature is auto-selectable.
+  // Derived (not enumerated) so a NEW feature is auto-selectable. A feature of a
+  // `sellable: false` grouping (ADR 1241 U7) lands here too: `parsed.bundles` holds
+  // only the sellable bundles, so it is never a store card, and the composer can
+  // still select it on its own.
   const standalone = [...registeredIds]
     .filter((id) => !coreSet.has(id) && !bundledSet.has(id))
     .sort()

@@ -174,6 +174,7 @@ export function createConnectorInvoker(deps: { storage: BrokeredEgressDeps['stor
         return { ok: false, error: args.request.connectionId !== undefined ? 'connector_pinned_connection_unusable' : 'connector_no_connection' };
       }
       if (r.outcome === 'host_not_allowed') return { ok: false, error: 'connector_host_not_allowed' };
+      if (r.outcome === 'provider_unavailable') return { ok: false, error: 'connector_provider_unavailable' }; // ADR 1214 P2: connected, provider down, nothing sent
       if (r.outcome === 'insecure_base') return { ok: false, error: 'connector_insecure_base' };
       // ADR 1035 D1 — not bound to this instance (or to any): nothing was sent.
       if (r.outcome === 'instance_refused') return { ok: false, error: r.error };

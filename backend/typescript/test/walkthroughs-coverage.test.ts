@@ -38,7 +38,7 @@ import { loadWorkflowChainPacks, defaultWorkflowChainPackRoots, _resetChainRegis
 // ADR 0435 — the two SAMPLE walkthroughs moved out of the builtin set into the
 // `demo-walkthroughs` seeder; their definitions now live with that seeder. The
 // page-spotlight walkthroughs are still builtins (manual-test infrastructure).
-import { DEMO_WALKTHROUGHS } from '../src/host/demoWalkthroughsSeed.js';
+import { DEMO_WALKTHROUGHS } from '../src/features/walkthroughs/demoSeed.js';
 import { WALKTHROUGH_WORKFLOWS } from '../src/features/walkthroughs/feature.js';
 import { AGENTS_WALKTHROUGH, WORKFLOWS_WALKTHROUGH, RUNS_WALKTHROUGH, KEYS_WALKTHROUGH, FUNNELS_WALKTHROUGH, MODELS_WALKTHROUGH, BOARDS_WALKTHROUGH, WORKFORCES_WALKTHROUGH, INBOX_WALKTHROUGH, PROJECTS_WALKTHROUGH, AGENT_TEMPLATES_WALKTHROUGH, ROSTER_WALKTHROUGH, MEDIA_WALKTHROUGH, CMS_WALKTHROUGH, PUBLISHING_WALKTHROUGH, PROMPTS_WALKTHROUGH, MEMORY_WALKTHROUGH, CAPABILITIES_WALKTHROUGH, CLI_WALKTHROUGH, FEATURE_TOGGLES_WALKTHROUGH, ORGS_WALKTHROUGH, USERS_WALKTHROUGH, CONNECTIONS_WALKTHROUGH, EXAMPLE_DATA_WALKTHROUGH } from '../src/features/walkthroughs/feature.js';
 

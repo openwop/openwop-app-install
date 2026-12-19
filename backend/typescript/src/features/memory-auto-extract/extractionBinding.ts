@@ -35,6 +35,7 @@ import {
   type MemorySubject,
 } from '../../host/subjectMemory.js';
 import { isExtractionGranted } from './grantService.js';
+import { extractionFeatureOn } from './toggle.js';
 import { runMemoryExtraction, type ExtractionOutcome, type SkipReason } from './extractionOp.js';
 import type { ExtractorResult } from './memoryExtractor.js';
 
@@ -84,6 +85,10 @@ export async function extractConversationMemory(
   const lane = await resolveExtractionLane(run);
   if (!lane.ok) return { status: 'skipped', reason: lane.reason };
   const { tenantId, userId } = lane;
+  // Core-shrink W2 (ADR 1106 D3.5) — the toggles, after the lane's pure checks (a close
+  // outside a personal tenant still pays nothing) and before the grant read and any model
+  // call. Off ⇒ no extraction, whatever the grant says.
+  if (!(await extractionFeatureOn(tenantId, userId))) return { status: 'skipped', reason: 'feature-off' };
   // The grant subject is the canonical id, exactly as the consent route files it (ADR 0982 D2).
   // The note subject is `{kind:'user', id: userId}`, exactly as the Personal Memory route lists
   // it (`features/profile-memory/routes.ts` `selfSubject(user.userId)`).

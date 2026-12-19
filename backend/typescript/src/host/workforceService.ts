@@ -22,7 +22,9 @@ import { declareCollection } from './dataCatalog.js';
 import { CAS_RETRIES, entityEtag, staleWriteError } from './entityVersion.js';
 import { createLogger } from '../observability/logger.js';
 import type { Storage } from '../storage/storage.js';
+import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
 import { generateWorkforceHistory } from './workforceHistory.js';
+import { isV1ForkStamp } from '../observability/costEmitter.js';
 import type { AutonomyLevel, Workforce, WorkforceStatus } from './workforce.js';
 import workforceSeed from './seed-data/workforces.json';
 
@@ -319,7 +321,19 @@ export async function seedWorkforceHistory(
  * unreliable. Persisted in shared storage, so once complete every later boot is
  * a fast skip.
  */
-export async function seedShowcaseWorkforces(
+export function seedShowcaseWorkforces(
+  storage: Storage,
+  nowMs: number,
+): Promise<{ runs: number; healed: boolean }> {
+  // ADR 1185 / 1189 — boot calls this outside any request, so its run-table
+  // work had no tenant scope: insertRun names its tenant and passed, but
+  // deleteRun and appendEventsBatch (ambient) would be refused under enforced
+  // row-level security, leaving runs with no events that the next boot never
+  // repairs (it counts runs, not events). Run it as the showcase tenant.
+  return runUnderWorkerContract(() => seedShowcaseWorkforcesInner(storage, nowMs), { tenantId: SHOWCASE_TENANT });
+}
+
+async function seedShowcaseWorkforcesInner(
   storage: Storage,
   nowMs: number,
 ): Promise<{ runs: number; healed: boolean }> {
@@ -356,6 +370,9 @@ export interface WorkforceMetrics {
   recoveryRate: number;
   policyViolations: number;
   weekly: { week: number; runs: number; overrideRate: number; avgCostUsd: number }[];
+  /** ADR 1235 D2 — forks whose cost stamp predates ADR 1226 D4 (it includes the
+   *  parent's spend), left out of the cost figures: their cost AND their count. */
+  excludedV1Forks: number;
 }
 
 interface RunMeta {
@@ -384,11 +401,15 @@ const CLEARED_OUTCOMES = new Set(['clean', 'escalated', 'false-positive']);
  * single `listRuns` read — no per-run event fan-out / N+1, per architect A-4).
  */
 export function aggregateWorkforceMetrics(
-  runs: readonly { metadata: Record<string, unknown>; status: string; createdAt: string }[],
+  runs: readonly { metadata: Record<string, unknown>; status: string; createdAt: string; parentRunId?: string; forkMode?: 'replay' | 'branch' }[],
   workforceId: string,
 ): WorkforceMetrics {
   const mine = runs.filter((r) => (r.metadata as RunMeta).workforceId === workforceId);
   const meta = (r: (typeof mine)[number]): RunMeta => r.metadata as RunMeta;
+  // ADR 1235 D2 — a v1 fork stamp holds its parent's spend: it is left out of
+  // the cost figures entirely (sum and divisor), so averages are not dragged down.
+  const costOf = (r: (typeof mine)[number]): number => meta(r).costUsd ?? 0;
+  const costed = (r: (typeof mine)[number]): boolean => !isV1ForkStamp(r);
 
   const total = mine.length;
   const open = mine.filter((r) => r.status === 'waiting-approval').length;
@@ -403,7 +424,8 @@ export function aggregateWorkforceMetrics(
   const failedRecovered = count((o) => o === 'failed-recovered');
 
   const cleared = mine.filter((r) => CLEARED_OUTCOMES.has(meta(r).outcome ?? ''));
-  const clearedCost = cleared.reduce((s, r) => s + (meta(r).costUsd ?? 0), 0);
+  const clearedCosted = cleared.filter(costed);
+  const clearedCost = clearedCosted.reduce((s, r) => s + costOf(r), 0);
   const cycleSamples = mine
     .filter((r) => r.status === 'completed')
     .map((r) => meta(r).cycleMs ?? 0)
@@ -413,15 +435,15 @@ export function aggregateWorkforceMetrics(
   const times = mine.map((r) => Date.parse(r.createdAt)).filter((n) => !Number.isNaN(n));
   const t0 = times.length ? Math.min(...times) : 0;
   const WEEK = 7 * 24 * 60 * 60 * 1000;
-  const byWeek = new Map<number, { runs: number; overridden: number; approval: number; cost: number }>();
+  const byWeek = new Map<number, { runs: number; overridden: number; approval: number; cost: number; costRuns: number }>();
   for (const r of mine) {
     const w = Math.floor((Date.parse(r.createdAt) - t0) / WEEK);
-    const b = byWeek.get(w) ?? { runs: 0, overridden: 0, approval: 0, cost: 0 };
+    const b = byWeek.get(w) ?? { runs: 0, overridden: 0, approval: 0, cost: 0, costRuns: 0 };
     const o = meta(r).outcome ?? '';
     b.runs++;
     if (APPROVAL_OUTCOMES.has(o)) b.approval++;
     if (o === 'overridden') b.overridden++;
-    b.cost += meta(r).costUsd ?? 0;
+    if (costed(r)) { b.cost += costOf(r); b.costRuns++; }
     byWeek.set(w, b);
   }
   const weekly = [...byWeek.entries()]
@@ -430,7 +452,7 @@ export function aggregateWorkforceMetrics(
       week,
       runs: b.runs,
       overrideRate: b.approval ? Number((b.overridden / b.approval).toFixed(4)) : 0,
-      avgCostUsd: b.runs ? Number((b.cost / b.runs).toFixed(6)) : 0,
+      avgCostUsd: b.costRuns ? Number((b.cost / b.costRuns).toFixed(6)) : 0,
     }));
 
   return {
@@ -439,13 +461,14 @@ export function aggregateWorkforceMetrics(
     terminalRuns: terminal,
     openApprovals: open,
     cycleTimeP50Ms: median(cycleSamples),
-    costPerClearedUsd: cleared.length ? Number((clearedCost / cleared.length).toFixed(6)) : null,
+    costPerClearedUsd: clearedCosted.length ? Number((clearedCost / clearedCosted.length).toFixed(6)) : null,
     escalationRate: total ? Number((approvalRequested / total).toFixed(4)) : 0,
     overrideRate: approvalRequested ? Number((overridden / approvalRequested).toFixed(4)) : 0,
     falsePositiveRate: total ? Number((falsePositive / total).toFixed(4)) : 0,
     recoveryRate: total ? Number((failedRecovered / total).toFixed(4)) : 0,
     policyViolations: overridden,
     weekly,
+    excludedV1Forks: mine.filter((r) => !costed(r)).length,
   };
 }
 

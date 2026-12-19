@@ -372,6 +372,20 @@ describe('ADR 0942 P3 — sms.send (interrupt lane): audit and the covering gran
     expect((await sms(run.runId, 'A different message')).error).toBe('autonomy_approval_required');
   });
 
+  it('an approval of a text with [src_N] source markers covers sending it (ADR 0355, 2026-12-15)', async () => {
+    const run = await campaignRun();
+    const shown = 'Twice as fast [src_1]';
+    const interruptId = `int-markers-${n++}`;
+    const now = new Date().toISOString();
+    await storage.insertInterrupt({
+      interruptId, runId: run.runId, nodeId: 'sms-gate', kind: 'approval', token: `tok-${interruptId}`, createdAt: now,
+      data: { autonomy: { actionClass: 'sms.send', facts: { audienceSize: 1 }, contentHash: contentHashOf(shown) } },
+    });
+    await storage.resolveInterrupt(interruptId, { action: 'approve' }, now);
+    await getEventLog().append({ runId: run.runId, type: 'interrupt.resolved', payload: { interruptId, kind: 'approval', decision: 'accepted', action: 'accept' } });
+    expect((await sms(run.runId, shown)).error).toBe('sms_not_connected');
+  });
+
   it('an approval with no content identity cannot authorize an SMS with real content', async () => {
     const run = await campaignRun();
     const interruptId = `int-unbound-${n++}`;

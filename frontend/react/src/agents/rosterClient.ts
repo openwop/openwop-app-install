@@ -11,9 +11,6 @@
 
 import { authedHeaders, config, fetchOpts } from '../client/config.js';
 import { ApiError, apiErrorFrom } from '../client/errorEnvelope.js';
-import { cachedRead } from '../client/requestCache.js';
-import { client } from '../client/runsClient.js';
-import { withExampleDataScope } from '../client/exampleDataClient.js';
 
 export interface RosterAgentRef {
   agentId: string;
@@ -166,26 +163,19 @@ export interface OrgMember { rosterId: string; departmentId: string; roleId: str
 export interface OrgChart { tenantId: string; departments: OrgDepartment[]; members: OrgMember[]; updatedAt?: string | null }
 export interface ResponsibilityView { department: OrgDepartment; members: OrgMember[]; responsibilities: string[] }
 
+// Core-shrink Wave 2 (ADR 1241, entry budget): the two calls the app SHELL makes
+// (the pinned-agents nav lists the roster; the first-load auto-seed seeds demo
+// data) live in `rosterListClient.ts`, so this module (profiles, org chart,
+// activity, heartbeat) loads with the agent pages instead of the entry chunk.
+// Re-exported, so every existing import keeps working.
+export { listRoster, seedExampleAgents, readSeedStream, type SeedExampleAgentsResult } from './rosterListClient.js';
+
 const rosterBase = `${config.baseUrl}/host/openwop-app/roster`;
 const orgBase = `${config.baseUrl}/host/openwop-app/org-chart`;
 const jsonHeaders = (): HeadersInit => authedHeaders({ 'content-type': 'application/json' });
 /** JSON headers plus `If-Match` when a version is given (ADR 0775 P4). */
 const jsonHeadersIfMatch = (ifMatch: string | undefined): HeadersInit =>
   authedHeaders({ 'content-type': 'application/json', ...(ifMatch !== undefined ? { 'If-Match': `"${ifMatch}"` } : {}) });
-
-/** The named agents. Advisor-subject agents (ADR 0040) are excluded by default —
- *  they live only in the Board of Advisors feature; pass `includeAdvisors` to get
- *  them (the advisory picker + the chat `@@`-convene do). */
-export async function listRoster(opts?: { includeAdvisors?: boolean }): Promise<RosterEntry[]> {
-  // Read on mount by the welcome card + roster pickers. Coalesce concurrent reads
-  // (TTL 0 = in-flight-only), keyed by the includeAdvisors variant so the two
-  // shapes don't share a slot; roster edits reflect on the next read.
-  return cachedRead(`roster.list:${opts?.includeAdvisors ? 'all' : 'named'}`, 0, async () => {
-    const res = await fetch(`${rosterBase}${opts?.includeAdvisors ? '?includeAdvisors=true' : ''}`, fetchOpts({ headers: authedHeaders() }));
-    if (!res.ok) throw new Error(`listRoster returned ${res.status}`);
-    return ((await res.json()) as { roster: RosterEntry[] }).roster;
-  });
-}
 
 export async function getRosterEntry(rosterId: string): Promise<RosterEntry> {
   const res = await fetch(`${rosterBase}/${encodeURIComponent(rosterId)}`, fetchOpts({ headers: authedHeaders() }));
@@ -241,69 +231,6 @@ export async function appendRosterWorkflow(entry: RosterEntry, workflowId: strin
 export async function deleteRosterEntry(rosterId: string): Promise<void> {
   const res = await fetch(`${rosterBase}/${encodeURIComponent(rosterId)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() }));
   if (!res.ok) throw new Error(`deleteRosterEntry returned ${res.status}`);
-}
-
-export interface SeedExampleAgentsResult {
-  seeded: boolean;
-  agents: number;
-  domains?: string[];
-  healed?: { boards: number; schedules: number; orgChart: boolean };
-}
-
-/** "Load demo data" — idempotently seed the built-in demo domains for the
- *  caller's tenant. A no-op when the tenant already has those demo rows.
- *
- *  Streamed (#4239): the full reseed runs 90–170 s in prod and the `/api`
- *  rewrite cuts at 60 s, so this goes to the direct backend URL (the
- *  `sseBaseUrl` bypass `/run` already uses) and asks for NDJSON — keepalive
- *  lines, then one `result` (or `error`) line. */
-export async function seedExampleAgents(opts: { heal?: boolean } = {}): Promise<SeedExampleAgentsResult> {
-  return withExampleDataScope(async (scope) => {
-    const res = await fetch(`${config.sseBaseUrl}/host/openwop-app/example-data/seed`, fetchOpts({
-      method: 'POST',
-      headers: { ...jsonHeaders(), ...scope.selectionHeaders, accept: 'application/x-ndjson' },
-      // heal:true = explicit restore (the "Load demo data" buttons); the silent
-      // auto-seed omits heal, so it never resurrects deletions.
-      body: JSON.stringify({ ...(opts.heal ? { heal: true } : {}), expectedTenantId: scope.expectedTenantId }),
-      signal: scope.signal,
-    }));
-    if (!res.ok) throw await apiErrorFrom(res, `seedExampleAgents returned ${res.status}`);
-    const result = await readSeedStream(res);
-    scope.assertCurrent();
-    return result;
-  });
-}
-
-/** The terminal line of a streamed seed. A non-NDJSON 200 (a host without the
- *  stream mode) is read as the plain JSON body. Never resolves without a
- *  `result`: an `error` line or a stream that ends early is a thrown error. */
-export async function readSeedStream(res: Response): Promise<SeedExampleAgentsResult> {
-  if (!(res.headers.get('content-type') ?? '').includes('application/x-ndjson') || !res.body) {
-    return (await res.json()) as SeedExampleAgentsResult;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let outcome: { result: SeedExampleAgentsResult } | { error: string } | null = null;
-  const take = (line: string): void => {
-    if (!line.trim()) return;
-    let evt: { type?: string; result?: SeedExampleAgentsResult; message?: string };
-    try { evt = JSON.parse(line) as typeof evt; } catch { return; }
-    if (evt.type === 'result' && evt.result) outcome = { result: evt.result };
-    else if (evt.type === 'error') outcome = { error: evt.message ?? 'The demo seed failed.' };
-  };
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let nl = buffer.indexOf('\n');
-    while (nl !== -1) { take(buffer.slice(0, nl)); buffer = buffer.slice(nl + 1); nl = buffer.indexOf('\n'); }
-  }
-  take(buffer);
-  const done = outcome as { result: SeedExampleAgentsResult } | { error: string } | null;
-  if (!done) throw new Error('The demo seed stream ended without a result.');
-  if ('error' in done) throw new Error(done.error);
-  return done.result;
 }
 
 export interface HeartbeatResult {
@@ -415,11 +342,18 @@ export async function getFleetActivity(
   return { items: body.items, truncated: body.truncated ?? false };
 }
 
+/** The SDK client (`runsClient` + `@openwop/openwop`) is loaded on demand: this
+ *  module is entry-chunk chrome (PinnedAgentsNav, AutoSeedExampleData) and only
+ *  the two org-chart reads below need the SDK. A static import put the whole SDK
+ *  on every page's first load. */
+const loadSdkClient = () => import('../client/runsClient.js');
+
 /** RFC 0087 §D — the NORMATIVE read at major 2 (`GET /agents/org-chart`),
  *  through the SDK. It used to read the host-extension alias. The SDK answers
  *  `null` for a 404 (the read is unadvertised); that stays an error here, as
  *  the alias's non-ok did, so the page's failed-read state still renders. */
 export async function getOrgChart(): Promise<OrgChart> {
+  const { client } = await loadSdkClient();
   const chart = await client.agents.getOrgChart();
   if (!chart) throw new Error('getOrgChart returned 404');
   return { tenantId: chart.owner.tenantId, departments: chart.departments as OrgDepartment[], members: chart.members as OrgMember[] };
@@ -434,6 +368,7 @@ export async function putOrgChart(input: { departments: OrgDepartment[]; members
 }
 
 export async function getDepartmentRollup(departmentId: string): Promise<ResponsibilityView> {
+  const { client } = await loadSdkClient();
   const view = await client.agents.getOrgChartDepartment(departmentId);
   if (!view) throw new Error('getDepartmentRollup returned 404');
   return view as ResponsibilityView;

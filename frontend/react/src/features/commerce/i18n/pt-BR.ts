@@ -346,4 +346,20 @@ export const messages = {
   shotRole_packaging: "Embalagem",
   shotRole_label: "Rótulo",
   shotRole_lifestyle: "Estilo de vida",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Não foi possível carregar este bloco.',
+  commerceEmpty: 'Nenhuma venda ainda.',
+  commerceRevenue: 'Receita',
+  commerceOrders: 'Pedidos',
+  commerceAov: 'Ticket médio',
+  // Campaign Studio COM-01 — switch a coupon off and on.
+  couponOff: "desativado",
+  couponSwitchOff: "Desativar",
+  couponSwitchOn: "Ativar",
+  couponSwitchOffAria: "Desativar o cupom {{code}}",
+  couponSwitchOnAria: "Ativar o cupom {{code}}",
+  couponSwitchedOff: "{{code}} está desativado. Não vale mais para novos pedidos.",
+  couponSwitchedOn: "{{code}} está ativo de novo.",
+  couponSwitchCodeInUse: "Outro cupom ativo já usa o código {{code}}. Desative-o primeiro.",
+  couponSwitchFailed: "Não foi possível alterar {{code}}. Tente de novo.",
 } as const;

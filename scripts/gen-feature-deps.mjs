@@ -149,6 +149,7 @@ function computeEdges() {
   // symbol-level: a consumer importing a PURE helper from that file does not break
   // when the target is off. Reviewed per edge; the reason is the record.
   const HARD_DEP_NOT_REALLY = {
+    'commerce->promotions': 'ADR 1241 S4 — only the merchandising example-data seed (demoMerchandisingSeed.ts) imports it, for createPromotion / listPromotions / deletePromotion, none of which reads the toggle. promotionsService gates ONLY in applyPromotions (the promotionSeam order hook, which returns a zero discount when off). Commerce itself still reaches promotions through promotionSeam ⇒ [2], not a lock',
     'advisory-board->strategy': 'ADR 0820 §8.1 / G7 — strategyService now resolves its own toggle+plan, but ONLY inside the context seam (resolveStrategyContextRefs → strategyContextAllowed), which returns EMPTY when refused; the board degrades to no strategy context. getStrategy/canSubjectReadStrategy (board attach validation) do not gate. Degrade, not break ⇒ [2], not a lock',
     'service-desk->whatsapp': 'imports the pure parser extractWaInbound + normalizeWaNumber, and (ADR 0878 D3) calls sendWhatsApp to deliver a ticket reply. sendWhatsApp self-gates on the whatsapp toggle and returns a typed feature_disabled, which the desk records on the message as a failed delivery — so it does NOT break when whatsapp is off ⇒ [2], not a lock',
   };

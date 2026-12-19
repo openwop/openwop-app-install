@@ -104,7 +104,7 @@ export const APPROVAL_AUDIENCE: Record<HostApprovalKind, Audience> = {
 
   // ── genuinely tenant-scoped ───────────────────────────────────────────────
   // `assistant-action` is the precedent that `null` is a real value, not an oversight:
-  // `features/assistant/actionApproval.ts` already emits a create-time tenant-wide
+  // `host/actionQueue/approval.ts` already emits a create-time tenant-wide
   // broadcast for it, deliberately.
   'run-proposal': null,
   // ADR 0878 D6 — tenant-wide for every assistant action EXCEPT one stamped with an

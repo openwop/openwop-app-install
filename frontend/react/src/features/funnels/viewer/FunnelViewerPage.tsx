@@ -39,10 +39,12 @@ import { RenderSections } from '../../cms/SectionRenderer.js';
 import type { Section } from '../../cms/cmsClient.js';
 import { fetchPublicPageResult } from '../../site/siteClient.js';
 import { getVisitorKey, consentTokenFor } from '../../site/visitorConsent.js';
+import { noteLanding, utmParams, visitSource } from '../../site/visitorSignal.js';
 import { useVisitorConsent } from '../../site/useVisitorConsent.js';
 import { VisitorConsentBanner } from '../../site/VisitorConsentBanner.js';
 import { FormEmbedProvider } from '../../forms/render/embedContext.js';
 import { FunnelCheckoutPanel, FunnelOneClickPanel, waitForPaid, type Purchase, type StepOffer } from './FunnelOfferPanel.js';
+import { clearPlace, readPlace, savePlace } from './funnelResume.js';
 
 interface ViewStep {
   ix: number;
@@ -101,6 +103,8 @@ function takePurchase(orgId: string, slug: string): Purchase | null {
   } catch { return null; }
 }
 const MONEY_KINDS = new Set(['checkout', 'upsell', 'downsell']);
+/** Steps that only make sense right after a purchase in this tab: never a saved place. */
+const OFFER_KINDS = new Set(['upsell', 'downsell']);
 
 export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string }): JSX.Element {
   const { t } = useTranslation('funnels');
@@ -119,6 +123,9 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
   const vkRef = useRef<string | null>(null);
   const [vk, setVk] = useState<string | null>(null);
   useLayoutEffect(() => {
+    // Keep the visit's campaign tags before the first load: a step that rewrites the
+    // address, or the return from the payment page, no longer has them.
+    noteLanding(orgId);
     vkRef.current = getVisitorKey(orgId);
     setVk(vkRef.current);
   }, [orgId, consent.decision]);
@@ -146,6 +153,12 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
   const [payReturn, setPayReturn] = useState<'waiting' | 'slow' | 'canceled' | null>(() =>
     searchParams.get('paid') === '1' ? 'waiting' : searchParams.get('canceled') === '1' ? 'canceled' : null);
   const stepRef = useRef<HTMLDivElement | null>(null);
+  // FUN-03 — a returning visitor's place. Offered once per page load, and only on a
+  // plain entry link: a link that names a step, a registration or a payment return
+  // already says where the visitor is going.
+  const plainEntry = useRef(stepParam === null && !searchParams.has('submission') && !searchParams.has('paid') && !searchParams.has('canceled'));
+  const placeChecked = useRef(false);
+  const [resumeIx, setResumeIx] = useState<number | null>(null);
   // VP-R2-0 — when advance() stamps ?step after rendering from its own
   // payload, the URL effect must NOT reload (the double-load defect). The ref
   // names the param value the effect should swallow exactly once.
@@ -222,7 +235,10 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
     const ix = stepParam !== null ? Number.parseInt(stepParam, 10) : NaN;
     const path = Number.isInteger(ix) && ix >= 0 ? `/steps/${ix}` : '';
     const key = vkRef.current;
-    void call(`${path}${key ? `?vk=${encodeURIComponent(key)}` : ''}`).then(async (r) => {
+    // The campaign tags ride every step request: the funnel's routing rules and its
+    // step events read them, and neither needs a visitor key.
+    const q = new URLSearchParams({ ...(key ? { vk: key } : {}), ...utmParams(visitSource(orgId).utm) }).toString();
+    void call(`${path}${q ? `?${q}` : ''}`).then(async (r) => {
       if (gen !== navGen.current) return; // a newer navigation superseded this load
       // FN-R2-5 — a dead ?step deep link falls back to the ENTRY once instead
       // of dead-ending a funnel whose start is alive.
@@ -236,7 +252,7 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
       if (rendered && hadStep) { window.scrollTo({ top: 0 }); stepRef.current?.focus(); }
     });
     // Back/forward + deep-link both land here via stepParam.
-  }, [call, show, stepParam, loadAttempt, setSearchParams]);
+  }, [call, show, orgId, stepParam, loadAttempt, setSearchParams]);
 
   /**
    * ADR 0584 §Correction (FORM-FUNNEL-1) — `submissionId` rides the advance.
@@ -255,7 +271,7 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
     try {
       const key = vkRef.current;
       const sub = submissionId ?? returnSubmission.current ?? undefined;
-      const q = new URLSearchParams({ from: fromStepId, ...(key ? { vk: key } : {}), ...(sub ? { submission: sub } : {}) });
+      const q = new URLSearchParams({ from: fromStepId, ...(key ? { vk: key } : {}), ...(sub ? { submission: sub } : {}), ...utmParams(visitSource(orgId).utm) });
       const r = await call(`/next?${q.toString()}`);
       if (gen !== navGen.current) return; // Back was clicked mid-flight — it wins
       // FN-G4 — distinguish "this advance failed" from "this funnel is gone".
@@ -280,7 +296,7 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
     } finally {
       setAdvancing(false);
     }
-  }, [call, show, stepParam, setSearchParams]);
+  }, [call, show, orgId, stepParam, setSearchParams]);
 
   /** FN-G2 — an in-page Back. The step already lives in the URL, so this is a
    *  view-pointer move: it re-serves an EARLIER step and never completes one,
@@ -313,6 +329,26 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
       void advance(fromStepId);
     });
   }, [state, payReturn, purchase, orgId, advance, setSearchParams]);
+
+  // FUN-03 — keep the visitor's place on their device, within their consent decision.
+  useEffect(() => {
+    if (state.kind === 'complete') { clearPlace(orgId, slug); setResumeIx(null); return; }
+    if (state.kind !== 'step') return;
+    if (consent.decision === 'denied') { clearPlace(orgId, slug); setResumeIx(null); return; }
+    const { ix, kind } = state.step;
+    const stepCount = state.payload.stepCount;
+    if (!placeChecked.current) {
+      placeChecked.current = true;
+      if (plainEntry.current && ix === 0) {
+        const place = readPlace(orgId, slug, Date.now());
+        if (place && place.stepCount === stepCount) setResumeIx(place.ix);
+      }
+    }
+    if (ix > 0) {
+      setResumeIx(null);
+      if (consent.decision === 'allowed' && !OFFER_KINDS.has(kind)) savePlace(orgId, slug, { ix, stepCount }, Date.now());
+    }
+  }, [state, consent.decision, orgId, slug]);
 
   // FN-R2-9 — the tab is titled per step (funnel name — stage), undone on exit.
   useEffect(() => {
@@ -400,7 +436,30 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
         </p>
       </div>
 
+      {/* FUN-03 — an offer, never a redirect: the entry step stays on screen. */}
+      {resumeIx !== null && step.ix === 0 ? (
+        <div className="fp-shell u-p-4 u-grid u-gap-2" data-testid="funnel-resume">
+          <Notice variant="info">{t('viewerResumeBody', { n: resumeIx + 1, total: payload.stepCount })}</Notice>
+          <div className="action-bar">
+            <button
+              type="button" className="fp-btn fp-btn--primary u-w-auto"
+              onClick={() => {
+                const to = String(resumeIx);
+                setResumeIx(null);
+                setSearchParams((prev) => { const nxt = new URLSearchParams(prev); nxt.set('step', to); return nxt; });
+              }}
+            >
+              {t('viewerResumeContinue', { n: resumeIx + 1 })}
+            </button>
+            <button type="button" className="fp-btn fp-btn--ghost u-w-auto" onClick={() => { clearPlace(orgId, slug); setResumeIx(null); }}>
+              {t('viewerResumeRestart')}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       <FormEmbedProvider value={{
+        orgId,
         ...(step.formContext ? { context: { ...step.formContext, ...(vk ? { visitor: vk } : {}) } } : {}),
         // ADR 0860 D3 (architect B1) — the token rides the submit body, never `context`
         // (which is persisted), so the attribution sink decides like the routes do.

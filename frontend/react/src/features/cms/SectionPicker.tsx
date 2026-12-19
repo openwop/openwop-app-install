@@ -133,6 +133,8 @@ function SectionSketch({ type }: { type: SectionType }): JSX.Element {
     allowanceGap: [line('100', 'a', 'item'), line('100', 'b', 'item'), line('45', 'h', 'head')],
     partyViews: [<span key="row" className="cms-sk-row">{box('a', 'btn')}{box('b', 'btn')}{box('c', 'btn')}</span>, line('90', 'a', 'item'), line('70', 'b', 'item')],
     stageChart: [<span key="row" className="cms-sk-row">{box('a', 'col')}{box('b', 'col')}{box('c', 'col')}{box('d', 'col')}</span>, line('40', 'h', 'head')],
+    downtimeCalc: [line('70', 'h', 'head'), box('a', 'btn'), box('b', 'btn'), box('c', 'btn')],
+    embed: [box('img', 'img')],
     quotes: [<span key="row" className="cms-sk-row">{box('a', 'quote')}{box('b', 'quote')}</span>],
     pricing: [<span key="row" className="cms-sk-row">{box('a', 'tier')}{box('b', 'tier')}{box('c', 'tier')}</span>],
     productGrid: [<span key="row" className="cms-sk-row">{box('a', 'tile')}{box('b', 'tile')}{box('c', 'tile')}{box('d', 'tile')}</span>],

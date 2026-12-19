@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/postgres/index.ts
++++ b/backend/typescript/src/storage/postgres/index.ts
+@@ -4518,7 +4518,7 @@
+       const use = stamps.filter((x) => x.ns.length > 0);
+       if (use.length === 0) return 0;
+       const res = await pool.query(
+-        `UPDATE host_ext_kv h SET ns = COALESCE(h.ns, s.ns),
++        `UPDATE host_ext_kv h SET ns = s.ns,
+            tenant_id = CASE WHEN h.tenant_id IS NULL AND h.version = s.ver AND h.updated_at = s.upd THEN s.tid ELSE h.tenant_id END
+           FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::text[]) AS s(k, ns, tid, ver, upd)
+          WHERE h.k = s.k`,

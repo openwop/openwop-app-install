@@ -10,12 +10,13 @@
  * (CmsPage.tsx) — or ignore its result; drop `blocked` from the checklist's
  * confirm `disabled`; make `onFix` stop calling `selectSection`.
  */
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, within, cleanup, fireEvent, waitFor } from '@testing-library/react';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { render, screen, within, cleanup, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import type { ReactNode } from 'react';
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 import type { Page, Section } from '../cmsClient.js';
+import { UNSAVED_COPY_MAX_AGE_MS, UNSAVED_COPY_MAX_CHARS, dropUnsavedCopy, keepUnsavedCopy, readUnsavedCopy, type UnsavedCopy } from '../unsavedCopy.js';
 
 vi.mock('../PublicPreviewFrame.js', () => ({
   PublicPreviewFrame: ({ children }: { children: ReactNode }) => <div>{children}</div>,
@@ -27,12 +28,13 @@ const ui = vi.hoisted(() => {
   const page: Page = { pageId: 'p1', title: 'Old title', slug: 'p', status: 'draft', sections: [] as Section[], version: 1, updatedAt: '2026-01-01T00:00:00Z' };
   return {
     page,
-    savePage: vi.fn(async (_org: string, _id: string, patch: { title?: string }) => ({ ...page, title: patch.title ?? page.title, version: 2 })),
+    confirm: vi.fn(async () => true),
+    savePage: vi.fn(async (_org: string, _id: string, patch: { title?: string }): Promise<Page> => ({ ...page, title: patch.title ?? page.title, version: page.version + 1 })),
     transition: vi.fn(async (): Promise<Page> => ({ ...page, title: 'New title', status: 'published', version: 2 })),
   };
 });
-vi.mock('../../../ui/confirm.js', () => ({ confirm: vi.fn(async () => true) }));
-vi.mock('../../../ui/toast.js', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock('../../../ui/confirm.js', () => ({ confirm: ui.confirm }));
+vi.mock('../../../ui/toast.js', () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }));
 vi.mock('../cmsClient.js', () => ({
   SECTION_TYPES: ['hero'],
   PAGE_STATUSES: ['draft', 'in_review', 'published', 'archived'],
@@ -52,7 +54,7 @@ vi.mock('../cmsClient.js', () => ({
   listLocaleGrants: vi.fn(async () => []), putLocaleGrant: vi.fn(), setLocalePublish: vi.fn(), getTranslationStatus: vi.fn(async () => ({ locales: [], sections: {}, counts: {} })), confirmTranslationSource: vi.fn(),
 }));
 // ADR 0836 — the editor reads the caller's org access (admin tier): an admin here.
-vi.mock('../../../client/accessClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listMembers: vi.fn(async () => []), getEffectiveAccess: vi.fn(async () => ({ roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'host:members:manage'], basis: 'member' })) }));
+vi.mock('../../../client/accessClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listMembers: vi.fn(async () => []), getEffectiveAccess: vi.fn(async () => ({ roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'workspace:admin', 'host:members:manage'], basis: 'member' as const })) }));
 vi.mock('../../media/mediaClient.js', () => ({ listAssets: vi.fn(async () => []), uploadAsset: vi.fn(), absoluteServeUrl: (u: string) => u }));
 vi.mock('../../sharing/sharingClient.js', () => ({ createLink: vi.fn(), listLinks: vi.fn(async () => []), revokeLink: vi.fn(), sharedPageUrl: (t: string) => `/shared/${t}` }));
 // The Page tab reads and writes the page's search and social record.
@@ -62,7 +64,9 @@ vi.mock('../../site/siteConfigClient.js', () => ({ getSiteConfig: vi.fn(async ()
 import { CmsPage } from '../CmsPage.js';
 import { toast } from '../../../ui/toast.js';
 
-afterEach(() => { cleanup(); ui.savePage.mockClear(); ui.transition.mockClear(); vi.mocked(toast.error).mockClear(); });
+// The page is one shared object: each case starts from the draft the workflow cases expect.
+beforeEach(() => { localStorage.clear(); ui.page.status = 'draft'; ui.page.title = 'Old title'; ui.page.version = 1; ui.confirm.mockResolvedValue(true); });
+afterEach(() => { cleanup(); ui.savePage.mockClear(); ui.transition.mockClear(); ui.confirm.mockClear(); vi.mocked(toast.error).mockClear(); });
 
 async function editTitleThenPublish(): Promise<void> {
   render(
@@ -123,4 +127,192 @@ describe('a workflow action saves unsaved edits first', () => {
       ui.page.sections = [];
     }
   });
+});
+
+/**
+ * Campaign Studio PAG-01 — the editor keeps unsaved changes in this browser.
+ *
+ * Drives the real editor (the cmsWorkflowSavesFirst harness). Red when: changes to
+ * a live page are not kept, or are kept after a save or a confirmed discard; the
+ * kept copy is applied or saved unasked; the offer shows for a copy that says what
+ * the page already says, is too old or malformed; an older base version is not
+ * named; new edits overwrite an unanswered offer; one page's copy is offered on
+ * another page or another org.
+ */
+const KEY = 'cms-unsaved:o1:p1';
+const stored = (): (UnsavedCopy & Record<string, unknown>) | null => { const raw = localStorage.getItem(KEY); return raw === null ? null : JSON.parse(raw) as UnsavedCopy & Record<string, unknown>; };
+const content = (title: string): UnsavedCopy['content'] => ({ title, slug: 'p', sections: [] });
+const seed = (over: Partial<UnsavedCopy> = {}): void => localStorage.setItem(KEY, JSON.stringify({ baseVersion: 4, at: Date.now() - 60_000, content: content('Kept title'), seo: null, ...over }));
+const offer = (): HTMLElement | null => screen.queryByTestId('unsaved-copy');
+
+async function openEditor(): Promise<HTMLInputElement> {
+  render(
+    <MemoryRouter initialEntries={['/cms/p/o1/p1']}>
+      <Routes><Route path="/cms/p/:routeOrgId/:routePageId" element={<CmsPage />} /><Route path="/cms" element={<p>The page list</p>} /></Routes>
+    </MemoryRouter>,
+  );
+  fireEvent.click(await screen.findByRole('tab', { name: 'Page' }, { timeout: 3000 }));
+  return screen.findByDisplayValue<HTMLInputElement>(ui.page.title, {}, { timeout: 3000 });
+}
+/** Past the copy's write delay (1 s), on real timers. */
+const settle = async (): Promise<void> => { await act(async () => { await new Promise((r) => setTimeout(r, 1200)); }); };
+
+describe('PAG-01 — the editor keeps unsaved changes to a live page in the browser', () => {
+beforeEach(() => { ui.page.status = 'published'; ui.page.title = 'Live title'; ui.page.version = 4; });
+
+describe('the kept copy itself', () => {
+  const NOW = 1_800_000_000_000;
+  const copy = { baseVersion: 3, content: content('T'), seo: null };
+  it('round-trips per org and page, and is removed on request', () => {
+    expect(keepUnsavedCopy('o1', 'p1', copy, NOW)).toBe(true);
+    expect(readUnsavedCopy('o1', 'p1', NOW)).toEqual({ ...copy, at: NOW });
+    expect(readUnsavedCopy('o1', 'p2', NOW)).toBeNull();
+    expect(readUnsavedCopy('o2', 'p1', NOW)).toBeNull();
+    dropUnsavedCopy('o1', 'p2');
+    expect(readUnsavedCopy('o1', 'p1', NOW)).not.toBeNull();
+    dropUnsavedCopy('o1', 'p1');
+    expect(localStorage.length).toBe(0);
+    expect(keepUnsavedCopy('', 'p1', copy, NOW)).toBe(false);
+    expect(keepUnsavedCopy('o1', '', copy, NOW)).toBe(false);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('is good for seven days to the millisecond, then removed', () => {
+    keepUnsavedCopy('o1', 'p1', copy, NOW);
+    expect(UNSAVED_COPY_MAX_AGE_MS).toBe(604_800_000);
+    expect(readUnsavedCopy('o1', 'p1', NOW + UNSAVED_COPY_MAX_AGE_MS)).not.toBeNull();
+    expect(readUnsavedCopy('o1', 'p1', NOW + UNSAVED_COPY_MAX_AGE_MS + 1)).toBeNull();
+    expect(localStorage.getItem(KEY)).toBeNull();
+  });
+
+  it('a copy too large to keep is refused and takes any older copy with it', () => {
+    keepUnsavedCopy('o1', 'p1', copy, NOW);
+    expect(UNSAVED_COPY_MAX_CHARS).toBe(400_000);
+    expect(keepUnsavedCopy('o1', 'p1', { ...copy, content: content('x'.repeat(UNSAVED_COPY_MAX_CHARS)) }, NOW)).toBe(false);
+    expect(localStorage.getItem(KEY)).toBeNull();
+  });
+
+  it.each([
+    ['not JSON', '{'],
+    ['JSON null', 'null'],
+    ['no content', JSON.stringify({ baseVersion: 3, at: NOW, seo: null })],
+    ['a title that is not text', JSON.stringify({ baseVersion: 3, at: NOW, seo: null, content: { title: 5, slug: 'p', sections: [] } })],
+    ['no slug', JSON.stringify({ baseVersion: 3, at: NOW, seo: null, content: { title: 'T', sections: [] } })],
+    ['sections that are not a list', JSON.stringify({ baseVersion: 3, at: NOW, seo: null, content: { title: 'T', slug: 'p', sections: {} } })],
+    ['no version', JSON.stringify({ at: NOW, seo: null, content: content('T') })],
+    ['a fractional version', JSON.stringify({ baseVersion: 3.5, at: NOW, seo: null, content: content('T') })],
+    ['no time', JSON.stringify({ baseVersion: 3, seo: null, content: content('T') })],
+    ['a time in the future', JSON.stringify({ baseVersion: 3, at: NOW + 1, seo: null, content: content('T') })],
+    ['a search record that is not an object', JSON.stringify({ baseVersion: 3, at: NOW, seo: 'x', content: content('T') })],
+  ])('refuses and removes %s', (_name, raw) => {
+    localStorage.setItem(KEY, raw);
+    expect(readUnsavedCopy('o1', 'p1', NOW)).toBeNull();
+    expect(localStorage.getItem(KEY)).toBeNull();
+  });
+});
+
+describe('editing a live page', () => {
+  it('keeps the unsaved changes in the browser with the version they were made on, and saves nothing', async () => {
+    const title = await openEditor();
+    expect(stored()).toBeNull();
+    fireEvent.change(title, { target: { value: 'Edited title' } });
+    // Not on every keystroke: nothing is written a third of a second later.
+    await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
+    expect(stored()).toBeNull();
+    await settle();
+    expect(stored()).toMatchObject({ baseVersion: 4, content: { title: 'Edited title', slug: 'p', sections: [] }, seo: null });
+    expect(ui.savePage).not.toHaveBeenCalled();
+  });
+
+  it('Save removes the copy', async () => {
+    const title = await openEditor();
+    fireEvent.change(title, { target: { value: 'Edited title' } });
+    await settle();
+    expect(stored()).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /^Save/ }));
+    await waitFor(() => expect(ui.savePage).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    await waitFor(() => expect(stored()).toBeNull(), { timeout: 3000 });
+  });
+
+  it('typing the saved text back removes the copy', async () => {
+    const title = await openEditor();
+    fireEvent.change(title, { target: { value: 'Edited title' } });
+    await settle();
+    fireEvent.change(title, { target: { value: 'Live title' } });
+    await waitFor(() => expect(stored()).toBeNull());
+  });
+
+  it('leaving and confirming the discard removes the copy; declining keeps it', async () => {
+    const title = await openEditor();
+    fireEvent.change(title, { target: { value: 'Edited title' } });
+    await settle();
+    ui.confirm.mockResolvedValueOnce(false);
+    fireEvent.click(screen.getByRole('button', { name: /Back to pages/ }));
+    await waitFor(() => expect(ui.confirm).toHaveBeenCalledTimes(1));
+    expect(stored()).toMatchObject({ content: { title: 'Edited title' } });
+    fireEvent.click(screen.getByRole('button', { name: /Back to pages/ }));
+    await screen.findByText('The page list');
+    expect(stored()).toBeNull();
+  });
+});
+
+describe('reopening a page that has a kept copy', () => {
+  it('offers the changes without applying them, and Restore puts them in the editor unsaved', async () => {
+    seed();
+    const title = await openEditor();
+    const box = within(await screen.findByTestId('unsaved-copy'));
+    expect(box.getByText('This browser kept changes to this page that were never saved.')).toBeTruthy();
+    expect(box.queryByText(/has been saved since/)).toBeNull();
+    expect(title.value).toBe('Live title');
+    fireEvent.click(box.getByRole('button', { name: 'Restore the changes' }));
+    await waitFor(() => expect(title.value).toBe('Kept title'));
+    expect(offer()).toBeNull();
+    expect(ui.savePage).not.toHaveBeenCalled();
+    // Restored work is unsaved work: it is kept again, on the page's current version.
+    await settle();
+    expect(stored()).toMatchObject({ baseVersion: 4, content: { title: 'Kept title' } });
+  });
+
+  it('Discard removes the copy and leaves the page as it was', async () => {
+    seed();
+    const title = await openEditor();
+    fireEvent.click(within(await screen.findByTestId('unsaved-copy')).getByRole('button', { name: 'Discard them' }));
+    expect(offer()).toBeNull();
+    expect(stored()).toBeNull();
+    expect(title.value).toBe('Live title');
+  });
+
+  it('says when the page has been saved since the changes were made', async () => {
+    seed({ baseVersion: 2 });
+    await openEditor();
+    expect(within(await screen.findByTestId('unsaved-copy')).getByText('The page has been saved since (it is now version 4; these changes were made on version 2). Restoring puts the older changes on top of the newer page.')).toBeTruthy();
+  });
+
+  it('new edits do not overwrite an unanswered offer', async () => {
+    seed();
+    const title = await openEditor();
+    await screen.findByTestId('unsaved-copy');
+    fireEvent.change(title, { target: { value: 'Typed over it' } });
+    await settle();
+    expect(stored()).toMatchObject({ content: { title: 'Kept title' } });
+    expect(offer()).not.toBeNull();
+  });
+
+  it('makes no offer for a copy that says what the page already says, and removes it', async () => {
+    seed({ content: content('Live title') });
+    await openEditor();
+    await waitFor(() => expect(stored()).toBeNull());
+    expect(offer()).toBeNull();
+  });
+
+  it('makes no offer for a copy that is too old, or that belongs to another page', async () => {
+    seed({ at: Date.now() - UNSAVED_COPY_MAX_AGE_MS - 60_000 });
+    localStorage.setItem('cms-unsaved:o1:p2', JSON.stringify({ baseVersion: 1, at: Date.now(), content: content('Other page'), seo: null }));
+    localStorage.setItem('cms-unsaved:o2:p1', JSON.stringify({ baseVersion: 1, at: Date.now(), content: content('Other org'), seo: null }));
+    await openEditor();
+    await waitFor(() => expect(stored()).toBeNull());
+    expect(offer()).toBeNull();
+    expect(localStorage.getItem('cms-unsaved:o1:p2')).not.toBeNull();
+  });
+});
 });

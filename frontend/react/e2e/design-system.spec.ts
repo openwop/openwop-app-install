@@ -88,10 +88,10 @@ async function setTheme(page: Page, theme: 'light' | 'dark'): Promise<void> {
 
 test.use({ viewport: { width: 1280, height: 900 } });
 
-test.describe('design-system gallery — visual contract', () => {
+test.describe('design-system gallery — visual contract', { tag: '@visual' }, () => {
   // Same renderer rule as the route snapshots (ADR 0863 D9 P5): darwin's local
   // browser or the pinned Playwright image's, never whatever this box renders.
-  test.beforeAll(({ browser }) => assertVisualRenderer(browser, 'design-system gallery'));
+  test.beforeAll(({ browser }) => assertVisualRenderer(browser, 'design-system gallery', 'design-system.spec.ts'));
   test.describe.configure({ timeout: 120_000 });
   test.beforeEach(async ({ page }) => {
     await page.emulateMedia({ reducedMotion: 'reduce' });

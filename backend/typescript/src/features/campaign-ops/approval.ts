@@ -34,7 +34,7 @@
  */
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
-import { hasDistinctScopeHolder, resolveEffectiveAccess } from '../../host/accessControlService.js';
+import { getCustomRole, hasDistinctScopeHolder, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import { selfApprovalBlockedCore } from '../../host/approvalSelfCheck.js';
 import { registerApprovalVoteHooks, type ApprovalDecisionCtx, type VoteLane } from '../../host/approvalDecision.js';
 import { clearDecisions, eraseReviewDecisionsForSubject, listGateDecisions, type ReviewDecision } from '../../host/reviewDecisionLedger.js';
@@ -96,10 +96,11 @@ export const AGENCY_APPROVER_ROLES: readonly string[] = ['owner', 'admin', 'edit
  * rows (P0/P1: one decision resolves), so they map to no spec; a
  * client-approver-only spec is one the compiler refuses on purpose.
  */
-export function changeSetApproverSpec(mode: ApprovalPolicyMode): ApproverSpec | null {
+export function changeSetApproverSpec(mode: ApprovalPolicyMode, namedRoles: readonly string[] = []): ApproverSpec | null {
   if (mode !== 'client_and_agency') return null;
   return {
-    roleRefs: [...AGENCY_APPROVER_ROLES],
+    // GOV-01 — the built-in roles always; a custom role only when named on the client.
+    roleRefs: [...new Set([...AGENCY_APPROVER_ROLES, ...namedRoles])],
     clientApprover: true,
     requiredApprovals: 2,
     rejectionPolicy: 'any',
@@ -110,10 +111,85 @@ export function changeSetApproverSpec(mode: ApprovalPolicyMode): ApproverSpec | 
   };
 }
 
-/** The row policy a review opens with, or none (a single-decision row). */
-export function changeSetRowPolicy(mode: ApprovalPolicyMode): ApprovalPolicy | undefined {
-  const spec = changeSetApproverSpec(mode);
-  return spec ? compileApproverSpec(spec, { actionClass: 'campaign.change-set.apply', lane: 'approval' }).approvalPolicy : undefined;
+/** Campaign Studio GOV-05 — a review's due date must leave at least this long... */
+export const REVIEW_DUE_MIN_MS = 60 * 60 * 1000;
+/** ...and fall before the review expires (`CHANGE_SET_REVIEW_EXPIRY_MS`, 14 days). */
+export const REVIEW_DUE_MAX_MS = 13 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** Who an overdue review escalates to, on the client's org. */
+export const REVIEW_DUE_ESCALATE_ROLES: readonly string[] = ['owner', 'admin'];
+
+/**
+ * Campaign Studio GOV-05 — the reminder and escalation a due date buys.
+ *
+ * The approver is reminded a day before the due time (halfway, when less than
+ * two days are left), and at the due time the review escalates through the
+ * existing ladder (`host/approvalSla.ts`: the row's escalation roles, else the
+ * approvers' delegates, else the operator notice). A due date never rejects or
+ * approves anything; only the 14-day expiry does, and it is unchanged.
+ *
+ * Throws a typed 400 for a date that is not a date, is under an hour away, or is
+ * past the 13th day.
+ */
+export function reviewDueLadder(dueAt: unknown, nowMs: number): { dueAt: string; remindAfterMs: number; escalateAfterMs: number } {
+  const refuse = (reason: string, message: string): never => { throw new OpenwopError('validation_error', message, 400, { field: 'dueAt', reason }); };
+  const at = typeof dueAt === 'string' && dueAt.length <= 40 ? Date.parse(dueAt) : NaN;
+  if (!Number.isFinite(at)) refuse('due_at_invalid', '`dueAt` must be a date and time (ISO 8601).');
+  const window = at - nowMs;
+  if (window < REVIEW_DUE_MIN_MS) refuse('due_at_too_soon', 'The review due time must be at least one hour from now.');
+  if (window > REVIEW_DUE_MAX_MS) refuse('due_at_too_late', 'The review due time must be within 13 days: a review expires after 14.');
+  return { dueAt: new Date(at).toISOString(), remindAfterMs: Math.floor(window - Math.min(DAY_MS, window / 2)), escalateAfterMs: Math.floor(window) };
+}
+
+/** The row policy a review opens with, or none (a single-decision row). With a
+ *  due date, every review gets a row policy carrying its ladder: on a
+ *  single-decision row that is `requiredApprovals: 1`, which decides exactly as
+ *  a row with no policy does (`evaluateQuorum` treats ≤ 1 as not a quorum). */
+export function changeSetRowPolicy(mode: ApprovalPolicyMode, namedRoles: readonly string[] = [], due?: { remindAfterMs: number; escalateAfterMs: number }): ApprovalPolicy | undefined {
+  const spec = changeSetApproverSpec(mode, namedRoles);
+  const base = spec ? compileApproverSpec(spec, { actionClass: 'campaign.change-set.apply', lane: 'approval' }).approvalPolicy : undefined;
+  if (!due) return base;
+  const ladder = { remindAfterMs: due.remindAfterMs, escalateAfterMs: due.escalateAfterMs };
+  // At the due time the client's owners and admins are told (the ladder's own
+  // fallbacks apply when the client has neither).
+  const escalateTo = base?.escalateTo ?? { roleRefs: [...REVIEW_DUE_ESCALATE_ROLES] };
+  return base ? { ...base, sla: { ...(base.sla ?? {}), ...ladder }, escalateTo } : { requiredApprovals: 1, sla: ladder, escalateTo };
+}
+
+/** GOV-01 — how many custom roles one client may name as agency approvers. */
+export const MAX_AGENCY_APPROVER_ROLES = 10;
+/** What a named role must carry: the right to answer approvals, and the right to
+ *  edit the client's work, because an approved change is written under the agency
+ *  voter (the P2b `cannot_write` rule). */
+export const AGENCY_APPROVER_ROLE_SCOPES: readonly string[] = ['approvals:respond', 'workspace:write'];
+
+export type NamedRoleProblem = 'not_found' | 'built_in' | 'missing_scope';
+/**
+ * GOV-01 — is `roleId` a custom role of this client org that may vote for the
+ * agency? `null` when it is; otherwise why not. A role of another org or tenant
+ * is `not_found`: its existence is not this caller's to learn.
+ */
+export async function namedRoleProblem(tenantId: string, orgId: string, roleId: string): Promise<NamedRoleProblem | null> {
+  if (AGENCY_APPROVER_ROLES.includes(roleId) || roleId === 'viewer') return 'built_in';
+  const role = await getCustomRole(roleId);
+  if (!role || role.tenantId !== tenantId || role.orgId !== orgId) return 'not_found';
+  const scopes = role.scopes as readonly string[];
+  return AGENCY_APPROVER_ROLE_SCOPES.every((s) => scopes.includes(s)) ? null : 'missing_scope';
+}
+
+/**
+ * The named roles that still qualify, read as a review opens. A role deleted or
+ * narrowed since it was named is left out (fail closed) and audited, so the
+ * frozen row never names a role that should not vote.
+ */
+export async function usableNamedRoles(tenantId: string, orgId: string, named: readonly string[] | undefined): Promise<string[]> {
+  const out: string[] = [];
+  for (const roleId of named ?? []) {
+    const problem = await namedRoleProblem(tenantId, orgId, roleId);
+    if (problem === null) out.push(roleId);
+    else auditOps(tenantId, 'approval.named_role_skipped', { orgId, roleId, reason: problem });
+  }
+  return out;
 }
 
 /** Is this row a two-party review? Read from the frozen row, never the client. */
@@ -169,7 +245,10 @@ export async function assertRowMatchesPolicy(approval: PendingApproval, client: 
 }
 
 /** ADR 0924 ctx op — a proposed change set enters review and opens its row. */
-export async function requestChangeSetApproval(tenantId: string, orgId: string, changeSetId: string, by: string): Promise<{ changeSet: ChangeSet; approval: PendingApproval }> {
+export async function requestChangeSetApproval(tenantId: string, orgId: string, changeSetId: string, by: string, opts: { dueAt?: unknown } = {}): Promise<{ changeSet: ChangeSet; approval: PendingApproval }> {
+  // GOV-05 — judged first: a bad date must not move the change set into review.
+  const nowMs = Date.now();
+  const asked = opts.dueAt === undefined || opts.dueAt === null || opts.dueAt === '' ? null : reviewDueLadder(opts.dueAt, nowMs);
   const client = await getClient(tenantId, orgId);
   if (!client || client.status !== 'active') throw new OpenwopError('validation_error', 'This client is not active.', 409, { reason: 'client_inactive' });
   const cs = await getChangeSet(tenantId, orgId, changeSetId);
@@ -180,8 +259,11 @@ export async function requestChangeSetApproval(tenantId: string, orgId: string, 
     throw new OpenwopError('conflict', 'The request was edited after this change was prepared.', 409, { reason: 'request_changed' });
   }
   const approvalId = changeSetApprovalIdOf(tenantId, changeSetId);
+  // The due date is fixed as review opens. A repeat of this call on a change
+  // already in review (a double click, a retry) keeps the first one's date.
+  let dueAt: string | undefined = cs.status === 'proposed' ? asked?.dueAt : cs.reviewDueAt;
   if (cs.status === 'proposed') {
-    if (!(await transitionChangeSet(tenantId, orgId, changeSetId, ['proposed'], 'in_review'))) {
+    if (!(await transitionChangeSet(tenantId, orgId, changeSetId, ['proposed'], 'in_review', dueAt ? { reviewDueAt: dueAt } : {}))) {
       throw new OpenwopError('conflict', 'The change set changed; reload it.', 409, { reason: 'change_set_changed' });
     }
   } else if (cs.status !== 'in_review') {
@@ -189,7 +271,11 @@ export async function requestChangeSetApproval(tenantId: string, orgId: string, 
   }
   const labels = cs.entries.map((e) => e.label).join(', ');
   // ADR 0924 P2b — the client's policy, frozen into the row as review opens.
-  const policy = changeSetRowPolicy(client.approvalPolicy);
+  // A stored due date that has since come too close (a retry long after the
+  // first call) opens the row without a ladder rather than refusing the review.
+  let due: { remindAfterMs: number; escalateAfterMs: number } | undefined;
+  if (dueAt) { try { due = reviewDueLadder(dueAt, nowMs); } catch { due = undefined; dueAt = undefined; } }
+  const policy = changeSetRowPolicy(client.approvalPolicy, await usableNamedRoles(tenantId, orgId, client.agencyApproverRoles), due);
   const { approval, created } = await createChangeSetApprovalOnce({
     tenantId, orgId, approvalId,
     changeSetId, changeSetHash: cs.hash,
@@ -200,7 +286,7 @@ export async function requestChangeSetApproval(tenantId: string, orgId: string, 
     ...(policy ? { policy } : {}),
   });
   if (created && policy) await trackApprovalSla(approval);
-  auditOps(tenantId, 'approval.requested', { orgId, changeSetId, changeSetHash: cs.hash, approvalId, by, ...(policy ? { mode: client.approvalPolicy } : {}) });
+  auditOps(tenantId, 'approval.requested', { orgId, changeSetId, changeSetHash: cs.hash, approvalId, by, ...(policy ? { mode: client.approvalPolicy } : {}), ...(created && dueAt ? { dueAt } : {}) });
   return { changeSet: (await getChangeSet(tenantId, orgId, changeSetId)) ?? cs, approval };
 }
 

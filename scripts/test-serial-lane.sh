@@ -88,6 +88,7 @@ tg_end() { echo "TG_END \$1"; }
 tg_recheck_reds() { :; }
 tg_red_packet() { :; }
 OPENWOP_PAYLOAD_AUDIT_DIR=/audit
+PROOFLINE_AB_DIR="${AB_DIR:-}"
 $BLOCK
 $CALL
 echo "GATE CONTINUES"
@@ -122,6 +123,14 @@ node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
 run parred shadow 1 0
 [ "$RC" != 0 ] && ! grep -q '^GATE CONTINUES' "$T/parred.out" && ok "a red PARALLEL lane still fails the gate" || bad "parallel red: rc=$RC"
 grep -q -- '--maxWorkers=1' "$T/parred.serial" && ok "the serial lane still runs after a red parallel lane (one red packet for both)" || bad "serial skipped after parallel red"
+
+# 2b. ADR 1237 P2 — a FULL lane leaves the warm A/B the parallel run's OWN
+# exclude list (a copy taken before it is deleted), so the warm pass excludes
+# the identical set by construction, quarantine entries included.
+mkdir -p "$T/ab"; AB_DIR="$T/ab" run abcopy shadow 0 0
+[ -s "$T/ab/exclude.txt" ] && cmp -s "$T/ab/exclude.txt" "$T/abcopy.excl" && ok "full lane: the A/B gets the parallel run's exact exclude list" || bad "A/B exclude copy: $(cat "$T/ab/exclude.txt" 2>&1) vs $(cat "$T/abcopy.excl" 2>&1)"
+run noab shadow 0 0
+[ ! -e "$T/ab-noab" ] && ok "no A/B dir: nothing is copied (partial lanes, OPENWOP_PROOFLINE_AB unset dir)" || bad "copy without an A/B dir"
 
 # 3. enforce: the selection is split
 run enf enforce 0 0 test/ordinary.test.ts "${ENTRIES[0]}"

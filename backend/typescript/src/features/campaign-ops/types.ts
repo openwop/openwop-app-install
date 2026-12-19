@@ -29,6 +29,10 @@ export interface ClientAccount {
    *  through the portal) or `client_and_agency` (P2b: one approve from each party,
    *  in either order, on a verified link; compiled by `changeSetApproverSpec`). */
   approvalPolicy: ApprovalPolicyMode;
+  /** GOV-01 (user decision 2026-12-18) — custom roles of THIS client org that an
+   *  admin has named to cast the agency's vote on a two-party review, beside the
+   *  built-in owner, admin and editor. Role ids. Absent ⇒ the built-in roles only. */
+  agencyApproverRoles?: string[];
   /** ADR 0927 D2 — demo rows. */
   synthetic?: true;
   /** The house-client ADR — the firm's own business, a real non-root org created
@@ -268,6 +272,10 @@ export interface ChangeSet {
   /** ADR 0924 Q2 (P2b) — set when the CLIENT rejected: they asked for changes,
    *  with a comment (the portal requires one). */
   rejectedAs?: 'changes_requested';
+  /** Campaign Studio GOV-05 — when the person who sent this for review asked
+   *  for it back. Set once, as review opens; it drives that review's reminder
+   *  and escalation (`approval.ts` `reviewDueLadder`). */
+  reviewDueAt?: string;
   model?: { provider?: string; model?: string };
   idempotencyKey: string;
   createdBy: string;

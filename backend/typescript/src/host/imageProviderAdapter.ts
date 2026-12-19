@@ -48,7 +48,7 @@ async function resolveImageKey(provider: string | undefined, tenantId: string | 
     const resolved = await resolveConnectionCredential({ egress: { fixedEndpoint: 'the image provider fixed API host' }, tenantId: tenantId!, provider: connProvider }).catch(() => null);
     // Broker Connection wins — carry its provenance so a successful call can be
     // stamped (ADR 0253). The env key (below) has no Connection to stamp.
-    if (resolved?.secret) return { secret: resolved.secret, provenance: resolved.provenance };
+    if (resolved && 'secret' in resolved && resolved.secret) return { secret: resolved.secret, provenance: resolved.provenance };
   }
   return { secret: imageApiKey(provider) };
 }

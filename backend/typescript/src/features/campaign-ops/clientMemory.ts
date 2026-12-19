@@ -20,7 +20,7 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { orgSubject } from '../../host/subject.js';
-import { addSubjectNote, clearSubjectNotes, listSubjectNotes, removeSubjectNote, subjectMemoryScope, type SubjectNote } from '../../host/subjectMemory.js';
+import { addSubjectNote, clearSubjectNotes, listSubjectNotes, removeSubjectNote, subjectMemoryScope, updateSubjectNote, type SubjectNote, type UpdateNoteOutcome } from '../../host/subjectMemory.js';
 import { clearMemoryScope, listMemoryEntries } from '../../host/inMemorySurfaces.js';
 import { MEMORY_UNTRUSTED_TAG } from '../../host/agentDispatch.js';
 import { NOTE_TAG } from '../../host/subjectMemory.js';
@@ -77,6 +77,11 @@ export async function listClientNotes(tenantId: string, orgId: string): Promise<
 
 export async function addClientNote(tenantId: string, orgId: string, content: unknown, authoredBy: string): Promise<{ id: string }> {
   return addSubjectNote(tenantId, orgSubject(orgId), content, { source: 'user', contentTrust: 'trusted', authoredBy });
+}
+
+/** AGT-15 — edit a client note in place. `null` = this client has no such note. */
+export async function updateClientNote(tenantId: string, orgId: string, noteId: string, content: unknown, editedBy: string, expectedContent?: string): Promise<UpdateNoteOutcome | null> {
+  return updateSubjectNote(tenantId, orgSubject(orgId), noteId, content, { editedBy, ...(expectedContent !== undefined ? { expectedContent } : {}) });
 }
 
 export async function removeClientNote(tenantId: string, orgId: string, noteId: string): Promise<{ removed: boolean; recallCleared: boolean }> {

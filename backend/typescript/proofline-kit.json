@@ -1,0 +1,5 @@
+{
+  "$comment": "ADR 1237 — upstream inputs to the Proofline conformance kit (src/proofline/kit). schemalessCeiling only goes DOWN: lower it in the same PR that gives a store its row schema, in step with SCHEMALESS_CEILING in test/steward/adr1182-data-catalog-ratchet.test.ts (test/steward/proofline-kit-config-parity.test.ts holds them equal). An adopter tree runs the kit with --adopter, which ignores this file.",
+  "schemalessCeiling": 607,
+  "schemaRequired": ["workflow:ownership", "workflow:revision"]
+}

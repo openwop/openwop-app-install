@@ -12,12 +12,11 @@ import { notReReadLine, workflowRunRefOf } from './runDigests.js';
 import { createLogger } from '../../observability/logger.js';
 import { dispatchChat, type ChatMessage, type ProviderId } from '../../providers/dispatch.js';
 import { withLlmSpan, annotateActiveLlmSpan, PROVIDER_DISPATCH_SPAN } from '../../observability/llmSpans.js';
-import { resolveConversationModelTarget, unchosenModelTarget, type ConversationModelTierInput, type ConversationModelTargetInput } from '../../features/model-router/applyRoute.js';
-import type { RoutingTarget } from '../../features/model-router/routeTurn.js';
+import { resolveConversationModelTarget, unchosenModelTarget, type ConversationModelTierInput, type ConversationModelTargetInput, type RoutingTarget } from '../conversationModelTarget.js';
 // One rate-limit vocabulary across both dispatch seams (grade-pass RESIL-1/2);
 // import direction is safe — conversationToolLoop never imports this module.
 import { isProviderRateLimited, isTransientProviderFailure, providerFailureFields, rateLimitBackoffMs } from '../conversationToolLoop.js';
-import { recordUsage } from '../../features/usage-analytics/usageRollupService.js';
+import { recordUsage } from '../usageRollup.js';
 import { dispatchManagedChat, isManagedCredentialRef, managedProviderIdFromRef } from '../../providers/managedProvider.js';
 import { OpenwopError, type RunRecord } from '../../types.js';
 import { resolveUserNamedSecret } from '../../byok/userNamedSecret.js';

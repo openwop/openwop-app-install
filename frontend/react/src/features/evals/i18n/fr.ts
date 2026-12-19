@@ -322,4 +322,9 @@ export const messages = {
   aeReason_in_flight: 'Cette exécution est déjà en cours de lancement. Patientez, puis consultez l’historique.',
   aeLane_chat: 'Depuis le chat',
   aeLane_run: 'Depuis une exécution',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  leaderboardTileMeta_one: '{{score}} de confiance · {{count}} évaluateur',
+  leaderboardTileMeta_other: '{{score}} de confiance · {{count}} évaluateurs',
+  leaderboardEmpty: 'Aucun retour sur les modèles pour l’instant.',
 } as const;

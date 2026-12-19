@@ -39,6 +39,7 @@ const client = vi.hoisted(() => ({
   setFormStatus: vi.fn<FC['setFormStatus']>(), listIntakeLists: vi.fn<FC['listIntakeLists']>(),
   listSubmissionsPage: vi.fn<FC['listSubmissionsPage']>(), listSubmissions: vi.fn<FC['listSubmissions']>(),
   deleteSubmission: vi.fn<FC['deleteSubmission']>(), releaseSubmission: vi.fn<FC['releaseSubmission']>(),
+  retrySubmissionContact: vi.fn<FC['retrySubmissionContact']>(),
   listFormTemplates: vi.fn<FC['listFormTemplates']>(), createFormFromTemplate: vi.fn<FC['createFormFromTemplate']>(),
 }));
 vi.mock('../formsClient.js', async (orig) => ({ ...(await orig<FC>()), ...client }));

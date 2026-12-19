@@ -17,17 +17,22 @@
  * Keep-alive: the DECK renders this mounted at all times and hides inactive tabs with
  * `display:none` on the wrapper (NOT React <Activity>, which tears down effects and
  * would close the live SSE subscription). A `display:none` subtree is removed from the
- * tab order AND the a11y tree by the browser, so a hidden tab can't steal focus and
- * isn't announced — the deck owns that hiding, so this component needs no `active` flag.
+ * tab order AND the a11y tree by the browser. The deck also passes its actual
+ * active-panel state so hidden recovery cards cannot publish to the global live region.
  */
 
 import { collectSources, type ConversationSources } from '../workbench/sources.js';
 import { attachmentCaps } from '../lib/attachmentCaps.js';
 import { Button } from '../../ui/Button.js';
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { StateCard } from '../../ui/StateCard.js';
+import { reloadIntoSession } from '../../auth/reloadIntoSession.js';
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useChatSession, type ContentPart } from '../hooks/useChatSession.js';
-import { useAgentMentions } from '../lib/agentMentions.js';
+import { CHAT_EXPORT_FEATURE, useChatFeatureUsable } from '../chatFeatureGates.js';
+import { useChatSession, type ContentPart, type DraftHistoryLoadOutcome, type OwnedDraftSession } from '../hooks/useChatSession.js';
+import { useAgentMentions, type AgentMentionEntry } from '../lib/agentMentions.js';
+import type { DraftAgentCommit, UseActiveAgentsResult } from '../activeAgents/useActiveAgents.js';
+import { readDraftAgentIntent, sameDraftAgentIntent, type DraftAgentIntent } from './tabDeckModel.js';
 import { useComposerModifiers } from '../hooks/useComposerModifiers.js';
 import { useConversationActions } from '../hooks/useConversationActions.js';
 import { ConversationView } from '../ConversationView.js';
@@ -60,15 +65,13 @@ import { messageText, type ChatMessage } from '../types.js';
 import { useRecordDecision } from '../decisions/useRecordDecision.js';
 import { useClarificationAnswer } from '../hooks/useClarificationAnswer.js';
 import { chatDraftKey } from '../composerSeed.js';
+import { useChatHeaderMenuActions } from '../ChatHeaderFeatureActions.js';
 
 // ADR 0117 Phase 3 — the read-only side-by-side compare view; lazy (zero entry-budget),
 // mirrors ChatSidebar.
 const CompareView = lazy(() => import('../CompareView.js').then((m) => ({ default: m.CompareView })));
 // ADR 0992 D9 — the ChatGPT-archive picker, lazy (only an archive import opens it).
 const ImportArchivePicker = lazy(() => import('../ImportArchivePicker.js').then((m) => ({ default: m.ImportArchivePicker })));
-// ADR 0896 IL2UX-2 — the mission contract (deck parity with ChatHeader's Mission
-// button): without it a draft the assistant writes here has nowhere to be approved.
-const IntentLedgerModal = lazy(() => import('../../intentLedger/IntentLedgerModal.js'));
 // ADR 0154 — channel-only chrome, lazy (deck parity with ChatSidebar): keeps
 // channelsClient's SSE code out of the eager chat entry chunk.
 const ChannelPresenceBar = lazy(() => import('../conversations/ChannelPresenceBar.js').then((m) => ({ default: m.ChannelPresenceBar })));
@@ -84,9 +87,25 @@ const MembersPane = lazy(() => import('../conversations/MembersPane.js').then((m
 
 registerDefaultCommands();
 
+export interface DraftAgentScope {
+  readonly workspaceId: string;
+  readonly generation: number;
+  readonly ready: boolean;
+  readonly intent?: DraftAgentIntent;
+  registerOwner(sessionId: string, owner: object, clientOrgId: string | null): () => void;
+  isCurrent(sessionId: string, owner: object, clientOrgId: string | null): boolean;
+  onIntent(sessionId: string, owner: object, clientOrgId: string | null, intent: DraftAgentIntent | undefined): void;
+}
+export interface TabSessionRekeyContext {
+  readonly reason: 'reset' | 'not_found';
+  readonly owner?: object;
+  readonly intent?: DraftAgentIntent;
+}
 export interface TabSessionProps {
   /** The conversation id this tab is bound to (P1 backend-keyed mode). */
   sessionId: string;
+  /** The deck's actual visible panel; standalone callers are active by default. */
+  isActive?: boolean;
   config: BYOKActiveConfig;
   /** ADR 0711 OQ1 — false when `config` is the effective managed default, not a choice.
    *  This render site is why `stored` is a REQUIRED prop on the card: it was missed. */
@@ -106,7 +125,9 @@ export interface TabSessionProps {
   boardId?: string;
   /** Fired when the hook's session id changes (e.g. `/clear` mints a new chat) so
    *  the deck can re-key the working set. */
-  onSessionIdChange: (oldId: string, newId: string) => void;
+  onSessionIdChange: (oldId: string, newId: string, context?: TabSessionRekeyContext) => void;
+  /** Workspace-bound local unsent intent. Absent leaves legacy callers unchanged. */
+  draftAgentScope?: DraftAgentScope;
   /** Fired on each isSending transition so the deck can protect streaming tabs from
    *  eviction. */
   onStreamingChange: (sessionId: string, isSending: boolean) => void;
@@ -151,15 +172,170 @@ export interface TabSessionProps {
 }
 
 function TabSessionImpl({
-  sessionId, config, byokStored, tenantId = 'anon', participants, conversationType, boardId, onSessionIdChange, onStreamingChange, onActivity, onAddParticipant, onRemoveParticipant, onAttachBoard, ownerSubject, client, scopeAgentId, defaultAgentId, onReconfigureBYOK, onWorkflowRuns, onSources, onOpenConversation, refreshConversations, onRequestClose, onOpenArtifact,
+  sessionId, config, byokStored, tenantId = 'anon', isActive = true, participants, conversationType, boardId, onSessionIdChange, onStreamingChange, onActivity, onAddParticipant, onRemoveParticipant, onAttachBoard, ownerSubject, client, scopeAgentId, defaultAgentId, draftAgentScope, onReconfigureBYOK, onWorkflowRuns, onSources, onOpenConversation, refreshConversations, onRequestClose, onOpenArtifact,
 }: TabSessionProps): JSX.Element {
   const { t } = useTranslation('chat');
-  const handleSessionIdChange = useCallback((newId: string) => onSessionIdChange(sessionId, newId), [onSessionIdChange, sessionId]);
+  const scopeIntent = draftAgentScope?.intent;
+  const scopeReady = draftAgentScope?.ready ?? false;
+  const scopeGeneration = draftAgentScope?.generation;
+  const scopeWorkspaceId = draftAgentScope?.workspaceId;
+  const registerDraftOwner = draftAgentScope?.registerOwner;
+  const checkDraftOwner = draftAgentScope?.isCurrent;
+  const reportIntent = draftAgentScope?.onIntent;
+  const hasDraftScope = draftAgentScope !== undefined;
+  const clientOrgId = client?.orgId ?? scopeIntent?.clientOrgId ?? null;
+  const owner = useMemo(() => ({ sessionId, clientOrgId, generation: scopeGeneration, ready: scopeReady }),
+    [sessionId, clientOrgId, scopeGeneration, scopeReady]);
+  const ownLease = useRef<{ owner: object; live: boolean } | null>(null);
+  const lastCommittedChoice = useRef<{ owner: object; sessionId: string; clientOrgId: string | null; intent: DraftAgentIntent } | null>(null);
+  const committedCatalog = useRef<readonly AgentMentionEntry[]>([]);
+  const submission = useRef<{ owner: object; key: object | null; live: boolean; ready: boolean; sending: boolean;
+    voiceKey: object; recovery: object | null; agents: UseActiveAgentsResult; entries: readonly AgentMentionEntry[] } | null>(null);
+  const [, publishSubmission] = useState(0);
+  useLayoutEffect(() => {
+    if (!registerDraftOwner) { ownLease.current = null; return; }
+    const lease = { owner, live: true };
+    ownLease.current = lease;
+    const release = registerDraftOwner(sessionId, owner, clientOrgId);
+    return () => { lease.live = false; release(); };
+  }, [owner, sessionId, clientOrgId, registerDraftOwner]);
+  const isOwnedCurrent = useCallback((): boolean =>
+    !!checkDraftOwner && ownLease.current?.owner === owner && ownLease.current.live
+      && checkDraftOwner(sessionId, owner, clientOrgId),
+  [owner, sessionId, clientOrgId, checkDraftOwner]);
+  useLayoutEffect(() => {
+    const previous = lastCommittedChoice.current;
+    if (previous && (previous.sessionId !== sessionId || previous.clientOrgId !== clientOrgId)) lastCommittedChoice.current = null;
+  }, [sessionId, clientOrgId]);
+  const heldIntent = lastCommittedChoice.current?.sessionId === sessionId
+    && lastCommittedChoice.current.clientOrgId === clientOrgId ? lastCommittedChoice.current.intent : undefined;
+  const [historyOutcome, setHistoryOutcome] = useState<DraftHistoryLoadOutcome | null>(null);
+  const latestHistory = useRef<{ owner: object; epoch: number } | null>(null);
+  const [admission, setAdmission] = useState<{ owner: object | null; key: object | null; admitted: boolean; retired: boolean }>({ owner: null, key: null, admitted: false, retired: false });
+  const [receipt, setReceipt] = useState<{ owner: object; key: object; intent: DraftAgentIntent } | null>(null);
+  const [localRetirement, setLocalRetirement] = useState<{ owner: object; key: object } | null>(null);
+  const { entries: agentEntries, isLoading: agentsLoading, error: agentsError } = useAgentMentions(hasDraftScope && !scopeReady);
+  const onHistoryLoadOutcome = useCallback((outcome: DraftHistoryLoadOutcome): void => {
+    if (outcome.owner !== owner || outcome.sessionId !== sessionId || !isOwnedCurrent()
+      || (latestHistory.current?.owner === owner && latestHistory.current.epoch > outcome.epoch)) return;
+    latestHistory.current = { owner, epoch: outcome.epoch };
+    if (submission.current?.owner === owner) submission.current.ready = false;
+    setHistoryOutcome((previous) => !isOwnedCurrent() || (previous?.owner === owner && previous.epoch > outcome.epoch) ? previous : outcome);
+  }, [owner, sessionId, isOwnedCurrent]);
+  const handleSessionIdChange = useCallback((newId: string, reason?: 'reset' | 'not_found') => {
+    if (!hasDraftScope) { onSessionIdChange(sessionId, newId, reason ? { reason } : undefined); return; }
+    if (!isOwnedCurrent()) return;
+    const carry = reason === 'not_found'
+      ? (lastCommittedChoice.current?.owner === owner ? lastCommittedChoice.current.intent : scopeIntent)
+      : undefined;
+    onSessionIdChange(sessionId, newId, { reason: reason ?? 'reset', owner, ...(carry ? { intent: carry } : {}) });
+  }, [owner, sessionId, hasDraftScope, isOwnedCurrent, onSessionIdChange, scopeIntent]);
+  const readyOutcome = historyOutcome?.status === 'ready' && historyOutcome.owner === owner && historyOutcome.sessionId === sessionId ? historyOutcome : null;
+  const retiredLocally = localRetirement !== null && localRetirement.owner === owner && localRetirement.key === readyOutcome;
+  const onCommittedSelection = useCallback((choice: DraftAgentCommit): void => {
+    if (!hasDraftScope || !isOwnedCurrent()
+      || choice.headerIds.some((id) => !committedCatalog.current.some((entry) => entry.agentId === id))) return;
+    const intent = readDraftAgentIntent({ v: 1, headerIds: choice.headerIds, selectedAgent: choice.selectedAgent, clientOrgId });
+    if (!intent) return;
+    lastCommittedChoice.current = { owner, sessionId, clientOrgId, intent };
+    if (choice.admitted && readyOutcome) {
+      setReceipt((previous) => !isOwnedCurrent() ? previous
+        : previous?.owner === owner && previous.key === readyOutcome && sameDraftAgentIntent(previous.intent, intent)
+          ? previous : { owner, key: readyOutcome, intent });
+      reportIntent?.(sessionId, owner, clientOrgId, intent);
+    }
+  }, [owner, sessionId, clientOrgId, hasDraftScope, isOwnedCurrent, readyOutcome, reportIntent]);
+  const networkRetired = !!readyOutcome && (readyOutcome.header.messageCount > 0 || !readyOutcome.rawHistoryEmpty
+    || !!readyOutcome.conversationRunId || readyOutcome.header.type !== 'agent' || !!readyOutcome.header.boardId
+    || !!readyOutcome.header.ownerSubject || !!readyOutcome.header.participants?.some((row) => row.subjectRef.startsWith('agent:') || row.role !== 'owner'));
+  const ownedOptions: OwnedDraftSession | undefined = hasDraftScope && scopeWorkspaceId ? {
+    owner, sessionId, workspaceId: scopeWorkspaceId, clientOrgId, isCurrent: isOwnedCurrent,
+    onHistoryLoadOutcome, onCommittedSelection, admissionKey: readyOutcome,
+    admitted: scopeReady && !agentsLoading && !agentsError && !networkRetired && !!readyOutcome
+      && admission.owner === owner && admission.key === readyOutcome && admission.admitted,
+    retired: retiredLocally || historyOutcome?.status === 'retired'
+      || (admission.owner === owner && admission.key === readyOutcome && admission.retired),
+  } : undefined;
   const {
     session, isSending, isHydrating, thinkingAgentId, error, send, cancel, reset, resolveInterrupt, runWorkflowMention,
     regenerate, setFeedback, hasOlderMessages, isLoadingEarlier, loadEarlierMessages, activeAgents, emitSystem, cancelWorkflowRun, loadSessionFromBackend, upsertTranscriptTurn, refreshNewestMessages,
-  } = useChatSession({ sessionId, onSessionIdChange: handleSessionIdChange });
-  const { entries: agentEntries, isLoading: agentsLoading, error: agentsError } = useAgentMentions();
+  } = useChatSession({ sessionId, onSessionIdChange: handleSessionIdChange, ...(ownedOptions ? { draftAgentSession: ownedOptions } : {}) });
+  const readback = !!readyOutcome && session.id === sessionId && session.messages === readyOutcome.messages && !isHydrating && error === null && isOwnedCurrent();
+  const canAdmit = scopeReady && readback && !networkRetired && readyOutcome?.header.messageCount === 0
+    && !agentsLoading && !agentsError && !isSending && session.messages.length === 0 && !session.conversationRunId
+    && (!conversationType || conversationType === 'agent') && !boardId && !ownerSubject;
+  useLayoutEffect(() => { committedCatalog.current = agentEntries; }, [agentEntries]);
+  useLayoutEffect(() => {
+    if (!hasDraftScope) return;
+    const next = { owner, key: readyOutcome, admitted: canAdmit, retired: readback && networkRetired };
+    setAdmission((previous) => previous.owner === next.owner && previous.key === next.key
+      && previous.admitted === next.admitted && previous.retired === next.retired ? previous : next);
+  }, [owner, readyOutcome, canAdmit, readback, networkRetired, hasDraftScope]);
+  const hasCommittedReceipt = receipt !== null && receipt.owner === owner && receipt.key === readyOutcome;
+  useLayoutEffect(() => {
+    // Only a current core-owned session that already committed an admitted
+    // selection may retire on its first LOCAL turn. A retained/foreign state or
+    // a merely queued restore supplies no such receipt.
+    if (!hasDraftScope || !readyOutcome || retiredLocally || !hasCommittedReceipt
+      || session.id !== sessionId || isHydrating || !isOwnedCurrent()
+      || (session.messages.length === 0 && !session.conversationRunId)) return;
+    setLocalRetirement({ owner, key: readyOutcome });
+    lastCommittedChoice.current = null;
+    reportIntent?.(sessionId, owner, clientOrgId, undefined);
+  }, [hasDraftScope, readyOutcome, retiredLocally, hasCommittedReceipt, session.id, sessionId,
+    session.messages.length, session.conversationRunId, isHydrating, isOwnedCurrent, owner, clientOrgId, reportIntent]);
+  useEffect(() => {
+    if (readback && networkRetired && isOwnedCurrent()) lastCommittedChoice.current = null;
+    if (scopeIntent && readback && (networkRetired || scopeIntent.clientOrgId !== clientOrgId) && isOwnedCurrent()) reportIntent?.(sessionId, owner, clientOrgId, undefined);
+  }, [owner, sessionId, clientOrgId, scopeIntent, readback, networkRetired, isOwnedCurrent, reportIntent]);
+  const currentIds = activeAgents.lineup.filter((row) => row.agentId !== DEFAULT_ASSISTANT_ID).map((row) => row.agentId);
+  const currentSelected = activeAgents.currentAgentId === DEFAULT_ASSISTANT_ID ? null : activeAgents.currentAgentId;
+  const choiceReadback = receipt !== null && hasCommittedReceipt && receipt.intent.selectedAgent === currentSelected
+    && receipt.intent.headerIds.length === currentIds.length && receipt.intent.headerIds.every((id, index) => id === currentIds[index]);
+  const submissionReady = !isHydrating && session.id === sessionId
+    && (!!ownedOptions?.retired || (canAdmit && choiceReadback));
+  const pendingIntent = heldIntent ?? scopeIntent;
+  const unavailableChoice = pendingIntent
+    ? pendingIntent.headerIds.some((id) => !agentEntries.some((entry) => entry.agentId === id))
+    : !!scopeAgentId && !agentEntries.some((entry) => entry.agentId === scopeAgentId);
+  const recoveryKind = hasDraftScope && scopeReady && readback && !networkRetired && !retiredLocally
+    && !agentsLoading
+    ? agentsError ? 'failed' : !activeAgents.hasDraftChoice && unavailableChoice ? 'unavailable' : null : null;
+  const draftRecovery = useMemo(() => recoveryKind ? { owner, key: readyOutcome, kind: recoveryKind } : null,
+    [owner, readyOutcome, recoveryKind]);
+  // Readmission or a changed committed voice is a new start lifetime, even A→B→A.
+  const voiceKey = useMemo(() => ({ owner, readyOutcome, receipt, submissionReady, currentSelected }), [owner, readyOutcome, receipt, submissionReady, currentSelected]);
+  useLayoutEffect(() => {
+    if (!hasDraftScope) { submission.current = null; return; }
+    const previous = submission.current;
+    const frame = { owner, key: readyOutcome, live: true, ready: submissionReady, sending: isSending,
+      voiceKey, recovery: draftRecovery, agents: activeAgents, entries: agentEntries };
+    submission.current = frame;
+    // A bounded follow-up exposes the commit-published gate to the real button.
+    if (!previous || previous.owner !== owner || previous.key !== readyOutcome || previous.ready !== submissionReady) publishSubmission((value) => value + 1);
+    return () => { frame.live = false; };
+  }, [hasDraftScope, owner, readyOutcome, submissionReady, isSending, activeAgents, agentEntries, voiceKey, draftRecovery]);
+  const isSubmissionAllowed = useCallback((text: string, hasAttachments: boolean): boolean => {
+    if (!hasDraftScope) return true;
+    const frame = submission.current;
+    return !!frame?.live && frame.owner === owner && !frame.sending && isOwnedCurrent()
+      && (frame.ready || (!hasAttachments && text.trim() === '/clear'));
+  }, [hasDraftScope, owner, isOwnedCurrent]);
+  const canStartVoice = useCallback((): boolean => {
+    if (!hasDraftScope) return true;
+    const frame = submission.current;
+    return !!frame?.live && frame.owner === owner && frame.voiceKey === voiceKey
+      && frame.ready && !frame.sending && isOwnedCurrent();
+  }, [hasDraftScope, owner, voiceKey, isOwnedCurrent]);
+  const recoverDraft = useCallback((): void => {
+    const frame = submission.current;
+    if (!draftRecovery || !frame?.live || frame.owner !== owner || frame.recovery !== draftRecovery || !isOwnedCurrent()) return;
+    if (draftRecovery.kind === 'failed') { reloadIntoSession(); return; }
+    frame.ready = false;
+    // An explicit manual choice uses the ordinary commit/receipt path. Never send.
+    frame.agents.switchTo(DEFAULT_ASSISTANT_ID);
+  }, [owner, draftRecovery, isOwnedCurrent]);
+
   // ADR 0154 FU-6 — live channel message delivery (deck parity with ChatSidebar).
   useChannelMessageStream(sessionId, conversationType === 'channel', refreshNewestMessages); // ADR 0327 P2 slice — incremental merge, not a full session reset per frame
   // ADR 0192 D2/D8 — resolved roster for a channel tab (strip, empty state,
@@ -178,10 +354,15 @@ function TabSessionImpl({
   } : baseChannelMessageActions), [baseChannelMessageActions, conversationType, channelRoster.viewerCanWrite, channelRoster.viewerCanManage]);
 
   // ?agent= deep-link (ADR 0140 G3): activate the agent in THIS tab's lineup once.
-  useScopeToAgent(activeAgents, agentEntries, scopeAgentId ?? null);
+  const freshExplicitAgent = hasDraftScope
+    ? (scopeReady && !scopeIntent && !heldIntent && !activeAgents.hasDraftChoice
+      && !networkRetired && !agentsLoading && !agentsError
+      && agentEntries.some((entry) => entry.agentId === scopeAgentId) ? scopeAgentId ?? null : null)
+    : scopeAgentId ?? null;
+  useScopeToAgent(activeAgents, agentEntries, freshExplicitAgent);
   useDefaultChatAgent({
     agentId: defaultAgentId ?? null, explicitScope: scopeAgentId, activateAgent: activeAgents.activateAgent,
-    agentEntries, session, isHydrating, conversationType,
+    agentEntries, session, isHydrating, conversationType, localDraftIntent: hasDraftScope,
   });
 
   // Per-tab convene (ADR 0140 G3): board summon (`@@<handle>`) works in ANY tab; a bare
@@ -240,6 +421,39 @@ function TabSessionImpl({
     }), lastAgent);
   }, [participants, sessionId, session.id, isHydrating, agentEntries, agentsLoading, agentsError, restoreLineup, isMultiParty, boardId, session.messages]);
 
+  // Local bookmarks are dormant until both the real empty read and its actual
+  // session commit are admitted. A queued restore is not a storage receipt.
+  const restoreDraftLineup = activeAgents.restoreDraftLineup;
+  useEffect(() => {
+    const intent = heldIntent ?? scopeIntent;
+    if (!intent || !canAdmit || !ownedOptions?.admitted || activeAgents.hasDraftChoice
+      || intent.clientOrgId !== clientOrgId || !isOwnedCurrent()
+      || intent.headerIds.some((id) => !agentEntries.some((entry) => entry.agentId === id))) return;
+    const rows = intent.headerIds.flatMap((id) => {
+      const entry = agentEntries.find((candidate) => candidate.agentId === id);
+      return entry ? [{ agentId: entry.agentId, persona: entry.displayName, slug: entry.slug,
+        modelClass: entry.modelClass, addedAt: new Date().toISOString() }] : [];
+    });
+    restoreDraftLineup?.(rows, intent.selectedAgent);
+  }, [heldIntent, scopeIntent, canAdmit, ownedOptions?.admitted, activeAgents.hasDraftChoice,
+    clientOrgId, isOwnedCurrent, agentEntries, restoreDraftLineup, sessionId]);
+  const removeActiveAgent = activeAgents.remove;
+  const switchActiveAgent = activeAgents.switchTo;
+  const switchAgent = useCallback((id: string): void => {
+    if (hasDraftScope && !isOwnedCurrent()) return;
+    if (submission.current?.owner === owner) submission.current.ready = false;
+    switchActiveAgent(id);
+  }, [hasDraftScope, isOwnedCurrent, owner, switchActiveAgent]);
+  const removeAgent = useCallback((id: string): void => {
+    if (hasDraftScope && !isOwnedCurrent()) return;
+    if (submission.current?.owner === owner) submission.current.ready = false;
+    removeActiveAgent(id);
+    if (!hasDraftScope || ownedOptions?.retired || session.messages.length > 0 || session.conversationRunId) {
+      onRemoveParticipant?.(sessionId, `agent:${id}`);
+    }
+  }, [hasDraftScope, isOwnedCurrent, owner, removeActiveAgent, ownedOptions?.retired,
+    session.messages.length, session.conversationRunId, onRemoveParticipant, sessionId]);
+
   // Surface streaming transitions to the deck (eviction protection). Fires only on
   // change (effect dep), and the deck's handler no-ops on an unchanged value.
   useEffect(() => { onStreamingChange(sessionId, isSending); }, [isSending, sessionId, onStreamingChange]);
@@ -284,13 +498,13 @@ function TabSessionImpl({
   const { onBranch, onBranchFrom, onImport, onExport, onShare, compareOpen, openCompare, closeCompare, archiveEntries, onPickArchiveConversation, closeArchive } = useConversationActions({
     sessionId, refreshList: refreshConversations, onOpenConversation,
   });
-  // Export/import/share are always-on, as in ChatSidebar: `sharing` graduated off its
-  // toggle (its feature.ts), and owner-only minting is enforced server-side. (ADR 0992
-  // removed the `exportAccess = { enabled: true }` constant that gated nothing.)
+  // Share is always-on, as in ChatSidebar: `sharing` graduated off its toggle (its
+  // feature.ts), and owner-only minting is enforced server-side. Export/Import show only
+  // while `chat-export` is on (core-shrink W2, ADR 1241: it left core for `chat-extras`).
+  const exportOn = useChatFeatureUsable(CHAT_EXPORT_FEATURE);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const hasTurns = session.messages.length > 0;
   const [showChannelDetails, setShowChannelDetails] = useState(false); // ADR 0154 FU-1 (deck parity)
-  const [missionOpen, setMissionOpen] = useState(false);
   // ADR 0140 follow-on — the right-docked members pane, per tab. Default closed
   // (progressive disclosure: the roster is contextual detail, not always-on).
   const [membersOpen, setMembersOpen] = useState(false);
@@ -306,18 +520,23 @@ function TabSessionImpl({
   // COMPOSER toolbar (next to web · tools · model), NOT a separate top header row — the deck
   // has no ChatHeader and that second row was dead chrome. Same ui/Menu primitive + i18n +
   // gates. Memoized so a streamed token (new session.messages identity) doesn't rebuild it.
+  // Core-shrink Wave 4 (ADR 1241) — the deck form of the chat header's feature actions
+  // (`chatHeaderActions` with a `menu`), each shown only while its feature is on. The
+  // intent ledger's Mission entry is one (features/intent-ledger).
+  const lastUserMessage = useMemo(() => { const m = [...session.messages].reverse().find((x) => x.role === 'user'); return m ? messageText(m) : ''; }, [session.messages]);
+  const featureMenu = useChatHeaderMenuActions({ sessionId, hasTurns, ...(lastUserMessage ? { lastUserMessage } : {}) });
   const actionMenuItems: MenuEntry[] = useMemo(() => [
     ...(conversationType === 'channel' ? [{ id: 'channel-settings', label: t('channelSettingsAria'), onSelect: () => setShowChannelDetails(true) }] : []),
     ...(hasTurns ? [{ id: 'branch', label: t('branch'), title: t('branchConversationTitle'), onSelect: () => { void onBranch(); } }] : []),
     ...(hasTurns ? [{ id: 'compare', label: t('compare'), title: t('compareTitle'), onSelect: openCompare }] : []),
-    ...(hasTurns ? [{ id: 'mission', label: t('mission', { defaultValue: 'Mission' }), title: t('missionTitle', { defaultValue: 'Mission contract' }), onSelect: () => setMissionOpen(true) }] : []),
-    ...(hasTurns ? [
+    ...featureMenu.items,
+    ...(hasTurns && exportOn ? [
       { id: 'export', label: t('export'), title: t('exportConversationTitle'), onSelect: () => { void onExport('md'); } },
       { id: 'export-json', label: t('exportAsJson'), onSelect: () => { void onExport('json'); } },
     ] : []),
-    { id: 'import', label: t('importConversation'), title: t('importConversationTitle'), onSelect: () => importInputRef.current?.click() },
+    ...(exportOn ? [{ id: 'import', label: t('importConversation'), title: t('importConversationTitle'), onSelect: () => importInputRef.current?.click() }] : []),
     ...(hasTurns ? [{ id: 'share', label: t('share', { defaultValue: 'Share link' }), title: t('shareConversationTitle', { defaultValue: 'Create a public read-only link to this conversation' }), onSelect: () => { void onShare(); } }] : []),
-  ], [hasTurns, conversationType, onBranch, openCompare, onExport, onShare, t]);
+  ], [hasTurns, exportOn, conversationType, onBranch, openCompare, onExport, onShare, featureMenu.items, t]);
 
   // ADR 0140 — the next-turn composer modifiers (web · tools · capability scope) + the
   // per-exchange model switcher + the ⋯ actions menu, assembled into the ONE composer
@@ -383,6 +602,9 @@ function TabSessionImpl({
   // per-turn modifier options (web search · model · tools) ride in via baseSendOptions —
   // identical to ChatSidebar.
   const onUserSubmit = useCallback(async (text: string, attachments?: readonly ContentPart[]) => {
+    // Before runCoreSubmit captures a routing option or participant effect.
+    if (!isSubmissionAllowed(text, attachments !== undefined)) return;
+    const routing = hasDraftScope ? submission.current : null;
     // ADR 0154 — channel parity with ChatSidebar: post to the channels host-ext
     // route (not a chat.turn run), then reload (no message-delivery SSE). v1 is
     // text-only.
@@ -397,7 +619,7 @@ function TabSessionImpl({
       return;
     }
     await runCoreSubmit(text, attachments, {
-      config, send, reset, cancel, runWorkflowMention, activeAgents, agentEntries, emitSystem,
+      config, send, reset, cancel, runWorkflowMention, activeAgents: routing?.agents ?? activeAgents, agentEntries: routing?.entries ?? agentEntries, emitSystem,
       baseSendOptions: getSubmitExtras,
       // Persist an @-mentioned agent as a participant so the per-tab lineup is
       // reconstructible server-side (ADR 0140 G2), mirroring ChatSidebar.
@@ -410,21 +632,23 @@ function TabSessionImpl({
       },
     }, [conveneInterceptor, boardInterceptor]);
   approvalContinueRef.current = (text: string) => { void onUserSubmit(text); };
-  }, [send, cancel, reset, config, runWorkflowMention, agentEntries, activeAgents, emitSystem, getSubmitExtras, onAddParticipant, participants, sessionId, conveneInterceptor, boardInterceptor, conversationType, loadSessionFromBackend, refreshConversations, tenantId]);
+  }, [isSubmissionAllowed, hasDraftScope, send, cancel, reset, config, runWorkflowMention, agentEntries, activeAgents, emitSystem, getSubmitExtras, onAddParticipant, participants, sessionId, conveneInterceptor, boardInterceptor, conversationType, loadSessionFromBackend, refreshConversations, tenantId]);
 
   return (
     <div className="u-flex u-flex-col u-flex-1 u-minh-0 u-relative">
       {/* The per-tab ⋯ actions menu (Branch / Compare / Export / Import / Share) moved INTO
           the composer toolbar (see tabComposerModifiers above) — no separate top header row. */}
       {/* Hidden file input the ⋯ Import item triggers (mirrors ChatHeader). */}
-      <input
-        ref={importInputRef}
-        type="file"
-        accept=".json,application/json"
-        className="u-hidden"
-        aria-label={t('importConversation')}
-        onChange={(e) => { const f = e.target.files?.[0]; if (f) void onImport(f); e.target.value = ''; }}
-      />
+      {exportOn && (
+        <input
+          ref={importInputRef}
+          type="file"
+          accept=".json,application/json"
+          className="u-hidden"
+          aria-label={t('importConversation')}
+          onChange={(e) => { const f = e.target.files?.[0]; if (f) void onImport(f); e.target.value = ''; }}
+        />
+      )}
       {compareOpen ? (
         <Suspense fallback={null}>
           <CompareView currentSessionId={sessionId} onClose={closeCompare} />
@@ -435,11 +659,7 @@ function TabSessionImpl({
           <ImportArchivePicker entries={archiveEntries} onPick={(i) => { void onPickArchiveConversation(i); }} onClose={closeArchive} />
         </Suspense>
       ) : null}
-      {missionOpen ? (
-        <Suspense fallback={null}>
-          <IntentLedgerModal sessionId={sessionId} onClose={() => setMissionOpen(false)} lastUserMessage={(() => { const m = [...session.messages].reverse().find((x) => x.role === 'user'); return m ? messageText(m) : ''; })()} />
-        </Suspense>
-      ) : null}
+      {featureMenu.dialog}
       {showChannelDetails && conversationType === 'channel' ? (
         <Suspense fallback={null}>
           <ChannelManageDialog
@@ -485,8 +705,8 @@ function TabSessionImpl({
           currentAgentId={activeAgents.currentAgentId ?? DEFAULT_ASSISTANT_ID}
           thinkingAgentId={thinkingAgentId}
           speakingAgentId={voiceSpeakingAgentId}
-          onSwitchAgent={activeAgents.switchTo}
-          onRemoveAgent={(id) => { activeAgents.remove(id); onRemoveParticipant?.(sessionId, `agent:${id}`); }}
+          onSwitchAgent={switchAgent}
+          onRemoveAgent={removeAgent}
         />
       ) : null}
       {/* Members toggle (ADR 0140 follow-on) — the top-right people affordance that opens
@@ -522,6 +742,13 @@ function TabSessionImpl({
       />
       <div className="u-flex u-flex-1 u-minh-0">
       <div className="u-flex-1 u-minw-0 u-flex u-flex-col">
+      {draftRecovery ? <StateCard announce={isActive}
+        title={t(draftRecovery.kind === 'failed' ? 'draftAgentCatalogFailedTitle' : 'draftAgentUnavailableTitle')}
+        body={t(draftRecovery.kind === 'failed' ? 'draftAgentCatalogFailedBody' : 'draftAgentUnavailableBody')}
+        action={<Button variant="secondary" size="sm" onClick={recoverDraft}>
+          {t(draftRecovery.kind === 'failed' ? 'common:refresh' : 'draftAgentUseAssistant')}
+        </Button>}
+      /> : null}
       <ConversationView
         messages={session.messages}
         tenantId={tenantId}
@@ -536,7 +763,9 @@ function TabSessionImpl({
         // OpenAI realtime: transcripts are server-persisted (no client transcript) — reload
         // this tab from the store on each published frame while a session is live.
         onReloadConversation={refreshNewestMessages}
-        {...(scopeAgentId ? { voiceAgentId: scopeAgentId } : {})}
+        {...(draftAgentScope
+          ? (activeAgents.currentAgentId !== DEFAULT_ASSISTANT_ID ? { voiceAgentId: activeAgents.currentAgentId } : {})
+          : (scopeAgentId ? { voiceAgentId: scopeAgentId } : {}))}
         // ADR 0304 D3 — a boardroom cadence running in THIS tab makes voice
         // sessions speak every advisor turn in its own voice. (The deck has no
         // conversation header, so a quiescent attached board doesn't signal here.)
@@ -568,6 +797,10 @@ function TabSessionImpl({
         error={error}
         isSending={isSending}
         isHydrating={isHydrating}
+        {...(hasDraftScope ? { canSubmit: isSubmissionAllowed, canStartVoice,
+          ...(!submissionReady ? { submitBlockedReason: error ?? t(draftRecovery
+            ? draftRecovery.kind === 'failed' ? 'draftAgentCatalogFailedTitle' : 'draftAgentUnavailableTitle'
+            : 'multiTabHydrating') } : {}) } : {})}
         onPickSuggestion={(t) => onUserSubmit(t)}
         onSend={onUserSubmit}
         onCancel={cancel}
@@ -617,8 +850,8 @@ function TabSessionImpl({
             currentAgentId={activeAgents.currentAgentId ?? DEFAULT_ASSISTANT_ID}
             thinkingAgentId={thinkingAgentId}
             speakingAgentId={voiceSpeakingAgentId}
-            onSwitchAgent={activeAgents.switchTo}
-            onRemoveAgent={(id) => { activeAgents.remove(id); onRemoveParticipant?.(sessionId, `agent:${id}`); }}
+            onSwitchAgent={switchAgent}
+            onRemoveAgent={removeAgent}
             {...(isChannel ? { channelRoster: {
               roster: channelRoster.roster,
               viewerCanManage: channelRoster.viewerCanManage,

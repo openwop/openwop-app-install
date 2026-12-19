@@ -54,9 +54,14 @@ describe('ADR 0915 — feature-declared public paths', () => {
     expect(() => registerFeaturePublicPaths('Bad/Id', ['/host/openwop-app/Bad/Id/x'])).toThrow(/invalid feature id/);
   });
 
-  it('no shipped feature declares a public path yet (adding one is a reviewed change)', async () => {
+  it('the shipped public paths are exactly the reviewed list (adding one is a reviewed change)', async () => {
     const { BACKEND_FEATURES } = await import('../src/features/index.js');
     const declared = BACKEND_FEATURES.flatMap((f) => (f.publicPaths ?? []).map((p) => `${f.id} ${p}`));
-    expect(declared).toEqual([]);
+    expect(declared).toEqual([
+      // ADR 1242 D8 (P5a, review lane on #6883): the alerts-token routes. The
+      // handlers check OPENWOP_ALERTS_TOKEN themselves and answer the app's own
+      // 404 to anything else (test/adr1242-alerts-routes.test.ts).
+      'data-health /host/openwop-app/data-health/alerts',
+    ]);
   });
 });

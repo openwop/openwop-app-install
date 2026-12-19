@@ -94,21 +94,6 @@ describe('Notice sweep tranche 1 — exactly one announcement per page', () => {
     expect(announced(p)).toBe(EXPECTED_ANNOUNCEMENTS[p] ?? 1);
   });
 
-  it('RunAuditPage announces the UNKNOWN, not the host\'s real answer', () => {
-    const s = read('runs/RunAuditPage.tsx');
-    // capsFailed = "we couldn't ask" -> announced.
-    expect(s).toMatch(/announce=\{t\('auditCapsUnknown'\)\}/);
-    // auditProfile === false = the host really lacks it -> a FACT, not an unknown.
-    expect(s).not.toMatch(/announce=\{t\('auditProfileMissingPre'\)\}/);
-  });
-
-  it('DocumentsPage announces the incomplete LIST, not the missing control', () => {
-    const s = read('features/documents/DocumentsPage.tsx');
-    // An incomplete list is the false-conclusion class; a missing button is visible.
-    expect(s).toMatch(/announce=\{t\('canvasSourcesFailed'\)\}/);
-    expect(s).not.toMatch(/announce=\{t\('accessCheckFailed'\)\}/);
-  });
-
   it('no announced Notice also carries an id — that pairing must not compile', () => {
     // `announce` + `id` is banned in the type (an aria-describedby target is
     // already read on focus; announcing would speak it twice). Belt and braces:

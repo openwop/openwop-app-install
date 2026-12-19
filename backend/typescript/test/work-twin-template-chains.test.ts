@@ -225,10 +225,19 @@ describe('ADR 0775 P2a — the pack', () => {
 
 describe('ADR 0775 P2a — the real executor runs the migrated definitions', () => {
   const storageP = openStorage('memory://').then((s) => {
-    setEventLogBackend(s);
-    setSuspendBackend(s);
     initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-twin-chains-')) });
     return s;
+  });
+  // The executor writes events and interrupts through the process-wide event
+  // log and suspend manager, not through the `storage` it is handed. Point them
+  // at THIS storage after the file-level `beforeAll`, whose `createApp` re-points
+  // both at the app's own database. Wired in the `.then` above (at collection
+  // time), the app won: the run row lived here and its gate interrupt went to
+  // the app's database, an orphan ADR 1222 D4 now refuses (`run_not_found`).
+  beforeAll(async () => {
+    const s = await storageP;
+    setEventLogBackend(s);
+    setSuspendBackend(s);
   });
   const newRun = async (workflowId: string): Promise<RunRecord> => {
     const now = new Date().toISOString();

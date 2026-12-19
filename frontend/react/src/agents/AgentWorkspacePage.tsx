@@ -24,17 +24,15 @@ import { AgentWorkflowPortfolioPanel } from './AgentWorkflowPortfolioPanel.js';
 import { AgentSchedulesPanel } from './AgentSchedulesPanel.js';
 import { AgentInstructionsPanel } from './AgentInstructionsPanel.js';
 import { AgentVoicePanel } from './AgentVoicePanel.js';
-import { AgentCompactionPanel } from './AgentCompactionPanel.js';
 import { AgentTwinPanel } from '../features/twin/AgentTwinPanel.js';
 import { AgentKnowledgePanel } from '../features/agent-knowledge/AgentKnowledgePanel.js';
 import { AgentMemoryTab } from '../features/agent-knowledge/AgentMemoryTab.js';
 import { featureAgentWorkspaceTabs } from '../features/registry.js';
-import { useFeatureAccess } from '../featureToggles/FeatureAccessContext.js';
+import { featureAgentInstructionsPanels, featureAgentOverviewPanels } from '../features/featureExtensions.js';
+import { useFeatureAccess, useFeatureLocked, useFeatureVisible } from '../featureToggles/FeatureAccessContext.js';
 import { AgentIntegrationsPanel } from './AgentIntegrationsPanel.js';
 import { AgentConnectionStatusPanel } from './AgentConnectionStatusPanel.js';
 import { AgentActivityTab } from './AgentActivityTab.js';
-import { RecurringTasksPanel } from './RecurringTasksPanel.js';
-import { AgentHealthPanel } from './AgentHealthPanel.js';
 import { AgentAvatar } from './AgentAvatar.js';
 import { getMyProfile, pinLimitOf, setAgentPinned, setChatAgentPinned } from '../features/profiles/profilesClient.js';
 import { AvatarEditor } from './AvatarEditor.js';
@@ -76,6 +74,15 @@ const TABS: ReadonlyArray<{ key: TabKey; labelKey: string }> = [
   { key: 'activity', labelKey: 'wsTabActivity' },
 ];
 
+/** Core-shrink Wave 1 (ADR 1241) — the Instructions-tab panels the composed features
+ *  contribute (tool-output compaction's per-agent opt-in), looked up once. The page
+ *  never imports a feature's panel, so an excluded feature ships none of it. */
+const INSTRUCTIONS_PANELS = featureAgentInstructionsPanels();
+
+/** Core-shrink Wave 2 (ADR 1241) — the Overview-tab panels the composed features
+ *  contribute (the assistant's recurring tasks and health), looked up once. */
+const OVERVIEW_PANELS = featureAgentOverviewPanels();
+
 /** ADR 1014 P4b — the deployments feature's tab, looked up once (stable identity). */
 const DEPLOYMENTS_TAB = featureAgentWorkspaceTabs().find((t) => t.featureId === 'agent-deployments' && t.key === 'deployments');
 
@@ -103,6 +110,12 @@ export function AgentWorkspacePage(): JSX.Element {
   // excludes `evals` has no tab to show (and never bundles the panel).
   const evalsTab = featureAgentWorkspaceTabs().find((t) => t.featureId === 'evals' && t.key === 'evals');
   const evalsOn = useFeatureAccess('evals').enabled && evalsTab !== undefined;
+  // A contributed Instructions panel shows only while its feature is on AND the plan
+  // entitles it: a control for a feature the run-start resolver refuses is a false claim.
+  const featureVisible = useFeatureVisible();
+  const featureLocked = useFeatureLocked();
+  const instructionsPanels = INSTRUCTIONS_PANELS.filter((p) => featureVisible(p.featureId) && !featureLocked(p.featureId));
+  const overviewPanels = OVERVIEW_PANELS.filter((p) => featureVisible(p.featureId) && !featureLocked(p.featureId));
   const registryAgentId = view?.entry.agentRef?.agentId;
   // ADR 1014 P4b — probe once per AGENT (not per render: the registry builds a new
   // tab object on every call, so depending on it re-ran the probe in a loop).
@@ -454,7 +467,11 @@ export function AgentWorkspacePage(): JSX.Element {
         <div className="u-flex u-flex-col u-gap-4">
           <AgentInstructionsPanel entry={entry} onChanged={() => void refresh()} />
           <AgentVoicePanel rosterId={entry.rosterId} />
-          <AgentCompactionPanel rosterId={entry.rosterId} />
+          {instructionsPanels.map((panel) => (
+            <Suspense key={`${panel.featureId}:${panel.key}`} fallback={null}>
+              {panel.render({ rosterId: entry.rosterId })}
+            </Suspense>
+          ))}
         </div>
       ) : null}
       {tab === 'knowledge' ? <AgentKnowledgePanel rosterId={entry.rosterId} persona={entry.persona} /> : null}
@@ -483,13 +500,15 @@ export function AgentWorkspacePage(): JSX.Element {
       ) : null}
       {tab === 'activity' ? <AgentActivityTab rosterId={entry.rosterId} persona={entry.persona} refreshSignal={boardRefresh} /> : null}
 
-      {/* ADR 0023 — the assistant capability's recurring tasks (perception
-          loops) + operating-health metrics. These are at-a-glance summaries
-          ("what it runs on a schedule" + "how it's doing"), so they belong on
-          the Overview tab only. The health panel self-hides for non-admins
-          (superadmin-gated endpoint). Gating lives in
-          `AssistantControlPanels` — see AST-UX-2 there. */}
-      {tab === 'overview' ? <AssistantControlPanels rosterId={entry.rosterId} roleKey={entry.roleKey} persona={entry.persona} /> : null}
+      {/* Feature panels on the Overview tab (core-shrink, ADR 1241): the assistant
+          contributes its recurring tasks + operating health here, gated on the
+          `assistant` capability in its own `AssistantControlPanels` (AST-UX-2). The
+          page never imports them, so an excluded feature ships none of it. */}
+      {tab === 'overview' ? overviewPanels.map((panel) => (
+        <Suspense key={`${panel.featureId}:${panel.key}`} fallback={null}>
+          {panel.render({ rosterId: entry.rosterId, roleKey: entry.roleKey, persona: entry.persona })}
+        </Suspense>
+      )) : null}
       </div>
 
       <details className="u-mt-5">
@@ -517,54 +536,6 @@ export function AgentWorkspacePage(): JSX.Element {
         />
       ) : null}
     </section>
-  );
-}
-
-/**
- * AST-UX-2 — the assistant's OFF SWITCH, gated on the CAPABILITY.
- *
- * These two panels are the only surface in the product that can pause a
- * perception loop or read the assistant's action health. They used to render
- * under `entry.roleKey === 'chief-of-staff'`, which is the exact role↔capability
- * fusion ADR 0023 §Correction removed: the backend resolves the acting assistant
- * agent purely by the `assistant` capability and says so at the seam
- * (`features/assistant/capability.ts`, `actionApproval.ts`). So a tenant whose
- * capability-activated agent carried any other roleKey had loops drafting and
- * sending on a cron with NO reachable pause control.
- *
- * THE GATE IS A UNION, DELIBERATELY, and this is the "widening a predicate
- * creates a new state" rule applied to itself. Reading `capabilities` alone
- * would be a NARROWING for one real population: `ensureAssistantAgent` only
- * self-heals the capability flag onto the seeded `chief-of-staff` holder the
- * first time something enqueues an action or enables a loop
- * (`capability.ts DEFAULT_ASSISTANT_SEED_ROLE`), so a tenant seeded before the
- * flag — and before it ever used the feature — would have LOST the panels
- * entirely. The roleKey arm is therefore kept as exactly what the backend calls
- * it: a bootstrap fallback, to be deleted when every seed carries the flag in
- * data. Nobody who could reach the panels before loses them; agents that could
- * not, and should, gain them.
- *
- * The read is best-effort: a missing/unreadable profile means "no capability",
- * never an error surface — the loops panel does its own failure reporting.
- */
-export function AssistantControlPanels(
-  { rosterId, roleKey, persona }: { rosterId: string; roleKey: string | undefined; persona: string },
-): JSX.Element | null {
-  const [capable, setCapable] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
-    setCapable(false);
-    void getAgentProfile(rosterId)
-      .then((p) => { if (!cancelled) setCapable(Boolean(p?.capabilities?.includes('assistant'))); })
-      .catch(() => { /* no profile / not readable → capability unproven */ });
-    return () => { cancelled = true; };
-  }, [rosterId]);
-  if (!capable && roleKey !== 'chief-of-staff') return null;
-  return (
-    <div className="u-mt-4 u-grid u-gap-4">
-      <RecurringTasksPanel />
-      <AgentHealthPanel persona={persona} />
-    </div>
   );
 }
 

@@ -20,6 +20,10 @@
  *  5. MOJIBAKE (fatal) — a catalog VALUE that is correct text mis-decoded as
  *     Latin-1 and re-encoded. Checks 1–4 are all about keys and pass garbage
  *     values; two shipped. See the block above the check for the decode test.
+ *  6. ADOPTER WORDING (fatal; ADR 1107 D3) — an adopter's
+ *     `src/adopter/i18n/overrides/<locale>.ts` may override only a key that
+ *     exists upstream in that locale, with the same `{{param}}` set as the stock
+ *     string, and never in the `auth` or `consent` namespace.
  */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -202,6 +206,8 @@ const missing = [];
 const formatViolations = [];
 const hardcoded = [];
 const CATALOG_PATHS = new Set([...enCatalogs.values()]);
+/** ADR 1107 D3 — the adopter's wording overrides (checked by check 6, not mined). */
+const OVERRIDES_RE = /^adopter\/i18n\/overrides\/([^/]+)\.ts$/;
 
 // Un-externalized user-facing copy in JSX (warn — heuristic, false-positive-prone,
 // so non-fatal like ORPHANS; flip strict via an allowlist once it's clean, the way
@@ -215,7 +221,7 @@ for (const file of walk(SRC, ['.ts', '.tsx'])) {
   const rel = relative(ROOT, file);
   // Skip catalog files + locale catalogs from reference mining (INFRA-7: the
   // former comment-only `if` above this check is gone — this is the one gate).
-  const isCatalog = CATALOG_PATHS.has(file) || /\/i18n\/locales\//.test(rel) || /\/i18n\/(en|pt-BR|[a-z]{2}(-[A-Z]{2})?)\.ts$/.test(rel);
+  const isCatalog = CATALOG_PATHS.has(file) || OVERRIDES_RE.test(relative(SRC, file).replace(/\\/g, '/')) || /\/i18n\/locales\//.test(rel) || /\/i18n\/(en|pt-BR|[a-z]{2}(-[A-Z]{2})?)\.ts$/.test(rel);
   if (isCatalog || rel.endsWith('.d.ts')) continue;
   const src = readFileSync(file, 'utf8');
   // Strip comments before mining t() refs so example calls in doc-comments
@@ -245,7 +251,9 @@ for (const file of walk(SRC, ['.ts', '.tsx'])) {
   for (const m of src.matchAll(/['"](?:[a-zA-Z0-9_]+:)?([a-zA-Z][a-zA-Z0-9_]*)['"]/g)) {
     literalTokens.add(m[1].replace(PLURAL_SUFFIX, ''));
   }
-  if (!rel.includes('i18n/format.ts') && !rel.includes('i18n/pseudo.ts')) {
+  // ADR 1208 D3a: adopter film scene modules may import nothing (check-film-scene-pins), so they cannot
+  // reach src/i18n/format.ts; the numbers they draw are pixels of a pinned film, not app UI.
+  if (!rel.includes('i18n/format.ts') && !rel.includes('i18n/pseudo.ts') && !/(^|\/)adopter\/features\/[^/]+\/film-scenes\//.test(rel)) {
     src.split('\n').forEach((line, i) => { if (FORMAT_RE.test(line)) formatViolations.push(`${rel}:${i + 1}: ${line.trim()}`); });
   }
   if (file.endsWith('.tsx') && !/(^|\/)test\//.test(rel) && !/\.(test|spec)\.tsx$/.test(rel)) {
@@ -338,6 +346,82 @@ for (const file of catalogFiles) {
   });
 }
 
+// --- adopter wording overrides (ADR 1107 D3) ---------------------------------
+/**
+ * Check 6 (fatal). An adopter rewords stock copy by naming keys in
+ * `src/adopter/i18n/overrides/<locale>.ts` (`export const overrides =
+ * { <ns>: { <key>: '<text>' } }`). Three rules keep that honest:
+ *   - the key must exist upstream in that locale's catalog, so a renamed
+ *     upstream key cannot silently leave the adopter's text dead;
+ *   - the override's `{{param}}` set must equal the stock string's, or the page
+ *     renders a raw `{{name}}` or drops a value;
+ *   - `auth` and `consent` carry security and legal copy and cannot be overridden
+ *     (the runtime loader `src/i18n/adopterOverrides.ts` refuses them too).
+ * The file is read with the TypeScript parser, so every override must be a
+ * literal the gate can see: a computed key, a spread or a non-literal value fails.
+ */
+const PROTECTED_WORDING_NS = new Set(['auth', 'consent']);
+const propName = (n) => (ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) || ts.isNumericLiteral(n) ? n.text : null);
+const unwrap = (e) => { while (e && (ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isParenthesizedExpression(e))) e = e.expression; return e; };
+/** The object literal assigned to `export const <name>` in `path`, or null. */
+function exportedObject(path, name) {
+  const sf = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  for (const st of sf.statements) {
+    if (!ts.isVariableStatement(st)) continue;
+    for (const d of st.declarationList.declarations) {
+      if (ts.isIdentifier(d.name) && d.name.text === name) {
+        const init = unwrap(d.initializer);
+        return init && ts.isObjectLiteralExpression(init) ? init : null;
+      }
+    }
+  }
+  return null;
+}
+/** `key → literal string` for one catalog (a non-literal value maps to null). */
+function catalogValues(path) {
+  const out = new Map();
+  const obj = exportedObject(path, 'messages');
+  for (const p of obj?.properties ?? []) {
+    if (!ts.isPropertyAssignment(p)) continue;
+    const k = propName(p.name);
+    const v = unwrap(p.initializer);
+    if (k !== null) out.set(k, v && (ts.isStringLiteral(v) || ts.isNoSubstitutionTemplateLiteral(v)) ? v.text : null);
+  }
+  return out;
+}
+const placeholders = (s) => [...new Set([...s.matchAll(/\{\{\s*([^}\s,]+)[^}]*\}\}/g)].map((m) => m[1]))].sort();
+const wordingProblems = [];
+const knownLocales = new Set(['en', ...localeDirs]);
+for (const file of walk(join(SRC, 'adopter', 'i18n', 'overrides'), ['.ts'])) {
+  const rel = relative(SRC, file).replace(/\\/g, '/');
+  const locale = rel.match(OVERRIDES_RE)?.[1];
+  if (!locale) { wordingProblems.push(`${rel}: an overrides file must sit directly in adopter/i18n/overrides/`); continue; }
+  if (!knownLocales.has(locale)) { wordingProblems.push(`${rel}: '${locale}' is not a locale with stock catalogs`); continue; }
+  const obj = exportedObject(file, 'overrides');
+  if (!obj) { wordingProblems.push(`${rel}: must export 'const overrides = { <namespace>: { <key>: '<text>' } }'`); continue; }
+  const cats = discoverCatalogs(locale);
+  for (const nsProp of obj.properties) {
+    const ns = ts.isPropertyAssignment(nsProp) ? propName(nsProp.name) : null;
+    const keysObj = ns !== null ? unwrap(nsProp.initializer) : null;
+    if (ns === null || !keysObj || !ts.isObjectLiteralExpression(keysObj)) { wordingProblems.push(`${rel}: every namespace must be a literal name mapping to an object literal`); continue; }
+    if (PROTECTED_WORDING_NS.has(ns)) { wordingProblems.push(`${rel}: the '${ns}' namespace carries security or legal copy and cannot be overridden`); continue; }
+    const catPath = cats.get(ns);
+    if (!catPath) { wordingProblems.push(`${rel}: no '${ns}' namespace upstream for '${locale}'`); continue; }
+    const stock = catalogValues(catPath);
+    for (const kp of keysObj.properties) {
+      const key = ts.isPropertyAssignment(kp) ? propName(kp.name) : null;
+      const v = key !== null ? unwrap(kp.initializer) : null;
+      if (key === null || !v || !(ts.isStringLiteral(v) || ts.isNoSubstitutionTemplateLiteral(v))) { wordingProblems.push(`${rel}: ${ns}: every override must be a literal key with a literal string`); continue; }
+      if (!stock.has(key)) { wordingProblems.push(`${rel}: ${ns}:${key} does not exist upstream (renamed or removed?)`); continue; }
+      const base = stock.get(key);
+      if (base === null) { wordingProblems.push(`${rel}: ${ns}:${key} has no literal stock string to compare against`); continue; }
+      const want = placeholders(base).join(', ');
+      const got = placeholders(v.text).join(', ');
+      if (want !== got) wordingProblems.push(`${rel}: ${ns}:${key} placeholders {${got}} differ from upstream {${want}}`);
+    }
+  }
+}
+
 // --- report ------------------------------------------------------------------
 let failed = false;
 if (missing.length) {
@@ -354,6 +438,11 @@ if (mojibake.length) {
   failed = true;
   console.error(`\n✗ check-i18n: ${mojibake.length} mojibake sequence(s) in catalog values (text mis-decoded as Latin-1):`);
   for (const m of mojibake.slice(0, 80)) console.error(`  ${m}`);
+}
+if (wordingProblems.length) {
+  failed = true;
+  console.error(`\n✗ check-i18n: ${wordingProblems.length} adopter wording override problem(s) (ADR 1107 D3):`);
+  for (const w of wordingProblems.slice(0, 80)) console.error(`  ${w}`);
 }
 if (orphans.length) {
   console.warn(`\n⚠ check-i18n: ${orphans.length} orphaned catalog key(s) (not referenced):`);

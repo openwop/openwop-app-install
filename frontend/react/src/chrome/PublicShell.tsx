@@ -275,6 +275,9 @@ function usePublicNav(): { groups: NavGroup[]; flat: NavLink[]; primary: NavLink
   // primary, cta, utility) places the ONE `/pricing` entry. The slug stays
   // reserved, so there is never a second /p/pricing link.
   const pricingNav = published.find((p) => p.slug === 'pricing')?.nav;
+  // ADR 1243 D7 — a site that sells nothing turns the Pricing link off
+  // (`VITE_BRAND_PRICING_NAV=off`); every other install keeps it.
+  const showPricing = useBrand().pricingNav !== false;
 
   // The curated CMS pages (`features`, `compare`, `white-label`) are seeded
   // content, not routes: an adopter may archive or never publish them, and a
@@ -309,9 +312,10 @@ function usePublicNav(): { groups: NavGroup[]; flat: NavLink[]; primary: NavLink
         ...(p.nav?.groupLabel ? { groupLabel: p.nav.groupLabel } : {}),
       };
     }),
-    // `/pricing` is an app route that renders on every install, so it stays
-    // unconditional. `/blog` waits for a published post (ADR 1080 D13).
-    {
+    // `/pricing` is an app route that renders on every install, so it is on
+    // unless the brand turns it off (ADR 1243 D7). `/blog` waits for a
+    // published post (ADR 1080 D13).
+    ...(showPricing ? [{
       to: '/pricing',
       label: pricingNav?.label ?? t('navPricing'),
       ...(pricingNav?.description ? { description: pricingNav.description } : {}),
@@ -321,7 +325,7 @@ function usePublicNav(): { groups: NavGroup[]; flat: NavLink[]; primary: NavLink
       ...(pricingNav?.cta ? { cta: pricingNav.cta, ...(pricingNav.ctaHref ? { ctaTo: resolveHref('/pricing', pricingNav.ctaHref) } : {}) } : {}),
       ...(pricingNav?.utility ? { utility: true } : {}),
       ...(pricingNav?.groupLabel ? { groupLabel: pricingNav.groupLabel } : {}),
-    },
+    } satisfies NavEntry] : []),
     // The automatic `/blog` entry sits under Resources when the site has that
     // group (a blog is a resource), else under Company as before (ADR 1049).
     ...(hasBlog ? [{ to: '/blog', label: t('navBlog'), group: !grouped ? 'product' as const : hasResources ? 'resources' as const : 'company' as const, order: 50, primary: false }] : []),

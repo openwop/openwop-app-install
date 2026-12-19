@@ -29,6 +29,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { TWO_DIRECTIONS } from './creativeBriefFixture.js';
 
 let BASE = '';
 let server: http.Server;
@@ -98,7 +99,7 @@ describe('creative-briefs — CB-CODE-8 negative RBAC + share-purge + version ca
   it('a workspace:write editor WITHOUT host:members:manage cannot approve (403), owner can', async () => {
     const { owner, editor, orgId } = await ownerWithEditor();
     // The editor's write scope is real: they can create and move to review.
-    const created = await editor.post(CB(orgId, '/briefs'), { title: 'Needs approval', sceneDescription: 'S' });
+    const created = await editor.post(CB(orgId, '/briefs'), { title: 'Needs approval', sceneDescription: 'S', directions: TWO_DIRECTIONS });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const id = created.body.briefId;
     expect((await editor.post(CB(orgId, `/briefs/${id}/transition`), { status: 'review' })).status).toBe(200);
@@ -119,7 +120,7 @@ describe('creative-briefs — CB-CODE-8 negative RBAC + share-purge + version ca
 
   it('PATCH-editing an APPROVED brief purges previously minted share links (CB demotion invariant)', async () => {
     const { owner, orgId } = await ownerWithEditor();
-    const created = await owner.post(CB(orgId, '/briefs'), { title: 'Shared then edited', sceneDescription: 'S' });
+    const created = await owner.post(CB(orgId, '/briefs'), { title: 'Shared then edited', sceneDescription: 'S', directions: TWO_DIRECTIONS });
     const id = created.body.briefId;
     await owner.post(CB(orgId, `/briefs/${id}/transition`), { status: 'review' });
     expect((await owner.post(CB(orgId, `/briefs/${id}/transition`), { status: 'approved' })).body.status).toBe('approved');

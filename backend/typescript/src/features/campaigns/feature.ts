@@ -26,9 +26,11 @@ export const campaignsFeature: BackendFeature = {
     id: 'campaigns',
     label: 'Campaign Studio console',
     description:
-      'One console for the Campaign Studio chain — Briefs, Campaigns, Performance, and Intelligence in a single tabbed destination. OFF ⇒ each appears as its own Marketing nav item; ON ⇒ they collapse into this console. (Distinct from the in-chat Campaign Studio canvas.)',
+      'One console for the Campaign Studio chain — Briefs, Campaigns, Performance, and Intelligence behind one nav entry. ON ⇒ they collapse into this console; OFF ⇒ each appears as its own Marketing nav item. (Distinct from the in-chat Campaign Studio canvas.)',
     category: 'Marketing',
-    status: 'off',
+    // ADR 1154 P6 (user decision 2026-12-01): on by default, with the guided
+    // flow below, so a workspace using campaign features gets one entry.
+    status: 'on',
     bucketUnit: 'tenant',
     salt: 'campaigns',
   },
@@ -39,9 +41,9 @@ export const campaignsFeature: BackendFeature = {
     id: 'campaigns.guided',
     label: 'Campaign Studio guided flow',
     description:
-      'Shows each campaign as one path: Brief, Plan, Create, Review, Launch, Measure, with the next thing to do. Needs the Campaign Studio console. Off until a workspace opts in.',
+      'Shows each campaign as one path: Brief, Plan, Create, Review, Launch, Measure, with the next thing to do. Needs the Campaign Studio console. OFF shows the console as tabs.',
     category: 'Marketing',
-    status: 'off',
+    status: 'on',
     bucketUnit: 'tenant',
     salt: 'campaigns-guided',
   }],

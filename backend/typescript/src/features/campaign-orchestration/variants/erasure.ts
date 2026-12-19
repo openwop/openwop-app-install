@@ -25,6 +25,7 @@ export async function eraseCampaignVariantSetSubject(tenantId: string, subjectKe
  * through the read half of each of its helpers (same tenant, same forms):
  *  - `campaignVariantSetVersionsCreated`: each variant-set version they created.
  *  - `campaignsCreated`: each campaign they created.
+ *  - `campaignsOwned`: each campaign they are the owner of (CMP-01).
  *  - `campaignVersionsActedOn`: each campaign version snapshot they were the actor on.
  * Identifiers, names and times only; not the creative concepts or the snapshot. Read only.
  */
@@ -32,11 +33,12 @@ export async function exportCampaignVariantSetSubject(tenantId: string, subjectK
   if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return {};
   const forms = subjectKeyForms(subjectKey).forms;
   const sets = await variantSetVersionsCreatedBy(tenantId, forms);
-  const { campaigns, versions } = await campaignActorRows(tenantId, forms);
+  const { campaigns, versions, owned } = await campaignActorRows(tenantId, forms);
   return {
     ...(sets.length ? { campaignVariantSetVersionsCreated: sets } : {}),
     ...(campaigns.length ? { campaignsCreated: campaigns } : {}),
     ...(versions.length ? { campaignVersionsActedOn: versions } : {}),
+    ...(owned.length ? { campaignsOwned: owned } : {}), // CMP-01
   };
 }
 

@@ -237,7 +237,7 @@ disagree, the row governs.**
 |---|---|---|
 | B1 | D3 missed two visitor-analytics callers. Funnels ask `isAllowed(vk,'analytics')` with no token and no region (`funnels/routes.ts:72-77`, used by view/step/`/next`), and so does the attribution sink (`funnels/formsAttributionSink.ts:56`). A visitor who accepts on `FunnelViewerPage` would still never be recorded, and the funnel and the beacon would disagree. | D3 covers them. `consentedVisitor` reads the `X-OpenWOP-Consent-Token` header and the request region through `visitorAnalyticsAllowed`. The submit route resolves `{ tokenSubject, region }` once and passes it to the sinks as a **transient** third argument (`SubmissionCapture`), never persisted. `meta.context` never carries a token. The funnel viewer hands its token to the embedded form through `FormEmbed.consentToken`. A path with no capture (a quarantine release, the demo seeder) keeps the legacy decision. The workflow node (`consent/surface.ts`) is unchanged on purpose: it has no request. |
 | H1 | `email/formsConsentSink.ts` writes `marketing.email:true` onto whatever `contactId` the CRM sink returned, the existing contact included. So the Bob spoof also subscribes Bob. `service-desk/intake.ts` attaches the ticket to Bob. | **Out of this ADR's scope, recorded as residue and an owner decision** (product decision 4 below). The owner's decision 3 was about the session link. A double-opt-in confirmation is the industry cure, and ADR 0849 H5 already named it out of scope. `contactCreated` is visible in-loop (crm registers first), so a follow-up can gate on it. |
-| H2 | The D7 activity is an anonymous write into a store capped at 5,000 per org (`activities.ts:146`). A per-submission id lets a bot fill the cap. | The id is `act:form-sub-<sha256(formId, contactId, UTC day)>`, so there is at most one activity per form, per contact, per day. It writes under `form.orgId`, with the commerce validators (deal and company refuse; the contact must be in the tenant). Best-effort: if the cap is reached, the append fails and is logged, and the capture still succeeds. |
+| H2 | The D7 activity is an anonymous write into a store capped at 5,000 per org (`activities.ts:146`). A per-submission id lets a bot fill the cap. | The id is `act:form-sub-<sha256(formId, contactId, UTC day)>`, so there is at most one activity per form, per contact, per day. (Corrected 2026-12-15: the day is the submission's, so a CRM retry the next day is the same note; ADR 0330.) It writes under `form.orgId`, with the commerce validators (deal and company refuse; the contact must be in the tenant). Best-effort: if the cap is reached, the append fails and is logged, and the capture still succeeds. |
 | H3 | D2 overrides an admin's explicit `defaultMode:'opt-out'` for regulated or unknown visitors. Prod with no geo header makes every visitor unknown, so an opt-out tenant goes from recording to not recording. | Stated as a decision: **the floor out-ranks the tenant regime, for visitor analytics only.** The owner's rule is that regulated regions opt in. A ratchet leg pins opt-out policy + unknown region ⇒ 202. A CHANGELOG / upgrade note is added. |
 | M1 | The Firebase `/api` rewrite and the direct `*.run.app` URL both pass client headers through. So a named header is trustworthy only if every ingress overwrites it. | **Kept, with the reason stated in D1:** a forged region changes the default only for the forger's own data, never a third party's. The operator docs (FEATURES row + `.env.example`) say: set the variable only when every ingress path overwrites that header. A shared-secret header was considered and rejected, because it guards against a harm that is self-regarding. |
 | M2 | `owp:vk` is one key for the whole origin, but the decision is per org (`host-site` and every tenant's `/fn/:orgId`). A denial on org B would delete org A's key, and one key would be shared with several tenants. | The key becomes **`owp:vk:<orgId>`**. The legacy global `owp:vk` is deleted unconditionally on first use. A denial removes only that org's key. Two orgs of one tenant mint two `visitor:` subjects, which is accepted. |
@@ -404,6 +404,15 @@ Esc, four-locale key parity via `check-i18n`).
    Options: double opt-in (a confirmation mail) for an existing contact, or grant
    only when the submission created the contact. Not changed here.
 
+## Correction 2026-12-16: a form keeps the visitor's key only with consent
+
+D3 gated what a submission's key was USED for (the link, the funnel event). The key
+itself was written to the stored submission before any decision. That rarely mattered
+while the app's own pages did not send it, and now they do. `publicSubmit.ts` decides
+first and stores `meta.sessionKey` only when analytics is allowed. A refusal, a bad
+token or an unreadable consent store means no key. The lead is always stored. Keys on
+submissions stored before this stay until the lead is erased or deleted.
+
 ## Residue
 
 - `campaign-connectors` pixels and conversions keep the unset-policy deny (D3).
@@ -421,3 +430,22 @@ Esc, four-locale key parity via `check-i18n`).
 - [x] Does the measured prod request carry any geo header? **No** (main,
   2026-10-07; owner decision A). Every prod visitor is asked until a fronting load
   balancer sets one.
+
+## Decisions, 2026-12-18 (Campaign Studio PLT-10)
+
+> **Decided by the user, 2026-12-18.**
+>
+> 1. **The region lookup stays off on the user's own deployment.** No country
+>    header is named, so every region resolves to unknown and every visitor is
+>    asked. That is the strict state and it is kept on purpose: turning the lookup
+>    on can only reduce asking, and the hosting in front of the service has not
+>    been shown to supply a trustworthy country header. The consent settings read
+>    now reports `regionLookup: 'on' | 'off'` and the page says which, so a region
+>    list is not read as being applied when it is not.
+> 2. **Heat maps stay under the `analytics` consent; they get no category of their
+>    own.** They are click and scroll positions added up per page, with no typed
+>    text and no recording of a person, which is why session replay was fenced as
+>    `analytics.replay` (ADR 0951) and heat maps were not. The visitor banner's
+>    analytics description now names them, in four locales, so the consent is
+>    informed. The per-workspace heat map switch is unchanged.
+

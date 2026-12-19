@@ -23,6 +23,11 @@ export function registerRunProjectResolver(id: string, fn: RunProjectResolver): 
   resolvers.push({ id, fn });
 }
 
+/** ADR 1254 §4.1 — the registered resolver ids, for the run-read key pin test. */
+export function registeredRunProjectResolverIds(): string[] {
+  return resolvers.map((r) => r.id);
+}
+
 /** The first project id a resolver returns for this run's metadata, if any. */
 export async function resolveRunProject(tenantId: string, metadata: Readonly<Record<string, unknown>>): Promise<string | undefined> {
   for (const r of resolvers) {

@@ -14,7 +14,7 @@ import { openStorage } from '../src/storage/index.js';
 import { getEffectiveConfig, saveConfig } from '../src/host/featureToggles/service.js';
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { seedDemoEntities, countDemoEntities, clearDemoEntities, DEMO_ENTITIES_ACTOR } from '../src/host/demoEntitiesSeed.js';
-import { getEntityType, listEntities, createEntity } from '../src/features/entities/entitiesService.js';
+import { getEntityType, listEntities, createEntity } from '../src/host/contentKernel/entitiesService.js';
 
 /** Turn `entities` ON for one tenant only (read-modify-write of the overrides). */
 async function enableFor(tenantId: string): Promise<void> {

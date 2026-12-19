@@ -1313,6 +1313,27 @@ export const MIGRATIONS: Record<number, (db: Database) => void> = {
       COMMIT;
     `);
   },
+  62: (db) => {
+    // ADR 1008 P1 — drop `envelope_correlations` (created by mig 5, indexed by
+    // mig 6). Mirrors postgres mig 60 (a marker) and, in effect, postgres mig 61
+    // (ADR 1008 P2, the drop there).
+    //
+    // ADR 1007 deleted the AI-envelope acceptor, the table's only writer, and
+    // ADR 1008 P1 deleted its storage methods and its run-child cascade deletes
+    // in the same release as this step. Production held 0 rows (measured
+    // read-only on Postgres, 2026-12-19). SQLite drops it now rather than with
+    // Postgres: one process owns the file, so no older binary is still running
+    // against it when this step runs, and a table no code deletes from would
+    // otherwise keep any pre-ADR-1007 row past its run's deletion and its
+    // tenant's erasure. Dropping the table drops its index. IF EXISTS, so a
+    // re-run (or a forward-pinned test database without mig 5) is a no-op.
+    db.exec(`DROP TABLE IF EXISTS envelope_correlations;`);
+  },
+  63: () => {
+    // ADR 1008 P2 — a deliberate NO-OP, the lockstep step for postgres mig 61
+    // (ADR 1215 D9: a schema change adds a step to both ladders). Postgres mig
+    // 61 drops `envelope_correlations`; SQLite already dropped it in mig 62.
+  },
 };
 
 /** Highest defined migration — DERIVED from MIGRATIONS, never a hand-bumped cap

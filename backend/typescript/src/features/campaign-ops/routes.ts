@@ -32,14 +32,14 @@ import { personalTenantOf } from '../../host/requestSubject.js';
 import { answerQuestions, createRequest, editRequest, getRequest, listRequests } from './requestService.js';
 import { diffOf, getChangeSet, listChangeSets, markStaleForRequest } from './changeSetService.js';
 import { startChangeRequestRun } from './runLauncher.js';
-import { closeReviewsForPolicyChange, requestChangeSetApproval } from './approval.js';
+import { auditOps, closeReviewsForPolicyChange, MAX_AGENCY_APPROVER_ROLES, namedRoleProblem, requestChangeSetApproval } from './approval.js';
 import { shareCodeMailReady } from '../sharing/shareCodeMail.js';
 import { getJob, listJobs, jobIdOf } from './execution.js';
 import { AUTONOMY_TOGGLE, AUTONOMY_TOGGLE_LABEL, applyPolicyChange, describePolicy, parsePolicyBody } from '../../host/autonomyPolicy/index.js';
 
 import { deleteAgentBinding, listAgentBindings, pinsStoredKey, upsertAgentBinding } from './agentBindingService.js';
 import {
-  addClientNote, decideClientNoteProposal, listClientNoteProposals, listClientNotes, listClientRecall, purgeClientMemory, removeClientNote,
+  addClientNote, decideClientNoteProposal, listClientNoteProposals, listClientNotes, listClientRecall, purgeClientMemory, removeClientNote, updateClientNote,
   type ClientNoteProposalStatus,
 } from './clientMemory.js';
 import { getClientContextSources, setClientContextSources } from './clientContext.js';
@@ -173,7 +173,7 @@ export function registerCampaignOpsRoutes(deps: RouteDeps): void {
   app.patch(`${BASE}/clients/:orgId`, async (req, res, next) => {
     try {
       const { tenantId, userId, client: before } = await authorizeClient(req, 'host:members:manage');
-      const body = (req.body ?? {}) as { status?: unknown; mode?: unknown; name?: unknown; approvalPolicy?: unknown; externalAgents?: unknown };
+      const body = (req.body ?? {}) as { status?: unknown; mode?: unknown; name?: unknown; approvalPolicy?: unknown; externalAgents?: unknown; agencyApproverRoles?: unknown };
       if (body.status !== undefined && !STATUSES.includes(body.status as ClientStatus)) {
         throw new OpenwopError('validation_error', `status MUST be one of ${STATUSES.join(', ')}.`, 400, { field: 'status' });
       }
@@ -201,7 +201,32 @@ export function registerCampaignOpsRoutes(deps: RouteDeps): void {
       if (body.externalAgents !== undefined && !EXTERNAL_AGENTS_LEVELS.includes(body.externalAgents as ExternalAgentsAccess)) {
         throw new OpenwopError('validation_error', `externalAgents MUST be one of ${EXTERNAL_AGENTS_LEVELS.join(', ')}.`, 400, { field: 'externalAgents' });
       }
+      // GOV-01 (user decision 2026-12-18) — custom roles named to cast the agency's
+      // vote for THIS client. Each must be a custom role of this client org that
+      // can answer approvals and edit the client's work; anything else is refused
+      // whole, so a list is never half-saved.
+      let namedRoles: string[] | undefined;
+      if (body.agencyApproverRoles !== undefined) {
+        const raw = body.agencyApproverRoles;
+        if (!Array.isArray(raw) || !raw.every((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 200)) {
+          throw new OpenwopError('validation_error', 'agencyApproverRoles MUST be a list of role ids.', 400, { field: 'agencyApproverRoles' });
+        }
+        namedRoles = [...new Set(raw)];
+        if (namedRoles.length > MAX_AGENCY_APPROVER_ROLES) {
+          throw new OpenwopError('validation_error', `A client can name at most ${MAX_AGENCY_APPROVER_ROLES} approver roles.`, 400, { field: 'agencyApproverRoles', reason: 'too_many' });
+        }
+        for (const roleId of namedRoles) {
+          const problem = await namedRoleProblem(tenantId, req.params.orgId, roleId);
+          if (problem) {
+            const message = problem === 'built_in' ? 'Owner, admin and editor already vote for the agency. Name custom roles only.'
+              : problem === 'missing_scope' ? 'That role cannot vote for the agency: it must be able to respond to approvals and to edit this client’s work.'
+              : 'That role is not a custom role of this client.';
+            throw new OpenwopError('validation_error', message, 400, { field: 'agencyApproverRoles', reason: `role_${problem}`, roleId });
+          }
+        }
+      }
       const client = await updateClient(tenantId, req.params.orgId, {
+        ...(namedRoles !== undefined ? { agencyApproverRoles: namedRoles } : {}),
         ...(body.externalAgents !== undefined ? { externalAgents: body.externalAgents as ExternalAgentsAccess } : {}),
         ...(body.status !== undefined ? { status: body.status as ClientStatus } : {}),
         ...(body.mode !== undefined ? { mode: body.mode as ClientMode } : {}),
@@ -212,9 +237,15 @@ export function registerCampaignOpsRoutes(deps: RouteDeps): void {
       // ADR 0924 P2b (review § 3.1) — a review's policy is frozen when it opens, so
       // a policy change closes every open review of this client (`policy_changed`);
       // the agency regenerates the change to review it under the new rules.
-      if (before.approvalPolicy !== client.approvalPolicy) {
+      const rolesOf = (c: { agencyApproverRoles?: string[] }): string => [...(c.agencyApproverRoles ?? [])].sort().join('\n');
+      const namedChanged = rolesOf(before) !== rolesOf(client);
+      // GOV-01 — who votes for the agency is frozen into a review too, so a change
+      // to the named roles closes open reviews the same way: a removed role must
+      // not keep voting on a row opened under the old list.
+      if (before.approvalPolicy !== client.approvalPolicy || namedChanged) {
         await closeReviewsForPolicyChange(tenantId, client.orgId, userId);
       }
+      if (namedChanged) auditOps(tenantId, 'client.agency_approver_roles_changed', { orgId: client.orgId, by: userId, from: before.agencyApproverRoles ?? [], to: client.agencyApproverRoles ?? [] });
       // ADR 0921 Q2 — archiving a client ends every approval link it has out,
       // and (ADR 0958 D7) suspends its signed-in collaborators, so un-archiving
       // brings none back without an agency member reactivating them.
@@ -277,6 +308,19 @@ export function registerCampaignOpsRoutes(deps: RouteDeps): void {
       const { tenantId, userId } = await authorizeClient(req, 'workspace:write');
       const { id } = await addClientNote(tenantId, req.params.orgId, (req.body as { content?: unknown } | undefined)?.content, userId);
       res.status(201).json({ noteId: id });
+    } catch (err) { next(err); }
+  });
+
+  // AGT-15 — edit a note in place. `expectedContent` is the text the editor saw:
+  // a note someone else changed meanwhile is a 409, never a silent overwrite.
+  app.patch(`${BASE}/clients/:orgId/memory/notes/:noteId`, async (req, res, next) => {
+    try {
+      const { tenantId, userId } = await authorizeClient(req, 'workspace:write');
+      const body = (req.body ?? {}) as { content?: unknown; expectedContent?: unknown };
+      const out = await updateClientNote(tenantId, req.params.orgId, req.params.noteId, body.content, userId,
+        typeof body.expectedContent === 'string' ? body.expectedContent : undefined);
+      if (!out) throw new OpenwopError('not_found', 'Note not found.', 404, { noteId: req.params.noteId });
+      res.json({ note: out.note, recallUpdated: out.recallUpdated });
     } catch (err) { next(err); }
   });
 
@@ -452,7 +496,9 @@ export function registerCampaignOpsRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/clients/:orgId/change-sets/:changeSetId/request-approval`, async (req, res, next) => {
     try {
       const { tenantId, userId } = await authorizeClient(req, 'workspace:write');
-      const out = await requestChangeSetApproval(tenantId, req.params.orgId, req.params.changeSetId, userId);
+      // GOV-05 — an optional due time for this one review (`dueAt`, ISO 8601).
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const out = await requestChangeSetApproval(tenantId, req.params.orgId, req.params.changeSetId, userId, { dueAt: body.dueAt });
       res.status(201).json({ changeSet: out.changeSet, approvalId: out.approval.approvalId, approval: { status: out.approval.status, changeSetHash: out.approval.changeSetHash } });
     } catch (err) { next(err); }
   });

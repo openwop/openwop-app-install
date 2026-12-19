@@ -147,6 +147,8 @@ done
 [ "$(state 1)$(state 2)$(state 3)$(state 4)" = MERGEDMERGEDMERGEDMERGED ] && ok "#1–#4 merged into the batch (retargeted from main)" || true
 [ "$(cut -f2 "$TMP/fake/pr-1")" = batch/feat ] && ok "a PR against main is retargeted to the batch" || bad "#1 base is $(cut -f2 "$TMP/fake/pr-1")"
 grep -q '^next: merge the next feature PR' "$TMP/out" && ok "a merge ends with a next: line" || bad "no next: line after a merge"
+# The release-manager role was retired 2026-12-19 (ADR 1253 D6): no next: line may send an agent to wait for one.
+grep -qi 'release manager' "$TMP/out" && bad "a next: line still sends the agent to a release manager" || ok "...and sends nobody to a release manager (role retired, ADR 1253 D6)"
 [ "$(count gates)" = 0 ] && ok "no full gate ran for any merge" || bad "$(count gates) gates ran during merges"
 [ "$(count quick)" = 4 ] && ok "one quick check per merge" || bad "$(count quick) quick checks for 4 merges"
 case "$(files main)" in *f1.txt*) bad "a batch merge reached main";; *) ok "main is untouched";; esac

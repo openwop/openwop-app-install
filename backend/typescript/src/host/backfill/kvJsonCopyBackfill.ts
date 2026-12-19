@@ -39,7 +39,7 @@
  * catches rows an OLD binary wrote behind the cursor during a rolling deploy
  * (the runner then takes its one re-check pass).
  */
-import { registerBackfill, type BackfillJob } from './backfillRunner.js';
+import { declarePreBootApplicability, registerBackfill, type BackfillJob } from './backfillRunner.js';
 import { kvJsonCopyEligible, kvJsonCopyMaxBytes, kvJsonCopyWithinCap } from '../../storage/kvJsonCopy.js';
 import type { Storage } from '../../storage/storage.js';
 
@@ -87,12 +87,18 @@ export const kvJsonCopyBackfill: BackfillJob = {
     if (!storage.kvCountWithoutJsonCopy) return null;
     return storage.kvCountWithoutJsonCopy();
   },
+  applies: (storage) => kvJsonCopySupported(storage),
+  notApplicableReason: 'This database has no JSONB copy column (only Postgres does).',
 };
 
-/** Register the conversion iff this backend has the column (Postgres). Returns
- *  whether it registered. */
+const kvJsonCopySupported = (storage: Storage): boolean => Boolean(storage.kvListWithoutJsonCopy && storage.kvFillJsonCopyBatch);
+// Reads the storage adapter alone, so a schema migration's removal gate can ask
+// it before the job is registered (ADR 1235 E1 review).
+declarePreBootApplicability(KV_JSON_COPY_BACKFILL_ID, kvJsonCopySupported);
+
+/** Register the conversion on every host (ADR 1235 E1); it is `not-applicable`
+ *  where the backend has no JSONB column. Returns whether it applies here. */
 export function registerKvJsonCopyBackfill(storage: Storage): boolean {
-  if (!storage.kvListWithoutJsonCopy || !storage.kvFillJsonCopyBatch) return false;
   registerBackfill(kvJsonCopyBackfill);
-  return true;
+  return kvJsonCopySupported(storage);
 }

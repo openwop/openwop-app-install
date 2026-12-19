@@ -148,3 +148,16 @@ describe('ADR 0728 — an approval attests to content', () => {
     expect((await getPlan(TENANT, ORG, PLAN))?.strategySummary).toBe('Re-planned after un-approving.');
   });
 });
+
+
+it('1423: an invalid alias write cannot pass as identical zero content on an approved plan', async () => {
+  const input = { ...base, totalBudget: { min: 0, max: 0, currency: 'USD' } };
+  const saved = await savePlan(input);
+  await transitionPlan(TENANT, ORG, saved.planId, 'approved', 'u-alice');
+  const before = await getPlan(TENANT, ORG, saved.planId);
+  await expect(savePlan({ ...input, totalBudget: { low: 1000, high: 5000, currency: 'USD' } }))
+    .rejects.toMatchObject({ code: 'validation_error', details: { reason: 'production_plan_content_invalid' } });
+  expect(await getPlan(TENANT, ORG, saved.planId)).toEqual(before);
+  // An honest retry of the approved canonical zero content is still allowed.
+  expect((await savePlan(input)).status).toBe('approved');
+});

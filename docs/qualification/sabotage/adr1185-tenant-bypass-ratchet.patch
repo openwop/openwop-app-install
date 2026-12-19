@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/tenantTxContext.ts
++++ b/backend/typescript/src/storage/tenantTxContext.ts
+@@ -392,7 +392,7 @@ export function txBeginStatements(scope: DbTxScope): { begin: string; follow?: {
+ }
+ 
+ function bypassColumns(job: string): string {
+-  return `set_config('app.tenant_bypass', 'on', true), set_config('app.tenant_job', '${sanitizeJobName(job)}', true)`;
++  return `set_config('app.tenant_bypass', 'on', false), set_config('app.tenant_job', '${sanitizeJobName(job)}', true)`;
+ }
+ 
+ /**

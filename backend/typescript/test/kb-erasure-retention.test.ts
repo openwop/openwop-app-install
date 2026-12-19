@@ -83,6 +83,35 @@ describe('KB-3 — subject erasure reaches the document AND its derivatives', ()
     expect(texts, 'a deleted document whose embedding survives is still retrievable').not.toContain('LMN-3321');
   });
 
+  // ADR 1237 P5 (Proofline probe triage) — `kb:docrev`, `kb:veccache` and
+  // `kb:enrichcache` are DERIVED from a document and carry no subject key of their own,
+  // so no eraser reads them directly. They are reached through `deleteDocument`, which
+  // the subject eraser calls for a subject-keyed document. This proves that path.
+  it('a SUBJECT-KEYED document takes its revision log, vector cache and enrichment cache with it', async () => {
+    const tenantId = `kberase-derived-${Date.now()}`;
+    const col = await createCollection(tenantId, ORG, SUBJECT, { name: 'People' });
+    const documentId = `profile:${SUBJECT}`;
+    await ingestDocument(tenantId, ORG, SUBJECT, col.collectionId, { title: 'Profile', text: 'Leaver 9001 dossier.' }, { documentId });
+    const vecCache = new DurableCollection<{ key: string; tenantId: string; model: string; textHash: string; vector: number[] }>('kb:veccache', (r) => r.key);
+    const docRev = new DurableCollection<{ key: string; tenantId: string; documentId: string; revision: number; textHash: string; title: string; changedAt: string }>('kb:docrev', (r) => r.key);
+    const enrich = new DurableCollection<{ tenantId: string; collectionId: string; documentId: string; chunkIndex: number; chunkHash: string; docHash: string; titleHash: string; provider: string; model: string; prefix: string }>(
+      'kb:enrichcache', (r) => `${r.tenantId}:${r.collectionId}:${r.documentId}:${r.chunkIndex}`);
+    await vecCache.put({ key: `${tenantId}:${documentId}:0`, tenantId, model: 'm', textHash: 'h', vector: [0.1] });
+    await docRev.put({ key: `${tenantId}:${documentId}:000009`, tenantId, documentId, revision: 9, textHash: 'h', title: 'Leaver 9001 dossier', changedAt: new Date().toISOString() });
+    await enrich.put({ tenantId, collectionId: col.collectionId, documentId, chunkIndex: 0, chunkHash: 'c', docHash: 'd', titleHash: 't', provider: 'p', model: 'm', prefix: 'About leaver 9001' });
+    const storage = hostExtStorage();
+    const keys = [
+      `hostext:kb:veccache:${tenantId}:${documentId}:0`,
+      `hostext:kb:docrev:${tenantId}:${documentId}:000009`,
+      `hostext:kb:enrichcache:${tenantId}:${col.collectionId}:${documentId}:0`,
+    ];
+    for (const k of keys) expect(await storage.kvGet(k), `non-vacuity: ${k} seeded`).not.toBeNull();
+
+    expect((await eraseSubjectKb(tenantId, SUBJECT)).documentsDeleted).toBe(1);
+
+    for (const k of keys) expect(await storage.kvGet(k), `${k} outlived its erased document`).toBeNull();
+  });
+
   it('ORG knowledge is RETAINED with the attribution anonymized (not destroyed)', async () => {
     // The same anonymize-don't-delete decision features/crm/erasure.ts records: a
     // company policy document does not stop being the company's because the person

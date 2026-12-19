@@ -30,7 +30,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
 import { createCheckoutSession } from '../src/features/billing/billingService.js';
-import { createStripePortalSession, getStripePaymentIntent, toStripeMinorUnits } from '../src/features/billing/stripeApi.js';
+import { createStripePortalSession, getStripePaymentIntent, toStripeMinorUnits } from '../src/host/stripe/stripeApi.js';
 import { createProduct, createOrder, getOrder, markAsPaid, __resetCommerce } from '../src/features/commerce/commerceService.js';
 
 interface StripeCall { method?: string; path?: string; auth?: string; stripeVersion?: string | string[]; body?: string }

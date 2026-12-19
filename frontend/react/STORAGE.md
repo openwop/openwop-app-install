@@ -98,7 +98,14 @@ stay too, because they have no server copy:
 | `openwop:creative-briefs:pending-reel:` | session | ref | `features/creative-briefs/pendingReel.ts` |
 | `openwop-app.builder.workflows.migration.` | local | pref | `builder/persistence/localStore.ts` |
 | `openwop-app.chat.` | local | pref | `chat/` (longer prefixes above win) |
-| `team-ledger:seen:` | local | pref | `features/projects/teamLedgerClient.ts` |
+| `team-ledger:seen:` | local | pref | `features/team-intent-ledger/teamLedgerClient.ts` |
+| `openwop-app.shell.org:` | local | ref | `ui/shellOrg.ts` (the shell's selected org per `${tenantId}:${userId}`, ADR 1107 D1) |
+
+A public visitor's own keys are not in the registry, because they belong to the
+visitor's consent, not to a sign-in: `owp:consent`, `owp:vk:<orgId>` (local,
+`features/site/visitorConsent.ts`) and `owp:src:<orgId>` (session, campaign tags and
+referrer of this visit, `features/site/visitorSignal.ts`). All but the choice itself
+are written only while the visitor allows analytics, and removed when they refuse.
 
 ## Adding a key
 

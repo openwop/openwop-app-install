@@ -12,6 +12,7 @@ import type { FrameBase } from '../../canvas/frameOps.js';
 import { RequiredEnumWidget } from '../../canvas/widgets.js';
 import { CampaignContentView } from '../../chat/artifacts/CampaignPreview.js';
 import { campaignGraph } from './campaignGraph.js';
+import { PlanCampaignLink } from './PlanCampaignLink.js';
 
 export interface CampaignDoc {
   name: string;
@@ -110,4 +111,6 @@ export const campaignStudioDefinition: CanvasEditorDefinition<CampaignDoc, Frame
   ],
   docPropDefs: [long('objective', 'Objective'), long('audience', 'Audience')],
   propertyWidgets: { 'enum-required': RequiredEnumWidget },
+  // The ADR 0570 follow-up (ADR 1246 P3): "Part of campaign X", with Link / Change / Unlink.
+  ToolbarExtras: PlanCampaignLink,
 };

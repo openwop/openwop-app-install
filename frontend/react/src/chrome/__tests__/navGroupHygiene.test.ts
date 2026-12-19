@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { FEATURES, navGroups } from '../features.js';
+import { FEATURES, HEADERLESS_GROUP_IDS, navGroups } from '../features.js';
 import { navLabel } from '../navText.js';
 
 /**
@@ -38,6 +38,25 @@ describe('nav group hygiene (#5786 §5)', () => {
     // An unordered entry sorts after every ordered one, so a new one without an
     // order would land below Settings again.
     expect(ws?.items.filter((i) => i.order === undefined).map((i) => navLabel(i))).toEqual([]);
+  });
+
+  // ADR 1236 N2 — single-entry groups keep their header upstream (auto-folding
+  // would move an entry between groups by toggle state, and the collapse cookie is
+  // keyed by group). This is a REPORT, not a failure: a new one-entry group shows
+  // up in the test output as a visible choice. An adopter regroups with the
+  // ADR 1106 D2 layer.
+  it('reports stock groups with one declared entry (ADR 1236 N2)', () => {
+    const single: string[] = [];
+    for (const tier of ['workspace', 'admin']) {
+      for (const g of byTier(tier)) {
+        if (g.items.length !== 1 || HEADERLESS_GROUP_IDS.has(g.id)) continue;
+        single.push(`${tier}/${g.id}`);
+        // The decision itself: a one-entry group is NOT folded into a neighbour
+        // and keeps its header.
+        expect(g.headerless, `${tier}/${g.id} keeps its header`).toBeUndefined();
+      }
+    }
+    if (single.length > 0) console.warn(`[nav hygiene] single-entry groups (kept, ADR 1236 N2): ${single.join(', ')}`);
   });
 
   it('the lock set is exactly Settings and Menu settings (ADR 1106 D1, Q1)', () => {

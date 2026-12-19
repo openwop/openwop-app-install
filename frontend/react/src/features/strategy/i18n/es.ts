@@ -315,4 +315,10 @@ export const messages = {
   priorityContextLoadFailed: "No se han podido cargar los detalles de prioridad, así que las ideas vinculadas pueden mostrar su id en lugar de su título, y faltan su posición y su puntuación: esto no significa que no estén priorizadas.",
   chipsLoadFailed: "No se ha podido cargar la alineación estratégica: esto no significa que este proyecto no esté alineado con ninguna estrategia.",
   strategiesLoadFailed: "No se pudieron cargar las estrategias, así que esta lista puede estar incompleta.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'No se pudo cargar este mosaico.',
+  strategyEmpty: 'Aún no hay estrategias.',
+  strategyOnTrack: 'En curso',
+  strategyAtRisk: 'En riesgo',
+  strategyOffTrack: 'Desviada',
 } as const;

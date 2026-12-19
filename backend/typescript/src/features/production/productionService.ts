@@ -373,6 +373,11 @@ declareCollection('production:plan', { // ADR 1169 P2
 });
 // Census wave G — `updatedBy` is the member who last moved the plan's status; eraseProductionSubject re-attributes it.
 declarePiiFields('production:plan', ['updatedBy'], { maskGloballyByFieldName: false });
+const MAX_PLAN_SAVE_ATTEMPTS = 3;
+
+function planWriteContended(): OpenwopError {
+  return new OpenwopError('conflict', 'The production plan changed during this write. Reload and try again.', 409, { reason: 'plan_write_contended' });
+}
 
 export async function listPlans(tenantId: string, orgId: string): Promise<ProductionPlan[]> {
   return (await plans.listForTenantIndexed(tenantId))
@@ -398,14 +403,74 @@ export async function getPlan(tenantId: string, orgId: string, planId: string): 
  * change a plan's meaning and the model can't usefully "repair" a 121-char string.
  * But a structural/enum violation that would SILENTLY CHANGE meaning (a non-array
  * `recommendations` coerced to `[]`, an unknown `executionRoute` coerced to
- * 'internal', an unknown vendor `type` coerced to 'contractor') is a typed failure,
+ * 'internal') is a typed failure,
  * never success-with-empty (the repo non-negotiable). Keyed on the SSoT enum
  * constants (EXECUTION_ROUTES / VENDOR_TYPES) so the reject boundary can't drift
  * from the coercion sets or the `production.plan` artifact schema. A legitimately
  * sparse-but-well-formed plan (empty recommendations, absent optionals) still
  * persists — this rejects malformed, not minimal.
  */
-function assertValidPlanContent(input: { strategySummary: unknown; recommendations?: unknown }): void {
+/** Supplied shape is authority-bearing content; only an absent value or a
+ * legacy empty object is an unknown placeholder. Never reinterpret aliases. */
+function planRecord(raw: unknown): Record<string, unknown> | undefined {
+  return raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw as Record<string, unknown> : undefined;
+}
+function planShapeErrors(input: { recommendations?: unknown; totalBudget?: unknown; timeline?: unknown; capabilityAssessment?: unknown }): string[] {
+  const errors: string[] = [];
+  const object = (raw: unknown, path: string, keys: readonly string[]): Record<string, unknown> | undefined => {
+    if (raw === undefined) return undefined;
+    const o = planRecord(raw);
+    if (!o) { errors.push(`${path} must be an object.`); return undefined; }
+    if (Object.keys(o).length === 0) return undefined; // legacy unknown placeholder
+    if (Object.keys(o).some((key) => !keys.includes(key))) errors.push(`${path} contains unsupported fields.`);
+    return o;
+  };
+  const finite = (raw: unknown): raw is number => typeof raw === 'number' && Number.isFinite(raw) && raw >= 0;
+  const budget = (raw: unknown, path: string): void => {
+    const o = object(raw, path, ['min', 'max', 'currency', 'breakdown']);
+    if (!o) return;
+    if (!finite(o.min) || !finite(o.max)) errors.push(`${path} requires finite non-negative min and max.`);
+    if (typeof o.currency !== 'string' || !o.currency.trim()) errors.push(`${path}.currency is required.`);
+    if (o.breakdown !== undefined) {
+      if (!Array.isArray(o.breakdown)) errors.push(`${path}.breakdown must be an array.`);
+      else if (o.breakdown.some((entry) => {
+        const b = planRecord(entry);
+        return !b || Object.keys(b).some((key) => !['item', 'cost'].includes(key))
+          || typeof b.item !== 'string' || !b.item.trim() || !finite(b.cost);
+      })) errors.push(`${path}.breakdown entries require item and finite non-negative cost.`);
+    }
+  };
+  budget(input.totalBudget, 'totalBudget');
+  if (Array.isArray(input.recommendations)) input.recommendations.forEach((rec, i) => {
+    const r = planRecord(rec);
+    if (r) budget(r.budget, `recommendations[${i}].budget`);
+  });
+  const timeline = object(input.timeline, 'timeline', ['estimatedDeliveryDate', 'milestones']);
+  if (timeline) {
+    if (timeline.estimatedDeliveryDate !== undefined && typeof timeline.estimatedDeliveryDate !== 'string') errors.push('timeline.estimatedDeliveryDate must be a string.');
+    if (timeline.milestones !== undefined) {
+      if (!Array.isArray(timeline.milestones)) errors.push('timeline.milestones must be an array.');
+      else if (timeline.milestones.some((entry) => {
+        const m = planRecord(entry);
+        return !m || Object.keys(m).some((key) => !['date', 'deliverable'].includes(key))
+          || typeof m.date !== 'string' || !m.date.trim() || typeof m.deliverable !== 'string' || !m.deliverable.trim();
+      })) errors.push('timeline.milestones entries require date and deliverable.');
+    }
+  }
+  const assessment = object(input.capabilityAssessment, 'capabilityAssessment', ['strengths', 'gaps', 'overallRecommendation', 'confidence']);
+  if (assessment) {
+    for (const key of ['strengths', 'gaps']) {
+      const value = assessment[key];
+      if (value !== undefined && (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string'))) errors.push(`capabilityAssessment.${key} must be a string array.`);
+    }
+    if (assessment.overallRecommendation !== undefined && typeof assessment.overallRecommendation !== 'string') errors.push('capabilityAssessment.overallRecommendation must be a string.');
+    if (assessment.confidence !== undefined && (typeof assessment.confidence !== 'number' || !Number.isFinite(assessment.confidence) || assessment.confidence < 0 || assessment.confidence > 1)) errors.push('capabilityAssessment.confidence must be between zero and one.');
+  }
+  return errors.slice(0, 10);
+}
+
+function assertValidPlanContent(input: { strategySummary: unknown; recommendations?: unknown; totalBudget?: unknown; timeline?: unknown; capabilityAssessment?: unknown }): void {
   const errors: string[] = [];
   if (typeof input.strategySummary !== 'string' || input.strategySummary.trim() === '') {
     errors.push('strategySummary is required and must be a non-empty string.');
@@ -428,17 +493,18 @@ function assertValidPlanContent(input: { strategySummary: unknown; recommendatio
       }
       // NOTE: matchingVendors are deliberately NOT type-gated here — PIC-1 already
       // DROPS hallucinated vendors (vendorId not in the org directory) at cleaning
-      // time, and a directory-backed vendor's `type` label is advisory (coerced),
+      // time; model labels are advisory and PIC-7 takes name/type from the directory,
       // so rejecting the whole plan on it would escalate a droppable vendor into a
       // hard failure (a regression on the case PIC-1 was built to absorb).
     });
   }
+  errors.push(...planShapeErrors(input));
   if (errors.length) {
     throw new OpenwopError(
       'validation_error',
       `The production plan is invalid — fix and regenerate: ${errors.slice(0, 10).join(' ')}`,
       422,
-      { errors: errors.slice(0, 10) },
+      { reason: 'production_plan_content_invalid', errors: errors.slice(0, 10) },
     );
   }
 }
@@ -456,58 +522,66 @@ export async function savePlan(input: {
   capabilityAssessment?: unknown;
 }): Promise<ProductionPlan> {
   // PIC-2 — closed-world semantic gate at the durable write boundary; fail typed
-  // BEFORE any coercion or `plans.put`, so invalid model output never persists.
+  // BEFORE any coercion or plan CAS, so invalid model output never persists.
   assertValidPlanContent(input);
   const planId = optStr(input.planId, MAX.short) ?? `pln:${randomUUID()}`;
-  const existing = await getPlan(input.tenantId, input.orgId, planId);
-  // PIC-1 — the set of vendorIds that actually exist for this tenant/org, so a
-  // recommended vendor that references a non-existent directory row is dropped.
-  const knownVendorIds = new Set((await listVendors(input.tenantId, input.orgId)).map((v) => v.vendorId));
-  const ts = nowIso();
-  const plan: ProductionPlan = {
-    planId,
-    tenantId: input.tenantId,
-    orgId: input.orgId,
-    ...(optStr(input.briefId, MAX.short) ? { briefId: optStr(input.briefId, MAX.short) } : {}),
-    ...(optStr(input.workflowRunId, MAX.short) ? { workflowRunId: optStr(input.workflowRunId, MAX.short) } : {}),
-    strategySummary: cleanStr(input.strategySummary, MAX.notes),
-    recommendations: cleanRecommendations(input.recommendations, knownVendorIds),
-    totalBudget: cleanBudget(input.totalBudget),
-    timeline: cleanTimeline(input.timeline),
-    capabilityAssessment: cleanAssessment(input.capabilityAssessment),
-    // ADR 0728 D2 — this line used to be defended as "a re-generate never silently
-    // un-approves an accepted plan". That is the WEAKER property: preserving the
-    // status across a full content replacement does not protect the approval, it
-    // DETACHES it — the row would then read "approved by Alice" over content Alice
-    // never saw, while `recommendations` is what routes real work to real vendors.
-    // The status is still carried (a human's decision is not ours to reset); what
-    // changed is that D1 below refuses the replacement outright.
-    status: existing?.status ?? 'draft',
-    generatedAt: existing?.generatedAt ?? ts,
-    updatedAt: ts,
-  };
-  // ADR 0728 D1 — an approval attests to CONTENT. Once a human has moved a plan out
-  // of `draft`, a write that would change what they approved is refused, typed. The
-  // comparison is CLEANED-candidate vs stored (this `plan`, built above, not the raw
-  // input): `cleanRecommendations` drops unknown vendors, `cleanBudget` normalises
-  // the currency and `cleanStr` truncates, so raw-vs-stored would report a difference
-  // for input that cleans to the identical record — and the refusal would fire on an
-  // honest idempotent retry, which is the one case that MUST keep working.
-  if (existing && existing.status !== 'draft' && planContentChanged(existing, plan)) {
-    throw new OpenwopError(
-      // `conflict` is this codebase's established 409 (163 uses); a feature-local code
-      // would mean widening the shared `OpenwopErrorCode` union for one guard. The
-      // machine-readable discriminator rides `details.reason`.
-      'conflict',
-      `Plan '${planId}' is '${existing.status}', not a draft — a human approved its contents. `
-      + 'Generating different content into it would leave the approval attached to something nobody reviewed. '
-      + 'Generate a new plan instead, or move this one back to draft first.',
-      409,
-      { reason: 'plan_not_draft', planId, status: existing.status },
-    );
+  for (let attempt = 0; attempt < MAX_PLAN_SAVE_ATTEMPTS; attempt++) {
+    // A chosen id is global: a scoped null is not evidence that it is unowned.
+    const existing = await plans.get(planId);
+    if (existing && (existing.tenantId !== input.tenantId || existing.orgId !== input.orgId)) {
+      throw new OpenwopError('not_found', 'Production plan not found.', 404, { planId });
+    }
+    // PIC-1/PIC-7 — scoped directory records own both reference membership and labels.
+    // Unknown/foreign ids are still dropped; model labels never rename a vendor.
+    const knownVendors = new Map<string, Vendor>((await listVendors(input.tenantId, input.orgId)).map((v) => [v.vendorId, v]));
+    const ts = nowIso();
+    const plan: ProductionPlan = {
+      planId,
+      tenantId: input.tenantId,
+      orgId: input.orgId,
+      ...(optStr(input.briefId, MAX.short) ? { briefId: optStr(input.briefId, MAX.short) } : {}),
+      ...(optStr(input.workflowRunId, MAX.short) ? { workflowRunId: optStr(input.workflowRunId, MAX.short) } : {}),
+      strategySummary: cleanStr(input.strategySummary, MAX.notes),
+      recommendations: cleanRecommendations(input.recommendations, knownVendors, existing && existing.status !== 'draft' ? existing.recommendations : undefined),
+      totalBudget: cleanBudget(input.totalBudget),
+      timeline: cleanTimeline(input.timeline),
+      capabilityAssessment: cleanAssessment(input.capabilityAssessment),
+      // ADR 0728 D2 — this line used to be defended as "a re-generate never silently
+      // un-approves an accepted plan". That is the WEAKER property: preserving the
+      // status across a full content replacement does not protect the approval, it
+      // DETACHES it — the row would then read "approved by Alice" over content Alice
+      // never saw, while `recommendations` is what routes real work to real vendors.
+      // The status is still carried (a human's decision is not ours to reset); what
+      // changed is that D1 below refuses the replacement outright.
+      status: existing?.status ?? 'draft',
+      generatedAt: existing?.generatedAt ?? ts,
+      updatedAt: ts,
+    };
+    // ADR 0728 D1 — an approval attests to CONTENT. Once a human has moved a plan out
+    // of `draft`, a write that would change what they approved is refused, typed. The
+    // comparison is CLEANED-candidate vs stored (this `plan`, built above, not the raw
+    // input): `cleanRecommendations` drops unknown vendors, `cleanBudget` normalises
+    // the currency and `cleanStr` truncates, so raw-vs-stored would report a difference
+    // for input that cleans to the identical record — and the refusal would fire on an
+    // honest idempotent retry, which is the one case that MUST keep working.
+    if (existing && existing.status !== 'draft' && planContentChanged(existing, plan)) {
+      throw new OpenwopError(
+        // `conflict` is this codebase's established 409 (163 uses); a feature-local code
+        // would mean widening the shared `OpenwopErrorCode` union for one guard. The
+        // machine-readable discriminator rides `details.reason`.
+        'conflict',
+        `Plan '${planId}' is '${existing.status}', not a draft — a human approved its contents. `
+        + 'Generating different content into it would leave the approval attached to something nobody reviewed. '
+        + 'Generate a new plan instead, or move this one back to draft first.',
+        409,
+        { reason: 'plan_not_draft', planId, status: existing.status },
+      );
+    }
+    if (await plans.compareAndSwap(existing, plan)) return plan;
+    // Lost create/update: the collection attempts marker repair, then re-read
+    // ownership, lifecycle and PIC-7 snapshots. Never use a stale admission.
   }
-  await plans.put(plan);
-  return plan;
+  throw planWriteContended();
 }
 
 /** ADR 0728 D1 — CONTENT equality for the approval guard. Deliberately excludes the
@@ -566,8 +640,10 @@ export async function transitionPlan(
   const p = await getPlan(tenantId, orgId, planId);
   if (!p) return null;
   const next: ProductionPlan = { ...p, status, updatedAt: nowIso(), updatedBy: actor };
-  await plans.put(next);
-  return next;
+  // Do not retry onto a new snapshot: that could approve content never observed
+  // by this transition. The caller must reload/review before another request.
+  if (await plans.compareAndSwap(p, next)) return next;
+  throw planWriteContended();
 }
 
 // ── plan-field sanitizers (untrusted AI output → bounded typed record) ────────
@@ -630,11 +706,11 @@ function cleanAssessment(raw: unknown): ProductionPlan['capabilityAssessment'] {
   };
 }
 
-function cleanRecommendations(raw: unknown, knownVendorIds: Set<string>): ProductionRecommendation[] {
+function cleanRecommendations(raw: unknown, knownVendors: ReadonlyMap<string, Vendor>, storedRecommendations?: ProductionRecommendation[]): ProductionRecommendation[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .slice(0, 100)
-    .map((r) => {
+    .map((r, recommendationIndex) => {
       const o = (r ?? {}) as Record<string, unknown>;
       const route: ExecutionRoute = (EXECUTION_ROUTES as readonly string[]).includes(String(o.executionRoute))
         ? (o.executionRoute as ExecutionRoute)
@@ -669,20 +745,28 @@ function cleanRecommendations(raw: unknown, knownVendorIds: Set<string>): Produc
             const mo = (mv ?? {}) as Record<string, unknown>;
             const vendorId = optStr(mo.vendorId, MAX.short);
             const name = optStr(mo.name, MAX.name);
-            const type: VendorType = (VENDOR_TYPES as readonly string[]).includes(String(mo.type)) ? (mo.type as VendorType) : 'contractor';
             if (!vendorId || !name) return null;
             // PIC-1 — plan→vendor referential integrity: a matchingVendor must
             // REFERENCE a real directory row for this tenant/org. Drop a
             // fabricated/unknown vendorId (a model can hallucinate one) rather
             // than persist a dangling reference; warn so the hallucination is
             // observable.
-            if (!knownVendorIds.has(vendorId)) {
+            const vendor = knownVendors.get(vendorId);
+            if (!vendor) {
               log.warn('production_plan_vendor_dropped', { vendorId, reason: 'not_in_directory' });
               return null;
             }
-            return { vendorId, name, type, matchReason: cleanStr(mo.matchReason, MAX.short) };
+            return { vendorId, name: vendor.name, type: vendor.type, matchReason: cleanStr(mo.matchReason, MAX.short) };
           })
-          .filter((mv): mv is NonNullable<typeof mv> => mv !== null);
+          .filter((mv): mv is NonNullable<typeof mv> => mv !== null)
+          .map((mv, vendorIndex) => {
+            // ADR 0728 / PIC-7 — approval freezes labels as content. On a retry,
+            // retain the SAME cleaned position's snapshot only for the SAME id.
+            // Filter first: a dropped ghost/missing-name entry must not shift it.
+            // Never use an id-only map: legacy duplicate labels may differ.
+            const stored = storedRecommendations?.[recommendationIndex]?.matchingVendors?.[vendorIndex];
+            return stored?.vendorId === mv.vendorId ? { ...mv, name: stored.name, type: stored.type } : mv;
+          });
       }
       return rec;
     });

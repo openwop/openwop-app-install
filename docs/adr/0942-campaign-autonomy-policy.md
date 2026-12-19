@@ -1254,3 +1254,61 @@ elapsed-window effect grant must bind the run, policy, real facts and content;
 this recovery does not treat an arbitrary elapsed timer as effect authority.
 P3b client-party quorum, wider effect integration and the remaining ADR phases
 remain open; this is not a full autonomy-program completion claim.
+
+## Correction — pausing stops the campaign, with or without a policy (2026-12-15)
+
+D3 layer 5 blocked new external actions for a paused or archived campaign, but only
+when autonomy applied to the run. Three gaps made the product copy ("a paused campaign
+does not send, post or spend") untrue:
+
+- **Autonomy off.** An unstamped campaign run with the toggle OFF (its default) returned
+  `unbound`, so the status was never read. Ads, texts, posts and campaign email are now
+  blocked for a stopped campaign whatever the toggle says. Publishing a page or a report
+  is unchanged.
+- **Ads already running.** Changing the status paused nothing on the platforms. See the
+  same-day correction in ADR 0952.
+- **Email.** A broadcast linked to the campaign (`marketingCampaignId`, else its brief) is
+  HELD: refused 409 `campaign_paused` before the pin and before any ledger row, and checked
+  again before each recipient. The email keeps its state and approval, and sending it after
+  the resume reaches each person once. Hold, not skip, because nothing sends a broadcast on
+  a timer: a person (or an approval) does, so there is no due slot to miss, and a skip row
+  is terminal. A campaign run's marketing email (`ctx.email`, `core.email.send`) fails typed
+  with the same code and is NOT held: the error is not retryable, the run ends, and the
+  resume does not continue it, so start a new run. Transactional mail is never refused.
+
+The email lanes enforce the stop only. They do not yet enforce an `approve` outcome for
+`email.campaign-send` at the adapter: existing chains have no covering grant and would all
+stop. `completed` is still not a stopped status in itself (see the next correction). Social posts and journey texts were already
+checked at their adapters. A journey run started by an event carries no campaign tag, so it
+belongs to no campaign and is not stopped by one.
+
+## Correction — a deleted campaign stays stopped (2026-12-16)
+
+The correction above read a deleted campaign as "not stopped", so deleting a paused campaign
+released what the pause had held.
+
+- **Gone is a stop.** When an email, an ad row or a run names a campaign that is gone,
+  `campaignStopReason` answers `campaign_deleted`: broadcasts, run emails, texts, posts, ads and
+  catalog pushes are refused, and the executor does not retry it. The delete leaves a `retired`
+  marker, but a row removed by hand with no marker is refused too, because the link still names
+  it. A send that names no campaign is not affected. Nothing can resume a deleted campaign, so
+  the messages do not offer it.
+- **Records that name only the brief.** Starting a deleted campaign's brief again makes a new
+  campaign. A record older than that campaign belongs to the deleted one and stays refused,
+  after any number of deletes and starts. The new start moves the brief index past the retired
+  marker, so the answer is read off the current campaign itself: it was made by a start
+  (`ignitedAt`) and its id is not the one derived from the brief, so it replaced a deleted one.
+  A record made in the same millisecond as the new campaign counts as older. A record older than
+  the brief's first campaign belongs to that first campaign.
+- **Only `active` ends a stop.** A paused or archived campaign moved to `completed` or `draft`
+  keeps `stoppedFrom`, its list of ads and every refusal. A running campaign marked `completed`
+  behaves as before; whether `completed` should stop anything is still an open question.
+- **The reason is the pause.** Texts, posts and ads refused by a stop report `campaign_paused`,
+  `campaign_archived` or `campaign_deleted`, not `autonomy_blocked`. The run timeline and the
+  external `campaign_explain` tool show all four as blocked. With autonomy off that is the whole
+  verdict, and the `campaign.autonomy.decision` audit row names the stop and the campaign. Under
+  a policy that itself blocks the action, the policy is still the reason (D3's tie rule).
+- **The same sequence for a new campaign.** Publishing an email sequence again after its
+  campaign was deleted and its brief started again drafts new emails for the new campaign. It
+  used to return the old ones, which stay stopped. If the campaign cannot be read, publishing
+  again fails (503 `campaign_status_unreadable`) instead of returning them.

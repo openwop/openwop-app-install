@@ -24,7 +24,6 @@ import { SubjectKnowledgePanel, type SubjectKnowledgeClient } from '../../knowle
 import { ProjectSchedulesTab } from './ProjectSchedulesTab.js';
 import { ProjectWorkflowsTab } from './ProjectWorkflowsTab.js';
 import { ProjectOverviewTab } from './ProjectOverviewTab.js';
-import { ProjectLedgerTab } from './ProjectLedgerTab.js';
 // ADR 0079 Phase 4 — strategy alignment is composed from the strategy feature
 // (one-directional import; the strategy package never imports projects).
 import { ProjectStrategyChips } from '../strategy/StrategyAlignment.js';
@@ -35,6 +34,7 @@ import { ProjectClientMessages } from './ProjectClientMessages.js';
 // ADR 0084 correction — notebooks (Sources) + podcasts as project tabs, not standalone.
 import { useFeatureAccess, useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 import { featureProjectTabs } from '../registry.js';
+import { featureLazyProjectTabs } from '../featureExtensions.js';
 import { ProjectSourcesPanel } from '../notebooks/NotebooksPage.js';
 import { ProjectPodcastPanel } from '../podcasts/PodcastStudioPage.js';
 import { classifyHttpError } from '../../client/classifyHttpError.js';
@@ -46,16 +46,18 @@ import {
   getProjectKnowledge, listOrgs, createCollection, unbindCollection, ingestText, deleteDocument, retrieve,
 } from './projectKnowledgeClient.js';
 
-type HostTab = 'overview' | 'ledger' | 'members' | 'clients' | 'chat' | 'board' | 'memory' | 'knowledge' | 'sources' | 'podcast' | 'workflows' | 'schedules';
+type HostTab = 'overview' | 'members' | 'clients' | 'chat' | 'board' | 'memory' | 'knowledge' | 'sources' | 'podcast' | 'workflows' | 'schedules';
 /** A host tab, or a feature-contributed tab's key (ADR 1090). */
 type Tab = HostTab | (string & {});
 
-/** ADR 1090 — every contributed tab, computed once: the registry is fixed at boot. */
-const CONTRIBUTED_TABS = featureProjectTabs();
+/** ADR 1090 — every contributed tab, computed once: the registry is fixed at boot.
+ *  Core-shrink W2c — the lazily declared ones too (the team ledger's Ledger tab),
+ *  after the eager ones, in the same order rule. */
+const CONTRIBUTED_TABS = [...featureProjectTabs(), ...featureLazyProjectTabs()]
+  .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.key.localeCompare(b.key));
 
 const TAB_LABEL_KEYS: Record<HostTab, string> = {
   overview: 'tabOverview',
-  ledger: 'tabLedger',
   members: 'tabMembers',
   // ADR 1099 P1 — inviting outside parties to this project.
   clients: 'tabClientAccess',
@@ -102,7 +104,7 @@ export function ProjectDetailPage(): JSX.Element {
   // write here; the routes still decide (an editor who is not an admin is told so).
   const clientPortalEnabled = useFeatureAccess('projects.client-portal').enabled;
   const HOST_TABS: readonly HostTab[] = [
-    'overview', 'ledger', 'members',
+    'overview', 'members',
     ...(clientPortalEnabled && project?.canWrite ? ['clients' as const] : []),
     'chat', 'board', 'memory', 'knowledge',
     ...(notebooksEnabled ? ['sources' as const] : []),
@@ -124,7 +126,12 @@ export function ProjectDetailPage(): JSX.Element {
     }
     return out;
   }, [visible, project?.canWrite, project?.myRole]);
-  const TABS: readonly Tab[] = [...HOST_TABS, ...contributed.map((c) => c.key)];
+  // Core-shrink W2c — a contributed tab may sit right after a visible host tab
+  // (`afterHostTab`); the rest follow the host tabs, as before.
+  const TABS: readonly Tab[] = [
+    ...HOST_TABS.flatMap((h) => [h, ...contributed.filter((c) => c.afterHostTab === h).map((c) => c.key)]),
+    ...contributed.filter((c) => !c.afterHostTab || !HOST_TABS.includes(c.afterHostTab as HostTab)).map((c) => c.key),
+  ];
   const tabParam = searchParams.get('tab');
   const tab: Tab = TABS.some((id) => id === tabParam) ? (tabParam as Tab) : 'overview';
   // PROJ-UX-2 — the charter editor (Overview tab) reports its dirty state here,
@@ -323,8 +330,6 @@ export function ProjectDetailPage(): JSX.Element {
               toggle-gated; renders nothing when off or unaligned). */}
           <ProjectStrategyChips projectId={project.id} />
         </>
-      ) : tab === 'ledger' ? (
-        <ProjectLedgerTab project={project} canWrite={canWrite} />
       ) : tab === 'members' ? (
         <ProjectMembersTab project={project} canWrite={canWrite} onSaved={setProject} />
       ) : tab === 'clients' ? (

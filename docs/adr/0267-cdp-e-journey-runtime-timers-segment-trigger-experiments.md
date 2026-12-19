@@ -1,11 +1,30 @@
 # ADR 0267 — CDP-E: Journey runtime — self-advancing timers, segment-entered triggers, experiments & canvas
 
-**Status:** in-progress (timer + segment-trigger + holdout + split node + frequency governor; journey canvas FE is the remaining large-UI follow-on)
+**Status:** implemented — the journey runtime (decided 2026-12-19). The journey canvas is ADR 1254, journey mode in the workflow builder
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** the runtime this ADR shipped (timer, segment trigger, holdout, split node, frequency governor) is implemented. The user asked for the dedicated journey canvas to be planned now through `/architect`, and chose its path. **ADR 1254 (journey mode in the workflow builder, PR #7012, merged) is the decided path** for the remaining canvas work in §4. The user's decisions:
+>
+> - **D1:** option (d), journey mode in the one workflow builder, not a second canvas. Research every Braze Canvas lesson and apply it to our builder canvas.
+> - **D2:** no sub-toggle. Journey mode rides the existing `campaign-journeys` toggle.
+> - **D3:** a goal exits at a step boundary (as Braze does). Instant exit is a follow-up on ADR 0299. The user re-confirmed this after a correction.
+> - **D4:** the architect decides the in-flight UX. Decided in ADR 1254 § In-flight version policy: runs stay pinned to their revision and drain by default; P1 shows counts by version; P3 adds Stop vN; P4 adds Move to vN+1; mid-graph redirect is rejected.
+> - **D5:** the architect decides the step-count UX. Decided in ADR 1254 § Per-step counts: "here now" from live runs in P1, then a counts-only daily rollup in P1b.
+> - **D6:** build P0–P1 now under the new ADR (1254). The architect decides the six Braze questions and consolidates them there; the user reviews the result.
+>
+> Prior Status line, kept for the record: in-progress (timer + segment-trigger + holdout + split node + frequency governor; journey canvas FE is the remaining large-UI follow-on)
+
 **Date:** 2026-07-05
 
 > **Graduation:** the journey-canvas FE graduates **second** (after CDP-C segments), on a higher bar — journeys act on data (outbound messaging), so the consent/frequency/purpose controls must be proven on live data first. See [ADR 0262 § Graduation decision](0262-cdp-customer-data-platform-program.md#graduation-decision-added-2026-07-18--the-cdp-graduation-call). Parked until that trigger; the runtime already ships, the palette on the existing `BuilderCanvas` is FE-only.
 **Depends on:** ADR 0262 (CDP program + rulings — esp. #2 replay), the workflow executor (`executor/scheduler.ts`, `suspendManager.ts`, `approvalGateTimeout.ts`), ADR 0034 (trigger ingestion) + `host/hostEventDispatcher.ts`, ADR 0222 (journeys-are-workflow-chains), ADR 0099 (run-start-context replay seam), ADR 0211/0265 (segments), ADR 0072 (builder canvas), `host/variantAssignment.ts` (bucketing)
 **Part of:** CDP program (ADR 0262). CDP-E, Phases 0/1/3.
+
+> **Correction 2026-12-18 (ADR 1254).** The journey canvas is no longer parked behind the CDP-E graduation
+> trigger. The user decided to build it now behind the `campaign-journeys` toggle, which stays OFF by
+> default, so graduation still gates turning journeys on for tenants, not building the editor. "Point the
+> journey builder at the existing `BuilderCanvas`, no second canvas" stands: ADR 1254 builds it as a
+> journey MODE of the one builder (detected from the `enroll` node), with node summaries and a
+> population overlay that are builder-wide. The canvas paragraph of §4 is superseded by ADR 1254.
 
 ## Why this exists
 
@@ -66,6 +85,13 @@ in the email/SMS/push channel-action nodes (keyed on `emailSentLedger.ts`). Exte
 to give journeys a `status: draft|published` + version pair. Point the journey builder at the
 **existing** `builder/canvas/BuilderCanvas.tsx` scoped to a journey node palette (trigger/wait/branch/
 channel-action/frequency-gate) — **no second canvas**.
+
+> **Correction 2026-12-18 (ADR 1254).** The journey canvas is no longer parked behind the CDP-E graduation
+> trigger. The user decided to build it now behind the `campaign-journeys` toggle, which stays OFF by
+> default, so graduation still gates turning journeys on for tenants, not building the editor. "Point the
+> journey builder at the existing `BuilderCanvas`, no second canvas" stands: ADR 1254 builds it as a
+> journey MODE of the one builder (detected from the `enroll` node), with node summaries and a
+> population overlay that are builder-wide. The canvas paragraph of §4 is superseded by ADR 1254.
 
 ## Scope / non-goals
 

@@ -37,7 +37,7 @@ if [ "${1:-}" = --sabotage ]; then
   sabotage() { # sabotage <name> <file> <perl substitution>
     total=$((total + 1))
     rm -rf "$S/src"; mkdir -p "$S/src/scripts/lib"
-    cp "$ROOT/scripts/lib/gate-pool.mjs" "$ROOT/scripts/lib/gate-pool-hook.sh" "$S/src/scripts/lib/"
+    cp "$ROOT/scripts/lib/gate-pool.mjs" "$ROOT/scripts/lib/gate-pool-hook.sh" "$ROOT/scripts/lib/gcloud-storage.mjs" "$ROOT/scripts/lib/entry-module.mjs" "$S/src/scripts/lib/"
     cp "$ROOT/scripts/merge-train.sh" "$S/src/scripts/"
     perl -0pi -e "$3" "$S/src/scripts/$2"
     if cmp -s "$S/src/scripts/$2" "$ROOT/scripts/$2"; then echo "  sabotage '$1' did not apply"; return; fi
@@ -259,6 +259,7 @@ setup() { # setup <n PRs> — origin with PRs 1..n; PR #3 adds BREAK
     cp "$SRC/scripts/merge-train.sh" "$TMP/$m/scripts/"
     cp "$ROOT/scripts/lib/train-lock.sh" "$ROOT/scripts/lib/remote-gate-train.sh" "$TMP/$m/scripts/lib/"
     cp "$SRC/scripts/lib/gate-pool.mjs" "$SRC/scripts/lib/gate-pool-hook.sh" "$TMP/$m/scripts/lib/"
+    cp "$ROOT/scripts/lib/gcloud-storage.mjs" "$ROOT/scripts/lib/entry-module.mjs" "$TMP/$m/scripts/lib/"   # gate-pool.mjs imports it, and it imports entry-module (#6524)
     printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/$m/scripts/release-freeze.sh"
   done
 }

@@ -13,6 +13,10 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 import { OpenwopError } from '../../types.js';
 import { isAnonHitlOnlyTool } from '../../host/agentToolProvider.js';
 import { normalizeAllowedDomain } from './originAllowlist.js';
@@ -65,7 +69,7 @@ export interface WidgetConfig {
 const keyOf = (w: Pick<WidgetConfig, 'tenantId' | 'orgId' | 'widgetId'>): string => `${w.tenantId}:${w.orgId}:${w.widgetId}`;
 const widgets = new DurableCollection<WidgetConfig>('chatwidget:config', keyOf);
 declareCollection('chatwidget:config', { // ADR 1169 P2
-  owner: 'chat-widget', description: 'A public chat widget of an org: agent, allowed domains, caps, anonymous tool grant, business name, privacy URL, the embed capability token, status and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept until a user deletes the widget' },
+  owner: 'chat-widget', description: 'A public chat widget of an org: agent, allowed domains, caps, anonymous tool grant, business name, privacy URL, the embed capability token, status and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the widget' },
 });
 
 // PUB-6: token → widget-key secondary index, so the UNAUTHENTICATED `resolveWidgetByToken`
@@ -349,3 +353,33 @@ export async function purgeTenantWidgetTokens(tenantId: string): Promise<number>
   }
   return removed;
 }
+
+/**
+ * ADR 0464 (the last ACTOR_ATTRIBUTED_DEBT entry, user decision 2026-12-01): a
+ * widget is org config with a public embed, and it must keep serving after the
+ * member who created it leaves. So the row is KEPT, its token, allowlist and
+ * agent untouched, and `createdBy` becomes `ERASED_USER_REF`, the same rule as
+ * the other org-config stores (CAT-11). Tenant-scoped: it lists only
+ * `${tenantId}:` keys (collision-safe, see `purgeTenantWidgetTokens`) and
+ * re-checks `tenantId` on every row.
+ */
+const WIDGET_ACTOR_FIELDS = ['createdBy'] as const;
+
+export async function eraseChatWidgetConfigSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const rows = (await widgets.listByPrefix(`${tenantId}:`)).filter((w) => w.tenantId === tenantId);
+  return { rowsTouched: await reattributeSubjectActors(widgets, keyOf, rows, WIDGET_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, 'chatwidget:config') };
+}
+registerSubjectEraser(eraseChatWidgetConfigSubject);
+
+/** ADR 1170 — the mirror of `eraseChatWidgetConfigSubject`: the widgets the
+ *  person created (org, widget, agent, name, when). Never the embed token, which
+ *  is a live credential. Read only. */
+export async function exportChatWidgetConfigSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const rows = (await widgets.listByPrefix(`${tenantId}:`)).filter((w) => w.tenantId === tenantId);
+  const out = exportRowsNamingSubject(rows, WIDGET_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms,
+    (w) => ({ orgId: w.orgId, widgetId: w.widgetId, agentId: w.agentId, ...(w.businessName ? { businessName: w.businessName } : {}), createdBy: w.createdBy, createdAt: w.createdAt }));
+  return out.length ? { chatWidgetsCreated: out } : {};
+}
+registerSubjectExporter(exportChatWidgetConfigSubject, { mirrors: ['eraseChatWidgetConfigSubject'] });

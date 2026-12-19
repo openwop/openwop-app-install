@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-# ADR 1166 D11 — make a machine able to run the nightly release window.
+# ADR 1166 D11 — make a machine able to run the unattended release pass.
+#
+# Releases run 24/7 whenever the heavy slot is free (the night window was retired by
+# user decision, 2026-11-30 / 2026-12-02). The continuous drain and the heartbeat do
+# the round-the-clock work; the dev.openwop.night job below is only a once-a-day
+# backstop pass (night-run.sh stands down while the drain is alive). Its label and
+# the night-* file names are historical and kept so existing machines keep working.
 #
 # Everything this writes is machine-local and gitignored; everything it CHECKS is
 # tracked in the repo. The split is deliberate: a new machine should need this
@@ -15,10 +21,12 @@
 #
 # What it sets up:
 #   ~/.config/openwop/release.env     CLOUDSDK_ACTIVE_CONFIG_NAME + the SA key path
-#   ~/.config/openwop/night-repos     the repos the window covers
+#   ~/.config/openwop/night-repos     the repos the release pass covers
 #   ~/.config/openwop/approvals/      where the USER writes deploy approvals
-#   ~/.config/openwop/night-reports/  the morning report + launchd logs
-#   ~/Library/LaunchAgents/dev.openwop.night.plist   fires 23:00 daily (macOS)
+#   ~/.config/openwop/night-reports/  the release reports + launchd logs
+#   ~/Library/LaunchAgents/dev.openwop.night.plist   a once-daily backstop pass (macOS)
+#   ~/Library/LaunchAgents/dev.openwop.watchdog.plist the heavy-slot watchdog every 5 min
+#                                                    (desktop + bus alert; ADR 1253 P5)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -87,11 +95,11 @@ EOF
 fi
 pass "release.env points at the service account"
 
-# ── 4. the repos the window covers ──────────────────────────────────────────
+# ── 4. the repos the release pass covers ──────────────────────────────────────────
 if [ "${#REPOS[@]}" -eq 0 ]; then
   if [ -r "$CFG/night-repos" ]; then pass "night-repos ($(grep -cvE '^\s*(#|$)' "$CFG/night-repos") entries)"; else fail "no --repo given and no $CFG/night-repos"; fi
 elif [ "$CHECK" -eq 0 ]; then
-  { echo "# Repos the night window covers (name=/absolute/checkout). Generated $(date -u +%Y-%m-%dT%H:%MZ)."
+  { echo "# Repos the release pass covers (name=/absolute/checkout). Generated $(date -u +%Y-%m-%dT%H:%MZ)."
     printf '%s\n' "${REPOS[@]}"; } > "$CFG/night-repos"
   pass "night-repos written (${#REPOS[@]} entries)"
 else
@@ -106,7 +114,7 @@ done
 # ── 6. the timer (macOS) ────────────────────────────────────────────────────
 # launchd starts with a minimal PATH. The runner needs gcloud (the bus) and node
 # (the stamping and the gate), and their REAL locations are per-machine: measured
-# 2026-11-29, a plist without google-cloud-sdk/bin ran the whole window with
+# 2026-11-29, a plist without google-cloud-sdk/bin ran a whole release pass with
 # "release-bus: unavailable (no gcloud)" and never published a result.
 # The gate's Node goes FIRST and /usr/sbin is included: 2026-11-30, a plist with
 # Homebrew's Node 23 ahead of nvm 22 and no /usr/sbin (lsof, sysctl) reddened
@@ -144,13 +152,37 @@ EOF
   # SIGPIPE, and with `pipefail` the pipeline reads as a failure although the job
   # is loaded (measured 2026-11-28 — the check reported MISSING for a live job).
   jobs="$(launchctl list 2>/dev/null || true)"
-  case "$jobs" in *dev.openwop.night*) pass "launchd dev.openwop.night (23:00 daily)" ;; *) fail "launchd job not loaded ($PLIST)" ;; esac
+  case "$jobs" in *dev.openwop.night*) pass "launchd dev.openwop.night (once-daily backstop pass)" ;; *) fail "launchd job not loaded ($PLIST)" ;; esac
+  # ADR 1253 P5: nothing ran the watchdog on a timer, so a stuck slot was found only
+  # when someone looked. It reads the slot and changes nothing; findings go to the
+  # desktop and the bus, each at most once an hour. Every 300 s meets the 15-min bar
+  # with two misses to spare.
+  WPLIST="$HOME/Library/LaunchAgents/dev.openwop.watchdog.plist"
+  if [ "$CHECK" -eq 0 ]; then
+    cat > "$WPLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.openwop.watchdog</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$ROOT/scripts/pipeline-watchdog-tick.sh</string></array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>StandardOutPath</key><string>$CFG/night-reports/watchdog.log</string>
+  <key>StandardErrorPath</key><string>$CFG/night-reports/watchdog.err</string>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$LAUNCH_PATH</string></dict>
+</dict></plist>
+EOF
+    launchctl bootout "gui/$(id -u)/dev.openwop.watchdog" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$WPLIST" 2>/dev/null
+    jobs="$(launchctl list 2>/dev/null || true)"
+  fi
+  case "$jobs" in *dev.openwop.watchdog*) pass "launchd dev.openwop.watchdog (heavy-slot watchdog, every 5 min)" ;; *) fail "watchdog job not loaded ($WPLIST)" ;; esac
 else
-  note "not macOS — install the timer yourself (systemd: OnCalendar=23:00 America/New_York → $ROOT/scripts/night-run.sh)"
+  note "not macOS — install the timer yourself (systemd: a daily OnCalendar backstop → $ROOT/scripts/night-run.sh; the drain loop does the 24/7 work)"
 fi
 
 # ── 7. the bus must be reachable AS the service account ─────────────────────
-if ( set -a; . "$CFG/release.env" 2>/dev/null; set +a; gcloud storage ls "gs://openwop-dev-release-queue/events/" >/dev/null 2>&1 ); then
+if ( set -a; . "$CFG/release.env" 2>/dev/null; set +a; node "$ROOT/scripts/lib/gcloud-storage.mjs" 120000 ls "gs://openwop-dev-release-queue/events/" >/dev/null 2>&1 ); then
   pass "release bus reachable as the service account"
 else
   fail "release bus unreachable as the service account (grant the SA roles/storage.objectAdmin on the bucket)"

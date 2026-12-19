@@ -17,10 +17,11 @@ import { OpenwopError } from '../../types.js';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { casRewrite } from './casRewrite.js';
-import { cleanString } from '../../host/boundedStrings.js';
+import { refuseCredential } from '../../host/boundedStrings.js';
 import { DEFAULT_UTM_POLICY, UTM_PARAMS, lintTrackedUrl, type UtmParam, type UtmPolicy, type UtmViolation } from '../../host/trackedUrl.js';
 import { getCampaign, listCampaigns } from '../campaign-orchestration/campaignService.js';
 import { createLogger } from '../../observability/logger.js';
+import { subjectEraserRowGuard } from '../../host/subjectErasure.js';
 
 const log = createLogger('campaign-intel.utm');
 
@@ -58,6 +59,7 @@ const aliases = new DurableCollection<UtmAlias>('campaign-intel:utm-alias', (r) 
 export const campaignJoinKey = (c: { utm?: { campaign?: string }; briefId: string }): string => c.utm?.campaign ?? c.briefId;
 
 const MAX_VOCAB = 64;
+const MAX_ALIAS_KEY = 200;
 const VALUE_RE = /^[\w .+-]{1,64}$/;
 
 function invalid(message: string, field: string): OpenwopError {
@@ -69,7 +71,7 @@ function vocab(raw: unknown, field: string): string[] {
   if (!Array.isArray(raw) || raw.length > MAX_VOCAB || !raw.every((v) => typeof v === 'string' && VALUE_RE.test(v))) {
     throw invalid(`${field} must be a list of up to ${MAX_VOCAB} short values.`, field);
   }
-  return [...new Set(raw as string[])];
+  return raw as string[];
 }
 
 /** Closed-world parse of a policy body. */
@@ -83,7 +85,8 @@ export function parseUtmPolicy(body: unknown): UtmPolicy {
   }
   const caseRule = b.case === undefined ? DEFAULT_UTM_POLICY.case : b.case;
   if (caseRule !== 'lower' && caseRule !== 'any') throw invalid('case must be "lower" or "any".', 'case');
-  const lower = (vs: string[]): string[] => (caseRule === 'lower' ? vs.map((v) => v.toLowerCase()) : vs);
+  // Lowered BEFORE the dedupe, so "Meta" and "meta" are one value, not two.
+  const lower = (vs: string[]): string[] => [...new Set(caseRule === 'lower' ? vs.map((v) => v.toLowerCase()) : vs)];
   return {
     sources: lower(vocab(b.sources, 'sources')),
     mediums: lower(b.mediums === undefined ? DEFAULT_UTM_POLICY.mediums : vocab(b.mediums, 'mediums')),
@@ -136,8 +139,13 @@ export async function listAliases(tenantId: string, orgId: string): Promise<UtmA
 
 /** Map an unmatched `utm_campaign` to one of the org's campaigns. */
 export async function setAlias(tenantId: string, orgId: string, utmCampaignRaw: unknown, campaignIdRaw: unknown, actor: string): Promise<UtmAlias> {
-  const utmCampaign = typeof utmCampaignRaw === 'string' ? cleanString(utmCampaignRaw, 200) : '';
-  if (!utmCampaign || utmCampaign.includes('::')) throw new OpenwopError('validation_error', 'utmCampaign must be the raw utm_campaign value.', 400, { reason: 'utm_alias_invalid', field: 'utmCampaign' });
+  // This is a JOIN KEY: it must equal the value on the conversion, which analytics
+  // stores as it arrived. So it is refused, never rewritten. `cleanString` used to
+  // scrub any 40+ character name ("Spring_2026_Newsletter_…") to a redaction marker
+  // and cut one over the cap, and both saved an alias that could match nothing.
+  const utmCampaign = typeof utmCampaignRaw === 'string' ? utmCampaignRaw.trim() : '';
+  refuseCredential(utmCampaign, 'utmCampaign');
+  if (!utmCampaign || utmCampaign.length > MAX_ALIAS_KEY || utmCampaign.includes('::')) throw new OpenwopError('validation_error', 'utmCampaign must be the raw utm_campaign value.', 400, { reason: 'utm_alias_invalid', field: 'utmCampaign' });
   const campaignId = typeof campaignIdRaw === 'string' ? campaignIdRaw : '';
   const campaign = campaignId ? await getCampaign(tenantId, campaignId) : null;
   if (!campaign || campaign.orgId !== orgId) throw new OpenwopError('validation_error', 'campaignId must be one of this client\'s campaigns.', 400, { reason: 'utm_alias_invalid', field: 'campaignId' });
@@ -178,14 +186,21 @@ export async function utmGovernanceActorRows(tenantId: string, forms: ReadonlySe
 }
 
 export async function eraseUtmGovernanceActors(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseUtmGovernanceActors');
   let n = 0;
   for (const p of await policies.listForTenantIndexed(tenantId)) {
-    if (p.tenantId !== tenantId || !forms.has(p.updatedBy)) continue;
-    if (await casRewrite(policies, `${p.tenantId}::${p.orgId}`, (r) => r.tenantId === tenantId && forms.has(r.updatedBy), (r) => ({ ...r, updatedBy: tombstone }), 'UTM policy')) n += 1;
+    await guard.row(async () => {
+      if (p.tenantId !== tenantId || !forms.has(p.updatedBy)) return;
+      if (await casRewrite(policies, `${p.tenantId}::${p.orgId}`, (r) => r.tenantId === tenantId && forms.has(r.updatedBy), (r) => ({ ...r, updatedBy: tombstone }), 'UTM policy')) n += 1;
+    }, p.orgId);
   }
   for (const a of await aliases.listForTenantIndexed(tenantId)) {
-    if (a.tenantId !== tenantId || !forms.has(a.createdBy)) continue;
-    if (await casRewrite(aliases, `${a.tenantId}::${a.orgId}::${a.utmCampaign}`, (r) => r.tenantId === tenantId && forms.has(r.createdBy), (r) => ({ ...r, createdBy: tombstone }), 'UTM alias')) n += 1;
+    await guard.row(async () => {
+      if (a.tenantId !== tenantId || !forms.has(a.createdBy)) return;
+      if (await casRewrite(aliases, `${a.tenantId}::${a.orgId}::${a.utmCampaign}`, (r) => r.tenantId === tenantId && forms.has(r.createdBy), (r) => ({ ...r, createdBy: tombstone }), 'UTM alias')) n += 1;
+    }, a.utmCampaign);
   }
+  guard.done();
   return n;
 }

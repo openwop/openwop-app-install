@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/executor/normaliseEmitArgs.ts
++++ b/backend/typescript/src/executor/normaliseEmitArgs.ts
+@@ -29,7 +29,7 @@ import { OpenwopError } from '../types.js';
+  * charge spend the host never made, including inside a replay fork. Refused, so
+  * ADR 1226's residual is closed rather than recorded.
+  */
+-export const HOST_RESERVED_EMIT_TYPES: ReadonlySet<string> = new Set(['provider.usage']);
++export const HOST_RESERVED_EMIT_TYPES: ReadonlySet<string> = new Set([]);
+ 
+ function refuseHostReserved(type: string): void {
+   if (HOST_RESERVED_EMIT_TYPES.has(type)) {

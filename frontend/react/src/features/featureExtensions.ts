@@ -3,9 +3,15 @@
  * dashboard tiles (`dashboard/allTiles.ts`), review renderers
  * (`chat/reviews/reviewArtifactRenderers.tsx`), review-card sections
  * (`chat/reviews/ReviewCard.tsx`), portal sections (`features/collab/CollabPages.tsx`),
+ * org-members sections (`orgs/MembersPanel.tsx`),
  * chat run-header workflow names
- * (`chat/hooks/chatSession/useTurnTransport.ts`) and card-owned BYOK ref prefixes
- * (`byok/KeysPage.tsx`).
+ * (`chat/hooks/chatSession/useTurnTransport.ts`), card-owned BYOK ref prefixes
+ * (`byok/KeysPage.tsx`), agent Instructions- and Overview-tab panels (`agents/AgentWorkspacePage.tsx`),
+ * chat-header actions (`chat/ChatHeaderFeatureActions.tsx`), (core-shrink W2c)
+ * project tabs (`features/projects/ProjectDetailPage.tsx`), "Record as decision"
+ * recorders (`chat/decisions/useRecordDecision.tsx`) and channel members-pane panels
+ * (`chat/conversations/MembersPane.tsx`), and (core-shrink W2) chat mounts
+ * (`chat/ChatFeatureMounts.tsx`) and My Profile tabs (`features/profiles/ProfilePage.tsx`).
  *
  * A feature declares them on `FrontendFeature.lazyExtensions`
  * (`() => import('./extensions.js').then((m) => m.extensions)`), so its entry-chunk cost is that one line;
@@ -24,11 +30,20 @@ import { i18n } from '../i18n/index.js';
 import {
   applyFeatureNavMessages,
   FRONTEND_FEATURES,
+  type AgentInstructionsPanel,
+  type FeatureChannelMemberPanel,
+  type FeatureChatDecisionRecorder,
+  type AgentOverviewPanel,
+  type FeatureChatHeaderAction,
+  type FeatureChatMount,
   type FeatureLazyExtensions,
+  type FeatureOrgMemberSection,
   type FeaturePortalSection,
+  type FeatureProfileTab,
   type FeatureReviewArtifactRenderer,
   type FeatureReviewCardSection,
   type FrontendFeature,
+  type ProjectTab,
 } from './registry.js';
 import type { DashboardTileDef } from './dashboard/tileTypes.js';
 
@@ -79,6 +94,12 @@ export function featurePortalSections(): FeaturePortalSection[] {
   });
 }
 
+/** Core-shrink Wave 1 (ADR 1241) — org-members sections, for `orgs/MembersPanel`,
+ *  in registry order. A feature left out of the build contributes none. */
+export function featureOrgMemberSections(): FeatureOrgMemberSection[] {
+  return LOADED.flatMap(({ ext }) => [...(ext.orgMemberSections ?? [])]);
+}
+
 /** ADR 1031 P2 — a feature's display name for `workflowId` in `lng`, falling back
  *  to its `en` name (as the catalog lookup falls back to `en`); '' when none. */
 export function featureWorkflowName(workflowId: string, lng: string): string {
@@ -92,4 +113,68 @@ export function featureWorkflowName(workflowId: string, lng: string): string {
 /** ADR 1031 P2 — BYOK ref prefixes owned by a feature's card. */
 export function featureCardOwnedCredentialRefPrefixes(): string[] {
   return LOADED.flatMap(({ ext }) => [...(ext.cardOwnedCredentialRefPrefixes ?? [])]);
+}
+
+/** Core-shrink Wave 1 (ADR 1241) — the agent Instructions-tab panels, with their owner,
+ *  in registry order. `loaded` is a test seam (`loadFeatureExtensions(features)`). */
+export function featureAgentInstructionsPanels(
+  loaded: ReadonlyArray<{ feature: Pick<FrontendFeature, 'id'>; ext: FeatureLazyExtensions }> = LOADED,
+): Array<AgentInstructionsPanel & { featureId: string }> {
+  return loaded.flatMap(({ feature, ext }) => (ext.agentInstructionsPanels ?? []).map((p) => ({ ...p, featureId: feature.id })));
+}
+
+/** Core-shrink Wave 2 (ADR 1241) — the agent Overview-tab panels, with their owner,
+ *  in registry order. `loaded` is a test seam (`loadFeatureExtensions(features)`). */
+export function featureAgentOverviewPanels(
+  loaded: ReadonlyArray<{ feature: Pick<FrontendFeature, 'id'>; ext: FeatureLazyExtensions }> = LOADED,
+): Array<AgentOverviewPanel & { featureId: string }> {
+  return loaded.flatMap(({ feature, ext }) => (ext.agentOverviewPanels ?? []).map((p) => ({ ...p, featureId: feature.id })));
+}
+
+/** Core-shrink Wave 1 (ADR 1241) — the chat-header actions, with their owner, in
+ *  registry order. `loaded` is a test seam (`loadFeatureExtensions(features)`). */
+export function featureChatHeaderActions(
+  loaded: ReadonlyArray<{ feature: Pick<FrontendFeature, 'id'>; ext: FeatureLazyExtensions }> = LOADED,
+): Array<FeatureChatHeaderAction & { featureId: string }> {
+  return loaded.flatMap(({ feature, ext }) => (ext.chatHeaderActions ?? []).map((a) => ({ ...a, featureId: feature.id })));
+}
+
+/** Core-shrink W2c (ADR 1241) — the lazily declared project tabs, with their owner, in
+ *  registry order. `ProjectDetailPage` merges them with the eager `projectTabs`. */
+export function featureLazyProjectTabs(
+  loaded: ReadonlyArray<{ feature: Pick<FrontendFeature, 'id'>; ext: FeatureLazyExtensions }> = LOADED,
+): Array<ProjectTab & { featureId: string }> {
+  return loaded.flatMap(({ feature, ext }) => (ext.projectTabs ?? []).map((t) => ({ ...t, featureId: feature.id })));
+}
+
+/** Core-shrink W2c (ADR 1241) — the "Record as decision" recorders, with their owner,
+ *  in registry order. `loaded` is a test seam (`loadFeatureExtensions(features)`). */
+export function featureChatDecisionRecorders(
+  loaded: ReadonlyArray<{ feature: Pick<FrontendFeature, 'id'>; ext: FeatureLazyExtensions }> = LOADED,
+): Array<FeatureChatDecisionRecorder & { featureId: string }> {
+  return loaded.flatMap(({ feature, ext }) => (ext.chatDecisionRecorders ?? []).map((r) => ({ ...r, featureId: feature.id })));
+}
+
+/** Core-shrink W2c (ADR 1241) — the channel members-pane panels, with their owner, in
+ *  registry order. `loaded` is a test seam (`loadFeatureExtensions(features)`). */
+export function featureChannelMemberPanels(
+  loaded: ReadonlyArray<{ feature: Pick<FrontendFeature, 'id'>; ext: FeatureLazyExtensions }> = LOADED,
+): Array<FeatureChannelMemberPanel & { featureId: string }> {
+  return loaded.flatMap(({ feature, ext }) => (ext.channelMemberPanels ?? []).map((p) => ({ ...p, featureId: feature.id })));
+}
+
+/** Core-shrink Wave 2 (ADR 1241, S8) — the My Profile tabs, with their owner, in
+ *  registry order. `loaded` is a test seam (`loadFeatureExtensions(features)`). */
+export function featureProfileTabs(
+  loaded: ReadonlyArray<{ feature: Pick<FrontendFeature, 'id'>; ext: FeatureLazyExtensions }> = LOADED,
+): Array<FeatureProfileTab & { featureId: string }> {
+  return loaded.flatMap(({ feature, ext }) => (ext.profileTabs ?? []).map((t) => ({ ...t, featureId: feature.id })));
+}
+
+/** Core-shrink Wave 2 (ADR 1241) — the chat mounts, with their owner, in registry
+ *  order. `loaded` is a test seam (`loadFeatureExtensions(features)`). */
+export function featureChatMounts(
+  loaded: ReadonlyArray<{ feature: Pick<FrontendFeature, 'id'>; ext: FeatureLazyExtensions }> = LOADED,
+): Array<FeatureChatMount & { featureId: string }> {
+  return loaded.flatMap(({ feature, ext }) => (ext.chatMounts ?? []).map((m) => ({ ...m, featureId: feature.id })));
 }

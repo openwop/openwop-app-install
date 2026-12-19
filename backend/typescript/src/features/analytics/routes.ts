@@ -27,7 +27,7 @@ function windowDaysFor(req: Request): number | undefined {
 function windowFor(req: Request): string | undefined {
   return sinceIsoForDays(windowDaysFor(req));
 }
-import { recordEvent, listEvents, summarizeForReport, sinceIsoForDays, trendForDays, toEventView } from './analyticsService.js';
+import { isServerRecordedEvent, recordEvent, listEvents, summarizeForReport, sinceIsoForDays, trendForDays, toEventView, trackingCheck } from './analyticsService.js';
 import { recordNav, navReport } from './navTelemetryService.js';
 import { notePaywallEvent, isValidPaywallEvent, type PaywallEventInput } from '../../host/paywallFunnel.js';
 import { visitorHashFor } from './visitorIdentity.js';
@@ -38,9 +38,12 @@ import {
   assertReplaySessionKey, readReplayOrgFences,
 } from './replayStore.js';
 import { decodeReplayEventsGzip, ReplayEventFormatError } from './replayEvents.js';
-import { recordHeat, countBotBatch, listHeatPages, readHeatmap, DEVICE_CLASSES, type DeviceClass } from './heatStore.js';
+import { recordHeat, countBotBatch, listHeatPages, readHeatmap, withholdSmallMap, DEVICE_CLASSES, type DeviceClass } from './heatStore.js';
 import { parseHeatBatch, normalizePageKey, heatmapsEnabled } from './heatIngest.js';
+import { resolveHeatSections } from '../../host/heatSectionResolver.js';
 import { isAutomatedTraffic } from './botTraffic.js';
+import { countExcludedAutomated, excludedAutomatedSince } from './excludedTraffic.js';
+import { liveVisitors } from './liveVisitors.js';
 import { offeredVisitorChoices } from '../consent/consentService.js';
 import { resolveExperimentStamp } from './experimentStampResolver.js';
 import { analyticsQuery, AnalyticsBudgetError, AnalyticsBusyError, AnalyticsDeadlineError, AnalyticsEngineUnavailableError, AnalyticsRangeError } from '../../host/analytics/analyticsQuery.js';
@@ -108,6 +111,11 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
         return;
       }
       const body = (req.body ?? {}) as Record<string, unknown>;
+      // ADR 0236 correction 2026-12-15 — the server records these itself; a post here
+      // would be anyone's claim of a sale or a lead.
+      if (isServerRecordedEvent(body.name)) {
+        throw new OpenwopError('validation_error', 'This event is recorded by the server and cannot be sent to the beacon.', 400, { field: 'name' });
+      }
       const subjectKey = typeof body.sessionKey === 'string' ? body.sessionKey : '';
       // ADR 0857 D3 — the visitor's consent-lane token, when the caller carries
       // one. Validated FIRST, outside the outage catch below, so an invalid token
@@ -120,6 +128,15 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
       try { consented = await analyticsConsentAllows(tenantId, subjectKey, visitorCtx); }
       catch (err) { throw new OpenwopError('consent_unreadable', 'The consent store could not be read; the event was not recorded. Retry.', 503, { cause: String(err) }); } // ADR 0657 D5 — an outage is a 503, never a 500
       if (!consented) { res.status(202).json({ recorded: false, reason: 'consent' }); return; }
+      // Campaign Studio ANL-16 — a bot, crawler, AI fetcher or automation is not a
+      // visitor: nothing is recorded (no pageview, visitor or experiment unit), and the
+      // day's excluded count goes up so the page can say how many were left out. After
+      // the consent decision on purpose: an unconsented caller leaves no trace here either.
+      if (isAutomatedTraffic(typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined, body.automation === true)) {
+        await countExcludedAutomated(tenantId, req.params.orgId);
+        res.status(202).json({ recorded: false, reason: 'automated' });
+        return;
+      }
       // ADR 0569 — SERVER-computed cookieless visitor hash (daily-rotating
       // salt; raw IP/UA never persisted). Undefined when the tenant's
       // `analytics-visitor-identity` toggle is off ⇒ counts only.
@@ -248,8 +265,11 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
       // R2 AN-SP-4 — ONE indexed scan for both windows (was two full scans);
       // ANL-UX-2/4 — and for the org's lifetime facts, at no extra scan.
       const { summary, prior, lifetime } = await summarizeForReport(tenantId, orgId, days);
+      // ANL-16 — automated visits left out of `summary` over the same window (by UTC day).
+      const excludedAutomated = await excludedAutomatedSince(tenantId, orgId, sinceIsoForDays(days));
       res.json({
         summary,
+        excludedAutomated,
         // ANL-UX-2 — the beacon-ever-recorded signal the page had to invent.
         // ADDITIVE and OMITTED when this org has never recorded anything, which
         // an older client simply ignores.
@@ -317,7 +337,13 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
       const days = windowDaysFor(req) ?? 30;
       const arm = typeof req.query.arm === 'string' && req.query.arm ? req.query.arm.slice(0, 200) : undefined;
       res.setHeader('Cache-Control', 'private, no-store');
-      res.json(await readHeatmap({ tenantId, orgId, pageKey, device: deviceQ as DeviceClass | 'all', days, ...(arm ? { arm } : {}) }));
+      // BEH-18 — under the minimum, the counts are returned and the shapes are not.
+      const view = withholdSmallMap(await readHeatmap({ tenantId, orgId, pageKey, device: deviceQ as DeviceClass | 'all', days, ...(arm ? { arm } : {}) }));
+      const ids = new Set([...view.attention.map((a) => a.section), ...view.clicks.flatMap((c) => (c.cell.startsWith('s:') ? [c.cell.slice(2)] : []))]);
+      // Every section now on the page comes back too (BEH-03), so a section with no
+      // time recorded can be shown as such. With nothing measured there is nothing
+      // to compare it with, and no names are read.
+      res.json({ ...view, sections: await resolveHeatSections(tenantId, orgId, pageKey, [...ids]) });
     } catch (err) { next(err); }
   });
 
@@ -398,8 +424,28 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // ANL-13 — distinct visitors in the last few minutes. Read-scoped like every
+  // other figure here; never cached (`no-store`), since a stale "right now" is wrong.
+  app.get(`${ORG}/live`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      res.setHeader('cache-control', 'no-store');
+      res.json(await liveVisitors(tenantId, orgId));
+    } catch (err) { next(err); }
+  });
+
   // R2 AN-R2-1 — the trend chart's aggregate. Windowed ONLY (the same
   // `?days=` allowlist as the summary); all-time has no meaningful buckets.
+  // Campaign Studio ANL-06 — the tracking check: the last arrival of a page view, a
+  // stored form submission and a paid order for this org. Aggregate, no visitor data.
+  app.get(`${ORG}/tracking-check`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.json(await trackingCheck(tenantId, orgId));
+    } catch (err) { next(err); }
+  });
+
   app.get(`${ORG}/trend`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authz(req, 'workspace:read');

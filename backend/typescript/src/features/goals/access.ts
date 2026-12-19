@@ -14,7 +14,12 @@ import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { Scope } from '../../host/accessControlService.js';
 import { tenantOf } from '../../host/requestSubject.js';
-import { callerHoldsTenantScope } from '../featureRoute.js';
+import { callerHoldsTenantScope, requireFeatureEnabled } from '../featureRoute.js';
+
+/** Core-shrink Wave 1 (ADR 1241) — the goals toggle id (= the feature id and the
+ *  surface id), default ON. `feature.ts` spells it literally for gen-distribution. */
+export const GOALS_TOGGLE = 'goals';
+export const GOALS_LABEL = 'Agent goals';
 
 export const GOALS_READ: Scope = 'workspace:read';
 export const GOALS_WRITE: Scope = 'workspace:write';
@@ -31,6 +36,10 @@ export const GOALS_SURFACE_SCOPES: Readonly<Record<string, Scope>> = {
 };
 
 export async function requireGoalsScope(req: Request, scope: Scope): Promise<void> {
+  // Core-shrink Wave 1 (ADR 1106 D3.5) — toggle + plan first, the shared route
+  // choke (404 when off, 403 when the plan excludes it), then the scope. Every
+  // goals route calls this before anything else.
+  await requireFeatureEnabled(req, GOALS_TOGGLE, GOALS_LABEL);
   if (await callerHoldsTenantScope(req, tenantOf(req), scope)) return;
   throw new OpenwopError('forbidden_scope', `Missing required scope: ${scope}`, 403, { requiredScope: scope });
 }

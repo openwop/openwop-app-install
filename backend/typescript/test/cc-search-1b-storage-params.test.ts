@@ -3,13 +3,14 @@
  * (the live Postgres sibling is skipped in `npm run ci`).
  *
  * A fake `pg` Pool captures every parameter the adapter sends. `updateRun`
- * (inputs / metadata / configurable), `mergeRunMetadata`, `insertAnnotation`
- * and `putEnvelopeCorrelation` must send a jsonb TEXT with no unpaired surrogate
+ * (inputs / metadata / configurable), `mergeRunMetadata` and `insertAnnotation`
+ * must send a jsonb TEXT with no unpaired surrogate
  * escape — node-pg would otherwise stringify a raw object with no replacer, and
  * Postgres `jsonb` rejects the lone escape (`invalid input syntax for type json`).
  *
- * Red when: any of the four writes passes a raw object or a bare
- * `JSON.stringify` (the pre-fix code).
+ * Red when: any of these writes passes a raw object or a bare
+ * `JSON.stringify` (the pre-fix code). `putEnvelopeCorrelation` was a fourth
+ * until ADR 1008 deleted it with its table.
  */
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Storage } from '../src/storage/storage.js';
@@ -59,12 +60,11 @@ describe('CC-SEARCH-1b — storage jsonb params are sanitised (CI)', () => {
     for (const p of jsonb) expect(LONE.test(p as string), p as string).toBe(false);
   });
 
-  it('mergeRunMetadata, insertAnnotation and putEnvelopeCorrelation send no lone surrogate escape', async () => {
+  it('mergeRunMetadata and insertAnnotation send no lone surrogate escape', async () => {
     calls.length = 0;
     await storage.mergeRunMetadata('r1', { s: HALF });
     await storage.insertAnnotation({ annotationId: 'a1', runId: 'r1', tenantId: 't', payload: { s: HALF }, createdAt: '2026-11-12T00:00:00Z' } as Parameters<Storage['insertAnnotation']>[0]);
-    await storage.putEnvelopeCorrelation('r1', 'c1', { s: HALF } as Parameters<Storage['putEnvelopeCorrelation']>[2], 'cc-test', '2026-11-12T00:00:00Z');
-    const texts = [...sent(/SET metadata = \(COALESCE/), ...sent(/INSERT INTO annotations/), ...sent(/INSERT INTO envelope_correlations/)];
+    const texts = [...sent(/SET metadata = \(COALESCE/), ...sent(/INSERT INTO annotations/)];
     expect(texts.some((t) => t.includes('�')), 'the sanitised value must be present').toBe(true);
     for (const t of texts) expect(LONE.test(t), t).toBe(false);
   });

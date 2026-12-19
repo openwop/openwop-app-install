@@ -5,12 +5,14 @@
  * bloat entry.
  *
  * Its own static imports are kept to what the entry already holds (React, i18n,
- * `StateCard`, the icon set, telemetry). Everything else — the marketplace client,
- * the store model, billing's scope, the prompt — is ONE further dynamic import
- * (`features/marketplace/LockedUpgradePrompt`). Vite lists a lazy chunk's static
- * dependencies in the ENTRY chunk's preload map, so every static import here costs
- * entry bytes; a second hop does not. (History: when `EntitlementGuard` itself
- * imported `marketplaceClient`, Rollup hoisted it into entry.)
+ * `StateCard`, the icon set, telemetry, the feature registry). Everything else — the
+ * marketplace client, the store model, billing's scope, the prompt — is ONE further
+ * dynamic import, which the feature that sells bundles declares on
+ * `FrontendFeature.lockedUpsell` (core-shrink S8: `marketplace`; the shell names no
+ * feature). Vite lists a lazy chunk's static dependencies in the ENTRY chunk's
+ * preload map, so every static import here costs entry bytes; a second hop does not.
+ * (History: when `EntitlementGuard` itself imported `marketplaceClient`, Rollup
+ * hoisted it into entry.)
  *
  * This is also THE deep-link locked mapping: a bookmarked page whose read gets the
  * plan 403 re-resolves entitlements (`client/entitlementRefresh`), and the guard
@@ -19,25 +21,28 @@
  *
  * ADR 0419 §8 follow-on / ADR 0820 §7 — the panel names the bundle that sells the
  * feature, its price and the way to add it, resolved from catalog + store DATA. A
- * feature no bundle sells keeps the generic copy below.
+ * feature no bundle sells keeps the generic copy below, and so does every feature in
+ * a distribution that composes no `lockedUpsell` provider.
  */
 import { type ReactElement, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { StateCard } from '../ui/StateCard.js';
 import { LockIcon } from '../ui/icons/index.js';
 import { telemetry } from '../platform/telemetry.js';
+import { FRONTEND_FEATURES, type FeatureLockedUpsell, type LockedNavTargets, type LockedUpsellView } from '../features/registry.js';
 
-type PromptModule = typeof import('../features/marketplace/LockedUpgradePrompt.js');
-type Upsell = ReturnType<PromptModule['resolveUpsell']>;
-const loadPrompt = (): Promise<PromptModule> => import('../features/marketplace/LockedUpgradePrompt.js');
+/** The composed feature that sells bundles, if any (registry order, first wins). */
+const upsellProvider = (): FeatureLockedUpsell | undefined => FRONTEND_FEATURES.find((f) => f.lockedUpsell)?.lockedUpsell;
 /** Strategy §8 — the paywall funnel beacon, one dynamic hop away (no entry bytes). */
 const notePaywall = (metric: 'impression' | 'click', featureId: string): void => {
   void import('./paywallBeacon.js').then((m) => { m.notePaywall(metric, featureId, 'locked-page'); }, () => undefined);
 };
 
+/** No provider composed: no targets, so the nav keeps its `?feature=` link and label. */
+const NO_TARGETS: LockedNavTargets = { href: () => undefined, label: () => undefined };
+
 /** The nav's lock targets (`featureToggles/lockedTargets`), one hop further. */
-export const lockedTargets = (): ReturnType<typeof import('../features/marketplace/lockedUpsell.js')['lockedTargets']> =>
-  import('../features/marketplace/lockedUpsell.js').then((m) => m.lockedTargets());
+export const lockedTargets = (): Promise<LockedNavTargets> => upsellProvider()?.targets() ?? Promise.resolve(NO_TARGETS);
 
 /**
  * The resolved prompt for `featureId`: `undefined` while unknown, `null` when no
@@ -51,15 +56,13 @@ export const lockedTargets = (): ReturnType<typeof import('../features/marketpla
  * a failed store read reads as not purchasable — never a CTA we cannot stand behind.
  * Cancels on unmount so a late resolve never sets state on a gone component.
  */
-function useUpsell(featureId: string): { m: PromptModule; upsell: NonNullable<Upsell> } | null | undefined {
-  const [state, setState] = useState<{ m: PromptModule; upsell: NonNullable<Upsell> } | null | undefined>(undefined);
+function useUpsell(featureId: string): LockedUpsellView | null | undefined {
+  const [state, setState] = useState<LockedUpsellView | null | undefined>(undefined);
   useEffect(() => {
     let cancelled = false;
-    void loadPrompt()
-      .then(async (m) => {
-        const upsell = m.resolveUpsell(featureId, await m.loadUpsellData());
-        if (!cancelled) setState(upsell ? { m, upsell } : null);
-      })
+    const provider = upsellProvider();
+    void (provider ? provider.resolve(featureId) : Promise.resolve(null))
+      .then((upsell) => { if (!cancelled) setState(upsell); })
       .catch(() => { if (!cancelled) setState(null); }); // fail honest: no CTA we cannot honour
     return () => { cancelled = true; };
   }, [featureId]);
@@ -72,8 +75,8 @@ export function LockedState({ featureId }: { featureId: string }): ReactElement 
   // While the for-sale status is still resolving we render a BUSY card (title only,
   // aria-busy) rather than committing to a body/CTA we might have to swap.
   const resolving = state === undefined;
-  const bundle = state?.upsell.bundle.id;
-  const buyable = state?.upsell.purchasable === true;
+  const bundle = state?.bundleId;
+  const buyable = state?.purchasable === true;
 
   // UI-ENT-1 — paywall-friction telemetry on the existing `app.*` seam (no-op unless
   // a deployment installs a reporter). One impression once buyability is known, now
@@ -85,16 +88,15 @@ export function LockedState({ featureId }: { featureId: string }): ReactElement 
   }, [featureId, resolving, buyable, bundle]);
 
   if (state) {
-    const { m, upsell } = state;
+    const upsell = state;
     return (
       <section className="u-grid u-gap-4 u-p-4">
-        <m.LockedUpgradePrompt
-          upsell={upsell}
-          onUpsellClick={(target) => { telemetry.reportEvent('app.entitlement.upsell_click', { feature: featureId, bundle: upsell.bundle.id, target }); notePaywall('click', featureId); }}
-        />
-        {/* ADR 0820 §7 — "Export your data" rides the prompt module this panel
-            already loads (zero entry bytes); it renders only for an admin/owner. */}
-        <m.ExportDataButton featureId={featureId} />
+        {/* The provider renders the prompt, then ADR 0820 §7's "Export your data"
+            (rides the prompt module this panel already loads; admin/owner only). */}
+        {upsell.render({
+          featureId,
+          onUpsellClick: (target) => { telemetry.reportEvent('app.entitlement.upsell_click', { feature: featureId, bundle: upsell.bundleId, target }); notePaywall('click', featureId); },
+        })}
       </section>
     );
   }

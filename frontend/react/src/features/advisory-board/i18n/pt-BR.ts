@@ -100,4 +100,8 @@ export const messages = {
   moderatorOutOfCohort: "{{persona}} — preside, fora deste grupo",
   boardContextStaleBody: "Não conseguimos atualizar o registro salvo dos planos que esta sala recebeu, então esse registro está desatualizado. Seus conselheiros continuam fundamentados nos planos que você pode ler, verificados a cada turno.",
   boardContextStaleOpen: "Abrir a sala mesmo assim",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Não foi possível carregar este bloco.',
+  advisorCount: '{{n}} consultores',
+  advisoryEmpty: 'Nenhum conselho consultivo ainda.',
 } as const;

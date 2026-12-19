@@ -47,11 +47,13 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { setEmailSender } from '../src/features/email/emailService.js';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getChain, expandChain } from '../src/host/workflowChainPackLoader.js';
 import { registerWorkflow } from '../src/host/workflowsRegistry.js';
+import { suppressionBlocksSend } from '../src/features/crm/suppressionService.js';
 import { bareRunId } from './support/bareRunId.js';
 
 let BASE: string;
@@ -59,7 +61,7 @@ let server: http.Server;
 
 let sgCalls = 0;
 /** Parsed SendGrid v3 bodies the mock received (the real recipient + sender). */
-let sgBodies: Array<{ personalizations?: Array<{ to?: Array<{ email: string }> }>; from?: { email?: string } }> = [];
+let sgBodies: Array<{ personalizations?: Array<{ to?: Array<{ email: string }> }>; from?: { email?: string }; content?: Array<{ type: string; value: string }>; headers?: Record<string, string> }> = [];
 let sgServer: http.Server | undefined;
 beforeAll(async () => {
   // ADR 0655 D2 — a REAL send target so the approval path can complete: a failed
@@ -77,6 +79,7 @@ beforeAll(async () => {
   await new Promise<void>((r) => sgServer!.listen(0, '127.0.0.1', r));
   process.env.OPENWOP_SENDGRID_API_BASE = `http://127.0.0.1:${(sgServer.address() as AddressInfo).port}`;
   process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE = 'true';
+  process.env.OPENWOP_PUBLIC_BASE_URL = 'https://app.example.test'; // every marketing send carries an opt-out link on it
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
   process.env.OPENWOP_TEST_AUTH_ENABLED = 'true';
@@ -90,7 +93,7 @@ beforeAll(async () => {
   const campaignJourneys = getToggleDefault('campaign-journeys');
   if (campaignJourneys) await saveConfig({ ...campaignJourneys, status: 'on' }, 'test');
 });
-afterAll(async () => { delete process.env.OPENWOP_SENDGRID_API_BASE; delete process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE; if (sgServer) await new Promise<void>((r) => sgServer!.close(() => r())); await new Promise<void>((res) => server.close(() => res())); });
+afterAll(async () => { delete process.env.OPENWOP_PUBLIC_BASE_URL; delete process.env.OPENWOP_SENDGRID_API_BASE; delete process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE; if (sgServer) await new Promise<void>((r) => sgServer!.close(() => r())); await new Promise<void>((res) => server.close(() => res())); });
 
 /** The union of response-body fields this file reads (each route returns a subset). */
 interface Body {
@@ -130,6 +133,7 @@ async function ownerOrg(): Promise<{ owner: Client; orgId: string; tenantId: str
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   const org = await owner.post('/host/openwop-app/orgs', { name: 'Acme' });
   expect(org.status, JSON.stringify(org.body)).toBe(201);
+  await setEmailSender(tenantId, tenantId, { postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1'); // ADR 1249 — marketing email needs one
   return { owner, orgId: org.body.orgId as string, tenantId, userId: String(r.body.user?.userId ?? '') };
 }
 /** ADR 0655 — bind a SendGrid connection to the run's acting user so the executor's
@@ -227,6 +231,16 @@ describe('campaign-journeys.re-engage-contact — end-to-end execution (real exe
     // …to the contact's real address, from the chain's `senderEmail` param.
     expect(sgBodies[0]?.personalizations?.[0]?.to?.map((t) => t.email)).toEqual(['quiet@acme.test']);
     expect(sgBodies[0]?.from?.email).toBe('sender@acme.test');
+    // …carrying an opt-out no chain author wrote: one link in the body, the same one in the
+    // one-click header, and following it stops the next send (the broadcast route + store).
+    const text = sgBodies[0]?.content?.find((c) => c.type === 'text/plain')?.value ?? '';
+    expect(text.startsWith('Come back!')).toBe(true);
+    const links = text.match(/https:\/\/app\.example\.test\/host\/openwop-app\/public-email\/u\/\S+/g) ?? [];
+    expect(links).toHaveLength(1);
+    expect(sgBodies[0]?.headers).toMatchObject({ 'List-Unsubscribe': `<${links[0]}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' });
+    const left = await fetch(links[0]!.replace('https://app.example.test', BASE), { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'List-Unsubscribe=One-Click' });
+    expect(left.status).toBe(200);
+    expect(await suppressionBlocksSend(tenantId, 'quiet@acme.test', { purpose: 'marketing' })).toBe('suppressed');
 
     // BUG-2 fix proof: the follow-up task landed in the RIGHT org.
     const tasks = await owner.get(`/host/openwop-app/crm/orgs/${encodeURIComponent(orgId)}/tasks`);

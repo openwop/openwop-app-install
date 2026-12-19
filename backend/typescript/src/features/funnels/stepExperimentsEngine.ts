@@ -12,7 +12,8 @@
  *     engine on read: convergence runs toward "stopped", the safe direction.
  *
  * Assignment hashes on `funnel:<funnelId>:step:<stepId>` (the legacy scope),
- * carried as `assignmentScope`, so it is byte-identical.
+ * carried as `assignmentScope`, with the split's own `assignmentHash` (absent on a
+ * split from before `sha256-v1`), so an existing split never moves a visitor.
  */
 import type { Experiment } from '../../host/experiments/types.js';
 import { deleteExperimentRow, getExperimentRow, insertExperimentRowIfAbsent, putExperimentRow } from '../../host/experiments/store.js';
@@ -33,7 +34,8 @@ export function stepToEngine(tenantId: string, orgId: string, funnelId: string, 
     design: { type: exp.variants.length > 2 ? 'abn' : 'ab' },
     arms: exp.variants.map((v) => ({ key: v.key, ref: v.pageId, weight: v.weight })),
     mode: 'decide', status: exp.status, salt: exp.salt,
-    assignmentScope: stepAssignmentScope(funnelId, stepId),
+    ...(exp.assignmentHash ? { assignmentHash: exp.assignmentHash } : {}),
+    assignmentScope: stepAssignmentScope(funnelId, exp.sameVisitorsAsStepId ?? stepId),
     epochs: [{ epoch: 0, weights: Object.fromEntries(exp.variants.map((v) => [v.key, v.weight])), at: exp.createdAt, reason: 'launch' }],
     legacy: true,
     // A step split records no actor (the route never passed one); `system`
@@ -44,11 +46,31 @@ export function stepToEngine(tenantId: string, orgId: string, funnelId: string, 
   };
 }
 
+/** EXP-04 — a legacy step split whose assignment scope names ANOTHER step of its
+ *  own funnel shares that step's visitor groups. Read from the engine row, so a step
+ *  that stores only the pointer shows it too. */
+function sharedGroupsOf(e: Experiment): { sameVisitorsAsStepId?: string } {
+  const scope = e.assignmentScope;
+  if (e.legacy !== true || typeof scope !== 'string') return {};
+  // `surface.ref` is `<funnelId>:<stepId>` and either id may hold a colon, so every
+  // split is tried: the right one is the one whose funnel prefix the scope carries.
+  const ref = e.surface.ref;
+  for (let i = ref.indexOf(':'); i !== -1; i = ref.indexOf(':', i + 1)) {
+    const prefix = stepAssignmentScope(ref.slice(0, i), '');
+    if (!scope.startsWith(prefix)) continue;
+    const other = scope.slice(prefix.length);
+    return other && other !== ref.slice(i + 1) ? { sameVisitorsAsStepId: other } : {};
+  }
+  return {};
+}
+
 export function stepFromEngine(e: Experiment): StepExperiment | null {
   if (e.surface.kind !== FUNNEL_STEP_SURFACE || (e.status !== 'running' && e.status !== 'stopped')) return null;
   return {
     experimentId: e.experimentId, status: e.status, salt: e.salt,
+    ...(e.assignmentHash ? { assignmentHash: e.assignmentHash } : {}),
     variants: e.arms.map((a) => ({ key: a.key, pageId: a.ref, weight: a.weight })),
+    ...sharedGroupsOf(e),
     ...(e.mode === 'optimize' ? { engineMode: 'optimize' as const } : e.epochs.some((x) => x.layout) ? { engineMode: 'ramp' as const } : {}),
     createdAt: e.createdAt,
     ...(e.stoppedAt ? { stoppedAt: e.stoppedAt } : {}),

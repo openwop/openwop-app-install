@@ -18,13 +18,13 @@ export interface Org { orgId: string; name: string }
 export { SYSTEM_SITE_ORG } from './siteOrg.js';
 export type PageStatus = 'draft' | 'in_review' | 'published' | 'archived';
 export const PAGE_STATUSES: readonly PageStatus[] = ['draft', 'in_review', 'published', 'archived'];
-export type SectionType = 'hero' | 'richText' | 'image' | 'cta' | 'columns' | 'productGrid' | 'form' | 'pricing' | 'entityList' | 'entityDetail' | 'comparison' | 'faq' | 'quotes' | 'fields' | 'video' | 'statusTable' | 'dateCalc' | 'conversation' | 'featureIndex' | 'decisionTree' | 'scheduleSim' | 'films' | 'marginCalc' | 'allowanceGap' | 'partyViews' | 'stageChart'; // ADR 1080, ADR 1105
+export type SectionType = 'hero' | 'richText' | 'image' | 'cta' | 'columns' | 'productGrid' | 'form' | 'pricing' | 'entityList' | 'entityDetail' | 'comparison' | 'faq' | 'quotes' | 'fields' | 'video' | 'statusTable' | 'dateCalc' | 'conversation' | 'featureIndex' | 'decisionTree' | 'scheduleSim' | 'films' | 'marginCalc' | 'allowanceGap' | 'partyViews' | 'stageChart' | 'downtimeCalc' | 'embed'; // ADR 1080, ADR 1105
 // The `comparison` matrix (ADR 0485) is HOST-AUTHORED (seeded via code), not built
 // through the visual editor — so it is a member of the type union (the renderer
 // handles it) but deliberately absent from the editor's add-section picker below.
 // `fields` (ADR 0748) is the same: created through the RFC 0103 content API,
 // editable here once it exists, not offered as a blank block.
-export const SECTION_TYPES: readonly SectionType[] = ['hero', 'richText', 'image', 'cta', 'columns', 'productGrid', 'form', 'pricing', 'entityList', 'entityDetail', 'faq', 'quotes', 'video', 'statusTable', 'dateCalc', 'conversation', 'featureIndex', 'decisionTree', 'scheduleSim', 'films', 'marginCalc', 'allowanceGap', 'partyViews', 'stageChart'];
+export const SECTION_TYPES: readonly SectionType[] = ['hero', 'richText', 'image', 'cta', 'columns', 'productGrid', 'form', 'pricing', 'entityList', 'entityDetail', 'faq', 'quotes', 'video', 'statusTable', 'dateCalc', 'conversation', 'featureIndex', 'decisionTree', 'scheduleSim', 'films', 'marginCalc', 'allowanceGap', 'partyViews', 'stageChart', 'downtimeCalc', 'embed'];
 export interface Section {
   sectionId: string;
   type: SectionType;
@@ -294,9 +294,17 @@ export async function getAuthoredPageBySlug(orgId: string, slug: string): Promis
   }
 }
 
-export async function createPage(orgId: string, title: string): Promise<Page> {
-  const res = await fetch(`${base(orgId)}/pages`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ title }) }));
+export async function createPage(orgId: string, title: string, sections?: Array<{ type: string; data: Record<string, unknown> }>): Promise<Page> {
+  const res = await fetch(`${base(orgId)}/pages`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ title, ...(sections ? { sections } : {}) }) }));
   return asJson<Page>(res, 'createPage');
+}
+
+// ── Campaign Studio PAG-06 — ready page templates ──
+export interface PageTemplate { templateId: string; name: string; description: string; goal: string; industry: string; sections: Array<{ type: string; data: Record<string, unknown> }> }
+export interface PageTemplateLibrary { goals: string[]; industries: string[]; templates: PageTemplate[] }
+export async function listPageTemplates(orgId: string): Promise<PageTemplateLibrary> {
+  const res = await fetch(`${base(orgId)}/page-templates`, fetchOpts({ headers: authedHeaders() }));
+  return asJson<PageTemplateLibrary>(res, 'listPageTemplates');
 }
 /** ADR 0592 §1 — `expectedVersion` is the optimistic-concurrency pin (the
  *  loaded `Page.version`). The editor ALWAYS sends it; a stale pin 409s with

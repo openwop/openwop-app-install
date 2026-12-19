@@ -148,4 +148,47 @@ describe('consent erasure — what the operator is told', () => {
     expect(body).toMatch(/linked identity keys/i);
     expect(body).toMatch(/cannot be undone/i);
   });
+
+  // Campaign Studio PLT-12 — sabotage: printing "ran" as rows deleted, or hiding the
+  // failed store's line, reds the first; rendering the block for an older host reds
+  // the second.
+  it('PLT-12: the receipt lists what happened in each system, one line per store', async () => {
+    eraseResult = {
+      ok: false, consentRecord: true,
+      erasure: {
+        total: 4, failed: 1, keysResolved: 1, failedFeatures: ['emailEraser'], rowsTouched: 3,
+        stores: [
+          { store: 'crmEraser', outcome: 'erased', rowsTouched: 3 },
+          { store: 'formsEraser', outcome: 'nothing-found', rowsTouched: 0 },
+          { store: 'kbEraser', outcome: 'ran' },
+          { store: 'emailEraser', outcome: 'failed' },
+          { store: 'adsEraser', outcome: 'not-in-build' },
+        ],
+      },
+    };
+    await erase();
+    const block = await screen.findByTestId('erasure-store-lines');
+    expect(block.querySelector('summary')?.textContent).toBe('What happened in each system (5)');
+    const lines = [...block.querySelectorAll('li')].map((li) => li.textContent);
+    expect(lines).toEqual([
+      'crmEraser: 3 rows deleted or scrubbed.',
+      "formsEraser: Checked; none of this person's data was found.",
+      'kbEraser: Ran without error. It does not report how many rows it changed.',
+      "emailEraser: Failed. This person's data may still be there.",
+      'adsEraser: Not part of this build, so it holds no data.',
+    ]);
+  });
+
+  it('PLT-12: a host that sends no store lines shows no such block', async () => {
+    await erase();
+    // The receipt itself rendered: without this, a crash in the block would also
+    // leave no block and pass.
+    expect(await screen.findByText(/all 4 feature store/i)).toBeTruthy();
+    expect(screen.queryByTestId('erasure-store-lines')).toBeNull();
+    cleanup();
+    eraseResult = { ok: true, consentRecord: true, erasure: { total: 4, failed: 0, keysResolved: 2, stores: [] } };
+    await erase();
+    expect(await screen.findByText(/all 4 feature store/i)).toBeTruthy();
+    expect(screen.queryByTestId('erasure-store-lines')).toBeNull();
+  });
 });

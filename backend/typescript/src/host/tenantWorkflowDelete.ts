@@ -54,6 +54,10 @@ export async function deleteTenantWorkflow(storage: Storage, tenantId: string, w
   // ADR 0369 — runs re-resolve their definition by id at replay/`:fork`
   // (no per-run snapshot), so deleting a referenced definition orphans
   // run history. Refuse and point at archive instead.
+  // Deliberately NOT scoped to `tenantId`: the definition row is keyed by id
+  // alone (`wfreg:<id>`), so another tenant's run of this id re-resolves THIS
+  // row, and deleting it would orphan that tenant's history. The refusal
+  // tells the owner only that its own definition is referenced.
   if (await storage.hasRunForWorkflow(workflowId)) return { deleted: false, reason: 'workflow_referenced' };
   // RI-9 — refuse while a schedule fires against this definition.
   if (await hasJobForWorkflow(tenantId, workflowId)) return { deleted: false, reason: 'workflow_scheduled' };

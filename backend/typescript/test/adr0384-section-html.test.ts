@@ -59,6 +59,8 @@ function fixture(type: Section['type']): Section {
     case 'allowanceGap': return { ...base, data: { heading: 'Allowances', currency: 'USD', lines: [{ name: 'Tile', allowance: 8000, specified: 9500 }, { name: 'Lighting', allowance: 6000, specified: 5200 }, { name: 'Plumbing fixtures', allowance: 4000 }] } };
     case 'partyViews': return { ...base, data: { heading: 'Who sees what', parties: [{ label: 'Builder', needs: ['Dates that hold'], viewTitle: 'Builder view', rows: [{ title: 'Tile order', status: 'Late', tone: 'bad' }] }, { label: 'Client', needs: ['Fewer surprises'] }] } };
     case 'stageChart': return { ...base, data: { heading: 'When decisions lock', unit: 'decisions', groups: [{ key: 'early', label: 'Before walls' }], stages: [{ label: 'Rough-in', count: 120, group: 'early' }, { label: 'Finishes', count: 30 }] } };
+    case 'embed': return { ...base, data: { heading: 'Try it', title: 'Calculator', src: 'https://calc.example.com/' } };
+    case 'downtimeCalc': return { ...base, data: { heading: 'Downtime', introQuestion: 'What does an hour cost?', industries: [{ label: 'Grocery', ecom: 100, retail: 1000, wholesale: 3000 }], laborRate: 35, productivityLoss: 0.7, recoveryMultiplier: 1.5, supportLevels: [{ label: 'Standard', min: 5, max: 8 }], aboutText: 'Estimates only.' } };
     case 'hero':
       return { ...base, data: { eyebrow: 'Eyebrow', heading: 'Hero heading', subheading: 'Sub with **bold**', ctaLabel: 'Go', ctaUrl: '/p/next', ctaLabel2: 'Docs', ctaUrl2: 'https://example.com/d' } };
     case 'richText':
@@ -119,55 +121,56 @@ describe('ADR 0384 sectionHtml — coverage', () => {
 describe('ADR 0384 sectionHtml — golden fixture', () => {
   it('full-page golden (reconcile deliberately on any semantic change)', () => {
     // ADR 1030 D1 — each section's root carries its stable `data-owp-*` hooks
-    // (the designed-pages stylesheet keys on them); nested figures do not.
+    // (the designed-pages stylesheet keys on them); nested figures do not. ADR 0951 P1
+    // — then its stored id, which the heat map measures it by.
     const body = pageBodyHtml(SECTION_TYPES.map((t) => fixture(t)), OPTS);
     expect(body).toBe(`<main>
-<header data-owp-section="hero">
+<header data-owp-section="hero" data-owx-section="sec-hero">
 <p>Eyebrow</p>
 <h1>Hero heading</h1>
 <p>Sub with <strong>bold</strong></p>
 <p><a href="/p/next">Go</a> <a href="https://example.com/d" rel="noopener noreferrer">Docs</a></p>
 </header>
-<section data-owp-section="richText">
+<section data-owp-section="richText" data-owx-section="sec-richText">
 <h2 id="rich">Rich</h2>
 <p>Para one with <em>em</em> and <code>code</code>.</p>
 <p>Para two with <a href="https://example.com" rel="noopener noreferrer">link</a>.</p>
 </section>
-<figure data-owp-section="image">
+<figure data-owp-section="image" data-owx-section="sec-image">
 <img src="https://app.example.test/host/openwop-app/assets/tok-abc" alt="An alt">
 <figcaption>A caption</figcaption>
 </figure>
-<section data-owp-section="cta">
+<section data-owp-section="cta" data-owx-section="sec-cta">
 <h2 id="act-now">Act now</h2>
 <p>Because</p>
 <p><a href="https://example.com/start" rel="noopener noreferrer">Start</a></p>
 </section>
-<section data-owp-section="columns" data-owp-layout="cards">
+<section data-owp-section="columns" data-owp-layout="cards" data-owx-section="sec-columns">
 <h2 id="cols">Cols</h2>
 <ul>
 <li><a href="/p/one"><h3>C1</h3><p>T1</p></a></li>
 <li><h3>C2</h3><p>T2</p></li>
 </ul>
 </section>
-<section data-owp-section="productGrid">
+<section data-owp-section="productGrid" data-owx-section="sec-productGrid">
 <h2 id="shop">Shop</h2>
 <p><a href="/store/org-1">Shop</a></p>
 </section>
-<section data-owp-section="form">
+<section data-owp-section="form" data-owx-section="sec-form">
 <h2 id="contact">Contact</h2>
 </section>
-<section data-owp-section="pricing">
+<section data-owp-section="pricing" data-owx-section="sec-pricing">
 <h2 id="plans">Plans</h2>
 <p>All the <strong>essentials</strong></p>
 <p><a href="/pricing">See pricing</a></p>
 </section>
-<section data-owp-section="entityList">
+<section data-owp-section="entityList" data-owx-section="sec-entityList">
 <h2 id="team">Team</h2>
 </section>
-<section data-owp-section="entityDetail">
+<section data-owp-section="entityDetail" data-owx-section="sec-entityDetail">
 <h2 id="spotlight">Spotlight</h2>
 </section>
-<section data-owp-section="comparison">
+<section data-owp-section="comparison" data-owx-section="sec-comparison">
 <h2 id="compare">Compare</h2>
 <table>
 <thead><tr><td></td><th scope="col">OpenWOP</th><th scope="col">n8n</th></tr></thead>
@@ -178,18 +181,18 @@ describe('ADR 0384 sectionHtml — golden fixture', () => {
 <p>Y ships, N no</p>
 <p>As of mid-2026.</p>
 </section>
-<section data-owp-section="faq">
+<section data-owp-section="faq" data-owx-section="sec-faq">
 <h2 id="faq">FAQ</h2>
 <details><summary>How is pricing calculated?</summary><p>Per workspace, flat.</p></details>
 </section>
-<section data-owp-section="quotes">
+<section data-owp-section="quotes" data-owx-section="sec-quotes">
 <h2 id="loved-by-teams">Loved by teams</h2>
 <figure><blockquote><p>It shipped our launch.</p></blockquote><figcaption>Ana, CTO at Acme</figcaption></figure>
 </section>
-<section data-owp-section="fields">
+<section data-owp-section="fields" data-owx-section="sec-fields">
 <dl><dt>heading</dt><dd>&lt;b&gt;Plain&lt;/b&gt;</dd><dt>seats</dt><dd>3</dd></dl>
 </section>
-<section data-owp-section="video">
+<section data-owp-section="video" data-owx-section="sec-video">
 <h2 id="watch">Watch</h2>
 <figure>
 <img src="https://media.example.test/f.jpg" alt="The film" width="1920" height="1080">
@@ -200,44 +203,44 @@ describe('ADR 0384 sectionHtml — golden fixture', () => {
 </figcaption>
 </figure>
 </section>
-<section data-owp-section="statusTable">
+<section data-owp-section="statusTable" data-owx-section="sec-statusTable">
 <h2 id="orders">Orders</h2>
 <table><thead><tr><th>Tag</th><th>Item</th><th>Status</th></tr></thead><tbody>
 <tr><td>UP-07</td><td>Sofa</td><td>CFA overdue</td></tr>
 </tbody></table>
 </section>
-<section data-owp-section="dateCalc">
+<section data-owp-section="dateCalc" data-owx-section="sec-dateCalc">
 <h2 id="work-back">Work back</h2>
 <p>Lead times are estimates.</p>
 </section>
-<section data-owp-section="conversation">
+<section data-owp-section="conversation" data-owx-section="sec-conversation">
 <h2 id="ask">Ask</h2>
 <h3>Why late?</h3>
 <p>The CFA is overdue.</p>
 </section>
-<section data-owp-section="featureIndex">
+<section data-owp-section="featureIndex" data-owx-section="sec-featureIndex">
 <h2 id="index">Index</h2>
 <h3>Leads</h3>
 <ul><li>Inquiry capture</li></ul>
 </section>
-<section data-owp-section="decisionTree">
+<section data-owp-section="decisionTree" data-owx-section="sec-decisionTree">
 <h2 id="decide">Decide</h2>
 <h3>Go</h3>
 <ol><li>In scope?<ul><li>No: Refer out.</li></ul></li></ol>
 </section>
-<section data-owp-section="scheduleSim">
+<section data-owp-section="scheduleSim" data-owx-section="sec-scheduleSim">
 <h2 id="timeline">Timeline</h2>
 <ol><li>Plumbing rough (if late: Open tile)</li></ol>
 </section>
-<section data-owp-section="films">
+<section data-owp-section="films" data-owx-section="sec-films">
 <h2 id="examples">Examples</h2>
 <ul><li><figure><img src="https://cdn.example.com/a.jpg" alt="Onboard"><figcaption><strong>Onboard</strong> (0:45). A first run. <a href="https://cdn.example.com/a.mp4">Onboard</a></figcaption></figure></li></ul>
 </section>
-<section data-owp-section="marginCalc">
+<section data-owp-section="marginCalc" data-owx-section="sec-marginCalc">
 <h2 id="price-it">Price it</h2>
 <dl><dt>Cost</dt><dd>$4,000.00</dd><dt>Markup</dt><dd>25%</dd><dt>Client price</dt><dd>$5,000.00</dd><dt>Gross margin</dt><dd>20%</dd><dt>Target margin</dt><dd>30%</dd><dt>Markup for the target</dt><dd>42.9%</dd></dl>
 </section>
-<section data-owp-section="allowanceGap">
+<section data-owp-section="allowanceGap" data-owx-section="sec-allowanceGap">
 <h2 id="allowances">Allowances</h2>
 <table><thead><tr><th>Line</th><th>Allowance</th><th>Expected</th><th>Over by</th></tr></thead><tbody>
 <tr><td>Tile</td><td>$8,000.00</td><td>$9,500.00</td><td>$1,500.00</td></tr>
@@ -246,7 +249,7 @@ describe('ADR 0384 sectionHtml — golden fixture', () => {
 </tbody></table>
 <p>Over the allowance: $1,500.00 on 1 of 3 lines (1 without a figure). Lines under their allowance are not netted.</p>
 </section>
-<section data-owp-section="partyViews">
+<section data-owp-section="partyViews" data-owx-section="sec-partyViews">
 <h2 id="who-sees-what">Who sees what</h2>
 <h3>Builder</h3>
 <ul><li>Dates that hold</li></ul>
@@ -255,10 +258,22 @@ describe('ADR 0384 sectionHtml — golden fixture', () => {
 <h3>Client</h3>
 <ul><li>Fewer surprises</li></ul>
 </section>
-<section data-owp-section="stageChart">
+<section data-owp-section="stageChart" data-owx-section="sec-stageChart">
 <h2 id="when-decisions-lock">When decisions lock</h2>
 <ol><li>Rough-in: 120 decisions</li><li>Finishes: 30 decisions</li></ol>
 <ul><li>Before walls: 120 decisions</li></ul>
+</section>
+<section data-owp-section="downtimeCalc" data-owx-section="sec-downtimeCalc">
+<h2 id="downtime">Downtime</h2>
+<p>What does an hour cost?</p>
+<p>Industries: Grocery.</p>
+<p>Labor is costed at $35.00 an hour with 70% productivity lost; disruption runs 1.5× the downtime.</p>
+<p>Support levels: Standard.</p>
+<p>Estimates only.</p>
+</section>
+<section data-owp-section="embed" data-owx-section="sec-embed">
+<h2 id="try-it">Try it</h2>
+<p><a href="https://calc.example.com/" rel="noopener noreferrer">Calculator</a></p>
 </section>
 </main>`);
   });

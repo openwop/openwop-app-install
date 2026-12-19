@@ -195,3 +195,10 @@ it('keeps key-list retry unavailable while an accepted default-key start is stil
   await waitFor(() => expect(api.drainReindex).toHaveBeenCalledTimes(1));
   await waitFor(() => expect(toasts.success).toHaveBeenCalledWith('Reindex complete'));
 });
+
+// KNO-12 — the page also asks which campaign briefs cite each document; a unit test must
+// not reach that read live. (`vi.mock` is hoisted, so its place in the file does not matter.)
+vi.mock('../../campaign-brief/campaignBriefClient.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../campaign-brief/campaignBriefClient.js')>()),
+  listBriefs: async () => [],
+}));

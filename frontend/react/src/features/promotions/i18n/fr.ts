@@ -92,4 +92,7 @@ export const messages = {
   activateRowLabel: "Activer {{name}}",
   minSpendPositive: "Un seuil de panier exige un montant minimum supérieur à 0.",
   fixedRewardPositive: "Une remise fixe doit être supérieure à 0.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  promotionsEmpty: 'Aucune promotion active.',
 } as const;

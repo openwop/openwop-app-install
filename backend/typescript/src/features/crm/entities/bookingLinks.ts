@@ -177,6 +177,28 @@ export async function getBookingLink(tenantId: string, orgId: string, bookingLin
   return b && b.tenantId === tenantId && b.orgId === orgId ? b : null;
 }
 
+/** The bare user id behind an owner reference: rows can hold it bare or `user:`-tagged. */
+function ownerIdOf(link: BookingLink): string {
+  let id = link.ownerUserId;
+  while (id.startsWith('user:')) id = id.slice('user:'.length);
+  return id;
+}
+
+/** Whose time a link books: one person, inside one tenant, across every link they own
+ *  (any org, any status). An erased owner is one shared placeholder, not one person,
+ *  so each of those links stands alone. */
+export function bookingCalendarKey(link: BookingLink): string {
+  return `${link.tenantId}:${link.ownerUserId === ERASED_BOOKING_ACTOR ? link.bookingLinkId : ownerIdOf(link)}`;
+}
+
+/** Every link that books the same person's time as `link`, itself included. */
+export async function linksOnSameCalendar(link: BookingLink): Promise<BookingLink[]> {
+  const key = bookingCalendarKey(link);
+  const others = (await links.listForTenantIndexed(link.tenantId))
+    .filter((l) => l.tenantId === link.tenantId && l.bookingLinkId !== link.bookingLinkId && bookingCalendarKey(l) === key);
+  return [link, ...others];
+}
+
 /** Public resolve by slug — point lookup on the slug index, tenant-from-resource. */
 export async function getPublishedBookingLinkBySlug(slug: string): Promise<BookingLink | null> {
   if (typeof slug !== 'string' || slug.length === 0 || slug.length > 80) return null;

@@ -118,6 +118,24 @@ declare module '*feature.campaign-channels.nodes/index.mjs' {
   export const nodes: Record<string, (ctx: unknown) => Promise<{ status: string; outputs?: Record<string, unknown>; error?: { code: string; message: string } }>>;
   // QA-CODE-5 — exported for the table↔schema parity test.
   export const CHANNEL_SPEC: Record<string, { system: string; schema: Record<string, unknown>; itemsKey: string | null }>;
+  // BRD-04 — what the brand did not do for a draft (null when it did both, or no brand).
+  export function brandNotApplied(
+    brief: { brandId?: string } | null | undefined, voiceMissing: string | null | undefined, complianceReport: unknown,
+  ): { flag: { voice?: string; checked: boolean }; issues: Array<{ dimension: string; severity: string; code: string; reason?: string; description: string }> } | null;
+  // GEN-05 / GEN-02 — nodes the tests call directly with a stand-in ctx.
+  export function contentQualityCheck(ctx: unknown): Promise<{ status: string; outputs?: Record<string, unknown>; error?: { code: string; message: string } }>;
+  export function publishLandingPage(ctx: unknown): Promise<{ status: string; outputs?: Record<string, unknown>; error?: { code: string; message: string } }>;
+}
+// The channel pack's generated copy of the content rules (host/contentRules is the source).
+declare module '*feature.campaign-channels.nodes/contentRules.generated.mjs' {
+  export const SOCIAL_LINK_LENGTH: Record<string, number>;
+}
+// The channel pack's copy of the untrusted fence, byte-pinned to host/untrustedContent.
+declare module '*feature.campaign-channels.nodes/untrustedFence.mjs' {
+  export function defangWordFence(s: string): string;
+  export function defangAngleFence(s: string): string;
+  export function fenceBlock(content: string, sourceLabel: string): string;
+  export const FENCE_PATTERNS: { ANGLE_FENCE: string; WORD_FENCE: string };
 }
 /** ADR 1154 D8: the launch run's nodes, called directly with a stand-in ctx. */
 declare module '*feature.campaign-autopilot.nodes/index.mjs' {
@@ -156,13 +174,17 @@ declare module '*feature.campaign-journeys.nodes/index.mjs' {
   export function nextSendWindow(ctx: Ctx): Promise<Out>;
   export function sendSms(ctx: Ctx): Promise<Out>;
   export function sendTime(ctx: Ctx): Promise<Out>;
-  export function smsSegments(text: string): number;
+  export function smsSegments(text: string):
+    | { kind: 'counted'; segments: number }
+    | { kind: 'unavailable'; reason: 'segmenter_unavailable' | 'grapheme_too_large' };
   export function engagement(ctx: Ctx): Promise<Out>;
   export function frequencyGate(ctx: Ctx): Promise<Out>;
   export function segmentMembers(ctx: Ctx): Promise<Out>;
   export function segmentWinbackPlan(ctx: Ctx): Promise<Out>;
   // w38 — the CDP-E holdout split node (cdp-journey-split-node.test.ts imports it unsuppressed).
   export function split(ctx: Ctx): Promise<Out>;
+  // ADR 1254 D2 — the journey wait (up to 365 days).
+  export function wait(ctx: Ctx): Promise<Out>;
   export const nodes: Record<string, (ctx: Ctx) => Promise<Out>>;
 }
 declare module '*feature.campaign-intel.nodes/index.mjs' {
@@ -278,4 +300,8 @@ declare module '*feature.computer-use.nodes/index.mjs' {
 declare module '*feature.crm.nodes/index.mjs' {
   export function addBusinessMinutes(start: number, minutes: number, timezone?: string, weeklyHours?: Array<{ day: number; start: string; end: string }>): number;
   export function slaDeadline(context: { inputs: { sla: { firstTouchMinutes: number; assignedAt: string } | null } }): Promise<{ outputs: { hasSla: boolean; slaDeadline?: string; slaEscalateAt?: string; slaReportAt?: string } }>;
+}
+// EXP-09 — the experiments pack's nodes, checked for the split-watch node.
+declare module '*feature.experiments.nodes/index.mjs' {
+  export const nodes: Record<string, (ctx: unknown) => Promise<{ status: string; outputs?: Record<string, unknown>; error?: { code: string; message: string } }>>;
 }

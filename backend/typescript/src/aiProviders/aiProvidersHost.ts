@@ -57,6 +57,7 @@ import { dispatchImageGeneration, imageProviderConfigured } from '../host/imageP
 import { dispatchImagesNative, isNativeImageProvider, dispatchImageEditOpenAI, dispatchImageEditReplicate, dispatchImageUpscaleReplicate, IMAGE_OP_SUPPORT } from '../providers/dispatchImages.js';
 import { dispatchVideoReplicate } from '../providers/dispatchVideo.js';
 import { createSemaphore } from '../util/asyncSemaphore.js';
+import { measureAudioDurationSeconds } from '../util/audioDuration.js';
 import { withLlmSpan, PROVIDER_DISPATCH_SPAN } from '../observability/llmSpans.js';
 import { enterprisePosture } from '../host/deployPosture.js';
 import { subscriptionLoginDetected, subscriptionRequireDetectedLogin } from './subscriptionCliDetect.js';
@@ -76,7 +77,8 @@ import {
   resolveManagedSpeechKey,
   ManagedProviderError,
 } from '../providers/managedProvider.js';
-import { dispatchSpeechMiniMax, dispatchSpeechOpenAI, dispatchSpeechGoogle, dispatchSpeechElevenLabs } from '../providers/dispatchSpeech.js';
+import { dispatchSpeechMiniMax, dispatchSpeechOpenAI, dispatchSpeechGoogle, dispatchSpeechElevenLabs, SpeechProviderRefusal } from '../providers/dispatchSpeech.js';
+import { MANAGED_SPEECH_PROVIDER_IDS, SPEECH_PROVIDER_IDS } from '../providers/speechProviders.js';
 import { storeMediaAsset, resolveMediaAsset, type MediaAiOrigin } from '../host/inMemorySurfaces.js';
 import { ownerFromRun } from '../host/assetOwnerOfRun.js'; // ADR 1211 D4
 import { AUDIO_TRANSCRIPTION_SYSTEM_PROMPT, AUDIO_TRANSCRIPTION_USER_PROMPT } from './mediaTranscriptionPrompts.js';
@@ -91,8 +93,10 @@ import { stripSecretsFromPersisted } from '../byok/ephemeralRunSecrets.js';
 import { isSubscriptionProhibitedProvider, CLEARED_SUBSCRIPTION_PROVIDERS } from '../byok/subscriptionCredentialScope.js';
 import { copilotSubscriptionConfigured, COPILOT_PROVIDER_ID } from './copilotSubscription.js';
 import { genAiSpanAttributes, spanRunId } from '../observability/telemetryFamily.js';
-import { semanticRequestDigestV2 } from '../providers/llmCacheKey.js';
+import { canonicalize as canonicalJson, semanticRequestDigestV2 } from '../providers/llmCacheKey.js';
 import { CONFORMANCE_MOCK_PROVIDER, recipe2Matches, sentSampling, storedLlmCacheKey, type KeyInputs } from '../providers/llmCacheKey2.js';
+import { GoogleToolRoundSession, GoogleNativeContinuationError, googleNativeContentsDigest, type ToolRoundObserver } from '../providers/googleToolRoundSession.js';
+import type { GoogleNativeRoundContext } from '../providers/dispatchProviderTools.js';
 import { logicalInvocationId, nextLogicalInvocationOrdinal } from '../host/effectIdentity.js';
 
 /** ADR 0326 P3a — the tagged discriminator marking a recorded FAILED provider
@@ -284,6 +288,31 @@ export interface AdapterScope {
    * same run event log with the same nodeId.
    */
   emit?: (type: string, payload: unknown) => Promise<{ eventId: string; sequence: number }>;
+  /**
+   * ADR 1212 H1 — true ONLY on the executor's per-node scope: this call is a
+   * step of a real run, so a paid media effect (today: speech synthesis) is
+   * claimed and recorded in the run's invocation log (`invocation_claim` +
+   * `invocation_log`) and purged with the run. Ad-hoc scopes (the voice
+   * session, the speech seam, a chat turn) leave it unset: their `runId` is not
+   * a run, nothing would ever purge their rows, and a non-run caller has no
+   * retry for the record to protect.
+   */
+  durableEffects?: boolean;
+  /**
+   * ADR 1238 — true once the chat turn this call serves has hit its deadline.
+   * The turn's outcome is then the typed failure already on the run log, so a
+   * late result or failure must NOT be recorded: a replay would serve it with
+   * no fetch and succeed where the original failed (ADR 1002/1151). Absent ⇒
+   * never abandoned (every non-chat caller).
+   */
+  turnAbandoned?: () => boolean;
+}
+
+/** ADR 1238 — skip a live invocation-record write for an abandoned turn, and say so. */
+function skipRecordForAbandonedTurn(scope: AdapterScope, msg: string, fields: Record<string, unknown> = {}): boolean {
+  if (!scope.turnAbandoned?.()) return false;
+  log.warn(msg, { runId: scope.runId, nodeId: scope.nodeId, attempt: scope.attempt, ...fields });
+  return true;
 }
 
 /** RFC 0026 — best-effort `provider.usage` emit. Swallows emit errors so
@@ -946,7 +975,9 @@ async function viaReplayLane<T extends object>(
     out = await live();
   } catch (err) {
     const envelope = failureEnvelopeFor(err);
-    if (envelope) await invocationLog.put(cacheKey, { ...envelope, tenantId: scope.tenantId }, llmOpts).catch(() => undefined);
+    if (envelope && !skipRecordForAbandonedTurn(scope, 'invocation_record_skipped_abandoned', { outcome: 'failure' })) {
+      await invocationLog.put(cacheKey, { ...envelope, tenantId: scope.tenantId }, llmOpts).catch(() => undefined);
+    }
     throw err;
   }
   // Best-effort: the call already succeeded and was already metered, so a lost
@@ -954,6 +985,7 @@ async function viaReplayLane<T extends object>(
   // Scrubbed like the failure envelopes (SR-1), and stamped with the tenant the
   // replay read checks.
   const record: ReplayLaneRecord<T> = stripSecretsFromPersisted({ ...out.result, ...(out.usage ? { providerUsage: out.usage } : {}), tenantId: scope.tenantId });
+  if (skipRecordForAbandonedTurn(scope, 'invocation_record_skipped_abandoned', { outcome: 'result' })) return out.result;
   await invocationLog.put(cacheKey, record, llmOpts).catch((err: unknown) => {
     log.warn('invocation-log record failed', { runId: scope.runId, nodeId: scope.nodeId, err: err instanceof Error ? err.message : String(err) });
   });
@@ -1292,8 +1324,9 @@ async function callAI(scope: AdapterScope, req: AiCallRequest): Promise<AiCallRe
  * different effect. The `mock` round below is NOT recorded: its scripted
  * programs are RFC 0041 §B divergence injections and must reach the mock.
  */
-async function callAIWithTools(scope: AdapterScope, req: AiToolCallRequest): Promise<AiToolCallResult> {
+async function callAIWithTools(scope: AdapterScope, req: AiToolCallRequest, native?: NativeRoundOwner): Promise<AiToolCallResult> {
   req = withRunAiDefault(req, scope.runAiDefault); // ADR 0903
+  if (native && (req.provider !== 'google' || isManagedCredentialRef(req.credentialRef))) nativeReplayInvalid();
   // Managed-provider short-circuit, the tools-round twin of callAI's. Without it a
   // workflow run on a `managed:*` credential that offers tools reached
   // assertProviderSupported with the managed tile id (`openwop-free`) and failed
@@ -1335,10 +1368,18 @@ async function callAIWithTools(scope: AdapterScope, req: AiToolCallRequest): Pro
   const credentialRefHashed = sha256Hex(refUsed);
 
   // ADR 1142 D3 — the tool definitions are computed once, so the round sends
-  // exactly what the recipe-2 key hashes.
+  // exactly what the recipe-2 key hashes (native lane included).
   const sentTools = sentToolsFor(scope, req);
-  const served = await viaReplayLane(scope, toolsRoundDigest(req), decodeAiToolCallResult, () => dispatchByokTools(scope, req, credentialCleartext, sentTools),
-    { provider: req.provider, model: req.model, messages: toChatMessages(req), tools: sentTools, sent: sentSampling(req.provider, req) });
+  if (native) {
+    native.session.assertActive(); // policy/import awaits cannot revive a disposed owner
+    const binding = canonicalJson([req.provider, req.model, req.credentialRef ?? null, sha256Hex(credentialCleartext)]);
+    if (native.binding !== undefined && native.binding !== binding) { native.session.dispose(); nativeReplayInvalid(); }
+    native.binding = binding;
+  }
+  const served = native
+    ? await viaNativeToolsLane(scope, req, credentialCleartext, native, sentTools)
+    : await viaReplayLane(scope, toolsRoundDigest(req), decodeAiToolCallResult, () => dispatchByokTools(scope, req, credentialCleartext, sentTools),
+      { provider: req.provider, model: req.model, messages: toChatMessages(req), tools: sentTools, sent: sentSampling(req.provider, req) });
   return { ...served, credentialRefHashed };
 }
 
@@ -1350,12 +1391,269 @@ function sentToolsFor(scope: AdapterScope, req: AiToolCallRequest) {
 }
 type SentTools = ReturnType<typeof sentToolsFor>;
 
+
+/** ADR 0975/1002 — private direct-chat factory, never a public NodeContext method. */
+export interface HostToolRoundSession extends ToolRoundObserver {
+  callAIWithTools(req: AiToolCallRequest): Promise<AiToolCallResult>;
+}
+interface NativeRoundOwner { session: GoogleToolRoundSession; replayMode: 'undecided' | 'legacy' | 'native'; binding?: string }
+export function createHostToolRoundSession(scope: AdapterScope): HostToolRoundSession {
+  const owner: NativeRoundOwner = { session: new GoogleToolRoundSession(), replayMode: 'undecided' };
+  return {
+    callAIWithTools: async (req) => {
+      try { owner.session.assertActive(); return await callAIWithTools(scope, req, owner); } catch (error) { rethrowNativeContinuation(error); }
+    },
+    acceptModel: () => nativeContinuationGuard(() => owner.session.acceptModel()),
+    discardModel: () => nativeContinuationGuard(() => owner.session.discardModel()),
+    append: (delta) => nativeContinuationGuard(() => owner.session.append(delta)),
+    dispose: () => owner.session.dispose(),
+  };
+}
+
+/** Private representation failures use the existing typed provider error family. */
+function rethrowNativeContinuation(error: unknown): never {
+  if (error instanceof GoogleNativeContinuationError) throw new AiProviderError('provider_unavailable', 'google_native_continuation_invalid', { reason: 'native_continuation_invalid' });
+  throw error;
+}
+function nativeContinuationGuard<T>(fn: () => T): T {
+  try { return fn(); } catch (error) { rethrowNativeContinuation(error); }
+}
+
+const NATIVE_LOCATOR_KIND = 'openwop-app.google-native-locator';
+interface NativeLocator {
+  kind: typeof NATIVE_LOCATOR_KIND;
+  version: 1;
+  tenantId: string;
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  logicalOrdinal: number;
+  provider: 'google';
+  model: string;
+  nativeProtocol: 'generate-content-v1';
+  portableRequestDigest: string;
+  canonicalProviderKey: string;
+  canonicalRecordSHA256: string;
+  recordOutcome: 'result' | 'failure';
+}
+const NATIVE_LOCATOR_FIELDS = ['kind', 'version', 'tenantId', 'runId', 'nodeId', 'attempt', 'logicalOrdinal', 'provider', 'model', 'nativeProtocol', 'portableRequestDigest', 'canonicalProviderKey', 'canonicalRecordSHA256', 'recordOutcome'].sort();
+function nativeReplayInvalid(): never {
+  throw new AiProviderError('provider_unavailable', 'Native invocation record is missing or invalid.', { replay: 'native_record_invalid' });
+}
+function absentInvocation(value: unknown): boolean { return value === null || value === undefined; }
+function invocationRecordHash(value: unknown): string { return sha256Hex(canonicalJson(value)); }
+function nativeLocatorProviderKey(portableDigest: string): string {
+  return sha256Hex(`openwop-app.google-native-locator:1:${portableDigest}`);
+}
+function toolsInvocationKey(scope: AdapterScope, runId: string, ordinal: number, providerKey: string): InvocationRecordKey {
+  return { runId, nodeId: scope.nodeId, attempt: scope.attempt,
+    invocationId: logicalInvocationId({ tenantId: scope.tenantId, runId, nodeId: scope.nodeId, logicalInvocationOrdinal: ordinal, providerKey }) };
+}
+function decodeNativeLocator(value: unknown, scope: AdapterScope, req: AiToolCallRequest, runId: string, ordinal: number, portableDigest: string): NativeLocator {
+  if (!isRecordObject(value) || Object.keys(value).sort().join('|') !== NATIVE_LOCATOR_FIELDS.join('|')) nativeReplayInvalid();
+  for (const field of ['tenantId', 'runId', 'nodeId', 'model']) {
+    if (typeof value[field] !== 'string' || value[field].length < 1 || value[field].length > (field === 'model' ? 200 : 512)) nativeReplayInvalid();
+  }
+  if (value.kind !== NATIVE_LOCATOR_KIND || value.version !== 1 || value.tenantId !== scope.tenantId || value.runId !== runId || value.nodeId !== scope.nodeId || typeof value.attempt !== 'number' || value.attempt !== scope.attempt || !Number.isInteger(value.attempt) || value.attempt < 1 || typeof value.logicalOrdinal !== 'number' || value.logicalOrdinal !== ordinal || !Number.isInteger(value.logicalOrdinal) || value.provider !== 'google' || value.model !== req.model || value.nativeProtocol !== 'generate-content-v1' || value.portableRequestDigest !== portableDigest || (value.recordOutcome !== 'result' && value.recordOutcome !== 'failure')) nativeReplayInvalid();
+  for (const field of ['portableRequestDigest', 'canonicalProviderKey', 'canonicalRecordSHA256']) {
+    if (typeof value[field] !== 'string' || !/^[a-f0-9]{64}$/.test(value[field])) nativeReplayInvalid();
+  }
+  const canonicalProviderKey = value.canonicalProviderKey;
+  const canonicalRecordSHA256 = value.canonicalRecordSHA256;
+  if (typeof canonicalProviderKey !== 'string' || typeof canonicalRecordSHA256 !== 'string') nativeReplayInvalid();
+  // All fields have been checked individually, including the closed key set.
+  return { kind: NATIVE_LOCATOR_KIND, version: 1, tenantId: scope.tenantId, runId, nodeId: scope.nodeId, attempt: scope.attempt,
+    logicalOrdinal: ordinal, provider: 'google', model: req.model, nativeProtocol: 'generate-content-v1', portableRequestDigest: portableDigest,
+    canonicalProviderKey, canonicalRecordSHA256, recordOutcome: value.recordOutcome };
+}
+/** Decode BEFORE copy/use. A present failure tag with malformed fields is not an ordinary hit. */
+function validateToolsInvocation(recorded: unknown, tenantId: string): Record<string, unknown> {
+  if (!isRecordObject(recorded) || recordTenantOf(recorded) !== tenantId) nativeReplayInvalid();
+  if (recorded[INVOCATION_FAILURE_TAG] !== undefined) {
+    if (!decodeFailureEnvelope(recorded) || (recorded.kind !== undefined && recorded.kind !== 'provider' && recorded.kind !== 'generic') || typeof recorded.message !== 'string' || (recorded.kind === 'generic' ? typeof recorded.name !== 'string' : typeof recorded.code !== 'string')) nativeReplayInvalid();
+  } else if ((typeof recorded.content !== 'string' && !Array.isArray(recorded.toolCalls)) || !decodeAiToolCallResult(recorded)) nativeReplayInvalid();
+  return recorded;
+}
+async function serveToolsInvocation(scope: AdapterScope, recorded: Record<string, unknown>): Promise<AiToolCallResult> {
+  const failure = decodeFailureEnvelope(recorded);
+  if (failure) throwRecordedFailure(failure);
+  const result = decodeAiToolCallResult(recorded); if (!result) nativeReplayInvalid();
+  const usage = decodeProviderUsage(recorded.providerUsage);
+  if (usage && scope.emit) { try { await scope.emit('provider.usage', usage); } catch { /* same best-effort usage replay */ } }
+  return result;
+}
+
+/** Same invocation owner/allocator/log as viaReplayLane; aliases allocate NO ordinal. */
+async function viaNativeToolsLane(scope: AdapterScope, req: AiToolCallRequest, cleartext: string, owner: NativeRoundOwner, sentTools: SentTools): Promise<AiToolCallResult> {
+  const ordinal = nextLogicalInvocationOrdinal(scope.runId, scope.nodeId, scope.attempt);
+  const portableDigest = toolsRoundDigest(req);
+  const locatorKey = nativeLocatorProviderKey(portableDigest);
+  const keyFor = (runId: string, providerKey: string): InvocationRecordKey => toolsInvocationKey(scope, runId, ordinal, providerKey);
+  let logStore: ReturnType<typeof getInvocationLog> | undefined;
+  try { logStore = getInvocationLog(); } catch { /* a bare live adapter has no recording backend */ }
+  // RFC 0260 §C (ADR 1142 D7) — the recipe-2 key over what this round SENDS, as
+  // viaReplayLane stores it. It rides every LLM record this lane writes (legacy and
+  // canonical); a locator is lane metadata, not a provider call, and carries none,
+  // so the run's projection still shows one keyed row per call.
+  const llmKey: KeyInputs = { provider: req.provider, model: req.model, messages: toChatMessages(req), tools: sentTools, sent: sentSampling(req.provider, req) };
+  const llmCacheKey = storedLlmCacheKey(llmKey);
+  const llmOpts = llmCacheKey ? { llmCacheKey } : undefined;
+  /** ADR 1142 D8 — a SOURCE run's record is served only on an equal recipe-2 key;
+   *  its stored key is returned so a fork copy carries it verbatim. */
+  /** ADR 1151 — a storage outage while READING the replay source is not "no matching
+   *  record": refuse with `ai_replay_lookup_failed`, exactly as viaReplayLane does
+   *  (#6156). Only the reads are wrapped, so nativeReplayInvalid's own refusals and the
+   *  best-effort fork copy below keep their behaviour. */
+  const readSource = async <T>(read: () => Promise<T>): Promise<T> => {
+    try {
+      return await read();
+    } catch (err) {
+      log.warn('native replay invocation-log read failed; refusing unrecorded dispatch', { runId: scope.runId, nodeId: scope.nodeId, err: err instanceof Error ? err.message : String(err) });
+      throw replayInvocationSourceMissing(scope, 'ai_replay_lookup_failed');
+    }
+  };
+  const sourceKeyMatches = async (key: InvocationRecordKey): Promise<{ ok: boolean; stored: string | null }> => {
+    const stored = await readSource(() => logStore!.llmCacheKey(key));
+    return { ok: recipe2Matches(stored, llmKey), stored };
+  };
+  const copyOpts = (stored: string | null) => (stored ? { llmCacheKey: stored } : undefined);
+  if (scope.replayInvocationsFromRunId) {
+    // ADR 1238 — one line per replay outcome. A served record that is itself a
+    // recorded failure rethrows from serveToolsInvocation: served, not refused.
+    const replayFields = { runId: scope.runId, nodeId: scope.nodeId, attempt: scope.attempt, ordinal, model: req.model };
+    let served = false;
+    try {
+      if (!logStore) nativeReplayInvalid();
+      // ADR 1151 — why a legacy-pinned miss refuses, tracked as viaReplayLane tracks it.
+      let missingReason: ReplayInvocationMissingReason = 'ai_replay_record_missing';
+      for (const runId of [scope.runId, scope.replayInvocationsFromRunId]) {
+        const fromSource = runId !== scope.runId;
+        let legacyRaw: unknown = await readSource(() => logStore!.get(keyFor(runId, portableDigest)));
+        // ADR 1142 D8 — a source record under a different recipe-2 key is a miss.
+        let legacyStoredKey: string | null = null;
+        if (fromSource && !absentInvocation(legacyRaw)) {
+          const m = await sourceKeyMatches(keyFor(runId, portableDigest));
+          legacyStoredKey = m.stored;
+          if (!m.ok) { legacyRaw = undefined; missingReason = 'ai_replay_recipe_mismatch'; }
+        }
+        // Invalid legacy refuses before even reading the locator, including false/0/empty.
+        const legacy = absentInvocation(legacyRaw) ? undefined : validateToolsInvocation(legacyRaw, scope.tenantId);
+        const locatorRaw = await readSource(() => logStore!.get(keyFor(runId, locatorKey)));
+        if (legacy) {
+          if (owner.replayMode === 'native' || !absentInvocation(locatorRaw)) nativeReplayInvalid();
+          owner.replayMode = 'legacy'; owner.session.pinLegacy();
+          if (fromSource) await logStore.put(keyFor(scope.runId, portableDigest), legacy, copyOpts(legacyStoredKey)).catch(() => undefined);
+          served = true;
+          log.info('native_replay_served', { ...replayFields, source: fromSource ? 'source_run' : 'this_run', format: 'legacy' });
+          return serveToolsInvocation(scope, legacy);
+        }
+        if (absentInvocation(locatorRaw)) continue;
+        const locator = decodeNativeLocator(locatorRaw, scope, req, runId, ordinal, portableDigest);
+        // Root0687 supersedes0684: even valid native-only metadata is an
+        // incompatible format once legacy-pinned. Live recording would create
+        // paired formats at the same identity. Refuse BEFORE reading/calling/writing.
+        if (owner.replayMode === 'legacy') nativeReplayInvalid();
+        const canonicalRaw = await readSource(() => logStore!.get(keyFor(runId, locator.canonicalProviderKey)));
+        if (absentInvocation(canonicalRaw)) nativeReplayInvalid();
+        let canonicalStoredKey: string | null = null;
+        if (fromSource) {
+          const m = await sourceKeyMatches(keyFor(runId, locator.canonicalProviderKey));
+          if (!m.ok) nativeReplayInvalid(); // ADR 1142 D8: a recipe-mismatched source is no authority
+          canonicalStoredKey = m.stored;
+        }
+        const canonical = validateToolsInvocation(canonicalRaw, scope.tenantId);
+        if (invocationRecordHash(canonical) !== locator.canonicalRecordSHA256 || (decodeFailureEnvelope(canonical) ? 'failure' : 'result') !== locator.recordOutcome) nativeReplayInvalid();
+        owner.replayMode = 'native'; owner.session.pinLegacy(); // replay must never capture opaque state
+        if (fromSource) {
+          const ownCanonical = keyFor(scope.runId, locator.canonicalProviderKey);
+          try {
+            await logStore.put(ownCanonical, canonical, copyOpts(canonicalStoredKey));
+            const copied = await logStore.get(ownCanonical);
+            if (!absentInvocation(copied) && invocationRecordHash(copied) === locator.canonicalRecordSHA256) {
+              await logStore.put(keyFor(scope.runId, locatorKey), { ...locator, runId: scope.runId });
+            }
+          } catch { /* live/served result is not replaced by a best-effort fork copy failure */ }
+        }
+        served = true;
+        log.info('native_replay_served', { ...replayFields, source: fromSource ? 'source_run' : 'this_run', format: 'native' });
+        return serveToolsInvocation(scope, canonical);
+      }
+      // ADR 1002 — a replay miss is never authority to call a provider, whichever
+      // format the conversation is pinned to: a native-first miss is an invalid native
+      // record, and a legacy-pinned miss is a missing source, exactly as viaReplayLane.
+      if (owner.replayMode === 'legacy') throw replayInvocationSourceMissing(scope, missingReason);
+      nativeReplayInvalid();
+    } catch (err) {
+      if (!served) {
+        const details = err instanceof AiProviderError ? err.details : undefined;
+        const reason = typeof details?.replay === 'string' ? details.replay : typeof details?.reason === 'string' ? details.reason : err instanceof AiProviderError ? err.code : 'unknown';
+        log.warn('native_replay_refused', { ...replayFields, refusal: reason });
+      }
+      throw err;
+    }
+  }
+  const contents = owner.session.prepare(toChatMessages(req), canonicalJson([scope.tenantId, scope.runId, scope.nodeId, scope.attempt, req.provider, req.model, sha256Hex(cleartext), req.credentialRef ?? null]));
+  const canonicalProviderKey = semanticRequestDigestV2({
+    provider: req.provider, model: req.model, messages: toChatMessages(req),
+    tools: req.tools.map((t) => ({ name: t.name, description: t.description, parameters: t.inputSchema })),
+    ...(req.maxTokens != null ? { maxOutputTokens: req.maxTokens } : {}),
+    providerOptions: { ...(req.webSearch ? { 'vendor.google.webSearch': true } : {}), 'vendor.google.nativeProtocol': 'generate-content-v1', 'vendor.google.nativeContentsDigest': googleNativeContentsDigest(contents) },
+  });
+  const canonicalKey = keyFor(scope.runId, canonicalProviderKey);
+  // ADR 1238 D2 — step lines for the live native round, ids and counts only. About
+  // a dozen invocation-log reads and writes sit around the provider call, none
+  // under the provider timeout; these lines show which step a stalled round is in.
+  const stepFields = { runId: scope.runId, nodeId: scope.nodeId, attempt: scope.attempt, ordinal, model: req.model };
+  const startedAt = Date.now();
+  const record = async (value: Record<string, unknown>, outcome: 'result' | 'failure'): Promise<void> => {
+    if (!logStore) return;
+    if (skipRecordForAbandonedTurn(scope, 'native_round_record_skipped_abandoned', { ordinal, model: req.model, outcome })) return;
+    const recordStart = Date.now();
+    try {
+      const scrubbed = stripSecretsFromPersisted(value);
+      await logStore.put(canonicalKey, scrubbed, llmOpts);
+      const saved = await logStore.get(canonicalKey);
+      const hash = invocationRecordHash(scrubbed);
+      if (absentInvocation(saved) || invocationRecordHash(saved) !== hash) return;
+      // ADR 1238 — the deadline may have fired during the writes above. A record
+      // without its locator is never served by native replay, so stop here.
+      if (skipRecordForAbandonedTurn(scope, 'native_round_record_skipped_abandoned', { ordinal, model: req.model, outcome, step: 'locator' })) return;
+      const locator: NativeLocator = { kind: NATIVE_LOCATOR_KIND, version: 1, tenantId: scope.tenantId, runId: scope.runId, nodeId: scope.nodeId, attempt: scope.attempt, logicalOrdinal: ordinal, provider: 'google', model: req.model, nativeProtocol: 'generate-content-v1', portableRequestDigest: portableDigest, canonicalProviderKey, canonicalRecordSHA256: hash, recordOutcome: outcome };
+      await logStore.put(keyFor(scope.runId, locatorKey), locator);
+      log.info('native_round_recorded', { ...stepFields, outcome, recordMs: Date.now() - recordStart });
+    } catch (err) {
+      // best-effort, never mask the completed live result/error — but say so.
+      log.warn('native_round_record_failed', { ...stepFields, outcome, recordMs: Date.now() - recordStart, errorName: err instanceof Error ? err.name : 'unknown' });
+    }
+  };
+  owner.session.discardModel(); // existing outer retry must not retain a failed attempt's staged content
+  log.info('native_round_started', stepFields);
+  try {
+    const out = await dispatchByokTools(scope, req, cleartext, sentTools, { contents, capture: (content) => nativeContinuationGuard(() => owner.session.capture(content)) });
+    log.info('native_round_dispatched', { ...stepFields, durationMs: Date.now() - startedAt });
+    await record({ ...out.result, ...(out.usage ? { providerUsage: out.usage } : {}), tenantId: scope.tenantId }, 'result');
+    return out.result;
+  } catch (err) {
+    owner.session.discardModel();
+    log.warn('native_round_failed', {
+      ...stepFields, durationMs: Date.now() - startedAt,
+      errorName: err instanceof Error ? err.name : 'unknown',
+      ...(err instanceof AiProviderError ? { code: err.code } : {}),
+    });
+    const failure = failureEnvelopeFor(err);
+    if (failure) await record({ ...failure, tenantId: scope.tenantId }, 'failure');
+    throw err;
+  }
+}
+
 /** The live BYOK tools round behind `callAIWithTools`. */
-async function dispatchByokTools(scope: AdapterScope, req: AiToolCallRequest, credentialCleartext: string, sentTools: SentTools): Promise<{ result: AiToolCallResult; usage?: ProviderUsagePayload }> {
+async function dispatchByokTools(scope: AdapterScope, req: AiToolCallRequest, credentialCleartext: string, sentTools: SentTools, native?: GoogleNativeRoundContext): Promise<{ result: AiToolCallResult; usage?: ProviderUsagePayload }> {
   // ADR 1012 — the provider runs this search; a replay miss must not reach it.
   if (req.webSearch) assertEffectAllowed('network-egress', `native-web-search ${req.provider}`);
   const result = await wrapInSpan(scope, req.provider, req.model, async () => {
-    const dispatchRound = toolsRoundDispatcher(req.provider);
+    const dispatchRound = native
+      ? (request: ToolsRoundRequest) => dispatchGoogleToolsRound(request, native)
+      : toolsRoundDispatcher(req.provider);
     return mapDispatchErrors(req.provider, () =>
       runWithTimeout(scope, (signal) =>
         dispatchRound({
@@ -1543,12 +1841,13 @@ const MAX_SPEECH_CHARS = 50_000;
  *  conformance-only deterministic path (no network/credential) the speech seam
  *  selects under OPENWOP_TEST_SEAM_ENABLED so the speech-synthesis-roundtrip
  *  scenario runs non-vacuously in the `memory://` harness. */
-const SPEECH_PROVIDERS: readonly string[] = ['minimax', 'openai', 'google', 'elevenlabs', 'mock'];
+/** ADR 1212 A3 — derived from the ONE descriptor list (`providers/speechProviders.ts`). */
+const SPEECH_PROVIDERS: readonly string[] = SPEECH_PROVIDER_IDS;
 
 /** Providers whose speech path has a MANAGED server-held key on this host. Only
  *  MiniMax is managed; OpenAI/Google speech is BYOK-only (a managed request without
  *  a BYOK credential fails honestly rather than mis-routing to the MiniMax key). */
-const MANAGED_SPEECH_PROVIDERS: readonly string[] = ['minimax', 'mock'];
+const MANAGED_SPEECH_PROVIDERS: readonly string[] = MANAGED_SPEECH_PROVIDER_IDS;
 
 /** A tiny deterministic synthetic audio payload (an MP3/ID3 header is enough —
  *  the conformance scenario asserts the result SHAPE, not decodable audio). */
@@ -1576,7 +1875,19 @@ export function imageGenerationAdvertised(): boolean {
 
 // ── ADR 0411 — text-to-video generation ─────────────────────────────────────
 const VIDEO_PROVIDERS = ['replicate', 'mock'] as const; // P1: Replicate (hosts Veo 3 + many); native Veo = P2
+/** The video providers with a REAL dispatch on this host (never the test-seam mock). */
+export const REAL_VIDEO_PROVIDERS: readonly string[] = ['replicate'];
 const MAX_VIDEO_PROMPT_CHARS = 4_000;
+/** ADR 0411 (implementation note 2026-12-19) — advertise the v2
+ *  `aiProviders.videoGeneration` facet ONLY when the operator has configured a
+ *  video provider (`OPENWOP_VIDEO_PROVIDER_ENABLED=true`, exactly `'true'`).
+ *  Default false → production-honest. Video is BYOK-only on this host (no
+ *  managed video key), so the dispatch path existing is not a claim: the mock
+ *  is test-seam only, and a BYOK-capable host that has not opted in still says
+ *  nothing. Mirrors `imageGenerationAdvertised()`. */
+export function videoGenerationAdvertised(): boolean {
+  return process.env.OPENWOP_VIDEO_PROVIDER_ENABLED === 'true';
+}
 /** ADR 0411 §P3 (grade-code VID-2) — bound concurrent video dispatches per instance
  *  so their in-memory buffers (binary + base64 + the store copy) can't OOM a small
  *  Cloud Run instance: peak RSS ≈ `slots × per-job`, PREDICTABLE instead of
@@ -2018,6 +2329,17 @@ async function callVideoGenerator(
   if (!VIDEO_PROVIDERS.includes(provider as (typeof VIDEO_PROVIDERS)[number])) {
     throw new AiProviderError('host_capability_missing', `Video generation not supported for provider "${provider}".`, { provider, capability: 'aiProviders.videoGeneration' });
   }
+  // ADR 0411 (2026-12-19) — the `core.openwop.ai.video-generate` node schema accepts
+  // `seedImageBase64` and its delegate spreads inputs into this request, but no
+  // provider on this seam honours a seed image (Replicate's image input name varies
+  // per model and is unverified here; image-to-video lives on the creative-video job
+  // pipeline, ADR 0945 P4). Dropping it and reporting success would be
+  // success-with-the-wrong-output, so a seed image is a typed refusal. Checked
+  // before the mock seam so the mock cannot mask it.
+  const seedImage: unknown = req.seedImageBase64; // node inputs are untyped at runtime
+  if (seedImage !== undefined && seedImage !== null && seedImage !== '') {
+    throw new AiProviderError('host_capability_missing', `Image-seeded video generation is not supported by provider "${provider}" on this host; omit \`seedImageBase64\` or use the creative-video image-to-video job.`, { provider, field: 'seedImageBase64', capability: 'aiProviders.videoGeneration' });
+  }
   const width = Math.max(1, Math.min(2160, typeof req.width === 'number' ? Math.floor(req.width) : 1080));
   const height = Math.max(1, Math.min(2160, typeof req.height === 'number' ? Math.floor(req.height) : 1920));
   const durationSeconds = Math.max(1, Math.min(30, typeof req.durationSeconds === 'number' ? Math.floor(req.durationSeconds) : 5));
@@ -2120,6 +2442,83 @@ async function callVideoGenerator(
   });
 }
 
+// ── ADR 1212 H1 — the speech effect ledger ─────────────────────────────────
+//
+// A synchronous TTS call is a paid effect, and none of the four providers takes
+// an idempotency key. Before H1 a node retry after a timeout that the provider
+// actually completed synthesized, and charged, again. H1 puts every real-run
+// speech call behind the Layer-2 invocation claim (ADR 0618) keyed on the
+// RFC 0150 §B logical effect identity:
+//
+//   recorded success      → served from the record; the provider is not called
+//   claim won             → dispatch; success is recorded, a provider REFUSAL
+//                           (4xx: no audio, nothing charged) releases the claim
+//   claim held, no record → `speech_synthesis_failed`, details.reason
+//                           `outcome_unknown`; the provider is not called
+//
+// An unknown outcome (timeout, network error, 5xx, unreadable 2xx) KEEPS the
+// claim, so the retry lands in the third row. The claim is never taken over
+// (`staleAfterMs` = forever): a stale claim with no record is exactly the
+// "dispatched, outcome never seen" case the rule exists for. A person resolves
+// it; nothing automatic re-sends it.
+//
+// A recorded success whose audio has EXPIRED from Media (1 h default, e.g. a HITL
+// resume a day later) is a known outcome, so synthesizing again is a deliberate
+// new call. It gets its own RE-ISSUE identity, derived from the expired record
+// itself (`<providerKey>:reissue:<assetExpiresAt>`), so every resumer that read
+// that record contends on the same claim and exactly one dispatches. The old
+// claim is never released: the release is an unconditional delete, so a resumer
+// that released it could delete a peer's live claim, and both would pay. A
+// re-issued record that expires in turn chains one more hop the same way.
+
+/** Never take over a speech claim: staleness proves nothing about the effect. */
+const SPEECH_CLAIM_NEVER_STALE_MS = Number.MAX_SAFE_INTEGER;
+
+interface SpeechEffectRecord {
+  kind: 'speech-synthesis';
+  v: 1;
+  tenantId: string;
+  audio: SpeechSynthesisResult['audio'];
+  usage: SpeechSynthesisResult['usage'];
+  /** When the stored asset behind `audio.url` expires (ISO). */
+  assetExpiresAt: string;
+}
+
+/** A recorded asset this close to expiry is not served (the caller could not use it). */
+const SPEECH_RECORD_MIN_REMAINING_MS = 60_000;
+
+/** Bound on re-issue hops walked for one logical call (each hop is one expired
+ *  record, so this is ~a day of hourly re-issues). Past it the call is refused. */
+const SPEECH_REISSUE_MAX_HOPS = 32;
+
+function decodeSpeechEffectRecord(recorded: unknown, tenantId: string): SpeechEffectRecord | null {
+  if (!isRecordObject(recorded) || recorded.kind !== 'speech-synthesis' || recorded.v !== 1) return null;
+  if (recordTenantOf(recorded) !== tenantId) return null;
+  const audio = recorded.audio;
+  if (!isRecordObject(audio) || typeof audio.url !== 'string' || typeof audio.mimeType !== 'string') return null;
+  if (typeof recorded.assetExpiresAt !== 'string') return null;
+  return recorded as unknown as SpeechEffectRecord;
+}
+
+/** RFC 0150 §B provider key for one speech call: every input that changes the
+ *  audio or who pays for it, hashed. Text and voice never appear in clear. */
+function speechProviderKey(provider: string, req: SpeechSynthesisRequest): string {
+  const canonical = JSON.stringify([
+    provider, req.model ?? null, req.voiceId, req.text, req.speed ?? null, req.languageCode ?? null,
+    req.seed ?? null, req.credentialRef ?? null,
+  ]);
+  return `speech:${provider}:${createHash('sha256').update(canonical, 'utf8').digest('base64url')}`;
+}
+
+function speechOutcomeUnknown(provider: string): AiProviderError {
+  return new AiProviderError(
+    'speech_synthesis_failed',
+    'An earlier attempt at this speech call may have been synthesized and charged, and its result was never recorded. '
+      + 'It is not sent again automatically; check the provider account before re-running the step.',
+    { provider, reason: 'outcome_unknown' },
+  );
+}
+
 async function callSpeechSynthesizer(
   scope: AdapterScope,
   req: SpeechSynthesisRequest,
@@ -2176,6 +2575,7 @@ async function callSpeechSynthesizer(
     const storedMock = await storeMediaAsset(scope.tenantId, { owner: await ownerFromRun(scope.tenantId, scope.runId),
       contentBase64: MOCK_SPEECH_AUDIO_B64,
       contentType: 'audio/mpeg',
+      aiOrigin: aiOriginOf(scope, provider, 'mock-tts-1', 'text-to-speech', { prompt: req.text }),
     });
     const mockResult: SpeechSynthesisResult = {
       audio: {
@@ -2222,6 +2622,48 @@ async function callSpeechSynthesizer(
     );
   }
 
+  // ADR 1212 H1 — on a real run step: serve a recorded success, or take the
+  // invocation claim before the paid dispatch. See the ledger notes above.
+  let ledger: { log: ReturnType<typeof getInvocationLog>; key: InvocationRecordKey } | null = null;
+  if (scope.durableEffects === true) {
+    const invocationLog = getInvocationLog();
+    const ordinal = nextLogicalInvocationOrdinal(scope.runId, scope.nodeId, scope.attempt);
+    const baseKey = speechProviderKey(provider, req);
+    const identityFor = (providerKey: string) => ({
+      runId: scope.runId,
+      nodeId: scope.nodeId,
+      invocationId: logicalInvocationId({
+        tenantId: scope.tenantId, runId: scope.runId, nodeId: scope.nodeId, logicalInvocationOrdinal: ordinal, providerKey,
+      }),
+    });
+    const fresh = (rec: SpeechEffectRecord) => Date.parse(rec.assetExpiresAt) - Date.now() > SPEECH_RECORD_MIN_REMAINING_MS;
+    const serve = async (rec: SpeechEffectRecord): Promise<SpeechSynthesisResult> => {
+      const served: SpeechSynthesisResult = { audio: rec.audio, totalTimeMs: Date.now() - startedAt, usage: rec.usage };
+      if (req.stream === true) await emitSynthesisChunks(scope, served.audio);
+      return served;
+    };
+    // Walk to the current identity: a fresh record is served; an expired one
+    // points at its re-issue identity (see the ledger notes above); no record
+    // means this is the identity to contend for. Nothing is released.
+    let identity = identityFor(baseKey);
+    for (let hop = 0; ; hop += 1) {
+      const prior = decodeSpeechEffectRecord(await invocationLog.latest(identity), scope.tenantId);
+      if (!prior) break;
+      if (fresh(prior)) return serve(prior);
+      if (hop >= SPEECH_REISSUE_MAX_HOPS) throw speechOutcomeUnknown(provider);
+      identity = identityFor(`${baseKey}:reissue:${prior.assetExpiresAt}`);
+    }
+    const won = await invocationLog.claim(identity, { nowMs: Date.now(), staleAfterMs: SPEECH_CLAIM_NEVER_STALE_MS });
+    if (!won) {
+      // The holder may have recorded its success between our read and our claim.
+      const late = decodeSpeechEffectRecord(await invocationLog.latest(identity), scope.tenantId);
+      if (late && fresh(late)) return serve(late);
+      log.warn('speech synthesis refused: outcome of an earlier attempt unknown', { provider, runId: scope.runId, nodeId: scope.nodeId });
+      throw speechOutcomeUnknown(provider);
+    }
+    ledger = { log: invocationLog, key: { ...identity, attempt: scope.attempt } };
+  }
+
   // Route to the provider's dispatch path (all share the DispatchSpeech shape).
   const dispatchArgs = {
     apiKey,
@@ -2246,6 +2688,10 @@ async function callSpeechSynthesizer(
     // span inherits the no-prompt/no-credential allowlist; dollar cost stays deferred.
     dispatched = await withLlmSpan(PROVIDER_DISPATCH_SPAN, { provider, model: req.model ?? 'default' }, () => runWithTimeout(scope, (signal) => dispatchFor({ ...dispatchArgs, signal })), 'LLM');
   } catch (err) {
+    // ADR 1212 H1 — a provider REFUSAL produced no audio and charged nothing, so
+    // the claim is released and a retry may dispatch. Any other failure is an
+    // unknown outcome: the claim stays, and a retry is refused.
+    if (ledger && err instanceof SpeechProviderRefusal) await ledger.log.release(ledger.key).catch(() => undefined);
     // Parity failure log (bounded, no secrets) so a provider outage is greppable.
     log.warn('speech synthesis failed', { provider, ...(req.model ? { model: req.model } : {}), elapsedMs: Date.now() - startedAt, err: err instanceof Error ? err.message : String(err) });
     if (err instanceof Error && err.name === 'AbortError') {
@@ -2260,6 +2706,8 @@ async function callSpeechSynthesizer(
   const stored = await storeMediaAsset(scope.tenantId, { owner: await ownerFromRun(scope.tenantId, scope.runId),
     contentBase64: dispatched.contentBase64,
     contentType: dispatched.mimeType,
+    // ADR 1212 H1 — speech assets carry the same AI-origin stamp image and video do.
+    aiOrigin: aiOriginOf(scope, provider, dispatched.model, 'text-to-speech', { prompt: req.text }),
   });
 
   // ADR 0106 — record the actual TTS chars against the per-org daily budget
@@ -2270,10 +2718,12 @@ async function callSpeechSynthesizer(
   // the tenant's own spend and is never metered.
   if (ttsPlatformPaid) await meterPlatformUnits({ tenantId: scope.tenantId, unit: 'ttsChar', quantity: req.text.length, runId: scope.runId });
 
+  const durationSeconds = measureAudioDurationSeconds(Buffer.from(dispatched.contentBase64, 'base64'), dispatched.mimeType);
   const result: SpeechSynthesisResult = {
     audio: {
       url: stored.url,
       mimeType: dispatched.mimeType,
+      ...(durationSeconds !== null ? { durationSeconds } : {}),
       voiceId: req.voiceId,
       ...(req.seed != null ? { seed: req.seed } : {}),
       metadata: {
@@ -2285,6 +2735,15 @@ async function callSpeechSynthesizer(
     totalTimeMs: Date.now() - startedAt,
     usage: { characters: req.text.length },
   };
+  if (ledger) {
+    // The audio is stored and paid for: record it so a retry is served, never
+    // re-sent. A failed write leaves the claim held, which is the safe side
+    // (a retry is refused as outcome_unknown rather than charged twice).
+    const record: SpeechEffectRecord = { kind: 'speech-synthesis', v: 1, tenantId: scope.tenantId, audio: result.audio, usage: result.usage, assetExpiresAt: stored.expiresAt };
+    await ledger.log.put(ledger.key, record).catch((err: unknown) => {
+      log.warn('speech effect record not written', { provider, runId: scope.runId, nodeId: scope.nodeId, err: err instanceof Error ? err.message : String(err) });
+    });
+  }
   if (req.stream === true) await emitSynthesisChunks(scope, result.audio);
   return result;
 }
@@ -2426,6 +2885,44 @@ async function enforcePolicy(
 export const CREDENTIAL_PROVIDERS: readonly string[] = [...new Set<string>([
   ...SUPPORTED_PROVIDERS, ...IMAGE_PROVIDERS, ...VIDEO_PROVIDERS, ...SPEECH_PROVIDERS,
 ])].filter((p) => p !== 'mock');
+
+/** ADR 1212 A1 — is `provider` one this host routes speech synthesis to? */
+export function isSpeechProvider(provider: string): boolean {
+  return SPEECH_PROVIDERS.includes(provider);
+}
+
+/**
+ * ADR 1212 A1 — the key a speech-voice LOOKUP sends, resolved through the SAME
+ * `enforcePolicy` + `resolveCredential` path `callSpeechSynthesizer` takes for an
+ * explicit BYOK ref, so a ref the caller could not synthesize with cannot be used
+ * to probe either (a policy-disabled provider, a ref named for another vendor, a
+ * ref this tenant does not hold). A lookup is per-user BYOK: a managed ref is
+ * refused, never resolved to the platform key. Throws the synthesis path's own
+ * typed `AiProviderError`s; the key is returned to the caller, never logged.
+ */
+export async function resolveSpeechLookupCredential(
+  scope: AdapterScope,
+  provider: string,
+  credentialRef: string | undefined,
+): Promise<{ apiKey: string; refUsed: string }> {
+  if (!SPEECH_PROVIDERS.includes(provider) || provider === 'mock') {
+    throw new AiProviderError(
+      'speech_synthesis_unsupported',
+      `Speech synthesis not supported for provider "${provider}".`,
+      { provider, capability: 'aiProviders.speechSynthesis' },
+    );
+  }
+  if (credentialRef && isManagedCredentialRef(credentialRef)) {
+    throw new AiProviderError(
+      'invalid_request',
+      'A voice lookup uses your own key for this provider, not a managed one. Choose a key from the Keys page.',
+      { field: 'credentialRef', provider },
+    );
+  }
+  await enforcePolicy(scope, provider, '', credentialRef);
+  const { cleartext, refUsed } = resolveCredential(scope, provider, credentialRef);
+  return { apiKey: cleartext, refUsed };
+}
 
 function resolveCredential(
   scope: AdapterScope,
@@ -3235,6 +3732,12 @@ async function runWithTimeout<T>(scope: AdapterScope, op: (signal: AbortSignal) 
     return await op(controller.signal);
   } catch (err) {
     if (controller.signal.aborted) {
+      // ADR 1238 — say so: a provider that never answered was otherwise visible
+      // only as the turn's `internal_error` 120 s later (C6 smoke 2026-12-14).
+      // Ids and codes only; nothing the upstream sent rides a log line.
+      log.warn('provider_call_timed_out', {
+        runId: scope.runId, nodeId: scope.nodeId, attempt: scope.attempt, timeoutMs, code: 'provider_timed_out',
+      });
       const e = new Error(`request_timed_out_after_${timeoutMs}ms`);
       e.name = 'AbortError';
       throw e;

@@ -73,8 +73,18 @@ async function login(): Promise<{ cookie: string; tenantId: string }> {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(fn: () => Promise<boolean>, ms = 6000): Promise<void> {
   const t0 = Date.now();
-  while (Date.now() - t0 < ms) { if (await fn()) return; await sleep(100); }
+  while (Date.now() - t0 < ms) { if (await fn()) return; await sleep(10); }
   throw new Error('condition not reached');
+}
+const roomOf = (canvasId: string) => listLiveRooms().find((x) => x.canvasId === canvasId);
+/** The server has wired `conns` sockets into the room (the join is async, after the WS open). */
+const joined = (canvasId: string, conns = 1): Promise<void> => until(async () => (roomOf(canvasId)?.conns ?? 0) >= conns);
+/** A client edit reached the server room (an applied update marks the room dirty). */
+const reached = (canvasId: string): Promise<void> => until(async () => roomOf(canvasId)?.dirty === true);
+/** Give the eviction up to `ms` to finish. Like the fixed sleep it replaces, it never fails. */
+async function settled(canvasId: string, ms: number): Promise<void> {
+  const t0 = Date.now();
+  while (roomOf(canvasId) && Date.now() - t0 < ms) await sleep(10);
 }
 
 function toBytes(d: RawData): Uint8Array { return Array.isArray(d) ? Buffer.concat(d) : Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer); }
@@ -161,7 +171,7 @@ describe('derive + external writes (route-level)', () => {
       shapes.insert(0, [rect]);
       root.set('shapes', shapes);
     });
-    await sleep(300); // let the update reach the server room
+    await reached(canvas.canvasId); // let the update reach the server room
     c.ws.close();
     await until(async () => (await getCanvasForTenant(tenantId, canvas.canvasId))?.state.title === 'Live edited');
     const versions = await listCanvasVersions(tenantId, canvas.canvasId);
@@ -173,7 +183,7 @@ describe('derive + external writes (route-level)', () => {
     const canvas = await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.drawing', name: 'D', initialState: { title: 'D', shapes: [] } });
     const c = client(cookie, canvas.canvasId);
     await c.opened;
-    await sleep(200);
+    await joined(canvas.canvasId);
     const res = await updateCanvasForTenant(tenantId, canvas.canvasId, { title: 'AI applied', shapes: [{ kind: 'rect', x: 1, y: 2, w: 3, h: 4 }] });
     expect(res?.newVersion).toBeGreaterThan(1);
     await until(async () => c.doc.getMap<unknown>('doc').get('title') === 'AI applied');
@@ -189,11 +199,11 @@ describe('derive + external writes (route-level)', () => {
     const canvas = await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.document', name: 'Doc', initialState: { title: 'Doc', content: { type: 'doc', content: [] } } });
     const c = client(cookie, canvas.canvasId);
     await c.opened;
-    await sleep(200);
+    await joined(canvas.canvasId);
     await expect(updateCanvasForTenant(tenantId, canvas.canvasId, { title: 'clobber', content: { type: 'doc', content: [] } }))
       .rejects.toMatchObject({ code: 'canvas_room_live', httpStatus: 409 });
     c.ws.close();
-    await sleep(200);
+    await settled(canvas.canvasId, 200);
   });
 
   it('an external write with NO live room invalidates the CRDT store (snapshot pruned, seed re-claimable)', async () => {
@@ -204,7 +214,7 @@ describe('derive + external writes (route-level)', () => {
     await c.opened;
     expect(await claimCollabSeed(tenantId, canvas.canvasId, 'u1')).toBe(true);
     c.doc.transact(() => { c.doc.getXmlFragment('doc').insert(0, [new Y.XmlElement('paragraph')]); });
-    await sleep(300);
+    await reached(canvas.canvasId);
     c.ws.close();
     await until(() => hasCollabSnapshot(canvas.canvasId)); // final flush persisted
     // Grade pass B1 — liveness is now GLOBAL (lease store); evict releases it.
@@ -236,7 +246,7 @@ describe('grade-pass remediations (ADR 0359 B1/B2/I4/I5)', () => {
     const canvas = await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.drawing', name: 'D', initialState: { title: 'D', shapes: [] } });
     const c = client(cookie, canvas.canvasId);
     await c.opened;
-    await sleep(200);
+    await joined(canvas.canvasId);
     // The write lands durably first, as a RAW store write (`source: 'collab'` skips the
     // local after-hook) — so this room does NOT already have it, as on a peer instance…
     await updateCanvasForTenant(tenantId, canvas.canvasId, { title: 'From B', shapes: [] }, { merge: 'replace', source: 'collab' });
@@ -245,7 +255,7 @@ describe('grade-pass remediations (ADR 0359 B1/B2/I4/I5)', () => {
     await __deliverExtWrite(JSON.stringify({ canvasId: canvas.canvasId, originId: 'other-instance' }));
     await until(async () => c.doc.getMap<unknown>('doc').get('title') === 'From B');
     c.ws.close();
-    await sleep(300);
+    await settled(canvas.canvasId, 300);
   });
 
   it('B2: deleteCanvasForTenant itself fires the cascade (Documents-browser delete path)', async () => {
@@ -293,7 +303,7 @@ describe('grade-pass remediations (ADR 0359 B1/B2/I4/I5)', () => {
     });
     // Churn: repeated set/delete builds tombstones the compaction should drop.
     for (let i = 0; i < 20; i++) c.doc.transact(() => c.doc.getMap<unknown>('doc').set('title', `Churn ${i}`));
-    await sleep(300);
+    await reached(canvas.canvasId);
     c.ws.close(); // evict ⇒ compacted persist + forced derive
     await until(async () => (await getCanvasForTenant(tenantId, canvas.canvasId))?.state.title === 'Churn 19');
     // Reopen: the compacted snapshot restores into a fresh room and syncs back.
@@ -301,7 +311,7 @@ describe('grade-pass remediations (ADR 0359 B1/B2/I4/I5)', () => {
     await c2.opened;
     await until(async () => c2.doc.getMap<unknown>('doc').get('title') === 'Churn 19');
     c2.ws.close();
-    await sleep(200);
+    await settled(canvas.canvasId, 200);
   });
 });
 
@@ -313,11 +323,11 @@ describe('grade-pass code findings (CODE-1/3/7)', () => {
     const cA = client(cookie, canvas.canvasId);
     const cB = client(cookie, canvas.canvasId);
     await Promise.all([cA.opened, cB.opened]);
-    await sleep(250);
+    await joined(canvas.canvasId, 2);
     cA.doc.transact(() => { cA.doc.getMap<unknown>('doc').set('title', 'from-A'); });
     await until(async () => cB.doc.getMap<unknown>('doc').get('title') === 'from-A');
     cA.ws.close(); cB.ws.close();
-    await sleep(300);
+    await settled(canvas.canvasId, 300);
   });
 
   it('CODE-3: the heartbeat publishes anti-entropy full state when a PEER instance holds a lease', async () => {
@@ -326,7 +336,7 @@ describe('grade-pass code findings (CODE-1/3/7)', () => {
     const canvas = await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.drawing', name: 'D', initialState: { title: 'D', shapes: [] } });
     const c = client(cookie, canvas.canvasId);
     await c.opened;
-    await sleep(200);
+    await joined(canvas.canvasId);
     // Drain any rows already in flight so the assertion isolates the heartbeat.
     await sweepOrphanedCollabUpdates(Date.now() + 600_000);
     const { __runCollabHeartbeatOnce } = await import('../src/host/collab/collabRoom.js');
@@ -339,7 +349,7 @@ describe('grade-pass code findings (CODE-1/3/7)', () => {
     expect(await sweepOrphanedCollabUpdates(Date.now() + 600_000)).toBeGreaterThanOrEqual(1);
     await __clearCollabLeases();
     c.ws.close();
-    await sleep(200);
+    await settled(canvas.canvasId, 200);
   });
 
   it('CODE-7: the _debug surface is superadmin-only (403 for a normal member)', async () => {
@@ -365,7 +375,7 @@ describe('residuals pass (COLLAB-5 convergent snapshots)', () => {
       root.set('title', 'ours');
       root.set('shapes', new Y.Array());
     });
-    await sleep(300); // room applied + first debounced persist may run
+    await reached(canvas.canvasId); // room applied + first debounced persist may run
     // Simulate ANOTHER INSTANCE persisting a divergent superset directly under us:
     // a doc that shares history (from the room's current state) plus its own field.
     const { hasCollabSnapshot: _h, __putCollabSnapshotRaw } = await import('../src/host/collab/collabRoom.js');
@@ -391,7 +401,7 @@ describe('residuals pass (COLLAB-5 convergent snapshots)', () => {
       return ok;
     }, 8000);
     c.ws.close();
-    await sleep(300);
+    await settled(canvas.canvasId, 300);
   });
 
   it('a validator-loaded snapshot row CASes cleanly (raw-JSON field-order pin)', async () => {
@@ -437,7 +447,7 @@ describe('grade-pass 3 (data F1/F3)', () => {
     expect(await hasLiveRoomGlobal(canvas.canvasId)).toBe(true);           // lease restored
     expect(await claimCollabSeed(tenantId, canvas.canvasId, 'u2')).toBe(false); // claim restored — no double-seed
     c.ws.close();
-    await sleep(300);
+    await settled(canvas.canvasId, 300);
   });
 
   it('F3: a tenantId-ABSENT snapshot row CASes cleanly too (legacy-shape field-order pin)', async () => {
@@ -485,7 +495,7 @@ describe('grade-pass 3b (code findings 1/2/5)', () => {
     expect(room?.persistMisses).toBe(0);
     expect(room?.dirty).toBe(false);
     c.ws.close();
-    await sleep(300);
+    await settled(canvas.canvasId, 300);
   });
 });
 
@@ -515,7 +525,7 @@ describe('RTCC-2 / RTCC-3 — collab snapshot trust boundary (the derive gate is
       shapes.insert(0, [bad]);
       root.set('shapes', shapes);
     });
-    await sleep(300);
+    await reached(canvas.canvasId);
     c.ws.close(); // eviction: persist(snapshot) + derive(host.canvas)
     await until(() => hasCollabSnapshot(canvas.canvasId));
 

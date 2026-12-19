@@ -23,13 +23,13 @@ export function sourceIcon(a: ArtifactProjection): JSX.Element {
 
 /** The human source label — shared by the table column AND the card. */
 export function sourceLabel(s: ArtifactProjection['source'], t: TFunction): string {
-  return s === 'run-event' ? t('librarySourceRun') : s === 'media' ? t('librarySourceMedia') : t('librarySourceDocument');
+  return s === 'run-event' ? t('chatLibrary:librarySourceRun') : s === 'media' ? t('chatLibrary:librarySourceMedia') : t('chatLibrary:librarySourceDocument');
 }
 
 export { artifactKindLabel };
 
 export function ArtifactCard({ artifact: a, onOpen }: { artifact: ArtifactProjection; onOpen: () => void }): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatLibrary']);
   return (
     <button type="button" className="surface-card u-text-left u-flex u-flex-col u-gap-2" onClick={onOpen} title={a.title}>
       <span className="u-flex u-items-center u-gap-2 u-minw-0">

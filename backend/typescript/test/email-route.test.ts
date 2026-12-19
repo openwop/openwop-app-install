@@ -24,7 +24,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { __resetEmailStore, createTemplate, createCampaign, sendCampaign, listSends, setSenderAddress, type EmailMessage, type EmailProvider } from '../src/features/email/emailService.js';
+import { __resetEmailStore, createTemplate, createCampaign, sendCampaign, listSends, setEmailSender, type EmailMessage, type EmailProvider } from '../src/features/email/emailService.js';
 import { buildEmailSurface } from '../src/features/email/surface.js';
 import { createContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
 import { __resetConsentStore } from '../src/features/consent/consentService.js';
@@ -167,7 +167,7 @@ describe('Email: send logic (audience + render + consent gate)', () => {
   const okProvider = { id: 'test-transport', send: async () => {} };
   // Sender identity is required before any campaign dispatch (Phase 2) — each
   // logic test configures it for its tenant.
-  const withSender = (tenantId: string) => setSenderAddress(tenantId, 'o1', 'sender@acme.test', 'u1');
+  const withSender = (tenantId: string) => setEmailSender(tenantId, 'o1', { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
   beforeEach(async () => { await __resetEmailStore(); await __resetCrmStore(); await __resetConsentStore(); });
 
   it('resolves audience live, renders {{contact.*}}, skips no-email, rolls up stats', async () => {

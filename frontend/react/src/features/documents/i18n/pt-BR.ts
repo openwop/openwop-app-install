@@ -176,4 +176,9 @@ export const messages = {
   invalidTransition: "Essa mudança de status não é permitida a partir do status atual.",
   readOnlyNotice: "Você pode ler este documento. Para editá-lo, é preciso acesso de escrita a esta organização.",
   saving: "Salvando…",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Não foi possível carregar este bloco.',
+  untitledDocument: 'Documento sem título',
+  continueEmpty: 'Nada para retomar ainda.',
+  documentsEmpty: 'Nenhum documento ainda.',
 } as const;

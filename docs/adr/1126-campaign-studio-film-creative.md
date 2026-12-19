@@ -1,6 +1,18 @@
 # ADR 1126 — Campaign Studio film creative
 
-Status: Proposed (2026-11-15). Planning only; no code. Umbrella for ADRs 1127–1131.
+Status: Accepted (revised 2026-12-19 onto ADR 1240, browser-first) — P0–P6 as written; P0 starts
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** revise onto ADR 1240 (browser-first film audio and analysis) and accept now. **The revision:** where this umbrella or its children assume server-side media work, the browser-first path of ADR 1240 is the default. Start P0 (`FilmProduction` plus `film.from-brief`) now, alongside ADR 1246. Accept P0–P6 as written (P7 and P8 stay later, not release 1), sequenced browser-first. Before the film builds, run an `/architect` pass and then `/feature-refinement`. "Amazing UX" is a hard requirement. If "as written" and browser-first truly conflict, ask the user.
+>
+> Prior Status line, kept for the record: Proposed (2026-11-15). Planning only; no code. Umbrella for ADRs 1127–1131.
+Status: Accepted (2026-12-19, the user: P0–P6 as written, sequenced browser-first on ADR 1240; refined by ADR 1255). Proposed 2026-11-15. Planning only; no code. Umbrella for ADRs 1127–1131.
+
+> **DECISION NOTE 2026-12-19 (ADR 1255).** The user accepted P0–P6 as written, sequenced
+> browser-first (ADR 1240), with P0 (FilmProduction + `film.from-brief`) starting alongside
+> ADR 1246. An `/architect` pass and a `/feature-refinement` pass ran before any build, and
+> UX is a hard requirement. ADR 1255 holds the build order (waves W0–W7), the per-screen UX,
+> and the corrections, which are also marked inline below. The text under each note is the
+> original reasoning and is kept.
 
 Plan source: `openwop-app-qa-state/decktalk-creative-upstream/plan-notes.md` (the split, the
 upstream inventory, reviews by the DeckTalk and CasaVoga sessions, and two rounds of user
@@ -116,6 +128,13 @@ for Campaign Studio's UX.
 
 ### D3 — The pipeline as chain packs, never hard-coded
 
+> **CORRECTION 2026-12-19 (ADR 1255 D6):** the chain pack ships as
+> `examples/workflow-chain-packs/film-creative`, like `campaign-channels`, not as
+> `core.openwop.workflows.film-creative`. The `core.openwop.workflows.*` namespace is
+> registry-installed only and is not in `DEFAULT_PACKS` (ENG-PACKS-1). Under browser-first,
+> "render per format" is a node that suspends until a person's browser renders and uploads
+> (ADR 1255 D1).
+
 - Node pack **`feature.film-creative.nodes`**: generic ports of DeckTalk's story/outline,
   timing/pacing, shots/visuals, evidence, assembly (FilmSpec v1), formats, hooks and captions nodes.
   Narration nodes are ADR 1128, render nodes ADR 1127, assists ADR 1129, series ADR 1130.
@@ -132,6 +151,14 @@ for Campaign Studio's UX.
 
 ### D4 — Surfaces
 
+> **CORRECTION 2026-12-19 (ADR 1255 D2, D3, D7):** the Film **hub tab** is withdrawn. The hub's
+> six tabs are what ADR 1154 P6 retires, and ADR 1246 D3 makes the Create step where a channel
+> starts. Film is a sixth Campaign Studio channel (`film`, chain `campaign-studio.channel.film`
+> holding `film.from-brief`), and a production opens in its own workspace,
+> `/film-creative/:productionId`. The Film Director moves to its own pack,
+> `vendor.openwop-app.film-creative.agents`, because film sources are pluggable. The deep link
+> carries `production=<id>`.
+
 - **Campaign Studio "Film" tab**: a frontend route with `hub: 'campaigns'`, projected into the hub
   by `visibleHubRoutes` (`CampaignStudioHubPage.tsx:35-39`). No new nav entry (CasaVoga's adopter
   seam cannot move the host Marketing group, CV-0186). Inner views use their **own** query param
@@ -146,6 +173,10 @@ for Campaign Studio's UX.
   nodes so they stay on the run's replay record.
 
 ### D4b — Viewing, delivery and storage (KickTodo review)
+
+> **CORRECTION 2026-12-19 (ADR 1255 D5):** the per-org cap is already configurable as
+> `OPENWOP_MEDIA_ORG_MAX_BYTES` (`media/mediaService.ts:411`); no new variable is added. Browser
+> exports exceed the 32 MiB inline upload cap, so `media` gains a chunked upload session.
 
 - **Viewing:** an exported film is readable by any `workspace:read` member of its workspace. That
   covers adopters whose viewers are Viewers in a shared workspace.
@@ -194,6 +225,10 @@ replayable.
 | P1 | Story/outline/pacing/evidence nodes + `film.from-brief` up to the review gate (no narration: captions-only draft) | 1126 |
 | P2 | Narration, voice verification, clip reuse | 1128 |
 | P3 | Render worker (Cloud Run job) + browser export, formats 16:9/9:16/1:1, posters, VTT/SRT + burned-in captions, render meter | 1127 |
+
+> **CORRECTION 2026-12-19 (ADR 1255):** P3 is browser export only. The Cloud Run job is a future
+> second fulfiller of the same RenderRequest, built on ADR 1255 D1's trigger. The phases map to
+> ADR 1255's waves: P0 = W0, P1 = W1, P2 = W2∥ + W3, P3 = W1∥ + W2 + W4, P4 = W5, P5 = W6, P6 = W7.
 | P4 | Export from the Film tab; Film Director agent + chat handoff; reel deprecation | 1126 |
 | P5 | Creative assists, pure modules first | 1129 |
 | P6 | Series | 1130 |
@@ -226,6 +261,9 @@ Release 1 = P0–P6 (user decision: film core + assists + series).
 
 **Host extension, no RFC.** FilmSpec stays host-local (`contracts/films.ts`, ADR 1075: "not an
 OpenWOP wire change or a portable canvas claim"). All routes live under `/v1/host/openwop-app/*`.
+
+> **CORRECTION 2026-12-19:** `/v1` is retired; the routes are `/host/openwop-app/*`. The verdict
+> is unchanged (ADR 1255 D9).
 FilmSpec v2 (per-cue easing, anchors, transitions) is deferred and would be a host-local contract
 bump on evidence. An RFC is needed only if a portable `canvas.film` claim is ever wanted.
 

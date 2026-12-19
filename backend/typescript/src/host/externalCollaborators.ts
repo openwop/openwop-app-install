@@ -1172,6 +1172,17 @@ export function registerCollaboratorEraseHook(fn: CollaboratorEraseHook): void {
   if (!eraseHooks.includes(fn)) eraseHooks.push(fn);
 }
 
+/** ADR 1227 P2 (found by the PRV-5 harness) — the access-export mirror of
+ *  `CollaboratorEraseHook`: a feature that erases rows naming a collaborator
+ *  also returns them for that collaborator's export. Before this, the erase hooks
+ *  deleted the collaborator's portal conversation and attached files, and no
+ *  exporter ever returned them. Read only; THIS tenant's rows only. */
+export type CollaboratorExportHook = (c: ExternalCollaborator) => Promise<SubjectExportSections>;
+const exportHooks: CollaboratorExportHook[] = [];
+export function registerCollaboratorExportHook(fn: CollaboratorExportHook): void {
+  if (!exportHooks.includes(fn)) exportHooks.push(fn);
+}
+
 /** Erase one collaborator record: the hooks' rows, then revoke its grants
  *  (kept as the agency's record of what was shared), its bound-index row and
  *  the record. Returns rows touched.
@@ -1293,6 +1304,13 @@ registerSubjectEraser(eraseExternalCollaboratorSubject);
  *    else: client org, kind, status, when. The invitee is `other-participant`.
  * Rows other features keep about a record (the erase hooks: intake, invite
  * links) are those features' own and are not read here. Read only.
+ *
+ * CORRECTED 2026-12-10 (ADR 1227 P2): "those features' own" was an ownership
+ * reason, not a privacy one, and it left the collaborator's portal conversation
+ * and attached files erasable but never exportable. A feature now returns its
+ * rows through `registerCollaboratorExportHook`, called below for each of the
+ * person's records in this workspace, so the export still reads only what the
+ * owning module chooses to hand back.
  */
 export async function exportExternalCollaboratorSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
   if (!tenantId || !subjectKey) return {};
@@ -1327,7 +1345,14 @@ export async function exportExternalCollaboratorSubject(tenantId: string, subjec
   const invited = all.filter((c) => !mineIds.has(c.collaboratorId) && forms.has(c.createdBy)).map((c) => ({
     orgId: c.orgId, kind: c.kind, status: c.status, collaborator: 'other-participant', createdBy: c.createdBy, createdAt: c.createdAt,
   }));
+  const hooked: Record<string, unknown[]> = {};
+  for (const c of mine) {
+    for (const hook of exportHooks) {
+      for (const [name, rows] of Object.entries(await hook(c))) (hooked[name] ??= []).push(...rows);
+    }
+  }
   return {
+    ...hooked,
     ...(records.length ? { externalCollaboratorRecords: records } : {}),
     ...(onRecords.length ? { externalCollaboratorGrants: onRecords } : {}),
     ...(acted.length ? { externalCollaboratorGrantsActed: acted } : {}),

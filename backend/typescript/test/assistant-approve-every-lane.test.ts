@@ -26,14 +26,14 @@ import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
 import { __clearToggleStore } from '../src/host/featureToggles/service.js';
+import { __resetAssistantStore } from '../src/features/assistant/assistantService.js';
 import {
-  __resetAssistantStore,
   getPendingAction,
   reopenPendingAction,
   setPendingActionExecution,
   decidePendingAction,
-} from '../src/features/assistant/assistantService.js';
-import { contentHashOf, enqueueActionWithApproval } from '../src/features/assistant/actionApproval.js';
+} from '../src/host/actionQueue/store.js';
+import { contentHashOf, enqueueActionWithApproval } from '../src/host/actionQueue/approval.js';
 import { getApproval, __resetApprovalStore } from '../src/host/approvalService.js';
 
 let BASE: string;

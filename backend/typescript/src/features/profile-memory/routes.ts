@@ -14,9 +14,12 @@
  *
  * Authority is INTRINSIC self-ownership: every handler keys the subject on the
  * caller's OWN resolved `userId` (a caller can only ever touch their own memory).
- * Tenant-scoped (CTI-1 — `tenantId` bound from the principal). ALWAYS-ON (ADR 0041
- * § Correction 2026-06-15 — graduated off its toggle, like `profiles`): the routes
- * serve unconditionally; `resolveCallerUser` fails closed for anonymous callers.
+ * Tenant-scoped (CTI-1 — `tenantId` bound from the principal). ADR 0041 § Correction
+ * (2026-06-15) graduated it off its toggle; core-shrink W2 (ADR 1241) restored the
+ * toggle (`profile-memory`, default ON): the add handler asks it first (404 while off).
+ * Listing and DELETE never do: while it is off no agent recalls or writes the notes
+ * (`host/personalMemoryGate.ts`, user decision 2026-12-17), but they stay stored, so
+ * their owner can always see and erase them. `resolveCallerUser` fails closed for anonymous callers.
  *
  * @see docs/adr/0041-subject-memory.md
  */
@@ -24,7 +27,13 @@
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { resolveCallerUser } from '../users/usersGuards.js';
+import { requireFeatureEnabled } from '../featureRoute.js';
 import { addSubjectNote, listSubjectNotes, removeSubjectNote, countRecallOnlyEntries, forgetLearnedFact, type MemorySubject } from '../../host/subjectMemory.js';
+
+/** Core-shrink W2 (ADR 1241) — Personal Memory's toggle id (= the feature id), default
+ *  ON. `feature.ts` spells it literally for gen-distribution. */
+export const PROFILE_MEMORY_TOGGLE = 'profile-memory';
+export const PROFILE_MEMORY_LABEL = 'Personal memory';
 
 export function registerProfileMemoryRoutes(deps: RouteDeps): void {
   const { app } = deps;
@@ -35,6 +44,10 @@ export function registerProfileMemoryRoutes(deps: RouteDeps): void {
   // GET /me/memory — the caller's own memories.
   app.get(BASE, async (req, res, next) => {
     try {
+      // Core-shrink W2 (user decision 2026-12-17, "off means off") — listing is never
+      // refused, whatever the toggle says: while Personal Memory is off nothing is recalled
+      // or written, but the notes stay stored, so their owner must always be able to see
+      // them and erase them. Only adding is toggle-gated.
       const user = await resolveCallerUser(req);
       const [notes, recallOnlyCount] = await Promise.all([
         listSubjectNotes(user.tenantId, selfSubject(user.userId)),
@@ -48,6 +61,7 @@ export function registerProfileMemoryRoutes(deps: RouteDeps): void {
   // POST /me/memory — add a memory. Validation + cap are owned by the seam.
   app.post(BASE, async (req, res, next) => {
     try {
+      await requireFeatureEnabled(req, PROFILE_MEMORY_TOGGLE, PROFILE_MEMORY_LABEL); // core-shrink W2 — 404 while off
       const user = await resolveCallerUser(req);
       await addSubjectNote(user.tenantId, selfSubject(user.userId), (req.body ?? {})?.content);
       res.status(201).json({ notes: await listSubjectNotes(user.tenantId, selfSubject(user.userId)) });
@@ -58,6 +72,9 @@ export function registerProfileMemoryRoutes(deps: RouteDeps): void {
   // removable). 404 when none matched (no existence leak).
   app.delete(`${BASE}/:noteId`, async (req, res, next) => {
     try {
+      // Core-shrink W2 review — deleting is never refused, whatever the toggle says: host
+      // recall keeps using a note while Personal Memory is off, so its owner must be able
+      // to remove it (and forget a learned fact). Only reading and adding are toggle-gated.
       const user = await resolveCallerUser(req);
       // ADR 0982 D6 — read the row first: deleting a LEARNED fact also tells the extraction lane
       // never to learn it again. `removeSubjectNote` deletes by id and cannot know the source.

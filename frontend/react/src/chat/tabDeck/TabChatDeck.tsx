@@ -19,7 +19,8 @@
  * boundary (the reactive unread/blocked badges are P5).
  */
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { deepLinkOpenable, useChannelsShown } from '../chatFeatureGates.js';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router-dom';
 import { chatDraftKey, claimStagedComposerDraft, readComposerText, releaseClaimedComposerDraft, stageComposerDraft, stageComposerDraftFor } from '../composerSeed.js';
@@ -28,13 +29,17 @@ import { useTabBadges } from './useTabBadges.js';
 import { useDeckShortcuts } from './useDeckShortcuts.js';
 import { useChatSessions } from '../hooks/useChatSessions.js';
 import { useAuth } from '../../auth/useAuth.js';
+import { reloadIntoSession } from '../../auth/reloadIntoSession.js';
 import { ensureWireTenant } from '../../client/v2Wire.js';
-import { listMyWorkspaces } from '../../client/workspaceClient.js';
+import { listMyWorkspaces, revalidateWorkspace, isCurrentWorkspaceRead, getWorkspaceTransitionSnapshot, subscribeWorkspaceTransition, type WorkspaceReadProof } from '../../client/workspaceClient.js';
+import { useStorageSubject } from '../../platform/useStorageSubject.js';
+import { getStorageSubject, isStorageSubjectResolved } from '../../platform/storage.js';
+import type { DraftAgentIntent } from './tabDeckModel.js';
 import { useWorkspaceChatAgent } from '../useWorkspaceChatAgent.js';
 import { forgetLegacyTabDeck, workspaceDeckSubject } from './tabDeckPersistence.js';
 import { toast } from '../../ui/toast.js';
 import { announce } from '../../ui/announce.js';
-import { TabSession } from './TabSession.js';
+import { TabSession, type DraftAgentScope, type TabSessionRekeyContext } from './TabSession.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { Button } from '../../ui/Button.js';
 import { PlusIcon } from '../../ui/icons/index.js';
@@ -162,11 +167,12 @@ export function TabChatDeck(props: TabChatDeckProps): JSX.Element {
     return <div className="u-flex u-flex-1 u-minh-0" role="status" aria-busy="true" aria-label={t('multiTabLoadingDeck')} />;
   }
   const subject = uid ? workspaceDeckSubject(uid, workspace) : null;
-  return <TabChatDeckInner key={subject ?? 'anon'} {...props} persistSubject={subject} legacySubject={uid} draftScope={uid ?? 'anon'} />;
+  return <TabChatDeckInner key={subject ?? 'anon'} {...props} persistSubject={subject} legacySubject={uid} draftScope={uid ?? 'anon'} workspaceId={workspace} />;
 }
 
-function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubject, legacySubject, draftScope }: TabChatDeckProps & {
+function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubject, legacySubject, draftScope, workspaceId }: TabChatDeckProps & {
   persistSubject: string | null;
+  workspaceId: string | null;
   legacySubject: string | null;
   /** ADR 0978 D5 — the draft-key scope (the uid), as ChatSidebar's CS-FE-6. */
   draftScope: string;
@@ -176,26 +182,129 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
   // forwarder can reference the title resolver assigned later in render without a cycle.
   const evictHandlerRef = useRef<(sessionId: string) => void>(() => {});
   const busyCloseRef = useRef<(sessionId: string) => void>(() => {});
-  const { tabs, activeSessionId, openTab: openTabRaw, canOpen: canOpenRaw, closeTab, focusTab, reorderTab, setPinned, rekeyTab, setTitle, restoredSessionIds, adoptedLegacy } =
+  const { tabs, activeSessionId, openTab: openTabRaw, canOpen: canOpenRaw, closeTab, focusTab, reorderTab, setPinned, rekeyTab, setTitle, setDraftAgentIntent, restoredSessionIds, adoptedLegacy } =
     useTabDeck({
       persistSubject,
       legacySubject,
+      persistDraftAgentIntents: !!persistSubject && !!workspaceId,
       onEvict: (sid) => evictHandlerRef.current(sid),
       // ADR 0978 D2 — the ceiling is absolute; say why nothing opened and the way out.
       onRefuse: () => toast.info(t('multiTabDeckFull')),
     });
+  const storageSubject = useStorageSubject();
+  const resolvedSubject = storageSubject.status === 'user' ? storageSubject.subject : null;
+  const localIdentity = !!workspaceId && !!legacySubject && resolvedSubject === legacySubject;
+  const [workspaceProof, setWorkspaceProof] = useState<{ proof: WorkspaceReadProof | null; generation: number; failed?: boolean; needsRefresh?: boolean }>({ proof: null, generation: 0 });
+  const [workspaceProofRetry, setWorkspaceProofRetry] = useState(0);
+  const retryWorkspaceProof = useCallback(() => {
+    setWorkspaceProof((old) => ({ proof: null, generation: old.generation + 1 }));
+    setWorkspaceProofRetry((attempt) => attempt + 1);
+  }, []);
+  // Refresh for a new auth/transition lifetime or an explicit retry. A failed
+  // read does not retry itself; the existing client owns contradictory reads.
+  useEffect(() => {
+    if (!localIdentity || !workspaceId || !legacySubject) return;
+    let live = true, serial = 0;
+    let previous = getWorkspaceTransitionSnapshot();
+    let accepted: WorkspaceReadProof | null = null;
+    const identityCurrent = (): boolean => live && isStorageSubjectResolved() && getStorageSubject() === legacySubject;
+    const refresh = (): void => {
+      const snapshot = getWorkspaceTransitionSnapshot();
+      if (!identityCurrent() || snapshot.phase === 'pending') return;
+      if (snapshot.phase === 'uncertain') {
+        serial += 1; // Retire earlier reads before publishing manual recovery.
+        setWorkspaceProof((old) => ({ proof: null, generation: old.generation + 1, failed: true, needsRefresh: true }));
+        return;
+      }
+      const request = ++serial;
+      void revalidateWorkspace().then((proof) => {
+        if (request !== serial || !identityCurrent()) return;
+        if (!isCurrentWorkspaceRead(proof) || proof.result.active !== workspaceId) {
+          if (getWorkspaceTransitionSnapshot().phase === 'pending') return;
+          accepted = null;
+          // A current B proof cannot authorize an A deck. Keep the draft local
+          // and offer a deliberate page refresh instead of an endless spinner.
+          setWorkspaceProof((old) => ({ proof: null, generation: old.generation + 1, failed: true, needsRefresh: true }));
+          return;
+        }
+        accepted = proof;
+        setWorkspaceProof((old) => ({ proof, generation: old.generation + 1 }));
+      }).catch(() => {
+        if (request === serial && identityCurrent()) setWorkspaceProof((old) => ({ proof: null, generation: old.generation + 1, failed: true }));
+      });
+    };
+    const release = subscribeWorkspaceTransition(() => {
+      const next = getWorkspaceTransitionSnapshot();
+      const renew = next.authRevision !== previous.authRevision;
+      const settled = previous.pendingCount > 0 && next.pendingCount === 0;
+      previous = next;
+      if (accepted && !isCurrentWorkspaceRead(accepted)) {
+        accepted = null;
+        const recovering = renew || settled || next.phase === 'pending';
+        setWorkspaceProof((old) => ({ proof: null, generation: old.generation + 1,
+          ...(!recovering ? { failed: true, needsRefresh: next.phase === 'ready' || next.phase === 'uncertain' } : {}) }));
+      }
+      if (renew || settled) refresh();
+    });
+    refresh();
+    return () => { live = false; serial += 1; release(); };
+  }, [localIdentity, workspaceId, legacySubject, workspaceProofRetry]);
+  const proofReady = localIdentity && !!workspaceProof.proof && isCurrentWorkspaceRead(workspaceProof.proof)
+    && workspaceProof.proof.result.active === workspaceId;
+  const workspaceProofFallback = (isActive: boolean): JSX.Element => workspaceProof.failed
+    ? <StateCard announce={isActive} title={t('common:loadFailed')}
+        {...(workspaceProof.needsRefresh ? { body: t('common:workspaceChangeNeedsRefresh') } : {})}
+        action={<Button variant="secondary" size="sm" onClick={workspaceProof.needsRefresh ? () => reloadIntoSession() : retryWorkspaceProof}>
+          {t(workspaceProof.needsRefresh ? 'common:refresh' : 'common:retry')}
+        </Button>} />
+    : <div role="status" aria-busy="true" aria-label={t('multiTabLoadingDeck')} />;
+  const [localIntentTabs, setLocalIntentTabs] = useState<ReadonlySet<string>>(
+    () => new Set(tabs.filter((tab) => !!tab.draftAgentIntent && !tab.kind).map((tab) => tab.sessionId)),
+  );
+  const owners = useRef(new Map<string, { owner: object; clientOrgId: string | null }>());
+  const committedDeck = useRef<{ live: boolean; tabs: typeof tabs; headers: readonly ChatSessionHeader[];
+    proof: WorkspaceReadProof | null; uid: string | null; workspace: string | null } | null>(null);
+  const registerOwner = useCallback((sid: string, owner: object, clientOrgId: string | null): (() => void) => {
+    owners.current.set(sid, { owner, clientOrgId });
+    return () => { if (owners.current.get(sid)?.owner === owner) owners.current.delete(sid); };
+  }, []);
+  const isDraftCurrent = useCallback((sid: string, owner: object, clientOrgId: string | null): boolean => {
+    const deck = committedDeck.current, entry = owners.current.get(sid);
+    const tab = deck?.tabs.find((item) => item.sessionId === sid);
+    const header = deck?.headers.find((item) => item.sessionId === sid);
+    return !!deck?.live && !!tab && !tab.kind && entry?.owner === owner && entry.clientOrgId === clientOrgId
+      && (header?.client?.orgId ?? tab.draftAgentIntent?.clientOrgId ?? null) === clientOrgId
+      && !!deck.uid && isStorageSubjectResolved() && getStorageSubject() === deck.uid
+      && !!deck.proof && isCurrentWorkspaceRead(deck.proof) && deck.proof.result.active === deck.workspace;
+  }, []);
+  const reportDraftIntent = useCallback((sid: string, owner: object, clientOrgId: string | null, intent: DraftAgentIntent | undefined): void => {
+    if (!isDraftCurrent(sid, owner, clientOrgId)) return;
+    setDraftAgentIntent(sid, intent);
+  }, [isDraftCurrent, setDraftAgentIntent]);
   // ONE sessions collection for the whole deck (titles + participants), not one per
   // tab — avoids N backend list fetches. A conversation deleted in ANOTHER
   // window retires its tab here too (grade-pass RESIL-5) — same retirement the
   // local rail delete does; closeTab no-ops when the session isn't open.
   const sessions = useChatSessions({
     onSessionDeleted: (id) => {
+      owners.current.delete(id);
       streamingRef.current.delete(id);
       busyRef.current.delete(id);
       freshSessionIdsRef.current.delete(id);
       closeTab(id);
     },
   });
+  useLayoutEffect(() => {
+    committedDeck.current = { live: true, tabs, headers: sessions.sessions, proof: proofReady ? workspaceProof.proof : null,
+      uid: localIdentity ? legacySubject : null, workspace: workspaceId };
+  }, [tabs, sessions.sessions, proofReady, workspaceProof.proof, localIdentity, legacySubject, workspaceId]);
+  // A normal snapshot update must not retire the deck before child layout
+  // receipts run. Retirement belongs to this mounted lifetime; StrictMode
+  // re-arms it when the layout effects are set up again.
+  useLayoutEffect(() => {
+    if (committedDeck.current) committedDeck.current.live = true;
+    return () => { if (committedDeck.current) committedDeck.current.live = false; };
+  }, []);
   // Background-activity badges (ADR 0140 P5). Lives outside useTabDeck (it's a
   // projection over activity, not working-set membership). `reportActivity` is stable
   // so it doesn't defeat TabSession's memo; a badge change re-renders the deck + strip
@@ -391,6 +500,7 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
   }, [sessions]);
 
   const handleClose = useCallback((sid: string) => {
+    owners.current.delete(sid); // Retire callbacks synchronously, before the close commits.
     const kindTab = tabs.find((tb) => tb.sessionId === sid)?.kind;
     if (kindTab) getDeckTabKind(kindTab)?.onClose?.(sid); // e.g. stop the terminal it shows
     // ADR 0978 D6 (round-1 MTCU-401) — closing a busy conversation does not stop it: the
@@ -430,20 +540,35 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
   // empty plain chat (useDefaultChatAgent), so a `/clear` re-key gets it too.
   const workspaceChatAgent = useWorkspaceChatAgent(legacySubject !== null);
   const [launchContexts, setLaunchContexts] = useState<Record<string, string>>({});
-  const handleSessionIdChange = useCallback((oldId: string, newId: string) => {
+  const handleSessionIdChange = useCallback((oldId: string, newId: string, context?: TabSessionRekeyContext) => {
+    const deck = committedDeck.current, registered = owners.current.get(oldId);
+    const owned = context?.owner !== undefined;
+    if (owned && (!registered || registered.owner !== context.owner
+      || !isDraftCurrent(oldId, context.owner!, registered.clientOrgId)
+      || !deck?.tabs.some((tab) => tab.sessionId === oldId)
+      || deck.tabs.some((tab) => tab.sessionId === newId))) return;
+    const resetOwned = owned && context.reason === 'reset';
+    if (owned) owners.current.delete(oldId);
     freshSessionIdsRef.current.add(newId);
     reapIfAbandoned(oldId);
     streamingRef.current.delete(oldId);
     busyRef.current.delete(oldId);
-    setAgentScopes((prev) => moveKey(prev, oldId, newId));
-    setLaunchContexts((prev) => moveKey(prev, oldId, newId));
-    // CC-UX-2 — the re-key REMOUNTS the tab (key={sessionId}), and its composer
-    // re-seeds from the new key's (empty) draft. Carry what it holds right now
-    // (a deep-link draft, or text typed before the debounced save) to the new key.
-    const live = readComposerText(chatDraftKey(draftScope, oldId));
-    if (live) stageComposerDraftFor(chatDraftKey(draftScope, newId), live);
-    rekeyTab(oldId, newId);
-  }, [rekeyTab, reapIfAbandoned, draftScope]);
+    setAgentScopes((prev) => resetOwned ? Object.fromEntries(Object.entries(prev).filter(([id]) => id !== oldId)) : moveKey(prev, oldId, newId));
+    setLaunchContexts((prev) => resetOwned ? Object.fromEntries(Object.entries(prev).filter(([id]) => id !== oldId)) : moveKey(prev, oldId, newId));
+    setLocalIntentTabs((prev) => {
+      if (!prev.has(oldId)) return prev;
+      const next = new Set(prev); next.delete(oldId);
+      if (!resetOwned) next.add(newId);
+      return next;
+    });
+    if (!resetOwned) {
+      const live = readComposerText(chatDraftKey(draftScope, oldId));
+      if (live) stageComposerDraftFor(chatDraftKey(draftScope, newId), live);
+    }
+    // Only the verified 404 create/read path may carry the latest actual choice.
+    if (owned && context.reason === 'not_found' && context.intent) setDraftAgentIntent(oldId, context.intent);
+    rekeyTab(oldId, newId, { preserveDraftAgentIntent: owned && context.reason === 'not_found' });
+  }, [rekeyTab, setDraftAgentIntent, reapIfAbandoned, draftScope, isDraftCurrent]);
 
   // The chat surface always has an active conversation (mirrors ChatSidebar): open
   // one tab on first mount when the working set is empty.
@@ -472,8 +597,10 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
     [sessions.isLoading, sessions.error, sessions.sessions],
   );
   const isMountable = useCallback(
-    (id: string): boolean => !restoredSet.has(id) || !!sessions.error || (liveSessionIds?.has(id) ?? false),
-    [restoredSet, liveSessionIds, sessions.error],
+    (id: string): boolean => localIntentTabs.has(id)
+      ? (!restoredSet.has(id) || (localIdentity && proofReady))
+      : !restoredSet.has(id) || !!sessions.error || (liveSessionIds?.has(id) ?? false),
+    [restoredSet, liveSessionIds, sessions.error, localIntentTabs, localIdentity, proofReady],
   );
   const [mountedIds, setMountedIds] = useState<ReadonlySet<string>>(() => new Set());
   useEffect(() => {
@@ -507,6 +634,11 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
       for (const [id, runs] of Object.entries(prev)) { if (open.has(id)) next[id] = runs; else changed = true; }
       return changed ? next : prev;
     });
+    for (const id of owners.current.keys()) if (!openIds.includes(id)) owners.current.delete(id);
+    setLocalIntentTabs((prev) => {
+      const kept = new Set([...prev].filter((id) => openIds.includes(id)));
+      return kept.size === prev.size ? prev : kept;
+    });
     for (const id of Object.keys(cancelByTabRef.current)) {
       if (!openIds.includes(id)) delete cancelByTabRef.current[id];
     }
@@ -535,7 +667,7 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
     if (sessions.isLoading || sessions.error) return;
     didPruneRef.current = true;
     const live = new Set(sessions.sessions.map((s) => s.sessionId));
-    const dead = restoredSessionIds.filter((id) => !live.has(id));
+    const dead = restoredSessionIds.filter((id) => !live.has(id) && !localIntentTabs.has(id));
     for (const id of dead) closeTab(id);
     // ADR 0978 D4 — the legacy uid-only descriptor was adopted into this workspace.
     // Forget it only when some of its tabs belong here; if none did, this was the
@@ -547,7 +679,7 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
     // workspace (ADR 0978 D4), so nothing was lost: no "removed" notice.
     const keptForAnotherWorkspace = adoptedLegacy && dead.length === restoredSessionIds.length;
     if (dead.length > 0 && !keptForAnotherWorkspace) toast.info(t('multiTabPrunedNotice', { count: dead.length }));
-  }, [sessions.isLoading, sessions.error, sessions.sessions, restoredSessionIds, closeTab, t, adoptedLegacy, legacySubject]);
+  }, [sessions.isLoading, sessions.error, sessions.sessions, restoredSessionIds, closeTab, t, adoptedLegacy, legacySubject, localIntentTabs]);
 
   // Stale-empty sweep: the close-time reap above only fires on a clean tab
   // close/re-key — a hard browser close (or crash) skips it, so the eagerly
@@ -657,18 +789,21 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
   // Idempotent across re-renders; the `?agent=` effect below hands it to that tab.
   const didAgentLinkRef = useRef(false);
   if (!didAgentLinkRef.current && searchParams.get('agent') !== null) claimStagedComposerDraft();
+  // Core-shrink W3 (ADR 1241): a channel opens only while channels are shown; while
+  // they are off the link waits, as for an id not in the list.
+  const deepLinkChannelsShown = useChannelsShown();
   const didDeepLinkRef = useRef(false);
   useEffect(() => {
     if (didDeepLinkRef.current) return;
     const wanted = searchParams.get('conversation');
     if (!wanted || sessions.isLoading) return;
-    if (!sessions.sessions.some((s) => s.sessionId === wanted)) return; // not a known conversation (yet)
+    if (!deepLinkOpenable(sessions.sessions, wanted, deepLinkChannelsShown)) return; // not a known (or openable) conversation (yet)
     didDeepLinkRef.current = true;
     openTab(wanted);
     const next = new URLSearchParams(searchParams);
     next.delete('conversation');
     setSearchParams(next, { replace: true });
-  }, [searchParams, sessions.isLoading, sessions.sessions, openTab, setSearchParams]);
+  }, [searchParams, sessions.isLoading, sessions.sessions, openTab, setSearchParams, deepLinkChannelsShown]);
 
   // Deep-link `?agent=<id>` → open a NEW tab scoped to that agent (ADR 0140 G3). There's
   // no "the tab for agent X" (multiple tabs can mention one agent), so always open fresh.
@@ -688,6 +823,7 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
     const draft = releaseClaimedComposerDraft();
     if (wantedConversation || openTab(id)) {
       setAgentScopes((prev) => ({ ...prev, [id]: wantedAgent }));
+      if (!wantedConversation && workspaceId && legacySubject) setLocalIntentTabs((prev) => new Set(prev).add(id));
       if (draft) stageComposerDraftFor(chatDraftKey(draftScope, id), draft);
     } else if (draft) {
       stageComposerDraft(draft); // refused tab: leave it for the next composer, as before
@@ -695,7 +831,7 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
     const next = new URLSearchParams(searchParams);
     next.delete('agent');
     setSearchParams(next, { replace: true });
-  }, [searchParams, openTab, setSearchParams, draftScope]);
+  }, [searchParams, openTab, setSearchParams, draftScope, workspaceId, legacySubject]);
 
   // ADR 0785 D5 — deep-link `?newTab=<kind>&tabContext=<text>` → open a NEW tab of a
   // registered kind, handing it the context once (e.g. the ⌘K "Open in Claude Code"
@@ -953,6 +1089,11 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
             const ownerSubject = header?.ownerSubject;
             const client = header?.client;
             const scopeAgentId = agentScopes[tab.sessionId];
+            const draftAgentScope: DraftAgentScope | undefined = localIntentTabs.has(tab.sessionId) && workspaceId
+              ? { workspaceId, generation: workspaceProof.generation, ready: proofReady,
+                ...(tab.draftAgentIntent ? { intent: tab.draftAgentIntent } : {}),
+                registerOwner, isCurrent: isDraftCurrent, onIntent: reportDraftIntent }
+              : undefined;
             return (
               <div
                 key={tab.sessionId}
@@ -992,10 +1133,18 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
                     );
                   })()
                 ) : mountedIds.has(tab.sessionId) ? (
+                  <>
+                  {draftAgentScope && !proofReady && workspaceProofFallback(isActive)}
+                  <div className="u-flex u-flex-col u-flex-1 u-minh-0" style={{ display: draftAgentScope && !proofReady ? 'none' : undefined }}>
                   <TabSession
+                    key={draftAgentScope
+                      ? `${tab.sessionId}:${header?.client?.orgId ?? tab.draftAgentIntent?.clientOrgId ?? ''}`
+                      : tab.sessionId}
+                    {...(draftAgentScope ? { draftAgentScope } : {})}
                     byokStored={byokStored}
                     tenantId={draftScope}
                     sessionId={tab.sessionId}
+                    isActive={isActive}
                     config={config}
                     {...(participants ? { participants } : {})}
                     {...(header?.type ? { conversationType: header.type } : {})}
@@ -1020,7 +1169,9 @@ function TabChatDeckInner({ config, byokStored, onReconfigureBYOK, persistSubjec
                     onRequestClose={() => handleClose(tab.sessionId)}
                     onOpenArtifact={workbench.openArtifact}
                   />
-                ) : null}
+                  </div>
+                  </>
+                ) : localIntentTabs.has(tab.sessionId) ? workspaceProofFallback(isActive) : null}
               </div>
             );
           })

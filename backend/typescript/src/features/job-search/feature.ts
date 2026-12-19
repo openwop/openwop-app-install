@@ -36,9 +36,11 @@ import { CAREER_CAMPAIGN_CARD_WORKFLOW_ID } from './agent/provision.js';
 import { registerJobSearchCrmCascade } from './lifecycle/crmCascade.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportJobSearchData } from './dataExport.js';
+import { jobSearchDemo } from './demoSeeders.js';
 
 export const jobSearchFeature: BackendFeature = {
   id: JOB_SEARCH_TOGGLE,
+  demo: jobSearchDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
     registerFeatureDataExporter(JOB_SEARCH_TOGGLE, exportJobSearchData); // ADR 0820 §7 — read-only export, served after a plan lapse
     registerJobSearchAgentTools();

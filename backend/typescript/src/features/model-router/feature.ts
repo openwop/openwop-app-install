@@ -18,10 +18,23 @@ import { registerModelRouterRoutes } from './routes.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { eraseRouterConfigSubject, exportRouterConfigSubject } from './configService.js';
+import { registerConversationModelRouteResolver } from '../../host/conversationModelRouteSeam.js';
+import { resolveTurnModelRoute } from './resolveRoute.js';
+
+/**
+ * Core-shrink S3 (ADR 1241 Wave 0) — the chat exchange reaches this feature's
+ * per-turn router only through the host seam (`host/conversationModelRouteSeam.ts`),
+ * never by import. Idempotent; called from `registerRoutes` (boot) and by tests
+ * that drive the exchange without `createApp`.
+ */
+export function wireModelRouterSeam(): void {
+  registerConversationModelRouteResolver(resolveTurnModelRoute);
+}
 
 export const modelRouterFeature: BackendFeature = {
   id: 'model-router',
   registerRoutes: (deps) => {
+    wireModelRouterSeam();
     registerModelRouterRoutes(deps);
     // MR66CD-8 — `updatedBy` is tombstoned on a subject erasure (ADR 0464).
     registerSubjectEraser(eraseRouterConfigSubject);

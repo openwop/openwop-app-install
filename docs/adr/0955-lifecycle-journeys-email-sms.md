@@ -79,6 +79,7 @@ outputs.
 - **One-off blasts** stay ADR 0905's `sendCampaign`.
 - **No third lane.** A "flow builder" UI is the builder canvas scoped to the
   journey palette (ADR 0267 §4), not a new editor.
+  > **Pointer 2026-12-18 (ADR 1254):** that canvas is now being built as journey mode of the builder; see the correction under the P5 note.
 - **Client binding (J9).** Every journey run is stamped `orgId` (ADR 0921 D3).
   The enrollment key becomes `${tenant}::${orgId}::${journey}::${contact}`. Legacy
   rows read as `orgId: ''`, allowed only in tenants with no `ClientAccount`. The
@@ -484,6 +485,11 @@ box: the operator sees why 10:00 Tuesday was chosen.
 > D4), so the existing builder shows a Journey section. ADR 0267's parked journey canvas
 > (draft and publish) stays parked.
 
+> **Correction 2026-12-18 (ADR 1254).** The parked canvas is now being built, still with "no third lane":
+> journey mode of the builder canvas (ADR 1254 P0–P1). The `journey` palette group from P5 is kept and
+> shown first in journey mode. The journey `wait` node (`feature.campaign-journeys.nodes.wait`, ≤365
+> days) replaces chained one-day `core.flow.wait` steps for multi-day waits.
+
 ## Implementation record
 
 | Phase | PR / commit | Tests | Notes |
@@ -622,3 +628,45 @@ pinned to their old definitions until deliberately re-instantiated; publication
 or installation of the new pack and deployment verification belong to the
 release record, not this diagnostic. The regression runs the actual chain with
 empty run inputs and stops at sign-off with zero provider calls.
+
+
+### Correction — 2026-11-10: nominal SMS packing and honest unavailable counts
+
+The original character-count implementation treated GSM-7 extension escapes and
+astral Unicode characters as one unit. Root's unsaved-only UI record1421 observed
+three wrong boundary counts; no SMS was saved or sent. The SPA, host validator and
+standalone journey node used the same incorrect calculation.
+
+The proposed correction counts the **unchanged text** using the default GSM-7
+alphabet (including form-feed extensions) or UTF-16 units, then packs whole native
+`Intl.Segmenter` graphemes at nominal160/153 or70/67 capacities. CR and LF retain
+their separate units. ESC pairs, surrogate pairs, combining sequences and ZWJ
+clusters do not split across parts. Weighted total division alone is insufficient:
+153 carets and67 simple emoji require three parts, not two.
+
+The internal helper returns either a known count (empty text is zero) or an
+explicit unavailable reason. Missing native segmentation and a grapheme too large
+for a required multipart part do not become fabricated numeric counts. The editor
+shows localized unavailable feedback and refuses its create/save action; the host
+and node fail closed through the existing SMS validation surface. Counted messages
+above ten parts still fail. A68–70-unit single grapheme fits one Unicode part;
+if other text forces multipart packing, that oversized atom is unavailable.
+
+This is the application's nominal grapheme-preserving profile, **not a carrier
+billing promise**. US/Canada toll-free152/66 capacities, other UDH profiles,
+Smart Encoding, normalization/substitution and Unicode/ICU-version differences are
+not inferred. No text is normalized by the helper. Creation's existing body trim
+is retained and its counter uses those exact submission bytes; detail updates
+retain the exact textarea body. STOP, consent, sender/window checks and provider
+security boundaries are unchanged.
+
+There is no node input/output/schema/role change: `send-sms@1.1.0` and the public
+campaign-journeys chain pack1.4.1 stay unchanged. The implementation pack advances
+1.10.0→1.10.1, with its central source pin and final content attestation updated.
+No publication or live configuration change is part of this source proposal.
+
+Primary references: ETSI TS23.040§9.2.3.24.1; Twilio's official
+message-segment-calculator (`SegmentedMessage`, `EncodedChar`, `textUtils`,
+`UnicodeToGSM`); ECMA-402 Segmenter. The1422 decision packet records direct links.
+New real-helper/parity, mounted HTTP and store/node-admission tests are authored in
+proposal1426; **none has executed**. No local build, test or provider call was made.

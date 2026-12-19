@@ -3,6 +3,8 @@
  * `queue` picture and the richText `card` picture. Plain text only: no raw HTML,
  * links through `CtaLink` (the same guard as every other section).
  */
+import { SectionTitle } from './SectionTitle.js';
+import { useSectionAnchor } from './sectionAnchor.js';
 import { useId, useState, type CSSProperties, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Section } from './cmsClient.js';
@@ -14,6 +16,7 @@ import { useFormat } from '../../i18n/useFormat.js';
 import { Button } from '../../ui/Button.js';
 import { ProjectSimulator } from './ProjectSimulator.js';
 import { computeGaps, computeMargin } from './worksheetMath.js';
+import { DowntimeCalc } from './DowntimeCalc.js';
 import './designSections.css';
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -52,7 +55,7 @@ function Head({ d }: { d: Raw }): JSX.Element | null {
   return (
     <header className="fp-head">
       {str(d.eyebrow) ? <p className="fp-eyebrow">{str(d.eyebrow)}</p> : null}
-      {heading ? <h2 id={headingSlug(stripHeadingEmphasis(heading))} className="fp-head__title"><HeadingText text={heading} /></h2> : null}
+      {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-head__title"><HeadingText text={heading} /></SectionTitle> : null}
       {str(d.lede) ? <p className="fp-head__lede">{str(d.lede)}</p> : null}
     </header>
   );
@@ -64,6 +67,7 @@ function Chip({ status, tone }: { status: string; tone: unknown }): JSX.Element 
 
 /** ADR 1080 D1. */
 function StatusTable({ d, sx }: { d: Raw; sx: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const { t } = useTranslation('cms');
   const columns = strings(d.columns);
   const body = rows(d.rows);
@@ -79,7 +83,7 @@ function StatusTable({ d, sx }: { d: Raw; sx: string }): JSX.Element {
     </>
   );
   return (
-    <section className={`cms-public-section fp-section fp-stable${sx}`}>
+    <section {...anchor} className={`cms-public-section fp-section fp-stable${sx}`}>
       <div className="fp-shell">
         {d.head === 'split' ? <div className="fp-stable__intro">{intro}</div> : intro}
         <div className="fp-stable__frame">
@@ -112,6 +116,7 @@ function Field({ label, children }: { label: string; children: ReactNode }): JSX
 
 /** ADR 1080 D2. */
 function DateCalc({ d, sx }: { d: Raw; sx: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const { t } = useTranslation('cms');
   const fmt = useFormat();
   const initial = (v: unknown): string => (typeof v === 'number' ? String(v) : '');
@@ -126,7 +131,7 @@ function DateCalc({ d, sx }: { d: Raw; sx: string }): JSX.Element {
   const show = (date: Date | undefined): string => (date ? fmt.date(date, { dateStyle: 'medium', timeZone: 'UTC' }) : t('designDateNone'));
   const label = (key: string, fallback: string): string => str(d[key]) || t(fallback);
   return (
-    <section className={`cms-public-section fp-section fp-calc${sx}`}>
+    <section {...anchor} className={`cms-public-section fp-section fp-calc${sx}`}>
       <div className="fp-shell">
         <Head d={d} />
         <div className="fp-calc__grid">
@@ -163,6 +168,7 @@ function useFigure(currency: string): (v: number | undefined) => string {
 
 /** ADR 1105 D3 — cost and markup to client price and gross margin, and the markup a target margin needs. */
 function MarginCalc({ d, sx }: { d: Raw; sx: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const { t } = useTranslation('cms');
   const fmt = useFormat();
   const initial = (v: unknown): string => (typeof v === 'number' ? String(v) : '');
@@ -176,7 +182,7 @@ function MarginCalc({ d, sx }: { d: Raw; sx: string }): JSX.Element {
   const pct = (v: number | undefined): string => (v === undefined ? t('designFigureNone') : fmt.percent(v / 100, { maximumFractionDigits: 1 }));
   const label = (key: string, fallback: string): string => str(d[key]) || t(fallback);
   return (
-    <section className={`cms-public-section fp-section fp-calc fp-calc--margin${sx}`}>
+    <section {...anchor} className={`cms-public-section fp-section fp-calc fp-calc--margin${sx}`}>
       <div className="fp-shell">
         <Head d={d} />
         <div className="fp-calc__grid">
@@ -204,6 +210,7 @@ function MarginCalc({ d, sx }: { d: Raw; sx: string }): JSX.Element {
 
 /** ADR 1105 D4 — an allowance beside the expected spend, line by line; overruns are never netted. */
 function AllowanceGap({ d, sx }: { d: Raw; sx: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const { t } = useTranslation('cms');
   const initial = (v: unknown): string => (typeof v === 'number' ? String(v) : '');
   const authored = rows(d.lines).filter((l) => str(l.name));
@@ -214,7 +221,7 @@ function AllowanceGap({ d, sx }: { d: Raw; sx: string }): JSX.Element {
   const set = (i: number, k: 'allowance' | 'specified', v: string): void => setValues((prev) => prev.map((x, j) => (j === i ? { ...x, [k]: v } : x)));
   const col = { line: str(d.label) || t('designGapLine'), allowance: str(d.allowanceLabel) || t('designGapAllowance'), specified: str(d.specifiedLabel) || t('designGapSpecified') };
   return (
-    <section className={`cms-public-section fp-section fp-calc fp-calc--gap${sx}`}>
+    <section {...anchor} className={`cms-public-section fp-section fp-calc fp-calc--gap${sx}`}>
       <div className="fp-shell">
         <Head d={d} />
         <div className="fp-gap">
@@ -247,13 +254,14 @@ function AllowanceGap({ d, sx }: { d: Raw; sx: string }): JSX.Element {
 
 /** ADR 1080 D3. */
 function Conversation({ d, sx }: { d: Raw; sx: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const { t } = useTranslation('cms');
   const groupId = useId();
   const exchanges = rows(d.exchanges).filter((x) => str(x.q) && str(x.a));
   const [picked, setPicked] = useState(0);
   const current = exchanges[Math.min(picked, Math.max(exchanges.length - 1, 0))];
   return (
-    <section className={`cms-public-section fp-section fp-convo${sx}`}>
+    <section {...anchor} className={`cms-public-section fp-section fp-convo${sx}`}>
       <div className="fp-shell">
         <Head d={d} />
         <div className="fp-convo__grid">
@@ -286,12 +294,13 @@ function Conversation({ d, sx }: { d: Raw; sx: string }): JSX.Element {
 
 /** ADR 1080 D4 — every group is in the DOM (the panel swaps what shows), so search and no-JS readers get it all. */
 function FeatureIndex({ d, sx }: { d: Raw; sx: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const groups = rows(d.groups).filter((g) => str(g.name) && rows(g.items).length > 0);
   const start = typeof d.initial === 'number' && d.initial >= 0 && d.initial < groups.length ? d.initial : 0;
   const [picked, setPicked] = useState(start);
   const panelId = useId();
   return (
-    <section className={`cms-public-section fp-section fp-findex${sx}`}>
+    <section {...anchor} className={`cms-public-section fp-section fp-findex${sx}`}>
       <div className="fp-shell">
         <Head d={d} />
         <div className="fp-findex__grid">
@@ -329,13 +338,14 @@ function FeatureIndex({ d, sx }: { d: Raw; sx: string }): JSX.Element {
  *  crawler and a no-JS reader get them all. Each party's sample view reuses the
  *  hero queue card (the same rows-with-a-status shape). */
 function PartyViews({ d, sx }: { d: Raw; sx: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const { t } = useTranslation('cms');
   const parties = rows(d.parties).filter((p) => str(p.label));
   const start = typeof d.initial === 'number' && d.initial >= 0 && d.initial < parties.length ? d.initial : 0;
   const [picked, setPicked] = useState(start);
   const id = useId();
   return (
-    <section className={`cms-public-section fp-section fp-parties${sx}`}>
+    <section {...anchor} className={`cms-public-section fp-section fp-parties${sx}`}>
       <div className="fp-shell">
         <Head d={d} />
         <div className="fp-parties__pick" role="group" aria-label={str(d.label) || str(d.heading) || t('designPartiesPick')}>
@@ -368,6 +378,7 @@ function PartyViews({ d, sx }: { d: Raw; sx: string }): JSX.Element {
  *  and count are text, drawn as bars below 900px and columns above. Groups show
  *  in the legend with their totals, and by pattern as well as color. */
 function StageChart({ d, sx }: { d: Raw; sx: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const fmt = useFormat();
   const groups = rows(d.groups).filter((g) => str(g.key) && str(g.label));
   const stages = rows(d.stages).filter((x) => str(x.label) && typeof x.count === 'number');
@@ -380,7 +391,7 @@ function StageChart({ d, sx }: { d: Raw; sx: string }): JSX.Element {
     .map((g, gi) => ({ gi, label: str(g.label), total: stages.filter((x) => x.group === g.key).reduce((sum, x) => sum + (x.count as number), 0) }))
     .filter((g) => g.total > 0);
   return (
-    <section className={`cms-public-section fp-section fp-schart${sx}`}>
+    <section {...anchor} className={`cms-public-section fp-section fp-schart${sx}`}>
       <div className="fp-shell">
         <Head d={d} />
         <ol role="list" className="fp-schart__bars">
@@ -409,9 +420,39 @@ function StageChart({ d, sx }: { d: Raw; sx: string }): JSX.Element {
   );
 }
 
+/**
+ * ADR 1243 D3 — an allowlisted page in a sandboxed frame (the server checked the origin
+ * on save; the page's `frame-src` is the second check). `title` names the frame. The
+ * sandbox lets the framed app run and open links, never navigate this page.
+ */
+const EMBED_SIZE = new Set(['short', 'medium', 'tall']);
+function Embed({ d, sx }: { d: Raw; sx: string }): JSX.Element {
+  const anchor = useSectionAnchor();
+  const src = /^https:\/\//i.test(str(d.src).trim()) ? str(d.src).trim() : '';
+  const size = EMBED_SIZE.has(str(d.size)) ? str(d.size) : 'medium';
+  return (
+    <section {...anchor} className={`cms-public-section fp-section fp-embed fp-embed--${size}${sx}`}>
+      <div className="fp-shell">
+        <Head d={d} />
+        {src ? (
+          <iframe
+            className="fp-embed__frame"
+            src={src}
+            title={str(d.title) || src}
+            loading="lazy"
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+            referrerPolicy="strict-origin-when-cross-origin"
+          />
+        ) : null}
+        {str(d.note) ? <p className="fp-calc__note">{str(d.note)}</p> : null}
+      </div>
+    </section>
+  );
+}
+
 // `films` (ADR 1082) is listed here for the editor preview and the type lists;
 // it renders in SectionRenderer beside `video`, whose player it reuses.
-export const DESIGN_SECTION_TYPES = ['statusTable', 'dateCalc', 'conversation', 'featureIndex', 'decisionTree', 'scheduleSim', 'films', 'marginCalc', 'allowanceGap', 'partyViews', 'stageChart'] as const;
+export const DESIGN_SECTION_TYPES = ['statusTable', 'dateCalc', 'conversation', 'featureIndex', 'decisionTree', 'scheduleSim', 'films', 'marginCalc', 'allowanceGap', 'partyViews', 'stageChart', 'downtimeCalc', 'embed'] as const;
 
 export function isDesignSection(type: string): boolean {
   return (DESIGN_SECTION_TYPES as readonly string[]).includes(type);
@@ -434,6 +475,9 @@ export function DesignSection({ section, sx }: { section: Section; sx: string })
     case 'allowanceGap': return <AllowanceGap key={JSON.stringify(d.lines ?? null)} d={d} sx={sx} />;
     case 'partyViews': return <PartyViews d={d} sx={sx} />;
     case 'stageChart': return <StageChart d={d} sx={sx} />;
+    // ADR 1243 D4 — keyed on the model, so an author's edit restarts the estimator.
+    case 'downtimeCalc': return <DowntimeCalc key={JSON.stringify([d.industries, d.sizes, d.hoursOptions, d.durations, d.guesses, d.mixEcom])} d={d} sx={sx} />;
+    case 'embed': return <Embed d={d} sx={sx} />;
     default: return null;
   }
 }
@@ -491,6 +535,7 @@ export function treeStep(tree: Raw, option: Raw): { next: string | null; outcome
 
 /** ADR 1080 D15 — click through a decision tree to its outcome. */
 function DecisionTree({ d, sx }: { d: Raw; sx: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const { t } = useTranslation('cms');
   const trees = rows(d.trees).filter((tr) => str(tr.title) && rows(tr.nodes).length > 0);
   const [treeIx, setTreeIx] = useState(0);
@@ -520,7 +565,7 @@ function DecisionTree({ d, sx }: { d: Raw; sx: string }): JSX.Element {
     setPath(kept); setOutcome(null); setCurrent(node);
   };
   return (
-    <section className={`cms-public-section fp-section fp-dtree${sx}`}>
+    <section {...anchor} className={`cms-public-section fp-section fp-dtree${sx}`}>
       <div className="fp-shell">
         <Head d={d} />
         <div className="fp-dtree__grid">

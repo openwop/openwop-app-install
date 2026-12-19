@@ -32,6 +32,7 @@
 import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
+import type { RecipientSkip } from './marketingGroupSend.js';
 
 const log = createLogger('host.emailSentLedger');
 
@@ -41,6 +42,8 @@ export interface EmailSentRecord {
   provider: string;
   messageId: string;
   createdAt: string;
+  /** A message to several people: who was left out, so a replay reports the same. */
+  skipped?: RecipientSkip[];
 }
 
 const ledger = new DurableCollection<EmailSentRecord>('email:sent', (r) => r.key);

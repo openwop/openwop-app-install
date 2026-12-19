@@ -45,15 +45,21 @@ import { HandoffNoteCard } from './HandoffNoteCard.js';
  * to the suppressions panel on `/email`, where an erased subject does not
  * appear: erasure is a consent-console fact (a tombstone the Consent page can
  * show, and that only its re-admit control can lift). One map, so a code's
- * destination is declared beside the code instead of assumed by the render.
+ * destination is declared beside the code instead of assumed by the render. `null` =
+ * the page it names cannot act on it (a server setting, a moment's wait, the workflow's own
+ * recipient list), so no link.
  */
-const EMAIL_NODE_ERROR_HINT_LINKS: ReadonlyMap<string, { to: string; labelKey: 'nodeErrorHintEmailLink' | 'nodeErrorHintConsentLink' }> = new Map([
+const EMAIL_NODE_ERROR_HINT_LINKS: ReadonlyMap<string, { to: string; labelKey: 'nodeErrorHintEmailLink' | 'nodeErrorHintEmailSettingsLink' | 'nodeErrorHintConsentLink' } | null> = new Map([
   ['email_recipient_suppressed', { to: '/email', labelKey: 'nodeErrorHintEmailLink' }],
   ['email_recipient_erased', { to: '/consent', labelKey: 'nodeErrorHintConsentLink' }],
   ['email_recipient_no_consent', { to: '/email', labelKey: 'nodeErrorHintEmailLink' }],
   ['email_send_in_flight', { to: '/email', labelKey: 'nodeErrorHintEmailLink' }],
   ['email_not_connected', { to: '/email', labelKey: 'nodeErrorHintEmailLink' }],
   ['email_egress_guard_missing', { to: '/email', labelKey: 'nodeErrorHintEmailLink' }],
+  ['email_postal_address_missing', { to: '/email', labelKey: 'nodeErrorHintEmailSettingsLink' }],
+  ['email_unsubscribe_base_missing', null],
+  ['email_unsubscribe_unavailable', null],
+  ['email_recipient_invalid', null],
 ]);
 
 function fmtTime(iso?: string): string {
@@ -578,10 +584,10 @@ function RunDetailView() {
                 catalog knows; everything else stays the code + message. */}
             {(() => {
               const hint = snapshot.error.code ? EMAIL_NODE_ERROR_HINT_LINKS.get(snapshot.error.code) : undefined;
-              return hint ? (
+              return hint !== undefined ? (
                 <p className="u-m-0 u-fs-12">
                   {t(`nodeErrorHint_${snapshot.error.code}`)}{' '}
-                  <Link to={hint.to}>{t(hint.labelKey)}</Link>
+                  {hint ? <Link to={hint.to}>{t(hint.labelKey)}</Link> : null}
                 </p>
               ) : null;
             })()}

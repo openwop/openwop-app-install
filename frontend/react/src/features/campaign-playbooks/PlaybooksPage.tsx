@@ -22,6 +22,7 @@ import { PageHeader } from '../../ui/PageHeader.js';
 import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { useHub } from '../../chrome/hubContext.js';
 import { listClients } from '../campaign-ops/campaignOpsClient.js';
+import { DraftSection } from './DraftSection.js';
 import {
   advanceRollout, applyRing, applyTarget, listInstallations, listPlaybooks, listRollouts, listVersions, planRollout,
   requestRollout, rollbackTarget, setRing, PlaybooksError,
@@ -117,6 +118,8 @@ function PlaybookDetail({ playbook, nameOf }: { playbook: PlaybookSummary; nameO
     <div className="u-grid u-gap-4">
       {notice ? <Notice variant={notice.kind === 'error' ? 'error' : 'success'} announce={notice.text}>{notice.text}</Notice> : null}
       <VersionsSection versions={versions} />
+      <DraftSection key={`${playbook.playbookId}:${versions[0]?.version ?? ''}`} playbookId={playbook.playbookId} latestVersion={versions[0]?.version}
+        onPublished={(v) => { setNotice({ kind: 'success', text: t('draftPublished', { version: v }) }); refresh(); }} />
       <ClientsSection installs={installs} nameOf={nameOf} onRing={(orgId, ring) => void act(() => setRing(orgId, playbook.playbookId, ring), t('ringSaved'))} />
       <PlanSection playbook={playbook} versions={versions} installs={installs} nameOf={nameOf} onRequested={(text) => { setNotice({ kind: 'success', text }); refresh(); }} />
       <RolloutsSection rollouts={rollouts} nameOf={nameOf} act={act} />

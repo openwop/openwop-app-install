@@ -20,9 +20,9 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { seedDemoPeople } from '../src/host/demoPeopleSeed.js';
-import { seedDemoCrm } from '../src/host/demoCrmSeed.js';
-import { seedAdvisoryBoards } from '../src/host/advisoryBoardSeed.js';
-import { seedDemoOpsPlanning } from '../src/host/demoOpsPlanningSeed.js';
+import { seedDemoCrm } from '../src/features/crm/demoCrmSeed.js';
+import { seedAdvisoryBoards } from '../src/features/advisory-board/advisoryBoardSeed.js';
+import { seedDemoOpsPlanning } from '../src/features/strategy/demoOpsPlanningSeed.js';
 import { listBoards } from '../src/features/advisory-board/service.js';
 
 let server: http.Server;

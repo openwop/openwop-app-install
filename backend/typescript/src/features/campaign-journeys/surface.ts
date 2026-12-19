@@ -74,7 +74,11 @@ const purposeArg = (v: string | undefined): 'marketing' | 'transactional' => {
  *  the ONE shared bucketing primitive (`variantAssignment.bucketOf`), keyed on the
  *  contact (ruling #7). Pure + replay-stable: the same (contactId, experimentId)
  *  always yields the same arm, so a forked/replayed journey routes identically.
- *  `arm='control'` when the contact falls in the first `holdoutPct`% of buckets. */
+ *  `arm='control'` when the contact falls in the first `holdoutPct`% of buckets.
+ *  Stays on the legacy hash: the id is free text with no record behind it, so there
+ *  is nowhere to say which contacts were already split, and a new hash would move
+ *  them mid-journey. A journey that needs its split independent of other tests
+ *  names an engine experiment (`engineSplit`), which carries its hash. */
 export function holdoutArm(contactId: string, experimentId: string, holdoutPct: number): { arm: 'control' | 'treatment'; bucket: number } {
   const pct = Math.max(0, Math.min(100, holdoutPct));
   const bucket = bucketOf(contactId, experimentId || 'default', 'journey-holdout'); // 0..9999

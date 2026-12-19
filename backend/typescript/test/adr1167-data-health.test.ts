@@ -16,6 +16,13 @@
  * code stops tracking `attention` (7); the deep pass stops carrying the
  * feature-store shape, or a storage that cannot measure it (or a measurement
  * that throws) takes the report down instead of degrading the section (8).
+ *
+ * ADR 1218 D4 / P5 (the `recovery observations` describes): red when any of
+ * the four reported outcomes reads `ok` (sabotage-witnessed: return `ok` for
+ * `reported-fresh`); a stale backup, a stale report, a failed or an overdue
+ * drill is not `attention`; a report changes the evaluation tier's check; the
+ * 25 hours stop coming from the tier; a non-superadmin tenant owner can post a
+ * report; or the route accepts an extra, missing or mistyped field.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -24,7 +31,7 @@ import { createApp } from '../src/index.js';
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import type { Storage } from '../src/storage/storage.js';
-import { buildDataHealthReport, tenantContextCheck, type DataHealthReport } from '../src/features/data-health/service.js';
+import { buildDataHealthReport, tenantContextCheck, secretKeysCheck, type DataHealthReport } from '../src/features/data-health/service.js';
 import { registerBackfill, runBackfillSlice, isBackfillPaused, __resetBackfillsForTests, type BackfillJob } from '../src/host/backfill/backfillRunner.js';
 import { formatReport, exitCodeFor, parseArgs } from '../../../scripts/doctor.mjs';
 import { seedAdr1180 } from './helpers/adr1180StoreShapeFixture.js';
@@ -32,6 +39,9 @@ import { TEARDOWN_SUMMARY_KEY, TEARDOWN_PROGRESS_PREFIX, TEARDOWN_MAX_ATTEMPTS }
 import { ORPHAN_SCAN_REPORT_KEY } from '../src/host/orphanScan.js';
 import { DELETE_ENGINE_SUMMARY_KEY, readDeleteEngineSummary, recordDeleteCompare, type DeleteCompareResult } from '../src/host/deleteEngine.js';
 import { probeTenantTxContext, resetTenantContextLatchForTests } from '../src/storage/tenantTxContext.js';
+import { backupsCheck, restoreDrillCheck } from '../src/features/data-health/service.js';
+import { parseRecoveryObservation, readRecoveryObservations, writeRecoveryObservation, type RecoveryObservations } from '../src/features/data-health/recoveryObservations.js';
+import { resolveRecoveryTier } from '../src/host/recoveryTier.js';
 
 const byId = (r: DataHealthReport, id: string) => r.checks.find((c) => c.id === id)!;
 
@@ -335,5 +345,223 @@ describe('ADR 1188/1189/1191 grade fixes — the new Data Health codes', () => {
     const old = byId(await buildDataHealthReport({ storage, env: {}, now: () => NOW }), 'delete-engine');
     expect(old.params).toMatchObject({ unverified: 0 });
     expect(old.detail).not.toContain('orphan scan');
+  });
+});
+
+describe('grade KEY-2 — stored secrets under a key this server no longer has', () => {
+  it('names the missing key ids and their row count as attention', () => {
+    const c = secretKeysCheck({ k2: 3, k1: 2, old: 4, 'legacy-v1': 1 }, ['k2', 'k1']);
+    expect(c).toMatchObject({ id: 'secret-keys', status: 'attention', code: 'missing-key', params: { rows: 4, keys: 1, ids: 'old' } });
+    expect(c.action).toBeDefined();
+  });
+  it('reports unreadable rows when no key is missing', () => {
+    expect(secretKeysCheck({ k1: 2, unreadable: 1 }, ['k1'])).toMatchObject({ status: 'attention', code: 'unreadable', params: { rows: 1 } });
+  });
+  it('is ok when every row is under a configured key; legacy-v1 rows are not called missing', () => {
+    expect(secretKeysCheck({ k1: 2, 'legacy-v1': 5 }, ['k1'])).toMatchObject({ status: 'ok', code: 'complete', params: { rows: 7 } });
+  });
+  it('KEY-2: a legacy v1 row no configured key opens is missing, under the id legacy-v1', () => {
+    expect(secretKeysCheck({ k1: 2, 'legacy-v1': 1, 'legacy-v1-unopened': 3 }, ['k1'])).toMatchObject({ status: 'attention', code: 'missing-key', params: { rows: 3, keys: 1, ids: 'legacy-v1' } });
+  });
+  it('KEY-W4-1: no stored secrets is an informational none, never an ok "All 0"', () => {
+    const c = secretKeysCheck({}, ['k1']);
+    expect(c).toMatchObject({ status: 'info', code: 'none', params: { rows: 0 } });
+    expect(c.detail).not.toContain('All 0');
+  });
+});
+
+describe('ADR 1218 D4 — the backups check reads an operator\'s report, and is never ok', () => {
+  const NOW = new Date('2026-12-09T12:00:00Z');
+  const ago = (hours: number) => new Date(NOW.getTime() - hours * 3600_000).toISOString();
+  const PG = { OPENWOP_STORAGE_DSN: 'postgres://u:p@h/db' }; // resolves to small-team
+  const smallTeam = resolveRecoveryTier(PG);
+  const backup = (atHoursAgo: number, reportedHoursAgo = 0): RecoveryObservations['backup'] =>
+    ({ kind: 'backup', newestBackupAt: ago(atHoursAgo), source: 'gcp', reportedAt: ago(reportedHoursAgo) });
+  const drill = (daysAgo: number, verdict: 'PASS' | 'FAIL' = 'PASS'): RecoveryObservations['drill'] =>
+    ({ kind: 'drill', at: ago(daysAgo * 24), tier: 'small-team', verdict, targetsMet: 'all', reportedAt: ago(daysAgo * 24) });
+
+  it('each outcome has its own code and status, and none of them is ok', () => {
+    // ADR 1242 D4 (P0b): `backups` judges only the backup report; drills are `restore-drill`.
+    const cases: Array<[RecoveryObservations, string, string]> = [
+      [{ backup: null, drill: null }, 'unobservable-targets', 'unknown'],
+      [{ backup: backup(3), drill: null }, 'reported-fresh', 'info'],
+      [{ backup: backup(3), drill: drill(10) }, 'reported-fresh', 'info'],
+      [{ backup: backup(26), drill: null }, 'backup-stale', 'attention'],
+      [{ backup: backup(25.5), drill: null }, 'backup-stale', 'attention'],
+      [{ backup: backup(24), drill: null }, 'reported-fresh', 'info'],
+      // The backup was fresh when reported, but no report has come since.
+      [{ backup: backup(27, 26), drill: null }, 'report-stale', 'attention'],
+      // A failed or overdue drill no longer changes the backups check (no masking).
+      [{ backup: backup(3), drill: drill(1, 'FAIL') }, 'reported-fresh', 'info'],
+      [{ backup: backup(30), drill: drill(200, 'FAIL') }, 'backup-stale', 'attention'],
+      // A recent passing drill alone says nothing about the newest backup's age.
+      [{ backup: null, drill: drill(10) }, 'unobservable-targets', 'unknown'],
+    ];
+    for (const [obs, code, status] of cases) {
+      const c = backupsCheck(smallTeam, obs, NOW);
+      expect({ code: c.code, status: c.status }, JSON.stringify(obs)).toEqual({ code, status });
+      expect(c.status).not.toBe('ok');
+      if (c.status === 'attention') expect(c.action, code).toBeTruthy();
+      expect(c.code).toMatch(/^[a-z][a-z-]*$/);
+    }
+    expect(backupsCheck(smallTeam, { backup: backup(26), drill: null }, NOW).params).toMatchObject({ ageHours: 26, maxAgeHours: 25 });
+    expect(backupsCheck(smallTeam, { backup: backup(27, 26), drill: null }, NOW).params).toMatchObject({ reportAgeHours: 26 });
+  });
+
+  it('ADR 1242 D4 — the restore-drill check has its own outcomes, none of them ok', () => {
+    const cases: Array<[RecoveryObservations, string, string]> = [
+      [{ backup: null, drill: null }, 'none-reported', 'info'],
+      [{ backup: backup(30), drill: null }, 'none-reported', 'info'],
+      [{ backup: null, drill: drill(10) }, 'fresh', 'info'],
+      [{ backup: backup(3), drill: drill(100) }, 'fresh', 'info'],
+      [{ backup: backup(3), drill: drill(101) }, 'drill-overdue', 'attention'],
+      [{ backup: backup(3), drill: drill(1, 'FAIL') }, 'drill-failed', 'attention'],
+      [{ backup: backup(30), drill: drill(200, 'FAIL') }, 'drill-failed', 'attention'],
+    ];
+    for (const [obs, code, status] of cases) {
+      const c = restoreDrillCheck(smallTeam, obs, NOW);
+      expect({ code: c.code, status: c.status }, JSON.stringify(obs)).toEqual({ code, status });
+      expect(c.status).not.toBe('ok');
+      if (c.status === 'attention') expect(c.action, code).toBeTruthy();
+    }
+    expect(restoreDrillCheck(smallTeam, { backup: null, drill: drill(101) }, NOW).params).toMatchObject({ days: 101, overdueDays: 100, tier: 'small-team', pitr: 'off' });
+  });
+
+  it('the 25 hours are the tier\'s newestBackupMaxAgeHours, not a number in the check', () => {
+    const wider = { ...smallTeam, targets: { ...smallTeam.targets!, newestBackupMaxAgeHours: 48 } };
+    expect(backupsCheck(wider, { backup: backup(30), drill: null }, NOW).code).toBe('reported-fresh');
+  });
+
+  it('the evaluation tier has no targets: a report never changes its unobservable check', async () => {
+    const storage = await openStorage('memory://');
+    await writeRecoveryObservation(storage, { kind: 'backup', newestBackupAt: ago(100), source: 'compose', reportedAt: NOW.toISOString() });
+    const r = await buildDataHealthReport({ storage, env: {}, now: () => NOW });
+    expect(byId(r, 'backups')).toMatchObject({ code: 'unobservable', status: 'unknown' });
+    // ...and there is no drill schedule to check against (ADR 1242 D4).
+    expect(r.checks.some((c) => c.id === 'restore-drill')).toBe(false);
+  });
+
+  it('a stored report reaches the report through __app_meta, and a corrupt one reads as absent', async () => {
+    const storage = await openStorage('memory://');
+    const parsed = parseRecoveryObservation({ kind: 'backup', newestBackupAt: ago(26), source: 'gcp' }, NOW);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    await writeRecoveryObservation(storage, parsed.value);
+    expect(byId(await buildDataHealthReport({ storage, env: PG, now: () => NOW }), 'backups')).toMatchObject({ code: 'backup-stale', status: 'attention' });
+    await storage.setAppMeta('recovery_observation_backup', '{"kind":"backup","newestBackupAt":"yesterday"}');
+    expect((await readRecoveryObservations(storage)).backup).toBeNull();
+    expect(byId(await buildDataHealthReport({ storage, env: PG, now: () => NOW }), 'backups').code).toBe('unobservable-targets');
+  });
+
+  it('the body is closed-world: exactly one of the two shapes', () => {
+    const good = [
+      { kind: 'backup', newestBackupAt: ago(1), source: 'compose' },
+      { kind: 'backup', newestBackupAt: '2026-12-09T05:00:00+01:00', source: 'gcp' },
+      { kind: 'drill', at: ago(1), tier: 'small-team', verdict: 'PASS', targetsMet: 'all' },
+      { kind: 'drill', at: ago(1), tier: 'evaluation', verdict: 'FAIL', targetsMet: null },
+    ];
+    for (const b of good) expect(parseRecoveryObservation(b, NOW).ok, JSON.stringify(b)).toBe(true);
+    const bad: unknown[] = [
+      null, [], 'backup', {},
+      { kind: 'backup', newestBackupAt: ago(1), source: 'compose', extra: 1 },
+      { kind: 'backup', newestBackupAt: ago(1) },
+      { kind: 'backup', newestBackupAt: ago(1), source: 'heroku' },
+      { kind: 'backup', newestBackupAt: '2026-12-09', source: 'gcp' },
+      { kind: 'backup', newestBackupAt: '2026-12-09T05:00:00', source: 'gcp' },
+      { kind: 'backup', newestBackupAt: '2026-13-45T05:00:00Z', source: 'gcp' },
+      { kind: 'backup', newestBackupAt: ago(-1), source: 'gcp' },
+      { kind: 'drill', at: ago(1), tier: 'small-team', verdict: 'PASS' },
+      { kind: 'drill', at: ago(1), tier: 'small-team', verdict: 'PASS', targetsMet: 'all', newestBackupAt: ago(1) },
+      { kind: 'drill', at: ago(1), tier: 'prod', verdict: 'PASS', targetsMet: 'all' },
+      { kind: 'drill', at: ago(1), tier: 'small-team', verdict: 'pass', targetsMet: 'all' },
+      { kind: 'drill', at: ago(1), tier: 'small-team', verdict: 'PASS', targetsMet: 'some' },
+      { kind: 'restore', at: ago(1) },
+    ];
+    for (const b of bad) expect(parseRecoveryObservation(b, NOW).ok, JSON.stringify(b)).toBe(false);
+  });
+});
+
+describe('ADR 1218 D4 — the recovery-observations route (superadmin, HTTP, cookie session)', () => {
+  let server: http.Server;
+  let BASE: string;
+  let storage: Storage;
+  const ROUTE = '/host/openwop-app/data-health/recovery-observations';
+  const OPERATOR = 'user:op-1218';
+  const CUSTOMER = 't-cust-1218';
+  const admin = { authorization: 'Bearer dev-token', 'content-type': 'application/json' };
+  const saved: Record<string, string | undefined> = {};
+  const ENV_KEYS = ['OPENWOP_STORAGE_DSN', 'OPENWOP_SESSION_SECRET', 'OPENWOP_TEST_AUTH_ENABLED', 'OPENWOP_AUTH_DISABLE_COOKIES', 'OPENWOP_FEATURE_TOGGLES_DEV_OPEN', 'OPENWOP_SUPERADMIN_TENANTS'];
+  let tenantOwner = '';
+  let operator = '';
+
+  async function login(email: string, tenantId: string): Promise<string> {
+    const res = await fetch(`${BASE}/host/openwop-app/test/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, tenantId }) });
+    const h = res.headers as { getSetCookie?: () => string[] };
+    for (const c of (typeof h.getSetCookie === 'function' ? h.getSetCookie() : [])) {
+      const m = /(__session=[^;]+)/.exec(c); if (m) return m[1]!;
+    }
+    throw new Error(`login for ${tenantId} set no session cookie (${res.status})`);
+  }
+  const post = (headers: Record<string, string>, body: unknown) => fetch(`${BASE}${ROUTE}`, { method: 'POST', headers, body: JSON.stringify(body) });
+  const recent = () => new Date(Date.now() - 2 * 3600_000).toISOString();
+
+  beforeAll(async () => {
+    for (const k of ENV_KEYS) saved[k] = process.env[k];
+    process.env.OPENWOP_STORAGE_DSN = 'memory://';
+    process.env.OPENWOP_SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
+    process.env.OPENWOP_TEST_AUTH_ENABLED = 'true';
+    delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
+    delete process.env.OPENWOP_FEATURE_TOGGLES_DEV_OPEN;
+    process.env.OPENWOP_SUPERADMIN_TENANTS = OPERATOR;
+    const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+    storage = app.locals.storage as Storage;
+    await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
+    tenantOwner = await login('owner@acme.test', CUSTOMER);
+    operator = await login('op@host.test', OPERATOR);
+  });
+  afterAll(async () => {
+    await new Promise<void>((res) => server.close(() => res()));
+    for (const k of ENV_KEYS) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+  });
+
+  it('refuses a non-superadmin tenant owner (403) and an anonymous caller, and stores nothing', async () => {
+    const body = { kind: 'backup', newestBackupAt: recent(), source: 'compose' };
+    const refused = await post({ cookie: tenantOwner, 'content-type': 'application/json' }, body);
+    expect(refused.status).toBe(403);
+    expect(((await refused.json()) as { message?: string }).message).toContain('requires a superadmin principal');
+    expect((await post({ 'content-type': 'application/json' }, body)).status).toBe(403);
+    expect(await readRecoveryObservations(storage)).toEqual({ backup: null, drill: null });
+  });
+
+  it('accepts Bearer dev-token and a superadmin session; stores, audits and shows the report', async () => {
+    const body = { kind: 'backup', newestBackupAt: recent(), source: 'gcp' };
+    const ok = await post(admin, body);
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ kind: 'backup', source: 'gcp', reportedAt: expect.any(String) });
+    const asOperator = await post({ cookie: operator, 'content-type': 'application/json' }, { kind: 'drill', at: recent(), tier: 'small-team', verdict: 'FAIL', targetsMet: 'partial' });
+    expect(asOperator.status).toBe(200);
+    const obs = await readRecoveryObservations(storage);
+    expect(obs.backup).toMatchObject({ source: 'gcp' });
+    expect(obs.drill).toMatchObject({ verdict: 'FAIL', targetsMet: 'partial' });
+    const audit = await storage.listAudit({ actionPrefix: 'data_health.' });
+    expect(audit.map((a) => a.action).sort()).toEqual(['data_health.backup_reported', 'data_health.drill_reported']);
+    expect(audit.every((a) => a.resource === 'recovery-observations')).toBe(true);
+  });
+
+  it('refuses an extra, missing or mistyped field (400), and keeps the last good report', async () => {
+    const before = await readRecoveryObservations(storage);
+    for (const body of [
+      { kind: 'backup', newestBackupAt: recent(), source: 'gcp', extra: 1 },
+      { kind: 'drill', at: recent(), tier: 'small-team', verdict: 'PASS', targetsMet: 'all', note: 'hi' },
+      { kind: 'backup', newestBackupAt: recent() },
+      { kind: 'backup', newestBackupAt: 'yesterday', source: 'gcp' },
+      { kind: 'other' },
+      [], null,
+    ]) {
+      const res = await post(admin, body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(((await res.json()) as { error?: string }).error).toBe('validation_error');
+    }
+    expect(await readRecoveryObservations(storage)).toEqual(before);
   });
 });

@@ -25,9 +25,14 @@ import { resolveEffectiveAccess, type Scope } from '../../host/accessControlServ
 import { requireString, requireTenantScope } from '../featureRoute.js';
 import { resolveWorkspaceIdentity, setWorkspaceIdentity } from './workspaceIdentity.js';
 import { putBrandFont, listBrandFonts, deleteBrandFont, BRAND_FONT_ROLES, type BrandFontRole } from './brandFonts.js';
-import { BRAND_CHANNELS, type Brand } from './types.js';
+import { BRAND_CHANNELS, type Brand, type BrandChannel } from './types.js';
+import { scoreComplianceDeterministic } from './scoring.js';
 import {
-  listBrands, getBrand, createBrand, updateBrand, deleteBrand, listBrandAudit, sanitizeGovernance, sanitizeCreativeLocks,} from './brandService.js';
+  listBrands, getBrand, createBrand, updateBrand, deleteBrand, listBrandAudit, sanitizeGovernance, sanitizeCreativeLocks, resolveEffectiveBrandRules,
+} from './brandService.js';
+
+/** Campaign Studio BRD-05 — the longest text the brand check reads in one request. */
+export const BRAND_CHECK_MAX_CHARS = 20_000;
 
 const tenantOf = (req: Request): string => req.tenantId ?? 'default';
 const actingUserOf = (req: Request): string | undefined => req.userId ?? req.principal?.principalId;
@@ -222,6 +227,35 @@ export function registerBrandRoutes(deps: RouteDeps): void {
       const updated = await updateBrand(tenantOf(req), brand.id, body as unknown as Parameters<typeof updateBrand>[2], actingUserOf(req) ?? 'editor');
       if (!updated) throw new OpenwopError('not_found', 'Brand not found.', 404, { brandId: brand.id });
       res.json({ brand: updated });
+    } catch (err) { next(err); }
+  });
+
+  // Campaign Studio BRD-05 — check a piece of text against this brand: the score, each
+  // rule it breaks, and where in the text. The same scorer, over the same effective
+  // rules (a parent brand's bans included), that a workflow's brand check uses. It
+  // stores nothing and changes nothing, so it is a read (the brand GET's gate); a
+  // POST only because the text does not belong in a URL.
+  app.post(`${BASE}/brands/:brandId/check`, async (req, res, next) => {
+    try {
+      const brand = await loadBrandScoped(req, 'workspace:read');
+      const body = (req.body ?? {}) as { content?: unknown; channel?: unknown };
+      if (typeof body.content !== 'string' || body.content.trim() === '') {
+        throw new OpenwopError('validation_error', 'Field `content` must be the text to check.', 400, { field: 'content' });
+      }
+      if (body.content.length > BRAND_CHECK_MAX_CHARS) {
+        throw new OpenwopError('validation_error', `Field \`content\` must be ${BRAND_CHECK_MAX_CHARS} characters or fewer.`, 400, { field: 'content', max: BRAND_CHECK_MAX_CHARS });
+      }
+      if (body.channel !== undefined && !(typeof body.channel === 'string' && (BRAND_CHANNELS as readonly string[]).includes(body.channel))) {
+        throw new OpenwopError('validation_error', `Field \`channel\` must be one of: ${BRAND_CHANNELS.join(', ')}.`, 400, { field: 'channel' });
+      }
+      const effective = await resolveEffectiveBrandRules(tenantOf(req), brand.id);
+      const extraBannedPhrases = (effective?.bannedPhrases ?? []).filter((p) => !brand.keyPhrases.bannedPhrases.includes(p));
+      const channel = body.channel as BrandChannel | undefined;
+      res.json({
+        report: scoreComplianceDeterministic(body.content, brand, { ...(channel ? { channel } : {}), ...(extraBannedPhrases.length > 0 ? { extraBannedPhrases } : {}) }),
+        // What the score did and did not look at, so the screen does not overstate it.
+        checked: { channel: channel ?? null, channelRule: channel ? brand.channelVoiceRules.some((r) => r.channel === channel) : false, inheritedBanned: extraBannedPhrases.length },
+      });
     } catch (err) { next(err); }
   });
 

@@ -195,10 +195,12 @@ describe('the real tree', () => {
     }
     expect(status).toBe(1);
     expect(out).toContain(INVARIANT);
-    // The headline instance from #3627: a public page hard-imported by App.tsx
-    // that a committed manifest excludes. Which manifest is measured, not
-    // remembered — assert the SHAPE ("is EXCLUDED by <name>"), not a name.
-    expect(out).toMatch(/frontend\/react\/src\/App\.tsx:\d+ imports features\/forms\/PublicFormPage\.js — 'forms' \(standalone\) is EXCLUDED by [a-z-]+/);
+    // The #3627 class: a feature module hard-imported outside the registry that a
+    // committed manifest excludes. Which file, feature and manifest is measured,
+    // not remembered — assert the SHAPE ("is EXCLUDED by <name>"). (The headline
+    // instance, App.tsx's `/f/:formId` page, moved onto `forms`' `publicRoutes` in
+    // core-shrink S8, so naming it here would test a fixed import.)
+    expect(out).toMatch(/frontend\/react\/src\/[\w/.-]+\.tsx?:\d+ imports features\/[\w/.-]+\.js — '[a-z-]+' \((?:standalone|bundle '[a-z-]+')\) is EXCLUDED by [a-z-]+/);
     expect(out).toMatch(/features\/site has NO registry id/);
   });
 });

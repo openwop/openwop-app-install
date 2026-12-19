@@ -1,3 +1,5 @@
+import { RUN_CHILD_TENANT_TABLES } from './runChildren.js';
+
 /**
  * ADR 1165 — which tenant an audit row belongs to.
  *
@@ -29,9 +31,9 @@ export function auditTenantOf(input: { tenantId?: string; payload?: unknown }): 
  *     (ADR 1180 D3), those lanes own it. */
 export const TENANT_BULK_EXEMPT_TABLES: ReadonlySet<string> = new Set(['audit_log', 'host_ext_kv']);
 
-/** The run's child tables that carry a denormalised `tenant_id` (ADR 1165),
- *  in the order the `run-children-tenant-column` conversion fills them. */
-export const RUN_CHILD_TENANT_TABLES = ['events', 'interrupts', 'invocation_log', 'invocation_claim'] as const;
+/** The run's child tables that carry a denormalised `tenant_id` (ADR 1165).
+ *  ADR 1222 D1: a typed subset of the one run-child list, defined there. */
+export { RUN_CHILD_TENANT_TABLES };
 
 const RUN_CHILD_TENANT_TABLE_SET: ReadonlySet<string> = new Set(RUN_CHILD_TENANT_TABLES);
 

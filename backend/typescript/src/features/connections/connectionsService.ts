@@ -100,6 +100,31 @@ export function refreshBackoffMs(attempts: number, random: () => number = Math.r
   return Math.round(base / 2 + random() * (base / 2));
 }
 
+/** ADR 1214 P3 — the shortest gap between two manual retries of one connection. */
+export const MANUAL_RETRY_FLOOR_MS = 15_000;
+function manualRetryAllowed(c: Pick<Connection, 'lastRefreshFailure'>, nowMs: number = Date.now()): boolean {
+  const at = c.lastRefreshFailure ? Date.parse(c.lastRefreshFailure.at) : NaN;
+  return !Number.isFinite(at) || nowMs - at >= MANUAL_RETRY_FLOOR_MS;
+}
+
+/** ADR 1214 D4 / P3 — how many transient attempts in a row before the person is told. */
+export const UNREACHABLE_AFTER_ATTEMPTS = 3;
+
+/** ADR 1214 D4 — "Can't reach <provider>": a derived read of `lastRefreshFailure`, never
+ *  a status. The stored access token has expired AND the last
+ *  `UNREACHABLE_AFTER_ATTEMPTS` refreshes failed transiently. One blip does not show it;
+ *  the next successful refresh clears it (the record is cleared). */
+export function unreachableOf(
+  c: Pick<Connection, 'kind' | 'status' | 'expiresAt' | 'lastRefreshFailure'>,
+  now: number = Date.now(),
+): { lastFailureAt: string; attempts: number; nextAttemptAt?: string } | undefined {
+  const f = c.lastRefreshFailure;
+  if (c.kind !== 'oauth2' || c.status !== 'active' || !f || f.attempts < UNREACHABLE_AFTER_ATTEMPTS) return undefined;
+  const end = typeof c.expiresAt === 'string' ? Date.parse(c.expiresAt) : NaN;
+  if (!Number.isFinite(end) || end > now) return undefined;
+  return { lastFailureAt: f.at, attempts: f.attempts, ...(f.nextAttemptAt ? { nextAttemptAt: f.nextAttemptAt } : {}) };
+}
+
 /** ADR 1214 D3 — may a refresh of this row call the provider now? False while a
  *  transient failure's backoff is running. */
 function refreshAllowedNow(c: Pick<Connection, 'lastRefreshFailure'>, nowMs: number = Date.now()): boolean {
@@ -820,6 +845,12 @@ export async function resolveProvidersForCapability(input: {
  *  required argument, so every call site states which it is. */
 export type CredentialEgress = { fixedEndpoint: string } | { url: string };
 
+/** ADR 1214 P2 — the chosen connection is `active` and its grant is fine, but its
+ *  access token has expired and the provider could not be reached to refresh it
+ *  (D2). Reconnecting does not fix this: the refresher keeps retrying (D3). Callers
+ *  report it as the provider being unavailable, never as "not connected". */
+export interface ProviderUnavailable { connectionId: string; provider: string; nextAttemptAt?: string }
+
 export interface ResolvedConnectionCredential {
   connection: Connection;
   secret: string;
@@ -837,9 +868,9 @@ interface ResolveCredentialInput {
   connectionId?: string;
 }
 
-export function resolveConnectionCredential(input: ResolveCredentialInput & { egress: { fixedEndpoint: string } }): Promise<ResolvedConnectionCredential | null>;
-export function resolveConnectionCredential(input: ResolveCredentialInput & { egress: { url: string } }): Promise<ResolvedConnectionCredential | { refused: InstancePinRefusal } | null>;
-export async function resolveConnectionCredential(input: ResolveCredentialInput & { egress: CredentialEgress }): Promise<ResolvedConnectionCredential | { refused: InstancePinRefusal } | null> {
+export function resolveConnectionCredential(input: ResolveCredentialInput & { egress: { fixedEndpoint: string } }): Promise<ResolvedConnectionCredential | { unavailable: ProviderUnavailable } | null>;
+export function resolveConnectionCredential(input: ResolveCredentialInput & { egress: { url: string } }): Promise<ResolvedConnectionCredential | { refused: InstancePinRefusal } | { unavailable: ProviderUnavailable } | null>;
+export async function resolveConnectionCredential(input: ResolveCredentialInput & { egress: CredentialEgress }): Promise<ResolvedConnectionCredential | { refused: InstancePinRefusal } | { unavailable: ProviderUnavailable } | null> {
   const select: ConnectionSelectInput = {
     tenantId: input.tenantId, provider: input.provider,
     ...(input.actingUserId !== undefined ? { actingUserId: input.actingUserId } : {}),
@@ -864,7 +895,15 @@ export async function resolveConnectionCredential(input: ResolveCredentialInput 
   if (!chosen) return null;
 
   const secret = await liveSecretFor(chosen, input.tenantId);
-  if (secret === null) return null;
+  if (secret === null) {
+    // ADR 1214 P2 — say WHY there is no secret when the grant is fine and only the
+    // provider is down: the row is still `active` and carries the failure record.
+    const after = await store.get(chosen.connectionId);
+    if (after && after.status === 'active' && after.lastRefreshFailure) {
+      return { unavailable: { connectionId: after.connectionId, provider: after.provider, ...(after.lastRefreshFailure.nextAttemptAt ? { nextAttemptAt: after.lastRefreshFailure.nextAttemptAt } : {}) } };
+    }
+    return null;
+  }
 
   return {
     connection: chosen,
@@ -916,6 +955,9 @@ export async function credentialStatusFor(input: {
     provider: input.provider,
     ...(input.actingUserId !== undefined ? { actingUserId: input.actingUserId } : {}),
   });
+  // ADR 1214 P2 — the resolver now names the outage itself, for whichever connection
+  // it chose (the Subject's own, an org's or a workspace's).
+  if (resolved && 'unavailable' in resolved) return { status: 'unavailable', connectionId: resolved.unavailable.connectionId };
   if (resolved) {
     const granted = new Set(resolved.connection.scopes);
     return input.scopes.every((s) => granted.has(s))
@@ -1020,7 +1062,7 @@ async function actingUserHasOrgUse(tenantId: string, orgId: string, actingUserId
  *     connection to `needs-reconsent` and returns null — never a silent stall.
  * Returns null when no secret is stored (e.g. KMS unconfigured) or refresh fails.
  */
-async function liveSecretFor(input: Connection, tenantId: string): Promise<string | null> {
+async function liveSecretFor(input: Connection, tenantId: string, opts: { manualRetry?: boolean } = {}): Promise<string | null> {
   let connection = input;
   const stored = await resolveSecret(secretRef(connection.connectionId), { tenantId });
   if (stored === null) return null;
@@ -1086,7 +1128,9 @@ async function liveSecretFor(input: Connection, tenantId: string): Promise<strin
 
   // ADR 1214 D3 — while a transient failure's backoff runs, nobody calls the
   // provider: not a run step, not the daemon. One retry layer, paced by the backoff.
-  if (!refreshAllowedNow(connection)) return stillValidToken(material);
+  // ADR 1214 P3 — a person's own "Retry now" makes one real attempt, but no more than
+  // once per `MANUAL_RETRY_FLOOR_MS`, so a click loop cannot hammer the provider.
+  if (!refreshAllowedNow(connection) && !(opts.manualRetry && manualRetryAllowed(connection))) return stillValidToken(material);
 
   // Single-flight: concurrent resolves of the same expired connection coalesce
   // onto one refresh (FEAT-3). The warm-refresh daemon pre-empts most expiries,
@@ -1381,13 +1425,17 @@ export async function __setConnectionStatusForTests(connectionId: string, status
  * credential is in hand, WITHOUT ever returning it. A full provider-side ping
  * (an actual API call) is Phase C; this honestly verifies credential validity.
  */
-export async function probeConnection(tenantId: string, connectionId: string): Promise<{ ok: boolean; status: ConnectionStatus } | null> {
+export async function probeConnection(tenantId: string, connectionId: string): Promise<{ ok: boolean; status: ConnectionStatus; providerUnavailable?: true } | null> {
   const c = await getConnection(tenantId, connectionId);
   if (!c) return null;
-  const live = await liveSecretFor(c, tenantId);
+  // ADR 1214 P3 — a person asked: make a real attempt even while the backoff runs.
+  const live = await liveSecretFor(c, tenantId, { manualRetry: true });
   // liveSecretFor may have flipped status to needs-reconsent on a failed refresh.
   const after = (await getConnection(tenantId, connectionId)) ?? c;
-  return { ok: live !== null, status: after.status };
+  // ADR 1214 P3 — no credential, but the row is still active with a failure record:
+  // the provider could not be reached. The page must not say "reconnect".
+  const providerUnavailable = live === null && after.status === 'active' && after.lastRefreshFailure !== undefined;
+  return { ok: live !== null, status: after.status, ...(providerUnavailable ? { providerUnavailable: true as const } : {}) };
 }
 
 export async function __resetConnectionsStore(): Promise<void> {

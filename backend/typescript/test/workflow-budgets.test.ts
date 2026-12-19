@@ -84,6 +84,7 @@ describe('workflow budgets (ADR 0482, sqlite memory app)', () => {
       rows.set('r1', { metadata: {} });
       let mergeCalls = 0;
       const fake = {
+        getRun: async () => null, // ADR 1226 D4: not a fork
         listEvents: async () => [
           { type: 'provider.usage', nodeId: 'ai-1', payload: { costEstimateUsd: 0.3, inputTokens: 100, outputTokens: 50 } },
           { type: 'provider.usage', nodeId: 'ai-2', payload: { costEstimateUsd: 0.1 } },
@@ -125,6 +126,7 @@ describe('workflow budgets (ADR 0482, sqlite memory app)', () => {
       const { stampRunCostOnTerminal } = await import('../src/observability/costEmitter.js');
       const rows = new Map<string, { metadata: Record<string, unknown> }>([['r-c1', { metadata: {} }]]);
       const fake = {
+        getRun: async () => null, // ADR 1226 D4: not a fork
         listEvents: async () => [
           { type: 'provider.usage', nodeId: 'a', payload: { costEstimateUsd: 0.3, inputTokens: 1, outputTokens: 1 } },
         ],

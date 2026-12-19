@@ -10,7 +10,8 @@
  * by showing where claims came from, not asserting them.
  */
 
-import { listCommitments, listMeetings, listPendingActions, type Commitment, type SourceRef } from './assistantService.js';
+import { listCommitments, listMeetings, type Commitment, type SourceRef } from './assistantService.js';
+import { listPendingActions } from '../../host/actionQueue/store.js';
 import { priorityScore, deadlineProximityOf, PRIORITY_PROFILES, type PriorityProfile } from './prioritization.js';
 
 type PriorityProfileKey = PriorityProfile['key'];

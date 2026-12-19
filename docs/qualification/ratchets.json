@@ -1,0 +1,1598 @@
+{
+  "schema": 1,
+  "about": "ADR 1216 D4 (QUA-2): every ratchet the Data A+ plan introduced or relies on, each with a sabotage patch that should turn the named case red. Seeded by scripts/lib/ratchet-scan.mjs (keyword, header-sabotage and ADR-prose scans over ADRs 1163-1203 and 1215-1227) plus a hand review of every other test file those ADRs own; run with scripts/break-it.mjs. `open` says why a row has no red ledger run for its current patch: pending-run, or the finding (green-under-sabotage / red-off-case / control-red) its latest run recorded.",
+  "ratchets": [
+    {
+      "id": "adr0384-shell-url",
+      "test": "backend/typescript/test/adr0384-shell-url.test.ts",
+      "case": "#5840 — a release that prunes the cached bundle is picked up before the TTL, cache-busted",
+      "adr": "1224",
+      "planTask": "CON-7",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/siteShell.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr0384-shell-url.patch",
+      "why": "A bundle HEAD that answers text/html no longer marks the shell expired (`if (gone && false)`), so the 60 s-TTL cache keeps serving SHELL v1 and the `toContain('SHELL v2')` assertion fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1163-migration-lock-postgres-live",
+      "test": "backend/typescript/test/adr1163-migration-lock-postgres-live.test.ts",
+      "case": "3. two real boots apply each step exactly once, and a failed step rolls its DDL back",
+      "adr": "1163",
+      "planTask": "DG-ARCH-3",
+      "lane": "pg-live",
+      "guards": [
+        "backend/typescript/src/storage/postgres/schema.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1163-migration-lock-postgres-live.patch",
+      "why": "applyMigrationsLocked drops the advisory lock (the sabotage the test header records), so both boots run step 1 and the second fails on 'already exists' / `ran` is not [1, 2].",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1164-backfill-framework",
+      "test": "backend/typescript/test/adr1164-backfill-framework.test.ts",
+      "case": "4. a live lease held by another instance is respected: no batch runs",
+      "adr": "1164",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/backfill/backfillRunner.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1164-backfill-framework.patch",
+      "why": "acquireLease ignores a live peer's lease (`&& false`), so the slice takes it over and runs batches; `outcome` is not 'skipped' and `calls` is not empty.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1164-backfill-framework--2",
+      "test": "backend/typescript/test/adr1164-backfill-framework.test.ts",
+      "case": "10. a fresh install records its own version; an existing one records what it came from",
+      "adr": "1164",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/appVersion.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1164-backfill-framework--2.patch",
+      "why": "installPredates stops treating a `pre:` stamp as older than everything, so the pre-stamp 0.9.0 install compares against 0.0.1 and `installPredates(old, '0.0.1')` returns false instead of true.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1164-backfill-framework--3",
+      "test": "backend/typescript/test/adr1164-backfill-framework.test.ts",
+      "case": "12. a release that requires a conversion needs a required stop above the release that starts it",
+      "adr": "1164",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "scripts/upgrade-plan.mjs"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1164-backfill-framework--3.patch",
+      "why": "validateReleases no longer requires a required stop between a requiresBackfills release and its starter, so the `noStop` manifest validates to [] instead of the 'no release between it and 1.1.0 is a required stop' error.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1167-data-health",
+      "test": "backend/typescript/test/adr1167-data-health.test.ts",
+      "case": "2. backups are NEVER reported ok: the app cannot see them",
+      "adr": "1167",
+      "planTask": "WL-3",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/data-health/service.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1167-data-health.patch",
+      "why": "The tier-targets branch of the backups check reports status 'ok'; the Postgres env resolves to small-team (targets present), so `byId(r, 'backups').status` is 'ok', not 'unknown'.",
+      "confidence": "high",
+      "seed": "scan",
+      "open": "pending-run"
+    },
+    {
+      "id": "adr1167-data-health--2",
+      "test": "backend/typescript/test/adr1167-data-health.test.ts",
+      "case": "1. denies a non-superadmin on both routes — 403",
+      "adr": "1167",
+      "planTask": "WL-3",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/data-health/routes.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1167-data-health--2.patch",
+      "why": "The GET report route drops requireSuperadmin, so an unprivileged GET returns 200 and `expect(g.status).toBe(403)` fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1169-cat9-cat10-erasure",
+      "test": "backend/typescript/test/adr1169-cat9-cat10-erasure.test.ts",
+      "case": "never matches a bare key; matches email and tagged forms on token boundaries",
+      "adr": "1170",
+      "planTask": "CAT-10",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/subjectErasureRedaction.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1169-cat9-cat10-erasure.patch",
+      "why": "containsOnBoundary stops refusing a match preceded by a token character, so erasing `bob@x.com` matches inside `jimbob@x.com` and the `toBe(false)` boundary assertion fails (over-erasure of another person's text).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1169-data-catalog",
+      "test": "backend/typescript/test/adr1169-data-catalog.test.ts",
+      "case": "4. malformed declarations are refused",
+      "adr": "1182",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/dataCatalog.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1169-data-catalog.patch",
+      "why": "declareCollection no longer refuses a declaration with PII fields and erasure 'not-subject-keyed', so the first `toThrow(/declares PII fields but says no row names a person/)` fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1170-exporters-batch11",
+      "test": "backend/typescript/test/adr1170-exporters-batch11.test.ts",
+      "case": "3. bi, site brand and promotions: what the person created or set, this tenant only",
+      "adr": "1170",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/promotions/promotionsService.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1170-exporters-batch11.patch",
+      "why": "exportPromotionSubject stops filtering by the subject's key forms, so Bob's promotion lands in Alice's export and the `promotionsCreated` toEqual / `not.toMatch(/Bob sale/)` assertions fail.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1170-subject-export",
+      "test": "backend/typescript/test/adr1170-subject-export.test.ts",
+      "case": "2. a throwing exporter is counted and named, and the others still run",
+      "adr": "1170",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/subjectExport.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1170-subject-export.patch",
+      "why": "exportSubject drops failed exporters from failedExporters (`!p.ok && false`), so the result reports failed: 0 / failedExporters: [] instead of 1 / ['broken'].",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1170-whatsapp-attestation-export",
+      "test": "backend/typescript/test/adr1170-whatsapp-attestation-export.test.ts",
+      "case": "returns the attestation to the member who signed it, and to no one else",
+      "adr": "1170",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/whatsapp/compliance.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1170-whatsapp-attestation-export.patch",
+      "why": "exportWhatsAppAttestationSubject stops checking that the subject signed the attestation, so `user:someone-else` gets the row and `toEqual({})` fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1173-lock-fencing",
+      "test": "backend/typescript/test/adr1173-lock-fencing.test.ts",
+      "case": "3. a holder whose lock was taken stops before its write, and leaves the new holder's lock alone",
+      "adr": "1173",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/tenantOpLock.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1173-lock-fencing.patch",
+      "why": "lease.assertHeld never throws (`false && !stillHeld`), so the stolen holder writes and the run resolves instead of rejecting with TenantOpLockLostError.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1173-lock-fencing--2",
+      "test": "backend/typescript/test/adr1173-lock-fencing.test.ts",
+      "case": "4. with a log sequence only {tenantId, seq, eventId} is published; without one the body still goes",
+      "adr": "1173",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/hostEventStream.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1173-lock-fencing--2.patch",
+      "why": "publishHostEventToStream skips the pointer-only branch for a logged event, so the full body rides NOTIFY and the published payload is not `{tenantId, seq, eventId}`.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1176-host-feature-import-ratchet",
+      "test": "backend/typescript/test/adr1176-host-feature-import-ratchet.test.ts",
+      "case": "1. no host module imports a feature unless it already did",
+      "adr": "1176",
+      "planTask": "MAN-10",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1176-host-feature-import-ratchet.patch",
+      "why": "host/appVersion.ts (not in the fixture) gains a type import from ../features/data-health/service.js, so `added` is ['host/appVersion.ts'] instead of [].",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1179-one-handle-per-namespace",
+      "test": "backend/typescript/test/adr1179-one-handle-per-namespace.test.ts",
+      "case": "1. no namespace gains a second handle",
+      "adr": "1179",
+      "planTask": "MAN-6",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/hostExtPersistence.ts",
+        "backend/typescript/src/host/siteBrand.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1179-one-handle-per-namespace.patch",
+      "why": "host/siteBrand.ts constructs a second DurableCollection over 'site:brand' (not in the fixture), so hostExtNamespacesWithSeveralHandles reports it and the new-namespace list is ['site:brand'].",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1180-durable-list-ratchet",
+      "test": "backend/typescript/test/adr1180-durable-list-ratchet.test.ts",
+      "case": "the resolved list() call sites match the pinned table exactly",
+      "adr": "1180",
+      "planTask": "DOC-5",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/accessControlService.ts",
+        "backend/typescript/src/host/hostExtPersistence.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1180-durable-list-ratchet.patch",
+      "why": "Adds one `await members.list();` to host/accessControlService.ts (the sabotage the header records), so its resolved count is 37 against the pinned 36.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1180-kv-backfill-postgres-live",
+      "test": "backend/typescript/test/adr1180-kv-backfill-postgres-live.test.ts",
+      "case": "a stamp on an unchanged row fills NULLs only, and re-running it is a no-op",
+      "adr": "1180",
+      "planTask": "DOC-3",
+      "lane": "pg-live",
+      "guards": [
+        "backend/typescript/src/storage/postgres/index.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1180-kv-backfill-postgres-live.patch",
+      "why": "The Postgres kvStampBatch overwrites ns instead of COALESCE-filling it, so the second stamp rewrites ns to 'other' and the raw row no longer equals `once`.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1180-kv-columns-postgres-live",
+      "test": "backend/typescript/test/adr1180-kv-columns-postgres-live.test.ts",
+      "case": "the columns and indexes exist with the declared types",
+      "adr": "1180",
+      "planTask": "DOC-2",
+      "lane": "pg-live",
+      "guards": [
+        "backend/typescript/src/storage/postgres/schema.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1180-kv-columns-postgres-live.patch",
+      "why": "Migration 54 builds host_ext_kv_expires_at without its `WHERE expires_at IS NOT NULL` predicate, so the indexdef regex fails; needs a fresh database (the pg-live lane's per-file scratch DB), since IF NOT EXISTS keeps an existing partial index.",
+      "confidence": "medium",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1180-kv-json-copy-postgres-live",
+      "test": "backend/typescript/test/adr1180-kv-json-copy-postgres-live.test.ts",
+      "case": "kvSet writes the copy beside v, v keeps its exact bytes, and a later non-JSON write clears the copy",
+      "adr": "1180",
+      "planTask": "DOC-10",
+      "lane": "pg-live",
+      "guards": [
+        "backend/typescript/src/storage/postgres/index.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1180-kv-json-copy-postgres-live.patch",
+      "why": "The Postgres kvSet passes `false` as the copy flag, so v_json stays NULL and `expect(r.v_json).toEqual({ a: 'x', b: [1, 2] })` fails.",
+      "confidence": "high",
+      "seed": "scan",
+      "open": "pending-run"
+    },
+    {
+      "id": "adr1180-kv-json-copy-read-guard",
+      "test": "backend/typescript/test/adr1180-kv-json-copy-read-guard.test.ts",
+      "case": "the hash- and definition-bearing prefixes always read v",
+      "adr": "1180",
+      "planTask": "DOC-10",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/kvJsonCopy.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1180-kv-json-copy-read-guard.patch",
+      "why": "KV_JSON_COPY_NEVER_READ_PREFIXES loses 'wfreg:', so the arrayContaining assertion fails and kvJsonCopyReadable('wfreg:wf-1') returns true.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1180-kv-version-cas-postgres-live",
+      "test": "backend/typescript/test/adr1180-kv-version-cas-postgres-live.test.ts",
+      "case": "storage: a text ABA between read and CAS is ACCEPTED text-only (the old behaviour) and REFUSED with the version",
+      "adr": "1180",
+      "planTask": "DOC-7",
+      "lane": "pg-live",
+      "guards": [
+        "backend/typescript/src/storage/postgres/index.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1180-kv-version-cas-postgres-live.patch",
+      "why": "The Postgres versioned CAS replaces `AND version = $9` with a no-op `$9::bigint IS NOT NULL`, so the stale-version swap after a text ABA succeeds and `refused` is {swapped: true}.",
+      "confidence": "high",
+      "seed": "scan",
+      "open": "pending-run"
+    },
+    {
+      "id": "adr1180-value-cap",
+      "test": "backend/typescript/test/adr1180-value-cap.test.ts",
+      "case": "refuses a 300 KB value in test mode, on every write path, and writes nothing",
+      "adr": "1180",
+      "planTask": "DOC-10",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/hostExtPersistence.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1180-value-cap.patch",
+      "why": "Comments out checkValueSize in DurableCollection.put, so put(300 KB) resolves and the rejects.toBeInstanceOf(HostExtValueTooLargeError) assertion fails (the header's recorded witness).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1181-orphan-scan-catalog",
+      "test": "backend/typescript/test/adr1181-orphan-scan-catalog.test.ts",
+      "case": "the resolvable share does not fall below the measured floor",
+      "adr": "1181",
+      "planTask": "REF-7",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/orphanScan.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1181-orphan-scan-catalog.patch",
+      "why": "planReference treats every field as polymorphic (siblings >= 1), so every declared reference becomes unresolvable and totals.resolvable (0) falls below RESOLVABLE_FLOOR (260); the accounting and ORS cases stay green.",
+      "confidence": "high",
+      "seed": "hand-review"
+    },
+    {
+      "id": "adr1182-collection-schemas",
+      "test": "backend/typescript/test/adr1182-collection-schemas.test.ts",
+      "case": "7. the reference consumers: their real writers match their declared schemas",
+      "adr": "1182",
+      "planTask": "DOC-7",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/workflowOwnership.ts",
+        "backend/typescript/src/host/workflowRevisions.ts",
+        "backend/typescript/src/host/hostExtPersistence.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1182-collection-schemas.patch",
+      "why": "recordOwnership's CAS writer adds an undeclared field (ownerTenant) to the workflow:ownership row, so the schema (additionalProperties:false) refuses the write under enforce and recordOwnership throws HostExtValueSchemaError.",
+      "confidence": "high",
+      "seed": "hand-review"
+    },
+    {
+      "id": "adr1185-iso10-cross-tenant-routes",
+      "test": "backend/typescript/test/adr1185-iso10-cross-tenant-routes.test.ts",
+      "case": "DELETE DELETE /runs/:runId (rebound id) → 404",
+      "caseDynamic": true,
+      "adr": "1185",
+      "planTask": "ISO-10",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/routes/runs.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-iso10-cross-tenant-routes.patch",
+      "why": "Drops the run.tenantId !== tenantId check in the DELETE /runs/:runId handler, so alpha's rebound-id delete returns 204 instead of 404 and bravo's run is deleted (the header's recorded witness).",
+      "confidence": "medium",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-iso10-cross-tenant-routes--2",
+      "test": "backend/typescript/test/adr1185-iso10-cross-tenant-routes.test.ts",
+      "case": "a new by-id route is either covered here or allowlisted",
+      "adr": "1185",
+      "planTask": "ISO-10",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/routes/runs.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-iso10-cross-tenant-routes--2.patch",
+      "why": "Registers a new by-id route GET /runs/:runId/zz-breakit-probe that is neither covered nor allowlisted, so the unaccounted list is non-empty.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-isolation-posture-postgres-live",
+      "test": "backend/typescript/test/adr1185-isolation-posture-postgres-live.test.ts",
+      "case": "reads the RLS flags (ENABLE and FORCE) per table, on a throwaway table",
+      "adr": "1185",
+      "planTask": "ISO-12",
+      "lane": "pg-live",
+      "guards": [
+        "backend/typescript/src/storage/isolationPosture.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-isolation-posture-postgres-live.patch",
+      "why": "Reports forceRowSecurity: false instead of reading relforcerowsecurity, so the FORCE read returns [run_budget, true, false] where [run_budget, true, true] is expected (the header's recorded witness).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-isolation-posture",
+      "test": "backend/typescript/test/adr1185-isolation-posture.test.ts",
+      "case": "a superuser is attention, and superuser wins over BYPASSRLS",
+      "adr": "1185",
+      "planTask": "ISO-12",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/data-health/service.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-isolation-posture.patch",
+      "why": "Makes the superuser branch of dbIsolationPostureCheck yield to BYPASSRLS, so a superuser+bypassrls reading reports code 'bypassrls' instead of 'superuser'.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-rls-cost-postgres-live",
+      "test": "backend/typescript/test/adr1185-rls-cost-postgres-live.test.ts",
+      "case": "holds every fact the model rests on",
+      "adr": "1185",
+      "planTask": "ISO-11",
+      "lane": "pg-live",
+      "guards": [
+        "scripts/lib/rls-cost-bench.mjs"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-rls-cost-postgres-live.patch",
+      "why": "Makes the bench's shadow_check function never RAISE LOG (IF false AND …), so shadowLogsUnscopedRows and shadowLogsCrossTenantRows read false in the facts toEqual (the header's recorded witness).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-rls-shadow-policies",
+      "test": "backend/typescript/test/adr1185-rls-shadow-policies.test.ts",
+      "case": "rehearse and enforce are refused when the tenant setting is switched off",
+      "adr": "1185",
+      "planTask": "ISO-6b",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/postgres/rlsShadowPolicies.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-rls-shadow-policies.patch",
+      "why": "readPgRlsMode stops checking OPENWOP_DB_TENANT_CONTEXT for rehearse and enforce, so refused({OPENWOP_PG_RLS: mode, OPENWOP_DB_TENANT_CONTEXT: 'off'}) returns null and toBeInstanceOf(PgRlsModeRefusedError) fails. Rewritten 2026-12-08: #6620 made enforce a valid mode, so the old sabotage (accept enforce) no longer applied.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-rls-shadow-policies--2",
+      "test": "backend/typescript/test/adr1185-rls-shadow-policies.test.ts",
+      "case": "a superuser login is not-observable (attention), and so is BYPASSRLS",
+      "adr": "1185",
+      "planTask": "ISO-6b",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/data-health/service.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-rls-shadow-policies--2.patch",
+      "why": "dbLayerOf loses its superuser/BYPASSRLS test, so rlsShadowCheck reports 'shadow' instead of 'not-observable' for a superuser posture (the header's recorded witness).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-rls-shadow-postgres-live",
+      "test": "backend/typescript/test/adr1185-rls-shadow-postgres-live.test.ts",
+      "case": "the cap holds at 10 warnings per transaction, and a new transaction warns again",
+      "adr": "1185",
+      "planTask": "ISO-6b",
+      "lane": "pg-live",
+      "guards": [
+        "backend/typescript/src/storage/postgres/rlsShadowPolicies.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-rls-shadow-postgres-live.patch",
+      "why": "Removes the per-transaction warning cap from SHADOW_REPORT_BODY (IF n >= 0), so a 300-row cross-tenant read raises 300 warnings and out.first toBe(10) fails (the header's 'no warning cap' witness).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-rls-shape-map",
+      "test": "backend/typescript/test/adr1185-rls-shape-map.test.ts",
+      "case": "every Postgres table is mapped, and every Postgres entry exists",
+      "adr": "1185",
+      "planTask": "ISO-6",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/postgres/rlsShapeMap.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-rls-shape-map.patch",
+      "why": "Deletes the relay_outbound entry from RLS_SHAPE_MAP, so rlsTablesFor('postgres') no longer equals the tables parsed from the migrations (the header's recorded witness).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-tenant-row-shadow",
+      "test": "backend/typescript/test/adr1185-tenant-row-shadow.test.ts",
+      "case": "postgres: a cross-tenant read is counted on runs, and the caller gets the same row",
+      "adr": "1185",
+      "planTask": "ISO-6a",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/postgres/index.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-tenant-row-shadow.patch",
+      "why": "Comments out the watchPgResult call in the Postgres adapter's counted query, so a cross-tenant getRun is never inspected and tableCount('runs') is 0, not 1 (the header's recorded witness).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-tenant-row-shadow--2",
+      "test": "backend/typescript/test/adr1185-tenant-row-shadow.test.ts",
+      "case": "a declared tenant outranks the ambient one, and a host job is not stamped, even one carrying a tenant",
+      "adr": "1185",
+      "planTask": "ISO-6a",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/tenantRowShadow.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-tenant-row-shadow--2.patch",
+      "why": "shadowJudges drops its hostJob test, so the tenant-teardown host job carrying a tenant is stamped and inspected; the snapshot reads inspected 2, not 1 (the header's recorded witness).",
+      "confidence": "medium",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1188-delete-engine-compare",
+      "test": "backend/typescript/test/adr1188-delete-engine-compare.test.ts",
+      "case": "(1) a bespoke delete that forgets one child: one miss, on the right reference",
+      "adr": "1188",
+      "planTask": "REF-2",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/deleteEngine.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1188-delete-engine-compare.patch",
+      "why": "compareDelete records a cascade/unlink reference with rows left as 'clean' instead of 'missed', so totals.missed is 0, not 1.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1188-delete-engine-compare--2",
+      "test": "backend/typescript/test/adr1188-delete-engine-compare.test.ts",
+      "case": "(11) each seam reports its catalog namespace after its handlers ran",
+      "adr": "1188",
+      "planTask": "REF-2",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/campaignLifecycle.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1188-delete-engine-compare--2.patch",
+      "why": "fireCampaignDeleted stops calling afterEntityDeleted, so the campaign-orchestration:campaign entry is missing from the recorded seam calls.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1189-execute-run-tenant",
+      "test": "backend/typescript/test/adr1189-execute-run-tenant.test.ts",
+      "case": "a run of tenant B launched inside a request of tenant A stamps B, and counts no mismatch",
+      "adr": "1189",
+      "planTask": "ISO-5",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/executor/executor.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1189-execute-run-tenant.patch",
+      "why": "executeRun enters runUnderWorkerContract without { tenantId: run.tenantId }, so the node's transaction opens as a host job instead of tenant B (the header's recorded witness).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1189-tenant-tx-context-postgres-live",
+      "test": "backend/typescript/test/adr1189-tenant-tx-context-postgres-live.test.ts",
+      "case": "the setting does not leak to the next transaction on the same pooled connection",
+      "adr": "1189",
+      "planTask": "ISO-5",
+      "lane": "pg-live",
+      "guards": [
+        "backend/typescript/src/storage/tenantTxContext.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1189-tenant-tx-context-postgres-live.patch",
+      "why": "The tenant set_config becomes session-level (is_local false), so app.tenant_id survives COMMIT and the next transaction on the same pooled connection reads the leaked tenant.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1189-tenant-tx-context",
+      "test": "backend/typescript/test/adr1189-tenant-tx-context.test.ts",
+      "case": "every set_config is transaction-local (is_local = true)",
+      "adr": "1189",
+      "planTask": "ISO-5",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/tenantTxContext.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1189-tenant-tx-context.patch",
+      "why": "The tenant set_config is emitted with is_local false, so one of the five set_config calls no longer ends with ', true)'.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1189-tenant-tx-context--2",
+      "test": "backend/typescript/test/adr1189-tenant-tx-context.test.ts",
+      "case": "every query('BEGIN…') in src/ goes through beginTenantTx / beginTenantTxFolded",
+      "adr": "1189",
+      "planTask": "ISO-5",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/postgres/index.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1189-tenant-tx-context--2.patch",
+      "why": "Replaces kvScanContaining's beginTenantTx with a bare client.query('BEGIN'), so the source scan finds a bare BEGIN outside the allowlist.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1189-worker-job-names",
+      "test": "backend/typescript/test/adr1189-worker-job-names.test.ts",
+      "case": "no runUnderWorkerContract call site relies on the stack-derived name",
+      "adr": "1189",
+      "planTask": "ISO-5",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/timerSweepDaemon.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1189-worker-job-names.patch",
+      "why": "Drops { job: 'timer-sweep' } from the timer sweep daemon's runUnderWorkerContract call, so the unnamed-call-site list is non-empty (the header's recorded witness).",
+      "confidence": "high",
+      "seed": "scan",
+      "open": "pending-run"
+    },
+    {
+      "id": "adr1190-secret-envelope-migration",
+      "test": "backend/typescript/test/adr1190-secret-envelope-migration.test.ts",
+      "case": "1. every legacy row becomes a v2 envelope under the current key and still decrypts to the same secret",
+      "adr": "1190",
+      "planTask": "SEC-2",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/byok/secretEnvelopeMigration.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1190-secret-envelope-migration.patch",
+      "why": "convertLegacyRow returns 'already' for every row, so no legacy row is re-wrapped and countLegacyFlatSecrets stays 5 (or the outcome is not 'done') after the run.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1191-org-delete-own-cascade",
+      "test": "backend/typescript/test/adr1191-org-delete-own-cascade.test.ts",
+      "case": "1. the source: every `<collection>.delete(` in deleteOrg is listed, and nothing else is",
+      "adr": "1191",
+      "planTask": "REF-5",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/accessControlService.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1191-org-delete-own-cascade.patch",
+      "why": "deleteOrg stops deleting custom roles, so the source scan no longer finds access-custom-roles while ORG_DELETE_OWN_CASCADE still lists it (the behaviour case should go red too).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1192-analytics-grade-fixes",
+      "test": "backend/typescript/test/adr1192-analytics-grade-fixes.test.ts",
+      "case": "outbox rows go before the prefix, so a mid-batch exporter finds the tenant gone",
+      "adr": "1192",
+      "planTask": "ANA-7",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/analytics/analyticsExporter.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1192-analytics-grade-fixes.patch",
+      "why": "purgeTenantAnalyticsFiles deletes the file prefix before the outbox rows, so order[0] is 'list', not 'outbox' (PQ-5).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1192-analytics-parquet",
+      "test": "backend/typescript/test/adr1192-analytics-parquet.test.ts",
+      "case": "5. a query reads only the caller's partitions, even if a listing returns a neighbour's key",
+      "adr": "1192",
+      "planTask": "ANA-4",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/analytics/analyticsQuery.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1192-analytics-parquet.patch",
+      "why": "tenantPartFiles takes the day from any key instead of partFileDayFor(key, tenantId), so a leaky listing's t-b and t-ab files reach the result and the engine.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1200-pg-live-lane",
+      "test": "backend/typescript/test/adr1200-pg-live-lane.test.ts",
+      "case": "a skipped test fails the file (the verdict reads skips, not the exit code)",
+      "adr": "1200",
+      "planTask": "SEC-6",
+      "lane": "gate",
+      "guards": [
+        "scripts/pg-live-lane.sh",
+        "scripts/ci.sh",
+        "package.json"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1200-pg-live-lane.patch",
+      "why": "Removes the `[ \"$pending\" -gt 0 ]` clause from the lane's verdict line (the header's recorded sabotage), so a skipped live file would pass; the verdict-regex toMatch fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1201-deploy-pack-tiers",
+      "test": "backend/typescript/test/adr1201-deploy-pack-tiers.test.ts",
+      "case": "1. every pack sets OPENWOP_RECOVERY_TIER on the app, to a known tier",
+      "adr": "1201",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "deploy/aws/main.tf",
+        "deploy/aws/variables.tf",
+        "deploy/azure/main.bicep",
+        "deploy/gcp/up.sh",
+        "deploy/fly/fly.toml",
+        "deploy/render/render.yaml",
+        "deploy/compose/docker-compose.yml",
+        "deploy/compose/docker-compose.backup.yml"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1201-deploy-pack-tiers.patch",
+      "why": "Deletes the AWS task env entry that passes OPENWOP_RECOVERY_TIER to the app (header 'Red when (1)'); the aws toMatch on `{ name = \"OPENWOP_RECOVERY_TIER\", value = var.recovery_tier }` fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1201-recovery-tier",
+      "test": "backend/typescript/test/adr1201-recovery-tier.test.ts",
+      "case": "6. deploy/recovery-tiers.json is exactly the TypeScript table",
+      "adr": "1201",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/recoveryTier.ts",
+        "deploy/recovery-tiers.json"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1201-recovery-tier.patch",
+      "why": "Changes production drillRestoreBudgetMinutes 30 -> 45 in RECOVERY_TIER_TARGETS only, so copy.targets from the committed deploy/recovery-tiers.json no longer equals the TypeScript table (case 7 may also redden if it prints the budget).",
+      "confidence": "high",
+      "seed": "hand-review"
+    },
+    {
+      "id": "adr1201-restore-drill-targets",
+      "test": "backend/typescript/test/adr1201-restore-drill-targets.test.ts",
+      "case": "1. a restore over the tier budget fails; one within it passes",
+      "adr": "1201",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "scripts/restore-drill.sh",
+        "deploy/recovery-tiers.json"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1201-restore-drill-targets.patch",
+      "why": "Doubles the drill's restore-time budget (BUDGET_S = BUDGET_MIN*60*2), so a production restore of 30 min + 1 s passes; `expect(over.status).toBe(1)` fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1202-anon-secret-purge-tick",
+      "test": "backend/typescript/test/adr1202-anon-secret-purge-tick.test.ts",
+      "case": "3. boot starts the loop for the lane alone (every other trigger off)",
+      "adr": "1202",
+      "planTask": "SEC-3",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/retentionSweepDaemon.ts",
+        "backend/typescript/src/byok/secretResolver.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1202-anon-secret-purge-tick.patch",
+      "why": "Drops `|| anonSecretsPersistEnabled()` from shouldStartRetentionSweep (the header's recorded sabotage), so the anon-persist lane alone no longer starts the loop; `expect(shouldStartRetentionSweep()).toBe(true)` fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1203-typed-table-parity",
+      "test": "backend/typescript/test/adr1203-typed-table-parity.test.ts",
+      "case": "finds the defined tables (a floor, so an empty registry cannot pass)",
+      "adr": "1203",
+      "planTask": "DOC-8",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/typedTables.ts",
+        "backend/typescript/src/storage/typedTable.ts",
+        "backend/typescript/src/storage/postgres/schema.ts",
+        "backend/typescript/src/storage/sqlite/schema.ts",
+        "backend/typescript/src/storage/postgres/rlsShapeMap.ts",
+        "backend/typescript/src/"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1203-typed-table-parity.patch",
+      "why": "Adds a new src module that calls defineTable with no migration, so the pinned DEFINING_MODULES set (toEqual([])) gains a file; the SQLite and pg-mem parity cases should also go red, since the table does not exist. Its guards name backend/typescript/src/ because the test scans every production module for defineTable calls.",
+      "confidence": "high",
+      "seed": "hand-review"
+    },
+    {
+      "id": "adr1203-typed-table-ratchets",
+      "test": "backend/typescript/test/adr1203-typed-table-ratchets.test.ts",
+      "case": "no other module under src/ calls a table* storage method",
+      "adr": "1203",
+      "planTask": "DOC-8",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/typedTables.ts",
+        "backend/typescript/src/host/storeShape.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1203-typed-table-ratchets.patch",
+      "why": "Adds an exported helper in host/storeShape.ts that calls `storage.tableCount(...)` directly, bypassing the TypedTable handle (D1); the offenders list is non-empty.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1203-typed-table-ratchets--2",
+      "test": "backend/typescript/test/adr1203-typed-table-ratchets.test.ts",
+      "case": "each walker also walks registeredTypedTables, or is allowlisted with a reason",
+      "adr": "1203",
+      "planTask": "DOC-8",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/hostExtPersistence.ts",
+        "backend/typescript/src/host/workflowOwnership.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1203-typed-table-ratchets--2.patch",
+      "why": "Makes host/workflowOwnership.ts import the collection-registry accessor `registeredHostExtNamespaces` without walking registeredTypedTables and without an allowlist row (D5); the missing list is non-empty.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "host-slot-table",
+      "test": "backend/typescript/test/host-slot-table.test.ts",
+      "case": "ARCHITECTURE.md carries the generated table unchanged",
+      "adr": "1200",
+      "planTask": "SEC-8",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/index.ts",
+        "backend/typescript/scripts/gen-host-slot-table.mjs"
+      ],
+      "sabotage": "docs/qualification/sabotage/host-slot-table.patch",
+      "why": "Changes the environmentResolver factory value to throwOnUse('host.environments'), so the generated row's factory cell no longer matches the committed ARCHITECTURE.md block.",
+      "confidence": "high",
+      "seed": "hand-review"
+    },
+    {
+      "id": "kb-0904-fair-fusion",
+      "test": "backend/typescript/test/kb-0904-fair-fusion.test.ts",
+      "case": "reproduces baseline.json exactly on the deterministic local-hash embedder",
+      "adr": "1225",
+      "planTask": "VEC-8",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/kb/kbService.ts",
+        "backend/typescript/scripts/kb-eval/harness.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/kb-0904-fair-fusion.patch",
+      "why": "Sets DEFAULT_RRF_K to 1 (the sabotage ADR 1225 P2 names), changing hybrid and cross-collection fusion order; the eval report no longer equals baseline.json.",
+      "confidence": "medium",
+      "seed": "scan"
+    },
+    {
+      "id": "pgvector-embedder-identity-live",
+      "test": "backend/typescript/test/pgvector-embedder-identity-live.test.ts",
+      "case": "two embedders at the same width: a query from A never returns B's rows",
+      "adr": "1184",
+      "planTask": "VEC-2",
+      "lane": "pg-live",
+      "dsnEnv": "OPENWOP_PGVECTOR_EMBEDDER_TEST_DSN",
+      "guards": [
+        "backend/typescript/src/host/vector/pgVectorVector.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/pgvector-embedder-identity-live.patch",
+      "why": "Loosens the exact branch of nearestSql by dropping `embedder_id = $5::text` (ADR 1184's recorded 'predicate loosened'), so A's query also returns b1; the ['a1','a2'] toEqual fails.",
+      "confidence": "high",
+      "seed": "scan",
+      "open": "control-red control-red at d4464acef on local PostgreSQL 15.20 + pgvector 0.8.7, unpatched: \"an INVALID index left by a cancelled concurrent build is dropped and rebuilt; a second builder backs off\" fails (got built, expected busy). Finding: the same second-builder back-off as pgvector-hnsw-live."
+    },
+    {
+      "id": "pgvector-hnsw-live",
+      "test": "backend/typescript/test/pgvector-hnsw-live.test.ts",
+      "case": "the planner uses the partial index for the real query shape on a large namespace, and never runs it for a small one",
+      "adr": "1184",
+      "planTask": "VEC-4",
+      "lane": "pg-live",
+      "dsnEnv": "OPENWOP_PGVECTOR_EMBEDDER_TEST_DSN",
+      "guards": [
+        "backend/typescript/src/host/vector/pgVectorVector.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/pgvector-hnsw-live.patch",
+      "why": "Drops the `st.mine >= $6::int` one-time filter from the ANN branch, so the HNSW branch runs for small namespaces (and exact-only queries) too; the small-namespace `/never executed/` assertion fails.",
+      "confidence": "high",
+      "seed": "scan",
+      "open": "control-red control-red at d4464acef on local PostgreSQL 15.20 + pgvector 0.8.7, unpatched: \"ANN results match the exact top-10 with recall >= 0.95\" (measured 0.934) and \"a second builder that does not hold the advisory lock backs off\" (got built, expected busy) fail. The named case went red under the patch, but with a red control that is not a witness. Finding: the live file does not pass here as written."
+    },
+    {
+      "id": "pgvector-vector",
+      "test": "backend/typescript/test/pgvector-vector.test.ts",
+      "case": "nearest uses the cosine distance operator, similarity score, ordered",
+      "adr": "1184",
+      "planTask": "VEC-2",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/vector/pgVectorVector.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/pgvector-vector.patch",
+      "why": "Drops the tenant predicate from the legacy-rows branch of nearestSql (a cross-tenant read; the header's 'tenant predicate dropped from nearest'); the exact SQL literal pin fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "ri12-approval-authority-and-retention",
+      "test": "backend/typescript/test/ri12-approval-authority-and-retention.test.ts",
+      "case": "3. the scope gate folds no approval whose approver lost authority",
+      "adr": "1182",
+      "planTask": "RI-12",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/conversationTools/approvalLedger.ts",
+        "backend/typescript/src/host/conversationToolScope.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/ri12-approval-authority-and-retention.patch",
+      "why": "approvalAuthorityHolds always returns true, so a former owner's approval is still folded and requireApproval no longer contains the probe tool (header: reds 1 and 3). Header says ADR 1169, the catalog ADR's pre-renumber number (now 1182); RI-12 is the Data A+ tracker item.",
+      "confidence": "high",
+      "seed": "scan",
+      "open": "pending-run"
+    },
+    {
+      "id": "ri12-approval-authority-and-retention--2",
+      "test": "backend/typescript/test/ri12-approval-authority-and-retention.test.ts",
+      "case": "4. an undecided in-app ask past 30 days and an expired channel row go; decisions and fresh asks stay",
+      "adr": "1182",
+      "planTask": "RI-12",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/conversationTools/approvalLedger.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/ri12-approval-authority-and-retention--2.patch",
+      "why": "sweepStaleToolApprovals is no longer registered with the retention daemon, so the 31-day-old undecided ask survives runDefaultWindowSweeps and the 'an undecided ask past 30 days' toEqual([]) fails.",
+      "confidence": "high",
+      "seed": "scan",
+      "open": "pending-run"
+    },
+    {
+      "id": "ri12-commission-orphan-claims",
+      "test": "backend/typescript/test/ri12-commission-orphan-claims.test.ts",
+      "case": "1. an approved statement can be paid over an orphan claim on its deal",
+      "adr": "1182",
+      "planTask": "RI-12",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/sales-commissions/entities/statement.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/ri12-commission-orphan-claims.patch",
+      "why": "releaseOrphanPlanClaims never releases a claim, so the orphan claim stays heldElsewhere and markStatementPaid throws deal_already_committed instead of returning paid (header: reds 1 and 2).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "ri12-commission-orphan-claims--2",
+      "test": "backend/typescript/test/ri12-commission-orphan-claims.test.ts",
+      "case": "4. a claim whose statement row exists but fails validation is kept",
+      "adr": "1182",
+      "planTask": "RI-12",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/sales-commissions/entities/statement.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/ri12-commission-orphan-claims--2.patch",
+      "why": "drops the raw rowExists point read, so a claim whose statement row exists but is not listed is released and the draft approval no longer rejects with deal_already_committed.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "ri12-knowledge-sync-orphan-cursors",
+      "test": "backend/typescript/test/ri12-knowledge-sync-orphan-cursors.test.ts",
+      "case": "1. a cursor a late pass wrote after its source was deleted is removed",
+      "adr": "1182",
+      "planTask": "RI-12",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/knowledge-sync/knowledgeSyncService.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/ri12-knowledge-sync-orphan-cursors.patch",
+      "why": "sweepOrphanSyncCursors is no longer registered as a default-window sweep, so the late cursor survives runDefaultWindowSweeps (the header's named sabotage).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "ri12-voice-bound-conversation-recheck",
+      "test": "backend/typescript/test/ri12-voice-bound-conversation-recheck.test.ts",
+      "case": "2. an opener removed from the conversation: the session no longer resolves",
+      "adr": "1182",
+      "planTask": "RI-12",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/voice/realtime/boundConversation.ts",
+        "backend/typescript/src/features/voice/realtime/sessionRegistry.ts",
+        "backend/typescript/src/features/voice/realtime/openaiSideband.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/ri12-voice-bound-conversation-recheck.patch",
+      "why": "boundConversationState answers 'holds' without the visibility check, so a removed opener's session still resolves and toBeNull fails (also reds case 4; case 3 is held by the earlier existence check).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "ri12-voice-bound-conversation-recheck--2",
+      "test": "backend/typescript/test/ri12-voice-bound-conversation-recheck.test.ts",
+      "case": "6. a store error on the …/tool-call resolve is a retryable 503, not a lost session",
+      "adr": "1182",
+      "planTask": "RI-12",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/features/voice/realtime/boundConversation.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/ri12-voice-bound-conversation-recheck--2.patch",
+      "why": "a store error maps to 'lost' instead of 'unavailable', so the resolve returns null/revokes rather than rejecting with the 503 authority_unavailable (header: reds 5 and 6).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "sql-table-erasure-classification",
+      "test": "backend/typescript/test/sql-table-erasure-classification.test.ts",
+      "case": "a TORN_DOWN or ERASED table has a tenant_id column, so tenant teardown reaches it",
+      "adr": "1186",
+      "planTask": "ANA-2",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/sqlite/schema.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/sql-table-erasure-classification.patch",
+      "why": "renames analytics_event_outbox.tenant_id (the ADR 1186 TORN_DOWN entry) in the sqlite migration, so the migrated table has no tenant_id column and the missing list is non-empty.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "storage-adapter-parity",
+      "test": "backend/typescript/test/storage-adapter-parity.test.ts",
+      "case": "every Storage method is exercised by the suite or allowlisted with a reason",
+      "adr": "1200",
+      "planTask": "SEC-7",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/ports.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/storage-adapter-parity.patch",
+      "why": "adds a port method no contract case calls and no allowlist entry names, so the coverage ratchet's 'neither' list is non-empty (a type error only; esbuild strips it).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "storage-ports",
+      "test": "backend/typescript/test/storage-ports.test.ts",
+      "case": "maps every Storage member to exactly one port",
+      "adr": "1200",
+      "planTask": "SEC-5",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/ports.ts",
+        "backend/typescript/src/storage/storage.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/storage-ports.patch",
+      "why": "Drops 'kvCount' from the kv port in STORAGE_PORT_METHODS, so the unmapped list becomes ['kvCount'] instead of [] (the compile-time STORAGE_PORTS_COMPLETE guard is stripped by esbuild and cannot catch it in the test run).",
+      "confidence": "high",
+      "seed": "hand-review"
+    },
+    {
+      "id": "teardown-child-drift-guard",
+      "test": "backend/typescript/test/teardown-child-drift-guard.test.ts",
+      "case": "every run_id/session_id-keyed table (no tenant_id) is cascaded or explicitly allow-listed",
+      "adr": "1165",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/runChildren.ts",
+        "backend/typescript/src/storage/auditTenant.ts",
+        "backend/typescript/src/storage/sqlite/index.ts",
+        "backend/typescript/src/storage/postgres/index.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/teardown-child-drift-guard.patch",
+      "why": "moves agent_run_activity into the ADR 1165 run-child set, which takes it out of tenant introspection (isTenantBulkTable false) with no run_id cascade wired, so it lands in the uncovered list.",
+      "confidence": "high",
+      "seed": "scan",
+      "open": "pending-run"
+    },
+    {
+      "id": "upgrade-plan",
+      "test": "backend/typescript/test/upgrade-plan.test.ts",
+      "case": "follows the manifest: a migration-runner change joins, and a bad value is refused",
+      "adr": "1201",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "scripts/upgrade-plan.mjs"
+      ],
+      "sabotage": "docs/qualification/sabotage/upgrade-plan.patch",
+      "why": "fixtureSet ignores migrationRunnerChange, so 0.5.0 is not in the ADR 1201 D8 fixture set and its reasons read undefined instead of the migration-runner reason.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "vector-embedder-identity",
+      "test": "backend/typescript/test/vector-embedder-identity.test.ts",
+      "case": "selectComparable: same embedder only; legacy only inside the migration window",
+      "adr": "1184",
+      "planTask": "VEC-2",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/vector/embedderIdentity.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/vector-embedder-identity.patch",
+      "why": "selectComparable drops the same-embedder filter, so a query from A also gets B's row and eligible is [a, b] instead of [a] (backend cases that share it should also redden).",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "vector-embedder-identity--2",
+      "test": "backend/typescript/test/vector-embedder-identity.test.ts",
+      "case": "nearest compares only the querying embedder, legacy only in the window, tenant-scoped in both scans",
+      "adr": "1184",
+      "planTask": "VEC-4",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/vector/pgVectorVector.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/vector-embedder-identity--2.patch",
+      "why": "the pgvector ANN branch loses its embedder_id = $5 predicate, so it ranks other embedders' rows and the pinned-predicate match count is 1, not 2.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "signoutsweep",
+      "test": "frontend/react/src/platform/__tests__/signOutSweep.test.ts",
+      "case": "1. removes server-backed caches and drafts, bare and subject-scoped",
+      "adr": "1171",
+      "planTask": null,
+      "lane": "frontend",
+      "guards": [
+        "frontend/react/src/platform/storage.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/signoutsweep.patch",
+      "why": "isSweptOnSignOut matches a static key only exactly, so its subject-scoped copies (chat.session:uid-1, sessions index) are no longer swept and the removed count is below 6.",
+      "confidence": "medium",
+      "seed": "scan"
+    },
+    {
+      "id": "signoutsweep--2",
+      "test": "frontend/react/src/platform/__tests__/signOutSweep.test.ts",
+      "case": "5. modules touching storage directly only go down, and every prefix owner exists",
+      "adr": "1171",
+      "planTask": null,
+      "lane": "frontend",
+      "guards": [
+        "frontend/react/src/platform/storage.ts",
+        "frontend/react/src/auth/adoptAnonContent.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/signoutsweep--2.patch",
+      "why": "adds a direct localStorage.removeItem to a module that went through the registry, taking the direct-storage count from 53 (measured, equal to the ceiling) to 54.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "datahealthpage",
+      "test": "frontend/react/src/settings/__tests__/dataHealthPage.test.tsx",
+      "case": "shows \"can't check from here\" for backups, never the fine chip",
+      "adr": "1167",
+      "planTask": null,
+      "lane": "frontend",
+      "guards": [
+        "frontend/react/src/settings/DataHealthPage.tsx"
+      ],
+      "sabotage": "docs/qualification/sabotage/datahealthpage.patch",
+      "why": "an unknown check gets the success chip (the header's named sabotage), so the backups chip lacks chip--muted and carries chip--success.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "datahealthpage--2",
+      "test": "frontend/react/src/settings/__tests__/dataHealthPage.test.tsx",
+      "case": "shows the assumed tier, its targets as durations and its limits, with no success chip",
+      "adr": "1201",
+      "planTask": null,
+      "lane": "frontend",
+      "guards": [
+        "frontend/react/src/settings/DataHealthPage.tsx"
+      ],
+      "sabotage": "docs/qualification/sabotage/datahealthpage--2.patch",
+      "why": "the recovery section always prints the Declared chip text, so an assumed tier no longer shows 'Assumed, not declared'.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "datahealthpage--3",
+      "test": "frontend/react/src/settings/__tests__/dataHealthPage.test.tsx",
+      "case": "before a full count, says it is not measured instead of showing zeros",
+      "adr": "1180",
+      "planTask": null,
+      "lane": "frontend",
+      "guards": [
+        "frontend/react/src/settings/DataHealthPage.tsx"
+      ],
+      "sabotage": "docs/qualification/sabotage/datahealthpage--3.patch",
+      "why": "the feature-store section shows a zero before a full count instead of the not-measured sentence, so getByText('Not measured yet…') throws.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1188-ref2b-edge-coverage",
+      "test": "backend/typescript/test/adr1188-ref2b-edge-coverage.test.ts",
+      "case": "ratchet: every inbound reference of a seam collection that is not `keep` has a fixture",
+      "adr": "1188",
+      "planTask": "REF-2",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/deleteEngine.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1188-ref2b-edge-coverage.patch",
+      "why": "A collection joins REF2B_SEAM_COLLECTIONS ('crm:task') with no fixture in SEAMS, so the ratchet's key-set equality fails: a new seam cannot ship unexercised.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1219-media-fold",
+      "test": "backend/typescript/test/adr1219-media-fold.test.ts",
+      "case": "3. teardown of the destination tenant removes the object it adopted, and its own",
+      "adr": "1219",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/inMemorySurfaces.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1219-media-fold.patch",
+      "why": "storedBlobKey reads the key from the row's tenantId again (the ADR 1219 P1 sabotage), so after a fold the destination tenant's teardown deletes media/<new>/<token>, not the adopted object under the old tenant's prefix, and the bucket is not empty.",
+      "confidence": "medium",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1226-p1-fork-run-cost",
+      "test": "backend/typescript/test/adr1226-p1-fork-run-cost.test.ts",
+      "case": "(b) a branch fork that spends nothing: own 0, inherited X, the budget does not move",
+      "adr": "1226",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/observability/costEmitter.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1226-p1-fork-run-cost.patch",
+      "why": "The copied-event test (sequence < parentSeq) answers false, so a branch fork's copied provider.usage counts as its own spend: costUsd is X, not 0, and the budget moves.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-rls-enforce",
+      "test": "backend/typescript/test/adr1185-rls-enforce.test.ts",
+      "case": "a window shorter than the minimum is census-short",
+      "adr": "1185",
+      "planTask": "ISO-8",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/rlsEnforce.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-rls-enforce.patch",
+      "why": "Drops the census-short blocker from the readiness check, so a clean window shorter than the minimum reports no blocker and the census-short expectation fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-tenant-bypass-ratchet",
+      "test": "backend/typescript/test/adr1185-tenant-bypass-ratchet.test.ts",
+      "case": "only the storage layer sets it, only transaction-local, except the migration client and the operator scripts",
+      "adr": "1185",
+      "planTask": "ISO-8",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/tenantTxContext.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-tenant-bypass-ratchet.patch",
+      "why": "The host-job marker becomes session-scoped (set_config(..., false)), so it would outlive the transaction on a pooled connection; markerViolations names tenantTxContext.ts and the [] expectation fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-storage-scope-map",
+      "test": "backend/typescript/test/adr1185-storage-scope-map.test.ts",
+      "case": "pins every host reason a storage method declares",
+      "adr": "1185",
+      "planTask": "ISO-8",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/storage/storageScopeMap.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-storage-scope-map.patch",
+      "why": "Renames hasRunForWorkflow's host reason to an unreviewed one (workflow-in-use-any), so storageHostReasons() no longer equals the pinned list.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-enforce-postgres-live",
+      "test": "backend/typescript/test/adr1185-enforce-postgres-live.test.ts",
+      "case": "1. enforce without a passing gate changes no table to enforcing, and says why",
+      "adr": "1185",
+      "planTask": "ISO-8",
+      "lane": "pg-live",
+      "guards": [
+        "backend/typescript/src/storage/postgres/rlsShadowPolicies.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-enforce-postgres-live.patch",
+      "why": "The reconcile enforces a table whatever its gate's blockers say (length >= 0), so enforce without a passing gate FORCEs the tables and case 1 fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1185-enforce-replay-postgres-live",
+      "test": "backend/typescript/test/adr1185-enforce-replay-postgres-live.test.ts",
+      "case": "completeness: the methods the replay reached are exactly the ones pinned as route-replayed",
+      "adr": "1185",
+      "planTask": "ISO-10",
+      "lane": "pg-live",
+      "guards": [
+        "backend/typescript/src/storage/rlsEnforce.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1185-enforce-replay-postgres-live.patch",
+      "why": "The census stops recording getRun as observed, so the methods the replay reached no longer equal RLS_ROUTE_REPLAYED (getRun is missing) and completeness fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1215-migration-ladder",
+      "test": "backend/typescript/test/adr1215-migration-ladder.test.ts",
+      "case": "a SQLite step added alone fails the gate, naming the offset",
+      "adr": "1215",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "scripts/check-migration-integrity.mjs"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1215-migration-ladder.patch",
+      "why": "The gate stops pushing the ladder problem (the header's 'ladder rule removed' witness), so a SQLite step added alone exits 0.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1215-release-manifest",
+      "test": "backend/typescript/test/adr1215-release-manifest.test.ts",
+      "case": "SECRET_ENVELOPE_FINISH_ON (the literal LegacySecretsNotRetiredError names) equals finishOnFor (MAN-W4-3)",
+      "adr": "1215",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/byok/secretEnvelopeMigration.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1215-release-manifest.patch",
+      "why": "Sets SECRET_ENVELOPE_FINISH_ON = '0.14.0' (the header's recorded witness), so the literal no longer equals finishOnFor and the pin fails.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1235-provider-usage-emit-ratchet",
+      "test": "backend/typescript/test/adr1235-provider-usage-emit-ratchet.test.ts",
+      "case": "a node cannot emit provider.usage, in either form (the registry-pack path, ADR 1235 D1)",
+      "adr": "1226",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/executor/normaliseEmitArgs.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1235-provider-usage-emit-ratchet.patch",
+      "why": "Empties HOST_RESERVED_EMIT_TYPES (the header's recorded witness), so a node's ctx.emit('provider.usage') is no longer refused. Guards ADR 1226's residual, closed by ADR 1235 D1.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1235-v1-fork-spend",
+      "test": "backend/typescript/test/adr1235-v1-fork-spend.test.ts",
+      "case": "2. fleet stats leave a v1 fork out of every cost figure and count it",
+      "adr": "1226",
+      "planTask": null,
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/observability/costEmitter.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1235-v1-fork-spend.patch",
+      "why": "isV1ForkStamp answers false (the header's recorded witness), so fleet stats sum a pre-ADR 1226 D4 fork's stamp, which already holds its parent's spend: the double count ADR 1235 D2 removes, and excludedV1Forks reads 0. Guards ADR 1226 D4's residual, closed by ADR 1235 D2.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1218-qualification-table",
+      "test": "backend/typescript/test/adr1218-qualification-table.test.ts",
+      "case": "3. a passed step has its evidence; a not-run step says why",
+      "adr": "1218",
+      "planTask": "QUA-6",
+      "lane": "gate",
+      "guards": [
+        "docs/qualification/packs.json"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1218-qualification-table.patch",
+      "why": "The Compose small-team install step is marked passed and names an evidence file that does not exist, so the record would claim a qualification nothing proves.",
+      "confidence": "high",
+      "seed": "header",
+      "open": "pending-run"
+    }
+  ],
+  "excluded": [
+    {
+      "test": "backend/typescript/test/adr1193-workspace-identity.test.ts",
+      "reason": "Guards ADR 1193 (workspace logo), not a plan ADR."
+    },
+    {
+      "test": "backend/typescript/test/adr1194-i1-idempotency-dual-read.test.ts",
+      "reason": "Guards ADR 1194 (idempotency ledger namespace), not a plan ADR."
+    },
+    {
+      "test": "backend/typescript/test/adr1195-chat-tool-user-turn.test.ts",
+      "reason": "Guards ADR 1195 (adopter chat-tool user turn), not a plan ADR."
+    },
+    {
+      "test": "backend/typescript/test/adr1197-file-text-owner.test.ts",
+      "reason": "Guards ADR 1197 (file-text owner), not a plan ADR."
+    },
+    {
+      "test": "backend/typescript/test/adr1197-p2-attachments.test.ts",
+      "reason": "Guards ADR 1197 (collaborator attachments), not a plan ADR."
+    },
+    {
+      "test": "backend/typescript/test/adr1197-p3-attachment-text.test.ts",
+      "reason": "Guards ADR 1197 (collaborator attachment text), not a plan ADR."
+    },
+    {
+      "test": "backend/typescript/test/adr1197-p4-grant-view.test.ts",
+      "reason": "Guards ADR 1197 (grant view chatFiles), not a plan ADR."
+    },
+    {
+      "test": "backend/typescript/test/adr1216-break-it-ledger.test.ts",
+      "reason": "The ledger's own consistency check (ADR 1216 D4). It guards these three files, not plan code; a row for it would be the ledger witnessing itself. Its sabotage witnesses are recorded in its header and the PR."
+    },
+    {
+      "test": "backend/typescript/test/board-group-keeps-capability-scope.test.ts",
+      "reason": "A behaviour test for a bug found while fixing RI-12 (markAsBoardGroup dropped the capability scope). The keyword scan matched the word \"ceiling\" (the agent tool ceiling); it pins no set, count or ceiling."
+    },
+    {
+      "test": "backend/typescript/test/file-text-extraction.test.ts",
+      "reason": "Guards ADR 1195 D3 / ADR 1197 D4 (file-text seam), not plan ADRs."
+    },
+    {
+      "test": "backend/typescript/test/queue-behind-gate.test.ts",
+      "reason": "guards ADR 0863 D8 (which vitest runs wait for a gate); the only plan-range mention is ADR 1166 (release schedule, non-plan). CI-script behaviour, not data."
+    },
+    {
+      "test": "backend/typescript/test/run-child-cascade-witness.test.ts",
+      "reason": "A real inventory ratchet (it seeds every run_id-keyed table the schema has), but it guards ADR 0464 / RUNCASC-1, which is not a plan ADR."
+    },
+    {
+      "test": "frontend/react/src/brand/AppearancePanel.test.tsx",
+      "reason": "guards ADR 0170/0510/0883/1029 appearance editor; the one plan-range mention is ADR 1193 D6 (workspace identity, non-plan)."
+    },
+    {
+      "test": "frontend/react/src/chrome/__tests__/Sidebar.workspaceLogo.test.tsx",
+      "reason": "guards ADR 1193 D4 (workspace identity logo), a non-plan ADR."
+    },
+    {
+      "test": "frontend/react/src/features/collab/__tests__/projectPortalAttach.test.tsx",
+      "reason": "guards ADR 1197 P4 (collaborator attachments), a non-plan ADR."
+    },
+    {
+      "test": "backend/typescript/test/adr1183-local-key-versioning.test.ts",
+      "reason": "Keyword false positive: \"census\" is the key-version row census (ENV-N7), not a ratchet. Its cases are behaviour tests of the re-wrap backfill, with no shrink-only list."
+    },
+    {
+      "test": "backend/typescript/test/adr1188-ref2b-readiness.test.ts",
+      "reason": "Keyword false positive: \"census\" is the orphan scan's census in the REF-2b readiness bar (ADR 1188 P2), a behaviour test, not a no-growth list."
+    },
+    {
+      "test": "backend/typescript/test/adr1195-p2-office-attachments.test.ts",
+      "reason": "Guards ADR 1195 (office attachments), not a plan ADR."
+    },
+    {
+      "test": "frontend/react/src/client/__tests__/mediaClientOffice.test.ts",
+      "reason": "Guards ADR 1195 (office attachment client), not a plan ADR."
+    },
+    {
+      "test": "backend/typescript/test/eval-showcase-tenant-scope.test.ts",
+      "reason": "A behaviour test for a bug the ADR 1235 follow-up reviews found (#6671: eval runs and the showcase seed had no tenant scope), not a ratchet."
+    },
+    {
+      "test": "backend/typescript/test/adr1235-purge-hook-store-parity.test.ts",
+      "reason": "Guards ADR 1235 A4 (the purge-hook store list names real tables), not a plan ADR. ADR 1168 appears only as the owner comment the file checks for."
+    },
+    {
+      "test": "backend/typescript/test/proofline/kit.test.ts",
+      "reason": "Guards ADR 1237 E3 (the proofline conformance kit), not a plan ADR; ADRs 1169/1170/1182/1191/1217 are named as the rules it re-runs. Its sabotage witnesses are built in: every rule is run against a broken manifest in the same file."
+    },
+    {
+      "test": "backend/typescript/test/proofline/probes.test.ts",
+      "reason": "Guards ADR 1237 P5 (the generated erasure probes), not a plan ADR. Its sabotage witness is built in: the probe boots with a no-eraser witness store that must survive."
+    },
+    {
+      "test": "backend/typescript/test/adr1215-upgrade-fixture-set.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1218-backup-age.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1219-ranged-head.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1221-namespace-growth.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1222-run-child-fk-postgres-live.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1222-run-child-gauge.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1222-run-children.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1223-lock-fence-teardown.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1223-lock-fence-two-process-postgres-live.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1223-lock-fence.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1223-merge-fence.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1227-business-export-coverage.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1227-privacy-end-to-end.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/adr1227-veto-eligibility-erasure.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/effect-escape-ledger.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/inbox-idle-chat-not-a-request.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/kb-1225-embedder-kind.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/run-retention-sweep.test.ts",
+      "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    }
+  ]
+}

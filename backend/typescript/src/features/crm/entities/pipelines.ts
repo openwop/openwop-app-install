@@ -21,10 +21,43 @@ import { MAX, cleanStr, nowIso } from './shared.js';
 import { anyDealsOnPipeline, listDealsOnStages } from './deals.js';
 import { changedFields, crmMutated, type CrmEmitOptions } from '../emit.js';
 
+/** CRM-05 — what a deal on this stage has come to. */
+export type StageOutcome = 'open' | 'won' | 'lost';
+export const STAGE_OUTCOMES: readonly StageOutcome[] = ['open', 'won', 'lost'];
+
 export interface PipelineStage {
   stageId: string;
   name: string;
   probability: number; // 0..100
+  /** CRM-05 — set by a person, and then the only thing that decides. Absent on a
+   *  stage nobody has set it on (every stage before this field): the outcome is
+   *  then read from the stage's English name, as it always was. */
+  outcome?: StageOutcome;
+}
+
+/** What a deal moved onto this stage becomes. A set outcome decides. Only a stage
+ *  with none falls back to its name, a best-effort English reading ("Won", "Closed
+ *  lost") that a renamed or non-English stage does not survive, which is why the
+ *  pipeline screen now sets the outcome on every stage it saves. */
+export function stageOutcomeOf(stage: Pick<PipelineStage, 'name' | 'outcome'>): StageOutcome {
+  if (stage.outcome) return stage.outcome;
+  if (/\bwon\b/i.test(stage.name)) return 'won';
+  if (/\blost\b/i.test(stage.name)) return 'lost';
+  return 'open';
+}
+
+/** A stage's outcome from a request: absent stays absent, anything else must be one of the three. */
+export function parseStageOutcome(raw: unknown): StageOutcome | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const found = STAGE_OUTCOMES.find((o) => o === raw);
+  if (!found) throw new OpenwopError('validation_error', `stage.outcome must be one of: ${STAGE_OUTCOMES.join(', ')}.`, 400, { field: 'stage.outcome' });
+  return found;
+}
+
+/** A pipeline as a screen reads it: every stage carries the outcome in force, so the
+ *  editor shows what will happen and saves it back as a set value. */
+export function withStageOutcomes<P extends { stages: PipelineStage[] }>(p: P): P & { stages: Array<PipelineStage & { outcome: StageOutcome }> } {
+  return { ...p, stages: p.stages.map((s) => ({ ...s, outcome: stageOutcomeOf(s) })) };
 }
 /** ADR 0540 D3 — what the money on this pipeline MEANS.
  *
@@ -67,8 +100,8 @@ const DEFAULT_STAGES: Array<{ name: string; probability: number }> = [
   { name: 'Lost', probability: 0 },
 ];
 
-function stage(name: string, probability: number): PipelineStage {
-  return { stageId: `stg:${randomUUID()}`, name: cleanStr(name, MAX.short, 'Stage'), probability: Math.max(0, Math.min(100, Math.round(probability))) };
+function stage(name: string, probability: number, outcome?: StageOutcome): PipelineStage {
+  return { stageId: `stg:${randomUUID()}`, name: cleanStr(name, MAX.short, 'Stage'), probability: Math.max(0, Math.min(100, Math.round(probability))), ...(outcome ? { outcome } : {}) };
 }
 
 export async function listPipelines(tenantId: string, orgId: string): Promise<Pipeline[]> {
@@ -99,8 +132,9 @@ export async function getOrCreateDefaultPipeline(tenantId: string, orgId: string
   return p;
 }
 
-export async function createPipeline(tenantId: string, orgId: string, name: string, stageInput: Array<{ name: string; probability?: number }>, kind?: PipelineKind, opts: CrmEmitOptions = {}): Promise<Pipeline> {
-  const stages = (stageInput.length > 0 ? stageInput : DEFAULT_STAGES).slice(0, MAX.stages).map((s) => stage(s.name, typeof s.probability === 'number' ? s.probability : 0));
+export async function createPipeline(tenantId: string, orgId: string, name: string, stageInput: Array<{ name: string; probability?: number; outcome?: StageOutcome }>, kind?: PipelineKind, opts: CrmEmitOptions = {}): Promise<Pipeline> {
+  const given: Array<{ name: string; probability?: number; outcome?: StageOutcome }> = stageInput.length > 0 ? stageInput : DEFAULT_STAGES;
+  const stages = given.slice(0, MAX.stages).map((s) => stage(s.name, typeof s.probability === 'number' ? s.probability : 0, s.outcome));
   const ts = nowIso();
   // ADR 0540 D3 — omit the key entirely for the default so existing rows and
   // new revenue pipelines are byte-identical; `undefined` already MEANS revenue.
@@ -121,7 +155,7 @@ export async function updatePipeline(
   tenantId: string,
   orgId: string,
   pipelineId: string,
-  patch: { name?: string; kind?: PipelineKind; stages?: Array<{ stageId?: string; name: string; probability?: number }> },
+  patch: { name?: string; kind?: PipelineKind; stages?: Array<{ stageId?: string; name: string; probability?: number; outcome?: StageOutcome }> },
   opts: CrmEmitOptions = {},
 ): Promise<Pipeline | null> {
   const p = await getPipeline(tenantId, orgId, pipelineId);
@@ -143,6 +177,9 @@ export async function updatePipeline(
         stageId: keep?.stageId ?? `stg:${randomUUID()}`,
         name: cleanStr(s.name, MAX.short, keep?.name ?? 'Stage'),
         probability: typeof s.probability === 'number' ? Math.max(0, Math.min(100, Math.round(s.probability))) : (keep?.probability ?? 0),
+        // CRM-05 — a patch that does not mention the outcome leaves a kept stage's as it
+        // was (a caller that only renames must not turn a set outcome back into a guess).
+        ...((s.outcome ?? keep?.outcome) ? { outcome: s.outcome ?? keep?.outcome } : {}),
       };
     });
     // Referential integrity (code-review #1): refuse to drop a stage that deals

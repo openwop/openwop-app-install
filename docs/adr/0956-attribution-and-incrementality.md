@@ -228,6 +228,24 @@ Paths are under `backend/typescript/src/` unless they start with `packs/` or `do
 >    attribute one conversion twice. Its target must be one of the org's campaigns.
 >    The Reporting Analyst's propose-a-mapping tool lands with ADR 0943's agent work.
 
+> **Correction (2026-12-16, ANL-05: the screens).** Matrix row 10's policy editor and
+> triage shipped as the "Tagged links" view of the Campaign Intelligence page
+> (`?view=links`), with a link builder and a paste-in checker. Three contract notes:
+>
+> 1. **`canEdit` on the reads.** `GET …/utm-policy` and `GET …/utm-aliases` also return
+>    `canEdit: boolean`, decided by the same `workspace:write` predicate the writes
+>    enforce. It is additive and for presentation only; the writes still check.
+> 2. **An alias is stored exactly or refused.** `setAlias` ran the name through
+>    `cleanString`, which rewrote most names of 40 or more characters to a redaction
+>    marker and cut any over 200. Analytics stores `utm_campaign` as it arrived, so that
+>    alias matched nothing while the save reported success. A name over 200 characters
+>    is now `utm_alias_invalid`, and a credential-shaped one is refused
+>    (`secret_shaped`). Rows already stored as the marker are not migrated: the original
+>    name is gone, so a person removes and re-adds them.
+> 3. **The browser has no rule engine.** It assembles the link (a label already on the
+>    address wins, as in `buildTrackedUrl`; the rest of the query is kept byte for byte)
+>    and shows the verdict of `POST …/utm-lint`. Copy waits for that verdict.
+
 ### D6 — AdMap (ad↔page mapping) and ROAS reconciliation
 
 - **Ledger extension (additive):** `AdDispatchRecord` gains `orgId`, `landingUrl`,
@@ -552,3 +570,49 @@ that a proposal CAS with no confirmed winner must refuse, rather than return a
 phantom pending proposal; the corrected implementation passes. This does not
 complete the later phases listed above. Full canonical CI remains required
 before merge, and deployment remains separately queued.
+
+## Correction 2026-12-15: a paid order carries the visit that bought it
+
+The `commerce.order.paid` conversion was recorded with no session and no
+campaign, so every order was a path of its own hit with no touch, and no campaign
+could be credited with a sale.
+
+- The public checkout (storefront and funnel) sends `visitorKey`, `consentToken`,
+  `utm` and `referrer`. The route keeps them on the order as `Order.source` only
+  when the one visitor decision (ADR 0860 D3) allows analytics for that shopper.
+  A refused token or an unreadable consent store means no source. It never fails
+  or changes a checkout.
+- `markAsPaid` copies the source onto the conversion event, however much later
+  the payment lands. An order with no source records the same event as before.
+- A one-click child order keeps its parent's source.
+- `Order.source` is declared personal data. The commerce export finds an order by
+  its visitor key, and erasure by visitor key or contact removes the source and
+  keeps the order. The store assistant's tools never show it.
+- The storefront now shows the visitor consent choice, because it uses a visitor
+  key (ADR 0860 D6). Under an opt-in region this is a new banner on that page.
+- No price, charge, fee, webhook or refund behaviour changes, and nothing about
+  the visit is sent to Stripe.
+- Orders created before this change have no source and cannot be credited, even if
+  they are paid later. Operator, subscription, quote and UCP orders have no
+  visitor and stay uncredited.
+
+### The same correction, reviewed (2026-12-16)
+
+- **An export by visitor key alone gives the order id and the visit, not the order.**
+  A browser can be shared, so the key does not prove whose name and address are on the
+  order. A contact or creator key still gives the whole order.
+- **Erasing a customer takes the visit off the paid event too.** A contact's key never
+  matches an analytics event, so the commerce eraser names the contact's orders and
+  `clearOrderEventVisits` removes the visitor key, campaign and referrer from their
+  `commerce.order.paid` events. The event and its amount stay, as the order does.
+- **Erasing a visit leaves `updatedAt` alone**, because a guest order's address is
+  purged 540 days after it.
+- **A one-click child never brings an erased visit back (later on 2026-12-16).** It
+  copied `source` from the parent order read at the start of the request, so an erasure in
+  between was undone on the child and on its paid event. `createOrder` now reads the
+  parent again after storing the child, and removes the visit when the parent no longer
+  has it or cannot be read. That is before any charge. The eraser clears the orders, then
+  lists them again, so a child stored after the first listing is cleared too. Settlement,
+  charge, fees and webhooks are unchanged.
+- **Not closed:** consent is decided at checkout and not asked again when the payment
+  lands, and `source` has no age limit of its own.

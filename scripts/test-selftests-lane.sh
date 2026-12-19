@@ -90,6 +90,8 @@ grep -qE '^\[ "\$QUICK" = 1 \] \|\| \[ "\$SELFTESTS_RUN" != 1 \] \|\| bg_lane_st
   && ok "ci.sh starts the background selftests lane only when the decision says RUN" || bad "bg lane guarded by SELFTESTS_RUN"
 awk '/^selftests_decide /{d=NR} /step "gate tooling: the gate.s own port\/process helpers/{g=NR} /^fi # ADR 1230 D3/{f=NR} /test-heavy.sh"$/{h=NR} END{exit !(d && d<g && g<h && h<f)}' "$CI" \
   && ok "ci.sh's in-line tooling tests (test-heavy.sh included) sit inside the RUN branch" || bad "in-line block guarded"
+awk '/^run_selftests\(\) \{/{i=1} i && /^}/{i=0} i && /^  bash "\$ROOT\/scripts\/test-proofline-kit-lane\.sh"$/{h=1} END{exit !h}' "$CI" \
+  && ok "run_selftests runs the proofline kit lane's own test (ADR 1237 P5)" || bad "run_selftests lists test-proofline-kit-lane.sh"
 grep -q 'selftests_record "\$ROOT"' "$CI" && ok "ci.sh records a complete green run after the join" || bad "ci.sh records the green run"
 
 echo

@@ -67,14 +67,21 @@ lands its rows under a fallback scope because its substrate was missing.
 selection (dependents of a cleared step may keep now-dangling demo refs — they
 are demo rows; re-seed or clear them explicitly).
 
-The status / run / clear endpoints and the dashboard all derive from the
-`EXAMPLE_DATA_SEEDERS` array, so **adding a new example data type is one entry** — no
-endpoint or UI edits:
+The status / run / clear endpoints and the dashboard all derive from
+`exampleDataSeeders()`: the host's own `EXAMPLE_DATA_SEEDERS` (seeders that touch
+only core substrate) plus every seeder a composed feature declares on
+`BackendFeature.demo.seeders`, in `EXAMPLE_DATA_SEED_ORDER` (ADR 1241 S4). A
+feature's seeder lives in that feature (`features/<id>/demoSeeders.ts`), so a slim
+distribution that excludes the feature drops its seeder too. **Adding a new example
+data type** needs no endpoint or UI edits:
 
 1. Implement `count` / `seed` / `clear` (reuse the per-domain services; keep
    `seed` idempotent and `clear` scoped to the canonical example entities only).
-2. Append the entry to `EXAMPLE_DATA_SEEDERS`. It appears on `/example-data` automatically
-   with its live count, a checkbox, dry-run, load, and clear.
+2. Declare it on the owning feature's `demo.seeders` (or, if it touches only core
+   substrate, add it to `EXAMPLE_DATA_SEEDERS`), and add its id to
+   `EXAMPLE_DATA_SEED_ORDER` after the steps it depends on. It appears on
+   `/example-data` automatically with its live count, a checkbox, dry-run, load,
+   and clear.
 
 Endpoints (host extension): `GET /v1/host/openwop-app/demo/status`,
 `POST …/demo/run` (`{steps?, dryRun?}` → `{results, summary}`),

@@ -48,6 +48,8 @@ export interface DefaultChatAgentInput {
   agentId: string | null;
   /** An explicit scope (`?agent=`) wins; the default never competes with it. */
   explicitScope: string | null | undefined;
+  /** Local unsent choice (including Assistant) waits for its own proof, not a default. */
+  localDraftIntent?: boolean;
   activateAgent: (entry: AgentMentionEntry) => string;
   agentEntries: readonly AgentMentionEntry[];
   session: { id: string; messages: readonly unknown[]; conversationRunId?: string | undefined };
@@ -65,15 +67,15 @@ export interface DefaultChatAgentInput {
  * `/clear` mints a fresh session whose lineup is the default assistant again.
  */
 export function useDefaultChatAgent(input: DefaultChatAgentInput): void {
-  const { agentId, explicitScope, activateAgent, agentEntries, session, isHydrating, conversationType } = input;
+  const { agentId, explicitScope, localDraftIntent, activateAgent, agentEntries, session, isHydrating, conversationType } = input;
   const doneFor = useRef<string | null>(null);
   const empty = session.messages.length === 0 && !session.conversationRunId;
   useEffect(() => {
-    if (!agentId || explicitScope || conversationType || doneFor.current === session.id) return;
+    if (!agentId || explicitScope || localDraftIntent || conversationType || doneFor.current === session.id) return;
     if (isHydrating || !empty) return;
     const entry = agentEntries.find((e) => e.agentId === agentId);
     if (!entry) return; // catalog still loading, or the agent isn't offered here
     doneFor.current = session.id;
     activateAgent(entry);
-  }, [agentId, explicitScope, conversationType, session.id, isHydrating, empty, agentEntries, activateAgent]);
+  }, [agentId, explicitScope, localDraftIntent, conversationType, session.id, isHydrating, empty, agentEntries, activateAgent]);
 }

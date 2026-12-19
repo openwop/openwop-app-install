@@ -37,6 +37,7 @@ import { render, screen, cleanup, fireEvent, act, within, waitFor } from '@testi
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type * as CS from '../campaignStudioClient.js';
 import type { AdDispatch, BriefRef, CampaignLinks, MarketingCampaign, MessagingKernel, OrgRef } from '../campaignStudioClient.js';
+import { i18n } from '../../../i18n/index.js';
 
 // Typed against the real client, so a fixture that drifts from the SSoT fails tsc.
 const listCampaigns = vi.fn<typeof CS.listCampaigns>();
@@ -50,8 +51,10 @@ vi.mock('../campaignStudioClient.js', async (orig) => {
   const actual = await orig<Record<string, unknown>>();
   return {
     ...actual,
+    getCampaignOwner: vi.fn(async () => ({ owner: null, canAssign: false })),
     listCampaigns: (...a: Parameters<typeof CS.listCampaigns>) => listCampaigns(...a),
     listDispatches: (...a: Parameters<typeof CS.listDispatches>) => listDispatches(...a),
+    listAdChanges: vi.fn(async () => ({ changes: [], truncated: false, campaignsNotRead: 0 })), // own cases: dispatchLedger.test.tsx
     listBriefs: (...a: Parameters<typeof CS.listBriefs>) => listBriefs(...a),
     listOrgs: () => listOrgs(),
     deleteCampaign: vi.fn(async () => {}),
@@ -72,6 +75,8 @@ vi.mock('../campaignStudioClient.js', async (orig) => {
   };
 });
 vi.mock('../../../ui/toast.js', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+// ADR 0571 — the ledger's delivery read; its own tests: dispatchDelivery.test.tsx.
+vi.mock('../resultsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getCampaignResults: vi.fn(async () => ({ campaignId: 'x', sections: {} })) }));
 
 import { CampaignStudioPage } from '../CampaignStudioPage.js';
 import { CampaignDetailPage } from '../CampaignDetailPage.js';
@@ -147,13 +152,15 @@ describe('CO-SP-1 — a failed ledger read is a failure, not an empty ledger', (
     expect(screen.queryByText(/Couldn't load the dispatch ledger/)).toBeNull();
   });
 
-  it('a real row also states statuses are as-of dispatch time, with ad-set/ad ids', async () => {
+  // ADR 0571 — the hint now says which fact is which (what we asked vs what the platform said).
+  it('a real row also states what its statuses mean, with ad-set/ad ids', async () => {
     listDispatches.mockResolvedValue([{
       platform: 'meta', platformCampaignId: 'mc-9', platformAdSetId: 'as-9', platformAdId: 'ad-9',
       createdAt: '2026-07-02T09:30:00.000Z',
     } satisfies AdDispatch]);
     await openDetail();
-    expect(await screen.findByText(/as of dispatch time/)).toBeTruthy();
+    expect(await screen.findByText(/what this app last asked the platform for/)).toBeTruthy();
+    expect(screen.getByText('Created paused')).toBeTruthy();
     expect(screen.getByText('mc-9')).toBeTruthy();
     expect(screen.getByText('as-9')).toBeTruthy();
     expect(screen.getByText('ad-9')).toBeTruthy();
@@ -252,5 +259,96 @@ describe('CO-SP-7 — the planned budget renders with its own currency', () => {
     listCampaigns.mockResolvedValue([{ ...CAMPAIGN, budget: { totalMinor: 250000 } }]);
     await openDetail();
     expect(await screen.findByText(/250,000 minor units \(no currency recorded\)/)).toBeTruthy();
+  });
+});
+
+/** ORCH-STALE-READY-1: actual page and client-export contract, controlled reads
+ * and writer. Prospective source cases only; no native execution claimed. */
+describe('ORCH-STALE-READY-1 — current kernel readiness', () => {
+  it('skips the stale first row and submits the fresh validated second row', async () => {
+    const stale = { id: 'stale-first', name: 'Stale first', status: 'validated', kernel: KERNEL, kernelStale: true };
+    const fresh = { id: 'fresh-second', name: 'Fresh second', status: 'validated', kernel: KERNEL, kernelStale: false };
+    listBriefs.mockResolvedValue([stale, fresh]);
+    await openPage();
+    fireEvent.click(await screen.findByRole('button', { name: /finalize a brief/i }));
+    const dialog = await screen.findByRole('dialog');
+    const staleOption = await within(dialog).findByRole('option', { name: /Stale first/ });
+    const freshOption = within(dialog).getByRole('option', { name: /Fresh second/ });
+    if (!(staleOption instanceof HTMLOptionElement) || !(freshOption instanceof HTMLOptionElement)) throw new Error('Expected brief options');
+    expect(staleOption.disabled).toBe(true);
+    expect(staleOption.textContent).toBe(`${stale.name} — ${i18n.t('campaign-orchestration:briefKernelStale')}`);
+    expect(freshOption.disabled).toBe(false);
+    const submit = within(dialog).getByRole('button', { name: /^Finalize$/ });
+    if (!(submit instanceof HTMLButtonElement)) throw new Error('Expected finalize button');
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(submit);
+    await waitFor(() => expect(finalizeBrief).toHaveBeenCalledTimes(1));
+    expect(finalizeBrief).toHaveBeenCalledWith(fresh.id);
+    expect(finalizeBrief).not.toHaveBeenCalledWith(stale.id);
+  });
+
+  it('keeps stale and kernel-less rows unready and refuses a direct form submit', async () => {
+    const stale = { id: 'only-stale', name: 'Only stale', status: 'confirmed', kernel: KERNEL, kernelStale: true };
+    const noKernel = { id: 'no-kernel', name: 'No kernel', status: 'validated' };
+    listBriefs.mockResolvedValue([stale, noKernel]);
+    await openPage();
+    fireEvent.click(await screen.findByRole('button', { name: /finalize a brief/i }));
+    const dialog = await screen.findByRole('dialog');
+    const staleOption = await within(dialog).findByRole('option', { name: /Only stale/ });
+    const noKernelOption = within(dialog).getByRole('option', { name: /No kernel/ });
+    if (!(staleOption instanceof HTMLOptionElement) || !(noKernelOption instanceof HTMLOptionElement)) throw new Error('Expected unavailable brief options');
+    expect(staleOption.disabled).toBe(true);
+    expect(noKernelOption.disabled).toBe(true);
+    expect(noKernelOption.textContent).toBe(`${noKernel.name} — ${i18n.t('campaign-orchestration:briefNotReady')}`);
+    const submit = within(dialog).getByRole('button', { name: /^Finalize$/ });
+    if (!(submit instanceof HTMLButtonElement)) throw new Error('Expected finalize button');
+    expect(submit.disabled).toBe(true);
+    const form = submit.closest('form');
+    if (!form) throw new Error('Finalize form missing');
+    fireEvent.submit(form); // Bypass the disabled control; state must still refuse.
+    await act(async () => {});
+    expect(finalizeBrief).not.toHaveBeenCalled();
+  });
+
+  it('a programmatically selected disabled stale row cannot finalize; returning to fresh still works', async () => {
+    const fresh = { id: 'select-fresh', name: 'Current fresh', status: 'validated', kernel: KERNEL, kernelStale: false };
+    const stale = { id: 'select-stale', name: 'Current stale', status: 'confirmed', kernel: KERNEL, kernelStale: true };
+    listBriefs.mockResolvedValue([fresh, stale]);
+    await openPage();
+    fireEvent.click(await screen.findByRole('button', { name: /finalize a brief/i }));
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByRole('option', { name: /Current fresh/ });
+    const select = within(dialog).getByLabelText(/Brief/);
+    const submit = within(dialog).getByRole('button', { name: /^Finalize$/ });
+    if (!(submit instanceof HTMLButtonElement)) throw new Error('Expected finalize button');
+    expect(submit.disabled).toBe(false);
+    fireEvent.change(select, { target: { value: stale.id } });
+    expect(submit.disabled).toBe(true);
+    const form = submit.closest('form');
+    if (!form) throw new Error('Finalize form missing');
+    fireEvent.submit(form);
+    await act(async () => {});
+    expect(finalizeBrief).not.toHaveBeenCalled();
+    fireEvent.change(select, { target: { value: fresh.id } });
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(submit);
+    await waitFor(() => expect(finalizeBrief).toHaveBeenCalledTimes(1));
+    expect(finalizeBrief).toHaveBeenCalledWith(fresh.id);
+    expect(finalizeBrief).not.toHaveBeenCalledWith(stale.id);
+  });
+
+  it('still submits a validated legacy row whose stale flag is absent', async () => {
+    const legacy: BriefRef = { id: 'legacy-validated', name: 'Legacy validated', status: 'validated', kernel: KERNEL };
+    listBriefs.mockResolvedValue([legacy]);
+    await openPage();
+    fireEvent.click(await screen.findByRole('button', { name: /finalize a brief/i }));
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByRole('option', { name: /Legacy validated/ });
+    const submit = within(dialog).getByRole('button', { name: /^Finalize$/ });
+    if (!(submit instanceof HTMLButtonElement)) throw new Error('Expected finalize button');
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(submit);
+    await waitFor(() => expect(finalizeBrief).toHaveBeenCalledTimes(1));
+    expect(finalizeBrief).toHaveBeenCalledWith(legacy.id);
   });
 });

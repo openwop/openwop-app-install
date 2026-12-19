@@ -30,7 +30,7 @@ import { recordBounceSignal, recordSends, senderPaused, getSenderHealth } from '
 import { checkChannelEligibility } from '../src/features/crm/channelEligibility.js';
 import { createContact } from '../src/features/crm/contactsService.js';
 import { recordConsent } from '../src/features/consent/consentService.js';
-import { createCampaign, createTemplate, sendCampaign, setSenderAddress, type EmailProvider } from '../src/features/email/emailService.js';
+import { createCampaign, createTemplate, sendCampaign, setEmailSender, type EmailProvider } from '../src/features/email/emailService.js';
 import { __setSenderAuthResolverForTests, checkSenderDomain } from '../src/features/email/senderAuth.js';
 
 let BASE = '';
@@ -90,7 +90,7 @@ describe('ADR 0955 D7 — the breaker', () => {
 
   it('the broadcast refuses up front with 409 sending_paused', async () => {
     const t = T();
-    await setSenderAddress(t, t, 'news@mailco.test', 'u');
+    await setEmailSender(t, t, { senderAddress: 'news@mailco.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u');
     await createContact({ tenantId: t, name: 'Ann', email: `ann-${randomBytes(3).toString('hex')}@x.test` });
     const tpl = await createTemplate({ tenantId: t, orgId: t, name: 'T', subject: 'S', body: 'B', createdBy: 'u' });
     const cmp = await createCampaign({ tenantId: t, orgId: t, templateId: tpl.templateId, createdBy: 'u' });
@@ -165,7 +165,7 @@ describe('ADR 0955 D7 — the sender-domain precondition', () => {
     expect(await checkSenderDomain('down.test')).toMatchObject({ ok: false, unverifiable: true });
 
     const t = T();
-    await setSenderAddress(t, t, 'news@nodmarc.test', 'u');
+    await setEmailSender(t, t, { senderAddress: 'news@nodmarc.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u');
     await createContact({ tenantId: t, name: 'Bo', email: `bo-${randomBytes(3).toString('hex')}@x.test` });
     const tpl = await createTemplate({ tenantId: t, orgId: t, name: 'T', subject: 'S', body: 'B', createdBy: 'u' });
     const cmp = await createCampaign({ tenantId: t, orgId: t, templateId: tpl.templateId, createdBy: 'u' });

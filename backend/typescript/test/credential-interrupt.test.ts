@@ -278,6 +278,8 @@ describe('RFC 0199 §C — the credential interrupt (facet advertised)', () => {
       expect(evs.filter((e) => e.type === 'connector.auth-expired')).toEqual([]);
       const failed = evs.find((e) => e.type === 'node.failed');
       expect((failed?.payload?.error as { code?: string } | undefined)?.code).toBe('upstream_unavailable');
+      // The v2 registry requires `details.service` on this code (spec/v2/errors.json).
+      expect((failed?.payload?.error as { details?: unknown } | undefined)?.details).toEqual({ service: 'httpClient', provider: 'slack' });
       expect((await getConnection('default', conn.connectionId))?.status, 'the grant was not revoked').toBe('active');
     } finally {
       tokenEndpoint.down = false;

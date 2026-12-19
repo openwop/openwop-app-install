@@ -14,7 +14,7 @@ import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
 import { runChatToolLoop, type CompiledTool, type ChatToolLoopOpts } from '../src/host/agentDispatch.js';
-import { applyApprovalDecisions } from '../src/features/conversation-tools/scopeResolver.js';
+import { applyApprovalDecisions } from '../src/host/conversationTools/scopeResolver.js';
 import {
   recordToolApprovalRequested,
   resolveToolApproval,
@@ -22,7 +22,7 @@ import {
   approvedToolSets,
   eraseConversationToolApprovalsSubject,
   deleteToolApprovalsForConversation,
-} from '../src/features/conversation-tools/approvalLedger.js';
+} from '../src/host/conversationTools/approvalLedger.js';
 import type { AiToolCallRequest, AiToolCallResult } from '../src/executor/types.js';
 
 function tool(name: string): CompiledTool {

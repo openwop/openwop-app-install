@@ -30,4 +30,7 @@ export const messages = {
   consentError: 'Não foi possível atualizar a configuração de aprendizado de memória.',
   consentLoadFailed: 'Não foi possível ler se o aprendizado de memória está ativado. Ele pode estar ATIVADO — isto não confirma que está desativado.',
   consentRetry: 'Tentar de novo',
+  // My Profile tab labels (the `profileTabs` slot, core-shrink W2; moved from `profiles`)
+  tabMemory: 'Memória',
+  tabKnowledge: 'Conhecimento',
 } as const;

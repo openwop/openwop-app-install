@@ -33,7 +33,7 @@ import { onWorkflowForked } from './workflowsRegistry.js';
 import { registerTenantIndexAdoption } from './tenantIndexAdoption.js';
 import {
   __clearSystemIndexType, afterSystemWrite, beforeSystemWrite, ensureSystemIndexBuilt, familyPrefix, indexedFamilyCount, listIndexPage, registerStoreIndex, resyncSystemRow,
-} from '../features/entities/systemIndex.js';
+} from './contentKernel/systemIndex.js';
 import { casRepoint } from './forkRepoint.js';
 import type { Subject } from './subject.js';
 import { registerSubjectEraser } from './subjectErasure.js';

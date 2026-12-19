@@ -92,4 +92,7 @@ export const messages = {
   activateRowLabel: "Activate {{name}}",
   minSpendPositive: "A cart threshold needs a minimum spend above 0.",
   fixedRewardPositive: "A fixed reward must be more than 0.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  promotionsEmpty: 'No active promotions.',
 } as const;

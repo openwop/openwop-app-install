@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/deleteEngine.ts
++++ b/backend/typescript/src/host/deleteEngine.ts
+@@ -401,7 +401,7 @@
+     }
+     if (ref.polymorphic) r.status = 'ambiguous';
+     else if (ref.onDelete === 'refuse') r.status = 'refuse-violated';
+-    else r.status = 'missed';
++    else r.status = 'clean';
+   }
+ 
+   const count = (s: CompareReferenceStatus): number => result.references.filter((x) => x.status === s).length;

@@ -7,7 +7,7 @@ import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { registerAppBuilderComponents } from '../src/features/app-builder/componentCatalog.js';
 import { validateAppDoc } from '../src/features/app-builder/validateAppDoc.js';
-import { seedDemoAppBuilder, countDemoAppBuilder, clearDemoAppBuilder, auroraDoc } from '../src/host/demoAppBuilderSeed.js';
+import { seedDemoAppBuilder, countDemoAppBuilder, clearDemoAppBuilder, auroraDoc } from '../src/features/app-builder/demoAppBuilderSeed.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault, registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { appBuilderFeature } from '../src/features/app-builder/feature.js';

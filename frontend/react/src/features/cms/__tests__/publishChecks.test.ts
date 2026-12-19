@@ -98,4 +98,122 @@ describe('publishChecks', () => {
     expect(byId(checks, 'a11y')).toMatchObject({ level: 'warn', key: 'checkA11y' });
     expect(byId(checks, 'a11y-incomplete')).toMatchObject({ level: 'warn', key: 'checkA11yIncomplete' });
   });
+
+  // ── PAG-12 — buttons that lead nowhere, and whether visits are counted ──
+  const withButtons = (sections: Page['sections']): Page => page({ sections });
+
+  it('a button with words and no link warns, and points at its section', () => {
+    const checks = publishChecks(withButtons([
+      { sectionId: 'sec:cta', type: 'cta', data: { label: 'Start now', url: '' } },
+      { sectionId: 'sec:ok', type: 'cta', data: { label: 'Read more', url: '/docs' } },
+    ]), null, opts);
+    expect(byId(checks, 'deadbutton:sec:cta')).toEqual({ id: 'deadbutton:sec:cta', level: 'warn', key: 'checkDeadButton', values: { count: 1 }, sectionId: 'sec:cta', fixOn: 'section' });
+    expect(byId(checks, 'deadbutton:sec:ok')).toBeUndefined();
+    expect(byId(checks, 'buttons'), 'one dead button: no "all buttons have a link"').toBeUndefined();
+  });
+
+  it('a hero counts each of its two buttons; a link that is only spaces is no link', () => {
+    const checks = publishChecks(withButtons([
+      { sectionId: 'sec:hero', type: 'hero', data: { heading: 'Hi', ctaLabel: 'Buy', ctaUrl: '   ', ctaLabel2: 'Tour' } },
+    ]), null, opts);
+    expect(byId(checks, 'deadbutton:sec:hero')).toMatchObject({ level: 'warn', values: { count: 2 } });
+  });
+
+  it('a hero whose picture is a form is not a link, and a button with no words is not a button', () => {
+    const checks = publishChecks(withButtons([
+      { sectionId: 'sec:form', type: 'hero', data: { heading: 'Hi', visual: 'form', ctaLabel: 'Send' } },
+      { sectionId: 'sec:plain', type: 'hero', data: { heading: 'Hi', ctaUrl: '/x' } },
+      { sectionId: 'sec:text', type: 'richText', data: { label: 'Not a button', text: 'x' } },
+    ]), null, opts);
+    expect(checks.filter((c) => c.id.startsWith('deadbutton:'))).toEqual([]);
+    expect(byId(checks, 'buttons'), 'no buttons at all: nothing to confirm').toBeUndefined();
+  });
+
+  it('every button linked is a passed check with the count', () => {
+    const checks = publishChecks(withButtons([
+      { sectionId: 'sec:hero', type: 'hero', data: { heading: 'Hi', ctaLabel: 'Buy', ctaUrl: 'https://shop.example/x', ctaLabel2: 'Tour', ctaUrl2: '#tour' } },
+      { sectionId: 'sec:cta', type: 'cta', data: { label: 'Start', url: '/start' } },
+    ]), null, opts);
+    expect(byId(checks, 'buttons')).toEqual({ id: 'buttons', level: 'ok', key: 'checkButtonsOk', values: { count: 3 } });
+  });
+
+  it('a shared section is read through its resolved content; its finding names no section it cannot open', () => {
+    const p = withButtons([{ sectionId: 'sec:shared', type: 'cta', data: {}, ref: { sharedSectionId: 'sh1' } }]);
+    expect(publishChecks(p, null, opts).filter((c) => c.id.startsWith('deadbutton:')), 'a reference carries no data of its own').toEqual([]);
+    const resolved = publishChecks(p, null, { ...opts, resolvedSections: [{ sectionId: 'sec:shared', type: 'cta', data: { label: 'Start', url: '' } }] });
+    expect(byId(resolved, 'deadbutton:sec:shared')).toMatchObject({ level: 'warn', sectionId: 'sec:shared', fixOn: 'section' });
+    const foreign = publishChecks(p, null, { ...opts, resolvedSections: [{ sectionId: 'sec:elsewhere', type: 'cta', data: { label: 'Start', url: '' } }] });
+    expect(byId(foreign, 'deadbutton:sec:elsewhere')).toEqual({ id: 'deadbutton:sec:elsewhere', level: 'warn', key: 'checkDeadButton', values: { count: 1 } });
+  });
+
+  it('says whether visits are counted only when that is known', () => {
+    expect(byId(publishChecks(page(), null, { ...opts, measured: false }), 'measured')).toEqual({ id: 'measured', level: 'warn', key: 'checkNotMeasured' });
+    expect(byId(publishChecks(page(), null, { ...opts, measured: true }), 'measured')).toEqual({ id: 'measured', level: 'ok', key: 'checkMeasuredOk' });
+    expect(byId(publishChecks(page(), null, opts), 'measured')).toBeUndefined();
+  });
+
+  // ── PAG-12 — a form section whose form is not published ──
+  it('a draft or missing form warns at its section; an unreadable one says it could not be checked', () => {
+    const p = page({ sections: [
+      { sectionId: 'sec:a', type: 'form', data: { formId: 'f1' } },
+      { sectionId: 'sec:b', type: 'form', data: { formId: 'f2' } },
+      { sectionId: 'sec:c', type: 'hero', data: { heading: 'Hi', visual: 'form', formId: 'f3' } },
+      { sectionId: 'sec:d', type: 'form', data: { formId: 'f4' } },
+    ] });
+    const checks = publishChecks(p, null, { ...opts, formStates: new Map([['sec:a', 'draft'], ['sec:b', 'missing'], ['sec:c', 'unknown'], ['sec:d', 'published']]) });
+    expect(byId(checks, 'form:sec:a')).toEqual({ id: 'form:sec:a', level: 'warn', key: 'checkFormDraft', sectionId: 'sec:a', fixOn: 'section' });
+    expect(byId(checks, 'form:sec:b')).toMatchObject({ level: 'warn', key: 'checkFormMissing' });
+    expect(byId(checks, 'form:sec:c')).toMatchObject({ level: 'warn', key: 'checkFormUnchecked' });
+    expect(byId(checks, 'form:sec:d')).toBeUndefined();
+    expect(byId(checks, 'forms'), 'not every form is sound').toBeUndefined();
+  });
+
+  it('every form published is a passed check; no forms, or states still loading, say nothing', () => {
+    const p = page({ sections: [{ sectionId: 'sec:a', type: 'form', data: { formId: 'f1' } }] });
+    expect(byId(publishChecks(p, null, { ...opts, formStates: new Map([['sec:a', 'published']]) }), 'forms')).toEqual({ id: 'forms', level: 'ok', key: 'checkFormsOk' });
+    expect(publishChecks(p, null, opts).filter((c) => c.id.startsWith('form')), 'still loading').toEqual([]);
+    expect(publishChecks(page(), null, { ...opts, formStates: new Map() }).filter((c) => c.id.startsWith('form')), 'no form sections').toEqual([]);
+    // A state for a section this page does not have is not this page's finding.
+    expect(publishChecks(page(), null, { ...opts, formStates: new Map([['sec:gone', 'draft']]) }).filter((c) => c.id.startsWith('form'))).toEqual([]);
+  });
+
+  // ── PAG-12 — a button that leads to a page visitors cannot open ──
+  const SITE = [
+    { slug: 'pricing', status: 'published' as const, title: 'Pricing' },
+    { slug: 'beta', status: 'draft' as const, title: 'Beta programme' },
+    { slug: 'old', status: 'archived' as const, title: '  ' },
+    { slug: 'launch', status: 'draft' as const, title: 'Launch post' },
+  ];
+  const linking = (...urls: string[]): Page => page({ sections: urls.map((url, i) => ({ sectionId: `sec:${i}`, type: 'cta' as const, data: { label: 'Go', url } })) });
+  const links = (p: Page, extra: object = {}) => publishChecks(p, null, { ...opts, sitePages: SITE, ...extra }).filter((c) => c.id.startsWith('link:'));
+
+  it('a link to an unpublished page of this site warns with the page\'s title, at its section', () => {
+    expect(links(linking('/p/beta'))).toEqual([{ id: 'link:sec:0:beta', level: 'warn', key: 'checkLinkUnpublished', values: { target: 'Beta programme' }, sectionId: 'sec:0', fixOn: 'section' }]);
+    // A page with no title is named by its address; a query or fragment does not hide the page.
+    expect(links(linking('/p/old?ref=nav#top'))).toMatchObject([{ key: 'checkLinkUnpublished', values: { target: 'old' } }]);
+  });
+
+  it('a link to a page this site does not have warns with the address', () => {
+    expect(links(linking('/p/nowhere/'))).toEqual([{ id: 'link:sec:0:nowhere', level: 'warn', key: 'checkLinkNoPage', values: { target: 'nowhere' }, sectionId: 'sec:0', fixOn: 'section' }]);
+    expect(links(linking('/p/caf%C3%A9'))).toMatchObject([{ values: { target: 'café' } }]);
+  });
+
+  it('says nothing about a published page, the page itself, other addresses, or when the pages are not loaded', () => {
+    expect(links(linking('/p/pricing', '/p/launch', '/', '/docs/start', '/p/pricing/extra', 'https://other.example/p/beta', '#beta', '/p/%E0%A4%A'))).toEqual([]);
+    expect(publishChecks(linking('/p/beta'), null, opts).filter((c) => c.id.startsWith('link:')), 'no page list: no claim').toEqual([]);
+  });
+
+  it('a hero\'s two buttons to the same page are one finding; a form hero\'s button is not a link', () => {
+    const hero = page({ sections: [
+      { sectionId: 'sec:h', type: 'hero', data: { heading: 'Hi', ctaLabel: 'A', ctaUrl: '/p/beta', ctaLabel2: 'B', ctaUrl2: '/p/beta#x' } },
+      { sectionId: 'sec:f', type: 'hero', data: { heading: 'Hi', visual: 'form', ctaLabel: 'Send', ctaUrl: '/p/beta' } },
+    ] });
+    expect(links(hero).map((c) => c.id)).toEqual(['link:sec:h:beta']);
+  });
+
+  it('reads a shared section\'s button through its resolved content', () => {
+    const p = page({ sections: [{ sectionId: 'sec:s', type: 'cta', data: {}, ref: { sharedSectionId: 'sh1' } }] });
+    expect(links(p)).toEqual([]);
+    expect(links(p, { resolvedSections: [{ sectionId: 'sec:s', type: 'cta', data: { label: 'Go', url: '/p/beta' } }] }).map((c) => c.id)).toEqual(['link:sec:s:beta']);
+  });
 });

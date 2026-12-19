@@ -1,11 +1,14 @@
 /**
  * Invite email delivery (Deferred-Plan Phase A; extends ADR 0004 with
  * ADR 0193 real sending). Host-initiated TRANSACTIONAL send of the accept
- * link — composed from the existing owners only:
- *   - transport: `makeBrokeredCampaignProvider` (the inviter's brokered
- *     email connection; throws `credential_required` when none — we catch
- *     and fail SOFT to the copy-link UX);
- *   - sender identity: the org's `EmailSettings.senderAddress` (absent ⇒ skip);
+ * link — composed from the existing owners only, through the host mail port
+ * (`host/orgMailPort.ts`, core-shrink Wave 1 / ADR 1241 Q16) that the `email`
+ * feature fills, so this feature never imports `email`:
+ *   - transport: `openOrgTransactionalMail` (the inviter's brokered email
+ *     connection; throws `credential_required` when none — we catch and fail
+ *     SOFT to the copy-link UX);
+ *   - sender identity: the org's configured sender (`orgSenderAddress`; absent,
+ *     or no `email` feature in the build ⇒ skip);
  *   - send-once: the adapter's idempotency ledger via a deterministic
  *     `org-invite:<inviteId>` key — a route retry never double-sends.
  *
@@ -17,8 +20,7 @@
  */
 import type { Storage } from '../../storage/storage.js';
 import { OpenwopError } from '../../types.js';
-import { makeBrokeredCampaignProvider } from '../email/brokeredProvider.js';
-import { getEmailSettings } from '../email/emailService.js';
+import { openOrgTransactionalMail, orgSenderAddress } from '../../host/orgMailPort.js';
 import { createLogger } from '../../observability/logger.js';
 import { getOrg } from '../../host/accessControlService.js';
 import type { OrgInvitation } from './invitationsService.js';
@@ -54,14 +56,14 @@ export async function deliverInviteEmail(input: DeliverInviteInput): Promise<Inv
   const { storage, tenantId, actingUserId, invite, token, baseUrl, runId } = input;
   try {
     if (!actingUserId) return { outcome: 'skipped', reason: 'no_connection' }; // no caller identity → no connection to broker
-    const settings = await getEmailSettings(tenantId, invite.orgId);
-    const from = settings?.senderAddress;
+    const from = await orgSenderAddress(tenantId, invite.orgId);
     if (!from) return { outcome: 'skipped', reason: 'no_sender' }; // no verified sender identity for this org
 
-    const provider = await makeBrokeredCampaignProvider({
+    // ADR 0655 D1 — the port opens a TRANSACTIONAL transport: an invite is not
+    // marketing, so a bounced address's owner still gets it.
+    const provider = await openOrgTransactionalMail({
       storage, tenantId, orgId: invite.orgId, actingUserId,
       ...(runId ? { runId } : {}),
-      purpose: 'transactional', // ADR 0655 D1 — an invite is not marketing: a bounced address's owner still gets it,
     });
 
     const acceptUrl = `${baseUrl.replace(/\/$/, '')}/invitations/accept?token=${encodeURIComponent(token)}`;

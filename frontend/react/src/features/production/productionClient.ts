@@ -65,6 +65,11 @@ export interface ProductionRecommendation {
   rationale: string;
   budget: BudgetEstimate;
   timelineEstimate: string;
+  /** Campaign Studio PRO-03 — who the plan suggests for this asset and why (the model's
+   *  words), the skills that match, and what is missing. Absent when the plan gave none. */
+  internalMatch?: { suggestedMembers: { name: string; role: string; fitReason: string }[]; matchingSkills: string[]; gaps: string[] };
+  /** The vendors matched, each one a row of this org's directory (the server drops others). */
+  matchingVendors?: { vendorId: string; name: string; type: VendorType; matchReason: string }[];
 }
 export interface ProductionPlan {
   planId: string;
@@ -84,8 +89,10 @@ export interface VendorInput {
   type: VendorType;
   name: string;
   companyId?: string;
-  contactEmail?: string;
-  website?: string;
+  /** PRO-02 — like Region and Notes, `null` clears on the server and omission leaves it. */
+  contactEmail?: string | null;
+  website?: string | null;
+  pastProjects?: Vendor['pastProjects'];
   /** PROD2-M3 (R3) — `null` CLEARS the field on the server (`optField` deletes
    *  on null); omission leaves it untouched. The edit form sends null for a
    *  cleared Region/Notes so "Vendor updated" stops lying about a no-op. */
@@ -144,4 +151,33 @@ export async function listPlans(orgId: string): Promise<ProductionPlan[]> {
 export async function setPlanStatus(orgId: string, planId: string, status: PlanStatus): Promise<ProductionPlan> {
   const res = await fetch(`${orgBase(orgId)}/plans/${encodeURIComponent(planId)}/status`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ status }) }));
   return asJson<ProductionPlan>(res, 'setPlanStatus');
+}
+
+/** Campaign Studio PRO-02 — past work typed one project per line. A line that
+ *  matches a stored project by name keeps that project's id and completion date;
+ *  a new line gets an id derived from its name (stable across saves). Blank lines
+ *  and repeats are dropped. */
+export function pastProjectsFromLines(text: string, stored: Vendor['pastProjects']): Vendor['pastProjects'] {
+  const byName = new Map(stored.map((p) => [p.name.trim().toLowerCase(), p]));
+  const seen = new Set<string>();
+  const out: Vendor['pastProjects'] = [];
+  for (const line of text.split('\n')) {
+    const name = line.trim();
+    const key = name.toLowerCase();
+    if (!name || seen.has(key)) continue;
+    seen.add(key);
+    const kept = byName.get(key);
+    const slug = key.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'project';
+    out.push(kept ? { ...kept, name } : { projectId: `manual-${slug}`, name });
+  }
+  return out;
+}
+
+/** A website is shown as a link only when it is a plain http(s) address. */
+export function safeWebsiteHref(website: string | undefined): string | null {
+  if (!website) return null;
+  try {
+    const u = new URL(website);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : null;
+  } catch { return null; }
 }

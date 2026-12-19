@@ -143,6 +143,9 @@ and org attestation. The runtime adds no new data collection on its own.
 | P3 | Pilot: bind a test subdomain to the pilot workspace, then run the ADR 0951 checks c–i | Live |
 | P4 | Heat markup parity (`data-owx-section` from both renderers); runtime styles for page content; the runtime on podcast prerenders (they carry the CSP but not the tag, because their HEAD path sends a precomputed length); `adoptedStyleSheets` so `style-src` can drop `'unsafe-inline'` | — |
 
+> **Correction 2026-12-15.** The first P4 item is done: both renderers put the section's
+> stored id on its root as `data-owx-section` (ADR 0951, "P1 correction").
+
 ## Implementation record
 
 **P1 (backend).**

@@ -198,12 +198,18 @@ describe('ADR 0627 D4c — an email-shaped key resolves through the ident index'
     expectAnonymized(await getContact(source), 'its tombstone');
   });
 
-  it('an absorbed (secondary) address reaches the survivor too', async () => {
+  // CORRECTED by ADR 1245: this case used to pin "an absorbed (secondary) address
+  // reaches the survivor too", which erased the client's whole record on the merged-
+  // away person's request. The address is the source's: unmerge, then erase the source.
+  it('an absorbed (secondary) address unmerges and erases the SOURCE, never the survivor (ADR 1245)', async () => {
     const survivor = await person('Keep', 'keep@acme.test');
     const source = await person('Dup', 'dup@acme.test');
     await mergeContacts(T, survivor, source);
     await eraseCrmSubject(T, 'dup@acme.test');
-    expectAnonymized(await getContact(survivor), 'survivor via the absorbed address');
+    expect((await getContact(survivor))!.name, 'the survivor is untouched').toBe('Keep');
+    const restored = await getContact(source);
+    expect(restored!.mergedInto, 'the merge was reversed first').toBeUndefined();
+    expectAnonymized(restored, 'the source, reached by its own address');
   });
 
   it('an address nobody is indexed at erases nothing — store-backed, never a heuristic match', async () => {

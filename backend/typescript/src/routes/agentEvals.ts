@@ -19,7 +19,7 @@ import { tenantOf, callerSubject } from '../host/requestSubject.js';
 import { callerHoldsTenantScope, requireTenantWrite } from '../features/featureRoute.js';
 import { evalWorkflowId, validateEvalSuite, putEvalSuite, getEvalSuite, deleteEvalSuite, suiteRef, updateEvalSuite } from '../host/evals/suiteStore.js';
 import { isAgentEvalRun, type AgentEvalMeta } from '../host/evals/agentEvalRun.js';
-import { evalSuiteCapability } from '../host/evals/evalCapability.js';
+import { evalSuiteCapability, withheldEvalFeatures } from '../host/evals/evalCapability.js';
 import { getCaptureSetting, setCaptureSetting, listCapturedRuns, listRunBoundary } from '../host/evals/toolBoundary.js';
 import { buildTaskFromRun } from '../host/evals/promoteRun.js';
 import { listResolvableSuites, visiblePackSuiteOwning, type ListedSuite } from '../host/evals/packSuites.js';
@@ -79,6 +79,9 @@ const pubListed = (l: ListedSuite) => l.source === 'tenant'
   : { ref: suiteRef(l.suite), suite: l.suite, locked: true, source: 'pack' as const, pack: l.pack };
 
 export function registerAgentEvalRoutes(app: Express, deps: { storage: Storage }): void {
+  // RFC 0244 §G / RFC 0245 §C — a malformed OPENWOP_EVAL_SUITE_WITHHOLD refuses the boot
+  // here, not later inside discovery, where the throw would fail the whole document.
+  withheldEvalFeatures();
   const BASE = '/host/openwop-app/agent-evals';
 
   // Review H1 — the `evals` toggle + plan gate every route here (it was UI-only).

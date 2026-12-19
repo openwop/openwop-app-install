@@ -109,6 +109,18 @@ describe('pgvector live integration', () => {
     expect(other.matches).toEqual([]);
   });
 
+  it.skipIf(!dockerAvailable)('a document restriction fills the page from the named documents only (ADR 1250)', async () => {
+    const v = vec('t-docs');
+    const near = Array.from({ length: 5 }, (_v, i) => ({ id: `near:${i}`, vector: [1, i / 100, 0], metadata: { documentId: 'near' } }));
+    await v.upsert({ namespace: 'n', items: [...near, { id: 'far:0', vector: [0, 1, 0], metadata: { documentId: 'far' } }, { id: 'far:1', vector: [0, 0, 1], metadata: { documentId: 'far' } }, { id: 'none', vector: [1, 0, 0] }] });
+    const ids = async (documentIds?: string[]): Promise<string[]> =>
+      ((await v.query({ namespace: 'n', vector: [1, 0.5, 0], topK: 2, ...(documentIds ? { documentIds } : {}) })) as { matches: Array<{ id: string }> }).matches.map((m) => m.id);
+    expect((await ids()).some((id) => id.startsWith('far'))).toBe(false);
+    expect(await ids(['far'])).toEqual(['far:0', 'far:1']);
+    expect(await ids(['unknown'])).toEqual([]);
+    expect(await ids([])).toEqual([]);
+  });
+
   it.skipIf(!dockerAvailable)('rejects a dimension mismatch before hitting the DB', async () => {
     await expect(vec('t1').upsert({ namespace: 'n', items: [{ id: 'bad', vector: [1, 2] }] }))
       .rejects.toThrow(/dim 2 != configured 3/);

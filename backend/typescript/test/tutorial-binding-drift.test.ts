@@ -33,7 +33,7 @@ import { registerWalkthroughWorkflows } from '../src/features/walkthroughs/featu
 import { registerTutorialChainWorkflows } from '../src/features/tutorials/feature.js';
 import { getChainBackedWorkflow } from '../src/host/chainBackedWorkflows.js';
 import { loadWorkflowChainPacks, listChains, _resetChainRegistryForTest } from '../src/host/workflowChainPackLoader.js';
-import { DEMO_WALKTHROUGHS } from '../src/host/demoWalkthroughsSeed.js';
+import { DEMO_WALKTHROUGHS } from '../src/features/walkthroughs/demoSeed.js';
 import { LEGACY_CAMPAIGN_STUDIO_ID, CAMPAIGN_STUDIO_WALKTHROUGH_ID } from '../src/features/walkthroughs/walkthroughIds.js';
 
 const FE_CONTENT = join(import.meta.dirname, '../../../frontend/react/src/features/tutorials/content');

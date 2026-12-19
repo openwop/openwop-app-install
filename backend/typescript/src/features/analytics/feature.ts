@@ -97,4 +97,10 @@ export const analyticsFeature: BackendFeature = {
   // — measurement stays compliant when consent management is on. The console
   // suggests enabling `consent`; it never blocks analytics from running without it.
   recommends: ['consent'],
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d1; user decision Q15) — consent left core.
+  // The beacon's consent gate and the replay store import the consent store,
+  // so every build that ships this feature must ship consent: without it the store
+  // would compile unregistered, and it reads an unregistered toggle as OFF
+  // (permissive). Build scope only: no disable-lock, no bundle pull-in.
+  buildRequires: ['consent'],
 };

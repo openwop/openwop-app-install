@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/vector/pgVectorVector.ts
++++ b/backend/typescript/src/host/vector/pgVectorVector.ts
+@@ -735,7 +735,7 @@
+     `ORDER BY embedding <=> $1::vector LIMIT $4) UNION ALL ` +
+     `(${sel}WHERE embedder_id = $5::text AND tenant = $2 AND namespace = $3 AND st.mine < $6::int ` +
+     `ORDER BY (embedding <=> $1::vector) + 0 LIMIT $4) UNION ALL ` +
+-    `(${sel}WHERE embedder_id IS NULL AND tenant = $2 AND namespace = $3 AND ($5::text IS NULL OR st.stamped = 0) ` +
++    `(${sel}WHERE embedder_id IS NULL AND namespace = $3 AND ($5::text IS NULL OR st.stamped = 0) ` +
+     `ORDER BY (embedding <=> $1::vector) + 0 LIMIT $4)) m ON true ` +
+     // grade-code VEC-1 — the lateral's ORDER BY does not order the OUTER result:
+     // without this the join may return the matches in any order. Best first, then

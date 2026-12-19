@@ -10,6 +10,39 @@
 | 2 frontend | `routes.tsx` group `Author`; `FormsPage` crm-gated `createToContact` + `<Notice>` fallback; lede/hint/notice copy ×4 locales |
 | 3 packs | `feature.forms.agents` 1.1.0 (CRM-optional persona), `feature.forms.nodes` 1.1.1 (ADR 0247 citation), `requiredPacks` bumped. **Public-registry publish resolved-by-decision (2026-07-10): NOT published** — the packs.openwop.dev trust policy is publisher-scoped and authorizes no key for the generic `feature.*` namespace (the signature gate correctly rejected a trial staging); feature packs distribute via the app image / white-label bundle, the deliberate status quo for every feature pack. Publishing would require a namespace-governance change to the registry's `.well-known` trust document — an operator decision, left open |
 | 4 docs | Correction notes in ADR 0017 + ADR 0194; FEATURES row/prose; ROADMAP status |
+
+> **CORRECTED 2026-12-15:** D1's fail-soft sinks recorded a failed CRM write and never tried it again,
+> so the lead never reached CRM. Now:
+> - A sink may declare `retry`. Only `crm-contact` does, for `contact_create_failed` and
+>   `suppression_unreadable`. `no_contact_fields`, `suppressed` and `erased` stay final.
+> - The state is a field on the submission (`sinkRetry`), stamped before the sinks run, so a process that
+>   dies half-way leaves a lead the sweep finds. There is no new store, daemon or setting.
+> - Up to five more attempts follow the first, at about 1 min, 5 min, 30 min, 2 h and 12 h after each
+>   failure, on the existing timer sweep (`host/timerSweepPasses.ts`). A compare-and-swap claims each one.
+>   An instance reads the leads it knows are due by id. The scan of the whole submission store that finds
+>   the rest runs at boot and every ten minutes per instance (two minutes after one that failed), however
+>   many leads are failing. A lead left by a process that died waits for that scan.
+> - A contact with a derived id is inserted only if absent, and an attempt that fails removes only the row
+>   it wrote, so two overlapping attempts cannot take each other's contact down.
+> - A repeat makes no second contact, note or event: the contact id is derived from the submission. Only
+>   the failed sink runs again, then the email opt-in, which had no contact to write to. The submission
+>   event and the other sinks never repeat.
+> - A submission deleted or erased between or during attempts does not come back as a contact.
+> - After the last attempt the form page shows the failure and a button
+>   (`POST …/submissions/:id/retry-contact`, `workspace:write`).
+> - Failures recorded before this have no `sinkRetry`. The sweep leaves them; the button works on them.
+> - Not recovered by a retry: the visitor session link (ADR 0860 D7), which needs the original request's consent.
+>
+> **CORRECTED 2026-12-16:** two parts of the above were not true.
+> - A process that died between the contact row and its index entry left a contact the retry took as done,
+>   so no address led to it. The retry now completes the index (ADR 0627, correction of this date). It
+>   does not announce the contact: `contact.created` is lost when the process dies there.
+> - The two-minute claim ran from the start of the sweep, so a late attempt in a slow batch began with its
+>   claim already over and another instance could run it too. It now runs from the attempt.
+> - Still open: when a lead is erased during an attempt and taking its contact back fails, that is only
+>   logged (`sink_retry_undo_failed`). The contact stays until the erasure is run again. The attempt made at
+>   capture takes nothing back at all.
+
 **Date:** 2026-07-10
 **Depends on:** ADR 0017 (Forms — this corrects its CRM coupling), ADR 0194
 (feature-toggle dependencies — this removes the `forms → crm` hard edge),
@@ -271,3 +304,28 @@ surface. Decisions (architect-adjudicated):
 - **No time-based retention yet:** a TTL/retention sweep is a product policy
   (legal-hold, CRM sync timing) — deliberately NOT decided here. The cap
   bounds worst-case storage until that policy exists.
+
+### Addition: endings chosen by answer (Campaign Studio FRM-03, part) — 2026-12-19
+
+A form may carry up to ten `endings`. Each is a condition on one question (the
+ADR 0808 grammar, on ANY field, because an ending is judged after every answer is
+in), a message, and an optional link.
+
+- **Choosing.** The server judges endings in authored order against the answers
+  that were KEPT; an answer to a hidden question cannot choose one. The first
+  match wins. With no match the form's `submitMessage` is shown, as before.
+- **Where it is chosen.** Only on the server, on submit. The public form GET never
+  lists the endings, so a visitor sees only the one they reached. A held
+  submission gets the same shape of reply as a clean one.
+- **The link.** A full `https://` address with no user name or password, checked
+  on save and again in the browser before it is rendered. The form shows it as a
+  "Continue" link. It never navigates by itself.
+- **Both doors.** The JSON submit (`message`, `linkUrl` in the 201) and the
+  server-rendered form on a custom domain use the same `endingFor`.
+- **Saving.** `endings` on create and PATCH; `null` or `[]` clears. A save that
+  removes a question an ending depends on is refused (`field_missing`).
+
+Not built: automatic redirect after submit (a decision for the user, see the PR);
+more than one condition per ending or per question; an ending that depends on a
+score; endings on form templates in content packs.
+

@@ -36,15 +36,33 @@ import { OpenwopError } from '../types.js';
 import { assertOrgScope, membershipDefinesPresence, type Scope } from './accessControlService.js';
 import { decideProtocolAuthorization } from './protocolAuthorization.js';
 import { callerSubject, isPersonalTenantId, tenantOf } from './requestSubject.js';
-import { runClientStamp } from './runClientOrg.js';
+import { runClientStamp, RUN_CLIENT_STAMP_KEYS } from './runClientOrg.js';
 import { clientOrgGate, hasTenantWideClientAccess } from './clientOrgGate.js';
 import { runProjectReader } from './runProjectAccess.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('host.runClientAccess');
 
-/** Decide, once per request, which client runs in `tenantId` the caller may
- *  read. One membership resolve per distinct client org, cached for the request. */
+/**
+ * ADR 1254 §4.1 — EVERY top-level run-metadata key the run-read decision below
+ * reads: the client stamps (`RUN_CLIENT_STAMP_KEYS`) and the keys the ADR 1133
+ * project check reads (`runProject`: `kanban`, `schedule`, then the registered
+ * resolvers — the campaign one reads `campaignOrchestration` / `campaignChannel`).
+ *
+ * An aggregate read (the builder's "here now" population counts) projects ONLY
+ * these keys out of each run and applies the SAME decision to the projection,
+ * so it can drop a group the caller may not read without loading a run. A key
+ * the decision reads but this list lacks would let such a read count runs the
+ * caller cannot open: `test/adr1254-run-read-metadata-keys.test.ts` records what
+ * the decision actually reads and fails on a key missing here.
+ */
+export const RUN_READ_METADATA_KEYS: readonly string[] = Object.freeze([
+  ...RUN_CLIENT_STAMP_KEYS,
+  'kanban',
+  'schedule',
+  'campaignChannel',
+].filter((k, i, all) => all.indexOf(k) === i));
+
 /** The ONE run-read decision, shared by the request reader and the person reader
  *  (ADR 1140) so the two cannot drift: the client stamp first (an unreadable
  *  stamp needs a tenant-level grant), then the ADR 1133 project check behind the

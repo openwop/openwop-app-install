@@ -12,7 +12,8 @@
  *
  * Growth: capped per workflow (`OPENWOP_WORKFLOW_REVISIONS_KEEP`, default 50),
  * pruned opportunistically on write (the `pruneResolved` pattern). The
- * PUBLISHED revision and the current head are never pruned. A pruned revision
+ * PUBLISHED revision, every revision EVER published (`publishedAt`, ADR 1254
+ * §3.0) and the current head are never pruned. A pruned revision
  * pinned by an ancient run degrades that run's re-resolve to head-by-id —
  * exactly the pre-ADR-0474 behavior, so the store is a strictly monotone
  * improvement.
@@ -81,6 +82,16 @@ export interface WorkflowRevisionRecord {
    * dedup, and is invisible to replay and `:fork`.
    */
   declaredFields?: string[];
+  /**
+   * ADR 1254 §3.0 — when this revision was FIRST published (promote, an
+   * environments pin restore, or a fork carrying the source's pin). Set once by
+   * `markRevisionPublished` and never moved or cleared, so it is the durable
+   * "ever published" mark: `pruneRevisions` never deletes a row that carries it.
+   * A run that started on a once-published revision may still be waiting on it
+   * long after a newer publish; pruning that row would resume the run on the
+   * HEAD draft. Not part of the content hash.
+   */
+  publishedAt?: string;
 }
 
 /**
@@ -118,7 +129,7 @@ const store = new DurableCollection<WorkflowRevisionRecord>(
   (r) => r.tenantId,
 );
 declareCollection('workflow:revision', { // ADR 1169 P2
-  owner: 'host', description: 'One stored revision of a workflow definition: content hash, the full definition, name, node count, sequence, the revision it superseded and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 revisions per workflow are kept, plus the published one, the head and the newest of each day; deleted with the workflow' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+  owner: 'host', description: 'One stored revision of a workflow definition: content hash, the full definition, name, node count, sequence, the revision it superseded and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 revisions per workflow are kept, plus every revision ever published, the head and the newest of each day; deleted with the workflow' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
   // ADR 1182 P5 (DOC-7) — the row shape, checked on every write (warn outside the
   // test runner). Mirrors `WorkflowRevisionRecord`; `definition` is the wire
   // shape and is validated where it is registered, so only its presence is checked.
@@ -139,6 +150,7 @@ declareCollection('workflow:revision', { // ADR 1169 P2
       supersedes: { type: 'string' },
       createdBy: { type: 'string' },
       declaredFields: { type: 'array', items: { type: 'string' } },
+      publishedAt: { type: 'string', minLength: 1 },
     },
   },
 });
@@ -257,6 +269,54 @@ export async function latestRevision(workflowId: string): Promise<WorkflowRevisi
   return (await listRevisions(workflowId))[0] ?? null;
 }
 
+/**
+ * ADR 1254 §3.0 — stamp `publishedAt` on a revision row the first time it is
+ * published. Write-once (CAS, if absent): a re-publish of the same revision, a
+ * rollback followed by a re-promote, or a concurrent writer never moves the
+ * first value. Returns true when the row carries a `publishedAt` afterwards
+ * (stamped now or earlier); false when the row does not exist or contention
+ * kept winning. Never throws into the publish path — the pin itself is the
+ * ownership row; this mark only protects the row from pruning.
+ */
+export async function markRevisionPublished(
+  tenantId: string,
+  workflowId: string,
+  revisionHash: string,
+  at: string = new Date().toISOString(),
+): Promise<boolean> {
+  try {
+    const key = keyOf(workflowId, revisionHash);
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const existing = await store.get(key);
+      if (!existing) return false;
+      if (existing.publishedAt) return true; // write-once
+      if (!revisionVisibleTo(tenantId, existing)) return false; // never stamp a foreign tenant's row
+      if (await store.compareAndSwap(existing, { ...existing, publishedAt: at })) return true;
+    }
+    return false;
+  } catch (err) {
+    if (err instanceof HostExtValueSchemaError) throw err;
+    log.warn('workflow_revision_mark_published_failed', {
+      workflowId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return false;
+  }
+}
+
+/** ADR 1254 P1 — a workflow's version numbers: revision hash → the 1-based
+ *  order of its `publishedAt` among the rows `tenantId` may see. A
+ *  never-published revision has no number. One definition, shared by the
+ *  History list and the population read so the two cannot disagree. */
+export function publishedVersionNumbers(rows: readonly WorkflowRevisionRecord[], tenantId: string): Map<string, number> {
+  const out = new Map<string, number>();
+  rows
+    .filter((r) => revisionVisibleTo(tenantId, r) && typeof r.publishedAt === 'string')
+    .sort((a, b) => a.publishedAt!.localeCompare(b.publishedAt!) || a.seq - b.seq)
+    .forEach((r, i) => out.set(r.revisionHash, i + 1));
+  return out;
+}
+
 /** Cascade for `deleteRegisteredWorkflow` — the definition is gone, history
  *  goes with it (GC/teardown/DELETE all inherit through the one registrar). */
 export async function deleteWorkflowRevisions(workflowId: string): Promise<number> {
@@ -267,7 +327,9 @@ export async function deleteWorkflowRevisions(workflowId: string): Promise<numbe
 }
 
 /** Keep-N prune (the approvalService `pruneResolved` pattern): newest first,
- *  overflow deleted — but NEVER the published revision, the current head, or
+ *  overflow deleted — but NEVER the published revision, any revision EVER
+ *  published (`publishedAt`, ADR 1254 §3.0: a run pinned to it may still be
+ *  waiting, and would otherwise resume on the head draft), the current head, or
  *  (review M3) the newest revision of each calendar DAY: a 1.5s-debounced
  *  autosave session would otherwise evict the pre-session revision — the one
  *  rollback exists for — within a half hour of editing. Daily spares grow by
@@ -285,7 +347,7 @@ async function pruneRevisions(tenantId: string, workflowId: string): Promise<voi
     if (!seenDays.has(day)) { seenDays.add(day); dailySpares.add(r.revisionHash); }
   }
   for (const r of rows.slice(keep)) {
-    if (r.revisionHash === published || r.revisionHash === head || dailySpares.has(r.revisionHash)) continue;
+    if (r.publishedAt || r.revisionHash === published || r.revisionHash === head || dailySpares.has(r.revisionHash)) continue;
     await store.delete(r.key);
   }
 }

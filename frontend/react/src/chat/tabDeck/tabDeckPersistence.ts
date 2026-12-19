@@ -10,7 +10,12 @@
  */
 
 import { tabDeckKey, LS_TABDECK_VERSION } from '../lib/storageKeys.js';
-import { HARD_MAX_TABS, emptyTabDeck, type DeckTab, type TabDeckState } from './tabDeckModel.js';
+import { HARD_MAX_TABS, emptyTabDeck, readDraftAgentIntent, type DeckTab, type TabDeckState } from './tabDeckModel.js';
+
+/** Only a resolved workspace deck opts in. Uid-only/anonymous callers stay legacy. */
+export interface TabDeckPersistenceOptions {
+  includeDraftAgentIntent?: boolean;
+}
 
 interface Envelope {
   v: number;
@@ -33,7 +38,7 @@ function isDeckTab(x: unknown): x is DeckTab {
  * version/subject mismatch or unrecoverable corruption (caller falls back to empty →
  * the deck bootstraps one tab).
  */
-export function sanitizeTabDeck(raw: unknown, subject: string): TabDeckState | null {
+export function sanitizeTabDeck(raw: unknown, subject: string, options: TabDeckPersistenceOptions = {}): TabDeckState | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const env = raw as Partial<Envelope>;
   if (env.v !== LS_TABDECK_VERSION) return null; // shape may have drifted
@@ -47,7 +52,8 @@ export function sanitizeTabDeck(raw: unknown, subject: string): TabDeckState | n
   for (const t of s.tabs) {
     if (!isDeckTab(t) || seen.has(t.sessionId)) continue;
     seen.add(t.sessionId);
-    tabs.push({ sessionId: t.sessionId, pinned: t.pinned, lastActiveSeq: t.lastActiveSeq, ...(t.lastTitle !== undefined ? { lastTitle: t.lastTitle } : {}), ...(t.kind !== undefined ? { kind: t.kind } : {}) });
+    const intent = options.includeDraftAgentIntent && !t.kind ? readDraftAgentIntent(t.draftAgentIntent) : undefined;
+    tabs.push({ sessionId: t.sessionId, pinned: t.pinned, lastActiveSeq: t.lastActiveSeq, ...(t.lastTitle !== undefined ? { lastTitle: t.lastTitle } : {}), ...(t.kind !== undefined ? { kind: t.kind } : {}), ...(intent ? { draftAgentIntent: intent } : {}) });
   }
   // Clamp to the hard ceiling: keep pinned first, then most-recent by seq. Loud (no
   // silent truncation) — outside React, a dev console.warn is the parallel to the
@@ -81,12 +87,12 @@ export function sanitizeTabDeck(raw: unknown, subject: string): TabDeckState | n
 }
 
 /** Load the persisted working set for `subject` (or null if absent/corrupt/foreign). */
-export function loadTabDeck(subject: string): TabDeckState | null {
+export function loadTabDeck(subject: string, options: TabDeckPersistenceOptions = {}): TabDeckState | null {
   if (!subject || typeof localStorage === 'undefined') return null;
   try {
     const rawStr = localStorage.getItem(tabDeckKey(subject));
     if (!rawStr) return null;
-    return sanitizeTabDeck(JSON.parse(rawStr), subject);
+    return sanitizeTabDeck(JSON.parse(rawStr), subject, options);
   } catch {
     return null; // corrupt JSON / quota / disabled storage
   }
@@ -107,10 +113,11 @@ export function workspaceDeckSubject(uid: string, workspace: string | null): str
  *  workspace has none yet. `adoptedLegacy` tells the deck to forget the legacy key
  *  only once a clean prune shows the adopted tabs belong here (`forgetLegacyTabDeck`) —
  *  so a first visit to the WRONG workspace does not lose them. */
-export function loadWorkspaceTabDeck(subject: string, legacySubject: string | null): { state: TabDeckState | null; adoptedLegacy: boolean } {
-  const own = loadTabDeck(subject);
+export function loadWorkspaceTabDeck(subject: string, legacySubject: string | null, options: TabDeckPersistenceOptions = {}): { state: TabDeckState | null; adoptedLegacy: boolean } {
+  const own = loadTabDeck(subject, options);
   if (own || !legacySubject || legacySubject === subject) return { state: own, adoptedLegacy: false };
-  const legacy = loadTabDeck(legacySubject);
+  // Never import an agent intent from a uid-only key into a workspace.
+  const legacy = loadTabDeck(legacySubject, { includeDraftAgentIntent: false });
   return legacy && legacy.tabs.length > 0 ? { state: legacy, adoptedLegacy: true } : { state: null, adoptedLegacy: false };
 }
 
@@ -120,10 +127,16 @@ export function forgetLegacyTabDeck(legacySubject: string): void {
 }
 
 /** Persist the working set for `subject`. No-op when logged out (subject falsy). */
-export function saveTabDeck(state: TabDeckState, subject: string | null): void {
+export function saveTabDeck(state: TabDeckState, subject: string | null, options: TabDeckPersistenceOptions = {}): void {
   if (!subject || typeof localStorage === 'undefined') return;
   try {
-    const env: Envelope = { v: LS_TABDECK_VERSION, subject, state };
+    // Clone only the closed descriptor; never serialize an alias/full agent object.
+    const tabs = state.tabs.map((item) => {
+      const { draftAgentIntent, ...tab } = item;
+      const intent = options.includeDraftAgentIntent && !tab.kind ? readDraftAgentIntent(draftAgentIntent) : undefined;
+      return intent ? { ...tab, draftAgentIntent: intent } : tab;
+    });
+    const env: Envelope = { v: LS_TABDECK_VERSION, subject, state: { ...state, tabs } };
     localStorage.setItem(tabDeckKey(subject), JSON.stringify(env));
   } catch {
     /* over-quota / disabled — best-effort, drop silently */

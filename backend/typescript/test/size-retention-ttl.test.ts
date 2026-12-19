@@ -19,7 +19,7 @@
  * deletes nothing (8fw3g1-ret-kv-skipguard, vacuous by design). Skip-on-a-guess
  * is witnessed through the two parse sites and the `skipped` counter instead.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { RunRecord } from '../src/types.js';
@@ -190,6 +190,17 @@ describe('kv age-out: stampMissingTimestamp (chat-widget pre-A5 rows, 2026-11-22
 
 describe('deleteOrphanAgentRunActivity (ADR 0380 §2 / app-migration v3)', () => {
   it('deletes exactly the rows whose run is gone; idempotent on re-run', async () => {
+    // ADR 1222 D4: the default check refuses an attribution for a missing run,
+    // so no new orphan can be written. This sweep exists for the pre-cascade
+    // residue, which is the state the check-off mode reproduces: the adapter
+    // reads the flag once, when it opens.
+    await storage.close();
+    vi.stubEnv('OPENWOP_PG_RUN_CHILD_FK', 'off');
+    try {
+      storage = await openStorage('memory://');
+    } finally {
+      vi.unstubAllEnvs();
+    }
     const live: RunRecord = {
       runId: 'run-live', workflowId: 'wf-1', tenantId: 't-1', status: 'completed',
       inputs: {}, metadata: {}, configurable: {},

@@ -71,6 +71,7 @@ describe('attaching files on the portal chat (ADR 1197 P4)', () => {
     h.getGrant.mockResolvedValue(grant(true));
     at();
     const chat = await screen.findByRole('region', { name: 'Ask about your project' });
+    await within(chat).findByRole('button', { name: 'Attach a file' }); // the input renders once the grant has loaded
     pick(chat, file('setup.exe', 'application/x-msdownload'));
     expect(await within(chat).findByText(/“setup.exe” can’t be sent here/)).toBeTruthy();
     pick(chat, file('huge.pdf', 'application/pdf', 10 * 1024 * 1024 + 1));
@@ -88,6 +89,7 @@ describe('attaching files on the portal chat (ADR 1197 P4)', () => {
     h.sendPortalTurn.mockResolvedValue('Thanks, I have the schedule.');
     at();
     const chat = await screen.findByRole('region', { name: 'Ask about your project' });
+    await within(chat).findByRole('button', { name: 'Attach a file' }); // the input renders once the grant has loaded
     pick(chat, file('schedule.pdf', 'application/pdf'));
     fireEvent.change(within(chat).getByRole('combobox'), { target: { value: 'Here it is' } });
     fireEvent.keyDown(within(chat).getByRole('combobox'), { key: 'Enter' });
@@ -101,6 +103,7 @@ describe('attaching files on the portal chat (ADR 1197 P4)', () => {
     h.uploadPortalAttachment.mockRejectedValue(new CollabError('', 429, 'attachments_per_grant_day'));
     at();
     const chat = await screen.findByRole('region', { name: 'Ask about your project' });
+    await within(chat).findByRole('button', { name: 'Attach a file' }); // the input renders once the grant has loaded
     pick(chat, file('schedule.pdf', 'application/pdf'));
     fireEvent.keyDown(within(chat).getByRole('combobox'), { key: 'Enter' });
     expect(await within(chat).findByText('You’ve sent as many files as you can today. Try again tomorrow.')).toBeTruthy();

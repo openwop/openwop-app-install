@@ -33,9 +33,9 @@ import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { createUser, getUser } from '../src/features/users/usersService.js';
 import { deleteSubject } from '../src/features/consent/consentService.js';
-import { saveLedger, getLedger } from '../src/features/intent-ledger/ledgerStore.js';
+import { saveLedger, getLedger } from '../src/host/intentLedger/store.js';
 import { purgeRetained } from '../src/host/retentionPurger.js';
-import type { IntentLedger } from '../src/features/intent-ledger/types.js';
+import type { IntentLedger } from '../src/host/intentLedger/types.js';
 
 beforeAll(async () => {
   initHostExtPersistence(await openStorage('memory://'));

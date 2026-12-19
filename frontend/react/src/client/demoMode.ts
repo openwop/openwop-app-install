@@ -9,7 +9,6 @@
  * catalog) can read `demoModeCached()` without threading async state. Call
  * `loadDemoMode()` once at app start to populate the cache.
  */
-import { getCapabilities } from './runsClient.js';
 
 let cached = false;
 let loaded = false;
@@ -62,7 +61,10 @@ export async function loadDemoMode(): Promise<boolean> {
   if (loaded) return cached;
   if (!inflight) {
     const gen = generation;
-    inflight = getCapabilities()
+    // `runsClient` (and the SDK behind it) loads on demand: this module is on the
+    // entry path (AutoSeedExampleData) and `getCapabilities` is its only use of it.
+    inflight = import('./runsClient.js')
+      .then((m) => m.getCapabilities())
       .then((c) => {
         const v = (c as { demoMode?: boolean }).demoMode === true;
         if (gen !== generation) return v;   // reset while in flight — do not write

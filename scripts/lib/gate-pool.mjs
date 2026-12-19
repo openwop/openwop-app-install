@@ -51,6 +51,7 @@ import { hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { gcloudStorageSync } from './gcloud-storage.mjs';
 
 const env = process.env;
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -76,9 +77,12 @@ export class Unavailable extends Error {}
 
 // ── storage: gcloud storage over the bus bucket ─────────────────────────────
 function gcloud(args, { input } = {}) {
-  const r = spawnSync('gcloud', ['storage', ...args, '--quiet'], { encoding: 'utf8', timeout: CALL_MS, input, maxBuffer: 64 * 1024 * 1024 });
-  if (r.error) throw new Unavailable(r.error.code === 'ENOENT' ? 'no gcloud' : r.error.code === 'ETIMEDOUT' ? 'timed out' : r.error.message);
-  if (r.signal) throw new Unavailable('timed out');
+  // Through gcloud-storage.mjs (#6524): no worker pool, and a timeout kills
+  // gcloud's whole process group, so a timed-out call orphans nothing.
+  const r = gcloudStorageSync([...args, '--quiet'], { timeoutMs: CALL_MS, input, maxBuffer: 64 * 1024 * 1024 });
+  if (r.noGcloud) throw new Unavailable('no gcloud');
+  if (r.timedOut) throw new Unavailable('timed out');
+  if (r.error) throw new Unavailable(r.error.message);
   return { ok: r.status === 0, out: r.stdout ?? '', err: r.stderr ?? '' };
 }
 const url = (name) => `gs://${BUCKET}/${PREFIX}/${name}`;

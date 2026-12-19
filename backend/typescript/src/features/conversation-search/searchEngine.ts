@@ -23,7 +23,7 @@ import type { Storage } from '../../storage/storage.js';
 import { listConversationMetas, type ConversationType } from '../../host/conversationStore.js';
 import { isVisibleToAsync } from '../../host/conversationVisibility.js';
 import { createLogger } from '../../observability/logger.js';
-import { messageView } from '../chat-export/transcriptRenderer.js';
+import { messageView } from '../../host/transcriptRenderer.js';
 import { purgeLegacySearchIndexOnce } from './legacyIndexPurge.js';
 
 const log = createLogger('conversation-search');

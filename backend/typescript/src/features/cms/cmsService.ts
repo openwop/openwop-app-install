@@ -25,8 +25,8 @@ import { registerFieldKindValidator } from '../../host/customFields/index.js';
 // engine) for page storage. A DECLARED one-directional feature dependency
 // (cms → entities): the kernel is the app's single content store and never
 // imports cms back (guard-tested in cms-kernel-pages.test.ts).
-import { listAllSystemRowsBounded, mintSystemType } from '../entities/entitiesService.js';
-import { makeKernelAdapter } from '../entities/kernelAdapter.js';
+import { listAllSystemRowsBounded, mintSystemType } from '../../host/contentKernel/entitiesService.js';
+import { makeKernelAdapter } from '../../host/contentKernel/kernelAdapter.js';
 import { clearUsageForRef, syncUsageRefs } from '../media/mediaService.js';
 // ADR 0592 §4 (CMSLWF-1) — CMS lifecycle events ride the ADR 0208 dispatcher
 // (`emitHostEvent`), NOT `deliverHostExtEvent` directly: the dispatcher's
@@ -44,11 +44,12 @@ import { publicAssetGrantsActive, schedulePublicAssetResync } from '../../host/a
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
 import type { SubjectExportSections } from '../../host/subjectExport.js';
-import { eraseContentLanguageSettingsSubject } from '../../host/contentLocales.js';
+import { contentLanguageSettingsUpdatedBy, eraseContentLanguageSettingsSubject } from '../../host/contentLocales.js';
 import { createLogger } from '../../observability/logger.js';
 import { isFragmentHref, isInternalHref } from '../../host/internalHref.js';
+import { stripSourceMarkersDeep } from '../../host/contentRules/sourceMarkers.js';
 import { cleanAllHeroArt, ITEM_BASE_KEYS } from './heroArt.js';
-import { alignSimOverlay, assertSimSectionBytes, buildDesignSectionData, cleanHeroQueue, cleanRichTextCard, DESIGN_SECTION_TYPES, SECTION_ITEM_BASE_KEYS, VIDEO_LENGTH_RE, type DesignSectionType } from './designSections.js';
+import { alignDowntimeOverlay, alignSimOverlay, assertSimSectionBytes, buildDesignSectionData, cleanHeroQueue, cleanRichTextCard, DESIGN_SECTION_TYPES, SECTION_ITEM_BASE_KEYS, VIDEO_LENGTH_RE, youtubeVideoId, type DesignSectionType } from './designSections.js';
 export { VIDEO_LENGTH_RE };
 
 const log = createLogger('feature.cms');
@@ -71,6 +72,7 @@ const MAX = {
   slug: 40,       // a short opaque token, e.g. a card `icon` slug (ADR 0027)
   sections: 50,
   columns: 16, // ADR 1080 D11 — was 12
+  logos: 24, // ADR 1243 D6 — a `logos` strip's marks
   compareCols: 8,   // named products/families a `comparison` matrix may span (ADR 0485)
   compareRows: 24,  // capability rows a `comparison` matrix may hold (ADR 0485)
   faqItems: 20,     // Q/A pairs a `faq` section may hold (UX_UPGRADE-site R2-G10)
@@ -117,9 +119,9 @@ const MAX = {
 } as const;
 
 /** Section layout for `columns` — how the public renderer lays the items out. */
-const COLUMN_LAYOUTS = ['cards', 'steps', 'stats', 'showcase', 'rows', 'prompts', 'dives', 'ruled', 'progress', 'list', 'tiles', 'panels', 'timeline', 'bento', 'marquee', 'features', 'flow', 'incidents', 'board', 'gallery', 'split'] as const; // ADR 1063 D3 — incidents; P2d — board; P2e — gallery; ADR 1150 D1 — split
+const COLUMN_LAYOUTS = ['cards', 'steps', 'stats', 'showcase', 'rows', 'prompts', 'dives', 'ruled', 'progress', 'list', 'tiles', 'panels', 'timeline', 'bento', 'marquee', 'features', 'flow', 'incidents', 'board', 'gallery', 'split', 'logos'] as const; // ADR 1063 D3 — incidents; P2d — board; P2e — gallery; ADR 1150 D1 — split
 /** Optional hero art direction. Absent preserves the original workflow motif. */
-const HERO_VISUALS = ['workflow', 'journey', 'run', 'film', 'image', 'video', 'none', 'plan', 'activity', 'hub', 'flow', 'receipt', 'apps', 'versus', 'fanout', 'phone', 'wall', 'tally', 'log', 'queue'] as const; // ADR 1080 D7 — queue; ADR 1150 D3 — video
+const HERO_VISUALS = ['workflow', 'journey', 'run', 'film', 'image', 'video', 'none', 'plan', 'activity', 'hub', 'flow', 'receipt', 'apps', 'versus', 'fanout', 'phone', 'wall', 'tally', 'log', 'queue', 'form'] as const; // ADR 1080 D7 — queue; ADR 1150 D3 — video
 /** ADR 1047 — a feature card pill's state. Presentation of authored text: the
  *  pill's `label` is the words; the state's legend words render beside it. */
 const FEATURE_TAG_STATES = ['now', 'soon'] as const;
@@ -142,7 +144,8 @@ const HERO_CTA_ICONS = ['play'] as const;
 /** ADR 1066 D1 — where a hero's picture sits. Absent = beside the copy (the
  *  grid); `below` = after the copy, the full width of the shell. */
 // ADR 1080 D6 — `band`, `card` and `panel` place a photo hero's picture.
-const HERO_PLACEMENTS = ['below', 'band', 'card', 'panel'] as const;
+// ADR 1243 D9 — `cover`: an image or video hero's media fills the section, the copy on it.
+const HERO_PLACEMENTS = ['below', 'band', 'card', 'panel', 'cover'] as const;
 /** ADR 1072 D2 — a gallery's arrangement. Absent = the even grid. */
 const GALLERY_LAYOUTS = ['lead'] as const;
 /** ADR 1073 D2 — where a timeline's head and picture sit. Absent = head on top, picture beside the rail. */
@@ -186,7 +189,8 @@ function buildSectionData(type: SectionType, d: Record<string, unknown>, partial
   // ADR 1038 D3 — a stats band's figures count up as they arrive. Only the stats
   // layout has figures, so a leftover flag on another layout is dropped.
   const count = type === 'columns' && data.layout === 'stats' && d.count === true ? true : undefined;
-  return defined({ ...data, motion, play, emphasis, count });
+  const loop = type === 'hero' && data.visual === 'run' && d.loop === true ? true : undefined;
+  return defined({ ...data, motion, play, emphasis, count, loop });
 }
 /** ADR 0920 D4 — a small drawing in place of a card icon (`panels`). */
 const COLUMN_ART = ['full-week', 'feed', 'solo'] as const;
@@ -199,6 +203,8 @@ const IMAGE_FRAMES = ['browser'] as const;
 const RICH_TEXT_VISUALS = ['chat', 'image', 'card'] as const; // ADR 1080 D8 — card
 /** ADR 1080 D5 — which side of the copy a richText picture sits on. */
 const RICH_TEXT_SIDES = ['start'] as const;
+/** ADR 1247 — a `video` section's layouts: absent = the film under its head; `split` = copy beside the film. */
+const VIDEO_LAYOUTS = ['split'] as const;
 const CHAT_FROM = ['person', 'guide'] as const;
 /** ADR 0920 D6 — `cta` alignment. */
 const CTA_ALIGNS = ['center', 'start', 'split'] as const; // ADR 1062 D4 — `split`: copy at the start, button at the end (stacks when narrow)
@@ -823,6 +829,17 @@ function ctaPicture(d: Record<string, unknown>): Record<string, string> {
   return { imageToken, alt };
 }
 
+/** ADR 1243 D5 — a `cta` band's background film: `videoSrc` + `posterSrc`, both paths on
+ *  this site. A film without a poster is a 400 on the base (dropped on an overlay). */
+function ctaVideo(d: Record<string, unknown>, partial: boolean): { videoSrc?: string; posterSrc?: string } {
+  const v = heroVideoFields(d, partial, 'cta');
+  if (v.videoSrc && !v.posterSrc) {
+    if (partial) return {};
+    throw new OpenwopError('validation_error', 'cta.posterSrc is required with a videoSrc (a path on this site, such as /media/band.jpg).', 400, { field: 'posterSrc' });
+  }
+  return v.videoSrc ? v : {};
+}
+
 /** ADR 1080 D12 — a photo beside a `card` form. Alt text is required with a token. */
 function formPicture(d: Record<string, unknown>): Record<string, string> {
   if (d.layout !== 'card') return {};
@@ -879,13 +896,13 @@ const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com'
  * to play video (the podcasts precedent, `features/podcasts/publicRoutes.ts`).
  * Anything else is a 400 on the base layer and dropped on a partial overlay.
  */
-function heroVideoFields(d: Record<string, unknown>, partial: boolean): { videoSrc?: string; posterSrc?: string } {
+function heroVideoFields(d: Record<string, unknown>, partial: boolean, section: 'hero' | 'cta' = 'hero'): { videoSrc?: string; posterSrc?: string } {
   const sameOrigin = (v: unknown, field: 'videoSrc' | 'posterSrc'): string | undefined => {
     if (v === undefined || v === null || (typeof v === 'string' && v.trim() === '')) return undefined;
     const path = typeof v === 'string' ? v.trim() : '';
     if (path.length <= MAX.url && isInternalHref(path)) return path;
     if (partial) return undefined;
-    throw new OpenwopError('validation_error', `hero.${field} must be a path on this site, such as /media/reel.mp4 (another origin is refused).`, 400, { field });
+    throw new OpenwopError('validation_error', `${section}.${field} must be a path on this site, such as /media/reel.mp4 (another origin is refused).`, 400, { field });
   };
   const videoSrc = sameOrigin(d.videoSrc, 'videoSrc');
   const posterSrc = sameOrigin(d.posterSrc, 'posterSrc');
@@ -1054,6 +1071,10 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       return {
         ...opt('eyebrow', MAX.eyebrow),
         ...(heading ? { heading } : {}),
+        // ADR 1061: reuse the public form reference, never copied fields or a new submit rail.
+        ...(visual === 'form' && cleanOpaqueToken(d.formId, 128) ? { formId: cleanOpaqueToken(d.formId, 128) } : {}),
+        ...(visual === 'form' && optionalCleanString(d.orgId, 120) ? { orgId: optionalCleanString(d.orgId, 120) } : {}),
+        ...(visual === 'form' && optionalCleanContent(d.formHeading, MAX.heading, 'formHeading') ? { formHeading: optionalCleanContent(d.formHeading, MAX.heading, 'formHeading') } : {}),
         ...(optionalCleanContent(d.subheading, MAX.text, 'subheading') ? { subheading: optionalCleanContent(d.subheading, MAX.text, 'subheading') } : {}),
         ...(body ? { body } : {}),
         ...(placement ? { placement } : {}),
@@ -1199,6 +1220,10 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       // ADR 1074 D1 — the screenshot beside the copy (`visual: 'image'`), always
       // in a browser frame. Kept like `chat` when the author switches visuals.
       const rtShot = richTextShot(d);
+      const labels = Array.isArray(d.sourceLabels) ? d.sourceLabels : Array.isArray(d.sources) ? d.sources : [];
+      const sourceLabels = labels.slice(0, 6)
+        .map((value: unknown) => typeof value === 'string' ? optionalCleanContent(value, MAX.label, 'sourceLabels') : undefined)
+        .filter((value): value is string => Boolean(value));
       return {
         ...opt('eyebrow', MAX.eyebrow),
         ...opt('heading', MAX.heading),
@@ -1215,6 +1240,8 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         ...(d.sources === true ? { sources: true } : {}),
         // ADR 1073 D1 — a pull quote under the heading (plain text, like a testimonial).
         ...(optionalCleanContent(d.quote, MAX.caption, 'quote') ? { quote: optionalCleanContent(d.quote, MAX.caption, 'quote') } : {}),
+        ...opt('lede', MAX.lede),
+        ...(sourceLabels.length ? { sourceLabels } : {}),
       };
     }
     case 'image': {
@@ -1254,13 +1281,18 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         // #6150 — a photo behind the band (alt required), and the hero's queue card
         // (ADR 1080 D7, same closed shape) beside the copy.
         ...ctaPicture(d),
+        // ADR 1243 D5 — a muted, looping film behind the band, under the hero's
+        // same-origin rule (ADR 1150 D3). A film needs its poster: the poster is what
+        // a reader who prefers reduced motion sees, and what shows before it plays.
+        ...ctaVideo(d, partial),
         ...(cleanHeroQueue(d.queue) ? { queue: cleanHeroQueue(d.queue) } : {}),
       };
     }
     case 'columns': {
       const cols = Array.isArray(d.columns) ? d.columns : [];
       const layout = COLUMN_LAYOUTS.includes(d.layout as typeof COLUMN_LAYOUTS[number]) ? (d.layout as string) : 'cards';
-      const mapped = cols.slice(0, MAX.columns).map((c) => {
+      // ADR 1243 D6 — a logo strip holds more marks than a card grid holds cards.
+      const mapped = cols.slice(0, layout === 'logos' ? MAX.logos : MAX.columns).map((c) => {
         const cc = c as { status?: unknown; state?: unknown; title?: unknown; text?: unknown; href?: unknown; icon?: unknown; optional?: unknown; eyebrow?: unknown; progress?: unknown; badge?: unknown; future?: unknown; partial?: unknown; count?: unknown; tone?: unknown; gauge?: unknown; art?: unknown; items?: unknown; wide?: unknown; imageToken?: unknown; alt?: unknown; frameUrl?: unknown; highlight?: unknown; callout?: unknown; tags?: unknown; more?: unknown; unit?: unknown; ctaLabel?: unknown; ctaUrl?: unknown; tall?: unknown; countLabel?: unknown; imagePosition?: unknown; tag?: unknown };
         const title = optionalCleanContent(cc.title, MAX.label, 'title');
         // Optional per-card link target → the whole card renders as a link
@@ -1364,10 +1396,22 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       });
       // ADR 1038 D8 — a flow holds at most six nodes; refuse rather than cut an
       // author's seventh step silently (a longer process is a timeline).
+      // ADR 1243 D6 — a logo strip is its pictures: a mark without one is a 400 on the base.
+      if (!partial && layout === 'logos' && mapped.some((c) => !c.imageToken)) {
+        throw new OpenwopError('validation_error', 'columns: every item of a logos strip needs an imageToken and its alt text.', 400, {});
+      }
       if (!partial && layout === 'flow' && cols.length > MAX.flowNodes) {
         throw new OpenwopError('validation_error', `columns: a flow holds at most ${MAX.flowNodes} steps; use the timeline layout for a longer process.`, 400, {});
       }
       const colNote = optionalCleanContent(d.note, MAX.sectionNote, 'note');
+      // ADR 1243 D10 — ONE section-level button under the grid (distinct from an
+      // item's own ctaLabel/ctaUrl, which live on columns[]). Both or neither: a label
+      // without a usable link, or a link without a label, is a 400 on the base.
+      const sectionCtaLabel = optionalCleanContent(d.ctaLabel, MAX.label, 'ctaLabel');
+      const sectionCtaUrl = d.ctaUrl === undefined ? '' : safeLink(d.ctaUrl, MAX.url);
+      if (!partial && Boolean(sectionCtaLabel) !== Boolean(sectionCtaUrl)) {
+        throw new OpenwopError('validation_error', 'columns.ctaLabel and columns.ctaUrl go together: set both (a safe link) or neither.', 400, { field: sectionCtaLabel ? 'ctaUrl' : 'ctaLabel' });
+      }
       const sectionStat = cleanSectionStat(d.stat);
       const numbers = pickEnum(STEP_NUMBERS, d.numbers);
       const toggles = cleanToggles(d.toggles);
@@ -1383,6 +1427,9 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         ...(!partial || has('layout') ? { layout } : {}),
         ...(!partial || has('columns') ? { columns: mapped } : {}),
         ...(colNote ? { note: colNote } : {}),
+        // ADR 1243 D10 — the label is copy (an overlay may translate it); the link is the base's.
+        ...(sectionCtaLabel && (partial || sectionCtaUrl) ? { ctaLabel: sectionCtaLabel } : {}),
+        ...(!partial && sectionCtaLabel && sectionCtaUrl ? { ctaUrl: sectionCtaUrl } : {}),
         // ADR 1069 D2 — the footnote as a boxed callout.
         ...(colNote && pickEnum(COLUMN_NOTE_STYLES, d.noteStyle) ? { noteStyle: pickEnum(COLUMN_NOTE_STYLES, d.noteStyle) } : {}),
         ...(numbers ? { numbers } : {}),
@@ -1399,6 +1446,8 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         ...(layout === 'gallery' && d.bleed === true ? { bleed: true } : {}),
         // ADR 1064 P3c — a flow's marks light in turn (a loop with a pause control).
         ...(layout === 'flow' && d.run === true ? { run: true } : {}),
+        // ADR 1243 D6 — a logo strip in grey, each mark in colour on hover or focus.
+        ...(layout === 'logos' && d.monochrome === true ? { monochrome: true } : {}),
         // ADR 1064 P3f — a timeline's picture beside the rail (alt required).
         // ADR 1071 D1 — the section's headline number, and its picture beside the head.
         ...(sectionStat ? { stat: sectionStat } : {}),
@@ -1549,7 +1598,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         ...headStyle(),
       };
     }
-    case 'statusTable': case 'dateCalc': case 'conversation': case 'featureIndex': case 'decisionTree': case 'scheduleSim': case 'films': case 'marginCalc': case 'allowanceGap': case 'partyViews': case 'stageChart':
+    case 'statusTable': case 'dateCalc': case 'conversation': case 'featureIndex': case 'decisionTree': case 'scheduleSim': case 'films': case 'marginCalc': case 'allowanceGap': case 'partyViews': case 'stageChart': case 'downtimeCalc': case 'embed':
       // ADR 1080 D1–D4, D15, D16; ADR 1082 `films` (held to the `video` URL rule).
       return { ...opt('eyebrow', MAX.eyebrow), ...opt('heading', MAX.heading), ...opt('lede', MAX.lede), ...tone(), ...headStyle(),
         ...buildDesignSectionData(type, d, partial, (v, field) => httpsMediaUrl(v, field, partial, undefined, 'films'), stored) };
@@ -1607,12 +1656,26 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       // rules, and a footnote under the pair.
       const film2 = cleanSecondFilm(d.film2, partial);
       const videoNote = optionalCleanContent(d.note, MAX.sectionNote, 'note');
+      // ADR 1247 — `layout: 'split'`: the copy (head, a markdown body, one button)
+      // in one column and the film in the other; `side: 'start'` puts the film first.
+      const videoLayout = pickEnum(VIDEO_LAYOUTS, d.layout);
+      const videoText = optionalCleanContent(d.text, MAX.markdown, 'text');
+      const videoCtaLabel = optionalCleanContent(d.ctaLabel, MAX.label, 'ctaLabel');
+      const videoCtaUrl = d.ctaUrl === undefined ? '' : safeLink(d.ctaUrl, MAX.url);
+      if (!partial && Boolean(videoCtaLabel) !== Boolean(videoCtaUrl)) {
+        throw new OpenwopError('validation_error', 'video.ctaLabel and video.ctaUrl go together: set both (a safe link) or neither.', 400, { field: videoCtaLabel ? 'ctaUrl' : 'ctaLabel' });
+      }
+      // ADR 1243 D1 — a YouTube video may stand in for the file: it plays through the
+      // youtube-nocookie facade (nothing loads from YouTube until the reader presses
+      // play), and its poster is optional. The URL must name a video.
+      if (!partial && youtubeUrl && !youtubeVideoId(youtubeUrl)) throw new OpenwopError('validation_error', 'video.youtubeUrl must be a YouTube video URL (watch, youtu.be, embed or shorts).', 400, { field: 'youtubeUrl' });
+      const youtubeOnly = Boolean(youtubeUrl && !src);
       if (!partial) {
-        if (!src) throw new OpenwopError('validation_error', 'video.src is required (an https:// URL to the video file).', 400, { field: 'src' });
-        if (!poster) throw new OpenwopError('validation_error', 'video.poster is required (an https:// URL to the poster image).', 400, { field: 'poster' });
+        if (!src && !youtubeOnly) throw new OpenwopError('validation_error', 'video.src is required (an https:// URL to the video file), or a youtubeUrl.', 400, { field: 'src' });
+        if (!poster && !youtubeOnly) throw new OpenwopError('validation_error', 'video.poster is required (an https:// URL to the poster image).', 400, { field: 'poster' });
         if (!title) throw new OpenwopError('validation_error', 'video.title is required.', 400, { field: 'title' });
         if (!description) throw new OpenwopError('validation_error', 'video.description is required (what the film shows, for screen readers and search).', 400, { field: 'description' });
-        if (!length) throw new OpenwopError('validation_error', 'video.length is required as m:ss (e.g. 1:57).', 400, { field: 'length' });
+        if (!length && !youtubeOnly) throw new OpenwopError('validation_error', 'video.length is required as m:ss (e.g. 1:57).', 400, { field: 'length' });
         if (uploadRaw && !uploadDate) throw new OpenwopError('validation_error', 'video.uploadDate must be YYYY-MM-DD or an ISO 8601 datetime with a timezone.', 400, { field: 'uploadDate' });
       }
       return {
@@ -1631,6 +1694,12 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         ...(youtubeUrl ? { youtubeUrl } : {}),
         ...(film2 ? { film2 } : {}),
         ...(videoNote ? { note: videoNote } : {}),
+        ...(videoLayout ? { layout: videoLayout } : {}),
+        ...(videoLayout && pickEnum(RICH_TEXT_SIDES, d.side) ? { side: pickEnum(RICH_TEXT_SIDES, d.side) } : {}),
+        ...(videoText ? { text: videoText } : {}),
+        // The label is copy (an overlay may translate it); the link is the base's (ADR 1243 D10).
+        ...(videoCtaLabel && (partial || videoCtaUrl) ? { ctaLabel: videoCtaLabel } : {}),
+        ...(!partial && videoCtaLabel && videoCtaUrl ? { ctaUrl: videoCtaUrl } : {}),
         // ADR 1063 P2b — the play control as a bottom-left chip (title + length).
         ...(d.chip === 'corner' ? { chip: 'corner' } : {}),
         ...tone(),
@@ -1709,7 +1778,10 @@ export function restoreItemStates(base: unknown, overlay: Record<string, unknown
   const own = type ? SECTION_ITEM_BASE_KEYS[type] : undefined;
   const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
   // A scheduleSim translation is aligned to the base by id first (ADR 1112 D6).
-  const copy = type === 'scheduleSim' ? alignSimOverlay(base, structuredClone(overlay)) : structuredClone(overlay);
+  // ADR 1243 D4 — likewise a downtimeCalc list of another length is the base's own copy.
+  const copy = type === 'scheduleSim' ? alignSimOverlay(base, structuredClone(overlay))
+    : type === 'downtimeCalc' ? alignDowntimeOverlay(base, structuredClone(overlay))
+      : structuredClone(overlay);
   const walk = (b: unknown, o: unknown, list = ''): void => {
     if (Array.isArray(b) && Array.isArray(o)) {
       const keys = [...(own?.all ?? []), ...(own?.lists?.[list] ?? [])];
@@ -4048,11 +4120,12 @@ export async function getPublishedBySlug(tenantId: string, orgId: string, slug: 
   // ADR 0204 C4 — the ONE delivery chokepoint resolves shared-section refs
   // (every published read routes through here: cms by-slug, publishing public
   // page, /v1/content, the workflow surface's getPage).
-  if (direct) return { page: await resolveSharedRefs(direct) };
+  // ADR 0355 (correction 2026-12-15) — review-only [src_N] markers never reach a reader.
+  if (direct) return { page: stripSourceMarkersDeep(await resolveSharedRefs(direct)) };
   const redirect = (await redirects.list()).find((r) => r.tenantId === tenantId && r.orgId === orgId && r.fromSlug === slug);
   if (redirect) {
     const target = all.find((p) => p.slug === redirect.toSlug && p.status === 'published');
-    if (target) return { page: await resolveSharedRefs(target), redirectedFrom: slug };
+    if (target) return { page: stripSourceMarkersDeep(await resolveSharedRefs(target)), redirectedFrom: slug };
   }
   return null;
 }
@@ -4360,8 +4433,10 @@ export async function eraseCmsSubject(tenantId: string, subjectKey: string): Pro
  *  - `cmsLocaleGrants`: their own translator grants (org, locales); a grant
  *    someone else set has `updatedBy` masked. Grants the person SET for someone
  *    else are left out: that row describes the other member.
- * Left out: page sections and localizations, the content-language settings and
- * page-experiment attribution (org configuration the eraser re-attributes).
+ *  - `cmsLanguageSettings`: the per-org content-language settings the person
+ *    last changed (org, locales, time, `updatedBy`) — ADR 1227 P2: the eraser
+ *    re-attributes this `updatedBy`, so the export shows it first.
+ * Left out: page sections and localizations, and page-experiment attribution.
  * Read only.
  */
 export async function exportCmsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
@@ -4389,10 +4464,13 @@ export async function exportCmsSubject(tenantId: string, subjectKey: string): Pr
   const grantRows = (await localeGrants.list())
     .filter((g) => g.tenantId === tenantId && hit(g.subject))
     .map((g) => ({ orgId: g.orgId, subject: g.subject, locales: g.locales, updatedBy: mask(g.updatedBy), updatedAt: g.updatedAt }));
+  const languageRows = (await contentLanguageSettingsUpdatedBy(tenantId, forms))
+    .map((l) => ({ orgId: l.orgId, baseLocale: l.baseLocale, supportedLocales: l.supportedLocales, autoTranslateOnPublish: l.autoTranslateOnPublish, updatedBy: l.updatedBy, updatedAt: l.updatedAt }));
   return {
     ...(pageRows.length ? { cmsPagesAttributed: pageRows } : {}),
     ...(versionRows.length ? { cmsVersionsPublished: versionRows } : {}),
     ...(sectionRows.length ? { cmsSharedSections: sectionRows } : {}),
     ...(grantRows.length ? { cmsLocaleGrants: grantRows } : {}),
+    ...(languageRows.length ? { cmsLanguageSettings: languageRows } : {}),
   };
 }

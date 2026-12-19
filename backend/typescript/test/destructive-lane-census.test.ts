@@ -174,6 +174,13 @@ const HOLD_CONSULT: Record<string, Consult> = {
   // radius (it would pull in a large population at once) and is filed as `DOCWF-5` rather than
   // smuggled into a feature fix.
   'features/projects/projectsService.ts#deleteProject': { mode: 'asserts' },
+  // ADR 1237 P5 — the generated probes seed synthetic rows in a probe tenant and erase them
+  // through the ONE subject-erasure runner, which asserts the hold. It deletes nothing the census
+  // counts (checked by (c)); the org probe deletes only its own synthetic org (`deleteOrg`,
+  // probes.ts:171). It runs only in the kit lane and tests, on `memory://`.
+  // NOT CENSUSED, a pre-existing gap: `deleteOrg` (host/accessControlService.ts) consults no
+  // legal hold and has no row here (only its retry sweep skips held tenants). See ADR 1237 P5.
+  'proofline/probes.ts#runProbes': { mode: `delegates-to:${'host/subjectErasure.ts#eraseSubject'}` },
   'host/subjectMemory.ts#eraseSubjectMemory': { mode: `registrant-of:${'host/subjectErasure.ts#eraseSubject'}` },
   'host/vector/vectorTenantPurge.ts#purgeNamespaceVectors': {
     mode: 'exempt-unpinned',
@@ -194,6 +201,8 @@ const HOLD_CONSULT: Record<string, Consult> = {
   // The `registerTenantPurgeHook` registrants (named functions) run INSIDE `purgeTenantHostExt`.
   // ADR 1190 grade ENV-2 — the secret-envelope quarantine rows of a torn-down tenant.
   'byok/secretResolver.ts#purgeTenantSecretQuarantine': { mode: `registrant-of:${HOSTEXT_PURGE}` },
+  // ADR 1223 D5 — the tenant operation lock and generation rows.
+  'host/tenantOpLockPurge.ts#purgeTenantOpLocks': { mode: `registrant-of:${HOSTEXT_PURGE}` },
   'features/assistant/assistantService.ts#purgeTenantAssistantIndexes': { mode: `registrant-of:${HOSTEXT_PURGE}` },
   'features/knowledge-sync/knowledgeSyncService.ts#purgeTenantSyncCursors': { mode: `registrant-of:${HOSTEXT_PURGE}` },
   'features/connections/tenantTeardown.ts#purgeTenantConnectionChildren': { mode: `registrant-of:${HOSTEXT_PURGE}` },
@@ -218,6 +227,10 @@ const HOLD_CONSULT: Record<string, Consult> = {
   // also keeps pinned runs and the source of any non-terminal fork. `asserts` is checked by
   // (b) on the call's spelling; the behaviour is witnessed in `adr1172-retention-keeps.test.ts`.
   'host/retentionSweepDaemon.ts#pruneEngineTables': { mode: 'asserts' },
+  // ADR 0566 — notification retention, ticked from `pruneEngineTables`. It reads
+  // `listHeldTenantsFrom` itself (skipping the leg when the read throws), passes the
+  // held set to the candidate query, and holds the ONLY call of the delete primitive.
+  'notifications/retention.ts#pruneNotificationRetention': { mode: 'asserts' },
   'host/retentionSweepDaemon.ts#startRetentionSweepDaemon': {
     mode: 'exempt-unpinned',
     reason: 'GAP: the tick itself prunes two dedupe caches directly. `pruneOnceByPrefix` targets the `idempotency` table (no tenant '
@@ -318,6 +331,7 @@ const DESTRUCTIVE_NAME_RE = /^(sweepExpired\w*|__run\w+Once|purgeTenant\w*)$/;
 const PRIMITIVES = new Set([
   'deleteAllTenantData', 'pruneTerminalRuns', 'pruneWebhookDeliveries', 'pruneIdempotentResponses', 'pruneOnceByPrefix',
   'pruneDeliveryLog', // ADR 1043 RELAY-LOG-RETENTION-1
+  'deleteNotificationsForRetention', // ADR 0566 notification retention
   ...Object.values(SEAMS).map((id) => id.split('#')[1]!),
 ]);
 
@@ -326,7 +340,7 @@ const HOLD_CONSULT_NAMES = ['assertNoRetentionHold', 'getRetentionHold', 'listHe
 const HOLD_CONSULT_RE = new RegExp(`\\b(${HOLD_CONSULT_NAMES.join('|')})\\s*\\(`);
 
 /** A deletion in a lane's OWN text (for `delegates-to` and the `no-delete-token` pin). */
-const DELETE_TOKEN_RE = /\b(kvDelete|deleteAllTenantData|deleteRun|pruneTerminalRuns|pruneWebhookDeliveries|pruneIdempotentResponses|pruneOnceByPrefix|purgeTenant\w*|deleteById)\s*\(|\.delete\s*\(/;
+const DELETE_TOKEN_RE = /\b(kvDelete|deleteAllTenantData|deleteRun|pruneTerminalRuns|pruneWebhookDeliveries|pruneIdempotentResponses|pruneOnceByPrefix|deleteNotificationsForRetention|purgeTenant\w*|deleteById)\s*\(|\.delete\s*\(/;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Source walking + AST helpers.

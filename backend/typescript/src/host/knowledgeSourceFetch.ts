@@ -646,6 +646,7 @@ async function fetchBoxBytes(deps: KnowledgeFetchDeps, ref: string, maxBytes: nu
   //    fetch it un-credentialed + SSRF-guarded.
   const dl = await brokeredFetch(egressDeps, { ...pinOf(deps), provider: 'box', url: `https://api.box.com/2.0/files/${id}/content`, redirect: 'manual' });
   if (dl.outcome === 'no_connection') throw new OpenwopError('credential_required', 'Connect your Box account first.', 409, { provider: 'box' });
+  if (dl.outcome === 'provider_unavailable') throw new OpenwopError('upstream_unavailable', 'Box could not be reached to refresh your connection. It is still connected; try again in a few minutes.', 502, { service: 'httpClient', provider: 'box' }); // ADR 1214 P2 (v2 registry: 502, details.service)
   if (dl.outcome === 'host_not_allowed') throw new OpenwopError('validation_error', 'Resolved Box URL is not an allowed host.', 400, {});
   if (dl.outcome === 'insecure_base') throw new OpenwopError('validation_error', 'Box URL must be https.', 400, {});
   if (dl.outcome === 'request_failed') throw new OpenwopError('internal_error', 'Could not reach Box.', 502, { provider: 'box' });
@@ -1093,6 +1094,10 @@ type Sent = Extract<Awaited<ReturnType<typeof brokeredFetch>>, { outcome: 'sent'
 function failClosed(r: Awaited<ReturnType<typeof brokeredFetch>>, provider: string): asserts r is Sent {
   if (r.outcome === 'no_connection') {
     throw new OpenwopError('credential_required', `Connect your ${providerLabel(provider)} account first, then import.`, 409, { provider });
+  }
+  if (r.outcome === 'provider_unavailable') {
+    // ADR 1214 P2 — connected, but the provider is down: not a reconnect.
+    throw new OpenwopError('upstream_unavailable', `${providerLabel(provider)} could not be reached to refresh your connection. It is still connected; try again in a few minutes.`, 502, { service: 'httpClient', provider });
   }
   if (r.outcome === 'host_not_allowed') {
     throw new OpenwopError('validation_error', 'Resolved source URL is not an allowed provider API host.', 400, { provider, host: r.host });

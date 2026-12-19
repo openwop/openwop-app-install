@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/hostExtPersistence.ts
++++ b/backend/typescript/src/host/hostExtPersistence.ts
+@@ -939,7 +939,7 @@
+   async put(item: T): Promise<void> {
+     const id = this.idOf(item);
+     const value = JSON.stringify(item);
+-    checkValueSize(this.name, value); // ADR 1180 DOC-10 — before the marker, so a refused write leaves nothing
++    // checkValueSize(this.name, value); // ADR 1180 DOC-10 — before the marker, so a refused write leaves nothing
+     checkValueSchema(this.name, value); // ADR 1182 DOC-7 — warn by default; enforce refuses before the marker too
+     // FU-DATA-2 — marker BEFORE row: a crash between the two writes leaves a
+     // stale/early marker, which the indexed reads self-heal (a marker whose row

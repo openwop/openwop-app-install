@@ -11,16 +11,29 @@ import { captureLocalEnvironment, cookieClient, executeValue, localOverrides, re
 
 const OPERATOR = 'user:node-import-policy-operator', MEMBER = 'user:node-import-policy-member';
 const MKT = '/host/openwop-app/marketplace';
-let fixture: ReturnType<typeof signedRegistry> | undefined;
+// Fixture, env and the app's module graph load at COLLECTION time, not inside
+// beforeAll. Importing src/index.js transforms and evaluates the whole server
+// graph. MEASURED 2026-12-13: alone, 10.5 s of transform inside a 15.2 s hook;
+// under 16 nice'd CPU hogs, 27.3 s of transform and "Hook timed out in 30000ms"
+// (2 of 2), as in trains T2c and T3 (load 25 on 8 cores). Collection has
+// no timer. The env overrides are still in place before any app module reads
+// them, exactly as before; only the import's clock moved. createApp's boot stays
+// in the hook, like every other createApp test.
+const fixture = signedRegistry('http', ['1.0.0', '1.1.0']);
 let environment: ReturnType<typeof captureLocalEnvironment> | undefined;
+let modules: { seam: typeof import('../src/routes/authTestSeam.js'); index: typeof import('../src/index.js') };
+try {
+  environment = captureLocalEnvironment(localOverrides(fixture.packDir, fixture.registry, 'none', OPERATOR, true));
+  modules = { seam: await import('../src/routes/authTestSeam.js'), index: await import('../src/index.js') };
+} catch (error) {
+  try { fixture.close(); } finally { environment?.restore(); }
+  throw error;
+}
 let server: Server | undefined, base = '';
 beforeAll(async () => {
-  fixture = signedRegistry('http', ['1.0.0', '1.1.0']);
-  environment = captureLocalEnvironment(localOverrides(fixture.packDir, fixture.registry, 'none', OPERATOR, true));
-  const { testAuthSeamStartupError } = await import('../src/routes/authTestSeam.js');
-  expect(testAuthSeamStartupError({ ...environment.original, OPENWOP_TEST_AUTH_ENABLED: 'true' }), 'local auth fixture admission').toBeNull();
-  const { createApp } = await import('../src/index.js');
-  const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'node-policy-http', serviceVersion: '0.0.0', enableConsoleTracer: false });
+  if (!environment) throw new Error('Local environment fixture was not captured');
+  expect(modules.seam.testAuthSeamStartupError({ ...environment.original, OPENWOP_TEST_AUTH_ENABLED: 'true' }), 'local auth fixture admission').toBeNull();
+  const app = await modules.index.createApp({ port: 0, storageDsn: 'memory://', serviceName: 'node-policy-http', serviceVersion: '0.0.0', enableConsoleTracer: false });
   const { enableTenantOverride } = await import('../src/host/featureToggles/service.js');
   for (const tenant of [OPERATOR, MEMBER]) {
     const outcome = await enableTenantOverride('marketplace', tenant, 'node-import-policy-fixture');
@@ -42,11 +55,11 @@ afterAll(async () => {
       const own = server;
       await new Promise<void>((resolve, reject) => own.close((error) => error ? reject(error) : resolve()));
     }
-  } finally { try { fixture?.close(); } finally { environment?.restore(); } }
+  } finally { try { fixture.close(); } finally { environment?.restore(); } }
 });
 
 it('an admitted operator gets truthful loaded-pack409 and unchanged no-op, while a real nonoperator cannot install', async () => {
-  if (!fixture || !base) throw new Error('Real HTTP fixture did not finish admission');
+  if (!base) throw new Error('Real HTTP fixture did not finish admission');
   const { installPackFromRegistry, verifyInstalledPack } = await import('../src/packs/registryInstaller.js');
   const { loadPackFromManifest } = await import('../src/packs/tarballLoader.js');
   const { getNodeRegistry } = await import('../src/executor/nodeRegistry.js');

@@ -327,12 +327,16 @@ export function registerCampaignIntelRoutes(deps: RouteDeps): void {
   // ── ADR 0956 D5 — UTM governance (per client org) ──
   const ORG = `${BASE}/orgs/:orgId`;
   const userOrUnknown = (req: Request): string => actingUserOf(req) ?? 'unknown';
+  /** Whether this caller may change the rules and aliases: the SAME predicate the
+   *  PUT/DELETE routes enforce, sent on the reads so the screen can say "view only"
+   *  before someone types. Presentation only; the writes still check. */
+  const canEditUtm = (req: Request, orgId: string): Promise<boolean> => orgScopeGranted(tenantOf(req), actingUserOf(req), orgId, 'workspace:write');
 
   app.get(`${ORG}/utm-policy`, async (req, res, next) => {
     try {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       await requireOrgScopeFor(req, req.params.orgId, 'workspace:read');
-      res.json(await getUtmPolicy(tenantOf(req), req.params.orgId));
+      res.json({ ...(await getUtmPolicy(tenantOf(req), req.params.orgId)), canEdit: await canEditUtm(req, req.params.orgId) });
     } catch (err) { next(err); }
   });
 
@@ -365,7 +369,7 @@ export function registerCampaignIntelRoutes(deps: RouteDeps): void {
     try {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       await requireOrgScopeFor(req, req.params.orgId, 'workspace:read');
-      res.json({ aliases: await listAliases(tenantOf(req), req.params.orgId) });
+      res.json({ aliases: await listAliases(tenantOf(req), req.params.orgId), canEdit: await canEditUtm(req, req.params.orgId) });
     } catch (err) { next(err); }
   });
 

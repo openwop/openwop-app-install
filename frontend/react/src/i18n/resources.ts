@@ -8,12 +8,45 @@
  *   feature→  src/features/<id>/i18n/<locale>.ts   (ns = <id>)
  *   adopter→  src/adopter/features/<id>/i18n/<locale>.ts (ns = <id>; ADR 1031)
  *   area   →  src/<area>/i18n/<locale>.ts          (ns = <area>)
- * Each exports `export const messages = { key: 'value', … } as const;`. The
+ * Each exports `export const messages = { key: 'value', … } as const;`. An
+ * adopter's `src/adopter/i18n/overrides/<locale>.ts` then rewords named keys of
+ * any namespace but `auth`/`consent` as each catalog loads (ADR 1107 D3,
+ * `adopterOverrides.ts`). The
  * namespace is derived from the path, so adding a feature/locale auto-registers
  * with no edit to a shared list. `check-i18n` enforces cross-locale key parity.
  */
 
+import { ADOPTER_WORDING_OVERRIDES, applyAdopterOverrides } from './adopterOverrides.js';
+
 type CatalogModule = { messages?: Record<string, unknown> };
+
+/**
+ * ADR 1107 D3 — whether the adopter ships wording overrides. A build-time
+ * constant (`vite.config.ts` `define`, true only when `src/adopter/i18n/overrides/`
+ * exists), so in the stock build every `WORDING ? … : …` below folds away and
+ * the override module is never bundled. Undefined outside the app build (vitest,
+ * the site runtime) reads as off; a test switches it on with `vi.stubGlobal`.
+ */
+declare const __ADOPTER_WORDING__: boolean | undefined;
+const WORDING = typeof __ADOPTER_WORDING__ !== 'undefined' && __ADOPTER_WORDING__ === true;
+
+/** Merge one namespace's overrides (`messages` itself when there are none). */
+function overridden(locale: string, ns: string, messages: Record<string, unknown> | null): Record<string, unknown> | null {
+  return WORDING && messages ? applyAdopterOverrides(ADOPTER_WORDING_OVERRIDES, locale, ns, messages) : messages;
+}
+
+/** ADR 1107 D3 — merge the adopter's wording overrides into every namespace of
+ *  one locale's resources. With no overrides each namespace keeps its object. */
+function withOverrides(
+  locale: string,
+  resources: Record<string, Record<string, unknown>>,
+): Record<string, Record<string, unknown>> {
+  for (const ns of Object.keys(resources)) {
+    const messages = resources[ns];
+    if (messages) resources[ns] = applyAdopterOverrides(ADOPTER_WORDING_OVERRIDES, locale, ns, messages);
+  }
+  return resources;
+}
 
 function nsFromPath(path: string): string {
   let m = path.match(/\/features\/([^/]+)\/i18n\/[^/]+\.ts$/);
@@ -123,22 +156,33 @@ for (const [path, loader] of Object.entries(import.meta.glob(['/src/features/*/i
  * `workforces` and `settings` qualify for the featureToggles reason (shared-chunk
  * headroom, 2026-10-26): every renderer is a page `chrome/features.tsx` lazy-imports
  * as a route, and nothing outside either directory reads the namespace.
+ *
+ * `chatChannels`, `chatVoice` and `chatLibrary` (2026-12-08) are the `chat` area catalog
+ * split by surface, the step check-bundle-budget.mjs names for when the eager `i18n` chunk
+ * reaches its budget (it had about 60 B left). They hold ONLY copy: the readers stay in
+ * `src/chat/`, each a surface that `chat` reaches only through `lazy(() => import(...))`
+ * (the channel dialogs, the live voice controller, the artifact library), reading through
+ * `useTranslation(['chat', '<ns>'])`, which suspends inside that surface's boundary until
+ * the catalog loads. `namespaceSplit.test.ts` pins the reader files and the lazy entries.
  */
 /**
  * The deferred AREA namespaces above, as a set the lazy-locale partition below reads
  * (2026-11-30). The `en` globs stay literal because Vite needs literal patterns;
  * `namespaceSplit.test.ts` pins this set to them and to vite.config.ts.
  */
-const LAZY_AREA_NAMESPACES: ReadonlySet<string> = new Set(['featureToggles', 'assistantAction', 'workforces', 'settings']);
-for (const [path, loader] of Object.entries(import.meta.glob(['/src/featureToggles/i18n/en.ts', '/src/assistantAction/i18n/en.ts', '/src/workforces/i18n/en.ts', '/src/settings/i18n/en.ts']))) {
+const LAZY_AREA_NAMESPACES: ReadonlySet<string> = new Set(['featureToggles', 'assistantAction', 'workforces', 'settings', 'chatChannels', 'chatVoice', 'chatLibrary']);
+for (const [path, loader] of Object.entries(import.meta.glob(['/src/featureToggles/i18n/en.ts', '/src/assistantAction/i18n/en.ts', '/src/workforces/i18n/en.ts', '/src/settings/i18n/en.ts', '/src/chatChannels/i18n/en.ts', '/src/chatVoice/i18n/en.ts', '/src/chatLibrary/i18n/en.ts']))) {
   enFeatureLoaders[nsFromPath(path)] = loader;
 }
 
 const en = build({
   ...import.meta.glob('/src/i18n/locales/en/*.ts', { eager: true }),
   ...shellFeatureCatalogs,
-  ...import.meta.glob(['/src/*/i18n/en.ts', '!/src/featureToggles/i18n/en.ts', '!/src/assistantAction/i18n/en.ts', '!/src/workforces/i18n/en.ts', '!/src/settings/i18n/en.ts'], { eager: true }),
+  ...import.meta.glob(['/src/*/i18n/en.ts', '!/src/featureToggles/i18n/en.ts', '!/src/assistantAction/i18n/en.ts', '!/src/workforces/i18n/en.ts', '!/src/settings/i18n/en.ts', '!/src/chatChannels/i18n/en.ts', '!/src/chatVoice/i18n/en.ts', '!/src/chatLibrary/i18n/en.ts'], { eager: true }),
 });
+
+// ADR 1107 D3 — the adopter's `en` wording, over the eager catalogs.
+if (WORDING) withOverrides('en', en.resources);
 
 // ADR 1031 — nor may a lazy (adopter) namespace shadow an eager one.
 for (const ns of Object.keys(enFeatureLoaders)) if (en.resources[ns]) throw new Error(`[i18n] duplicate namespace '${ns}'`);
@@ -151,7 +195,7 @@ export async function loadEnNamespace(ns: string): Promise<Record<string, unknow
   const loader = enFeatureLoaders[ns];
   if (!loader) return null;
   const mod = (await loader()) as CatalogModule;
-  return mod.messages ?? null;
+  return WORDING ? overridden('en', ns, mod.messages ?? null) : mod.messages ?? null;
 }
 
 /** `{ <namespace>: { <key>: <value> } }` for the `en` locale (the source of truth). */
@@ -285,7 +329,7 @@ export async function loadLocaleResources(
       loaded[path] = await load();
     }),
   );
-  return build(loaded).resources;
+  return WORDING ? withOverrides(locale, build(loaded).resources) : build(loaded).resources;
 }
 
 /** True when `ns` is deferred out of `locale`'s shell chunk. Cheap + sync, so the
@@ -309,5 +353,5 @@ export async function loadLocaleNamespace(
   const loader = partsFor(locale)?.features[ns];
   if (!loader) return null;
   const mod = (await loader()) as CatalogModule;
-  return mod.messages ?? null;
+  return WORDING ? overridden(locale, ns, mod.messages ?? null) : mod.messages ?? null;
 }

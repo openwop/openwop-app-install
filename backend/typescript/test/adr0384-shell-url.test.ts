@@ -18,13 +18,20 @@
  * refresh is not cache-busted (`cb=`), the check runs more often than every
  * `SHELL_BUNDLE_CHECK_MS` or a live bundle forces a refresh, an unreachable
  * bundle check forces one, or the check stops running at all.
+ * ADR 1224 P1 (`spa_shell_changed`): red when a refresh to a different bundle
+ * logs no line or more than one, names the wrong `reasonCode`, reports a `staleForMs`
+ * that is not the time from the last bundle check that saw the old bundle live
+ * to the last request served the old shell (idle time counted, or `null` read
+ * as 0), or logs when the bundle did not change. Sabotage: move
+ * `shellCache = body` below the log block (log before the cache is replaced) →
+ * the line reads the old bundle and the bundle_gone case goes red.
  * Honest ceiling: the bounded-wait case measures a real ~1 s deadline.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
-import { __expireShellRefreshForTests, __resetShellCacheForTests, __shellTtlMsForTests } from '../src/features/publishing/routes.js';
+import { __expireShellRefreshForTests, __resetShellCacheForTests, __shellTtlMsForTests } from '../src/host/siteShell.js';
 
 let PORT = 0; let server: http.Server;
 let shellServer: http.Server; let SHELL_URL = '';
@@ -331,5 +338,99 @@ describe('ADR 0384 — a starved refresh must not wedge the cache (2026-08-08)',
     expect((await humanGet('/')).body).toContain('SHELL v1');
     expect(assetHits, 'the bundle check ran (and could not reach the origin)').toBe(1);
     expect(shellHits).toBe(1);
+  });
+  // ADR 1224 P1 — one `spa_shell_changed` line per release per instance.
+  const captureLog = (): { lines: () => Record<string, unknown>[]; restore: () => void } => {
+    const raw: string[] = [];
+    const write = process.stdout.write.bind(process.stdout);
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      raw.push(String(chunk));
+      return write(chunk, ...(rest as []));
+    });
+    return {
+      lines: () => raw.flatMap((c) => c.split('\n')).filter((l) => l.includes('"spa_shell_changed"')).map((l) => JSON.parse(l) as Record<string, unknown>),
+      restore: () => spy.mockRestore(),
+    };
+  };
+
+  it('ADR 1224 — a pruned bundle logs spa_shell_changed once, with the new bundle and how long the old shell was served after it was last seen live', async () => {
+    process.env.OPENWOP_SPA_SHELL_URL = SHELL_URL;
+    process.env.OPENWOP_SPA_SHELL_TTL_S = '60';
+    shellBody = shellWith('index-OLD1.js', 'SHELL v1');
+    liveBundles = new Set(['/assets/index-OLD1.js']);
+    await humanGet('/');
+    advance(11_000);
+    await humanGet('/'); // the bundle check sees OLD1 answer as JavaScript
+    expect(assetHits).toBe(1);
+    const log = captureLog();
+    try {
+      shellBody = shellWith('index-NEW2.js', 'SHELL v2');
+      liveBundles = new Set(['/assets/index-NEW2.js']);
+      advance(4_000);
+      expect((await humanGet('/')).body, 'inside 10 s: no check, the old shell is served').toContain('SHELL v1');
+      advance(7_000);
+      expect((await humanGet('/')).body).toContain('SHELL v2');
+      await humanGet('/'); // a later request inside the window logs nothing more
+      const lines = log.lines();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({ reasonCode: 'shell_changed_bundle_gone', bundle: '/assets/index-NEW2.js', previous: '/assets/index-OLD1.js' });
+      // Only Date is faked: the old shell was last served 4 s after the check
+      // that saw its bundle live, and the detecting request got the new shell.
+      expect(lines[0]!.staleForMs).toBe(4_000);
+    } finally {
+      log.restore();
+    }
+  });
+
+  it('ADR 1224 — a TTL refresh to a new bundle logs shell_changed_ttl; staleForMs is null when no check saw the old bundle', async () => {
+    process.env.OPENWOP_SPA_SHELL_URL = SHELL_URL;
+    process.env.OPENWOP_SPA_SHELL_TTL_S = '1';
+    shellBody = shellWith('index-OLD1.js', 'SHELL v1');
+    await humanGet('/');
+    const log = captureLog();
+    try {
+      shellBody = shellWith('index-NEW2.js', 'SHELL v2');
+      lapseTtl();
+      expect((await humanGet('/')).body).toContain('SHELL v2');
+      expect(log.lines()).toEqual([expect.objectContaining({ reasonCode: 'shell_changed_ttl', staleForMs: null, bundle: '/assets/index-NEW2.js' })]);
+    } finally {
+      log.restore();
+    }
+  });
+
+  it('ADR 1224 — idle time is not staleness: a release during a quiet spell logs staleForMs 0', async () => {
+    process.env.OPENWOP_SPA_SHELL_URL = SHELL_URL;
+    process.env.OPENWOP_SPA_SHELL_TTL_S = '60';
+    shellBody = shellWith('index-OLD1.js', 'SHELL v1');
+    liveBundles = new Set(['/assets/index-OLD1.js']);
+    await humanGet('/');
+    advance(11_000);
+    await humanGet('/'); // the check sees OLD1 live; this is also the last request served
+    const log = captureLog();
+    try {
+      shellBody = shellWith('index-NEW2.js', 'SHELL v2');
+      liveBundles = new Set(['/assets/index-NEW2.js']);
+      advance(600_000); // ten quiet minutes; the next request refreshes and gets the new shell
+      expect((await humanGet('/')).body).toContain('SHELL v2');
+      expect(log.lines()).toEqual([expect.objectContaining({ reasonCode: 'shell_changed_ttl', staleForMs: 0 })]);
+    } finally {
+      log.restore();
+    }
+  });
+
+  it('ADR 1224 — a refresh that keeps the same bundle logs nothing', async () => {
+    process.env.OPENWOP_SPA_SHELL_URL = SHELL_URL;
+    process.env.OPENWOP_SPA_SHELL_TTL_S = '1';
+    shellBody = shellWith('index-OLD1.js', 'SHELL v1');
+    await humanGet('/');
+    const log = captureLog();
+    try {
+      shellBody = shellWith('index-OLD1.js', 'SHELL v1 copy edit');
+      lapseTtl();
+      expect((await humanGet('/')).body).toContain('SHELL v1 copy edit');
+      expect(log.lines()).toEqual([]);
+    } finally {
+      log.restore();
+    }
   });
 });

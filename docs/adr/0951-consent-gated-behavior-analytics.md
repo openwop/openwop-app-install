@@ -454,6 +454,33 @@ All four locales name the unavailable state. Tests reproduced the previous
 false available/offered claims and the UI ignoring the availability field
 before repair. Direct privacy, consent, retention and erasure tests remain.
 
+## P1 correction — click maps and attention had no data on app pages (2026-12-15)
+
+The P1 build record above was wrong in practice on pages the app itself serves.
+
+- **Clicks.** Capture took the nearest `[id]`, which on an app page is the shell's
+  `<main id="site-main">`, and ingest stored the id *instead of* the square. Every such
+  click became one undrawable cell. Now a click always stores its square in `clicks`,
+  and also, when it landed on one, the nearest named element or section in a new
+  optional row field, `named` (the same 500-key cap). A wrapper around the page or its
+  sections is never named. A click without a position is a typed 400, with one exception:
+  a tab opened before this change sends an element id and no position, and that click is
+  left out while the rest of its batch counts.
+- **Attention.** Capture watched `data-owx-section`, which nothing wrote. Both page
+  renderers now put the section's stored id on its root (`sectionAnchor` in each half,
+  compared by a test). The id alphabet gains `.` and `:`, because stored ids are
+  `sec:…`. A section counts as in view at half visible, or when it fills half the
+  window: a section taller than two windows can never show half of itself.
+- **Names.** The heat-map read returns `sections` (type, heading, place on the page) for
+  the ids it counted, through a resolver the CMS registers. A section since removed is
+  named from the page's version history.
+- **Rows written before this.** They still count in the click total. Clicks stored only
+  as an element have no position, so the panel says how many are not drawn; they age out
+  at 13 months. `site-main` is left out of the element list.
+- **Unchanged.** Consent gates, the arm floor, the caps and retention. A row still names
+  no visitor, and still holds no page text. Past 500 distinct squares in one row, a click
+  counts in `other` and is not drawn.
+
 ## P2 privacy amendment — approved 2026-10-28
 
 **Decision status: approved directly by David in the release coordinator's Codex
@@ -1524,3 +1551,58 @@ The step's error is rethrown in every case. `prepareToggleWrite` also abandons w
 | An OFF that never landed fenced the tenant and the sweep deleted its recordings | `adr0951-p2-toggle-write-reconcile.test.ts` "a write that never landed…": red on the old service |
 | An OFF that landed and then threw must still fence | same file, "a write that landed and then threw…": green on both, so the change does not over-abandon |
 | Seam behaviour for put, compare-and-swap, delete, part-way multi-row writes, failed read-backs and prepare failures | `feature-toggle-write-listener.test.ts` "a throwing store step": 5 of its 6 cases are red on the old service |
+
+### P1 addition: the first screen on heat maps (Campaign Studio BEH-02) — 2026-12-18
+
+Scroll reach said how far page views got, with nothing to say where the first
+screen ("the fold") ends, so "half never scroll" could not be read off it.
+
+- **Capture.** The page-end scroll report carries `fold`: the window height as a
+  share of the page height, read once when capture starts. A page that grows
+  later (a lazy section) must not turn a visit that never scrolled into one that
+  went further. A window with no height sends none.
+- **Storage.** A heat row gains `fold: { sum, views, past }`: the sum of the
+  reported shares, how many page views reported one, and how many of those
+  reached more than half a percent of the page beyond it. Three totals per page,
+  device, arm and day. No visit, and no screen size, is stored. `HEAT_ROW_FIELDS`
+  and the no-identifier test list it.
+- **Read.** `fold: { avg, views, past }` over the reporting page views, and
+  `foldByDevice` when all devices are asked for. Both are held to the BEH-18
+  minimum, counted over the page views that REPORTED a first screen, so the
+  average does not appear from a handful of visits in the days after release.
+- **Old data.** Page views recorded before this carry no first screen. They stay
+  in every other count and are left out of the average; the screen says when the
+  first screen is not known yet.
+- **Page.** The scroll tab states where the first screen ends, the share that
+  went further, the count behind it, each device, and marks the table row. The
+  click map draws it as a dashed line.
+
+Not built: a first screen drawn on an image of the page (the map is drawn on the
+page's proportions, not a screenshot), the page types not yet measured, and a
+test on a real browser page.
+
+### Addition: two heat maps side by side (Campaign Studio BEH-08, part) — 2026-12-19
+
+`frontend/react/src/features/analytics/HeatCompare.tsx`, used by `HeatmapPanel`.
+Frontend only: the second side is the same aggregate read (`GET …/heatmap`) asked
+for a second time.
+
+- **A version control.** The read's existing `arm` filter now has a control. Only
+  versions at or above the k-anonymity floor are listed (D4/Q5 unchanged).
+- **Compare with.** Another device, another period, or another version. One thing
+  differs per choice, so a difference can be read.
+- **Sample size on each side.** A table of page views and clicks per side comes
+  first, in every tab.
+- **Honest sides.** A side under the BEH-18 minimum is named with its count and is
+  never drawn or compared. A failed read says so. Shares are of each side's own
+  clicks, and each click figure is shaded against its own busiest square (said on
+  screen).
+- **One correction found while building it.** The panel kept the previous
+  selection's answer on screen for one render after the selection changed. A
+  comparison took its version list from that stale answer and asked for a version
+  the new selection hides. Each read is now kept with the selection it answered.
+
+Not built: comparison by traffic source (the read has no source filter); a
+statistical test of the difference; two custom date ranges; maps over a page
+screenshot.
+

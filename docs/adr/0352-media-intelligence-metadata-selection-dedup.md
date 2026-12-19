@@ -134,3 +134,30 @@ CS-DATA-5 closes that:
 
 The `'campaign'` kind is live vocabulary and orphan-free: rows are created when a campaign renders
 or attaches assets and cleared on campaign delete.
+
+### Addition: filter by tag and kind, and saved filters (Campaign Studio MED-05, part) — 2026-12-19
+
+`frontend/react/src/features/media/mediaFilters.ts` and `MediaFilterControls.tsx`,
+on the media library page. Frontend only.
+
+- **By tag.** The list read already took a `tag` parameter with no control on
+  screen. The choices are the tags seen so far for the organization, most used
+  first; choosing one does not shrink the list of choices.
+- **By kind of file.** Images, videos, audio or documents, decided from the
+  content type on the rows already read. No new request.
+- **Saved filters.** A named collection + search + tag + kind, kept in the
+  browser per organization (said on screen), at most 12. The same name replaces.
+  A stored entry that is malformed is dropped without breaking the rest. A saved
+  collection that no longer exists reads as every collection.
+- A library that is empty only because of a filter says so and offers "Clear
+  filters"; it never reads as an empty library.
+
+**Decision: saved filters are not stored on the server.** They are a personal
+shortcut, not shared data. Storing them per user server-side would add a
+collection, a route, and erasure handling for one select box. If shared team
+filters are wanted, that is a new decision.
+
+Not built: filter by details (dimensions, date, product, alt text state); usage
+tracking for email and live ads; saved filters shared with a team or across
+browsers.
+

@@ -52,6 +52,7 @@ export function makeNotificationAdapter(deps: NotificationAdapterDeps): Notifica
         const body = JSON.stringify({ to: args.deviceToken, title: args.title, body: args.body, ...(args.data ? { data: args.data } : {}) });
         const r = await brokeredPost(deps, { provider, url: `${expoBase()}/--/api/v2/push/send`, body });
         if (r.outcome === 'no_connection') return { sent: false, provider, error: 'notification_not_connected' };
+        if (r.outcome === 'provider_unavailable') return { sent: false, provider, error: 'notification_provider_unavailable' }; // ADR 1214 P2
         if (r.outcome === 'insecure_base') return { sent: false, provider, error: 'insecure_notification_base' };
         if (r.outcome === 'request_failed') return { sent: false, provider, error: r.timedOut ? 'notification_timeout' : 'notification_request_failed' };
 

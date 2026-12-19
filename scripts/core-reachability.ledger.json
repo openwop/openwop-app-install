@@ -1,0 +1,351 @@
+{
+  "$doc": [
+    "ADR 1241 D6 / D1.4 (core-shrink G1b + G2; user decision U1, amends ADR 1106 D3.1). Read by scripts/gen-distribution.mjs --check through scripts/lib/core-reachability.mjs, which says how the module graph is built and walked.",
+    "coreClosure (G1b): every NON-core feature package a core-only build compiles, because core code imports it (directly or transitively). `via` says, per layer, how it is first reached: `host` (index.ts, host/, routes/, middleware/, the frontend shell import it), `core-feature` (only a core feature package does) or `transitive` (only other non-core packages do). The set and every `via` must match today's tree exactly: a new host import of a package that was only transitive fails too.",
+    "unreachableCore (G2): every CORE id that no boot entry (backend src/index.ts, frontend src/main.tsx) reaches outside the feature registry. Under U1 core is the boot-reachable set, so each one is core by catalog only and carries the reason it stays, or the wave that moves it. The set must match today's tree exactly. Each entry carries `disposition`: `stays` (SYNTHESIS §6 keeps it core; checkBundleCatalog refuses to let it leave core) or `moves` (a reviewed U1 move candidate, the only always-on ids that may leave core, because the walk cannot see registry or id coupling). A `moves` entry may stay listed after its feature leaves core, as the record that authorised the exit; a `stays` entry may not.",
+    "Both lists are SHRINK-ONLY: each size must equal its last ceilingHistory record, and --check compares the records with origin/main so a record can be appended but never edited. A move that cuts an edge or leaves core lowers a count: append a record."
+  ],
+  "coreClosure": {
+    "ceilingHistory": [
+      {
+        "date": "2026-12-11",
+        "count": 44,
+        "why": "First inventory (core-shrink G1b), measured on #6704's head 8e99035f1d: a core-only build compiles 44 non-core feature packages; 32 are imported by host code (75 host modules), 11 only by core features, 1 only transitively. Backend host code imports 28 non-core packages (the core review counted 29 on 52770b36ae; S7 #6751 moved knowledge-sync's daemon start out of index.ts since)."
+      },
+      {
+        "date": "2026-12-16",
+        "count": 40,
+        "why": "Re-measured when #6769 landed with core-shrink Waves 0 and 1 (its first inventory was taken on #6704's head). The features that left core, and the host imports the waves cut, changed both lists."
+      },
+      {
+        "date": "2026-12-17",
+        "count": 26,
+        "why": "Re-measured when #6745 (core-shrink S4, demo seeders move into their features) landed: the host seed modules were the last host edge into these features."
+      }
+    ],
+    "features": {
+      "advisory-board": {
+        "via": {
+          "frontend": "host"
+        },
+        "why": "re-measured 2026-12-17: frontend: host (frontend/react/src/chat/BoardMentionAutocomplete.tsx, frontend/react/src/chat/conversations/BoardDisclaimerNotice.tsx, frontend/react/src/chat/conversations/convene.ts, frontend/react/src/chat/voice/VoiceAgentPicker.tsx)"
+      },
+      "analytics": {
+        "via": {
+          "backend": "core-feature"
+        },
+        "why": "re-measured 2026-12-16: backend: core-feature"
+      },
+      "app-builder": {
+        "via": {
+          "frontend": "host"
+        },
+        "why": "re-measured 2026-12-17: frontend: host (frontend/react/src/chat/artifacts/AppBuilderInteractiveViewer.tsx)"
+      },
+      "billing": {
+        "via": {
+          "backend": "transitive"
+        },
+        "why": "core-shrink W2d2 (2026-12-17, U3): billing left core for the non-sellable monetization grouping, but a core-only build still compiles it. Backend: transitive (routes/ucpRefMerchant.ts and the host demo seeders -> commerce/commerceService.ts -> billing/billingService.ts for STRIPE_KEY_REF). The frontend path (marketplace's BundleShopPage, CreditPacksStrip and LockedUpgradePrompt import billing's client) is gone since the marketplace left core too (w2b2, merge chain T16): re-measured, a core-only frontend build no longer compiles billing. A host/stripe seam for commerce's Stripe secret ref and hooks removes the backend path."
+      },
+      "cad": {
+        "via": {
+          "backend": "core-feature",
+          "frontend": "host"
+        },
+        "why": "backend: core feature(s) media import it | frontend: host imports it: runtime chat/artifacts/CadPreview.tsx, i18n/resources.ts"
+      },
+      "campaign-brief": {
+        "via": {
+          "backend": "core-feature",
+          "frontend": "core-feature"
+        },
+        "why": "re-measured 2026-12-19: backend: core-feature; frontend: core-feature (kb's DocumentUsedIn, KNO-12, toggle-guarded)"
+      },
+      "campaign-ops": {
+        "via": {
+          "frontend": "core-feature"
+        },
+        "why": "re-measured 2026-12-17: frontend: core-feature"
+      },
+      "campaign-studio": {
+        "via": {
+          "frontend": "host"
+        },
+        "why": "frontend: host imports it: runtime i18n/resources.ts"
+      },
+      "cdp": {
+        "via": {
+          "backend": "host"
+        },
+        "why": "backend: host imports it: runtime index.ts, routes/discovery.ts, routes/purposePropagationSeam.ts, routes/runs.ts; demo seed / appMigrations host/demoCdpSeed.ts (S4 removes these)"
+      },
+      "comments": {
+        "via": {
+          "backend": "core-feature",
+          "frontend": "host"
+        },
+        "why": "backend: core feature(s) cms, kb import it | frontend: host imports it: runtime chat/MessageComments.tsx, chat/hooks/useCommentsContext.ts, i18n/resources.ts"
+      },
+      "commerce": {
+        "via": {
+          "backend": "host"
+        },
+        "why": "re-measured 2026-12-16: backend: host (backend/typescript/src/host/commerceShowcaseSeed.ts, backend/typescript/src/host/demoCommerceDepthSeed.ts, backend/typescript/src/host/demoContentMarketingSeed.ts, backend/typescript/src/host/demoMerchandisingSeed.ts, backend/typescript/src/host/ucpReferenceMerchantSeed.ts, backend/typescript/src/routes/ucpRefMerchant.ts)"
+      },
+      "consent": {
+        "via": {
+          "backend": "transitive"
+        },
+        "why": "measured 2026-12-17 on origin/main after S4 (merge chain T16): backend transitive. Only non-core packages import it (analytics, campaign-connectors, campaign-journeys, cdp, crm, destination-sync, email, funnels, whatsapp), and a core-only build still compiles some of them, so the consent store compiles too. It leaves this list when they leave the core closure."
+      },
+      "creative-briefs": {
+        "via": {
+          "backend": "transitive"
+        },
+        "why": "re-measured 2026-12-17: backend: transitive"
+      },
+      "crm": {
+        "via": {
+          "backend": "host"
+        },
+        "why": "re-measured 2026-12-16: backend: host (backend/typescript/src/host/demoCdpSeed.ts, backend/typescript/src/host/demoContentMarketingSeed.ts, backend/typescript/src/host/demoCrmSeed.ts, backend/typescript/src/host/demoJobSearchSeed.ts, backend/typescript/src/host/demoSalesCommissionsSeed.ts, backend/typescript/src/host/smsAdapter.ts)"
+      },
+      "destination-sync": {
+        "via": {
+          "backend": "host"
+        },
+        "why": "backend: host imports it: runtime routes/purposePropagationSeam.ts; demo seed / appMigrations host/demoCdpSeed.ts (S4 removes these)"
+      },
+      "docs": {
+        "via": {
+          "frontend": "host"
+        },
+        "why": "frontend: host imports it: runtime chrome/PublicShell.tsx, features/site/BlogPostPage.tsx"
+      },
+      "documents": {
+        "via": {
+          "backend": "transitive"
+        },
+        "why": "re-measured 2026-12-17 (core-shrink W2a1, merge chain T16): backend: transitive. It was core-feature through chat-export's asDocumentService.ts; chat-export left core for chat-extras, and a core-only build still reaches documents only through non-core packages."
+      },
+      "email": {
+        "via": {
+          "backend": "core-feature"
+        },
+        "why": "re-measured 2026-12-17: backend: core-feature"
+      },
+      "experiments": {
+        "via": {
+          "frontend": "core-feature"
+        },
+        "why": "frontend: core feature(s) cms import it"
+      },
+      "forms": {
+        "via": {
+          "backend": "host",
+          "frontend": "core-feature"
+        },
+        "why": "backend: host imports it: runtime routes/formContentSeam.ts; demo seed / appMigrations host/demoContentMarketingSeed.ts (S4 removes these) | frontend: core feature(s) cms import it"
+      },
+      "notebooks": {
+        "via": {
+          "backend": "core-feature"
+        },
+        "why": "backend: core feature(s) projects import it"
+      },
+      "podcasts": {
+        "via": {
+          "frontend": "core-feature"
+        },
+        "why": "frontend: core feature(s) projects import it"
+      },
+      "priority-matrix": {
+        "via": {
+          "backend": "transitive"
+        },
+        "why": "re-measured 2026-12-17: backend: transitive"
+      },
+      "slides": {
+        "via": {
+          "frontend": "core-feature"
+        },
+        "why": "frontend: core feature(s) sharing import it"
+      },
+      "strategy": {
+        "via": {
+          "frontend": "core-feature"
+        },
+        "why": "re-measured 2026-12-17: frontend: core-feature"
+      },
+      "voice": {
+        "via": {
+          "backend": "core-feature"
+        },
+        "why": "backend: core feature(s) access-hub import it"
+      }
+    }
+  },
+  "unreachableCore": {
+    "ceilingHistory": [
+      {
+        "date": "2026-12-11",
+        "count": 27,
+        "why": "First inventory (core-shrink G2), measured on 8e99035f1d: 27 of 56 core ids are reached from no boot entry. 9 stay core by SYNTHESIS §6; the rest are U1 move candidates the waves remove."
+      },
+      {
+        "date": "2026-12-16",
+        "count": 33,
+        "why": "Re-measured when #6769 landed with core-shrink Waves 0 and 1 (its first inventory was taken on #6704's head). The features that left core, and the host imports the waves cut, changed both lists."
+      },
+      {
+        "date": "2026-12-17",
+        "count": 35,
+        "why": "Re-measured when #6745 (core-shrink S4, demo seeders move into their features) landed: the host seed modules were the last host edge into these features."
+      },
+      {
+        "date": "2026-12-17",
+        "count": 34,
+        "why": "Core-shrink W2 (merge chain T16 on origin/main): re-measured, 34 core id(s) reached from no boot entry (main 35); ids that left core keep their 'moves' records."
+      }
+    ],
+    "features": {
+      "access-hub": {
+        "disposition": "stays",
+        "why": "SYNTHESIS §6 keeps it core: the /access console (BYOK vault, keys, connections, firewall); reached through the registry only"
+      },
+      "ambient-work-graph": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 3 with authoring (U5): folds into workflow-author"
+      },
+      "assistant": {
+        "disposition": "moves",
+        "why": "Moved to the agents bundle (core-shrink Wave 2, W2b3; SYNTHESIS §5 Wave 2 row, user-directed Wave 2 plan 2026-12-17). Its pending-action queue and approval gate moved to host/actionQueue/ first (#6880), and its demo graph to its own demo-assistant seeder."
+      },
+      "channels": {
+        "disposition": "moves",
+        "why": "Moved to the sellable team-collaboration bundle (core-shrink Wave 3, w3ch; SYNTHESIS §5 Wave 3 row, assigned by the release manager 2026-12-18). First the agent-label resolver became the host default (host/subjectDisplay.ts) and the channel access predicates moved to host/channelAccess.ts, so scheduled-agent-chats no longer imports the package. The type:'channel' conversation and its chat surface stay core chat, gated on the toggle (chat/chatFeatureGates.ts)."
+      },
+      "chat-autotitle": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 1/2 (chat-extras bundle; S1 seam landed)"
+      },
+      "chat-export": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it, measured 2026-12-16 after S10 #6733 moved the access predicate and transcript renderer to host/). Reviewed move: core-shrink Wave 2 (ADR 1241 P5, SYNTHESIS §5), its product half to the chat-extras grouping, assigned by the release manager 2026-12-17."
+      },
+      "collab": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, collaboration bundle (SYNTHESIS §6)"
+      },
+      "conversation-search": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, chat-extras bundle (SYNTHESIS §6)"
+      },
+      "conversation-tools": {
+        "disposition": "moves",
+        "why": "FOLDED into host (core-shrink Wave 4, U12, user decision 2026-12-19): its routes and conversation-deleted cascade moved to routes/conversationTools.ts, so the id is no longer a feature. A relabel, not a cut: the code ships in every build as before. features/conversation-tools/approvalLedger.ts stays as a re-export shim for adopter forks."
+      },
+      "dashboard": {
+        "disposition": "stays",
+        "why": "SYNTHESIS §6 keeps it core: the signed-in home and work-hub tiles (product tiles move out, S8); reached through the registry only"
+      },
+      "data-health": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): moved in Wave 4 (w4a) to the non-sellable operator-console grouping by user decision U8 (2026-12-19). Always-on where it ships; its token-auth alerts subtree ships with it, so an install that drives alerts keeps the grouping"
+      },
+      "developer-tools": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): moved in Wave 4 (w4a) to standalone by user decision U9 (2026-12-19). The shell reads it by id only; absent, it resolves off and the inspectors stay hidden (the safe direction)"
+      },
+      "heartbeat-admin": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 1 (operator-console, sellable: false, U7)"
+      },
+      "interactive-artifacts": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 2 split (canvases bundle after the S10 interactive.* relocation)"
+      },
+      "managed-tier-admin": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 1 (operator-console, sellable: false, U7)"
+      },
+      "manual-tests": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 1, steward-only (ADR 0630 P3 / G4)"
+      },
+      "marketplace": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 2, standalone (user decision 2026-12-17, Wave 2). Its two core halves went to host first (core-shrink S10): the pack revocation routes (routes/packRevocations.ts) and the per-workspace pack deny store (host/packEnablementStore.ts). The locked-page upsell already rides the S8 lockedUpsell slot; commerce-connect declares it in buildRequires (build scope only)."
+      },
+      "memory-auto-extract": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, leaves with profile-memory after S1 (U2)"
+      },
+      "multi-tab-chat": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): moved in Wave 4 (w4a) to the non-sellable chat-extras grouping by user decision U9 (2026-12-19), answering Q19. The deck code stays in core chat; absent, the toggle resolves off and the chat falls back to the single-session ChatSidebar shell"
+      },
+      "navigation-settings": {
+        "disposition": "stays",
+        "why": "SYNTHESIS §6 keeps it core: menu layers; Menu settings is in the ADR 1106 lock set (lockVisible)"
+      },
+      "notifications": {
+        "disposition": "stays",
+        "why": "SYNTHESIS §6 keeps it core: its registration installs the emitter backend the executor requires (emitter.ts); reached through the registry only"
+      },
+      "operations": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): moved in Wave 4 (w4a) to the non-sellable operator-console grouping by user decision U8 (2026-12-19). Stock and default builds keep the grouping, so DLQ replay, outbox redrive and webhook retry stay where they were"
+      },
+      "orgs": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, collaboration bundle (needs the Q16 host mail port first)"
+      },
+      "portability": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 2 (monetization, sellable: false, U3)"
+      },
+      "profile-memory": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, chat-extras bundle with memory-auto-extract (U2)"
+      },
+      "prompts": {
+        "disposition": "moves",
+        "why": "No boot entry reaches it (measured 2026-12-16, after core-shrink Waves 0 and 1 cut the last host import). Reviewed move: SYNTHESIS §5 Wave 2 (prompts -> chat-extras, sellable: false), done in core-shrink W2 w2a2 (2026-12-17) after the portability provider seam and the frontend split."
+      },
+      "proposals": {
+        "disposition": "stays",
+        "why": "No boot entry reaches it (measured 2026-12-16, after core-shrink Waves 0 and 1 cut the last host import). Not a reviewed move candidate, so it stays core until one is recorded."
+      },
+      "runtime-posture": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 1 (operator-console, sellable: false, U7)"
+      },
+      "settings": {
+        "disposition": "stays",
+        "why": "SYNTHESIS §6 keeps it core: personal BYOK budget lane, prefs and DSAR; reached through the registry only"
+      },
+      "structured-handoffs": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 1 (agents bundle; its evidence route is steward-only)"
+      },
+      "task-deck": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 1 (agents bundle)"
+      },
+      "tool-output-compaction": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 1 (governance bundle)"
+      },
+      "usage-analytics": {
+        "disposition": "moves",
+        "why": "No boot entry reaches it (measured 2026-12-16, after core-shrink S10.3 #6734 moved recordUsage and the usage:rollup store into host/). Reviewed move: SYNTHESIS §5 Wave 2 split, dashboard half to the governance bundle; the user's aggressive Wave 2 decision of 2026-12-17 takes it (core-shrink w2b1)."
+      },
+      "workflow-author": {
+        "disposition": "moves",
+        "why": "Core by catalog only (no boot entry reaches it): U1 move candidate, Wave 3 (authoring bundle, U5)"
+      }
+    }
+  }
+}

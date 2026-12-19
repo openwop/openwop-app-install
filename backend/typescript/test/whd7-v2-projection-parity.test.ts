@@ -55,9 +55,12 @@
  *   Known under-projection (v1 facets with a declared v2 seat major 2 does not
  *   fill; each needs a v2-shape decision):
  *     aiProviders.byok, aiProviders.policies, aiProviders.imageGeneration,
- *     aiProviders.videoGeneration, aiProviders.speechSynthesis,
+ *     aiProviders.speechSynthesis,
  *     aiProviders.realtimeVoice, aiProviders.maxInlineMediaBytes,
  *     envelopes.reliability.
+ *   (aiProviders.videoGeneration left this list 2026-12-19, ADR 0411: it is
+ *   projected as `true` while OPENWOP_VIDEO_PROVIDER_ENABLED=true, absent
+ *   otherwise — adr0411-video-generation-advertise.test.ts.)
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';

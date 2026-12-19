@@ -60,4 +60,18 @@ export const messages = {
   missed: "Missed",
   inertHint: "It has no workflow to run, so nothing fires.",
   creatorErasedHint: "The person who created it was removed, so it cannot be resumed. Delete it.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  briefingSeedPrompt: 'Please set up a recurring morning briefing for me: every weekday at 8:00, summarize what changed in this workspace and what needs my attention today.',
+  tileError: 'This tile could not load.',
+  briefingGone: 'That conversation no longer exists or isn\'t visible to you. Pick another scheduled chat.',
+  briefingPickLabel: 'Show the latest update from',
+  briefingPickPlaceholder: 'Choose a scheduled chat…',
+  briefingSaving: 'Saving…',
+  briefingSave: 'Save',
+  briefingEmpty: 'No scheduled agent chats yet. Ask an agent to send you a recurring briefing.',
+  briefingCreateCta: 'Create a morning briefing',
+  briefingNotRunYet: 'This briefing has not produced an update yet — it will appear here after the next scheduled run.',
+  briefingOpen: 'Open conversation',
+  briefingAgentFallback: 'Agent',
+  scheduledAgentsEmpty: 'No upcoming scheduled agents you can see.',
 } as const;

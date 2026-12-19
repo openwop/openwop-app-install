@@ -37,8 +37,8 @@ const available = !!externalDsn || dockerReachable();
 
 // Loaded only when the suite runs: the media module registers its indexes at import.
 type Media = typeof import('../src/features/media/mediaService.js');
-type Index = typeof import('../src/features/entities/systemIndex.js');
-type Sweep = typeof import('../src/features/entities/systemIndexSweep.js');
+type Index = typeof import('../src/host/contentKernel/systemIndex.js');
+type Sweep = typeof import('../src/host/contentKernel/systemIndexSweep.js');
 let media: Media;
 let idx: Index;
 let sweep: Sweep;
@@ -67,8 +67,8 @@ beforeAll(async () => {
   client = new pg.Client({ connectionString: dsn });
   await client.connect();
   media = await import('../src/features/media/mediaService.js');
-  idx = await import('../src/features/entities/systemIndex.js');
-  sweep = await import('../src/features/entities/systemIndexSweep.js');
+  idx = await import('../src/host/contentKernel/systemIndex.js');
+  sweep = await import('../src/host/contentKernel/systemIndexSweep.js');
 }, 180_000);
 
 afterEach(() => {

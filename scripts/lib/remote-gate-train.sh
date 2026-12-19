@@ -54,6 +54,9 @@ remote_gate_train() {
     --max-min "${OPENWOP_REMOTE_GATE_TRAIN_MAX_MIN:-75}")" || rc=$?
   verdict="$(remote_gate_json "$out" verdict)"; reason="$(remote_gate_json "$out" reason)"
   REMOTE_REQUEST_ID="$(remote_gate_json "$out" id)"; log="$(remote_gate_json "$out" log)"
+  # A static host (ADR 0863 D9, the WSL PC) names itself; the GCE VM's outcome has no runner.
+  local runner; runner="$(remote_gate_json "$out" runner)"
+  local REMOTE_GATE_RUNNER_LABEL="${runner:-$REMOTE_GATE_RUNNER_LABEL}"
   local wall=$(( ($(date +%s) - t0) / 60 ))
   case "$rc:$verdict" in
     0:green)

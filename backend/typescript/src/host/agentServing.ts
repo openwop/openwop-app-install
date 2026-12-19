@@ -30,6 +30,24 @@ export function agentVersionsServed(): boolean {
   return process.env.OPENWOP_AGENT_VERSIONS === 'on' && resolver !== undefined;
 }
 
+/**
+ * Core-shrink Wave 1 (ADR 1241, SYNTHESIS D-viii) — the boot check for this flag.
+ * Only `features/agent-deployments` registers the serving resolver, so with the
+ * feature left out of a build `OPENWOP_AGENT_VERSIONS=on` would be silently inert:
+ * unpinned agents would run their head while the operator believes they run what
+ * `stable` serves. `createApp` calls this after the features register (beside the
+ * S6 discovery-facet check) and refuses to boot, naming the flag and the feature.
+ */
+export function unbackedAgentServing(): string | null {
+  if (process.env.OPENWOP_AGENT_VERSIONS !== 'on' || resolver !== undefined) return null;
+  return 'OPENWOP_AGENT_VERSIONS=on serves agent versions from deployments, but the "agent-deployments" feature that registers them is not in this build. Remove the flag or compose the feature.';
+}
+
+export function assertAgentServingBacked(): void {
+  const error = unbackedAgentServing();
+  if (error) throw new Error(`ADR 1241 W1: ${error}`);
+}
+
 /** The version an unpinned execution of a PACK agent runs; see `ServingResolver`. */
 export async function servingVersion(tenantId: string | undefined, agentId: string, drawKey: string): Promise<string | null | undefined> {
   if (!agentVersionsServed() || !tenantId) return undefined;

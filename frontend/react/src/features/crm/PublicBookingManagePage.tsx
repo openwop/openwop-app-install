@@ -163,6 +163,7 @@ export function PublicBookingManagePage({ token: initialToken }: { token: string
       const err = e as Error & { status?: number; reason?: string };
       setError(
         err.reason === 'slot_taken' ? t('bookingPubGenericError')
+          : err.reason === 'calendar_busy' ? t('bookingPubBusy')
           : err.reason === 'cancelled_booking' ? t('bookingPubErrCancelled')
           : err.reason === 'same_slot' ? t('bookingPubErrSameSlot')
           : t('bookingPubRescheduleFailed'),

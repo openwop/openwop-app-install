@@ -177,12 +177,18 @@ export function slotReadsIn(text, slots, fileName = 'x.ts') {
   return seen;
 }
 
-/** Number of `src/` files (outside the factory) that read each slot (`slotReadsIn`). */
+/** Where an adopter checkout keeps its own code (ADR 1031). Absent in openwop-app. */
+const ADOPTER_REL = 'src/adopter';
+
+/** Number of first-party `src/` files (outside the factory) that read each slot
+ *  (`slotReadsIn`). `src/adopter/` is skipped: ARCHITECTURE.md is upstream's
+ *  document, so an adopter's own readers must not make it drift in their checkout. */
 function countReaders(slots, pkgRoot) {
   const counts = new Map(slots.map((s) => [s, 0]));
   const factory = join(pkgRoot, FACTORY_REL);
+  const adopter = join(pkgRoot, ADOPTER_REL);
   for (const file of walk(join(pkgRoot, 'src'))) {
-    if (file === factory) continue;
+    if (file === factory || file.startsWith(`${adopter}/`)) continue;
     for (const s of slotReadsIn(readFileSync(file, 'utf8'), slots, file)) counts.set(s, counts.get(s) + 1);
   }
   return counts;

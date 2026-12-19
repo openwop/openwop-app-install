@@ -346,4 +346,20 @@ export const messages = {
   shotRole_packaging: "Emballage",
   shotRole_label: "Étiquette",
   shotRole_lifestyle: "Mise en situation",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  commerceEmpty: 'Aucune vente pour l’instant.',
+  commerceRevenue: 'Revenu',
+  commerceOrders: 'Commandes',
+  commerceAov: 'Panier moyen',
+  // Campaign Studio COM-01 — switch a coupon off and on.
+  couponOff: "désactivé",
+  couponSwitchOff: "Désactiver",
+  couponSwitchOn: "Activer",
+  couponSwitchOffAria: "Désactiver le coupon {{code}}",
+  couponSwitchOnAria: "Activer le coupon {{code}}",
+  couponSwitchedOff: "{{code}} est désactivé. Il ne fonctionne plus pour les nouvelles commandes.",
+  couponSwitchedOn: "{{code}} est de nouveau actif.",
+  couponSwitchCodeInUse: "Un autre coupon actif utilise déjà le code {{code}}. Désactivez-le d’abord.",
+  couponSwitchFailed: "{{code}} n’a pas pu être modifié. Réessayez.",
 } as const;

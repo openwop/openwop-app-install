@@ -46,8 +46,10 @@ const client = vi.hoisted(() => ({
 }));
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 vi.mock('../tutorialsClient.js', () => client);
+// Walkthroughs OFF (the launch buttons stay out of the way); tutorials ON — its
+// own toggle since core-shrink W1d, and the page renders only while it is on.
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
-  useFeatureAccess: () => makeFeatureAccess({ enabled: false }),
+  useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: id === 'tutorials' }),
 }));
 
 const { TutorialsPage } = await import('../TutorialsPage.js');

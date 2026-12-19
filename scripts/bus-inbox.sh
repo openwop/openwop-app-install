@@ -32,6 +32,11 @@ while [ "$#" -gt 0 ]; do
 done
 mkdir -p "$CFG" || exit 1
 command -v gcloud >/dev/null 2>&1 || { echo "bus-inbox: gcloud not on PATH"; exit 0; }
+# Every call goes through gcloud-storage.mjs: no multiprocessing worker pool, and a
+# hung call is bounded and killed with its whole process group (orphaned gcloud
+# workers, MEASURED 2026-12-01 — see that file).
+GS="$ROOT/scripts/lib/gcloud-storage.mjs"
+GS_TIMEOUT_MS="${OPENWOP_BUS_INBOX_TIMEOUT_MS:-30000}"
 
 last="$(cat "$MARK" 2>/dev/null || echo '')"
 tmp="$(mktemp "${TMPDIR:-/tmp}/businbox.XXXXXX")"
@@ -40,7 +45,7 @@ trap 'rm -f "$tmp"' EXIT
 # Prefix-scoped listing: today and yesterday are enough for a 15-minute cadence and
 # keep a full 4,000-object listing out of the path.
 for day in $(TZ=UTC date -v-1d +%Y%m%d 2>/dev/null || date -u -d 'yesterday' +%Y%m%d) $(date -u +%Y%m%d); do
-  gcloud storage ls "gs://$BUCKET/events/$day*" 2>/dev/null
+  node "$GS" "$GS_TIMEOUT_MS" ls "gs://$BUCKET/events/$day*" 2>/dev/null
 done | sort | while read -r uri; do
   [ -n "$uri" ] || continue
   base="$(basename "$uri" .json)"
@@ -53,7 +58,7 @@ newmark="$last"
 while read -r uri; do
   [ -n "$uri" ] || continue
   base="$(basename "$uri" .json)"
-  body="$(gcloud storage cat "$uri" 2>/dev/null)" || continue
+  body="$(node "$GS" "$GS_TIMEOUT_MS" cat "$uri" 2>/dev/null)" || continue
   note="$(printf '%s' "$body" | python3 -c "
 import json,sys
 try: d=json.load(sys.stdin)

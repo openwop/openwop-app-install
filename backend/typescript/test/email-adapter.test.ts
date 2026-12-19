@@ -31,15 +31,18 @@ import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { makeEmailAdapter } from '../src/host/emailAdapter.js';
 import { __resetConnectionsStore, createSecretConnection } from '../src/features/connections/connectionsService.js';
+import { setEmailSender } from '../src/features/email/emailService.js';
 
 let storage: Storage;
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE = 'true';
+  process.env.OPENWOP_PUBLIC_BASE_URL = 'https://app.example.test'; // every marketing send carries an opt-out link on it
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   storage = app.locals.storage;
   await __resetConnectionsStore();
 });
+afterAll(() => { delete process.env.OPENWOP_PUBLIC_BASE_URL; });
 
 describe('Email egress adapter — SendGrid (ADR 0024 §4 Phase 3)', () => {
   let sg: http.Server;
@@ -64,6 +67,7 @@ describe('Email egress adapter — SendGrid (ADR 0024 §4 Phase 3)', () => {
     await new Promise<void>((r) => sg.listen(0, '127.0.0.1', r));
     process.env.OPENWOP_SENDGRID_API_BASE = `http://127.0.0.1:${(sg.address() as AddressInfo).port}`;
 
+    await setEmailSender('tmail', 'tmail', { postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1'); // ADR 1249 — marketing email needs one
     await createSecretConnection({ tenantId: 'tmail', provider: 'sendgrid', kind: 'api_key', secret: 'SG.testkey', scope: 'user', userId: 'u1' });
     await storage.insertRun({ runId: 'run-mail', workflowId: 'w', tenantId: 'tmail', status: 'pending', inputs: null, metadata: {}, configurable: {}, createdAt: 'x', updatedAt: 'x' });
   });
@@ -78,13 +82,14 @@ describe('Email egress adapter — SendGrid (ADR 0024 §4 Phase 3)', () => {
 
   it('sends via SendGrid with the api key, maps the args, and stamps provenance', async () => {
     status = 202;
-    const out = await adapter('u1').send({ from: 'a@x.com', to: ['b@y.com'], cc: 'c@y.com', subject: 'hi', text: 'body', html: '<b>body</b>', provider: 'sendgrid' });
+    const out = await adapter('u1').send({ from: 'a@x.com', to: ['b@y.com'], cc: 'c@y.com', subject: 'hi', text: 'body', html: '<b>body</b>', provider: 'sendgrid', purpose: 'transactional' });
     expect(out).toEqual({ sent: true, provider: 'sendgrid', messageId: 'sg-msg-123' });
     expect(received.auth).toBe('Bearer SG.testkey');
     expect(received.body).toMatchObject({
       from: { email: 'a@x.com' },
       subject: 'hi',
       personalizations: [{ to: [{ email: 'b@y.com' }], cc: [{ email: 'c@y.com' }] }],
+      content: [{ type: 'text/plain', value: 'body' }, { type: 'text/html', value: '<b>body</b>' }], // transactional mail is sent as written
     });
     const meta = (await storage.getRun('run-mail'))?.metadata as Record<string, unknown> | undefined;
     expect((meta?.connectionUse as Array<{ provider?: string }> | undefined)?.[0]?.provider).toBe('sendgrid');
@@ -125,6 +130,7 @@ describe('Email adapter — Postmark + idempotency ledger (ADR 0193 Phase 1)', (
     await new Promise<void>((r) => pm.listen(0, '127.0.0.1', r));
     process.env.OPENWOP_POSTMARK_API_BASE = `http://127.0.0.1:${(pm.address() as AddressInfo).port}`;
 
+    await setEmailSender('tpm', 'tpm', { postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1'); // ADR 1249 — marketing email needs one
     await createSecretConnection({ tenantId: 'tpm', provider: 'postmark', kind: 'api_key', secret: 'PM-TOKEN-1', scope: 'user', userId: 'u1' });
     await storage.insertRun({ runId: 'run-pm', workflowId: 'w', tenantId: 'tpm', status: 'pending', inputs: null, metadata: {}, configurable: {}, createdAt: 'x', updatedAt: 'x' });
   });

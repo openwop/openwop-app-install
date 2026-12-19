@@ -19,11 +19,13 @@
 
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { createHash, randomUUID } from 'node:crypto';
+import { hashSubjectKey } from '../../host/subjectKeyHash.js';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
-import { eraseSubject, type SubjectErasureResult } from '../../host/subjectErasure.js';
+import { currentErasureRequest, eraseSubject, registerSubjectEraser, type SubjectErasureResult, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { onCrmRecordMerged } from '../../host/crmRecordLifecycle.js';
 import { recordGovernanceDecision } from '../../host/governanceDecisionLog.js';
 import { getRetentionHold, RetentionHoldError } from '../../host/retentionHold.js';
@@ -852,10 +854,10 @@ export async function setPolicy(tenantId: string, input: { regulatedRegions?: st
 /** Pseudonymous subject reference for audit rows — TENANT-SALTED exactly
  *  like the subjectKeyHash pattern below (review F3: an unsalted hash split
  *  the subject's audit trail from its consent-change rows AND made identical
- *  keys linkable across tenants in the host-global stream). Never the raw key. */
-export function hashSubjectKey(tenantId: string, subjectKey: string): string {
-  return createHash('sha256').update(`${tenantId}:${subjectKey}`).digest('hex').slice(0, 16);
-}
+ *  keys linkable across tenants in the host-global stream). Never the raw key.
+ *  Core-shrink S9: the implementation lives in `host/subjectKeyHash.ts` (core
+ *  callers need it without consent); re-exported here for every existing importer. */
+export { hashSubjectKey };
 
 /** CONS-1 — the tombstone's row id component. FULL digest, not `hashSubjectKey`'s
  *  16-char audit-field truncation: this one is a lookup key, and a truncation
@@ -930,6 +932,29 @@ export async function exportConsentSubject(tenantId: string, subjectKey: string)
     ...(rec ? { consentRecords: [rec] } : {}),
     ...(tomb ? { consentErasure: [{ erasedAt: tomb.erasedAt }] } : {}),
   };
+}
+
+/**
+ * ADR 0657 D1 (CNWF-1 / CNWF-2) — the consent feature's OWN `SubjectEraser`: on every
+ * key the DSAR fan-out visits, write the tombstone (carrying the current DSAR's group
+ * id, so `readmitSubject` can reverse the whole group) and delete the consent record.
+ * `rowsTouched` counts records deleted only (a tombstone write is not a row found).
+ * Idempotent, never recurses into `eraseSubject`, reads no consent verdict. The full
+ * rationale is in `erasure.ts`, which re-exports it.
+ *
+ * Defined and REGISTERED here, with the store (core-shrink W2d1): this module is
+ * compiled into every build that can write a consent record or a tombstone (analytics'
+ * consent gate imports it, and forms imports that gate), including a distribution that
+ * leaves the consent FEATURE out. Registered only from `feature.ts`, the eraser was
+ * absent there while its module was bundled, so every DSAR reported it `missing` and
+ * failed. Erasure is a floor, so it follows the store, not the feature.
+ */
+export async function consentSubjectEraser(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  const req = currentErasureRequest();
+  const dsarHash = tombstoneId(tenantId, req?.requestedKey ?? subjectKey);
+  await writeErasureTombstone(tenantId, subjectKey, dsarHash);
+  const deleted = await deleteConsentRecordForErasure(tenantId, subjectKey);
+  return { rowsTouched: deleted ? 1 : 0 };
 }
 
 /** ADR 0849 D3 — the erasure status a subject lookup reports (any key form). */
@@ -1086,6 +1111,10 @@ export async function deleteSubject(
       total: erasure.total, failed: erasure.failed, keysResolved: erasure.keysResolved,
       resolverFailures: erasure.resolverFailures, failedFeatures: erasure.failedFeatures,
       rowsTouched: erasure.rowsTouched, reportingErasers: erasure.reportingErasers,
+      // ADR 0586 D6 correction — erasers this BUILD does not contain (no module of
+      // their feature is bundled, ADR 0366). Not failures; recorded so the audit
+      // trail says what was skipped. Always empty on the default build.
+      excludedErasers: erasure.excluded,
       consentRecord,
       ...(prior ? { repeat: true, priorErasedAt: prior.erasedAt } : {}),
     },
@@ -1257,3 +1286,9 @@ export async function __resetConsentStore(): Promise<void> {
   await policies.__clear();
   await tombstones.__clear();
 }
+
+// Core-shrink W2d1 — the consent eraser and its access-export mirror (ADR 1170 P2)
+// register when the store loads, toggle- and feature-independent (see
+// `consentSubjectEraser`). Idempotent: `erasure.ts` and `subjectData.ts` re-register.
+registerSubjectEraser(consentSubjectEraser);
+registerSubjectExporter(exportConsentSubject, { mirrors: ['consentSubjectEraser'] });

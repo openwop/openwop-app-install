@@ -18,7 +18,9 @@ export interface MediaCollection {
   createdAt: string;
 }
 /** ADR 0352 — typed marketing facet + crop geometry (see the backend owner). */
-export interface MediaMarketing { product?: string; sku?: string; angle?: string; background?: string; industry?: string; personaIds?: string[]; useCase?: string; palette?: string[] }
+/** `productId` and `shotRole` (ADR 0945 D1) are set by the product-photo flow; the
+ *  details editor never edits them and must carry them through a save. */
+export interface MediaMarketing { product?: string; productId?: string; shotRole?: string; sku?: string; angle?: string; background?: string; industry?: string; personaIds?: string[]; useCase?: string; palette?: string[] }
 export interface MediaCropBox { x: number; y: number; w: number; h: number }
 /** ADR 0363 P1 — alt-text provenance (see the backend owner `mediaService`). */
 export type MediaAltTextSource = 'human' | 'ai' | 'decorative';
@@ -37,7 +39,11 @@ export interface MediaGrounding {
   composedFrom?: { renderId: string; templateId: string; briefId?: string };
   fidelity?: { verdictId: string; outcome: FidelityOutcome; rulesetVersion: string };
 }
-export interface MediaLineage { generatedBy?: 'ai'; grounding?: MediaGrounding }
+export interface MediaLineage {
+  generatedBy?: 'ai'; grounding?: MediaGrounding;
+  /** ADR 0229 — the caller-stated record; a lineage PATCH replaces these as a set. */
+  derivedFrom?: string; prompt?: string; model?: string; provider?: string; op?: string; rightsNote?: string;
+}
 
 /** ADR 1211 D5.1 — the project that owns an asset (`kind: 'project'` only). */
 export interface MediaAssetOwnerSubject { kind: 'project'; id: string }
@@ -157,9 +163,54 @@ export async function uploadAsset(orgId: string, file: File, collectionId?: stri
   return asJson<MediaAsset>(res, 'uploadAsset');
 }
 
+/** One file's outcome from the bulk route (ADR 0352 P2). `deduplicated` means the
+ *  same bytes were already in the library and no second copy was stored. */
+export type BulkUploadOutcome =
+  | { status: 'created' | 'deduplicated'; asset: MediaAsset }
+  | { status: 'error'; message: string };
+
+/**
+ * MED-02 — upload ONE file through the bulk route, so the caller learns whether it
+ * was stored, already there, or refused (with the server's reason). The bulk route
+ * also reads tags from the file name (`product_angle_persona.ext`). One file per
+ * call keeps each request small; the route itself allows up to 20.
+ */
+export async function uploadAssetItem(orgId: string, file: File, collectionId?: string): Promise<BulkUploadOutcome> {
+  const contentBase64 = await blobToBase64(file);
+  const res = await fetch(
+    `${orgBase(orgId)}/assets/bulk`,
+    fetchOpts({
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify({ items: [{ contentBase64, contentType: file.type || 'application/octet-stream', name: file.name }], ...(collectionId ? { collectionId } : {}) }),
+    }),
+  );
+  const first = (await asJson<{ results: Array<{ status: string; asset?: MediaAsset; message?: string }> }>(res, 'uploadAssetItem')).results[0];
+  if (first && (first.status === 'created' || first.status === 'deduplicated') && first.asset) return { status: first.status, asset: first.asset };
+  return { status: 'error', message: first?.message ?? '' };
+}
+
 export async function updateAsset(orgId: string, assetId: string, patch: { name?: string; tags?: string[]; collectionId?: string | null; marketing?: MediaMarketing | null; renditions?: MediaAsset['renditions'] | null; altText?: string | null; altTextSource?: MediaAltTextSource; ownerSubject?: MediaAssetOwnerSubject | null }): Promise<MediaAsset> {
   const res = await fetch(`${orgBase(orgId)}/assets/${encodeURIComponent(assetId)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) }));
   return asJson<MediaAsset>(res, 'updateAsset');
+}
+
+/**
+ * MED-07 — record that a person says this asset is AI-made. The server keeps the
+ * marker for good (a later patch cannot remove it). A lineage PATCH replaces the
+ * caller-stated fields as a set, so the ones the asset already has are sent back
+ * with it; the host-written parts (grounding, supplier, consent) are kept by the
+ * server whatever is sent.
+ */
+export async function markAssetAiMade(orgId: string, asset: MediaAsset): Promise<MediaAsset> {
+  const l = asset.lineage ?? {};
+  const lineage: Record<string, string> = { generatedBy: 'ai' };
+  for (const k of ['derivedFrom', 'prompt', 'model', 'provider', 'op', 'rightsNote'] as const) {
+    const v = l[k];
+    if (typeof v === 'string' && v) lineage[k] = v;
+  }
+  const res = await fetch(`${orgBase(orgId)}/assets/${encodeURIComponent(asset.assetId)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify({ lineage }) }));
+  return asJson<MediaAsset>(res, 'markAssetAiMade');
 }
 
 /** The documents referencing an asset (asset "used by" — ADR 0206 B4). */

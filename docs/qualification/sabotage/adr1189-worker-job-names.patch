@@ -1,0 +1,13 @@
+diff --git a/backend/typescript/src/host/timerSweepDaemon.ts b/backend/typescript/src/host/timerSweepDaemon.ts
+index 0c65ee7e93..27c92d9bc9 100644
+--- a/backend/typescript/src/host/timerSweepDaemon.ts
++++ b/backend/typescript/src/host/timerSweepDaemon.ts
+@@ -31,7 +31,7 @@ export function startTimerSweepDaemon(deps: {
+     );
+     runTimerSweepPasses();
+   };
+-  const handle = setInterval(() => runUnderWorkerContract(tick, { job: 'timer-sweep' }), intervalMs);
++  const handle = setInterval(() => runUnderWorkerContract(tick), intervalMs);
+   handle.unref?.();
+   return { stop: () => clearInterval(handle) };
+ }

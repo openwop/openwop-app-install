@@ -23,7 +23,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { warmupRemaining } from '../src/features/crm/senderHealth.js';
 import { createContact } from '../src/features/crm/contactsService.js';
 import { recordConsent } from '../src/features/consent/consentService.js';
-import { createCampaign, createTemplate, emailWarmupOn, getCampaign, listSends, sendCampaign, setSenderAddress, type EmailProvider } from '../src/features/email/emailService.js';
+import { createCampaign, createTemplate, emailWarmupOn, getCampaign, listSends, sendCampaign, setEmailSender, type EmailProvider } from '../src/features/email/emailService.js';
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
@@ -38,7 +38,7 @@ const setWarmup = async (status: 'on' | 'off'): Promise<void> => { const d = get
 
 async function workspaceWith(n: number): Promise<{ t: string; campaignId: string }> {
   const t = `org:p4b-${randomBytes(3).toString('hex')}`;
-  await setSenderAddress(t, t, 'news@mailco.test', 'u');
+  await setEmailSender(t, t, { senderAddress: 'news@mailco.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u');
   for (let i = 0; i < n; i++) {
     const c = await createContact({ tenantId: t, name: `C${i}`, email: `c${i}-${randomBytes(2).toString('hex')}@x.test` });
     await recordConsent({ tenantId: t, subjectKey: c.contactId, categories: { 'marketing.email': true }, source: 'test' });

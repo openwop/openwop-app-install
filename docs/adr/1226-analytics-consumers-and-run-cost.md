@@ -1,6 +1,6 @@
 # ADR 1226 — Analytics consumers and run cost: which dashboards read the warehouse, daily rollups, and a run cost that reconciles and never double-counts a fork
 
-Status: Proposed
+Status: Accepted (P1 implemented 2026-12-05; P2–P7 not started)
 
 Date: 2026-12-03
 
@@ -182,12 +182,41 @@ already true. Three corrections to the fold:
    `costStampV: 2`, `costInheritedUsd`, and `costByModel` (`{ "<provider>/<model>": { usd, in, out
    } }`, top 8 by spend plus `__other`, as `costByNode` does).
 
+> **CORRECTED 2026-12-05 (P1):** the test in item 1 is `sequence < parentSeq`, not `<=`. P1 pinned
+> the open question against the real `:fork` route: the copy loop appends the source's first
+> `fromSeq` events (`listEvents(fromSeq: -1, limit: fromSeq)`) into the fork's empty log before
+> anything else, so they take sequences `0 … fromSeq-1` and match the source's sequence for
+> sequence, and the row records `parentSeq = fromSeq`. The event AT `parentSeq` is the fork's own
+> first event, so `<=` would have charged a fork's first own call to its parent. No copied-count
+> field was needed. Also settled in P1: a fork that only inherited is stamped `costUsd: 0`, so the
+> never-overwrite key guards it; `costTokens`, `costByNode` and `costByModel` are own spend too; the
+> in-process rollup lane (the conformance fixture, keyed by the run's own id) is never copied and
+> always counts as own; the fork route also strips the three new keys from the copied metadata.
+
 Existing stamps are never rewritten (the never-overwrite rule stands). A stamp without
 `costStampV` is version 1; on a fork it may include inherited spend, and every reader that sums
 cost labels it (D6). Residual, stated: a live provider call inside a `replay` fork (a cache miss
 that falls through to a real dispatch) is counted as inherited, so it is under-counted. Whether
 that path can happen was not established (see Open questions). Under-counting is the same disclosed
 trade ADR 0482 made against double-counting.
+
+> **CORRECTED 2026-12-07 (ADR 1235 D1, RCOST-1): the residual is narrower than stated above.**
+> P1 closed the open question from source: a replay fork's `callAI` serves the recorded invocation
+> or refuses (a source miss is not authority to dispatch), and the tools and managed paths go
+> through `viaReplayLane`, which does the same. The one bypass is the local `mock` provider's
+> scripted tool round in `callAIWithTools`, a test seam with no external spend. So no host dispatch
+> path can count a live paid call as inherited today. `test/adr1235-provider-usage-emit-ratchet.test.ts`
+> pins every `provider.usage` emit site and every `emitProviderUsage` caller, and every
+> `'provider.usage'` literal in `src/`, `packs/` and `examples/`. A new dispatch path (embedding,
+> realtime voice, MCP sampling, a tool loop) or a repo pack that emits the type is red until it is
+> shown to go through the replay gate or is listed with its reason.
+>
+> **Residual, closed in the same change:** a pack installed from the registry (outside this repo)
+> could call `ctx.emit('provider.usage', …)`, and the executor passed the type through, so on a
+> replay fork such an event would be counted as inherited (and on any run it could forge spend).
+> A node's `ctx.emit` now refuses host-reserved types (`HOST_RESERVED_EMIT_TYPES`,
+> `executor/normaliseEmitArgs.ts`) in both the positional and the object form, with a typed
+> `validation_error`. ADR 1235 D1's overturn condition ("a path that must refuse") is met by refusing.
 
 ### D5 — Cost and workflow reach the warehouse as outbox rows
 
@@ -246,6 +275,23 @@ under BYOK the invoice goes to the tenant, not the operator. What the app provid
 query. Tokens are the quantity an invoice can be checked against. Comparing that with a real
 invoice needs an install with provider spend and its invoices; it is deferred to such an install.
 
+
+> **ADDED 2026-12-07 (ADR 1235 D2, RCOST-2) — older fork stamps in spend sums.**
+> A fork stamped before this decision (no `costStampV`) holds its parent's
+> spend, and the never-overwrite rule forbids re-folding it. Readers that SUM
+> spend now leave such a run out of the sum and of any divisor, and report how
+> many in `excludedV1Forks`: fleet stats (`costUsdTotal`, median, p95,
+> `costDaily`) and workforce metrics (`costPerClearedUsd`, weekly
+> `avgCostUsd`). The workflows dashboard says "N older forked runs not
+> counted" under the cost figure. Goals' contributing-run cost keeps counting
+> the stamp, because a budget bound is safer over-counted. The helper is
+> `isV1ForkStamp` (`observability/costEmitter.ts`). PROBE-W4-2 (how many such
+> rows exist on each install) was NOT measured: it needs production row reads.
+> If it reads 0 everywhere, the change is inert, not wrong.
+> ADR 1235 D2 also names `run_cost_daily` rollups and a BI cost metric. Neither
+> exists on this host yet (the usage rollup re-prices tokens; it does not read
+> stamps), so none was skipped; whichever lands first must use `isV1ForkStamp`.
+
 ## Alternatives weighed
 
 | Option | Why rejected |
@@ -262,7 +308,7 @@ invoice needs an install with provider spend and its invoices; it is deferred to
 
 | Phase | Scope | Test, and the sabotage that reds it | Rollback |
 |---|---|---|---|
-| P1 | D4: own vs inherited spend on forks, the paged fold, `costStampV`, `costInheritedUsd`, `costByModel`, the reserved keys | A source run with usage, a branch fork with one new call, a replay fork: the branch fork's `costUsd` is the new call only, the replay fork's is 0, the budget counter moves by the own figure, a 6,000-event run is fully stamped. Sabotage: drop the `sequence <= parentSeq` test ⇒ the fork case reds; restore `limit: 5000` ⇒ the long-run case reds. SQLite in the gate; Postgres in the opt-in lane. | Revert. Stamps already written stay valid. |
+| P1 | D4: own vs inherited spend on forks, the paged fold, `costStampV`, `costInheritedUsd`, `costByModel`, the reserved keys | A source run with usage, a branch fork with one new call, a replay fork: the branch fork's `costUsd` is the new call only, the replay fork's is 0, the budget counter moves by the own figure, a 6,000-event run is fully stamped. Sabotage: drop the `sequence < parentSeq` test (strict `<`; see the P1 correction under D4) ⇒ the fork case reds; restore `limit: 5000` ⇒ the long-run case reds. SQLite in the gate; Postgres in the opt-in lane. | Revert. Stamps already written stay valid. |
 | P2 | D5: `workflowId` on lifecycle rows, `run.cost` rows | Storage tests on both adapters: one row per model, none for a replay fork, a retried stamp adds none. Sabotage: drop the dedupe key's run id ⇒ red. | `OPENWOP_ANALYTICS_OUTBOX` off. |
 | P3 | D3: the three rollups, the builder job, deterministic names, purge of the rollup root, the roots ratchet | Real engine: build, rebuild after a late part file, counts equal a hand count; a foreign tenant's file handed to the builder is refused; teardown leaves no file. Sabotage: random file names ⇒ the rebuild case reds; leave the root out of the purge ⇒ the ratchet reds. Fails without the binding when `OPENWOP_ANALYTICS_ENGINE_REQUIRED=1`. | `OPENWOP_ANALYTICS_ROLLUPS=off`; files are inert. |
 | P4 | D2 and D1: the switch, `source` and `asOf` on responses, fleet-stats history and `event-counts` on rollups, the UI line | Route tests: `live` unchanged; `auto` without the engine answers live; `warehouse` without it answers 503; a second tenant sees none of the first's days. Frontend: the "as of" line renders only for `warehouse`. Sabotage: ignore the parity condition in `auto` ⇒ red. | `OPENWOP_ANALYTICS_DASHBOARD_READS=live`, an env update. |
@@ -274,6 +320,12 @@ Blocked on production time: the 7 days of parity that let `auto` use the warehou
 "counts match within 0.1% for a week". Blocked on spend and real invoices: D7. Nothing in P1–P6
 needs cloud spend; on an install with no object store the files live in `OPENWOP_ANALYTICS_DIR`
 or `./data/analytics`, and Data Health already flags a store that is not durable.
+
+### Implementation record
+
+| Phase | What landed | Test |
+|---|---|---|
+| P1 | `stampRunCostOnTerminal` splits own from inherited spend (`isInheritedSpend`), pages the whole log (`COST_FOLD_PAGE_SIZE`), writes `costStampV: 2`, `costInheritedUsd`, `costByModel`; the return the budget counter folds is the own figure; the three keys are reserved and stripped on fork. Branch `fix/run-cost-fork-own-spend`. | `backend/typescript/test/adr1226-p1-fork-run-cost.test.ts` (SQLite app: the copy-sequence pin, plain run, branch fork with and without own spend, replay fork, 6,000 events, fold ticket, reserved keys), red on the pre-P1 fold. Postgres opt-in lane not run. |
 
 ## A+ exit test
 
@@ -356,12 +408,25 @@ need an RFC; this ADR avoids it.
 
 Assumptions made instead of asking:
 
-1. Copied prefix events keep the source's sequence numbers, so `sequence <= parentSeq` identifies
-   them. Not verified; P1 pins it or records the copied count on the fork row.
+1. Copied prefix events keep the source's sequence numbers, so `sequence < parentSeq` identifies
+   them (strict `<`: the event AT `parentSeq` is the fork's own first event; see the P1 correction
+   under D4). Not verified; P1 pins it or records the copied count on the fork row.
 2. A `replay` fork never dispatches a live provider call. The comment at
    `aiProvidersHost.ts:1136-1139` describes a fallback one level up, and
    `test/adr1001-byok-replay-zero-live-calls.test.ts` exists by name; neither was read in full. If
    a live call is possible, it needs a host-side marker that does not touch the payload.
+
+   > **CLOSED 2026-12-06 (P1 review, B6WF-1):** verified in `aiProvidersHost.ts`. The executor sets
+   > `replayInvocationsFromRunId` for every replay fork, including a resumed one
+   > (`executor.ts:2202-2203`). With it set, `callAI` serves the recorded invocation or refuses:
+   > a failed invocation-log read throws `ai_replay_lookup_failed` (`:1189-1192`, "a fork must never
+   > fall through to a live call"), and a missing or recipe-mismatched record throws
+   > `replayInvocationSourceMissing` before the dispatch code (`:1215`). The streaming path refuses
+   > the same way (`:911`). The one exception is the local `mock` provider with a pending divergence
+   > program (`:1129`), a test seam that never reaches an external provider. So a replay fork's own
+   > spend is 0, as D4 item 1 assumes, and no marker is needed. Fleet stats now also leave replay
+   > forks out of the production figures (`workflowFleetStats.ts` `isProduction`), so their 0 stamps
+   > no longer pull the cost median and p95 down; their spend still counts in `costUsdTotal`.
 3. Seven days is the parity window (the plan's "a week").
 4. `provider.usage` carries no funding marker, so operator-funded and BYOK spend cannot be told
    apart in `run_cost_daily`. An operator who funds a provider reconciles the whole column.

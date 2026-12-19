@@ -25,7 +25,7 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import {
-  createTemplate, createCampaign, sendCampaign, setSenderAddress, updateTemplate, getCampaign,
+  createTemplate, createCampaign, sendCampaign, setEmailSender, updateTemplate, getCampaign,
   __setBeforePinHookForTests, type EmailMessage, type EmailTemplate,
 } from '../src/features/email/emailService.js';
 import { submitForReview } from '../src/features/email/sendApproval.js';
@@ -42,7 +42,7 @@ beforeAll(async () => {
   process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';
   await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   ORG = (await createOrg({ tenantId: T, createdBy: 'owner', name: 'Acme', ownerSubject: 'owner' })).orgId;
-  await setSenderAddress(T, ORG, 'sender@acme.test', 'owner');
+  await setEmailSender(T, ORG, { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'owner');
   await createContact({ tenantId: T, name: 'A', email: 'a@x.com', stage: 'lead' });
   const d = getToggleDefault('email-approval-gate'); if (d) await saveConfig({ ...d, status: 'on' }, 'test');
 }, 120_000);

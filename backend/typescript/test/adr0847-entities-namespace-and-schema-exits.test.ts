@@ -30,7 +30,7 @@ import { countSubjectDependents, listSubjectDependentKeys } from '../src/host/su
 import { addProjectMember, createProject, deleteProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
 import { buildEntitiesSurface } from '../src/features/entities/surface.js';
 import { ENTITIES_DESCRIBE_TYPE_TOOL_ID, ENTITIES_QUERY_TOOL_ID } from '../src/features/entities/agentTools.js';
-import { createEntityType, listEntities, liveView, type EntityRecord, type EntityTypeRecord } from '../src/features/entities/entitiesService.js';
+import { createEntityType, listEntities, liveView, type EntityRecord, type EntityTypeRecord } from '../src/host/contentKernel/entitiesService.js';
 import { readPublicEntities } from '../src/features/entities/publicRead.js';
 
 const BASE = '/host/openwop-app/entities';

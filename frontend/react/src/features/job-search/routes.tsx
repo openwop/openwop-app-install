@@ -8,6 +8,7 @@ import { lazy } from 'react';
 import { ShieldIcon, ListIcon, BriefcaseIcon, MessageSquareIcon, BarChartIcon, HelpCircleIcon } from '../../ui/icons/index.js';
 import type { FeatureRoute } from '../../chrome/featureTypes.js';
 import type { FrontendFeature } from '../registry.js';
+import { matchVerifyToken } from './verifyRoute.js';
 
 const ApplyGrantPage = lazy(() => import('./ApplyGrantPage.js').then((m) => ({ default: m.ApplyGrantPage })));
 const JobListingsPage = lazy(() => import('./JobListingsPage.js').then((m) => ({ default: m.JobListingsPage })));
@@ -15,6 +16,10 @@ const JobApplicationsPage = lazy(() => import('./JobApplicationsPage.js').then((
 const AnswerBankPage = lazy(() => import('./AnswerBankPage.js').then((m) => ({ default: m.AnswerBankPage })));
 const ExceptionsPage = lazy(() => import('./ExceptionsPage.js').then((m) => ({ default: m.ExceptionsPage })));
 const FunnelPage = lazy(() => import('./FunnelPage.js').then((m) => ({ default: m.FunnelPage })));
+// ADR 0544 P3 — the public attestation verification page at `/verify/:token`, a
+// SIBLING public path (never under `/job-search`). Declared through the ADR 0630 `publicRoutes`
+// seam (core-shrink S8) so App.tsx never imports it.
+const AttestationVerifyPage = lazy(() => import('./AttestationVerifyPage.js').then((mm) => ({ default: mm.AttestationVerifyPage })));
 
 const routes: FeatureRoute[] = [
   {
@@ -97,4 +102,8 @@ const routes: FeatureRoute[] = [
   },
 ];
 
-export const jobSearchFeature: FrontendFeature = { id: 'job-search', routes };
+export const jobSearchFeature: FrontendFeature = {
+  id: 'job-search',
+  routes,
+  publicRoutes: [{ match: (p) => matchVerifyToken(p) !== null, render: ({ pathname }) => <AttestationVerifyPage token={matchVerifyToken(pathname)!} /> }],
+};

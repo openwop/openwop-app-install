@@ -1,6 +1,6 @@
 # ADR 1223 — A real fence for the tenant operation lock: the write and the generation check in one transaction
 
-Status: Proposed
+Status: Accepted (2026-12-10). P1–P4 implemented; P5 open.
 Date: 2026-12-03
 Plan tasks: CON-1 (inventory, recorded here), CON-2, CON-3 (Data A+ plan, WS6)
 
@@ -292,6 +292,95 @@ From the plan, corrected:
 - The seed lock is listed as deliberately unfenced, with its reason, in
   `tenantOpLock.ts`'s file doc.
 
+## Implementation record (2026-12-10)
+
+Branch `feat/adr1223-lock-fencing`. Evidence measured on this Mac: SQLite
+`memory://`, pg-mem, and a real Postgres 15.20 (local `owp-pg`) through
+`scripts/pg-live-lane.sh` with its own scratch databases (`fa_fence_live_*`).
+
+| Phase | Commit | What | Tests | Sabotage witnessed (red) |
+|---|---|---|---|---|
+| P1 | `9f1a5697d` | `Storage.kvFenced` (D2) on both adapters; the four Postgres kv write statements are shared helpers so the fenced path runs the same SQL; SQLite runs the same sync statements in one `db.transaction` | contract cases (`storageContractCases.ts`): matching fence writes every kind, a stale fence writes nothing (no version bump), a missing fence row is fenced, insert-if-absent once. SQLite + pg-mem in the gate; real Postgres 82/82 in `storage-contract-postgres-live` | skipping the comparison in both adapters: the stale and missing cases red on SQLite and pg-mem (4 failed) |
+| P2 | `1e8779c5d` | `writeKv`, the one write helper in `hostExtPersistence.ts` (every `kv*` write in the file, index markers included); lease `fenced`/`open`, closed in `finally`; D5 stamps; `tenant_op_lock_fenced` log, `openwop.tenant_op_lock.fenced` (`lock_family` only), `tenantOpFenceStats()`; `OPENWOP_TENANT_OP_FENCE=off`; `tenant_op_lock_fence_unsupported` fallback | `adr1173-lock-fencing.test.ts` case 5 **flipped**; `adr1223-lock-fence.test.ts` (8): current generation writes, stale refused + counted, write after release not fenced, unfenced lock writes, flag off, no-`kvFenced` fallback, D5 stamps, the ratchet | helper ignoring the lease: case 5 and "stale … refused" red; dropping `open = false`: "write after release" red |
+| P3 | `17e861327` | `underMergeLock` passes `{ fenced: true, tenantId }` | `lockFenceMergeCases.ts` via `adr1223-merge-fence.test.ts` (SQLite) and the P4 file (real Postgres): tombstone refused → 409 `merge_lock_lost`, source live, re-run completes; the Context cycle does not form; 100-relink write count | dropping `{ fenced: true }`: all three red; the cycle case receives `B.mergedInto = S` with `S.mergedInto = B` |
+| P4 | `5c83f7e81` | `adr1223-lock-fence-two-process-postgres-live.test.ts` + `support/lockFenceProcess.ts` | opt-in lane: **6 passed, 0 skipped** (the lane fails a skip) | `OPENWOP_TENANT_OP_FENCE=off` in A: case 1 red ("expected 'wrote' to be 'refused'"); no `FOR SHARE`: case 3 red, **142 of 200** rounds had a write land after the bump returned. Each 1 failed / 5 passed |
+
+Also run green on the same head: backend `tsc`; 30 targeted vitest files
+(600 passed); the pg-live lane over the seven kv/tenant-tx/RLS files (7/7).
+
+### Decisions where the ADR was silent (2026-12-10)
+
+- **The seed lock passes `tenantId`, unfenced.** D5 stamps rows "with
+  `tenantId` given"; the seed now gives it, so its lock rows reach teardown
+  (open question 2). It does not pass `fenced`.
+  > **CORRECTED 2026-12-10:** the stamp does not make teardown reach the rows
+  > (see open question 2's correction). The `tenant-op-lock` purge hook does,
+  > for both families.
+- **`lease.fenced` is false when the switch is off.** The flag is applied at
+  acquisition, so a lease and its writes agree for the whole operation.
+- **The metric is emitted through `metricSeams.recordTenantOpLockFenced`**, as
+  every other catalog counter is.
+- **The ratchet covers the whole file**, not only `DurableCollection`'s public
+  writes: index markers, the tenant purge, the index backfill and adoption
+  writes all go through `writeKv`. The read paths' marker self-heal swallows
+  errors (`.catch(() => undefined)`), so under a stale fenced lease it swallows
+  the refusal too; the refusal is still logged and counted.
+- **A JSONB-copy refusal retries the whole fenced transaction**, not the
+  statement: the refused statement aborted the transaction.
+- **D7 case 3 (the 200-round loop) runs in the test process with two pools**,
+  not two OS processes: the race needs two connections, not two processes, and
+  a tight loop across IPC would measure IPC.
+- **D7's "the route answers 409"** is asserted on the service's
+  `OpenwopError` (`httpStatus` 409, `reason: 'merge_lock_lost'`, `step:
+  'write:crm:contact'`), which the error envelope returns as-is.
+- **The ADR 1185 unclassified-method cap moved 152 → 153** for `kvFenced`: it
+  is on `host_ext_kv`, outside rollout group 1, like the twenty kv methods
+  already listed, and a classified method must touch a group-1 table
+  (`adr1185-rls-enforce`, "a worker job is never refused"). Recorded at the cap.
+
+### Review of #6728 (2026-12-10): B1 and the non-blocking notes
+
+- **B1 (blocking), fixed:** the teardown claim was untested and false; see open
+  question 2's correction. The teardown case is the witness. Not registering the
+  purge hook reds it (`6728-erasure-teardown.patch`).
+- **N1, fixed:** teardown deletes `<key>:generation`, so the next holder
+  restarts at generation 1, and a holder paused since before the teardown that
+  also held 1 would have matched a bare-number fence. The generation row is now
+  `<n>:<holderId>` (a fresh uuid per acquisition), and the fence compares that
+  whole value (`lease.fenceValue`). The number still rises across holders
+  (`generationNumberOf` reads a pre-N1 bare `<n>` too). The teardown case's
+  second refusal is the witness. A fleet mid-deploy is safe: old code reads the
+  new row as NaN, so it writes a bare `1`, which matches no new holder's value.
+  The cost is a refused write for a new holder whose generation an old instance
+  restamped, and the merge is designed to be re-run.
+- **N2, recorded:** nothing stops a raw kv write outside `hostExtPersistence.ts`
+  from running unfenced under a fenced lease. One example is
+  `orgScopeRetenant.ts:219`. D3 fences the `DurableCollection` choke only. The
+  merge path makes no such write today (open questions, CHECKED). A repo-wide
+  ratchet on raw `kv*` writes is left for a later change.
+- **N3, recorded:** `OPENWOP_TENANT_OP_FENCE=off` has no sunset in code. D6
+  says "one release". Remove the switch in the first release after this one
+  ships; nothing enforces that yet.
+- **N4, recorded:** a backend without `kvFenced` fails OPEN: the write runs
+  unfenced and logs `tenant_op_lock_fence_unsupported` once (D2, as decided).
+  Both shipped adapters implement it. Only an operator's own adapter takes this
+  path.
+- **N5, recorded (pre-existing):** lock keys are `<family>:<tenant>`, so a
+  tenant id ending in `:generation` names another tenant's generation row
+  (`crm-merge:x:generation` is both). This predates this ADR. `keyableTenant`
+  guards `::` only. Left for the tenant-id validation work.
+- **pg-mem:** the new exemption in `storage-adapter-parity.test.ts`
+  ("kvFenced: a matching fence inserts if absent, once") is there because of a
+  pg-mem defect: `ON CONFLICT DO NOTHING` reports an insert over an existing
+  key, the same defect the unfenced CAS case is exempted for. Real Postgres runs
+  the case in `storage-contract-postgres-live`.
+
+### What is left
+
+- **P5**, the Data Health `lock-fence` check (four locales). The per-process
+  count it reads exists (`tenantOpFenceStats()`).
+- The P4 file is opt-in until Postgres is on every gate machine (ADR 1200).
+
 ## Evaluation matrix
 
 | Question | Answer |
@@ -342,17 +431,64 @@ surface. No RFC.
 
 ## Open questions
 
-- [ ] Does pg-mem accept `SELECT … FOR SHARE`? The Postgres adapter already
+- [x] Does pg-mem accept `SELECT … FOR SHARE`? The Postgres adapter already
       has 13 `FOR UPDATE` / `FOR SHARE` sites, so it is assumed yes. Not run
       (no tests during the gate). If not, the pg-mem path omits the clause: it
       is one process, so the row lock does nothing there.
-- [ ] Are `crm-merge:<tenant>` and `demo-seed-lock:<tenant>` rows removed by
+
+      > **ANSWERED 2026-12-10 (P1):** yes. The kvFenced contract cases run on
+      > pg-mem with the clause. Only "inserts if absent, once" is skipped there,
+      > for the same pg-mem `ON CONFLICT DO NOTHING` defect the unfenced CAS case
+      > is already skipped for; real Postgres runs it (`storage-contract-postgres-live`).
+- [x] Are `crm-merge:<tenant>` and `demo-seed-lock:<tenant>` rows removed by
       tenant teardown today? I found no reference to them outside the lock
       code, so I assume they are left behind. D5's stamp puts new ones in
       teardown's reach; the ADR 1191 catalog walk should confirm.
-- [ ] The number of feature-store writes in one merge is **unknown — not
+
+      > **ANSWERED 2026-12-10 (P2):** before this ADR, no. Now both locks pass
+      > `tenantId`, so their lock and generation rows carry `tenant_id`, and
+      > `deleteAllTenantData` removes them with every other tenant-stamped
+      > `host_ext_kv` row (both adapters delete `WHERE tenant_id = ?` over every
+      > table with the column). The catalog walk does not probe them: they are
+      > outside `hostext:`. A tenant fold re-stamps `tenant_id` and keeps the
+      > key, so a folded tenant's old lock row goes with the new tenant.
+
+      > > **CORRECTED 2026-12-10 (review of #6728, B1) — the answer above was
+      > > FALSE, and the first test of it went red.** `deleteAllTenantData` does
+      > > not touch `host_ext_kv` at all: the table is in
+      > > `TENANT_BULK_EXEMPT_TABLES` (`storage/auditTenant.ts`), because its
+      > > `tenant_id` is a descriptive stamp and the host-extension half of
+      > > teardown (`purgeTenantHostExt`) owns it. That half walks `hostext:`
+      > > collections, which the lock rows are not. So the D5 stamp alone reached
+      > > nothing. The answer was inferred from the adapters' generic
+      > > `WHERE tenant_id = ?` loop without reading the exemption filter.
+      > > Fixed: `src/host/tenantOpLockPurge.ts` registers a `tenant-op-lock`
+      > > tenant purge hook, which `purgeTenantHostExt` runs first on every
+      > > teardown lane. It deletes `<family>:<tenant>` and its `:generation` row
+      > > for every family, by key, so rows written before the stamp go too.
+      > > Every per-tenant lock key is built there (`tenantOpLockKey`), so a new
+      > > family cannot be missed. Declared in `docs/data-catalog.json`
+      > > (`external:tenant-op-lock-rows`). Witness:
+      > > `test/support/lockFenceTeardownCase.ts` (SQLite in the gate, real
+      > > Postgres in the P4 live file). The D5 stamp keeps its other reason, the
+      > > fenced read under row-level security.
+- [x] The number of feature-store writes in one merge is **unknown — not
       measured**. Each costs three extra round trips when fenced. P3 records
       the count for a merge with 100 relinked rows.
+
+      > **MEASURED 2026-12-10 (P3):** a contact merge relinking 100 activities
+      > makes **215** fenced writes on SQLite and **214** on real Postgres 15
+      > (`lockFenceMergeCases.ts`, third case; the one-write difference between
+      > the backends was not investigated). On Postgres each is BEGIN, the tenant
+      > `set_config` when the request has a tenant, the `FOR SHARE` read, the
+      > write and COMMIT, against one statement unfenced.
 - Assumption: every write the merge and its handlers make goes through
   `DurableCollection`. I read the merge service and the handler registrations
   (`consent`, `campaign-journeys`, `email`), not each handler body.
+
+  > **CHECKED 2026-12-10:** the five handler files (`consentService.ts`,
+  > `clientChannelConsent.ts`, `topicOptOuts.ts`, `campaign-journeys/feature.ts`,
+  > `emailService.ts`) make no direct `kv*` or typed-table write anywhere in the
+  > file. In `features/crm`, the merge path's only other storage write is
+  > `crmMutated`'s fire-and-forget `appendAudit` (`emit.ts:167`), an append-only
+  > audit row: unfenced, like the event emission D3 already lists.

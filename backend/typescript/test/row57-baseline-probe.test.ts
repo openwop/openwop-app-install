@@ -41,7 +41,7 @@ const { initInMemorySurfaces } = await import('../src/host/inMemorySurfaces.js')
 const { initHostExtPersistence } = await import('../src/host/hostExtPersistence.js');
 const { openStorage } = await import('../src/storage/index.js');
 const { setExtractionGrant } = await import('../src/features/memory-auto-extract/grantService.js');
-const { maybeExtractMemoryOnClose } = await import('../src/host/exchange/persistExchange.js');
+const { maybeExtractMemoryOnClose } = await import('../src/features/memory-auto-extract/closeObserver.js');
 const { listSubjectNotes, addSubjectNote, NOTE_CAP } = await import('../src/host/subjectMemory.js');
 const { personSubject } = await import('../src/host/subject.js');
 const { userIdFor, upsertFromPrincipal } = await import('../src/features/users/usersService.js');
@@ -191,6 +191,9 @@ describe('row 57 baseline — honesty of the outcome and the consent door', () =
   it('P11: an anonymous caller cannot opt in (they cannot review or delete what it would write)', async () => {
     const express = (await import('express')).default;
     const { registerMemoryExtractRoutes } = await import('../src/features/memory-auto-extract/routes.js');
+    // Core-shrink W2 (ADR 1241) — the routes ask their toggle first; register its default (ON) as the boot does.
+    const { memoryAutoExtractFeature } = await import('../src/features/memory-auto-extract/feature.js');
+    (await import('../src/host/featureToggles/registry.js')).registerToggleDefault(memoryAutoExtractFeature.toggleDefault!);
     const app = express();
     app.use((req, _res, next) => {
       (req as { principal?: unknown }).principal = { principalId: 'anon:sess-57', tenants: ['anon:sess-57'], token: 't' };

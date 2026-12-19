@@ -78,12 +78,15 @@ import { packContentDigest, verifyInstallMarker } from '../packs/packContentDige
 import { isPackRevoked, onPackRevocationsChanged, revocationKey } from './packRevocations.js';
 import { loadPinnedKeyring } from './packSignature.js';
 import { createLogger } from '../observability/logger.js';
+import { recordEntry } from './tracegateEntry.js';
 import { adopterManifestState, __resetAdopterManifestForTests } from './adopterPackManifest.js';
 
 const log = createLogger('host.packTrust');
 
 const INSTALL_MARKER = '.openwop-installed.json';
 const STEWARD_MANIFEST = '.steward-manifest.json';
+/** The Tracegate entry source for the steward manifest (repo-relative, ADR 1237 P1). */
+const STEWARD_SOURCE = 'packs/.steward-manifest.json';
 
 export type PackTrustTier = 'steward' | 'adopter' | 'operator-trusted' | 'untrusted' | 'revoked';
 
@@ -281,6 +284,9 @@ function finish(v: Omit<PackTrustVerdict, 'dispatchable' | 'allowedByBreakGlass'
  * is one) — we digest the content the loader would actually import.
  */
 export function classifyPackDir(packDir: string, opts?: { noCache?: boolean }): PackTrustVerdict {
+  // ADR 1237 P1: this verdict is a function of the pack's steward-manifest entry (and
+  // its files), so a caller depends on that ENTRY, cached or not.
+  recordEntry(STEWARD_SOURCE, basenameOf(packDir));
   if (!opts?.noCache) {
     const hit = verdictCache.get(packDir);
     if (hit) return hit;
@@ -400,6 +406,7 @@ function basenameOf(p: string): string {
  * boot, so in practice most packs are present after startup.
  */
 export function classifiedPackVerdicts(): readonly PackTrustVerdict[] {
+  recordEntry(STEWARD_SOURCE, '*');
   return Array.from(verdictCache.values());
 }
 
@@ -419,6 +426,7 @@ export interface PackTrustSummary {
 }
 
 export function packTrustSummary(): PackTrustSummary {
+  recordEntry(STEWARD_SOURCE, '*');
   const s: PackTrustSummary = {
     steward: 0,
     adopter: 0,

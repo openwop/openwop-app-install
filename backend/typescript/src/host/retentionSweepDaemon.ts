@@ -26,6 +26,7 @@ import { getGovernancePolicy, listGovernedTenants, type GovernancePolicy } from 
 import { countRetained, purgeRetained, runDefaultWindowSweeps, type DryRunCount } from './retentionPurger.js';
 import type { DataClassification } from './dataClassification.js';
 import { purgeTenantHostExt } from './hostExtPersistence.js';
+import { runAnonTeardownHooks } from './accountDeletion.js';
 import { purgeTenantOverrides } from './featureToggles/service.js';
 import { deletableOwnedWorkflowIds, purgeTenantOwnedWorkflowDefs } from './workflowOwnership.js';
 import { deleteRegisteredWorkflow } from './workflowsRegistry.js';
@@ -34,10 +35,12 @@ import { anonSecretsPersistEnabled, clearTenantSecretCache, purgeExpiredTenantSe
 import { __runKvAgeOutOnce } from './kvAgeOut.js';
 import { reconcileTenantIndexesOnce } from './tenantIndexAdoption.js';
 import { runStorageGrowthGaugeOnce } from './storageGrowthGauge.js';
-import { runIntegrityGaugesOnce } from './integrityGauges.js';
+import { registerIntegrityGauge, runIntegrityGaugesOnce } from './integrityGauges.js';
+import { runRunChildGauge } from './runChildGauge.js';
 import { runOrphanScanOnce, type OrphanScanWorkflowCatalog } from './orphanScan.js';
 import { eraseTenantOwnedUsage } from '../providers/managedProvider.js';
 import { getRetentionHold, listHeldTenantsFrom } from './retentionHold.js';
+import { countNotificationRetention, pruneNotificationRetention, type NotificationRetentionDryRun } from '../notifications/retention.js';
 import { claimTeardownRetry, compareTeardownNow, readTeardownProgress, startTeardownProgress, sweepTeardownProgress, type TeardownProgressRecorder, type TeardownTouched } from './tenantTeardownWalk.js';
 
 const log = createLogger('host.retentionSweep');
@@ -212,10 +215,14 @@ function retentionDaysEnv(name: string): number {
  *    dishonest), batched per tick.
  *  - `OPENWOP_WEBHOOK_DELIVERY_RETENTION_DAYS` > 0 ⇒ prune delivered/dead
  *    delivery rows older than that.
+ *  - ADR 0566: `OPENWOP_NOTIFICATIONS_RETENTION_DAYS` > 0 ⇒ delete inbox rows
+ *    older than that; `OPENWOP_NOTIFICATIONS_MAX_PER_RECIPIENT` > 0 ⇒ cap each
+ *    recipient's rows (archived, then read; never unread). A row linked to an
+ *    OPEN approval or interrupt is never deleted. Both unset ⇒ off.
  * Every purge emits the standard `governance.retention.purged` audit row (the
  * audit row IS the tombstone — the daemon's doctrine). Exported for tests.
  */
-export async function pruneEngineTables(deps: RetentionSweepDeps, now: number = Date.now()): Promise<{ runs: number; childRows: number; deliveries: number }> {
+export async function pruneEngineTables(deps: RetentionSweepDeps, now: number = Date.now()): Promise<{ runs: number; childRows: number; deliveries: number; notifications: number }> {
   let runs = 0;
   let childRows = 0;
   let deliveries = 0;
@@ -261,7 +268,13 @@ export async function pruneEngineTables(deps: RetentionSweepDeps, now: number = 
       }).catch((err) => log.error('retention_audit_failed', { error: err instanceof Error ? err.message : String(err) }));
     }
   }
-  return { runs, childRows, deliveries };
+  // ADR 0566 — notification retention. Its own legal-hold read and audit rows
+  // live in the leg; a failure there must not undo the legs above.
+  const notifications = await pruneNotificationRetention({ storage: deps.storage }, now).catch((err) => {
+    log.warn('notification retention tick error', { error: err instanceof Error ? err.message : String(err) });
+    return 0;
+  });
+  return { runs, childRows, deliveries, notifications };
 }
 
 
@@ -371,6 +384,7 @@ async function runAnonTeardownSteps(
     await deps.storage.deleteAllTenantData(tenantId);
     await progress.step('sql-tables');
   };
+  await runAnonTeardownHooks(tenantId); // before any row or credential goes; never throws
   await hooks.purgeOwnedWorkflowDefs(tenantId);
   await progress.step('owned-workflow-defs');
   if (anchor === 'runs') {
@@ -627,6 +641,10 @@ export interface RetentionDryRunReport {
   runRetention: { candidates: number; capped: boolean } | null;
   /** ADR 0372 anon-tenant teardown candidates, and how many a hold would skip. */
   anonTenants: { candidates: number; held: number } | null;
+  /** ADR 0566 notification retention: would-delete counts per leg (null where
+   *  that knob is off), rows an open link keeps, and whether the scan stopped at
+   *  its bound. Null when both knobs are off. */
+  notifications: NotificationRetentionDryRun | null;
   /** ADR 1177 — rows past their DECLARED retention class window (ADR 1169), per
    *  declared non-permanent collection. Report only: no class sweep deletes yet. */
   classes?: RetentionClassReport;
@@ -644,7 +662,7 @@ export interface RetentionDryRunReport {
  * listed with `counted: false`, never run.
  */
 export async function reportRetentionDryRun(deps: RetentionSweepDeps, now: number = Date.now()): Promise<RetentionDryRunReport> {
-  const report: RetentionDryRunReport = { governance: [], engine: { terminalRuns: null, webhookDeliveries: null }, runRetention: null, anonTenants: null };
+  const report: RetentionDryRunReport = { governance: [], engine: { terminalRuns: null, webhookDeliveries: null }, runRetention: null, anonTenants: null, notifications: null };
   report.classes = await buildRetentionClassReport(deps.storage, now).catch((err: unknown) => {
     // grade-code RET-1 — the dry run still answers without the class section, but
     // a failure is logged rather than reading as "no declared classes".
@@ -679,6 +697,7 @@ export async function reportRetentionDryRun(deps: RetentionSweepDeps, now: numbe
     for (const t of anon.abandoned) if (await getRetentionHold(t.tenantId)) held += 1;
     report.anonTenants = { candidates: anon.abandoned.length, held };
   }
+  report.notifications = await countNotificationRetention({ storage: deps.storage }, now);
   return report;
 }
 
@@ -708,6 +727,7 @@ function logRetentionDryRun(r: RetentionDryRunReport): void {
     engine: r.engine,
     runRetention: r.runRetention,
     anonTenants: r.anonTenants,
+    notifications: r.notifications,
   });
 }
 
@@ -825,6 +845,9 @@ export function startRetentionSweepDaemon(deps: RetentionSweepDeps): RetentionSw
       await runStorageGrowthGaugeOnce(deps.storage).catch((err) =>
         log.warn('storage growth gauge tick error', { error: err instanceof Error ? err.message : String(err) }));
       // ADR 1104 — feature-registered integrity probes, once per UTC day (read-only).
+      // ADR 1222 D2 — the host's own run-child orphan gauge rides the same lease
+      // (registration is idempotent, so re-registering each tick is a no-op).
+      registerIntegrityGauge('run-children', () => runRunChildGauge(deps.storage));
       await runIntegrityGaugesOnce(deps.storage).catch((err) =>
         log.warn('integrity gauge tick error', { error: err instanceof Error ? err.message : String(err) }));
       // ADR 1191 grade fix TDW-2 — expire teardown progress records on EVERY

@@ -3,7 +3,7 @@
  * page to the analytics beacon. Rides the EXISTING beacon contract (same
  * `sessionKey`, keepalive fetch, server-side consent gate — a non-consented
  * visitor's samples are dropped 202, the client never implements a second consent
- * rule) exactly like `sendExperimentPageview`. Each vital is one
+ * rule) exactly like `sendPageview`. Each vital is one
  * `{ type:'event', name:'web-vital', props:{ metric, value } }` — no new event
  * type, no backend schema change; `summarize()` computes the p75 + rating.
  */

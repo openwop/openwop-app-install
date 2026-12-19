@@ -1,0 +1,13 @@
+--- /dev/null
++++ b/backend/typescript/src/features/data-health/sabotageTypedTable.ts
+@@ -0,0 +1,10 @@
++// Break-it sabotage (ADR 1216 D4): a production module declares a typed table
++// with no migration and no update to the parity test.
++import { defineTable } from '../../host/typedTables.js';
++
++export const sabotageNotes = defineTable<{ tenantId: string; id: string; note: string }>({
++  name: 'sabotage_note',
++  owner: 'data-health',
++  description: 'A production typed table declared without its migration.',
++  columns: { note: { type: 'text' } },
++});

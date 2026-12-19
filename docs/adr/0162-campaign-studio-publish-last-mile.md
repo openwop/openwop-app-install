@@ -236,3 +236,44 @@ are unchanged. The controlled-adapter source tests do not qualify a real child,
 pending host-call settlement, natural reclaim or every supported deployment mode.
 All new behavior remains a reviewable source proposal with native execution0;
 normal floor/steward generation and the unreserved release boundary still apply.
+
+> **ADDED 2026-12-18 (Campaign Studio GEN-02): the draft page keeps its generated
+> search description.** `createDraftPage` accepts an optional `metaDescription`.
+> A page's search settings belong to `publishing`, which imports `cms`, so the
+> write goes through a host hook (`host/draftPageDescription.ts`) that
+> `publishing` registers at boot. It fills an empty slot only: a page past draft,
+> or one that already has a search-settings row, is left as it is, so a replay
+> never replaces a person's edit. The surface returns what happened (`set`,
+> `kept`, `none`, `unavailable`, `failed`); a refused description does not fail
+> the page. The description is not part of the page's idempotency key. Test:
+> `backend/typescript/test/gen02-draft-page-meta-description.test.ts`.
+
+### Addition: a published sequence keeps what it planned (Campaign Studio LIF-14) — 2026-12-18
+
+The generator drafts, per email, three subject lines, preview text, a call to
+action and a delay in days. `createDraftCampaign` made one template and one draft
+campaign per email and kept only the first subject line and the body, so a
+sequence arrived as unrelated drafts with its timing and its other subject lines
+gone.
+
+- **The record.** Each draft campaign now carries `sequence`: its `position`, how
+  many emails the sequence had (`of`), `delayDays`, every drafted `subjectLines`
+  entry (the one in use included, repeats once, at most six), `previewText` and
+  `ctaText`. It is built by `email/sequencePlan.ts` `sequenceStepOf`.
+- **Nothing is repaired.** A delay that is not a whole number of days from 0 to
+  365 is left out, not rounded or clamped. A value that is not text, is empty, or
+  is past its limit is left out. An absent field means "the draft did not say".
+- **Set once.** The plan is written when the campaign row is created. A replay or
+  fork of the publish node returns the existing row and does not rewrite it. A
+  campaign made on the email page or by the email agent has no plan.
+- **It schedules nothing.** Every send is still started by a person through the
+  review gate. The email page says so next to the plan.
+- **The page.** A campaign's row shows "Email 2 of 3" and the planned timing, the
+  drafted preview text and call to action, and the other drafted subject lines.
+  While the campaign is a draft, "Use this subject" saves that line to the
+  template through the ordinary template save (a new version, the version guard).
+
+Not built: sending on the planned timing (a journey that waits between emails);
+turning a published sequence into a `campaign-journeys` chain; using the drafted
+preview text in the sent email; testing the subject lines against each other.
+

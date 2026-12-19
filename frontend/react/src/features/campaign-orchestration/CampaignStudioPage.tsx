@@ -3,7 +3,7 @@
  * the deep-linkable detail (`CampaignDetailPage`, ADR 0941 D5) on the shared ui/
  * cohesion layer. Running a campaign happens through the one chat scoped to the
  * Campaign Strategist agent (ADR 0058 — deep-link, no second chat). Finalize a
- * confirmed brief into a campaign from the picker. NOT a metrics dashboard
+ * brief with a current kernel into a campaign from the picker. NOT a metrics dashboard
  * (intelligence is ADR 0160) — the "build ON orchestration" rule.
  *
  * @see docs/adr/0158-campaign-studio-orchestration.md
@@ -24,10 +24,11 @@ import { IconButton } from '../../ui/IconButton.js';
 import { toast } from '../../ui/toast.js';
 import { MegaphoneIcon, PlusIcon, TrashIcon, SparklesIcon } from '../../ui/icons/index.js';
 import {
-  listCampaigns, finalizeBrief, deleteCampaign, listBriefs, listOrgs,
+  listCampaigns, finalizeBrief, deleteCampaign, CampaignAdsRunningError, listBriefs, listOrgs,
   FeatureDisabledError, CAMPAIGN_STATUSES, CAMPAIGN_STRATEGIST_AGENT, FUNNEL_ARCHITECT_AGENT, campaignDetailPath,
-  type MarketingCampaign, type CampaignStatus, type BriefRef, type OrgRef,
+  type MarketingCampaign, type CampaignStatus, type BriefRef, type OrgRef, type UnconfirmedAd,
 } from './campaignStudioClient.js';
+import { UnconfirmedAdsList } from './UnconfirmedAdsList.js';
 
 type TFn = ReturnType<typeof useTranslation>['t'];
 
@@ -50,6 +51,9 @@ export function CampaignStudioPage(): JSX.Element {
   const [finalizeOpen, setFinalizeOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<MarketingCampaign | null>(null);
   const [deleting, setDeleting] = useState(false);
+  /** Set when the server refused the delete: the ads it could not confirm paused. */
+  const [adsRunning, setAdsRunning] = useState<UnconfirmedAd[] | null>(null);
+  const closeDelete = (): void => { setConfirmDelete(null); setAdsRunning(null); };
 
   const refresh = useCallback(async () => {
     setError(null); // CBC-5: a later success clears the sticky banner
@@ -152,17 +156,31 @@ export function CampaignStudioPage(): JSX.Element {
         // R2 CO-SP-10 — `busy` blocks the double-submit window (the second
         // DELETE 404'd invisibly). CO-SP-3 — on failure the dialog CLOSES so
         // the error Notice above isn't hidden behind the scrim.
-        <ConfirmDialog title={t('deleteTitle')} body={t('deleteBody')} confirmLabel={t('common:delete')} danger busy={deleting}
+        // ADR 0952 D1 — when its ads could not be confirmed paused the server keeps
+        // the campaign; the dialog then names them and asks again.
+        <ConfirmDialog
+          title={adsRunning ? t('deleteAdsTitle', { count: adsRunning.length }) : t('deleteTitle')}
+          body={adsRunning ? <><p className="u-m-0">{t('deleteAdsBody')}</p><UnconfirmedAdsList ads={adsRunning} /><p className="u-m-0">{t('deleteAdsChoice')}</p></> : t('deleteBody')}
+          confirmLabel={adsRunning ? t('deleteAdsConfirm') : t('common:delete')} danger busy={deleting}
           onConfirm={async () => {
             setDeleting(true);
-            try { await deleteCampaign(confirmDelete.id); setConfirmDelete(null); await refresh(); }
-            catch (e) { setConfirmDelete(null); setError(e instanceof Error ? e.message : t('actionFailed')); }
+            try { await deleteCampaign(confirmDelete.id, adsRunning ?? []); closeDelete(); await refresh(); }
+            catch (e) {
+              if (e instanceof CampaignAdsRunningError) { setAdsRunning(e.ads); await refresh(); }
+              else { closeDelete(); setError(e instanceof Error ? e.message : t('actionFailed')); }
+            }
             finally { setDeleting(false); }
           }}
-          onCancel={() => setConfirmDelete(null)} />
+          onCancel={closeDelete} />
       ) : null}
     </div>
   );
+}
+
+/** The server refuses absent or stale kernels. A missing legacy stale flag is
+ *  not stale; status alone does not decide whether a brief may finalize. */
+function isBriefReady(brief: BriefRef | undefined): boolean {
+  return Boolean(brief?.kernel && !brief.kernelStale);
 }
 
 function FinalizeModal({ t, orgs, orgsFailed, onClose, onDone }: { t: TFn; orgs: OrgRef[]; orgsFailed: boolean; onClose: () => void; onDone: (c: MarketingCampaign) => void }): JSX.Element {
@@ -186,14 +204,17 @@ function FinalizeModal({ t, orgs, orgsFailed, onClose, onDone }: { t: TFn; orgs:
     let live = true;
     setBriefs(null); setBriefsFailed(false); setBriefsOff(false); setBriefId('');
     void listBriefs(orgId || undefined)
-      .then((b) => { if (!live) return; setBriefs(b); setBriefId(b.find((x) => x.kernel)?.id ?? ''); })
+      .then((b) => { if (!live) return; setBriefs(b); setBriefId(b.find(isBriefReady)?.id ?? ''); })
       .catch((e) => { if (live) { setBriefs([]); setBriefsFailed(true); setBriefsOff(e instanceof FeatureDisabledError); } });
     return () => { live = false; };
   }, [orgId]);
 
+  const selectedBrief = briefs?.find((brief) => brief.id === briefId);
+  const ready = isBriefReady(selectedBrief);
   const submit = async (): Promise<void> => {
+    if (!selectedBrief || !isBriefReady(selectedBrief) || busy) return;
     setBusy(true); setError(null);
-    try { onDone(await finalizeBrief(briefId)); }
+    try { onDone(await finalizeBrief(selectedBrief.id)); }
     // R2 CO-SP-3 — the failure renders INSIDE the dialog (Modal's error region);
     // it used to mount a Notice behind the scrim.
     catch (e) { setError(e instanceof Error ? e.message : t('actionFailed')); setBusy(false); }
@@ -203,7 +224,7 @@ function FinalizeModal({ t, orgs, orgsFailed, onClose, onDone }: { t: TFn; orgs:
       <h2 className="u-mt-0">{t('finalizeBrief')}</h2>
       <p className="muted">{t('finalizeHint')}</p>
       {orgsFailed ? <p className="muted u-fs-13">{t('orgsFailedHint')}</p> : null}
-      <form onSubmit={(e) => { e.preventDefault(); if (briefId && !busy) void submit(); }}>
+      <form onSubmit={(e) => { e.preventDefault(); if (ready && !busy) void submit(); }}>
         {orgs.length > 1 ? (
           <SelectField label={t('fieldOrg')} value={orgId} onChange={(e) => setOrgId(e.target.value)}>
             <option value="">{t('allOrgs')}</option>
@@ -212,15 +233,15 @@ function FinalizeModal({ t, orgs, orgsFailed, onClose, onDone }: { t: TFn; orgs:
         ) : null}
         <SelectField label={t('fieldBrief')} value={briefId} onChange={(e) => setBriefId(e.target.value)} required>
           {briefsFailed || briefs === null || briefs.length === 0 ? <option value="">{briefsFailed ? t('briefsFailedOption') : briefs === null ? t('loadingBriefs') : t('noBriefs')}</option>
-            // R2 CO-SP-12 — a kernel-less brief 409s at finalize; it is listed
+            // R2 CO-SP-12 / ORCH-STALE-READY-1 — absent or stale kernels are listed
             // (so the user knows it exists) but not selectable. The hidden
             // placeholder keeps the control sane when every brief is disabled
             // (controlled value '' would otherwise match nothing).
-            : [<option key="" value="" disabled hidden />, ...briefs.map((b) => <option key={b.id} value={b.id} disabled={!b.kernel}>{b.name} — {b.kernel ? t('briefReady') : t('briefNotReady')}</option>)]}
+            : [<option key="" value="" disabled hidden />, ...briefs.map((b) => <option key={b.id} value={b.id} disabled={!isBriefReady(b)}>{b.name} — {!b.kernel ? t('briefNotReady') : b.kernelStale ? t('briefKernelStale') : t('briefReady')}</option>)]}
         </SelectField>
         <div className="action-bar u-flex u-gap-2 u-justify-end">
           <Button variant="secondary" size="sm" disabled={busy} onClick={onClose}>{t('common:cancel')}</Button>
-          <Button type="submit" variant="primary" size="sm" disabled={!briefId || busy}>{t('finalize')}</Button>
+          <Button type="submit" variant="primary" size="sm" disabled={!ready || busy}>{t('finalize')}</Button>
         </div>
       </form>
     </Modal>

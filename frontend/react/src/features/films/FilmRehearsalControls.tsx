@@ -5,6 +5,8 @@ import type { FilmSpec } from '../../../../../contracts/films.js';
 import { authedHeaders, fetchOpts } from '../../client/config.js';
 import { Button } from '../../ui/Button.js';
 import type { FilmTransport } from './useFilmTransport.js';
+import type { FilmAppearance } from '../../../../../contracts/filmPlayback.js';
+import { FilmTakeApproval, FilmPlaybackLinks } from './FilmTakeApproval.js';
 interface Summary { id: string; name: string; createdAt: string; durationMs: number }
 interface SavedTake extends Summary { performance: FilmPerformance }
 function takeUrl(endpoint: string, id?: string, after?: string): string {
@@ -19,13 +21,14 @@ async function request<T>(address: string, body?: unknown): Promise<T> {
   return response.json() as Promise<T>;
 }
 const time = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
-export function FilmRehearsalControls({ film, endpoint, transport: tr }: { film: FilmSpec; endpoint: string; transport: FilmTransport }): JSX.Element {
+export function FilmRehearsalControls({ film, endpoint, transport: tr, appearance = null, playbackHref }: { film: FilmSpec; endpoint: string; transport: FilmTransport; appearance?: FilmAppearance | null; playbackHref?: (id: string) => string }): JSX.Element {
   const { t } = useTranslation('films');
   const [canSave, setCanSave] = useState(false);
   const [open, setOpen] = useState(false), [hash, setHash] = useState('');
   const [takes, setTakes] = useState<Summary[]>([]), [next, setNext] = useState<string | null>(null);
   const [loading, setLoading] = useState(false), [saving, setSaving] = useState(false), [error, setError] = useState(false), [saved, setSaved] = useState(false);
   const [name, setName] = useState(''), [attempt, setAttempt] = useState(0);
+  const [selected, setSelected] = useState<SavedTake | null>(null);
   useEffect(() => {
     if (!open) return;
     let live = true; setLoading(true); setError(false);
@@ -46,6 +49,7 @@ export function FilmRehearsalControls({ film, endpoint, transport: tr }: { film:
       const take = await request<SavedTake>(takeUrl(endpoint, id));
       if (take.id !== id || validateFilmPerformance(film, take.performance, hash).length) throw new Error('Invalid take');
       tr.review(take.performance);
+      setSelected(take);
     } catch { setError(true); } finally { setLoading(false); }
   };
   const save = async () => {
@@ -55,7 +59,7 @@ export function FilmRehearsalControls({ film, endpoint, transport: tr }: { film:
     try {
       const take = await request<SavedTake>(takeUrl(endpoint), { requestId: draft.requestId, name: name.trim(), performance: draft.performance });
       if (validateFilmPerformance(film, take.performance, hash).length) throw new Error('Invalid saved take');
-      tr.saved(); tr.review(take.performance); setSaved(true); setAttempt(n => n + 1);
+      tr.saved(); tr.review(take.performance); setSelected(take); setSaved(true); setAttempt(n => n + 1);
     } catch { setError(true); } finally { setSaving(false); }
   };
   return <section aria-label={t('rehearsal')}>
@@ -91,6 +95,9 @@ export function FilmRehearsalControls({ film, endpoint, transport: tr }: { film:
         <span role="timer" aria-live="off" aria-label={t('replayPosition')}>{time(tr.playheadMs)} / {time(tr.replayTake.durationMs)}</span>
         <Button disabled={tr.playing || saving || loading} onClick={tr.returnLive}>{t('returnLive')}</Button>
       </div>}
+      {playbackHref && selected && canSave && <FilmTakeApproval key={selected.id} film={film} appearance={appearance} endpoint={endpoint} takeId={selected.id}
+        active={!loading && !saving && !tr.playing && !tr.capturing && !tr.draft && tr.replayTake === selected.performance} href={playbackHref} />}
+      {playbackHref && <FilmPlaybackLinks endpoint={endpoint} href={playbackHref} />}
     </div>}
   </section>;
 }

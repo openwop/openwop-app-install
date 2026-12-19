@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/postgres/rlsShadowPolicies.ts
++++ b/backend/typescript/src/storage/postgres/rlsShadowPolicies.ts
+@@ -122,7 +122,7 @@
+ DECLARE
+   n integer := COALESCE(NULLIF(current_setting('app.rls_shadow_warned', true), ''), '0')::integer;
+ BEGIN
+-  IF n < ${SHADOW_WARN_CAP} THEN
++  IF n >= 0 THEN
+     PERFORM set_config('app.rls_shadow_warned', (n + 1)::text, true);
+     -- Tenant ids never in clear: the server log and every client see this line.
+     -- An 8-hex digest still lets an operator match two lines to one tenant pair.

@@ -14,11 +14,15 @@ import { PageHeader } from '../../ui/PageHeader.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { Skeleton } from '../../ui/Skeleton.js';
 import { IconButton } from '../../ui/IconButton.js';
+import { MediaFilterControls } from './MediaFilterControls.js';
+import { isFiltering, mergeTagCounts, ofKind, tagChoices, type MediaKind } from './mediaFilters.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
 import { toast } from '../../ui/toast.js';
 import { ImageIcon, PackageIcon, PlusIcon, TrashIcon } from '../../ui/icons/index.js';
 import { MediaAssetCard, MediaAssetRow } from './MediaViews.js';
 import { AltTextDialog } from './AltTextDialog.js';
+import { AssetDetailsDialog } from './AssetDetailsDialog.js';
+import { MarkAiDialog } from './MarkAiDialog.js';
 // ADR 0945 P5 — loaded on demand (most assets have no generation stamp).
 const ProvenanceDialog = lazy(() => import('./ProvenanceDialog.js'));
 import { Modal } from '../../ui/Modal.js';
@@ -30,12 +34,12 @@ import {
   listAssetUsage,
   listCollections,
   listOrgs,
-  uploadAsset,
   type MediaAsset,
   type MediaCollection,
   type MediaUsageRef,
   type Org,
 } from './mediaClient.js';
+import { MediaUploadQueue } from './MediaUploadQueue.js';
 import { getSiteConfig } from '../site/siteConfigClient.js';
 import { SYSTEM_SITE_ORG } from '../cms/siteOrg.js';
 
@@ -72,6 +76,10 @@ export function MediaLibraryPage(): JSX.Element {
   // later successful search).
   const [assetsFailed, setAssetsFailed] = useState(false);
   const [q, setQ] = useState('');
+  // MED-05 — by tag (the list read's own filter) and by kind of file (on the rows read).
+  const [tag, setTag] = useState('');
+  const [kind, setKind] = useState<MediaKind>('all');
+  const [tagCounts, setTagCounts] = useState<{ orgId: string; counts: Map<string, number> }>({ orgId: '', counts: new Map() });
   const [newCollection, setNewCollection] = useState('');
   const [busy, setBusy] = useState(false);
   const [usageRefs, setUsageRefs] = useState<MediaUsageRef[] | null>(null);
@@ -79,7 +87,11 @@ export function MediaLibraryPage(): JSX.Element {
   const [checkingUsageFor, setCheckingUsageFor] = useState<string | null>(null);
   const [altTextForId, setAltTextForId] = useState<string | null>(null); // ADR 0363 P1
   const altTextFor = useMemo(() => assets?.find((a) => a.assetId === altTextForId) ?? null, [assets, altTextForId]);
+  const [markAiForId, setMarkAiForId] = useState<string | null>(null); // MED-07
+  const markAiFor = useMemo(() => assets?.find((a) => a.assetId === markAiForId) ?? null, [assets, markAiForId]);
   const [provenanceForId, setProvenanceForId] = useState<string | null>(null); // ADR 0945 P5
+  const [detailsForId, setDetailsForId] = useState<string | null>(null); // MED-01
+  const detailsFor = useMemo(() => assets?.find((x) => x.assetId === detailsForId) ?? null, [assets, detailsForId]);
   const provenanceFor = useMemo(() => assets?.find((a) => a.assetId === provenanceForId) ?? null, [assets, provenanceForId]);
 
   const selectedParam = searchParams.get('collection');
@@ -120,7 +132,6 @@ export function MediaLibraryPage(): JSX.Element {
     setSearchParams((p) => { const n = new URLSearchParams(p); if (id) n.set('asset', id); else n.delete('asset'); return n; }, { replace: true });
   }, [setSearchParams]);
   const [viewMode, setViewMode] = useViewMode('media', 'grid');
-  const fileRef = useRef<HTMLInputElement | null>(null);
   const assetResultsRef = useRef<HTMLDivElement | null>(null);
 
   // Load orgs once the feature is enabled; default to the first (validated).
@@ -170,12 +181,17 @@ export function MediaLibraryPage(): JSX.Element {
   }, [usageFor, orgId]);
 
   const loadAssets = useCallback(
-    (org: string, sel: string, query: string) => {
-      const filter: { collectionId?: string; q?: string } = {};
+    (org: string, sel: string, query: string, withTag: string) => {
+      const filter: { collectionId?: string; q?: string; tag?: string } = {};
+      if (withTag) filter.tag = withTag;
       if (sel !== ALL) filter.collectionId = sel; // sel may be UNCATEGORIZED ('none') — the backend filters server-side
       if (query.trim()) filter.q = query.trim();
       void listAssets(org, filter)
-        .then((rows) => { setAssets(rows); setAssetsFailed(false); })
+        .then((rows) => {
+          setAssets(rows); setAssetsFailed(false);
+          // Tags seen so far for this org; another org starts from nothing.
+          setTagCounts((cur) => ({ orgId: org, counts: mergeTagCounts(cur.orgId === org ? cur.counts : new Map(), rows) }));
+        })
         .catch(() => { setAssetsFailed(true); });
     },
     [],
@@ -199,8 +215,8 @@ export function MediaLibraryPage(): JSX.Element {
     if (!orgId) return;
     setAssets(null);
     setAssetsFailed(false);
-    loadAssets(orgId, selected, q);
-  }, [orgId, selected, q, loadAssets]);
+    loadAssets(orgId, selected, q, tag);
+  }, [orgId, selected, q, tag, loadAssets]);
 
   const addCollection = useCallback(async () => {
     if (!newCollection.trim() || !orgId) return;
@@ -230,23 +246,6 @@ export function MediaLibraryPage(): JSX.Element {
       }
     },
     [orgId, selected, selectCollection, t],
-  );
-
-  const onUpload = useCallback(
-    async (file: File) => {
-      setBusy(true);
-      try {
-        const collectionId = selected !== ALL && selected !== UNCATEGORIZED ? selected : undefined;
-        await uploadAsset(orgId, file, collectionId);
-        loadAssets(orgId, selected, q);
-        toast.success(t('uploaded', { name: file.name }));
-      } catch {
-        toast.error(t('uploadFailed'));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [orgId, selected, q, loadAssets, t],
   );
 
   const removeAsset = useCallback(
@@ -285,12 +284,16 @@ export function MediaLibraryPage(): JSX.Element {
   );
 
 
+  const shown = useMemo(() => ofKind(assets ?? [], kind), [assets, kind]);
+
   const orgActions = (
     <select
       value={orgId}
       onChange={(e) => {
         selectOrg(e.target.value); // also clears ?collection= / ?asset= for the new org
         setQ('');
+        setTag('');
+        setKind('all');
       }}
       className="u-w-auto"
       aria-label={t('orgPickerLabel')}
@@ -368,22 +371,13 @@ export function MediaLibraryPage(): JSX.Element {
               </div>
             ) : null}
             {/* Upload control — untouched (collection-management / upload surface). */}
-            <div className="action-bar">
-              <input
-                ref={fileRef}
-                type="file"
-                accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,application/json,.txt,.md,.csv"
-                className="u-hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) void onUpload(f);
-                  e.target.value = '';
-                }}
-              />
-              <Button variant="primary" disabled={busy} onClick={() => fileRef.current?.click()}>
-                <ImageIcon /> {t('upload')}
-              </Button>
-            </div>
+            <MediaUploadQueue
+              key={`${orgId}:${selected}`}
+              orgId={orgId}
+              collectionId={selected !== ALL && selected !== UNCATEGORIZED ? selected : undefined}
+              disabled={busy}
+              onAdded={() => loadAssets(orgId, selected, q, tag)}
+            />
 
             {/* The ONE asset-list filterbar (search + the shared grid/list toggle). */}
             <div className="filterbar" role="group" aria-label={t('filterGroup')}>
@@ -397,6 +391,19 @@ export function MediaLibraryPage(): JSX.Element {
               />
               <ViewToggle value={viewMode} onChange={setViewMode} className="u-ml-auto" />
             </div>
+            <MediaFilterControls
+              orgId={orgId}
+              all={ALL}
+              filter={{ collection: selected, q, tag, kind }}
+              tags={tagChoices(tagCounts.orgId === orgId ? tagCounts.counts : new Map(), tag)}
+              onTag={setTag}
+              onKind={setKind}
+              onApply={(f) => {
+                // A saved collection that no longer exists reads as every collection: `selected` checks it.
+                selectCollection(f.collection);
+                setQ(f.q); setTag(f.tag); setKind(f.kind);
+              }}
+            />
 
             <div ref={assetResultsRef} tabIndex={-1} role="region" aria-label={t('assetResultsLabel')}>
             {assetsFailed ? (
@@ -405,31 +412,31 @@ export function MediaLibraryPage(): JSX.Element {
                 icon={<ImageIcon />}
                 title={t('assetsFailedTitle')}
                 body={t('assetsFailedBody')}
-                action={<Button variant="secondary" onClick={() => { setAssets(null); setAssetsFailed(false); loadAssets(orgId, selected, q); }}>{t('common:retry')}</Button>}
+                action={<Button variant="secondary" onClick={() => { setAssets(null); setAssetsFailed(false); loadAssets(orgId, selected, q, tag); }}>{t('common:retry')}</Button>}
               />
             ) : !assets ? (
               <Skeleton />
-            ) : assets.length === 0 ? (
-              q.trim() ? (
+            ) : shown.length === 0 ? (
+              isFiltering({ q, tag, kind }) ? (
                 <StateCard
                   icon={<ImageIcon />}
                   title={t('noMatchTitle')}
-                  body={t('noMatchBody')}
-                  action={<Button variant="secondary" onClick={() => setQ('')}>{t('clearSearch')}</Button>}
+                  body={tag || kind !== 'all' ? t('noMatchFiltersBody') : t('noMatchBody')}
+                  action={<Button variant="secondary" onClick={() => { setQ(''); setTag(''); setKind('all'); }}>{tag || kind !== 'all' ? t('clearFilters') : t('clearSearch')}</Button>}
                 />
               ) : (
                 <StateCard icon={<ImageIcon />} title={t('noAssetsTitle')} body={t('noAssetsBody')} />
               )
             ) : viewMode === 'grid' ? (
               <div className="card-grid">
-                {assets.map((a) => (
-                  <MediaAssetCard key={a.assetId} asset={a} onDelete={() => void removeAsset(a.assetId, a.name)} deleting={checkingUsageFor === a.assetId} onShowUsage={() => showUsage(a.assetId)} onEditAltText={() => setAltTextForId(a.assetId)} onShowProvenance={() => setProvenanceForId(a.assetId)} />
+                {shown.map((a) => (
+                  <MediaAssetCard key={a.assetId} asset={a} onDelete={() => void removeAsset(a.assetId, a.name)} deleting={checkingUsageFor === a.assetId} onShowUsage={() => showUsage(a.assetId)} onEditDetails={() => setDetailsForId(a.assetId)} onEditAltText={() => setAltTextForId(a.assetId)} onShowProvenance={() => setProvenanceForId(a.assetId)} onMarkAi={() => setMarkAiForId(a.assetId)} />
                 ))}
               </div>
             ) : (
               <div className="surface-card list-view">
-                {assets.map((a) => (
-                  <MediaAssetRow key={a.assetId} asset={a} onDelete={() => void removeAsset(a.assetId, a.name)} deleting={checkingUsageFor === a.assetId} onShowUsage={() => showUsage(a.assetId)} onEditAltText={() => setAltTextForId(a.assetId)} onShowProvenance={() => setProvenanceForId(a.assetId)} />
+                {shown.map((a) => (
+                  <MediaAssetRow key={a.assetId} asset={a} onDelete={() => void removeAsset(a.assetId, a.name)} deleting={checkingUsageFor === a.assetId} onShowUsage={() => showUsage(a.assetId)} onEditDetails={() => setDetailsForId(a.assetId)} onEditAltText={() => setAltTextForId(a.assetId)} onShowProvenance={() => setProvenanceForId(a.assetId)} onMarkAi={() => setMarkAiForId(a.assetId)} />
                 ))}
               </div>
             )}
@@ -444,6 +451,24 @@ export function MediaLibraryPage(): JSX.Element {
           asset={altTextFor}
           onClose={() => setAltTextForId(null)}
           onSaved={(u) => setAssets((prev) => prev?.map((x) => (x.assetId === u.assetId ? u : x)) ?? prev)}
+        />
+      ) : null}
+
+      {detailsFor ? (
+        <AssetDetailsDialog
+          orgId={orgId}
+          asset={detailsFor}
+          onClose={() => setDetailsForId(null)}
+          onSaved={(u) => setAssets((prev) => prev?.map((x) => (x.assetId === u.assetId ? u : x)) ?? prev)}
+        />
+      ) : null}
+
+      {markAiFor && orgId ? (
+        <MarkAiDialog
+          orgId={orgId}
+          asset={markAiFor}
+          onClose={() => setMarkAiForId(null)}
+          onSaved={(u) => { setAssets((prev) => prev?.map((x) => (x.assetId === u.assetId ? u : x)) ?? prev); toast.success(t('markAiDone', { name: u.name })); }}
         />
       ) : null}
 

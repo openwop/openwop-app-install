@@ -19,7 +19,7 @@ import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 const personaKey = (p: Persona): string => `${p.tenantId}::${p.id}`;
 const personas = new DurableCollection<Persona>('campaign-brief:persona', (p) => `${p.tenantId}::${p.id}`);
 declareCollection('campaign-brief:persona', { // ADR 1169 P2
-  owner: 'campaign-brief', description: 'An audience persona of an org: name, role, buyer stage, pain points, objections, goals, audience notes, optional brand and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the persona; briefs that list it keep the id' },
+  owner: 'campaign-brief', description: 'An audience persona of an org: name, role, buyer stage, pain points, objections, goals, proof needs, the words they use, audience notes, optional brand and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the persona; briefs that list it keep the id' },
 });
 
 /** Census wave F — subject erasure keeps the persona and tombstones its author. */
@@ -39,6 +39,8 @@ export interface PersonaInput {
   painPoints?: unknown;
   objections?: unknown;
   goals?: unknown;
+  proofNeeds?: unknown;
+  language?: unknown;
   demographics?: unknown;
   brandId?: unknown;
 }
@@ -78,6 +80,8 @@ export async function createPersona(tenantId: string, orgId: string, createdBy: 
     painPoints: strList(input.painPoints),
     objections: strList(input.objections),
     goals: strList(input.goals),
+    proofNeeds: strList(input.proofNeeds),
+    language: strList(input.language),
     demographics: cleanString(input.demographics, TEXT_MAX),
     brandId: optionalCleanString(input.brandId, NAME_MAX),
     createdBy,
@@ -99,6 +103,9 @@ export async function updatePersona(tenantId: string, personaId: string, input: 
     painPoints: input.painPoints !== undefined ? strList(input.painPoints) : existing.painPoints,
     objections: input.objections !== undefined ? strList(input.objections) : existing.objections,
     goals: input.goals !== undefined ? strList(input.goals) : existing.goals,
+    // CMP-04 — an edit that does not mention them leaves an older persona without them.
+    ...(input.proofNeeds !== undefined ? { proofNeeds: strList(input.proofNeeds) } : {}),
+    ...(input.language !== undefined ? { language: strList(input.language) } : {}),
     demographics: input.demographics !== undefined ? cleanString(input.demographics, TEXT_MAX) : existing.demographics,
     brandId: input.brandId !== undefined ? optionalCleanString(input.brandId, NAME_MAX) : existing.brandId,
     updatedAt: new Date().toISOString(),

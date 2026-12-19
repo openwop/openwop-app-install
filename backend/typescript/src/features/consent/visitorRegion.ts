@@ -45,6 +45,15 @@ function headerValue(req: Request, envName: string): string | undefined {
  *  user-assigned `ZZ`. Each means "we do not know", so each is unknown. */
 const NOT_A_COUNTRY: ReadonlySet<string> = new Set(['XX', 'ZZ', 'T1', 'A1', 'A2', 'O1', 'AP', 'EU']);
 
+/**
+ * PLT-10 — whether this deployment is told a visitor's country at all. `false`
+ * (the default) means every region resolves to unknown, so every visitor is
+ * asked. Reported to the consent settings page so that state is visible.
+ */
+export function regionLookupConfigured(): boolean {
+  return !!process.env.OPENWOP_GEO_COUNTRY_HEADER?.trim();
+}
+
 /** The request's region, or `null` when it cannot be known. */
 export function visitorRegionOf(req: Request): VisitorRegion | null {
   const country = headerValue(req, 'OPENWOP_GEO_COUNTRY_HEADER');

@@ -16,6 +16,7 @@ import type { HostAdapterSuite } from '../host/index.js';
 import { tenantOf } from '../host/requestSubject.js';
 import { startWorkflowRun } from '../host/runStarter.js';
 import { resolveTenantWorkflow } from '../host/resolveLaunchDefinition.js';
+import { requireWorkflowWrite } from '../host/workflowWriteAuthority.js';
 import { deliverHostExtEvent } from './webhooks.js';
 import {
   ORG_CARRYING_EVENT_TYPES,
@@ -73,8 +74,15 @@ export function registerHostEventRoutes(app: Express, deps: Deps): void {
     }
   });
 
+  // ADR 1236 PR 2 — a binding starts a workflow on every matching event, so
+  // creating, toggling or deleting one is a workflow write: the caller must hold
+  // `workspace:write` in the active tenant (the ADR 0770 D1 gate, classified by
+  // provenance). Before this the three verbs checked only `tenantOf`, so a
+  // viewer could bind, disable or delete the workspace's automations. Runs
+  // before any id lookup, so a refusal says nothing about which ids exist.
   app.post(BASE, async (req, res, next) => {
     try {
+      await requireWorkflowWrite(req);
       const tenantId = tenantOf(req);
       const body = (req.body ?? {}) as { eventType?: unknown; workflowId?: unknown };
       const eventType = typeof body.eventType === 'string' ? body.eventType.trim() : '';
@@ -119,6 +127,7 @@ export function registerHostEventRoutes(app: Express, deps: Deps): void {
   // sub-resource, since it's the one mutable field on a binding today.
   app.patch(`${BASE}/:bindingId`, async (req, res, next) => {
     try {
+      await requireWorkflowWrite(req);
       const tenantId = tenantOf(req);
       const body = (req.body ?? {}) as { enabled?: unknown };
       if (typeof body.enabled !== 'boolean') {
@@ -134,6 +143,7 @@ export function registerHostEventRoutes(app: Express, deps: Deps): void {
 
   app.delete(`${BASE}/:bindingId`, async (req, res, next) => {
     try {
+      await requireWorkflowWrite(req);
       const ok = await deleteHostEventBinding(tenantOf(req), req.params.bindingId);
       if (!ok) throw new OpenwopError('not_found', 'Binding not found.', 404, { bindingId: req.params.bindingId });
       res.status(204).end();

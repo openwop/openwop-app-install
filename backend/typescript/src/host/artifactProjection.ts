@@ -26,17 +26,18 @@ import { resolveEffectiveAccess } from './accessControlService.js';
 import { isPersonalTenantId } from './requestSubject.js';
 import { isRegisteredArtifactType } from './artifactTypes.js';
 import { diffText, diffJson, type TextDiff, type JsonDiff } from './textDiff.js';
+// Core-shrink S5 (ADR 1241) — the `document:` source is reached through the seam
+// the documents feature registers into; core never imports the feature.
 import {
-  getDocumentByIdForTenant,
-  canReadDocument,
-  listVersions,
-  getVersion,
-  type DocumentRecord,
-  type DocumentVersion,
-  type Provenance,
-} from '../features/documents/documentsService.js';
+  getArtifactDocument,
+  canReadArtifactDocument,
+  listArtifactDocumentVersions,
+  getArtifactDocumentVersion,
+  listArtifactDocumentsForTenant,
+  type ArtifactDocumentRecord as DocumentRecord,
+  type ArtifactDocumentVersion as DocumentVersion,
+} from './documentArtifactSource.js';
 import { getAssetByIdForTenant, viewAsset, listAssetsForTenant, type MediaAsset } from '../features/media/mediaService.js';
-import { listDocumentsForTenant } from '../features/documents/documentsService.js';
 import { getRunArtifact, listRunArtifactsForTenant, type RunArtifactRecord, listRunArtifactsForRun, displayRunArtifactTitle } from './runArtifactStore.js';
 import type { Subject } from './subject.js';
 import { canReadChatArtifact, chatArtifactRunId, type ChatArtifactLane } from './chatArtifactScope.js';
@@ -44,6 +45,9 @@ import { hostExtStorage } from './hostExtPersistence.js';
 import { runProjectReader } from './runProjectAccess.js';
 
 export type ArtifactSource = 'document' | 'media' | 'run-event';
+
+/** Who produced an artifact or revision (the documents feature's `Provenance['producedBy']`). */
+type ProducedBy = DocumentRecord['provenance']['producedBy'];
 
 export interface ArtifactProjection {
   artifactId: string;
@@ -64,7 +68,7 @@ export interface ArtifactProjection {
     runId?: string;
     nodeId?: string;
     templateId?: string;
-    producedBy?: Provenance['producedBy'];
+    producedBy?: ProducedBy;
   };
 }
 
@@ -76,7 +80,7 @@ export interface ArtifactRevisionProjection {
   /** The full revision body — included only on a SINGLE-revision fetch (the
    *  preview/raw tabs), omitted from the list to keep the timeline lightweight. */
   content?: string;
-  createdBy: Provenance['producedBy'];
+  createdBy: ProducedBy;
   createdAt: string;
 }
 
@@ -276,7 +280,7 @@ function runOutputProjectReadable(tenantId: string, subject: string | undefined)
 /** Resolve a Documents-backed artifact for the caller, enforcing org access FROM
  *  the record. Returns the DocumentRecord when visible, else null (→ 404). */
 async function authorizeDocument(tenantId: string, subject: string | undefined, documentId: string): Promise<DocumentRecord | null> {
-  const doc = await getDocumentByIdForTenant(tenantId, documentId);
+  const doc = await getArtifactDocument(tenantId, documentId);
   if (!doc) return null;
   const access = await resolveEffectiveAccess(tenantId, { ...(subject ? { subject } : {}), orgId: doc.orgId });
   if (!access.scopes.includes('workspace:read')) return null;
@@ -284,7 +288,7 @@ async function authorizeDocument(tenantId: string, subject: string | undefined, 
   // org gate is not sufficient (the artifact lane is a SECOND door over the same
   // rows the documents feature guards). Consult the ONE subjectAccess seam. Null
   // ⇒ not membership-scoped ⇒ org gate stands. → null (404) on refusal.
-  if (!(await canReadDocument(tenantId, doc, subject))) return null;
+  if (!(await canReadArtifactDocument(tenantId, doc, subject))) return null;
 
   return doc;
 }
@@ -446,7 +450,7 @@ export async function listArtifactsForChatTurn(
 export async function listArtifactRevisions(tenantId: string, subject: string | undefined, artifactId: string): Promise<ArtifactRevisionProjection[] | null> {
   const doc = await resolveDocumentArtifact(tenantId, subject, artifactId);
   if (doc) {
-    const versions = await listVersions(tenantId, doc.orgId, doc.documentId);
+    const versions = await listArtifactDocumentVersions(tenantId, doc.orgId, doc.documentId);
     return versions.map((v) => versionToRevision(artifactId, v));
   }
   const asset = await resolveMediaArtifact(tenantId, subject, artifactId);
@@ -458,7 +462,7 @@ export async function listArtifactRevisions(tenantId: string, subject: string | 
 export async function getArtifactRevision(tenantId: string, subject: string | undefined, artifactId: string, revisionId: string): Promise<ArtifactRevisionProjection | null> {
   const doc = await resolveDocumentArtifact(tenantId, subject, artifactId);
   if (doc) {
-    const v = await getVersion(tenantId, doc.orgId, doc.documentId, revisionId);
+    const v = await getArtifactDocumentVersion(tenantId, doc.orgId, doc.documentId, revisionId);
     return v ? versionToRevision(artifactId, v, true) : null;
   }
   const asset = await resolveMediaArtifact(tenantId, subject, artifactId);
@@ -495,7 +499,7 @@ export function isLibraryAsset(a: ArtifactProjection): boolean {
 
 export async function listArtifacts(tenantId: string, subject: string | undefined): Promise<ArtifactProjection[]> {
   const [docs, assets, runs] = await Promise.all([
-    listDocumentsForTenant(tenantId),
+    listArtifactDocumentsForTenant(tenantId),
     listAssetsForTenant(tenantId),
     listRunArtifactsForTenant(tenantId),
   ]);
@@ -526,7 +530,7 @@ export async function listArtifacts(tenantId: string, subject: string | undefine
   const visibleDocs = (await Promise.all(docs.map(async (d) => {
     if (!canRead.get(d.orgId)) return null;
     // ADR 0838 D3 — THE document read predicate (was a second copy).
-    return (await canReadDocument(tenantId, d, subject)) ? d : null;
+    return (await canReadArtifactDocument(tenantId, d, subject)) ? d : null;
   }))).filter((d): d is NonNullable<typeof d> => d !== null);
   // ADR 0996 — a chat-tool artifact (`chat-code:` / `chat-viz:`) is as
   // private as the conversation it came from; every row is org-scoped to the
@@ -625,8 +629,8 @@ export async function diffArtifact(
     throw new OpenwopError('validation_error', 'diff requires concrete from + to revision ids (no "latest").', 422, { artifactId });
   }
   const [a, b] = await Promise.all([
-    getVersion(tenantId, doc.orgId, doc.documentId, fromId),
-    getVersion(tenantId, doc.orgId, doc.documentId, toId),
+    getArtifactDocumentVersion(tenantId, doc.orgId, doc.documentId, fromId),
+    getArtifactDocumentVersion(tenantId, doc.orgId, doc.documentId, toId),
   ]);
   if (!a || !b) {
     throw new OpenwopError('validation_error', 'one or both revisions do not exist for this artifact.', 422, { artifactId, from: fromId, to: toId });

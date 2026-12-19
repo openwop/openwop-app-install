@@ -51,9 +51,28 @@ export function blankSection(type: SectionType): Section {
                     : type === 'allowanceGap' ? { lines: [] }
                     : type === 'partyViews' ? { parties: [] }
                     : type === 'stageChart' ? { stages: [] }
+                    // ADR 1243 — an embed needs its URL and frame title; the estimator
+                    // starts with a small worked model the author replaces.
+                    : type === 'embed' ? { src: '', title: '' }
+                    : type === 'downtimeCalc' ? DOWNTIME_EXAMPLE
                     : { columns: [{ text: '' }] };
   return { sectionId: `new:${Math.random().toString(36).slice(2)}`, type, data };
 }
+
+/** ADR 1243 D4 — a new estimator's starting model: enough to compute an answer. */
+const DOWNTIME_EXAMPLE = {
+  guesses: [5000, 10000, 50000],
+  industries: [{ label: 'General merchandise', ecom: 150, retail: 1000, wholesale: 2500 }],
+  sizes: [{ label: 'Under 100,000 sq. ft.', points: 1 }, { label: '100,000 sq. ft. or more', points: 3 }],
+  hoursOptions: [{ label: '8 hours', hours: 8, points: 1 }, { label: '16 hours', hours: 16, points: 2 }, { label: '24 hours', hours: 24, points: 4 }],
+  durations: [{ label: '30 minutes', hours: 0.5 }, { label: '1 hour', hours: 1 }, { label: '4 hours', hours: 4 }],
+  allowCustomDuration: true,
+  ordersBands: [{ max: 2499, points: 1 }, { max: 9999, points: 2 }, { max: 1e12, points: 4 }],
+  laborBands: [{ max: 49, points: 1 }, { max: 149, points: 2 }, { max: 1e12, points: 4 }],
+  ecomBands: [{ max: 25, points: 1 }, { max: 50, points: 2 }, { max: 100, points: 4 }],
+  supportLevels: [{ label: 'Standard', min: 0, max: 9 }, { label: 'Enhanced', min: 10, max: 14 }, { label: 'Critical', min: 15, max: 100 }],
+  laborRate: 35, productivityLoss: 0.7, recoveryMultiplier: 1.5, mixEcom: 30, mixRetail: 30, mixWholesale: 40,
+};
 
 /** Section `data` is an open bag; coerce reads to string for inputs. */
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -285,7 +304,7 @@ export function SectionFields(props: { section: Section; assets: MediaAssetRef[]
 
 /** ADR 0920 D1 / ADR 1050 D5 — the section types whose validator keeps `tone`
  *  (cmsService's `...tone()` cases; pinned by adr1029-mirror-parity). */
-const TONED_TYPES = ['richText', 'image', 'cta', 'columns', 'faq', 'quotes', 'video', 'statusTable', 'dateCalc', 'conversation', 'featureIndex', 'decisionTree', 'scheduleSim', 'films', 'marginCalc', 'allowanceGap', 'partyViews', 'stageChart'] as const satisfies readonly SectionType[];
+const TONED_TYPES = ['richText', 'image', 'cta', 'columns', 'faq', 'quotes', 'video', 'statusTable', 'dateCalc', 'conversation', 'featureIndex', 'decisionTree', 'scheduleSim', 'films', 'marginCalc', 'allowanceGap', 'partyViews', 'stageChart', 'downtimeCalc', 'embed'] as const satisfies readonly SectionType[];
 
 const ACTIVITY_MAX_ROWS = 6; // mirrors the server's MAX.activityItems (ADR 1029 D5)
 const FLOW_MAX_STEPS = 6; // mirrors the server's MAX.flowNodes (ADR 1038 D8)
@@ -633,6 +652,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
               <option value="wall">{t('heroVisualWall')}</option>
               <option value="tally">{t('heroVisualTally')}</option>
               <option value="log">{t('heroVisualLog')}</option>
+              <option value="form">{t('heroVisualForm')}</option>
               <option value="none">{t('heroVisualNone')}</option>
             </select>
           </label>
@@ -652,6 +672,23 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
             <input aria-label={t('heroSecondaryLabelAria')} value={str(d.ctaLabel2)} onChange={(e) => set('ctaLabel2', e.target.value)} placeholder={t('heroSecondaryLabelPlaceholder')} />
             <input aria-label={t('heroSecondaryUrlAria')} value={str(d.ctaUrl2)} onChange={(e) => set('ctaUrl2', e.target.value)} placeholder={t('heroSecondaryUrlPlaceholder')} />
           </div>
+          {/* ADR 1243 D9 — where a photo or film sits; `cover` puts the copy on it. */}
+          {baseData === undefined && (str(d.visual) === 'image' || str(d.visual) === 'video') ? (
+            <label className="u-grid u-gap-1">
+              <span className="u-label-sm">{t('heroPlacementLabel')}</span>
+              <select value={str(d.placement)} onChange={(e) => set('placement', e.target.value || undefined)}>
+                <option value="">{t('heroPlacementDefault')}</option>
+                {str(d.visual) === 'image' ? (
+                  <>
+                    <option value="band">{t('heroPlacementBand')}</option>
+                    <option value="card">{t('heroPlacementCard')}</option>
+                    <option value="panel">{t('heroPlacementPanel')}</option>
+                  </>
+                ) : null}
+                <option value="cover">{t('heroPlacementCover')}</option>
+              </select>
+            </label>
+          ) : null}
           {/* ADR 1150 D3 — the background film and its poster: paths on this site. */}
           {str(d.visual) === 'video' ? (
             <div className="u-grid u-gap-1 u-grid-2">
@@ -659,6 +696,11 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
               <label className="u-grid u-gap-1"><span className="u-label-sm">{t('heroVideoPosterLabel')}</span><input value={str(d.posterSrc)} onChange={(e) => set('posterSrc', e.target.value || undefined)} placeholder="/media/reel-poster.jpg" /></label>
             </div>
           ) : null}
+          {str(d.visual) === 'form' ? <>
+            <FormSectionEditor orgId={str(d.orgId)} formId={str(d.formId)} onOrg={(v) => onChange({ ...d, orgId: v, formId: '' })} onForm={(v) => set('formId', v)} />
+            <label className="u-grid u-gap-1"><span className="u-label-sm">{t('formHeadingLabel')}</span><input value={str(d.formHeading)} onChange={(e) => set('formHeading', e.target.value)} /></label>
+          </> : null}
+          {str(d.visual) === 'run' && baseData === undefined ? <label><input type="checkbox" checked={d.loop === true} onChange={(e) => set('loop', e.target.checked || undefined)} /> {t('runLogLoop')}</label> : null}
           {str(d.visual) === 'activity' ? <ActivityFields value={d.activity} onChange={(v) => set('activity', v)} /> : null}
           {str(d.visual) === 'activity' && baseData === undefined ? <PlayField d={d} onChange={onChange} /> : null}
           {str(d.visual) === 'flow' ? <FlowFields value={d.flow} onChange={(v) => set('flow', v)} showState={baseData === undefined} /> : null}
@@ -670,13 +712,18 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
           ) : null}
         </div>
       );
-    case 'richText':
+    case 'richText': {
+      const rawLabels = d.sourceLabels ?? d.sources;
       return (
         <div className="u-grid u-gap-2">
           <HeadFields d={d} set={set} />
+          <label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoLedeLabel')}</span><input value={str(d.lede)} onChange={(e) => set('lede', e.target.value)} /></label>
+          <label className="u-grid u-gap-1"><span className="u-label-sm">{t('editorialQuote')}</span><textarea rows={2} value={str(d.quote)} onChange={(e) => set('quote', e.target.value)} /></label>
+          <label className="u-grid u-gap-1"><span className="u-label-sm">{t('editorialSources')}</span><textarea rows={2} value={Array.isArray(rawLabels) ? rawLabels.join('\n') : ''} onChange={(e) => set('sourceLabels', e.target.value.split('\n'))} /></label>
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('richTextLabel')}</span><textarea rows={5} value={str(d.text)} onChange={(e) => set('text', e.target.value)} /></label>
         </div>
       );
+    }
     case 'image':
       return (
         <div className="u-grid u-gap-2">
@@ -703,6 +750,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
         <div className="u-grid u-gap-2">
           <HeadFields d={d} set={set} />
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('ctaSubheadingLabel')}</span><input value={str(d.subheading)} onChange={(e) => set('subheading', e.target.value)} /></label>
+          <label className="u-grid u-gap-1"><span className="u-label-sm">{t('ctaNoteLabel')}</span><input value={str(d.note)} onChange={(e) => set('note', e.target.value)} /></label>
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('ctaButtonLabelLabel')}</span><input value={str(d.label)} onChange={(e) => set('label', e.target.value)} /></label>
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('ctaButtonUrlLabel')}</span><input value={str(d.url)} onChange={(e) => set('url', e.target.value)} placeholder={t('ctaButtonUrlPlaceholder')} /></label>
           {/* ADR 1153 D3 — a photo behind the band; alt text is required with it. The
@@ -711,6 +759,12 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
           {str(d.imageToken) ? (
             <label className="u-grid u-gap-1"><span className="u-label-sm">{t('altTextLabel')}</span><input value={str(d.alt)} onChange={(e) => set('alt', e.target.value)} /></label>
           ) : null}
+          {/* ADR 1243 D5 — a background film and its poster (both paths on this site);
+              it replaces the photo while set. */}
+          <div className="u-grid u-gap-1 u-grid-2">
+            <label className="u-grid u-gap-1"><span className="u-label-sm">{t('heroVideoSrcLabel')}</span><input value={str(d.videoSrc)} onChange={(e) => set('videoSrc', e.target.value || undefined)} placeholder="/media/band.mp4" /></label>
+            <label className="u-grid u-gap-1"><span className="u-label-sm">{t('heroVideoPosterLabel')}</span><input value={str(d.posterSrc)} onChange={(e) => set('posterSrc', e.target.value || undefined)} placeholder="/media/band-poster.jpg" /></label>
+          </div>
         </div>
       );
     case 'columns': {
@@ -746,6 +800,8 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
               <option value="split">{t('layoutSplit')}</option>
               <option value="bento">{t('layoutBento')}</option>
               <option value="marquee">{t('layoutMarquee')}</option>
+              {/* ADR 1243 D6 */}
+              <option value="logos">{t('layoutLogos')}</option>
               {/* ADR 1047 */}
               <option value="features">{t('layoutFeatures')}</option>
               <option value="flow">{t('layoutFlow')}</option>
@@ -761,6 +817,15 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
           {/* ADR 1029 D5 — the marquee shows only names; say so, so no one fills
               in text, links or icons that never appear. */}
           {layout === 'marquee' ? <p className="u-label-sm muted u-m-0">{t('layoutMarqueeHint')}</p> : null}
+          {layout === 'logos' ? (
+            <label className="u-flex u-items-center u-gap-2"><input type="checkbox" checked={d.monochrome === true} onChange={(e) => set('monochrome', e.target.checked || undefined)} /> <span className="u-label-sm">{t('logosMonochromeLabel')}</span></label>
+          ) : null}
+          {/* ADR 1243 D10 — one section button under the grid (both or neither).
+              The link is the base locale's; a translation edits only the label. */}
+          <div className="u-grid u-gap-1 u-grid-2">
+            <label className="u-grid u-gap-1"><span className="u-label-sm">{t('colsCtaLabelLabel')}</span><input value={str(d.ctaLabel)} onChange={(e) => set('ctaLabel', e.target.value || undefined)} /></label>
+            {baseData === undefined ? <label className="u-grid u-gap-1"><span className="u-label-sm">{t('colsCtaUrlLabel')}</span><input value={str(d.ctaUrl)} onChange={(e) => set('ctaUrl', e.target.value || undefined)} placeholder="/contact" /></label> : null}
+          </div>
           {layout === 'stats' && baseData === undefined ? <CountField d={d} onChange={onChange} /> : null}
           {cols.map((c, i) => (
             <div key={i} className="surface-card u-grid u-gap-1 u-p-2">
@@ -803,7 +868,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
                   <label className="u-grid u-gap-1"><span className="u-label-sm">{t('bentoInsetMetaLabel')}</span><input value={c.items?.[0]?.meta ?? ''} onChange={(e) => setCol(i, { items: [{ label: c.items?.[0]?.label ?? '', ...(e.target.value ? { meta: e.target.value } : {}) }] })} /></label>
                 </div>
               ) : null}
-              {layout === 'bento' || layout === 'marquee' || layout === 'features' ? (
+              {layout === 'bento' || layout === 'marquee' || layout === 'features' || layout === 'logos' ? (
                 // ADR 1037 — the item's picture, its alt text and an optional
                 // browser-frame address.
                 <>
@@ -960,7 +1025,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
     case 'video':
       return <VideoSectionFields d={d} set={set} />;
     // ADR 1080 — the design section types edit as JSON.
-    case 'statusTable': case 'dateCalc': case 'conversation': case 'featureIndex': case 'decisionTree': case 'scheduleSim': case 'films': case 'marginCalc': case 'allowanceGap': case 'partyViews': case 'stageChart':
+    case 'statusTable': case 'dateCalc': case 'conversation': case 'featureIndex': case 'decisionTree': case 'scheduleSim': case 'films': case 'marginCalc': case 'allowanceGap': case 'partyViews': case 'stageChart': case 'downtimeCalc': case 'embed':
       return <DesignJsonFields d={d} set={set} head={<HeadFields d={d} set={set} />} />;
     default:
       return <span className="u-label-sm">{t('unknownSection')}</span>;
@@ -1036,6 +1101,21 @@ function VideoSectionFields({ d, set }: { d: Record<string, unknown>; set: (k: s
     <div className="u-grid u-gap-2">
       <HeadFields d={d} set={set} />
       <label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoLedeLabel')}</span><input value={str(d.lede)} onChange={(e) => set('lede', e.target.value)} /></label>
+      {/* ADR 1247 — the split layout: copy (body + one button) beside the film. */}
+      <div className="u-grid u-gap-1 u-grid-2">
+        <label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoLayoutLabel')}</span>
+          <select value={d.layout === 'split' ? 'split' : ''} onChange={(e) => set('layout', e.target.value || undefined)}>
+            <option value="">{t('videoLayoutStacked')}</option>
+            <option value="split">{t('videoLayoutSplit')}</option>
+          </select>
+        </label>
+        {d.layout === 'split' ? <label className="u-flex u-gap-1 u-items-center"><input type="checkbox" checked={d.side === 'start'} onChange={(e) => set('side', e.target.checked ? 'start' : undefined)} /><span className="u-label-sm">{t('videoSideStart')}</span></label> : null}
+      </div>
+      <label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoTextLabel')}</span><textarea rows={4} value={str(d.text)} onChange={(e) => set('text', e.target.value || undefined)} /></label>
+      <div className="u-grid u-gap-1 u-grid-2">
+        <label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoCtaLabelLabel')}</span><input value={str(d.ctaLabel)} onChange={(e) => set('ctaLabel', e.target.value || undefined)} /></label>
+        <label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoCtaUrlLabel')}</span><input value={str(d.ctaUrl)} onChange={(e) => set('ctaUrl', e.target.value || undefined)} /></label>
+      </div>
       <label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoTitleLabel')}</span><input value={str(d.title)} onChange={(e) => set('title', e.target.value)} /></label>
       {/* ADR 1068 D1 — the play chip's words (empty: the title) and a visible caption. */}
       <div className="u-grid u-gap-1 u-grid-2">

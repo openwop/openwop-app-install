@@ -957,7 +957,7 @@ const HOST_SUITES: TestSuite[] = [
         steps: [ { action: 'Submit an invalid rule set', expect: 'validateRules rejects it with a clear error — no partial/ambiguous state persists' } ] },
     ] },
   { key: 'intent-ledger', feature: 'Intent Ledger', route: '/', description: 'Per-conversation mission contract: draft, review, approve; narrows the agent\u2019s tools until revoked (ADR 0136, ADR 0896).',
-    toggle: ON, updatedAt: '2026-10-15', sourceCommit: '7f36f9f9', sourceFiles: ['backend/typescript/src/features/intent-ledger', 'frontend/react/src/intentLedger'],
+    toggle: ON, updatedAt: '2026-10-15', sourceCommit: '7f36f9f9', sourceFiles: ['backend/typescript/src/features/intent-ledger', 'frontend/react/src/features/intent-ledger', 'backend/typescript/src/host/intentLedger'],
     cases: [
       { id: 'ILDG-01', title: 'Draft and approve a mission', priority: 'P2', preconditions: ['Signed in with write access; a conversation you own'],
         steps: [

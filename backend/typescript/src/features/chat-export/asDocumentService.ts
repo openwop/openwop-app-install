@@ -10,10 +10,10 @@
  * @see docs/adr/0119-conversation-export-import.md
  */
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
-import { transcriptToMarkdown } from './transcriptRenderer.js';
+import { transcriptToMarkdown } from '../../host/transcriptRenderer.js';
 import { createDocument, addVersion } from '../documents/documentsService.js';
 import { OpenwopError } from '../../types.js';
-import { authorizeConversationRead, refuseUnlessSoleAuthor, refuseUnlessSoleOwner } from './access.js';
+import { authorizeConversationRead, refuseUnlessSoleAuthor, refuseUnlessSoleOwner } from '../../host/conversationExportAccess.js';
 
 export async function exportConversationAsDocument(
   tenantId: string,

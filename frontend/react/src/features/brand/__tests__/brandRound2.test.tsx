@@ -162,6 +162,31 @@ describe('R3 BR-SP-7 — the audit trail gets its reader (lazy disclosure, faile
     expect(screen.getByText(/"partial" → "full"/)).toBeTruthy();
   });
 
+  // BRD-12 — the history asks for the client's members itself (the editor loads them
+  // only under a partial lock) and shows the name, never the id. Sabotage (run, red):
+  // the page not loading members when the history opens.
+  it('names the member who made the change, from the client\'s member list', async () => {
+    const { loadOrgMembers } = await import('../../../orgs/orgMembers.js');
+    const members = vi.mocked(loadOrgMembers);
+    members.mockImplementation(async () => [
+      { memberId: 'm1', orgId: 'org:1', tenantId: 't1', subject: 'user:me', displayName: 'Ana Ruiz', roles: ['editor'], teamIds: [], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' },
+    ]);
+    try {
+      getBrandAudit.mockResolvedValue([
+        { auditId: 'a1', actor: 'user:me', changedAt: '2026-08-14T00:00:00Z', changes: [{ field: 'name', from: 'Old', to: 'Solstice' }] },
+      ]);
+      await openEditorAndAudit();
+      // Inside the HISTORY panel: the editor picker may also list the member.
+      const panel = document.getElementById('brand-audit-panel');
+      expect(panel).not.toBeNull();
+      await waitFor(() => expect(within(panel as HTMLElement).getByText('Ana Ruiz')).toBeTruthy());
+      expect(within(panel as HTMLElement).queryByText('Name unavailable')).toBeNull();
+      expect(panel?.textContent).not.toContain('user:me');
+    } finally {
+      members.mockImplementation(async () => []);
+    }
+  });
+
   it('a FAILED read says failed-not-empty; the clean zero is the designed empty state', async () => {
     getBrandAudit.mockRejectedValueOnce(new Error('boom')).mockResolvedValue([]);
     await openEditorAndAudit();

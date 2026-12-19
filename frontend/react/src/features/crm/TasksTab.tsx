@@ -3,6 +3,7 @@
  * ReportsTab.tsx precedent (CRMGAP-FE-10). The status `<select>` now uses
  * `useOptimisticField` (CRMGAP-FE-4) instead of waiting on the round trip.
  */
+import { CrmExportButton } from './CrmExportButton.js';
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -205,6 +206,7 @@ export function TasksTab({ orgId }: Props): JSX.Element {
           {dealsFailed ? <span className="muted u-fs-12">{t('dealsLoadFailedInline')}</span> : null}
         </label>
         <Button variant="primary" type="submit" disabled={busy || !title.trim()}>{t('addTask')}</Button>
+        <CrmExportButton entity="tasks" orgId={orgId} />
       </form>
       {rows !== null && rows.length > 3 ? (
         <div className="filterbar" role="group" aria-label={t('filterGroup')}>

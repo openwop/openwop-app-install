@@ -77,3 +77,31 @@ describe('F9 (round 3) — the client constraint mirror', () => {
     expect(validatePublicField(numField({ min: 5 }), 'n', { n: '2' })).toMatchObject({ key: 'errMin' });
   });
 });
+
+// Campaign Studio FRM-01 — phone and date fields. Both validate as text in the engine;
+// the format is judged by the local mirror of the server's rule (`fieldFormats.ts`, which
+// a backend test runs against the server over one case table).
+// Sabotage run (deriveFields.ts): dropping `formatErrors` from `validatePublicValues` reds
+// the second case. The on-blur and empty-value cases have no sabotage run against them;
+// the on-blur case did fail before `validatePublicField` learned the format check.
+describe('FRM-01: phone and date fields', () => {
+  const F: PublicFormField[] = [
+    { key: 'phone', label: 'Phone', type: 'tel', required: false },
+    { key: 'visit', label: 'Visit day', type: 'date', required: true },
+  ];
+  it('map onto the text kind', () => {
+    expect(toDerivedFields(F).map((f) => [f.name, f.kind])).toEqual([['phone', 'text'], ['visit', 'text']]);
+  });
+  it('a good phone and date pass; a bad one is named at its field with its own message', () => {
+    expect(validatePublicValues(F, { phone: '+1 (555) 010-0199', visit: '2026-12-18' })).toEqual([]);
+    expect(validatePublicValues(F, { phone: 'call me', visit: '2026-02-30' })).toEqual([{ name: 'phone', key: 'errPhone' }, { name: 'visit', key: 'errDate' }]);
+  });
+  it('the on-blur check says the same as submit', () => {
+    expect(validatePublicField(F, 'phone', { phone: '1234' })).toEqual({ name: 'phone', key: 'errPhone' });
+    expect(validatePublicField(F, 'visit', { visit: '18/12/2026' })).toEqual({ name: 'visit', key: 'errDate' });
+    expect(validatePublicField(F, 'phone', { phone: '12345' })).toBeUndefined();
+  });
+  it('an empty optional phone is fine; an empty required date is "required", not "enter a date"', () => {
+    expect(validatePublicValues(F, { phone: '  ', visit: '' })).toEqual([{ name: 'visit', key: 'errRequired' }]);
+  });
+});

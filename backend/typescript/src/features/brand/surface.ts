@@ -114,7 +114,7 @@ export function buildBrandSurface(scope: BundleScope): FeatureSurface {
       const brand = await readableBrand(scope, str(args.brandId), optStr(args.orgId));
       if (!brand) return { report: null };
       const extraBannedPhrases = await extraBannedFor(tenantId, brand);
-      return { report: scoreComplianceDeterministic(str(args.content), brand, { channel: asChannel(args.channel), ...(extraBannedPhrases.length ? { extraBannedPhrases } : {}) }) };
+      return { report: scoreComplianceDeterministic(str(args.content), brand, { channel: asChannel(args.channel), ...(typeof args.personaId === 'string' && args.personaId.trim() ? { personaId: args.personaId.trim() } : {}), ...(extraBannedPhrases.length ? { extraBannedPhrases } : {}) }) };
     },
   };
 }

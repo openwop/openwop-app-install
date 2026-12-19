@@ -2,11 +2,13 @@
  * ADR 1168 — the conversion that moves media bytes written BEFORE the upgrade
  * out of `host_ext_kv` and into the blob backend (ADR 1164 runner).
  *
- * Registered ONLY when new media bytes go to the blob backend
+ * Applies ONLY when new media bytes go to the blob backend
  * (`mediaBytesTarget() === 'blob'`). On a host with no object storage there is
- * nowhere to move them, and a job registered there would finish at once and
- * record a done-marker — so that when the operator later adds object storage,
- * nothing would move. Not registering keeps the job pending for that day.
+ * nowhere to move them, and a job run there would finish at once and record a
+ * done-marker — so that when the operator later adds object storage, nothing
+ * would move. ADR 1235 E1: the job is registered on every host (so the release
+ * manifest never sees host-dependent registration) and its `applies` predicate
+ * keeps it `not-applicable`, re-asked at every pass, until that day.
  *
  * Each batch is idempotent: an already-moved row is skipped, an expired row is
  * removed, and a row is only swapped to its pointer form after the object has
@@ -28,14 +30,15 @@ export const mediaBytesBackfill: BackfillJob = {
   async remaining() {
     return (await countInlineMediaBytes()).rows;
   },
+  applies: () => mediaBytesTarget() === 'blob',
+  notApplicableReason: 'New media bytes are stored in the database here (no object storage selected), so there is nowhere to move them.',
 };
 
-/** Register the conversion iff this host stores new media bytes in the blob
- *  backend. Returns whether it registered. */
+/** Register the conversion on every host (ADR 1235 E1). Returns whether it
+ *  applies to this host now. */
 export function registerMediaBytesBackfill(): boolean {
-  if (mediaBytesTarget() !== 'blob') return false;
   registerBackfill(mediaBytesBackfill);
-  return true;
+  return mediaBytesTarget() === 'blob';
 }
 
 /**

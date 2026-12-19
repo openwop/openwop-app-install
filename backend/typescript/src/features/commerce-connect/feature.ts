@@ -107,6 +107,21 @@ export const commerceConnectFeature: BackendFeature = {
       },
     }),
   },
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d2; user decision U3) — billing left core.
+  // This package reads billing's Stripe secret ref and registers
+  // on its Connect-event hook (Connect, ccOrderId and dispute events), and its Stripe events arrive only on billing's ONE webhook. So every
+  // build that ships it must ship billing: without it the charge path compiles while
+  // nothing applies the events.
+  // Core-shrink Wave 2 (w2b2) — the marketplace left core too and is optional now.
+  // This feature compiles against it (`setListingPricingProvider`, and the routes'
+  // `getListing` reads the listing projection to flag a missing pack), and its paid
+  // listings ARE marketplace listings, so a build that ships Commerce Connect must
+  // ship the marketplace as well.
+  // Both are build scope only (`buildRequires`, W2d1): gen-distribution refuses a
+  // distribution that keeps this feature and excludes either, and there is no
+  // ADR 0194 disable-lock on either toggle (a runtime `dependsOn` would stop an
+  // admin switching the marketplace off while this is on).
+  buildRequires: ['billing', 'marketplace'],
   requiredPacks: [
     // Kept in LOCKSTEP with `packs/feature.commerce-connect.nodes/pack.json`.
     // This ref is the registry install TARGET when the pack is absent on disk

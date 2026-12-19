@@ -28,6 +28,12 @@
  *                                                a WARN line per live lease held by ANOTHER host
  *   note --to <name|*> --re <PR-or-slot> [--from <name>] [--] <text…>   post a note to another session
  *   notes [--for <name>] [--minutes N]           read notes (all, or those to <name> or to everyone)
+ *   failure-put --repo R --log F [--prs 1,2] [--kind K] [--head sha] [--attach a,b]
+ *                                                upload a failure packet (log excerpt + meta);
+ *                                                WITHHELD whole if any file looks like a credential
+ *   failures [--repo R] [--minutes N]            list recent failure packets
+ *   failure-show <id> | failure-fetch <id> [--to dir]   read one (fetch: into ~/.config/openwop/failures)
+ *   scan                                   LOCAL: stdin matches a credential shape? (scan ok / scan FAIL)
  *
  * NOTES (user rule 2026-10-27): any session on any machine may post to and read
  * from any other through the bus. A note is an event (`kind: "note"`, `from`,
@@ -56,11 +62,11 @@
  *
  * No dependencies: it shells to `gcloud storage`, which every deploying machine has.
  */
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { gcloudStorageSync } from './gcloud-storage.mjs';
 
 const BUCKET = process.env.OPENWOP_RELEASE_BUS_BUCKET || 'openwop-dev-release-queue';
 const TIMEOUT_MS = Number(process.env.OPENWOP_RELEASE_BUS_TIMEOUT_MS) || 10_000;
@@ -81,13 +87,29 @@ const list = (v) => (v === undefined || v === 'true' ? [] : String(v).split(',')
 /** The app's own backend: what a pre-targets `production` key and a pre-targets deploy lease mean. */
 const LEGACY_RUN_TARGET = process.env.OPENWOP_RELEASE_BUS_LEGACY_TARGET || 'run:openwop-dev/us-central1/openwop-app-backend';
 
+/**
+ * Every call goes through gcloud-storage.mjs, which runs gcloud as the leader
+ * of its own process group, kills that whole group on a timeout, and kills
+ * whatever is left of the group after a normal exit. A storage copy
+ * starts a multiprocessing pool (a resource_tracker and spawn workers), and a
+ * kill that reaches only gcloud orphans it: 53 Python processes, ~1.5 GB, the
+ * oldest 20 days, on one Mac (measured 2026-12-02).
+ *
+ * MERGE NOTE 2026-12-11 (#6524 × c5ddfda52a): main had fixed the timeout case
+ * here with a perl setpgrp group kill. Orphans kept appearing AFTER that fix
+ * (an Air count on 12-11 found 54 orphaned, 4 of them under a day old), from
+ * paths it does not cover: a normal exit that leaves the pool behind, and the
+ * shell callers that call gcloud directly. The helper covers all of them, so
+ * this file uses it instead of a second implementation.
+ */
 function gcloud(args, { input } = {}) {
   const left = deadline - Date.now();
   if (left <= 0) throw new Unavailable('timed out');
-  const r = spawnSync('gcloud', ['storage', ...args, '--quiet'], { encoding: 'utf8', timeout: left, input, maxBuffer: 16 * 1024 * 1024 });
-  if (r.error) throw new Unavailable(r.error.code === 'ENOENT' ? 'no gcloud' : r.error.code === 'ETIMEDOUT' ? 'timed out' : r.error.message);
-  if (r.signal) throw new Unavailable('timed out');
-  return { ok: r.status === 0, out: r.stdout ?? '', err: r.stderr ?? '' };
+  const r = gcloudStorageSync([...args, '--quiet'], { timeoutMs: left, input });
+  if (r.noGcloud) throw new Unavailable('no gcloud');
+  if (r.timedOut) throw new Unavailable('timed out');
+  if (r.error) throw new Unavailable(r.error.message);
+  return { ok: r.status === 0, out: r.stdout, err: r.stderr };
 }
 const isPrecondition = (err) => /\b412\b|precondition/i.test(err);
 const firstLine = (s) => (s.trim().split('\n').find(Boolean) ?? 'error').slice(0, 160);
@@ -115,13 +137,26 @@ function publish(event) {
   console.log(body.kind === 'note' ? `release-bus: note sent to ${body.to} [${body.re}]` : `release-bus: published ${body.kind ?? 'event'} ${body.phase ?? ''}`.trimEnd());
 }
 
+/**
+ * The listing prefixes a window needs: one per UTC hour it touches, or one per
+ * UTC day when that is fewer calls. Each listing starts gcloud (0.75-1.5 s on a
+ * loaded Mac) and the whole command has OPENWOP_RELEASE_BUS_TIMEOUT_MS (10 s),
+ * so a 15-hour `notes` read listed by hour (16 calls) could never finish, and a
+ * 2-hour `status` timed out under load (measured 2026-12-19). A day holds a few
+ * hundred events, so listing one costs the same as listing an hour.
+ */
+function eventPrefixes(minutes, now) {
+  const hours = new Set();
+  for (let t = now - minutes * 60_000; t <= now + 3_600_000; t += 3_600_000) hours.add(stamp(new Date(t)).slice(0, 11)); // YYYYMMDDTHH
+  const days = new Set([...hours].map((h) => h.slice(0, 8))); // YYYYMMDD
+  return [...(days.size < hours.size ? days : hours)].sort();
+}
+
 function recentEvents(minutes) {
   const now = Date.now();
-  // One listing per hour prefix the window touches: the bucket keeps 90 days.
-  const prefixes = new Set();
-  for (let t = now - minutes * 60_000; t <= now + 3_600_000; t += 3_600_000) prefixes.add(stamp(new Date(t)).slice(0, 11)); // YYYYMMDDTHH
+  // The bucket keeps 90 days: list only the prefixes the window touches.
   const urls = [];
-  for (const p of [...prefixes].sort()) {
+  for (const p of eventPrefixes(minutes, now)) {
     const r = gcloud(['ls', `gs://${BUCKET}/events/${p}*`]);
     if (r.ok) urls.push(...r.out.split('\n').filter((u) => u.startsWith('gs://')));
   }
@@ -309,22 +344,221 @@ const MAX_NOTE_CHARS = 2000;
 /** Credential and connection-string shapes a note must never carry (not exhaustive: a guard, not a scanner). */
 const SECRET_SHAPES = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\b(sk|rk|pk)_(live|test)_[A-Za-z0-9]{8,}/, /\bsk-[A-Za-z0-9_-]{20,}/, /\bAKIA[0-9A-Z]{16}\b/,
-  /\bgh[pousr]_[A-Za-z0-9]{20,}/, /\bxox[abposr]-[A-Za-z0-9-]{10,}/, /\bAIza[0-9A-Za-z_-]{30,}/,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/, /\bgithub_pat_[A-Za-z0-9_]{20,}/, /\bglpat-[A-Za-z0-9_-]{20,}/, /\bnpm_[A-Za-z0-9]{30,}/,
+  /\b1\/\/[A-Za-z0-9_-]{20,}/, /\bxox[abposr]-[A-Za-z0-9-]{10,}/, /\bAIza[0-9A-Za-z_-]{30,}/,
+  /\bhf_[A-Za-z0-9]{20,}/, /\br8_[A-Za-z0-9]{20,}/, /\bxai-[A-Za-z0-9_-]{20,}/, // Hugging Face, Replicate, xAI
   /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i, // scheme://user:password@host — a DSN
+  /\b[a-z][a-z0-9+.-]*:\/\/[A-Za-z0-9._~%+-]{16,}@/i, // scheme://<token>@host — userinfo that is the credential itself
+  /\b(?:set-)?cookie\s*:\s*[^\s;=]{1,64}=[^\s;]{8,}/i, // Cookie:/Set-Cookie: name=value
 ];
 const noteFrom = (o) => `${o.from || process.env.NOTE_FROM || process.env.USER || 'session'}@${HOST}`;
 
 function note(o, words) {
   const text = words.join(' ').trim();
+  const printable = clean(text);
   if (!o.to || !o.re || !text) { console.log('release-bus: note needs --to <name|*> --re <PR-or-slot> and a text'); return; }
-  if (text.length > MAX_NOTE_CHARS) { console.log(`release-bus: note NOT sent — longer than ${MAX_NOTE_CHARS} characters; link the PR instead`); return; }
-  if (SECRET_SHAPES.some((re) => re.test(text))) { console.log('release-bus: note NOT sent — it looks like it carries a credential or a connection string (no secrets, DSNs or PII on the bus)'); return; }
-  publish({ kind: 'note', from: noteFrom(o), to: o.to, re: o.re, text });
+  if (printable.length > MAX_NOTE_CHARS) { console.log(`release-bus: note NOT sent — longer than ${MAX_NOTE_CHARS} characters; link the PR instead`); return; }
+  // The packet scan guards notes too (review-lane on #6727): a note quoting a FAIL line
+  // carries whatever the log carried. Scan the RAW text AND the escape-cleaned one —
+  // a token split by a terminal escape (ya29.\e[K…) is whole again once cleaned, which
+  // is how every reader's terminal renders it — and the cleaned text is what publishes,
+  // so the scan always covers exactly what the bus carries.
+  if (secretShapeIn(text) || secretShapeIn(printable)) { console.log('release-bus: note NOT sent — it looks like it carries a credential or a connection string (no secrets, DSNs or PII on the bus)'); return; }
+  publish({ kind: 'note', from: noteFrom(o), to: o.to, re: o.re, text: printable });
 }
 
-/** A note is for <name> when it is to everyone, to <name> exactly, or to <name> without its @host. */
-const noteFor = (n, name) => n.to === '*' || n.to === name || String(n.to).split('@')[0] === name.split('@')[0];
+/** A note is for <name> when it is to everyone, to <name> with or without an @host, or to a role
+ *  (`release-manager@<host>`) <name> holds on THIS machine (ADR 0991 D10). */
+// THE address rule: release-bus-listen.mjs imports it from here, so there is one copy. It lives in
+// this file (not a shared module) because adopter repos port release-bus.mjs alone.
+export const ROLES = new Set(['release-manager']);
+/** Is note `n` for any of `names` (a reader on `host`)? A role is host-scoped; a name is not. */
+export function noteForAt(n, names, host) {
+  const to = String(n?.to ?? '');
+  if (to === '*') return true;
+  const [toName, toHost] = to.split('@');
+  return names.some((x) => {
+    const want = String(x).trim().split('@')[0];
+    return ROLES.has(toName) ? want === toName && (!toHost || toHost === host) : want === toName;
+  });
+}
+const noteFor = (n, name) => noteForAt(n, String(name).split(','), HOST);
 const fmtNote = (n) => `${n.at ?? '?'} ${n.from ?? n.host ?? '?'} -> ${n.to ?? '*'} [${n.re ?? ''}] ${String(n.text ?? '').replace(/\s+/g, ' ').slice(0, 300)}`;
+
+// ── failure packets (ADR 0991 amendment, 2026-12-10) ──────────────────────
+// A red train or a failed deploy is reported by launchd scripts with no agent
+// session, but its note could only name a LOCAL log path no other machine can
+// open. A packet puts the evidence itself on the bus:
+//   failures/<repo>/<UTC>-<host>-<kind>-<pr>/meta.json   who, what, which log
+//   failures/<repo>/<UTC>-<host>-<kind>-<pr>/log.txt     the failure blocks + the tail
+//   failures/<repo>/<UTC>-<host>-<kind>-<pr>/<attachment> e.g. Tracegate's red list
+// Text only, and NEVER redact-and-upload (review-lane block on #6727, 2026-12-10):
+// a gate log is up to a megabyte, not a 2,000-character note, so a pattern list
+// will miss some credential. Any file that matches PACKET_SECRET_SHAPES withholds
+// the WHOLE packet; the caller still sends its plain note. False positives cost a
+// packet, never a secret.
+const PACKET_MAX_BYTES = 1024 * 1024;
+const FAIL_LINE = /FAIL |✗|AssertionError|Error:|ERR!|error TS\d+|check-[a-z-]+:|Could not resolve|^not ok |exit(ed)? (code |status )?[1-9]/;
+const STEP_LINE = /^\s*▶ /;
+// Every terminal escape, ECMA-48 shape: OSC first (it runs to BEL/ST), then CSI,
+// then the generic ESC + intermediates (0x20-0x2F) + final (0x30-0x7E), then any other control character but tab/newline. The generic
+// is what catches the non-CSI forms a token can hide behind (review-lane on #6727,
+// round 4): charset designates like \e(B (tput sgr0 emits \e(B\e[m), and single-byte
+// Fs like \e7 \e8 \e= \e> — ya2\e79. renders as ya29. on every terminal.
+const ESCAPES = /\x1b(?:[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])/g;
+const CONTROL = /[\x00-\x08\x0b-\x1f\x7f]/g;
+// Unicode invisible characters too (review-lane on #6727, round 5): C1 controls
+// (U+0080–U+009F) and format characters (Cf — U+00AD soft hyphen, U+200B zero-width
+// space, ZWNJ/ZWJ, bidi marks and isolates, word joiner, BOM). A token split by one
+// matches nothing in the raw bytes and reassembles on every display.
+const UNI = /[\u0080-\u009f\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
+const clean = (s) => s.replace(ESCAPES, '').replace(UNI, '').replace(CONTROL, '');
+const safeSeg = (s) => String(s ?? '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'x';
+
+/** The note guard plus the shapes a long log carries. Each entry is [name, regex]. */
+const PACKET_SECRET_SHAPES = [
+  ...SECRET_SHAPES.map((re, i) => [`note-shape-${i}`, re]),
+  ['jwt', /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/],
+  ['google-oauth', /\bya29\.[A-Za-z0-9_-]{10,}/],
+  ['stripe-webhook', /\bwhsec_[A-Za-z0-9]{10,}/],
+  ['bearer-or-basic', /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/i],
+  ['dsn-password', /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]*:[^\s/@]+@/i],
+  ['slack-webhook', /\bhooks\.slack\.com\/(services|workflows|triggers)\/[A-Za-z0-9_/-]{10,}/i],
+  // Any case, any separator: PGPASSWORD=, password: '…', client_secret=, ?access_token=,
+  // {"token":"…"}, x-api-key:, DB_PASS=, OPENWOP_PII_HASH_KEY=, STRIPE_API_KEY=\"…\" (JSON-escaped quotes).
+  // A count, a boolean or a placeholder (tokens: 128000, password: undefined) is not a secret.
+  ['env-secret', /(^|[^A-Za-z0-9])[A-Za-z0-9_.-]*(secret|token|passw(or)?d|pass|pwd|private[_-]?key|api[_-]?key|access[_-]?key|(encryption|signing|hash|hmac|master)[_-]?key|credentials?)[A-Za-z0-9_.-]*\\?["']?\s*[=:]\s*\\?["']?(?!(\d+|undefined|null|true|false|none|\*+|x+|<[^>\s]*>|\[[A-Z_]+\])([\s'"\\,;&}]|$))[^\s'"\\,;&}]{6,}/i],
+  ['key-material', /(^|\s)(?=[A-Za-z0-9+/]*[+/])[A-Za-z0-9+/]{60,}={0,2}(?=\s|$)/m],
+];
+/** The first credential shape a text matches, or null. */
+const secretShapeIn = (text) => PACKET_SECRET_SHAPES.find(([, re]) => re.test(text))?.[0] ?? null;
+
+/** `scan` — a LOCAL credential check for shell callers (never touches the bucket): stdin
+ *  is scanned raw AND escape-cleaned, before the caller truncates or quotes it (a token
+ *  cut in half by `cut -c` matches nothing, so scanning after truncating is no guard).
+ *  Prints `scan ok` or `scan FAIL (<shape>)`; the caller greps, because every bus command
+ *  exits 0. */
+function scan() {
+  let input = '';
+  try { input = readFileSync(0, 'utf8'); } catch { /* no stdin */ }
+  const hit = secretShapeIn(input) || secretShapeIn(clean(input));
+  console.log(hit ? `release-bus: scan FAIL (${hit})` : 'release-bus: scan ok');
+}
+
+/** Cap on whole LINES (never split one, so a scan sees every line whole), keeping the end. */
+function capLines(text, maxBytes = PACKET_MAX_BYTES) {
+  if (Buffer.byteLength(text) <= maxBytes) return text;
+  const lines = text.split('\n');
+  let size = 0;
+  let i = lines.length;
+  while (i > 0 && size + Buffer.byteLength(lines[i - 1]) + 1 <= maxBytes) { i -= 1; size += Buffer.byteLength(lines[i]) + 1; }
+  return `… (truncated: the first ${i} lines dropped to fit ${maxBytes} bytes)\n${lines.slice(i).join('\n')}`;
+}
+
+/** The lines an owner needs: each failure line with context, then the tail; capped on lines. */
+function excerptLog(raw, { context = 15, tail = 300 } = {}) {
+  const lines = clean(raw).split('\n');
+  const keep = new Set();
+  lines.forEach((l, i) => { if (FAIL_LINE.test(l) && !/^\s*✓/.test(l)) for (let j = Math.max(0, i - context); j <= Math.min(lines.length - 1, i + context); j += 1) keep.add(j); });
+  for (let j = Math.max(0, lines.length - tail); j < lines.length; j += 1) keep.add(j);
+  let out = '';
+  let prev = -1;
+  for (const i of [...keep].sort((a, b) => a - b)) {
+    if (prev >= 0 && i !== prev + 1) out += `… (${i - prev - 1} lines omitted)\n`;
+    out += `${lines[i]}\n`;
+    prev = i;
+  }
+  return capLines(out);
+}
+
+/** The gate step ("▶ …" header) the first failure line sits under, if any. */
+function failingStep(raw) {
+  let step = null;
+  for (const l of clean(raw).split('\n')) {
+    if (STEP_LINE.test(l)) step = l.replace(STEP_LINE, '').replace(/\s*\[\+\d+s\]\s*$/, '').trim().slice(0, 160);
+    else if (FAIL_LINE.test(l) && !/^\s*✓/.test(l)) return step;
+  }
+  return null;
+}
+
+/** Each object gets its own TIMEOUT_MS window: a packet is a few files, each bounded. */
+function putText(object, text) {
+  resetDeadline();
+  const r = withTemp(text, (f) => gcloud(['cp', f, `gs://${BUCKET}/${object}`, '--if-generation-match=0']));
+  if (!r.ok) throw new Unavailable(firstLine(r.err));
+}
+
+function failurePut(o) {
+  const repo = safeSeg(o.repo);
+  const prs = list(String(o.prs ?? '').replace(/\s+/g, ','));
+  const kind = safeSeg(o.kind || 'red');
+  if (!o.repo || !o.log || o.log === 'true') { console.log('release-bus: failure-put needs --repo and --log <file>'); return; }
+  let raw;
+  try { raw = readFileSync(o.log, 'utf8'); } catch { console.log(`release-bus: failure-put: cannot read ${o.log}`); return; }
+  const id = `${repo}/${stamp()}-${HOST}-${kind}-${safeSeg(prs[0] ?? 'none')}`;
+  const prefix = `failures/${id}`;
+  // Build every file first and scan it AS IT WOULD BE UPLOADED; upload nothing on a match.
+  const files = [['log.txt', excerptLog(raw)]];
+  for (const a of list(o.attach)) {
+    let body;
+    try { body = readFileSync(a, 'utf8'); } catch { continue; }
+    files.push([safeSeg(basename(a)), capLines(clean(body))]);
+  }
+  const step = failingStep(raw);
+  const meta = { ...base(), at: new Date().toISOString(), repo: o.repo, kind, prs, ...(o.head && o.head !== 'true' ? { head: o.head } : {}),
+    ...(step ? { step } : {}), sourceLog: basename(o.log), sourceLines: raw.split('\n').length, files: files.map(([n]) => n) };
+  files.push(['meta.json', `${JSON.stringify(meta, null, 2)}\n`]);
+  for (const [name, text] of files) {
+    const shape = secretShapeIn(text);
+    if (shape) { console.log(`release-bus: failure packet WITHHELD — ${name} looks like it carries a credential (${shape}); nothing uploaded`); return; }
+  }
+  for (const [name, text] of files) putText(`${prefix}/${name}`, text);
+  console.log(`release-bus: failure packet ${id} gs://${BUCKET}/${prefix}/`);
+}
+
+function failures(o) {
+  const minutes = Number(o.minutes) || 24 * 60;
+  const r = gcloud(['ls', `gs://${BUCKET}/failures/${o.repo && o.repo !== 'true' ? `${safeSeg(o.repo)}/` : ''}**`]);
+  if (!r.ok) { if (/matched no objects|not found|404/i.test(r.err)) { console.log('release-bus: 0 failure packet(s)'); return; } throw new Unavailable(firstLine(r.err)); }
+  const cutoff = stamp(new Date(Date.now() - minutes * 60_000));
+  const ids = r.out.split('\n').filter((u) => u.endsWith('/meta.json'))
+    .map((u) => u.slice(u.indexOf('/failures/') + '/failures/'.length, -'/meta.json'.length))
+    .filter((id) => (id.split('/')[1] ?? '') >= cutoff).sort();
+  console.log(`release-bus: ${ids.length} failure packet(s), last ${minutes} min`);
+  for (const id of ids.slice(-50)) console.log(`  ${id}`);
+}
+
+function failureFiles(id) {
+  if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(id) || id.includes('..')) throw new Unavailable(`not a packet id: ${id}`);
+  const r = gcloud(['ls', `gs://${BUCKET}/failures/${id}/*`]);
+  if (!r.ok) throw new Unavailable(firstLine(r.err));
+  return r.out.split('\n').filter((u) => u.startsWith('gs://'));
+}
+
+function failureShow(o, words) {
+  const id = words[0];
+  if (!id) { console.log('release-bus: failure-show needs a packet id (see `failures`)'); return; }
+  for (const u of failureFiles(id)) {
+    resetDeadline();
+    const c = gcloud(['cat', u]);
+    if (!c.ok) throw new Unavailable(firstLine(c.err));
+    console.log(`── ${u.slice(u.lastIndexOf('/') + 1)}\n${clean(c.out)}`);
+  }
+}
+
+function failureFetch(o, words) {
+  const id = words[0];
+  if (!id) { console.log('release-bus: failure-fetch needs a packet id (see `failures`)'); return; }
+  const dest = join(o.to && o.to !== 'true' ? o.to : join(process.env.HOME ?? tmpdir(), '.config/openwop/failures'), id);
+  mkdirSync(dest, { recursive: true });
+  for (const u of failureFiles(id)) {
+    resetDeadline();
+    const c = gcloud(['cat', u]);
+    if (!c.ok) throw new Unavailable(firstLine(c.err));
+    writeFileSync(join(dest, u.slice(u.lastIndexOf('/') + 1)), c.out);
+  }
+  console.log(`release-bus: fetched ${id} into ${dest}`);
+}
 
 function notes(o) {
   const minutes = Number(o.minutes) || 120;
@@ -403,10 +637,26 @@ function positional(argv) {
   return out;
 }
 
+/** listen / wait / who (ADR 0991 D10): long-running and async, so they leave the sync path. */
+async function mainAsync(cmd, o) {
+  try {
+    // Loaded only here, so the rest of the bus still works from a lone copy of this file.
+    const { listen, wait, who } = await import('./release-bus-listen.mjs');
+    if (cmd === 'listen') return await listen({ bucket: BUCKET, host: HOST });
+    if (cmd === 'who') return await who({ bucket: BUCKET });
+    const names = list(o.for);
+    if (!names.length) { console.log('release-bus: wait needs --for <name>[,release-manager,…]'); return; }
+    await wait({ bucket: BUCKET, host: HOST, names, session: SESSION, minutesBack: Number(o.minutes) || 0, maxHours: Number(o['max-hours']) || 0 });
+  } catch (err) {
+    console.log(`release-bus: unavailable (${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+
 function main() {
   if ((process.env.OPENWOP_RELEASE_BUS ?? '').toLowerCase() === 'off') return;
   const [cmd, ...rest] = process.argv.slice(2);
   const o = parseOpts(rest);
+  if (cmd === 'listen' || cmd === 'wait' || cmd === 'who') { mainAsync(cmd, o).finally(() => { process.exitCode = 0; }); return; }
   try {
     switch (cmd) {
       case 'publish': {
@@ -423,12 +673,20 @@ function main() {
       case 'warn-others': warnOthers(o); return;
       case 'note': note(o, positional(rest)); return;
       case 'notes': notes(o); return;
-      default: console.log('usage: release-bus.mjs publish|claim|acquire|release|renew|set-production|status|warn-others|note|notes'); return;
+      case 'failure-put': failurePut(o); return;
+      case 'failures': failures(o); return;
+      case 'failure-show': failureShow(o, positional(rest)); return;
+      case 'failure-fetch': failureFetch(o, positional(rest)); return;
+      case 'scan': scan(); return;
+      default: console.log('usage: release-bus.mjs publish|claim|acquire|release|renew|set-production|status|warn-others|note|notes|failure-put|failures|failure-show|failure-fetch|scan|listen|wait|who'); return;
     }
   } catch (err) {
     console.log(`release-bus: unavailable (${err instanceof Error ? err.message : String(err)})`);
   }
 }
 
-main();
-process.exitCode = 0;
+// Run only as a command: release-bus-listen.mjs imports the address rule from this file.
+import { realpathSync } from 'node:fs';
+import { fileURLToPath as toPath } from 'node:url';
+const isMain = (() => { try { return realpathSync(process.argv[1] || '') === realpathSync(toPath(import.meta.url)); } catch { return false; } })();
+if (isMain) { main(); process.exitCode = 0; }

@@ -6,7 +6,14 @@ import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 
 export type AdPlatform = 'google' | 'meta' | 'linkedin' | 'tiktok' | 'x' | 'pinterest' | 'snapchat' | 'reddit' | 'youtube';
 
-export interface ImportResult { imported: number; deduped: number; invalid: number; issues: Array<{ row: number; severity: 'error' | 'warning'; message: string }> }
+export interface ImportResult {
+  imported: number; deduped: number; invalid: number; issues: Array<{ row: number; severity: 'error' | 'warning'; message: string }>;
+  /** INT-01 — a preview only: nothing was saved; `imported` would be new, `deduped` would replace stored rows. */
+  dryRun?: true;
+  /** Preview only: the file's header row and which header was read as which field. */
+  headers?: string[];
+  mapping?: Record<string, string | undefined>;
+}
 /** PERF-4 / ADR 0907: counts mean the respective revenue/conversions metric was reported, including measured zero
  * and zero-spend rows. New servers always emit counts; absent older-server
  * fields retain legacy numeric rendering, not inferred availability. */
@@ -31,7 +38,8 @@ export interface KpiSummary {
    *  revenue. Totals leave them out; ratios use only the reporting rows. */
   unreported?: { conversions: number; revenue: number };
 }
-export interface OrgRef { orgId: string; name: string }
+/** `tenantId` comes with every org from `/orgs`; a root has orgId === tenantId. */
+export interface OrgRef { orgId: string; name: string; tenantId?: string }
 
 export class FeatureDisabledError extends Error {}
 
@@ -48,8 +56,12 @@ async function asJson<T>(res: Response, ctx: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function importCsv(orgId: string, csv: string, defaultPlatform?: AdPlatform): Promise<ImportResult> {
-  return asJson<ImportResult>(await fetch(`${base}/import`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, csv, ...(defaultPlatform ? { defaultPlatform } : {}) }) })), 'importCsv');
+export async function importCsv(orgId: string, csv: string, defaultPlatform?: AdPlatform, preset?: string): Promise<ImportResult> {
+  return asJson<ImportResult>(await fetch(`${base}/import`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, csv, ...(defaultPlatform ? { defaultPlatform } : {}), ...(preset ? { preset } : {}) }) })), 'importCsv');
+}
+/** INT-01 — the same import, checked and not saved. */
+export async function previewCsv(orgId: string, csv: string, defaultPlatform?: AdPlatform, preset?: string): Promise<ImportResult> {
+  return asJson<ImportResult>(await fetch(`${base}/import`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, csv, dryRun: true, ...(defaultPlatform ? { defaultPlatform } : {}), ...(preset ? { preset } : {}) }) })), 'previewCsv');
 }
 export type LiveSyncPlatform = 'meta' | 'google' | 'tiktok' | 'linkedin';
 export type SyncScope = 'dispatched' | 'account';

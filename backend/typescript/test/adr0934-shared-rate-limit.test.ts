@@ -100,7 +100,7 @@ describe('ADR 0934 D2 — failure posture', () => {
   it('closed: a counter failure is a 503 with Retry-After 5, never an unmetered write', async () => {
     const err = await takeShared({ scope: 'test.closed', key: 'k', limit: 5, windowS: 60, failure: 'closed', storage: broken, now: T0 }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(OpenwopError);
-    expect(err).toMatchObject({ code: 'service_unavailable', httpStatus: 503, details: { retryAfterS: 5 } });
+    expect(err).toMatchObject({ code: 'service_unavailable', httpStatus: 503, details: { retryAfterS: 5, retryAfterSeconds: 5 } }); // retryAfterSeconds is what the envelope turns into the header
   });
 
   it('open: falls back to a per-process window, marked degraded, still limited', async () => {

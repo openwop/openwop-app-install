@@ -1,7 +1,9 @@
 /**
  * Smoke tests covering the golden path: discovery (the major-2 document and
  * its version literal), auth on a protected route, create → complete a run,
- * the Idempotency-Key replay, and BYOK strip-on-persist.
+ * and BYOK strip-on-persist. (The Idempotency-Key replay case moved out in the
+ * 2026-12-19 pruning pass: test/adr0812-p4-4-replay-remints-run-links.test.ts
+ * holds it, tracker row PRN-19.)
  *
  * (An older header also promised "stream events → cancel → fork"; nothing here
  * tests those — they live in their own suites. Corrected in /grade-tests
@@ -9,7 +11,7 @@
  *
  * What breaks it (sabotage-witnessed, 8fw3g1-smk-*): the strip (twin of
  * test/byok-redaction.test.ts "redacts across nested objects and arrays" — a
- * protected double, kept), the idempotency replay. Waits are on the real
+ * protected double, kept). Waits are on the real
  * condition (`vi.waitFor`), never a fixed sleep; run secrets are cleared in
  * `finally` so a failed case cannot leak one into a later strip.
  */
@@ -131,34 +133,6 @@ describe('run lifecycle', () => {
     // Wait for a TERMINAL status (not a fixed number of polls), then assert it.
     const final = await waitTerminal(runId);
     expect(final.status).toBe('completed');
-  });
-
-  it('replays the same response for an Idempotency-Key', async () => {
-    const headers = { 'idempotency-key': 'fixed-key-001-smoke-replay' };
-    const first = await jsonFetch<CreateRunBody>('/runs', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        workflowId: 'openwop-app.uppercase',
-        tenantId: 'demo',
-        inputs: { text: 'idem' },
-      }),
-    });
-    expect(first.status).toBe(201);
-    // Wait for the inline dispatch to finish so the cached response is final
-    // (not __pending__) before the second request.
-    await waitTerminal(first.body.runId);
-    const second = await jsonFetch<CreateRunBody>('/runs', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        workflowId: 'openwop-app.uppercase',
-        tenantId: 'demo',
-        inputs: { text: 'idem' },
-      }),
-    });
-    expect(second.status).toBe(201);
-    expect(second.body.runId).toBe(first.body.runId);
   });
 });
 

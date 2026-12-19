@@ -12,6 +12,8 @@
  * (ADR 0763 two spellings). A dirty form saves first, like every other action on
  * the brief (CRB-G1), or the agent would read the version before the edits.
  */
+import { useEffect, useRef } from 'react';
+import { getCurrentAuthChangeEvent } from '../../client/config.js';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
@@ -34,10 +36,38 @@ export function AskCreativeDirector({ briefId, orgId, title, dirty, onSaveFirst 
   const navigate = useNavigate();
   const { entries } = useAgentMentions();
   const agent = entries.find((e) => canonicalAgentId(e.agentId) === CREATIVE_DIRECTOR_AGENT_ID);
+  // Rescue: main's identity signal (a fresh object on every sign-in/out or account change).
+  const renderedScope = getCurrentAuthChangeEvent();
+  const mounted = useRef(false);
+  const intent = useRef(0);
+  const view = useRef({ briefId, orgId, agentId: agent ? canonicalAgentId(agent.agentId) : null,
+    packName: agent?.packName, packVersion: agent?.packVersion, generation: 0, title });
+  const agentId = agent ? canonicalAgentId(agent.agentId) : null;
+  if (view.current.briefId !== briefId || view.current.orgId !== orgId
+    || view.current.agentId !== agentId || view.current.packName !== agent?.packName
+    || view.current.packVersion !== agent?.packVersion) {
+    // A rendered identity/catalog ABA must not restore an older handoff.
+    view.current = { briefId, orgId, agentId, packName: agent?.packName,
+      packVersion: agent?.packVersion, generation: view.current.generation + 1, title };
+  } else {
+    // The successful save may update this same brief's title and callback.
+    view.current.title = title;
+  }
+  const renderedGeneration = view.current.generation;
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; intent.current += 1; };
+  }, []);
   if (!agent) return null;
   const ask = async (): Promise<void> => {
+    // Bind the originating render, never acquire a newer owner after the save.
+    const ownsView = (): boolean => mounted.current && renderedScope === getCurrentAuthChangeEvent()
+      && view.current.generation === renderedGeneration && view.current.agentId === CREATIVE_DIRECTOR_AGENT_ID;
+    if (!ownsView()) return;
+    const originalIntent = ++intent.current;
     if (dirty && !(await onSaveFirst())) return;
-    stageComposerDraft(t('askCreativeDirectorDraft', { title, briefId, orgId }));
+    if (!ownsView() || intent.current !== originalIntent) return;
+    stageComposerDraft(t('askCreativeDirectorDraft', { title: view.current.title, briefId, orgId }));
     void navigate(`/?agent=${encodeURIComponent(CREATIVE_DIRECTOR_AGENT_ID)}`);
   };
   return (

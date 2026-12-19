@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/recoveryTier.ts
++++ b/backend/typescript/src/host/recoveryTier.ts
+@@ -44,7 +44,7 @@
+ /** The targets, per tier and PITR setting. `evaluation` promises nothing. */
+ export const RECOVERY_TIER_TARGETS = {
+   production: {
+-    rpoSeconds: FIVE_MIN_S, rtoMinutes: 60, failoverMinutes: null, drillRestoreBudgetMinutes: 30,
++    rpoSeconds: FIVE_MIN_S, rtoMinutes: 60, failoverMinutes: null, drillRestoreBudgetMinutes: 45,
+     newestBackupMaxAgeHours: 25, backupRetentionDays: 30, pitrLogRetentionDays: 7, ha: true, pitr: true, deletionProtection: true,
+   },
+   'small-team': {

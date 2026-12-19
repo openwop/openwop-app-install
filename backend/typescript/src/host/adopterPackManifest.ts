@@ -41,6 +41,7 @@ import { locateRepoDir } from './_repoPath.js';
 import { ADOPTER_PACK_PINS } from '../features/adopterPackPins.generated.js';
 import { MANIFEST_DECLARED_TYPE_IDS } from '../executor/sideEffectFloor.generated.js';
 import { createLogger } from '../observability/logger.js';
+import { recordEntry } from './tracegateEntry.js';
 
 const log = createLogger('host.adopterPackManifest');
 
@@ -175,6 +176,7 @@ function anchoredPacksDir(): string | null {
 }
 
 function readStewardKeys(packsDir: string): ReadonlySet<string> {
+  recordEntry('packs/.steward-manifest.json', '*'); // ADR 1237 P1: every key
   try {
     const parsed = JSON.parse(readFileSync(join(packsDir, STEWARD_MANIFEST_FILE), 'utf-8')) as { packs?: Record<string, unknown> };
     return new Set(Object.keys(parsed.packs ?? {}));

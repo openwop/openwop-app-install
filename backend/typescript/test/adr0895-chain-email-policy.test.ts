@@ -23,7 +23,7 @@ import { makeEmailAdapter } from '../src/host/emailAdapter.js';
 import { __resetConnectionsStore, createSecretConnection } from '../src/features/connections/connectionsService.js';
 import { __resetRecipientEgressGuardsForTests, registerRecipientEgressGuard } from '../src/host/recipientEgressGuard.js';
 import { __resetChainEmailPolicyForTest, registerChainEmailSenderLookup } from '../src/host/chainEmailPolicy.js';
-import { listVerifiedSenders, setSenderAddress } from '../src/features/email/emailService.js';
+import { listVerifiedSenders, setEmailSender } from '../src/features/email/emailService.js';
 import { createMember, ensureWorkspaceRootOrg } from '../src/host/accessControlService.js';
 
 const ADMIN_T = 'tchainadmin'; // `chainadmin` is an owner of the workspace root
@@ -39,6 +39,7 @@ describe('ADR 0895 — chain-lane email policy', () => {
   beforeAll(async () => {
     process.env.OPENWOP_STORAGE_DSN = 'memory://';
     process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE = 'true';
+    process.env.OPENWOP_PUBLIC_BASE_URL = 'https://app.example.test'; // every marketing send carries an opt-out link on it
     const app = await createApp({ port: 18951, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
     storage = app.locals.storage;
     await __resetConnectionsStore();
@@ -57,12 +58,15 @@ describe('ADR 0895 — chain-lane email policy', () => {
     await createMember({ orgId: ADMIN_T, tenantId: ADMIN_T, displayName: 'Admin', subject: 'chainadmin', roles: ['owner'] });
     await ensureWorkspaceRootOrg({ orgId: SHARED_T, tenantId: SHARED_T, name: 'S', createdBy: 'owner' });
     await createMember({ orgId: SHARED_T, tenantId: SHARED_T, displayName: 'Ed', subject: 'u2', roles: ['editor'] });
-    await setSenderAddress(ADMIN_T, ADMIN_T, 'Hello@Acme.test', 'chainadmin');
-    await setSenderAddress(ADMIN_T, 'org_sub', 'news@acme.test', 'chainadmin');
-    await setSenderAddress(SHARED_T, SHARED_T, 'team@shared.test', 'owner');
+    await setEmailSender(ADMIN_T, ADMIN_T, { senderAddress: 'Hello@Acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'chainadmin');
+    await setEmailSender(ADMIN_T, 'org_sub', { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'chainadmin');
+    await setEmailSender(SHARED_T, SHARED_T, { senderAddress: 'team@shared.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'owner');
+    // ADR 1249 D4 — no sender configured, but a postal address on the workspace root: marketing email can still go.
+    await setEmailSender(NO_SENDER_T, NO_SENDER_T, { postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'nosender');
   });
   afterAll(async () => {
     delete process.env.OPENWOP_SENDGRID_API_BASE;
+    delete process.env.OPENWOP_PUBLIC_BASE_URL;
     delete process.env.OPENWOP_EMAIL_CHAIN_RECIPIENTS_PER_HOUR;
     await new Promise<void>((r) => sg.close(() => r()));
   });
@@ -136,7 +140,7 @@ describe('ADR 0895 — chain-lane email policy', () => {
       expect(await a.send(msg({ to: ['a@x.test', 'b@x.test'] }))).toMatchObject({ sent: true });
       expect(await a.send(msg({ to: ['c@x.test', 'd@x.test'] }))).toMatchObject({ sent: false, error: 'email_chain_rate_limited' });
       expect(await a.send(msg({ to: 'e@x.test' }))).toMatchObject({ sent: true });
-      expect(bodies).toHaveLength(2);
+      expect(bodies).toHaveLength(3); // a and b get one message each (their opt-out links differ), then e
     });
 
     it('`0` turns the meter off', async () => {

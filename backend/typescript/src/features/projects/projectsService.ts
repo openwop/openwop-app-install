@@ -37,7 +37,7 @@ import { getRosterEntry } from '../../host/rosterService.js';
 import { parseTurnPolicy, type TurnPolicy } from '../../host/turnPolicy.js';
 import type { AccessLevel } from '../../host/subjectAccess.js';
 import { subjectScope, type Subject } from '../../host/subject.js';
-import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectEraser, subjectEraserRowGuard } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { purgeSubjectDependents } from '../../host/subjectDependents.js';
 import { subjectKeyForms, ERASED_USER_REF, ERASED, mentionsSubject, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
@@ -339,9 +339,11 @@ export interface CharterChange {
   actor?: string;
   origin: 'direct' | 'ledger';
 }
-const charterListeners: Array<(c: CharterChange) => Promise<void>> = [];
-export function onProjectCharterChanged(fn: (c: CharterChange) => Promise<void>): void {
-  charterListeners.push(fn);
+// ADR 1237 P2 — keyed, so a repeat boot replaces its listener instead of appending
+// one bound to the previous boot's storage.
+const charterListeners = new Map<string, (c: CharterChange) => Promise<void>>();
+export function onProjectCharterChanged(key: string, fn: (c: CharterChange) => Promise<void>): void {
+  charterListeners.set(key, fn);
 }
 
 export async function updateProject(
@@ -433,7 +435,7 @@ export async function updateProject(
     return next;
   });
   if (JSON.stringify(current.charter ?? null) !== JSON.stringify(next.charter ?? null)) {
-    for (const fn of charterListeners) {
+    for (const fn of charterListeners.values()) {
       try {
         await fn({ tenantId, projectId: id, before: current.charter, after: next.charter, ...(source.actor ? { actor: source.actor } : {}), origin: source.origin ?? 'direct' });
       } catch (err) {
@@ -826,6 +828,8 @@ export async function buildProjectContextBlock(tenantId: string, projectIds: str
  *  `foundNothing` tell can see a fan-out that reached nothing. */
 export async function eraseSubjectProjects(tenantId: string, subjectKey: string): Promise<{ rowsTouched: number }> {
   if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseSubjectProjects');
   const { forms } = subjectKeyForms(subjectKey);
   // PRJC-1 — stored member refs are DOUBLE-prefixed: `User.userId` is ITSELF
   // `user:<hash>` (`usersService.userIdFor`) and `userMemberRef` prefixes it
@@ -867,20 +871,23 @@ export async function eraseSubjectProjects(tenantId: string, subjectKey: string)
   };
   let rowsTouched = 0;
   for (const p of await store.list()) {
-    if (p.tenantId !== tenantId || redact(p) === null) continue;
-    // ADR 0839 D4 — through the CAS: a blind put here could resurrect a project deleted
-    // since the scan, or drop a member added since. A row gone meanwhile has nothing left
-    // to erase, and a row redacted meanwhile is not counted twice.
-    let changed = false;
-    await mutateProject(tenantId, p.id, async (row) => {
-      const next = redact(row);
-      changed = next !== null;
-      return next ?? row;
-    }).catch((err: unknown) => {
-      if (!(err instanceof OpenwopError && err.code === 'not_found')) throw err;
-    });
-    if (changed) rowsTouched += 1; // F5 — count ROWS (the unit the report claims), not refs
+    await guard.row(async () => {
+      if (p.tenantId !== tenantId || redact(p) === null) return;
+      // ADR 0839 D4 — through the CAS: a blind put here could resurrect a project deleted
+      // since the scan, or drop a member added since. A row gone meanwhile has nothing left
+      // to erase, and a row redacted meanwhile is not counted twice.
+      let changed = false;
+      await mutateProject(tenantId, p.id, async (row) => {
+        const next = redact(row);
+        changed = next !== null;
+        return next ?? row;
+      }).catch((err: unknown) => {
+        if (!(err instanceof OpenwopError && err.code === 'not_found')) throw err;
+      });
+      if (changed) rowsTouched += 1; // F5 — count ROWS (the unit the report claims), not refs
+    }, p.id);
   }
+  guard.done();
   return { rowsTouched };
 }
 

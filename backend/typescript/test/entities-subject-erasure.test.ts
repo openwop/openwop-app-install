@@ -25,8 +25,8 @@ import http from 'node:http';
 import { createApp } from '../src/index.js';
 import {
   createEntityType, createEntity, updateEntity, getEntity, getEntityType,
-} from '../src/features/entities/entitiesService.js';
-import { eraseEntitiesSubject } from '../src/features/entities/erasure.js';
+} from '../src/host/contentKernel/entitiesService.js';
+import { eraseEntitiesSubject } from '../src/host/contentKernel/erasure.js';
 import { ERASED } from '../src/host/subjectErasureRedaction.js';
 
 const TENANT = 'org:ent-erase';

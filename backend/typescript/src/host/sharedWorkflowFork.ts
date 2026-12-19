@@ -23,7 +23,7 @@
  */
 import type { WorkflowDefinition } from '../executor/types.js';
 import { registerWorkflowDurable, getRegisteredWorkflowAsync, runWorkflowForkHooks } from './workflowsRegistry.js';
-import { recordRevision, getRevision } from './workflowRevisions.js';
+import { recordRevision, getRevision, markRevisionPublished } from './workflowRevisions.js';
 import { OpenwopError } from '../types.js';
 import { recordOwnership, removeOwnership, getOwned, listOwned, claimForkOf, setRepointPending } from './workflowOwnership.js';
 import { lifecycleOf, withLifecycle } from './workflowLifecycle.js';
@@ -124,6 +124,8 @@ export async function forkSharedWorkflow(
     ...(publishedRevision ? { publishedRevision } : {}),
     forkedFrom: sharedId,
   });
+  // ADR 1254 §3.0 — the carried pin is a publish of the fork's own row.
+  if (publishedRevision) await markRevisionPublished(tenantId, workflowId, publishedRevision);
   const { repointed, failed } = await runWorkflowForkHooks(tenantId, sharedId, workflowId);
   // Owed hooks are persisted on the fork's row and re-run on its next save
   // (`retryPendingRepoints`) — a failure is never only a log line.

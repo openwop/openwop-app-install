@@ -181,6 +181,7 @@ export function useAgentMentions(skip = false): {
     // skips the tenant-wide fetch entirely.
     if (skip) { setEntries([]); setIsLoading(false); setError(null); return undefined; }
     let cancelled = false;
+    setIsLoading(true);
     void (async () => {
       try {
         const agents = await listAgents();

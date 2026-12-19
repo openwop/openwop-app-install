@@ -36,3 +36,13 @@ Shipped chains: `welcome-series` (trigger → enroll → eligibility → **sign-
 ## Verification
 
 `campaign-journeys.test.ts`: enrollment idempotency + reset + tenant isolation; eligibility composite (each reason); route reads; node guard behavior (`already_enrolled`, `not_eligible`, trigger-payload contact resolution); chain packs load (the chain suites' zero-errors gate).
+
+> **CORRECTED 2026-12-15: a journey started by a contact event never enrolled anyone.** The
+> `host.crm.contact.*` events name their contact as `entityId` (with `entityType: 'contact'`);
+> every journey node read only `contactId`, so the documented `host.crm.contact.created` →
+> welcome-series binding failed `validation_error` at the enroll node. The test above passed
+> because it invented a payload with `contactId`. `feature.campaign-journeys.nodes` 1.10.2 also
+> reads `entityId`, but only from a `host.crm.contact.*` event about one contact: never from a
+> deal, company or booking event, and not from `imported`/`exported`, whose `entityId` labels a
+> batch. The event payload is unchanged. The tests now take the payload from the real emitter,
+> and `journey-event-trigger-org.test.ts` follows a real new contact to the sign-off gate.

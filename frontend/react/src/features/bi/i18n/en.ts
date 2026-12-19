@@ -99,4 +99,10 @@ export const messages = {
   adoptTitle: "Move this metric to this organization?",
   adoptBody: "“{{title}}” will belong to this organization only. Other organizations will no longer see or run it.",
   adoptConfirm: "Move metric",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  biMetricEmpty: "No open deals close in the next 12 months. Overdue deals (close date already past) are not counted here.",
+  biMetricLabel: "Open pipeline closing this month",
+  biMetricAheadLabel: "Next 12 months",
+  biMetricAria: "Open pipeline closing per month for the next {{months}} months, this month {{latest}}",
 };

@@ -1074,3 +1074,45 @@ untouched), the census, and `subject-eraser-manifest` (eleven new named erasers)
 > is withdrawn, since nothing calls it; main's `subjectActorReattribution.ts` is the helper
 > for lists the caller builds. The empty baseline, the per-store field exemptions and the
 > declarations are unchanged.
+
+**The last actor-attributed debt: `chatwidget:config` (2026-12-01, user decision).** A
+public chat widget records the member who created it (`createdBy`), and nothing erased
+it. Deleting the widget would break a live embed for every visitor once its author left,
+so the user chose re-attribution, the rule CAT-11 set for org config.
+`eraseChatWidgetConfigSubject` (`features/chat-widget/widgetService.ts`) lists this
+tenant's `${tenantId}:` keys, re-checks `tenantId`, and replaces a matching `createdBy`
+with `ERASED_USER_REF` by compare-and-swap (`host/subjectActorReattribution.ts`). The
+widget keeps its token, allowlist, agent and status, so the embed keeps serving. Its ADR
+1170 export mirror, `exportChatWidgetConfigSubject`, lists the widgets the person created
+and never the embed token, which is a live credential. The data catalog entry now reads
+`erasure: 'eraser'`. `ACTOR_ATTRIBUTED_DEBT` is empty and `ACTOR_DEBT_CEILING` goes 1 → 0.
+Tests: `test/chatwidget-config-erasure.test.ts` (the real service and `eraseSubject`:
+another member and another tenant untouched, the token still resolves, idempotent), the
+census, and `subject-eraser-manifest`.
+
+## 10. Correction 2026-12-16: an erasure by email does not depend on the index alone
+
+`eraseCrmSubject`, its export mirror and `resolveCrmSubjectKeys` turned an email into a
+contact only through `cdp:contact-ident`. A contact written by a process that died before
+the index write, or older than the index, was not found, and the erasure reported success.
+
+- When the index names no live contact for an email, the workspace's contact rows are read
+  and matched exactly on their own address. Every match becomes a key of the erasure.
+- Phone numbers still resolve through the index only. Two people can list one number, and
+  once the erased person's entry is gone the rows would name the other.
+- The identifier entries are listed again after the contact is anonymized, so an entry
+  written while the erasure ran is removed too.
+
+**Correction 2026-12-17: the row match obeys ADR 1245.** "Every match becomes a key" is
+wrong when a matched contact holds the address only because a merge brought it: that
+contact is the survivor, another person. So the match is made in one function,
+`contactIdsByAddress`, which ADR 1245's merge walk uses too:
+
+- one match goes through the walk, as an indexed contact does. The merge is reversed and
+  only the merged-away contact is erased; the export returns that contact;
+- several matches, all holding the address as their own, are all keys, as above;
+- several matches, at least one of them through a merge, are two people's address.
+  `CrmAmbiguousAddressError` is thrown and CRM erases or exports nothing.
+
+Not covered: a phone number with no index entry is still not derived from the contact
+(`contactPhoneKeys` asks the index), so stores keyed by that number are not reached.

@@ -7,17 +7,24 @@
  * exactly why nothing surfaced it. This pins the wiring so it cannot regress to
  * "built but unreachable" again.
  *
- * Sabotage witnesses (8f W4): dropping `tutorialsSeeder` from
- * `EXAMPLE_DATA_SEEDERS` reds every case (ted-unregistered); listing it twice
+ * Sabotage witnesses (8f W4): dropping `tutorialsSeeder` from the tutorials
+ * feature's `demo.seeders` reds every case (ted-unregistered); listing it twice
  * reds the unique-id case (ted-dup-id); reverting either corrected copy line in
- * `host/exampleDataSeeders.ts` reds its copy case (ted-clear-copy,
- * ted-promise-copy).
+ * `features/tutorials/exampleData.ts` reds its copy case (ted-clear-copy,
+ * ted-promise-copy). (ADR 1241 moved the seeder there from `host/exampleDataSeeders.ts`.)
  */
 import { describe, it, expect } from 'vitest';
-import { EXAMPLE_DATA_SEEDERS } from '../src/host/exampleDataSeeders.js';
+// ADR 1241 S4 — loading the feature registry records the feature-contributed seeders.
+import '../src/features/index.js';
+import { EXAMPLE_DATA_SEEDERS, exampleDataSeeders } from '../src/host/exampleDataSeeders.js';
 
 describe('ADR 0488 — the tutorials example-data seeder', () => {
-  const seeder = EXAMPLE_DATA_SEEDERS.find((s) => s.id === 'tutorials');
+  const seeder = exampleDataSeeders().find((s) => s.id === 'tutorials');
+  it('rides the feature, not the host list (ADR 1241 W1d)', () => {
+    expect(EXAMPLE_DATA_SEEDERS.some((s) => s.id === 'tutorials')).toBe(false);
+    expect(exampleDataSeeders().filter((s) => s.id === 'tutorials')).toHaveLength(1);
+  });
+
 
   it('is registered (the DATA-T1 regression: defined but never invoked)', () => {
     expect(seeder, 'no seeder with id "tutorials" is registered').toBeDefined();
@@ -56,7 +63,7 @@ describe('ADR 0488 — the tutorials example-data seeder', () => {
   });
 
   it('ids are unique across every seeder (a duplicate would shadow one silently)', () => {
-    const ids = EXAMPLE_DATA_SEEDERS.map((s) => s.id);
+    const ids = exampleDataSeeders().map((s) => s.id);
     expect(new Set(ids).size).toBe(ids.length);
   });
 });

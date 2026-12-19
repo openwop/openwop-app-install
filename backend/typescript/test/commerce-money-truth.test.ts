@@ -27,7 +27,7 @@ import { OpenwopError } from '../src/types.js';
 import { subscribeToProduct, cancelSubscription, getProductSubscription, __resetSubscriptions } from '../src/features/commerce/subscriptions.js';
 import { setGovernancePolicy } from '../src/host/governanceService.js';
 import { resolveAp2Payment } from '../src/features/commerce/ucp/ap2.js';
-import * as stripeApi from '../src/features/billing/stripeApi.js';
+import * as stripeApi from '../src/host/stripe/stripeApi.js';
 import { __platformChargeForTest } from '../src/features/commerce-connect/storefrontSettlement.js';
 
 const T = 'tenant-cm-r2';

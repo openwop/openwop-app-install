@@ -5,6 +5,7 @@
 #   scripts/restore-drill.sh --dump <file> --scratch <dsn>           # restore an existing pg_dump file
 #   scripts/restore-drill.sh --dump <file> --scratch <dsn> --source <dsn>   # ...and compare to the source
 #   scripts/restore-drill.sh --dump <newest> --scratch <dsn> --tier small-team --pitr off --newest-backup
+#   ... --report <file> --record deploy/drills --report-to https://your-app.example
 #
 # A backup that has never been restored is a hope, not a backup. This script
 # restores into a SCRATCH database you name, checks that what came back is
@@ -41,6 +42,22 @@
 #   RPO). Tier certification (ADR 1201 D9) needs "all" for what a drill can
 #   measure, so run it with --newest-backup.
 #
+# THE REPORT AND WHERE IT GOES (ADR 1218 D6)
+#   --report <file> writes a JSON report: the verdict, the times, the schema
+#   version, the tier's targets and each target's verdict, plus `appVersion`
+#   (the app version recorded in the restored data), `postgresMajor` (the
+#   scratch server's major version) and `databaseBytes` (the restored database's
+#   size, so restore times can be compared between drills). It holds no DSN,
+#   host name, password or row.
+#   --record <dir> copies the report to <dir>/<UTC date>-<tier>.json and
+#   regenerates the table in <dir>/README.md. Record your own drills in
+#   deploy/drills/. It refuses to record a report that contains a URL or a
+#   connection detail.
+#   --report-to <app base url> posts the drill's verdict to Data Health
+#   (POST /host/openwop-app/data-health/recovery-observations, ADR 1218 D4) with
+#   the superadmin token in OPENWOP_TOKEN. Needs --tier. A failed post is
+#   printed and does not change the exit code.
+#
 # WHAT IT DOES NOT CHECK — a database restore alone is not a full recovery:
 #   - uploaded files and other objects in your bucket (back the bucket up too);
 #   - the secret-wrapping key (KMS key access, or OPENWOP_BYOK_ENCRYPTION_KEY).
@@ -68,15 +85,18 @@
 # failed; 2 = bad usage.
 set -euo pipefail
 
-SOURCE=""; SCRATCH=""; DUMP=""; STRICT=0; KEEP=0; REPORT=""
+SOURCE=""; SCRATCH=""; DUMP=""; STRICT=0; KEEP=0; REPORT=""; RECORD_DIR=""; REPORT_TO=""
 TIER="${OPENWOP_RECOVERY_TIER:-}"; PITR="${OPENWOP_RECOVERY_PITR:-}"; NEWEST=0; BACKUP_TZ="UTC"
 TIERS_FILE="$(cd "$(dirname "$0")/.." && pwd)/deploy/recovery-tiers.json"
+HELPER="$(cd "$(dirname "$0")" && pwd)/lib/recovery-report.mjs"
 while [ $# -gt 0 ]; do
   case "$1" in
     --source)  SOURCE="${2:-}"; shift 2 ;;
     --scratch) SCRATCH="${2:-}"; shift 2 ;;
     --dump)    DUMP="${2:-}"; shift 2 ;;
     --report)  REPORT="${2:-}"; shift 2 ;;
+    --record)  RECORD_DIR="${2:-}"; shift 2 ;;
+    --report-to) REPORT_TO="${2:-}"; shift 2 ;;
     --strict)  STRICT=1; shift ;;
     --keep)    KEEP=1; shift ;;
     --tier)    TIER="${2:-}"; shift 2 ;;
@@ -84,7 +104,7 @@ while [ $# -gt 0 ]; do
     --newest-backup) NEWEST=1; shift ;;
     --backup-tz) BACKUP_TZ="${2:-}"; shift 2 ;;
     --targets) TIERS_FILE="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,78p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "restore-drill: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -93,7 +113,15 @@ die() { echo "restore-drill: $*" >&2; exit 2; }
 [ -n "$SCRATCH" ] || die "--scratch <dsn> is required"
 [ -n "$SOURCE" ] || [ -n "$DUMP" ] || die "give --source <dsn>, --dump <file>, or both"
 [ -z "$DUMP" ] || [ -f "$DUMP" ] || die "dump file not found: $DUMP"
+[ -z "$RECORD_DIR" ] || [ -d "$RECORD_DIR" ] || die "--record directory not found: $RECORD_DIR"
 for bin in pg_dump pg_restore psql; do command -v "$bin" >/dev/null 2>&1 || die "$bin is not on PATH"; done
+
+# ADR 1185 correction 2026-12-03 — with a table ENFORCED, a session that carries
+# no tenant sees NO rows of it: `pg_dump --enable-row-security` then succeeds and
+# dumps nothing, and the source row counts below read 0. The host marker makes
+# every session of this drill whole. It is a plain session setting and changes
+# nothing on a database with no enforcing policy.
+export PGOPTIONS="${PGOPTIONS:-} -c app.tenant_bypass=on"
 
 # ── the tier's targets (ADR 1201). A typo fails closed, as it does in the app. ──
 TIER="$(printf '%s' "$TIER" | tr -d '[:space:]')"
@@ -113,6 +141,9 @@ esac
 # Grade fix (data RT-2) — the age is a tier target; without one it was silently skipped.
 [ "$NEWEST" -eq 0 ] || [ -n "$TARGET_KEY" ] || die "--newest-backup needs --tier small-team or production (evaluation has no backup-age target)"
 [ -n "$BACKUP_TZ" ] || die "--backup-tz needs a zone name, e.g. UTC or Europe/Berlin"
+# ADR 1218 D4 — the route needs a tier: a drill with none states no target.
+[ -z "$REPORT_TO" ] || [ -n "$TIER" ] || die "--report-to needs --tier (the report names the tier the drill was judged against)"
+{ [ -z "$RECORD_DIR" ] && [ -z "$REPORT_TO" ]; } || command -v node >/dev/null 2>&1 || die "node is not on PATH (needed for --record and --report-to)"
 BUDGET_MIN=""; MAX_AGE_H=""; RPO_S=""; RTO_MIN=""
 if [ -n "$TARGET_KEY" ]; then
   command -v node >/dev/null 2>&1 || die "node is not on PATH (needed to read $TIERS_FILE)"
@@ -156,6 +187,16 @@ elif [ "$TIER" = "evaluation" ]; then
 else
   echo "  tier: none given — only the data checks run (use --tier, see deploy/RESTORE.md)"
 fi
+# ADR 1218 P8 (review by d9) — a DSN's own `options=` value replaces PGOPTIONS,
+# so the marker above can silently not apply. Then every table under enforced
+# row security dumps and counts as empty on BOTH sides, and the drill passes on
+# nothing. Read the marker back from each session and refuse without it.
+marker() { q "$1" "SELECT coalesce(current_setting('app.tenant_bypass', true), '')" 2>/dev/null || echo "unreadable"; }
+if [ -n "$SOURCE" ]; then
+  SOURCE_MARKER="$(marker "$SOURCE")"
+  note "source session: app.tenant_bypass=${SOURCE_MARKER:-<unset>}"
+  [ "$SOURCE_MARKER" = "on" ] || die "refusing: the source session does not read app.tenant_bypass=on, so tables under enforced row security would dump and count as empty. A DSN that carries its own options= overrides PGOPTIONS; remove it from --source."
+fi
 T_START="$(now_s)"
 TMP_DUMP=""
 cleanup() { [ -z "$TMP_DUMP" ] || rm -f "$TMP_DUMP"; }
@@ -195,6 +236,10 @@ rm -f "$RESTORE_LOG"
 # ── 3. is what came back usable? ──
 echo "step 3/4: verify the restored database"
 RESTORED_VERSION=""; SOURCE_VERSION=""; TABLES=0; DIFFS=0
+APP_VERSION=""; PG_MAJOR=""; DB_BYTES=""
+SCRATCH_MARKER="$(marker "$SCRATCH")"
+note "restored session: app.tenant_bypass=${SCRATCH_MARKER:-<unset>}"
+[ "$SCRATCH_MARKER" = "on" ] || bad "the restored session does not read app.tenant_bypass=on, so its row counts of tables under enforced row security would read 0 (a DSN options= value overrides PGOPTIONS; remove it from --scratch)"
 if [ "$FAIL" -eq 0 ]; then
   RESTORED_VERSION="$(q "$SCRATCH" "SELECT version FROM __schema_version WHERE id = 1" 2>/dev/null || true)"
   if [ -z "$RESTORED_VERSION" ]; then
@@ -202,6 +247,15 @@ if [ "$FAIL" -eq 0 ]; then
   else
     note "schema version: $RESTORED_VERSION"
   fi
+
+  # ADR 1218 D6 — what makes two drills comparable: which release wrote the
+  # data, which server restored it, and how big it was.
+  APP_VERSION="$(q "$SCRATCH" "SELECT value FROM __app_meta WHERE key = 'app_version'" 2>/dev/null || true)"
+  PG_MAJOR="$(q "$SCRATCH" "SHOW server_version_num" 2>/dev/null || true)"
+  case "$PG_MAJOR" in ''|*[!0-9]*) PG_MAJOR="" ;; *) PG_MAJOR=$(( PG_MAJOR / 10000 )) ;; esac
+  DB_BYTES="$(q "$SCRATCH" "SELECT pg_database_size(current_database())" 2>/dev/null || true)"
+  case "$DB_BYTES" in ''|*[!0-9]*) DB_BYTES="" ;; esac
+  note "app version in the data: ${APP_VERSION:-not recorded} · PostgreSQL ${PG_MAJOR:-?} · size ${DB_BYTES:-?} bytes"
 
   TABLE_SQL="SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
   TABLES="$(q "$SCRATCH" "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")"
@@ -232,11 +286,21 @@ if [ "$FAIL" -eq 0 ]; then
   fi
 
   # The event log must still be a gapless sequence per run: 0..n-1.
-  BROKEN="$(q "$SCRATCH" "SELECT count(*) FROM (SELECT run_id FROM events GROUP BY run_id HAVING count(*) <> max(sequence) + 1 OR min(sequence) <> 0) x" 2>/dev/null || echo "")"
+  EVENT_SQL="SELECT count(*) FROM (SELECT run_id FROM events GROUP BY run_id HAVING count(*) <> max(sequence) + 1 OR min(sequence) <> 0) x"
+  BROKEN="$(q "$SCRATCH" "$EVENT_SQL" 2>/dev/null || echo "")"
+  # ADR 1218 (first L2 drill, 2026-12-17): the drill judges the RESTORE. Runs the
+  # source already holds out of sequence are the source's condition, not the
+  # restore's: with --source, the same count read from the source is reported as
+  # a warning, and only breakage the restore added fails. Without --source the
+  # drill cannot tell the two apart, so any broken run fails, as before.
+  SOURCE_BROKEN=""
+  [ -z "$SOURCE" ] || SOURCE_BROKEN="$(q "$SOURCE" "$EVENT_SQL" 2>/dev/null || echo "")"
   if [ -z "$BROKEN" ]; then
     bad "could not read the events table in the restored database"
+  elif [ "$BROKEN" != "0" ] && [ -n "$SOURCE_BROKEN" ] && [ "$BROKEN" = "$SOURCE_BROKEN" ]; then
+    note "WARNING: $BROKEN run(s) have a gap or duplicate in their event sequence, and the source has the same $SOURCE_BROKEN: the restore preserved them. Investigate the source; this is not a restore failure."
   elif [ "$BROKEN" != "0" ]; then
-    bad "$BROKEN run(s) have a gap or duplicate in their event sequence"
+    bad "$BROKEN run(s) have a gap or duplicate in their event sequence${SOURCE_BROKEN:+ (the source has $SOURCE_BROKEN)}"
   else
     note "event log: every run is a gapless sequence"
   fi
@@ -266,23 +330,7 @@ if [ -n "$TARGET_KEY" ]; then
     # then read that wall clock in the same zone. The abbreviation pg_restore
     # appends (CET, IST, …) is ignored: Date.parse cannot read most of them.
     CREATED="$(TZ="$BACKUP_TZ" pg_restore --list "$DUMP" 2>/dev/null | sed -n 's/^;[[:space:]]*Archive created at[[:space:]]*//p' | head -1)"
-    AGE_S="$(node -e '
-      const raw = process.argv[1].trim();
-      const tz = process.argv[2];
-      const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})/.exec(raw);
-      if (!m) process.exit(3);
-      const wall = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
-      // The zone offset at an instant: format it in the zone, read it back as UTC.
-      const fmt = new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
-      const offsetAt = (t) => {
-        const p = Object.fromEntries(fmt.formatToParts(new Date(t)).map((x) => [x.type, x.value]));
-        return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - t;
-      };
-      let at = wall - offsetAt(wall);
-      at = wall - offsetAt(at); // once more, for a wall clock near a DST change
-      if (Number.isNaN(at)) process.exit(3);
-      console.log(Math.round((Date.now() - at) / 1000));
-    ' "$CREATED" "$BACKUP_TZ" 2>/dev/null || true)"
+    AGE_S="$(node "$HELPER" archive-age "$CREATED" "$BACKUP_TZ" 2>/dev/null || true)"
     MAX_AGE_S=$(( MAX_AGE_H * 3600 ))
     if [ -z "$AGE_S" ]; then
       add_target newest-backup-age fail "archive creation time unreadable"
@@ -321,10 +369,17 @@ if [ -n "$TARGET_KEY" ]; then
   if grep -q '"verdict":"\(not-measured\|fail\)"' <<<"$TARGET_JSON"; then TARGETS_MET='"partial"'; else TARGETS_MET='"all"'; fi
 fi
 note "backup ${DUMP_S}s · restore ${RESTORE_S}s · total ${TOTAL_S}s"
+# --record and --report-to read the report, so write one even without --report.
+REPORT_TMP=""
+if [ -z "$REPORT" ] && { [ -n "$RECORD_DIR" ] || [ -n "$REPORT_TO" ]; }; then
+  REPORT_TMP="$(mktemp -t openwop-drill-report.XXXXXX)"; REPORT="$REPORT_TMP"
+fi
+REPORT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+json_str() { [ -n "$1" ] && printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')" || printf 'null'; }
 if [ -n "$REPORT" ]; then
   cat >"$REPORT" <<JSON
 {
-  "at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "at": "$REPORT_AT",
   "verdict": "$VERDICT",
   "backupSeconds": $DUMP_S,
   "restoreSeconds": $RESTORE_S,
@@ -338,11 +393,42 @@ if [ -n "$REPORT" ]; then
   "pitr": $([ -n "$TARGET_KEY" ] && echo "$PITR" || echo null),
   "targets": $([ -n "$TARGET_KEY" ] && echo "{\"key\":\"$TARGET_KEY\",\"drillRestoreBudgetMinutes\":$BUDGET_MIN,\"rtoMinutes\":$RTO_MIN,\"rpoSeconds\":$RPO_S,\"newestBackupMaxAgeHours\":$MAX_AGE_H}" || echo null),
   "targetChecks": [${TARGET_JSON}],
-  "targetsMet": ${TARGETS_MET}
+  "targetsMet": ${TARGETS_MET},
+  "appVersion": $(json_str "$APP_VERSION"),
+  "postgresMajor": ${PG_MAJOR:-null},
+  "databaseBytes": ${DB_BYTES:-null}
 }
 JSON
-  note "report written to $REPORT"
+  [ -n "$REPORT_TMP" ] || note "report written to $REPORT"
 fi
+
+# ── ADR 1218 D6: file the report, and regenerate the directory's table ──
+if [ -n "$RECORD_DIR" ]; then
+  # Never publish a connection detail: refuse a report that names the DSN or its host.
+  host_of() { local d="${1#*://}"; d="${d#*@}"; d="${d%%[/:?]*}"; [ "${#d}" -ge 4 ] && printf '%s' "$d"; }
+  if node "$HELPER" scan "$REPORT" "$SCRATCH" "${SOURCE:-}" "$(host_of "$SCRATCH" || true)" "$( [ -z "$SOURCE" ] || host_of "$SOURCE" || true)"; then
+    base="${REPORT_AT%%T*}-${TIER:-untiered}"; dest="$RECORD_DIR/$base.json"; n=2
+    while [ -e "$dest" ]; do dest="$RECORD_DIR/$base-$n.json"; n=$(( n + 1 )); done
+    cp "$REPORT" "$dest"
+    node "$HELPER" readme "$RECORD_DIR"
+    note "recorded as $dest; $RECORD_DIR/README.md regenerated"
+  else
+    bad "not recorded: the report contains a connection detail"
+    VERDICT="FAIL"
+    # The report on disk said PASS before the scan ran; make it say what happened.
+    rtmp="$(mktemp)" && sed 's/"verdict": "PASS"/"verdict": "FAIL"/' "$REPORT" > "$rtmp" && mv "$rtmp" "$REPORT"
+  fi
+fi
+
+# ── ADR 1218 D4: tell Data Health ──
+if [ -n "$REPORT_TO" ]; then
+  if node "$HELPER" post "$REPORT_TO" "{\"kind\":\"drill\",\"at\":\"$REPORT_AT\",\"tier\":\"$TIER\",\"verdict\":\"$VERDICT\",\"targetsMet\":$TARGETS_MET}"; then
+    note "reported to Data Health"
+  else
+    note "report: NOT SENT to Data Health (see the line above); the drill's verdict stands"
+  fi
+fi
+[ -z "$REPORT_TMP" ] || rm -f "$REPORT_TMP"
 if [ "$VERDICT" = "PASS" ] && [ -n "$UNMEASURED" ]; then
   echo "restore-drill: PASS (targets met: partial; not measured: $UNMEASURED)"
 else

@@ -31,9 +31,10 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { __clearToggleStore } from '../src/host/featureToggles/service.js';
-import { __resetAssistantStore, enqueuePendingAction, getPendingAction, listPendingActions, setPendingActionApproval } from '../src/features/assistant/assistantService.js';
+import { __resetAssistantStore } from '../src/features/assistant/assistantService.js';
+import { enqueuePendingAction, getPendingAction, listPendingActions, setPendingActionApproval } from '../src/host/actionQueue/store.js';
 import { fireRosterMemberDeleted } from '../src/host/rosterLifecycle.js';
-import { enqueueActionWithApproval } from '../src/features/assistant/actionApproval.js';
+import { enqueueActionWithApproval } from '../src/host/actionQueue/approval.js';
 import { assertApprovalEligibility, getApproval } from '../src/host/approvalService.js';
 import { createOrg, createMember } from '../src/host/accessControlService.js';
 

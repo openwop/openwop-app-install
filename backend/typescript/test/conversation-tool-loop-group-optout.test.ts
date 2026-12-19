@@ -108,7 +108,9 @@ describe('group-room scaffold notice (XCH-GRP-1)', () => {
     // to the raw `scaffold`, at EITHER model entry point, still reddens.
     expect(src).toContain('const groupNotedScaffold = applyGroupRoomScaffoldNotice(scaffold, modelTier)');
     expect(src).toContain('groundingHonestyNotice(composed.degraded)');
-    expect(src).toMatch(/const effectiveScaffold = groundingNotice \? `\$\{groupNotedScaffold\}/);
+    // UPDATED by ADR 1156 (2026-12-17): a THIRD note (approved calls that ran in a turn
+    // whose reply failed) joins the same composition. All three are pinned here.
+    expect(src).toContain("const effectiveScaffold = [groupNotedScaffold, groundingNotice, unreported.length ? unreportedCallsNote(unreported) : '']");
     // UPDATED by ADR 0764 D2: the windowed turns are merged with the conversation's
     // `/slug` run pseudo-turns into `transcript` first; the scaffold threading this
     // tripwire guards is unchanged.

@@ -87,7 +87,7 @@ describe('pruneEngineTables env gates (ADR 0287)', () => {
     await storage.insertRun(run('r-gate-old', 'completed', 200));
 
     const off = await pruneEngineTables({ storage }, NOW);
-    expect(off).toEqual({ runs: 0, childRows: 0, deliveries: 0 }); // DEFAULT OFF
+    expect(off).toEqual({ runs: 0, childRows: 0, deliveries: 0, notifications: 0 }); // DEFAULT OFF
     expect(await storage.getRun('r-gate-old')).not.toBeNull();
     expect(await storage.listAudit({ actionPrefix: 'governance.retention.purged' })).toEqual([]); // nothing purged, nothing audited
 

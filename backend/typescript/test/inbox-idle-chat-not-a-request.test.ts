@@ -45,6 +45,12 @@ describe('#5922 — a chat waiting for its next message files nothing', () => {
   it('a conversation suspension notifies nobody; an approval still does', async () => {
     expect(NEVER_NOTIFY_KINDS.has('conversation')).toBe(true);
     const sm = getSuspendManager();
+    // ADR 1222 D4: an interrupt is a keyed run child, so its run exists first
+    // (as it does when the executor suspends); an orphan would be refused.
+    const at = new Date().toISOString();
+    for (const runId of ['r-chat', 'r-gate']) {
+      await storage.insertRun({ runId, workflowId: 'wf.inbox-idle', tenantId: 'org:a', status: 'running', inputs: {}, metadata: {}, configurable: {}, createdAt: at, updatedAt: at });
+    }
     await sm.createInterrupt({ runId: 'r-chat', nodeId: 'turn', kind: 'conversation', data: { conversationId: 'c1', turnIndex: 0 } });
     await sm.createInterrupt({ runId: 'r-gate', nodeId: 'gate', kind: 'approval', data: { prompt: 'Ship it?' } });
     expect(emitted).toEqual(['approval']);

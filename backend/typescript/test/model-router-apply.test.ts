@@ -8,7 +8,7 @@
  * or if a partial stamp/override drops the field it did not name.
  */
 import { describe, it, expect } from 'vitest';
-import { effectiveModelTarget, applyExchangeOverride } from '../src/features/model-router/applyRoute.js';
+import { effectiveModelTarget, applyExchangeOverride } from '../src/host/conversationModelTarget.js';
 
 describe('effectiveModelTarget', () => {
   it('returns the run target when no stamp', () => {

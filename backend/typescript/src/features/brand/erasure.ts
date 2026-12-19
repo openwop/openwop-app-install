@@ -17,7 +17,7 @@
  * applying, while org admins and the remaining listed editors are unaffected.
  */
 import { declarePiiFields } from '../../host/dataClassification.js';
-import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectEraser, subjectEraserRowGuard, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { subjectKeyForms, ERASED_USER_REF, freeTextMentionForms, mentionsSubject } from '../../host/subjectErasureRedaction.js';
 import { SYSTEM_SITE_TENANT } from '../../host/systemSite.js';
 import { createLogger } from '../../observability/logger.js';
@@ -33,12 +33,15 @@ export async function eraseBrandSubject(tenantId: string, subjectKey: string): P
   const forms = subjectKeyForms(subjectKey).forms;
   let rowsTouched = 0;
   const tenants = tenantId !== SYSTEM_SITE_TENANT && subjectKey.startsWith('user:') ? [tenantId, SYSTEM_SITE_TENANT] : [tenantId];
+  // ADR 1237 P5 — one store's failure is recorded and the next store still runs.
+  const guard = subjectEraserRowGuard('eraseBrandSubject');
   for (const t of tenants) {
-    rowsTouched += await eraseBrandStoreSubject(t, forms, ERASED_USER_REF);
-    rowsTouched += await eraseBrandFontSubject(t, forms, ERASED_USER_REF);
-    rowsTouched += await eraseWorkspaceIdentitySubject(t, forms, ERASED_USER_REF); // ADR 1193 — the pointer's `setBy`
+    rowsTouched += (await guard.row(() => eraseBrandStoreSubject(t, forms, ERASED_USER_REF), 'eraseBrandStoreSubject')) ?? 0;
+    rowsTouched += (await guard.row(() => eraseBrandFontSubject(t, forms, ERASED_USER_REF), 'eraseBrandFontSubject')) ?? 0;
+    rowsTouched += (await guard.row(() => eraseWorkspaceIdentitySubject(t, forms, ERASED_USER_REF), 'eraseWorkspaceIdentitySubject')) ?? 0; // ADR 1193 — the pointer's `setBy`
   }
   if (rowsTouched > 0) log.info('brand_subject_erased', { tenantId, rowsTouched });
+  guard.done();
   return { rowsTouched };
 }
 

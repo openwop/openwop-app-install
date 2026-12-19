@@ -51,9 +51,11 @@ const NO_TYPED_TABLE_WALK: Readonly<Record<string, string>> = {
   'host/accessControlService.ts': 'Org-delete guard: counts `orgColumn` rows on every typed table. Wired with the first DOC-9 table; P13 has none in production.',
   'host/retentionSweepDaemon.ts': 'Tenant teardown: typed rows are deleted by `deleteAllTenantData` (tenant_id introspection). The ADR 1191 `table:` step comes with the first DOC-9 table.',
   'routes/account.ts': 'Tenant teardown: as `host/retentionSweepDaemon.ts`.',
+  'host/storageGrowthGauge.ts': 'Namespace growth (ADR 1221 P6): measures rows and bytes per host_ext_kv namespace. A typed table is its own table, so its size is measured per table, which comes with the first DOC-9 table; none is in production.',
   'host/kvAgeOut.ts': 'Not applicable: key-value age-out is replaced by `TypedTable.purgeBefore` (D5).',
   'host/storeShape.ts': 'Store measurement: `surfaceRowStats` gains typed tables with the first DOC-9 table.',
   'host/dataCatalog.ts': 'Data catalog: `table:<name>` entries (`store: "table"`) come with the first DOC-9 table.',
+  'proofline/collect.ts': 'Host manifest (ADR 1237): reports the collection registry; a typed-table section and its kit rule come with the first DOC-9 table (none is registered in production). This row comes off when that table lands.',
   'host/backfill/kvNamespaceBackfill.ts': 'Not applicable: stamps `ns`/`tenant_id` on `host_ext_kv`; a typed table has tenant_id NOT NULL from its first row.',
 };
 

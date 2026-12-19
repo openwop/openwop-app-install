@@ -23,11 +23,43 @@
 # re-asks every OPENWOP_DRAIN_PREFLIGHT_POLL_S; a single pass exits 4 (ADR 1230 D2).
 #
 # --loop MIN repeats the pass every MIN minutes, forever (single instance), so the
-# slot never idles after the night window (2026-11-30: night-run made one pass,
-# exited at 09:19Z, and 122 PRs sat with the slot free).
+# slot never idles (2026-11-30: night-run made one pass, exited at 09:19Z, and 122
+# PRs sat with the slot free). It drains at every hour: the night release window was
+# retired by user decision (2026-11-30; 2026-12-02 "a 24/7 deploy cycle").
 #
 # Docs-only PRs (ADR 1228) never ride a train: a repo that ships
 # scripts/docs-lane.sh merges each on its own small exact gate first.
+#
+# RISKY PRs NEED A REVIEW (ADR 1230 correction, 2026-12-06). Before a PR enters a
+# train it is classified with the review lane's own rules (scripts/lib/risk-rules.mjs,
+# `--lane review`, plus the wide-diff rule), read from the train repo's origin/<base>
+# — never from this checkout, whose rules can be stale (stale rules auto-passed #6626
+# on 12-04). A risky PR enters only when the commit status `local/review` is
+# `success` on its EXACT current head sha; otherwise it is skipped and logged
+# ("drain: #N skipped — risky (<areas>), no local/review success on <sha>"). A
+# classification that errors skips the PR (fail closed), and so does an origin/<base>
+# that git cannot read. Inside the heavy slot, just before merge-train.sh runs, the
+# drain re-checks the pause files, each risky PR's head and the local/review status
+# on that head; any change stops that train. Every selected head,
+# low-risk ones included, also reaches merge-train.sh as OPENWOP_TRAIN_EXPECT_HEADS,
+# so it refuses a head that moved since the selection rated it. A repo
+# that ships no review lane at origin/<base> (no scripts/review-lane.mjs and no
+# scripts/lib/risk-rules.mjs) has nothing to review against and is drained as
+# before; one that ships review-lane.mjs WITHOUT the rules fails closed.
+# (MEASURED 2026-12-06: the drain trained #6618, a deploy-rollback script PR with
+# no review pass, while the release manager was holding it for review.)
+#
+# PAUSE SWITCH. If $OPENWOP_DRAIN_PAUSE_DIR/drain.pause exists (default dir
+# ~/.config/openwop), the drain starts nothing: no conflict sweep, no docs lane, no
+# train. A per-repo file drain.pause.<name> (the name in night-repos) pauses that
+# repo only. Each is checked before every train, so it takes effect at the next
+# selection without a restart, and again inside the heavy slot right before
+# merge-train.sh starts, so a pause written while a train waits for the slot stops
+# it too. A train already running (merge-train.sh started) finishes. The log says
+# "drain: paused by <file> (<first line of the file>)", so write the reason on the
+# first line:  echo "51: holding for #6618 review" > ~/.config/openwop/drain.pause
+# Remove the file to resume. Commenting a repo out of night-repos still works, and
+# still removes it entirely.
 #
 # Usage: scripts/drain-backlog.sh [--repo name] [--dry-run] [--max-trains N] [--loop MIN]
 set -uo pipefail
@@ -62,14 +94,9 @@ PATH="$PATH:/usr/sbin:/sbin"
 export PATH
 
 RELEASE_ENV="${OPENWOP_RELEASE_ENV:-$HOME/.config/openwop/release.env}"
-# The release identity (bus as the SA) and OPENWOP_RELEASE_SCHEDULE.
+# The release identity (bus as the SA). OPENWOP_RELEASE_SCHEDULE is IGNORED: there
+# is no night window, the drain runs whenever the slot is free (24/7, user decision).
 if [ -r "$RELEASE_ENV" ]; then set -a; . "$RELEASE_ENV"; set +a; fi
-# "always": drain whenever the slot is free. "night": only 23:00–06:00 ET.
-in_schedule() {
-  [ "${OPENWOP_RELEASE_SCHEDULE:-night}" = always ] && return 0
-  local h; h=$((10#$(TZ=America/New_York date +%H)))
-  [ "$h" -ge 23 ] || [ "$h" -lt 6 ]
-}
 
 mkdir -p "$LOG_DIR"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -78,6 +105,8 @@ RED_LIST="$LOG_DIR/drain-red.tsv"
 touch "$RED_LIST"
 say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "$LOG"; }
 HEAVY="${OPENWOP_HEAVY:-$ROOT/scripts/heavy.sh}"
+# The train selection rule, shared with the speculative prover (ADR 1237 P4).
+. "$ROOT/scripts/lib/train-compose.sh"
 
 # ── main must be green before any train ─────────────────────────────────────
 # MEASURED 2026-12-01: main itself was red (new tar advisories reddened check-audit
@@ -191,6 +220,42 @@ main_health() {
   main_red_note "$name"
   return 1
 }
+# ── a train left its WHOLE batch open: name the failing files and the PRs that touch them ──
+# ADR 1253 D6, advisory. A main that is red only in a FULL gate (a wrong value in one
+# test) passes the quick checks above, so the drain keeps training on it: each train
+# is retried, bisected and left open, and nobody is told which open PRs could fix
+# it (2026-12-19: openwop-app main was red 16 h on adr1216-break-it-ledger while
+# its two fixes waited in the queue). This posts ONE bus note per main sha with the
+# failing files merge-train.sh printed and the open PRs that change what those
+# tests load or read (scripts/train-blame.mjs touching). It changes no selection;
+# acting on it comes after these notes show the candidates are right.
+# OPENWOP_DRAIN_FIXERS=off skips it.
+main_red_fixers() { # main_red_fixers <name> <slug> <base> <dir> <train log>
+  local name="$1" slug="$2" base="$3" dir="$4" tl="$5" files noted cars out among unknown text json host
+  [ "${OPENWOP_DRAIN_FIXERS:-on}" = off ] && return 0
+  [ -n "$MAIN_SHA" ] || return 0
+  noted="$HEALTH_DIR/$name.fixers.noted"
+  grep -qx "$MAIN_SHA" "$noted" 2>/dev/null && return 0
+  files=$(sed -n 's/^merge-train: failing files: //p' "$tl" 2>/dev/null | tr ' ' '\n' | grep . | sort -u | paste -sd, -)
+  [ -n "$files" ] || { say "$name: the train named no failing files, so no fix candidates"; return 0; }
+  cars=$(mktemp "${TMPDIR:-/tmp}/drain-cars.XXXXXX")
+  if ! gh pr list --repo "$slug" --state open --limit 200 --json number,files,isDraft,baseRefName \
+      --jq '[.[]|select((.isDraft|not) and .baseRefName=="'"$base"'")|{pr:(.number|tostring),changed:[.files[].path]}]' > "$cars" 2>>"$LOG"; then
+    say "$name: could not list the open PRs' files, so no fix candidates"; rm -f "$cars"; return 0
+  fi
+  out=$(node "$ROOT/scripts/train-blame.mjs" touching --root "$dir" --files "$files" --cars-json "$cars" --json 2>>"$LOG")
+  rm -f "$cars"
+  among=$(node -e 'try{const j=JSON.parse(process.argv[1]);process.stdout.write((j.among||[]).map(p=>"#"+p).join(" "))}catch{}' "$out")
+  unknown=$(node -e 'try{const j=JSON.parse(process.argv[1]);process.stdout.write((j.unknown||[]).join(" "))}catch{}' "$out")
+  say "$name: failing files ${files//,/ }; open PRs that touch them: ${among:-none}${unknown:+ (no footprint for: $unknown)}"
+  host=$(hostname -s 2>/dev/null || hostname)
+  text="origin/$base ${MAIN_SHA:0:12} of $name: a train left its whole batch open, so the fault is the machine or main, not a PR. Failing files: ${files//,/ }. Open PRs that change what those tests load or read: ${among:-none}${unknown:+ (no footprint, so not judged, for: $unknown)}. Advisory (ADR 1253 D6): the drain does not reorder on this."
+  json=$(node -e 'console.log(JSON.stringify({kind:"note",from:process.argv[1],to:"*",re:process.argv[2],text:process.argv[3]}))' \
+    "drain@$host" "main-red-full $name" "$text") || return 0
+  node "$ROOT/scripts/lib/release-bus.mjs" publish "$json" >>"$LOG" 2>&1 || true
+  echo "$MAIN_SHA" >> "$noted"
+}
+
 # ONE bus note per red main sha: a cached or TTL re-check of the same sha does not
 # re-send (the .noted file remembers which shas were announced).
 main_red_note() {
@@ -248,6 +313,128 @@ machine_fit() {
   return 1
 }
 
+# ── the pause switch ────────────────────────────────────────────────────────
+PAUSE_DIR="${OPENWOP_DRAIN_PAUSE_DIR:-$HOME/.config/openwop}"
+# paused [name] — 0 (and logs why) when the drain, or repo <name>, is paused.
+paused() {
+  local f
+  for f in "$PAUSE_DIR/drain.pause" ${1:+"$PAUSE_DIR/drain.pause.$1"}; do
+    [ -e "$f" ] || continue
+    say "drain: paused by $f ($(head -n 1 "$f" 2>/dev/null | tr -d '\r' | cut -c1-200))"
+    return 0
+  done
+  return 1
+}
+
+# ── risky PRs need local/review = success on their exact head ───────────────
+# RULES_FILE is this repo's origin/<base> copy of scripts/lib/risk-rules.mjs,
+# extracted per repo per pass (set by load_risk_rules). RULES_MODE: required (the
+# repo has a review lane), absent (it has none: no review to require), broken
+# (it has a review lane but its rules cannot be read: every PR fails closed).
+RISK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/drain-risk.XXXXXX")"
+RISK_CACHE="$RISK_TMP/verdicts.tsv"
+: > "$RISK_CACHE"
+trap 'rm -rf "$RISK_TMP"' EXIT
+RULES_FILE=""; RULES_MODE=""; RULES_WHY=""
+load_risk_rules() { # load_risk_rules <name> <base>
+  RULES_FILE="$RISK_TMP/risk-rules-$1.mjs"; RULES_WHY=""
+  # A git read that fails must not make a repo WITH a review lane look like one
+  # without: prove origin/<base> is readable before trusting "no such file".
+  if ! git rev-parse --verify -q "origin/$2^{tree}" >/dev/null 2>&1; then
+    RULES_MODE=broken; RULES_WHY="cannot read origin/$2 (git rev-parse --verify origin/$2^{tree} failed)"
+  elif git show "origin/$2:scripts/lib/risk-rules.mjs" > "$RULES_FILE" 2>/dev/null && [ -s "$RULES_FILE" ]; then
+    RULES_MODE=required
+    # The path rides the env, not argv: risk-rules.mjs's own main-guard reads
+    # process.argv[1] and throws on anything that is not a real file path.
+    if ! DRAIN_RULES="file://$RULES_FILE" node --input-type=module -e 'const m = await import(process.env.DRAIN_RULES); if (typeof m.classify !== "function") process.exit(3);' >/dev/null 2>&1; then
+      RULES_MODE=broken; RULES_WHY="origin/$2:scripts/lib/risk-rules.mjs does not load or exports no classify()"
+    fi
+  elif git cat-file -e "origin/$2:scripts/review-lane.mjs" 2>/dev/null; then
+    RULES_MODE=broken; RULES_WHY="origin/$2 ships scripts/review-lane.mjs but no readable scripts/lib/risk-rules.mjs"
+  else
+    RULES_MODE=absent
+  fi
+  case "$RULES_MODE" in
+    absent) say "$1: no review lane at origin/$2 (no scripts/lib/risk-rules.mjs); PRs are not risk-checked" ;;
+    broken) say "$1: cannot classify PRs: $RULES_WHY — every PR is skipped (fail closed)" ;;
+  esac
+}
+# review_verdict <name> <slug> <n> <sha> — sets VERDICT to "ok" (may enter a train), "pin"
+# (risky and reviewed at <sha>: re-check the head in the slot) or "skip". Logs each
+# skip once per head per pass; the verdict is cached per (repo, PR, sha). Not
+# called in $(…): say() writes to stdout.
+review_verdict() {
+  local name="$1" slug="$2" n="$3" sha="$4" row names out areas state
+  VERDICT=ok
+  [ "$RULES_MODE" = absent ] && return 0
+  row=$(awk -F'\t' -v r="$name" -v p="$n" -v s="$sha" '$1==r && $2==p && $3==s {v=$4} END {print v}' "$RISK_CACHE")
+  [ -n "$row" ] && { VERDICT="$row"; return 0; }
+  if [ "$RULES_MODE" = broken ]; then
+    say "drain: #$n skipped — cannot classify it ($RULES_WHY)"; row=skip
+  elif ! names=$(gh pr diff "$n" --repo "$slug" --name-only 2>>"$LOG") || [ -z "${names//[[:space:]]/}" ]; then
+    say "drain: #$n skipped — cannot classify it (gh pr diff --name-only failed or listed no files)"; row=skip
+  elif ! out=$(printf '%s\n' "$names" | DRAIN_RULES="file://$RULES_FILE" OPENWOP_BATCH_WIDE_FILES="${OPENWOP_BATCH_WIDE_FILES:-}" node --input-type=module -e '
+      const { classify, WIDE_FILES_DEFAULT } = await import(process.env.DRAIN_RULES);
+      const fs = await import("node:fs");
+      const names = fs.readFileSync(0, "utf8").split("\n").map((s) => s.trim()).filter(Boolean);
+      const r = classify(names, { lane: "review", wide: Number(process.env.OPENWOP_BATCH_WIDE_FILES) || WIDE_FILES_DEFAULT });
+      const areas = [...r.areas, ...(r.wide ? ["wide"] : [])];
+      process.stdout.write(areas.length ? areas.join(",") : "-");' 2>>"$LOG") || [ -z "$out" ]; then
+    say "drain: #$n skipped — cannot classify it (the risk rules failed on its file list)"; row=skip
+  elif [ "$out" = - ]; then
+    row=ok
+  else
+    areas="$out"
+    if ! state=$(gh api "repos/$slug/commits/$sha/status" --jq '[.statuses[] | select(.context == "local/review")][0].state // ""' 2>>"$LOG"); then
+      say "drain: #$n skipped — risky ($areas), could not read local/review on $sha"; row=skip
+    elif [ "$state" = success ]; then
+      say "drain: #$n is risky ($areas) and has local/review success on $sha"; row=pin
+    else
+      say "drain: #$n skipped — risky ($areas), no local/review success on $sha"; row=skip
+    fi
+  fi
+  printf '%s\t%s\t%s\t%s\n' "$name" "$n" "$sha" "$row" >> "$RISK_CACHE"
+  VERDICT="$row"
+}
+# train_compose_admit <name> <n> — the hook scripts/lib/train-compose.sh asks for
+# each PR in the final order, only until the batch is full, so a 100-PR backlog
+# costs a batch's worth of gh calls, not 200. Reads the pass's $pairs and $slug;
+# appends "<n>:<sha>" to PINS for a risky PR reviewed at its exact head, and to
+# HEADS for EVERY admitted PR: a low-risk verdict covers one head too, and a head
+# pushed while the train waits for the slot may be risky (#6659 follow-up).
+train_compose_admit() {
+  local n="$2" sha="" pr
+  for pr in $pairs; do [ "${pr%%:*}" = "$n" ] && sha="${pr#*:}"; done
+  if [ -z "$sha" ]; then say "drain: #$n skipped — no head sha in the listing"; return 1; fi
+  review_verdict "$1" "$slug" "$n" "$sha"
+  case "$VERDICT" in
+    ok) HEADS="$HEADS $n:$sha"; return 0 ;;
+    pin) HEADS="$HEADS $n:$sha"; PINS="$PINS $n:$sha"; return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# Runs INSIDE the heavy slot, right before merge-train.sh. A train can wait hours
+# for the slot, and the selection's facts can change meanwhile, so it re-asks:
+#   exit 10  a pause file appeared (global, or this repo's) — no train starts;
+#   exit 9   a risky PR's head is not the head that was reviewed;
+#   exit 11  local/review on that pinned head is no longer success.
+# Env: DRAIN_PINS="<n>:<sha> …", DRAIN_PAUSE_DIR, DRAIN_REPO_NAME, GH_REPO. Every
+# admitted PR's head (HEADS, these pins included) also reaches merge-train.sh as
+# OPENWOP_TRAIN_EXPECT_HEADS, so it refuses a head that moved since the selection.
+# shellcheck disable=SC2016
+PIN_CHECK='for f in "$DRAIN_PAUSE_DIR/drain.pause" "$DRAIN_PAUSE_DIR/drain.pause.$DRAIN_REPO_NAME"; do
+  [ -e "$f" ] && { echo "drain-pause: paused by $f ($(head -n 1 "$f" 2>/dev/null | tr -d "\r" | cut -c1-200))"; exit 10; }
+done
+for p in $DRAIN_PINS; do
+  n="${p%%:*}"; s="${p#*:}"
+  live=$(gh pr view "$n" --repo "$GH_REPO" --json headRefOid -q .headRefOid 2>/dev/null)
+  [ "$live" = "$s" ] || { echo "drain-pin: #$n head is ${live:-unreadable}, not the reviewed $s; not training it"; exit 9; }
+  st=$(gh api "repos/$GH_REPO/commits/$s/status" --jq "[.statuses[] | select(.context == \"local/review\")][0].state // \"\"" 2>/dev/null) || st=unreadable
+  [ "$st" = success ] || { echo "drain-review: #$n local/review on $s is ${st:-absent}, no longer success; not training it"; exit 11; }
+done
+unset DRAIN_PINS DRAIN_PAUSE_DIR DRAIN_REPO_NAME
+exec "$@"'
+
 if [ "$LOOP_MIN" -gt 0 ]; then
   LOCK="$LOG_DIR/drain.lock"
   if ! mkdir "$LOCK" 2>/dev/null; then
@@ -256,12 +443,15 @@ if [ "$LOOP_MIN" -gt 0 ]; then
     rm -rf "$LOCK"; mkdir "$LOCK" || exit 1
   fi
   echo $$ > "$LOCK/pid"
-  trap 'rm -rf "$LOCK"' EXIT
+  trap 'rm -rf "$LOCK" "$RISK_TMP"' EXIT
 fi
 
 drain_pass() {
 trains=0
 DEFER=""
+: > "$RISK_CACHE"   # a review posted since the last pass must be seen
+# Paused: nothing at all, not even the conflict sweep (it pushes to PR branches).
+paused && return 0
 # Machine-wide checks first; Docker is per repo (it depends on that tree's lanes).
 machine_fit "" "$ROOT" --skip docker || return 4
 # Unstick first: merge the default branch into conflicting PRs, retarget stacks
@@ -273,14 +463,8 @@ while IFS='=' read -r name dir; do
   [ -n "${dir:-}" ] || continue
   [ -n "$ONLY" ] && [ "$name" != "$ONLY" ] && continue
   case " ${OPENWOP_DRAIN_SKIP:-} " in *" $name "*) say "$name: skipped (OPENWOP_DRAIN_SKIP)"; continue ;; esac
-  # Batch size per repo, because one size does not fit: casavoga's gate is ~30 min
-  # per sub-gate and DeckTalk's ~60, so 8 PRs is a 4-8 hour bisect if one reds
-  # (measured 2026-11-29: a casavoga 8-PR batch held the single slot for 5 hours).
-  case "$name" in
-    casavoga) batch=3 ;;
-    decktalk) batch=2 ;;
-    *) batch="$BATCH" ;;
-  esac
+  # Batch size per repo (scripts/lib/train-compose.sh says why).
+  batch="$(train_batch_for "$name")"
   # -e, not -d: a git WORKTREE has `.git` as a file (DeckTalk deploys from one).
   [ -e "$dir/.git" ] || { say "$name: not a checkout, skip"; continue; }
   [ -x "$dir/scripts/merge-train.sh" ] || { say "$name: no merge-train.sh, skip"; continue; }
@@ -295,6 +479,9 @@ while IFS='=' read -r name dir; do
   # Pin it before any gh call in this repo's iteration.
   export GH_REPO="$slug"
   say "── $name ($slug, base $base)"
+  paused "$name" && continue
+  # The review lane's rules as origin/<base> has them NOW, not this checkout's.
+  load_risk_rules "$name" "$base"
 
   # ── ADR 1228: docs-only PRs take the fast lane, never a train ────────────
   # A repo that ships scripts/docs-lane.sh gates each docs-only PR on its own
@@ -341,6 +528,8 @@ while IFS='=' read -r name dir; do
   # backlog in one repo cannot starve the other five (2026-11-30).
   repo_trains=0
   while [ "$trains" -lt "$MAX_TRAINS" ] && [ "$repo_trains" -lt "${OPENWOP_DRAIN_PER_REPO:-2}" ]; do
+    # Checked before EVERY train: a pause written mid-pass stops the next one.
+    if paused "$name"; then break; fi
     # A failed listing is NOT an empty backlog: a 200-PR query that times out
     # printed nothing, and openwop-app read as "no eligible PRs" (2026-11-30).
     pairs=""; ok=0
@@ -352,70 +541,15 @@ while IFS='=' read -r name dir; do
       say "$name: PR listing failed (attempt $attempt) — retrying"; sleep 20
     done
     [ "$ok" -eq 1 ] || { say "$name: PR listing failed 3 times — skipping $name this pass"; break; }
-    # A PR that reddened a train at THIS head is skipped until its owner pushes.
-    prs=""
-    for pr in $pairs; do
-      if grep -qx "$name	${pr%%:*}	${pr#*:}" "$RED_LIST"; then continue; fi
-      prs="$prs ${pr%%:*}"
-    done
-    prs="${prs# }"
-    # A gate cannot know a user decision. ~/.config/openwop/never-merge names PRs
-    # that must NEVER be selected — casavoga#923 is AP-57 ("no privacy publish
-    # before counsel"), relayed on the bus 2026-11-29. Filtered before the train.
-    NEVER="${OPENWOP_DRAIN_NEVER:-}"
-    [ -r "$HOME/.config/openwop/never-merge" ] && NEVER="$NEVER $(sed 's/^#.*//' "$HOME/.config/openwop/never-merge" | tr '\n' ' ')"
-    kept=""
-    for n in $prs; do
-      case " $DEFER " in *" $name#$n "*) continue ;; esac
-      case " $NEVER " in
-        *" $name#$n "*|*" $n "*) say "$name: #$n is never-merge — skipped"; continue ;;
-      esac
-      kept="$kept $n"
-    done
-    prs="${kept# }"
-
-    # ── act on the bus ──────────────────────────────────────────────────────
-    # ~/.config/openwop/requests.tsv is produced by bus-actions.sh from notes whose
-    # `re` names PR numbers. Two effects:
-    #   void  → never selected (a note said do not gate/merge)
-    #   ready → selected FIRST, in the order the notes arrived, because that is the
-    #           order their owners asked for (a "strictly AFTER #6287" is a real
-    #           dependency, and size-sorting breaks it).
-    REQ="$HOME/.config/openwop/requests.tsv"
-    if [ -r "$REQ" ]; then
-      void_prs=$(awk -F'\t' -v r="$name" '$1==r && $3=="void"{print $2}' "$REQ" | tr '\n' ' ')
-      # `tac` is GNU and macOS does not ship it — it failed silently, so the READY
-      # list was always empty and no request ever reordered a train (2026-11-29).
-      if command -v tac >/dev/null 2>&1; then rev="tac"; else rev="tail -r"; fi
-      ready_prs=$(awk -F'\t' -v r="$name" '$1==r && $3=="ready"{print $2}' "$REQ" | $rev | tr '\n' ' ')
-      newp=""
-      for n in $prs; do
-        case " $void_prs " in *" $n "*) say "$name: #$n is VOID on the bus — skipped"; continue ;; esac
-        newp="$newp $n"
-      done
-      prs="${newp# }"
-      if [ -n "${ready_prs// /}" ]; then
-        order=""
-        # requests.tsv carries one row per note, so a PR asked for twice is listed
-        # twice; a train named "6436 6435 6436 6435" (2026-11-30). Once each.
-        for n in $ready_prs; do
-          case " $order " in *" $n "*) continue ;; esac
-          case " $prs " in *" $n "*) order="$order $n" ;; esac
-        done
-        for n in $prs; do
-          case " $order " in *" $n "*) ;; *) order="$order $n" ;; esac
-        done
-        [ "${order# }" != "$prs" ] && say "$name: reordered by bus READY requests"
-        prs="${order# }"
-      fi
-    fi
+    # The selection rule (red heads, never-merge, deferrals, bus void/ready, the
+    # batch cap) lives in scripts/lib/train-compose.sh, which the Tracegate
+    # daemon's speculative prover reads too (ADR 1237 P4): one copy, so the tree
+    # it proves is the tree this train builds. The review check (ADR 1230 D5) is
+    # its train_compose_admit hook, defined above; it fills PINS.
+    PINS=""; HEADS=""
+    train_compose "$name" "$pairs" "$batch"; prs="$TRAIN_PRS"
+    PINS="${PINS# }"; HEADS="${HEADS# }"
     [ -n "${prs// /}" ] || { say "$name: no eligible PRs left"; break; }
-    # Cap AFTER ordering: a READY request must be able to pull in a PR that is
-    # larger than the batch's smallest ones (measured 2026-11-29 — the ready set
-    # was excluded by a size cap applied before the request was read).
-    if [ "$(printf '%s\n' $prs | wc -l | tr -d ' ')" -gt "$batch" ]; then
-      prs="$(printf '%s\n' $prs | head -n "$batch" | tr '\n' ' ')"; prs="${prs% }"
-    fi
     # The pinned visual lane needs Docker; a train without it reds on the machine.
     e2e_env=""
     if [ "$name" = decktalk ] && [ "${OPENWOP_DRAIN_DECKTALK_E2E:-0}" != 1 ]; then e2e_env="OPENWOP_CI_E2E=0"; fi
@@ -457,12 +591,39 @@ while IFS='=' read -r name dir; do
     if [ "$name" = decktalk ] && [ "${OPENWOP_DRAIN_DECKTALK_E2E:-0}" != 1 ]; then
       e2e_env="OPENWOP_CI_E2E=0"; say "$name: e2e lane OFF for this train (machine pixels; disclosed)"
     fi
-    # The gate must not inherit the drain's own release settings: with
-    # OPENWOP_RELEASE_SCHEDULE=always (release.env) test-night-run.sh's "outside the
-    # window" case can never pass, and on 2026-12-01 that reddened a whole 8-PR train
-    # and every bisect half. GOOGLE_API_KEY: the ai-replay-safety tests refuse it.
-    env -u OPENWOP_RELEASE_SCHEDULE -u GOOGLE_API_KEY $e2e_env bash "$HEAVY" "drain:$name" -- bash scripts/merge-train.sh $prs > "$tl" 2>&1
+    # The gate must not inherit the drain's own release settings: on 2026-12-01
+    # OPENWOP_RELEASE_SCHEDULE=always (release.env) reddened a whole 8-PR train and
+    # every bisect half through an old night-window test. This repo no longer reads
+    # it, but other drained repos may still carry that test, so it stays unset.
+    # GOOGLE_API_KEY: the ai-replay-safety tests refuse it.
+    # The PIN_CHECK wrapper re-reads each risky PR's head inside the slot (see above).
+    env -u OPENWOP_RELEASE_SCHEDULE -u GOOGLE_API_KEY $e2e_env DRAIN_PINS="$PINS" OPENWOP_TRAIN_EXPECT_HEADS="$HEADS" \
+      DRAIN_PAUSE_DIR="$PAUSE_DIR" DRAIN_REPO_NAME="$name" bash "$HEAVY" "drain:$name" -- \
+      bash -c "$PIN_CHECK" drain-pin-check bash scripts/merge-train.sh $prs > "$tl" 2>&1
     rc=$?
+    if [ "$rc" -eq 10 ] && grep -qE '^drain-pause:' "$tl"; then
+      say "drain: $(grep -E '^drain-pause:' "$tl" | head -1 | sed 's/^drain-pause: //') — written while the train waited for the slot; it did not start"
+      break
+    fi
+    moved=$(grep -oE '^drain-pin: #[0-9]+' "$tl" 2>/dev/null | grep -oE '[0-9]+' | head -1)
+    if [ "$rc" -eq 9 ] && [ -n "$moved" ]; then
+      DEFER="$DEFER $name#$moved"
+      say "$name: #$moved's head moved after its review check — dropped from the train; $(grep -E '^drain-pin:' "$tl" | head -1)"
+      continue
+    fi
+    unrev=$(grep -oE '^drain-review: #[0-9]+' "$tl" 2>/dev/null | grep -oE '[0-9]+' | head -1)
+    if [ "$rc" -eq 11 ] && [ -n "$unrev" ]; then
+      DEFER="$DEFER $name#$unrev"
+      say "$name: #$unrev's review changed while the train waited — dropped from the train; $(grep -E '^drain-review:' "$tl" | head -1)"
+      continue
+    fi
+    # merge-train.sh's own read (OPENWOP_TRAIN_EXPECT_HEADS) caught a move after the check.
+    late=$(grep -oE '^merge-train: #[0-9]+ head is [0-9a-f]+, not the expected' "$tl" 2>/dev/null | grep -oE '#[0-9]+' | tr -d '#' | head -1)
+    if [ "$rc" -ne 0 ] && [ -n "$late" ]; then
+      DEFER="$DEFER $name#$late"
+      say "$name: #$late's head moved after it was selected (merge-train refused it) — dropped from the train"
+      continue
+    fi
     # A PR that conflicts with the PRs before it in THIS train is not red: the
     # train stopped before gating. Defer it to the next pass (by then the others
     # have landed and it may merge clean) and re-train the rest now (2026-11-30:
@@ -495,6 +656,7 @@ while IFS='=' read -r name dir; do
       n_cul=$(printf '%s\n' $culprit | grep -c . )
       if [ -z "$culprit" ] || { [ "$n_batch" -gt 1 ] && [ "$n_cul" -ge "$n_batch" ]; }; then
         say "$name: the whole batch was left open — the machine or main, not a PR. Stopping $name; read $tl"
+        main_red_fixers "$name" "$slug" "$base" "$dir" "$tl"
         break
       fi
       for n in $culprit; do
@@ -514,9 +676,8 @@ say "pass done: $trains train(s); log $LOG"
 
 if [ "$LOOP_MIN" -gt 0 ]; then
   while :; do
-    # Re-read each pass so flipping the setting needs no restart.
+    # Re-read each pass so a changed release.env needs no restart.
     if [ -r "$RELEASE_ENV" ]; then set -a; . "$RELEASE_ENV"; set +a; fi
-    if ! in_schedule; then say "schedule=${OPENWOP_RELEASE_SCHEDULE:-night}: outside the window, idle"; sleep $(( LOOP_MIN * 60 )); continue; fi
     drain_pass
     if [ $? -eq 4 ]; then
       say "machine not fit: re-checking in ${OPENWOP_DRAIN_PREFLIGHT_POLL_S:-120}s"

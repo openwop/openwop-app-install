@@ -23,6 +23,7 @@ import { videoUploadDateTime } from '../../host/videoUploadDate.js';
 import { getOrg } from '../../host/accessControlService.js';
 import { publicPageBySlug, negotiatePublicLocale, listPublicBlog, publicPageUrl, customDomainPageUrl } from './publishingService.js';
 import { escapeHtml, pageBodyHtml } from './sectionHtml.js';
+import type { PublicFormPlacement } from '../../host/publicFormPort.js';
 import { resolveContentSection, isEssentialSectionType, type ResolvedContentSection } from '../../host/contentDataSources.js';
 import { TtlLruCache } from './publicReadCache.js';
 import { configuredPublicBaseUrl, vendorPublicBase } from '../featureRoute.js';
@@ -208,9 +209,11 @@ export function videoObject(d: Record<string, unknown>): object | null {
   const description = text(d.description);
   const thumbnailUrl = https(d.poster);
   const contentUrl = https(d.src);
-  if (!name || !description || !thumbnailUrl || !contentUrl) return null;
-  const duration = videoIsoDuration(text(d.length));
   const youtube = https(d.youtubeUrl);
+  // ADR 1243 D1 — a YouTube-only film has no file: Google accepts `embedUrl` in
+  // place of `contentUrl`. A thumbnail is still required, so a posterless one emits nothing.
+  if (!name || !description || !thumbnailUrl || (!contentUrl && !youtube)) return null;
+  const duration = videoIsoDuration(text(d.length));
   // Google wants a datetime with a timezone; a stored date becomes midnight UTC.
   const uploadDate = videoUploadDateTime(d.uploadDate);
   return {
@@ -219,7 +222,7 @@ export function videoObject(d: Record<string, unknown>): object | null {
     name,
     description,
     thumbnailUrl,
-    contentUrl,
+    ...(contentUrl ? { contentUrl } : {}),
     ...(duration ? { duration } : {}),
     ...(uploadDate ? { uploadDate } : {}),
     ...(youtube ? { embedUrl: youtubeEmbedUrl(youtube), url: youtube } : {}),
@@ -317,6 +320,29 @@ export interface PrerenderResult {
   html: string;
   locale: string;
   noindex: boolean;
+  /** The page carries a live form (a per-visit token, and a form that may be
+   *  unpublished at any moment), so this document must not be stored or shared. */
+  hasForm?: true;
+}
+
+/** Renders one form reference of the page (`host/publicFormPort.ts`). Passed only
+ *  for a bound custom domain, where no SPA runs to render it. */
+export type PageFormRenderer = (at: PublicFormPlacement) => Promise<string>;
+
+/** The form a section shows, when it shows one: a `form` section, or a hero whose
+ *  visual is a form (ADR 1061). The same rule as `SectionRenderer.tsx`. */
+export function formPlacementOf(section: Section, locale: string): PublicFormPlacement | null {
+  const d = section.data as Record<string, unknown>;
+  const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+  if (section.type !== 'form' && !(section.type === 'hero' && d.visual === 'form')) return null;
+  const formId = text(d.formId);
+  if (!formId) return null;
+  const submitLabel = section.type === 'form' ? text(d.submitLabel) : '';
+  return {
+    sectionId: section.sectionId, formId, locale,
+    showTitle: !text(section.type === 'form' ? d.heading : d.formHeading),
+    ...(submitLabel ? { submitLabel } : {}),
+  };
 }
 
 /**
@@ -334,6 +360,7 @@ export async function prerenderPage(
    *  `boundSiteOrigin`. It becomes the canonical, `og:url` and JSON-LD site URL;
    *  asset URLs keep `baseUrl`. Absent on the platform origin. */
   siteOrigin?: string | null,
+  renderForm?: PageFormRenderer,
 ): Promise<PrerenderResult | null> {
   const found = await publicPageBySlug(orgId, slug, baseUrl, acceptLanguage ?? null, null);
   const { locale, served } = found;
@@ -383,10 +410,29 @@ export async function prerenderPage(
     if (r && r.items.length > 0) resolvedSections[s.sectionId] = r;
   }
 
-  const body = pageBodyHtml(page.sections, {
+  const bodyOpts = {
     assetBase: baseUrl,
+    // ADR 1244 — a post's <h1> is its title (below); any other page with no
+    // hero takes its first section heading as the <h1>.
+    pageTitle: page.kind !== 'post',
     ...(Object.keys(resolvedSections).length > 0 ? { resolvedSections } : {}),
-  });
+  };
+
+  // Last, because taking a posted form happens here: a page that fails to render
+  // for another reason must fail before the answers are recorded, not after. So a
+  // page with a section this build cannot render is refused first; the form's own
+  // markup never decides that.
+  if (renderForm && pageBodyHtml(page.sections, bodyOpts) === null) return null;
+  const formHtml: Record<string, string> = {};
+  if (renderForm) {
+    for (const s of page.sections) {
+      const at = formPlacementOf(s, locale);
+      if (at) formHtml[s.sectionId] = await renderForm(at);
+    }
+  }
+  const hasForm = Object.keys(formHtml).length > 0;
+
+  const body = pageBodyHtml(page.sections, { ...bodyOpts, ...(hasForm ? { formHtml } : {}) });
   if (body === null) return null; // unknown section type → SPA fallback
   // ADR 0813 — a post's title is SPA post chrome (BlogPostPage's <h1>), not a
   // section, so a crawler would otherwise get a body with no <h1>. A post that
@@ -456,7 +502,7 @@ export async function prerenderPage(
     },
     crawlerBody,
   );
-  return { html, locale, noindex: page.seo.noindex };
+  return { html, locale, noindex: page.seo.noindex, ...(hasForm ? { hasForm: true as const } : {}) };
 }
 
 // ─── prerender HTML memo (SEO-2) ──────────────────────────────────────────────
@@ -483,6 +529,7 @@ export async function prerenderPageCached(
   acceptLanguage: string | null | undefined,
   siteName?: string,
   siteOrigin?: string | null,
+  renderForm?: PageFormRenderer,
 ): Promise<PrerenderResult | null> {
   const locale = await negotiatePublicLocale(orgId, acceptLanguage);
   if (locale === null) {
@@ -491,7 +538,7 @@ export async function prerenderPageCached(
     // the next: every failing request collapsed to the same fabricated `'en'`
     // key, and the first render (correct for ITS visitor) became everyone's hit.
     // Render fresh and store nothing — degraded hit-rate, never wrong content.
-    return prerenderPage(orgId, slug, baseUrl, acceptLanguage, siteName, siteOrigin);
+    return prerenderPage(orgId, slug, baseUrl, acceptLanguage, siteName, siteOrigin, renderForm);
   }
   // ADR 0836 D7 — `baseUrl` is bound into every absolute URL of the document
   // (canonical, og, hreflang, JSON-LD, image src). It is stable only when it
@@ -500,7 +547,7 @@ export async function prerenderPageCached(
   // origin to every visitor for the TTL. Request-derived ⇒ render fresh, store
   // nothing (the PUB2-B1 posture above). Keying on it instead would let forged
   // hosts evict the whole LRU.
-  if (baseUrl !== configuredPublicBaseUrl()) return prerenderPage(orgId, slug, baseUrl, acceptLanguage, siteName, siteOrigin);
+  if (baseUrl !== configuredPublicBaseUrl()) return prerenderPage(orgId, slug, baseUrl, acceptLanguage, siteName, siteOrigin, renderForm);
   // The site origin is part of the key: a page served on its custom domain names
   // that domain, so it must never be served from the platform-origin entry (or the
   // reverse). Safe to key on: it comes from a verified bound domain, never from a
@@ -508,8 +555,10 @@ export async function prerenderPageCached(
   const key = `${orgId}\n${slug}\n${locale}\n${siteOrigin ?? ''}`;
   const hit = prerenderHtmlCache.get(key);
   if (hit) return hit;
-  const out = await prerenderPage(orgId, slug, baseUrl, acceptLanguage, siteName, siteOrigin);
-  if (out) prerenderHtmlCache.set(key, out);
+  const out = await prerenderPage(orgId, slug, baseUrl, acceptLanguage, siteName, siteOrigin, renderForm);
+  // A page with a live form is never stored: its token is one visit's, and an
+  // unpublished form must be gone on the next load, not an hour later.
+  if (out && !out.hasForm) prerenderHtmlCache.set(key, out);
   return out;
 }
 
@@ -542,7 +591,21 @@ export async function prerenderBlogIndex(
   // whereas the content path falls back to the org's base locale. Same input, deliberately
   // different failure semantics.
   const { posts } = await listPublicBlog(orgId, undefined, acceptLanguage ?? null);
-  const heading = siteName ? `${siteName} — Blog` : 'Blog';
+  // The site name resolves exactly as in `prerenderPage`: operator env > the system
+  // site profile (ADR 0824 D3) > the org record's name. Without this the index was the
+  // one prerendered document titled a bare "Blog" while every post on the same site
+  // carried the site's name.
+  let resolvedSiteName = siteName;
+  if (!resolvedSiteName) resolvedSiteName = systemSiteProfile(orgId, 'blog', baseUrl, '')?.siteName;
+  if (!resolvedSiteName) {
+    try {
+      const org = await getOrg(orgId);
+      if (org && typeof org.name === 'string' && org.name.trim()) resolvedSiteName = org.name.trim();
+    } catch {
+      // Org metadata is an enhancement here — listPublicBlog already 404'd unknown orgs.
+    }
+  }
+  const heading = resolvedSiteName ? `${resolvedSiteName} — Blog` : 'Blog';
   const items = posts.map((p) => {
     const byline = p.authorName ? `<span>${escapeHtml(p.authorName)}</span>` : '';
     return `<li><article>`
@@ -577,7 +640,7 @@ ${items}
     // attribute is omitted rather than guessed (`buildHtmlDocument` emits a bare
     // `<html>`), because no claim is better than a wrong one.
     ...(locale !== null ? { locale } : {}),
-    ...(siteName ? { siteName } : {}),
+    ...(resolvedSiteName ? { siteName: resolvedSiteName } : {}),
   };
   return buildHtmlDocument(head, body);
 }

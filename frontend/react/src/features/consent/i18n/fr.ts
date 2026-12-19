@@ -72,6 +72,17 @@ export const messages = {
   receiptNoRecord: "Aucun enregistrement de consentement n'était présent.",
   receiptRetry: "L'effacement est idempotent — relancez-le ; s'il échoue encore, escaladez avant de déclarer la demande traitée.",
   receiptMissing: 'Attendus mais non enregistrés sur cet hôte : {{features}}.',
+  // PLT-12 — one line per store on the erasure receipt.
+  receiptStoresSummary_one: "Ce qui s’est passé dans chaque système ({{count}})",
+  receiptStoresSummary_other: "Ce qui s’est passé dans chaque système ({{count}})",
+  receiptStore_erased_one: "{{count}} ligne supprimée ou expurgée.",
+  receiptStore_erased_other: "{{count}} lignes supprimées ou expurgées.",
+  "receiptStore_nothing-found": "Vérifié ; aucune donnée de cette personne n’a été trouvée.",
+  receiptStore_ran: "Exécuté sans erreur. Il n’indique pas combien de lignes il a modifiées.",
+  receiptStore_failed: "Échec. Les données de cette personne peuvent encore s’y trouver.",
+  "receiptStore_timed-out": "Pas de réponse à temps. Les données de cette personne peuvent encore s’y trouver.",
+  "receiptStore_never-registered": "Attendu, mais jamais exécuté sur cet hôte.",
+  "receiptStore_not-in-build": "Absent de cette version : il ne détient aucune donnée.",
   receiptRowsTouched: '{{count}} ligne(s) supprimée(s) ou nettoyée(s).',
   eraseRefusedHeldTitle: 'Effacement refusé — conservation légale',
   eraseRefusedHeldBody: 'L’effacement de « {{subjectKey}} » a été refusé : cet espace de travail est sous conservation légale. Rien n’a été supprimé. Un superadministrateur de l’espace de travail doit lever la conservation avant que cette demande puisse s’exécuter.',
@@ -192,4 +203,7 @@ export const messages = {
   dsarStatusOverdue: "En retard",
   dsarStatusDueSoon: "Échéance proche",
   dsarStatusOpen: "Ouverte",
+  // Campaign Studio PLT-10 — say whether the server knows a visitor's country.
+  regionLookupOff: "Ce serveur ne sait pas dans quel pays se trouve un visiteur : le consentement est donc demandé à tous, quelle que soit cette liste.",
+  regionLookupOn: "Ce serveur connaît le pays de chaque visiteur. Le consentement est demandé aux visiteurs des régions ci-dessus ; les autres suivent le mode par défaut ci-dessous.",
 } as const;

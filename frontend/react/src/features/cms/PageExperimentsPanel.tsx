@@ -224,10 +224,16 @@ export function PageExperimentsPanel({ orgId, pageId, versions, onLoadVersions, 
                           rate: formatPercent(v.conversionRate, { maximumFractionDigits: 1 }),
                         })}
                         {/* ADR 0949 P0 — a broken split makes z meaningless too: show neither. */}
-                        {v.zScore !== null && r.significanceWithheld !== 'srm' ? ` · z ${formatNumber(v.zScore, { maximumFractionDigits: 2 })}` : ''}
+                        {/* EXP-07 — and a running test shows neither: see below. */}
+                        {v.zScore !== null && r.significanceWithheld !== 'srm' && r.status !== 'running' ? ` · z ${formatNumber(v.zScore, { maximumFractionDigits: 2 })}` : ''}
                       </span>
-                      {v.significant === true ? <span className="chip chip--success">{t('expSignificantChip')}</span> : null}
-                      {v.significant === false ? <span className="chip chip--muted">{t('expNotSignificantChip')}</span> : null}
+                      {/* EXP-07 — this verdict is valid read once, at the end. While the test
+                          runs it is not shown at all (a label that says "significant" today
+                          and not tomorrow is how false winners get shipped); the counts and
+                          rates above stay. It appears when the test is stopped. */}
+                      {r.status === 'running' && v.significant !== null ? <span className="chip chip--muted">{t('expVerdictWhenStopped')}</span> : null}
+                      {r.status !== 'running' && v.significant === true ? <span className="chip chip--success">{t('expSignificantChip')}</span> : null}
+                      {r.status !== 'running' && v.significant === false ? <span className="chip chip--muted">{t('expNotSignificantChip')}</span> : null}
                       <span className="u-flex-1" />
                       <span className="u-label-sm">{versionLabel(v.versionId)}</span>
                       {exp.status === 'running' ? (

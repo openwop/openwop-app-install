@@ -548,8 +548,9 @@
   font-size: var(--text-body);
 }
 :root[data-focus-style="bold"] :focus-visible {
-  outline: 3px solid var(--clay-text) !important;
-  outline-offset: 3px !important;
+  /* ADR 1236 PR 4 — honours a brand ring, never thinner than the stock 3px. */
+  outline: max(3px, calc(var(--focus-ring-width, 2px) + 1px)) solid var(--focus-ring-color, var(--clay-text)) !important;
+  outline-offset: max(3px, var(--focus-ring-offset, 2px)) !important;
 }
 :root[data-density="compact"] {
   --space-2: 6px;
@@ -646,6 +647,46 @@ a:where(:hover) {
   display: flex;
   flex-direction: row;
   min-height: 100vh;
+}
+
+/* ADR 1107 D4 — the app reads its `--app-*` aliases (foundations/tokens.css).
+ * While the signed-in shell or its sign-in wall is mounted, the shared type and
+ * radius tokens are re-pointed at the app aliases for everything under <body>,
+ * so every app rule that reads `--text-body`, `--radius`, `--sans`, … reads the
+ * app value. Scoped on <body>, not on .app-shell, because dialogs, menus and
+ * toasts portal to <body> outside the shell. The public site renders in
+ * .public-shell, never beside either root, and the CMS preview is its own
+ * iframe document, so the `.fp-*` rules keep the shared tokens. No cycle: on
+ * <body> each alias is the value inherited from :root, where it was resolved
+ * against the shared token. Unset aliases equal the shared tokens, so a stock
+ * install does not change. Browsers without :has() skip this block and draw the
+ * stock look.
+ * The app shell tokens below (ADR 1236 PR 4) are defined ONLY here. Their
+ * aliases are unset by default, which leaves each base token invalid, so every
+ * rule falls back to its old value; public rules never see them at all. */
+body:has(.app-shell, .app-gate) {
+  --serif: var(--app-serif);
+  --sans: var(--app-sans);
+  --mono: var(--app-mono);
+  --text-display: var(--app-text-display);
+  --text-title: var(--app-text-title);
+  --text-subtitle: var(--app-text-subtitle);
+  --text-lg: var(--app-text-lg);
+  --text-body: var(--app-text-body);
+  --text-sm: var(--app-text-sm);
+  --text-eyebrow: var(--app-text-eyebrow);
+  --radius: var(--app-radius);
+  --radius-lg: var(--app-radius-lg);
+  --radius-pill: var(--app-radius-pill);
+  --page-title-font: var(--app-page-title-font);
+  --page-title-weight: var(--app-page-title-weight);
+  --label-font: var(--app-label-font);
+  --label-case: var(--app-label-case);
+  --chip-radius: var(--app-chip-radius);
+  --focus-ring-color: var(--app-focus-ring-color);
+  --focus-ring-width: var(--app-focus-ring-width);
+  --focus-ring-offset: var(--app-focus-ring-offset);
+  --control-height: var(--app-control-height);
 }
 
 /* The content column to the right of the rail — holds the demo-host banner,
@@ -883,10 +924,10 @@ a:where(:hover) {
 .app-sidebar-nav { flex: 1 1 auto; overflow-y: auto; padding: 0 var(--space-2) var(--space-3); }
 .app-nav-group + .app-nav-group { margin-top: var(--space-4); }
 .app-nav-group-label {
-  font-family: var(--mono);
+  font-family: var(--label-font, var(--mono));
   font-size: var(--text-eyebrow);
   letter-spacing: 0.11em;
-  text-transform: uppercase;
+  text-transform: var(--label-case, uppercase);
   color: var(--ink-3);
   padding: 0 var(--space-2-5) var(--space-1-5);
 }
@@ -1458,6 +1499,19 @@ button.secondary.u-text-danger:hover {
   color: var(--color-danger-text);
 }
 
+/* Inline form rows (see "Inline form rows" below) line a button up with the
+ * controls, so a single-line control's height and a field label's height are
+ * tokens worked out from the same numbers the rules use. `--control-leading`
+ * pins what was `line-height: normal` (about 1.23 at 13px), so the height no
+ * longer depends on the font. */
+:root {
+  --control-leading: 1.25;
+  --control-block: calc(13px * var(--control-leading) + 2 * var(--space-2) + 2px);
+  --field-label-size: 10.5px;
+  --field-label-leading: 1.5;
+  --field-label-block: calc(var(--field-label-size) * var(--field-label-leading) + var(--space-1));
+}
+
 input, textarea, select {
   font-family: var(--sans);
   font-size: 13px;
@@ -1472,6 +1526,7 @@ input, textarea, select {
   width: 100%;
   transition: border-color .15s ease;
 }
+input, select { line-height: var(--control-leading); }
 /* Checkboxes + radios must NOT take the width:100% baseline above — it
  * stretches the control to full width and strands it far from its label. */
 input[type="checkbox"], input[type="radio"] {
@@ -1527,10 +1582,11 @@ textarea {
 label, legend.field-label {
   display: block;
   margin-bottom: var(--space-1);
-  font-family: var(--mono);
-  font-size: 10.5px;
+  font-family: var(--label-font, var(--mono));
+  font-size: var(--field-label-size);
+  line-height: var(--field-label-leading);
   letter-spacing: 0.06em;
-  text-transform: uppercase;
+  text-transform: var(--label-case, uppercase);
   color: var(--ink-3);
 }
 
@@ -1702,6 +1758,14 @@ pre {
 @media (prefers-reduced-motion: no-preference) {
   :root:not([data-reduce-motion="reduce"]) .form-card-done__tick { animation: form-card-pop 420ms var(--ease-reveal) both; }
 }
+/* ADR 0558 — multi-page form progress: a counter, a thin bar and the step
+   heading. The bar is decoration (aria-hidden); the heading carries the words. */
+.form-steps { display: grid; gap: var(--space-1); }
+.form-steps__bar { appearance: none; inline-size: 100%; block-size: 4px; border: 0; border-radius: var(--radius-pill); background: var(--paper-2); color: var(--clay-text); overflow: hidden; }
+.form-steps__bar::-webkit-progress-bar { background: var(--paper-2); }
+.form-steps__bar::-webkit-progress-value { background: var(--clay-text); }
+.form-steps__bar::-moz-progress-bar { background: var(--clay-text); }
+.form-steps__title:focus-visible { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: var(--focus-ring-offset, 2px); border-radius: var(--radius); }
 .form-error-summary {
   padding: var(--space-3);
   border: 1px solid var(--danger-rule);
@@ -1712,7 +1776,7 @@ pre {
 .form-error-summary__title { margin: 0; font-weight: var(--weight-head); color: var(--color-danger-text); }
 .form-error-summary__list { margin: var(--space-2) 0 0; padding-inline-start: var(--space-4); display: grid; gap: var(--space-1); font-size: 0.9em; color: var(--color-danger-text); }
 .form-error-summary__jump { padding: 0; border: 0; background: none; font: inherit; color: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
-.form-error-summary__jump:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; border-radius: var(--radius); }
+.form-error-summary__jump:focus-visible { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: var(--focus-ring-offset, 2px); border-radius: var(--radius); }
 /* A standalone <SelectField> picker (e.g. the admin org/workspace picker) that
  * should stay compact rather than span the page — shrink the field wrapper to its
  * content and let the select size to its options (was `<select class="u-w-auto">`). */
@@ -1735,6 +1799,27 @@ pre {
 .surface-form > label > span:first-child { color: var(--ink-3); font-size: 0.85em; }
 .surface-form input, .surface-form select, .surface-form textarea { width: 100%; }
 .surface-form > button { flex: 0 0 auto; }
+
+/* Inline form rows: line up on the controls, not on each field's bottom edge.
+ * A row of <Field>s (`.surface-form`, or a hand-built `u-flex … u-items-end`
+ * row) used to align every child's bottom edge. A field with help or error text
+ * under its control ends lower, so its control rode up; a field kept its 9px
+ * bottom margin while the button had none, so the button sat below the
+ * controls. Here a row that holds a `.field` aligns to the top, drops the
+ * margin, and moves every other child (a button, or a group of buttons) down
+ * by one label so it starts where the controls start; its buttons take a
+ * control's height. Help and error text then hang below without moving
+ * anything. Rows of raw `<label>`s (no `.field`) are unchanged. */
+:is(.surface-form, .u-items-end):has(> .field) { align-items: flex-start; }
+:is(.surface-form, .u-items-end):has(> .field) > .field { margin-bottom: 0; }
+:is(.surface-form, .u-items-end):has(> .field) > :not(.field, label) {
+  align-self: flex-start;
+  margin-top: var(--field-label-block);
+}
+:is(.surface-form, .u-items-end):has(> .field) > :is(button, .btn),
+:is(.surface-form, .u-items-end):has(> .field) > :not(.field, label) > :is(button, .btn) {
+  min-height: var(--control-block);
+}
 /* A field that should stay narrow (a 0–100 score, a short code). */
 .surface-form > label.is-narrow,
 .surface-form > .field.is-narrow { flex: 0 1 8rem; }
@@ -1852,7 +1937,7 @@ pre {
    Without it that text took the card as its block and widened the page at phone width. */
 .table-scroll { position: relative; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 /* <TableScroll> is focusable only while it overflows (scrollable-region-focusable). */
-.table-scroll:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; border-radius: var(--radius); }
+.table-scroll:focus-visible { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: var(--focus-ring-offset, 2px); border-radius: var(--radius); }
 
 /* BIZ-3 — opt-in stacked-row reflow for wide tables on narrow viewports:
  * the header row hides, each <tr> becomes a bordered block, and each cell
@@ -2045,7 +2130,7 @@ pre {
 .cmdk-item-icon { color: var(--ink-3); display: inline-flex; flex-shrink: 0; }
 .cmdk-item.is-active .cmdk-item-icon { color: var(--clay-text); }
 .cmdk-item-label { flex: 1; min-width: 0; }
-.cmdk-item-group { font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-3); flex-shrink: 0; }
+.cmdk-item-group { font-family: var(--label-font, var(--mono)); font-size: 9.5px; letter-spacing: 0.06em; text-transform: var(--label-case, uppercase); color: var(--ink-3); flex-shrink: 0; }
 .cmdk-empty { padding: var(--space-5); text-align: center; color: var(--ink-3); font-size: 13px; }
 .cmdk-foot { display: flex; gap: var(--space-4); padding: var(--space-2) var(--space-4); border-top: 1px solid var(--rule); font-family: var(--mono); font-size: 10px; color: var(--ink-3); }
 .cmdk-foot kbd { border: 1px solid var(--rule); border-radius: 3px; padding: 0 var(--space-1); margin-inline-end: 2px; }
@@ -3578,6 +3663,17 @@ button.handoff-chip--button[aria-expanded="true"] { background: var(--paper-2); 
   color: var(--ink);
 }
 
+/* ADR 1254 §3.1 — the one-line card summary under the title ("Wait 3 days"). */
+.node-summary {
+  padding: var(--space-1) var(--space-2) 0;
+  font-size: var(--text-eyebrow);
+  line-height: 1.4;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .builder-node-ports {
   display: flex;
   justify-content: space-between;
@@ -3838,8 +3934,8 @@ button.handoff-chip--button[aria-expanded="true"] { background: var(--paper-2); 
 /* The card ring follows keyboard focus on the stretched button. */
 .workflow-card-open:focus-visible { outline: none; }
 .workflow-card-open:focus-visible::after {
-  outline: 2px solid var(--clay-text);
-  outline-offset: 2px;
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: var(--focus-ring-offset, 2px);
 }
 /* Sibling interactive children win over the stretched overlay; title-carrying
  * spans (chips, the timestamp) are raised too so their tooltips still fire. */
@@ -4795,6 +4891,19 @@ button.handoff-chip--button[aria-expanded="true"] { background: var(--paper-2); 
 }
 .step-rail__name { display: inline-flex; align-items: center; gap: var(--space-1-5); font-size: var(--text-body); }
 .step-rail__index { font-family: var(--mono); font-size: var(--text-sm); color: var(--ink-3); }
+/* ADR 1246 D3/D4 (P5) — the Create workspace: core-message banner, channel cards. */
+.create-message { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); padding: var(--space-3) var(--space-4); border: 1px solid var(--rule); border-radius: var(--radius-lg); background: var(--paper-2); }
+.create-message .eyebrow { font-family: var(--mono); font-size: var(--text-eyebrow); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); }
+.channel-card { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--space-4); border: 1px solid var(--rule); border-radius: var(--radius-lg); background: var(--paper); }
+.channel-card--empty { border-style: dashed; }
+.create-footer { padding-top: var(--space-3); border-top: 1px solid var(--rule); }
+
+/* ADR 1246 D7 — the home's compact step bar: six segments, done / current /
+ * ahead. Decorative; the row says the step in words beside it. */
+.step-bar { display: flex; gap: var(--space-1); width: 180px; max-width: 100%; }
+.step-bar__seg { flex: 1 1 0; height: 6px; border-radius: 999px; background: var(--rule); }
+.step-bar__seg--done { background: var(--ink); }
+.step-bar__seg--now { background: var(--clay); }
 
 /* BYOK provider grid — 3 tiles wide on desktop, stacks on narrow viewports
  * so each tile keeps a comfortable click target on phones. */
@@ -5605,8 +5714,8 @@ a.surface-card:focus-visible,
 a.welcome-firstrun-link:focus-visible, /* first-run connect link is a bare <a> (SHELL-4) — same no-ring class as a.btn-link above */
 label.btn-ghost:focus-within, /* file-import affordance — <label class="btn-ghost"><input class="sr-only"> (CAD import, grade-ux UX-1): keyboard focus lands on the clipped input, so the ring must come from :focus-within on the label */
 .app-workspace-switcher:focus-visible {
-  outline: 2px solid var(--clay-text);
-  outline-offset: 2px;
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: var(--focus-ring-offset, 2px);
 }
 /* Inset the ring on the nav links so it doesn't clip against the rail edge. */
 .app-nav-link:focus-visible { outline-offset: -2px; }
@@ -5614,8 +5723,8 @@ label.btn-ghost:focus-within, /* file-import affordance — <label class="btn-gh
 /* Inline navigational text links opt into the keyboard focus ring — the ring
  * above covers a.surface-card but not bare <a>. */
 .inline-link:focus-visible {
-  outline: 2px solid var(--clay-text);
-  outline-offset: 2px;
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: var(--focus-ring-offset, 2px);
   border-radius: 2px;
 }
 /* .linklike — render a <button> (or <a>) as an inline text link: strip the
@@ -5631,7 +5740,7 @@ label.btn-ghost:focus-within, /* file-import affordance — <label class="btn-gh
   text-decoration: none;
 }
 .linklike:hover { color: var(--clay-text); text-decoration: underline; }
-.linklike:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; border-radius: 2px; }
+.linklike:focus-visible { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: var(--focus-ring-offset, 2px); border-radius: 2px; }
 
 /* Card primitive — the cross-surface clone of .workflow-card. Render
  * navigational cards as <a>/<Link> so keyboard + semantics come free. */
@@ -5769,7 +5878,7 @@ a.btn.btn-sm { font-size: 12px; padding: var(--space-1) var(--space-2); }
   font-weight: var(--weight-head);
   line-height: 1.4;
   padding: 2px var(--space-2);
-  border-radius: 999px;
+  border-radius: var(--chip-radius, 999px);
   white-space: nowrap;
   background: var(--paper-2);
   color: var(--ink);
@@ -6079,8 +6188,8 @@ a.chip:hover { background: var(--paper); }
 @media (max-width: 480px) { .menu-preview-columns { grid-template-columns: 1fr; } }
 .page-header__title {
   margin: 0;
-  font-family: var(--sans);
-  font-weight: var(--weight-marquee);
+  font-family: var(--page-title-font, var(--sans));
+  font-weight: var(--page-title-weight, var(--weight-marquee));
   letter-spacing: -0.015em;
   font-size: var(--text-display, 28px);
   line-height: var(--leading-tight, 1.1);
@@ -7591,7 +7700,7 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 .chathdr-channel-desc { font-size: var(--text-sm); color: var(--ink-3); max-width: 32ch; }
 @media (max-width: 860px) { .chathdr-channel-desc { display: none; } }
 .chathdr-facepile { all: unset; cursor: pointer; display: inline-flex; align-items: center; padding: var(--space-1); border-radius: var(--radius-pill); }
-.chathdr-facepile:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; }
+.chathdr-facepile:focus-visible { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: var(--focus-ring-offset, 2px); }
 .chathdr-facepile-item { display: inline-flex; border-radius: 50%; box-shadow: 0 0 0 2px var(--paper); }
 .chathdr-facepile-item + .chathdr-facepile-item { margin-left: calc(-1 * var(--space-1-5)); }
 .chathdr-facepile-overflow { width: 20px; height: 20px; border-radius: 50%; background: var(--paper-2); color: var(--ink-3); font-family: var(--mono); font-size: var(--text-eyebrow); align-items: center; justify-content: center; }
@@ -7743,7 +7852,7 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
    (seen live 2026-10-01). The textarea keeps a 12rem basis and the controls
    drop to a second row when the column cannot hold both. */
 .chatinput-bar { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-end; gap: 8px; padding: 8px; background: var(--paper); border: 1px solid var(--rule); border-radius: var(--radius-pill, 24px); }
-.chatinput-textarea { flex: 1 1 12rem; min-width: 0; background: transparent; border: none; outline: none; resize: none; min-height: 36px; max-height: var(--chat-input-height-max, 320px); padding: var(--space-1-5) var(--space-2); font-family: inherit; font-size: var(--text-body); line-height: 24px; color: var(--ink); width: 100%; }
+.chatinput-textarea { flex: 1 1 12rem; min-width: 0; background: transparent; border: none; outline: none; resize: none; min-height: max(24px, var(--control-height, 36px)); max-height: var(--chat-input-height-max, 320px); padding: var(--space-1-5) var(--space-2); font-family: inherit; font-size: var(--text-body); line-height: 24px; color: var(--ink); width: 100%; }
 /* 16px on phones: iOS zooms the page on focusing any field set smaller. */
 @media (max-width: 640px) { .chatinput-textarea { font-size: var(--text-lg); } }
 .chatinput-attach-btn { display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; min-width: 36px; width: 36px; height: 36px; padding: 0; background: var(--paper-2); color: var(--ink); border: 1px solid var(--rule); }
@@ -7952,7 +8061,7 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 .welcome-firstrun { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-4); border: 1px solid var(--rule); border-radius: var(--radius-lg); background: linear-gradient(180deg, var(--paper) 0%, var(--paper-2) 100%); box-shadow: inset 0 1px 0 var(--surface-hi); }
 .welcome-firstrun-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .welcome-firstrun-eyebrow { margin: 0; font-family: var(--mono); font-size: var(--text-eyebrow); font-weight: var(--weight-emphasis); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-2); }
-.welcome-firstrun-skip { border: 0; background: none; min-height: 36px; padding: 0 var(--space-2); font-size: var(--text-sm); color: var(--ink-2); cursor: pointer; border-radius: var(--radius); }
+.welcome-firstrun-skip { border: 0; background: none; min-height: max(24px, var(--control-height, 36px)); padding: 0 var(--space-2); font-size: var(--text-sm); color: var(--ink-2); cursor: pointer; border-radius: var(--radius); }
 .welcome-firstrun-skip:hover { color: var(--ink); background: var(--paper-2); }
 .welcome-firstrun-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .welcome-firstrun-step { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding-block: var(--space-2-5); border-top: 1px solid var(--rule); }
@@ -8059,7 +8168,7 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 }
 /* The rail toggle is a quiet ghost control (36px), not an outlined button that
  * grows a clay ring when pressed; "open" reads as a soft fill (§4.5 rule 4). */
-.chathdr-rail-btn { padding: 0 var(--space-2); font-size: var(--text-eyebrow); min-height: 36px; height: 36px; display: inline-flex; align-items: center; gap: var(--space-1); border-radius: var(--radius); }
+.chathdr-rail-btn { padding: 0 var(--space-2); font-size: var(--text-eyebrow); min-height: max(24px, var(--control-height, 36px)); height: max(24px, var(--control-height, 36px)); display: inline-flex; align-items: center; gap: var(--space-1); border-radius: var(--radius); }
 .chathdr-rail-btn[aria-pressed='true'] { background: var(--clay-soft); color: var(--clay-text); }
 .chathdr-badge { font-size: var(--text-eyebrow); min-width: 14px; padding: 0 var(--space-1); border-radius: var(--radius); background: var(--clay-strong); color: var(--color-on-scrim); text-align: center; line-height: 14px; }
 .chathdr-more-btn { display: inline-flex; align-items: center; justify-content: center; padding: var(--space-1) var(--space-2); min-height: 0; height: 26px; }
@@ -8725,6 +8834,9 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
    data dimension, not a fault, so it never borrows the warning/danger tones.
    Fill stays --paper from the base class. */
 .builder-node-heat-badge--cost { color: var(--ink-3); border-color: var(--rule-2); }
+/* ADR 1254 P1 — "here now": people waiting at a step are information, not a
+   fault, so the population badge wears the info register. */
+.builder-node-heat-badge--population { color: var(--color-info-text); border-color: var(--rule-2); white-space: nowrap; }
 /* ADR 0475 — debug-pin badge: bottom-right so it coexists with the run badge
    (top-right) and the capability warn badge (top-left). */
 .builder-node-pin-badge { position: absolute; bottom: -8px; right: -8px; width: 18px; height: 18px; border-radius: 50%; background: var(--color-info); color: var(--color-on-scrim); display: flex; align-items: center; justify-content: center; box-shadow: 0 1px 3px var(--ink-shadow); }
@@ -9250,6 +9362,10 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 .fp-eyebrow--accent { color: var(--clay-text); }
 .fp-head { margin-bottom: calc(var(--space-6) + var(--space-2)); max-width: 720px; }
 .fp-head__title { margin: 0; font-family: var(--serif); font-weight: var(--weight-display); font-size: clamp(28px, 4.2vw, 46px); line-height: 1.05; letter-spacing: -0.01em; color: var(--ink); }
+/* ADR 1244 — `.fp-h2` had no rule and took the browser's h2 look, so a section
+   title promoted to <h1> (a page with no hero) grew. Spell out that h2 look on the
+   class, so the size stays the same at either level. Same values as the UA sheet. */
+.fp-h2 { font-size: 1.5em; margin-block: 0.83em; font-weight: bold; }
 /* ADR 1068 D3 — `headSize: 'sm'`: the design's smaller section head (30px → 44px) on a wider measure. */
 .fp-head--sm .fp-head__title { font-size: clamp(calc(var(--text-display) * 15 / 14), 3.4vw, calc(var(--text-display) * 11 / 7)); max-width: 760px; }
 /* Display-headline emphasis — a heading's `*marked*` run (headingEmphasis.tsx)
@@ -9598,7 +9714,7 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 /* Background pinned too — border-only left the primary clay slab filling the
    hovered button. Pressed variants below are (0,3,0) so they keep their fills. */
 .mt-status-btn:hover { border-color: var(--ink-3); background: var(--paper); }
-.mt-status-btn:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; }
+.mt-status-btn:focus-visible { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: var(--focus-ring-offset, 2px); }
 .mt-status-btn[aria-pressed="true"] { color: var(--paper); border-color: transparent; }
 .mt-status-btn--pass[aria-pressed="true"] { background: var(--color-success); }
 .mt-status-btn--fail[aria-pressed="true"] { background: var(--color-danger); }
@@ -9609,7 +9725,7 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 .mt-cat + .mt-cat { margin-top: var(--space-3); }
 .mt-cat__head { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; padding: var(--space-3) var(--space-4); cursor: pointer; list-style: none; }
 .mt-cat__head::-webkit-details-marker { display: none; }
-.mt-cat__head:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; }
+.mt-cat__head:focus-visible { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: var(--focus-ring-offset, 2px); }
 .mt-cat__dot { inline-size: 10px; block-size: 10px; border-radius: 999px; flex: none; }
 .mt-cat__grid { padding: 0 var(--space-4) var(--space-4); }
 .mt-route-link { color: var(--clay-text); text-decoration: underline; text-underline-offset: 2px; }
@@ -11193,7 +11309,7 @@ a.fp-post__share { text-decoration: none; }
 .canvas-ab__fab { display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; border: 0; border-radius: 50%; background: var(--canvas-ab-primary); color: var(--canvas-ab-on-primary); box-shadow: 0 2px 8px var(--ink-shadow); cursor: pointer; }
 .canvas-ab__toggle { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
 .canvas-ab__toggle > input { position: absolute; inline-size: 1px; block-size: 1px; margin: -1px; clip-path: inset(50%); }
-.canvas-ab__toggle > input:focus-visible + .canvas-ab__toggle-track { outline: 2px solid var(--clay-text); outline-offset: 2px; }
+.canvas-ab__toggle > input:focus-visible + .canvas-ab__toggle-track { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: var(--focus-ring-offset, 2px); }
 .canvas-ab__toggle-track { display: inline-flex; align-items: center; width: 1.75rem; height: 1rem; border-radius: var(--radius-pill); border: 1px solid var(--rule); background: var(--paper-2); padding: 1px; }
 .canvas-ab__toggle-track.is-on { background: var(--canvas-ab-primary); justify-content: flex-end; }
 .canvas-ab__toggle-knob { width: 0.75rem; height: 0.75rem; border-radius: 50%; background: var(--paper); border: 1px solid var(--rule); }
@@ -11619,7 +11735,7 @@ a.fp-post__share { text-decoration: none; }
 .cv-graph__node--connect-src { border-color: var(--clay-text); border-style: dashed; }
 .cv-graph__node-bar { display: flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--rule); }
 .cv-graph__node-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); font-weight: var(--weight-head); color: var(--ink); appearance: none; border: 0; background: transparent; padding: 0; text-align: start; cursor: inherit; }
-.cv-graph__node-title:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; border-radius: var(--radius); }
+.cv-graph__node-title:focus-visible { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: var(--focus-ring-offset, 2px); border-radius: var(--radius); }
 .cv-graph__home { flex: 0 0 auto; }
 .cv-graph__connect { flex: 0 0 auto; }
 .cv-graph__node-body { flex: 1 1 auto; min-height: 0; overflow: hidden; pointer-events: none; }
@@ -11741,7 +11857,7 @@ a.fp-post__share { text-decoration: none; }
 .canvas-cad__svg--3d:active { cursor: grabbing; }
 /* GRADE CAD-UX-1 — the focusable orbit surface gets the on-brand focus ring
  * (the global :focus-visible list doesn't cover svg[tabindex]). WCAG 2.4.7. */
-.canvas-cad__svg--3d:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; }
+.canvas-cad__svg--3d:focus-visible { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: var(--focus-ring-offset, 2px); }
 /* CADU-2 — under forced-colors (Windows High Contrast) the 3D fill
    brightness-shading flattens (an inline `filter` gradient the forced palette
    can't express). The WIREFRAME is the HCM affordance: face/sphere/view-cube
@@ -12433,7 +12549,7 @@ a.fp-post__share { text-decoration: none; }
 .dash-ask__send { flex: none; width: 44px; height: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
 .dash-ask__foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 /* Scoped under the row: `button.btn-ghost` (0,1,1) would otherwise win the border. */
-.dash-ask__foot .dash-ask__chip { display: inline-flex; align-items: center; min-height: 36px; border: 1px solid var(--rule); border-radius: var(--radius-pill); color: var(--ink-2); font-weight: var(--weight-body); text-decoration: none; }
+.dash-ask__foot .dash-ask__chip { display: inline-flex; align-items: center; min-height: max(24px, var(--control-height, 36px)); border: 1px solid var(--rule); border-radius: var(--radius-pill); color: var(--ink-2); font-weight: var(--weight-body); text-decoration: none; }
 .dash-ask__foot .dash-ask__chip:hover { border-color: var(--rule-2); background: var(--paper-2); color: var(--ink); }
 .dash-ask__hint { margin-inline-start: auto; font-size: var(--text-sm); }
 
@@ -12708,7 +12824,7 @@ a.dash-activity__row:hover .dash-activity__name { color: var(--clay-text); text-
    compact one-liner in the summary, full labeled values + attribution meta in
    the expanded definition list. */
 .subs-row__summary { padding: var(--space-2) var(--space-3); cursor: pointer; }
-.subs-row__summary:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; border-radius: var(--radius); }
+.subs-row__summary:focus-visible { outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text)); outline-offset: var(--focus-ring-offset, 2px); border-radius: var(--radius); }
 .subs-row__compact { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .subs-row[open] .subs-row__compact { white-space: normal; }
 .subs-row__detail { margin: 0; padding: var(--space-2) var(--space-3) var(--space-3); border-top: 1px solid var(--rule); display: grid; gap: var(--space-1); }
@@ -12837,7 +12953,7 @@ a.dash-activity__row:hover .dash-activity__name { color: var(--clay-text); text-
 .pair-review__autokeep, .pair-review__share { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--ink-2); }
 
 .pair-quick-ask { display: flex; align-items: center; gap: var(--space-1-5); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--rule); background: var(--paper); }
-.pair-quick-ask__input { flex: 1; min-width: 0; min-height: 36px; padding: 0 var(--space-2-5); border: 1px solid var(--rule-2); border-radius: var(--radius-lg); background: var(--paper); color: var(--ink); font: inherit; font-size: var(--text-sm); }
+.pair-quick-ask__input { flex: 1; min-width: 0; min-height: max(24px, var(--control-height, 36px)); padding: 0 var(--space-2-5); border: 1px solid var(--rule-2); border-radius: var(--radius-lg); background: var(--paper); color: var(--ink); font: inherit; font-size: var(--text-sm); }
 .pair-quick-ask__input:focus-visible { outline: 2px solid var(--clay); outline-offset: 1px; }
 .pair-node-toolbar .pair-quick-ask { border: 1px solid var(--rule); border-radius: var(--radius-lg); box-shadow: 0 6px 18px var(--ink-shadow); min-width: 18rem; }
 .pair-node-toolbar__row { display: flex; gap: var(--space-1); padding: var(--space-1); border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); box-shadow: 0 4px 12px var(--ink-shadow); }
@@ -13380,6 +13496,15 @@ mark.fp-mark { padding: 0 0.06em; background: linear-gradient(transparent 62%, c
   .fp-steps--n5 .fp-step, .fp-steps--n6 .fp-step { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
 }
 
+/* ADR 1247 — a `video` section's split layout: the copy in the narrow column, the film in the wide one. */
+.fp-video-split__grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: calc(var(--space-6) * 2); align-items: center; }
+.fp-video-split__grid--start { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
+.fp-video-split__grid--start .fp-video-split__media { order: -1; }
+.fp-video-split__copy .fp-head { margin-bottom: var(--space-4); }
+.fp-video-split__body { color: var(--ink-2); }
+.fp-video-split__cta { margin: var(--space-5) 0 0; }
+.fp-video-copy { margin-bottom: var(--space-6); }
+@media (max-width: 899px) { .fp-video-split__grid, .fp-video-split__grid--start { grid-template-columns: minmax(0, 1fr); row-gap: var(--space-5); } .fp-video-split__grid--start .fp-video-split__media { order: 0; } }
 /* D5 — the chat picture beside a richText section. */
 .fp-prose__split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: calc(var(--space-6) * 2); align-items: center; }
 .fp-prose__copy .fp-head { margin-bottom: var(--space-4); }
@@ -13456,7 +13581,7 @@ mark.fp-mark { padding: 0 0.06em; background: linear-gradient(transparent 62%, c
 @media (min-width: 900px) { .fp-formcard__card { padding: calc(var(--space-6) + var(--space-1)); } }
 /* #5883 — the select is split out: this rule outranks the base select arrow, so its
  * `background`/`padding` shorthands would erase the arrow and run text under it. */
-.fp-formcard__card .form-card :is(input:not([type="checkbox"]):not([type="radio"]), textarea, select) { min-height: 50px; border: 1.5px solid var(--rule-control); border-radius: var(--space-3); font-size: var(--text-lg); color: var(--ink); background-color: var(--paper); transition: border-color var(--dur-ui) var(--ease-standard), box-shadow var(--dur-ui) var(--ease-standard); }
+.fp-formcard__card .form-card :is(input:not([type="checkbox"]):not([type="radio"]), textarea, select) { min-height: 50px; border: 1.5px solid var(--rule-control, var(--rule)); border-radius: var(--space-3); font-size: var(--text-lg); color: var(--ink); background-color: var(--paper); transition: border-color var(--dur-ui) var(--ease-standard), box-shadow var(--dur-ui) var(--ease-standard); }
 .fp-formcard__card .form-card :is(input:not([type="checkbox"]):not([type="radio"]), textarea) { padding: var(--space-3) calc(var(--space-3) + 2px); }
 .fp-formcard__card .form-card select { padding-block: var(--space-3); padding-inline-start: calc(var(--space-3) + 2px); }
 .fp-formcard__card .form-card :is(select[multiple], select[size]) { padding-inline-end: calc(var(--space-3) + 2px); }
@@ -14400,3 +14525,46 @@ mark.fp-mark { padding: 0 0.06em; background: linear-gradient(transparent 62%, c
   :root:not([data-reduce-motion="reduce"]) .fp-hero:not(.fp-motion--none) .fp-tally__bar > span { animation: fp-tally-grow 1.8s cubic-bezier(0.2, 0.7, 0.2, 1) both; animation-delay: calc(0.4s + var(--i, 0) * 0.12s); }
 }
 @keyframes fp-tally-grow { from { transform: scaleX(0); } }
+
+/* ADR 1061 — editorial content beside a sticky heading; neutral defaults for adopters. */
+.fp-editorial__grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); align-items: start; gap: calc(var(--space-6) * 2); }
+.fp-editorial__head { position: sticky; top: calc(var(--space-6) * 4); }
+.fp-editorial__quote { margin: var(--space-5) 0 0; font-family: var(--serif); font-size: var(--text-title); line-height: var(--leading-prose); color: var(--clay-text); }
+.fp-sources { list-style: none; margin: 0 0 var(--space-5); padding: 0; }
+.fp-sources { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-5); }
+.fp-sources li { border: 1px solid var(--rule); border-radius: var(--radius-pill); padding: var(--space-1) var(--space-3); font-family: var(--mono); font-size: var(--text-eyebrow); color: var(--ink-2); }
+.fp-hero--form .fp-hero__grid { align-items: start; }
+.fp-hero__form { min-width: 0; border-radius: var(--radius-lg); padding: var(--space-6); background: var(--paper); color: var(--ink); border: 1px solid var(--rule); box-shadow: 0 var(--space-5) calc(var(--space-6) * 2) var(--ink-shadow); }
+.fp-hero__form .fp-h2 { margin-top: 0; }
+.fp-hero__portrait { display: block; inline-size: 56px; block-size: 56px; border-radius: 50%; object-fit: cover; margin-top: var(--space-4); }
+.fp-run-loop { min-width: 0; }
+.fp-run-loop__toggle { margin-top: var(--space-3); }
+@keyframes fp-run-type { 0% { opacity: 0; } 1%, 92% { opacity: 1; } 100% { opacity: 0; } }
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="reduce"]) .cms-public-section:not(.fp-motion--none) .fp-run-loop .fp-run__row { animation: fp-run-type 10s steps(1) calc(var(--run-i) * 700ms) infinite both; }
+  :root:not([data-reduce-motion="reduce"]) .cms-public-section:not(.fp-motion--none) .fp-run-loop.is-paused .fp-run__row { animation-play-state: paused; }
+}
+@media (max-width: 760px) {
+  .fp-editorial__grid { grid-template-columns: minmax(0, 1fr); gap: var(--space-6); }
+  .fp-editorial__head { position: static; }
+}
+
+.fp-hero__contact { display: flex; align-items: center; gap: var(--space-4); margin-top: var(--space-5); }
+.fp-hero__contact .fp-hero__portrait, .fp-hero__contact .fp-hero__note { margin: 0; }
+
+.fp-editorial__head .fp-head { display: block; }
+
+/* ADR 1246 P6 — the shared BriefEditor: section nav | the sections | the Strategist.
+   Flex-wrap, so a narrow screen stacks the three without a breakpoint. */
+.brief-editor { display: flex; flex-wrap: wrap; gap: var(--space-4); align-items: flex-start; }
+.brief-editor__nav { flex: 1 1 180px; max-width: 220px; min-width: 0; position: sticky; top: var(--space-4); }
+.brief-editor__steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-1); }
+.brief-editor__step { width: 100%; justify-content: flex-start; gap: var(--space-2); }
+.brief-editor__step[aria-current="step"] { background: var(--paper-2); font-weight: var(--weight-emphasis); }
+.brief-editor__dot { display: inline-block; inline-size: 10px; block-size: 10px; border-radius: 50%; border: 1.5px solid var(--ink-3); }
+.brief-editor__step[aria-current="step"] .brief-editor__dot { background: var(--ink); border-color: var(--ink); }
+.brief-editor__main { flex: 3 1 420px; min-width: 0; }
+.brief-editor__aside { flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.brief-editor__eyebrow { font-size: var(--text-eyebrow); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-2); }
+.brief-editor__persona-add { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-2); }
+.brief-editor__footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding-top: var(--space-4); border-top: 1px solid var(--rule); }

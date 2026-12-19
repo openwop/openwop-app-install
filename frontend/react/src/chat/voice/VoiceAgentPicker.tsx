@@ -54,13 +54,14 @@ function rememberVoiceTarget(conversationId: string | undefined, target: VoiceTa
   try { localStorage.setItem(REMEMBER_PREFIX + conversationId, encoded); } catch { /* private mode */ }
 }
 
-export function VoiceAgentPicker({ conversationId, onPick, onClose }: {
+export function VoiceAgentPicker({ conversationId, onPick, onClose, canPick }: {
   conversationId?: string | undefined;
   /** The chosen live-session target (agent / generic assistant / board). */
   onPick: (target: VoiceTarget) => void;
   onClose: () => void;
+  canPick?: () => boolean;
 }): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatVoice']);
   const [roster, setRoster] = useState<RosterEntry[] | null>(null);
   const [boards, setBoards] = useState<AdvisoryBoard[] | null>(null);
   // EMPTY-ON-FAIL-3 (ADR 0779 D7) — a failed roster read is NOT "No agents yet". The
@@ -85,14 +86,15 @@ export function VoiceAgentPicker({ conversationId, onPick, onClose }: {
   }, []);
 
   const pick = (target: VoiceTarget) => {
+    if (canPick?.() === false) { onClose(); return; }
     rememberVoiceTarget(conversationId, target);
     onPick(target);
   };
 
   return (
-    <Modal label={t('voicePickerTitle')} onClose={onClose} showClose>
-      <h2 className="u-mt-0 u-flex u-items-center u-gap-2"><MicIcon size={18} aria-hidden /> {t('voicePickerTitle')}</h2>
-      <p className="muted u-fs-13">{t('voicePickerLede')}</p>
+    <Modal label={t('chatVoice:voicePickerTitle')} onClose={onClose} showClose>
+      <h2 className="u-mt-0 u-flex u-items-center u-gap-2"><MicIcon size={18} aria-hidden /> {t('chatVoice:voicePickerTitle')}</h2>
+      <p className="muted u-fs-13">{t('chatVoice:voicePickerLede')}</p>
       {rosterError !== null ? (
         <StateCard
           announce
@@ -105,7 +107,7 @@ export function VoiceAgentPicker({ conversationId, onPick, onClose }: {
         <Skeleton />
       ) : roster.length === 0 && boards.length === 0 ? (
         rosterError !== null ? null :
-        <StateCard icon={<BotIcon size={20} />} title={t('voicePickerNoneTitle')} body={t('voicePickerNoneBody')} />
+        <StateCard icon={<BotIcon size={20} />} title={t('chatVoice:voicePickerNoneTitle')} body={t('chatVoice:voicePickerNoneBody')} />
       ) : (
         <>
           <ul className="u-list-none u-m-0 u-p-0" role="list">
@@ -126,7 +128,7 @@ export function VoiceAgentPicker({ conversationId, onPick, onClose }: {
           </ul>
           {boards.length > 0 ? (
             <>
-              <p className="muted u-fs-12 u-mb-0">{t('voicePickerBoardsLabel')}</p>
+              <p className="muted u-fs-12 u-mb-0">{t('chatVoice:voicePickerBoardsLabel')}</p>
               <ul className="u-list-none u-m-0 u-p-0" role="list">
                 {boards.map((b) => (
                   <li key={b.boardId}>
@@ -149,7 +151,7 @@ export function VoiceAgentPicker({ conversationId, onPick, onClose }: {
       )}
       <div className="button-row u-mt-2">
         <Button variant="secondary" onClick={() => pick({ kind: 'generic' })}>
-          {t('voicePickerGeneric')}
+          {t('chatVoice:voicePickerGeneric')}
         </Button>
       </div>
     </Modal>

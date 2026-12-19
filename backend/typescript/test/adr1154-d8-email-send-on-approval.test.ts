@@ -27,6 +27,7 @@ import { getApproval } from '../src/host/approvalService.js';
 import { emailSendReviewHash, submitForReview } from '../src/features/email/sendApproval.js';
 import { getCampaign, type EmailMessage } from '../src/features/email/emailService.js';
 import { createContact } from '../src/features/crm/contactsService.js';
+import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { OpenwopError } from '../src/types.js';
 
 let BASE = '';
@@ -64,12 +65,12 @@ async function team() {
     const r = await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'M', subject, roles });
     expect(r.status, JSON.stringify(r.body)).toBeLessThan(300);
   }
-  expect((await owner.put(E(orgId, '/settings'), { senderAddress: 'news@agency.test' })).status).toBe(200);
+  expect((await owner.put(E(orgId, '/settings'), { senderAddress: 'news@agency.test', postalAddress: 'Agency Ltd, 1 Test Street, Testville, TS 00001' })).status).toBe(200);
   const tpl: Res<{ templateId: string }> = await editor.post(E(orgId, '/templates'), { name: 'Launch', subject: 'Big news', body: 'Hello {{contact.name}}' });
   const cmp: Res<{ campaignId: string }> = await editor.post(E(orgId, '/campaigns'), { templateId: tpl.body.templateId });
   expect(cmp.status, JSON.stringify(cmp.body)).toBe(201);
   for (const x of ['a', 'b']) await createContact({ tenantId, name: x, email: `${x}-${n}@x.test`, stage: 'lead' });
-  return { tenantId, orgId, admin, adminId, editorId, campaignId: cmp.body.campaignId };
+  return { tenantId, orgId, admin, adminId, editor, editorId, campaignId: cmp.body.campaignId };
 }
 
 async function approve(c: Client, approvalId: string) {
@@ -118,5 +119,44 @@ describe('ADR 1154 D8 — send on approval', () => {
     expect((await approve(t.admin, approval.approvalId)).status).toBe(200);
     expect((await getApproval(approval.approvalId))?.status).toBe('approved');
     expect((await getCampaign(t.tenantId, t.orgId, t.campaignId))?.status).toBe('approved');
+    // The approver and the submitter are both told, with the reason.
+    for (const who of [t.admin, t.editor]) {
+      const inbox: Res<{ notifications: Array<{ type: string; message: string; actionUrl?: string; priority: string }> }> = await who.get('/host/openwop-app/notifications?limit=50');
+      expect(inbox.body.notifications.filter((x) => x.type === 'approval.email-send-held'))
+        .toMatchObject([{ message: 'Connect an email account.', actionUrl: '/email', priority: 'high' }]);
+    }
+  });
+
+  const notSent = async (who: Client) => {
+    const inbox: Res<{ notifications: Array<{ type: string; title: string; priority: string }> }> = await who.get('/host/openwop-app/notifications?limit=50');
+    return inbox.body.notifications.filter((x) => x.type === 'approval.email-send-held');
+  };
+
+  it('one notice that cannot be written does not keep the others from theirs', async () => {
+    const t = await team();
+    providerFor.fn = async () => { throw new OpenwopError('credential_required', 'Connect an email account.', 409, {}); };
+    const { approval } = await submitForReview(t.tenantId, t.orgId, t.campaignId, t.editorId, undefined, { sendOnApproval: true });
+    const store = hostExtStorage();
+    const insert = store.insertNotification.bind(store);
+    vi.spyOn(store, 'insertNotification').mockImplementation(async (record) => {
+      if (record.recipientUserId === t.adminId) throw new Error('inbox down');
+      return insert(record);
+    });
+    expect((await approve(t.admin, approval.approvalId)).status).toBe(200);
+    expect(await notSent(t.admin)).toHaveLength(0);
+    expect(await notSent(t.editor)).toHaveLength(1);
+  });
+
+  it('a list longer than one batch is a normal notice; a failed address is a high one', async () => {
+    for (const [fails, priority] of [[false, 'normal'], [true, 'high']] as const) {
+      const t = await team();
+      // One pass sends to at most 50 people; the team has 2 already.
+      if (!fails) await Promise.all(Array.from({ length: 50 }, (_, i) => createContact({ tenantId: t.tenantId, name: `x${i}`, email: `x${i}-${n}@x.test`, stage: 'lead' })));
+      providerFor.fn = async () => ({ id: 'test-transport', send: async (m: EmailMessage) => { if (fails && m.to.startsWith('a-')) throw new Error('mailbox_refused'); } });
+      const { approval } = await submitForReview(t.tenantId, t.orgId, t.campaignId, t.editorId, undefined, { sendOnApproval: true });
+      expect((await approve(t.admin, approval.approvalId)).status).toBe(200);
+      expect((await getCampaign(t.tenantId, t.orgId, t.campaignId))?.status).toBe('sending');
+      expect(await notSent(t.admin)).toMatchObject([{ title: expect.stringContaining('not fully sent'), priority }]);
+    }
   });
 });

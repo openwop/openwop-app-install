@@ -95,6 +95,7 @@ describe('workflow fleet insights (ADR 0476, sqlite memory app)', () => {
       const rows = new Map<string, { metadata: Record<string, unknown> }>();
       rows.set('r1', { metadata: {} });
       const fake = {
+        getRun: async () => null, // ADR 1226 D4: not a fork
         listEvents: async () => [] as Array<{ type: string; payload?: unknown }>,
         mergeRunMetadata: async (id: string, patch: Record<string, unknown>, opts?: { ifAbsentKey?: string }) => {
           const cur = rows.get(id);
@@ -245,6 +246,18 @@ describe('workflow fleet insights (ADR 0476, sqlite memory app)', () => {
       expect(est.body.historical!.medianUsd).toBe(0.5);
       expect(est.body.historical!.samples).toBe(1);
       expect(est.body.static).toBeUndefined();
+
+      // ADR 1226 D4 (B6WF-1): a replay fork stamps its own spend (0 here). It is
+      // not a production run, so it must not join the estimate's samples and
+      // drag the median from 0.5 to 0.
+      const fork = await call<{ runId: string }>('POST', `/runs/${src.body.runId}:fork`, { mode: 'replay' });
+      expect(fork.status).toBe(201);
+      expect(await settle(fork.body.runId)).toBe('completed');
+      clearFleetStatsCache();
+      const afterFork = await call<{ historical?: { medianUsd: number; samples: number } }>('GET', `${API}/${WF_EST}/estimate`);
+      expect(afterFork.body.historical).toEqual(expect.objectContaining({ medianUsd: 0.5, samples: 1 }));
+      const stats = await call<{ workflows: Array<{ workflowId: string; runs: number; nonProductionRuns: number }> }>('GET', `${API}/stats`);
+      expect(stats.body.workflows.find((w) => w.workflowId === WF_EST)).toEqual(expect.objectContaining({ runs: 1, nonProductionRuns: 1 }));
 
       // WF_AI: no run history → no historical; one model-configured node → static floor.
       const estAi = await call<{ historical?: unknown; static?: { floorUsd: number; aiNodes: number; assumptions: { model: string } } }>(

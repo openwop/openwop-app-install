@@ -227,6 +227,8 @@ async function insertRows(
   const r = await brokeredPost(deps, { provider: WAREHOUSE_PROVIDER, url, body });
   if (r.outcome === 'no_connection') return { outcome: 'no_connection' };
   if (r.outcome === 'insecure_base') return { outcome: 'failed', error: 'insecure_base' };
+  // ADR 1214 P2 — connected, but the provider could not be reached to refresh the token: nothing was sent
+  if (r.outcome === 'provider_unavailable') return { outcome: 'failed', error: 'provider_unavailable' };
   if (r.outcome === 'request_failed') return { outcome: 'failed', error: r.timedOut ? 'timeout' : 'request_failed' };
   let json: { insertErrors?: Array<{ index?: number; errors?: Array<{ reason?: string; message?: string }> }>; error?: { message?: string } };
   try { json = (await r.res.json()) as typeof json; } catch { return { outcome: 'failed', error: 'bad_response' }; }

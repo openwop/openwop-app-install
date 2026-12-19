@@ -105,18 +105,22 @@ export function FeatureAccessProvider({ children, lastKnownFeatureIds = [] }: { 
     let cancelled = false;
     /** The entitlement read failed with an HTTP error: its '*' fallback is not an answer. */
     let notAnAnswer = false;
-    if (!settledOnce.current) setLoading(true);
+    const refreshing = settledOnce.current;
+    if (!refreshing) setLoading(true);
     // Resolve the toggle assignments AND the plan/bundle entitlements together
-    // (ADR 0419). Entitlements degrade to '*' (unrestricted) on any failure /
-    // billing-off, so a resolution error never spuriously LOCKS a feature.
+    // (ADR 0419). First-read HTTP failures retain the unrestricted presentation
+    // fallback; real answers and failed refreshes follow the D12 rules below.
     //
-    // ADR 0873 D12 — except a NETWORK failure, which propagates so the guard can
-    // fail closed offline. An HTTP failure still degrades to '*', but is never
-    // recorded as a last-known grant, and a 401/403 deletes the grants held.
+    // ADR 0873 D12 — a NETWORK failure propagates so the guard can fail closed
+    // offline. A settled refresh's HTTP 5xx also propagates into the existing
+    // keep-the-previous-answer path. First-read HTTP fallback, older-host 404
+    // and the existing 401/403 presentation/revocation policy remain unchanged.
     void Promise.all([
       fetchAssignments(),
       fetchEntitlements().catch((err: unknown) => {
-        if (isNetworkFailure(err)) throw err;
+        const status = (err as { status?: unknown } | null)?.status;
+        if (isNetworkFailure(err)
+          || (refreshing && typeof status === 'number' && status >= 500 && status < 600)) throw err;
         notAnAnswer = true;
         if (isAuthRefusal(err)) revokeLastKnownEntitlements();
         return '*' as const;

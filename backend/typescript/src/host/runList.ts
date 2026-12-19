@@ -16,6 +16,7 @@
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readSessionSecret } from '../middleware/cookieSession.js';
+import { OpenwopError } from '../types.js';
 
 export const RUN_LIST = {
   maxPageSize: 100,
@@ -57,4 +58,29 @@ export function parseRunListCursor(cursor: string): RunListKey | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The tenant filter for the HOST run list (`GET /host/openwop-app/runs`).
+ *
+ * `storage.listRuns` with no `tenantId` returns every tenant's runs. That is the
+ * operator read, and only a wildcard (`*`) principal may make it, optionally
+ * narrowed by `?tenantId=`. Every other caller lists its own active tenant and
+ * nothing else. The auth middleware sets `req.tenantId` beside every
+ * non-wildcard principal it mints, so `activeTenantId` is never missing today;
+ * this refuses rather than fall through to the all-tenant read if that ever
+ * stops being true.
+ */
+export function hostRunListTenantFilter(input: {
+  principalTenants: readonly string[];
+  activeTenantId: string | undefined;
+  requestedTenantId: string | undefined;
+}): string | undefined {
+  if (input.principalTenants.includes('*')) {
+    return input.requestedTenantId !== undefined && input.requestedTenantId.length > 0 ? input.requestedTenantId : undefined;
+  }
+  if (input.activeTenantId === undefined || input.activeTenantId.length === 0) {
+    throw new OpenwopError('forbidden_tenant', 'This caller has no tenant to list runs in.', 403);
+  }
+  return input.activeTenantId;
 }

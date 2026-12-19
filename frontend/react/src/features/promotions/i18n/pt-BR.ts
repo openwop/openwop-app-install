@@ -92,4 +92,7 @@ export const messages = {
   activateRowLabel: "Ativar {{name}}",
   minSpendPositive: "Um limite de carrinho precisa de um gasto mínimo acima de 0.",
   fixedRewardPositive: "Uma recompensa fixa deve ser maior que 0.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Não foi possível carregar este bloco.',
+  promotionsEmpty: 'Nenhuma promoção ativa.',
 } as const;

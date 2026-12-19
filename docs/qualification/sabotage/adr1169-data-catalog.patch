@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/dataCatalog.ts
++++ b/backend/typescript/src/host/dataCatalog.ts
+@@ -103,7 +103,7 @@
+   if (!/^[a-z0-9][a-z0-9._-]*(:[a-z0-9._-]+)*$/i.test(namespace)) throw new Error(`declareCollection: "${namespace}" is not a namespace`);
+   if (!decl.owner.trim()) throw new Error(`declareCollection(${namespace}): owner is required`);
+   if (!decl.description.trim()) throw new Error(`declareCollection(${namespace}): description is required`);
+-  if (decl.pii.length > 0 && decl.erasure === 'not-subject-keyed') {
++  if (false && decl.pii.length > 0 && decl.erasure === 'not-subject-keyed') {
+     throw new Error(`declareCollection(${namespace}): declares PII fields but says no row names a person`);
+   }
+   const r = decl.retention;

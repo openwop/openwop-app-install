@@ -1,0 +1,22 @@
+export const messages = {
+  voiceRtOnbGetKey: 'Obter uma chave',
+  voiceRtOnbTitle: "Fale com a IA em tempo real",
+  voiceRtOnbBody: "A voz em tempo real é uma conversa falada natural — você fala, o assistente responde e você pode interromper. Ela usa um provedor de IA em tempo real com sua própria chave de API (BYOK); sua chave permanece no servidor e nunca é compartilhada.",
+  voiceRtOnbProviders: "Escolha um provedor",
+  voiceRtOnbOpenai: "OpenAI Realtime — voz de baixa latência via WebRTC.",
+  voiceRtOnbGemini: "Gemini Live — a voz ao vivo do Google via WebSocket.",
+  voiceRtOnbHow: "Para ativar",
+  voiceRtOnbStep1: "Adicione a chave de API do seu provedor na página Chaves.",
+  voiceRtOnbStep2: "Escolha o provedor e a chave em “Voz em tempo real”.",
+  voiceRtOnbSetup: "Configurar",
+  voiceRtOnbLater: "Usar voz gravada por enquanto",
+
+  voiceContextCollapsed: 'A voz começou sem o contexto do seu assistente — as respostas podem ser genéricas.',
+  voiceApprovalTitle: 'Aprovar esta a\u00e7\u00e3o?',
+  voicePickerTitle: 'Com quem você quer falar?',
+  voicePickerLede: 'Uma conversa por voz funciona melhor com um dos seus agentes — ele traz seu papel, memórias, fluxos de trabalho e ferramentas. Você também pode usar o assistente geral do espaço de trabalho.',
+  voicePickerNoneTitle: 'Nenhum agente ainda',
+  voicePickerNoneBody: 'Crie um agente para dar às conversas por voz um papel, memórias e ferramentas — ou continue com o assistente do espaço de trabalho.',
+  voicePickerGeneric: 'Usar o assistente do espaço de trabalho',
+  voicePickerBoardsLabel: 'Conselhos de consultores',
+} as const;

@@ -6,22 +6,18 @@
  * subscription; stop the 1 s tick; keep rendering after the deadline; round the
  * remaining time down instead of up.
  *
- * RLB-A11Y-1 (/grade-tests w35, BLOCKED-ON-PRODUCT): the banner is a CONDITIONALLY
- * MOUNTED `role="status"` node inserted with its text already inside. A live region
- * only speaks on mutation, and `status` (unlike `alert`) gets no announce-on-insert,
- * so the onset is silent to assistive tech (repo lessons:
- * live-region-mounted-with-content, live-region-alert-vs-status-spec). Pinned below
- * as `it.fails` asserting the CORRECT behaviour: the message reaches the pre-mounted
- * `GlobalLiveRegion`, or the banner is an `alert`.
+ * RLB-A11Y-1: conditionally inserting a complete status node does not establish
+ * an announcement. Require the actual pre-mounted global host to receive onset,
+ * with no second region or countdown spam; a later deadline/repeated onset speaks.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (k: string, o?: { seconds?: number }) => (o && o.seconds !== undefined ? `${k}:${o.seconds}` : k) }),
 }));
 import { RateLimitBanner } from '../RateLimitBanner.js';
 import { _resetRateLimitSignal, noteRateLimited } from '../../client/rateLimitSignal.js';
-import { GlobalLiveRegion, announce } from '../../ui/announce.js';
+import { GlobalLiveRegion, announce, currentAnnouncements } from '../../ui/announce.js';
 
 const res429 = (retryAfter: string): Response => new Response(null, { status: 429, headers: { 'retry-after': retryAfter } });
 
@@ -56,16 +52,73 @@ describe('RateLimitBanner', () => {
     expect(screen.getByTestId('rate-limit-banner').textContent).toBe('rateLimitedBanner:3');
   });
 
-  // RLB-A11Y-1 — BLOCKED-ON-PRODUCT. Correct: the onset is SPOKEN. Today it is silent.
-  it.fails('RLB-A11Y-1: the onset is announced (reaches the pre-mounted live region, or the banner is an alert)', async () => {
-    vi.useRealTimers();
+  it('RLB-A11Y-1: the onset reaches the pre-mounted global live region without a duplicate region', () => {
     const { container } = render(<><GlobalLiveRegion /><RateLimitBanner /></>);
+    const polite = container.querySelector('[data-owp-live="polite"]');
+    if (!polite) throw new Error('fixture: the polite global host is absent');
+    expect(polite.textContent).toBe('');
     act(() => { noteRateLimited(res429('3')); });
-    await waitFor(() => {
-      const spoken = Array.from(container.querySelectorAll('[data-owp-live]'))
-        .some((el) => (el.textContent ?? '').includes('rateLimitedBanner:3'));
-      const isAlert = screen.queryByTestId('rate-limit-banner')?.getAttribute('role') === 'alert';
-      expect(spoken || isAlert).toBe(true);
-    }, { timeout: 500 });
+    expect(polite.textContent).toBe('rateLimitedBanner:3');
+    expect(screen.getByTestId('rate-limit-banner').textContent).toBe('rateLimitedBanner:3');
+    expect(screen.getByTestId('rate-limit-banner').getAttribute('role')).toBeNull();
+    expect(screen.getByTestId('rate-limit-banner').getAttribute('aria-live')).toBeNull();
+    expect(container.querySelectorAll('[data-owp-live]')).toHaveLength(2);
+  });
+
+  it('ticks the visible countdown without repeating speech, and ignores non-429/equal/shorter deadlines', () => {
+    const { container } = render(<><GlobalLiveRegion /><RateLimitBanner /></>);
+    const polite = container.querySelector('[data-owp-live="polite"]');
+    if (!polite) throw new Error('fixture: the polite global host is absent');
+    act(() => { noteRateLimited({ status: 200, headers: new Headers() }); });
+    expect(screen.queryByTestId('rate-limit-banner')).toBeNull();
+    expect(polite.textContent).toBe('');
+    act(() => { noteRateLimited(res429('3')); });
+    const onset = currentAnnouncements().polite;
+    expect(onset).toBe('rateLimitedBanner:3');
+    act(() => { noteRateLimited(res429('3')); noteRateLimited(res429('1')); });
+    expect(currentAnnouncements().polite).toBe(onset);
+    act(() => { vi.advanceTimersByTime(1_000); });
+    expect(screen.getByTestId('rate-limit-banner').textContent).toBe('rateLimitedBanner:2');
+    expect(polite.textContent).toBe(onset);
+    expect(currentAnnouncements().polite).toBe(onset);
+  });
+
+  it('announces an extended deadline once while later ticks stay visual', () => {
+    const { container } = render(<><GlobalLiveRegion /><RateLimitBanner /></>);
+    const polite = container.querySelector('[data-owp-live="polite"]');
+    if (!polite) throw new Error('fixture: the polite global host is absent');
+    act(() => { noteRateLimited(res429('3')); });
+    expect(polite.textContent).toBe('rateLimitedBanner:3');
+    act(() => { vi.advanceTimersByTime(1_000); noteRateLimited(res429('5')); });
+    expect(polite.textContent).toBe('rateLimitedBanner:5');
+    expect(screen.getByTestId('rate-limit-banner').textContent).toBe('rateLimitedBanner:5');
+    act(() => { vi.advanceTimersByTime(1_000); });
+    expect(screen.getByTestId('rate-limit-banner').textContent).toBe('rateLimitedBanner:4');
+    expect(polite.textContent).toBe('rateLimitedBanner:5');
+  });
+
+  it('a fresh onset after expiry mutates the global host even with identical spoken copy', () => {
+    const { container } = render(<><GlobalLiveRegion /><RateLimitBanner /></>);
+    const polite = container.querySelector('[data-owp-live="polite"]');
+    if (!polite) throw new Error('fixture: the polite global host is absent');
+    act(() => { noteRateLimited(res429('3')); });
+    const first = polite.textContent;
+    expect(first).toBe('rateLimitedBanner:3');
+    act(() => { vi.advanceTimersByTime(3_000); });
+    expect(screen.queryByTestId('rate-limit-banner')).toBeNull();
+    act(() => { noteRateLimited(res429('3')); });
+    expect(screen.getByTestId('rate-limit-banner').textContent).toBe('rateLimitedBanner:3');
+    expect(polite.textContent).not.toBe(first);
+    expect(polite.textContent?.replace(/\u200b$/u, '')).toBe('rateLimitedBanner:3');
+  });
+
+  it('announces a live signal already present when the banner mounts', () => {
+    act(() => { noteRateLimited(res429('3')); });
+    expect(currentAnnouncements().polite).toBe('');
+    const { container } = render(<><GlobalLiveRegion /><RateLimitBanner /></>);
+    const polite = container.querySelector('[data-owp-live="polite"]');
+    if (!polite) throw new Error('fixture: the polite global host is absent');
+    expect(screen.getByTestId('rate-limit-banner').textContent).toBe('rateLimitedBanner:3');
+    expect(polite.textContent).toBe('rateLimitedBanner:3');
   });
 });

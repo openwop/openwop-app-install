@@ -1,6 +1,6 @@
 {
   "name": "feature.campaign-autopilot.nodes",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "kind": "node",
   "description": "Campaign autopilot node pack (ADR 0961). `preflight` reads the typed checklist of what the run's campaign still needs; `start-stage` starts a stage (v0.1: the drafting stage) as its own campaign run. Both go through ctx.features['campaign-autopilot'], which takes the campaign only from the run's own tag, never an input. While a blocking preflight item is missing the run waits on a checklist card (a clarification interrupt) until \"Check again\" finds it ready (1.1.0, ADR 0961 P1). The launch run (1.3.0, ADR 1154 D8): `launch-check` refuses a campaign whose drafts are not approved, `launch-ads` asks to turn on each paused platform campaign through the ads.launch spend gate, `launch-pages` submits each drafted landing page for review (approving it publishes it), `launch-emails` submits each draft email campaign for send review marked send-on-approval (approving it sends it), and `mark-active` sets the campaign active. The run itself never publishes or sends; a person approves each.",
   "author": "OpenWOP App",
@@ -77,6 +77,15 @@
       "version": "1.0.0",
       "label": "Campaign launch: Mark active",
       "description": "Sets the run's campaign status to active. Only the launch run may; an active campaign is unchanged and a completed or archived one is refused. Output: { status, changed }.",
+      "category": "integration",
+      "role": "side-effect",
+      "capabilities": []
+    },
+    {
+      "typeId": "feature.campaign-autopilot.nodes.schedule-launch",
+      "version": "1.0.0",
+      "label": "Campaign launch: Schedule",
+      "description": "Sets (or moves) the launch time of the run's campaign (ADR 1246 D5): a one-shot job on the existing scheduler starts the same launch run at that time, acting for the person who set it, and Go Live's checks run when it is due. The campaign comes only from the run's tag; an acting person with workspace:write on the client is required. Inputs: { launchAt } (ISO date-time, at least a minute ahead). Output: { scheduled: { launchAt, scheduledBy, state } }. Fails typed: launch_at_invalid, launch_at_past, launch_at_too_far, campaign_live, campaign_closed, brief_missing.",
       "category": "integration",
       "role": "side-effect",
       "capabilities": []

@@ -8,10 +8,12 @@
  * 18-byte-fmt case; an off-by-one WAV result reddens both WAV cases; a wrong
  * samples-per-frame reddens both MP3 cases; skipping no ID3v2 tag reddens the
  * ID3 case (its tag carries a false frame sync); measuring an unknown type
- * reddens the garbage case; and treating any non-`fmt ` chunk as `data` reddens
- * the no-data case.
+ * reddens the garbage case; treating any non-`fmt ` chunk as `data` reddens
+ * the no-data case; and ending the MP3 walk at a short last frame (`break`
+ * instead of `return null`) reddens the truncated-last-frame case.
  */
 import { describe, expect, it } from 'vitest';
+import { measureAudioDurationSeconds } from '../src/util/audioDuration.js';
 import { estimateAudioDurationSeconds } from '../src/features/podcasts/audioDuration.js';
 
 /** A canonical 44-byte-header WAV: `seconds` of silence at the given rates. */
@@ -45,6 +47,20 @@ function syntheticMp3(frames: number): Buffer {
 }
 
 describe('estimateAudioDurationSeconds', () => {
+  it('preserves fractional speech timing while feeds round and truncated WAV data is refused', () => {
+    const wav = syntheticWav(1.25);
+    expect(measureAudioDurationSeconds(wav, 'audio/wav')).toBe(1.25);
+    expect(estimateAudioDurationSeconds(wav, 'audio/wav')).toBe(1);
+    expect(measureAudioDurationSeconds(wav.subarray(0, wav.length - 1), 'audio/wav')).toBeNull();
+  });
+  it('MP3: a truncated LAST frame is refused, not counted short (as truncated WAV data is)', () => {
+    // Speech timing reads this value (#6517); a cut-off upload must say "unknown",
+    // not report the frames before the cut as the whole clip.
+    const mp3 = syntheticMp3(10);
+    expect(measureAudioDurationSeconds(mp3, 'audio/mpeg')).toBeCloseTo(10 * 1152 / 44_100, 10);
+    expect(measureAudioDurationSeconds(mp3.subarray(0, mp3.length - 1), 'audio/mpeg')).toBeNull();
+    expect(estimateAudioDurationSeconds(mp3.subarray(0, mp3.length - 1), 'audio/mpeg')).toBeNull();
+  });
   it('WAV: exact from the header (127s of 16kHz/16-bit mono)', () => {
     expect(estimateAudioDurationSeconds(syntheticWav(127), 'audio/wav')).toBe(127);
   });

@@ -8,10 +8,12 @@
  *
  * WHAT KEEPS ITS NAME. Only chunks that something keys on BY NAME:
  *   - the `manualChunks` outputs in vite.config.ts (`i18n`, `i18n-<locale>`,
- *     `firebase`, `katex`, `markdown`);
+ *     `firebase`, `katex`, `markdown`). The `i18next` runtime chunk is not named:
+ *     nothing keys on it, so it builds as `c-[hash].js`;
  *   - every `PER_CHUNK_GZIP_BUDGET` key in check-bundle-budget.mjs, which matches
- *     overrides by `<name>-` prefix (that script imports this list and fails if a
- *     budget key is missing from it, so the two cannot drift).
+ *     an override only to its own `<name>-<8-char hash>.js` file (that script
+ *     imports this list and fails if a budget key is missing from it, so the two
+ *     cannot drift).
  * The entry is not a `chunkFileNames` chunk at all: it stays `index-[hash].js` via
  * `entryFileNames`, which verify-deploy.sh, write-build-info.mjs and the budget
  * script all depend on.

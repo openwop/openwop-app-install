@@ -10,7 +10,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { initHostExtPersistence, DurableCollection } from '../src/host/hostExtPersistence.js';
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { openStorage } from '../src/storage/index.js';
-import { seedDemoCrm, clearDemoCrm, countDemoCrm } from '../src/host/demoCrmSeed.js';
+import { seedDemoCrm, clearDemoCrm, countDemoCrm } from '../src/features/crm/demoCrmSeed.js';
 import { seedDemoPeople } from '../src/host/demoPeopleSeed.js';
 import { listContacts } from '../src/features/crm/contactsService.js';
 import { listCompanies, listPipelines, listDeals, listTasks } from '../src/features/crm/crmEntitiesService.js';

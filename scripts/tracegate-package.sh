@@ -46,6 +46,7 @@ case "${1:-}" in
     [ -n "$lane" ] && [ -f "$fork_run/selected.txt" ] || { echo "tracegate-package: shadow-compare needs <lane> and a fork run dir with selected.txt (skipped)"; exit 0; }
     mkdir -p "$PKG_LEDGER" 2>/dev/null || exit 0
     run="$(mktemp -d "${TMPDIR:-/tmp}/owp-tracegate-pkg-$lane.XXXXXX")" || exit 0
+    [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ] || printf 'ci run artifact (tracegate-package-%s): %s\n' "$lane" "$run"
     t0=$(date +%s)
     # Only the INSTALLED package, never npx: a checkout whose root node_modules predates
     # P1a would otherwise fetch over the network inside the gate (d8's review of #5691).
@@ -112,7 +113,7 @@ console.log(status === 'ok'
     ? 'tracegate-package (shadow): tracegate-ci is not in this checkout\'s root node_modules (npm ci at the root); skipped, the gate is unaffected'
     : `tracegate-package (shadow): ${status} after ${secs}s, ignored (the gate is unaffected)`);
 EOF
-    rm -rf "$run"
+    if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then rm -rf "$run"; fi
     exit 0 ;;
 
   record)

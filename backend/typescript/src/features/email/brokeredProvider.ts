@@ -25,6 +25,7 @@ import { OpenwopError } from '../../types.js';
 import { makeEmailAdapter, emailSendProviders, resolveEmailProvider } from '../../host/emailAdapter.js';
 import type { EgressPurpose } from '../../host/recipientEgressGuard.js';
 import { getEmailSettings, type EmailProvider } from './emailService.js';
+import { linkBaseMissing, postalAddressMissing, unsubscribeLinkUnavailable } from './engagementService.js';
 
 export interface BrokeredProviderDeps {
   storage: Storage;
@@ -91,6 +92,11 @@ export async function makeBrokeredCampaignProvider(deps: BrokeredProviderDeps): 
         ...(msg.idempotencyKey ? { idempotencyKey: msg.idempotencyKey } : {}),
         ...(msg.listUnsubscribe ? { listUnsubscribe: msg.listUnsubscribe } : {}), // ADR 0848 D7
       });
+      // A test send brings no link, so the adapter adds it and may have no address to build it
+      // on: answer as the campaign send does, not a bare error the route turns into a 500.
+      if (out.error === 'email_unsubscribe_base_missing') throw linkBaseMissing();
+      if (out.error === 'email_postal_address_missing') throw postalAddressMissing();
+      if (out.error === 'email_unsubscribe_unavailable') throw unsubscribeLinkUnavailable();
       if (!out.sent) throw new Error(out.error ?? 'send_failed');
     },
   };

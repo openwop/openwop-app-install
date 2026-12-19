@@ -390,4 +390,7 @@ export const messages = {
   orgsLoadFailed: "Workspaces could not be loaded, so a list cannot be created right now.",
   orgsUnavailable: "Workspaces unavailable",
   noWorkspaces: "No workspaces",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  prioritiesEmpty: 'No prioritized ideas yet.',
 } as const;

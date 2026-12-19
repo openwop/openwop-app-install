@@ -8,6 +8,8 @@ export const messages = {
   emptyBody: 'Les parcours apparaîtront ici à leur publication.',
   notFoundTitle: 'Tutoriel introuvable',
   notFoundBody: 'Ce parcours n’existe pas (ou a été renommé).',
+  turnedOffTitle: 'Les tutoriels sont désactivés',
+  turnedOffBody: 'Un administrateur a désactivé les tutoriels pour cet espace de travail. Votre progression est conservée et revient s’ils sont réactivés.',
   backToAll: 'Tous les tutoriels',
   whatYouLearn: 'Ce que vous apprendrez',
   prerequisites: 'Avant de commencer',

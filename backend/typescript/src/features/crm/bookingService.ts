@@ -3,8 +3,10 @@
  * authenticated management operations, composed over the booking entities, the
  * tz slot math, and the existing crm/email/notification/sharing seams.
  *
- * The public claim is idempotent + double-book-safe: the booking id IS the slot
- * tuple, so the CAS in `entities/bookings.claimBooking` is the sole gate. Contact
+ * The public claim is idempotent + double-book-safe. A booking belongs to its HOST's
+ * calendar (`bookingCalendarKey`: the link owner, across all their links), and the
+ * availability check plus the claim run as one step under that calendar's lock, on
+ * every instance (ADR 0402 correction 2026-12-15). Contact
  * capture + the meeting activity + owner notification + confirmation email are
  * best-effort AFTER the durable claim — a side-effect failure never loses the
  * visitor's slot (mirrors forms' "the lead is captured even if the follow-on
@@ -13,6 +15,7 @@
  * @see docs/adr/0402-crm-booking-and-esign.md
  */
 
+import { createHash } from 'node:crypto';
 import { renderTransactional } from '../../host/transactionalEmail.js';
 import { BOOKING_CONFIRMED_KIND, BOOKING_CANCELLED_KIND, type BookingConfirmedData, type BookingCancelledData } from './bookingTemplates.js';
 import { OpenwopError } from '../../types.js';
@@ -27,17 +30,22 @@ const SKIP_CONTACT = Symbol('skip-contact');
 import { type BookingLink } from './entities/bookingLinks.js';
 import {
   type Booking,
+  adoptClaim,
   bookingIdFor,
   claimBooking as claimBookingRow,
   countBookingsCreatedOn,
   getBookingById,
+  isSameClaim,
   listBookingsForLink,
   deleteBookingsOfLink,
-  putBooking,
+  swapBooking,
+  withdrawClaim,
 } from './entities/bookings.js';
-import { deleteBookingLink as svcDeleteBookingLink, getBookingLink } from './entities/bookingLinks.js';
+import { bookingCalendarKey, deleteBookingLink as svcDeleteBookingLink, getBookingLink, linksOnSameCalendar } from './entities/bookingLinks.js';
+import { hostExtStorage } from '../../host/hostExtPersistence.js';
+import { withTenantOpLock } from '../../host/tenantOpLock.js';
 import { resolveEffectiveAccess } from '../../host/accessControlService.js';
-import { generateSlots, type ClaimedSlot } from './bookingTime.js';
+import { generateSlots, intervalsOverlap, reservedInterval, type ClaimedSlot } from './bookingTime.js';
 import { buildIcs } from './ics.js';
 import { cleanString, optionalCleanString } from '../../host/boundedStrings.js';
 
@@ -98,14 +106,46 @@ export function manageView(booking: Booking, link: BookingLink): Record<string, 
 
 export interface SlotQuery { fromMs: number; toMs: number; durationMin: number }
 
-export async function availableSlots(link: BookingLink, q: SlotQuery, nowMs: number): Promise<number[]> {
+/** Every confirmed booking on the host's calendar: all their links, each booking with
+ *  its own link's buffers. `exceptId` leaves one out (a booking being moved must not
+ *  block its own new time). */
+async function busyOnCalendar(link: BookingLink, exceptId?: string): Promise<Array<{ bookingId: string; slot: Required<ClaimedSlot> }>> {
+  const out: Array<{ bookingId: string; slot: Required<ClaimedSlot> }> = [];
+  for (const l of await linksOnSameCalendar(link)) {
+    for (const b of await listBookingsForLink(l)) {
+      if (b.status !== 'confirmed' || b.bookingId === exceptId) continue;
+      out.push({ bookingId: b.bookingId, slot: { startUtcMs: b.slotStartUtcMs, durationMin: b.durationMin, bufferBeforeMin: l.bufferBeforeMin, bufferAfterMin: l.bufferAfterMin } });
+    }
+  }
+  return out;
+}
+
+/** The lock outlives a slow claim by heartbeat; a killed holder frees it after this. */
+const CALENDAR_LOCK_TTL_MS = 30_000;
+/** How long a visitor waits behind other claims on the same calendar. */
+const CALENDAR_LOCK_WAIT_MS = 10_000;
+
+const calendarBusy = (message = 'This booking is being changed. Please try again in a moment.'): OpenwopError =>
+  new OpenwopError('conflict', message, 409, { reason: 'calendar_busy' });
+
+/** Run `fn` while no other claim, move or cancellation touches this host's calendar,
+ *  on any instance. The key is a digest: no user id sits in a lock row. */
+async function onCalendar<T>(link: BookingLink, fn: () => Promise<T>): Promise<T> {
+  const key = `crm-booking-calendar:${createHash('sha256').update(bookingCalendarKey(link)).digest('hex')}`;
+  const giveUpAt = Date.now() + CALENDAR_LOCK_WAIT_MS;
+  for (let wait = 25; ; wait = Math.min(wait * 2, 400)) {
+    const out = await withTenantOpLock(hostExtStorage(), key, CALENDAR_LOCK_TTL_MS, fn);
+    if (out.held) return out.value;
+    if (Date.now() >= giveUpAt) throw calendarBusy('This calendar is busy right now. Please try again in a moment.');
+    await new Promise((resolve) => setTimeout(resolve, wait / 2 + Math.random() * wait));
+  }
+}
+
+export async function availableSlots(link: BookingLink, q: SlotQuery, nowMs: number, exceptId?: string): Promise<number[]> {
   if (!link.durations.includes(q.durationMin)) {
     throw new OpenwopError('validation_error', 'Requested duration is not offered for this link.', 400, { field: 'durationMin' });
   }
-  const claimedRows = await listBookingsForLink(link);
-  const claimed: ClaimedSlot[] = claimedRows
-    .filter((b) => b.status === 'confirmed')
-    .map((b) => ({ startUtcMs: b.slotStartUtcMs, durationMin: b.durationMin }));
+  const claimed = (await busyOnCalendar(link, exceptId)).map((b) => b.slot);
   return generateSlots(
     {
       timeZone: link.timezone,
@@ -124,9 +164,9 @@ export async function availableSlots(link: BookingLink, q: SlotQuery, nowMs: num
 }
 
 /** True iff `slotStartUtcMs` is a currently-offerable slot for `durationMin`. */
-async function isOfferedSlot(link: BookingLink, slotStartUtcMs: number, durationMin: number, nowMs: number): Promise<boolean> {
+async function isOfferedSlot(link: BookingLink, slotStartUtcMs: number, durationMin: number, nowMs: number, exceptId?: string): Promise<boolean> {
   // A ±1-day window around the requested instant is enough to regenerate it.
-  const slots = await availableSlots(link, { fromMs: slotStartUtcMs - MS_MIN, toMs: slotStartUtcMs + MS_MIN, durationMin }, nowMs);
+  const slots = await availableSlots(link, { fromMs: slotStartUtcMs - MS_MIN, toMs: slotStartUtcMs + MS_MIN, durationMin }, nowMs, exceptId);
   return slots.includes(slotStartUtcMs);
 }
 
@@ -193,12 +233,158 @@ function icsFor(link: BookingLink, booking: Booking, method: 'REQUEST' | 'CANCEL
   });
 }
 
+/** Flip a confirmed booking to cancelled. Null when it is gone, already cancelled, or its
+ *  slot was freed and now holds someone else's booking.
+ *  Called while holding the calendar; the retry covers a writer that does not take it
+ *  (an erasure, or a claim still linking its contact). */
+async function markCancelled(asRead: Booking, nowMs: number, why: { reason?: string; movedTo?: string } = {}): Promise<Booking | null> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const current = await getBookingById(asRead.bookingId);
+    if (!current || current.status === 'cancelled' || !isSameClaim(current, asRead)) return null;
+    const next: Booking = {
+      ...current, status: 'cancelled', cancelledAt: new Date(nowMs).toISOString(),
+      // ADR 0837 D4 — the reason is kept on the booking (erasure-scrubbed), not in the timeline.
+      ...(why.reason ? { cancelReason: why.reason } : {}),
+      ...(why.movedTo ? { movedTo: why.movedTo } : {}),
+    };
+    if (await swapBooking(current, next)) return next;
+  }
+  throw calendarBusy();
+}
+
+const slotTaken = (): OpenwopError =>
+  new OpenwopError('conflict', 'That time is no longer available. Please pick another slot.', 409, { reason: 'slot_taken' });
+
+const alreadyReleased = (): OpenwopError =>
+  new OpenwopError('validation_error', 'A cancelled booking cannot be rescheduled.', 409, { reason: 'cancelled_booking' });
+
+interface CalendarClaim { booking: Booking; replayed: boolean; released: Booking | null }
+
+/** Withdraw a claim, unless a retry of the same request has taken it over. */
+async function withdraw(row: Booking): Promise<void> {
+  if (!(await withdrawClaim(row))) log.warn('booking claim not withdrawn: it changed since it was written', { bookingId: row.bookingId });
+}
+
 /**
- * Claim a slot on a published link. The durable CAS claim happens first; contact
+ * The second half of a move: release `old`, now that `mine` is written. When this call did
+ * not see its own release succeed, the old row says what happened. It names the booking the
+ * visitor was moved to: if that is `mine`, the move is done (a retry of this request
+ * finished it, or the store's reply was lost) and `mine` stands. If the old booking is still
+ * confirmed, or went elsewhere, `mine` goes: one booking never becomes two. If the old row
+ * cannot tell (unreadable, or its slot already holds someone else's booking), `mine` is
+ * kept: the host can see and fix a double booking, but not a lost one. Without `owned`,
+ * another attempt of this request accepted `mine` and will finish or withdraw it.
+ */
+async function finishMove(old: Booking, mine: Booking, replayed: boolean, nowMs: number, owned = true): Promise<CalendarClaim> {
+  let released: Booking | null = null;
+  let failure: unknown;
+  try { released = await markCancelled(old, nowMs, { movedTo: mine.bookingId }); } catch (err) { failure = err; }
+  if (released) return { booking: mine, replayed, released };
+
+  const keep = (why: string): CalendarClaim => {
+    log.error('booking_move_unconfirmed', { bookingId: old.bookingId, keptBookingId: mine.bookingId, why, ...(failure ? { error: failure instanceof Error ? failure.message : String(failure) } : {}) });
+    return { booking: mine, replayed, released: null };
+  };
+  let oldNow: Booking | null;
+  let mineNow: Booking | null;
+  try {
+    oldNow = await getBookingById(old.bookingId);
+    mineNow = await getBookingById(mine.bookingId);
+  } catch (err) {
+    failure ??= err;
+    return keep('the old booking could not be read');
+  }
+  // Since cancelled or moved on from here by the visitor: nothing to confirm or withdraw.
+  if (!mineNow || mineNow.status !== 'confirmed' || !isSameClaim(mineNow, mine)) throw failure ?? alreadyReleased();
+  if (oldNow && !isSameClaim(oldNow, old)) return keep('the old time is already booked by someone else');
+  if (oldNow?.status === 'cancelled' && oldNow.movedTo === mine.bookingId) {
+    // After a failure the release was this call's own, so the notices are still to send.
+    return { booking: mineNow, replayed, released: failure ? oldNow : null };
+  }
+  if (owned) await withdraw(mine);
+  throw failure ?? alreadyReleased();
+}
+
+/**
+ * The atomic half of a claim: check the host's calendar and write the booking, with no
+ * other claim on that calendar in between. `replaces` is the booking being moved: it
+ * never blocks its own new time, it stays confirmed unless the new time is secured,
+ * and it is cancelled in the same step.
+ */
+async function claimOnCalendar(asRead: BookingLink, row: Booking, nowMs: number, replaces?: Booking): Promise<CalendarClaim> {
+  return onCalendar(asRead, async () => {
+    // The link may have been deleted, disabled or edited while this claim waited. A new
+    // booking needs it published; moving an existing one only needs it to exist.
+    const link = await getBookingLink(asRead.tenantId, asRead.orgId, asRead.bookingLinkId);
+    if (!link || (!replaces && link.status !== 'published')) {
+      throw new OpenwopError('not_found', 'Booking link not found.', 404, {});
+    }
+    if (replaces) {
+      const old = await getBookingById(replaces.bookingId);
+      if (old?.status !== 'confirmed' || !isSameClaim(old, replaces)) throw alreadyReleased();
+    }
+    // The lock is a lease, not a fence: a process frozen past its TTL can wake up and
+    // write after another claim took the calendar. Every claim is therefore checked again
+    // AFTER it was written, so of two overlapping writes at least one sees the other and
+    // withdraws. Both may. Only a checked claim is accepted or reported as confirmed.
+    const overlaps = async (): Promise<boolean> => {
+      const mine = reservedInterval({ startUtcMs: row.slotStartUtcMs, durationMin: row.durationMin, bufferBeforeMin: link.bufferBeforeMin, bufferAfterMin: link.bufferAfterMin });
+      return (await busyOnCalendar(link, replaces?.bookingId)).some((b) => b.bookingId !== row.bookingId && intervalsOverlap(mine, reservedInterval(b.slot)));
+    };
+    const replay = async (existing: Booking): Promise<CalendarClaim> => {
+      const unchecked = existing.unchecked === true && existing.status === 'confirmed';
+      if (unchecked && await overlaps()) {
+        await withdraw(existing);
+        throw slotTaken();
+      }
+      if (!replaces && !unchecked) return { booking: existing, replayed: true, released: null };
+      // A move whose new booking was since cancelled secured nothing: keep the old one.
+      if (replaces && existing.status !== 'confirmed') throw slotTaken();
+      // Take the new booking over BEFORE releasing the old one, so the earlier attempt,
+      // if it is still running, cannot withdraw what this visitor is about to be told.
+      const adopted = await adoptClaim(existing);
+      if (!adopted) throw calendarBusy();
+      return replaces ? finishMove(replaces, adopted, true, nowMs) : { booking: adopted, replayed: true, released: null };
+    };
+
+    // A retry carrying the same key returns the existing booking WITHOUT re-checking
+    // availability (the slot is already ours).
+    const prior = row.idempotencyKey !== undefined ? await getBookingById(row.bookingId) : null;
+    if (prior && prior.idempotencyKey === row.idempotencyKey) return replay(prior);
+
+    // Per-link daily abuse cap (confirmed bookings created today, UTC).
+    if (countBookingsCreatedOn(await listBookingsForLink(link), row.createdAt.slice(0, 10)) >= dailyCap()) {
+      throw new OpenwopError('rate_limited', 'This booking link has reached its daily limit. Please try again tomorrow.', 429, {});
+    }
+    // The slot must be a currently-offered slot (real local time, within the
+    // window, clear of every booking on the calendar).
+    if (!(await isOfferedSlot(link, row.slotStartUtcMs, row.durationMin, nowMs, replaces?.bookingId))) throw slotTaken();
+
+    const result = await claimBookingRow({ ...row, unchecked: true });
+    if (result.outcome === 'slot_taken') throw slotTaken();
+    if (result.outcome === 'replayed') return replay(result.booking);
+    if (await overlaps()) {
+      await withdraw(result.booking);
+      throw slotTaken();
+    }
+    const accepted = await adoptClaim(result.booking);
+    // Changed since it was written: a retry of this request accepted it, or withdrew it.
+    const booking = accepted ?? await getBookingById(row.bookingId);
+    if (!booking || booking.status !== 'confirmed' || booking.unchecked || !isSameClaim(booking, row)) throw slotTaken();
+    return replaces ? finishMove(replaces, booking, false, nowMs, accepted !== null) : { booking, replayed: false, released: null };
+  });
+}
+
+/**
+ * Claim a slot on a published link. The durable claim happens first; contact
  * capture, the meeting activity, the owner notification, and the confirmation
  * email are best-effort after it.
  */
 export async function claimSlot(link: BookingLink, input: ClaimInput): Promise<ClaimOutput> {
+  return (await claim(link, input)).out;
+}
+
+async function claim(link: BookingLink, input: ClaimInput, replaces?: Booking): Promise<{ out: ClaimOutput; released: Booking | null }> {
   const inviteeName = cleanString(input.inviteeName, 160, '');
   const inviteeEmail = cleanString(input.inviteeEmail, 254, '');
   if (!inviteeName || !inviteeEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(inviteeEmail)) {
@@ -215,35 +401,6 @@ export async function claimSlot(link: BookingLink, input: ClaimInput): Promise<C
   const bookingId = bookingIdFor(link.bookingLinkId, input.slotStartUtcMs);
   const cleanKey = input.idempotencyKey ? (cleanString(input.idempotencyKey, 128, '') || undefined) : undefined;
 
-  // Idempotent replay short-circuit: a retry carrying the same key returns the
-  // existing booking WITHOUT re-checking availability (the slot is already ours).
-  if (cleanKey) {
-    const prior = await getBookingById(bookingId);
-    if (prior && prior.idempotencyKey === cleanKey) {
-      const token = await mintManageToken(prior.tenantId, prior.orgId, prior.bookingId);
-      return {
-        booking: prior,
-        icsContent: icsFor(link, prior, 'REQUEST', 0, input.nowMs),
-        ...(token ? { manageUrl: `${input.baseUrl}/book/manage/${token}` } : {}),
-        replayed: true,
-        // A replay re-emails nobody, so it must not claim it did.
-        confirmationEmailed: false,
-      };
-    }
-  }
-
-  // Per-link daily abuse cap (confirmed bookings created today, UTC).
-  const linkRows = await listBookingsForLink(link);
-  const todayPrefix = nowIso.slice(0, 10);
-  if (countBookingsCreatedOn(linkRows, todayPrefix) >= dailyCap()) {
-    throw new OpenwopError('rate_limited', 'This booking link has reached its daily limit. Please try again tomorrow.', 429, {});
-  }
-
-  // The slot must be a currently-offered slot (real local time, within the
-  // window, not buffered-out) — validated against live availability.
-  if (!(await isOfferedSlot(link, input.slotStartUtcMs, input.durationMin, input.nowMs))) {
-    throw new OpenwopError('conflict', 'That time is no longer available. Please pick another slot.', 409, { reason: 'slot_taken' });
-  }
   const row: Booking = {
     bookingId,
     tenantId: link.tenantId,
@@ -261,21 +418,21 @@ export async function claimSlot(link: BookingLink, input: ClaimInput): Promise<C
     updatedAt: nowIso,
   };
 
-  const result = await claimBookingRow(row);
-  if (result.outcome === 'slot_taken') {
-    throw new OpenwopError('conflict', 'That time was just taken. Please pick another slot.', 409, { reason: 'slot_taken' });
-  }
-  if (result.outcome === 'replayed') {
+  const result = await claimOnCalendar(link, row, input.nowMs, replaces);
+  if (result.replayed) {
     // Idempotent retry — return the existing booking + a fresh manage token/ICS.
     const existing = result.booking;
-    const token = await mintManageTokenIfMissing(existing);
+    const token = await mintManageToken(existing.tenantId, existing.orgId, existing.bookingId);
     return {
-      booking: existing,
-      icsContent: icsFor(link, existing, 'REQUEST', 0, input.nowMs),
-      ...(token ? { manageUrl: `${input.baseUrl}/book/manage/${token}` } : {}),
-      replayed: true,
+      released: result.released,
+      out: {
+        booking: existing,
+        icsContent: icsFor(link, existing, 'REQUEST', 0, input.nowMs),
+        ...(token ? { manageUrl: `${input.baseUrl}/book/manage/${token}` } : {}),
+        replayed: true,
         // A replay re-emails nobody, so it must not claim it did.
         confirmationEmailed: false,
+      },
     };
   }
 
@@ -309,7 +466,8 @@ export async function claimSlot(link: BookingLink, input: ClaimInput): Promise<C
       validators: makeLinkValidators(link.tenantId, link.orgId),
     });
     finalized.activityId = activity.activityId;
-    await putBooking(finalized);
+    // Lost only when the booking changed meanwhile (cancelled, erased): that write stands.
+    if (!(await swapBooking(result.booking, finalized))) log.warn('booking changed before its contact was linked', { bookingId });
   } catch (err) {
     if (err !== SKIP_CONTACT) log.warn('booking contact/activity capture failed', { bookingId, error: err instanceof Error ? err.message : String(err) });
   }
@@ -342,12 +500,7 @@ export async function claimSlot(link: BookingLink, input: ClaimInput): Promise<C
   // only trace was a server log. The caller can now say "confirmed — we could
   // not email you the invite" and hand over the ICS it already has.
   const confirmationEmailed = emailTransportConfigured();
-  return { booking: finalized, icsContent, ...(manageUrl ? { manageUrl } : {}), replayed: false, confirmationEmailed };
-}
-
-/** A replay didn't mint — reuse any live token, else mint one. */
-async function mintManageTokenIfMissing(booking: Booking): Promise<string | null> {
-  return mintManageToken(booking.tenantId, booking.orgId, booking.bookingId);
+  return { released: result.released, out: { booking: finalized, icsContent, ...(manageUrl ? { manageUrl } : {}), replayed: false, confirmationEmailed } };
 }
 
 /** Best-effort confirmation email (the console provider no-ops; a brokered
@@ -393,17 +546,21 @@ export async function assertBookingOwnerEligible(tenantId: string, orgId: string
 export async function deleteBookingLinkCascade(tenantId: string, orgId: string, bookingLinkId: string): Promise<boolean> {
   // ADR 0837 D1 — resolve under the caller's tenant + org FIRST; a miss touches
   // nothing. Then delete the link (and its slug), which closes the public claim
-  // door, and only then sweep the bookings of THIS link (A8: a claim landing
-  // mid-cascade can no longer orphan a booking).
+  // door, and only then sweep the bookings of THIS link. Both run on the host's
+  // calendar: a claim re-reads its link there, so none can land between the two
+  // and leave an orphan booking (A8).
   const link = await getBookingLink(tenantId, orgId, bookingLinkId);
   if (!link) return false;
-  if (!(await svcDeleteBookingLink(tenantId, orgId, link.bookingLinkId))) return false;
-  // CRM2CD-6 — the link is already gone, so a retry would 404: the sweep is
-  // per-row best-effort (logged), never an exception that strands the rest.
-  let removed: Booking[] = [];
-  try { removed = await deleteBookingsOfLink(link); } catch (err) {
-    log.error('booking_link_cascade_sweep_failed', { bookingLinkId: link.bookingLinkId, error: err instanceof Error ? err.message : String(err) });
-  }
+  const removed = await onCalendar(link, async (): Promise<Booking[] | null> => {
+    if (!(await svcDeleteBookingLink(tenantId, orgId, link.bookingLinkId))) return null;
+    // CRM2CD-6 — the link is already gone, so a retry would 404: the sweep is
+    // per-row best-effort (logged), never an exception that strands the rest.
+    try { return await deleteBookingsOfLink(link); } catch (err) {
+      log.error('booking_link_cascade_sweep_failed', { bookingLinkId: link.bookingLinkId, error: err instanceof Error ? err.message : String(err) });
+      return [];
+    }
+  });
+  if (!removed) return false;
   for (const b of removed) {
     try { await revokeManageTokens(tenantId, b.bookingId); } catch (err) {
       log.error('booking_link_cascade_revoke_failed', { bookingId: b.bookingId, error: err instanceof Error ? err.message : String(err) });
@@ -451,17 +608,25 @@ export async function resolveManagedBooking(bookingId: string): Promise<{ bookin
   return { booking, link };
 }
 
-export async function cancelBooking(bookingId: string, nowMs: number, opts?: { rescheduledToMs?: number; reason?: string }): Promise<Booking | null> {
+export async function cancelBooking(bookingId: string, nowMs: number, opts?: { reason?: string }): Promise<Booking | null> {
   const resolved = await resolveManagedBooking(bookingId);
   if (!resolved) return null;
   const { booking, link } = resolved;
   if (booking.status === 'cancelled') return booking;
-  const cancelled: Booking = {
-    ...booking, status: 'cancelled', cancelledAt: new Date(nowMs).toISOString(),
-    // ADR 0837 D4 — the reason is kept on the booking (erasure-scrubbed), not in the timeline.
-    ...(opts?.reason && opts.rescheduledToMs === undefined ? { cancelReason: opts.reason } : {}),
-  };
-  await putBooking(cancelled);
+  const cancelled = await onCalendar(link, () => markCancelled(booking, nowMs, opts?.reason ? { reason: opts.reason } : {}));
+  if (!cancelled) {
+    // Cancelled or moved meanwhile; that call reported it. The slot may hold someone else's booking by now.
+    const now = await getBookingById(bookingId);
+    return now && !isSameClaim(now, booking) ? { ...booking, status: 'cancelled' } : now;
+  }
+  await afterCancel(link, cancelled, nowMs, opts);
+  return cancelled;
+}
+
+/** What follows a cancellation that is already stored: the manage link dies, the
+ *  timeline says what happened, and the invitee's calendar drops the event. */
+async function afterCancel(link: BookingLink, booking: Booking, nowMs: number, opts?: { rescheduledToMs?: number; reason?: string }): Promise<void> {
+  const bookingId = booking.bookingId;
   await revokeManageTokens(booking.tenantId, bookingId);
   // The meeting activity is append-only (a historical record that the meeting
   // WAS booked), so record the cancellation as its own timeline note rather than
@@ -491,8 +656,7 @@ export async function cancelBooking(bookingId: string, nowMs: number, opts?: { r
     }
   }
   // Re-send a CANCEL ICS so the invitee's calendar drops the event; best-effort.
-  void sendConfirmationCancel(link, cancelled, nowMs, opts?.rescheduledToMs);
-  return cancelled;
+  void sendConfirmationCancel(link, booking, nowMs, opts?.rescheduledToMs);
 }
 
 async function sendConfirmationCancel(link: BookingLink, booking: Booking, nowMs: number, rescheduledToMs?: number): Promise<void> {
@@ -515,10 +679,11 @@ async function sendConfirmationCancel(link: BookingLink, booking: Booking, nowMs
 }
 
 /**
- * Reschedule = cancel-then-claim under the manage token. Frees the old slot and
- * claims the new one atomically-enough: the new claim goes through the same CAS
- * gate, so a double-book is still impossible; if the new slot is taken the old
- * booking is left intact (we only cancel AFTER the new claim succeeds).
+ * Reschedule under the manage token: claim the new time, then release the old one, as
+ * one step on the host's calendar. The old booking does not block its own new time, and
+ * it is kept when the new time is taken. The claim carries a key derived from the old
+ * booking, so a retry after a crash between the two writes finds the new booking and
+ * finishes the release instead of failing on it.
  */
 export async function rescheduleBooking(bookingId: string, newSlotStartUtcMs: number, baseUrl: string, nowMs: number): Promise<ClaimOutput | null> {
   const resolved = await resolveManagedBooking(bookingId);
@@ -530,18 +695,19 @@ export async function rescheduleBooking(bookingId: string, newSlotStartUtcMs: nu
   if (newSlotStartUtcMs === booking.slotStartUtcMs) {
     throw new OpenwopError('validation_error', 'Pick a different time to reschedule.', 400, { reason: 'same_slot' });
   }
-  // Claim the NEW slot first (CAS gate). Reuse the invitee identity.
-  const out = await claimSlot(link, {
+  const moveKey = createHash('sha256').update(`${booking.bookingId}|${booking.createdAt}|${booking.inviteeEmail}`).digest('hex');
+  const { out, released } = await claim(link, {
     slotStartUtcMs: newSlotStartUtcMs,
     durationMin: booking.durationMin,
     inviteeName: booking.inviteeName,
     inviteeEmail: booking.inviteeEmail,
     ...(booking.inviteeNote ? { inviteeNote: booking.inviteeNote } : {}),
+    idempotencyKey: `reschedule:${moveKey}`,
     baseUrl,
     nowMs,
-  });
-  // New slot secured — now free the old one (with reschedule context so the
-  // email + timeline note say what actually happened — R2 CRMPUB2-8).
-  await cancelBooking(booking.bookingId, nowMs, { rescheduledToMs: newSlotStartUtcMs });
+  }, booking);
+  // With reschedule context, so the email + timeline note say what actually
+  // happened — R2 CRMPUB2-8.
+  if (released) await afterCancel(link, released, nowMs, { rescheduledToMs: newSlotStartUtcMs });
   return out;
 }

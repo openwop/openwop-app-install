@@ -32,6 +32,10 @@ import type { Experiment } from '../src/host/experiments/types.js';
 import { buildExperimentsSurface } from '../src/features/experiments/surface.js';
 import { bareRunId } from './support/bareRunId.js';
 
+// Campaign Studio EXP-01 — a plan locks only once the experiment says what it expects
+// and why, so every fixture that locks one carries this.
+const WHY = { hypothesis: 'A shorter hero lifts signups', rationale: { evidence: 'Most visitors leave before the form.', change: 'A shorter hero section.', audience: 'New visitors.' } } as const;
+
 let server: http.Server;
 let storage: Storage;
 let BASE = '';
@@ -186,7 +190,7 @@ describe('ADR 0949 P3 — guardrail metrics', () => {
     const tenantId = `t-p3g-${Date.now()}`;
     const plan = { primaryMetric: { kind: 'conversion', name: 'click' }, baselineRate: 0.1, mde: 0.02, alpha: 0.05, power: 0.8, fdrQ: 0.05, minDays: 7, maxDays: 30 };
     const arms = [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: 'v2', weight: 50 }];
-    const draft = await createDraft(tenantId, tenantId, 'u', { name: 'Subject line', surface: { kind: 'test.contact', ref: 'c1' }, arms });
+    const draft = await createDraft(tenantId, tenantId, 'u', { name: 'Subject line', ...WHY, surface: { kind: 'test.contact', ref: 'c1' }, arms });
     await expect(lockPlan(tenantId, tenantId, draft.experimentId, { ...plan, guardrails: [{ metric: { kind: 'rate', name: 'complaint' }, direction: 'up_is_bad', niMargin: 0.002 }] }))
       .rejects.toMatchObject({ details: { reason: 'unsupported_metric', metrics: ['complaint'] } });
     await lockPlan(tenantId, tenantId, draft.experimentId, { ...plan, guardrails: [{ metric: { kind: 'rate', name: 'unsubscribe' }, direction: 'up_is_bad', niMargin: 0.002 }] });

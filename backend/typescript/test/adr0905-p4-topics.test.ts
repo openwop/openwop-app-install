@@ -24,7 +24,7 @@ import { mintToken, __setTokenCreatedAtForTests } from '../src/features/email/en
 import { isAllowed, recordConsent, deleteSubject, __resetConsentStore } from '../src/features/consent/consentService.js';
 import { isTopicOptedOut, setTopicOptOut, __resetTopicOptOuts } from '../src/features/consent/topicOptOuts.js';
 import {
-  __resetEmailStore, createTemplate, createCampaign, createTopic, deleteTopic, deleteCampaign, sendCampaign, setSenderAddress, listTopics, MAX_TOPICS_PER_ORG,
+  __resetEmailStore, createTemplate, createCampaign, createTopic, deleteTopic, deleteCampaign, sendCampaign, setEmailSender, listTopics, MAX_TOPICS_PER_ORG,
   type EmailMessage,
 } from '../src/features/email/emailService.js';
 import { createContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
@@ -92,7 +92,7 @@ describe('the full opt-out never blocks transactional mail (EMWF-18)', () => {
 
 describe('topics + sends', () => {
   it('a topic campaign skips recipients opted out of the topic; the cap and the in-use delete guard hold', async () => {
-    await setSenderAddress(T, ORG, 'news@acme.test', 'u1');
+    await setEmailSender(T, ORG, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
     const a = await createContact({ tenantId: T, name: 'A', email: 'a@x.com', stage: 'lead' });
     await createContact({ tenantId: T, name: 'B', email: 'b@x.com', stage: 'lead' });
     await recordConsent({ tenantId: T, subjectKey: a.contactId, categories: { marketing: true }, source: 'test' });
@@ -257,7 +257,7 @@ describe('the preference centre', () => {
     await mergeContacts(T, survivor.contactId, f.contactId, 'operator');
     expect((await post(f.token, 'email=on')).status).toBe(200);
     expect(await isTopicOptedOut(T, ORG, survivor.contactId, f.tp)).toBe(true);
-    await setSenderAddress(T, ORG, 'news@acme.test', 'operator');
+    await setEmailSender(T, ORG, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'operator');
     await setToggle('consent', 'off');
     const tpl = await createTemplate({ tenantId: T, orgId: ORG, name: 'Topic', subject: 'S', body: 'B', createdBy: 'operator' });
     const campaign = await createCampaign({ tenantId: T, orgId: ORG, templateId: tpl.templateId, topicId: f.tp, createdBy: 'operator' });

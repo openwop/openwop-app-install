@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/byok/secretEnvelopeMigration.ts
++++ b/backend/typescript/src/byok/secretEnvelopeMigration.ts
+@@ -97,7 +97,7 @@ export const SECRET_ENVELOPE_JOB_ID = 'secret-envelope';
+  * `test/adr1215-release-manifest.test.ts` pins it to `finishOnFor(...)` for the
+  * next release: cutting a required stop reddens that test until this names it.
+  */
+-export const SECRET_ENVELOPE_FINISH_ON: string | null = null;
++export const SECRET_ENVELOPE_FINISH_ON: string | null = '0.14.0';
+ 
+ /**
+  * `hold` keeps the job from registering, and keeps the ADR 1183 rotation job

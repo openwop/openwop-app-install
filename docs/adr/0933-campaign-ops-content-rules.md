@@ -1,6 +1,10 @@
 # ADR 0933 — Campaign ops: content rules on every change set
 
-Status: Proposed
+Status: Accepted (decided 2026-12-19) — the whole ADR, every phase; built on the ADR 0946 framework
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** accept the WHOLE ADR, every phase: P0–P3 and the "Later" row (CTA presets, and `ads.policy.check` producing from this library). Build it on the ADR 0946 framework. The rules feed ADR 0942's `contentRulesBlock`.
+>
+> Prior Status line, kept for the record: Proposed
 
 Program: agency campaign operations (ADRs 0921–0928, 0933, 0934). Amends
 ADR 0923 (change set) and ADR 0924 (approval). Port items **A1**, **A2** and

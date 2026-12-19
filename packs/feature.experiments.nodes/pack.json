@@ -1,6 +1,6 @@
 {
   "name": "feature.experiments.nodes",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "kind": "node",
   "description": "Experiments feature node pack (ADR 0949 P2b) — nodes over ctx.features.experiments. Reads: `list`, `get`, `results`, `split` (a contact's arm, ADR 0949 P3); `optimize-epoch` reallocates an Optimize experiment (ADR 0949 P4); `check-gates` reports the ADR 0950 promotion gates (the Decide verdict: confidence sequences, BH q-values, SRM, coverage and the minDays/sample gates) and `power-calc`. Writes: `create-draft`, `update-draft` and `lock-plan` author and pre-register a Decide experiment; `stop` ends a running one. There is deliberately NO launch node: launching changes what the public sees, and the policy that decides when an agent may do that is ADR 0942's. Until it lands, launch is a human act in the Experiments page. Every op checks the run's actor against the org (workspace:read / workspace:write).",
   "author": "OpenWOP App",
@@ -48,7 +48,7 @@
       "typeId": "feature.experiments.nodes.power-calc",
       "version": "1.0.0",
       "label": "Experiment Power Calc",
-      "description": "Units per arm needed to detect an absolute lift `mde` on a `baselineRate` at `alpha` and `power` (two-proportion, pooled null). Pure. Inputs: orgId, baselineRate, mde, alpha, power.",
+      "description": "Units per arm needed to detect an absolute lift `mde` on a `baselineRate` at `alpha` and `power`, under the always-valid rule a Decide test is called by (about twice a fixed-size test). Pure. Inputs: orgId, baselineRate, mde, alpha, power, optional fdrQ (default alpha) and arms (default 2, control included). With `dailyUnits?` (the surface's visitors a day, above 0) the output also carries `feasibility`: {needed, dailyUnits, days, verdict: feasible|slow|not_feasible, advice: run|simplify|research}.",
       "category": "integration",
       "role": "action",
       "capabilities": []
@@ -66,7 +66,7 @@
       "typeId": "feature.experiments.nodes.create-draft",
       "version": "1.0.0",
       "label": "Experiment Create Draft",
-      "description": "Authors a Decide experiment as a DRAFT on a surface (`{kind:'cms.page', ref:pageId}` or `{kind:'funnel.step', ref:'<funnelId>:<stepId>'}`), with 2–8 arms `{key, ref, weight}` (weights sum to 100; ref null = the live content) and optionally an unlocked plan. Closed-world: unknown fields are refused. SIDE-EFFECTING: each execution mints a new experiment id, so a replay must be served the recorded outcome. Inputs: orgId, name, hypothesis?, surface, arms, plan?.",
+      "description": "Authors a Decide experiment as a DRAFT on a surface (`{kind:'cms.page', ref:pageId}` or `{kind:'funnel.step', ref:'<funnelId>:<stepId>'}`), with 2–8 arms `{key, ref, weight}` (weights sum to 100; ref null = the live content) and optionally an unlocked plan. `rationale` is `{evidence, change, audience, expectedEffect?}` (text); lock-plan refuses until hypothesis, evidence, change and audience are written. Closed-world: unknown fields are refused. SIDE-EFFECTING: each execution mints a new experiment id, so a replay must be served the recorded outcome. Inputs: orgId, name, hypothesis?, rationale?, surface, arms, plan?.",
       "category": "integration",
       "role": "side-effect",
       "capabilities": ["side-effectful"]
@@ -75,7 +75,7 @@
       "typeId": "feature.experiments.nodes.update-draft",
       "version": "1.0.0",
       "label": "Experiment Update Draft",
-      "description": "Edits a draft whose plan is not locked: name, hypothesis, arms, plan. A locked plan refuses every edit (409 plan_locked). SIDE-EFFECTING (writes durable state; a replay is served the recorded outcome). Inputs: orgId, experimentId, name?, hypothesis?, arms?, plan?.",
+      "description": "Edits a draft whose plan is not locked: name, hypothesis, rationale (`{evidence, change, audience, expectedEffect?}`, sent whole), arms, plan. A locked plan refuses every edit (409 plan_locked). SIDE-EFFECTING (writes durable state; a replay is served the recorded outcome). Inputs: orgId, experimentId, name?, hypothesis?, rationale?, arms?, plan?.",
       "category": "integration",
       "role": "side-effect",
       "capabilities": ["side-effectful"]
@@ -84,7 +84,7 @@
       "typeId": "feature.experiments.nodes.lock-plan",
       "version": "1.0.0",
       "label": "Experiment Lock Plan",
-      "description": "Pre-registers the plan (from `plan`, else the draft's saved plan): validates it, derives minSamplePerArm, floors minDays at 7 and stores the planHash. After this every plan field, arm and weight is immutable. Plan: {primaryMetric:{kind:'conversion',name}, guardrails:[], baselineRate, mde, alpha, power, fdrQ, minDays, maxDays}; a guardrail is refused (unsupported_metric). SIDE-EFFECTING. Inputs: orgId, experimentId, plan?.",
+      "description": "Pre-registers the plan (from `plan`, else the draft's saved plan): validates it, derives minSamplePerArm, floors minDays at 7 and stores the planHash. After this every plan field, arm and weight is immutable. Plan: {primaryMetric:{kind:'conversion',name}, guardrails:[], baselineRate, mde, alpha, power, fdrQ, minDays, maxDays}; a guardrail is refused (unsupported_metric). Refused with 400 `hypothesis_incomplete` (details.missing lists the fields) until the draft has a hypothesis and a rationale with evidence, change and audience: set them with update-draft first. SIDE-EFFECTING. Inputs: orgId, experimentId, plan?.",
       "category": "integration",
       "role": "side-effect",
       "capabilities": ["side-effectful"]
@@ -103,6 +103,15 @@
       "version": "1.0.0",
       "label": "Experiment Stop",
       "description": "Stops a running experiment (the surface stops serving its arms). Idempotent on a stopped experiment. SIDE-EFFECTING. Inputs: orgId, experimentId.",
+      "category": "integration",
+      "role": "side-effect",
+      "capabilities": ["side-effectful"]
+    },
+    {
+      "typeId": "feature.experiments.nodes.split-watch",
+      "version": "1.0.0",
+      "label": "Experiment Split Watch",
+      "description": "Stops every running Decide experiment of one client whose traffic split no longer matches its plan (the results page's `srm_halt` verdict), and records what the check saw on the experiment. Leaves Optimize, legacy, plan-less and promoting experiments alone and says so. Safe to run again. SIDE-EFFECTING. Inputs: orgId. Outputs: checked, stopped[], skipped[].",
       "category": "integration",
       "role": "side-effect",
       "capabilities": ["side-effectful"]

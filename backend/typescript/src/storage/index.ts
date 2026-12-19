@@ -12,7 +12,14 @@
  */
 
 import { parse as parsePgConnectionString } from 'pg-connection-string';
-import { openSqliteStorage } from './sqlite/index.js';
+import { openSqliteStorage, __aliasSqliteHandle } from './sqlite/index.js';
+
+/** Wrap a SQLite adapter with the event era, keeping its test-only handle reachable (ADR 1235 A2). */
+function aliased(inner: Storage): Storage {
+  const wrapped = withEventEra(inner);
+  __aliasSqliteHandle(wrapped, inner);
+  return wrapped;
+}
 import { openPostgresStorage } from './postgres/index.js';
 import { withEventEra } from './eventEraAdapter.js';
 import type { Storage } from './storage.js';
@@ -116,12 +123,12 @@ function assertParseablePostgresDsn(dsn: string): void {
 export async function openStorage(dsn: string): Promise<Storage> {
   if (dsn.startsWith('sqlite://')) {
     const path = dsn.slice('sqlite://'.length);
-    return withEventEra(openSqliteStorage(path));
+    return aliased(openSqliteStorage(path));
   }
   if (dsn === ':memory:' || dsn.startsWith('memory://')) {
     // Re-use the sqlite backend with a memory file. Avoids carrying a
     // second in-memory implementation in the sample.
-    return withEventEra(openSqliteStorage(':memory:'));
+    return aliased(openSqliteStorage(':memory:'));
   }
   if (dsn.startsWith('postgres://') || dsn.startsWith('postgresql://')) {
     assertParseablePostgresDsn(dsn);

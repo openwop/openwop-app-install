@@ -42,7 +42,7 @@ import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
 import { createCollection, ingestDocument, ragQuery, setRetrievalConfig, tenantRetrieve, KB_MAINTENANCE_CALLER, type RetrievalMode } from '../src/features/kb/kbService.js';
 import { tokenize } from '../src/features/kb/lexicalIndex.js';
-import { loadCorpus, runKbEval, scoreQuery } from '../scripts/kb-eval/harness.js';
+import { floorFailures, loadCorpus, runKbEval, scoreQuery, splitBaseline } from '../scripts/kb-eval/harness.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -153,20 +153,34 @@ describe('ADR 0904 P0 — BM25 tokenizer folds diacritics', () => {
 });
 
 describe('ADR 0904 P0 — retrieval eval harness', () => {
-  it('scores a ranking: recall@5, reciprocal rank, graded nDCG', () => {
+  it('scores a ranking: recall@5, recall@10, reciprocal rank, graded nDCG', () => {
     const s = scoreQuery(['x', 'a', 'y', 'b'], [{ doc: 'a', grade: 2 }, { doc: 'b', grade: 1 }]);
     expect(s.recallAt5).toBe(1);
+    expect(s.recallAt10).toBe(1);
+    // ADR 1225 D3 — a relevant doc at rank 7 counts for recall@10, not recall@5.
+    const deep = scoreQuery(['x1', 'a', 'x2', 'x3', 'x4', 'x5', 'b', 'x6'], [{ doc: 'a', grade: 2 }, { doc: 'b', grade: 1 }]);
+    expect(deep.recallAt5).toBe(0.5);
+    expect(deep.recallAt10).toBe(1);
     expect(s.rr).toBe(0.5);
     const ideal = 3 / Math.log2(2) + 1 / Math.log2(3);
     const actual = 3 / Math.log2(3) + 1 / Math.log2(5);
     expect(s.ndcgAt10).toBeCloseTo(actual / ideal, 10);
-    expect(scoreQuery(['x'], [{ doc: 'a', grade: 2 }])).toEqual({ recallAt5: 0, rr: 0, ndcgAt10: 0 });
+    expect(scoreQuery(['x'], [{ doc: 'a', grade: 2 }])).toEqual({ recallAt5: 0, recallAt10: 0, rr: 0, ndcgAt10: 0 });
   });
 
-  it('reproduces baseline.json exactly on the deterministic local-hash embedder', async () => {
+  // ADR 1225 D3 / P2 — two assertions, deliberately separate. The equality pin says "this
+  // changed" (any retrieval change shows as a diff; sabotage: `DEFAULT_RRF_K` = 1 ⇒ red).
+  // The floor says "this is no longer good enough" (sabotage: default mode `dense` ⇒ red),
+  // and `floors` in baseline.json is not lowered without a note in ADR 1225.
+  it('reproduces baseline.json exactly on the deterministic local-hash embedder, and hybrid recall@10 holds the floor', async () => {
     const report = await runKbEval(loadCorpus(join(here, 'fixtures/kb-eval/corpus.json')), { tenantPrefix: 'kb-eval-smoke' });
     expect(report.embedder).toBe('local:local-hash-v1');
-    const baseline = JSON.parse(readFileSync(join(here, '../scripts/kb-eval/baseline.json'), 'utf8')) as unknown;
-    expect(report).toEqual(baseline);
-  }, 60_000);
+    const { pinned, floors } = splitBaseline(JSON.parse(readFileSync(join(here, '../scripts/kb-eval/baseline.json'), 'utf8')) as unknown);
+    expect(report.corpus.queries).toBe(200);
+    expect(floors.hybrid.recallAt10, 'ADR 1225 D3: the floor is never accepted below 0.85').toBeGreaterThanOrEqual(0.85);
+    // `soft`, so a red names BOTH halves that moved: a sabotage that only shifts ranks
+    // reds the pin alone; one that breaks quality reds the floor as well.
+    expect.soft(floorFailures(report, floors), 'ADR 1225 D3 floor').toEqual([]);
+    expect.soft(report, 'ADR 0904 P0 equality pin').toEqual(pinned);
+  }, 120_000);
 });

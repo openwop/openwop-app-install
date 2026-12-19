@@ -35,6 +35,7 @@ import { assertEffectAllowed } from './runEffectContext.js';
 import { scrubSecretShaped } from './redactSecrets.js';
 import { extractToolErrorCode } from './toolHooks.js';
 import { getEventLog } from '../executor/eventLog.js';
+import { OpenwopError } from '../types.js';
 
 const log = createLogger('connections.inject');
 
@@ -247,6 +248,14 @@ export function makeConnectionSafeFetch(deps: ConnectionEgressDeps): HostSafeFet
       if (resolved && 'refused' in resolved) {
         await emitToolReturned(deps.runId, callId, 'forbidden');
         throw new Error(`${resolved.refused}: the ${provider} connection is not bound to ${url.origin}`);
+      }
+      if (resolved && 'unavailable' in resolved) {
+        // ADR 1214 P2 — never send the request without its token (the provider would
+        // answer 401 and read as a broken connection). Nothing is sent; retry later.
+        const message = `${provider} could not be reached to refresh the connection's token. The connection is still valid; retry later.`;
+        await emitToolReturned(deps.runId, callId, 'error', { code: 'upstream_unavailable', message });
+        // v2 registry: 502, and `details.service` names the host-service family.
+        throw new OpenwopError('upstream_unavailable', message, 502, { service: 'httpClient', provider });
       }
       if (resolved && (resolved.connection.kind === 'oauth2' || resolved.connection.kind === 'bearer')) {
         headers.authorization = `Bearer ${resolved.secret}`;

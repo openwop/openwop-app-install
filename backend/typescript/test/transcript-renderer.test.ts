@@ -1,5 +1,5 @@
 /**
- * ADR 0119 Phase 1 — pure transcript renderer (`features/chat-export/transcriptRenderer.ts`).
+ * ADR 0119 Phase 1 — pure transcript renderer (`host/transcriptRenderer.ts`).
  *
  * What turns each case red (wave-24 probes): reversing message order or mislabelling a
  * role (title/header/sections); treating structured content as plain text (fenced JSON
@@ -7,7 +7,7 @@
  * or mutating content in the JSON export (openwop-v1 shape).
  */
 import { describe, it, expect } from 'vitest';
-import { transcriptToMarkdown, transcriptToJson, EXPORT_FORMAT_VERSION } from '../src/features/chat-export/transcriptRenderer.js';
+import { transcriptToMarkdown, transcriptToJson, EXPORT_FORMAT_VERSION } from '../src/host/transcriptRenderer.js';
 import type { ChatSessionRecord, ChatMessageRecord } from '../src/types.js';
 
 const session: ChatSessionRecord = { sessionId: 'c1', tenantId: 't', title: 'Planning', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', messageCount: 3 };

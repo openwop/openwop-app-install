@@ -33,6 +33,7 @@ import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
+import { subjectEraserRowGuard } from '../../host/subjectErasure.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { takeShared } from '../../host/sharedRateLimit.js';
@@ -382,10 +383,17 @@ export async function purgePortalForOrg(tenantId: string, orgId: string): Promis
  */
 export async function eraseApproverCreators(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
   let n = 0;
-  await adoptLegacyApprovers(tenantId);
+  // ADR 1237 P5 — a legacy approver that cannot migrate (a malformed email) is a
+  // failed step, not the end of this erasure: the links are still scrubbed, and the
+  // guard fails the eraser at the end so the erasure reports incomplete.
+  const guard = subjectEraserRowGuard('eraseApproverCreators');
+  await guard.row(() => adoptLegacyApprovers(tenantId), 'adoptLegacyApprovers');
   for (const r of await approvalLinks.listForTenantIndexed(tenantId)) {
-    if (r.tenantId === tenantId && forms.has(r.sentBy) && await approvalLinks.compareAndSwap(r, { ...r, sentBy: tombstone })) n++;
+    await guard.row(async () => {
+      if (r.tenantId === tenantId && forms.has(r.sentBy) && await approvalLinks.compareAndSwap(r, { ...r, sentBy: tombstone })) n++;
+    }, `${r.changeSetId}::${r.approverId}`);
   }
+  guard.done();
   return n;
 }
 

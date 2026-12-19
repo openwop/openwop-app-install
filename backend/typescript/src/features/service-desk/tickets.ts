@@ -13,8 +13,8 @@
  */
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
-import { mintSystemType, type EntityRecord } from '../entities/entitiesService.js';
-import { makeKernelAdapter } from '../entities/kernelAdapter.js';
+import { mintSystemType, type EntityRecord } from '../../host/contentKernel/entitiesService.js';
+import { makeKernelAdapter } from '../../host/contentKernel/kernelAdapter.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
@@ -434,7 +434,7 @@ export async function eraseSubjectTickets(tenantId: string, subjectKey: string):
     // reach the drafts on a re-run (grade-code SD2CD-14). The drafts eraser is
     // idempotent.
     if (requesterErasedOn(listed).any) {
-      const { eraseServiceDeskReplyDrafts } = await import('../assistant/erasure.js');
+      const { eraseServiceDeskReplyDrafts } = await import('../../host/actionQueue/erasure.js');
       await eraseServiceDeskReplyDrafts(tenantId, listed.ticketId);
     }
     for (let attempt = 0; attempt < 6; attempt += 1) {

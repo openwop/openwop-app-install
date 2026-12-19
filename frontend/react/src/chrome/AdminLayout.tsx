@@ -5,7 +5,7 @@ import '../features/featureExtensions.js';
 import { useTranslation } from 'react-i18next';
 import { Link, Outlet, matchPath, useLocation } from 'react-router-dom';
 import { setNavSource } from './navSource.js';
-import { chromeFor, navItemIsActive, GROUP_LABEL_KEYS, FEATURES } from './features.js';
+import { chromeFor, navItemIsActive, FEATURES } from './features.js';
 import { ChevronDownIcon, ChevronRightIcon } from '../ui/icons/index.js';
 import { IconButton } from '../ui/IconButton.js';
 import { useFeatureBadge, useFeatureLocked } from '../featureToggles/FeatureAccessContext.js';
@@ -23,7 +23,9 @@ import { recordRecentAdminDestination } from './adminRecents.js';
 import { useMediaQuery } from '../ui/useMediaQuery.js';
 import { AdminRouteProvider, type AdminParentRoute } from './AdminRouteContext.js';
 import { NavRailItemContent, NavRailSection } from './NavRailPrimitives.js';
-import { navHint, navLabel } from './navText.js';
+import { navGroupTitle, navHint, navLabel } from './navText.js';
+import { adopterNav } from './navConfig/resolveNav.js';
+import { ADOPTER_MENU_LAYER } from './navConfig/adopterMenu.js';
 
 const COLLAPSE_KEY = 'openwop.admin.railCollapsed';
 
@@ -115,7 +117,9 @@ export function AdminLayout(): JSX.Element {
     if (!current?.parentPath) return null;
     const parent = FEATURES.find((feature) => feature.path === current.parentPath);
     if (!parent?.nav || parent.tier !== 'admin') return null;
-    return { path: parent.path, ...(parent.nav.label !== undefined ? { label: parent.nav.label } : {}), ...(parent.nav.labelKey ? { labelKey: parent.nav.labelKey } : {}) };
+    // ADR 1106 D2 — the breadcrumb names the parent as the rail does (an adopter rename included).
+    const words = adopterNav(parent.nav, ADOPTER_MENU_LAYER.items[parent.path]);
+    return { path: parent.path, ...(words.label !== undefined ? { label: words.label } : {}), ...(words.labelKey ? { labelKey: words.labelKey } : {}) };
   })();
   // ADR 0203 — admin-tier PAGE enforcement (ADM-8). Presentation-only (every
   // backend route 403s on its own); the ONE layout wrapping all admin routes,
@@ -198,7 +202,7 @@ export function AdminLayout(): JSX.Element {
         <nav id="admin-rail-nav" aria-label={t('adminSections')}>
           {navGroups.map((group) => {
             const isRoot = group.id === 'Admin';
-            const title = group.custom ? group.label : tn(GROUP_LABEL_KEYS[group.id] ?? '', { defaultValue: group.label });
+            const title = navGroupTitle(group, tn);
             // The root 'Admin' group (Overview) is header-less + never collapses
             // (the rail title already names the tier). Section toggles also hide
             // when the rail collapses to the icon strip.

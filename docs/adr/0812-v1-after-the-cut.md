@@ -1067,3 +1067,12 @@ fresh-row control; reverting the route line reds the legacy leg only.)*
 Witness: `v2-identity.test.ts` now pins that a legacy `/v1/runs/` URL passes
 through byte-identical. The existing leg (a fresh `runWireUrls` URL is never
 re-projected) and `adr0669-run-links-survive-cut` are unchanged.
+
+> **CORRECTED 2026-12-19 (test-pruning pass):** this ADR lists
+> `idempotent-replay-v2-bound-id` among the ported test files. That file was
+> deleted as a duplicate. Its one case (a second create with the same
+> idempotency key answers `OpenWOP-Idempotent-Replay: true` with the same bound
+> run id) is asserted by the case "a row written SINCE slice 2b replays exactly
+> the links the first answer carried" in
+> `test/adr0812-p4-4-replay-remints-run-links.test.ts`. Row `PRN-16` in
+> `docs/steward/TEST-ASSESSMENT.md`.

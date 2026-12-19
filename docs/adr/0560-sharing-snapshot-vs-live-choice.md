@@ -1,6 +1,16 @@
 # ADR 0560 — Snapshot-vs-live as a mint-time choice on share links
 
-Status: Proposed
+Status: Superseded (decided 2026-12-19) by a new ADR, still to be written: mint-time live disclosure, and a cms_page pin to a published version
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** the architect decided and the user delegated the call: do not build this ADR as written. A NEW ADR replaces it, written with its build:
+>
+> - **P1:** tell the person minting a share link whether it is live or a snapshot, in the share form, and rename the owner-list status chip "Live" to "Active".
+> - **P2:** for `cms_page` only, an optional pin to a published version. Pinned versions are exempt from the 50-version cap.
+>
+> No per-link stored copies. The market reading here was wrong: leaders default to live and freeze by publish point or version, never by a per-link copy. The stored-copy design is also rejected for its erasure keying (its own correction 3) and its retention cost.
+>
+> Prior Status line, kept for the record: Proposed
+
 Date: 2026-08-13
 Origin: UX_UPGRADE-sharing round 3 (/feature-refinement) over SH-R2-4, which
 R2 ranked "highest effort — resolveShared semantics + replay; own ADR if

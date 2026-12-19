@@ -55,12 +55,13 @@ import { setEventLogBackend } from '../src/executor/eventLog.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
-import { modelRouterFeature } from '../src/features/model-router/feature.js';
+import { modelRouterFeature, wireModelRouterSeam } from '../src/features/model-router/feature.js';
 import { setRouterConfig, setRouterEnabled } from '../src/features/model-router/configService.js';
 import { handleConversationResolve } from '../src/host/conversationExchange.js';
 import { resolveTurnModelRoute } from '../src/features/model-router/resolveRoute.js';
 import { getAgentRegistry } from '../src/executor/agentRegistry.js';
 import { dispatchReply } from '../src/host/exchange/dispatchTurn.js';
+import { __resetConversationModelRouteResolver } from '../src/host/conversationModelRouteSeam.js';
 import type { InterruptRecord, RunRecord } from '../src/types.js';
 
 const storage = await openStorage('memory://');
@@ -87,6 +88,9 @@ beforeAll(async () => {
   const toggle = modelRouterFeature.toggleDefault;
   if (!toggle) throw new Error('model-router toggle default is not declared');
   registerToggleDefault(toggle);
+  // Core-shrink S3 — the exchange reaches the router through the host seam; the
+  // boot path (`registerRoutes`) wires it, this test drives the exchange directly.
+  wireModelRouterSeam();
   await setRouterConfig(TENANT, 'u1', {
     rules: [{ when: { kind: 'tokensOver', threshold: 1000 }, target: { provider: 'anthropic', model: BIG } }],
   });
@@ -135,6 +139,22 @@ describe('ADR 1016 D3 — the route is decided on EVERY exchange of the real cha
     } finally {
       await setRouterEnabled(TENANT, 'u1', true);
     }
+  });
+
+  it('core-shrink S3: with NO router registered in the seam, the long turn uses the conversation\'s own model (= OFF)', async () => {
+    const interrupt = await seedConversation('r-adr1016-unregistered', BYOK);
+    __resetConversationModelRouteResolver();
+    try {
+      calls.length = 0;
+      await exchange(interrupt, LONG);
+      expect(calls).toEqual([OWN]);
+    } finally {
+      wireModelRouterSeam();
+    }
+    // CONTROL: re-registered, the same conversation's long turn is routed again.
+    calls.length = 0;
+    await exchange(interrupt, LONG);
+    expect(calls).toEqual([BIG]);
   });
 
   it('a managed conversation is never routed: no route is even resolved (the default ref)', async () => {

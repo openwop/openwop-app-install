@@ -33,6 +33,7 @@ import { getArtifact, getArtifactRevision, listArtifacts, listArtifactsForRun } 
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import type { RunArtifactRecord } from '../src/host/runArtifactStore.js';
 import { createDocument } from '../src/features/documents/documentsService.js';
+import { wireDocumentArtifactSource } from '../src/features/documents/feature.js';
 import { __resetMedia } from '../src/features/media/mediaService.js';
 import { createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
 import { clientRunStamp } from '../src/host/runClientOrg.js';
@@ -44,6 +45,9 @@ let storage: Storage;
 beforeEach(async () => {
   storage = await openStorage('memory://');
   initHostExtPersistence(storage);
+  // Core-shrink S5 — the documents feature registers its artifact source at boot
+  // (`registerRoutes`); this file drives the host modules directly.
+  wireDocumentArtifactSource();
   await __resetRunArtifactStore();
   await __resetMedia();
 });

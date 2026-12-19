@@ -145,6 +145,19 @@ describe('a failed directory read is not an empty directory', () => {
     await mount();
     expect(document.body.textContent).toContain('Ada Lovelace');
   });
+
+  // Campaign Studio PRO-01 / PRO-07 — a teammate's growth interests show on their
+  // card; a teammate with none gets no empty line. (Sabotage: reading `interests`
+  // for the line reds this.)
+  it('a card shows what the person wants to grow in, and nothing when they have not said', async () => {
+    listProfiles.mockResolvedValue([{ ...PROFILE, growthInterests: ['video editing', 'paid social'] }]);
+    await mount();
+    expect(screen.getByTestId('team-growth').textContent).toBe('Wants to grow in: video editing and paid social');
+    cleanup();
+    listProfiles.mockResolvedValue([PROFILE]);
+    await mount();
+    expect(screen.queryByTestId('team-growth')).toBeNull();
+  });
 });
 
 const mountWithLive = async (): Promise<void> => {

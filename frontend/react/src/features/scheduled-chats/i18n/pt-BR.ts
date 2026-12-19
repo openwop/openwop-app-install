@@ -60,4 +60,18 @@ export const messages = {
   missed: "Perdido",
   inertHint: "Não há fluxo de trabalho para executar, então nada roda.",
   creatorErasedHint: "A pessoa que o criou foi removida, então ele não pode ser retomado. Exclua-o.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  briefingSeedPrompt: 'Configure um briefing matinal recorrente para mim: todo dia útil às 8h00, resuma o que mudou neste espaço de trabalho e o que precisa da minha atenção hoje.',
+  tileError: 'Não foi possível carregar este bloco.',
+  briefingGone: 'Essa conversa não existe mais ou não está visível para você. Escolha outro chat agendado.',
+  briefingPickLabel: 'Mostrar a atualização mais recente de',
+  briefingPickPlaceholder: 'Escolha um chat agendado…',
+  briefingSaving: 'Salvando…',
+  briefingSave: 'Salvar',
+  briefingEmpty: 'Ainda não há chats de agentes agendados. Peça a um agente para enviar um briefing recorrente.',
+  briefingCreateCta: 'Criar um briefing matinal',
+  briefingNotRunYet: 'Este briefing ainda não produziu uma atualização — ela aparecerá aqui após a próxima execução agendada.',
+  briefingOpen: 'Abrir conversa',
+  briefingAgentFallback: 'Agente',
+  scheduledAgentsEmpty: 'Nenhum agente agendado próximo que você possa ver.',
 } as const;

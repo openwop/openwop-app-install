@@ -458,6 +458,14 @@ Tests: `features/campaign-orchestration/__tests__/campaignStepDepth.test.tsx`.
 
 Not in P5 yet: D8 (launch as a run). No browser pass yet (P6).
 
+> **CORRECTED 2026-12-14 (ADR 1246 D3, user decision):** the Create board no
+> longer only links to runs and Review. A channel that has not started gets
+> **Generate**, which starts that channel's existing chain with the campaign run
+> tag through the normal run-start lane (write access + autonomy policy). No
+> new orchestration. The design's "Send N to Review" is not built: the chains
+> already put drafts up for review, so each card shows "N waiting in Review"
+> (ADR 1246 D4).
+
 ### D8 backend (2026-11-27)
 
 | Part | Where | Test |
@@ -487,6 +495,7 @@ here and the fifth by the D8 backend (#6486).
 | 3 | The approval card's Preview, on the Review step and in chat, read "Linked artifact: <id>" | A gate review's only asset is its gate-preview binding, with no content, and `ReviewCard` previewed assets only | `ReviewCard` renders `GateEvidence` (the inbox card's component) for an artifact-only review, in place of the blind Preview (ADR 0600 §2: one component) |
 | 4 | A campaign finalized minutes earlier showed "drafts were made before drafts were recorded" on Create | `createStep` treated *any* finalized campaign with no outcome as predating D4, and finalizing is how every campaign is made | Unknown only when finalized before `CHANNEL_OUTCOMES_RECORDED_SINCE` (2026-12-01T12:00Z; D4 reached main 2026-11-30T18:51Z via #6308, and that night's deploy shipped it). It is a constant, so the fold stays pure. |
 | 5 | Go live: "The launch plan could not be loaded." | The D8 frontend (`7968eab61a`) shipped before its backend: no `/launch-plan` or `/go-live` route exists on main | **Fixed by the D8 backend (PR #6486), merged into this branch** — the `/launch-plan` and `/go-live` routes above. |
+| 6 | (Found 2026-12-05, once #6637 let the Brief step finish on production.) "Set the goal" opened a Plan step with no way to set one, so Plan could not finish | `planStep` needs `campaign.goal`; the campaign PATCH accepted `goal` (ADR 0941 D2b, `parseCampaignGoal`) and no screen sent it | The Plan step draws a **Campaign goal** panel (`CampaignGoalSection.tsx`): metric from the closed `CAMPAIGN_GOAL_METRICS` (pinned to the backend `GOAL_METRICS`), target and optional date, sent on the same `updateCampaign` PATCH; an edit keeps an existing media budget and guardrails, and Clear sends `null`. "Set the goal" links to `#goal`. Test: `campaign-orchestration/__tests__/campaignGoalSection.test.tsx`, and the Plan case in `campaignStepDepth.test.tsx`. |
 
 Tests: `backend/typescript/test/adr1154-p2-campaign-progress.test.ts` (D4
 zero-runs case and its boundary),
@@ -494,6 +503,28 @@ zero-runs case and its boundary),
 `frontend/react/src/features/campaign-orchestration/__tests__/campaignStepDepth.test.tsx`
 (the Brief confirm link and in-place approval), and
 `frontend/react/src/chat/reviews/__tests__/reviewCardGateArtifact.test.tsx`.
+
+#### P6 pilot walk (production, 2026-12-10)
+
+The P6 acceptance pass, on app.openwop.dev at `1de9b912fb` (#6645 and #6644
+live), in the user's workspace with `campaigns` and `campaigns.guided` already
+on. It walked Brief → Measure with a new campaign, a brief with no campaign and
+the 2026-12-04 test campaign, which it launched (no ads, so nothing was sent or
+spent).
+
+Passed: "Start a brief" creates the brief and its draft campaign together and
+opens the Brief step (D3); opening a campaign-less brief creates its campaign;
+the Brief step's missing list names each item once; Launch refuses a thin brief
+("Still needed: Brief is complete", the D8 preflight blocker); the Plan step's
+goal panel (defect 6); the launch run marked the campaign active, and progress
+read Launch done, Measure in progress, Review done once Create was done.
+
+Two gaps:
+
+| # | What the pass saw | Cause | Fix |
+|---|---|---|---|
+| 7 | After **Launch campaign**, the page kept "Draft" and Launch "Not started" until a reload, though the server already read the campaign active | `GoLiveSection`'s `onStarted` re-read progress once, when the run *started* | While a launch run is settling, the page re-reads progress every 3 s (at most 2 min) and stops once Launch is done or waits on a person; the existing status re-read then fixes the header. Test: the two launch cases in `campaignGuidedFlow.test.tsx`. |
+| 8 | Measure on a live campaign showed only the team ledger | The step's results panel is the reallocation plans list, which needs `campaign-intel` (off in production); and no panel shows the campaign's results at all, though D7's filtered reads exist | **Open, decided 2026-12-10 not to block P6** (the user chose to record it). See the open question below. |
 
 ## Risks
 
@@ -509,6 +540,11 @@ zero-runs case and its boundary),
 - **Overlap.** ADR 0570 (plan to execution linking, Proposed) touches the Plan
   step. ADR 0957 is owned on the other machine.
 
+  > **CORRECTED 2026-12-19: 0570 superseded by 0941 + 1246.** There is no live
+  > overlap with ADR 0570 any more: its link model is ADR 0941's plan-link row and
+  > route, and its status surfaces are ADR 1246 P3/P5. The Plan step's "Link a plan"
+  > section, and "Part of campaign X" in the plan editor, landed under ADR 1246 P3.
+
 ## Open questions
 
 - [ ] Should a campaign-less brief get its row eagerly on first home load, or
@@ -517,4 +553,94 @@ zero-runs case and its boundary),
       `campaign-ops`, whose `campaignId` is optional?
 - [ ] `GET /pacing` and `/forecast`: whether they already filter by campaign was
       not read. Check in P1.
+- [ ] Measure (gap 8 of the P6 walk): turn `campaign-intel` on wherever the
+      guided flow is on, or give the step a results panel of its own over the
+      D7 campaign-filtered reads (`/overview`, `/attribution`, `/anomalies`).
+      The second is the step the design drew; the first only adds the plans list.
+      **SETTLED 2026-12-14 (ADR 1246 D2, user decision "both"):** one results read
+      over a keyed section registry. The connectors base layer (`kpiSummary`,
+      tracking health) always shows. Intel sections (pacing, anomalies, budget
+      moves, funnel) show when `campaign-intel` is on. Both use one aggregation.
 - [x] Which agent keeps the "Campaign Strategist" label (D10). The orchestrator; see the note under D10.
+
+## Correction — launch and a paused campaign (2026-12-15)
+
+`markLaunched` moved a paused campaign to `active`, so a launch run still going when someone
+paused undid the pause. It now refuses (409 `campaign_paused`), decided inside the write. The
+launch plan also blocks a paused campaign: resume it, then launch.
+
+Added 2026-12-16: `launch-ads` reads the plan again and turns on nothing unless it is `ready`, so
+a campaign completed after the check launches no ads (`launch_not_ready`). An ad that may be
+running, also because the platform gave no clear answer, is reported as that
+(`ads_may_be_running`), not as one that could not be turned on. When
+an approval marked "send on approval" cannot send, or sends only part of the list, the approver
+and the submitter get a notification with the reason. The email stays `approved` (or `sending`)
+on the Email page.
+
+## Addition, 2026-12-18 — retry one ended channel from the campaign page (Campaign Studio AGT-03)
+
+> **Decided by the user, 2026-12-18:** the campaign page may start a workflow
+> run to retry one channel, through ONE server route. D4 said the channel board
+> only reports what the chain recorded; that still holds for reads. The one
+> write is this route.
+>
+> - `POST /host/openwop-app/campaign-orchestration/campaigns/:campaignId/channels/:channel/retry`
+>   (`campaign-orchestration/channelRetry.ts`). The caller needs `workspace:write`
+>   and `runs:create` on the campaign's org; an unreadable campaign is the same
+>   404 as a missing one (`loadCampaignScoped`).
+> - Retryable means exactly what the board calls ended: `channelRunEnd`, the one
+>   predicate the progress read and the route share. A channel that is running,
+>   approved or never run is refused (`not_retryable`), as is a closed campaign.
+> - The retry is a NEW run of the same channel chain from the brief, not a fork.
+>   It carries the campaign run tag (role `stage`), so the ADR 0942 contributor
+>   freezes the campaign's review policy into it as for any fresh campaign run.
+>   No approval, draft or posture is inherited, and the ended run is kept.
+> - One at a time, with no time window: `claimChannelRetry` moves the channel's
+>   recorded run to the new run by compare-and-swap against the ended run. A run
+>   that fails to start gives the claim back (`releaseChannelRetry`).
+> - The channel chains stay gated on `campaign-channels`; the route refuses
+>   before the claim when that feature is off or not in the plan.
+> - Each retry spends model usage on the workspace's own key. The page says so
+>   in the confirmation before it starts one.
+>
+> This is also the first half of AGT-04 (a rerun button for one rejected or
+> stopped channel). Not built here: AGT-04's second half, resuming a run from
+> its failed step (a retry starts the channel from the brief again), and the
+> refine buttons (GEN-06).
+> Tests: `backend/typescript/test/agt03-channel-retry.test.ts`,
+> `frontend/react/src/features/campaign-orchestration/__tests__/channelRetry.test.tsx`.
+
+## Addition, 2026-12-18 — a retried draft can be asked to differ in one named way (Campaign Studio GEN-06, part)
+
+> Built on the retry route above. The generate node has taken a `refineOp`
+> since ADR 0355 P3, but no chain passed one and no screen offered one.
+>
+> - The five channel chains (pack v1.7.0) take an optional `refineOp` parameter
+>   and hand it to generate. Unset is a plain draft, as before.
+> - The retry route accepts an optional `refineOp` from a CLOSED list:
+>   `simplify`, `shorten`, `more-technical`, `add-urgency`, `add-proof`,
+>   `change-angle`. Free text never reaches the prompt from this route, and any
+>   other body field is a 400. The list is test-pinned to the node pack's
+>   `ITERATION_OPS` table, less `more-like-this`, which works from the existing
+>   draft: a retry starts from the brief and carries no draft over.
+> - `add-proof` and `change-angle` are new operations in that table. Both tell
+>   the model to stay inside the kernel and the knowledge sources and to invent
+>   nothing; the node's existing claim and limit checks still run on the result.
+> - The page offers the choice in the "Run again" confirmation. Nothing is
+>   preselected.
+>
+> Not built: refining a draft that is still waiting for review (it must be
+> rejected first), `more-like-this`, free-text instructions, and refine buttons
+> on ads, email and social items one at a time.
+
+> **ADDED 2026-12-18 (Campaign Studio GEN-04): a retry can be written for one
+> persona.** The retry route takes an optional `personaId`, which must be a persona
+> the brief lists and the campaign's client owns; `GET …/campaigns/:id/personas`
+> returns that list. Each channel chain hands `personaId` to its generate node
+> (pack 1.8.0). **Corrected with it:** the ADR 0355 P4 persona lens named the
+> persona's id in the instruction, but the brief context lists personas by name
+> only, so the lens pointed at nothing. The brief projection now carries
+> `personaOrder` and the instruction points at the audience entry by position.
+> Not built: several drafts per channel kept side by side. Tests:
+> `agt03-channel-retry.test.ts` cases 8 to 10.
+

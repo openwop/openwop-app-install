@@ -32,6 +32,7 @@
  */
 import { OpenwopError } from '../../types.js';
 import { withTenantOpLock, assertTenantOpLeaseHeld, TenantOpLockLostError } from '../../host/tenantOpLock.js';
+import { tenantOpLockKey } from '../../host/tenantOpLockPurge.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { crmMutated, type CrmEmitOptions } from './emit.js';
 import { cleanTagList } from '../../host/boundedStrings.js';
@@ -119,6 +120,10 @@ async function mergeContactsUnlocked(tenantId: string, survivorId: string, sourc
   // ADR 0264 — captured on the winning attempt for the merge-event audit snapshot.
   let capturedFill: { email?: string; company?: string; owner?: string } = {};
   let capturedAbsorbed: ContactIdentifier[] = [];
+  // ADR 1245 D5 — the absorbed identifiers the survivor ALREADY held (a shared phone
+  // is the strongest match reason). An erasure by one of them cannot tell whose
+  // request it is, so it must never be treated as the source's alone.
+  let capturedSurvivorHeld: ContactIdentifier[] = [];
   for (let attempt = 0; attempt < MAX_MERGE_ATTEMPTS && !merged; attempt++) {
     const survivorRaw = await getContactForCas(survivorId);
     if (!survivorRaw || survivorRaw.tenantId !== tenantId) {
@@ -154,6 +159,15 @@ async function mergeContactsUnlocked(tenantId: string, survivorId: string, sourc
       const { identifiers: _omit, ...scalarFill } = fill;
       capturedFill = scalarFill;
       capturedAbsorbed = absorbed;
+      const survivorKeys = new Set((survivorRaw.identifiers ?? []).map((i) => `${i.type}::${normalizeIdentifierValue(i.type, i.value)}`));
+      if (survivorRaw.email) survivorKeys.add(`email::${normalizeIdentifierValue('email', survivorRaw.email)}`);
+      capturedSurvivorHeld = absorbed.filter((i) => survivorKeys.has(`${i.type}::${normalizeIdentifierValue(i.type, i.value)}`));
+      // A filled-in primary email can be one the survivor already held as an email
+      // IDENTIFIER (identifiers accept type 'email'): shared too (review, #6817).
+      if (fill.email && survivorKeys.has(`email::${normalizeIdentifierValue('email', fill.email)}`)
+        && !capturedSurvivorHeld.some((i) => i.type === 'email' && normalizeIdentifierValue('email', i.value) === normalizeIdentifierValue('email', fill.email!))) {
+        capturedSurvivorHeld.push({ type: 'email', value: fill.email, source: 'merge' });
+      }
     }
   }
   if (!merged) {
@@ -182,6 +196,7 @@ async function mergeContactsUnlocked(tenantId: string, survivorId: string, sourc
     tenantId, survivorId, sourceId: sourceContactId, actor,
     filledFields: capturedFill as Record<string, string>,
     absorbedIdentifiers: capturedAbsorbed,
+    survivorHeldIdentifiers: capturedSurvivorHeld,
     refIds: capturedRefIds,
   });
   // CRM-5 — the CROSS-FEATURE relink. `relinkContactReferences` covers exactly the
@@ -212,6 +227,7 @@ async function unmergeContactsUnlocked(tenantId: string, mergeEventId: string, o
   const ok = await unmergeRestore({
     survivorId: ev.survivorId, sourceId: ev.sourceId, tenantId,
     filledFields: ev.filledFields, absorbedIdentifiers: ev.absorbedIdentifiers,
+    ...(ev.survivorHeldIdentifiers ? { survivorHeldIdentifiers: ev.survivorHeldIdentifiers } : {}),
   });
   if (!ok) {
     throw new OpenwopError('conflict', 'Cannot unmerge — the contacts changed since the merge.', 409, { mergeEventId });
@@ -349,10 +365,16 @@ const MERGE_LOCK_TTL_MS = 5 * 60_000;
 async function underMergeLock<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
   let out: { held: true; value: T } | { held: false };
   try {
-    out = await withTenantOpLock(hostExtStorage(), `crm-merge:${tenantId}`, MERGE_LOCK_TTL_MS, fn);
+    // ADR 1223 P3 — FENCED: every feature-store write made under this lock (the
+    // merge's own and the cross-feature handlers') compares the lock generation
+    // in its own transaction, so a holder paused past the TTL cannot tombstone
+    // into a cycle after a newer merge ran (ADR 1223 Context).
+    out = await withTenantOpLock(hostExtStorage(), tenantOpLockKey('crm-merge', tenantId), MERGE_LOCK_TTL_MS, fn, { fenced: true, tenantId });
   } catch (err) {
     // ADR 1173 — the lock was taken mid-merge (this holder paused past its TTL):
     // the merge stopped before its next write. A typed 409 the caller can retry.
+    // ADR 1223 — also thrown by the fence itself (`step: 'write:<namespace>'`)
+    // when the refused write is the one after the last re-check.
     if (err instanceof TenantOpLockLostError) {
       throw new OpenwopError('conflict', 'The merge was interrupted because another merge took over. Check the records, then try again.', 409, { reason: 'merge_lock_lost', step: err.step });
     }

@@ -50,4 +50,10 @@ export const messages = {
   tierTrusted: 'Confiável (assinado)',
   tierCommunity: 'Comunidade (sandbox)',
   trustedLiveExplainer: 'Este plugin é assinado por uma chave fixada pelo operador e é executado no quadro principal com integração completa. A assinatura e a revogação são verificadas novamente a cada carregamento.',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Não foi possível carregar este bloco.',
+  pluginsEmpty: 'Nenhum plugin servido.',
+  pluginsServed: 'Servidos',
+  pluginsTrusted: 'Confiáveis',
+  pluginsCommunity: 'Comunidade',
 } as const;

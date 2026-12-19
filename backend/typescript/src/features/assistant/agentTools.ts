@@ -20,17 +20,19 @@
  * `resolveSubjectScopesUnion` primitive, same fail-closed logic (the ADR 0458
  * CRITICAL-3 route↔tool parity pattern). Reads fail EMPTY without an acting user
  * (a scheduled/system turn must not enumerate a principal's graph); actions fail
- * TYPED. The assistant graduated OFF its toggle (always-on substrate — feature.ts
- * § Correction), so there is no per-tenant feature toggle to re-check here.
+ * TYPED. Core-shrink Wave 2 (feature.ts § Correction 2026-12-17): the toggle is
+ * back, so every tool resolves it after the acting-user check, the same access
+ * the routes ask, and refuses typed (`featureUnavailable`) while it is off.
  */
 
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
-import { hasAssistantWriteAuthority } from './writeAuthority.js';
+import { hasAssistantWriteAuthority } from '../../host/actionQueue/writeAuthority.js';
 import { buildAssistantSurface } from './surface.js';
 import { PRIORITY_PROFILES } from './prioritization.js';
 import { ENQUEUEABLE_ACTION_KINDS } from './assistantService.js';
-import { untrustedToolError } from '../../host/agentToolKit.js';
+import { featureUnavailable, resolveFeatureAccess, untrustedToolError } from '../../host/agentToolKit.js';
+import { ASSISTANT_LABEL, ASSISTANT_TOGGLE } from './access.js';
 
 export const ASSISTANT_LIST_COMMITMENTS_TOOL_ID = 'openwop:assistant.list-commitments';
 export const ASSISTANT_LIST_PENDING_ACTIONS_TOOL_ID = 'openwop:assistant.list-pending-actions';
@@ -82,6 +84,9 @@ export function registerAssistantAgentTools(): void {
     },
     async run(input, scope) {
       if (!scope.actingUserId) return { content: JSON.stringify({ commitments: [] }) };
+      // Core-shrink Wave 2 (ADR 1106 D3.5) — the access the routes ask (toggle + plan).
+      const access = await resolveFeatureAccess(ASSISTANT_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, ASSISTANT_LABEL);
       const out = await surfaceFor(scope).listCommitments!({
         ...(str(input.status) ? { status: str(input.status) } : {}),
         ...(str(input.projectId) ? { projectId: str(input.projectId) } : {}),
@@ -106,6 +111,9 @@ export function registerAssistantAgentTools(): void {
     },
     async run(input, scope) {
       if (!scope.actingUserId) return { content: JSON.stringify({ pendingActions: [] }) };
+      // Core-shrink Wave 2 (ADR 1106 D3.5) — the access the routes ask (toggle + plan).
+      const access = await resolveFeatureAccess(ASSISTANT_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, ASSISTANT_LABEL);
       const out = await surfaceFor(scope).listPendingActions!({
         ...(str(input.status) ? { status: str(input.status) } : {}),
       });
@@ -146,6 +154,9 @@ export function registerAssistantAgentTools(): void {
     },
     async run(input, scope) {
       if (!scope.actingUserId) return { content: JSON.stringify({ brief: null, note: 'A briefing reads the principal\'s graph — available only on a human-initiated turn.' }) };
+      // Core-shrink Wave 2 (ADR 1106 D3.5) — the access the routes ask (toggle + plan).
+      const access = await resolveFeatureAccess(ASSISTANT_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, ASSISTANT_LABEL);
       const out = await surfaceFor(scope).composeBriefing!({
         ...(str(input.profile) ? { profile: str(input.profile) } : {}),
       });
@@ -189,6 +200,9 @@ export function registerAssistantAgentTools(): void {
     },
     async run(input, scope) {
       if (!scope.actingUserId) return toolError('acting_user_required', 'Commitments can only be recorded from a human-initiated turn.');
+      // Core-shrink Wave 2 (ADR 1106 D3.5) — the access the routes ask (toggle + plan).
+      const access = await resolveFeatureAccess(ASSISTANT_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, ASSISTANT_LABEL);
       if (!(await hasAssistantWriteAuthority(scope.tenantId, scope.actingUserId))) {
         return toolError('forbidden_scope', 'You need write access to this workspace to record a commitment.');
       }
@@ -229,6 +243,9 @@ export function registerAssistantAgentTools(): void {
     },
     async run(input, scope) {
       if (!scope.actingUserId) return toolError('acting_user_required', 'The board can only be populated from a human-initiated turn.');
+      // Core-shrink Wave 2 (ADR 1106 D3.5) — the access the routes ask (toggle + plan).
+      const access = await resolveFeatureAccess(ASSISTANT_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, ASSISTANT_LABEL);
       if (!(await hasAssistantWriteAuthority(scope.tenantId, scope.actingUserId))) {
         return toolError('forbidden_scope', 'You need write access to this workspace to populate the board.');
       }
@@ -270,6 +287,9 @@ export function registerAssistantAgentTools(): void {
     },
     async run(input, scope) {
       if (!scope.actingUserId) return toolError('acting_user_required', 'Actions can only be drafted from a human-initiated turn.');
+      // Core-shrink Wave 2 (ADR 1106 D3.5) — the access the routes ask (toggle + plan).
+      const access = await resolveFeatureAccess(ASSISTANT_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, ASSISTANT_LABEL);
       if (!(await hasAssistantWriteAuthority(scope.tenantId, scope.actingUserId))) {
         return toolError('forbidden_scope', 'You need write access to this workspace to draft an action for approval.');
       }

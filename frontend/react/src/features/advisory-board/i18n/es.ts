@@ -100,4 +100,8 @@ export const messages = {
   moderatorOutOfCohort: "{{persona}} — preside, fuera de este grupo",
   boardContextStaleBody: "No pudimos actualizar el registro guardado de los planes que recibió esta sala, así que ese registro está desfasado. Tus asesores siguen fundamentados en los planes que puedes leer, comprobados en cada turno.",
   boardContextStaleOpen: "Abrir la sala de todos modos",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'No se pudo cargar este mosaico.',
+  advisorCount: '{{n}} asesores',
+  advisoryEmpty: 'Aún no hay consejos asesores.',
 } as const;

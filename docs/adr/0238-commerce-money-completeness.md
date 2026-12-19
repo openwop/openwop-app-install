@@ -118,3 +118,27 @@ run-event, capability advert, or endpoint contract changes.
   ledger claim and the order-total CAS, the claim is orphaned and a same-key retry returns
   idempotently without re-driving the accumulation (operator reconciles from the ledger).
   Common failures (Stripe error, CAS exhaustion) delete the claim and self-heal on retry.
+
+## Correction 2026-12-16: an order write never undoes another one
+
+The "CAS closes the race" rule held for the status changes and not for the writers
+around them. The three erasure writers (address, visit, creator) listed a tenant's
+orders and stored the listed copy, so a payment or refund landing in between was
+overwritten: the order went back to `pending` with no payment intent. The guest-address
+purge, the last write of a full refund and the bank-challenge hold had the same shape.
+
+- All of them now go through `rewriteOrder`: read the order again, change it, swap, and
+  try again if another write won. After 8 lost swaps it throws `conflict`. An erasure
+  carries on with the person's other orders, saved cards, carts and records, and is then
+  reported as failed.
+- `markAsPaid` tries its swap again when the order is still `pending` and its amount,
+  currency and lines are the ones it verified. Any other state answers as before. Until
+  now one harmless write while Stripe answered made the webhook acknowledge a payment it
+  had not recorded.
+- If the swap still cannot win, the commerce webhook answers 500 and Stripe sends the
+  payment again. That is not true of a subscription renewal: it arrives through billing's
+  webhook, whose invoice hook logs the error and answers 2xx, so Stripe does not send it
+  again and an operator has to act on the log (BILLWF-20). There is still one
+  `pending → paid` swap, and only its winner fulfils.
+- Orders already overwritten are not repaired. One would show as `pending` or `canceled`
+  here and as paid in Stripe.

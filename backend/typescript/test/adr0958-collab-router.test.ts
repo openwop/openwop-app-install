@@ -30,6 +30,7 @@ import { createBrief, transitionBrief } from '../src/features/creative-briefs/cr
 import { createBrief as createCampaignBrief } from '../src/features/campaign-brief/briefService.js';
 import { finalizeFromBrief } from '../src/features/campaign-orchestration/campaignService.js';
 import type { CollaboratorGrant, ExternalCollaborator } from '../src/host/externalCollaborators.js';
+import { TWO_DIRECTIONS } from './creativeBriefFixture.js';
 
 let BASE: string;
 let server: http.Server;
@@ -75,7 +76,7 @@ async function setup() {
   const org = await admin.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Northwind Coffee' });
   expect((await admin.post('/host/openwop-app/campaign-ops/clients', { name: 'Northwind Coffee', orgId: org.body.orgId })).status).toBe(201);
   const orgId = org.body.orgId;
-  const brief = await createBrief(tenantId, orgId, 'seed', { title: 'Hero bottle shot', sceneDescription: SECRET, directions: [{ name: 'Morning', description: 'Warm light' }] });
+  const brief = await createBrief(tenantId, orgId, 'seed', { title: 'Hero bottle shot', sceneDescription: SECRET, directions: TWO_DIRECTIONS });
   await transitionBrief(tenantId, orgId, brief.briefId, 'seed', 'review');
   await transitionBrief(tenantId, orgId, brief.briefId, 'seed', 'approved');
   const cBrief = await createCampaignBrief(tenantId, orgId, 'seed', { name: 'Spring roast launch', objective: 'Sell 500 bags' });

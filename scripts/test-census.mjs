@@ -85,6 +85,30 @@ if (durationsArg) {
 }
 
 // ---------------------------------------------------------------- AST helpers
+// Names of the functions a module defines whose body asserts or throws. Used for
+// helpers a test imports from a sibling file. Cached; a module that cannot be
+// found or parsed defines none.
+const moduleAssertFns = new Map();
+function assertFnsOfModule(base) {
+  if (moduleAssertFns.has(base)) return moduleAssertFns.get(base);
+  const found = new Set();
+  moduleAssertFns.set(base, found);
+  const stem = base.replace(/\.(js|mjs|jsx)$/, '');
+  const target = [base, `${stem}.ts`, `${stem}.tsx`, `${stem}.mts`, `${stem}.mjs`, `${base}.ts`, `${base}.tsx`].find((f) => existsSync(f) && !f.endsWith('/'));
+  if (!target) return found;
+  let msf;
+  try { msf = ts.createSourceFile(target, readFileSync(target, 'utf8'), ts.ScriptTarget.Latest, true); } catch { return found; }
+  const walk = (n) => {
+    let name; let body;
+    if (ts.isFunctionDeclaration(n) && n.name) { name = n.name.text; body = n.body; }
+    else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer
+      && (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer))) { name = n.name.text; body = n.initializer.body; }
+    if (name && body && /\bexpect\s*[(.]|\bassert[\w.]*\s*\(|\bthrow\b/.test(body.getText())) found.add(name);
+    ts.forEachChild(n, walk);
+  };
+  walk(msf);
+  return found;
+}
 const CASE_ROOTS = new Set(['it', 'test']);
 // `for` (vitest's `it.for(rows)(title, (row, ctx) => …)`) is a case like `each`.
 // It was missing, so every `it.for` case was invisible to the census
@@ -194,6 +218,27 @@ for (const file of files) {
     ts.forEachChild(n, visitFns);
   };
   visitFns(sf);
+
+  // IMPORTED assertion helpers (calibration 2026-12-18: 19 of 20 NO_ASSERT flags
+  // were one-line calls into a scenario helper in a sibling file that holds the
+  // `expect`s — bookingOverlapScenario, adr1190SecretEnvelopeScenario). Resolve
+  // each relative import and admit the imported names that module defines as
+  // functions whose body asserts or throws. `importedFrom` also feeds the
+  // duplicate-body hash below.
+  const importedFrom = new Map();
+  for (const st of sf.statements) {
+    if (!ts.isImportDeclaration(st) || !ts.isStringLiteral(st.moduleSpecifier)) continue;
+    const spec = st.moduleSpecifier.text;
+    const named = st.importClause?.namedBindings;
+    const names = [];
+    if (st.importClause?.name) names.push([st.importClause.name.text, 'default']);
+    if (named && ts.isNamedImports(named)) for (const el of named.elements) names.push([el.name.text, (el.propertyName ?? el.name).text]);
+    if (named && ts.isNamespaceImport(named)) names.push([named.name.text, '*']);
+    for (const [local] of names) importedFrom.set(local, spec);
+    if (!spec.startsWith('.')) continue;
+    const helperFns = assertFnsOfModule(resolve(abs, '..', spec));
+    for (const [local, exported] of names) if (helperFns.has(exported)) assertFns.add(local);
+  }
 
   // Top-level const initializers, for the duplicate-body hash.
   const topLevel = new Map();
@@ -338,12 +383,27 @@ for (const file of files) {
         const collect = (m) => { if (ts.isIdentifier(m)) used.add(m.text); ts.forEachChild(m, collect); };
         collect(fn.body);
         const bound = [...used].filter((id) => topLevel.has(id)).sort().map((id) => `${id}=${topLevel.get(id)}`).join(';');
-        const norm = normalise(fn.body.getText()) + '|' + normalise(bound);
+        // The same text against a DIFFERENT imported subject, or looped over a
+        // DIFFERENT table, is not a duplicate (calibration 2026-12-18: 20 of 24
+        // DUPLICATE_BODY flags — `it.each`/`for` over different tables, and each
+        // pack's own fence copy). Fold in where each used import comes from, and
+        // the table of every enclosing loop or `.each(...)`.
+        const sources = [...used].filter((id) => importedFrom.has(id)).sort().map((id) => `${id}<-${importedFrom.get(id)}`).join(';');
+        const tables = [];
+        if (ts.isCallExpression(call.expression)) tables.push(call.expression.arguments.map((x) => x.getText()).join(','));
+        for (let up = call.parent; up; up = up.parent) {
+          if (ts.isForOfStatement(up) || ts.isForInStatement(up)) tables.push(up.expression.getText());
+          else if (ts.isForStatement(up)) tables.push((up.initializer?.getText() ?? '') + (up.condition?.getText() ?? ''));
+          else if (ts.isCallExpression(up) && ts.isPropertyAccessExpression(up.expression) && /^(forEach|map|each)$/.test(up.expression.name.text)) tables.push(up.expression.expression.getText());
+        }
+        const norm = normalise(fn.body.getText()) + '|' + normalise(bound) + '|' + normalise(sources) + '|' + normalise(tables.join(';').slice(0, 2000));
         // `.agents/skills/` is a byte-exact mirror of `.claude/skills/`, held by
         // check-agent-skill-mirror.mjs, so its cases are not a second body to
         // dedupe (calibration, wave 77: DUPLICATE_BODY capped both qualify-live
         // copies at C, 20/21 cases "unable to fail", on the mirror alone).
-        if (norm.length > 120 && !file.startsWith('.agents/skills/')) {
+        // The length floor is on the body and its constants, as before: the folded
+        // sources and tables must not lift a short body over it.
+        if ((normalise(fn.body.getText()) + '|' + normalise(bound)).length > 120 && !file.startsWith('.agents/skills/')) {
           // Hash per LANE: the same body in backend and frontend proves each lane
           // separately (calibration: the two clockshift-armed witnesses).
           const laneKey = file.startsWith('backend/') ? 'backend' : file.includes('/e2e/') ? 'e2e' : file.startsWith('frontend/') ? 'frontend' : 'other';

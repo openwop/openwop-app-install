@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/postgres/schema.ts
++++ b/backend/typescript/src/storage/postgres/schema.ts
+@@ -1161,7 +1161,7 @@
+     //   CREATE INDEX CONCURRENTLY IF NOT EXISTS host_ext_kv_ns_tenant ON host_ext_kv (ns, tenant_id);
+     //   CREATE INDEX CONCURRENTLY IF NOT EXISTS host_ext_kv_expires_at ON host_ext_kv (expires_at) WHERE expires_at IS NOT NULL;
+     await client.query(`CREATE INDEX IF NOT EXISTS host_ext_kv_ns_tenant ON host_ext_kv (ns, tenant_id);`);
+-    await client.query(`CREATE INDEX IF NOT EXISTS host_ext_kv_expires_at ON host_ext_kv (expires_at) WHERE expires_at IS NOT NULL;`);
++    await client.query(`CREATE INDEX IF NOT EXISTS host_ext_kv_expires_at ON host_ext_kv (expires_at);`);
+   },
+   55: async (client) => {
+     // ADR 1186 (WS14 ANA-2) — the analytics event outbox. Mirrors sqlite mig 57.

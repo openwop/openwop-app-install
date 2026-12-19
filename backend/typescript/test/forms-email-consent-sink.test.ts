@@ -148,7 +148,7 @@ describe('ADR 0338 — email opt-in consent sink', () => {
       createToContact: true, emailOptInField: 'newsletter', createdBy: 'test', createdAt: now, updatedAt: now,
     };
     const sub: Submission = {
-      submissionId: 'sub-cons3', tenantId, orgId, formId, contactId, values: { newsletter: true }, meta: {}, createdAt: now,
+      submissionId: 'sub-cons3', tenantId, orgId, formId, contactId, values: { newsletter: true }, optIn: { field: 'newsletter', label: 'Subscribe?', required: false }, meta: {}, createdAt: now,
     };
     await runSubmissionSinks(form, sub);
 

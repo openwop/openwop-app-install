@@ -37,13 +37,16 @@ const routes: FeatureRoute[] = [
   },
 ];
 
+// Copy in THIS file renders outside the feature's own pages (the deck's New-tab
+// menu, ⌘K, a Suspense fallback), where nothing has loaded the lazy `claude-code`
+// catalog, so i18next would return the raw key. Read always-loaded namespaces only.
 // ADR 0785 D5 — the Claude Code terminal as a chat-deck tab kind. Registered at
 // import (the registry file is core; this feature is excludable), and lazy so the
 // xterm chunk loads only when someone opens one.
 const ClaudeCodeTerminalTab = lazy(() => import('./ClaudeCodeTerminalTab.js').then((m) => ({ default: m.ClaudeCodeTerminalTab })));
 function TerminalTabKind(props: DeckTabKindProps): JSX.Element {
   return (
-    <Suspense fallback={<StateCard loading title={i18n.t('claude-code:terminalLoading')} />}>
+    <Suspense fallback={<StateCard loading title={i18n.t('common:loading')} />}>
       <ClaudeCodeTerminalTab {...props} />
     </Suspense>
   );
@@ -61,7 +64,7 @@ function RailSection(props: DeckRailSectionProps): JSX.Element {
 registerDeckTabKind({
   kind: 'claude-code',
   RailSection,
-  label: () => i18n.t('claude-code:terminalTabLabel'),
+  label: () => i18n.t('nav:claudeCodeLabel'),
   featureId: 'claude-code',
   Component: TerminalTabKind,
   // Closing the TAB stops Claude Code on the device; merely navigating away does not.
@@ -90,9 +93,9 @@ registerRouteCommandSource('claude-code', (pathname) => {
   if (!launch) return [];
   return [{
     id: `claude-code-open-${launch.id}`,
-    label: i18n.t('claude-code:cmdkOpenHere'),
-    hint: i18n.t('claude-code:cmdkOpenHereHint'),
-    group: i18n.t('claude-code:eyebrow'),
+    label: i18n.t('nav:claudeCodeOpenHere'),
+    hint: i18n.t('nav:claudeCodeOpenHereHint'),
+    group: i18n.t('nav:claudeCodeLabel'),
     icon: TerminalIcon,
     to: `/chat?newTab=claude-code&tabContext=${encodeURIComponent(launch.context)}`,
     featureId: 'claude-code',

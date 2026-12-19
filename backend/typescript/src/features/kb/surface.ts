@@ -16,9 +16,10 @@ import { assertRunScopeOrg } from '../../host/accessControlService.js';
 import { surfaceStr as str, surfaceOptCount, type FeatureSurface } from '../../host/featureSurfaces.js';
 import {
   drainReindex, getCollection, getReindexJob, kbReindexSliceChunks, kbReindexWorkflowId,
-  listCollections, ragQuery, resolveRetrievalMode, search,
+  listCollections, ragQuery, resolveRetrievalMode, searchDetailed,
   tenantRetrieve, TENANT_SCOPED_KB_ORGS, type RetrievalMode,
 } from './kbService.js';
+import { parseDocumentFilter } from './documentLabels.js';
 
 export function buildKbSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
@@ -71,14 +72,17 @@ export function buildKbSurface(scope: BundleScope): FeatureSurface {
         args.mode === 'dense' || args.mode === 'hybrid' || args.mode === 'hybrid+rerank' ? args.mode : undefined;
       const col = await getCollection(tenantId, orgId, collectionId, caller);
       const mode = override ?? (col ? resolveRetrievalMode(col) : 'dense');
-      const results = await search(tenantId, orgId, collectionId, args.query, args.topK, mode, caller);
-      return { results };
+      const { hits: results, skippedExpired } = await searchDetailed(tenantId, orgId, collectionId, args.query, args.topK, mode, caller,
+        parseDocumentFilter({ folder: args.folder, tags: args.tags })); // ADR 1250
+      // KNO-10 — how many documents were left out for being past their expiry date.
+      return { results, ...(skippedExpired ? { skippedExpired } : {}) };
     },
     /** Retrieve → augmented prompt + citations (generation is the node's job). */
     rag: async (args) => {
       await readOrg(str(args.orgId));
       const r = await ragQuery(tenantId, str(args.orgId), str(args.collectionId), args.query, args.topK,
-        typeof args.minScore === 'number' ? { minScore: args.minScore } : undefined, caller);
+        typeof args.minScore === 'number' ? { minScore: args.minScore } : undefined, caller,
+        parseDocumentFilter({ folder: args.folder, tags: args.tags }));
       // ADR 0351 P2 — coverage + embedding ride the surface so generation nodes
       // can gate (strict) and label (honesty) without a second retrieval path.
       return { query: r.query, contexts: r.contexts, citations: r.citations, augmentedPrompt: r.augmentedPrompt, coverage: r.coverage, embedding: r.embedding };
@@ -86,10 +90,12 @@ export function buildKbSurface(scope: BundleScope): FeatureSurface {
     /** Tenant-wide retrieval across the tenant's collections (the host.knowledge
      *  shape); returns empty when the tenant has none. */
     retrieve: async (args) => {
+      const filter = parseDocumentFilter({ folder: args.folder, tags: args.tags }); // ADR 1250 — before the fan-out, which swallows a collection's error
       const res = await tenantRetrieve(tenantId, {
         query: str(args.query),
         ...(Array.isArray(args.collectionIds) ? { collectionIds: (args.collectionIds as unknown[]).map(str) } : {}),
         ...(typeof args.resultLimit === 'number' ? { resultLimit: args.resultLimit } : {}),
+        ...(filter ? { filter } : {}),
       }, caller);
       const r = res ?? { chunks: [], sources: [], latencyMs: 0, hasResults: false };
       return { chunks: r.chunks, sources: r.sources, latencyMs: r.latencyMs, hasResults: r.hasResults };

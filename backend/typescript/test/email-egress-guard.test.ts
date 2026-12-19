@@ -25,6 +25,7 @@ import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { makeEmailAdapter } from '../src/host/emailAdapter.js';
 import { __resetConnectionsStore, createSecretConnection } from '../src/features/connections/connectionsService.js';
+import { setEmailSender } from '../src/features/email/emailService.js';
 import { __resetRecipientEgressGuardsForTests, __registerPermissiveEgressGuardForTests, consultRecipientEgressGuard } from '../src/host/recipientEgressGuard.js';
 import { registerEmailEgressGuard } from '../src/features/email/egressGuard.js';
 import { addSuppression, removeSuppression } from '../src/features/crm/suppressionService.js';
@@ -44,6 +45,7 @@ describe('ADR 0655 — recipient egress guard', () => {
   beforeAll(async () => {
     process.env.OPENWOP_STORAGE_DSN = 'memory://';
     process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE = 'true';
+    process.env.OPENWOP_PUBLIC_BASE_URL = 'https://app.example.test'; // every marketing send carries an opt-out link on it
     const app = await createApp({ port: 18949, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
     storage = app.locals.storage;
     await __resetConnectionsStore();
@@ -54,11 +56,13 @@ describe('ADR 0655 — recipient egress guard', () => {
     });
     await new Promise<void>((r) => sg.listen(0, '127.0.0.1', r));
     process.env.OPENWOP_SENDGRID_API_BASE = `http://127.0.0.1:${(sg.address() as AddressInfo).port}`;
+    await setEmailSender(T, T, { postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1'); // ADR 1249 — marketing email needs one
     await createSecretConnection({ tenantId: T, provider: 'sendgrid', kind: 'api_key', secret: 'SG.testkey', scope: 'user', userId: 'u1' });
     await storage.insertRun({ runId: 'run-guard', workflowId: 'w', tenantId: T, status: 'pending', inputs: null, metadata: {}, configurable: {}, createdAt: 'x', updatedAt: 'x' });
   });
   afterAll(async () => {
     delete process.env.OPENWOP_SENDGRID_API_BASE;
+    delete process.env.OPENWOP_PUBLIC_BASE_URL;
     await new Promise<void>((r) => sg.close(() => r()));
   });
   beforeEach(() => { calls = 0; __resetRecipientEgressGuardsForTests(); registerEmailEgressGuard(); });
@@ -104,8 +108,9 @@ describe('ADR 0655 — recipient egress guard', () => {
       try {
         expect(await adapter().send(msg('Gone@X.test'))).toMatchObject({ sent: false, error: 'email_recipient_suppressed' });
         expect(await adapter().send(msg('gone@x.test', { purpose: 'transactional' }))).toMatchObject({ sent: false, error: 'email_recipient_suppressed' });
-        // all-or-nothing: one suppressed cc refuses the whole message
-        expect(await adapter().send(msg('clean2@x.test', { cc: 'gone@x.test' }))).toMatchObject({ sent: false, error: 'email_recipient_suppressed' });
+        // A transactional message is ONE provider message, so one suppressed cc refuses it whole.
+        // (A marketing one is a message per person: `marketing-unsubscribe-every-send.test.ts`.)
+        expect(await adapter().send(msg('clean2@x.test', { cc: 'gone@x.test', purpose: 'transactional' }))).toMatchObject({ sent: false, error: 'email_recipient_suppressed' });
         expect(calls).toBe(0);
         // (that a refusal holds no ledger reservation is the dedicated case below)
       } finally { await removeSuppression(T, 'gone@x.test'); }

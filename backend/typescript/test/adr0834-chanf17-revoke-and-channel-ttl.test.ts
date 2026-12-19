@@ -31,7 +31,7 @@ import { initHostExtPersistence, __resetHostExtPersistence } from '../src/host/h
 import {
   listToolApprovals, makeApprovalGrant, approvalExpiresAt, recordToolApprovalRequested, resolveToolApproval, revokeToolApproval,
   CHANNEL_ASK_TTL_DEFAULT_MIN, type ToolApprovalRecord,
-} from '../src/features/conversation-tools/approvalLedger.js';
+} from '../src/host/conversationTools/approvalLedger.js';
 
 const TOOL = 'openwop:feature.code-exec.nodes.run';
 const X = { code: 'print(1)' };

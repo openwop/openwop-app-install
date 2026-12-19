@@ -21,6 +21,13 @@
  *    in plain words; harmless nulls and stray citations cost no repair; the
  *    platform-limit regeneration must pass the same check or the validated
  *    draft is kept and truncated (grade-code H1);
+ *  - platform names (2026-12-15): "Google Ads", "Twitter/X" and the other spellings
+ *    the app uses are limited like the plain name, and a platform with no check is
+ *    reported (`limits_not_checked`), never silent;
+ *  - strict grounding (2026-12-15): a claim with no source fails like an unsupported
+ *    one, after one repair that names it; offers and calls to action do not fail;
+ *  - GEN-11: stock phrases from the maintained list are named on the report (a
+ *    capped warning), and near-duplicates say how many variants are distinct;
  *  - iteration ops (unknown op fails; a valid op transforms the prompt);
  *  - persona lens + competitor block reach the prompt;
  *  - QA v2 findings (near-dups, readability) ride the quality report; the
@@ -35,10 +42,12 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  PLATFORM_LIMITS, AD_FIELD_SCHEMA_MAX, validateAdVariants, validateSocialPosts, truncateAt,
+  PLATFORM_LIMITS, AD_FIELD_SCHEMA_MAX, validateAdVariants, validateSocialPosts, truncateAt, truncateCited, strictClaimFailures, adPlatformOf, socialPlatformOf,
   findNearDuplicates, readabilityBand, findUnsupportedClaims, verifyClaims,
 } from '../../../packs/feature.campaign-channels.nodes/platformLimits.mjs';
 import { nodes as channelNodes, CHANNEL_SPEC } from '../../../packs/feature.campaign-channels.nodes/index.mjs';
+import { stripSourceMarkers } from '../src/host/contentRules/sourceMarkers.js';
+import { findGenericPhrases, distinctTextCount, GENERIC_PHRASES } from '../src/host/contentRules/similarity.js';
 
 // ADR 1020 D3 — `enabledChannels` lists every channel. A chain that sets
 // `config.skipDisabledChannel` skips a channel the brief does not enable; these
@@ -54,7 +63,7 @@ function briefFeature(extra: Record<string, unknown> = {}) {
     if (!PROJECTION_FIELDS.has(k)) throw new Error(`briefFeature mock: '${k}' is not a field the real assembleContext projection carries`);
   }
   return {
-    assembleContext: async () => ({ found: true, brief: { id: 'b1', orgId: 'o1', productName: 'FlashPick', ...extra }, contextText: 'CONTEXT', valid: true, enabledChannels: ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts'], kernel: { headline: 'H', primaryCta: 'C', proofPoints: [] } }),
+    assembleContext: async () => ({ found: true, brief: { id: 'b1', orgId: 'o1', productName: 'FlashPick', ...extra }, contextText: 'CONTEXT', valid: true, enabledChannels: ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts'], kernel: { headline: 'H', primaryCta: 'C', proofPoints: [] }, personaOrder: ['cfo-1'] }),
     getKernel: async () => ({ found: true, kernel: { headline: 'H', primaryCta: 'C', proofPoints: [] } }),
   };
 }
@@ -65,7 +74,7 @@ describe('limits table + validators', () => {
     const findings = validateAdVariants({ platformSets: [{ platform: 'Google', variants: [{ headline: 'x'.repeat(31), description: 'ok' }] }] });
     expect(findings).toEqual([{ platform: 'google', set: 0, index: 0, field: 'headline', length: 31, limit: 30 }]);
     expect(validateSocialPosts({ posts: [{ platform: 'twitter', content: 'x'.repeat(281) }] }))
-      .toEqual([{ platform: 'twitter', index: 0, field: 'content', length: 281, limit: 280 }]);
+      .toEqual([{ platform: 'x', index: 0, field: 'content', length: 281, limit: 280 }]);
   });
 
   it('duplicate same-platform sets: each finding names ITS set (QA-CODE-1)', () => {
@@ -137,6 +146,36 @@ describe('generate node enforcement', () => {
     expect(report.issues.filter((i) => i.dimension === 'charLimit')).toHaveLength(0);
   });
 
+  it('the names people and models write are limited like the plain name', async () => {
+    for (const platform of ['Google Ads', 'google', 'Google Search Ads', 'GOOGLE ADS ']) {
+      const ai = mkCallAI({ platformSets: [{ platform, variants: [{ headline: 'pick '.repeat(20), description: 'ok' }] }] });
+      const out = await channelNodes['feature.campaign-channels.nodes.generate']({ features: { 'campaign-brief': briefFeature() }, callAI: ai.fn, inputs: { briefId: 'b1', channel: 'ad_variants' } });
+      expect(out.status, platform).toBe('success');
+      const draft = out.outputs!.draft as { platformSets: Array<{ variants: Array<{ headline: string }> }>; limitsNotChecked?: unknown };
+      expect(draft.platformSets[0]!.variants[0]!.headline.length, platform).toBeLessThanOrEqual(30);
+      expect(draft.limitsNotChecked).toBeUndefined();
+    }
+    for (const platform of ['Twitter/X', 'X (Twitter)', 'twitter', 'X']) {
+      const ai = mkCallAI({ posts: [{ platform, content: 'word '.repeat(100) }] });
+      const out = await channelNodes['feature.campaign-channels.nodes.generate']({ features: { 'campaign-brief': briefFeature() }, callAI: ai.fn, inputs: { briefId: 'b1', channel: 'social_posts' } });
+      const draft = out.outputs!.draft as { posts: Array<{ content: string }> };
+      expect(draft.posts[0]!.content.length, platform).toBeLessThanOrEqual(280);
+    }
+    expect([adPlatformOf('Meta (Facebook & Instagram)'), adPlatformOf('LinkedIn Ads'), adPlatformOf('TikTok Ads'), socialPlatformOf('Facebook Page')]).toEqual(['meta', 'linkedin', 'tiktok', 'facebook']);
+  });
+
+  it('a platform whose lengths were not checked says so on the draft and in the report', async () => {
+    const ai = mkCallAI({ posts: [{ platform: 'Bluesky', content: 'hello' }, { platform: 'YouTube', content: 'a different post entirely' }, { platform: 'LinkedIn', content: 'something else again' }] });
+    const out = await channelNodes['feature.campaign-channels.nodes.generate']({ features: { 'campaign-brief': briefFeature() }, callAI: ai.fn, inputs: { briefId: 'b1', channel: 'social_posts' } });
+    expect(out.status).toBe('success');
+    expect((out.outputs!.draft as { limitsNotChecked: unknown }).limitsNotChecked).toEqual([
+      { platform: 'Bluesky', reason: 'unknown_platform' }, { platform: 'YouTube', reason: 'no_limits_on_record' },
+    ]);
+    const issues = (out.outputs!.qualityReport as { issues: Array<{ code?: string; severity: string; platform?: string; description: string }> }).issues.filter((i) => i.code === 'limits_not_checked');
+    expect(issues.map((i) => [i.severity, i.platform])).toEqual([['warning', 'Bluesky'], ['warning', 'YouTube']]);
+    expect(issues[0]!.description).toContain('"Bluesky"');
+  });
+
   it('unknown refineOp fails; valid op + persona + competitors reach the prompt', async () => {
     const bad = await channelNodes['feature.campaign-channels.nodes.generate']({
       features: { 'campaign-brief': briefFeature() }, callAI: async () => ({ data: {} }), inputs: { briefId: 'b1', channel: 'ad_variants', refineOp: 'make-it-pop' },
@@ -153,8 +192,10 @@ describe('generate node enforcement', () => {
     expect(ok.status).toBe('success');
     expect(prompt).toContain('REFINE INSTRUCTION');
     expect(prompt).toContain('urgency');
-    expect(prompt).toContain('FOCUS PERSONA: generate specifically for persona cfo-1');
-    expect(prompt).toContain('COMPETITORS: differentiate against AcmePick');
+    expect(prompt).toContain('FOCUS PERSONA: write this draft for ONE audience entry only: entry 1 of 1'); // GEN-04
+    // AGT-14: the names sit inside the untrusted fence, under the instruction line.
+    expect(prompt).toContain('COMPETITORS: differentiate against the competitors named below');
+    expect(prompt).toMatch(/BEGIN UNTRUSTED CONTENT \(from the brief's competitor list\)[^\n]*\nAcmePick/);
   });
 
   it('QA v2: near-dups + readability of THIS draft ride the report', async () => {
@@ -478,16 +519,233 @@ describe('per-claim claim-verdict verification (ADR 0355 decision 2)', () => {
     expect(report.issues.some((i) => i.dimension === 'factCheck' && i.severity === 'warning')).toBe(true);
   });
 
-  it('(c) an uncited claim rides as an uncited warning even with contexts present (never a strict failure)', async () => {
+  const generate = (headline: string, policy: 'strict' | 'best-effort', over: { description?: string; cta?: string; fixed?: string } = {}) => {
     const contexts = [{ text: 'Benchmarks show 2x throughput improvement in the warehouse.' }];
-    const draft = { platformSets: [{ platform: 'google', variants: [{ headline: 'We are 40% faster', description: 'ok' }] }] };
-    const out = await channelNodes['feature.campaign-channels.nodes.generate']({
-      features: { 'campaign-brief': briefFeature({ groundingPolicy: 'strict', kbCollectionId: 'kc1' }), kb: kbWith(contexts) },
-      callAI: async () => ({ data: draft }), inputs: { briefId: 'b1', channel: 'ad_variants' },
+    const asks: string[] = [];
+    const set = (h: string) => ({ platformSets: [{ platform: 'google', variants: [{ headline: h, description: over.description ?? 'ok', ...(over.cta ? { cta: over.cta } : {}) }] }] });
+    const run = channelNodes['feature.campaign-channels.nodes.generate']({
+      features: { 'campaign-brief': briefFeature({ groundingPolicy: policy, kbCollectionId: 'kc1' }), kb: kbWith(contexts) },
+      callAI: async (req: { messages: Array<{ content: string }> }) => {
+        asks.push(req.messages[req.messages.length - 1]!.content);
+        return { data: set(asks.length > 1 && over.fixed ? over.fixed : headline) };
+      },
+      inputs: { briefId: 'b1', channel: 'ad_variants' },
     });
-    expect(out.status).toBe('success'); // uncited alone never fails strict
-    const report = out.outputs!.qualityReport as { issues: Array<{ dimension: string; description: string }>; claimVerdicts: Array<{ verdict: string }> };
+    return { run, asks };
+  };
+
+  it('(c) a claim with no source fails strict, naming the claim, after one repair; best-effort still only warns', async () => {
+    const strict = generate('We are 40% faster', 'strict');
+    const out = await strict.run;
+    expect(out.status).toBe('failed');
+    expect(out.error?.code).toBe('grounding_insufficient');
+    expect(out.error?.message).toContain('"We are 40% faster"');
+    expect(strict.asks).toHaveLength(2);
+    expect(strict.asks[1]).toContain('We are 40% faster');
+
+    const be = await generate('We are 40% faster', 'best-effort').run;
+    expect(be.status).toBe('success');
+    const report = be.outputs!.qualityReport as { issues: Array<{ dimension: string; severity: string; description: string }>; claimVerdicts: Array<{ verdict: string }> };
     expect(report.claimVerdicts.some((v) => v.verdict === 'uncited')).toBe(true);
-    expect(report.issues.some((i) => i.dimension === 'factCheck' && i.description.includes('no [src_N] citation'))).toBe(true);
+    expect(report.issues.some((i) => i.dimension === 'factCheck' && i.severity === 'warning' && i.description.includes('no [src_N] citation'))).toBe(true);
+  });
+
+  it('(d) strict accepts the repaired draft, and the [1] form the knowledge block numbers its sources with', async () => {
+    const repaired = await generate('We are 40% faster', 'strict', { fixed: '2x throughput [src_1]' }).run;
+    expect(repaired.status, JSON.stringify(repaired.error)).toBe('success');
+    const bare = generate('2x throughput [1]', 'strict');
+    const out = await bare.run;
+    expect(out.status, JSON.stringify(out.error)).toBe('success');
+    expect(bare.asks).toHaveLength(1);
+    expect(JSON.stringify(out.outputs!.draft)).toContain('2x throughput [src_1]');
+  });
+
+  it('(e) strict does not fail copy that states no fact: an offer, a call to action, a plain line', async () => {
+    const out = generate('Meet the picker', 'strict', { description: 'Get 20% off this week.', cta: 'Save 20% now' });
+    expect((await out.run).status).toBe('success');
+    expect(out.asks).toHaveLength(1);
+    // An offer does not hide a claim beside it.
+    expect((await generate('20% off and 3x faster', 'strict').run).status).toBe('failed');
+  });
+
+  it('(f) offers and promises need no source; performance claims do, on both sides of the same wording', () => {
+    const failing = (s: string): number => strictClaimFailures([s], [{ text: 'nothing relevant' }]).count;
+    for (const offer of [
+      'Save 20% this week', 'Save up to 50% today', 'Save 20%', 'Save 10% on your first order', 'Get 15% off your first order', '0% interest for 12 months',
+      '20% Rabatt auf alles', '50% de rabais', '20% de descuento', 'We are 100% committed to you', '100% satisfaction guaranteed',
+      // An instruction to the reader, alone or after another one.
+      'Order now and save 20%', 'Now save 20%', 'Book today, get 20% off', 'Black Friday: 20% off everything', 'Use code SPRING for 20% off', '20% off and free shipping', 'Save 20% for a limited time',
+      'Save 20% through Friday', 'Save 20% until March 31', 'Save 20% before midnight', 'Spring sale: save 20%', 'This week only: save 20%', '🔥🔥🔥 Save   20%!!! 🔥',
+      'Obtén 20% de descuento hoy', 'Sichern Sie sich 20% Rabatt', 'Profitez de 20% de remise', 'Ganhe 20% de desconto',
+    ]) expect(failing(offer), offer).toBe(0);
+    for (const claim of [
+      '40% faster', 'We are 40% faster', 'Save 40% on picking costs', 'Save 40% of your time', 'Save 40% this year on labour costs', '40% de réduction des coûts',
+      'Reduce errors by 25%', '0% downtime', '100% uptime', '100% organic', 'Save 20% today and ship 3x faster',
+      // After a subject the same verb states a fact, in every language offers are read in.
+      'Our customers save 40%.', 'Retailers save 25% this year', 'Warehouses save up to 50% today.', 'Teams that switch get 30%.', 'Our customers get 20% off',
+      'Los clientes obtienen 20% de descuento', 'Unsere Kunden erhalten 20% Rabatt', 'Nos clients obtiennent 50% de rabais', 'Os clientes ganham 20% de desconto', 'I clienti ottengono 20% di sconto', 'Klanten krijgen 20% korting',
+      // "Until", "through" and "before" need a date or a time; nothing but the offer's terms may follow.
+      'Save 20% through automation', 'Save 30% before lunch on packing', 'Save 40% now through automation', 'Save 40%, thanks to automation',
+      // A label that reports something is not a fresh start.
+      'Results: save 40%.', 'Case study: save 30% today', 'What our customers did: save 40%.', 'Our results – save 40%',
+      // Nor is a joining word whose clause has a subject, or a noun spelled like an instruction.
+      'Retailers switch and save 40%.', 'Shop owners switch and save 25%.', 'Join the retailers who switch and save 40%.', 'Teams automate picking, cut errors, save 30%.',
+      'Customers take 20% off their picking times', 'We cut returns 20% off the baseline', '20% off the baseline', '0% commission errors', '100% focused robots', 'Our users are 100% committed to the platform', 'Get 30%',
+      // The claim sits past the 160 characters a verdict displays.
+      `${'and more detail '.repeat(12)}20% off and 40% faster`,
+    ]) expect(failing(claim), claim).toBe(1);
+  });
+
+  it('(f2) a long run in a draft is read in linear time: one slow match would block every tenant', () => {
+    // Seconds to minutes when a pattern rescans the run from each of its characters, and
+    // under half a second when none does, so the ceiling can be far from both.
+    for (const unit of [' ', '\n', '!', '.', '7', '%', '[', '.!', '- ', 'now ', 'today ', '7% ', 'Save 20% ', 'order now and ', '% [!. 7', 'word [src_1] ', '[src_1](https://']) {
+      const text = `Calm ${unit.repeat(Math.ceil(100_000 / unit.length))} x 40% better`; // no measured word, so the offer patterns run too
+      const started = performance.now();
+      expect(strictClaimFailures([text], [{ text: 'nothing relevant' }]).count, unit).toBeGreaterThan(0);
+      findUnsupportedClaims(text);
+      truncateCited(text, 280);
+      expect(performance.now() - started, `a run of ${JSON.stringify(unit)}`).toBeLessThan(3_000);
+    }
+  }, 60_000);
+
+  it('(g) a marker counts only when it names a retrieved source; one real marker is enough beside an invented one', async () => {
+    const one = [{ text: 'Benchmarks show 2x throughput.' }];
+    const verdict = (s: string): string => verifyClaims([s], one)[0].verdict;
+    expect([verdict('2x throughput [src_99]'), verdict('2x throughput [src_0]')]).toEqual(['uncited', 'uncited']);
+    expect([verdict('2x throughput [src_1][src_99]'), verdict('2x throughput [src_99, src_1]')]).toEqual(['supported', 'supported']);
+    expect(verdict('9x throughput [src_1][src_99]')).toBe('unsupported'); // the real source must still say it
+    const out = await generate('2x throughput [src_99]', 'strict').run;
+    expect(out.status).toBe('failed');
+    expect(out.error?.message).toContain('"2x throughput [src_99]"');
+  });
+
+  it('(h) a cut keeps each citation in its own sentence, so a cited claim still passes strict', async () => {
+    const post = `We deliver 2x throughput [src_1]. ${'Teams like the calm. '.repeat(20)}Come and see it [src_1].`;
+    const out = await channelNodes['feature.campaign-channels.nodes.generate']({
+      features: { 'campaign-brief': briefFeature({ groundingPolicy: 'strict', kbCollectionId: 'kc1' }), kb: kbWith([{ text: 'Benchmarks show 2x throughput.' }]) },
+      callAI: async () => ({ data: { posts: [{ platform: 'Twitter/X', content: post }] } }), inputs: { briefId: 'b1', channel: 'social_posts' },
+    });
+    expect(out.status, JSON.stringify(out.error)).toBe('success');
+    const draft = out.outputs!.draft as { posts: Array<{ content: string }>; truncated?: unknown[] };
+    expect(draft.truncated).toHaveLength(1);
+    expect(draft.posts[0]!.content.startsWith('We deliver 2x throughput [src_1]. Teams')).toBe(true);
+    expect(validateSocialPosts(draft)).toEqual([]);
+    // The sentence the cut lands in keeps the citation it would lose, and no other sentence's.
+    expect(truncateCited('2x throughput for every single picker here [src_1]. Then 3x [src_2].', 30).text).toBe('2x throughput for every [src_1]');
+    // A line break before the marker is not published on top of the limit.
+    const broken = truncateCited('Up 40% now\n[src_1] and a lot more words here', 10);
+    expect(broken).toEqual({ text: 'Up 40% now [src_1]', truncated: true });
+    expect(stripSourceMarkers(broken.text)).toHaveLength(10);
+  });
+
+  it('(i) an image direction is not a claim in a creative brief; its message is', async () => {
+    const run = (messagingContext: string) => channelNodes['feature.campaign-channels.nodes.generate']({
+      features: { 'campaign-brief': briefFeature({ groundingPolicy: 'strict', kbCollectionId: 'kc1' }), kb: kbWith([{ text: 'Benchmarks show 2x throughput.' }]) },
+      callAI: async () => ({ data: { briefs: [{ format: 'square', sceneDescription: 'A warehouse with a 50% blue tint, product at 2x scale', messagingContext }] } }), inputs: { briefId: 'b1', channel: 'creative_briefs' },
+    });
+    const ok = await run('Calm picking');
+    expect(ok.status, JSON.stringify(ok.error)).toBe('success');
+    expect((await run('40% faster picking')).status).toBe('failed');
+  });
+});
+
+// Campaign Studio GEN-11 — stock phrases and the near-duplicate shortfall, on the
+// quality report. Sabotage (each reds a case here): matching inside a longer word;
+// a hyphen or a curly apostrophe hiding a phrase; counting a phrase once however
+// often it occurs; an unsorted result; a citation marker splitting a phrase; the
+// deduction uncapped, or large enough to fail a draft on its own; A≈B and B≈C
+// counted as two distinct texts; a field of the channel left unread.
+describe('GEN-11 — stock phrases and the variety shortfall', () => {
+  const qc = channelNodes['feature.campaign-channels.nodes.content-quality-check'];
+  interface Issue { dimension: string; severity: string; code?: string; description: string; phrases?: Array<{ phrase: string; count: number }>; distinct?: number; total?: number }
+  const check = async (channel: string, draft: Record<string, unknown>): Promise<{ overallScore: number; passesThreshold: boolean; issues: Issue[] }> => {
+    const out = await qc({ inputs: { draft, channel } });
+    return out.outputs!.report as { overallScore: number; passesThreshold: boolean; issues: Issue[] };
+  };
+  const generic = (r: { issues: Issue[] }): Issue | undefined => r.issues.find((i) => i.dimension === 'genericPhrasing');
+
+  it('findGenericPhrases: whole words, any case, hyphens and curly apostrophes read as plain, every occurrence counted, most frequent first', () => {
+    expect(findGenericPhrases([
+      'A game-changer for picking. Truly a GAME CHANGER.',
+      'In today’s fast-paced world, look no further.',
+      // A longer word on EITHER side is not the phrase (each side on its own).
+      'Our endgame changer, some game changers, an outlook no further and look no furthermore do not count.',
+    ])).toEqual([
+      { phrase: 'game changer', count: 2 },
+      { phrase: "in today's fast paced world", count: 1 },
+      { phrase: 'look no further', count: 1 },
+    ]);
+    expect(findGenericPhrases(['Pick 40% faster with two robots.', '', null, 42])).toEqual([]);
+    expect(findGenericPhrases([])).toEqual([]);
+    // A caller's own list: a regex character in a phrase is matched as written.
+    expect(findGenericPhrases(['a+ work, aaa work, a work'], ['a+ work'])).toEqual([{ phrase: 'a+ work', count: 1 }]);
+  });
+
+  it('the list is lower case, plain, trimmed and free of repeats, so a phrase can be found and is counted once', () => {
+    expect(GENERIC_PHRASES.length).toBeGreaterThanOrEqual(30);
+    expect(new Set(GENERIC_PHRASES).size).toBe(GENERIC_PHRASES.length);
+    for (const p of GENERIC_PHRASES) {
+      expect(p, p).toBe(p.toLowerCase().trim());
+      expect(p, p).toMatch(/^[a-z' ]+$/);
+      expect(findGenericPhrases([`Well, ${p}.`]).map((h) => h.phrase), p).toContain(p);
+    }
+  });
+
+  it('distinctTextCount groups near-duplicates transitively and ignores a pair outside the list', () => {
+    expect(distinctTextCount(4, [])).toBe(4);
+    expect(distinctTextCount(4, [{ a: 0, b: 1, similarity: 0.9 }])).toBe(3);
+    expect(distinctTextCount(4, [{ a: 0, b: 1, similarity: 0.9 }, { a: 1, b: 2, similarity: 0.9 }, { a: 0, b: 2, similarity: 0.9 }])).toBe(2);
+    expect(distinctTextCount(4, [{ a: 0, b: 1, similarity: 0.9 }, { a: 2, b: 3, similarity: 0.9 }])).toBe(2);
+    expect(distinctTextCount(2, [{ a: 0, b: 7, similarity: 0.9 }, { a: -1, b: 1, similarity: 0.9 }])).toBe(2);
+    expect(distinctTextCount(0, [])).toBe(0);
+  });
+
+  it('the report names each stock phrase with its count and takes 2 points a phrase', async () => {
+    const clean = await check('email_sequence', { emails: [{ position: 1, subjectLines: ['Pick faster'], body: 'Two robots. One aisle.' }], citations: [{ docId: 'd', marker: 'src_1' }] });
+    expect(generic(clean)).toBeUndefined();
+    expect(clean.overallScore).toBe(100);
+    const r = await check('email_sequence', {
+      emails: [{ position: 1, subjectLines: ['A game-changer for your warehouse'], previewText: 'Look no further', body: 'This game [src_1] changer is cutting-edge.' }],
+      citations: [{ docId: 'd', marker: 'src_1' }],
+    });
+    expect(generic(r)).toEqual({
+      dimension: 'genericPhrasing', severity: 'warning', code: 'generic_phrasing',
+      phrases: [{ phrase: 'game changer', count: 2 }, { phrase: 'cutting edge', count: 1 }, { phrase: 'look no further', count: 1 }],
+      description: '3 stock phrase(s) that read as generic: "game changer", "cutting edge", "look no further". Replace each with something specific to this product.',
+    });
+    expect(r.overallScore).toBe(94);
+    expect(r.passesThreshold).toBe(true);
+  });
+
+  it('every copy field of the channel is read: a landing page title, an ad description, a post, a creative brief scene', async () => {
+    const brief = await check('creative_briefs', { briefs: [{ sceneDescription: 'A rich tapestry of colour', messagingContext: 'Plain.' }], citations: [{ docId: 'd', marker: 'src_1' }] });
+    expect(generic(brief)?.phrases).toEqual([{ phrase: 'rich tapestry', count: 1 }]);
+    const page = await check('landing_page', { title: 'A paradigm shift', metaDescription: 'm', sections: [{ heading: 'h', body: 'Plain body.' }], citations: [{ docId: 'd', marker: 'src_1' }] });
+    expect(generic(page)?.phrases).toEqual([{ phrase: 'paradigm shift', count: 1 }]);
+    const ad = await check('ad_variants', { platformSets: [{ platform: 'google', variants: [{ headline: 'Pick faster', description: 'State-of-the-art robots' }] }], citations: [{ docId: 'd', marker: 'src_1' }] });
+    expect(generic(ad)?.phrases).toEqual([{ phrase: 'state of the art', count: 1 }]);
+    const post = await check('social_posts', { posts: [{ platform: 'linkedin', content: 'We’ve got you covered.' }], citations: [{ docId: 'd', marker: 'src_1' }] });
+    expect(generic(post)?.phrases).toEqual([{ phrase: "we've got you covered", count: 1 }]);
+  });
+
+  it('the deduction stops at 10 points, the list at 8 and the sentence at 5, so stock phrases alone never fail a draft', async () => {
+    const nine = GENERIC_PHRASES.slice(0, 9);
+    const r = await check('social_posts', { posts: [{ platform: 'linkedin', content: nine.join('. ') }], citations: [{ docId: 'd', marker: 'src_1' }] });
+    const issue = generic(r)!;
+    expect(issue.phrases).toEqual(nine.slice(0, 8).map((phrase) => ({ phrase, count: 1 })));
+    expect(issue.description).toBe(`9 stock phrase(s) that read as generic: ${nine.slice(0, 5).map((p) => `"${p}"`).join(', ')}, and more. Replace each with something specific to this product.`);
+    expect(r.overallScore).toBe(90);
+    expect(r.passesThreshold).toBe(true);
+  });
+
+  it('near-duplicates say how many variants are really distinct', async () => {
+    const r = await check('email_sequence', {
+      emails: [{ position: 1, subjectLines: ['Pick faster with two robots', 'Pick faster with two robots!', 'Pick faster with two robots.', 'Ship every order the same day'], body: 'Body.' }],
+      citations: [{ docId: 'd', marker: 'src_1' }],
+    });
+    const variety = r.issues.find((i) => i.dimension === 'variety')!;
+    expect([variety.distinct, variety.total]).toEqual([2, 4]);
+    expect(variety.description).toBe('3 near-duplicate variant pair(s): only 2 of 4 variants are distinct — regenerate for variety.');
   });
 });

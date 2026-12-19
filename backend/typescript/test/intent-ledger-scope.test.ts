@@ -10,7 +10,7 @@
  * disabled / requireApproval, or an agent-default side erasing the restricted one.
  */
 import { describe, it, expect } from 'vitest';
-import { intersectScopes, resolveCapabilityScope } from '../src/features/conversation-tools/scopeResolver.js';
+import { intersectScopes, resolveCapabilityScope } from '../src/host/conversationTools/scopeResolver.js';
 
 describe('intersectScopes (never-widen)', () => {
   it('agent-default on either side ⇒ the other', () => {

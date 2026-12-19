@@ -73,7 +73,7 @@
     },
     "observability": {
       "type": "object",
-      "description": "Optional v1 hints about emitted spans/metrics/logs. See observability.md.",
+      "description": "Optional v1 hints about emitted spans/metrics/logs. The span contract is telemetry.md.",
       "properties": {
         "otel": {
           "type": "object",
@@ -106,15 +106,14 @@
             },
             "debugBundleExport": {
               "type": "boolean",
-              "description": "Host exposes `POST /v1/host/sample/test/debug-bundle/export` returning the same payload shape as `GET /v1/runs/{runId}/debug-bundle` per `spec/v1/debug-bundle.md`. Conformance verifies the serialized bundle doesn't carry BYOK canaries. When advertised true, the host MUST serve a 200 response with the documented shape."
+              "description": "Host exposes a test-seam export returning a debug bundle (`debug-bundle.schema.json`); v2 defines no seam or operation path for it. Conformance verifies the serialized bundle doesn't carry BYOK canaries. When advertised true, the host MUST serve a 200 response with the documented shape."
             }
           },
           "deprecated": true,
           "x-openwop-remove-in": "3.0"
         }
       },
-      "additionalProperties": false,
-      "x-openwop-seeded-from": "v1"
+      "additionalProperties": false
     },
     "minClientVersion": {
       "type": "string",
@@ -128,8 +127,7 @@
         "minLength": 1
       },
       "uniqueItems": true,
-      "description": "Optional v1 host-advertised opaque capability ids that NodeModules may declare in `NodeModule.requires`. Naming convention: dotted, domain-scoped (`chat.sendPrompt`, `canvas.write`, `secrets.byok`). Provider value shapes are documented per-capability alongside consumers, NOT in the protocol package — the protocol owns the *check*, not domain provider contracts. A client that submits a workflow whose nodes declare a `requires` entry SHOULD first verify the host advertises that capability; a host that lacks a capability MUST refuse to dispatch nodes that declare it, terminating the run with `RunSnapshot.error.code = 'capability_not_provided'`. See `capabilities.md` §\"Runtime capabilities\".",
-      "x-openwop-seeded-from": "v1"
+      "description": "Optional v1 host-advertised opaque capability ids that NodeModules may declare in `NodeModule.requires`. Naming convention: dotted, domain-scoped (`chat.sendPrompt`, `canvas.write`, `secrets.byok`). Provider value shapes are documented per-capability alongside consumers, NOT in the protocol package — the protocol owns the *check*, not domain provider contracts. A client that submits a workflow whose nodes declare a `requires` entry SHOULD first verify the host advertises that capability; a host that lacks a capability MUST refuse to dispatch nodes that declare it, terminating the run with `RunSnapshot.error.code = 'capability_not_provided'`. See `capabilities.md` §\"Runtime capabilities\"."
     },
     "testing": {
       "type": "object",
@@ -172,8 +170,7 @@
           "additionalProperties": false
         }
       },
-      "additionalProperties": true,
-      "x-openwop-seeded-from": "v1"
+      "additionalProperties": true
     },
     "conformance": {
       "type": "object",
@@ -193,8 +190,7 @@
           "description": "RFC 0168 §C.1 — the host serves the conformance seams profile (api/seams-v2.yaml) at /conformance/seams/…. Absent means the seam-driven scenarios record `blocked`, never a pass."
         }
       },
-      "additionalProperties": false,
-      "x-openwop-seeded-from": "v1"
+      "additionalProperties": false
     },
     "fixtures": {
       "type": "array",
@@ -203,8 +199,7 @@
         "minLength": 1
       },
       "uniqueItems": true,
-      "description": "Optional v1 fixture workflow IDs the host has seeded. The conformance suite uses this list to decide which fixture-dependent scenarios run vs. skip. Each ID matches a stub at `node_modules/@openwop/openwop-conformance/fixtures/{id}.json`. Hosts MAY advertise vendor-prefixed IDs; clients MUST tolerate unknown IDs. Empty array or absent means the host advertises no fixtures.",
-      "x-openwop-seeded-from": "v1"
+      "description": "Optional v1 fixture workflow IDs the host has seeded. The conformance suite uses this list to decide which fixture-dependent scenarios run vs. skip. Each ID matches a stub at `node_modules/@openwop/openwop-conformance/fixtures/{id}.json`. Hosts MAY advertise vendor-prefixed IDs; clients MUST tolerate unknown IDs. Empty array or absent means the host advertises no fixtures."
     },
     "compliance": {
       "type": "object",
@@ -218,7 +213,7 @@
             "hash",
             "passthrough"
           ],
-          "description": "Server's default masking mode for fields marked sensitive. `mask` (default): replace with `\"[REDACTED]\"`. `omit`: drop the field entirely. `hash`: replace with `\"sha256:<hex>\"` for audit-only equality. `passthrough`: record as-is (NOT recommended for production). Workflow authors MAY override per-workflow via `metadata.complianceConfig.maskingMode`. See observability.md §Privacy classification."
+          "description": "Server's default masking mode for fields marked sensitive. `mask` (default): replace with `\"[REDACTED]\"`. `omit`: drop the field entirely. `hash`: replace with `\"sha256:<hex>\"` for audit-only equality. `passthrough`: record as-is (NOT recommended for production). Workflow authors MAY override per-workflow via `metadata.complianceConfig.maskingMode`. PRIVACY CLASSIFICATION (re-homed from v1 `observability.md` §\"Privacy classification\" by RFC 0266): a field is marked sensitive by `WorkflowVariable.sensitive`, `WorkflowNode.outputSensitivity`, a pack's `nodes[].outputs[<port>].sensitive` or `ChannelDeclaration.sensitive`, and `WorkflowMetadata.complianceClass` sets the run's tier. A server SHOULD default to `mask` for any field marked sensitive, SHOULD apply masking before the event reaches the durable event log, and SHOULD apply one mode consistently within a run so replays produce identical event logs. The spec does not detect PII: authors and pack maintainers MUST annotate fields."
         },
         "supportedClasses": {
           "type": "array",
@@ -236,8 +231,7 @@
           "description": "Compliance classes this server applies special handling for. A server MAY accept all five classes but only enforce stricter retention on a subset; this field declares the operational reality so workflow authors can choose a server appropriately."
         }
       },
-      "additionalProperties": true,
-      "x-openwop-seeded-from": "v1"
+      "additionalProperties": true
     },
     "signingKeys": {
       "type": "array",
@@ -280,11 +274,11 @@
     },
     "discovery": {
       "type": "object",
-      "description": "Discovery advertisement (capabilities-change-detection.md). Optional in v1; absence means the host serves only the public unauthenticated payload at /.well-known/openwop. Landed by RFC 0011.",
+      "description": "Discovery advertisement (capabilities.md §1; the scoped-view rules are `authScoped`'s). Optional in v1; absence means the host serves only the public unauthenticated payload at /.well-known/openwop. Landed by RFC 0011.",
       "properties": {
         "authScoped": {
           "type": "object",
-          "description": "Auth-scoped discovery advertisement (capabilities-change-detection.md §\"Scoped capability views\"). Hosts that return a different payload when called with Authorization than when called anonymously declare it here. The authenticated view MUST still satisfy the base capabilities.schema.json shape per the spec annex.",
+          "description": "Auth-scoped discovery advertisement. Hosts that return a different payload when called with Authorization than when called anonymously declare it here. The public payload MUST NOT reveal private tenant features, secret names, provider keys, or premium-only capabilities that would disclose customer configuration. The authenticated view MUST still satisfy the base capabilities.schema.json shape; it MAY omit capabilities the caller cannot use and MAY include optional fields hidden from the public payload. Scoped discovery MUST NOT become an authorization oracle: a caller learns only about capabilities it is allowed to use. (Re-homed from v1 `capabilities-change-detection.md` §\"Scoped capability views\" by RFC 0266.)",
           "properties": {
             "mode": {
               "type": "string",
@@ -303,8 +297,7 @@
           "additionalProperties": false
         }
       },
-      "additionalProperties": false,
-      "x-openwop-seeded-from": "v1"
+      "additionalProperties": false
     },
     "preferredVersion": {
       "type": "string",
@@ -542,7 +535,7 @@
         "defaults": {
           "type": "object",
           "additionalProperties": false,
-          "description": "RFC 0029 §B. Per-kind host-default PromptRefs that apply at resolution chain layer 4 (`host-defaults`) per `spec/v1/prompts.md` §\"Resolution chain (normative)\". Advertised so clients can preview the full chain at edit time without dispatching a node. Hosts MAY ship per-kind defaults; the openwop spec ships none.",
+          "description": "RFC 0029 §B. Per-kind host-default PromptRefs that apply at resolution chain layer 4 (`host-defaults`) per host-services.md §`prompts`, Resolution. Advertised so clients can preview the full chain at edit time without dispatching a node. Hosts MAY ship per-kind defaults; the openwop spec ships none.",
           "properties": {
             "system": {
               "$ref": "./prompt-ref.schema.json"
@@ -560,7 +553,7 @@
         },
         "agentBindings": {
           "type": "boolean",
-          "description": "RFC 0029 §B. When `true`, the host honors `AgentManifest.promptOverrides[kind]` and `AgentManifest.promptLibraryRef` at resolution chain layer 2 (`agent-overrides` / `agent-library-default`) per `spec/v1/prompts.md` §\"Resolution chain (normative)\". When `false` or absent, layer 2 is skipped — the host applies only layers 1, 3, 4. Conformance scenarios for agent-binding resolution are gated on this flag."
+          "description": "RFC 0029 §B. When `true`, the host honors `AgentManifest.promptOverrides[kind]` and `AgentManifest.promptLibraryRef` at resolution chain layer 2 (`agent-overrides` / `agent-library-default`) per host-services.md §`prompts`, Resolution. When `false` or absent, layer 2 is skipped — the host applies only layers 1, 3, 4. Conformance scenarios for agent-binding resolution are gated on this flag."
         }
       },
       "allOf": [
@@ -599,7 +592,7 @@
         }
       ],
       "description": "core/capabilities.md#prompts — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0027",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/prompts.schema.json"
     },
     "nodePackRuntimes": {
       "type": "object",
@@ -710,7 +703,7 @@
         }
       ],
       "description": "core/capabilities.md#nodePackRuntimes — witness: claims-check; maturity experimental/none; RFC 0008",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/nodePackRuntimes.schema.json"
     },
     "secrets": {
       "type": "object",
@@ -835,7 +828,7 @@
         }
       ],
       "description": "core/capabilities.md#secrets — witness: witnessable-gated; maturity experimental/multi-witness",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/secrets.schema.json"
     },
     "connections": {
       "type": "object",
@@ -1002,7 +995,7 @@
         }
       ],
       "description": "core/capabilities.md#selfHostedRunner — witness: witnessable-gated; maturity experimental/single-witness; RFC 0122",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/selfHostedRunner.schema.json"
     },
     "purposePropagation": {
       "type": "object",
@@ -1079,7 +1072,7 @@
         }
       ],
       "description": "core/capabilities.md#purposePropagation — witness: witnessable-gated; maturity experimental/single-witness; RFC 0128",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/purposePropagation.schema.json"
     },
     "dataResidency": {
       "type": "object",
@@ -1162,7 +1155,7 @@
         }
       ],
       "description": "core/capabilities.md#dataResidency — witness: witnessable-gated; maturity experimental/single-witness; RFC 0129",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/dataResidency.schema.json"
     },
     "anonymousActor": {
       "type": "object",
@@ -1291,7 +1284,7 @@
         }
       ],
       "description": "core/capabilities.md#anonymousActor — witness: seam-gated; maturity experimental/none; RFC 0132",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/anonymousActor.schema.json"
     },
     "credentials": {
       "type": "object",
@@ -1393,7 +1386,7 @@
         }
       ],
       "description": "core/capabilities.md#credentials — witness: witnessable-gated; maturity experimental/single-witness; RFC 0046",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/credentials.schema.json"
     },
     "feedback": {
       "type": "object",
@@ -1493,7 +1486,7 @@
         }
       ],
       "description": "core/capabilities.md#feedback — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0056",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/feedback.schema.json"
     },
     "replay": {
       "type": "object",
@@ -1841,7 +1834,7 @@
         }
       ],
       "description": "core/capabilities.md#authorization — witness: witnessable-gated; maturity experimental/single-witness; RFC 0049",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/authorization.schema.json"
     },
     "multiPartyConversation": {
       "type": "object",
@@ -1919,7 +1912,7 @@
         }
       ],
       "description": "core/capabilities.md#multiPartyConversation — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0101",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/multiPartyConversation.schema.json"
     },
     "conversationTurnModelProvenance": {
       "type": "object",
@@ -1991,8 +1984,7 @@
           }
         }
       ],
-      "description": "core/capabilities.md#conversationTurnModelProvenance — witness: witnessable-gated; maturity experimental/single-witness; RFC 0109",
-      "x-openwop-seeded-from": "v1"
+      "description": "core/capabilities.md#conversationTurnModelProvenance — witness: witnessable-gated; maturity experimental/single-witness; RFC 0109"
     },
     "channelPresence": {
       "type": "object",
@@ -2064,8 +2056,7 @@
           }
         }
       ],
-      "description": "core/capabilities.md#channelPresence — witness: witnessable-gated; maturity experimental/none; RFC 0110",
-      "x-openwop-seeded-from": "v1"
+      "description": "core/capabilities.md#channelPresence — witness: witnessable-gated; maturity experimental/none; RFC 0110"
     },
     "multiAgent": {
       "type": "object",
@@ -2185,7 +2176,7 @@
                       "pattern": "^x-host-[a-z][a-z0-9-]*-[a-z][a-z0-9-]*$"
                     }
                   ],
-                  "description": "The LLM cache-key recipe the host honors. `spec-rfc-0041` = the canonical recipe in `replay.md` §\"LLM cache-key recipe\" §A + §B + §C. Vendor-specific recipes use the canonical host-extension namespace string matching `^x-host-<host>-<recipe-name>$` per `spec/v1/host-extensions.md` §\"Canonical prefixes\"; the matching algorithm MUST be documented at the host's discovery doc."
+                  "description": "The LLM cache-key recipe the host honors. `spec-rfc-0041` = the canonical recipe in `replay.md` §\"LLM cache-key recipe\" §A + §B + §C. Vendor-specific recipes use the canonical host-extension namespace string matching `^x-host-<host>-<recipe-name>$` per the host-extension convention (`ids.schema.json` description); the matching algorithm MUST be documented at the host's discovery doc."
                 },
                 "refusalDivergenceEmission": {
                   "type": "boolean",
@@ -2204,7 +2195,7 @@
             },
             "contextBudget": {
               "type": "object",
-              "description": "RFC 0111 (`Active`, `version >= 5`). Opt-in, token-denominated bound on the orchestrator transcript the host feeds each iteration, plus a declared summarization contract for turns evicted beyond that budget. SCOPE: governs the RFC 0061 per-iteration ORCHESTRATOR-LOOP transcript (`multi-agent-execution.md` §\"Per-iteration state inputs\" input 3 — the same transcript `transcriptWindow` bounds), NOT a general chat-conversation history. A host whose orchestrator loop does not run real model turns (e.g. a mock supervisor) MUST NOT advertise this block, exactly as it MUST NOT dishonestly advertise `transcriptWindow`. Budget-only advertisement (`transcriptTokenBudget` + `tokenCounter` WITHOUT `summarization`) is valid for a host that HAS a real orchestrator loop but does not summarize. Purely additive: a host that omits this block behaves exactly as today, including `transcriptWindow`'s `absent ⇒ unbounded` default (NOT flipped by this RFC). Complements (does not replace) the event-count `transcriptWindow`; when both bound a turn the host MUST honor whichever is tighter. Summarization here is a NONDETERMINISTIC host output governed exactly like an RFC 0041 envelope: each substitution MUST be recorded as a `context.summarized` event whose `summaryRef` artifact replay reuses (never re-summarizes) per `multi-agent-execution.md` §\"Context economy (RFC 0111)\".",
+              "description": "RFC 0111 (`Active`, `version >= 5`). Opt-in, token-denominated bound on the orchestrator transcript the host feeds each iteration, plus a declared summarization contract for turns evicted beyond that budget. SCOPE: governs the RFC 0061 per-iteration ORCHESTRATOR-LOOP transcript (the log tail execution.md §`multiAgent` names as a turn input — the same transcript `transcriptWindow` bounds), NOT a general chat-conversation history. A host whose orchestrator loop does not run real model turns (e.g. a mock supervisor) MUST NOT advertise this block, exactly as it MUST NOT dishonestly advertise `transcriptWindow`. Budget-only advertisement (`transcriptTokenBudget` + `tokenCounter` WITHOUT `summarization`) is valid for a host that HAS a real orchestrator loop but does not summarize. Purely additive: a host that omits this block behaves exactly as today, including `transcriptWindow`'s `absent ⇒ unbounded` default (NOT flipped by this RFC). Complements (does not replace) the event-count `transcriptWindow`; when both bound a turn the host MUST honor whichever is tighter. Summarization here is a NONDETERMINISTIC host output governed exactly like an RFC 0041 envelope: each substitution MUST be recorded as a `context.summarized` event whose `summaryRef` artifact replay reuses (never re-summarizes; execution.md §`multiAgent`).",
               "additionalProperties": false,
               "properties": {
                 "transcriptTokenBudget": {
@@ -2295,7 +2286,7 @@
         }
       ],
       "description": "core/capabilities.md#multiAgent — witness: claims-check; maturity experimental/multi-witness; RFC 0037",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/multiAgent.schema.json"
     },
     "modelCapabilities": {
       "type": "object",
@@ -2381,7 +2372,7 @@
         }
       ],
       "description": "core/capabilities.md#modelCapabilities — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0031",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/modelCapabilities.schema.json"
     },
     "providerUsage": {
       "type": "object",
@@ -2463,7 +2454,7 @@
         }
       ],
       "description": "core/capabilities.md#providerUsage — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0026",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/providerUsage.schema.json"
     },
     "aiProviders": {
       "type": "object",
@@ -3409,7 +3400,7 @@
         },
         "retention": {
           "type": "object",
-          "description": "RFC 0080 §A (`retention/forget` dimension) — NEW optional. TTL expiry (`agent-memory.md §TTL`) and/or an explicit forget operation. Absent ⇒ no TTL beyond `ttlSupported` and no forget operation advertised. `forget` is a host-managed mutation OUTSIDE the replay envelope (RFC 0080 §UQ3 / `replay.md` §Recorded-fact events — a replay re-reads the log-recorded snapshot, not live memory).",
+          "description": "RFC 0080 §A (`retention/forget` dimension) — NEW optional. TTL expiry (host-services.md §`memory`, Size and expiry) and/or an explicit forget operation. Absent ⇒ no TTL beyond `ttlSupported` and no forget operation advertised. `forget` is a host-managed mutation OUTSIDE the replay envelope (RFC 0080 §UQ3 / `replay.md` §Recorded-fact events — a replay re-reads the log-recorded snapshot, not live memory).",
           "additionalProperties": false,
           "properties": {
             "ttl": {
@@ -3479,7 +3470,7 @@
         }
       ],
       "description": "core/capabilities.md#memory — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0004",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/memory.schema.json"
     },
     "conversationPrimitive": {
       "type": "object",
@@ -3551,8 +3542,7 @@
           }
         }
       ],
-      "description": "core/capabilities.md#conversationPrimitive — witness: claims-check; maturity experimental/multi-witness; RFC 0005",
-      "x-openwop-seeded-from": "v1"
+      "description": "core/capabilities.md#conversationPrimitive — witness: claims-check; maturity experimental/multi-witness; RFC 0005"
     },
     "subWorkflow": {
       "type": "object",
@@ -3630,7 +3620,7 @@
         }
       ],
       "description": "core/capabilities.md#subWorkflow — witness: claims-check; maturity experimental/multi-witness; RFC 0007",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/subWorkflow.schema.json"
     },
     "fs": {
       "type": "object",
@@ -3755,7 +3745,7 @@
         }
       ],
       "description": "core/capabilities.md#fs — witness: witnessable-gated; maturity experimental/none; RFC 0014",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/fs.schema.json"
     },
     "kvStorage": {
       "type": "object",
@@ -3846,7 +3836,7 @@
         }
       ],
       "description": "core/capabilities.md#kvStorage — witness: witnessable-gated; maturity experimental/single-witness; RFC 0015",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/kvStorage.schema.json"
     },
     "tableStorage": {
       "type": "object",
@@ -3933,7 +3923,7 @@
         }
       ],
       "description": "core/capabilities.md#tableStorage — witness: witnessable-gated; maturity experimental/single-witness; RFC 0016",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/tableStorage.schema.json"
     },
     "queueBus": {
       "type": "object",
@@ -4035,7 +4025,7 @@
         }
       ],
       "description": "core/capabilities.md#queueBus — witness: witnessable-gated; maturity experimental/none; RFC 0017",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/queueBus.schema.json"
     },
     "scheduling": {
       "type": "object",
@@ -4124,7 +4114,7 @@
         }
       ],
       "description": "core/capabilities.md#scheduling — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0052",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/scheduling.schema.json"
     },
     "heartbeat": {
       "type": "object",
@@ -4409,7 +4399,7 @@
         }
       ],
       "description": "core/capabilities.md#toolHooks — witness: witnessable-gated; maturity experimental/none; RFC 0064",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/toolHooks.schema.json"
     },
     "toolCatalog": {
       "type": "object",
@@ -4505,7 +4495,7 @@
         }
       ],
       "description": "core/capabilities.md#toolCatalog — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0078",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/toolCatalog.schema.json"
     },
     "httpClient": {
       "type": "object",
@@ -4626,7 +4616,7 @@
         }
       ],
       "description": "core/capabilities.md#httpClient — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0076",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/httpClient.schema.json"
     },
     "artifactTypes": {
       "type": "object",
@@ -4760,7 +4750,7 @@
         }
       ],
       "description": "core/capabilities.md#artifactTypes — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0071",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/artifactTypes.schema.json"
     },
     "forms": {
       "type": "object",
@@ -4837,7 +4827,7 @@
         }
       ],
       "description": "core/capabilities.md#forms — witness: claims-check; maturity experimental/single-witness; RFC 0137",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/forms.schema.json"
     },
     "promptLibrary": {
       "type": "object",
@@ -4909,8 +4899,7 @@
           }
         }
       ],
-      "description": "core/capabilities.md#promptLibrary — witness: claims-check; maturity experimental/none; RFC 0144",
-      "x-openwop-seeded-from": "v1"
+      "description": "core/capabilities.md#promptLibrary — witness: claims-check; maturity experimental/none; RFC 0144"
     },
     "agentRuntime": {
       "type": "object",
@@ -4982,8 +4971,7 @@
           }
         }
       ],
-      "description": "core/capabilities.md#agentRuntime — witness: claims-check; maturity experimental/none; RFC 0144",
-      "x-openwop-seeded-from": "v1"
+      "description": "core/capabilities.md#agentRuntime — witness: claims-check; maturity experimental/none; RFC 0144"
     },
     "deadLetter": {
       "type": "object",
@@ -5061,7 +5049,7 @@
         }
       ],
       "description": "core/capabilities.md#deadLetter — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0053",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/deadLetter.schema.json"
     },
     "webhooks": {
       "type": "object",
@@ -5370,7 +5358,7 @@
             "retentionDays",
             "maxPageSize"
           ],
-          "description": "RFC 0232 §A (additive). The trigger DELIVERY dead-letter sink, advertised only by a host that serves `GET /trigger-subscriptions/{subscriptionId}/dead-letters` (`listTriggerDeadLetters`). A dead-lettered trigger delivery started no run, so it is on no run's log; this read is where the host's content-free record of it is visible (`trigger-bridge.md` §C). **Distinct from the top-level `deadLetter` family (RFC 0053), which is the RUN sink**, and from `webhooks.deadLetter` (RFC 0188), which holds OUTBOUND deliveries.",
+          "description": "RFC 0232 §A (additive). The trigger DELIVERY dead-letter sink, advertised only by a host that serves `GET /trigger-subscriptions/{subscriptionId}/dead-letters` (`listTriggerDeadLetters`). A dead-lettered trigger delivery started no run, so it is on no run's log; this read is where the host's content-free record of it is visible (webhooks.md §Inbound triggers). **Distinct from the top-level `deadLetter` family (RFC 0053), which is the RUN sink**, and from `webhooks.deadLetter` (RFC 0188), which holds OUTBOUND deliveries.",
           "properties": {
             "retentionDays": {
               "type": "integer",
@@ -5422,7 +5410,7 @@
         }
       ],
       "description": "core/capabilities.md#triggerBridge — witness: witnessable-gated; maturity experimental/single-witness; RFC 0083",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/triggerBridge.schema.json"
     },
     "a2a": {
       "type": "object",
@@ -5669,7 +5657,7 @@
         }
       ],
       "description": "core/capabilities.md#budget — witness: witnessable-gated; maturity experimental/single-witness; RFC 0084",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/budget.schema.json"
     },
     "nondeterminismPolicy": {
       "type": "object",
@@ -5849,7 +5837,7 @@
         }
       ],
       "description": "core/capabilities.md#workspace — witness: witnessable-gated; maturity experimental/single-witness; RFC 0059",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/workspace.schema.json"
     },
     "uiPlugins": {
       "type": "object",
@@ -5902,7 +5890,7 @@
             }
           ],
           "default": "cross-origin-iframe",
-          "description": "RFC 0117 (amended by RFC 0119). The categorical isolation model the host enforces for plugin bytes. `cross-origin-iframe` = a distinct-origin sandboxed browser frame (the browser default; §Isolation). `wasm`/`process`/`container`/`vm` mirror `sandbox.isolationModel` (RFC 0035) for non-browser hosts that enforce the SAME isolation property. Vendor-specific models advertise `^x-host-<host>-<key>$` per `host-extensions.md`. ALL values denote the SAME mandatory property (`frontend-plugin-isolation`): plugin bytes execute in a boundary with no access to the host's execution context / DOM / origin-storage / credentials, deny-egress by default, and all host interaction mediated by the closed `ui-plugin/1` RPC. The field names the MECHANISM, never relaxes the property. In-process / same-origin / module-federation loading is a protocol-tier MUST NOT regardless of the advertised value."
+          "description": "RFC 0117 (amended by RFC 0119). The categorical isolation model the host enforces for plugin bytes. `cross-origin-iframe` = a distinct-origin sandboxed browser frame (the browser default; §Isolation). `wasm`/`process`/`container`/`vm` mirror `sandbox.isolationModel` (RFC 0035) for non-browser hosts that enforce the SAME isolation property. Vendor-specific models advertise `^x-host-<host>-<key>$` per the host-extension convention (`ids.schema.json` description). ALL values denote the SAME mandatory property (`frontend-plugin-isolation`): plugin bytes execute in a boundary with no access to the host's execution context / DOM / origin-storage / credentials, deny-egress by default, and all host interaction mediated by the closed `ui-plugin/1` RPC. The field names the MECHANISM, never relaxes the property. In-process / same-origin / module-federation loading is a protocol-tier MUST NOT regardless of the advertised value."
         },
         "surfaces": {
           "type": "array",
@@ -6079,7 +6067,7 @@
         }
       ],
       "description": "core/capabilities.md#sql — witness: witnessable-gated; maturity experimental/single-witness; RFC 0018",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/sql.schema.json"
     },
     "nosql": {
       "type": "object",
@@ -6167,7 +6155,7 @@
         }
       ],
       "description": "core/capabilities.md#nosql — witness: claims-check; maturity experimental/none; RFC 0018",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/nosql.schema.json"
     },
     "vectorStore": {
       "type": "object",
@@ -6261,7 +6249,7 @@
         }
       ],
       "description": "core/capabilities.md#vectorStore — witness: witnessable-gated; maturity experimental/single-witness; RFC 0018",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/vectorStore.schema.json"
     },
     "searchIndex": {
       "type": "object",
@@ -6350,7 +6338,7 @@
         }
       ],
       "description": "core/capabilities.md#searchIndex — witness: witnessable-gated; maturity experimental/none; RFC 0018",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/searchIndex.schema.json"
     },
     "blobStorage": {
       "type": "object",
@@ -6433,7 +6421,7 @@
         }
       ],
       "description": "core/capabilities.md#blobStorage — witness: witnessable-gated; maturity experimental/single-witness; RFC 0019",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/blobStorage.schema.json"
     },
     "cache": {
       "type": "object",
@@ -6514,7 +6502,7 @@
         }
       ],
       "description": "core/capabilities.md#cache — witness: witnessable-gated; maturity experimental/single-witness; RFC 0019",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/cache.schema.json"
     },
     "workflowChainPacks": {
       "type": "object",
@@ -6638,7 +6626,7 @@
         },
         "testMode": {
           "type": "object",
-          "description": "Deprecated 2026-09-18, removeIn 3.0 (spec/v1/deprecations.json). A test-seam flag in the capability namespace, which spec/v2/core/conformance.md §\"The seams profile\" forbids: seams are the profile `openwop-conformance-seams-v2` in the /conformance/seams/ path space. NOT removed at 2.x because live v2 discovery documents advertise it and the v2 root is additionalProperties:false. RFC 0025 §A. Optional `/v1/packs-test/*` mirror surface that exposes the production publish/get/delete/sig contract against an isolated catalog. Lets the conformance suite (`pack-registry-publish.test.ts`) exercise the documented 19-code publish error catalog without `packs:publish` scope on the real registry. Hosts that advertise this facet MUST honor the §C isolation guarantees and MUST surface the same error envelopes and HTTP statuses as the production `/v1/packs/*` surface.",
+          "description": "Deprecated 2026-09-18, removeIn 3.0 (spec/v2/deprecations.json). A test-seam flag in the capability namespace, which spec/v2/core/conformance.md §\"The seams profile\" forbids: seams are the profile `openwop-conformance-seams-v2` in the /conformance/seams/ path space. NOT removed at 2.x because live v2 discovery documents advertise it and the v2 root is additionalProperties:false. RFC 0025 §A. Optional `/v1/packs-test/*` mirror surface that exposes the production publish/get/delete/sig contract against an isolated catalog. Lets the conformance suite (`pack-registry-publish.test.ts`) exercise the documented 19-code publish error catalog without `packs:publish` scope on the real registry. Hosts that advertise this facet MUST honor the §C isolation guarantees and MUST surface the same error envelopes and HTTP statuses as the production `/v1/packs/*` surface.",
           "properties": {
             "isolated": {
               "type": "boolean",
@@ -7049,7 +7037,7 @@
         }
       ],
       "description": "core/capabilities.md#compensation — witness: seam-gated; maturity experimental/multi-witness; RFC 0151",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/compensation.schema.json"
     },
     "idempotency": {
       "type": "object",
@@ -7108,7 +7096,7 @@
                   "pattern": "^x-host-[a-z][a-z0-9-]*-[a-z][a-z0-9-]*$"
                 }
               ],
-              "description": "RFC 0150 §D — deterministic resolution rule for conflicting idempotency-key records after a partition heals. `lexicographic-min-run-id` is the rule spec/v1/idempotency.md §'Guarantees under partition' MUSTs: the lower runId wins, deterministic without coordination. Vendor strategies use `^x-host-<host>-<key>$` and MUST still satisfy the reproducible-survivor requirement. The time-ordered `last-writer-wins` / `first-writer-wins` values were REMOVED as a safety-fix: under a partition there is no shared clock, so both regions believe they wrote last, which cannot satisfy the annex MUST that re-running the same conflict input produces the same survivor — and both select a different survivor than the lex-min rule the same document requires. Resolving a RECORD never authorizes an EFFECT; see `crossRegion`."
+              "description": "RFC 0150 §D — deterministic resolution rule for conflicting idempotency-key records after a partition heals. `lexicographic-min-run-id` is the RFC 0150 §D rule: the lower runId wins, deterministic without coordination. Vendor strategies use `^x-host-<host>-<key>$` and MUST still satisfy the reproducible-survivor requirement. The time-ordered `last-writer-wins` / `first-writer-wins` values were REMOVED as a safety-fix: under a partition there is no shared clock, so both regions believe they wrote last, which cannot satisfy the annex MUST that re-running the same conflict input produces the same survivor — and both select a different survivor than the lex-min rule the same document requires. Resolving a RECORD never authorizes an EFFECT; see `crossRegion`."
             }
           }
         },
@@ -7119,7 +7107,7 @@
             "reconciled-records",
             "fenced-effects"
           ],
-          "description": "RFC 0036, revised by RFC 0150 §D — categorical multi-region idempotency posture (the canonical conformance-checked surface per spec/v1/idempotency.md §'Multi-region idempotency (annex)'). The ladder is about EFFECTS, not replication latency. `single-region`: the host runs in one region and makes no cross-region claim (it MAY still implement the convergence resolver, demonstrable via the multi-region simulator seam). `reconciled-records`: cross-region reconciliation converges eventually under the annex's lex-min(runId) rule, and external effects MAY remain at-least-once — converging on which RECORD survives says nothing about how many times an effect was issued. `fenced-effects`: records converge AND every external effect is either fenced by a monotonic token from a linearizable ownership service or issued to a provider that guarantees duplicate suppression. When `reconciled-records` or `fenced-effects`, the host MUST emit the `openwop.idempotency.cross_region_conflicts_total` operator metric. The `multiRegion` sub-block above is the optional granular companion. REMOVED as a safety-fix: `best-effort` (renamed to `reconciled-records`, which states the effect caveat the old name hid) and `strict`, which promised only that read-visibility was bounded by `multiRegion.replicationLagBoundMs` — a LATENCY claim occupying the top slot of a ladder implementers read as effect safety. A host replicating synchronously at 0 ms can still issue duplicate effects from two regions, because knowing what the other region wrote is not being authorized to act. That latency bound already has its own field, so no information is lost."
+          "description": "RFC 0036, revised by RFC 0150 §D — categorical multi-region idempotency posture (the canonical conformance-checked surface per spec/v2/core/idempotency.md §Multi-region). The ladder is about EFFECTS, not replication latency. `single-region`: the host runs in one region and makes no cross-region claim (it MAY still implement the convergence resolver, demonstrable via the multi-region simulator seam). `reconciled-records`: cross-region reconciliation converges eventually under the annex's lex-min(runId) rule, and external effects MAY remain at-least-once — converging on which RECORD survives says nothing about how many times an effect was issued. `fenced-effects`: records converge AND every external effect is either fenced by a monotonic token from a linearizable ownership service or issued to a provider that guarantees duplicate suppression. When `reconciled-records` or `fenced-effects`, the host MUST emit the `openwop.idempotency.cross_region_conflicts_total` operator metric. The `multiRegion` sub-block above is the optional granular companion. REMOVED as a safety-fix: `best-effort` (renamed to `reconciled-records`, which states the effect caveat the old name hid) and `strict`, which promised only that read-visibility was bounded by `multiRegion.replicationLagBoundMs` — a LATENCY claim occupying the top slot of a ladder implementers read as effect safety. A host replicating synchronously at 0 ms can still issue duplicate effects from two regions, because knowing what the other region wrote is not being authorized to act. That latency bound already has its own field, so no information is lost."
         }
       },
       "allOf": [
@@ -7246,7 +7234,7 @@
         }
       ],
       "description": "core/capabilities.md#eventLog — witness: claims-check; maturity experimental/multi-witness; RFC 0036",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/eventLog.schema.json"
     },
     "production": {
       "type": "object",
@@ -7284,7 +7272,7 @@
         },
         "backpressure": {
           "type": "object",
-          "description": "Backpressure envelope advertisement (production-profile.md §Backpressure).",
+          "description": "Backpressure envelope advertisement (conformance.md §Production profile).",
           "properties": {
             "inflightCap": {
               "type": "integer",
@@ -7302,12 +7290,12 @@
         },
         "retention": {
           "type": "object",
-          "description": "Event-retention advertisement (production-profile.md §\"Event retention\").",
+          "description": "Event-retention advertisement (conformance.md §Production profile).",
           "properties": {
             "minWindowSeconds": {
               "type": "integer",
               "minimum": 604800,
-              "description": "Documented minimum retention window in seconds. Per production-profile.md §\"Event retention\", MUST be ≥ 604800 (7 days) for public hosts; development-only hosts MAY advertise a smaller window but MUST NOT advertise this facet while doing so."
+              "description": "Documented minimum retention window in seconds. Per conformance.md §Production profile, MUST be ≥ 604800 (7 days) for public hosts; development-only hosts MAY advertise a smaller window but MUST NOT advertise this facet while doing so."
             },
             "testForceExpire": {
               "type": "boolean",
@@ -7318,11 +7306,11 @@
         },
         "debugBundle": {
           "type": "object",
-          "description": "Debug-bundle truncation advertisement (production-profile.md §\"Debug bundle behavior\"). Stricter than the existing `capabilities.debugBundle` advertised per debug-bundle.md — this block adds the production-profile MUSTs (truncation metadata, redaction).",
+          "description": "Debug-bundle truncation advertisement (conformance.md §Production profile): the production-profile MUSTs for a debug bundle (`debug-bundle.schema.json`) — truncation metadata, redaction. v2 defines no debug-bundle operation; how a host serves a bundle is host-defined.",
           "properties": {
             "truncationMetadata": {
               "type": "boolean",
-              "description": "When `true`, host surfaces `truncated: true` + non-empty `truncatedReason` per debug-bundle.md §\"Bundle size limits\" when caps are reached."
+              "description": "When `true`, host surfaces `truncated: true` + non-empty `truncatedReason` (`debug-bundle.schema.json`) when caps are reached."
             }
           },
           "additionalProperties": false
@@ -7364,7 +7352,7 @@
         }
       ],
       "description": "core/capabilities.md#production — witness: witnessable-gated; maturity experimental/single-witness; RFC 0009",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/production.schema.json"
     },
     "auth": {
       "type": "object",
@@ -7750,7 +7738,7 @@
         }
       ],
       "description": "core/capabilities.md#i18n — witness: witnessable-gated; maturity experimental/multi-witness",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/i18n.schema.json"
     },
     "content": {
       "type": "object",
@@ -7839,7 +7827,7 @@
         }
       ],
       "description": "core/capabilities.md#content — witness: witnessable-gated; maturity experimental/multi-witness; RFC 0103",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/content.schema.json"
     },
     "portability": {
       "type": "object",
@@ -7966,7 +7954,7 @@
         }
       ],
       "description": "core/capabilities.md#portability — witness: witnessable-gated; maturity experimental/single-witness; RFC 0098",
-      "x-openwop-seeded-from": "v1"
+      "x-openwop-facets-from": "spec/v2/facets/portability.schema.json"
     },
     "runList": {
       "type": "object",

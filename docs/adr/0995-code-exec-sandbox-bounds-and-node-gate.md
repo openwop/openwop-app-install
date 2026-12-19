@@ -125,6 +125,24 @@ Residual, stated: the watchdog samples. A guest can write past the cap for as lo
 tick takes (100 ms plus the walk) before it is killed. This is a bound on overshoot in time, not
 a hard quota.
 
+### D4 correction — completion before the watchdog (2026-10-29)
+
+DeckTalk validation reproduced the existing scratch-limit test returning `WROTE`
+after a 400 MB write: a fast guest completed before the first 100 ms tick. This
+was a runtime race, not a scheduling-only test failure. The host now measures
+linked and open-but-unlinked scratch usage again before accepting a worker's
+completion result. The worker exit event waits for that measurement, and the
+existing cleanup still owns worker termination, descriptor closure and removal.
+A failed measurement refuses the result. The stated temporary overshoot remains;
+this change prevents an over-limit completed guest from reporting success.
+
+The new real-WASI regression leaves only the periodic interval dormant. It failed
+on the prior code (exit 0, `WROTE`) and passes with the completion check. All 18
+ADR 0995 tests pass, including the original disk-limit and ordinary-code controls.
+This was branch validation. The correction landed on main in openwop-app#6517 (merge
+`8b5f2d6aff`, 2026-12-07) after the full repository gate. It is not in a release yet
+(v0.24.0, cut 2026-12-05, predates it), so deployment remains pending.
+
 ## D5 (High) — the external adapters' output is unbounded
 
 The Code-API adapter (`sandboxAdapter.ts`) and the E2B adapter read the whole response body

@@ -14,6 +14,13 @@ import { registerOfflineWorkerAtBoot } from './sw/bootRegistration.js';
 // ADR 0640 — observe 429s at the one seam every client module shares. Reads
 // status + Retry-After off responses; never alters a request or a body.
 installRateLimitObserver();
+import { onAuthChange } from './client/config.js';
+import { resetWireTenant } from './client/v2Wire.js';
+// Forget the wire tenant on every auth change from boot. `runsClient` registers
+// the same listener, but it is now loaded on demand (off the entry chunk), and
+// `workspaceClient` can remember a tenant before it loads. `onAuthChange` keeps
+// one entry per function, so the two registrations never double-fire.
+onAuthChange(resetWireTenant);
 import { initObservability } from './platform/initObservability.js';
 import { migrateSampleNamespace } from './platform/storage.js';
 import { BrandProvider } from './brand/BrandProvider.js';

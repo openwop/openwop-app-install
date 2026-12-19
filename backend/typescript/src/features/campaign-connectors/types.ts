@@ -59,6 +59,13 @@ export interface ImportResult {
   deduped: number;
   invalid: number;
   issues: ImportValidationIssue[];
+  /** Campaign Studio INT-01 — present, and `true`, only on a preview: nothing was saved,
+   *  `imported` counts rows that WOULD be new and `deduped` rows that would replace a
+   *  stored row. */
+  dryRun?: true;
+  /** Preview only: the file's header row, and which header was read as which field. */
+  headers?: string[];
+  mapping?: Record<string, string | undefined>;
 }
 
 /** Aggregate KPI projection over a set of records.

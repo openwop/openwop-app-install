@@ -71,7 +71,7 @@ function sids(): string[] {
 const convTabs = (): HTMLElement[] =>
   within(screen.getByRole('tablist', { name: 'Open chat tabs' })).getAllByRole('tab');
 const wrapperOf = (sid: string): HTMLElement =>
-  screen.getAllByTestId('tabsession').find((el) => el.getAttribute('data-sid') === sid)!.parentElement!;
+  screen.getAllByTestId('tabsession').find((el) => el.getAttribute('data-sid') === sid)!.closest<HTMLElement>('[role="tabpanel"]')!;
 
 // Two "New chat" buttons exist now — the tab-strip launcher AND the persistent
 // Conversations rail's empty-state action. Target the strip's (outside the rail).

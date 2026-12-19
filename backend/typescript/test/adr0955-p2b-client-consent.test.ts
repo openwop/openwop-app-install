@@ -32,7 +32,7 @@ import { isAllowed, recordConsent, recordClientChannelConsent } from '../src/fea
 import { getClientChannelGrant } from '../src/features/consent/clientChannelConsent.js';
 import { setTopicOptOut } from '../src/features/consent/topicOptOuts.js';
 import { fireCrmRecordMerged } from '../src/host/crmRecordLifecycle.js';
-import { createCampaign, createTemplate, createTopic, getTemplateVersion, sendCampaign, listSends, setSenderAddress, updateTemplate, type EmailProvider } from '../src/features/email/emailService.js';
+import { createCampaign, createTemplate, createTopic, getTemplateVersion, sendCampaign, listSends, setEmailSender, updateTemplate, type EmailProvider } from '../src/features/email/emailService.js';
 import { smsTemplateBody } from '../src/features/campaign-journeys/smsSend.js';
 
 const AUTH_TOKEN = 'twilio-auth-token-secret-p2b';
@@ -163,7 +163,7 @@ describe('ADR 0955 D2 — the broadcast and the journey refuse for the same reas
     expect(await checkChannelEligibility(T, orgA, suppressed.contactId, 'email', { topicId: topic.topicId })).toMatchObject({ reason: 'suppressed' });
     const camp = await createCampaign({ tenantId: T, orgId: orgA, templateId: tpl.templateId, stage: 'customer', topicId: topic.topicId, createdBy: 'u1' });
     process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';
-    await setSenderAddress(T, orgA, 'news@mailco.test', 'u1');
+    await setEmailSender(T, orgA, { senderAddress: 'news@mailco.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
     const provider: EmailProvider = { id: 'capture', async send() { /* captured; nothing to assert */ } };
     await sendCampaign(T, orgA, camp.campaignId, { provider });
     const sends = await listSends(T, camp.campaignId);

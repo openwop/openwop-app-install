@@ -201,7 +201,8 @@ export async function sendPrerenderHtml(res: Response, html: string): Promise<vo
   setPrerenderSecurityHeaders(res);
   const [tag, style] = await Promise.all([siteRuntimeTagFor(res), siteStyleTagFor(res)]);
   // Either names a hashed file only the CURRENT image holds (see above).
-  if (tag || style) res.setHeader('Cache-Control', 'no-cache');
+  // A page that already refuses to be shared (a live form) keeps its stricter word.
+  if ((tag || style) && !/private|no-store/.test(String(res.getHeader('Cache-Control') ?? ''))) res.setHeader('Cache-Control', 'no-cache');
   res.type('html').send(withRuntimeTag(withStyleTag(html, style), tag));
 }
 

@@ -37,7 +37,7 @@ import { createBrand } from '../src/features/brand/brandService.js';
 import { createShow } from '../src/features/podcasts/podcastsService.js';
 import { createDraft } from '../src/features/social-publishing/postService.js';
 import { upsertReview } from '../src/features/marketplace/reviewService.js';
-import { disablePack } from '../src/features/marketplace/packEnablementService.js';
+import { disablePack } from '../src/host/packEnablementStore.js';
 import { createPlan } from '../src/features/sales-commissions/entities/plan.js';
 import { persistStatement, type CommissionStatement } from '../src/features/sales-commissions/entities/statement.js';
 import { createCompany } from '../src/features/crm/entities/companies.js';
@@ -190,8 +190,11 @@ describe('ADR 1170 P2 — exporters batch 6', () => {
     await upsertReview({ tenantId: T2, orgId: 'o-2', packName: 'pack.alpha', rating: 5, body: 'other tenant words', authorId: A });
     const p = await part(T, A, 'exportMarketplaceSubject');
     expect(rows(p, 'marketplaceReviews')).toEqual([expect.objectContaining({ packName: 'pack.alpha', rating: 4, body: 'alice review words', authorId: A })]);
-    expect(rows(p, 'marketplacePackDisables')).toEqual([expect.objectContaining({ packName: 'pack.zeta', disabledBy: A })]);
-    const s = JSON.stringify(p.sections);
+    // Core-shrink S10 (ADR 1241): the pack deny store and its exporter are host code now.
+    const d = await part(T, A, 'exportPackEnablementSubject');
+    expect(rows(d, 'marketplacePackDisables')).toEqual([expect.objectContaining({ packName: 'pack.zeta', disabledBy: A })]);
+    expect(rows(p, 'marketplacePackDisables')).toEqual([]);
+    const s = JSON.stringify([p.sections, d.sections]);
     expect(s).not.toContain('bob review words');
     expect(s).not.toContain('pack.omega');
     expect(s).not.toContain(B);

@@ -91,6 +91,11 @@ undeclared count is capped at the measured **603** and may only go down.
 > check and both ceilings live in `test/steward/adr1182-data-catalog-ratchet.test.ts`.
 > That file does not exist yet: ADR 1217 is Proposed, and until it lands they are in the
 > test cited above.
+>
+> > **Updated 2026-12-05 (ADR 1217 P1):** the file exists now, and the line numbers
+> > above are history. `test/adr1169-data-catalog.test.ts` keeps declaration validation
+> > and a tolerant check: an upstream namespace the app still registers must equal its
+> > committed entry, and a namespace the committed catalog lacks is reported, not failed.
 
 ### D6 — A declared row schema, checked on write, warn by default (P5, plan DOC-7)
 

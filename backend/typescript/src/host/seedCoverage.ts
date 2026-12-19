@@ -63,7 +63,34 @@ export const ACKNOWLEDGED_UNSEEDED: Readonly<Record<string, string>> = {
   'code-exec': 'a sandbox runner with no stored rows — each run is ephemeral output in the artifact workbench',
   'evals': 'online-eval judge settings ride workflows; eval sets are authored per workflow, and the showcase/demo workflows carry none to seed against',
   'model-router': 'routing rules are per-tenant config over the providers THAT tenant advertises; a seeded rule would name providers a demo tenant has not configured',
+  // Core-shrink Wave 1 (ADR 1241) — regained a toggle to leave core for `governance`.
+  'goals': 'a goal is a standing objective a person sets for their own agent, and it can arm a scheduled continuation that runs real agent turns; a seeded goal would invent intent and could fire turns nobody asked for, so the list starts empty',
+  'agent-deployments': 'a deployment record is a promotion decision about a real installed agent version (with its eval run and approver); seeding one would fabricate a release history, and an agent with no records already shows its installed version active on `stable`',
+  // Core-shrink W1c (ADR 1241) — regained a toggle to leave core for `agents`.
+  'task-deck': 'a read-only projection over the workspace\'s own runs with no store of its own; it shows whatever runs the demo seeders already create, and seeding runs for it would fabricate run history',
+  'interactive-artifacts': 'the Visualizer draws artifacts into a conversation from a person\'s own request; a seeded artifact would invent a chat turn nobody had, and the charts other features produce already show the renderers',
+  // Core-shrink W2 (ADR 1241 P5) — regained a toggle to leave core for `chat-extras`.
+  'chat-export': 'export and import act on a person\'s own conversations: a download is generated on request and an import is a file the person brings, so there is no stored row of its own to seed',
+  'conversation-search': 'a read-only lexical search over the conversations already stored, with no index or store of its own; it finds whatever conversations the demo seeders create',
+  // Core-shrink W3 (w3ch, ADR 1241 P5) — regained a toggle to leave core for `team-collaboration`.
+  channels: 'a channel is a room people create and talk in; a seeded one would fabricate colleagues\' messages and memberships the workspace never had. No demo seeder creates channels today, so turning the toggle on shows the same empty rail with its New channel prompt',
+  // Core-shrink W2 (w2a2, ADR 1241 P5) — regained a toggle to leave core for `chat-extras`.
+  prompts: 'the org prompt library (ADR 0116) holds prompts a team authored and chose to share; a seeded entry would fabricate a colleague\'s authored prompt. The page\'s My prompts tab already shows the bundled sample templates on a demo host',
+  'profile-memory': 'a person\'s own notes and documents about themselves (ADR 0041/0042), written by that person; a seeded note would put words in a real user\'s mouth. The demo agents\' memory is seeded by the agent seeders, which this feature does not own',
+  'memory-auto-extract': 'per-user, opt-in learning from that person\'s own chats (ADR 0982): a seeded grant would opt someone in without their consent, and a seeded learned fact would claim they said something they never did',
+  // Core-shrink W4 (w4b, ADR 1241 U13) — regained a toggle to leave core for `chat-extras`.
+  'intent-ledger': 'a mission contract is a decision a conversation\'s owner approves, and an approved one narrows the tools the assistant may use there; a seeded mission would fabricate that approval and silently restrict a demo chat. Every conversation already offers the Mission button with a draft-from-this-conversation start',
+  // Core-shrink Wave 1 (ADR 1241 P5, 2026-12-16) — regained a toggle to leave core.
+  'structured-handoffs': 'an approval handoff is one person asking a named teammate to decide a live pending review, and a card is posted when real work reaches a person; a seeded handoff would invent a request and a note nobody wrote',
+  'manual-tests': 'the steward\'s own QA runner: a run is one tester\'s pass/fail verdicts and notes, so a seeded run would report test results nobody produced',
   'scheduled-agent-chats': 'a schedule fires real managed-key agent turns on a cron; seeding one would burn platform tokens for a fabricated user (ADR 0821 cost class high)',
+  // Core-shrink W1b (ADR 1241) — the operator consoles gained a toggle to leave core
+  // for the non-sellable `operator-console` grouping. Each edits one host-global row:
+  'heartbeat-admin': 'host-global operator setting for the autonomous loop (one row, no tenant); a seeded row would switch the loop on or off for the whole installation',
+  'managed-tier-admin': 'host-global operator choice of the free-tier provider (one row, no tenant); a seeded row would move every keyless user onto a provider the operator never chose',
+  'runtime-posture': 'a live read of Cloud Run; its only writes are audited change requests, which a seed would fabricate',
+  // Core-shrink W2c (ADR 1241) — regained a toggle to leave core for `leadership`.
+  'team-intent-ledger': 'a ledger records one project\'s accepted charter, decisions and owner; a seeded ledger would invent decisions nobody took and an owner nobody chose, and the Ledger tab already shows a start-the-ledger state on every demo project',
   voice: 'runtime voice chat — no seeded transcript',
   'chat-deployment': 'operator config (embed/deploy a chat) — not tenant demo data',
   'realtime-collab': 'runtime CRDT sync transport (ADR 0335/0359, all canvas types, OFF) — collaboration sessions are runtime state, no persisted demo entity',

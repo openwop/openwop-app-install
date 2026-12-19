@@ -4,6 +4,8 @@
  * funnel step, and later email, ads, social) stores its experiments here.
  */
 
+import type { AssignmentHash } from '../variantAssignment.js';
+
 export type ExperimentMode = 'decide' | 'optimize';
 export type ExperimentStatus = 'proposed' | 'draft' | 'running' | 'stopped'
   | 'concluded' | 'promoting' | 'promoted' | 'rolled_back' | 'abandoned';
@@ -53,6 +55,20 @@ export interface PlanInput {
   maxDays: number;
 }
 
+/** Campaign Studio EXP-01 — why the test is being run, in the author's words. Kept
+ *  beside the one-line `hypothesis`; frozen with the plan (a locked experiment
+ *  refuses every edit). */
+export interface ExperimentRationale {
+  /** What was observed that prompted the test (data, research, feedback). */
+  evidence: string;
+  /** What differs between the control and the variant. */
+  change: string;
+  /** Who the test is for. */
+  audience: string;
+  /** The effect the author expects, in words. Optional: the plan's `mde` is the number. */
+  expectedEffect?: string;
+}
+
 export interface Experiment {
   experimentId: string;
   tenantId: string;
@@ -62,6 +78,8 @@ export interface Experiment {
   variantSetId?: string;
   name: string;
   hypothesis: string;
+  /** EXP-01. Absent on an experiment from before it, and on any draft not yet filled in. */
+  rationale?: ExperimentRationale;
   /** e.g. `{kind: 'cms.page', ref: pageId}`. */
   surface: { kind: string; ref: string };
   unit: UnitKind;
@@ -71,6 +89,9 @@ export interface Experiment {
   status: ExperimentStatus;
   /** Fixed at creation; assignment stays sticky for the experiment's life. */
   salt: string;
+  /** Which hash assigns units, fixed before the first one is assigned. Absent ⇒
+   *  the legacy djb2 hash (a test from before `sha256-v1`), kept for its life. */
+  assignmentHash?: AssignmentHash;
   /** The scope string the legacy assignment hashed on, when it is not the
    *  experiment id (funnel steps hash on `funnel:<id>:step:<id>`). Absent ⇒ the
    *  experiment id, so a migrated assignment stays byte-identical. */
@@ -94,6 +115,10 @@ export interface Experiment {
   promotionRunId?: string;
   /** Reservation time: a run not inserted yet keeps its claim through the startup grace. */
   promotionRunClaimedAt?: string;
+  /** Campaign Studio EXP-09 — set when the split watch stopped this experiment
+   *  because its traffic split no longer matched the plan. The numbers are the
+   *  ones the check saw, so the reason can be read after the fact. */
+  autoStop?: { reason: 'sample_ratio_mismatch'; at: string; chiSquare: number; pValue: number; units: Record<string, number> };
   epochs: AllocationEpoch[];
   /** A pre-engine experiment migrated as-is (ADR 0949 D5): it keeps assigning
    *  byte-identically and its manual promote, and cannot enter ADR 0950 until it

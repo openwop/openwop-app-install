@@ -26,6 +26,7 @@ import {
 } from '../features/cms/cmsService.js';
 import { ensureSystemSiteOrg, SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG } from './systemSite.js';
 import { systemSiteSeedEnabled } from './systemSiteConfig.js';
+import { StorageScopedOnce } from './storageScopedOnce.js';
 
 const log = createLogger('host.systemSiteDocs');
 
@@ -254,12 +255,12 @@ async function doEnsure(): Promise<void> {
   log.info('system_site_docs_seeded', { pages: DOCS.length, seedVersion: SEED_VERSION });
 }
 
-let ensuring: Promise<void> | null = null;
+// ADR 1237 P2 — once per bound storage, not per process (storageScopedOnce.ts).
+const ensuring = new StorageScopedOnce<void>();
 
 /** Idempotent, concurrency-collapsed boot ensure (the ensureSystemSite shape). */
 export function ensureSystemSiteDocs(): Promise<void> {
-  if (!ensuring) ensuring = doEnsure().catch((err) => { ensuring = null; throw err; });
-  return ensuring;
+  return ensuring.run(doEnsure);
 }
 
 /** Test-only: the seeded slugs, for coverage assertions. */

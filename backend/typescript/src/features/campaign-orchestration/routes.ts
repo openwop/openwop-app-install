@@ -12,19 +12,21 @@
 import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
-import { resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
-import { requireFeatureEnabled, requireString } from '../featureRoute.js';
+import { listMembers, resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
+import { requireFeatureEnabled, requireString, toggleSubjectOf } from '../featureRoute.js';
 import { createBrief, getBrief, listBriefs } from '../campaign-brief/briefService.js';
-import type { CampaignBrief } from '../campaign-brief/types.js';
+import { CAMPAIGN_CHANNELS, type CampaignBrief } from '../campaign-brief/types.js';
 import {
-  listCampaigns, getCampaign, ensureDraftCampaign, finalizeFromBrief, updateCampaignStatus, renameCampaign, deleteCampaign,
-  listCampaignVersions, setCampaignParent, setCampaignGoal,
+  listCampaigns, getCampaign, ensureDraftCampaign, finalizeFromBrief, renameCampaign,
+  listCampaignVersions, setCampaignParent, setCampaignGoal, setCampaignOwner, setCampaignSchedule,
 } from './campaignService.js';
+import { deleteCampaignStoppingAds, setCampaignStatus } from './campaignPause.js';
 import { MAX_PRODUCT_REFS, readCampaignLinks, setCampaignLinks, type CampaignLinksPatch } from './campaignLinks.js';
 import { getProduct, refuseUnlistedProduct } from '../commerce/commerceService.js';
 import { listCampaignDispatchRecords } from '../../host/adsAdapter.js';
+import { listCampaignAdChanges } from './adChangeHistory.js';
 import { cleanString } from '../../host/boundedStrings.js';
-import type { CampaignGoal, CampaignProductRef, CampaignStatus, MarketingCampaign } from './types.js';
+import type { CampaignGoal, CampaignProductRef, CampaignSchedule, CampaignStatus, MarketingCampaign } from './types.js';
 import { ensureCampaignProject, getCampaignProjectId } from './campaignProject.js';
 import { readableCampaign, readableCampaignAutonomy } from './autonomyAccess.js';
 import { requestCreativeReview } from './creativeReview.js';
@@ -39,6 +41,14 @@ import { buildCommandSnapshot, campaignRunOf } from './commandService.js';
 import { resolveRunDefinition } from '../../host/resolveRunDefinition.js';
 import { runPreflight } from './preflight.js';
 import { foldProgress, readCampaignProgress, type ProgressInputs } from './progress.js';
+import { HOME_VIEWS, homeViewsOf, isHomeView, type HomeView } from './homeViews.js';
+import { CHANNEL_REFINE_OPS, campaignPersonas, retryChannel, startChannel } from './channelRetry.js';
+import { personalTenantOf } from '../../host/requestSubject.js';
+import { planExemptStampOf } from '../../host/operatorPlanExemption.js';
+import { readChannelChecks, readChannelOutputs } from './channelChecks.js';
+import { UPLOAD_PLATFORMS, buildUploadFile, parseDailyBudget, parseFinalUrl } from './adUploadFiles.js';
+import { readCampaignResults } from '../../host/campaignResults.js';
+import { getDeliveryRequests } from '../../host/adsDeliveryRequests.js';
 import { listReviews } from '../../host/reviewProjection.js';
 import { authCtx as reviewReadCtx } from '../../routes/reviews.js';
 
@@ -53,6 +63,19 @@ async function hasOrgScope(req: Request, orgId: string, scope: Scope): Promise<b
   const access = await resolveEffectiveAccess(tenantOf(req), { subject: actingUserOf(req), orgId });
   return access.scopes.includes(scope);
 }
+/** CMP-01 — the people who can own a campaign of this client: its members that
+ *  are bound to a signed-in user, one row per user, in joining order. */
+async function campaignOwnerOptions(tenantId: string, orgId: string): Promise<Array<{ userId: string; displayName: string }>> {
+  const seen = new Set<string>();
+  const out: Array<{ userId: string; displayName: string }> = [];
+  for (const m of await listMembers(tenantId, orgId)) {
+    if (!m.subject || seen.has(m.subject)) continue;
+    seen.add(m.subject);
+    out.push({ userId: m.subject, displayName: m.displayName });
+  }
+  return out;
+}
+
 async function requireOrgScopeFor(req: Request, orgId: string, scope: Scope): Promise<void> {
   if (!(await hasOrgScope(req, orgId, scope))) {
     throw new OpenwopError('forbidden_scope', `Missing required scope: ${scope}`, 403, { requiredScope: scope, orgId });
@@ -74,6 +97,12 @@ export async function loadCampaignScoped(req: Request, scope: Scope): Promise<Ma
 const GOAL_METRICS: ReadonlyArray<CampaignGoal['outcome']['metric']> = ['conversions', 'purchases', 'revenue', 'leads', 'qualified_leads', 'roas', 'cpa', 'cpl'];
 const MAX_GUARDRAILS = 10;
 
+/** Who is launching, for the workflow feature gate (the tenant is passed apart). */
+function launchSubjectOf(req: Request): { userId?: string; planExempt?: true } {
+  const s = toggleSubjectOf(req);
+  return { ...(s.userId ? { userId: s.userId } : {}), ...(s.planExempt ? { planExempt: true as const } : {}) };
+}
+
 const bad = (message: string, field: string): OpenwopError => new OpenwopError('validation_error', message, 400, { field });
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const nonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
@@ -83,6 +112,30 @@ const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFi
 function closed(o: Record<string, unknown>, keys: readonly string[], field: string): void {
   const extra = Object.keys(o).filter((k) => !keys.includes(k));
   if (extra.length > 0) throw bad(`${field} has unknown field(s): ${extra.join(', ')}.`, field);
+}
+
+/** A real calendar date written `YYYY-MM-DD` ("2026-02-30" is not one). */
+function isCalendarDate(v: unknown): v is string {
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const d = new Date(`${v}T00:00:00.000Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+}
+
+/** CMP-01 — closed-world parse of a schedule body. `null`, or an object with neither
+ *  date, clears it. A date is a calendar date; the end is never before the start. */
+export function parseCampaignSchedule(raw: unknown): CampaignSchedule | null {
+  if (raw === null) return null;
+  if (!isObj(raw)) throw bad('schedule must be an object or null.', 'schedule');
+  closed(raw, ['startDate', 'endDate'], 'schedule');
+  const out: CampaignSchedule = {};
+  for (const key of ['startDate', 'endDate'] as const) {
+    const v = raw[key];
+    if (v === undefined || v === null || v === '') continue;
+    if (!isCalendarDate(v)) throw bad(`schedule.${key} must be a calendar date written YYYY-MM-DD.`, `schedule.${key}`);
+    out[key] = v;
+  }
+  if (out.startDate && out.endDate && out.endDate < out.startDate) throw bad('schedule.endDate must be on or after schedule.startDate.', 'schedule.endDate');
+  return out.startDate || out.endDate ? out : null;
 }
 
 /** ADR 0941 D1 — closed-world parse of a goal body. `null` clears the goal. The
@@ -304,6 +357,21 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
         links.clearAttention = true;
       }
       const goal = body.goal !== undefined ? parseCampaignGoal(body.goal) : undefined;
+      const schedule = body.schedule !== undefined ? parseCampaignSchedule(body.schedule) : undefined;
+      // CMP-01 — the owner: null clears; otherwise a member of THIS campaign's
+      // client. Someone outside it is refused in the same words as an unknown id.
+      let owner: string | null | undefined;
+      if (body.ownerUserId !== undefined) {
+        if (body.ownerUserId === null) owner = null;
+        else {
+          if (typeof body.ownerUserId !== 'string' || body.ownerUserId.length === 0 || body.ownerUserId.length > 200) throw bad('ownerUserId must be a user id, or null to clear.', 'ownerUserId');
+          const candidates = await campaignOwnerOptions(tenantOf(req), campaign.orgId);
+          if (!candidates.some((m) => m.userId === body.ownerUserId)) {
+            throw new OpenwopError('validation_error', 'The owner must be a member of this campaign\'s client.', 422, { reason: 'owner_not_a_member', field: 'ownerUserId' });
+          }
+          owner = body.ownerUserId;
+        }
+      }
 
       let updated: MarketingCampaign | null = campaign;
       if (body.parentCampaignId !== undefined) {
@@ -313,7 +381,8 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
         updated = await renameCampaign(tenantOf(req), campaign.id, body.name as string, actingUserOf(req) ?? 'unknown');
       }
       if (body.status !== undefined) {
-        updated = await updateCampaignStatus(tenantOf(req), campaign.id, body.status as CampaignStatus, actingUserOf(req) ?? 'unknown');
+        const actor = actingUserOf(req);
+        updated = await setCampaignStatus({ storage: deps.storage }, { tenantId: tenantOf(req), campaignId: campaign.id, status: body.status as CampaignStatus, ...(actor ? { actor } : {}) });
       }
       if (links.productRefs || links.clearAttention) {
         updated = await setCampaignLinks(tenantOf(req), campaign.id, links);
@@ -321,8 +390,30 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       if (goal !== undefined) {
         updated = await setCampaignGoal(tenantOf(req), campaign.id, goal, actingUserOf(req) ?? 'unknown');
       }
+      if (schedule !== undefined) {
+        updated = await setCampaignSchedule(tenantOf(req), campaign.id, schedule, actingUserOf(req) ?? 'unknown');
+      }
+      if (owner !== undefined) {
+        updated = await setCampaignOwner(tenantOf(req), campaign.id, owner, actingUserOf(req) ?? 'unknown');
+      }
       if (!updated) throw new OpenwopError('not_found', 'Campaign not found.', 404, { campaignId: campaign.id });
       res.json({ campaign: updated });
+    } catch (err) { next(err); }
+  });
+
+  // CMP-01 — who owns this campaign, by name, for anyone who can read it; and,
+  // for someone who can edit it, the members who could be made the owner. The
+  // list of members is not given to a reader.
+  app.get(`${BASE}/campaigns/:campaignId/owner`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const campaign = await loadCampaignScoped(req, 'workspace:read');
+      const members = await campaignOwnerOptions(tenantOf(req), campaign.orgId);
+      const current = campaign.ownerUserId ? members.find((m) => m.userId === campaign.ownerUserId) : undefined;
+      // An owner who has since left the client is still the recorded owner: said, not hidden.
+      const owner = campaign.ownerUserId ? { userId: campaign.ownerUserId, displayName: current?.displayName ?? '', member: current !== undefined } : null;
+      const canAssign = await requireOrgScopeFor(req, campaign.orgId, 'workspace:write').then(() => true, () => false);
+      res.json({ owner, canAssign, ...(canAssign ? { options: members } : {}) });
     } catch (err) { next(err); }
   });
 
@@ -436,15 +527,141 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // GEN-04 — the personas a channel draft of this campaign can be written for
+  // (the brief's own, this client's). Names only; what the retry will accept.
+  app.get(`${BASE}/campaigns/:campaignId/personas`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const campaign = await loadCampaignScoped(req, 'workspace:read');
+      res.json({ personas: await campaignPersonas(tenantOf(req), campaign) });
+    } catch (err) { next(err); }
+  });
+
+  // AGT-03 (user decision 2026-12-18) — retry one ended channel. The caller must
+  // be able to edit the client's work AND start runs there; the campaign's review
+  // policy is frozen into the new run, so every gate asks again (`channelRetry.ts`).
+  app.post(`${BASE}/campaigns/:campaignId/channels/:channel/retry`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const actingUserId = actingUserOf(req);
+      if (!actingUserId) throw new OpenwopError('unauthenticated', 'Sign in to retry a channel.', 401, {});
+      const campaign = await loadCampaignScoped(req, 'workspace:write');
+      await requireOrgScopeFor(req, campaign.orgId, 'runs:create');
+      const channel = CAMPAIGN_CHANNELS.find((c) => c === req.params.channel);
+      if (!channel) throw bad('Unknown channel.', 'channel');
+      // GEN-06 — optionally, a named way the new draft should differ. A closed
+      // list: free text never reaches the prompt from this route.
+      const body = isObj(req.body) ? req.body : {};
+      closed(body, ['refineOp', 'personaId'], 'body');
+      const refineOp = body.refineOp === undefined ? undefined : CHANNEL_REFINE_OPS.find((o) => o === body.refineOp);
+      if (body.refineOp !== undefined && !refineOp) throw bad(`refineOp must be one of: ${CHANNEL_REFINE_OPS.join(', ')}.`, 'refineOp');
+      // GEN-04 — optionally, one of the brief's personas to write for (checked in `retryChannel`).
+      if (body.personaId !== undefined && (typeof body.personaId !== 'string' || !/^[A-Za-z0-9_.:-]{1,120}$/.test(body.personaId))) throw bad('personaId is not a persona id.', 'personaId');
+      const personaId = typeof body.personaId === 'string' ? body.personaId : undefined;
+      const personal = personalTenantOf(req);
+      const exempt = planExemptStampOf(req);
+      const out = await retryChannel({ storage: deps.storage, hostSuite: deps.hostSuite }, {
+        tenantId: tenantOf(req), campaign, channel, actingUserId,
+        ...(refineOp ? { refineOp } : {}),
+        ...(personaId ? { personaId } : {}),
+        launchSubject: launchSubjectOf(req),
+        ...(personal ? { personalTenant: personal } : {}),
+        ...(exempt ? { planExempt: true as const } : {}),
+      });
+      res.status(201).json(out);
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1246 D3 (user decision 2026-12-14) — Generate: the first run of a channel
+  // that has not started, on its existing chain, as finalize starts it. The same
+  // bar as a retry: edit the client's work AND start runs there; the campaign's
+  // review policy is frozen into the run, so drafts still wait in Review.
+  app.post(`${BASE}/campaigns/:campaignId/channels/:channel/start`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const actingUserId = actingUserOf(req);
+      if (!actingUserId) throw new OpenwopError('unauthenticated', 'Sign in to start a channel.', 401, {});
+      const campaign = await loadCampaignScoped(req, 'workspace:write');
+      await requireOrgScopeFor(req, campaign.orgId, 'runs:create');
+      const channel = CAMPAIGN_CHANNELS.find((c) => c === req.params.channel);
+      if (!channel) throw bad('Unknown channel.', 'channel');
+      closed(isObj(req.body) ? req.body : {}, [], 'body');
+      const personal = personalTenantOf(req);
+      const exempt = planExemptStampOf(req);
+      const out = await startChannel({ storage: deps.storage, hostSuite: deps.hostSuite }, {
+        tenantId: tenantOf(req), campaign, channel, actingUserId,
+        launchSubject: launchSubjectOf(req),
+        ...(personal ? { personalTenant: personal } : {}),
+        ...(exempt ? { planExempt: true as const } : {}),
+      });
+      res.status(201).json(out);
+    } catch (err) { next(err); }
+  });
+
+  // GEN-05 — the checks the channel's newest draft went through, by name. A read
+  // of what the run recorded: nothing is re-run and nothing is written.
+  // ADS-14 — a bulk-upload file for Google Ads Editor or Meta Ads Manager, built
+  // from the campaign's newest ad copy. Read-only; nothing is sent to a platform.
+  app.get(`${BASE}/campaigns/:campaignId/ad-upload/:platform`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const campaign = await loadCampaignScoped(req, 'workspace:read');
+      const platform = UPLOAD_PLATFORMS.find((p) => p === req.params.platform);
+      if (!platform) throw new OpenwopError('validation_error', `platform must be one of: ${UPLOAD_PLATFORMS.join(', ')}.`, 400, { field: 'platform' });
+      const finalUrl = parseFinalUrl(req.query.finalUrl);
+      const dailyBudget = parseDailyBudget(req.query.dailyBudget);
+      // Only copy a person has approved leaves the app this way (the same bar as a
+      // live dispatch): a draft still in review is not exported.
+      const state = campaign.channelState?.ad_variants?.state;
+      if (state !== 'approved' && state !== 'published') throw new OpenwopError('conflict', 'The ad copy is not approved yet. Approve it on this campaign, then download the file.', 409, { reason: 'ad_copy_not_approved' });
+      const read = await readChannelOutputs(deps.storage, campaign, 'ad_variants');
+      if (read.status === 'none') throw new OpenwopError('conflict', 'This campaign has no ad copy yet.', 409, { reason: `ad_copy_${read.reason}` });
+      res.json({ file: buildUploadFile(platform, { campaignName: campaign.name, draft: read.outputs.draft, finalUrl, ...(dailyBudget ? { dailyBudget } : {}) }) });
+    } catch (err) { next(err); }
+  });
+
+  app.get(`${BASE}/campaigns/:campaignId/channels/:channel/checks`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const campaign = await loadCampaignScoped(req, 'workspace:read');
+      const channel = CAMPAIGN_CHANNELS.find((c) => c === req.params.channel);
+      if (!channel) throw bad('Unknown channel.', 'channel');
+      res.json({ checks: await readChannelChecks(deps.storage, campaign, channel) });
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1246 D2 — the Measure step's ONE read: every results section the sibling
+  // campaign features registered (`host/campaignResults.ts`), each `ok`,
+  // `unavailable` (its feature is off) or `failed`, never one blanking another.
+  app.get(`${BASE}/campaigns/:campaignId/results`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const campaign = await loadCampaignScoped(req, 'workspace:read');
+      const isEnabled = (featureId: string): Promise<boolean> => requireFeatureEnabled(req, featureId, featureId).then(() => true, () => false);
+      const sections = await readCampaignResults({ tenantId: tenantOf(req), orgId: campaign.orgId, campaignId: campaign.id, ...(campaign.briefId ? { briefId: campaign.briefId } : {}) }, isEnabled);
+      res.json({ campaignId: campaign.id, sections });
+    } catch (err) { next(err); }
+  });
+
   // ADR 1154 — the Campaign Studio home, as ONE read: every campaign the caller
   // may read with its step, and briefs that have no campaign yet (they sit at
   // the Brief step; the row is created when one is opened, D3). Cost: one
   // campaign list, one brief list and one approvals query. It never folds run
   // events and never reads per-campaign detail.
+  //
+  // ADR 1246 D7 (P4) — `?view=` filters the list (`all` = every campaign that is
+  // not archived, the default; `in-progress` = not launched; `live` = launched
+  // and not finished; `archived`). `counts` are taken over every readable
+  // campaign before the filter, so the filter chips never disagree with the
+  // list. Still one read: the same campaign list, nothing per campaign.
   app.get(`${BASE}/home`, async (req, res, next) => {
     try {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       const orgId = typeof req.query.orgId === 'string' && req.query.orgId.length > 0 ? req.query.orgId : undefined;
+      const viewParam = typeof req.query.view === 'string' ? req.query.view : 'all';
+      if (!isHomeView(viewParam)) throw new OpenwopError('validation_error', `view must be one of ${HOME_VIEWS.join(', ')}.`, 400, { view: viewParam });
+      const view: HomeView = viewParam;
+      const counts: Record<HomeView, number> = { all: 0, 'in-progress': 0, live: 0, archived: 0 };
       const tenantId = tenantOf(req);
       const readable = new Map<string, boolean>();
       const mayRead = async (id: string): Promise<boolean> => {
@@ -460,13 +677,17 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       const claimed = new Set<string>();
       for (const c of all) {
         if (c.briefId) claimed.add(c.briefId);
-        if (c.status === 'archived' || !(await mayRead(c.orgId))) continue;
+        if (!(await mayRead(c.orgId))) continue;
+        const views = homeViewsOf(c.status);
+        for (const v of views) counts[v] += 1;
+        if (!views.includes(view)) continue;
         const brief: ProgressInputs['brief'] = !c.briefId ? null : briefs === 'unknown' ? 'unknown' : briefs.get(c.briefId) ?? null;
         const p = foldProgress({ campaign: c, brief, waiting: waiting === 'unknown' ? 'unknown' : waiting.get(c.id) ?? 0 });
         campaigns.push({
           id: c.id, orgId: c.orgId, name: c.name, status: c.status, objective: c.objective, updatedAt: c.updatedAt,
-          current: p.current, next: p.next, steps: p.steps.map((s) => ({ step: s.step, state: s.state })),
+          current: p.current, next: p.next, steps: p.steps.map((s) => ({ step: s.step, state: s.state, ...(s.reason ? { reason: s.reason } : {}) })),
           waiting: p.steps.find((s) => s.step === 'review')?.waiting ?? null,
+          goalSet: Boolean(c.goal),
         });
       }
       const briefsWithoutCampaign = [];
@@ -479,7 +700,11 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       res.json({
         home: {
           campaigns,
-          briefsWithoutCampaign,
+          // A brief with no campaign is work not started: it belongs to "All" and
+          // "In progress", never to the live or archived lists.
+          briefsWithoutCampaign: view === 'all' || view === 'in-progress' ? briefsWithoutCampaign : [],
+          view,
+          counts,
           // `unknown` is said, never shown as zero.
           sections: { briefs: briefs === 'unknown' ? 'unknown' : 'ok', waiting: waiting === 'unknown' ? 'unknown' : 'ok' },
         },
@@ -503,7 +728,26 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       const campaign = await loadCampaignScoped(req, 'workspace:read');
       // ADR 0941 P2 — by campaign (and its org); legacy rows by the campaign's brief.
-      res.json({ dispatches: await listCampaignDispatchRecords(tenantOf(req), campaign.orgId, campaign.id, campaign.briefId) });
+      const dispatches = await listCampaignDispatchRecords(tenantOf(req), campaign.orgId, campaign.id, campaign.briefId);
+      // ADR 0571 D4 — each row carries the last delivery status this app asked for
+      // (Go Live, a spend cap, an operator), so the chip stops claiming the
+      // dispatch-time "paused" forever. Absent: never changed since dispatch.
+      const requested = await getDeliveryRequests(tenantOf(req), campaign.orgId, dispatches);
+      res.json({ dispatches: dispatches.map((d) => {
+        const r = requested.get(`${d.platform}:${d.platformCampaignId}`);
+        return r ? { ...d, requested: r } : d;
+      }) });
+    } catch (err) { next(err); }
+  });
+
+  // ADS-08 — who changed this campaign's ads, when, and from what to what. Read
+  // from the audit rows the ad writers already leave; same access as the dispatches.
+  app.get(`${BASE}/campaigns/:campaignId/ad-changes`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const campaign = await loadCampaignScoped(req, 'workspace:read');
+      const dispatches = await listCampaignDispatchRecords(tenantOf(req), campaign.orgId, campaign.id, campaign.briefId);
+      res.json(await listCampaignAdChanges(deps.storage, tenantOf(req), campaign.orgId, dispatches));
     } catch (err) { next(err); }
   });
 
@@ -652,8 +896,11 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
     try {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       const campaign = await loadCampaignScoped(req, 'workspace:write');
-      await deleteCampaign(tenantOf(req), campaign.id, actingUserOf(req) ?? 'unknown');
-      res.json({ deleted: true, campaignId: campaign.id });
+      const actor = actingUserOf(req);
+      // `keepRunning=meta:123,google:456` — the ads the person accepts will keep running.
+      const keepRunning = typeof req.query.keepRunning === 'string' ? req.query.keepRunning.split(',').filter(Boolean) : [];
+      const { adsMayBeRunning } = await deleteCampaignStoppingAds({ storage: deps.storage }, { tenantId: tenantOf(req), campaignId: campaign.id, keepRunning, ...(actor ? { actor } : {}) });
+      res.json({ deleted: true, campaignId: campaign.id, adsMayBeRunning });
     } catch (err) { next(err); }
   });
 }

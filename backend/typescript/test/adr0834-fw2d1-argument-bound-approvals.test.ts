@@ -34,7 +34,7 @@ import { canonicalize } from '../src/host/canonicalJson.js';
 import {
   listToolApprovals, makeApprovalGrant, recordToolApprovalRequested, resolveToolApproval, scopeFoldRows, toolInputDigest,
   REQUESTED_INPUT_MAX_CHARS, type ToolApprovalRecord,
-} from '../src/features/conversation-tools/approvalLedger.js';
+} from '../src/host/conversationTools/approvalLedger.js';
 
 const TOOL = 'openwop:feature.code-exec.nodes.run';
 const X = { code: 'print(1)', lang: 'python' };
@@ -132,6 +132,88 @@ describe('ledger and grant (sqlite)', () => {
     expect(scopeFoldRows(rows, false).map((r) => r.toolName)).toEqual(['denied', 'wide', 'legacy']);
     expect(scopeFoldRows(rows, true).map((r) => r.toolName)).toEqual(['denied']);
   });
+
+  it('(occurrence) binds both gates to canonical input and permanently refuses mutation without refund', async () => {
+    await approve('occurrence-mutation', X, 'call', 'app', 'policy');
+    const g = makeApprovalGrant(await listToolApprovals(T, 'occurrence-mutation'), { singleUse: false, requireDigest: false });
+    expect(g.check(TOOL, 'baseline', X, 'original-occurrence')).toBe(true);
+    expect(g.check(TOOL, 'policy', X_REORDERED, 'original-occurrence')).toBe(true);
+    const spent = g.spent();
+    expect(spent).toHaveLength(1);
+    expect(g.check(TOOL, 'policy', Y, 'original-occurrence')).toBe(false);
+    expect(g.check(TOOL, 'baseline', X, 'original-occurrence')).toBe(false);
+    expect(g.check(TOOL, 'baseline', X, 'another-occurrence')).toBe(false);
+    expect(g.spent()).toEqual(spent);
+  });
+
+  it('(occurrence) preserves policy origin and a refused key never reselects a row for another input', async () => {
+    await approve('occurrence-origin', X);
+    const rows = await listToolApprovals(T, 'occurrence-origin');
+    const g = makeApprovalGrant(rows, { singleUse: false, requireDigest: false });
+    expect(g.check(TOOL, 'baseline', Y, 'refused')).toBe(false);
+    expect(g.check(TOOL, 'baseline', X, 'refused')).toBe(false);
+    expect(g.spent()).toEqual([]);
+    expect(g.check(TOOL, 'baseline', X, 'fresh')).toBe(true);
+    expect(g.check(TOOL, 'policy', X_REORDERED, 'fresh')).toBe(false);
+    expect(g.check(TOOL, 'baseline', X_REORDERED, 'fresh')).toBe(true);
+    expect(g.spent()).toHaveLength(1);
+  });
+
+  it('(occurrence) tool-wide grants allow fresh in-app occurrences but never mutate one or widen a channel', async () => {
+    await approve('occurrence-wide', X, 'conversation');
+    const rows = await listToolApprovals(T, 'occurrence-wide');
+    const g = makeApprovalGrant(rows, { singleUse: false, requireDigest: false });
+    expect(g.check(TOOL, 'baseline', X, 'first')).toBe(true);
+    expect(g.check(TOOL, 'baseline', X_REORDERED, 'first')).toBe(true);
+    expect(g.check(TOOL, 'baseline', Y, 'first')).toBe(false);
+    expect(g.check(TOOL, 'baseline', X, 'first')).toBe(false);
+    expect(g.check(TOOL, 'baseline', Y, 'second')).toBe(true);
+    expect(g.spent()).toEqual([]);
+    const channel = makeApprovalGrant(rows, { singleUse: true, requireDigest: true });
+    expect(channel.check(TOOL, 'baseline', X, 'channel')).toBe(false);
+  });
+
+
+  it.each(['default-allow', 'shadow'] as const)('(digest failure) a tenant-only %s ask stays held and the failed occurrence cannot repair itself', async (mode) => {
+    await approve(`digest-error-${mode}`, X, 'conversation', 'app', 'policy');
+    const g = makeApprovalGrant(await listToolApprovals(T, `digest-error-${mode}`), { singleUse: false, requireDigest: false });
+    const hook = buildFirewallHook({
+      rules: [{ id: 'digest-error-tenant-ask', description: 'Owned policy fixture', when: { with: [{ safetyTier: 'write' }] }, verdict: 'require-approval', reason: 'tenant fixture approval' }],
+      unknownToolPolicy: 'treat-as-risky', requireApprovalTools: new Set<string>(), bypassApproval: false, mode, grant: g,
+    });
+    const unapproved = buildFirewallHook({
+      rules: [{ id: 'digest-error-tenant-ask', description: 'Owned policy fixture', when: { with: [{ safetyTier: 'write' }] }, verdict: 'require-approval', reason: 'tenant fixture approval' }],
+      unknownToolPolicy: 'treat-as-risky', requireApprovalTools: new Set<string>(), bypassApproval: false, mode,
+    });
+    expect(unapproved.evaluate([], TOOL, X, 'no-grant')).toMatchObject({ decision: 'require-approval', origin: 'policy' });
+    expect(hook.evaluate([], TOOL, X, 'current-positive').decision).toBe('allow');
+    const cyclic: Record<string, unknown> = {}; cyclic.self = cyclic;
+    const unserializable: Record<string, unknown> = { value: 1n };
+    for (const [index, invalid] of [unserializable, cyclic].entries()) {
+      expect(() => toolInputDigest(invalid)).toThrow();
+      const key = `failed-${index}`;
+      expect(hook.evaluate([], TOOL, invalid, key)).toMatchObject({ decision: 'require-approval', origin: 'policy' });
+      expect(g.check(TOOL, 'policy', invalid, key)).toBe(false);
+      expect(hook.evaluate([], TOOL, X, key)).toMatchObject({ decision: 'require-approval', origin: 'policy' });
+      expect(g.check(TOOL, 'policy', X, key)).toBe(false);
+      expect(hook.evaluate([], TOOL, X, `fresh-${index}`).decision).toBe('allow');
+    }
+    expect(g.spent()).toEqual([]);
+  });
+
+  it('(digest failure) a previously admitted call keeps its original spent row and cannot revive or refund', async () => {
+    await approve('digest-error-used', X, 'call', 'app', 'policy');
+    const g = makeApprovalGrant(await listToolApprovals(T, 'digest-error-used'), { singleUse: false, requireDigest: false });
+    expect(g.check(TOOL, 'baseline', X, 'admitted')).toBe(true);
+    const spent = g.spent(); expect(spent).toHaveLength(1);
+    const invalid: Record<string, unknown> = { value: 1n };
+    expect(() => toolInputDigest(invalid)).toThrow();
+    expect(g.check(TOOL, 'policy', invalid, 'admitted')).toBe(false);
+    expect(g.check(TOOL, 'baseline', X, 'admitted')).toBe(false);
+    expect(g.check(TOOL, 'policy', X, 'fresh-after-error')).toBe(false);
+    expect(g.spent()).toEqual(spent);
+  });
+
 });
 
 describe('(e) the approvals route', () => {

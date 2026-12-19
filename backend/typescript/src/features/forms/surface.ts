@@ -13,7 +13,7 @@ import { listForms, getForm, listSubmissions, getSubmission } from './formsServi
 const FORM_INTERNAL = new Set(['tenantId', 'createdBy']);
 // ADR 0850 — `releasedBy` is an operator id and `removing` an internal claim;
 // neither is a fact about the lead (grade-code FRM2CD-11).
-const SUB_INTERNAL = new Set(['tenantId', 'orgId', 'releasedBy', 'removing']);
+const SUB_INTERNAL = new Set(['tenantId', 'orgId', 'releasedBy', 'removing', 'sinkRetry']);
 function project(o: object, drop: Set<string>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(o)) if (!drop.has(k)) out[k] = v;

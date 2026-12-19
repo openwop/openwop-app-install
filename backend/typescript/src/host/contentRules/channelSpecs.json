@@ -1,5 +1,5 @@
 {
-  "version": "2026-10-20.2",
+  "version": "2026-10-20.3",
   "asOf": "2026-10-20",
   "note": "ADR 0946 D3 \u2014 the ONE channel spec table. Every text field carries its source: `hardMax` only from the platform's own published spec (official), `recommended` from an official or a labelled third-party page, `legacy` the MyndHyve value it replaced (unsourced). Hard limits are enforced; recommendations warn and never truncate. Retrieved 2026-10-20. Packs read a GENERATED copy (scripts/gen-content-rules.mjs).",
   "sources": [
@@ -3643,6 +3643,7 @@
       "text": {
         "content": {
           "hardMax": 280,
+          "linkLength": 23,
           "source": {
             "type": "official",
             "url": "https://docs.x.com/fundamentals/counting-characters",

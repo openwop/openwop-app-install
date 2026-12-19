@@ -59,7 +59,8 @@ const { setInboundConfig } = await import('../src/features/connections/inboundWe
 const { pairConnection } = await import('../src/features/connections/messagingOutbound.js');
 const { getConsent, recordConsent } = await import('../src/features/consent/consentService.js');
 const { recordNoTrainAttestation } = await import('../src/features/whatsapp/compliance.js');
-const { extractWaStatuses, recordDeliveryStatus, getDeliveryStatus, listDeliveryFailures, eraseWhatsAppSubject, __setParkRaceHookForTest } = await import('../src/features/whatsapp/whatsappService.js');
+const { extractWaStatuses, recordDeliveryStatus, getDeliveryStatus, listDeliveryFailures, eraseWhatsAppSubject, providerIdKey, __setParkRaceHookForTest } = await import('../src/features/whatsapp/whatsappService.js');
+const { hostExtStorage } = await import('../src/host/hostExtPersistence.js');
 const { senderIdMatches } = await import('../src/features/whatsapp/health.js');
 const { configuredInboundIngestUrl, inboundIngestUrl } = await import('../src/features/connections/oauthFlow.js');
 const { configureKmsClient, createLocalAesKmsClient } = await import('../src/byok/kmsEncryption.js');
@@ -432,8 +433,19 @@ describe('D3 — a failed delivery is announced, ids only, on both paths (grade-
     try { await surface.send!({ connectionId: conn, to: '+15550304001', templateId: 'erase_me' }); } finally { nextMetaId = ''; }
     await recordDeliveryStatus(T, conn, { sid: 'wamid.fail.erase', status: 'failed', errorCode: '131026' });
     expect((await listDeliveryFailures(T)).map((f) => f.providerSid)).toContain('wamid.fail.erase');
+    // ADR 1237 P5 (Proofline probe triage) — the dispatch ledger row and its provider-id
+    // index row go too. Their only subject key is the phone number, which is how a DSAR
+    // reaches them (directly, or through the seam's identity links).
+    const kv = hostExtStorage();
+    const sidKey = `hostext:whatsapp:dispatch-sid:${providerIdKey(T, conn, 'wamid.fail.erase')}`;
+    const dispatchRows = async (): Promise<number> => (await kv.kvList('hostext:whatsapp:dispatch:'))
+      .filter((r) => r.value.includes('+15550304001') && r.value.includes(T)).length;
+    expect(await kv.kvGet(sidKey), 'non-vacuity: the provider-id index row exists').not.toBeNull();
+    expect(await dispatchRows(), 'non-vacuity: the dispatch row exists').toBeGreaterThan(0);
     await eraseWhatsAppSubject(T, '+15550304001');
     expect((await listDeliveryFailures(T)).map((f) => f.providerSid)).not.toContain('wamid.fail.erase');
+    expect(await kv.kvGet(sidKey), 'whatsapp:dispatch-sid outlived the erasure').toBeNull();
+    expect(await dispatchRows(), 'whatsapp:dispatch outlived the erasure').toBe(0);
   });
 
   it('a later delivery removes the failure from the admin view (grade-code WA85CD-12)', async () => {

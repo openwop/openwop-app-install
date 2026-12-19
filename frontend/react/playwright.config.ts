@@ -10,6 +10,7 @@ import { snapshotPathTemplate } from './e2e/snapshotPaths';
 const E2E_URL = new URL('./e2e', import.meta.url);
 const E2E_DIR = E2E_URL.protocol === 'file:' ? fileURLToPath(E2E_URL) : resolve(process.cwd(), 'e2e');
 const SNAPSHOT_PATH_TEMPLATE = snapshotPathTemplate(E2E_DIR);
+const E2E_IGNORE = (process.env.OPENWOP_E2E_IGNORE ?? '').split(',').map((f) => f.trim()).filter(Boolean).map((f) => `**/${f}`);
 
 /**
  * PER-WORKTREE PORT. Several checkouts of this repo run side by side, and a
@@ -36,6 +37,10 @@ export default defineConfig({
   // baseline fail identically on every run instead.
   updateSnapshots: 'none',
   testDir: './e2e',
+  // ADR 1210 D1: the gate holds the visual specs out of a run whose pinned browser is
+  // not running (scripts/ci.sh names them here) and fails once, by name, instead of
+  // failing every screenshot with "snapshot doesn't exist".
+  ...(E2E_IGNORE.length ? { testIgnore: E2E_IGNORE } : {}),
   ...(SNAPSHOT_PATH_TEMPLATE ? { snapshotPathTemplate: SNAPSHOT_PATH_TEMPLATE } : {}),
   fullyParallel: true,
   // Release slots budget the entire process tree, including Chromium. Leave

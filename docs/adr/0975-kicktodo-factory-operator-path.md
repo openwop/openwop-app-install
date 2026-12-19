@@ -372,3 +372,26 @@ republished after merge (ADR 0370: the registry copy wins when its SemVer is new
       `runs:create` error, which is how #13 was found. Either default the scope to KickBot there,
       or show a typed "talk to KickBot" prompt instead of the raw refusal.
       *Decided 2026-10-31 by the owner: default it to KickBot. See D12.*
+
+
+### Accepted correction — private Google continuation (2026-11-09)
+
+The repeat guard and existing round/repair/continuation budgets remain unchanged.
+A native GenerateContent continuation is owned by one ephemeral provider session
+in the **direct BYOK Google conversation** lane, composed beneath the existing
+policy, credential, timeout, retry and usage owners. The shared tool loop remains
+the sole tool-authority/execution owner. It reports typed semantic appends: model
+and result projections are already represented by native parts; later host
+announcement/unfinished-plan/truncation directives are consumed once in order.
+No public message/request/result/context fields or provider defaults change.
+
+Workflow/agent-runner and live-dispatch lanes remain legacy: their replay and
+abort wrappers cannot be bypassed by a native factory. Expanding eligibility
+requires another explicit review. Native content is bounded before cloning,
+never logged/persisted, and disposed on every completion, failure, suspension or
+fallback. Results use the existing transformed/fenced string once.
+
+Acceptance: root0666 and independent0663, design de1460bc / proposal59149fa1.
+The actual paid 0621 exhaustion cause remains unproven; deterministic real-loop
+request-shape controls establish serialization behavior only. Implementation
+and all new tests are unqualified until actual checks run.

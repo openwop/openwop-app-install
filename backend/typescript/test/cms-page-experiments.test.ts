@@ -29,22 +29,26 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 // ADR 0849 D4 — failure injection at the consent gate the page serve imports.
 let consentReadFails = false;
+// RTE-08 — a consent read that answers late (ms), to prove the time limit.
+let consentReadDelayMs = 0;
 vi.mock('../src/features/consent/consentService.js', async (orig) => {
   const actual = await orig<typeof import('../src/features/consent/consentService.js')>();
   return {
     ...actual,
     isAllowed: async (...args: Parameters<typeof actual.isAllowed>) => {
       if (consentReadFails) throw new Error('consent store unavailable');
+      if (consentReadDelayMs > 0) await new Promise((r) => setTimeout(r, consentReadDelayMs));
       return actual.isAllowed(...args);
     },
   };
 });
 import { createApp } from '../src/index.js';
+import { experimentTimeLimitMs } from '../src/features/publishing/publishingService.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { hasPendingApprovalForPage } from '../src/host/approvalService.js';
-import { assignWeightedVariant, bucketOf } from '../src/host/variantAssignment.js';
+import { assignWeightedVariant, bucketOf, type AssignmentHash } from '../src/host/variantAssignment.js';
 import { twoProportionZ, findRunningExperiment, assignVariantForVisitor } from '../src/features/cms/pageExperimentsService.js';
 import { recordEvent, listEvents, __putRawEventForTests } from '../src/features/analytics/analyticsService.js';
 
@@ -78,7 +82,7 @@ interface VariantRow {
   sessions: number; conversions: number; conversionRate: number;
   zScore: number | null; significant: boolean | null; insufficientSample: boolean;
 }
-interface ExperimentBody { experimentId: string; salt: string; status: string; variants: VariantRow[] }
+interface ExperimentBody { experimentId: string; salt: string; assignmentHash?: AssignmentHash; status: string; variants: VariantRow[] }
 interface Body extends ExperimentBody {
   orgId: string; pageId: string; slug: string; title: string;
   versions: Array<{ versionId: string; snapshot: { title: string } }>;
@@ -92,6 +96,10 @@ interface Body extends ExperimentBody {
   /** ADR 0949 P0 */
   health: { stopEarly: string; srm: { chiSquare: number; pValue: number; mismatch: boolean; alpha: number } | null };
   significanceWithheld?: 'srm';
+  /** RTE-07 */
+  serveDefaults?: { on: boolean; changedAt?: string };
+  user?: { userId: string };
+  changed?: boolean;
 }
 interface Res { status: number; body: Body }
 interface Client {
@@ -99,6 +107,7 @@ interface Client {
   post: (p: string, b?: unknown) => Promise<Res>;
   patch: (p: string, b?: unknown) => Promise<Res>;
   del: (p: string) => Promise<Res>;
+  put: (p: string, b?: unknown) => Promise<Res>;
 }
 function client(): Client {
   let cookie = '';
@@ -112,7 +121,7 @@ function client(): Client {
     const out = (res.status === 204 ? undefined : await res.json().catch(() => undefined)) as Body; // wire JSON (204/unparseable bodies are never read)
     return { status: res.status, body: out };
   };
-  return { get: (p) => call('GET', p), post: (p, b) => call('POST', p, b), patch: (p, b) => call('PATCH', p, b), del: (p) => call('DELETE', p) };
+  return { get: (p) => call('GET', p), post: (p, b) => call('POST', p, b), patch: (p, b) => call('PATCH', p, b), del: (p) => call('DELETE', p), put: (p, b) => call('PUT', p, b) };
 }
 
 let n = 0;
@@ -162,10 +171,10 @@ const fiftyFifty = (v1: string) => ({
 });
 
 /** A visitor key the shared bucketing maps to `wanted` for this experiment. */
-function visitorFor(exp: { experimentId: string; salt: string; variants: Array<{ key: string; weight: number }> }, wanted: string): string {
+function visitorFor(exp: { experimentId: string; salt: string; assignmentHash?: AssignmentHash; variants: Array<{ key: string; weight: number }> }, wanted: string): string {
   for (let i = 0; i < 500; i++) {
     const vk = `vis-${wanted}-${i}`;
-    if (assignWeightedVariant(vk, exp.experimentId, exp.salt, exp.variants) === wanted) return vk;
+    if (assignWeightedVariant(vk, exp.experimentId, exp.salt, exp.variants, exp.assignmentHash) === wanted) return vk;
   }
   throw new Error(`no visitor key found for variant ${wanted}`);
 }
@@ -297,6 +306,64 @@ describe('public page read — consent-gated assignment seam', () => {
     expect(oversized.body.title).toBe('V2 Title');
   });
 
+  // RTE-07 — one switch returns the client's public pages to their default version,
+  // on the very next request, and gives the test back when it is switched off.
+  // Sabotage (each run, each red): the page serve not reading the switch; the
+  // switch read answering off when the row says on; the PUT open to a Viewer;
+  // the PUT accepting extra fields; the switch leaking to another client.
+  it('serve-defaults: the next request gets the published page with no stamp; off again restores the test', async () => {
+    await setToggle('experiments', 'on');
+    const { owner, orgId, tenantId } = await ownerOrg();
+    const { pageId, slug, v1 } = await pageWithHistory(owner, orgId);
+    const e = (await owner.post(exps(orgId, pageId), fiftyFifty(v1))).body;
+    await owner.post(exps(orgId, pageId, `/${e.experimentId}/start`));
+    const sw = `/host/openwop-app/experiments/orgs/${encodeURIComponent(orgId)}/serve-defaults`;
+    const anon = client();
+    const variantUrl = pub(orgId, `/pages/${slug}?vk=${encodeURIComponent(visitorFor(e, 'legacy'))}`);
+
+    expect((await owner.get(sw)).body.serveDefaults).toEqual({ on: false });
+    expect((await anon.get(variantUrl)).body.title).toBe('V1 Title');
+
+    const on = await owner.put(sw, { on: true });
+    expect(on.status, JSON.stringify(on.body)).toBe(200);
+    expect(on.body.serveDefaults?.on).toBe(true);
+    expect(on.body.changed).toBe(true);
+    // The very next public read: the published page, no stamp. No wait, no cache.
+    const during = await anon.get(variantUrl);
+    expect(during.status).toBe(200);
+    expect(during.body.title).toBe('V2 Title');
+    expect(during.body.experiment).toBeUndefined();
+    // The test itself is untouched: still running.
+    expect((await owner.get(exps(orgId, pageId))).body.experiments[0]?.status).toBe('running');
+    // Saying it twice changes nothing.
+    expect((await owner.put(sw, { on: true })).body.changed).toBe(false);
+
+    // Another client of the same workspace is not affected.
+    const other = await owner.post('/host/openwop-app/orgs', { name: 'Other client' });
+    expect((await owner.get(`/host/openwop-app/experiments/orgs/${encodeURIComponent(other.body.orgId)}/serve-defaults`)).body.serveDefaults).toEqual({ on: false });
+
+    // Refusals: a bad body, an extra field, and someone with no place in this client.
+    expect((await owner.put(sw, { on: 'yes' })).status).toBe(400);
+    expect((await owner.put(sw, { on: false, until: 'tomorrow' })).status).toBe(400);
+    const stranger = client();
+    await stranger.post('/host/openwop-app/test/login', { email: `px-stranger-${Date.now()}@else.test`, tenantId: `org:px-else-${Date.now()}` });
+    expect([403, 404]).toContain((await stranger.put(sw, { on: false })).status);
+    // A Viewer of this client may read the switch and may not change it.
+    const viewer = client();
+    const vLogin = await viewer.post('/host/openwop-app/test/login', { email: `px-viewer-${Date.now()}@acme.test`, tenantId });
+    expect(vLogin.body.user?.userId, 'the viewer needs an id to be made a member').toBeTruthy();
+    expect((await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'Vee', subject: vLogin.body.user?.userId, roles: ['viewer'] })).status).toBe(201);
+    expect((await viewer.get(sw)).body.serveDefaults?.on).toBe(true);
+    expect((await viewer.put(sw, { on: false })).status).toBe(403);
+    expect((await anon.get(variantUrl)).body.title).toBe('V2 Title'); // none of those switched it off
+
+    const off = await owner.put(sw, { on: false });
+    expect(off.body.serveDefaults?.on).toBe(false);
+    const after = await anon.get(variantUrl);
+    expect(after.body.title).toBe('V1 Title');
+    expect(after.body.experiment).toEqual({ experimentId: e.experimentId, variant: 'legacy' });
+  });
+
   it('consent regime ON: no analytics consent ⇒ plain published page; granted ⇒ variant', async () => {
     const { owner, orgId, tenantId } = await ownerOrg();
     const { pageId, slug, v1 } = await pageWithHistory(owner, orgId);
@@ -339,6 +406,65 @@ describe('public page read — consent-gated assignment seam', () => {
       expect(r.body.experiment).toBeUndefined();
       expect(r.body.title).toBe('V2 Title'); // the published page — no exposure
     } finally { consentReadFails = false; }
+  });
+
+  // Campaign Studio RTE-08. Sabotages (each run, each red): no time limit reds 1
+  // (the page waits out the slow read and is served the variant); a timed-out read
+  // still stamped reds 1; the limit ignored below its floor reds 3.
+  it('RTE-08 1. a slow assignment read falls back to the published page inside the limit', async () => {
+    const { owner, orgId } = await ownerOrg();
+    const { pageId, slug, v1 } = await pageWithHistory(owner, orgId);
+    const e = (await owner.post(exps(orgId, pageId), fiftyFifty(v1))).body;
+    await owner.post(exps(orgId, pageId, `/${e.experimentId}/start`));
+    const vkLegacy = visitorFor(e, 'legacy');
+    const prior = process.env.OPENWOP_PAGE_EXPERIMENT_TIMEOUT_MS;
+    process.env.OPENWOP_PAGE_EXPERIMENT_TIMEOUT_MS = '120';
+    consentReadDelayMs = 1500;
+    try {
+      const started = Date.now();
+      const r = await client().get(pub(orgId, `/pages/${slug}?vk=${encodeURIComponent(vkLegacy)}`));
+      const took = Date.now() - started;
+      expect(r.status).toBe(200);
+      expect(r.body.title).toBe('V2 Title'); // the published page, not the variant
+      expect(r.body.experiment).toBeUndefined(); // and no exposure is claimed
+      expect(took, `the page waited ${took} ms for a 1500 ms read`).toBeLessThan(1200);
+    } finally {
+      consentReadDelayMs = 0;
+      if (prior === undefined) delete process.env.OPENWOP_PAGE_EXPERIMENT_TIMEOUT_MS; else process.env.OPENWOP_PAGE_EXPERIMENT_TIMEOUT_MS = prior;
+    }
+  });
+
+  it('RTE-08 2. a read inside the limit still serves the assigned variant', async () => {
+    const { owner, orgId } = await ownerOrg();
+    const { pageId, slug, v1 } = await pageWithHistory(owner, orgId);
+    const e = (await owner.post(exps(orgId, pageId), fiftyFifty(v1))).body;
+    await owner.post(exps(orgId, pageId, `/${e.experimentId}/start`));
+    consentReadDelayMs = 40;
+    try {
+      const r = await client().get(pub(orgId, `/pages/${slug}?vk=${encodeURIComponent(visitorFor(e, 'legacy'))}`));
+      expect(r.status).toBe(200);
+      expect(r.body.experiment).toEqual({ experimentId: e.experimentId, variant: 'legacy' });
+      expect(r.body.title).toBe('V1 Title');
+    } finally { consentReadDelayMs = 0; }
+  });
+
+  it('RTE-08 3. the limit is 800 ms by default and is held to 50–5000', () => {
+    const prior = process.env.OPENWOP_PAGE_EXPERIMENT_TIMEOUT_MS;
+    try {
+      const at = (v: string | undefined): number => {
+        if (v === undefined) delete process.env.OPENWOP_PAGE_EXPERIMENT_TIMEOUT_MS; else process.env.OPENWOP_PAGE_EXPERIMENT_TIMEOUT_MS = v;
+        return experimentTimeLimitMs();
+      };
+      expect(at(undefined)).toBe(800);
+      expect(at('nonsense')).toBe(800);
+      expect(at('0')).toBe(800);
+      expect(at('-5')).toBe(800);
+      expect(at('1')).toBe(50);
+      expect(at('250.9')).toBe(250);
+      expect(at('999999')).toBe(5000);
+    } finally {
+      if (prior === undefined) delete process.env.OPENWOP_PAGE_EXPERIMENT_TIMEOUT_MS; else process.env.OPENWOP_PAGE_EXPERIMENT_TIMEOUT_MS = prior;
+    }
   });
 });
 

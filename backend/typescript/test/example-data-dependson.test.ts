@@ -20,7 +20,9 @@ import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
-import { runExampleDataSeed, runDemoClear, EXAMPLE_DATA_SEEDERS } from '../src/host/exampleDataSeeders.js';
+// ADR 1241 S4 — loading the feature registry records the feature-contributed seeders.
+import '../src/features/index.js';
+import { runExampleDataSeed, runDemoClear, exampleDataSeeders } from '../src/host/exampleDataSeeders.js';
 
 let storage: Storage;
 const priorSeedFlag = process.env.OPENWOP_DEMO_SEED_ENABLED;
@@ -42,15 +44,15 @@ afterAll(() => {
 });
 
 const agentsSeeder = () => {
-  const s = EXAMPLE_DATA_SEEDERS.find((x) => x.id === 'agents');
+  const s = exampleDataSeeders().find((x) => x.id === 'agents');
   if (!s) throw new Error('agents seeder missing from the registry');
   return s;
 };
 
 describe('runExampleDataSeed dependsOn auto-include', () => {
   it('registry sanity: the fixture edges exist', () => {
-    expect(EXAMPLE_DATA_SEEDERS.find((s) => s.id === 'workforces')?.dependsOn).toContain('agents');
-    expect(EXAMPLE_DATA_SEEDERS.find((s) => s.id === 'strategy-showcase')?.dependsOn).toContain('advisors');
+    expect(exampleDataSeeders().find((s) => s.id === 'workforces')?.dependsOn).toContain('agents');
+    expect(exampleDataSeeders().find((s) => s.id === 'strategy-showcase')?.dependsOn).toContain('advisors');
   });
 
   it('dry-run of a dependent step includes its ancestor, marked autoIncluded, in registry order', async () => {

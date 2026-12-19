@@ -776,7 +776,18 @@ function segmentDeadline(run: RunRecord): { limitMs: number; startMs: number; de
 }
 
 /** Execute (or resume) an eval run. Never throws: every failure is a typed `run.failed`. */
-export async function runAgentEval(ctx: AgentEvalContext, opts: { resume?: boolean } = {}): Promise<EvalSummary | null> {
+export function runAgentEval(ctx: AgentEvalContext, opts: { resume?: boolean } = {}): Promise<EvalSummary | null> {
+  // ADR 1185 / 1189 — the eval's database work carries the run's tenant, whoever
+  // started it. Before this, createEvalRun started it with setImmediate inside
+  // the request's scope, which ends when the response is sent: every later
+  // runs-table call (the lease, its renewals, getRun, updateRun, appendEvent)
+  // would be refused as after-response under enforced row-level security, and
+  // the orphan-lane resume ran it under the host marker. Same shape as
+  // executeRun.
+  return runUnderWorkerContract(() => runAgentEvalInner(ctx, opts), { tenantId: ctx.run.tenantId });
+}
+
+async function runAgentEvalInner(ctx: AgentEvalContext, opts: { resume?: boolean }): Promise<EvalSummary | null> {
   const { storage, run, suite } = ctx;
   const meta = evalMeta(run);
   const runId = run.runId;
@@ -942,7 +953,7 @@ async function breachRunDuration(storage: Storage, runId: string, d: { limitMs: 
  * EVD-8 + ADR 0482 — the run's spend, stamped AND folded into the tenant's
  * spend-day counter ("ALL terminal spend counts … eval", `workflowBudgets.ts`).
  *
- * `stampRunCostOnTerminal` folds only `provider.usage` events (bounded at 5 000),
+ * `stampRunCostOnTerminal` folds only `provider.usage` events (the whole log since ADR 1226 D4),
  * and the headless judge emits none, so it under-reports an eval run. Before this
  * the runner also DISCARDED the stamp's fold ticket on completion, so a completed
  * eval run's spend never reached the counter at all.

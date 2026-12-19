@@ -19,17 +19,21 @@ import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { openStorage } from '../src/storage/index.js';
 import { seedDemoPeople } from '../src/host/demoPeopleSeed.js';
-import { seedDemoCrm } from '../src/host/demoCrmSeed.js';
-import { seedDemoOpsPlanning, clearDemoOpsPlanning, countDemoOpsPlanning } from '../src/host/demoOpsPlanningSeed.js';
+import { seedDemoCrm } from '../src/features/crm/demoCrmSeed.js';
+import { seedDemoOpsPlanning, clearDemoOpsPlanning, countDemoOpsPlanning } from '../src/features/strategy/demoOpsPlanningSeed.js';
+import { seedDemoAssistant, clearDemoAssistant, countDemoAssistant } from '../src/features/assistant/demoAssistantSeed.js';
 import { listStrategies } from '../src/features/strategy/strategyService.js';
 import { listProjects } from '../src/features/projects/projectsService.js';
 import { listLists } from '../src/features/priority-matrix/priorityMatrixService.js';
 import { listAccounts } from '../src/features/csm/accountsService.js';
-import { listStakeholders, listCommitments, listMeetings, listPendingActions } from '../src/features/assistant/assistantService.js';
+import { listStakeholders, listCommitments, listMeetings } from '../src/features/assistant/assistantService.js';
+import { listPendingActions } from '../src/host/actionQueue/store.js';
 
 const ON = { status: 'on' as const, bucketUnit: 'tenant' as const };
-/** Counts on a fresh tenant — MEASURED 2026-10-29 (the seed tables are not exported). */
-const MEASURED = { created: 22, stakeholders: 8, commitments: 12 };
+/** Counts on a fresh tenant — MEASURED 2026-10-29 (the seed tables are not exported).
+ *  Core-shrink S4 (ADR 1241): the assistant graph is its own `demo-assistant` step now,
+ *  so the 22 split 19 (ops planning) + 3 (assistant pending actions). */
+const MEASURED = { created: 19, assistantCreated: 3, stakeholders: 8, commitments: 12 };
 
 let storage: Awaited<ReturnType<typeof openStorage>>;
 const isDemoPayload = (p: unknown): boolean => typeof p === 'object' && p !== null && 'demo' in p && p.demo === true;
@@ -51,6 +55,8 @@ describe('demo-ops-planning seeder', () => {
 
     const first = await seedDemoOpsPlanning(tenantId);
     expect(first.created).toBe(MEASURED.created);
+    // The assistant step runs after ops planning (its commitments link to the projects).
+    expect((await seedDemoAssistant(tenantId)).created).toBe(MEASURED.assistantCreated);
 
     // Strategy with a live-metric-bound KR.
     const strategies = (await listStrategies(tenantId, { includeArchived: true })).filter((s) => s.createdBy === 'demo:ops-planning');
@@ -86,9 +92,15 @@ describe('demo-ops-planning seeder', () => {
     const second = await seedDemoOpsPlanning(tenantId);
     expect(second.created).toBe(0);
     expect(await countDemoOpsPlanning(tenantId)).toBe(before);
+    const assistantBefore = await countDemoAssistant(tenantId);
+    expect(assistantBefore).toBe(MEASURED.commitments);
+    expect((await seedDemoAssistant(tenantId)).created).toBe(0);
+    expect(await countDemoAssistant(tenantId)).toBe(assistantBefore);
 
-    // Clear.
+    // Clear (reverse order: the assistant step first).
+    await clearDemoAssistant(tenantId);
     await clearDemoOpsPlanning(tenantId, storage);
+    expect(await countDemoAssistant(tenantId)).toBe(0);
     expect(await countDemoOpsPlanning(tenantId)).toBe(0);
     expect((await listProjects(tenantId)).filter((p) => p.name === 'Storefront Revamp')).toHaveLength(0);
     expect((await listAccounts(tenantId)).filter((a) => a.crmRef?.companyId?.startsWith('cmp:demo-crm-'))).toHaveLength(0);
@@ -98,5 +110,6 @@ describe('demo-ops-planning seeder', () => {
     // Round-trips.
     const third = await seedDemoOpsPlanning(tenantId);
     expect(third.created).toBe(MEASURED.created);
+    expect((await seedDemoAssistant(tenantId)).created).toBe(MEASURED.assistantCreated);
   });
 });

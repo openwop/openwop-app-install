@@ -26,16 +26,17 @@ import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import type { Storage } from '../src/storage/storage.js';
 import { buildAssistantSurface } from '../src/features/assistant/surface.js';
+import { __resetAssistantStore } from '../src/features/assistant/assistantService.js';
+import { registerAssistantApprovalOwner } from '../src/features/assistant/capability.js';
 import {
-  __resetAssistantStore,
   enqueuePendingAction,
   editPendingAction,
   getPendingAction,
   setPendingActionApproval,
   listPendingActions,
-} from '../src/features/assistant/assistantService.js';
+} from '../src/host/actionQueue/store.js';
 import { createAssistantActionApproval, registerAssistantActionProjector } from '../src/host/approvalService.js';
-import { projectActionCard } from '../src/features/assistant/actionApproval.js';
+import { projectActionCard } from '../src/host/actionQueue/approval.js';
 import { getReview } from '../src/host/reviewProjection.js';
 
 const TENANT = 't:cos-9-14';
@@ -48,6 +49,9 @@ beforeAll(async () => {
   // The enqueue path seeds the assistant agent through the in-memory surfaces; without
   // them every valid-kind enqueue failed for an unrelated reason (w11 finding).
   initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-cos-9-14-')) });
+  // Core-shrink S10 — the owner the assistant's boot registers on the host
+  // queue; this suite does not boot, so it registers it itself.
+  registerAssistantApprovalOwner();
   // The feature's REAL card projection (`projectActionCard`, what the boot-time
   // projector returns for a reader with write authority). Before w11 this was a
   // hand-built copy, so a field the real card dropped could not turn COS-14 red.

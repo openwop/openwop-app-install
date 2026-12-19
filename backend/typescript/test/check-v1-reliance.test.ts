@@ -54,7 +54,7 @@ const count = (root: string) => scanMatches(root, SRC, V1_PATH, ['*.ts']).filter
 
 describe('v1-reliance scanner — the Stripe exemption\'s reach (ADR 0786)', () => {
   it('#4484: an UNTRACKED file is not counted (a concurrent run\'s transient file is not reliance)', () => {
-    const root = tree({ [`${SRC}/routes/runs.ts`]: `app.get('${V1_RUNS}', handler);\n`, [`${SRC}/features/billing/stripeApi.ts`]: CHOKE_OK });
+    const root = tree({ [`${SRC}/routes/runs.ts`]: `app.get('${V1_RUNS}', handler);\n`, [`${SRC}/host/stripe/stripeApi.ts`]: CHOKE_OK });
     writeFileSync(join(root, SRC, 'routes', 'transient.ts'), `fetch('${V1_RUNS}/x');\n`);
     expect(count(root)).toEqual([V1_RUNS]);
   });
@@ -67,23 +67,23 @@ describe('v1-reliance scanner — the Stripe exemption\'s reach (ADR 0786)', () 
   });
 
   it('leg 1: an ordinary OpenWOP /v1/runs reference COUNTS', () => {
-    const root = tree({ [`${SRC}/routes/runs.ts`]: "app.get('/v1/runs', handler);\n", [`${SRC}/features/billing/stripeApi.ts`]: CHOKE_OK });
+    const root = tree({ [`${SRC}/routes/runs.ts`]: "app.get('/v1/runs', handler);\n", [`${SRC}/host/stripe/stripeApi.ts`]: CHOKE_OK });
     expect(count(root)).toEqual(['/v1/runs']);
   });
 
   it('leg 2: a same-line stripeRequest( call in the choke file is SKIPPED', () => {
-    const root = tree({ [`${SRC}/features/billing/stripeApi.ts`]: CHOKE_OK + "  const b = await stripeRequest(key, 'GET', `/v1/subscriptions/${id}`);\n" });
+    const root = tree({ [`${SRC}/host/stripe/stripeApi.ts`]: CHOKE_OK + "  const b = await stripeRequest(key, 'GET', `/v1/subscriptions/${id}`);\n" });
     expect(count(root)).toEqual([]);
   });
 
   it('leg 3: a MULTI-LINE stripeRequest( whose /v1/ path is on its own line is COUNTED (line-based, by design)', () => {
-    const root = tree({ [`${SRC}/features/billing/stripeApi.ts`]: CHOKE_OK + "  const b = await stripeRequest(\n    key,\n    'GET',\n    '/v1/customers',\n  );\n" });
+    const root = tree({ [`${SRC}/host/stripe/stripeApi.ts`]: CHOKE_OK + "  const b = await stripeRequest(\n    key,\n    'GET',\n    '/v1/customers',\n  );\n" });
     expect(count(root)).toEqual(['/v1/customers']);
   });
 
   it('leg 4: stripeRequest( in ANY other file is not exempt — and is a violation', () => {
     const root = tree({
-      [`${SRC}/features/billing/stripeApi.ts`]: CHOKE_OK,
+      [`${SRC}/host/stripe/stripeApi.ts`]: CHOKE_OK,
       [`${SRC}/features/other/wrapper.ts`]: "await stripeRequest(key, 'POST', '/v1/runs');\n",
     });
     expect(count(root)).toEqual(['/v1/runs']);
@@ -91,7 +91,7 @@ describe('v1-reliance scanner — the Stripe exemption\'s reach (ADR 0786)', () 
   });
 
   it('leg 5: a choke whose base no longer defaults to api.stripe.com is a violation', () => {
-    const root = tree({ [`${SRC}/features/billing/stripeApi.ts`]: "function stripeApiBase(): string {\n  return process.env.X ?? 'http://localhost:8080';\n}\n" });
+    const root = tree({ [`${SRC}/host/stripe/stripeApi.ts`]: "function stripeApiBase(): string {\n  return process.env.X ?? 'http://localhost:8080';\n}\n" });
     expect(stripeChokeViolations(root)).toEqual([expect.stringContaining('api.stripe.com')]);
   });
 
@@ -144,7 +144,7 @@ describe('v1-reliance — own-path gate and KEEP marker (ADR 0812 P4 slice 2b)',
 
   it('leg 10: the real entry point FAILS, naming file:line, when an own /v1 path lands in shipped code', () => {
     const root = tree({
-      [`${SRC}/features/billing/stripeApi.ts`]: CHOKE_OK,
+      [`${SRC}/host/stripe/stripeApi.ts`]: CHOKE_OK,
       [`${SRC}/x.ts`]: 'export const u = `${o}/v1/runs/${id}`;\n',
       'schemas/v2/path-manifest.json': JSON.stringify({ operations: [{ path: '/runs' }] }),
       [`${SRC}/middleware/protocolVersion.ts`]: 'export function preferredVersion(): string {\n  return PROTOCOL_VERSION_V2;\n}\n',
@@ -159,7 +159,7 @@ describe('v1-reliance — own-path gate and KEEP marker (ADR 0812 P4 slice 2b)',
   });
   it('leg 11 (RFC 0266): a flat v1 schema read in shipped code FAILS flatSchemaReads, naming file:line; a v2 read does not', () => {
     const root = tree({
-      [`${SRC}/features/billing/stripeApi.ts`]: CHOKE_OK,
+      [`${SRC}/host/stripe/stripeApi.ts`]: CHOKE_OK,
       [`${SRC}/ok.ts`]: "const a = join(dir, 'schemas', 'v2', 'ids.schema.json');\nconst b = locateRepoSchemasV2Dir(here);\n// schemas/run-event.schema.json in a comment is prose\n",
       [`${SRC}/flat.ts`]: "const a = join(root, 'schemas', 'run-event.schema.json');\nconst b = locateRepoSchemasDir(here, 'ai-envelope.schema.json');\n",
       'schemas/v2/path-manifest.json': JSON.stringify({ operations: [{ path: '/runs' }] }),

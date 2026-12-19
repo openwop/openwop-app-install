@@ -20,7 +20,7 @@ import { resolveFeatureToggle } from '../../host/agentToolKit.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { FIELD_TYPES } from '../../host/customFields/index.js';
 import { resolveLocalizedValues } from '../../host/i18n/index.js';
-import { getEntityType, listEntityTypes, queryEntities } from './entitiesService.js';
+import { getEntityType, listEntityTypes, queryEntities } from '../../host/contentKernel/entitiesService.js';
 import { entityLocaleContext } from './common.js';
 import { projectType } from './surface.js';
 import { filterRunReadable, runCallerAllows } from './namespaceAccess.js';

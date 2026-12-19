@@ -78,6 +78,7 @@ import { KbRequestError } from '../kbRequestError.js';
 import { announce, currentAnnouncements } from '../../../ui/announce.js';
 import type { KbCollection, KbDocument, Org, SearchHit } from '../kbClient.js';
 import type { EffectiveAccess } from '../../../client/accessClient.js';
+import { formatDate } from '../../../i18n/format.js';
 
 const OWNER_ACCESS: EffectiveAccess = { roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'host:org:manage'], basis: 'member' };
 
@@ -367,7 +368,9 @@ describe('KB-UX-8 — a URL-sourced document renders its provenance', () => {
     // Await the row by its title (renders whatever the label says), then read the
     // labels as values. `SOURCE_KEY` had no `url` arm, so both evaluated `t(undefined)`.
     await screen.findAllByText('Vendor terms');
-    expect(screen.queryAllByText('Web page — vendor.example.com')).toHaveLength(1);
+    // KNO-02 — the sub-line also says when the page was read (a row with no capture
+    // date falls back to its created date).
+    expect(screen.queryAllByText(`Web page — vendor.example.com · read ${formatDate(URL_DOC.createdAt)}`)).toHaveLength(1);
     expect(screen.queryAllByText('Web page')).toHaveLength(1);
   });
 
@@ -389,3 +392,10 @@ describe('KB-UX-8 — a URL-sourced document renders its provenance', () => {
     expect(screen.queryByText('url')).toBeNull();
   });
 });
+
+// KNO-12 — the page also asks which campaign briefs cite each document; a unit test must
+// not reach that read live. (`vi.mock` is hoisted, so its place in the file does not matter.)
+vi.mock('../../campaign-brief/campaignBriefClient.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../campaign-brief/campaignBriefClient.js')>()),
+  listBriefs: async () => [],
+}));

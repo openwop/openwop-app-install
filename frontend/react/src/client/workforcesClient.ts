@@ -68,6 +68,8 @@ export interface WorkforceMetrics {
   recoveryRate: number;
   policyViolations: number;
   weekly: { week: number; runs: number; overrideRate: number; avgCostUsd: number }[];
+  /** ADR 1235 D2 — older forked runs left out of the cost figures (absent from an older backend). */
+  excludedV1Forks?: number;
 }
 
 /** A non-ok response throws an `ApiError` carrying the HTTP `status`, so

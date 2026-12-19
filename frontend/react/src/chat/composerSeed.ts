@@ -9,17 +9,32 @@
  * "activation survives the async mount" idea as the command palette's openSignal.
  *
  * One-shot by design: staging is immediately followed by navigation, so the
- * target composer is the next to read it; a stale stage is harmless (the user
- * sees an editable draft they can clear) and can never be applied twice.
+ * target composer is normally the next to read it, and a stage can never be
+ * applied twice.
+ *
+ * ADR 0334 §5b ownership (2026-11-10 correction, rescued 2026-12-01): every stage
+ * remembers the auth identity it was made under (`getCurrentAuthChangeEvent()`, a
+ * fresh object on each sign-in / sign-out / account change). A draft is handed out
+ * only under that SAME identity, so text one account staged never pre-fills the
+ * composer of the next. Workspace switches reload the app (ADR 1148 D2a), which
+ * clears this module anyway.
  *
  * Leaf module — no React, no imports back into the composer — so both the chat
  * and any feature surface can depend on it without a cycle.
  */
-let pending: string | null = null;
+import { getCurrentAuthChangeEvent, type AuthChangeEvent } from '../client/config.js';
+
+type Owned = Readonly<{ text: string; owner: AuthChangeEvent }>;
+const own = (text: string): Owned => ({ text, owner: getCurrentAuthChangeEvent() });
+/** Text of a stage still owned by the current identity, else null (never adopted by a newer one). */
+const owned = (stage: Owned | null | undefined): string | null =>
+  stage && stage.owner === getCurrentAuthChangeEvent() ? stage.text : null;
+
+let pending: Owned | null = null;
 
 /** Stage a draft for the next composer mount/switch to consume. */
 export function stageComposerDraft(text: string): void {
-  pending = text || null;
+  pending = text ? own(text) : null;
 }
 
 /**
@@ -29,9 +44,13 @@ export function stageComposerDraft(text: string): void {
 export function takeStagedComposerDraft(draftKey?: string): string | null {
   if (draftKey !== undefined) {
     const mine = targeted.get(draftKey);
-    if (mine !== undefined) { targeted.delete(draftKey); return mine; }
+    if (mine !== undefined) {
+      targeted.delete(draftKey);
+      const text = owned(mine);
+      if (text !== null) return text;
+    }
   }
-  const t = pending;
+  const t = owned(pending);
   pending = null;
   return t;
 }
@@ -46,25 +65,27 @@ export function takeStagedComposerDraft(draftKey?: string): string | null {
  *  2. once it has minted the tab id, stages the claim FOR that tab's draft key;
  *  3. on a re-key, carries the old composer's LIVE text to the new key.
  */
-let claimed: string | null = null;
-const targeted = new Map<string, string>();
+let claimed: Owned | null = null;
+const targeted = new Map<string, Owned>();
 
 /** Move the untargeted stage into the claim slot (idempotent across re-renders) and return it. */
 export function claimStagedComposerDraft(): string | null {
   if (pending !== null) { claimed = pending; pending = null; }
-  return claimed;
+  const text = owned(claimed);
+  if (text === null) claimed = null; // a claim from another identity is dropped, not handed on
+  return text;
 }
 
 /** Hand back the claim (returns it once, then clears it). */
 export function releaseClaimedComposerDraft(): string | null {
-  const t = claimed;
+  const t = owned(claimed);
   claimed = null;
   return t;
 }
 
 /** Stage a draft for the ONE composer whose `draftKey` this is. */
 export function stageComposerDraftFor(draftKey: string, text: string): void {
-  if (text) targeted.set(draftKey, text);
+  if (text) targeted.set(draftKey, own(text));
   else targeted.delete(draftKey);
 }
 

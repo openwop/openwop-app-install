@@ -878,3 +878,28 @@ and its money steps are sold by P2c's viewer.
   - **Sabotage-witnessed:** `collect-steps` dropping `offer`, dropping `routing`, `step-result` dropping `stepId`, and the bump mapped to the upsell.
 - **Ratchet:** `seeded-chain-unfilled-params` 147 → 152, a declared +5 for exactly these chains.
 
+## Correction 2026-12-15: campaign tags reach the funnel
+
+A step's UTM rule never matched for a real visitor. The public viewer did not send the
+tags, and the tests passed because they called the API with them.
+
+- `FunnelViewerPage` now sends the visit's `utm_*` tags on entry, on every step load and
+  on every advance. They come from `features/site/visitorSignal.ts`, the reader the site
+  pages use, so they survive a step that changes the address. With analytics consent they
+  are kept for the visit and also survive the return from the payment page.
+- The tags need no consent to be sent: they are in the address the visitor opened. Keeping
+  them on the device does.
+- A rule key of `utm_source` now means the same as `source`. The server reads six tags
+  (it read five), so `utm_id` is not cut off.
+- After payment, the server decides which offer a buyer may accept by walking the same
+  rules. That walk now uses the tags the paid order recorded, so a buyer sent to an offer
+  by a UTM rule can accept it. Before, the walk ignored tags and would have refused.
+- A form submitted or an order placed in a funnel carries the same visitor key and tags
+  (ADR 0236 and ADR 0956 corrections, same date).
+
+**Live funnels change behaviour.** A UTM rule that was saved and never fired will now
+route visitors whose link carries the tag. Step events recorded before this carry no tags.
+
+**Not covered:** a visitor who refused or has not answered the consent question loses the
+tags on the trip to the payment page, so a UTM rule on a checkout step takes its default
+route for them.

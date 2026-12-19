@@ -1,3 +1,4 @@
+import { projectFailedRow } from '../../lib/failedConversationAttempt.js';
 /**
  * Module-scope helpers + constants for the chat-session hook family
  * (ADR 0327 P2). Pure functions only — no hooks, no React state.
@@ -77,7 +78,7 @@ export function parsePersistedMessages(rows: readonly ChatMessagePersisted[]): C
         ...(rowMeta.source === 'import' ? { imported: true as const } : {}),
       };
       const withLifecycle = (m: ChatMessage): ChatMessage =>
-        Object.keys(lifecycle).length ? { ...m, meta: { ...m.meta, ...lifecycle } } : m;
+        projectFailedRow(Object.keys(lifecycle).length ? { ...m, meta: { ...m.meta, ...lifecycle } } : m, p.meta);
       // ADR 0304 D4 — plain-text rows written server-side (the OpenAI voice sideband)
       // stamp the SPEAKER into the row meta so a multi-voice boardroom/delegation call
       // reloads with per-agent attribution (avatar + name), not an anonymous blob.

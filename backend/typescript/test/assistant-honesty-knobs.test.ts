@@ -121,8 +121,11 @@ describe('WF-COS-8 — no swallow in this feature is silent', () => {
     const has = (file: string, event: string) =>
       new RegExp(`log\\.(warn|error|info)\\(\\s*'${event}'`).test(stripComments(readFileSync(join(FEATURE, file), 'utf8')));
     expect(has('surface.ts', 'assistant_briefing_notification_failed'), 'the briefing IS the loop\'s product').toBe(true);
-    expect(has('actionApproval.ts', 'assistant_approval_notification_failed'), 'this is how the principal learns').toBe(true);
+    // Core-shrink S10 (ADR 1241 P5) — the approval bridge and the policy-skip audit
+    // moved to the host action queue, with the same event names.
+    const QUEUE = '../../host/actionQueue';
+    expect(has(`${QUEUE}/approval.ts`, 'assistant_approval_notification_failed'), 'this is how the principal learns').toBe(true);
     expect(has('routes.ts', 'assistant_action_audit_append_failed'), 'the compliance trail').toBe(true);
-    expect(has('actionExecution.ts', 'action_execution_policy_skip_audit_failed')).toBe(true);
+    expect(has(`${QUEUE}/execution.ts`, 'action_execution_policy_skip_audit_failed')).toBe(true);
   });
 });

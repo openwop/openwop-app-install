@@ -499,6 +499,7 @@ async function sendOnLane(deps: BrokeredEgressDeps, args: WaSendArgs, lane: 'str
         authScheme: 'basic',
       });
       if (r.outcome === 'no_connection') { await release(); return notConnected('Twilio'); }
+      if (r.outcome === 'provider_unavailable') { await release(); return providerUnavailable('Twilio'); } // ADR 1214 P2
       if (r.outcome === 'insecure_base') { await release(); return { sent: false, error: 'wa_request_failed', message: 'The Twilio endpoint is not https.' }; }
       if (r.outcome === 'request_failed') {
         if (r.connectFailed) { await release(); return { sent: false, error: 'wa_request_failed', message: 'Twilio was not reachable.' }; }
@@ -544,6 +545,7 @@ async function sendOnLane(deps: BrokeredEgressDeps, args: WaSendArgs, lane: 'str
         authScheme: 'bearer',
       });
       if (r.outcome === 'no_connection') { await release(); return notConnected('WhatsApp Cloud API'); }
+      if (r.outcome === 'provider_unavailable') { await release(); return providerUnavailable('WhatsApp Cloud API'); } // ADR 1214 P2
       if (r.outcome === 'insecure_base') { await release(); return { sent: false, error: 'wa_request_failed', message: 'The WhatsApp Cloud API endpoint is not https.' }; }
       if (r.outcome === 'request_failed') {
         if (r.connectFailed) { await release(); return { sent: false, error: 'wa_request_failed', message: 'The WhatsApp Cloud API was not reachable.' }; }
@@ -593,6 +595,12 @@ async function sendOnLane(deps: BrokeredEgressDeps, args: WaSendArgs, lane: 'str
   // One structured line per vendor write — counts + kind, never content/PII body.
   log.info('whatsapp_send', { tenantId: deps.tenantId, connectionId: args.connectionId, transport, kind, deduped: false, providerStatus });
   return { sent: true, providerSid, kind, deduped: false, deliveryStatus };
+}
+
+/** ADR 1214 P2 — the connection is fine; its provider could not be reached to refresh
+ *  the token. Nothing was sent, so a retry later is safe. Not a reconnect. */
+function providerUnavailable(provider: string): WaSendResult {
+  return { sent: false, error: 'wa_request_failed', message: `${provider} could not be reached to refresh the connection's token. The connection is still valid; nothing was sent. Try again in a few minutes.` };
 }
 
 function notConnected(provider: string): WaSendResult {

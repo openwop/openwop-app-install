@@ -4,7 +4,8 @@
  *     resettable only explicitly;
  *   - eligibility composes contact + email + consent + suppression;
  *   - the pack nodes stop honestly (already_enrolled / not_eligible) and
- *     resolve the contact from the trigger payload (ADR 0208).
+ *     resolve the contact from the trigger payload the REAL CRM emitter builds
+ *     (ids only: `entityId`, no `contactId`), and from no other event's `entityId`.
  *
  * Shared-state discipline: enrollment cases clear the (global) ledger first;
  * every case that counts contacts/segment members uses its OWN tenant, so
@@ -16,7 +17,7 @@
  */
 
 import http from 'node:http';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { enroll, resetEnrollment, listEnrollments, checkEligibility, checkEngagement, checkFrequency, resolveSegment, activeInGroup, __clearEnrollments } from '../src/features/campaign-journeys/journeyService.js';
 import { buildCampaignJourneysSurface } from '../src/features/campaign-journeys/surface.js';
@@ -28,6 +29,14 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { mintToken, recordOpen, recordClick } from '../src/features/email/engagementService.js';
 import * as pack from '../../../packs/feature.campaign-journeys.nodes/index.mjs';
+
+/** Every host event the services really emit, recorded and passed through. */
+interface Emitted { type: string; payload: Record<string, unknown> }
+const emitted = vi.hoisted(() => ({ events: [] as Emitted[] }));
+vi.mock('../src/host/hostEventDispatcher.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/host/hostEventDispatcher.js')>();
+  return { ...real, emitHostEvent: async (e: Parameters<typeof real.emitHostEvent>[0]) => { emitted.events.push(e); return real.emitHostEvent(e); } };
+});
 
 let server: http.Server;
 
@@ -196,13 +205,33 @@ describe('ADR 0222 — pack nodes over the surface', () => {
     await __clearEnrollments();
     // JRNY-1: enroll now runs an eligibility pre-check, so it needs a real,
     // eligible contact (consent + suppression + has-email).
+    // The trigger is the event `createContact` really emits, in the dispatcher's `triggerData` shape.
     const ev = await createContact({ tenantId: T, name: 'Ev', email: 'ev-j@example.com' });
-    const trigger = { eventName: 'host.crm.contact.created', payload: { contactId: ev.contactId } };
+    const event = emitted.events.find((e) => e.type === 'host.crm.contact.created' && e.payload.entityId === ev.contactId);
+    if (!event) throw new Error('createContact emitted no contact.created event');
+    const trigger = { eventName: event.type, payload: event.payload };
+    expect(trigger.payload.entityType).toBe('contact');
+    expect(trigger.payload).not.toHaveProperty('contactId');
     const viaTrigger = await pack.enroll(ctx({ journeyId: 'welcome' }, trigger));
     expect(viaTrigger.status).toBe('success');
     const repeat = await pack.enroll(ctx({ journeyId: 'welcome' }, trigger));
     expect(repeat.status).toBe('failed');
     expect(repeat.error?.code).toBe('already_enrolled');
+  });
+
+  it('reads no other event\'s `entityId` as a contact', async () => {
+    await __clearEnrollments();
+    const c = await createContact({ tenantId: T, name: 'Neg', email: 'neg-j@example.com' });
+    // Each carries a REAL contact's id in the wrong place, so reading it would enroll them.
+    for (const [eventName, entityType] of [
+      ['host.crm.deal.created', 'deal'], ['host.crm.company.created', 'company'], ['host.crm.booking-link.created', 'booking-link'],
+      ['host.crm.contact.imported', 'contact'], ['host.crm.contact.exported', 'contact'], ['host.crm.contact.created', 'deal'],
+    ] as const) {
+      const out = await pack.enroll(ctx({ journeyId: 'welcome' }, { eventName, payload: { entityType, entityId: c.contactId } }));
+      expect(out.status, `${eventName}/${entityType}`).toBe('failed');
+      expect(out.error?.code, `${eventName}/${entityType}`).toBe('validation_error');
+    }
+    expect(await listEnrollments(T, 'welcome')).toHaveLength(0);
   });
 
   it('enroll node: an ineligible contact fails the eligibility pre-check and never enrolls (JRNY-1)', async () => {

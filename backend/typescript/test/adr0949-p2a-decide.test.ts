@@ -4,7 +4,7 @@
  *   1. The routes are toggle-gated and org-scoped; another org's experiment is
  *      the same 404 as a missing one.
  *   2. A draft is closed-world (unknown fields refused); locking derives the
- *      sample size (Fleiss: 0.10 → 0.12 at α 0.05 / power 0.8 = 3,841) and the
+ *      sample size (mSPRT: 0.10 → 0.12 at α 0.05 / power 0.8 = 7,438) and the
  *      plan hash; after the lock every edit is 409 `plan_locked` (the P2 exit).
  *   3. Launch runs through the surface's own start (CMS: one running per page)
  *      and is idempotent; the CMS legacy routes refuse to start, edit or promote
@@ -37,6 +37,12 @@ import { assignVariantForVisitor, createExperiment as createLegacy, findRunningE
 import { createFunnel, publicFunnelStep, getFunnel, stopStepExperiment } from '../src/features/funnels/funnelsService.js';
 import { createPage, transitionPage } from '../src/features/cms/cmsService.js';
 import type { Experiment } from '../src/host/experiments/types.js';
+import { feasibilityOf } from '../src/host/experiments/feasibility.js';
+import { powerCalc } from '../src/host/experiments/decide.js';
+
+// Campaign Studio EXP-01 — a plan locks only once the experiment says what it expects
+// and why, so every fixture that locks one carries this.
+const WHY = { hypothesis: 'A shorter hero lifts signups', rationale: { evidence: 'Most visitors leave before the form.', change: 'A shorter hero section.', audience: 'New visitors.' } } as const;
 
 let BASE: string;
 let server: http.Server;
@@ -61,6 +67,7 @@ afterAll(async () => { await new Promise<void>((res) => server.close(() => res()
 /** The fields this file reads from the experiments / CMS JSON answers. */
 interface Body {
   orgId?: string;
+  planIntegrity?: 'intact' | 'changed' | 'unlocked';
   experiment?: Experiment;
   error?: string;
   details?: { reason?: string; field?: string };
@@ -96,11 +103,11 @@ async function setup() {
 
 const ARMS = [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: null, weight: 50 }];
 
-async function lockedDraft(s: Awaited<ReturnType<typeof setup>>) {
-  const created = await s.owner.post(X(s.orgId, '/experiments'), { name: 'Hero test', hypothesis: 'A shorter hero lifts signups', surface: { kind: 'cms.page', ref: s.page.pageId }, arms: ARMS });
+async function lockedDraft(s: Awaited<ReturnType<typeof setup>>, plan = PLAN) {
+  const created = await s.owner.post(X(s.orgId, '/experiments'), { name: 'Hero test', ...WHY, surface: { kind: 'cms.page', ref: s.page.pageId }, arms: ARMS });
   expect(created.status).toBe(201);
   const id = created.body.experiment!.experimentId as string;
-  expect((await s.owner.post(X(s.orgId, `/experiments/${encodeURIComponent(id)}/lock`), { plan: PLAN })).status).toBe(200);
+  expect((await s.owner.post(X(s.orgId, `/experiments/${encodeURIComponent(id)}/lock`), { plan })).status).toBe(200);
   return id;
 }
 
@@ -121,9 +128,9 @@ describe('ADR 0949 P2a — 1/2. gates, closed-world drafts, plan lock', () => {
     const id = await lockedDraft(s);
     const foreign = await s.owner.get(X(s.otherOrgId, `/experiments/${encodeURIComponent(id)}`));
     expect([foreign.status, foreign.body.error]).toEqual([404, 'not_found']);
-    const unknownField = await s.owner.post(X(s.orgId, '/experiments'), { name: 'x', surface: { kind: 'cms.page', ref: s.page.pageId }, arms: ARMS, winner: 'b' });
+    const unknownField = await s.owner.post(X(s.orgId, '/experiments'), { name: 'x', ...WHY, surface: { kind: 'cms.page', ref: s.page.pageId }, arms: ARMS, winner: 'b' });
     expect([unknownField.status, unknownField.body.error]).toEqual([400, 'validation_error']);
-    const unsupported = await s.owner.post(X(s.orgId, '/experiments'), { name: 'x', surface: { kind: 'nope', ref: 'r' }, arms: ARMS });
+    const unsupported = await s.owner.post(X(s.orgId, '/experiments'), { name: 'x', ...WHY, surface: { kind: 'nope', ref: 'r' }, arms: ARMS });
     expect([unsupported.status, unsupported.body.details!.reason]).toEqual([400, 'unsupported_surface']);
     await setToggle('experiments', 'off');
     try {
@@ -136,7 +143,7 @@ describe('ADR 0949 P2a — 1/2. gates, closed-world drafts, plan lock', () => {
     const s = await setup();
     const id = await lockedDraft(s);
     const got = (await s.owner.get(X(s.orgId, `/experiments/${encodeURIComponent(id)}`))).body.experiment!;
-    expect(got.plan).toMatchObject({ minSamplePerArm: 3841, minDays: 7, planHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(got.plan).toMatchObject({ minSamplePerArm: 7438, minDays: 7, planHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
     for (const body of [{ name: 'renamed' }, { arms: [{ key: 'control', ref: null, weight: 30 }, { key: 'b', ref: null, weight: 70 }] }, { plan: { ...PLAN, mde: 0.05 } }]) {
       const res = await s.owner.patch(X(s.orgId, `/experiments/${encodeURIComponent(id)}`), body);
       expect(res.status).toBe(409);
@@ -144,7 +151,15 @@ describe('ADR 0949 P2a — 1/2. gates, closed-world drafts, plan lock', () => {
     }
     expect((await s.owner.post(X(s.orgId, `/experiments/${encodeURIComponent(id)}/lock`), { plan: PLAN })).status).toBe(409);
     // A guardrail is refused rather than ignored, and minDays is floored at 7.
-    const draft = (await s.owner.post(X(s.orgId, '/experiments'), { name: 'G', surface: { kind: 'cms.page', ref: s.page.pageId }, arms: ARMS })).body.experiment!.experimentId as string;
+    // Campaign Studio EXP-01 — over HTTP: no hypothesis, no lock; the body names the fields.
+    const bare = (await s.owner.post(X(s.orgId, '/experiments'), { name: 'Bare', surface: { kind: 'cms.page', ref: s.page.pageId }, arms: ARMS })).body.experiment!.experimentId as string;
+    const refused = await s.owner.post(X(s.orgId, `/experiments/${encodeURIComponent(bare)}/lock`), { plan: PLAN });
+    expect(refused.status).toBe(400);
+    expect(JSON.stringify(refused.body)).toContain('hypothesis_incomplete');
+    expect(JSON.stringify(refused.body)).toContain('rationale.audience');
+    expect((await s.owner.patch(X(s.orgId, `/experiments/${encodeURIComponent(bare)}`), { hypothesis: WHY.hypothesis, rationale: WHY.rationale })).status).toBe(200);
+    expect((await s.owner.post(X(s.orgId, `/experiments/${encodeURIComponent(bare)}/lock`), { plan: PLAN })).status).toBe(200);
+    const draft = (await s.owner.post(X(s.orgId, '/experiments'), { name: 'G', ...WHY, surface: { kind: 'cms.page', ref: s.page.pageId }, arms: ARMS })).body.experiment!.experimentId as string;
     const g = await s.owner.patch(X(s.orgId, `/experiments/${encodeURIComponent(draft)}`), { plan: { ...PLAN, guardrails: [{ metric: { kind: 'conversion', name: 'refund' }, direction: 'up_is_bad', niMargin: 0.01 }] } });
     expect(g.body.details!.reason).toBe('unsupported_metric');
     const short = await s.owner.post(X(s.orgId, `/experiments/${encodeURIComponent(draft)}/lock`), { plan: { ...PLAN, minDays: 2 } });
@@ -188,13 +203,13 @@ describe('ADR 0949 P2a — 3/4/5. launch, CMS integration, verdicts', () => {
     expect(halted.body).not.toHaveProperty('significant');
 
     const s2 = await setup();
-    const id2 = await lockedDraft(s2);
+    const id2 = await lockedDraft(s2, { ...PLAN, mde: 0.04 });
     await s2.owner.post(X(s2.orgId, `/experiments/${encodeURIComponent(id2)}/launch`));
     await seedSessions(s2.tenantId, s2.orgId, id2, 'control', 4000, 400, ts);
     await seedSessions(s2.tenantId, s2.orgId, id2, 'b', 4000, 560, ts);
     const early = await s2.owner.get(X(s2.orgId, `/experiments/${encodeURIComponent(id2)}/results`));
     expect(early.body.verdict).toEqual({ kind: 'running' });
-    expect(early.body.gates).toMatchObject({ met: false, minSamplePerArm: 3841, smallestArm: 4000 });
+    expect(early.body.gates).toMatchObject({ met: false, minSamplePerArm: 2001, smallestArm: 4000 });
     expect(early.body.arms![1]!.confidenceSequence![0]).toBeGreaterThan(0);
     const row = await getExperimentRow(s2.tenantId, s2.orgId, id2);
     await putExperimentRow({ ...row!, startedAt: new Date(Date.now() - 8 * 86_400_000).toISOString() });
@@ -243,7 +258,7 @@ describe('ADR 0949 P2a — 6/7. funnel steps and the merge guard', () => {
     const s = await setup();
     await transitionPage(s.tenantId, s.orgId, s.page.pageId, 'publish', 'u');
     const f = await createFunnel({ tenantId: s.tenantId, orgId: s.orgId, createdBy: 'u', name: `F ${n}`, steps: [{ stepId: 's1', kind: 'landing', pageId: s.page.pageId }] });
-    const created = await s.owner.post(X(s.orgId, '/experiments'), { name: 'Step', surface: { kind: 'funnel.step', ref: `${f.funnelId}:s1` }, arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: s.page.pageId, weight: 50 }] });
+    const created = await s.owner.post(X(s.orgId, '/experiments'), { name: 'Step', ...WHY, surface: { kind: 'funnel.step', ref: `${f.funnelId}:s1` }, arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: s.page.pageId, weight: 50 }] });
     expect(created.status).toBe(201);
     const id = created.body.experiment!.experimentId as string;
     await s.owner.post(X(s.orgId, `/experiments/${encodeURIComponent(id)}/lock`), { plan: PLAN });
@@ -262,7 +277,62 @@ describe('ADR 0949 P2a — 6/7. funnel steps and the merge guard', () => {
     await s.owner.post(X(s.orgId, `/experiments/${encodeURIComponent(id)}/launch`));
     await stopExperiment(s.tenantId, s.orgId, s.page.pageId, id, 'u', { managed: true });
     const row = await getExperimentRow(s.tenantId, s.orgId, id);
-    expect(row).toMatchObject({ status: 'stopped', hypothesis: 'A shorter hero lifts signups', plan: { minSamplePerArm: 3841 } });
+    expect(row).toMatchObject({ status: 'stopped', hypothesis: 'A shorter hero lifts signups', plan: { minSamplePerArm: 7438 } });
     expect(row?.legacy).toBeUndefined();
   });
 });
+
+// Campaign Studio EXP-15 — the power route also says how long the test would take
+// when the caller states the page's daily visitors. (Rules: experiment-feasibility.test.ts.)
+describe('EXP-15 — the power route with a daily visitor figure', () => {
+  it('returns the estimate with it, the sample alone without it, and refuses a figure that is not above 0', async () => {
+    const s = await setup();
+    const q = '/power?baselineRate=0.1&mde=0.02&alpha=0.05&power=0.8&fdrQ=0.05&arms=2';
+    const plain = await s.owner.get(X(s.orgId, q));
+    expect(plain.status).toBe(200);
+    const body = plain.body as { samplePerArm?: number; feasibility?: unknown };
+    expect(body.samplePerArm).toBe(powerCalc({ baselineRate: 0.1, mde: 0.02, alpha: 0.05, power: 0.8, fdrQ: 0.05, arms: 2 }));
+    expect('feasibility' in body).toBe(false);
+
+    const withDaily = await s.owner.get(X(s.orgId, `${q}&dailyUnits=400`));
+    expect(withDaily.status).toBe(200);
+    expect(withDaily.body).toEqual({ samplePerArm: body.samplePerArm, feasibility: feasibilityOf(body.samplePerArm!, 2, 400) });
+
+    for (const bad of ['0', '-3', 'lots']) {
+      const r = await s.owner.get(X(s.orgId, `${q}&dailyUnits=${bad}`));
+      expect([r.status, (r.body as { details?: { field?: string } }).details?.field], bad).toEqual([400, 'dailyUnits']);
+    }
+  });
+});
+// Campaign Studio EXP-06 — a locked plan that was changed outside the service is
+// noticed. Sabotages (each run, each red): the fingerprint never re-checked (always
+// intact) reds 1; the arms left out of the re-check reds 1 (the weights leg).
+// The promotion gates do NOT read this yet: a changed plan is reported, not blocked.
+describe('EXP-06 — a changed plan is noticed when results are read', () => {
+  const R = (s: { orgId: string }, id: string, leaf: string) => X(s.orgId, `/experiments/${encodeURIComponent(id)}/${leaf}`);
+
+  it('1. results say intact for an untouched plan, and changed after a direct edit of the plan or the arms', async () => {
+    const s = await setup();
+    const id = await lockedDraft(s);
+    await s.owner.post(R(s, id, 'launch'));
+    expect((await s.owner.get(R(s, id, 'results'))).body.planIntegrity).toBe('intact');
+
+    const row = (await getExperimentRow(s.tenantId, s.orgId, id))!;
+    // A smaller minimum effect, written past the service: the stored fingerprint stays.
+    await putExperimentRow({ ...row, plan: { ...row.plan!, mde: row.plan!.mde / 2 } });
+    expect((await s.owner.get(R(s, id, 'results'))).body.planIntegrity).toBe('changed');
+
+    await putExperimentRow(row);
+    expect((await s.owner.get(R(s, id, 'results'))).body.planIntegrity).toBe('intact');
+    // The split moved after launch.
+    await putExperimentRow({ ...row, arms: row.arms.map((a, i) => ({ ...a, weight: i === 0 ? 10 : 90 })) });
+    expect((await s.owner.get(R(s, id, 'results'))).body.planIntegrity).toBe('changed');
+  });
+
+  it('2. a draft with no locked plan reads as unlocked, never as changed', async () => {
+    const s = await setup();
+    const draft = (await s.owner.post(X(s.orgId, '/experiments'), { name: 'D', surface: { kind: 'cms.page', ref: s.page.pageId }, arms: ARMS })).body.experiment!.experimentId as string;
+    expect((await s.owner.get(R(s, draft, 'results'))).body.planIntegrity).toBe('unlocked');
+  });
+});
+

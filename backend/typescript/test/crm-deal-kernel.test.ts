@@ -11,7 +11,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { initHostExtPersistence, DurableCollection } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
 import { createDeal, getDeal, migrateDealsToKernel, type Deal } from '../src/features/crm/entities/deals.js';
-import { getEntityType, getSystemEntity, queryEntities } from '../src/features/entities/entitiesService.js';
+import { getEntityType, getSystemEntity, queryEntities } from '../src/host/contentKernel/entitiesService.js';
 import { readPublicEntities } from '../src/features/entities/publicRead.js';
 
 const T = 'tenant-deal-kernel';

@@ -94,7 +94,7 @@ const qdir = (ledger) => path.join(ledger, 'quarantine');
 // route). With no footprint it cannot be proven safe, so it counts as critical.
 // Direct imports are still read, for the self-test and as a second witness. One
 // list of areas, so the review lane and the quarantine cannot disagree.
-export const CRITICAL_AREAS = ['auth', 'erasure-tenant', 'payments', 'secrets', 'migration', 'egress'];
+export const CRITICAL_AREAS = ['auth', 'erasure-tenant', 'payments', 'secrets', 'migration', 'egress', 'approvals'];
 export const CRITICAL_NAME = /(^|[^a-z])(auth|oidc|saml|scim|sso|session|csrf|cookie|login|principal|tenant|rls|isolation|erasure|eraser|dsar|gdpr|consent|portability|retention|purge|stripe|billing|payment|commerce|checkout|refund|payout|invoice|migration|migrate|secret|byok|kms|vault|credential|redact|encrypt|signing|api-?key|egress|ssrf|outbound)/i;
 const criticalRules = RULES.filter((r) => CRITICAL_AREAS.includes(r.id));
 const critOf = (mod) => criticalRules.find((r) => r.pattern.test(mod));

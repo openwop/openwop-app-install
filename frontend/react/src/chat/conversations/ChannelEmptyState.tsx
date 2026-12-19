@@ -31,12 +31,12 @@ export function ChannelEmptyState({
   /** All actions land in the channel-details dialog (one roster surface). */
   onOpenDetails: () => void;
 }): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatChannels']);
   // Locale-safe word order: the catalog value carries a {{name}} placeholder;
   // we substitute an invisible-separator marker and split around it so the
   // styled #name span can land anywhere the locale puts it.
   const MARK = '\u2063';
-  const [titleBefore, titleAfter = ''] = t('channelEmptyTitle', { name: MARK }).split(MARK);
+  const [titleBefore, titleAfter = ''] = t('chatChannels:channelEmptyTitle', { name: MARK }).split(MARK);
   return (
     <div className="cv-spine">
       <div className="chanempty">
@@ -51,25 +51,25 @@ export function ChannelEmptyState({
         {description ? (
           <p className="chanempty-body">{description}</p>
         ) : viewerCanManage ? (
-          <p className="chanempty-body muted">{t('channelEmptyNoDescription')}</p>
+          <p className="chanempty-body muted">{t('chatChannels:channelEmptyNoDescription')}</p>
         ) : null}
         {viewerCanManage ? (
           <div className="action-bar u-wrap u-mt-3">
             <Button variant="secondary" size="sm" className="u-iflex u-items-center u-gap-1" onClick={onOpenDetails}>
-              <UsersIcon size={13} /> {t('channelEmptyAddPeople')}
+              <UsersIcon size={13} /> {t('chatChannels:channelEmptyAddPeople')}
             </Button>
             <Button variant="secondary" size="sm" className="u-iflex u-items-center u-gap-1" onClick={onOpenDetails}>
-              <BotIcon size={13} /> {t('channelEmptyAddAgent')}
+              <BotIcon size={13} /> {t('chatChannels:channelEmptyAddAgent')}
             </Button>
             {!description && (
               <Button variant="quiet" size="sm" onClick={onOpenDetails}>
-                {t('channelEmptySetDescription')}
+                {t('chatChannels:channelEmptySetDescription')}
               </Button>
             )}
           </div>
         ) : (
           <p className="chanempty-body muted u-mt-2">
-            {hasAgents ? t('channelEmptyMemberHint') : t('channelEmptyMemberHintNoAgents')}
+            {hasAgents ? t('chatChannels:channelEmptyMemberHint') : t('chatChannels:channelEmptyMemberHintNoAgents')}
           </p>
         )}
       </div>

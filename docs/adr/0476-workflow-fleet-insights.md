@@ -73,6 +73,9 @@ one writer that matters). Guards:
   > built) decides that the fold will put copied and replayed spend in `costInheritedUsd`,
   > read the whole log instead of 5,000 events, and write `costStampV: 2`. Older stamps
   > will not be rewritten.
+  >
+  > **UPDATED 2026-12-05 (ADR 1226 P1):** built. The fork strip above now also removes
+  > `costStampV`, `costInheritedUsd` and `costByModel`.
 
 ### 2. Fleet stats — `GET /v1/host/openwop-app/workflows/stats`
 The workforce-metrics shape, tenant-scoped: ONE bounded

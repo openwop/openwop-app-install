@@ -16,6 +16,7 @@
  * skips the adopter's resource entitlement.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
+import { registerDefaultShareResolvers } from './helpers/registerShareResolvers.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,6 +32,7 @@ const WS = 'ws:adr0887-presence';
 let SUB = '';
 
 beforeAll(async () => {
+  registerDefaultShareResolvers(); // core-shrink S2 — what each owning feature's feature.ts does at boot
   initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-adr0887-')) });
   initHostExtPersistence(await openStorage('memory://'));
   await createTenantTemplate(WS, { templateId: 'tpl-0887p', version: '1.0.0', kind: 'user', text: 'Presence body', name: 'tpl-0887p' });

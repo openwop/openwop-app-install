@@ -2,28 +2,22 @@
  * Durable persistence for one conversation exchange (ADR 0327 P1).
  *
  * Owns the `conversation.exchanged` append pair, the `messages`-channel
- * mirror, and the post-persist hooks (ADR 0151 autotitle, ADR 0120 Phase 2d
- * memory extraction). Idempotency claim/commit/release ORDERING stays in the
- * orchestrator (claim before dispatch, release on failure, commit after both
- * appends) — this module only persists; it never decides the sequence.
+ * mirror, and the post-persist observer seam (core-shrink S1, ADR 1241): the
+ * ADR 0151 autotitle and the ADR 0120 Phase 2d memory extraction used to be
+ * imported from their features here; they now register an exchange observer
+ * from their own `feature.ts`, so core names neither. Idempotency
+ * claim/commit/release ORDERING stays in the orchestrator (claim before
+ * dispatch, release on failure, commit after both appends) — this module only
+ * persists; it never decides the sequence.
  */
 
 import { getEventLog } from '../../executor/eventLog.js';
-import { createLogger } from '../../observability/logger.js';
 import { appendChannelMessage } from '../channelsRuntime.js';
 import type { ConversationTurn } from '../conversation.js';
 import type { RunRecord } from '../../types.js';
 import type { Storage } from '../../storage/storage.js';
 import type { ServedModel } from '../turnAttribution.js';
 import { stripSecretsFromPersisted } from '../../byok/ephemeralRunSecrets.js';
-import { extractConversationMemory } from '../../features/memory-auto-extract/extractionBinding.js';
-import { llmExtractFacts } from '../../features/memory-auto-extract/memoryExtractor.js';
-import type { ExtractionOutcome } from '../../features/memory-auto-extract/extractionOp.js';
-import { maybeAutotitleOnFirstExchange } from '../../features/chat-autotitle/binding.js';
-import { asText } from './contentParts.js';
-
-// Same component name as the orchestrator — log identity is an ops surface.
-const logger = createLogger('host.conversationExchange');
 
 /** Append the user+agent turn pair as `conversation.exchanged` events (SR-1:
  *  secrets stripped at the persistence boundary, parity with ctx.emit). */
@@ -71,11 +65,29 @@ export function mirrorTurnToChannel(runId: string, msg: {
   });
 }
 
-/** ADR 0151 — first-exchange auto-titling. Fire-and-forget + FAIL-CLOSED inside
- *  the binding (no chat session / toggle off / already titled / manual rename ⇒
- *  no-op), so it never blocks the turn and runs at most once per conversation.
- *  Emits `openwop-app.conversation.titled` on the run log so the FE rail/tab updates live. */
-export function autotitleAfterExchange(input: {
+/**
+ * Core-shrink S1 (ADR 1241 Wave 0) — the exchange observer seam.
+ *
+ * A feature that acts on a finished exchange (ADR 0151 autotitle) or on a closed
+ * conversation (ADR 0120 Phase 2d memory extraction) registers an observer from its
+ * own `feature.ts`; this module never imports a feature (ADR 1176), so a slim
+ * distribution that leaves the feature out persists exchanges exactly as before and
+ * simply has nobody to tell. With nothing registered both notifiers are no-ops.
+ *
+ * PARITY WITH THE OLD DIRECT CALLS (no behaviour change, ADR 1241 Wave 0):
+ *  - The notifiers sit at the same two call sites the direct calls did
+ *    (`conversationExchange.ts`), so timing relative to the persist/commit/settled
+ *    steps is unchanged.
+ *  - Order is deterministic: registration order, i.e. `BACKEND_FEATURES` order.
+ *    Re-registering an id replaces it IN PLACE (idempotent repeat boots in tests).
+ *  - Errors are NOT caught here. The old code called the bindings bare, so a throw
+ *    propagated to the caller; it still does. Each observer owns its own fail-soft
+ *    (autotitle is fire-and-forget and never throws; extraction catches its lane).
+ *    A wrapper try/catch would change behaviour, so there is none.
+ */
+
+/** What a settled chat exchange hands an `afterExchange` observer. */
+export interface ExchangeCompletedEvent {
   run: RunRecord;
   chatSessionId: string | undefined;
   conversationId: string;
@@ -83,117 +95,50 @@ export function autotitleAfterExchange(input: {
   userText: string;
   replyText: string;
   storage: Storage;
-  /** ADR 1019 D3 — what served this exchange; the title rides the same credential. */
+  /** ADR 1019 D3 — what served this exchange. */
   served: ServedModel | undefined;
   /** ADR 1019 D1 — no earlier user turn in this conversation run. */
   firstExchange: boolean;
-}): void {
-  const { run, chatSessionId, conversationId, nodeId, userText, replyText, storage, served, firstExchange } = input;
-  const actingUserId = run.metadata?.['actingUserId'];
-  const credentialRef = (run.inputs as { credentialRef?: unknown } | undefined)?.credentialRef;
-  const log = getEventLog();
-  maybeAutotitleOnFirstExchange({
-    tenantId: run.tenantId,
-    userId: typeof actingUserId === 'string' && actingUserId.length > 0 ? actingUserId : undefined,
-    chatSessionId,
-    firstExchange,
-    credentialRef: typeof credentialRef === 'string' ? credentialRef : undefined,
-    served,
-    userText,
-    replyText,
-    storage,
-    onTitled: (title) => {
-      void log.append({
-        runId: run.runId, nodeId, type: 'openwop-app.conversation.titled',
-        payload: stripSecretsFromPersisted({ conversationId, ...(chatSessionId ? { chatSessionId } : {}), title }),
-      }).catch(() => { /* best-effort title event */ });
-    },
-  });
 }
 
-/** How long conversation close will wait for extraction before abandoning it. Only an
- *  opted-in user ever reaches the LLM call, so only they can pay this.
- *
- *  Operator-tunable like the other latency knobs in this codebase (cf.
- *  `OPENWOP_SPA_SHELL_TTL_S`): a slow provider is a deployment property, not a
- *  constant, and an operator should be able to trade close latency against extraction
- *  completeness without a redeploy. Read per call so a test — or a running service —
- *  can change it without reloading the module. */
-export function memoryExtractionBudgetMs(): number {
-  const raw = Number(process.env['OPENWOP_MEMORY_EXTRACTION_BUDGET_MS']);
-  return Number.isFinite(raw) && raw > 0 ? raw : 8000;
+export interface ExchangeObserver {
+  /** Stable id (the owning feature id); re-registering it replaces the entry in place. */
+  id: string;
+  /** After a settled exchange (both turns durable, claim committed). SYNCHRONOUS: it
+   *  must not block the turn; fire-and-forget work detaches inside the observer. */
+  afterExchange?: (event: ExchangeCompletedEvent) => void;
+  /** At conversation close, after the node resumed. AWAITED in-request (ADR 0699 D1:
+   *  a detached continuation has no guaranteed CPU); the observer bounds itself. */
+  onConversationClose?: (run: RunRecord, turns: readonly ConversationTurn[]) => Promise<void>;
 }
 
-/** ADR 0120 Phase 2d — at conversation close, run consent-gated memory extraction over
- *  the full transcript (once). FAIL-CLOSED in the op: no grant ⇒ no LLM call, no write.
- *
- *  AWAITED IN-REQUEST, BOUNDED (ADR 0699 D1). This used to be fire-and-forget
- *  (`void … .catch(debug)`), called one line before `handleConversationResolve`
- *  returns — so the continuation, an LLM call taking SECONDS, ran after the response
- *  was flushed. `ARCHITECTURE.md:147` measures that shape: under Cloud Run's
- *  `cpu-throttling=true` a detached continuation "may not resume for a long time —
- *  MEASURED at 16+ minutes in #3056 … i.e. effectively never for any purpose that
- *  matters", and names awaiting in-request as "the only place CPU is guaranteed".
- *
- *  A TIMER-BASED OBSERVER WOULD NOT HAVE WORKED, which is why this awaits rather than
- *  just logging: under throttling the `setTimeout` callback is throttled too, so an
- *  observer built on one cannot fire under the exact condition it exists to observe.
- *  That is the #3056 signature — "ten requests served, ZERO fetch failures logged" —
- *  reproduced in the instrument instead of the subject. Here the bound is reachable
- *  precisely BECAUSE we are still in-request.
- *
- *  COST (ADR 0982 A8): a close outside a personal `user:` tenant pays nothing (the tenant check is
- *  pure and runs first). An un-opted-in close in a personal tenant pays three point-gets (the
- *  conversation record, the canonical person and the grant) before `skipped:'no-consent'`, so the
- *  LLM wait is paid only by people who asked for the feature. */
-export async function maybeExtractMemoryOnClose(run: RunRecord, turns: readonly ConversationTurn[]): Promise<void> {
-  // ADR 1042 (review N2) — a channel-ingress conversation's "user" turns are other
-  // people's words (fenced channel messages), never the owner's own: no memory is
-  // extracted from them, whatever the owner's consent.
-  if (run.metadata?.['channelIngress'] !== undefined) return;
-  // ADR 0982 D3 — only the person's OWN turns are extraction input. Agent turns echo tool results,
-  // MCP content, fetched pages and mock output; before this they were sent too, unfenced.
-  const userTurns = turns.filter((t) => t.role === 'user').map((t) => asText(t.content));
-  const actingSubject = typeof run.metadata?.['actingUserId'] === 'string' ? run.metadata['actingUserId'] as string : undefined;
+const exchangeObservers: ExchangeObserver[] = [];
 
-  // ADR 0982 D4 (architect A2) — ONE deadline governs the whole lane. The old shape raced a timer
-  // and cancelled nothing, so (with CPU always allocated since ADR 0741) an "abandoned" extraction
-  // still finished and wrote after the warning. The signal aborts the provider call, stops a
-  // repair from starting and is checked before every write.
-  const budgetMs = memoryExtractionBudgetMs();
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), budgetMs);
-  // Never hold the process open for this: the bound protects close latency, it is not work.
-  timer.unref?.();
-  try {
-    const work = extractConversationMemory(
-      run, userTurns,
-      (sent) => llmExtractFacts(run.tenantId, sent, { ...(actingSubject ? { actingSubject } : {}), signal: deadline.signal }),
-      deadline.signal,
-    ).catch((e): ExtractionOutcome => {
-      // WARN, not debug: a consent-gated write that failed is the person's memory silently not
-      // being written.
-      logger.warn('memory_extraction_failed', { error: e instanceof Error ? e.message : String(e) });
-      // A throw here is a lane read (grant, conversation, person) or an unexpected error, not a
-      // write: per-fact write failures are counted inside the op (code-review #1).
-      return { status: 'failed', reason: 'lane-error' };
-    });
-    // The race still bounds close latency if some step ignores the signal (a hung store read);
-    // the signal is what guarantees no write STARTS after the deadline. A write already under way
-    // (the note and its recall index) finishes (MAE2CD-7).
-    const expired = new Promise<ExtractionOutcome>((resolve) => {
-      deadline.signal.addEventListener('abort', () => resolve({ status: 'abandoned' }), { once: true });
-    });
-    const outcome = await Promise.race([work, expired]);
-    if (outcome.status === 'abandoned') {
-      logger.warn('memory_extraction_abandoned', { budgetMs });
-    } else if (outcome.status === 'failed') {
-      logger.warn('memory_extraction_outcome', { ...outcome });
-    } else if (outcome.status !== 'skipped' || outcome.reason !== 'not-personal') {
-      // One line per close that reached the lane: status, counts and reason, never content.
-      logger.info('memory_extraction_outcome', { ...outcome });
-    }
-  } finally {
-    clearTimeout(timer);
+/** Register an exchange observer (called from a feature's `registerRoutes`). */
+export function registerExchangeObserver(observer: ExchangeObserver): void {
+  const at = exchangeObservers.findIndex((o) => o.id === observer.id);
+  if (at >= 0) exchangeObservers[at] = observer;
+  else exchangeObservers.push(observer);
+}
+
+/** The registered observer ids, in call order (tests and boot diagnostics). */
+export function exchangeObserverIds(): string[] {
+  return exchangeObservers.map((o) => o.id);
+}
+
+/** Test-only: drop every registered observer. */
+export function __resetExchangeObserversForTest(): void {
+  exchangeObservers.length = 0;
+}
+
+/** Tell every `afterExchange` observer, in order. Not caught: see the seam note. */
+export function notifyExchangeObservers(event: ExchangeCompletedEvent): void {
+  for (const o of [...exchangeObservers]) o.afterExchange?.(event);
+}
+
+/** Await every `onConversationClose` observer, in order. Not caught: see the seam note. */
+export async function notifyConversationClosed(run: RunRecord, turns: readonly ConversationTurn[]): Promise<void> {
+  for (const o of [...exchangeObservers]) {
+    if (o.onConversationClose) await o.onConversationClose(run, turns);
   }
 }

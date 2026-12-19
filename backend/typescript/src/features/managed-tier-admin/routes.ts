@@ -11,6 +11,7 @@
  */
 import { createLogger } from '../../observability/logger.js';
 import { requireSuperadmin } from '../../host/superadmin.js';
+import { requireFeatureEnabled } from '../featureRoute.js';
 import { OpenwopError } from '../../types.js';
 import { testManagedTierCandidate } from '../../providers/managedProvider.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
@@ -29,6 +30,8 @@ export function registerManagedTierAdminRoutes(deps: RouteDeps): void {
   app.get(BASE, async (req, res, next) => {
     try {
       requireSuperadmin(req);
+      // Core-shrink W1b (ADR 1241): operators first, then the console's own toggle.
+      await requireFeatureEnabled(req, 'managed-tier-admin', 'Free-tier settings');
       res.json(await getView());
     } catch (err) {
       next(err);
@@ -38,6 +41,8 @@ export function registerManagedTierAdminRoutes(deps: RouteDeps): void {
   app.put(BASE, async (req, res, next) => {
     try {
       requireSuperadmin(req);
+      // Core-shrink W1b (ADR 1241): operators first, then the console's own toggle.
+      await requireFeatureEnabled(req, 'managed-tier-admin', 'Free-tier settings');
       const saved = await saveConfig(validateConfig(req.body), req.userId ?? 'admin'); // census wave G: the acting user's id, not the caller's tenant id
       log.info('managed_tier_saved', { provider: saved.provider, model: saved.model, dailyTokenCap: saved.dailyTokenCap });
       res.json(await getView());
@@ -49,6 +54,8 @@ export function registerManagedTierAdminRoutes(deps: RouteDeps): void {
   app.delete(BASE, async (req, res, next) => {
     try {
       requireSuperadmin(req);
+      // Core-shrink W1b (ADR 1241): operators first, then the console's own toggle.
+      await requireFeatureEnabled(req, 'managed-tier-admin', 'Free-tier settings');
       await clearConfig();
       log.info('managed_tier_cleared', {});
       res.json(await getView());
@@ -60,6 +67,8 @@ export function registerManagedTierAdminRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/test`, async (req, res, next) => {
     try {
       requireSuperadmin(req);
+      // Core-shrink W1b (ADR 1241): operators first, then the console's own toggle.
+      await requireFeatureEnabled(req, 'managed-tier-admin', 'Free-tier settings');
       const tenantId = req.tenantId ?? 'admin';
       const now = Date.now();
       const last = lastTestAt.get(tenantId) ?? 0;

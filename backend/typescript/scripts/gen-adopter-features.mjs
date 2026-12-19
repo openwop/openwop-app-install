@@ -49,6 +49,10 @@ export const ADOPTER_FEATURE_ID_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 
 export const GENERATED_FEATURES_REL = 'src/features/adopterFeatures.generated.ts';
 export const GENERATED_PINS_REL = 'src/features/adopterPackPins.generated.ts';
+/** ADR 1208 D3 — the generated index of adopter film scene/transition descriptors. */
+export const GENERATED_FILM_SCENES_REL = 'src/features/adopterFilmScenes.generated.ts';
+/** Relative to the REPO root (`<pkgRoot>/../..`); in the Docker image `/app/../..` is `/`, where `COPY contracts /contracts` puts it. */
+export const ADOPTER_FILM_SCENES_REL = 'contracts/adopter/film-scenes';
 export const ADOPTER_FEATURES_REL = 'src/adopter/features';
 export const ADOPTER_PACK_PINS_REL = 'src/adopter/packPins.ts';
 
@@ -85,6 +89,50 @@ export function scanAdopterBackendFeatures(pkgRoot = PKG_ROOT) {
     out.push({ id: e.name, exportName, importPath: `../adopter/features/${e.name}/feature.js` });
   }
   return out.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/**
+ * ADR 1208 D3 — every adopter film descriptor file under
+ * `<repo>/contracts/adopter/film-scenes/<feature-id>/<name>.ts`, sorted by path.
+ * Returns `[{ path, importPath }]`; `[]` when the directory is absent (openwop-app).
+ * Fails loud on a non-kebab directory, a misnamed file, or a file exporting neither
+ * descriptor. Ownership, namespace, duplicates and schemas are checked at boot by
+ * `composeFilmRegistry` (contracts/filmSceneRegistry.ts), on both sides.
+ */
+export function scanAdopterFilmDescriptors(pkgRoot = PKG_ROOT) {
+  const root = join(pkgRoot, '..', '..', ADOPTER_FILM_SCENES_REL);
+  if (!existsSync(root)) return [];
+  const out = [];
+  for (const dir of readdirSync(root, { withFileTypes: true })) {
+    if (dir.name.startsWith('.')) continue;
+    if (!dir.isDirectory() || !ADOPTER_FEATURE_ID_RE.test(dir.name)) {
+      throw new Error(`film scene descriptor entry '${dir.name}' is not a <feature-id> directory (${ADOPTER_FILM_SCENES_REL}/${dir.name}) — ADR 1208 D3`);
+    }
+    for (const file of readdirSync(join(root, dir.name), { withFileTypes: true })) {
+      if (file.name.startsWith('.') || file.name.endsWith('.test.ts') || file.name.endsWith('.d.ts')) continue;
+      if (!file.isFile() || !/^[a-z0-9][a-z0-9-]*\.ts$/.test(file.name)) {
+        throw new Error(`film scene descriptor '${dir.name}/${file.name}' must be a kebab-case <name>.ts file (ADR 1208 D3)`);
+      }
+      const src = readFileSync(join(root, dir.name, file.name), 'utf8');
+      if (!exportsName(src, 'filmSceneDescriptor') && !exportsName(src, 'filmTransitionDescriptor')) {
+        throw new Error(`film scene descriptor '${dir.name}/${file.name}' must export filmSceneDescriptor or filmTransitionDescriptor (ADR 1208 D3)`);
+      }
+      out.push({ path: `${dir.name}/${file.name}`, importPath: `../../../../${ADOPTER_FILM_SCENES_REL}/${dir.name}/${file.name.replace(/\.ts$/, '.js')}` });
+    }
+  }
+  return out.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+export function renderFilmScenesModule(descriptors, featureDirs = []) {
+  return BANNER.replace('src/adopter/features/*/feature.ts and src/adopter/packPins.ts', `${ADOPTER_FILM_SCENES_REL}/*/*.ts (ADR 1208 D3)`)
+    + descriptors.map((d, i) => `import * as filmDescriptor${i} from '${d.importPath}';\n`).join('')
+    + '\n/** Adopter film descriptor modules, by path under contracts/adopter/film-scenes/. Composed and checked by contracts/filmSceneRegistry.ts. */\n'
+    + `export const ADOPTER_FILM_DESCRIPTORS: readonly { path: string; module: Readonly<Record<string, unknown>> }[] = [${descriptors.map((d, i) => `{ path: '${d.path}', module: filmDescriptor${i} }`).join(', ')}];\n`
+    // ADR 1208 D3: the adopter feature ids again, so the film registry need not import
+    // adopterFeatures.generated.ts. That module loads every adopter feature, whose imports reach src/index.ts,
+    // an import cycle that leaves ADOPTER_BACKEND_FEATURES undefined when the registry loads first.
+    + '/** Adopter feature directory ids (the same list as adopterFeatures.generated.ts), without importing the features. */\n'
+    + `export const ADOPTER_FILM_FEATURE_DIRS: readonly string[] = [${featureDirs.map((id) => `'${id}'`).join(', ')}];\n`;
 }
 
 /** True when the adopter ships a pin file. Throws when it exists but does not export the pins. */
@@ -151,14 +199,17 @@ function writeIfChanged(file, content) {
 export function generateAdopterFeatures({ pkgRoot = PKG_ROOT, write = true } = {}) {
   const features = scanAdopterBackendFeatures(pkgRoot);
   const withPins = hasAdopterPackPins(pkgRoot);
+  const filmDescriptors = scanAdopterFilmDescriptors(pkgRoot);
   const featuresSource = renderFeaturesModule(features);
   const pinsSource = renderPinsModule(withPins);
+  const filmScenesSource = renderFilmScenesModule(filmDescriptors, features.map((f) => f.id));
   let changed = false;
   if (write) {
     changed = writeIfChanged(join(pkgRoot, GENERATED_FEATURES_REL), featuresSource) || changed;
     changed = writeIfChanged(join(pkgRoot, GENERATED_PINS_REL), pinsSource) || changed;
+    changed = writeIfChanged(join(pkgRoot, GENERATED_FILM_SCENES_REL), filmScenesSource) || changed;
   }
-  return { features: features.map((f) => f.id), withPins, featuresSource, pinsSource, changed };
+  return { features: features.map((f) => f.id), withPins, filmDescriptors: filmDescriptors.map((d) => d.path), featuresSource, pinsSource, filmScenesSource, changed };
 }
 
 // realpath both sides: `import.meta.url` is realpath-resolved and argv[1] is not

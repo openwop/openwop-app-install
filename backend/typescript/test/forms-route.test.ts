@@ -21,6 +21,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { addSuppression } from '../src/features/crm/suppressionService.js';
+import { getContact } from '../src/features/crm/contactsService.js';
 import { deleteSubject } from '../src/features/consent/consentService.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 
@@ -44,6 +45,7 @@ type Body = {
   orgId?: string; formId?: string; tenantId?: string; status?: string; ok?: boolean; submissionId?: string;
   forms?: Array<{ formId: string }>; fields?: unknown[]; honeypotField?: string;
   submissions?: Row[]; flaggedCount?: number; nextCursor?: string | null;
+  message?: string; linkUrl?: string; submitMessage?: string; endings?: Array<{ when: unknown; message: string; linkUrl?: string }>; details?: { reason?: string; field?: string };
 };
 interface Res { status: number; body: Body }
 function client(initialCookie = '') {
@@ -163,6 +165,26 @@ describe('Forms: public render + submit', () => {
     expect(subs.body.submissions).toHaveLength(1);
     expect(subs.body.submissions![0]!.contactId).toMatch(/^crm:/); // routed through createContact
     expect(subs.body.submissions![0]!.values.email).toBe('lead@x.com');
+  });
+
+  // Campaign Studio FRM-05 / CRM-01 — a form's new contact says where it came from,
+  // and an anonymous resubmit is no authority over an existing contact's source.
+  it('a form-created contact carries the visit\'s source; a later submit from the same address does not rewrite it', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    const form = (await owner.post(`/host/openwop-app/forms/orgs/${orgId}/forms`, CONTACT_FORM)).body;
+    await owner.patch(`/host/openwop-app/forms/orgs/${orgId}/forms/${form.formId}/status`, { status: 'published' });
+    const submit = (utm: Record<string, string>) => pub.post(`/host/openwop-app/public-forms/${form.formId}/submit`, { values: { name: 'Lead', email: 'lead-source@x.com' }, utm });
+
+    expect((await submit({ utm_source: 'google', utm_medium: 'cpc' })).status).toBe(201);
+    const first = (await owner.get(`/host/openwop-app/forms/orgs/${orgId}/forms/${form.formId}/submissions`)).body.submissions!;
+    const contactId = first[0]!.contactId!;
+    expect(contactId).toMatch(/^crm:form-/);
+    expect((await getContact(contactId))?.leadSource).toBe('google / cpc');
+
+    expect((await submit({ utm_source: 'facebook', utm_medium: 'paid' })).status).toBe(201);
+    const both = (await owner.get(`/host/openwop-app/forms/orgs/${orgId}/forms/${form.formId}/submissions`)).body.submissions!;
+    expect(both.map((r) => r.contactId)).toEqual([contactId, contactId]); // attached, not a second contact
+    expect((await getContact(contactId))?.leadSource).toBe('google / cpc');
   });
 
   // FRMWF-2 / ADR 0648 D2 — an anonymous public submit must NOT resurrect a
@@ -363,6 +385,129 @@ describe('Forms: public render + submit', () => {
     const { __isSseExemptPathForTests } = await import('../src/middleware/rateLimit.js');
     expect(__isSseExemptPathForTests('/host/openwop-app/public-forms/form:abc/submit')).toBe(false);
     expect(__isSseExemptPathForTests('/host/openwop-app/channels/ch1/stream')).toBe(true); // the list still works
+  });
+});
+
+// Campaign Studio FRM-03 — endings chosen by answer. Sabotage (each run, each red):
+// the first ending always chosen; the last match winning; a hidden question's
+// answer choosing an ending; the endings listed on the public GET; a non-https
+// link or one with a login kept; an ending on a missing question kept; an empty
+// message kept; a fields-only save not re-checking; `null` not clearing; the
+// held reply differing from the clean one.
+describe('Forms: endings chosen by answer (FRM-03)', () => {
+  const QUIZ = {
+    title: 'Fit check', createToContact: false, submitMessage: 'Thanks, we will be in touch.',
+    fields: [
+      { key: 'email', label: 'Email', type: 'email', required: true },
+      { key: 'size', label: 'Team size', type: 'select', required: true, options: ['1-10', '11-50', '51+'] },
+      { key: 'budget', label: 'Budget', type: 'text', required: false, when: { type: 'equals', left: 'fields.size', right: '51+' } },
+    ],
+    endings: [
+      { when: { type: 'equals', left: 'fields.budget', right: 'high' }, message: 'Book a call with sales.', linkUrl: 'https://example.com/book?src=form' },
+      { when: { type: 'equals', left: 'fields.size', right: '51+' }, message: 'An account manager will write to you.' },
+      { when: { type: 'equals', left: 'fields.size', right: '1-10' }, message: '  Start with the free plan.  ', linkUrl: '' },
+    ],
+  };
+  async function quiz(over: Record<string, unknown> = {}): Promise<{ owner: ReturnType<typeof client>; F: string; PUB: string }> {
+    const { owner, orgId } = await ownerWithOrg();
+    const made = await owner.post(`/host/openwop-app/forms/orgs/${orgId}/forms`, { ...QUIZ, ...over });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const F = `/host/openwop-app/forms/orgs/${orgId}/forms/${made.body.formId}`;
+    await owner.patch(`${F}/status`, { status: 'published' });
+    return { owner, F, PUB: `/host/openwop-app/public-forms/${made.body.formId}` };
+  }
+  const answer = async (PUB: string, values: Record<string, unknown>): Promise<Body> => {
+    const r = await pub.post(`${PUB}/submit`, { values: { email: `a${n++}@lead.test`, ...values } });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    return r.body;
+  };
+
+  it('saves endings trimmed and normalised, and never lists them on the public form', async () => {
+    const { owner, F, PUB } = await quiz();
+    expect((await owner.get(F)).body.endings).toEqual([
+      { when: { type: 'equals', left: 'fields.budget', right: 'high' }, message: 'Book a call with sales.', linkUrl: 'https://example.com/book?src=form' },
+      { when: { type: 'equals', left: 'fields.size', right: '51+' }, message: 'An account manager will write to you.' },
+      { when: { type: 'equals', left: 'fields.size', right: '1-10' }, message: 'Start with the free plan.' },
+    ]);
+    const shown = (await pub.get(PUB)).body;
+    expect(shown.endings).toBeUndefined();
+    expect(JSON.stringify(shown)).not.toContain('Book a call');
+    expect(shown.submitMessage).toBe('Thanks, we will be in touch.');
+  });
+
+  it('a visitor gets the first ending their kept answers meet, else the form\'s own message', async () => {
+    const { PUB } = await quiz();
+    const top = await answer(PUB, { size: '51+', budget: 'high' });
+    expect([top.message, top.linkUrl]).toEqual(['Book a call with sales.', 'https://example.com/book?src=form']);
+    const second = await answer(PUB, { size: '51+', budget: 'low' });
+    expect([second.message, second.linkUrl]).toEqual(['An account manager will write to you.', undefined]);
+    const small = await answer(PUB, { size: '1-10' });
+    expect([small.message, small.linkUrl]).toEqual(['Start with the free plan.', undefined]);
+    const none = await answer(PUB, { size: '11-50' });
+    expect([none.message, none.linkUrl]).toEqual(['Thanks, we will be in touch.', undefined]);
+    // `budget` is asked only of 51+ teams: an answer posted for it by a small team
+    // is not kept, so it cannot choose the sales ending.
+    const smuggled = await answer(PUB, { size: '1-10', budget: 'high' });
+    expect([smuggled.message, smuggled.linkUrl]).toEqual(['Start with the free plan.', undefined]);
+  });
+
+  it('a held submission gets the same shape of reply as a clean one', async () => {
+    const { owner, F, PUB } = await quiz();
+    const clean = await answer(PUB, { size: '51+', budget: 'high' });
+    const held = await answer(PUB, { size: '51+', budget: 'high', [(await pub.get(PUB)).body.honeypotField!]: 'bot' });
+    expect(Object.keys(held).sort()).toEqual(Object.keys(clean).sort());
+    expect([held.message, held.linkUrl]).toEqual([clean.message, clean.linkUrl]);
+    const rows = (await owner.get(`${F}/submissions?includeFlagged=true`)).body;
+    expect(rows.flaggedCount).toBe(1);
+  });
+
+  it('refuses an ending that could never be right, naming it', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    const make = (endings: unknown) => owner.post(`/host/openwop-app/forms/orgs/${orgId}/forms`, { ...QUIZ, endings });
+    const ok = { when: { type: 'equals', left: 'fields.size', right: '51+' }, message: 'Hi' };
+    for (const [bad, reason] of [
+      [{ ...ok, linkUrl: 'http://example.com/' }, 'ending_link_invalid'],
+      [{ ...ok, linkUrl: 'javascript:alert(1)' }, 'ending_link_invalid'],
+      [{ ...ok, linkUrl: '/thanks' }, 'ending_link_invalid'],
+      [{ ...ok, linkUrl: 'https://user:pw@example.com/' }, 'ending_link_invalid'],
+      [{ ...ok, linkUrl: `https://example.com/${'a'.repeat(2_000)}` }, 'ending_link_invalid'],
+      [{ ...ok, message: '   ' }, 'ending_message_missing'],
+      [{ ...ok, when: { type: 'equals', left: 'fields.gone', right: 'x' } }, 'field_missing'],
+    ] as const) {
+      const r = await make([bad]);
+      expect([r.status, r.body.details?.reason], JSON.stringify(bad)).toEqual([400, reason]);
+    }
+    expect((await make([{ ...ok, when: { type: 'regex', left: 'fields.size', right: '.' } }])).status).toBe(400);
+    expect((await make({ not: 'a list' })).status).toBe(400);
+    expect((await make(Array.from({ length: 10 }, () => ok))).status).toBe(201);
+    const tooMany = await make(Array.from({ length: 11 }, () => ok));
+    expect([tooMany.status, tooMany.body.details?.reason]).toEqual([400, 'too_many_endings']);
+  });
+
+  it('a save keeps, replaces, clears and re-checks endings', async () => {
+    const { owner, F, PUB } = await quiz();
+    // A save that does not mention endings keeps them.
+    expect((await owner.patch(F, { title: 'Renamed' })).body.endings).toHaveLength(3);
+    // Removing a question an ending depends on is refused, and nothing is saved.
+    const cut = await owner.patch(F, { fields: QUIZ.fields.slice(0, 2) });
+    expect([cut.status, cut.body.details?.reason]).toEqual([400, 'field_missing']);
+    expect((await owner.get(F)).body.fields).toHaveLength(3);
+    // Removing it together with the ending is fine.
+    const both = await owner.patch(F, { fields: QUIZ.fields.slice(0, 2), endings: QUIZ.endings.slice(1) });
+    expect(both.status, JSON.stringify(both.body)).toBe(200);
+    expect(both.body.endings).toHaveLength(2);
+    expect((await answer(PUB, { size: '51+' })).message).toBe('An account manager will write to you.');
+    // null and [] both clear; every visitor then gets the form's own message.
+    expect((await owner.patch(F, { endings: null })).body.endings).toBeUndefined();
+    expect((await answer(PUB, { size: '51+' })).message).toBe('Thanks, we will be in touch.');
+    await owner.patch(F, { endings: QUIZ.endings.slice(1) });
+    expect((await owner.patch(F, { endings: [] })).body.endings).toBeUndefined();
+  });
+
+  it('a form with no endings and no message of its own replies with neither', async () => {
+    const { PUB } = await quiz({ endings: undefined, submitMessage: undefined });
+    const r = await answer(PUB, { size: '51+' });
+    expect(Object.keys(r).sort()).toEqual(['ok', 'submissionId']);
   });
 });
 

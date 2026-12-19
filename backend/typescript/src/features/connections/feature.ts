@@ -19,6 +19,7 @@ import { disableInboundForRevokedConnection, purgeInboundSession } from './inbou
 import { unpair } from './messagingOutbound.js';
 import { purgeConnectionChildren, purgeTenantConnectionChildren } from './tenantTeardown.js';
 import { registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
+import { declarePurgeHook } from '../../host/dataCatalog.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { eraseSubjectConnections, setConnectionChildPurge } from './connectionsService.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
@@ -63,6 +64,7 @@ export const connectionsFeature: BackendFeature = {
     // With the revoke consumer above ensuring no orphans exist, this reaches
     // every one of the tenant's rows.
     registerTenantPurgeHook('connections', purgeTenantConnectionChildren);
+    declarePurgeHook({ id: 'connections', owner: 'connections', covers: ['connections:pairing', 'connections:inbound-session'], description: "The pairing and inbound-session pointers of the tenant's connections, which carry no tenant" });
     // ADR 0780 D4 — a DSAR revokes the subject's USER-scoped connections (and
     // their in-flight grants) in the tenant it names; see the eraser for why
     // org/workspace rows are out of scope and what it does not reach.

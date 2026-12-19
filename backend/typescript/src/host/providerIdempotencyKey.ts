@@ -14,7 +14,7 @@ import { currentEffectContext } from './runEffectContext.js';
  *   > retries.
  *
  * WHAT THIS REPLACES, because the old behaviour is the reason this exists.
- * `features/billing/stripeApi.ts` sent `idempotency-key: idempotencyKey ??
+ * `host/stripe/stripeApi.ts` sent `idempotency-key: idempotencyKey ??
  * randomUUID()`. A fresh UUID per call is neither the effect identity nor stable
  * across retries: a node re-attempt or a fork issues a NEW key, so Stripe cannot
  * dedupe it — on the money-movement path. The in-file comment said as much

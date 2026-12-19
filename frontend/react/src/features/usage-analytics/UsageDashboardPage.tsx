@@ -20,7 +20,7 @@ import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { SelectField } from '../../ui/Field.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { ActivityIcon } from '../../ui/icons/index.js';
-import { fetchUsageRollup, listOrgs, type Org, type UsageRollupRow } from '../../client/usageAnalyticsClient.js';
+import { fetchUsageRollup, listOrgs, type Org, type UsageRollupRow } from './usageAnalyticsClient.js';
 
 export function UsageDashboardPage(): JSX.Element {
   const { t } = useTranslation('usage-analytics');

@@ -1,0 +1,11 @@
+--- a/scripts/pg-live-lane.sh
++++ b/scripts/pg-live-lane.sh
+@@ -176,7 +176,7 @@
+     SUMMARY+=("FAIL  $f  (no vitest report; exit $rc, ${secs}s)"); FAIL=$((FAIL + 1))
+   elif [ "$rc" -ne 0 ] || [ "$failed" -gt 0 ]; then
+     SUMMARY+=("FAIL  $f  ($passed passed, $failed failed, $pending skipped; ${secs}s)"); FAIL=$((FAIL + 1))
+-  elif [ "$passed" -eq 0 ] || [ "$pending" -gt 0 ] || [ "$todo" -gt 0 ]; then
++  elif [ "$passed" -eq 0 ] || [ "$todo" -gt 0 ]; then
+     SUMMARY+=("FAIL  $f  ($passed passed, $pending skipped, $todo todo — a skip in the live lane is not a pass; ${secs}s)"); FAIL=$((FAIL + 1))
+   else
+     SUMMARY+=("pass  $f  ($passed passed; ${secs}s)"); PASS=$((PASS + 1))

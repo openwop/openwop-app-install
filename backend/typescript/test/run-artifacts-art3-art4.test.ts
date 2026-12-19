@@ -33,6 +33,7 @@ vi.mock('../src/host/accessControlService.js', async (orig) => {
 
 import { listArtifacts, diffArtifact } from '../src/host/artifactProjection.js';
 import { createDocument, addVersion } from '../src/features/documents/documentsService.js';
+import { wireDocumentArtifactSource } from '../src/features/documents/feature.js';
 import { __resetRunArtifactStore } from '../src/host/runArtifactStore.js';
 import { __resetMedia } from '../src/features/media/mediaService.js';
 
@@ -47,6 +48,9 @@ function capture(fn: () => Promise<void>): Promise<string> {
 
 beforeEach(async () => {
   initHostExtPersistence(await openStorage('memory://'));
+  // Core-shrink S5 — the documents feature registers its artifact source at boot
+  // (`registerRoutes`); this file drives the host modules directly.
+  wireDocumentArtifactSource();
   await __resetRunArtifactStore();
   await __resetMedia();
 });

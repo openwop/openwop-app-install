@@ -116,7 +116,9 @@
 # timeouts, and nothing named it. So `--ci` now, by default:
 #   * lists every vitest / Playwright run on the box whose cwd is OUTSIDE this
 #     repo's worktrees (another project, another clone), naming its repo path,
-#     and WAITS on them (--wait-foreign). It never CLAIMS for them: they do not
+#     and WAITS on them (--wait-foreign), unless heavy.sh's own files show the
+#     whole tree is only QUEUED in the heavy slot (ADR 1248, `foreign_queued`):
+#     that tree is printed on a `queued` line and not waited on. It never CLAIMS for them: they do not
 #     run this script, the claim is this repo's, and a foreign process cannot
 #     wait on it, so no cycle through the claim exists.
 #   * waits while load1 >= 1.5 × cores (--wait-load), whatever its source.
@@ -467,8 +469,13 @@ tree_cpu() {
   for c in $(pgrep -P "$1" 2>/dev/null); do sum="$(awk -v a="${sum:-0}" -v b="$(tree_cpu "$c")" 'BEGIN{ print a + b }')"; done
   printf '%s' "${sum:-0}"
 }
+# Prints "r<TAB>pid<TAB>etime<TAB>path<TAB>lanes" for a running suite and
+# "q<TAB>...<TAB>behind" for one only queued in the heavy slot (ADR 1248). "Queued" is
+# decided PER PID, before grouping: a waiting heavy.sh matches FOREIGN_ARGV by the
+# command it will run, so one path can hold a waiter AND a running suite. Those give
+# two lines, and the CPU floor sums only the pids that are not queued.
 find_foreign() {
-  local pid cwd where
+  local pid cwd where behind
   # shellcheck disable=SC2009
   ps -ww -Ao pid=,command= 2>/dev/null \
     | grep -E "$FOREIGN_ARGV" \
@@ -481,15 +488,88 @@ find_foreign() {
         [ -n "$cwd" ] || continue
         [ -n "$MY_REPO" ] && [ "$(repo_id "$cwd")" = "$MY_REPO" ] && continue   # this repo: find_competitors' job
         where=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || where="$cwd"
-        printf '%s\t%s\t%s\t%s\t%s\n' "$pid" "$(ps -o etime= -p "$pid" | tr -d ' ')" "$where" "$(lane_of "$pid" "$cwd")" "$(tree_cpu "$pid")"
+        behind="$(foreign_queued "$pid")" || behind=""
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$(ps -o etime= -p "$pid" | tr -d ' ')" "$where" "$(lane_of "$pid" "$cwd")" "$(tree_cpu "$pid")" "$behind"
       done \
     | awk -F'\t' -v floor="$FOREIGN_CPU_FLOOR" '
-        { if (!($3 in first)) { first[$3] = $1 "\t" $2; order[++n] = $3 }
-          if (index(" " lanes[$3] " ", " " $4 " ") == 0) lanes[$3] = (lanes[$3] ? lanes[$3] ", " : "") $4
-          cpu[$3] += $5 }
+        { k = ($6 == "" ? "r" : "q") "\t" $3
+          if (!(k in first)) { first[k] = $1 "\t" $2; path[k] = $3; behind[k] = $6; order[++n] = k }
+          if (index(" " lanes[k] " ", " " $4 " ") == 0) lanes[k] = (lanes[k] ? lanes[k] ", " : "") $4
+          cpu[k] += $5 }
         END { for (i = 1; i <= n; i++) { w = order[i]
-                if (cpu[w] + 0 >= floor + 0) printf "%s\t%s\t%s\n", first[w], w, lanes[w] " · " int(cpu[w]) "% CPU" } }'
+                if (behind[w] != "") printf "q\t%s\t%s\t%s\t%s\n", first[w], path[w], lanes[w], behind[w]
+                else if (cpu[w] + 0 >= floor + 0) printf "r\t%s\t%s\t%s\n", first[w], path[w], lanes[w] " · " int(cpu[w]) "% CPU" } }'
 }
+# QUEUED IN THE HEAVY SLOT IS NOT COMPETING (2026-12-15, ADR 1248). An openwop-app
+# train HELD the heavy slot (scripts/heavy.sh) and its gate's preflight waited,
+# under --wait-foreign, on a CasaVoga train (merge-train.sh -> npm exec hyvemind
+# gate -> ci.sh -> heavy.sh, WAITING). That train was listed by its ci-claims marker
+# ("train gating"), but it ran nothing: it sat in the heavy queue behind the very
+# gate that was waiting on it. Neither side could move before the cap
+# (OPENWOP_CI_WAIT_MAX_MIN, 90 min). ADR 1248 says what the logs still show.
+#
+# So a foreign entry is dropped from the wait when heavy.sh's own files say its
+# whole process tree is only queued:
+#   * the slot has a holder whose pid is live (the owner file), and the queue
+#     directory can be read;
+#   * neither that holder nor the beside job is the entry, inside its tree, or
+#     above it (a tree running INSIDE the slot is a competitor, as before);
+#   * the tree holds at least one heavy.sh with a queue ticket (`<epoch>-<pid>`),
+#     every other heavy.sh in it only wraps such a waiter, and nothing in it is
+#     a test runner (FOREIGN_ARGV).
+# Anything else, including a missing or unreadable slot or queue, keeps the entry
+# as a competitor: uncertain means wait, exactly as before. Such a tree is still
+# PRINTED, on its own `queued` line, so the reason stays visible.
+# heavy.sh, its probes/heavy.sh mirror (which execs it) and CasaVoga's
+# byte-identical copy all share these default paths.
+HEAVY_SLOT_DIR="${OPENWOP_HEAVY_SLOT_DIR:-$HOME/.openwop-heavy-slot}"
+HEAVY_QUEUE_DIR="${OPENWOP_HEAVY_QUEUE_DIR:-$HOME/.openwop-heavy-queue}"
+HEAVY_STATE_DIR="${OPENWOP_HEAVY_STATE_DIR:-$HOME/.openwop-heavy-state}"
+HEAVY_ARGV='(scripts|probes)/heavy\.sh( |$)'
+proc_tree() { local c; printf '%s\n' "$1"; for c in $(pgrep -P "$1" 2>/dev/null); do proc_tree "$c"; done; }
+heavy_ticket() { compgen -G "$HEAVY_QUEUE_DIR/*-$1" >/dev/null 2>&1; }
+# Prints "<holder description>" and returns 0 only when <pid>'s tree is queued.
+foreign_queued() {
+  local pid="$1" holder bpid p i=0 m d cmd waiting=0 wraps desc
+  holder="$(sed -n 's/^pid=//p' "$HEAVY_SLOT_DIR/owner" 2>/dev/null | head -1)"
+  case "$holder" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$holder" 2>/dev/null || return 1
+  { [ -d "$HEAVY_QUEUE_DIR" ] && [ -r "$HEAVY_QUEUE_DIR" ] && [ -x "$HEAVY_QUEUE_DIR" ]; } || return 1
+  bpid="$(sed -n 's/^pid=//p' "$HEAVY_STATE_DIR/beside/owner" 2>/dev/null | head -1)"
+  case "$bpid" in *[!0-9]*) bpid="" ;; esac
+  p="$pid"   # the slot held ABOVE the entry: the whole tree runs inside it
+  while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && [ "$i" -lt 64 ]; do
+    if [ "$p" = "$holder" ] || [ "$p" = "$bpid" ]; then return 1; fi
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"; i=$((i + 1))
+    [ -n "$p" ] || return 1   # the chain cannot be read: uncertain
+  done
+  for m in $(proc_tree "$pid"); do
+    if [ "$m" = "$holder" ] || [ "$m" = "$bpid" ]; then return 1; fi
+    cmd="$(ps -ww -o command= -p "$m" 2>/dev/null)"
+    if [ -z "$cmd" ]; then
+      kill -0 "$m" 2>/dev/null && return 1   # alive but unreadable: uncertain
+      continue                               # exited since it was listed
+    fi
+    if grep -qE "$HEAVY_ARGV" <<<"$cmd"; then
+      if heavy_ticket "$m"; then waiting=1; continue; fi
+      wraps=0   # a shell (or ticketless heavy.sh) above a waiter is only wrapping it
+      for d in $(proc_tree "$m"); do [ "$d" != "$m" ] && heavy_ticket "$d" && { wraps=1; break; }; done
+      [ "$wraps" = 1 ] || return 1
+      continue
+    fi
+    grep -qE "$FOREIGN_ARGV" <<<"$cmd" && return 1   # a suite running outside the slot
+  done
+  [ "$waiting" = 1 ] || return 1
+  desc="$(sed -n 's/^owner=//p' "$HEAVY_SLOT_DIR/owner" 2>/dev/null | head -1)"
+  desc="${desc:-holder} (pid $holder"
+  p="$$"; i=0
+  while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && [ "$i" -lt 64 ]; do
+    if [ "$p" = "$holder" ] || [ "${OPENWOP_HEAVY_HELD:-}" = "$holder" ]; then desc="$desc, an ancestor of this gate"; break; fi
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"; i=$((i + 1))
+  done
+  printf '%s)' "$desc"
+}
+
 # TRUE when nothing foreign blocks — including when --wait-foreign is off. Reads
 # the list report_once just printed, so a poll scans the process table once.
 FOREIGN_FOUND=""
@@ -513,11 +593,31 @@ report_once() {
     done
     printf '              A SIGCONT resumes it beside this run. Ask its owner to finish or end it first.\n'
   fi
-  FOREIGN_FOUND="$(find_foreign)"
+  # ADR 1248: a foreign tree only QUEUED in the heavy slot is reported, not waited on.
+  # TWO lists, never joined before the verdict: find_foreign tags its own lines q or r,
+  # and EVERY marker is judged here. Telling them apart by counting tabs let a marker
+  # with a tab in its path or label pass as already judged, so it was never waited on.
+  local fline behind kept="" queued=""
+  while IFS= read -r fline; do
+    case "$fline" in
+      q$'\t'*) queued="$queued${fline#q$'\t'}"$'\n' ;;
+      r$'\t'*) kept="$kept${fline#r$'\t'}"$'\n' ;;
+    esac
+  done <<<"$(find_foreign)"
   # A train in ANOTHER repo is foreign work too, from its claim through its
   # installs, which no suite detector matches (scripts/lib/ci-claims.sh, 2026-10-26).
-  local marks; marks="$(ci_claims_live "$MY_REPO")"
-  [ -n "$marks" ] && FOREIGN_FOUND="$(printf '%s\n%s' "$FOREIGN_FOUND" "$marks" | grep .)"
+  while IFS= read -r fline; do
+    [ -n "$fline" ] || continue
+    if behind="$(foreign_queued "${fline%%$'\t'*}")"; then queued="$queued$fline"$'\t'"$behind"$'\n'
+    else kept="$kept$fline"$'\n'; fi
+  done <<<"$(ci_claims_live "$MY_REPO")"
+  FOREIGN_FOUND="$(printf '%s' "$kept" | grep . || true)"
+  if [ -n "$queued" ]; then
+    printf '%s' "$queued" | while IFS=$'\t' read -r pid et wt lanes behind; do
+      [ -n "$pid" ] && printf '  queued    : pid %-7s up %-9s %s%s\n              queued in the heavy slot behind %s — not a competitor\n' \
+        "$pid" "$et" "$wt" "${lanes:+  [${lanes}]}" "$behind"
+    done
+  fi
   if [ -n "$FOREIGN_FOUND" ]; then
     printf '  elsewhere : %d suite(s) from OUTSIDE this repo%s\n' "$(printf '%s\n' "$FOREIGN_FOUND" | grep -c .)" \
       "$([ -n "$WAIT_FOREIGN" ] && printf ' — waiting on them (never claiming for them)')"

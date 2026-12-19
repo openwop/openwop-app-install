@@ -22,14 +22,14 @@ import {
   __resetAssistantStore,
   upsertCommitmentBySource,
   getCommitment,
-  getPendingAction,
   listCommitments,
   logDecision,
   listDecisions,
   contentHashOf,
 } from '../src/features/assistant/assistantService.js';
+import { getPendingAction } from '../src/host/actionQueue/store.js';
 import { buildAssistantSurface } from '../src/features/assistant/surface.js';
-import { contentHashOf as actionContentHashOf } from '../src/features/assistant/actionApproval.js';
+import { contentHashOf as actionContentHashOf } from '../src/host/actionQueue/approval.js';
 import { upsertOAuthConnection } from '../src/features/connections/connectionsService.js';
 import { envKeyPrincipalId } from '../src/middleware/envKeyPrincipal.js';
 

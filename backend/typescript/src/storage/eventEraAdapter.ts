@@ -150,6 +150,26 @@ export function runUnderWorkerContract<T>(fn: () => T, scope?: WorkerDbScope): T
 }
 
 /**
+ * ADR 1185 D2 / D2a (correction 2026-12-03) — leave the request's tenant scope
+ * for the database, with a NAMED reason, without leaving its contract. For a
+ * request path that must read across tenants (a superadmin route, a lookup by
+ * token that finds the tenant). `runUnderWorkerContract` is for work that is
+ * not a request; this is for the part of a request that is not one tenant's.
+ * `test/adr1185-storage-scope-map.test.ts` pins every call site and its reason.
+ */
+export function withHostScope<T>(reason: string, fn: () => T): T {
+  return contractContext.run({ contract: currentContract(), hostJob: reason }, fn);
+}
+
+/**
+ * The second half of ADR 1185 D2a's resolve-then-rescope: run `fn` as `tenantId`
+ * (the owner a host-scope lookup found), keeping the request's contract.
+ */
+export function withTenantScope<T>(tenantId: string, fn: () => T): T {
+  return contractContext.run({ contract: currentContract(), tenantOf: () => tenantId }, fn);
+}
+
+/**
  * FALLBACK ONLY. Every call site in `src/` passes `{ job }` (or `{ tenantId }`),
  * and `test/adr1189-worker-job-names.test.ts` lists any that does not. This
  * names a missed one `worker:<file basename>`, which is only useful unbundled:

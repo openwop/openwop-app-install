@@ -158,6 +158,11 @@ describe('sendViaSmtp failure logging (ADR 0994)', () => {
     expect(raw).not.toContain('Credentials Invalid');
   });
 
+  it('a server that refuses this message says so (`rejected`), so a split send can go on to the next person', async () => {
+    const err = Object.assign(new Error('No such user'), { code: 'EENVELOPE', responseCode: 550 });
+    expect(await sendViaSmtp(deps(), args, 'tsmtpfc:k-rej', throwing(err))).toEqual({ sent: false, provider: 'smtp', error: 'email_request_failed', rejected: true });
+  });
+
   it('a timeout logs failure:timeout (and no responseCode when the server sent none)', async () => {
     const cap = captureLines('connections.email.smtp');
     await sendViaSmtp(deps(), args, 'tsmtpfc:k-to', throwing(Object.assign(new Error('Timeout'), { code: 'ETIMEDOUT' })));

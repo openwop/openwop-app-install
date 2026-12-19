@@ -157,8 +157,13 @@ export const SUBSCRIPTION_PROVIDERS: readonly ProviderConfig[] = [{
   models: [{ id: COPILOT_DEFAULT_MODEL, label: 'Copilot default model', contextWindow: 0, capabilities: ['text'], recommended: true }],
 }];
 
+/** The provider this build knows by `id`, or undefined (a newer/removed provider). */
+export function findProvider(id: string): ProviderConfig | undefined {
+  return PROVIDERS.find((x) => x.id === id) ?? SUBSCRIPTION_PROVIDERS.find((x) => x.id === id);
+}
+
 export function getProvider(id: ProviderId): ProviderConfig {
-  const p = PROVIDERS.find((x) => x.id === id) ?? SUBSCRIPTION_PROVIDERS.find((x) => x.id === id);
+  const p = findProvider(id);
   if (!p) throw new Error(`Unknown provider: ${id}`);
   return p;
 }

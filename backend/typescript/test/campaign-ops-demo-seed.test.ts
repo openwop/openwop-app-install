@@ -19,8 +19,8 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createOrg, createWorkspace, getOrg, listMembers } from '../src/host/accessControlService.js';
 import { createPage, deletePage, getPage } from '../src/features/cms/cmsService.js';
-import { EXAMPLE_DATA_SEEDERS, type ExampleDataSeeder } from '../src/host/exampleDataSeeders.js';
-import { AGENCY_OPS_DEMO_CLIENTS } from '../src/host/demoAgencyOpsSeed.js';
+import { exampleDataSeeders, type ExampleDataSeeder } from '../src/host/exampleDataSeeders.js';
+import { AGENCY_OPS_DEMO_CLIENTS } from '../src/features/campaign-ops/demoAgencyOpsSeed.js';
 import { createClient, getClient, listClients } from '../src/features/campaign-ops/clientService.js';
 import { listAssets } from '../src/features/campaign-ops/assetService.js';
 import type { Storage } from '../src/storage/storage.js';
@@ -28,7 +28,7 @@ import type { Storage } from '../src/storage/storage.js';
 let storage: Storage;
 let TENANT: string;
 function seeder(): ExampleDataSeeder {
-  const s = EXAMPLE_DATA_SEEDERS.find((x) => x.id === 'demo-agency-ops');
+  const s = exampleDataSeeders().find((x) => x.id === 'demo-agency-ops');
   if (!s) throw new Error('demo-agency-ops seeder is not registered');
   return s;
 }

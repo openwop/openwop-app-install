@@ -289,6 +289,14 @@ const ASSETS = 'dist/assets';
 // over), i.e. +324 B, all of it inside the router itself — no app code moved, so
 // there is nothing of ours to split. The structural lever named above (split
 // `src/chrome`'s route manifest) is unchanged; take it before the next raise.
+// 2026-12-16: 131.0 → 131.5 kB. Landing the open PRs together put the entry 381 B over:
+// the adopter menu and wording seams (ADR 1236) and the route metadata of the features
+// that left core (ADR 1241 Wave 1). Every page behind them is already lazy.
+// ═══ 2026-12-18: LOWERED 131.5 -> 131.0 kB (user decision); target 126 kB once adopters fit (CasaVoga 134.8 kB incl. 5000 B share). ═══
+// After #6867 landed, MEASURED on ea7da16598: entry 123.8 kB gzip (126,786 B gated),
+// 7,870 B under 131.5. This undoes only the 2026-12-16 raise. Going straight to 126 kB
+// would red CasaVoga's next sync: its entry is 134.8 kB against host 131.0 kB plus its
+// 5000 B share. Tighten to 126 kB once CasaVoga trims its entry chunk.
 const ENTRY_GZIP_BUDGET = 131 * 1024;
 
 /**
@@ -519,9 +527,12 @@ const CHUNK_GZIP_BUDGET = 151 * 1024;
 // namespace, so it cannot move out. 156 kB leaves ~5.6 kB of headroom; the next
 // step when it runs out is splitting the `chat` AREA catalog by surface, not
 // another raise.
+// REMOVED 2026-12-02: the `i18n: 156 kB` line. i18next 26 pushed the chunk to 157.9 kB
+// (+2 kB of library, not copy), so the i18next runtime moved to its own chunk
+// (vite.config.ts manualChunks) instead of another raise. That left the catalog chunk
+// under the global ceiling, and an override below the ceiling only buys silence.
 const PER_CHUNK_GZIP_BUDGET = {
   katex: 235 * 1024,
-  i18n: 156 * 1024,
 };
 
 let files;
@@ -537,6 +548,11 @@ try {
 // A budget key missing from that list would silently match nothing and fall back
 // to the global ceiling, so refuse it here, and refuse a key that matches no
 // built chunk (a renamed or removed chunk leaves a dead override behind).
+// An override names ONE chunk, `<name>-<hash>.js`, never another chunk that shares
+// its prefix (`i18n` vs the lazy `i18n-es-<hash>.js`, `katex` vs `katex-fonts-…`):
+// those stay on the global ceiling. Until 2026-12-09 only `i18n` was matched this way.
+const isOverrideChunk = (name, f) => new RegExp(`^${name}-[A-Za-z0-9_-]{8}\\.js$`).test(f);
+
 for (const name of Object.keys(PER_CHUNK_GZIP_BUDGET)) {
   if (!NAMED_CHUNKS.includes(name)) {
     console.error(`✗ check-bundle-budget: PER_CHUNK_GZIP_BUDGET key "${name}" is not in NAMED_CHUNKS (scripts/chunkNames.mjs), so its chunk is built as c-[hash].js and the override can never match. Add it there.`);
@@ -544,7 +560,7 @@ for (const name of Object.keys(PER_CHUNK_GZIP_BUDGET)) {
   }
   // A named distribution can drop a chunk's only importers (see below), so the
   // dead-override check is a default-build fact only.
-  if ((process.env.OPENWOP_DISTRIBUTION ?? 'default') === 'default' && !files.some((f) => (name === 'i18n' ? /^i18n-[A-Za-z0-9_-]{8}\.js$/.test(f) : f.startsWith(`${name}-`)))) {
+  if ((process.env.OPENWOP_DISTRIBUTION ?? 'default') === 'default' && !files.some((f) => isOverrideChunk(name, f))) {
     console.error(`✗ check-bundle-budget: PER_CHUNK_GZIP_BUDGET key "${name}" matches no built chunk in ${ASSETS}. Remove the dead override or fix the chunk name.`);
     process.exit(1);
   }
@@ -639,9 +655,7 @@ for (const f of files) {
   const served = gzipBytes(path);
   const gz = normalizedGzipBytes(readFileSync(path, 'latin1'));
   const isEntry = f.startsWith('index-');
-  // `i18n` names ONE chunk (`i18n-<hash>.js`), not the lazy locale chunks that share
-  // its prefix (`i18n-es-<hash>.js` …) — those stay on the global ceiling.
-  const override = Object.entries(PER_CHUNK_GZIP_BUDGET).find(([name]) => (name === 'i18n' ? /^i18n-[A-Za-z0-9_-]{8}\.js$/.test(f) : f.startsWith(`${name}-`)))?.[1];
+  const override = Object.entries(PER_CHUNK_GZIP_BUDGET).find(([name]) => isOverrideChunk(name, f))?.[1];
   const budget = isEntry ? ENTRY_BUDGET : (override ?? CHUNK_GZIP_BUDGET);
   if (gz > budget) {
     failed = true;

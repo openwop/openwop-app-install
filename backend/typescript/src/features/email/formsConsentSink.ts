@@ -15,30 +15,22 @@ import { resolveToggle } from '../../host/featureToggles/service.js';
 import { createLogger } from '../../observability/logger.js';
 import { registerSubmissionSink } from '../forms/submissionSinks.js';
 import { mergeConsentCategories, isErasureTombstoned, getConsent } from '../consent/consentService.js';
-import type { FormDef, Submission } from '../forms/formsService.js';
 
 const log = createLogger('email.formsConsentSink');
-
-/**
- * ADR 0850 D2 — the opt-in this submission's tick speaks to, as the visitor saw
- * it. The capture-time snapshot governs; a row written before the snapshot
- * existed falls back to the live form ONLY at capture (when the live form IS what
- * the visitor saw), and records nothing on a later release. A REQUIRED opt-in is
- * never consent: it was a condition of submitting (GDPR Art. 7(4)).
- */
-function optInOf(form: FormDef, submission: Submission): { field: string; required: boolean } | null {
-  if (submission.optIn) return submission.optIn;
-  if (submission.releasedAt || !form.emailOptInField) return null;
-  const f = form.fields.find((x) => x.key === form.emailOptInField);
-  return f ? { field: f.key, required: f.required } : null;
-}
 
 /** Register the `email-consent` sink. Called once from email's boot path. */
 export function registerEmailFormsConsentSink(): void {
   registerSubmissionSink({
     id: 'email-consent',
+    // An idempotent merge that yields to any newer record, so it may run again when a
+    // retried CRM write supplies the contact (ADR 0330 correction 2026-12-15).
+    needsContact: true,
     async onSubmission(form, submission) {
-      const optIn = optInOf(form, submission);
+      // ADR 0850 D2, corrected 2026-12-16 — only what the visitor was shown: the snapshot
+      // capture stamps whenever the form has an opt-in. Never the live form. This also runs
+      // after a retried or released delivery, when an editor may have made a box the visitor
+      // ticked for something else the opt-in. A REQUIRED one is never consent (GDPR Art. 7(4)).
+      const { optIn } = submission;
       if (!optIn || submission.values[optIn.field] !== true) return undefined; // explicit grants only
       if (optIn.required) {
         log.info('forms_consent_skipped_required', { formId: form.formId });

@@ -30,7 +30,7 @@ import { OpenwopError } from '../../types.js';
 import { registerEntitlementCheck, registerTenantEntitlementCheck } from '../../host/entitlementSeam.js';
 import { registerEntitlementEndedAtSource } from '../../host/publicLapse.js';
 import { requireEntitledFeature, requireEntitledFeatureForTenant } from './entitlementGuard.js';
-import { createStripePortalSession } from './stripeApi.js';
+import { createStripePortalSession } from '../../host/stripe/stripeApi.js';
 import { fireConnectEvent } from './connectEventHook.js';
 import { sendError } from '../../middleware/errorEnvelope.js';
 import { listFeatureSpendForDay } from '../../host/managedCredits.js';

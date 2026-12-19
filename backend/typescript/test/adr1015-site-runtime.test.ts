@@ -41,7 +41,7 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { addDomain, verifyDomain, invalidateHostCache, __resetCustomDomains } from '../src/host/customDomains.js';
 import { SITE_RUNTIME_TOGGLE, __resetSiteRuntimeForTests, loadRuntimeManifest } from '../src/features/publishing/siteRuntime.js';
-import { __resetShellCacheForTests } from '../src/features/publishing/routes.js';
+import { __resetShellCacheForTests } from '../src/host/siteShell.js';
 
 let BASE: string; let PORT = 0; let server: http.Server; let dir: string;
 const ENTRY = 'main-Ab12_c.js';

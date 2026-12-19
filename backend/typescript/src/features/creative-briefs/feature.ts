@@ -22,11 +22,13 @@ import { registerCreativeBriefsErasure } from './erasure.js';
 import { registerGrantResourceKind } from '../../host/externalCollaborators.js';
 import { getBrief, listBriefs } from './creativeBriefsService.js';
 import { briefToSharedMarkdown } from './routes.js';
+import { registerCreativeBriefsShareResolvers } from './shareResolver.js';
 
 export const creativeBriefsFeature: BackendFeature = {
   id: 'creative-briefs',
   requiredPacks: ['feature.creative-briefs.nodes'], // NP-HOLE-CB-1; 1.1.0 = ADR 0399 render nodes; 1.2.0 = ADR 0411 P3 generate-reel
   registerRoutes: (deps) => {
+    registerCreativeBriefsShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerFeatureDataExporter('creative-briefs', exportCreativeBriefsData); // ADR 0820 §7 — read-only export, served after a plan lapse
     registerCreativeBriefsReelWorkflow(); // ADR 0472 P4 — reel migrated to a chain-backed workflow
     registerCreativeBriefsRoutes(deps);

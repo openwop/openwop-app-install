@@ -223,6 +223,8 @@ export const messages = {
   uiPluginsHint: 'Sandboxed front-end plugin packs',
   claudeCodeLabel: 'Claude Code',
   claudeCodeHint: 'Your paired Claude Code devices',
+  claudeCodeOpenHere: 'Open in Claude Code',
+  claudeCodeOpenHereHint: 'Start your own Claude Code on this, in a new tab',
   computerUseLabel: 'Browser sessions',
   computerUseHint: 'What the browser agent did, step by step',
   // ADR 0874 P3 follow-up (NAV-1): the nine entries whose words used to live only in a feature catalog.

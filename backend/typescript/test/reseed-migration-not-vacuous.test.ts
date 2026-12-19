@@ -18,13 +18,10 @@
  * rewrite at all — every chain is absent — so the idempotency case seeds one
  * real expansion-time row first.
  *
- * RESEED-ACCT-1 (pinned below as `it.fails`, grade-code row): the already-deferred
- * branch `if (…expansionMode === 'deferred') continue;` in
- * `reseedChainWorkflowsDeferred` (`src/host/seedWorkflows.ts`) increments NO
- * counter, so on any install that already holds a deferred row the SESS-1
- * accounting (every examined chain lands in exactly one counter) is false.
- * Fix-probe `8fw1g4-rsm-acct-fix-r2` adds the missing counter and turns the
- * `it.fails` red.
+ * RESEED-ACCT-1: the already-deferred no-write outcome belongs in its own
+ * counter. The populated regression below first rewrites a real expansion-time
+ * row, then requires complete second-pass accounting without changing the stored
+ * definition, revision history or the fixture tenant's ownership row.
  *
  * Floors are measured truth minus a margin (see EXAMINED_FLOOR / CHAINS_FLOOR),
  * never a multiple of 10.
@@ -45,6 +42,12 @@ import {
   getRegisteredWorkflowStrict,
   registerWorkflowDurable,
 } from '../src/host/workflowsRegistry.js';
+import { getRevision, listRevisions, recordRevision } from '../src/host/workflowRevisions.js';
+import { revisionHashOf } from '../src/host/definitionHash.js';
+import { getOwned, recordOwnership } from '../src/host/workflowOwnership.js';
+import { __hostExtStorage, __resetHostExtPersistence, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import { setDurableStorage, tryDurableStorage } from '../src/host/durable/durableStore.js';
+import { openSqliteStorage } from '../src/storage/sqlite/index.js';
 
 // MEASURED on 7321e3612 (2026-10-18): examined = 63 (all absent on a fresh install),
 // listChains() = 241. Floors sit a small margin below so adding/removing a chain or two
@@ -54,8 +57,7 @@ const CHAINS_FLOOR = 233;
 
 type ReseedResult = Awaited<ReturnType<typeof reseedChainWorkflowsDeferred>>;
 
-/** Every counter EXCEPT `examined`, summed — so a fix that adds a new bucket
- *  (RESEED-ACCT-1) is counted without editing this file. */
+/** Every numeric outcome EXCEPT the examined total, including alreadyDeferred. */
 function accounted(r: ReseedResult): number {
   return Object.entries(r).filter(([k]) => k !== 'examined').reduce((s, [, v]) => s + v, 0);
 }
@@ -157,14 +159,70 @@ describe('SESS-1 — the result can report failure', () => {
     expect(r.failed).toBe(0);
   });
 
-  // RESEED-ACCT-1 — the CORRECT expectation, failing today: the second run meets an
-  // already-deferred row, and that branch increments no counter, so one examined
-  // chain is missing from the sum. Fix-probe 8fw1g4-rsm-acct-fix-r2 turns this red.
-  it.fails('a re-run over an already-deferred row still accounts for every examined chain (RESEED-ACCT-1)', async () => {
-    await seedExpansionTimeRow(rewritableChain());
-    const first = await reseedChainWorkflowsDeferred();
-    expect(first.rewritten, 'fixture: the first run must rewrite the seeded row').toBe(1);
-    const second = await reseedChainWorkflowsDeferred();
-    expect(accounted(second), 'the already-deferred row landed in no counter').toBe(second.examined);
+  // The first pass must really rewrite; a second-pass accounting failure must
+  // reach the sum assertion before any expectation of the new bucket's value.
+  it('a re-run over an already-deferred row still accounts for every examined chain (RESEED-ACCT-1)', async () => {
+    // Revision/ownership collections require real storage; unlike the registry,
+    // they do not fall back to an unbound in-process Map.
+    const previousHostExt = __hostExtStorage();
+    const previousDurable = tryDurableStorage();
+    const storage = openSqliteStorage(':memory:');
+    try {
+      initHostExtPersistence(storage);
+      setDurableStorage(storage);
+      const workflowId = await seedExpansionTimeRow(rewritableChain());
+      const expansionTime = await getRegisteredWorkflowStrict(workflowId);
+      if (!expansionTime) throw new Error('fixture: the expansion-time definition was not registered');
+      const tenantId = 'tenant-reseed-acct';
+      await recordOwnership(tenantId, workflowId, { name: 'RESEED-ACCT-1 fixture', nodeCount: expansionTime.nodes.length });
+      const owned = await getOwned(tenantId, workflowId);
+      if (!owned) throw new Error('fixture: the tenant ownership row was not recorded');
+      const ownershipBefore = structuredClone(owned);
+      const oldHash = await recordRevision(tenantId, expansionTime);
+      if (!oldHash) throw new Error('fixture: the expansion-time revision was not recorded');
+      const oldRevision = await getRevision(workflowId, oldHash);
+      if (!oldRevision) throw new Error('fixture: the expansion-time revision cannot be resolved');
+      expect(oldRevision.definition.metadata?.expansionMode).toBe('expansion-time');
+
+      const first = await reseedChainWorkflowsDeferred();
+      expect(first.rewritten, 'fixture: the first run must rewrite the seeded row').toBe(1);
+      expect(first.examined).toBeGreaterThanOrEqual(EXAMINED_FLOOR);
+      const stored = await getRegisteredWorkflowStrict(workflowId);
+      if (!stored) throw new Error('fixture: the rewritten definition is missing');
+      expect(stored.metadata?.expansionMode, 'the first rewrite must actually land as deferred').toBe('deferred');
+      const definitionAfterFirst = structuredClone(stored);
+      const rawAfterFirst = await storage.kvGet(`wfreg:${workflowId}`);
+      if (rawAfterFirst === null) throw new Error('fixture: the first rewrite did not persist its definition');
+      expect(JSON.parse(rawAfterFirst)).toEqual(definitionAfterFirst);
+      const deferredHash = revisionHashOf(stored);
+      const deferredRevision = await getRevision(workflowId, deferredHash);
+      if (!deferredRevision) throw new Error('fixture: the first rewrite did not record a resolvable revision');
+      expect(deferredRevision.definition.metadata?.expansionMode).toBe('deferred');
+      const revisionsAfterFirst = structuredClone(await listRevisions(workflowId));
+      expect(revisionsAfterFirst.map((row) => row.revisionHash)).toEqual(expect.arrayContaining([oldHash, deferredHash]));
+      expect(await getOwned(tenantId, workflowId), 'the first rewrite must preserve tenant ownership').toEqual(ownershipBefore);
+
+      const second = await reseedChainWorkflowsDeferred();
+      expect(accounted(second), 'the already-deferred row landed in no counter').toBe(second.examined);
+      expect(second.examined).toBe(first.examined);
+      expect(second.rewritten, 'an already-deferred row is not a rewrite').toBe(0);
+      expect(second.alreadyDeferred, 'the one existing deferred row needs its own outcome').toBe(1);
+      expect(first.alreadyDeferred).toBe(0);
+      expect(second.failed).toBe(0);
+      expect(await getRegisteredWorkflowStrict(workflowId), 'the no-write pass must preserve the complete definition').toEqual(definitionAfterFirst);
+      expect(await storage.kvGet(`wfreg:${workflowId}`), 'the no-write pass must preserve the physical stored definition bytes').toBe(rawAfterFirst);
+      expect(await listRevisions(workflowId), 'the no-write pass must not append or reorder revisions').toEqual(revisionsAfterFirst);
+      expect(await getRevision(workflowId, oldHash), 'the old pinned revision must remain resolvable').toEqual(oldRevision);
+      expect(await getOwned(tenantId, workflowId), 'the no-write pass must preserve ownership and its timestamps').toEqual(ownershipBefore);
+    } finally {
+      try {
+        await storage.close();
+      } finally {
+        if (previousHostExt) initHostExtPersistence(previousHostExt);
+        else __resetHostExtPersistence();
+        setDurableStorage(previousDurable);
+        __resetWorkflowRegistryForTests();
+      }
+    }
   });
 });

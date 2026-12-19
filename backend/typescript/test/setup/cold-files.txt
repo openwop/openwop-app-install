@@ -1,0 +1,115 @@
+# ADR 1237 P2 — test files that must run in the COLD vitest project (a fresh
+# process per file) for a reason the module-swap scan cannot see. Every file that
+# calls vi.mock / vi.doMock / vi.resetModules / vi.importActual is cold already
+# (test/setup/warmPool.ts). One path per line, relative to backend/typescript,
+# each with its reason. test/warm-pool-cold-routing.test.ts fails on a stale entry.
+#
+# Prefer fixing the shared state at its source: this list is for the exception.
+
+# 2026-12-08, first A/B (560-file sample, every 6th file in test/): cold green, warm red.
+# Each comment is the OBSERVED warm failure and the likely class. The root
+# cause of each is not yet traced; Level 2 (one boot per worker plus a per-file
+# reset) is meant to remove these classes. Delete a line only after its file
+# passes warm in an A/B.
+# Registry left by an earlier file's boot or probe. Each asserts the complete
+# contents of a process-global registry that other files add to.
+test/adr0379-isolation-gate.test.ts          # 'host-ext persistence not initialized' in a pure resolver test
+test/adr0499-credential-ref-integrity.test.ts # credential-ref holder registry: an earlier probe holder 'a'
+test/adr0670-v2-advert-validates.test.ts     # host-surfaces registry: surfaces with `supported` from earlier files
+test/adr0820-g6-run-start-gate.test.ts       # compute-node tool → feature projection from an earlier boot
+test/adr0840-operator-trust-script.test.ts   # ui-plugin trust entries from earlier files
+test/adr1110-p2-services.test.ts             # discovery products seeded by an earlier file
+test/adr1169-data-catalog.test.ts            # purge-hook registry: 'adr1191-probe' from another file
+test/adr1170-subject-export.test.ts          # exporter registry and self-export throttle state
+test/collab-tripwire-evidence.test.ts        # tripwire evidence counters accumulated across files
+test/tool-content-trust-required.test.ts     # builtin tool registry: tools registered by earlier files
+test/workflow-chain-pack-precedence.test.ts  # chain-pack roots installed by an earlier file
+# Module-evaluation-time capture: the logger destination or an env read is fixed
+# when the module first evaluates, which in a warm worker was an earlier file.
+test/chain-pack-duplicate-drift.test.ts      # logger output capture
+test/run-stream-token-sec.test.ts            # logger output capture
+test/pii-log-masking.test.ts                 # logger + scrub composition captured at first load
+test/seam-smoke.test.ts                      # storage durability advertised from an earlier boot ('in-memory')
+test/adr1146-telemetry-family.test.ts        # OTel tracer provider installed by an earlier boot
+
+# 2026-12-08, whole-lane discovery: the full backend lane warm under two file
+# orders (default and --sequence.shuffle.files seed 7), then each warm red
+# re-run cold. These 75 were red warm and green cold. Each comment is the first
+# error the warm run printed, not a traced root cause (same rule as above).
+# One more file, test/detached-latch-tripwire.test.ts, was red BOTH ways, so it
+# is not a warm leak and is not listed here.
+src/features/app-builder/__tests__/appBuilder.test.ts      # observed warm: AssertionError: expected [ 'o' ] to have a length of +0 but got 1
+src/features/cad/__tests__/cad.test.ts                     # observed warm: AssertionError: expected false to be true // Object.is equality
+src/host/__tests__/canvasLifecycle.test.ts                 # observed warm: AssertionError: expected 6 to be 2 // Object.is equality
+src/routes/__tests__/uiPlugins.test.ts                     # observed warm: AssertionError: expected { openwop: 'ui-plugin/1', id: 3, …(3) } to match object { ok: true, result: { …(2) } }
+test/adr0411-media-dispatch-span.test.ts                   # observed warm: AssertionError: expected undefined to be defined
+test/adr0646-shared-name-negotiation.test.ts               # observed warm: AssertionError: expected '<!doctype html><html><head><title>she…' to contain 'data-shell="adr0646"'
+test/adr0653-listitem-url.test.ts                          # observed warm: Error: content-section resolver for 'entityList' is already registered by a different resolver
+test/adr0669-v1-retirement-rehearsal.test.ts               # observed warm: AssertionError: expected '{"runs":[]}' to contain 'data-shell="adr0669"'
+test/adr0711-managed-default-report.test.ts                # observed warm: AssertionError: no managed key is seeded here, so there is no default to report: expected { provider: 'openwop-free', …(2) } to be null
+test/adr0831-team-ledger-stamp.test.ts                     # observed warm: AssertionError: the given combination of arguments (undefined and string) is invalid for this assertion. You can use an array, a map, an obj
+test/adr0840-operator-trust.test.ts                        # observed warm: AssertionError: expected [ …(3) ] to deeply equal []
+test/adr0840-ui-plugin-observation-path.test.ts            # observed warm: AssertionError: expected 404 to be 200 // Object.is equality
+test/adr0857-analytics-identity-boundary.test.ts           # observed warm: AssertionError: A new subject-key resolver was registered. ADR 0857 D1 is safe only while no other identity space mints keys matching `isLin
+test/adr0858-storage-family-backends.test.ts               # observed warm: AssertionError: expected [ 'durable', 'pgvector', …(2) ] to deeply equal [ 'durable', 'pgvector' ]
+test/adr0875-commerce-trust-lanes.test.ts                  # observed warm: AssertionError: {"error":"validation_error","message":"This merchant takes live payments; UCP agent checkout is not available until AP2 mand
+test/adr0898-eval-fixtures-opt-in.test.ts                  # observed warm: AssertionError: expected true to be false // Object.is equality
+test/adr0949-p3-run-freeze.test.ts                         # observed warm: TypeError: .toMatch() expects to receive a string, but got undefined
+test/adr0949-p4a-optimize-loop-e2e.test.ts                 # observed warm: TypeError: .toMatch() expects to receive a string, but got undefined
+test/adr0957-p1-report-steps.test.ts                       # observed warm: AssertionError: feature.campaign-orchestration.nodes must start unloaded: expected { …(3) } to be null
+test/adr0958-collaborators-panel-grantable.test.ts         # observed warm: AssertionError: expected [ 'campaign', 'creative-brief', …(1) ] to deeply equal [ 'campaign', 'creative-brief' ]
+test/adr0961-p1-preflight-card.test.ts                     # observed warm: AssertionError: {"status":"failed","error":{"code":"validation_error","message":"This source run has no frozen AI choice. Start a new campai
+test/adr0977-counter-door-tenant-suite.test.ts             # observed warm: AssertionError: {"error":"not_found","message":"agent 'core.conformance.agents.scripted' is not installed on this host","details":{"agentId"
+test/adr1045-a2a-push-delivery.test.ts                     # observed warm: AssertionError: expected '{"time":"2026-12-08T22:25:13.886Z","l…' to contain '"reason":"redirect"'
+test/adr1142-llm-cache-key-fixture.test.ts                 # observed warm: AssertionError: expected '{"protocolVersion":"2.0","protocolVer…' to contain 'conformance-llm-cache-key'
+test/adr1151-replay-admission.test.ts                      # observed warm: Error: feature host contributions were recorded twice (ADR 1031 P2)
+test/adr1170-exporters-batch10.test.ts                     # observed warm: AssertionError: eraseExternalCollaboratorSubject: expected false to be true // Object.is equality
+test/adr1170-exporters-batch3.test.ts                      # observed warm: AssertionError: expected [ 'consentSubjectEraser', …(103) ] to deeply equal ArrayContaining{…}
+test/adr1170-exporters-batch6.test.ts                      # observed warm: AssertionError: exportPodcastsSubject registered: expected undefined to be defined
+test/adr1170-exporters-batch9.test.ts                      # observed warm: AssertionError: eraseClientThreadSubject: expected [ 'consentSubjectEraser', …(103) ] to include 'eraseClientThreadSubject'
+test/adr1179-one-handle-per-namespace.test.ts              # observed warm: AssertionError: import the existing handle instead of constructing another: expected [ 'chat:conversation', …(1) ] to deeply equal []
+test/agent-tool-provider.test.ts                           # observed warm: AssertionError: expected true to be falsy
+test/ai-replay-safety.legacy-source.test.ts                # observed warm: Error: Fresh native process required: master key was already configured elsewhere
+test/ai-replay-safety.missing-log.cold.test.ts             # observed warm: Error: Fresh native process required: master key was already configured elsewhere
+test/ai-replay-safety.public-adapter.test.ts               # observed warm: Error: Fresh native process required: master key was already configured elsewhere
+test/cc-auth-4-autopilot-operator-plan-exempt.test.ts      # observed warm: AssertionError: {"code":"validation_error","message":"This source run has no frozen AI choice. Start a new campaign run before creating its 
+test/chan-f19-sender-health-seen.test.ts                   # observed warm: AssertionError: expected undefined to match object { …(3) }
+test/chan-f19-toggle-cohort-erasure.test.ts                # observed warm: AssertionError: expected true to be false // Object.is equality
+test/chat-first-port-phase5-lifecycle.test.ts              # observed warm: AssertionError: expected [ …(6) ] to deeply equal [ …(4) ]
+test/claude-code-mcp.test.ts                               # observed warm: AssertionError: {"error":"unauthenticated","message":"The person who created this API key no longer has access to this workspace."}: expecte
+test/connector-readonly-gate.test.ts                       # observed warm: AssertionError: promise resolved "{ ok: false, …(1) }" instead of rejecting
+test/connector-vendor-grouping.test.ts                     # observed warm: AssertionError: expected undefined to be 'Workday' // Object.is equality
+test/consent-readmit-route.test.ts                         # observed warm: AssertionError: expected { ok: true, …(3) } to match object { ok: true, readmitted: true, …(2) }
+test/conversation-agent-tool-loop.test.ts                  # observed warm: AssertionError: promise resolved "null" instead of rejecting
+test/crm-merge-bounded-reads.test.ts                       # observed warm: AssertionError: the survivor inherits the delivery record: expected [ Array(1) ] to deeply equal [ Array(1) ]
+test/dashboard-briefing-route.test.ts                      # observed warm: AssertionError: expected { tenantId: 'erasure-tenant', …(3) } to be null
+test/demo-cdp-seed.test.ts                                 # observed warm: Error: Test timed out in 15000ms.
+test/discovery-extensions.test.ts                          # observed warm: AssertionError: expected [ 'acme.recruiting', …(11) ] to deeply equal [ 'acme.recruiting' ]
+test/dispatch-per-item-input-executor.test.ts              # observed warm: TypeError: The database connection is not open
+test/effect-seam-fire-absent-without-seams.test.ts         # observed warm: AssertionError: the node must not exist on a normal boot: expected true to be false // Object.is equality
+test/email-erasure.test.ts                                 # observed warm: AssertionError: expected { Object (tenantId, campaignId, ...) } to be null
+test/email-preference-widening.test.ts                     # observed warm: AssertionError: expected 409 to be 404 // Object.is equality
+test/host-event-v2-spelling.test.ts                        # observed warm: AssertionError: {"error":"workflow_not_found","message":"Workflow not found: adr0977-door-other-tool","details":{"workflowId":"adr0977-door-
+test/issue5764-run-default-byok-key.test.ts                # observed warm: AssertionError: No AI provider is configured for this call. A workflow node must set `provider` (and `model`) in its config — chain packs su
+test/job-search-answer-bank.test.ts                        # observed warm: AssertionError: expected [ 'recordingEraser', …(425) ] to include 'eraseSubjectAnswers'
+test/kb-enrichment.test.ts                                 # observed warm: AssertionError: expected 'provider' to be 'lexical-only' // Object.is equality
+test/kb-reindex.test.ts                                    # observed warm: AssertionError: expected 'scheduled' to be 'interactive-only' // Object.is equality
+test/llm-spans.test.ts                                     # observed warm: AssertionError: expected undefined to be defined
+test/operations-slo-route.test.ts                          # observed warm: AssertionError: expected 'unknown' to be 'breaching' // Object.is equality
+test/pii-erasure-retention.test.ts                         # observed warm: AssertionError: expected 'dana@example.com' to be undefined
+test/profiles-adr0888-directory.test.ts                    # observed warm: AssertionError: expected [ Array(1) ] to not include 'user:1b0ed3cb0f6503380b7d8e5243590eae'
+test/profiles-erasure-peer-endorsements.test.ts            # observed warm: AssertionError: expected false to be true // Object.is equality
+test/public-nav-pages.test.ts                              # observed warm: AssertionError: expected [ …(7) ] to deep equally contain { slug: 'draft-nav-probe', …(1) }
+test/rfc0233-provider-registry-read.test.ts                # observed warm: AssertionError: expected [ { id: 'avalara', …(2) }, …(49) ] to deep equally contain { id: 'avalara', source: 'builtin' }
+test/speech-synthesis-seam.test.ts                         # observed warm: AssertionError: /host/openwop-app/ai/call-speech-synthesizer: expected 502 to be 400 // Object.is equality
+test/steward/adr1182-data-catalog-ratchet.test.ts          # observed warm: AssertionError: stores the app has that the committed catalog does not: expected [ 'adr1161-test-business' ] to deeply equal []
+test/subject-eraser-manifest.test.ts                       # observed warm: AssertionError: this suite must assert against the REAL boot registry: expected true to be false // Object.is equality
+test/subject-erasure-parity.test.ts                        # observed warm: AssertionError: expected { userId: 'subjX', …(10) } to be null
+test/transcriber-adapter.test.ts                           # observed warm: AssertionError: expected AiProviderError: No buffered audio for `a… { …(2) } to match object { code: 'transcription_unsupported' }
+test/trusted-plugin-lane.test.ts                           # observed warm: AssertionError: expected undefined to be 'community' // Object.is equality
+test/walkthrough-progress-erasure.test.ts                  # observed warm: AssertionError: expected [ { …(7) } ] to deeply equal []
+test/walkthroughs-coverage.test.ts                         # observed warm: AssertionError: tutorial.connect-your-ai.phase-2 is listed by ctx but the page reads it as a plain workflow: expected 'workflow' to be 'walk
+test/whd7-v2-projection-parity.test.ts                     # observed warm: AssertionError: expected { protocolVersion: '2.0', …(45) } to deeply equal { protocolVersion: '2.0', …(45) }
+test/workday-connector.test.ts                             # observed warm: AssertionError: expected undefined to be true // Object.is equality
+test/workflow-propose-tool.test.ts                         # observed warm: OpenwopError: Approving this workflow runs it, which needs edit access to the workspace. Ask an Editor or a workspace admin to review it.
+test/workload-identity-surface.test.ts                     # observed warm: AssertionError: the source run carries no recorded authority — this test would pass vacuously: expected undefined to deeply equal [ 'manifes

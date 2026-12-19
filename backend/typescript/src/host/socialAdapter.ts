@@ -30,9 +30,10 @@ import { createLogger } from '../observability/logger.js';
 import { stampConnectionUse } from './connectionInjection.js';
 import { brokeredDerivedPost, type BrokeredEgressDeps } from './brokeredEgress.js';
 import { egressLedgerKey, priorSend, recordSend, releaseSend, reserveSend } from './egressSentLedger.js';
-import { contentHashOf, enforceCampaignAction, noticeAfterEffect } from './autonomyPolicy/enforce.js';
+import { blockedCode, contentHashOf, enforceCampaignAction, noticeAfterEffect } from './autonomyPolicy/enforce.js';
 import { findCoveringGrant } from './autonomyPolicy/grants.js';
 import { signedAssetUrl } from './assetSigning.js';
+import { stripSourceMarkers } from './contentRules/sourceMarkers.js';
 import {
   FACEBOOK_PHOTO_MAX_BYTES, FACEBOOK_PHOTO_TYPES, FACEBOOK_PHOTO_URL_SECONDS, SOCIAL_STRATEGY_BUILT, facebookFeedRequest,
   facebookPageTokenUrl, facebookPhotoRequest, graphBase, graphErrorCode, parseFacebookPhotoPublish, parseFacebookPublish,
@@ -128,7 +129,7 @@ export function makeSocialAdapter(deps: SocialAdapterDeps): SocialAdapter {
       if (!media.ok) return media.result;
       const imageAssetId = media.image ? (args.media as NonNullable<PublishPostArgs['media']>)[0].mediaAssetId : null;
       const provider = SOCIAL_PROVIDER[args.platform] as string;
-      const { message, mechanism } = withCaptionLabel(args.text, args.aiDisclosure);
+      const { message, mechanism } = withCaptionLabel(stripSourceMarkers(args.text), args.aiDisclosure);
 
       const key = egressLedgerKey(deps.tenantId, 'social', args.idempotencyKey);
       const prior = await priorSend(key);
@@ -137,10 +138,12 @@ export function makeSocialAdapter(deps: SocialAdapterDeps): SocialAdapter {
 
       // ADR 0942 D5 — the `social.post` chokepoint; the content key is the exact posted
       // text + link, and the image's asset id when there is one (P1b), so a grant for a
-      // text post never covers the same text with a picture.
-      const contentHash = contentHashOf(JSON.stringify({ accountRef: args.accountRef, message, link: args.link ?? null, ...(imageAssetId ? { image: imageAssetId } : {}) }));
+      // text post never covers the same text with a picture. It is the text as the reviewer
+      // approved it, source markers included.
+      const approved = withCaptionLabel(args.text, args.aiDisclosure).message;
+      const contentHash = contentHashOf(JSON.stringify({ accountRef: args.accountRef, message: approved, link: args.link ?? null, ...(imageAssetId ? { image: imageAssetId } : {}) }));
       const autonomy = await enforceCampaignAction(deps, { actionClass: 'social.post', facts: {}, contentHash });
-      if (autonomy.kind === 'blocked') return { outcome: 'failed', error: 'autonomy_blocked' };
+      if (autonomy.kind === 'blocked') return { outcome: 'failed', error: blockedCode(autonomy) };
       if (autonomy.kind === 'approve') {
         const grant = await findCoveringGrant(deps.storage, deps.runId, { actionClass: 'social.post', facts: {}, contentHash });
         if (!grant) return { outcome: 'failed', error: 'autonomy_approval_required' };
@@ -196,6 +199,8 @@ async function postToFacebookPage(
     },
   );
   if (r.outcome === 'no_connection') return { outcome: 'no_connection' };
+  // ADR 1214 P2 — connected, but the provider could not be reached to refresh the token; nothing was sent.
+  if (r.outcome === 'provider_unavailable') return { outcome: 'failed', error: 'provider_unavailable' };
   if (r.outcome === 'host_not_allowed') return { outcome: 'failed', error: 'host_not_allowed' };
   if (r.outcome === 'insecure_base') return { outcome: 'failed', error: 'insecure_base' };
   if (r.outcome === 'exchange_failed') {

@@ -70,6 +70,8 @@ interface Hub {
    *  zero visible routes renders its empty state and has no boundary to test —
    *  the busy-card assertion below fails loudly rather than passing vacuously. */
   toggles: string[];
+  /** Toggles turned OFF for this test's tenant, so the hub still renders tabs. */
+  off?: string[];
 }
 
 const HUBS: Hub[] = [
@@ -80,6 +82,10 @@ const HUBS: Hub[] = [
     id: 'campaigns',
     path: '/campaign-studio',
     toggles: ['campaign-brief', 'campaign-orchestration', 'campaign-connectors', 'campaign-intel'],
+    // ADR 1154 P6: the guided flow is on by default and makes /campaign-studio a
+    // home with no tabs. This spec tests the tab hub's boundary, so it turns the
+    // guided flow off for its own tenant until the tabs retire.
+    off: ['campaigns.guided'],
   },
 ];
 
@@ -129,7 +135,7 @@ async function readToggle(ctx: APIRequestContext, id: string): Promise<ToggleCon
   expect(get.status(), `read toggle ${id}: ${await get.text()}`).toBe(200);
   return (await get.json()) as ToggleConfig;
 }
-async function setTenantOverride(ctx: APIRequestContext, id: string, tenantId: string, status: 'on' | null): Promise<void> {
+async function setTenantOverride(ctx: APIRequestContext, id: string, tenantId: string, status: 'on' | 'off' | null): Promise<void> {
   const config = await readToggle(ctx, id);
   const overrides = { ...(config.tenantOverrides ?? {}) };
   if (status) overrides[tenantId] = { status };
@@ -174,6 +180,10 @@ test.describe('hub Suspense boundary (#2724)', () => {
       try {
         for (const id of hub.toggles) {
           await setTenantOverride(page.request, id, tenantId, 'on');
+          applied.push(id);
+        }
+        for (const id of hub.off ?? []) {
+          await setTenantOverride(page.request, id, tenantId, 'off');
           applied.push(id);
         }
 

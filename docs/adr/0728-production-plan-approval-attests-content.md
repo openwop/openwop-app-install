@@ -47,6 +47,8 @@ So the realistic path is a **tenant-authored chain node** calling the surface wi
 
 An IDENTICAL re-write still succeeds: per-run idempotency (a retried node re-sending the same content) must stay a no-op, and that is what makes the refusal safe to add.
 
+> **Proposed dated clarification — 2026-11-22, PIC-7; source review/qualification pending.** New/draft matching-vendor labels are server-owned directory snapshots. For a non-draft candidate, keep a stored label only at the same recommendation + surviving-cleaned vendor position and same vendor ID, after the existing missing-name/scoped-ID filters. This preserves a genuine same-intent retry even when an earlier raw ghost is dropped and the directory later renames/retypes the vendor. Do not use an ID-only snapshot map or refresh approved labels from today's directory. The candidate still compares ALL other cleaned content using the unchanged D1 canonical comparison; a changed ID, ordering, rationale or other actual field remains a typed refusal. This does not alter metadata writes, reset status, add a new revision store or close PIC-3's concurrent save/transition race. Legacy stored labels are retained, not retroactively certified as correct directory values. The original D1 rationale/status/history above remains.
+
 ### D2 — the comments that defend the weaker property are corrected where they stand
 
 The line reasoning "a re-generate never silently un-approves an accepted plan" is replaced with the actual invariant: an approval attests to content, so a re-generate may not silently REPLACE an accepted plan either. The surface docstring calling `savePlan` "idempotent per planId" (`surface.ts:29`) becomes conditionally true and is corrected too. Leaving a comment that defends the weaker property is how the next reader re-derives the same mistake.
@@ -84,3 +86,14 @@ An adversarial `/architect` pass on this text before implementation returned **1
 
 ## Open questions
 - [ ] `PIC-5`: vendor `notes` are operator-typed free text indexed into `mgd-production-<org>`. Pricing is already handled (only WHICH capabilities are priced is indexed, never the figures). Decide whether notes deserve the same treatment or an explicit "this is indexed" affordance in the editor.
+
+
+## Proposed correction — 2026-11-22: chosen-ID ownership and atomic plan writers
+
+**External source proposal only; architecture/code review and runtime qualification pending.** The earlier D1/PIC-3 history above remains. A chosen plan ID is globally keyed, while a scoped `getPlan` can hide an occupied foreign row. A save now proposes a raw ownership admission before candidate construction: foreign tenant and same-tenant foreign org both use the existing not-found shape, without returning owner data. Creation and replacement use the existing full-row `DurableCollection.compareAndSwap`, including its losing-marker repair; a scoped read followed by a blind put is not admission.
+
+The save proposal makes at most three fresh attempts, recomputing ownership, lifecycle, the existing D1 content guard and composed PIC-7 directory/snapshot rules after each actual lost CAS. A changed draft save losing to approval must re-read the approved row and refuse `plan_not_draft`, never overwrite that approval. Sustained contention gives the existing409 `conflict` shape with local reason `plan_write_contended`. Ordinary sequential create/update/identical retry and metadata behavior remain.
+
+A status transition proposes ONE CAS against the snapshot it read. It must not automatically retry onto a concurrently changed draft and thereby approve newly observed content without a fresh caller decision; a lost transition returns the same typed contention family and requires reload/review. These are service-snapshot lost-update protections, not an expected-content wire contract: a change after the UI read but before the service's initial read is still outside this proposal. No version field/store/new wire/pin or lifecycle-transition restrictions are introduced.
+
+The existing collection repairs loser/winner markers best-effort on failed CAS; swallowed repair-I/O failures, crashes, persistent-backend durability and wider fault schedules are not proven here. Root must independently review this joint service correction and execute the actual memory-SQLite/service schedules, unchanged approval/valid/sparse/PIC-7 tests, causal/restored controls, types/build/fullgate and applicable served frontiers before any qualification/closure claim.

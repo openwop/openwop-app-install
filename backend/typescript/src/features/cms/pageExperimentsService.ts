@@ -39,6 +39,7 @@ import { createLogger } from '../../observability/logger.js';
 import { featureAccessRefusal, type LaunchSubject } from '../../host/workflowFeatureGate.js';
 import { listEventsForExperiment } from '../analytics/analyticsService.js';
 import { registerExperimentStampResolver } from '../analytics/experimentStampResolver.js';
+import { goalOf, tallyExperiment } from './experimentConversions.js';
 import { isApprovalGateOn, liveEditGateActive, queueContentApproval } from './contentApproval.js';
 import { advancePagePromotion, preparePagePromotion, assertNoPublishBlockers, assertResolvedPageFits, recordPageUnpublishedByRestore, getPage, getVersion, restoreVersion, transitionPage, type Page } from './cmsService.js';
 
@@ -56,7 +57,7 @@ const MAX = {
 // ADR 0294 P4 — the shared experiment math lives in host/variantAssignment
 // (one z-test + one honesty floor for every experiment surface); re-exported
 // here so existing consumers keep their import path.
-import { MIN_SESSIONS_PER_VARIANT, twoProportionZ } from '../../host/variantAssignment.js';
+import { ASSIGNMENT_HASH, MIN_SESSIONS_PER_VARIANT, twoProportionZ, type AssignmentHash } from '../../host/variantAssignment.js';
 export { MIN_SESSIONS_PER_VARIANT, twoProportionZ };
 
 export type ExperimentStatus = 'draft' | 'running' | 'stopped' | 'promoted';
@@ -83,6 +84,8 @@ export interface PageExperiment {
   /** Assignment salt — fixed at creation so assignment stays sticky for the
    *  experiment's whole life (the toggle-engine salt semantics). */
   salt: string;
+  /** The assignment hash (absent ⇒ legacy djb2); fixed like the salt. */
+  assignmentHash?: AssignmentHash;
   variants: ExperimentVariant[];
   createdBy: string;
   createdAt: string;
@@ -121,6 +124,7 @@ export function toEngineExperiment(p: PageExperiment): Experiment {
     design: { type: p.variants.length > 2 ? 'abn' : 'ab' },
     arms: p.variants.map((v) => ({ key: v.key, ref: v.versionId, weight: v.weight })),
     mode: 'decide', status: p.status, salt: p.salt,
+    ...(p.assignmentHash ? { assignmentHash: p.assignmentHash } : {}),
     epochs: p.startedAt ? [{ epoch: 0, weights, at: p.startedAt, reason: 'launch' }] : [],
     legacy: true,
     createdBy: p.createdBy, createdAt: p.createdAt, updatedAt: p.updatedAt,
@@ -138,6 +142,7 @@ export function fromEngineExperiment(e: Experiment): PageExperiment | null {
   return {
     experimentId: e.experimentId, tenantId: e.tenantId, orgId: e.orgId, pageId: e.surface.ref,
     name: e.name, status: e.status as ExperimentStatus, salt: e.salt,
+    ...(e.assignmentHash ? { assignmentHash: e.assignmentHash } : {}),
     variants: e.arms.map((a) => ({ key: a.key, versionId: a.ref, weight: a.weight })),
     ...(e.mode === 'optimize' ? { engineMode: 'optimize' as const } : e.epochs.some((x) => x.layout) ? { engineMode: 'ramp' as const } : {}),
     createdBy: e.createdBy, createdAt: e.createdAt, updatedAt: e.updatedAt,
@@ -471,6 +476,7 @@ export async function createExperiment(input: {
     name: cleanString(input.name, MAX.name, 'Untitled experiment'),
     status: 'draft',
     salt: `pexp-salt:${randomUUID()}`,
+    assignmentHash: ASSIGNMENT_HASH,
     variants: await validateVariants(input.tenantId, input.orgId, input.pageId, input.variants),
     createdBy: input.createdBy,
     createdAt: ts,
@@ -581,6 +587,9 @@ export async function startExperiment(tenantId: string, orgId: string, pageId: s
     }
     const next: PageExperiment = { ...exp, status: 'running', startedAt: nowIso(), updatedAt: nowIso() };
     delete next.stoppedAt;
+    // A draft that never ran has assigned nobody, so it takes the current hash. A
+    // restarted test keeps its own. A managed test is stamped by its own launch.
+    if (exp.status === 'draft' && !exp.startedAt && !opts.managed) next.assignmentHash = ASSIGNMENT_HASH;
     await saveExperiment(next, exp.status);
     recordExperimentAction('start', next, actor);
     return next;
@@ -951,31 +960,25 @@ export async function experimentResults(
     );
   }
   const events = await listEventsForExperiment(tenantId, orgId, experimentId);
-  const sessionsByVariant = new Map<string, Set<string>>();
-  const conversionsByVariant = new Map<string, Set<string>>();
-  let legacy = 0; let dropped = 0;
-  for (const e of events) {
-    if (e.experimentDropped?.id === experimentId && !e.experiment) { dropped += 1; continue; }
-    if (!e.sessionKey || !e.experiment) continue;
-    // ANL-18 — only a SERVER-DERIVED stamp counts. A pre-D3 row carries the
-    // client's claim verbatim; counting it would let last week's forgery still
-    // decide `significant` (and the promote that follows).
-    if (e.experiment.derived !== true) { legacy += 1; continue; }
-    const v = e.experiment.variant;
-    if (!sessionsByVariant.has(v)) { sessionsByVariant.set(v, new Set()); conversionsByVariant.set(v, new Set()); }
-    sessionsByVariant.get(v)!.add(e.sessionKey);
-    if (e.type === 'conversion') conversionsByVariant.get(v)!.add(e.sessionKey);
+  // ANL-18 — only a SERVER-DERIVED stamp puts a visitor in an arm. A pre-D3 row carries
+  // the client's claim verbatim; counting it would let last week's forgery still
+  // decide `significant` (and the promote that follows).
+  const tally = tallyExperiment(events, experimentId, goalOf(await getExperimentRow(tenantId, orgId, experimentId)));
+  const byVariant = new Map<string, { sessions: number; conversions: number }>();
+  for (const v of tally.visitors.values()) {
+    const n = byVariant.get(v.arm) ?? { sessions: 0, conversions: 0 };
+    byVariant.set(v.arm, { sessions: n.sessions + 1, conversions: n.conversions + (v.converted ? 1 : 0) });
   }
   // ADR 0949 P1b (E-3) — the one shared legacy projection.
   const projection = projectLegacyResults(exp.variants.map((v) => ({
     key: v.key, weight: v.weight,
-    sessions: sessionsByVariant.get(v.key)?.size ?? 0,
-    conversions: conversionsByVariant.get(v.key)?.size ?? 0,
+    sessions: byVariant.get(v.key)?.sessions ?? 0,
+    conversions: byVariant.get(v.key)?.conversions ?? 0,
   })));
   return {
     experimentId: exp.experimentId, status: exp.status, baselineKey: exp.variants[0]!.key, minSessionsPerVariant: MIN_SESSIONS_PER_VARIANT,
     variants: projection.arms.map((a, i) => ({ ...a, versionId: exp.variants[i]!.versionId })),
-    unattributed: { legacy, dropped },
+    unattributed: tally.unattributed,
     health: projection.health,
     ...(projection.significanceWithheld === 'srm' ? { significanceWithheld: 'srm' as const } : {}),
   };

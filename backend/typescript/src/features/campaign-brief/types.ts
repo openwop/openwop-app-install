@@ -30,6 +30,13 @@ export interface Persona {
   painPoints: string[];
   objections: string[];
   goals: string[];
+  /** CMP-04 — what this persona needs to see before believing a claim (a case study
+   *  in their industry, a number from an independent source, a named customer).
+   *  Absent on a persona saved before the field existed: read it as none. */
+  proofNeeds?: string[];
+  /** CMP-04 — words and phrases this persona uses for the problem, so copy can
+   *  speak in them. Absent on an older persona: read it as none. */
+  language?: string[];
   /** Free-form audience notes (industry, seniority, context). */
   demographics: string;
   /** Optional association to a Brand (ADR 0155). */
@@ -116,6 +123,11 @@ export interface CampaignBrief {
   productName: string;
   productDescription: string;
   industryVertical: string;
+  /** CMP-02 — the buying stage THIS campaign speaks to. When set it is the stage
+   *  the copy is written for, whatever stage each persona carries (a persona is
+   *  reused across campaigns; a campaign targets one stage). Absent: each
+   *  persona's own stage applies, as before the field existed. */
+  buyerStage?: BuyerStage;
   channels: BriefChannel[];
   messaging: BriefMessaging;
   /** Spend plan (C8). */
@@ -137,6 +149,26 @@ export interface CampaignBrief {
   createdBy: string;
   createdAt: string;
   updatedAt: string;
+  /** ADR 1246 D7 — the editor's autosaved working copy. It is NOT the brief:
+   *  writing it never changes the brief's content, status, version or kernel,
+   *  so it cannot demote a confirmed brief or mark its core message stale.
+   *  Saving it is a separate, explicit update that also clears it. */
+  draft?: BriefDraft;
+}
+
+type BriefDraftKey = 'name' | 'objective' | 'brandId' | 'personaIds' | 'kbCollectionId' | 'groundingPolicy' | 'competitors'
+  | 'productName' | 'productDescription' | 'industryVertical' | 'buyerStage' | 'channels' | 'messaging' | 'budget' | 'utm';
+/** The content fields an autosaved draft holds (the brief's editable content);
+ *  a field the editor cleared is null. */
+export type BriefDraftFields = { [K in BriefDraftKey]?: CampaignBrief[K] | null };
+
+/** ADR 1246 D7 — an autosaved working copy of a brief, written beside it. */
+export interface BriefDraft {
+  fields: BriefDraftFields;
+  /** The brief `version` the draft was written against: a later version means
+   *  the brief changed under it (another editor, or the Strategist). */
+  baseVersion: number;
+  savedAt: string;
 }
 
 /** An immutable brief revision snapshot (the CMS `PageVersion` precedent). */
@@ -159,6 +191,8 @@ export interface BriefVersion {
     productName: string;
     productDescription: string;
     industryVertical: string;
+    /** CMP-02; absent from revisions captured before the field existed. */
+    buyerStage?: BuyerStage;
     channels: BriefChannel[];
     messaging: BriefMessaging;
     budget?: BriefBudget;
@@ -183,6 +217,10 @@ export interface BriefValidationResult {
   issues: BriefValidationIssue[];
   /** The enabled channel types (drives the orchestration fan-out in 0158). */
   enabledChannels: CampaignChannel[];
+  /** CMP-02 — things worth fixing that do not stop the brief (a claim with no
+   *  source to check it against). Present only when there is at least one;
+   *  never affects `valid`. */
+  warnings?: BriefValidationIssue[];
 }
 
 export const EMPTY_MESSAGING: BriefMessaging = {

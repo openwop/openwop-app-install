@@ -33,7 +33,7 @@ const walkCss = (dir, acc = []) => {
 };
 
 /** Lower this whenever a cleanup removes literals; it must never be raised. */
-const BASELINE = readGateBaseline('check-spacing-literals', 'OPENWOP_SPACING_BASELINE', 401);
+const BASELINE = readGateBaseline('check-spacing-literals', 'OPENWOP_SPACING_BASELINE', 369);
 
 const PROPS = /(?:^|[;{]\s*)(gap|row-gap|column-gap|margin|margin-(?:top|right|bottom|left)|padding|padding-(?:top|right|bottom|left)|border-radius)\s*:\s*([^;}]+)/g;
 // A length literal that is NOT a sanctioned exception.

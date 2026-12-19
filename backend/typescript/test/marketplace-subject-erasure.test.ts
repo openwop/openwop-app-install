@@ -40,7 +40,7 @@ import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { __resetCommerceConnect, listingTombstones, paidListings } from '../src/features/commerce-connect/stores.js';
 import { ERASED_VALUE } from '../src/features/marketplace/erasure.js';
 import { upsertReview, __resetMarketplaceReviews } from '../src/features/marketplace/reviewService.js';
-import { disablePack, __clearPackEnablement } from '../src/features/marketplace/packEnablementService.js';
+import { disablePack, __clearPackEnablement } from '../src/host/packEnablementStore.js';
 
 const TENANT = 'ws:mkt-erasure';
 const SUBJECT = 'usr_departing_member';

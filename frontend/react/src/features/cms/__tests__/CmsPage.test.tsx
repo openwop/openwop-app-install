@@ -26,6 +26,7 @@ import { render, screen, within, cleanup, fireEvent, waitFor } from '@testing-li
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import type { ReactNode } from 'react';
 import type { Page, SharedSection } from '../cmsClient.js';
+import * as cmsClient from '../cmsClient.js';
 import type { ShareLink } from '../../sharing/sharingClient.js';
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 
@@ -67,6 +68,8 @@ vi.mock('../cmsClient.js', () => ({
   // no notice, which is what every case below expects.
   getPageReview: vi.fn(async () => null),
   getPage: vi.fn(async () => cms.page), createPage: vi.fn(), deletePage: vi.fn(), savePage: vi.fn(),
+  // PAG-06 — the template library, read only when its picker is opened.
+  listPageTemplates: vi.fn(async () => ({ goals: ['lead'], industries: ['general'], templates: [{ templateId: 'tp', name: 'Guide download', description: 'd', goal: 'lead', industry: 'general', sections: [{ type: 'hero', data: { heading: '[Headline]' } }] }] })),
   transition: vi.fn(), translateSection: vi.fn(),
   listVersions: vi.fn(async () => [
     { versionId: 'pver:1', version: 2, snapshot: { title: 'Landing Page', slug: 'landing', sections: [] }, publishedAt: '2026-01-01T00:00:00Z', publishedBy: 'u1' },
@@ -171,6 +174,22 @@ describe('CmsPage (always-on, ADR 0027)', () => {
 
 // Front-page collapse (ADR 0027): a super admin sees the reserved "Front page"
 // scope in the workspace picker; a non-superadmin never does.
+describe('CmsPage — start from a template (PAG-06)', () => {
+  it('the library is read only when opened; using one creates ONE draft from its sections, titled as typed', async () => {
+    vi.mocked(cmsClient.createPage).mockResolvedValue({ ...cms.page, pageId: 'p9', title: 'Spring guide' });
+    renderPage();
+    const open = await screen.findByRole('button', { name: 'Start from a template' });
+    expect(cmsClient.listPageTemplates).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('New page title'), { target: { value: ' Spring guide ' } });
+    fireEvent.click(open);
+    fireEvent.click(await screen.findByRole('button', { name: 'Use the Guide download template' }));
+    await waitFor(() => expect(cmsClient.createPage).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(cmsClient.createPage).mock.calls[0]).toEqual(['o1', 'Spring guide', [{ type: 'hero', data: { heading: '[Headline]' } }]]);
+    // The picker closes once the draft exists.
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Use the Guide download template' })).toBeNull());
+  });
+});
+
 describe('CmsPage — Front-page scope (ADR 0027 collapse)', () => {
   it('hides the Front-page scope when the site-config probe 403s (non-superadmin)', async () => {
     renderPage();

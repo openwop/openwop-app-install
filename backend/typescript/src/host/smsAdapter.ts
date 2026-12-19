@@ -13,8 +13,9 @@ import { createLogger } from '../observability/logger.js';
 import { stampConnectionUse } from './connectionInjection.js';
 import { brokeredPost, type BrokeredEgressDeps } from './brokeredEgress.js';
 import { egressLedgerKey, priorSend, reserveSend, recordSend, releaseSend } from './egressSentLedger.js';
-import { contentHashOf, enforceCampaignAction, noticeAfterEffect } from './autonomyPolicy/enforce.js';
+import { blockedCode, contentHashOf, enforceCampaignAction, noticeAfterEffect } from './autonomyPolicy/enforce.js';
 import { findCoveringGrant } from './autonomyPolicy/grants.js';
+import { stripSourceMarkers } from './contentRules/sourceMarkers.js';
 import { normalizeChannelAddress, suppressionCheck } from '../features/crm/suppressionService.js';
 import { getSmsSender } from '../features/crm/smsSenders.js';
 
@@ -50,7 +51,8 @@ function twilioBase(): string {
 
 export function makeSmsAdapter(deps: SmsAdapterDeps): SmsAdapter {
   return {
-    async sendSms(args) {
+    async sendSms(input) {
+      const args = { ...input, text: stripSourceMarkers(input.text) }; // ADR 0355 — review-only [src_N] markers never go out
       const provider = args.provider ?? 'twilio';
       if (provider !== 'twilio') return { sent: false, provider, error: 'sms_provider_unsupported' };
       // ADR 0394 — a `whatsapp:`-prefixed recipient would make Twilio deliver a
@@ -86,6 +88,7 @@ export function makeSmsAdapter(deps: SmsAdapterDeps): SmsAdapter {
           authScheme: 'basic',
         });
         if (r.outcome === 'no_connection') return { sent: false, provider, error: 'sms_not_connected' };
+        if (r.outcome === 'provider_unavailable') return { sent: false, provider, error: 'sms_provider_unavailable' }; // ADR 1214 P2
         if (r.outcome === 'insecure_base') return { sent: false, provider, error: 'insecure_sms_base' };
         if (r.outcome === 'request_failed') return { sent: false, provider, error: r.timedOut ? 'sms_timeout' : 'sms_request_failed' };
 
@@ -117,13 +120,15 @@ export function makeSmsAdapter(deps: SmsAdapterDeps): SmsAdapter {
       // ADR 0942 D5 — the `sms.send` chokepoint, campaign-bound runs only (an
       // already-sent message above is not a new effect). Its class is decided on the
       // interrupt lane, so `approve` needs a covering grant: an approved autonomy
-      // gate in THIS run for `sms.send` whose facts and content cover this send.
+      // gate in THIS run for `sms.send` whose facts and content cover this send. The
+      // content is the text as the reviewer approved it, source markers included.
+      const contentHash = contentHashOf(input.text);
       const autonomy = await enforceCampaignAction(deps, {
-        actionClass: 'sms.send', facts: { audienceSize: 1 }, contentHash: contentHashOf(args.text),
+        actionClass: 'sms.send', facts: { audienceSize: 1 }, contentHash,
       });
-      if (autonomy.kind === 'blocked') return { sent: false, provider, error: 'autonomy_blocked' };
+      if (autonomy.kind === 'blocked') return { sent: false, provider, error: blockedCode(autonomy) };
       if (autonomy.kind === 'approve') {
-        const grant = await findCoveringGrant(deps.storage, deps.runId, { actionClass: 'sms.send', facts: { audienceSize: 1 }, contentHash: contentHashOf(args.text) });
+        const grant = await findCoveringGrant(deps.storage, deps.runId, { actionClass: 'sms.send', facts: { audienceSize: 1 }, contentHash });
         if (!grant) return { sent: false, provider, error: 'autonomy_approval_required' };
       }
       if (key) {

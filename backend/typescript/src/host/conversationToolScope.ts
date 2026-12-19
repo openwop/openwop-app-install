@@ -18,11 +18,11 @@
  */
 import { getConversationMeta, type ConversationCapabilityScope } from './conversationStore.js';
 import { collectConversationScopes } from './conversationScopeContributors.js';
-import { resolveCapabilityScope, isNarrowing, applyApprovalDecisions, intersectScopes } from '../features/conversation-tools/scopeResolver.js';
-import { computeCapabilityScopeStamp } from '../features/conversation-tools/capabilityScopeStamp.js';
-import { approvalAuthorityHolds, type ToolApprovalRecord } from '../features/conversation-tools/approvalLedger.js';
-import { ledgerToScope, readApprovalStamp, withApprovalStamp, INTENT_LEDGER_APPROVALS_KEY } from '../features/intent-ledger/ledgerProjection.js';
-import { getLedger, writeLedger } from '../features/intent-ledger/ledgerStore.js';
+import { resolveCapabilityScope, isNarrowing, applyApprovalDecisions, intersectScopes } from './conversationTools/scopeResolver.js';
+import { computeCapabilityScopeStamp } from './conversationTools/capabilityScopeStamp.js';
+import { approvalAuthorityHolds, type ToolApprovalRecord } from './conversationTools/approvalLedger.js';
+import { ledgerToScope, readApprovalStamp, withApprovalStamp, INTENT_LEDGER_APPROVALS_KEY } from './intentLedger/projection.js';
+import { getLedger, writeLedger } from './intentLedger/store.js';
 import type { RunRecord } from '../types.js';
 import type { Storage } from '../storage/storage.js';
 import { createLogger } from '../observability/logger.js';

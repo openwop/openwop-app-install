@@ -61,6 +61,9 @@ import { createOrg, createMember, __resetAccessStores } from '../src/host/access
 import { createHmac } from 'node:crypto';
 import type { Storage } from '../src/storage/storage.js';
 
+/** ADR 1214 P2 — the resolver may answer `{ unavailable }`; these cases expect a credential. */
+const cred = <T,>(r: T): Exclude<T, { unavailable: unknown }> | null => (r !== null && typeof r === 'object' && 'unavailable' in r ? null : (r as Exclude<T, { unavailable: unknown }>));
+
 /** ADR 1035 — these cases test selection, not a destination: a host-fixed egress. */
 const FIXED = { fixedEndpoint: 'test: selection only' } as const;
 
@@ -248,14 +251,14 @@ describe('Connection resolver (most-specific: user → org → workspace, D2)', 
     await createSecretConnection({ tenantId: 't1', provider: 'servicenow', kind: 'api_key', secret: 'USER', scope: 'user', userId: 'u1' });
 
     const forU1 = await resolveConnectionCredential({ egress: FIXED,  tenantId: 't1', provider: 'servicenow', actingUserId: 'u1' });
-    expect(forU1?.secret).toBe('USER');
-    expect(forU1?.provenance.scopeAxis).toBe('user');
-    expect(forU1?.provenance.actingUserId).toBe('u1');
+    expect(cred(forU1)?.secret).toBe('USER');
+    expect(cred(forU1)?.provenance.scopeAxis).toBe('user');
+    expect(cred(forU1)?.provenance.actingUserId).toBe('u1');
 
     // a different user with no personal connection falls back to the workspace default
     const forU2 = await resolveConnectionCredential({ egress: FIXED,  tenantId: 't1', provider: 'servicenow', actingUserId: 'u2' });
-    expect(forU2?.secret).toBe('WS');
-    expect(forU2?.provenance.scopeAxis).toBe('workspace');
+    expect(cred(forU2)?.secret).toBe('WS');
+    expect(cred(forU2)?.provenance.scopeAxis).toBe('workspace');
   });
 
   it('is tenant-isolated — no connection leaks across tenants', async () => {
@@ -263,7 +266,7 @@ describe('Connection resolver (most-specific: user → org → workspace, D2)', 
     const isoUser = await createSecretConnection({ tenantId: 't1-iso', provider: 'servicenow', kind: 'api_key', secret: 'ISO-USER', scope: 'user', userId: 'u1' });
     const isoWs = await createSecretConnection({ tenantId: 't1-iso', provider: 'servicenow', kind: 'api_key', secret: 'ISO-WS', scope: 'workspace' });
     // Positive control: the owning tenant resolves it.
-    expect((await resolveConnectionCredential({ egress: FIXED,  tenantId: 't1-iso', provider: 'servicenow', actingUserId: 'u1' }))?.secret).toBe('ISO-USER');
+    expect(cred(await resolveConnectionCredential({ egress: FIXED,  tenantId: 't1-iso', provider: 'servicenow', actingUserId: 'u1' }))?.secret).toBe('ISO-USER');
     const forOther = await resolveConnectionCredential({ egress: FIXED,  tenantId: 't2-iso', provider: 'servicenow', actingUserId: 'u1' });
     expect(forOther).toBeNull();
 
@@ -311,8 +314,8 @@ describe('OAuth2 token material — store, resolve, refresh-on-expiry (ADR 0024 
     // The token POST goes through the (mocked) undici egress, not globalThis.fetch.
     vi.mocked(undici.fetch).mockClear();
     const res = await resolveConnectionCredential({ egress: FIXED,  tenantId: 'toauth', provider: 'google', actingUserId: 'u1' });
-    expect(res?.secret).toBe('AT-1');
-    expect(res?.provenance.scopeAxis).toBe('user');
+    expect(cred(res)?.secret).toBe('AT-1');
+    expect(cred(res)?.provenance.scopeAxis).toBe('user');
     expect(vi.mocked(undici.fetch)).not.toHaveBeenCalled(); // not expired ⇒ no token-endpoint call
   });
 
@@ -323,11 +326,11 @@ describe('OAuth2 token material — store, resolve, refresh-on-expiry (ADR 0024 
     });
     stubTokenEndpoint({ access_token: 'AT-new', token_type: 'Bearer', expires_in: 3600 });
     const res = await resolveConnectionCredential({ egress: FIXED,  tenantId: 'toauth2', provider: 'google', actingUserId: 'u1' });
-    expect(res?.secret).toBe('AT-new');
+    expect(cred(res)?.secret).toBe('AT-new');
     // A second resolve should now hit the cache/stored token, still 'AT-new'.
     vi.restoreAllMocks();
     const again = await resolveConnectionCredential({ egress: FIXED,  tenantId: 'toauth2', provider: 'google', actingUserId: 'u1' });
-    expect(again?.secret).toBe('AT-new');
+    expect(cred(again)?.secret).toBe('AT-new');
   });
 
   it('flips to needs-reconsent (and probe reports not-ok) when refresh fails', async () => {
@@ -368,9 +371,9 @@ describe('Org-shared connection: connections:use gate (ADR 0024 Phase C / D2)', 
 
   it('hands the org credential to a member WITH connections:use', async () => {
     const forOwner = await resolveConnectionCredential({ egress: FIXED,  tenantId: 'torg', provider: 'servicenow', actingUserId: 'u1', orgId });
-    expect(forOwner?.secret).toBe('ORG-SECRET');
-    expect(forOwner?.provenance.scopeAxis).toBe('org');
-    expect(forOwner?.provenance.scopeChecked).toBe(true);
+    expect(cred(forOwner)?.secret).toBe('ORG-SECRET');
+    expect(cred(forOwner)?.provenance.scopeAxis).toBe('org');
+    expect(cred(forOwner)?.provenance.scopeChecked).toBe(true);
   });
 
   it('withholds it from a member WITHOUT the scope, and from a non-member (fail-closed)', async () => {

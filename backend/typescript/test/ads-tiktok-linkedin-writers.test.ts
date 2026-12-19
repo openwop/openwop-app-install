@@ -243,7 +243,7 @@ describe('ADR 0952 P5 × P0/P1 — TikTok and LinkedIn launches are fenced', () 
       send(req, res);
     });
     try {
-      expect(await adapter().setDeliveryStatus(a)).toEqual({ outcome: 'failed', error: 'rejected' });
+      expect(await adapter().setDeliveryStatus(a)).toEqual({ outcome: 'failed', error: 'rejected', mayBeRunning: true }); // the group is on
     } finally { srv.removeAllListeners('request'); srv.on('request', send); }
     expect(liGroups['9203']).toBe('ACTIVE');
     expect(JSON.parse((await storage.kvGet(mapKey))!)).toMatchObject({ launchClaim: { state: 'claimed' } });
@@ -251,6 +251,28 @@ describe('ADR 0952 P5 × P0/P1 — TikTok and LinkedIn launches are fenced', () 
     hits = [];
     expect(await adapter().setDeliveryStatus(a)).toEqual({ outcome: 'refused', error: 'launch_outcome_unknown' });
     expect(hits).toEqual([]);
+  });
+
+  it.each([
+    ['tiktok', '9105', 200, JSON.stringify({ code: 40001, message: 'no permission' }), 'no permission', true],
+    ['tiktok', '9106', 403, '<html>', 'http_403', true],
+    ['tiktok', '9107', 200, JSON.stringify({ code: 50000, message: 'system error' }), 'system error', false],
+    ['linkedin', '9205', 403, '<html>', 'http_403', true],
+    ['linkedin', '9206', 502, '<html>', 'http_502', false],
+  ] as const)('%s %s: the first status write answered %i %s can be launched again only when it was a refusal', async (platform, id, status, body, error, refused) => {
+    if (platform === 'tiktok') tt[id] = { operation_status: 'DISABLE' }; else { liGroups[id] = 'PAUSED'; liCampaigns[id] = [{ id: Number(`${id}1`), status: 'PAUSED' }]; }
+    const a = st(platform, id, 'active');
+    await approve(a);
+    const send = srv.listeners('request')[0] as (req: http.IncomingMessage, res: http.ServerResponse) => void;
+    srv.removeAllListeners('request');
+    srv.on('request', (req, res) => {
+      if (req.method === 'POST') { req.resume(); res.statusCode = status; res.setHeader('content-type', body.startsWith('<') ? 'text/html' : 'application/json'); res.end(body); return; }
+      send(req, res);
+    });
+    try {
+      expect(await adapter().setDeliveryStatus(a)).toEqual({ outcome: 'failed', error, ...(refused ? {} : { mayBeRunning: true }) });
+    } finally { srv.removeAllListeners('request'); srv.on('request', send); }
+    expect(await adapter().setDeliveryStatus(a)).toMatchObject(refused ? { outcome: 'updated', status: 'active' } : { outcome: 'refused', error: 'launch_outcome_unknown' });
   });
 
   it.each(['tiktok', 'linkedin'] as const)('%s: an invalid runtime status refuses, and the literal builders throw rather than ENABLE/ACTIVE', async (platform) => {

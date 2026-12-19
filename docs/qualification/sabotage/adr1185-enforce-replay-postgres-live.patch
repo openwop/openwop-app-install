@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/rlsEnforce.ts
++++ b/backend/typescript/src/storage/rlsEnforce.ts
+@@ -234,7 +234,7 @@ function tableCensus(table: string): TableCensus {
+ 
+ function noteObserved(method: string, tables: readonly string[]): void {
+   const now = Date.now();
+-  for (const t of tables) tableCensus(t).observed.set(method, now);
++  for (const t of tables) if (method !== 'getRun') tableCensus(t).observed.set(method, now);
+ }
+ 
+ /** Count one would-be refusal. `site` is a storage method, or the database shadow's site. */

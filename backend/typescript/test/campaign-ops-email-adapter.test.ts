@@ -34,7 +34,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import {
-  createCampaign, createTemplate, getTemplate, templateContentHash, templateVersionOf, updateCampaignRow, updateTemplate, sendCampaign, setSenderAddress, getTemplateVersion, type EmailTemplate, type EmailMessage,
+  createCampaign, createTemplate, getTemplate, templateContentHash, templateVersionOf, updateCampaignRow, updateTemplate, sendCampaign, setEmailSender, getTemplateVersion, type EmailTemplate, type EmailMessage,
 } from '../src/features/email/emailService.js';
 import { createClient } from '../src/features/campaign-ops/clientService.js';
 import { addAsset } from '../src/features/campaign-ops/assetService.js';
@@ -188,7 +188,7 @@ describe('ADR 0922 D5 — preview and write', () => {
     const { asset, templateId } = await emailAsset();
     const original = (await getTemplate(TENANT, orgA, templateId))!;
     const campaign = await createCampaign({ tenantId: TENANT, orgId: orgA, templateId, createdBy: editor });
-    await setSenderAddress(TENANT, orgA, 'news@client.test', editor);
+    await setEmailSender(TENANT, orgA, { senderAddress: 'news@client.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, editor);
     const contact = await createContact({ tenantId: TENANT, name: 'Recipient', email: 'recipient@client.test', stage: 'lead' });
     await recordConsent({ tenantId: TENANT, subjectKey: contact.contactId, categories: { marketing: true, 'marketing.email': true }, source: 'test' });
     const priorLinkBase = process.env.OPENWOP_EMAIL_LINK_BASE_URL;

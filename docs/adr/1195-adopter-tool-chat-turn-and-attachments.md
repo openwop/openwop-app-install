@@ -1,7 +1,7 @@
 # ADR 1195 — A chat tool reads the person's own turn and its attachments
 
-Status: Accepted (2026-11-29, the user: "ADR and build"). P1 is implemented in
-the PR that carries this ADR. P2 is planned.
+Status: Accepted (2026-11-29, the user: "ADR and build"). P1 is implemented
+(#6432). P2 is implemented in the PR that records it below. P3 is CasaVoga's.
 
 On an in-app chat turn, a tool that declares its results untrusted can read the
 text the acting person just sent and the files attached to it. It can ask the
@@ -164,11 +164,33 @@ is added.
 
 | Phase | Commit | Tests |
 |---|---|---|
-| P1 | (this PR) | `test/file-text-extraction.test.ts` (moved from `src/host/__tests__/` by #6467), `test/adr1195-chat-tool-user-turn.test.ts` |
+| P1 | `41acb1c62`, `ef831deb9` (#6432) | `test/file-text-extraction.test.ts` (moved from `src/host/__tests__/` by `af15e7b1e` (#6467), the ADR 1176 ratchet), `test/adr1195-chat-tool-user-turn.test.ts` |
+| P2 | (this PR) | `test/adr1195-p2-office-attachments.test.ts`, `frontend/react/src/client/__tests__/mediaClientOffice.test.ts` |
+
+### P2 as built
+
+- **Composer and upload allow-lists** (`client/mediaClient.ts`,
+  `host/allowedUploadMime.ts`) take DOCX and XLSX. Upload checks the zip header
+  (`PK\x03\x04`), and the serve route downloads both rather than showing them
+  inline. Legacy `.doc`/`.xls` stay refused: the extractor does not read them.
+  That answers open question 1: XLSX and DOCX only, for now.
+- **The marker** (`providers/dispatch.ts`, `asOfficeMarker`) is what every
+  provider converter sends for an office part, needing no bytes. On Gemini it
+  comes before the File API branch, so a media-store URL is never sent as a
+  `fileData` reference.
+- **The model router** does not count an office-only turn as an attachment
+  (`hasAttachmentPart`), since the marker needs no vision model.
+- **Correction found while building:** the managed (free tier) tool loop's
+  `toChatMessage` mapped any message with content parts to `''`. So on that
+  lane, an attachment of any kind erased the person's own words. It now
+  flattens through `contentToTextWithNotes`: text, text files and office
+  markers as usual, and a one-line note for a part the lane cannot carry. It
+  never throws, so an old image in the history cannot wedge a conversation.
 
 ## Open questions
 
-1. P2: which office types the composer should accept beyond XLSX and DOCX.
+1. ~~P2: which office types the composer should accept beyond XLSX and DOCX.~~
+   Answered by P2: none for now (see "P2 as built").
 2. The host does not erase chat attachment bytes on a DSAR request today. That
    gap predates this ADR, but D4 makes it more visible, and it is worth its own
    follow-up.

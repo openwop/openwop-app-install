@@ -60,6 +60,7 @@ export {
   getRetentionHold,
 } from './retentionHold.js';
 import { getRetentionHold } from './retentionHold.js';
+import { hasJobForWorkflow } from './schedulingService.js';
 
 function batchSize(): number {
   const n = Number(process.env.OPENWOP_RUN_RETENTION_BATCH);
@@ -213,6 +214,10 @@ export async function __runTransientDefGcOnce(storage: Storage): Promise<{ gcSca
     }
     return false;
   };
+  const anyOwnerScheduled = async (workflowId: string): Promise<boolean> => {
+    for (const tenantId of owners.get(workflowId) ?? []) if (await hasJobForWorkflow(tenantId, workflowId)) return true;
+    return false;
+  };
   for (const def of listRegisteredWorkflows({ includeArchived: true, includeTransient: true })) {
     const lc = lifecycleOf(def);
     if (!lc.transient || !lc.archivedAt) continue; // only archived DRAFTS ever gc
@@ -220,6 +225,9 @@ export async function __runTransientDefGcOnce(storage: Storage): Promise<{ gcSca
     if (pendingProposalRefs.has(def.workflowId)) continue;
     if (await anyOwnerHeld(def.workflowId)) continue;
     if (await storage.hasRunForWorkflow(def.workflowId)) continue;
+    // A scheduler job naming the draft would be left pointing at nothing (the
+    // owner's own delete refuses with workflow_scheduled for the same reason).
+    if (await anyOwnerScheduled(def.workflowId)) continue;
     // ADR 0481 (code-review H2) — never GC a draft out from under a live
     // collab room (eligibility does not refuse archived drafts).
     if (await workflowRoomLive(def.workflowId)) continue;

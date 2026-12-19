@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/appVersion.ts
++++ b/backend/typescript/src/host/appVersion.ts
+@@ -63,7 +63,7 @@
+  */
+ export async function installPredates(storage: Storage, version: string): Promise<boolean> {
+   const p = await readInstallProvenance(storage);
+-  if (p.stamp === null || p.predatesStamp || p.version === null) return true;
++  if (p.stamp === null || p.version === null) return true;
+   const have = parseVersion(p.version);
+   const want = parseVersion(version);
+   if (!have || !want) return true;

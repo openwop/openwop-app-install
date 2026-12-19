@@ -133,6 +133,10 @@ oversized events already took.
 >   > `DurableCollection` under a fenced lock once ADR 1223 P3 lands. Test case 5 flips in
 >   > ADR 1223 P2. Writes outside `DurableCollection` stay unfenced and are listed in
 >   > ADR 1223 D3.
+>   >
+>   > **UPDATED 2026-12-10 (ADR 1223 P2–P4 implemented):** closed. The CRM merge's
+>   > lock is fenced, case 5 asserts the refusal, and a two-process test on real
+>   > Postgres shows a SIGSTOPped holder's write refused.
 >
 > - **STO-3 — `stillHeld` reported a false "lost".** It compared the full token,
 >   which a renew rotates, and awaited an in-flight renew only if one had
@@ -161,6 +165,8 @@ oversized events already took.
   > inside the same transaction as each feature-store write (`Storage.kvFenced`), applied
   > in `hostExtPersistence.ts` for a lease that opted in. The CRM merge opts in; the demo
   > seed does not.
+  >
+  > **UPDATED 2026-12-10:** implemented (ADR 1223 P1–P4).
 
 - The demo seed takes the lease and heartbeat but no pre-write checks. It
   rewrites its own seed rows idempotently, so a second writer is harmless.

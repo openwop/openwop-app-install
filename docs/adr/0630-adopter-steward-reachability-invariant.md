@@ -1,6 +1,6 @@
 # ADR 0630 — The adopter/steward reachability invariant, enforced where "reachable" is decided
 
-Status: Accepted — P0 + P1 implemented (2026-09-04); P1b/P1c/P1d, P2, P3 open
+Status: Accepted — P0 + P1 implemented (2026-09-04); P3 mark + tier gate (2026-12-11; its one inCore exception, manual-tests, left core 2026-12-16); P1b/P1c/P1d, P2 open
 
 Closes the decision half of issue #3627 (the `build` / `build:steward` split
 proposal). Corrects ADR 0366 (a correction note is filed there). Grew out of
@@ -171,6 +171,79 @@ Every value stamped is already in the bundle in plain text.
 | P2 | bundle-content gate over `dist/` | open |
 | P3 | tier-model gate: steward-only mark + no steward-only feature in `core` (`manual-tests`, `tutorials` first) | open |
 | — | instance 2 (`homeUrl` default): decide whether the shipped default is neutral / adopter-required (fail loudly) rather than the steward's domain | open, not sequenced here |
+
+> **Progress note, 2026-12-11 (core-shrink G4, ADR 1241 Wave 0): P3's mark and
+> tier gate exist; the tier gate holds one recorded exception.**
+> - **The mark.** It lives in `distributions/bundles.json` `stewardOnly`
+>   (`{ <id>: { why, inCore? } }`), not in each `feature.ts`. The catalog is what
+>   `gen-distribution` reads, and a catalog entry needs no change to the
+>   `BackendFeature` / `FrontendFeature` types. `manual-tests` is the first and
+>   only id.
+> - **Tier gate** (`checkStewardOnly`, inside `checkBundleCatalog`). A
+>   steward-only id may not be core unless it carries an `inCore` reason. That
+>   reason is the exact backlog: `manual-tests` is core today, and ADR 1241 Wave 1
+>   moves it out. An `inCore` on an id that has left core is stale and fails. A
+>   steward-only id may not sit in a sellable bundle.
+> - **Adopter manifests.** `generate()` refuses any manifest that does not
+>   exclude a non-core steward-only id, including a manifest that excludes
+>   nothing. The only exemption is upstream's own `default`.
+>   - **CORRECTED 2026-12-11 (#6779 review).** This note first exempted
+>     `default` everywhere, as "the steward's own build". In a fork, though,
+>     `default` is the fallback build of an adopter that has no manifest, and
+>     the white-label zip ships it. So `default` is now covered when
+>     `scripts/lib/fork-signal.mjs` says the tree is a fork. That is the same
+>     helper G5 uses (adopter paths, `core-delta.json`, or a `<dir>/upstream.json`
+>     pin).
+>   - This bites nothing today, because `manual-tests` is still core. It starts
+>     to bite in the PR that moves `manual-tests` out of core.
+>   - **UPDATE 2026-12-16 (ADR 1241 P5 Wave 1):** that is the change that
+>     records this note. `manual-tests` is standalone, the inCore ledger is empty (ceiling 0), and
+>     the exclude-mode `slim-proof` manifest now excludes it.
+> - **The inCore backlog is exact.** `scripts/steward-only-incore.ledger.json`
+>   lists the steward-only ids allowed to stay core. It is shrink-only: a
+>   ceiling record per change, compared with `origin/main`. The ids carrying
+>   `inCore` must equal it, so a new steward-only id cannot arrive already
+>   excepted.
+>   - **CORRECTED 2026-12-11 (#6779 review).** "Shrink-only" was not enforced at
+>     first. The check required the size to equal the last record and kept
+>     `origin/main`'s records as a prefix. So a PR could append
+>     `{ count: 2 }` together with a new `inCore` id and pass.
+>   - Now no ceiling record may be higher than the record before it, and a
+>     test shows an appended raise going red.
+> - **Not done:**
+>   - Sub-module marks: the structured-handoffs evidence route, the 25
+>     walkthrough spotlights, the tutorial contents. Each needs a runtime split,
+>     not a catalog entry.
+>   - P2's symbol list.
+>
+> Test: `backend/typescript/test/core-shrink-g4-steward-only.test.ts`.
+
+> **Progress note, 2026-12-10 (core-shrink S8, ADR 1241 Wave 0).** P1d and P1e
+> moved, P1c did not.
+> - **P1d:** `docs` and `podcasts` now have `FrontendFeature` entries
+>   (`features/docs/routes.tsx`, `features/podcasts/routes.tsx`). Each declares
+>   only `publicRoutes`, so `no-sales` now drops their UI along with their backend.
+>   `twin` is still open: `AgentTwinPanel` is a panel inside the agent workspace's
+>   Integrations tab, not a tab, so `agentWorkspaceTabs` does not fit it. It needs
+>   a panel slot, and that changes the panel from a static import to a lazy one.
+> - **P1e:** App.tsx's anonymous pages for commerce (`/store`), forms (`/f`),
+>   funnels (`/fn`), crm (`/book`, `/sign`), job-search (`/verify`), podcasts
+>   (`/pod`) and docs (`/docs`, with its canonical-spelling redirect) now resolve
+>   through `findFeaturePublicRoute`. `render` takes the matched location. That
+>   answers the open question below: the public mount list is the registry's
+>   `publicRoutes`, which is not entitlement-guarded, the same posture these pages
+>   had in App.tsx. The allowlist dropped 7 entries.
+>   `chrome/__tests__/featurePublicRoutes.test.tsx` pins each page's owner and
+>   props, checks that no two features accept the same path, and checks that no
+>   feature accepts a host public path. Those checks are why moving the branch in
+>   the cascade changes nothing. A `globalOverlays` slot now carries the tutorials
+>   hint, which App.tsx used to import directly.
+> - **Still open:** `site` and `settings-shell` (P1c). `site` is frontend-only and
+>   untoggled, so giving it a registry id makes gen-distribution's always-on rule
+>   put it in `core`. That is a catalog decision for ADR 1241, not a mechanical
+>   move. The `sharing` (core) and `orgs` invite pages also stay in App.tsx.
+>   `PublicShell`'s `getDocsNav` import stays on the allowlist, reclassified from
+>   "frontend-unregistered" to "excludable".
 
 > **Extension note, 2026-11-27 (#6288): a feature-declared public chrome.** A
 > second registry seam beside `publicRoutes`, for the same reason: the public

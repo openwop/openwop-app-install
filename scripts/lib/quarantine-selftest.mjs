@@ -121,6 +121,9 @@ put(T('twice-pr'), 'flaky', 'serial', 3, 'deadbeefcafe'); put(T('twice-pr'), 'fl
 q.update(o);
 check('isolated flakes on trees that never reached main (an unmerged PR, a bisect half) do NOT demote', tierOf(T('twice-pr')) === 'serial', JSON.stringify(q.readState(ledger).files?.backend?.[T('twice-pr')]));
 check('isolated flakes demote a plain file to NON-BLOCKING', tierOf(T('twice')) === 'nonblocking', JSON.stringify(q.readState(ledger).files?.backend));
+const flaky = await import('./train-flaky.mjs');
+check('the approval gate is a critical area here and in train-flaky, and the two lists agree', q.CRITICAL_AREAS.includes('approvals')
+  && JSON.stringify([...q.CRITICAL_AREAS].sort()) === JSON.stringify([...flaky.CRITICAL_AREAS].sort()), `${q.CRITICAL_AREAS} vs ${[...flaky.CRITICAL_AREAS]}`);
 check('a CRITICAL file (payments) stays SERIAL however often it flakes', tierOf(T('stripe-pay')) === 'serial', JSON.stringify(q.readState(ledger).files?.backend));
 check('...and says why', /critical/.test(q.readState(ledger).files.backend[T('stripe-pay')]?.criticalHold ?? ''));
 check('list nonblocking: the plain file only', JSON.stringify(q.list({ lane: 'backend', tier: 'nonblocking', ...o })) === JSON.stringify(['test/twice.test.ts']));

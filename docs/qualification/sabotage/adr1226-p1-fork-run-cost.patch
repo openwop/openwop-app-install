@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/observability/costEmitter.ts
++++ b/backend/typescript/src/observability/costEmitter.ts
+@@ -234,7 +234,7 @@ export interface CostForkProvenance { parentRunId?: string; parentSeq?: number;
+ export function isInheritedSpend(run: CostForkProvenance | null | undefined, sequence: number | undefined): boolean {
+   if (!run || typeof run.parentRunId !== 'string' || run.parentRunId.length === 0 || !run.forkMode) return false;
+   if (run.forkMode === 'replay') return true;
+-  return typeof run.parentSeq === 'number' && typeof sequence === 'number' && sequence < run.parentSeq;
++  return false;
+ }
+ 
+ /**

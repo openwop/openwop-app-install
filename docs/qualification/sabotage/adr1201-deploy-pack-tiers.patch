@@ -1,0 +1,10 @@
+--- a/deploy/aws/main.tf
++++ b/deploy/aws/main.tf
+@@ -374,7 +374,6 @@
+       { name = "OPENWOP_DEPLOY_POSTURE", value = var.deploy_posture },
+       # ADR 1201 — the tier this stack was provisioned at. RDS keeps point-in-time
+       # recovery whenever backups are on, which every tier requires.
+-      { name = "OPENWOP_RECOVERY_TIER", value = var.recovery_tier },
+       { name = "OPENWOP_RECOVERY_PITR", value = "true" },
+       { name = "OPENWOP_COOKIE_SECURE", value = "true" },
+       { name = "OPENWOP_SURFACE_BACKEND", value = "durable" },

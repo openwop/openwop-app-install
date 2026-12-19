@@ -89,8 +89,16 @@ export async function recordEmbedUsage(tenantId: string, tokens: number): Promis
   try {
     const d = dateUtc();
     const key = keyFor(tenantId, d);
-    const prior = (await embedUsage.get(key))?.tokens ?? 0;
-    await embedUsage.put({ key, tenantId, dateUtc: d, tokens: prior + Math.floor(tokens) });
+    // ADR 0695 sweep (2026-12-19) — was get-then-put (the D2 "confirmed sibling").
+    // `reserveEmbedBudget` above replaced it on the live path and this export has no
+    // caller today, but it is still exported, so it gets the same bounded CAS loop
+    // rather than staying a lost-update trap for the next caller.
+    let landed = false;
+    for (let attempt = 0; attempt < 8 && !landed; attempt += 1) {
+      if (attempt > 0) await new Promise((res) => setTimeout(res, Math.random() * 25));
+      const prior = (await embedUsage.get(key)) ?? null;
+      landed = await embedUsage.compareAndSwap(prior, { key, tenantId, dateUtc: d, tokens: (prior?.tokens ?? 0) + Math.floor(tokens) });
+    }
     // Only TODAY's counter is ever read (checkEmbedBudget), so prune this tenant's older daily
     // rows opportunistically — otherwise they accrete one/tenant/day forever (retention fix).
     for (const row of await embedUsage.listByPrefix(`${tenantId}:`)) {

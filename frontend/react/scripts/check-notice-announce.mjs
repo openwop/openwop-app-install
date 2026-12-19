@@ -47,8 +47,8 @@ const HOST_EXPECTED_SILENT = [
   // second rule quietly stops enforcing anything.
   ['a11y/A11yIssuesPanel.tsx', 'success', 'the empty-issues state display, not the act of checking'],
   ['agents/AgentConnectionStatusPanel.tsx', 'success', '`allConfigured` is standing status, not an outcome'],
-  ['settings/FreeTierSettingsPage.tsx', 'success', 'the "Serving: …" banner describes the current setting'],
-  ['settings/HeartbeatSettingsPage.tsx', 'success', 'a banner describing current settings'],
+  ['features/managed-tier-admin/FreeTierSettingsPage.tsx', 'success', 'the "Serving: …" banner describes the current setting'],
+  ['features/heartbeat-admin/HeartbeatSettingsPage.tsx', 'success', 'a banner describing current settings'],
   ['workforces/WorkforcesGalleryPage.tsx', 'success', '`allClear` is standing status'],
   // Same file also has an ANNOUNCED notice (the placed demo order) — this entry
   // covers only the `?paid` landing banner, which renders from a URL parameter,

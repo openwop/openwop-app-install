@@ -12,15 +12,22 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerDiscoveryFacet } from '../../host/discoveryFacets.js';
+import { dataResidencyFacet } from './dataResidency.js';
 import { registerCdpRoutes } from './routes.js';
 import { registerCdpAgentTools } from './agentTools.js';
 import { buildCdpSurface } from './surface.js';
 import { registerCdpErasure } from './erasure.js';
+import { cdpDemo } from './demoSeeders.js';
+import { startSegmentEntryDaemon } from './segmentEntryDaemon.js';
 
 export const cdpFeature: BackendFeature = {
   id: 'cdp',
+  demo: cdpDemo, // ADR 1241 S4 — this feature's example-data seeders
   requiredPacks: ['feature.cdp.nodes'], // NP-HOLE-CDP-1; 1.1.0 = CLNP-3 masked output
   registerRoutes: (deps) => {
+    // Core-shrink S6 (ADR 1241) — discovery advertises `dataResidency` only from this registration.
+    registerDiscoveryFacet('dataResidency', 'cdp', dataResidencyFacet);
     registerCdpRoutes(deps);
     registerCdpAgentTools(); // XCH-HOLE-6 (round 3) — openwop:cdp.identity.resolve (ADR 0308 seam)
     // CONS-6 — the DSAR eraser for `cdp:collected-event`, the raw ingest store
@@ -32,6 +39,11 @@ export const cdpFeature: BackendFeature = {
     // `registerSubjectEraser` dedupes BY REFERENCE.
     registerCdpErasure();
   },
+  // ADR 0267 / CDP-E — segment-entered trigger: diff watched-segment membership
+  // and emit `crm.segment.entered` per newly-entered contact (fires bound journeys
+  // via the existing HostEventBinding path — no parallel trigger source).
+  // Unconditional, as it was when `src/index.ts` started it (core-shrink S7, ADR 1241).
+  onStart: (ctx) => startSegmentEntryDaemon({ storage: ctx.storage }),
   surface: { id: 'cdp', build: buildCdpSurface },
   toggleDefault: {
     id: 'cdp',
@@ -44,4 +56,10 @@ export const cdpFeature: BackendFeature = {
   },
   // Consent powers purpose-propagation + consented collection across the CDP surface.
   recommends: ['consent'],
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d1; user decision Q15) — consent left core.
+  // Collection, identity, erasure and the segment daemon import the consent store,
+  // so every build that ships this feature must ship consent: without it the store
+  // would compile unregistered, and it reads an unregistered toggle as OFF
+  // (permissive). Build scope only: no disable-lock, no bundle pull-in.
+  buildRequires: ['consent'],
 };

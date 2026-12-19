@@ -52,6 +52,12 @@ export function dataResidencyAdvertised(): boolean {
   return dataResidencyEnabled() && dataResidencyRegions().length > 0;
 }
 
+/** The `dataResidency` discovery facet, or null when not advertised. Registered
+ *  by the cdp feature into `host/discoveryFacets.ts` (core-shrink S6, ADR 1241). */
+export function dataResidencyFacet(): { regions: string[] } | null {
+  return dataResidencyAdvertised() ? { regions: dataResidencyRegions() } : null;
+}
+
 /** True iff `region` is one this host advertises (the admission decision). */
 export function residencyRegionAdmissible(region: string): boolean {
   return dataResidencyRegions().includes(region);

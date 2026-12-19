@@ -43,7 +43,10 @@ import type { AdPlatform } from './types.js';
 // precedent): link synced rows to the MarketingCampaign finalized from the
 // dispatch's brief, so campaign-scoped KPI + C5 attribution see them.
 import { getCampaignByBrief, listCampaigns } from '../campaign-orchestration/campaignService.js';
+// ADR 0571 D6 — the campaign owner's attention flag for a rejected or limited ad.
+import { flagAdDeliveryIssue } from '../campaign-orchestration/deliveryAttention.js';
 import { dispatchBelongsToOrg, listTenantDispatchRecords } from '../../host/adsAdapter.js';
+import { readDeliveryForPlan, type DeliveryReadOutcome } from './deliveryState.js';
 
 const log = createLogger('campaign-connectors.sync');
 
@@ -62,8 +65,16 @@ interface SyncStateRow {
   lastSuccessAt?: string;
   /** ADR 1022 D7 — how the last attempt went. */
   lastAttempt?: SyncAttempt;
+  /** ADR 0571 D1 (review fix, PR 7067) — how the last DELIVERY read went, kept
+   *  apart from `lastAttempt`: a sync whose metrics half landed is `partial`
+   *  even when every delivery read failed, and a delivery observation must not
+   *  read as current then. Absent until a reader actually ran. */
+  lastDeliveryAttempt?: DeliveryAttempt;
 }
 export interface SyncAttempt { at: string; outcome: 'ok' | 'partial' | 'failed'; reason?: string }
+/** `failed` = at least one account's delivery read failed, so its campaigns'
+ *  observed states may be out of date. */
+export interface DeliveryAttempt { at: string; outcome: 'ok' | 'failed'; reason?: string }
 const syncState = new DurableCollection<SyncStateRow>(
   'campaign-connectors:sync-state',
   (r) => r.key,
@@ -75,10 +86,10 @@ const stateKey = (tenantId: string, orgId: string, platform: string): string => 
 
 /** R2 CC-SP-13 — `lastSyncAt` was persisted for the cooldown and never exposed:
  *  no surface answered "when did this data last refresh?". */
-export async function getSyncStatus(tenantId: string, orgId: string): Promise<Array<{ platform: string; lastSyncAt: string; lastSuccessAt?: string; lastAttempt?: SyncAttempt }>> {
+export async function getSyncStatus(tenantId: string, orgId: string): Promise<Array<{ platform: string; lastSyncAt: string; lastSuccessAt?: string; lastAttempt?: SyncAttempt; lastDeliveryAttempt?: DeliveryAttempt }>> {
   const rows = await syncState.listByPrefix(`${tenantId}::${orgId}::`);
   return rows.filter((r) => r.tenantId === tenantId && r.orgId === orgId)
-    .map(({ platform, lastSyncAt, lastSuccessAt, lastAttempt }) => ({ platform, lastSyncAt, ...(lastSuccessAt ? { lastSuccessAt } : {}), ...(lastAttempt ? { lastAttempt } : {}) }))
+    .map(({ platform, lastSyncAt, lastSuccessAt, lastAttempt, lastDeliveryAttempt }) => ({ platform, lastSyncAt, ...(lastSuccessAt ? { lastSuccessAt } : {}), ...(lastAttempt ? { lastAttempt } : {}), ...(lastDeliveryAttempt ? { lastDeliveryAttempt } : {}) }))
     .sort((a, b) => a.platform.localeCompare(b.platform));
 }
 
@@ -92,10 +103,23 @@ export async function noteSyncAttempt(tenantId: string, orgId: string, platform:
   }
 }
 
+/** ADR 0571 D1 (review fix, PR 7067) — record how the delivery half went, apart
+ *  from the sync's own attempt. Only a read that ran counts: an unverified
+ *  reader (`unavailable`) or an empty plan leaves the last record alone.
+ *  Best effort, like `noteSyncAttempt`. */
+export async function noteDeliveryAttempt(tenantId: string, orgId: string, platform: string, delivery: { outcome: string; failures?: ReadonlyArray<{ reason: string }> }, at = new Date().toISOString()): Promise<void> {
+  if (delivery.outcome !== 'read') return;
+  const failures = delivery.failures ?? [];
+  const attempt: DeliveryAttempt = failures.length > 0 ? { at, outcome: 'failed', reason: failures[0]!.reason } : { at, outcome: 'ok' };
+  if (!(await mergeSyncState(tenantId, orgId, platform, at, { lastDeliveryAttempt: attempt }))) {
+    log.warn('campaign_delivery_status_write_lost', { tenantId, orgId, platform, outcome: attempt.outcome });
+  }
+}
+
 /** A CAS merge of `patch` into the (tenant, org, platform) state row, so the
  *  cooldown clock and the status fields never overwrite each other (CP71CD-8).
  *  False when it kept losing. */
-async function mergeSyncState(tenantId: string, orgId: string, platform: string, at: string, patch: Partial<Pick<SyncStateRow, 'lastSyncAt' | 'lastSuccessAt' | 'lastAttempt'>>): Promise<boolean> {
+async function mergeSyncState(tenantId: string, orgId: string, platform: string, at: string, patch: Partial<Pick<SyncStateRow, 'lastSyncAt' | 'lastSuccessAt' | 'lastAttempt' | 'lastDeliveryAttempt'>>): Promise<boolean> {
   const key = stateKey(tenantId, orgId, platform);
   for (let i = 0; i < 4; i++) {
     const prev = await syncState.get(key).catch(() => undefined);
@@ -239,6 +263,16 @@ export async function getConnectorSettings(tenantId: string, orgId: string, plat
   return { key, tenantId, orgId, platform, syncScope: 'dispatched', adAccountIds: [], updatedAt: '' };
 }
 
+/** PLT-14 — the orgs of a tenant that use `platform`'s live sync: they have synced it
+ *  at least once, or saved settings for it. Sorted, distinct. */
+export async function orgsUsingSyncPlatform(tenantId: string, platform: string): Promise<string[]> {
+  const [states, settings] = await Promise.all([syncState.listByPrefix(`${tenantId}::`), connectorSettings.listByPrefix(`${tenantId}::`)]);
+  const orgs = new Set<string>();
+  for (const r of states) if (r.tenantId === tenantId && r.platform === platform) orgs.add(r.orgId);
+  for (const r of settings) if (r.tenantId === tenantId && r.platform === platform) orgs.add(r.orgId);
+  return [...orgs].sort();
+}
+
 const AD_ACCOUNT_RE = /^(act_)?[0-9]{1,20}$|^[0-9]{3}-[0-9]{3}-[0-9]{4}$/;
 const ACTION_TYPE_RE = /^[a-z0-9_.]{1,100}$/;
 
@@ -320,7 +354,7 @@ export interface SyncPlan {
   conversionActionTypes?: string[];
   /** The dispatch ledger for this platform: names + brief links, and (under
    *  `dispatched` scope) the campaign filter. */
-  ledger: Array<{ platformCampaignId: string; campaignName?: string; briefId?: string }>;
+  ledger: Array<{ platformCampaignId: string; campaignName?: string; briefId?: string; adAccountId?: string; campaignId?: string }>;
 }
 
 export type PlanOutcome = { outcome: 'plan'; plan: SyncPlan } | { outcome: 'no_dispatches' } | { outcome: 'no_accounts' } | { outcome: 'not_verified'; platform: LiveSyncPlatform };
@@ -356,7 +390,11 @@ export async function planSync(
     plan: {
       platform, scope, since, until, adAccountIds,
       ...(settings.conversionActionTypes ? { conversionActionTypes: settings.conversionActionTypes } : {}),
-      ledger: ledger.map((d) => ({ platformCampaignId: d.platformCampaignId, ...(d.campaignName ? { campaignName: d.campaignName } : {}), ...(d.briefId ? { briefId: d.briefId } : {}) })),
+      ledger: ledger.map((d) => ({
+        platformCampaignId: d.platformCampaignId, ...(d.campaignName ? { campaignName: d.campaignName } : {}), ...(d.briefId ? { briefId: d.briefId } : {}),
+        // ADR 0571 D1 — the delivery read groups by account and flags the campaign.
+        ...(d.adAccountId ? { adAccountId: d.adAccountId } : {}), ...(d.campaignId ? { campaignId: d.campaignId } : {}),
+      })),
     },
   };
 }
@@ -413,7 +451,30 @@ export type SyncOutcome =
       failures: Array<{ adAccountId: string; reason: string; retryAfterS?: number }>;
       /** TRUE when an account hit the page cap; the rows that were read landed. */
       truncated: boolean;
+      /** ADR 0571 D1 — the delivery-state half of the same sync. */
+      delivery?: DeliveryReadOutcome;
     };
+
+/** ADR 0571 D1 — the MarketingCampaign a planned ledger row belongs to (in this
+ *  org): its stamped campaign, else its brief's campaign. */
+export function campaignResolver(tenantId: string, orgId: string): (row: { campaignId?: string; briefId?: string }) => Promise<string | null> {
+  return async (row) => {
+    if (row.campaignId) return row.campaignId;
+    if (!row.briefId) return null;
+    const c = await getCampaignByBrief(tenantId, row.briefId).catch(() => null);
+    return c && c.orgId === orgId ? c.id : null;
+  };
+}
+
+/** ADR 0571 D1 — run the delivery read for a plan; a throw is a failed half, never a failed sync. */
+export async function syncDeliveryStates(adapter: Pick<AdsAdapter, 'readDeliveryStates'>, tenantId: string, orgId: string, plan: SyncPlan): Promise<DeliveryReadOutcome> {
+  try {
+    return await readDeliveryForPlan(adapter, tenantId, orgId, plan, campaignResolver(tenantId, orgId), flagAdDeliveryIssue);
+  } catch (err) {
+    log.warn('campaign_delivery_read_failed', { tenantId, orgId, platform: plan.platform, error: err instanceof Error ? err.message : String(err) });
+    return { outcome: 'read', observed: 0, flagged: 0, failures: [{ adAccountId: '*', reason: 'delivery:read_failed' }] };
+  }
+}
 
 /** Read every planned account through the adapter and record the rows. */
 async function readAndRecord(adapter: AdsAdapter, tenantId: string, orgId: string, plan: SyncPlan, opts: { stampSync?: boolean } = {}): Promise<Extract<SyncOutcome, { outcome: 'synced' }>> {
@@ -458,14 +519,19 @@ export async function runMetricsSync(
   const claim = await claimSync(tenantId, orgId, platform);
   if (!claim.claimed) return { outcome: 'cooldown', retryAtIso: claim.retryAtIso ?? new Date().toISOString() };
   const out = await readAndRecord(adapter, tenantId, orgId, planned.plan);
-  const attempt = attemptOf(planned.plan.adAccountIds.length - out.failures.length, out.failures);
+  // ADR 0571 D1 — the delivery read rides the same claim; its failures make the
+  // attempt `partial` (never `failed` on their own: the metrics half landed).
+  const delivery = await syncDeliveryStates(adapter, tenantId, orgId, planned.plan);
+  const deliveryFailures = delivery.outcome === 'read' ? delivery.failures : [];
+  const attempt = attemptOf(planned.plan.adAccountIds.length - out.failures.length, [...out.failures, ...deliveryFailures]);
   await noteSyncAttempt(tenantId, orgId, platform, attempt);
+  await noteDeliveryAttempt(tenantId, orgId, platform, delivery);
   if (attempt.outcome === 'failed') {
     log.warn('campaign_sync_failed', { tenantId, orgId, platform, failures: out.failures.length, reason: attempt.reason });
     return { outcome: 'sync_failed', platform, reason: attempt.reason ?? 'no_account_answered', failures: out.failures };
   }
-  log.info('campaign_sync_completed', { tenantId, orgId, platform, scope: out.scope, since: out.since, until: out.until, campaigns: out.campaigns, imported: out.imported, deduped: out.deduped, failures: out.failures.length, truncated: out.truncated });
-  return out;
+  log.info('campaign_sync_completed', { tenantId, orgId, platform, scope: out.scope, since: out.since, until: out.until, campaigns: out.campaigns, imported: out.imported, deduped: out.deduped, failures: out.failures.length, truncated: out.truncated, delivery: delivery.outcome });
+  return { ...out, delivery };
 }
 
 // ── ADR 0907 D3 — bounded, resumable backfill ────────────────────────────────

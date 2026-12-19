@@ -33,7 +33,7 @@
  * screen. Branch order, not the clearing mechanism, is what protects it.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, cleanup, screen, waitFor, act, fireEvent } from '@testing-library/react';
+import { render, renderHook, cleanup, screen, waitFor, act, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 
 type Kb = typeof import('../kbClient.js');
@@ -50,6 +50,7 @@ const api = vi.hoisted(() => ({
   drainReindex: vi.fn<Kb['drainReindex']>(),
   getReindexJob: vi.fn<Kb['getReindexJob']>(),
   cancelReindex: vi.fn<Kb['cancelReindex']>(),
+  getDocument: vi.fn<Kb['getDocument']>(),
 }));
 vi.mock('../kbClient.js', async (importOriginal) => {
   const orig = await importOriginal<typeof import('../kbClient.js')>();
@@ -85,7 +86,13 @@ vi.mock('../../../client/accessClient.js', async (importOriginal) => {
   const orig = await importOriginal<Record<string, unknown>>();
   return { ...orig, ...accessApi };
 });
+// KNO-12 — the page asks which campaign briefs cite each document.
+type Briefs = typeof import('../../campaign-brief/campaignBriefClient.js');
+const briefApi = vi.hoisted(() => ({ listBriefs: vi.fn<Briefs['listBriefs']>() }));
+vi.mock('../../campaign-brief/campaignBriefClient.js', async (importOriginal) => ({ ...(await importOriginal<Briefs>()), ...briefApi }));
 import { KnowledgeBasePage } from '../KnowledgeBasePage.js';
+import { FeatureDisabledError, type CampaignBrief } from '../../campaign-brief/campaignBriefClient.js';
+import { briefsCiting, citingCount, useBriefUse } from '../DocumentUsedIn.js';
 import type { KbCollection, Org, ReindexJob } from '../kbClient.js';
 import type { EffectiveAccess } from '../../../client/accessClient.js';
 
@@ -108,6 +115,7 @@ beforeEach(() => {
   api.listDocuments.mockResolvedValue([]);
   api.getReindexJob.mockResolvedValue(null);
   confirmMock.mockResolvedValue(true);
+  briefApi.listBriefs.mockResolvedValue([]);
 });
 afterEach(cleanup);
 
@@ -321,3 +329,113 @@ describe('KB-UX-2 — a reindex that did not complete does not report completion
     await act(async () => { pending.resolve(job({ status: 'cancelled' })); await pending.promise; });
   });
 });
+
+/* ─── Campaign Studio KNO-05: a passage opens its document ─────── */
+// Sabotages (each run, each red): the button opening nothing (no `?doc=`); the
+// button offered for a document that is not in the list.
+describe('KNO-05 — a search passage opens its document', () => {
+  it('the hit names its section and page, and Open document selects that document', async () => {
+    const doc = { documentId: 'd1', title: 'PTO Policy', source: { kind: 'text' as const }, chunkCount: 3, createdAt: '2026-08-18T00:00:00.000Z' };
+    api.listDocuments.mockResolvedValue([doc]);
+    api.getDocument.mockResolvedValue({ ...doc, text: 'Everyone gets 15 days of PTO.' });
+    api.search.mockResolvedValueOnce([
+      { chunkId: 'k1', documentId: 'd1', title: 'PTO Policy', chunkIndex: 0, text: '15 days of PTO', score: 0.9, headingPath: ['Leave', 'Paid time off'], pageNumber: 2 },
+      { chunkId: 'k2', documentId: 'gone', title: 'Old handbook', chunkIndex: 0, text: 'superseded', score: 0.4 },
+    ]);
+    view();
+    fireEvent.change(await screen.findByLabelText('Ask a question…'), { target: { value: 'pto' } });
+    fireEvent.click(screen.getByRole('button', { name: /Search/ }));
+    expect(await screen.findByText('In: Leave › Paid time off')).toBeTruthy();
+    expect(screen.getByText('Page 2')).toBeTruthy();
+    // A passage whose document is not in the list offers no button.
+    expect(screen.queryByRole('button', { name: 'Open document: Old handbook' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open document: PTO Policy' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /back to documents/i })).toBeTruthy());
+    expect(api.getDocument).toHaveBeenCalledWith('o1', 'c1', 'd1');
+  });
+});
+
+/* ─── Campaign Studio KNO-12 (part): where a document is used ───── */
+// Red when: a brief that does not cite the document is listed, or one that does is
+// not; another org's briefs are read; a failed read says "not used" or adds a chip;
+// a workspace without Campaign Brief is told anything; a zero count adds a chip; the
+// stale mark is dropped; the link does not open that brief; an old org's answer is
+// shown under a new org.
+describe('KNO-12 — a document shows the campaign briefs that used it', () => {
+  const brief = (id: string, name: string, docs: string[] | null, stale = false): CampaignBrief => ({
+    id, orgId: 'o1', name, kernelStale: stale,
+    ...(docs ? { kernel: { headline: '', supportingStatement: '', proofPoints: [], primaryCta: '', secondaryCta: '', tone: '', channelTones: {}, sourceDocIds: docs, generatedAt: '' } } : {}),
+  } as Partial<CampaignBrief> as CampaignBrief);
+  const BRIEFS = [brief('b2', 'Spring launch', ['d1', 'd9']), brief('b1', 'Autumn sale', ['d1'], true), brief('b3', 'No kernel yet', null), brief('b4', 'Other source', ['d2'])];
+  const D1 = { documentId: 'd1', title: 'PTO Policy', source: { kind: 'text' as const }, chunkCount: 3, createdAt: '2026-08-18T00:00:00.000Z' };
+  const D3 = { ...D1, documentId: 'd3', title: 'Unused note' };
+  const open = async (id: string): Promise<void> => {
+    api.listDocuments.mockResolvedValue([D1, D3]);
+    api.getDocument.mockImplementation(async (_o, _c, docId) => ({ ...(docId === 'd1' ? D1 : D3), text: 'text' }));
+    view(`/kb?org=o1&collection=c1&doc=${id}`);
+    await screen.findByRole('button', { name: /back to documents/i });
+  };
+
+  it('lists exactly the briefs whose kernel cites the document, by name', () => {
+    expect(briefsCiting(BRIEFS, 'd1')).toEqual([{ id: 'b1', name: 'Autumn sale', stale: true }, { id: 'b2', name: 'Spring launch', stale: false }]);
+    expect(briefsCiting(BRIEFS, 'd2')).toEqual([{ id: 'b4', name: 'Other source', stale: false }]);
+    expect(briefsCiting(BRIEFS, 'd')).toEqual([]);
+    expect([citingCount(BRIEFS, 'd1'), citingCount(BRIEFS, 'd3'), citingCount('error', 'd1'), citingCount('off', 'd1'), citingCount(null, 'd1')]).toEqual([2, 0, null, null, null]);
+  });
+
+  it('the open document names its briefs with links and the out-of-date mark; the list rows carry the count', async () => {
+    briefApi.listBriefs.mockResolvedValue(BRIEFS);
+    await open('d1');
+    const box = await screen.findByTestId('doc-used-in');
+    expect(briefApi.listBriefs.mock.calls).toEqual([['o1']]);
+    const items = within(box).getAllByRole('listitem');
+    expect(items.map((li) => li.textContent)).toEqual(['Autumn sale Messaging out of date', 'Spring launch']);
+    expect(within(box).getAllByRole('link').map((a) => a.getAttribute('href'))).toEqual(['/campaign-brief?brief=b1', '/campaign-brief?brief=b2']);
+    expect(within(box).getByText(/Pages, ads and emails are not tracked yet/)).toBeTruthy();
+    // Back in the list: the cited document has a count chip, the uncited one has none.
+    fireEvent.click(screen.getByRole('button', { name: /back to documents/i }));
+    await waitFor(() => expect(screen.getAllByTestId('doc-used-in-chip').map((c) => c.textContent)).toEqual(['Used in 2 briefs']));
+    // The list layout carries the same count as the card layout.
+    fireEvent.click(within(screen.getByRole('group', { name: /view/i })).getByRole('button', { name: 'List' }));
+    await waitFor(() => expect(document.querySelector('.list-view')).toBeTruthy());
+    expect(screen.getAllByTestId('doc-used-in-chip').map((c) => c.textContent)).toEqual(['Used in 2 briefs']);
+    fireEvent.click(within(screen.getByRole('group', { name: /view/i })).getByRole('button', { name: 'Grid' }));
+  });
+
+  it('a document no brief cites says so; a failed read says it could not be read, never "not used"', async () => {
+    briefApi.listBriefs.mockResolvedValue(BRIEFS);
+    await open('d3');
+    expect(within(await screen.findByTestId('doc-used-in')).getByText('No campaign brief’s messaging was grounded in this document.')).toBeTruthy();
+    cleanup();
+    briefApi.listBriefs.mockRejectedValue(new Error('500'));
+    await open('d1');
+    expect((await screen.findByTestId('doc-used-in-unread')).textContent).toBe('Which campaign briefs use this document could not be read.');
+    expect(screen.queryByTestId('doc-used-in')).toBeNull();
+    expect(screen.queryByText('No campaign brief’s messaging was grounded in this document.')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /back to documents/i }));
+    await screen.findByText('Unused note');
+    expect(screen.queryByTestId('doc-used-in-chip')).toBeNull();
+  });
+
+  it('one org\'s briefs are never shown under another org', async () => {
+    const later = deferred<CampaignBrief[]>();
+    briefApi.listBriefs.mockImplementation((orgId) => (orgId === 'o1' ? Promise.resolve(BRIEFS) : later.promise));
+    const hook = renderHook(({ orgId }: { orgId: string }) => useBriefUse(orgId), { initialProps: { orgId: 'o1' } });
+    await waitFor(() => expect(hook.result.current).toEqual(BRIEFS));
+    hook.rerender({ orgId: 'o2' });
+    // The second org's read has not answered: nothing is known, and the first org's answer is gone.
+    expect(hook.result.current).toBeNull();
+    await act(async () => { later.resolve([]); await later.promise; });
+    expect(hook.result.current).toEqual([]);
+  });
+
+  it('a workspace without Campaign Brief is told nothing at all', async () => {
+    briefApi.listBriefs.mockRejectedValue(new FeatureDisabledError('Campaign Brief is not enabled'));
+    await open('d1');
+    await waitFor(() => expect(briefApi.listBriefs).toHaveBeenCalled());
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByTestId('doc-used-in')).toBeNull();
+    expect(screen.queryByTestId('doc-used-in-unread')).toBeNull();
+  });
+});
+

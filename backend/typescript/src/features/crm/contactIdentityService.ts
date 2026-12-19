@@ -134,6 +134,35 @@ export async function reindexContact(prev: IndexableContact | null, next: Indexa
   }
 }
 
+/**
+ * Write the entries `contact` should have and does not, for a contact whose writer died
+ * between the row and its index. Insert-only: an entry another live contact holds is
+ * left alone. Returns whether anything was written; the caller then re-reads the
+ * contact and calls `dropOutdatedIndexEntries`.
+ */
+export async function fillMissingIndexEntries(contact: IndexableContact, isLive: (contactId: string) => Promise<boolean>): Promise<boolean> {
+  let wrote = false;
+  for (const e of computeIndexEntries(contact)) {
+    const key = indexKey(contact.tenantId, e.type, e.norm);
+    const held = await identIndex.get(key);
+    if (held && (held.contactId === contact.contactId || await isLive(held.contactId))) continue;
+    if (await identIndex.compareAndSwap(held, { key, tenantId: contact.tenantId, type: e.type, value: e.norm, contactId: contact.contactId })) wrote = true;
+  }
+  return wrote;
+}
+
+/** Remove the entries that still name `contact` for identifiers it no longer has in
+ *  `now` (`null`: it has none). An entry that names another contact is not touched. */
+export async function dropOutdatedIndexEntries(contact: IndexableContact, now: IndexableContact | null): Promise<void> {
+  const current = new Set((now ? computeIndexEntries(now) : []).map((e) => indexKey(contact.tenantId, e.type, e.norm)));
+  for (const e of computeIndexEntries(contact)) {
+    const key = indexKey(contact.tenantId, e.type, e.norm);
+    if (current.has(key)) continue;
+    const held = await identIndex.get(key);
+    if (held?.contactId === contact.contactId) await identIndex.compareAndDelete(held);
+  }
+}
+
 /** Drop every index entry a contact owns (hard delete of the contact). */
 export async function unindexContact(contact: IndexableContact): Promise<void> {
   await reindexContact(contact, null);

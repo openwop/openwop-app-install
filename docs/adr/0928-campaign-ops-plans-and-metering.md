@@ -1,6 +1,18 @@
 # ADR 0928 — Campaign ops: plans, metering and delivery cost
 
-Status: Proposed
+Status: Accepted with changes (decided 2026-12-19) per the 2026-12-18 /architect pass
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** accept with the architect pass's changes, and build P0a–P1. The five blockers are folded in as decisions; where the text below disagrees, this note wins.
+>
+> 1. **Limits:** a generic `OPENWOP_BILLING_BUNDLE_LIMITS` setting, merged per active bundle grant. Not per-plan keys.
+> 2. **Bundle contents:** all four campaign-ops toggle ids plus `campaign-playbooks` go in the `agency-ops` bundle.
+> 3. **Cost sources:** model cost is Σ `run.metadata.costUsd` (never `costInheritedUsd`), with a new `Job.executionRunId`. Managed and BYOK are split, and every figure is labelled "estimated".
+> 4. **Counting:** CAS slot rows for the counts.
+> 5. **Limit keys:** declared through `hostContributions` and `ratchetDeclarations`, not `ENFORCED_PLAN_LIMIT_KEYS`.
+>
+> Q2: preview clients count. Q3: the house client counts. The user chose the `OPENWOP_BILLING_UNLISTED_BUNDLES` setting, so the price is not listed. Before the deploy, list the tenants that have `campaign-ops` on. Env values are set only by the user, never by an agent.
+>
+> Prior Status line, kept for the record: Proposed
 
 Program: agency campaign operations (ADRs 0921–0928). PRD feature **F16**.
 Depends on ADR 0921 (client accounts) and ADR 0925 (jobs).

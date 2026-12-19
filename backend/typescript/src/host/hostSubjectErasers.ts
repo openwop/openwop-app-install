@@ -57,6 +57,11 @@ import { registerSubjectLinkErasure } from './auth/subjectLinkService.js';
 import { registerAutonomyPolicyErasure } from './autonomyPolicy/erasure.js';
 import { registerSiteBrandErasure } from './siteBrand.js';
 import { registerOperatorAttributionErasure } from './operatorAttributionErasure.js';
+import { registerConversationToolApprovalsErasure } from './conversationTools/approvalLedger.js';
+import { registerEntitiesErasure } from './contentKernel/erasure.js';
+import { registerPackEnablementErasure } from './packEnablementStore.js';
+import { registerActionQueueErasure } from './actionQueue/erasure.js';
+import { registerIntentLedgerErasure } from './intentLedger/store.js';
 
 /** Register every host-owned store's DSAR subject-eraser (idempotent). */
 export function registerHostSubjectErasers(): void {
@@ -110,4 +115,30 @@ export function registerHostSubjectErasers(): void {
   registerRelayOutboundRetention(); // ADR 1043 CHAN-F12 — undelivered relay egress ages out at the device token's lifetime
   registerFeatureToggleErasure(); // ADR 0464 §9 CHAN-F19 #12 — the subject leaves every beta cohort (host-global); `updatedBy` redacted
   registerOperatorAttributionErasure(); // ADR 1169/1170 CAT-10 — ten host config stores' actor fields re-attributed; the active-workspace pref deleted
+  // Core-shrink S10 (ADR 1241) — the tool-approval ledger moved from
+  // features/conversation-tools to host/conversationTools, so it is a host store and
+  // its eraser + ADR 1170 exporter belong in this list. They were registered only from
+  // the conversation-tools feature's boot, so a build that does not compose that
+  // feature (while the host tool loop still writes the ledger) left `resolvedBy`
+  // unerased and the HOST-classified manifest entry missing.
+  registerConversationToolApprovalsErasure(); // ADR 0834 D6 — `resolvedBy` redacted, sealed input dropped; exporter mirrors it
+  // Core-shrink W2c (ADR 1241) — the content kernel's attribution eraser (ENT2-M1):
+  // createdBy/updatedBy on every entity type and row, cms pages and crm rows included.
+  // It moved here from the entities feature, which a build may now leave out.
+  registerEntitiesErasure();
+  // Core-shrink S10 (ADR 1241 P5 Wave 2) — the per-workspace pack deny store moved
+  // from features/marketplace to host/packEnablementStore.ts (the marketplace left
+  // core), so its `disabledBy` eraser and exporter register here, not from the
+  // marketplace feature's boot.
+  registerPackEnablementErasure(); // MPL-7 — `disabledBy` anonymized, the deny row kept; exporter mirrors it
+  // Core-shrink S10 (ADR 1241 P5 Wave 2) — the pending-action queue moved from
+  // features/assistant to host/actionQueue/, and its half of the assistant eraser
+  // with it, so a build without the assistant still erases (and cancels) drafted
+  // actions, the service desk's replies included.
+  registerActionQueueErasure(); // COS-1 — redact + cancel pending; exporter mirrors it (`assistantActions`)
+  // Core-shrink Wave 4 (ADR 1241 U13) — the intent-ledger store moved from
+  // features/intent-ledger to host/intentLedger/ (the tool gate reads it every turn,
+  // so it exists in every build), and its eraser and ADR 1170 exporter with it. They
+  // were registered only from the feature's boot, which a build may now leave out.
+  registerIntentLedgerErasure(); // CONS-16 — approver/revoker redacted, a goal naming the subject blanked; exporter mirrors it
 }

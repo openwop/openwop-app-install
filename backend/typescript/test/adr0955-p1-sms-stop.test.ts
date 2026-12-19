@@ -50,6 +50,7 @@ let twilio: http.Server;
 let server: http.Server;
 let twilioReply: { status: number; json: unknown } = { status: 201, json: { sid: 'SM-out-1', status: 'queued' } };
 let posts = 0;
+let lastPost = '';
 let TENANT = '';
 let orgA = '';
 let orgB = '';
@@ -70,8 +71,9 @@ beforeAll(async () => {
   await new Promise<void>((r) => server.once('listening', () => r()));
   BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   twilio = http.createServer((req, res) => {
-    req.resume();
-    req.on('end', () => { posts += 1; res.writeHead(twilioReply.status, { 'content-type': 'application/json' }); res.end(JSON.stringify(twilioReply.json)); });
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => { posts += 1; lastPost = raw; res.writeHead(twilioReply.status, { 'content-type': 'application/json' }); res.end(JSON.stringify(twilioReply.json)); });
   });
   await new Promise<void>((r) => twilio.listen(0, '127.0.0.1', r));
   process.env.OPENWOP_TWILIO_API_BASE = `http://127.0.0.1:${(twilio.address() as AddressInfo).port}`;
@@ -129,6 +131,13 @@ describe('ADR 0955 D3 — the shared keyword ladder', () => {
     expect(classifyKeyword('whatsapp', 'baja')).toBe('opt-out');
     expect(classifyKeyword('whatsapp', 'stopall')).toBe('opt-out'); // WhatsApp has no workspace-wide variant
     expect(classifyKeyword('whatsapp', 'help')).toBeNull();
+  });
+});
+
+describe('ADR 0355 (2026-12-15) — source markers', () => {
+  it('a text goes out without the [src_N] markers the reviewer saw; other brackets stay', async () => {
+    expect(await sms().sendSms({ to: fresh(), from: NUM_A, text: 'Twice as fast [src_1]. Reply [1] to book.' })).toMatchObject({ sent: true });
+    expect(new URLSearchParams(lastPost).get('Body')).toBe('Twice as fast. Reply [1] to book.');
   });
 });
 

@@ -205,6 +205,7 @@ const NEVER_LAPSED = [
   'features/consent/consentService.ts',
   'features/crm/formsSubmissionSink.ts',   // a form submission (it carries consent)
   'features/forms/routes.ts',              // the public form-submission door
+  'features/forms/publicSubmit.ts',        // the one submission path both form doors call
 ];
 
 describe('ADR 0820 §7 — source pins', () => {

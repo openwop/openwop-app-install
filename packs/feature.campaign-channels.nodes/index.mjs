@@ -33,10 +33,13 @@ function ensureBrief(ctx) {
 function str(v) { return typeof v === 'string' ? v : ''; }
 
 import {
-  PLATFORM_LIMITS, PLATFORM_RECOMMENDED, AD_FIELD_SCHEMA_MAX, validateAdVariants, validateSocialPosts, truncateAt,
+  PLATFORM_LIMITS, PLATFORM_RECOMMENDED, SOCIAL_LIMITS, SOCIAL_RECOMMENDED, AD_FIELD_SCHEMA_MAX, validateAdVariants, validateSocialPosts, truncateCited,
+  adPlatformOf, limitsNotChecked, strictClaimFailures, hashtagLine, fitPost,
   adVariantRecommendations, socialPostRecommendations,
   findNearDuplicates, readabilityBand, findUnsupportedClaims, verifyClaims, ITERATION_OPS,
 } from './platformLimits.mjs';
+import { fenceBlock } from './untrustedFence.mjs';
+import { canonicalizeSourceMarkers, mapStringsDeep, sourceMarkersIn, stripSourceMarkers, stripSourceMarkersDeep, findGenericPhrases, distinctTextCount } from './contentRules.generated.mjs';
 
 const CHANNELS = ['landing_page', 'ad_variants', 'email_sequence', 'creative_briefs', 'social_posts'];
 
@@ -48,7 +51,8 @@ const STRICT_MIN_SCORE = 0.25;
 // ── per-channel system prompt + responseSchema (the five MyndHyve shapes) ──
 // Exported for the table↔schema parity test (QA-CODE-5): the ad_variants schema
 // maxLengths are BUILT from AD_FIELD_SCHEMA_MAX, never hand-copied numbers.
-const CITATION = 'Cite every factual claim with a [src_N] marker drawn ONLY from the grounded knowledge — never invent proof points.';
+const CITATION = 'Cite every factual claim with a [src_N] marker inside the same sentence, where N is the number of the source in the grounded knowledge (source [2] is cited as [src_2]). Use ONLY those sources — never invent proof points.';
+const caps = (table) => Object.entries(table).map(([p, n]) => `${p} ${n}`).join(', ');
 export const CHANNEL_SPEC = {
   landing_page: {
     system: `You write a conversion landing page from the messaging kernel. Sections: hero, features, how_it_works, social_proof, faq, cta. ${CITATION} Reply with strict JSON only.`,
@@ -92,7 +96,7 @@ export const CHANNEL_SPEC = {
     itemsKey: 'briefs',
   },
   social_posts: {
-    system: `You write platform-adapted social posts from the kernel (LinkedIn, Twitter/X, Facebook, Instagram). HARD length caps (chars): linkedin 3000, twitter/x 280, facebook 5000, instagram 2200. ${CITATION} Reply with strict JSON only.`,
+    system: `You write platform-adapted social posts from the kernel (LinkedIn, Twitter/X, Facebook, Instagram). HARD length caps (chars): ${caps(SOCIAL_LIMITS)}. A cap counts the post's text AND its hashtags (published on one line under the text). RECOMMENDED lengths, which are not limits: ${caps(SOCIAL_RECOMMENDED)}. ${CITATION} Reply with strict JSON only.`,
     schema: { type: 'object', additionalProperties: false, required: ['posts'], properties: {
       posts: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['platform', 'content'], properties: { platform: { type: 'string' }, content: { type: 'string', maxLength: 5000 }, hashtags: { type: 'array', items: { type: 'string' } } } } },
       citations: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { docId: { type: 'string' }, marker: { type: 'string' } } } },
@@ -233,9 +237,20 @@ export async function generate(ctx) {
   // Brand voice (channel-scoped) + KB grounding legs.
   let voiceBlock = '';
   const brand = ctx.features && ctx.features.brand;
+  // BRD-04 — a brief that names a brand and drafts WITHOUT its voice says so (on the
+  // draft and in the quality report), instead of producing off-brand copy silently.
+  // `brand_feature_off`: the Brand feature is not available to this run.
+  // `brand_not_found`: the brand is gone, or belongs to another org (ADR 0891 D7).
+  // `brand_load_failed`: reading it threw.
+  let brandVoiceMissing = null;
+  if (brief.brandId && !(brand && typeof brand.resolveVoice === 'function')) brandVoiceMissing = 'brand_feature_off';
   if (brief.brandId && brand && typeof brand.resolveVoice === 'function') {
     // ADR 0891 D7 — name the brief's org: a brand bound from another org gives no voice.
-    try { const v = await brand.resolveVoice({ brandId: str(brief.brandId), orgId: str(brief.orgId), channel, ...(Array.isArray(brief.personaIds) && brief.personaIds[0] ? { personaId: str(brief.personaIds[0]) } : {}) }); if (v && typeof v.voice === 'string') voiceBlock = v.voice; } catch { /* optional */ }
+    try {
+      const v = await brand.resolveVoice({ brandId: str(brief.brandId), orgId: str(brief.orgId), channel, ...(Array.isArray(brief.personaIds) && brief.personaIds[0] ? { personaId: str(brief.personaIds[0]) } : {}) });
+      // A brand that exists answers with a string (possibly empty: nothing to add, and no gap).
+      if (v && typeof v.voice === 'string') voiceBlock = v.voice; else brandVoiceMissing = 'brand_not_found';
+    } catch { brandVoiceMissing = 'brand_load_failed'; }
   }
   // ADR 0351 P2 — policy-aware grounding (mirrors the kernel node; the brief's
   // groundingPolicy is the single knob for BOTH stages).
@@ -291,12 +306,28 @@ export async function generate(ctx) {
   // ADR 0355 P4 — persona lens: focus THIS generation on one persona (a
   // data-parallel dispatch can fan one child per persona, each passing its id).
   const personaId = str(i.personaId);
+  // AGT-14 — the id is written into an instruction line, so it must look like an id.
+  if (personaId && !/^[A-Za-z0-9_.:-]{1,120}$/.test(personaId)) {
+    return { status: 'failed', error: { code: 'invalid_input', message: 'personaId is not a persona id.' } };
+  }
   if (personaId) {
-    userParts.push(`FOCUS PERSONA: generate specifically for persona ${personaId} from the campaign context — their pain points, objections, and buying stage. Other personas are OUT of scope for this draft.`);
+    // GEN-04 — the context lists personas by NAME, never by id, so naming the id in
+    // the instruction pointed at nothing. The host says which entry of the Audience
+    // section each id is; the instruction points at that entry by its position. A
+    // persona that is not one of the brief's is a typed failure, never a draft that
+    // silently ignored the lens. No person-typed text enters the instruction line.
+    const order = Array.isArray(asm.personaOrder) ? asm.personaOrder.map((p) => str(p)) : [];
+    const at = order.indexOf(personaId);
+    if (at < 0) {
+      return { status: 'failed', error: { code: 'persona_not_in_brief', message: 'personaId is not one of this brief\'s personas.' } };
+    }
+    userParts.push(`FOCUS PERSONA: write this draft for ONE audience entry only: entry ${at + 1} of ${order.length} in the Audience section of the campaign context, counting from the top. Use that entry's pain points, objections, goals and buying stage. The other audience entries are OUT of scope for this draft.`);
   }
   // ADR 0355 P5 — competitor differentiation (brief.competitors, optional).
   if (Array.isArray(brief.competitors) && brief.competitors.length > 0) {
-    userParts.push(`COMPETITORS: differentiate against ${brief.competitors.map(String).join(', ')} — position on OUR strengths; never repeat or imply their claims.`);
+    // AGT-14 — the names are brief text a person typed: fenced, never part of the instruction.
+    const names = brief.competitors.slice(0, 20).map((c) => String(c).replace(/\s+/g, ' ').trim().slice(0, 120)).filter(Boolean);
+    if (names.length > 0) userParts.push(`COMPETITORS: differentiate against the competitors named below — position on OUR strengths; never repeat or imply their claims.\n${fenceBlock(names.join(', '), "the brief's competitor list")}`);
   }
   if (voiceBlock) userParts.push(`BRAND VOICE:\n${voiceBlock}`);
   if (grounding) userParts.push(`GROUNDED KNOWLEDGE:\n${grounding}`);
@@ -306,20 +337,27 @@ export async function generate(ctx) {
     const lines = asm.hooks
       .filter((h) => h && typeof h.text === 'string' && h.text)
       .map((h) => `- (${typeof h.format === 'string' && h.format ? h.format : 'unspecified'}) ${h.text}`);
-    if (lines.length > 0) userParts.push(`TESTED HOOKS (proven openers — reuse or adapt where the channel fits):\n${lines.join('\n')}`);
+    // AGT-14 — a hook is stored text (a person promoted it, but nobody vetted it as an
+    // instruction): fenced, so its wording is reusable and its commands are not followed.
+    if (lines.length > 0) userParts.push(`TESTED HOOKS (proven openers — reuse or adapt where the channel fits):\n${fenceBlock(lines.join('\n'), 'the stored tested hooks')}`);
   }
 
+  // One marker form from here on: the KB block numbers its sources [1], [2]…, so a
+  // model may cite that way; with N sources retrieved, [1]…[N] mean [src_1]…[src_N].
+  const sourceCount = Array.isArray(contexts) ? contexts.length : 0;
+  const readDraft = (ai) => mapStringsDeep(cleanDraft(ai && typeof ai === 'object' ? ai.data : undefined), (s) => canonicalizeSourceMarkers(s, sourceCount));
+
+  const request = {
+    provider: str(i.provider) || undefined,
+    model: str(i.model) || undefined,
+    systemPrompt: spec.system,
+    messages: [{ role: 'user', content: userParts.join('\n\n') }],
+    responseSchema: spec.schema,
+  };
   let data;
   try {
-    const request = {
-      provider: str(i.provider) || undefined,
-      model: str(i.model) || undefined,
-      systemPrompt: spec.system,
-      messages: [{ role: 'user', content: userParts.join('\n\n') }],
-      responseSchema: spec.schema,
-    };
     const ai = await ctx.callAI(request);
-    data = cleanDraft(ai && typeof ai === 'object' ? ai.data : undefined);
+    data = readDraft(ai);
     // ADR 1020 D13 (CS70WF-23) — the draft is checked CLOSED-WORLD against its
     // channel spec (the host only checks top-level required keys, so `{emails: []}`
     // or `{posts: "x"}` used to succeed and be sent for approval), with ONE
@@ -335,7 +373,7 @@ export async function generate(ctx) {
         ],
         temperature: 0,
       });
-      data = cleanDraft(retry && typeof retry === 'object' ? retry.data : undefined);
+      data = readDraft(retry);
     }
   } catch (e) {
     return { status: 'failed', error: { code: 'generation_failed', message: e instanceof Error ? e.message : 'channel generation failed' } };
@@ -351,6 +389,30 @@ export async function generate(ctx) {
   // The draft's identity is set LAST, so model fields can never overwrite which
   // channel and brief it belongs to.
   let draft = { ...data, channel, briefId, generatedAt: new Date().toISOString() };
+
+  // Strict grounding: a draft with an unsupported or an unsourced claim gets ONE
+  // error-fed repair naming each claim. The check that fails the node runs below,
+  // on the final draft.
+  const strict = groundingPolicy === 'strict';
+  const strictFailures = (d) => strictClaimFailures(claimTextsOf(d, channel, true), contexts);
+  if (strict) {
+    const bad = strictFailures(draft);
+    if (bad.count > 0) {
+      try {
+        const retry = await ctx.callAI({
+          ...request,
+          messages: [
+            ...request.messages,
+            { role: 'assistant', content: JSON.stringify(data) },
+            { role: 'user', content: `This draft may only state facts the grounded knowledge supports, and these claims fail: ${strictClaimMessage(bad)} Cite each one with the [src_N] of a source that states it, or rewrite the sentence without the claim. Return the corrected FULL JSON object only.` },
+          ],
+          temperature: 0,
+        });
+        const fixed = readDraft(retry);
+        if (fixed && typeof fixed === 'object' && draftFindings(spec, fixed).length === 0) draft = { ...fixed, channel, briefId, generatedAt: draft.generatedAt };
+      } catch { /* the repair is best-effort — the check below fails the draft */ }
+    }
+  }
 
   // ADR 0355 P1 — enforced platform limits: deterministic post-validate, ONE
   // field-scoped regeneration, then word-boundary truncation WITH a flag.
@@ -368,7 +430,7 @@ export async function generate(ctx) {
           messages: [{ role: 'user', content: `${userParts.join('\n\n')}\n\nYOUR PREVIOUS DRAFT EXCEEDED HARD LIMITS: ${JSON.stringify(findings)}. Regenerate the SAME JSON with every field within its limit. Reply with strict JSON only.` }],
           responseSchema: spec.schema,
         });
-        const fixed = cleanDraft(fixAi && typeof fixAi === 'object' ? fixAi.data : undefined);
+        const fixed = readDraft(fixAi);
         // ADR 1020 (grade-code H1) — the regenerated draft must pass the SAME
         // closed-world check; otherwise keep the validated draft and truncate it.
         if (fixed && typeof fixed === 'object' && draftFindings(spec, fixed).length === 0) {
@@ -384,8 +446,11 @@ export async function generate(ctx) {
         for (const f of findings) {
           const set = channel === 'ad_variants' ? (draft.platformSets ?? [])[f.set] : null;
           const target = channel === 'ad_variants' ? set?.variants?.[f.index] : (draft.posts ?? [])[f.index];
-          if (target && typeof target[f.field] === 'string') {
-            const cut = truncateAt(target[f.field], f.limit);
+          if (channel === 'social_posts') {
+            // GEN-03 — the count includes the hashtag line, so the tags go before the text is cut.
+            for (const field of fitPost(target, f.limit, f.platform)) truncations.push({ platform: f.platform, index: f.index, field });
+          } else if (target && typeof target[f.field] === 'string') {
+            const cut = truncateCited(target[f.field], f.limit);
             target[f.field] = cut.text;
             if (cut.truncated) truncations.push({ platform: f.platform, index: f.index, field: f.field });
           }
@@ -394,20 +459,26 @@ export async function generate(ctx) {
     }
   }
   if (truncations.length > 0) draft.truncated = truncations;
+  // GEN-04 — a draft written for one persona says so, so versions can be told apart.
+  if (personaId) draft.personaId = personaId;
+  // A platform with no length check says so on the draft the reviewer approves, as
+  // well as in the quality report.
+  const unchecked = limitsNotChecked(draft, channel);
+  if (unchecked.length > 0) draft.limitsNotChecked = unchecked;
 
   // Bundle the two non-blocking checks so the channel workflow stays a clean
   // generate → approve pipeline (the executor's input-ref vocabulary doesn't
   // carry MyndHyve's cross-node {connection} wiring — the honest realization
   // composes the checks here, where the brand surface already is).
   const qualityReport = scoreQuality(draft, channel, 0, contexts);
-  // ADR 0355 decision 2 (Option A) — strict grounding fails CLOSED on a claim the
-  // knowledge base doesn't support. Best-effort/off keep `unsupported` as a WARNING
-  // in the report (never fail here). Coverage:none already failed above, so this
-  // leg only bites when there IS coverage but a specific claim doesn't match.
-  if (groundingPolicy === 'strict' && Array.isArray(qualityReport.claimVerdicts)) {
-    const unsupported = qualityReport.claimVerdicts.filter((v) => v.verdict === 'unsupported').length;
-    if (unsupported > 0) {
-      return { status: 'failed', error: { code: 'grounding_insufficient', message: `${unsupported} claim(s) unsupported by the knowledge base under strict grounding.` } };
+  // ADR 0355 decision 2 — strict grounding fails CLOSED on a claim the knowledge
+  // base does not support AND on a claim with no source (correction 2026-12-15: the
+  // second used to warn only, so leaving the citation out passed). Best-effort/off
+  // keep both as warnings in the report. Coverage:none already failed above.
+  if (strict) {
+    const bad = strictFailures(draft);
+    if (bad.count > 0) {
+      return { status: 'failed', error: { code: 'grounding_insufficient', message: `${bad.count} claim(s) fail strict grounding. ${strictClaimMessage(bad)}` } };
     }
   }
   let complianceReport = null;
@@ -415,7 +486,14 @@ export async function generate(ctx) {
     try {
       const c = await brand.checkComplianceDeterministic({ brandId: str(brief.brandId), orgId: str(brief.orgId), content: JSON.stringify(draft), channel });
       complianceReport = c && typeof c.report === 'object' ? c.report : null;
-    } catch { /* compliance optional */ }
+    } catch { /* reported below: no report means the draft was not checked */ }
+  }
+  // BRD-04 — what the brand did NOT do for this draft, where the reviewer reads it.
+  const brandGaps = brandNotApplied(brief, brandVoiceMissing, complianceReport);
+  if (brandGaps) {
+    draft.brandNotApplied = brandGaps.flag;
+    for (const issue of brandGaps.issues) { qualityReport.issues.push(issue); qualityReport.overallScore -= 10; }
+    qualityReport.passesThreshold = qualityReport.overallScore >= 70;
   }
 
   // ADR 1020 D14 (CS70WF-24) — managed creative briefs are NOT created here: model
@@ -424,6 +502,32 @@ export async function generate(ctx) {
 
   writeChannelResult(ctx, { channel, draft });
   return { status: 'success', outputs: { draft, qualityReport, complianceReport, grounding: groundingInfo, itemsKey: spec.itemsKey } };
+}
+
+const BRAND_VOICE_WHY = {
+  brand_feature_off: 'the Brand feature is not available to this run',
+  brand_not_found: 'the brand could not be found for this client',
+  brand_load_failed: 'the brand could not be loaded',
+};
+
+/** BRD-04 — a brief names a brand; say what the brand did not do for this draft.
+ *  `voice`: why its voice, approved phrases and bans were not in the prompt.
+ *  `checked: false`: the finished draft was not checked against the brand's rules.
+ *  Null when the brief names no brand, or the brand did both. */
+export function brandNotApplied(brief, voiceMissing, complianceReport) {
+  if (!brief || !brief.brandId) return null;
+  const unchecked = !complianceReport;
+  if (!voiceMissing && !unchecked) return null;
+  const issues = [];
+  if (voiceMissing) {
+    issues.push({ dimension: 'brand', severity: 'warning', code: 'brand_voice_not_applied', reason: voiceMissing,
+      description: `This draft was written without the brand's voice and phrase rules: ${BRAND_VOICE_WHY[voiceMissing] ?? 'the brand could not be loaded'}. Read it against the brand before approving, or fix the brand and generate again.` });
+  }
+  if (unchecked) {
+    issues.push({ dimension: 'brand', severity: 'warning', code: 'brand_not_checked',
+      description: "This draft was not checked against the brand's rules (banned phrases, required phrases, tone). Check it by hand before approving." });
+  }
+  return { flag: { ...(voiceMissing ? { voice: voiceMissing } : {}), checked: !unchecked }, issues };
 }
 
 /** ADR 1020 D2 — the ONE bag variable a channel run reports back through, on both
@@ -486,7 +590,7 @@ export async function createCreativeBriefs(ctx) {
       noteCause(err);
     }
   }
-  for (const vb of draft.briefs.slice(0, 6)) {
+  for (const vb of stripSourceMarkersDeep(draft.briefs).slice(0, 6)) {
     const title = typeof vb.format === 'string' ? `${str(brief.productName) || 'Asset'} — ${vb.format}` : (str(brief.productName) || 'Visual brief');
     const match = existing.find((eb) => eb && eb.campaignBriefId === briefId && eb.title === title);
     if (match) {
@@ -528,6 +632,30 @@ export async function createCreativeBriefs(ctx) {
   return { status: 'success', outputs: { summary, createdBriefIds, ...(briefCreateErrors > 0 ? { briefCreateErrors } : {}) } };
 }
 
+/** The fields of a draft that state things to a reader. Calls to action, hashtags and
+ *  internal notes are left out: they carry no claim. `strict` adds the landing page's
+ *  title and description, which are published like the rest, and drops a creative
+ *  brief's scene, which directs an image ("a 50% tint") and states nothing. */
+function claimTextsOf(draft, channel, strict = false) {
+  const texts = channel === 'ad_variants'
+    ? (draft?.platformSets ?? []).flatMap((sset) => (Array.isArray(sset?.variants) ? sset.variants : []).flatMap((v) => [v?.headline, v?.description]))
+    : channel === 'social_posts' ? (draft?.posts ?? []).map((pp) => pp?.content)
+    : channel === 'email_sequence' ? (draft?.emails ?? []).flatMap((e) => [...(Array.isArray(e?.subjectLines) ? e.subjectLines : []), e?.previewText, e?.body])
+    : channel === 'landing_page' ? [...(strict ? [draft?.title, draft?.metaDescription] : []), ...(draft?.sections ?? []).flatMap((sec) => [sec?.heading, sec?.body])]
+    : channel === 'creative_briefs' ? (draft?.briefs ?? []).flatMap((b) => [...(strict ? [] : [b?.sceneDescription]), b?.messagingContext])
+    : [];
+  return texts.filter((t) => typeof t === 'string' && t.length > 0);
+}
+
+/** Names each failing claim, so the reader knows what to source or reword. */
+function strictClaimMessage({ uncited, unsupported }) {
+  const list = (claims) => `${claims.slice(0, 3).map((c) => `"${c}"`).join('; ')}${claims.length > 3 ? ` and ${claims.length - 3} more` : ''}`;
+  return [
+    uncited.length > 0 ? `No retrieved source cited: ${list(uncited)}.` : '',
+    unsupported.length > 0 ? `Cited but unsupported by the knowledge base: ${list(unsupported)}.` : '',
+  ].filter(Boolean).join(' ');
+}
+
 /** Pure content-quality score (citations, length, completeness). Shared by the
  *  standalone node and the generate bundle. `contexts` (the retained kb.rag
  *  SearchHit[], ADR 0355 decision 2) drives per-claim verdicts; when it is
@@ -537,7 +665,7 @@ function scoreQuality(draft, channel, maxLength, contexts) {
   const text = JSON.stringify(draft ?? {});
   const issues = [];
   let score = 100;
-  const hasCitations = Array.isArray(draft?.citations) ? draft.citations.length > 0 : /\[src_\d+\]/.test(text);
+  const hasCitations = Array.isArray(draft?.citations) ? draft.citations.length > 0 : sourceMarkersIn(text).length > 0;
   if (!hasCitations) { issues.push({ dimension: 'factCheck', severity: 'warning', description: 'No citations — claims may be ungrounded.' }); score -= 20; }
   if (maxLength > 0 && text.length > maxLength) { issues.push({ dimension: 'length', severity: 'warning', description: `Draft is ${text.length} chars; soft cap ${maxLength}.` }); score -= 10; }
   const itemArrays = ['sections', 'platformSets', 'emails', 'briefs', 'posts'];
@@ -548,8 +676,19 @@ function scoreQuality(draft, channel, maxLength, contexts) {
   // Per-field platform limits (post-enforcement: any survivor is an ERROR).
   const limitFindings = channel === 'ad_variants' ? validateAdVariants(draft) : channel === 'social_posts' ? validateSocialPosts(draft) : [];
   for (const f of limitFindings.slice(0, 5)) {
-    issues.push({ dimension: 'charLimit', severity: 'error', description: `${f.platform} ${f.field}[${f.index}] is ${f.length} chars (limit ${f.limit}).` });
+    issues.push({ dimension: 'charLimit', severity: 'error', description: `${f.platform} ${f.field}[${f.index}] is ${f.length} chars (limit ${f.limit})${f.links ? `, counting each of its ${f.links} link(s) as the network does` : ''}.` });
     score -= 15;
+  }
+  // A platform whose name is unknown, or that has no limits on record, was not
+  // length-checked. Say so instead of passing it silently.
+  for (const u of limitsNotChecked(draft, channel).slice(0, 5)) {
+    issues.push({
+      dimension: 'charLimit', severity: 'warning', code: 'limits_not_checked', platform: u.platform, reason: u.reason,
+      description: u.reason === 'unknown_platform'
+        ? `Length limits were not checked for "${u.platform}": the platform name is not recognized. Check the lengths before publishing.`
+        : `Length limits were not checked for "${u.platform}": no copy limits are on record for it here. Check the lengths before publishing.`,
+    });
+    score -= 5;
   }
   // ADR 0946 P1 — over a RECOMMENDED length is a warning only: the copy is
   // legal on the platform and may just be cut off in some placements.
@@ -562,14 +701,7 @@ function scoreQuality(draft, channel, maxLength, contexts) {
   // QA-CODE-2: run PER extracted text field (the variantTexts pattern below) —
   // scanning the whole JSON blob let one [src_N] anywhere suppress every
   // uncited claim in the draft.
-  const claimTexts = channel === 'ad_variants'
-    ? (draft?.platformSets ?? []).flatMap((sset) => (Array.isArray(sset?.variants) ? sset.variants : []).flatMap((v) => [v?.headline, v?.description]))
-    : channel === 'social_posts' ? (draft?.posts ?? []).map((pp) => pp?.content)
-    : channel === 'email_sequence' ? (draft?.emails ?? []).flatMap((e) => [...(Array.isArray(e?.subjectLines) ? e.subjectLines : []), e?.previewText, e?.body])
-    : channel === 'landing_page' ? (draft?.sections ?? []).flatMap((sec) => [sec?.heading, sec?.body])
-    : channel === 'creative_briefs' ? (draft?.briefs ?? []).flatMap((b) => [b?.sceneDescription, b?.messagingContext])
-    : [];
-  const validClaimTexts = claimTexts.filter((t) => typeof t === 'string' && t.length > 0);
+  const validClaimTexts = claimTextsOf(draft, channel);
   // ADR 0355 decision 2 (Option A) — when the grounding retrieval's contexts were
   // retained, verify each claim's VERDICT against them; otherwise (standalone /
   // ungrounded) fall back to `[src_N]`-presence for uncited claims only.
@@ -619,8 +751,21 @@ function scoreQuality(draft, channel, maxLength, contexts) {
     : channel === 'email_sequence' ? (draft?.emails ?? []).flatMap((e) => e.subjectLines ?? []) : [];
   const dups = findNearDuplicates(variantTexts, 0.8);
   if (dups.length > 0) {
-    issues.push({ dimension: 'variety', severity: 'warning', description: `${dups.length} near-duplicate variant pair(s) — regenerate for variety.`, pairs: dups.slice(0, 5) });
+    // GEN-11 — say the shortfall: how many of the variants asked for are really different.
+    const distinct = distinctTextCount(variantTexts.length, dups);
+    issues.push({ dimension: 'variety', severity: 'warning', description: `${dups.length} near-duplicate variant pair(s): only ${distinct} of ${variantTexts.length} variants are distinct — regenerate for variety.`, pairs: dups.slice(0, 5), distinct, total: variantTexts.length });
     score -= 10;
+  }
+  // GEN-11 — stock phrases, from the maintained list (host/contentRules/similarity.ts).
+  // Every copy field is read, source markers removed first so a citation cannot split
+  // a phrase. WARNING only: 2 points a phrase, 10 at most; it never fails the node.
+  const generic = findGenericPhrases([...new Set([...claimTextsOf(draft, channel), ...claimTextsOf(draft, channel, true)])].map((t) => stripSourceMarkers(t)));
+  if (generic.length > 0) {
+    issues.push({
+      dimension: 'genericPhrasing', severity: 'warning', code: 'generic_phrasing', phrases: generic.slice(0, 8),
+      description: `${generic.length} stock phrase(s) that read as generic: ${generic.slice(0, 5).map((g) => `"${g.phrase}"`).join(', ')}${generic.length > 5 ? ', and more' : ''}. Replace each with something specific to this product.`,
+    });
+    score -= Math.min(10, generic.length * 2);
   }
   // Readability banding (informational — persona targeting arrives upstream).
   const bodyText = channel === 'landing_page' ? (draft?.sections ?? []).map((sec) => sec.body ?? '').join(' ') : text;
@@ -726,7 +871,13 @@ export async function publishLandingPage(ctx) {
   // approves again gets its own page instead of silently returning the old one.
   const idemBase = publishIdemBase(ctx, i, draft, 'publish-lp', JSON.stringify({ orgId, title, sections }));
   try {
-    const page = await cms.createDraftPage({ orgId, title, sections, pageId: `page:${idemBase}` });
+    // [src_N] markers are for the review; the page is what gets published. The key
+    // above hashes the approved draft as it was, so an earlier run's page is still found.
+    // GEN-02 — the draft's search description goes with the page (it was dropped).
+    // It is NOT part of the key above: adding it would change every existing key,
+    // and a replay of an earlier run would then make a second page.
+    const metaDescription = stripSourceMarkers(str(draft && draft.metaDescription)).replace(/\s+/g, ' ').trim();
+    const page = await cms.createDraftPage({ orgId, title: stripSourceMarkers(title), sections: stripSourceMarkersDeep(sections), pageId: `page:${idemBase}`, ...(metaDescription ? { metaDescription } : {}) });
     return { status: 'success', outputs: { page } };
   } catch (e) {
     // The existing host replay backstop must retain its typed refusal. Other
@@ -764,7 +915,7 @@ export async function publishEmailSequence(ctx) {
     // ADR 0245 — stamp provenance: the brief this email draft was published from
     // (links to its MarketingCampaign). Best-effort — absent briefId leaves it unset.
     const briefId = str(i.briefId) || str(draft && draft.briefId);
-    const campaign = await email.createDraftCampaign({ orgId, name: str(i.name) || 'Campaign email sequence', emails, ...(str(i.stage) ? { stage: str(i.stage) } : {}), ...(briefId ? { sourceBriefId: briefId } : {}), idemBase });
+    const campaign = await email.createDraftCampaign({ orgId, name: str(i.name) || 'Campaign email sequence', emails: stripSourceMarkersDeep(emails), ...(str(i.stage) ? { stage: str(i.stage) } : {}), ...(briefId ? { sourceBriefId: briefId } : {}), idemBase });
     return { status: 'success', outputs: { campaign } };
   } catch (e) {
     return { status: 'failed', error: { code: 'publish_failed', message: e instanceof Error ? e.message : 'email-sequence publish failed' } };
@@ -823,8 +974,8 @@ function socialPostsToMarkdown(draft) {
     out.push(`## ${platform}`, '');
     for (const p of group) {
       if (str(p && p.content).trim()) out.push(str(p.content).trim());
-      const tags = Array.isArray(p && p.hashtags) ? p.hashtags.map((t) => str(t).trim()).filter(Boolean) : [];
-      if (tags.length) out.push(tags.map((t) => (t.startsWith('#') ? t : `#${t}`)).join(' '));
+      const tags = hashtagLine(p);
+      if (tags) out.push(tags);
       out.push('');
     }
   }
@@ -851,7 +1002,7 @@ async function publishToDocument(ctx, { itemsKey, toMarkdown, kind, title, nodeF
   // fork reused neither before and minted a second document.
   const idemBase = publishIdemBase(ctx, i, draft, nodeFallback, `${orgId}\n${kind}\n${docTitle}\n${content}`);
   try {
-    const res = await docs.createDraftDocument({ orgId, kind, title: docTitle, content, idemBase });
+    const res = await docs.createDraftDocument({ orgId, kind, title: docTitle, content: stripSourceMarkers(content), idemBase });
     if (res && res.error) return { status: 'failed', error: res.error };
     return { status: 'success', outputs: { document: res.document, version: res.version } };
   } catch (e) {
@@ -862,7 +1013,8 @@ async function publishToDocument(ctx, { itemsKey, toMarkdown, kind, title, nodeF
 /** Pull the first usable ad copy variant from an ad_variants draft (any platform set). */
 function firstAdCopy(draft, platform) {
   const sets = Array.isArray(draft && draft.platformSets) ? draft.platformSets : [];
-  const match = sets.find((s) => str(s && s.platform).toLowerCase().includes(platform)) || sets[0];
+  const match = sets.find((s) => adPlatformOf(s && s.platform) === platform)
+    || sets.find((s) => str(s && s.platform).toLowerCase().includes(platform)) || sets[0];
   const v = match && Array.isArray(match.variants) ? match.variants[0] : null;
   if (!v || !str(v.headline).trim()) return null;
   return { headline: str(v.headline).trim(), ...(str(v.description).trim() ? { description: str(v.description).trim() } : {}), ...(str(v.cta).trim() ? { ctaText: str(v.cta).trim() } : {}) };
@@ -1043,7 +1195,7 @@ export async function renderConcepts(ctx) {
     // One prompt per brief direction: scene + composition + messaging context.
     // Bounded to the lineage-prompt cap (2000) — under the seam's 4000 cap too.
     const prompt = [str(b.sceneDescription).trim(), str(b.composition).trim(), str(b.messagingContext).trim()]
-      .filter(Boolean).join('\n').slice(0, 2000);
+      .filter(Boolean).map(stripSourceMarkers).join('\n').slice(0, 2000);
     if (!prompt) continue;
     try {
       const r = await gen.call(ctx, {

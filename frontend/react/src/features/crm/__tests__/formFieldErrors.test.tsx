@@ -124,6 +124,17 @@ describe('DealsTab create form (CRM-UX-15)', () => {
   });
 });
 
+// Campaign Studio CRM-12 — the lists carry an export control, named for what it exports.
+describe('CRM-12 — export controls on the lists', () => {
+  it('Deals and Contacts each offer "Export CSV"', async () => {
+    const deals = render(<MemoryRouter><DealsTab orgId="org:1" /></MemoryRouter>);
+    expect(await screen.findByRole('button', { name: "Export this client's deals as a CSV file" })).toBeTruthy();
+    deals.unmount();
+    render(<MemoryRouter><ContactsTab /></MemoryRouter>);
+    expect(await screen.findByRole('button', { name: 'Export all contacts as a CSV file' })).toBeTruthy();
+  });
+});
+
 describe('DealDetailPage edit form (CRM-UX-15)', () => {
   it('amount "abc" on Save: the field is marked + focused; no updateDeal', async () => {
     render(

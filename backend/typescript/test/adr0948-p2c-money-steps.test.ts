@@ -173,13 +173,13 @@ async function shop() {
 }
 
 /** A paid funnel parent with the saved card captured the way the webhook does. */
-async function paidParent(s: Awaited<ReturnType<typeof shop>>, lines?: unknown[]) {
+async function paidParent(s: Awaited<ReturnType<typeof shop>>, lines?: unknown[], visit: Record<string, unknown> = {}) {
   const guest = client();
   stripeCalls = [];
   const co = await guest.post<Body>(store(s.orgId, '/checkout'), {
     email: `buyer-${n++}@x.test`, savePaymentMethod: true,
     lines: lines ?? [{ productId: s.p.main, quantity: 1 }],
-    funnel: { funnelId: s.funnel.funnelId, stepId: 'checkout' },
+    funnel: { funnelId: s.funnel.funnelId, stepId: 'checkout' }, ...visit,
   });
   expect(co.status, JSON.stringify(co.body)).toBe(201);
   const orderId = co.body.orderId!;
@@ -241,6 +241,20 @@ describe('ADR 0948 P2c — post-purchase offers: once per step, on the reached s
     // Accepted routes to thank-you: the downsell is not the reached step.
     expect((await accept(guest, s, orderId, { productId: s.p.down, funnel: { funnelId: s.funnel.funnelId, stepId: 'downsell' }, ft })).status).toBe(404);
     expect((await decline(guest, s, orderId, { funnel: up, ft })).status, 'no decline after an accept').toBe(404);
+  });
+
+  it('a UTM rule on the checkout picks the offer the buyer may take, from the tags the order recorded', async () => {
+    const s = await shop(); intentOutcome = 'succeeded'; intentDelayMs = 0;
+    const steps = s.funnel.steps.map((st): FunnelStep => st.stepId === 'checkout' ? { ...st, routing: [{ when: { utm: { key: 'campaign', value: 'vip' } }, goto: 'downsell' }] } : st);
+    const f = await createFunnel({ tenantId: s.tenantId, orgId: s.orgId, createdBy: 'test', name: `Tagged ${n++}`, steps });
+    await publishFunnel(s.tenantId, s.orgId, f.funnelId);
+    const tagged = { ...s, funnel: f };
+    const down = { funnelId: f.funnelId, stepId: 'downsell' };
+    const vip = await paidParent(tagged, undefined, { visitorKey: 'vk-vip', utm: { campaign: 'vip' } });
+    expect((await accept(vip.guest, tagged, vip.orderId, { productId: s.p.down, funnel: down, ft: vip.ft })).status).toBe(201);
+    // An untagged buyer is on the default path: that same offer is not theirs yet.
+    const plain = await paidParent(tagged);
+    expect((await accept(plain.guest, tagged, plain.orderId, { productId: s.p.down, funnel: down, ft: plain.ft })).status).toBe(404);
   });
 
   it('decline then accept is refused; the downsell opens; concurrent accepts charge once', async () => {

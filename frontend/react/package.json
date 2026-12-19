@@ -1,6 +1,6 @@
 {
   "name": "@openwop/app-web",
-  "version": "0.24.0",
+  "version": "0.26.0",
   "private": true,
   "type": "module",
   "description": "OpenWOP application frontend — React SPA consuming @openwop/openwop.",
@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "node --max-old-space-size=4096 node_modules/typescript/bin/tsc --noEmit && node scripts/check-build-chain-split.mjs && node scripts/gen-event-codemap.mjs --check && node scripts/check-prompt-ref-defaults.mjs && node scripts/check-brand-resolver.mjs && node scripts/check-default-logo-parity.mjs && node scripts/check-css-tokens.mjs && node scripts/check-tsx-color-literals.mjs && node scripts/check-color-mix-space.mjs && node scripts/check-theme-stock.mjs && node scripts/check-dtcg-parity.mjs && node scripts/gen-design-tokens.mjs --check && node scripts/check-legacy-aliases.mjs && node scripts/check-typography-literals.mjs && node scripts/check-breakpoints.mjs && node scripts/check-admin-css-ownership.mjs && node scripts/check-unwrapped-buttons.mjs && node scripts/check-inline-styles.mjs && node scripts/check-spacing-literals.mjs && node scripts/check-failed-read-sentinels.mjs && node scripts/check-silent-write-failures.mjs && node scripts/check-live-regions.mjs && node scripts/check-failure-card-announce.mjs && node scripts/check-failure-card-recovery.mjs && node scripts/check-notice-announce.mjs && node scripts/check-aria-prohibited.mjs && node scripts/check-classnames.mjs && node scripts/check-orphan-classes.mjs && node scripts/check-i18n.mjs && node scripts/check-nav-destination-orphans.mjs && node scripts/check-hosting-wire-rewrites.cjs && node --max-old-space-size=4096 node_modules/vite/bin/vite.js build && node scripts/write-build-info.mjs && node scripts/check-built-css.mjs && node scripts/check-bundle-budget.mjs && node scripts/check-sw-permanence.mjs && node scripts/check-csp-script-hash.mjs && node scripts/check-auth-frame-src.mjs && npm run build:site-runtime",
+    "build": "node --max-old-space-size=4096 node_modules/typescript/bin/tsc --noEmit && node scripts/check-build-chain-split.mjs && node scripts/gen-event-codemap.mjs --check && node scripts/check-prompt-ref-defaults.mjs && node scripts/check-brand-resolver.mjs && node scripts/check-default-logo-parity.mjs && node scripts/check-css-tokens.mjs && node scripts/check-tsx-color-literals.mjs && node scripts/check-color-mix-space.mjs && node scripts/check-theme-stock.mjs && node scripts/check-dtcg-parity.mjs && node scripts/gen-design-tokens.mjs --check && node scripts/check-legacy-aliases.mjs && node scripts/check-typography-literals.mjs && node scripts/check-breakpoints.mjs && node scripts/check-admin-css-ownership.mjs && node scripts/check-unwrapped-buttons.mjs && node scripts/check-inline-styles.mjs && node scripts/check-spacing-literals.mjs && node scripts/check-failed-read-sentinels.mjs && node scripts/check-silent-write-failures.mjs && node scripts/check-live-regions.mjs && node scripts/check-failure-card-announce.mjs && node scripts/check-failure-card-recovery.mjs && node scripts/check-notice-announce.mjs && node scripts/check-aria-prohibited.mjs && node scripts/check-classnames.mjs && node scripts/check-orphan-classes.mjs && node scripts/check-i18n.mjs && node ../../scripts/check-film-scene-pins.mjs && node scripts/check-nav-destination-orphans.mjs && node scripts/check-hosting-wire-rewrites.cjs && node --max-old-space-size=4096 node_modules/vite/bin/vite.js build && node scripts/write-build-info.mjs && node scripts/check-built-css.mjs && node scripts/check-bundle-budget.mjs && node scripts/check-sw-permanence.mjs && node scripts/check-csp-script-hash.mjs && node scripts/check-auth-frame-src.mjs && npm run build:site-runtime",
     "build:site-runtime": "vite build -c vite.site-runtime.config.ts",
     "preview": "vite preview",
     "check:bundle-budget": "node scripts/check-bundle-budget.mjs",
@@ -30,8 +30,9 @@
     "check:failure-card-recovery": "node scripts/check-failure-card-recovery.mjs",
     "check:nav-destination-orphans": "node scripts/check-nav-destination-orphans.mjs",
     "check:inert-mocks": "node scripts/check-inert-mocks.mjs",
-    "test:e2e": "playwright test --grep-invert \"@serial|@advisory\"",
-    "test:e2e:serial": "playwright test --grep \"@serial|@advisory\" --workers=1",
+    "test:e2e": "playwright test --grep-invert \"@serial|@advisory|@visual\"",
+    "test:e2e:visual": "playwright test --grep @visual --workers=1",
+    "test:e2e:serial": "playwright test --grep \"@serial|@advisory\" --grep-invert @visual --workers=1",
     "smoke:live": "node scripts/smoke-live.mjs",
     "check:csp-runtime": "node scripts/check-csp-runtime.mjs",
     "test:e2e:built": "playwright test -c playwright.built.config.ts",
@@ -69,7 +70,7 @@
     "@xterm/addon-fit": "0.10.0",
     "@xterm/xterm": "5.5.0",
     "@xyflow/react": "^12.10.2",
-    "i18next": "^25.10.10",
+    "i18next": "^26.7.2",
     "katex": "^0.18.10",
     "mermaid": "^11.15.0",
     "qrcode": "1.5.4",
@@ -107,7 +108,7 @@
     "patch-package": "8.0.1",
     "typescript": "^5.6.0",
     "typescript-eslint": "^8.60.1",
-    "vite": "^7.3.7",
+    "vite": "^7.3.8",
     "vitest": "^4.1.12"
   },
   "overrides": {

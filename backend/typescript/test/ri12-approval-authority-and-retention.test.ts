@@ -34,7 +34,7 @@ import { registerFeatureAgentTool } from '../src/host/agentToolProvider.js';
 import { runConversationAgentToolTurn } from '../src/host/conversationToolLoop.js';
 import { ensureConversationMeta, markAsBoardGroup, setConversationCapabilityScope } from '../src/host/conversationStore.js';
 import { resolveConversationToolGate } from '../src/host/conversationToolScope.js';
-import { listToolApprovals, recordToolApprovalRequested, resolveToolApproval } from '../src/features/conversation-tools/approvalLedger.js';
+import { listToolApprovals, recordToolApprovalRequested, resolveToolApproval } from '../src/host/conversationTools/approvalLedger.js';
 import { runDefaultWindowSweeps } from '../src/host/retentionPurger.js';
 import { setRetentionHold, clearRetentionHold } from '../src/host/retentionHold.js';
 import type { ResolvedAgentManifest } from '../src/executor/agentRegistry.js';

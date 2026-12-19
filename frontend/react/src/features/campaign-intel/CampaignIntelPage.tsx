@@ -9,6 +9,7 @@
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { orgPickerLabels } from '../../client/orgLabels.js';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { scrollBehavior } from '../../ui/motion.js';
 import { PageHeader } from '../../ui/PageHeader.js';
@@ -16,13 +17,14 @@ import { Notice } from '../../ui/Notice.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { TextField, SelectField } from '../../ui/Field.js';
 import { ActivityIcon, SparklesIcon, ArrowUpIcon, ArrowDownIcon, CheckIcon, AlertIcon, BanIcon, MailIcon } from '../../ui/icons/index.js';
+import { WhatIfPanel } from './WhatIfPanel.js';
 import { formatNumber, formatCurrency, formatDate, formatDateTime } from '../../i18n/format.js';
 import {
   getBudget,
   getAnomalies,
   type Anomaly, getForecast, getAttribution, getPacing, listOrgs, FeatureDisabledError, INTELLIGENCE_ANALYST_AGENT,
   type BudgetRecommendation, type CampaignForecast, type OrgRef, type AttributionReport, type PacingReport,
-  planBudget, type BudgetPlanDto,
+  planBudget, type BudgetPlanDto, type BudgetGoalInput,
 } from './campaignIntelClient.js';
 import { MultiTouchSection } from './MultiTouchSection.js';
 import { ReconciliationSection } from './ReconciliationSection.js';
@@ -31,6 +33,14 @@ import { ReallocationPlansPanel } from './ReallocationPlansPanel.js';
 import { SpendCapsPanel } from './SpendCapsPanel.js';
 import { StagedAlertAction, isStagedAction } from './StagedAlertAction.js';
 import { TableScroll } from '../../ui/DataTable.js';
+import { Tabs, TabPanel, useUrlTab } from '../../ui/Tabs.js';
+import { useUnsavedRouteGuard } from '../../ui/useUnsavedChangesWarning.js';
+import { TaggedLinksPanel } from './tagged-links/TaggedLinksPanel.js';
+import type { CampaignsRead } from './tagged-links/LinkAliasesSection.js';
+
+/** The page's two views (`?view=`): the reports, and the tagged-link tools (ANL-05). */
+const VIEWS = ['results', 'links'] as const;
+type View = (typeof VIEWS)[number];
 
 // CMPUX-15: currency is threaded from the read model (per-row for attribution +
 // pacing, report-level otherwise) — no hardcoded USD.
@@ -67,6 +77,8 @@ export function CampaignIntelPage(): JSX.Element {
   // effect-only reset would briefly label the old client's plan as the new one.
   const [planner, setPlanner] = useState<{
     orgId: string; plan: BudgetPlanDto | null; busy: boolean; error: string | null;
+    /** INT-05 — the goal the shown plan was made for (the what-if panel re-asks with it). */
+    goal?: BudgetGoalInput;
   } | null>(null);
   const planSeq = useRef(0);
   const activePlanOrg = useRef('');
@@ -77,12 +89,13 @@ export function CampaignIntelPage(): JSX.Element {
     const ownsRequest = (): boolean => seq === planSeq.current && requestedOrg === activePlanOrg.current;
     setPlanner((current) => ({ orgId: requestedOrg, plan: current?.orgId === requestedOrg ? current.plan : null, busy: true, error: null }));
     try {
-      const r = await planBudget(requestedOrg, {
+      const goal: BudgetGoalInput = {
         totalBudgetMinor: Math.round(Number(goalBudget) * 100),
         targetConversions: Math.floor(Number(goalConversions)),
         horizonDays: Math.floor(Number(goalDays)) || 90,
-      });
-      if (ownsRequest()) setPlanner((current) => current ? { ...current, plan: r.plan } : current);
+      };
+      const r = await planBudget(requestedOrg, goal);
+      if (ownsRequest()) setPlanner((current) => current ? { ...current, plan: r.plan, goal } : current);
     } catch (e) {
       if (ownsRequest()) setPlanner((current) => current ? { ...current, plan: null, error: e instanceof Error && e.message ? e.message : t('planFailed') } : current);
     } finally {
@@ -92,12 +105,16 @@ export function CampaignIntelPage(): JSX.Element {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [orgs, setOrgs] = useState<OrgRef[]>([]);
+  // CS-012: the root and the house client share the workspace's name.
+  const orgLabels = orgPickerLabels(orgs, (name) => t('orgWholeWorkspace', { name }));
   const [orgsFailed, setOrgsFailed] = useState(false);
+  const [orgsLoading, setOrgsLoading] = useState(true);
   // Deep-link spine (Phase 3): a campaign.pacing notification lands here with
   // ?org=&campaign= — honor the org one-shot and scroll to + highlight the row.
   const [orgId, setOrgId] = useState(() => searchParams.get('org') ?? '');
   activePlanOrg.current = orgId;
   const plan = planner?.orgId === orgId ? planner.plan : null;
+  const planGoal = planner?.orgId === orgId ? planner.goal : undefined;
   const planBusy = planner?.orgId === orgId && planner.busy;
   const planError = planner?.orgId === orgId ? planner.error : null;
   useEffect(() => {
@@ -126,7 +143,14 @@ export function CampaignIntelPage(): JSX.Element {
 
   // CI-R2-1 — the noOrg claim below must never ride a failed orgs read
   // (the BRAND-R2-1 shape, fixed cluster-wide this round).
-  useEffect(() => { void listOrgs().then((o) => { setOrgs(o); setOrgsFailed(false); setOrgId((cur) => (cur && o.some((x) => x.orgId === cur)) ? cur : (o[0]?.orgId || '')); }).catch(() => setOrgsFailed(true)); }, []);
+  const loadOrgs = useCallback(() => {
+    setOrgsLoading(true);
+    void listOrgs()
+      .then((o) => { setOrgs(o); setOrgsFailed(false); setOrgId((cur) => (cur && o.some((x) => x.orgId === cur)) ? cur : (o[0]?.orgId || '')); })
+      .catch(() => setOrgsFailed(true))
+      .finally(() => setOrgsLoading(false));
+  }, []);
+  useEffect(() => { loadOrgs(); }, [loadOrgs]);
   // Scroll to AND focus the deep-linked row so keyboard/SR users land on it, not
   // the top of the document (grade-ux DL-UX-2). The row is tabIndex=-1 below.
   useEffect(() => { if (focusCampaign && focusRef.current) { focusRef.current.scrollIntoView({ block: 'center', behavior: scrollBehavior() }); focusRef.current.focus({ preventScroll: true }); } }, [focusCampaign, pacing]);
@@ -168,6 +192,38 @@ export function CampaignIntelPage(): JSX.Element {
     setPhase('done');
   }, [t]);
   useEffect(() => { void refresh(orgId); }, [orgId, refresh]);
+
+  // ANL-05 — the tagged-links view. An alias changes the attribution figures, so the
+  // reports are read again on the way back to them, not while the list is in use.
+  const [view, setView] = useUrlTab<View>('view', VIEWS, 'results');
+  const [rulesDirty, setRulesDirty] = useState(false);
+  const confirmLeave = useUnsavedRouteGuard(rulesDirty);
+  const reportsStale = useRef(false);
+  /** Run `go` now, or after the person agrees to drop unsaved rule edits. */
+  const leaveThen = (go: () => void): void => {
+    if (!rulesDirty) { go(); return; }
+    void confirmLeave().then((ok) => { if (ok) go(); });
+  };
+  const changeView = (next: View): void => {
+    if (next === view) return;
+    leaveThen(() => {
+      if (next === 'results' && reportsStale.current) { reportsStale.current = false; void refresh(orgId); }
+      setView(next);
+    });
+  };
+  const changeOrg = (next: string): void => leaveThen(() => {
+    reportsStale.current = false;
+    // With the switch, not after it: the old org's campaigns must not be offered under the new one.
+    setPhase('loading');
+    setOrgId(next);
+  });
+  const campaignsRead: CampaignsRead = phase !== 'done' ? { status: 'loading' }
+    : attribution === null ? { status: 'failed' }
+      : {
+        status: 'ready',
+        campaigns: attribution.rows.map((r) => ({ id: r.campaignId, name: r.name })),
+        unmatched: (attribution.unattributedByCampaign ?? []).flatMap((u) => (u.utmCampaign === null ? [] : [{ name: u.utmCampaign, count: u.count }])),
+      };
 
   const askAnalyst = (): void => { void navigate(`/?agent=${encodeURIComponent(INTELLIGENCE_ANALYST_AGENT)}`); };
 
@@ -222,11 +278,15 @@ export function CampaignIntelPage(): JSX.Element {
     <div data-walkthrough="campaign-intelligence.page">
       <PageHeader eyebrow={t('eyebrow')} title={t('intelTitle')} lede={t('intelLede')}
         actions={orgId ? <Button variant="primary" size="sm" onClick={askAnalyst}><SparklesIcon size={13} /> {t('askAnalyst')}</Button> : undefined} />
-      {error ? <Notice variant="error">{error}</Notice> : null}
+      {/* The reports' own failures; the tagged-links view has its own states. */}
+      {view === 'links' ? null : error ? <Notice variant="error">{error}</Notice> : null}
 
       {orgs.length === 0 ? (
         orgsFailed ? (
-          <StateCard announce icon={<ActivityIcon size={22} />} title={tc('loadFailedTitle')} body={tc('loadFailedBody')} />
+          <StateCard announce icon={<ActivityIcon size={22} />} title={tc('loadFailedTitle')} body={tc('loadFailedBody')}
+            action={<Button size="sm" loading={orgsLoading} onClick={loadOrgs}>{tc('retry')}</Button>} />
+        ) : orgsLoading ? (
+          <StateCard icon={<ActivityIcon size={20} />} title={tc('loading')} loading />
         ) : (
         <StateCard icon={<ActivityIcon size={22} />} title={t('noOrgTitle')} body={t('noOrgBody')} />
         )
@@ -234,13 +294,19 @@ export function CampaignIntelPage(): JSX.Element {
         <>
           {orgs.length > 1 ? (
             <div className="u-mb-4">
-              <SelectField label={t('fieldOrg')} value={orgId} onChange={(e) => setOrgId(e.target.value)}>
-                {orgs.map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
+              <SelectField label={t('fieldOrg')} value={orgId} onChange={(e) => changeOrg(e.target.value)}>
+                {orgs.map((o) => <option key={o.orgId} value={o.orgId}>{orgLabels.get(o.orgId) ?? o.name}</option>)}
               </SelectField>
             </div>
           ) : null}
 
-          {phase !== 'done' ? (
+          <Tabs<View> items={VIEWS.map((id) => ({ id, label: t(`view_${id}`) }))} value={view} onChange={changeView}
+            label={t('viewLabel')} idBase="intel-view" className="u-mb-4" />
+          <TabPanel idBase="intel-view" tabId={view}>
+          {view === 'links' ? (
+            orgId ? <TaggedLinksPanel orgId={orgId} campaigns={campaignsRead} onRetryCampaigns={() => { void refresh(orgId); }}
+              onAliasesChanged={() => { reportsStale.current = true; }} onDirtyChange={setRulesDirty} /> : null
+          ) : phase !== 'done' ? (
             <StateCard icon={<ActivityIcon size={20} />} title={t('loading')} loading />
           ) : (
             <>
@@ -301,6 +367,10 @@ export function CampaignIntelPage(): JSX.Element {
                       <span className="u-label-sm"><Approx value={formatNumber(plan.expectedConversions)} sentenceKey="goalExpected" /></span>
                       <span className="u-label-sm">{t('goalConfidence', { level: t(`confidence_${plan.confidence}`) })}</span>
                     </div>
+                    {/* INT-04 — a range from the best and worst weeks on record, and what the confidence rests on. */}
+                    {plan.expectedRange ? <p className="u-label-sm u-m-0" data-testid="goal-range">{t('goalExpectedRange', { low: formatNumber(plan.expectedRange.low), high: formatNumber(plan.expectedRange.high) })}</p>
+                      : plan.platforms.length > 0 ? <p className="u-label-sm muted u-m-0" data-testid="goal-no-range">{t('goalNoRange')}</p> : null}
+                    {typeof plan.confidenceDays === 'number' && plan.platforms.length > 0 ? <p className="u-label-sm muted u-m-0" data-testid="goal-confidence-days">{t('goalConfidenceDays', { count: plan.confidenceDays })}</p> : null}
                     {/* POLISH-1: render from the structured noteCode (localized ×4);
                         the raw English `note` is only the fallback for a plan from
                         an older backend that carries no code. */}
@@ -340,6 +410,9 @@ export function CampaignIntelPage(): JSX.Element {
                         </TableScroll>
                       </div>
                     ) : null}
+                    {/* INT-05 — compare other splits beside this plan. Keyed by the plan
+                        so a new plan starts with no rows. */}
+                    {orgId && planGoal ? <WhatIfPanel key={`${orgId}:${JSON.stringify(planGoal)}:${plan.expectedConversions}`} orgId={orgId} plan={plan} goal={planGoal} money={orgMoneyMinor} /> : null}
                   </div>
                 ) : null}
               </section>
@@ -361,10 +434,10 @@ export function CampaignIntelPage(): JSX.Element {
                 {budget.reallocations.length === 0 ? (
                   // R2 CI-SP-3 — localized from the structured code; the raw
                   // English prose is only the older-backend fallback.
-                  <p className="muted">{budget.noteCode ? t(`budgetNote_${budget.noteCode}`, { defaultValue: budget.note, shift: orgMoney(budget.noteParams?.shift ?? 0), from: budget.noteParams?.from ?? '', to: budget.noteParams?.to ?? '' }) : budget.note}</p>
+                  <p className="muted">{budget.noteCode ? t(`budgetNote_${budget.noteCode}`, { defaultValue: budget.note, shift: orgMoney(budget.noteParams?.shift ?? 0), from: budget.noteParams?.from ? t(`platform_${budget.noteParams.from}`, { defaultValue: budget.noteParams.from }) : '', to: budget.noteParams?.to ? t(`platform_${budget.noteParams.to}`, { defaultValue: budget.noteParams.to }) : '' }) : budget.note}</p>
                 ) : (
                   <>
-                    <Notice variant="info">{budget.noteCode ? t(`budgetNote_${budget.noteCode}`, { defaultValue: budget.note, shift: orgMoney(budget.noteParams?.shift ?? 0), from: budget.noteParams?.from ?? '', to: budget.noteParams?.to ?? '' }) : budget.note} {budget.projectedRoasGain > 0 ? t('projectedGain', { gain: orgMoney(budget.projectedRoasGain) }) : ''}</Notice>
+                    <Notice variant="info">{budget.noteCode ? t(`budgetNote_${budget.noteCode}`, { defaultValue: budget.note, shift: orgMoney(budget.noteParams?.shift ?? 0), from: budget.noteParams?.from ? t(`platform_${budget.noteParams.from}`, { defaultValue: budget.noteParams.from }) : '', to: budget.noteParams?.to ? t(`platform_${budget.noteParams.to}`, { defaultValue: budget.noteParams.to }) : '' }) : budget.note} {budget.projectedRoasGain > 0 ? t('projectedGain', { gain: orgMoney(budget.projectedRoasGain) }) : ''}</Notice>
                     <TableScroll className="table--stack" label={t('budgetTitle')}>
                     <table className="u-w-full">
                       <thead><tr className="muted u-fs-13"><th scope="col" className="u-text-left u-py-2">{t('colPlatform')}</th><th scope="col" className="u-text-right u-py-2">{t('colCurrent')}</th><th scope="col" className="u-text-right u-py-2">{t('colSuggested')}</th><th scope="col" className="u-text-right u-py-2">{t('colRoas')}</th></tr></thead>
@@ -445,10 +518,10 @@ export function CampaignIntelPage(): JSX.Element {
                         <tr key={r.campaignId}>
                           <td className="u-py-2"><span className="data-stack-label">{t('colCampaign')}</span><span className="u-fw-600">{r.name}</span>{r.emailEngagement ? <span className="chip chip--muted u-ml-2"><MailIcon size={12} aria-hidden="true" /> <span aria-hidden="true">{t('emailRollup', { opens: formatNumber(r.emailEngagement.opens), clicks: formatNumber(r.emailEngagement.clicks) })}</span><span className="sr-only">{t('emailRollupAria', { opens: formatNumber(r.emailEngagement.opens), clicks: formatNumber(r.emailEngagement.clicks) })}</span></span> : null}</td>
                           <td className="u-text-right u-py-2"><span className="data-stack-label">{t('colSpend')}</span>{money(r.spend, r.currency)}</td>
-                          <td className="u-text-right u-py-2"><span className="data-stack-label">{t('colPlatformConv')}</span>{formatNumber(r.platformConversions)}</td>
+                          <td className="u-text-right u-py-2"><span className="data-stack-label">{t('colPlatformConv')}</span>{r.platformConversions === null ? <><span aria-hidden="true">—</span><span className="sr-only">{t('notReported')}</span></> : formatNumber(r.platformConversions)}</td>
                           <td className="u-text-right u-py-2"><span className="data-stack-label">{t('colWebConv')}</span>{formatNumber(r.webConversions)}</td>
                           {hasSessionLastClick ? <td className="u-text-right u-py-2"><span className="data-stack-label">{t('colSessionLastClick')}</span>{formatNumber(r.sessionLastClick ?? 0)}</td> : null}
-                          <td className="u-text-right u-py-2"><span className="data-stack-label">{t('colCpa')}</span>{r.webConversions > 0 ? money(r.attributedCpa, r.currency) : <><span aria-hidden="true">—</span><span className="sr-only">{t('cpaNotApplicable')}</span></>}</td>
+                          <td className="u-text-right u-py-2"><span className="data-stack-label">{t('colCpa')}</span>{r.webConversions > 0 && r.attributedCpa !== null ? money(r.attributedCpa, r.currency) : <><span aria-hidden="true">—</span><span className="sr-only">{t('cpaNotApplicable')}</span></>}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -482,6 +555,7 @@ export function CampaignIntelPage(): JSX.Element {
               )}
             </>
           )}
+          </TabPanel>
         </>
       )}
     </div>

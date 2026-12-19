@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/subjectErasureRedaction.ts
++++ b/backend/typescript/src/host/subjectErasureRedaction.ts
+@@ -97,7 +97,7 @@
+ function containsOnBoundary(lower: string, form: string): boolean {
+   for (let i = lower.indexOf(form); i !== -1; i = lower.indexOf(form, i + 1)) {
+     const before = i > 0 ? lower[i - 1]! : '';
+-    if (before && (TOKEN_CHAR.test(before) || before === '@')) continue;
++    if (before === '@') continue;
+     const end = i + form.length;
+     const after = lower[end] ?? '';
+     if (after === '@' || (after && after !== '.' && TOKEN_CHAR.test(after))) continue;

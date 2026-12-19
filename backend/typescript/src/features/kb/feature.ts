@@ -17,10 +17,12 @@ import { buildKbSurface } from './surface.js';
 import { assertHostEmbedderBootConfig, registerKbEmbeddingBudget } from './embedBudget.js';
 import { assertVertexRerankBootConfig } from './vertexReranker.js';
 import { assertDocAiBootConfig } from './parsers/documentAi.js';
+import { registerKbShareResolvers } from './shareResolver.js';
 
 export const kbFeature: BackendFeature = {
   id: 'kb',
   registerRoutes: (deps) => {
+    registerKbShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     // ADR 0904 D1 — refuse to boot with operator-funded embeddings and no daily cap.
     assertHostEmbedderBootConfig();
     registerKbEmbeddingBudget();

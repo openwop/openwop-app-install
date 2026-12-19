@@ -84,6 +84,9 @@ describe('gen-adopter-features: directory → static module', () => {
     expect(r.featuresSource).toContain("import { alphaFeature } from '../adopter/features/alpha/feature.js';");
     expect(r.featuresSource).toContain("export const ADOPTER_FEATURE_DIRS: readonly string[] = ['alpha', 'zeta-thing'];");
     expect(r.featuresSource).toContain('= [alphaFeature, zetaThingFeature];');
+    // ADR 1208 D3: the film index repeats the dir ids, so filmSceneRegistry never imports the features (an import cycle via src/index.ts).
+    expect(r.filmScenesSource).toContain("export const ADOPTER_FILM_FEATURE_DIRS: readonly string[] = ['alpha', 'zeta-thing'];");
+    expect(r.filmScenesSource).not.toContain('Feature }');
     expect(r.pinsSource).toContain("from '../adopter/packPins.js'");
     expect(adopterDependsOn(root)).toEqual({ alpha: ['crm', 'goals'], 'zeta-thing': [] });
   });

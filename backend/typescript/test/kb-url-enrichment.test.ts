@@ -54,7 +54,8 @@ describe('URL ingest (ADR 0351 P4)', () => {
     const doc = await ingestDocument(T, ORG, 'u1', col.collectionId, { url: 'https://example.com/spec' });
     expect(doc.title).toBe('FlashPick Spec'); // derived from <title>
     expect(doc.contentTrust).toBe('untrusted'); // web content is never trusted
-    expect(doc.source).toEqual({ kind: 'url', url: 'https://example.com/spec' });
+    // KNO-02 — the capture time rides the source (asserted exactly in kb-url-refresh).
+    expect(doc.source).toEqual({ kind: 'url', url: 'https://example.com/spec', fetchedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/) });
     const full = await getDocument(T, ORG, col.collectionId, doc.documentId);
     expect(full?.text).toContain('Robotic picking');
   });

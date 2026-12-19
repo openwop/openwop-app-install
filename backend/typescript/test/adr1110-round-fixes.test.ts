@@ -22,7 +22,7 @@ import type { Storage } from '../src/storage/storage.js';
 import { __forgetCatalogIndexReady, createProduct, deleteProduct, listProductsPage } from '../src/features/commerce/commerceService.js';
 import {
   __clearSystemIndex, __forgetVerifiedIndexes, drainSystemIndexBuilds, INLINE_BUILD_MAX, queuedBuildCount,
-} from '../src/features/entities/systemIndex.js';
+} from '../src/host/contentKernel/systemIndex.js';
 
 const ORG = 'org-rf';
 let storage: Storage;

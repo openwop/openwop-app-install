@@ -20,7 +20,7 @@
  */
 import { lazy } from 'react';
 import { Navigate, matchRoutes, useLocation } from 'react-router-dom';
-import { featureNavGroups, featureRoutes } from '../features/registry.js';
+import { featureNavGroupLabelKeys, featureNavGroups, featureRoutes } from '../features/registry.js';
 import { ADOPTER_FRONTEND_FEATURES } from '../features/adopterFeatures.js';
 import { checkPathCollisions, collectAdopterKnownPathCollisions } from './pathCollisions.js';
 import type {
@@ -33,9 +33,9 @@ import type {
 import { assertSiteRouteContracts } from './siteRouteContract.js';
 import {
   MessageSquareIcon, BotIcon, WorkflowIcon, PlayIcon, ColumnsIcon, UserIcon,
-  DatabaseIcon, FileTextIcon, PackageIcon, ListIcon,
+  DatabaseIcon, PackageIcon,
   BoxesIcon, TerminalIcon, SettingsIcon, HistoryIcon, WrenchIcon,
-  FlagIcon, SparklesIcon, ZapIcon, ActivityIcon,
+  FlagIcon, SparklesIcon, ZapIcon,
 } from '../ui/icons/index.js';
 // ChatTab is lazy like every other route component, so the chat tree stays out
 // of the entry chunk and loads on navigation (frontend enterprise-review Batch
@@ -69,9 +69,6 @@ export function prefetchChatTab(): void {
   else setTimeout(warm, 1000);
 }
 const RunsIndexPage = lazy(() => import('../runs/RunsIndexPage.js').then((m) => ({ default: m.RunsIndexPage })));
-const WalkthroughsPage = lazy(() => import('../walkthroughs/WalkthroughsPage.js').then((m) => ({ default: m.WalkthroughsPage })));
-const OperationsWebhooksPage = lazy(() => import('../features/operations/OperationsWebhooksPage.js').then((m) => ({ default: m.OperationsWebhooksPage })));
-const OperationsHubPage = lazy(() => import('../features/operations/OperationsHubPage.js').then((m) => ({ default: m.OperationsHubPage })));
 const SettingsPage = lazy(() => import('../features/settings-shell/SettingsPage.js').then((m) => ({ default: m.SettingsPage })));
 const RunDetailPage = lazy(() => import('../runs/RunDetailPage.js').then((m) => ({ default: m.RunDetailPage })));
 const RunAuditPage = lazy(() => import('../runs/RunAuditPage.js').then((m) => ({ default: m.RunAuditPage })));
@@ -80,7 +77,6 @@ const CapabilitiesPanel = lazy(() => import('../discovery/CapabilitiesPanel.js')
 const BuilderTab = lazy(() => import('../builder/BuilderTab.js').then((m) => ({ default: m.BuilderTab })));
 const WorkflowsDashboard = lazy(() => import('../builder/WorkflowsDashboard.js').then((m) => ({ default: m.WorkflowsDashboard })));
 const CliPage = lazy(() => import('../CliPage.js').then((m) => ({ default: m.CliPage })));
-const PromptLibraryPage = lazy(() => import('../prompts/PromptLibraryPage.js').then((m) => ({ default: m.PromptLibraryPage })));
 const KeysPage = lazy(() => import('../byok/KeysPage.js').then((m) => ({ default: m.KeysPage })));
 const VoiceSettingsPage = lazy(() => import('../byok/VoiceSettingsPage.js').then((m) => ({ default: m.VoiceSettingsPage })));
 const CompatEndpointsPage = lazy(() => import('../byok/CompatEndpointsPage.js').then((m) => ({ default: m.CompatEndpointsPage })));
@@ -112,11 +108,6 @@ const MigrationWizardPage = lazy(() => import('../workforces/MigrationWizardPage
 const ExampleDataPage = lazy(() => import('../settings/ExampleDataPage.js').then((m) => ({ default: m.ExampleDataPage })));
 const EventBindingsPage = lazy(() => import('../settings/EventBindingsPage.js').then((m) => ({ default: m.EventBindingsPage })));
 const AuditLogPage = lazy(() => import('../settings/AuditLogPage.js').then((m) => ({ default: m.AuditLogPage })));
-const HeartbeatSettingsPage = lazy(() => import('../settings/HeartbeatSettingsPage.js').then((m) => ({ default: m.HeartbeatSettingsPage })));
-const FreeTierSettingsPage = lazy(() => import('../settings/FreeTierSettingsPage.js').then((m) => ({ default: m.FreeTierSettingsPage })));
-const RuntimePosturePage = lazy(() => import('../settings/RuntimePosturePage.js').then((m) => ({ default: m.RuntimePosturePage })));
-const DataHealthPage = lazy(() => import('../settings/DataHealthPage.js').then((m) => ({ default: m.DataHealthPage })));
-const DataCatalogPage = lazy(() => import('../settings/DataCatalogPage.js').then((m) => ({ default: m.DataCatalogPage })));
 const AdminOverviewPage = lazy(() => import('../settings/AdminOverviewPage.js').then((m) => ({ default: m.AdminOverviewPage })));
 const OrgsPage = lazy(() => import('../orgs/OrgsPage.js').then((m) => ({ default: m.OrgsPage })));
 const FeatureTogglePanel = lazy(() => import('../featureToggles/FeatureTogglePanel.js').then((m) => ({ default: m.FeatureTogglePanel })));
@@ -203,21 +194,11 @@ const CORE_FEATURES: FeatureRoute[] = [
     path: '/runs', element: <RunsIndexPage />, tier: 'admin', archetype: 'data-dense-index',
     nav: { group: 'Operations', labelKey: 'runsLabel', icon: PlayIcon, hintKey: 'runsHint', requiredScope: 'runs:read' },
   },
-  {
-    path: '/walkthroughs', element: <WalkthroughsPage />, tier: 'admin', archetype: 'admin',
-    nav: { group: 'Learning & support', labelKey: 'walkthroughsLabel', icon: FlagIcon, hintKey: 'walkthroughsHint', featureId: 'walkthroughs' },
-  },
-  {
-    // ADR 0395 Phase D — the Operations hub console (health + DLQ + the admin
-    // consoles). The `operations` toggle gates the surface; every cross-tenant
-    // read + write action is superadmin-gated server-side regardless (D3).
-    path: '/operations', element: <OperationsHubPage />, tier: 'admin', archetype: 'admin',
-    nav: { group: 'System operations', labelKey: 'opsHubLabel', icon: ActivityIcon, hintKey: 'opsHubHint', featureId: 'operations', superadminOnly: true },
-  },
-  {
-    // ADR 0395 Phase A — the webhook-delivery health panel (linked from the hub).
-    path: '/operations/webhooks', parentPath: '/operations', element: <OperationsWebhooksPage />, tier: 'admin', archetype: 'admin',
-  },
+  // `/walkthroughs` moved to the feature registry (features/walkthroughs/routes.tsx)
+  // in core-shrink Wave 4 (ADR 1241 U14), so a build without the feature drops it.
+  // Core-shrink W4 (ADR 1241 U8): the Operations hub and its webhook panel (ADR 0395)
+  // moved to the `operations` FrontendFeature (features/operations/routes.tsx), in the
+  // non-sellable `operator-console` grouping, so a build without it drops both.
   {
     // ADR 0396 — the consolidated personal-settings shell (composition only;
     // every panel's capability keeps its owning feature + toggle).
@@ -259,10 +240,8 @@ const CORE_FEATURES: FeatureRoute[] = [
     nav: { group: 'Workforces', labelKey: 'orgChartLabel', icon: UserIcon, hintKey: 'orgChartHint' },
   },
   // ─ Platform: inspection + tooling surfaces.
-  {
-    path: '/prompts', element: <PromptLibraryPage />, tier: 'admin', archetype: 'admin',
-    nav: { group: 'AI & automation', labelKey: 'promptsLabel', icon: FileTextIcon, hintKey: 'promptsHint' },
-  },
+  // `/prompts` (the prompt library) moved to features/prompts/ (core-shrink W2,
+  // ADR 1241): registered through FRONTEND_FEATURES, gated on the `prompts` toggle.
   {
     path: '/memory', element: <MemoryInspectorPage />, tier: 'admin', archetype: 'admin',
     nav: { group: 'AI & automation', labelKey: 'memoryLabel', icon: DatabaseIcon, hintKey: 'memoryHint' },
@@ -336,36 +315,12 @@ const CORE_FEATURES: FeatureRoute[] = [
     path: '/event-bindings', element: <EventBindingsPage />, tier: 'admin', archetype: 'admin', chrome: 'narrow',
     nav: { group: 'AI & automation', labelKey: 'eventBindingsLabel', icon: ZapIcon, hintKey: 'eventBindingsHint', order: 94 },
   },
-  {
-    // ADR 0318 — host-wide superadmin control over the ADR 0313 autonomous work
-    // loop: master on/off, an auto-disabling run window, cadence, run budget.
-    path: '/heartbeat-settings', element: <HeartbeatSettingsPage />, tier: 'admin', archetype: 'admin', chrome: 'narrow',
-    nav: { group: 'AI & automation', labelKey: 'heartbeatLabel', icon: ActivityIcon, hintKey: 'heartbeatHint', order: 95, superadminOnly: true },
-  },
-  {
-    // ADR 0990 — host-wide superadmin choice of the free tier's provider and model.
-    path: '/free-tier-settings', element: <FreeTierSettingsPage />, tier: 'admin', archetype: 'admin', chrome: 'narrow',
-    nav: { group: 'AI & automation', labelKey: 'freeTierLabel', icon: SparklesIcon, hintKey: 'freeTierHint', order: 96, superadminOnly: true },
-  },
-  // ADR 0742 — superadmin view of the Cloud Run posture (warm / cold), read
-  // live from Cloud Run; change requests are audited and applied by an operator.
-  {
-    path: '/runtime-posture', element: <RuntimePosturePage />, tier: 'admin', archetype: 'admin', chrome: 'narrow',
-    nav: { group: 'Deployment & customization', labelKey: 'runtimePostureLabel', icon: ActivityIcon, hintKey: 'runtimePostureHint', order: 61, superadminOnly: true },
-  },
-  // ADR 1167 — superadmin view of how this install's data layer stands: the
-  // same report `scripts/doctor.mjs` prints. Read-only except the audited pause
-  // switch on background data conversions.
-  {
-    path: '/data-health', element: <DataHealthPage />, tier: 'admin', archetype: 'admin', chrome: 'narrow',
-    nav: { group: 'Deployment & customization', labelKey: 'dataHealthLabel', icon: DatabaseIcon, hintKey: 'dataHealthHint', order: 62, superadminOnly: true },
-  },
-  // ADR 1169 P3 — every store this install keeps, with its declared owner,
-  // tenant keying, personal data, erasure route and retention. Read-only.
-  {
-    path: '/data-catalog', element: <DataCatalogPage />, tier: 'admin', archetype: 'admin', chrome: 'default',
-    nav: { group: 'Deployment & customization', labelKey: 'dataCatalogLabel', icon: ListIcon, hintKey: 'dataCatalogHint', order: 63, superadminOnly: true },
-  },
+  // Core-shrink W1b (ADR 1241): Heartbeat (ADR 0318), Free tier (ADR 0990) and
+  // Runtime posture (ADR 0742) moved to their FrontendFeatures under features/
+  // (the non-sellable `operator-console` grouping), so a build without it drops them.
+  // Core-shrink W4 (ADR 1241 U8): Data health (ADR 1167) and the data catalog
+  // (ADR 1169 P3) moved to the `data-health` FrontendFeature
+  // (features/data-health/routes.tsx), in the non-sellable `operator-console` grouping.
   // ADR 0170 — the runtime, superadmin-managed white-label app identity (logo /
   // colors / fonts / name / theme). Host-level authority; applies live, no rebuild.
   // ADR 1193 D6 — it also holds the WORKSPACE logo, which a workspace admin
@@ -460,8 +415,10 @@ export interface NavItem extends FeatureNav { to: string }
 /** A rendered nav category. `id` is the STABLE key (built-in id = the declared
  *  group label, e.g. 'Platform'); `label` is the DISPLAY string (== id unless a
  *  menu-config override renamed it, in which case `custom` is set and the literal
- *  label wins over the GROUP_LABEL_KEYS i18n lookup). ADR 0139. */
-export interface NavGroup { id: string; label: string; items: NavItem[]; custom?: boolean; headerless?: boolean }
+ *  label wins over the GROUP_LABEL_KEYS i18n lookup). ADR 0139. `labelKey` is an
+ *  adopter header's `nav` catalog key (ADR 1106 D2); read every title through
+ *  `navGroupTitle` (chrome/navText.ts). */
+export interface NavGroup { id: string; label: string; items: NavItem[]; custom?: boolean; headerless?: boolean; labelKey?: string }
 
 /**
  * Groups rendered WITHOUT a section header — a flush, always-expanded cluster of
@@ -508,10 +465,11 @@ export const HOST_GROUP_ORDER: string[] = [
  * Group-header English label → its key in the `nav` i18n namespace. Consumers
  * (Sidebar / AdminLayout) resolve a group title via
  * `t(GROUP_LABEL_KEYS[label], { defaultValue: label })`. A group not listed
- * here falls back to its English `label` (feature packages can add their own
- * group catalogs).
+ * here falls back to its English `label`. A group a feature introduces takes
+ * its key from `FrontendFeature.navGroups[].labelKey` (ADR 1236 N1), merged in
+ * below; a host key always wins.
  */
-export const GROUP_LABEL_KEYS: Record<string, string> = {
+const HOST_GROUP_LABEL_KEYS: Record<string, string> = {
   Workspace: 'groupWorkspace',
   CRM: 'groupCrm',
   Sales: 'groupSales',
@@ -539,12 +497,19 @@ export const GROUP_LABEL_KEYS: Record<string, string> = {
   Actions: 'groupActions',
 };
 
+/** ADR 1236 N1 — add the feature-introduced group keys; a host key always wins. */
+export function withFeatureGroupLabelKeys(host: Readonly<Record<string, string>>, feature: Readonly<Record<string, string>>): Record<string, string> {
+  return { ...feature, ...host };
+}
+
+export const GROUP_LABEL_KEYS: Record<string, string> = withFeatureGroupLabelKeys(HOST_GROUP_LABEL_KEYS, featureNavGroupLabelKeys());
+
 /**
  * ADR 1031 P2 — splice the groups features introduce (`FrontendFeature.navGroups`)
  * in directly after their anchor, so a feature places its own section (KickTodo's
  * 'KickTodo', after 'Workspace') without editing the host list above.
  */
-export function withFeatureNavGroups(host: readonly string[], groups: ReadonlyArray<{ label: string; after: string }>): string[] {
+export function withFeatureNavGroups(host: readonly string[], groups: ReadonlyArray<{ label: string; labelKey?: string; after: string }>): string[] {
   // Entry-chunk code, so no runtime refusal: an unknown anchor or a label already in
   // the order is a TEST failure over the shipped features (features.test.ts), the
   // ADR 0916 D3 posture. Here such a group is simply not spliced.

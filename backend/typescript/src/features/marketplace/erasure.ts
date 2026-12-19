@@ -36,6 +36,10 @@
  *   silently RE-ENABLE that pack host-wide for the workspace — the
  *   deletion-becomes-a-grant shape, on a surface whose whole job is to withhold
  *   something. Only `disabledBy` is a subject field, so only `disabledBy` goes.
+ *   (MOVED: the deny store, and this half of the eraser and exporter, are host
+ *   code since core-shrink S10, ADR 1241: `host/packEnablementStore.ts`, so a
+ *   build without the marketplace still erases them. This module now erases
+ *   reviews only.)
  *
  * WHAT THIS DELIBERATELY DOES NOT REACH, stated rather than implied (the
  * `crm:suppression` precedent — an unstated omission is how a whole feature
@@ -68,18 +72,14 @@ interface ReviewRow {
   reviewId: string; tenantId: string; orgId: string; packName: string;
   rating: number; body?: string; authorId: string; createdAt: string; updatedAt: string;
 }
-interface PackDisableRow {
-  id: string; tenantId: string; packName: string; disabledAt: string; disabledBy: string;
-}
 
 const reviews = new DurableCollection<ReviewRow>('marketplace:review', (r) => r.reviewId, undefined, (r) => r.tenantId);
-const packDisables = new DurableCollection<PackDisableRow>('marketplace:pack-disable', (r) => r.id, undefined, (r) => r.tenantId);
 
 /**
  * The registered eraser. `subjectKey` is whatever identity space the DSAR arrived
  * in (a `userId`, a CRM `contactId`, an analytics `sessionKey`, an email); both
- * stores here record an APP USER id, so the only leg that can match is an exact
- * comparison against `authorId` / `disabledBy`.
+ * store here records an APP USER id, so the only leg that can match is an exact
+ * comparison against `authorId`.
  *
  * RESIDUAL, named rather than left to be inferred (the `forms:submission`
  * precedent): a subject whose DSAR arrives ONLY as an email or a contactId — with
@@ -107,12 +107,6 @@ async function eraseMarketplaceSubject(tenantId: string, subjectKey: string): Pr
     anonymized += 1;
   }
 
-  for (const d of await packDisables.listForTenantIndexed(tenantId)) {
-    if (!forms.has(d.disabledBy)) continue;
-    await packDisables.put({ ...d, disabledBy: ERASED_VALUE });
-    anonymized += 1;
-  }
-
   if (anonymized > 0) log.info('marketplace_subject_erased', { tenantId, rows: anonymized });
 }
 
@@ -124,12 +118,12 @@ export function registerMarketplaceErasure(): void {
 
 /**
  * ADR 1170 P2 — the access-export mirror of `eraseMarketplaceSubject`, matched the
- * SAME way (`authorId` / `disabledBy` equal to a `subjectKeyForms` spelling of
+ * SAME way (`authorId` equal to a `subjectKeyForms` spelling of
  * the key, this tenant's index):
  *  - `marketplaceReviews`: the person's own reviews: id, org, pack, rating, the
- *    body they wrote and times;
- *  - `marketplacePackDisables`: packs they hid for the workspace, and when.
- * Read only.
+ *    body they wrote and times.
+ * Read only. (`marketplacePackDisables` moved with the deny store to
+ * `host/packEnablementStore.ts`, core-shrink S10.)
  */
 async function exportMarketplaceSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
   if (!tenantId || !subjectKey) return {};
@@ -137,11 +131,5 @@ async function exportMarketplaceSubject(tenantId: string, subjectKey: string): P
   const own = (await reviews.listForTenantIndexed(tenantId))
     .filter((r) => r.tenantId === tenantId && forms.has(r.authorId))
     .map((r) => ({ reviewId: r.reviewId, orgId: r.orgId, packName: r.packName, rating: r.rating, ...(r.body !== undefined ? { body: r.body } : {}), authorId: r.authorId, createdAt: r.createdAt, updatedAt: r.updatedAt }));
-  const disables = (await packDisables.listForTenantIndexed(tenantId))
-    .filter((d) => d.tenantId === tenantId && forms.has(d.disabledBy))
-    .map((d) => ({ packName: d.packName, disabledBy: d.disabledBy, disabledAt: d.disabledAt }));
-  return {
-    ...(own.length ? { marketplaceReviews: own } : {}),
-    ...(disables.length ? { marketplacePackDisables: disables } : {}),
-  };
+  return own.length ? { marketplaceReviews: own } : {};
 }

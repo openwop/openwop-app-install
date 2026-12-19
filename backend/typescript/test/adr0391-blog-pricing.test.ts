@@ -389,7 +389,9 @@ describe('ADR 0391 — pricing CMS section', () => {
     // renders through the ONE server section renderer (semantic stub: heading + CTA)
     const pre = await rawGet(`/host/openwop-app/public/${encodeURIComponent(orgId)}/prerender/${encodeURIComponent(slug)}`);
     expect(pre.status).toBe(200);
-    expect(pre.body).toContain('<h2 id="plans">Plans</h2>'); // R2-D10 — headings carry stable anchor ids
+    // R2-D10 — headings carry stable anchor ids. ADR 1244 — the page has no
+    // hero, so its first section heading is the page's <h1>.
+    expect(pre.body).toContain('<h1 data-owp-title id="plans">Plans</h1>');
     expect(pre.body).toContain('<a href="/pricing">Compare</a>');
   });
 });

@@ -5,6 +5,8 @@
  * email-sequence draft into real, sendable entities: one `draft` template + one
  * `draft` campaign PER email step (the Campaign model holds a single templateId, so
  * a step = a campaign — nothing is orphaned, every step is independently sendable).
+ * Each campaign keeps what the draft planned for it (LIF-14: place, delay, the other
+ * subject lines) as a record; nothing is scheduled.
  * It NEVER calls `sendCampaign`: the send (fan-out + provider dispatch, consent gate)
  * stays a deliberate human action. Tenant comes from the run scope (never args) — the
  * cross-tenant isolation guard; org is node-supplied (the service enforces the key).
@@ -17,14 +19,29 @@ import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from 
 // ADR 0655 D4 (EMWF-4 — the ANLWF-2 class): a missing `orgId` is a typed refusal, never
 // a coerced `''` that lists nobody's templates as success-with-empty.
 import { requireString } from '../featureRoute.js';
-import { listTemplates, getTemplate, renderTemplate, createTemplate, createCampaign, draftRowId, listSendsForMarketingCampaign } from './emailService.js';
+import { listTemplates, getTemplate, getCampaign, renderTemplate, createTemplate, createCampaign, draftRowId, listSendsForMarketingCampaign, marketingCampaignStop } from './emailService.js';
 import { submitForReview } from './sendApproval.js';
+import { sequenceStepOf } from './sequencePlan.js';
+import { OpenwopError } from '../../types.js';
+import type { CampaignStopReason } from '../../host/autonomyPolicy/enforce.js';
 import { runOrgScopeSubject } from '../../host/accessControlService.js';
 import { CONTACT_STAGES, type ContactStage } from '../crm/contactsService.js';
 
 /** First non-empty string in a possibly-mixed array (subject-line variants). */
 function firstStr(v: unknown): string {
   return Array.isArray(v) ? str(v.find((x) => typeof x === 'string' && x.length > 0)) : '';
+}
+
+const statusUnreadable = (campaignId: string): OpenwopError =>
+  new OpenwopError('internal_error', 'These emails were published before, and the status of their campaign could not be read, so it is not known whether they can still be sent. Try again.', 503, { reason: 'campaign_status_unreadable', campaignId });
+
+/** The stop on an email drafted earlier under this id, or null when there is none. Typed when
+ *  it cannot be read: handing that email back would call a stopped one published. */
+async function earlierDraftStop(tenantId: string, orgId: string, campaignId: string): Promise<CampaignStopReason | null> {
+  const earlier = await getCampaign(tenantId, orgId, campaignId);
+  const stop = earlier ? await marketingCampaignStop(earlier) : null;
+  if (stop === 'campaign_status_unreadable') throw statusUnreadable(campaignId);
+  return stop;
 }
 
 const INTERNAL = new Set(['tenantId', 'createdBy']);
@@ -51,7 +68,8 @@ export function buildEmailSurface(scope: BundleScope): FeatureSurface {
       // from the brief through the campaign owner; never from a free argument. A
       // campaign of another org does not link (the send is this org's).
       // A provenance read: a storage hiccup leaves the send unlinked, never fails the publish.
-      const mc = await campaignForRun((id) => hostExtStorage().getRun(id), tenantId, scope.runId, sourceBriefId).catch(() => null);
+      let linkUnreadable = false;
+      const mc = await campaignForRun((id) => hostExtStorage().getRun(id), tenantId, scope.runId, sourceBriefId).catch(() => { linkUnreadable = true; return null; });
       const marketingCampaignId = mc && mc.orgId === orgId ? mc.campaignId : undefined;
       const stageRaw = str(args.stage);
       const stage: ContactStage | undefined = CONTACT_STAGES.includes(stageRaw as ContactStage) ? (stageRaw as ContactStage) : undefined;
@@ -64,10 +82,23 @@ export function buildEmailSurface(scope: BundleScope): FeatureSurface {
         const subject = firstStr(e.subjectLines) || `${name} ${position}`;
         const body = str(e.body);
         // ADR 0848 D1 — tenant-qualified ids (the legacy id only when this workspace owns it).
-        const templateId = await draftRowId('template', tenantId, orgId, 'tpl:', `${base}:email-${position}`);
-        const campaignId = await draftRowId('campaign', tenantId, orgId, 'cmp:', `${base}:email-${position}`);
+        // The same sequence may have been published before for a campaign that was since
+        // deleted: that email stays stopped (ADR 0942), so the campaign that replaced it gets
+        // its own, under an id a replay finds again. Its own is looked for first, so removing
+        // the stopped one does not make a second email for this campaign.
+        let step = `${base}:email-${position}`;
+        let campaignId = await draftRowId('campaign', tenantId, orgId, 'cmp:', step);
+        if (marketingCampaignId) {
+          const ownStep = `${base}:${marketingCampaignId}:email-${position}`;
+          const ownId = await draftRowId('campaign', tenantId, orgId, 'cmp:', ownStep);
+          if ((await getCampaign(tenantId, orgId, ownId)) || (await earlierDraftStop(tenantId, orgId, campaignId)) === 'campaign_deleted') {
+            step = ownStep;
+            campaignId = ownId;
+          }
+        } else if (linkUnreadable && (await getCampaign(tenantId, orgId, campaignId))) throw statusUnreadable(campaignId);
+        const templateId = await draftRowId('template', tenantId, orgId, 'tpl:', step);
         const tpl = await createTemplate({ tenantId, orgId, name: `${name} · Email ${position}`, subject, body, createdBy, templateId });
-        const cmp = await createCampaign({ tenantId, orgId, templateId: tpl.templateId, createdBy, campaignId, ...(stage ? { stage } : {}), ...(sourceBriefId ? { sourceBriefId } : {}), ...(marketingCampaignId ? { marketingCampaignId } : {}) });
+        const cmp = await createCampaign({ tenantId, orgId, templateId: tpl.templateId, createdBy, campaignId, ...(stage ? { stage } : {}), ...(sourceBriefId ? { sourceBriefId } : {}), ...(marketingCampaignId ? { marketingCampaignId } : {}), sequence: sequenceStepOf(e, position, emails.length) });
         templateIds.push(tpl.templateId);
         campaignIds.push(cmp.campaignId);
       }

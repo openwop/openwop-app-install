@@ -4,6 +4,7 @@ import type { Plugin } from 'vite';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { PrioritySequencer } from './src/test/prioritySequencer';
 
 // ADR 0880 P0 — vitest's on-disk transform cache. MEASURED on 38 files: summed
 // transform 460 s → 149 s warm, wall −10%; the gate runs this lane twice (unit,
@@ -77,5 +78,8 @@ export default defineConfig({
     ...(process.env.OPENWOP_TRACEGATE_RECORD
       ? { reporters: ['default', ['json', { outputFile: `${process.env.OPENWOP_TRACEGATE_RECORD}/results.json` }]] }
       : {}),
+    // ADR 1252 D2 — under the gate, start the files this change touched first
+    // (Tracegate's priority.txt). Order only; unset, vitest's own order.
+    ...(process.env.OPENWOP_TRACEGATE_RECORD ? { sequence: { sequencer: PrioritySequencer } } : {}),
   },
 });

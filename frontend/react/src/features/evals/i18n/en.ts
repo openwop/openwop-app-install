@@ -322,4 +322,9 @@ export const messages = {
   aeReason_in_flight: 'That run is already starting. Wait for it, then check the history.',
   aeLane_chat: 'From chat',
   aeLane_run: 'From a run',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  leaderboardTileMeta_one: '{{score}} confidence · {{count}} rater',
+  leaderboardTileMeta_other: '{{score}} confidence · {{count}} raters',
+  leaderboardEmpty: 'No model feedback yet.',
 } as const;

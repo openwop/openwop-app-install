@@ -217,6 +217,34 @@ describe('PQ-1 residual / PQ-9 / PQ-10 — the orphan sweep on a default install
   });
 });
 
+describe('PQ-N5 — the orphan sweep reports held tenants as held, not purged', () => {
+  it('an unanchored anon prefix under legal hold is kept and counted in skippedHold', async () => {
+    const store = memStore();
+    const t = 'anon:held-orphan';
+    await store.put(partFileKey('2026-10-01', t, batchIdFor([{ id: `${t}x`, createdAt: '2026-10-01T00:00:00.000Z' }])), Buffer.from('x'));
+    await storage.kvSet(`${RETENTION_HOLD_KV_PREFIX}${t}`, JSON.stringify({ tenantId: t, reason: 'litigation', createdAt: NOW().toISOString() }));
+    const r = await sweepOrphanAnalyticsPrefixes(storage, { store, env: {}, now: NOW() });
+    expect(r).toMatchObject({ checked: 1, purged: 0, skippedHold: 1, files: 0 });
+    expect((await store.list(tenantPrefix(t))).length).toBe(1);
+  });
+
+  it('with no explicit store it sweeps every remembered local directory, not only the current store (review M4)', async () => {
+    const oldDir = await mkdtemp(path.join(tmpdir(), 'adr1192-pqn5-'));
+    try {
+      const oldStore = createLocalAnalyticsStore(oldDir);
+      await storage.setAppMeta(ANALYTICS_EXPORT_STATE_KEY, JSON.stringify({ storeLocations: [{ kind: 'local', location: oldStore.location }] }));
+      __setAnalyticsFileStoreForTests(memStore('current'));
+      const t = 'anon:old-dir-orphan';
+      await oldStore.put(partFileKey('2026-10-01', t, batchIdFor([{ id: `${t}x`, createdAt: '2026-10-01T00:00:00.000Z' }])), Buffer.from('x'));
+      const r = await sweepOrphanAnalyticsPrefixes(storage, { env: {}, now: NOW() });
+      expect(r).toMatchObject({ checked: 1, purged: 1, skippedHold: 0 });
+      expect(await oldStore.list(tenantPrefix(t))).toEqual([]);
+    } finally {
+      await rm(oldDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('PQ-N2 / PQ-N3 — a bad store never fails erasure; folded analytics export again', () => {
   it('PQ-N2: a store that cannot be resolved is logged, and the purge still deletes the outbox rows', async () => {
     await storage.appendAnalyticsOutbox([row('user:bad-dir', '1')]);

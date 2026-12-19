@@ -24,6 +24,7 @@ import {
 import { ensureSystemSite, SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG } from './systemSite.js';
 import { demoMode } from './demoMode.js';
 import { systemSiteSeedEnabled } from './systemSiteConfig.js';
+import { StorageScopedOnce } from './storageScopedOnce.js';
 
 const log = createLogger('host.marketingContentPages');
 
@@ -243,7 +244,8 @@ declareCollection('marketing-content-pages-seed', { // ADR 1169 P2
   owner: 'host', description: 'The version marker of the built-in marketing content pages seeded into the system site, so a boot reseeds only when the copy changed', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one seed marker per page set, overwritten in place' },
 });
 
-let ensuring: Promise<void> | null = null;
+// ADR 1237 P2 — once per bound storage, not per process (storageScopedOnce.ts).
+const ensuring = new StorageScopedOnce<void>();
 
 /** Replace a page's sections with the built-in copy + republish (system
  *  authority), keeping `updatedBy = system` so the page stays "unedited".
@@ -290,8 +292,7 @@ async function doEnsure(): Promise<void> {
 
 /** Ensure the host-global, published marketing pages exist (idempotent). */
 export function ensureMarketingContentPages(): Promise<void> {
-  if (!ensuring) ensuring = doEnsure().catch((err) => { ensuring = null; throw err; });
-  return ensuring;
+  return ensuring.run(doEnsure);
 }
 
 /** How many of these pages are present (drives the demo-data dashboard count). */

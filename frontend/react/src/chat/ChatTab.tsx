@@ -27,6 +27,7 @@ import { useFeatureAccess } from '../featureToggles/FeatureAccessContext.js';
 import { useAuth } from '../auth/useAuth.js';
 import { ChatSidebar } from './ChatSidebar.js';
 import { StateCard } from '../ui/StateCard.js';
+import { Button } from '../ui/Button.js';
 import { useClientDeepLink } from './useClientDeepLink.js';
 
 // ADR 0140 — lazy: the multi-tab deck is behind a default-OFF toggle, so it must NOT
@@ -34,6 +35,9 @@ import { useClientDeepLink } from './useClientDeepLink.js';
 const TabChatDeck = lazy(() => import('./tabDeck/TabChatDeck.js').then((m) => ({ default: m.TabChatDeck })));
 // Setup/settings are a separate state; ready chat does not need their code.
 const BYOKWizard = lazy(() => import('../byok/BYOKWizard.js').then((m) => ({ default: m.BYOKWizard })));
+// Core-shrink Wave 2 (ADR 1241) — what features mount with the chat (`chatMounts`).
+// Lazy: the registry reader's top-level await stays off the chat's first render.
+const ChatFeatureMounts = lazy(() => import('./ChatFeatureMounts.js').then((m) => ({ default: m.ChatFeatureMounts })));
 import { BackendStatusCard } from './BackendStatusCard.js';
 import { SessionExpiredCard } from './SessionExpiredCard.js';
 import { registerDefaultCards } from './registry/defaultCards.js';
@@ -71,18 +75,9 @@ export function ChatTab(): JSX.Element {
   // to the `?conversation=` link both layouts already read.
   const clientLink = useClientDeepLink(status === 'ready' && !forceWizard);
 
-  // ADR 0993 D1 — the prompt library as `/p-<slug>` commands, for BOTH chat shells
-  // (the multi-tab deck never registered them). Lazy: the module stays out of the
-  // entry chunk. Re-read on visibility; the module skips reads under a minute old.
-  const chatReady = status === 'ready';
-  useEffect(() => {
-    if (!chatReady) return;
-    const load = (force: boolean) => { void import('./promptCommands.js').then((m) => m.registerWorkspacePromptCommands({ force })); };
-    load(true); // a mount or an identity change always re-reads
-    const onVis = () => { if (document.visibilityState === 'visible') load(false); };
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, [chatReady, user?.uid]);
+  // ADR 0993 D1 — the prompt library's `/p-<slug>` commands moved to the prompts
+  // feature's `chatMounts` contribution (core-shrink W2, ADR 1241): `ChatFeatureMounts`
+  // below mounts it in both shells while the `prompts` toggle is on.
 
   // Auto-refresh storedRefs when the tab becomes visible (e.g., after
   // the user resolves an issue in another tab). BACKGROUND refresh — it must
@@ -122,6 +117,21 @@ export function ChatTab(): JSX.Element {
     );
   }
 
+  // ADR 0517 — a saved binding this build cannot use is NOT a missing key: the
+  // first-run wizard here would silently replace the user's newer choice. Say so,
+  // and make replacing it an explicit action.
+  if (status === 'unsupported-config' && !forceWizard) {
+    return (
+      <div className="u-flex-1 u-minh-0 u-overflow-y-auto">
+        <StateCard
+          announce
+          title={t('byok:unsupportedConfig')}
+          action={<Button variant="secondary" onClick={() => setForceWizard(true)}>{t('byok:unsupportedConfigChoose')}</Button>}
+        />
+      </div>
+    );
+  }
+
   const needsWizard = status !== 'ready' || forceWizard;
 
   if (needsWizard) {
@@ -147,6 +157,8 @@ export function ChatTab(): JSX.Element {
           // Seeded so the key step can offer a key this workspace already has
           // instead of minting a duplicate (ADR 0517 fix A).
           storedRefs={storedRefs}
+          // Pre-selects the bound key when the workspace has several (ADR 0517).
+          boundRef={config?.credentialRef ?? null}
           onComplete={async (cfg) => {
             // Clear FIRST. Re-setting the same string is a no-op for React, so a second
             // refusal re-rendered nothing and `Notice`'s announce effect never re-fired —
@@ -189,6 +201,7 @@ export function ChatTab(): JSX.Element {
     return (
       <SignInRequiredContext.Provider value={signInRequired}>
         {clientLinkNotice}
+        <Suspense fallback={null}><ChatFeatureMounts /></Suspense>
         <Suspense fallback={<div className="u-flex-1 u-minh-0" />}>
           <TabChatDeck key={user?.uid ?? 'anon'} config={config!} byokStored={byokStored} onReconfigureBYOK={reconfigureBYOK} />
         </Suspense>
@@ -199,6 +212,7 @@ export function ChatTab(): JSX.Element {
   return (
     <SignInRequiredContext.Provider value={signInRequired}>
       {clientLinkNotice}
+      <Suspense fallback={null}><ChatFeatureMounts /></Suspense>
       <ChatSidebar
         byokStored={byokStored}
         config={config!}

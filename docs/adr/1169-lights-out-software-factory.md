@@ -58,6 +58,9 @@ after greens, starting at about 25.
 - Merging runs all night and through the day, as long as PRs are ready. Deploys stay in the
   window (F5), unless the user asks.
 
+  > **CORRECTED 2026-12-02 (user decision): the night release window is retired; trains, merges and deploys run 24/7 whenever the heavy slot is free.** F5's deploys therefore run whenever a repo's main moves
+  > and the slot is free (no window, no 05:00 ET cutoff), still under the user's go.
+
 **Throughput, honestly.** On the user's PC with three to four parallel slots and gates cut to
 about 20–30 minutes by Tracegate selection, a night holds roughly 40–80 sub-batch gates. At 25
 PRs a sub-batch that is 1,000–2,000 PRs across all repos, if almost every PR arrives green. Each
@@ -104,6 +107,19 @@ each repo whose main moved deploys automatically under the user's standing night
 3. a **canary window**: the error rate, 5xx rate and p95 latency over 15 minutes stay within the
    previous revision's baseline;
 4. the deploy machine still holds the deployer role at the deploy's epoch (ADR 1166 D10).
+
+> **CORRECTED 2026-12-17: the canary's p95 no longer counts live streams.**
+> Cloud Run's latency metric records how long a stream stayed open and has no
+> path label. Two ~290 s notification streams closing at t+7m moved the p95 of
+> f53d1510 from 434 to 574 ms, over the 500 ms floor, and it was rolled back with
+> no 5xx, no error log and no code cause found. The same flaw can hide a real
+> slowdown: one baseline read 270,693 ms. The p95 now comes from the request log
+> with the stream routes left out, for both the baseline and the new revision.
+> The metric still judges when the log is unreadable, incomplete or over 10,000
+> requests, and each canary line says which one judged. A metric baseline above
+> 30 s can only be streams, so p95 is then judged against the floor alone. No
+> threshold changed. **Known blind spot:** `GET /runs/:id/events` has a JSON mode
+> the log cannot tell from its stream, so a slowdown of only that mode is missed.
 
 Any failure shifts traffic back to the kept previous revision by name (ADR 1166 D12), confirms
 the old commit is serving, and sends fix requests to the owners of the PRs in that deploy.

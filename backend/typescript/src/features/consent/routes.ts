@@ -25,7 +25,7 @@ import { recordGovernanceDecision } from '../../host/governanceDecisionLog.js';
 import { callerSubject } from '../../host/requestSubject.js';
 import { mintPublicSubjectToken, verifyPublicSubjectToken } from './publicSubjectToken.js';
 import { requireCategories } from './surface.js';
-import { visitorRegionOf } from './visitorRegion.js';
+import { regionLookupConfigured, visitorRegionOf } from './visitorRegion.js';
 
 // ADR 0657 D4 (CNWF-5) — a per-org fixed-window budget on the public capture (the it.9
 // analytics-beacon shape): the per-IP limiter alone lets one visitor mint an unbounded
@@ -278,6 +278,8 @@ export function registerConsentRoutes(deps: RouteDeps): void {
       res.json({
         policy: (await getPolicy(tenantId)) ?? { tenantId, regulatedRegions: [], defaultMode: 'opt-in' as DefaultMode },
         ...(hold ? { legalHold: { reason: hold.reason, since: hold.createdAt } } : {}),
+        // PLT-10 — 'off' = no country is known, so every visitor is asked.
+        regionLookup: regionLookupConfigured() ? 'on' : 'off',
       });
     } catch (err) { next(err); }
   });

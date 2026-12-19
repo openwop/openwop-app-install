@@ -10,6 +10,7 @@ import { Button } from '../ui/Button.js';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
+import { CHANNELS_FEATURE, CHAT_EXPORT_FEATURE, deepLinkOpenable, useChannelsShown, useChatFeatureUsable } from './chatFeatureGates.js';
 import { ChatHeader } from './ChatHeader.js';
 import { ConversationView } from './ConversationView.js';
 import { LeftRail, type LeftRailTab } from './leftRail/LeftRail.js';
@@ -436,21 +437,26 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
     refreshList: sessionsCollection.refresh,
     onOpenConversation: selectConversation,
   });
+  // Core-shrink W2 (ADR 1241) — Export/Import show only while `chat-export` is on.
+  const exportOn = useChatFeatureUsable(CHAT_EXPORT_FEATURE);
 
   // ADR 0054 D3 — deep-link a specific conversation (e.g. "Open project chat"):
   // `/chat?conversation=<sessionId>` opens it once it has loaded into the sidebar
   // list, then strips the param. Mirrors the `?agent=` deep-link above.
+  // Core-shrink W3 (ADR 1241): a channel opens only while channels are shown; while
+  // they are off the link waits, as for an id not in the list.
+  const deepLinkChannelsShown = useChannelsShown();
   const deepLinkConvHandled = useRef<string | null>(null);
   useEffect(() => {
     const wanted = searchParams.get('conversation');
     if (!wanted || deepLinkConvHandled.current === wanted) return;
-    if (!sessionsCollection.sessions.some((s) => s.sessionId === wanted)) return; // list may still be loading
+    if (!deepLinkOpenable(sessionsCollection.sessions, wanted, deepLinkChannelsShown)) return; // list may still be loading
     deepLinkConvHandled.current = wanted;
     void selectConversation(wanted);
     const next = new URLSearchParams(searchParams);
     next.delete('conversation');
     setSearchParams(next, { replace: true });
-  }, [searchParams, setSearchParams, sessionsCollection.sessions, selectConversation]);
+  }, [searchParams, setSearchParams, sessionsCollection.sessions, selectConversation, deepLinkChannelsShown]);
 
 
   // Per-turn capability hints sourced from providers.json for the active model.
@@ -523,14 +529,18 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
   // channelsClient out of the eager chunk). Optimistic until known: the create
   // dialog maps a 403 to the role copy anyway.
   const [canCreateChannel, setCanCreateChannel] = useState(true);
+  // Core-shrink W3 (ADR 1241) — no role probe while channels are off or absent (the
+  // route would 404); the rail hides the actions itself (`useChannelsShown`).
+  const channelsUsable = useChatFeatureUsable(CHANNELS_FEATURE);
   useEffect(() => {
+    if (!channelsUsable) return undefined;
     let live = true;
     void import('../client/channelsClient.js')
       .then(({ canCreateChannels }) => canCreateChannels())
       .then((ok) => { if (live) setCanCreateChannel(ok); })
       .catch(() => { /* unknown — keep the affordance; the server decides */ });
     return () => { live = false; };
-  }, []);
+  }, [channelsUsable]);
   const [showBrowseChannels, setShowBrowseChannels] = useState(false);
   const [showChannelDetails, setShowChannelDetails] = useState(false);
   const onChannelCreated = useCallback((channelId: string) => {
@@ -803,8 +813,10 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
           onNewChat={() => { cadence.cancel(); reset(); }}
           onBranch={() => { void onBranch(); }}
           onCompare={openCompare}
-          onExport={(format: 'md' | 'json') => { void onExport(format); }}
-          onImport={(f: File) => { void onImport(f); }}
+          {...(exportOn ? {
+            onExport: (format: 'md' | 'json') => { void onExport(format); },
+            onImport: (f: File) => { void onImport(f); },
+          } : {})}
           onShare={() => { void onShare(); }}
           session={session}
           modelSwitcher={modelSwitcher}

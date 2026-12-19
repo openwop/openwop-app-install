@@ -1,0 +1,24 @@
+# MacBook-Pro-4's heavy work (CasaVoga trains and casavoga-prod deploys), ET, as its
+# session openwop-app-b1 reported it on the release bus 2026-12-07..08. A start not
+# reported is taken as the previous item's end (b1 runs them back to back).
+# CasaVoga moved back to Pro-4 at ~07:25 ET 12-07; before that its slot is unknown
+# and is taken as FREE (so rows before then are an upper bound).
+# start	end	what
+2026-12-07T08:34	2026-12-07T11:30	casavoga T1
+2026-12-07T11:30	2026-12-07T13:18	casavoga-prod deploy 23cad80cc (one reaped attempt + the rerun)
+2026-12-07T13:18	2026-12-07T16:00	casavoga T2 (RED)
+2026-12-07T16:00	2026-12-07T17:42	casavoga T2b
+2026-12-07T17:42	2026-12-07T18:21	casavoga-prod deploy c6cda780e
+2026-12-07T18:21	2026-12-07T19:39	casavoga T3 (+ fix, re-gate)
+2026-12-07T19:39	2026-12-07T20:53	casavoga T4
+2026-12-07T20:53	2026-12-07T21:16	casavoga-prod deploy 0f746efcd
+2026-12-07T21:16	2026-12-07T23:50	casavoga T5 (+ bisect, stopped)
+2026-12-07T23:50	2026-12-08T02:00	casavoga T6
+2026-12-08T02:00	2026-12-08T04:00	casavoga T7
+2026-12-08T04:00	2026-12-08T06:20	casavoga T6b
+2026-12-08T06:20	2026-12-08T08:50	casavoga T7b
+2026-12-08T08:50	2026-12-08T11:55	casavoga T7c
+2026-12-08T11:55	2026-12-08T12:24	casavoga-prod deploy 3484c051a
+2026-12-08T12:24	2026-12-08T13:00	casavoga T8b
+2026-12-08T13:00	2026-12-08T13:44	casavoga T8d
+2026-12-08T13:44	2026-12-08T14:20	casavoga T8e

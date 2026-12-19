@@ -307,11 +307,21 @@ async function boundCollectionIds(scope: BundleScope): Promise<string[] | undefi
  *  string keeps the tool block byte-stable for prompt caching (ADR 0315) — and is pinned
  *  by `test/agent-prompt-tool-ids.test.ts`. */
 /** ADR 0904 D11 — the model-facing descriptions. True whatever embedder is configured
- *  (local hash, BYOK, or the operator's): they never promise "lexical" or "no network". */
+ *  (local hash, BYOK, or the operator's): they never promise "lexical" or "no network".
+ *
+ *  ADR 1225 D1 (P1) — they said "semantic and keyword retrieval" in every configuration,
+ *  which the default local hash embedder makes false: it matches words, not meaning
+ *  (`embedderIsSemantic`). The text stays ONE fixed string (D11's prompt-caching reason;
+ *  one search also spans collections on different embedders), so it now says what is
+ *  true everywhere. CORRECTED 2026-12-10 (review of #6724): the first wording said
+ *  "keyword matching always", false for a `dense` collection, which has no keyword
+ *  channel. It now names the per-collection choice and keeps "meaning-based" conditional
+ *  on an AI embedding provider. Pinned by `agent-prompt-tool-ids.test.ts`
+ *  and `kb-1225-embedder-kind.test.ts`. */
 export const KNOWLEDGE_TOOL_DESCRIPTION =
-  "Search this workspace's knowledge base (semantic and keyword retrieval over its document collections; a built-in demo corpus when it has none). Returns the most relevant chunks with their sources and a 0-1 relevanceScore. Use it to ground an answer in the knowledge base before responding.";
+  "Search this workspace's knowledge base (over its document collections: keyword matching, meaning-based matching, or both, depending on each collection's settings; meaning-based matching only where a collection uses an AI embedding provider; a built-in demo corpus when it has none). Returns the most relevant chunks with their sources and a 0-1 relevanceScore. If a search finds nothing on-point, retry with the words the documents would use. Use it to ground an answer in the knowledge base before responding.";
 export const KNOWLEDGE_RETRIEVER_DESCRIPTION =
-  "Retrieve the most relevant passages from this workspace's knowledge base (semantic and keyword retrieval over its document collections) to ground an answer. Returns the matching chunks and their sources.";
+  "Retrieve the most relevant passages from this workspace's knowledge base (over its document collections: keyword matching, meaning-based matching, or both, depending on each collection's settings; meaning-based matching only where a collection uses an AI embedding provider) to ground an answer. Returns the matching chunks and their sources.";
 
 const KNOWLEDGE_SEARCH: BuiltinTool = {
   // RFC 0137 §F1 — KB chunks carry per-chunk contentTrust — synced/ingested docs are untrusted
@@ -422,7 +432,7 @@ const HTTP_FETCH: BuiltinTool = {
 /** RAG retriever ids (`core.rag.retriever-basic`, `…retriever-contextual-compression`)
  *  that agent packs declare. The `core.openwop.rag` pack's retriever NODES throw
  *  HOST_CAPABILITY_MISSING here; we back these ids with the host's knowledge surface
- *  (the same retrieval behind `openwop:knowledge.search` — hybrid semantic + keyword
+ *  (the same retrieval behind `openwop:knowledge.search` — hybrid dense + keyword
  *  over the workspace's KB, ADR 0904 D11) so a research agent's "retrieve from the KB"
  *  step actually returns grounded chunks. */
 function knowledgeRetrieverTool(name: string, effect: BuiltinTool['effect']): BuiltinTool {

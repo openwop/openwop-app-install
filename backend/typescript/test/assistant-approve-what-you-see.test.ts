@@ -22,8 +22,8 @@
  */
 import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
-import { cardFieldsFor } from '../src/features/assistant/actionApproval.js';
-import type { PendingActionKind } from '../src/features/assistant/assistantService.js';
+import { cardFieldsFor } from '../src/host/actionQueue/approval.js';
+import type { PendingActionKind } from '../src/host/actionQueue/store.js';
 
 const ALL_KINDS: readonly PendingActionKind[] = ['email.send', 'calendar.invite', 'calendar.reschedule', 'nudge', 'servicedesk.reply'];
 

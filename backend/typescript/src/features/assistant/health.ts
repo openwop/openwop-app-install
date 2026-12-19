@@ -10,7 +10,8 @@
  * `openwop.*`.
  */
 
-import { listCommitments, listPendingActions } from './assistantService.js';
+import { listCommitments } from './assistantService.js';
+import { listPendingActions } from '../../host/actionQueue/store.js';
 import { listLoopStatuses, type AssistantLoopStatus } from './loops.js';
 // NOTE: connector health (active / needs-reconsent counts) deliberately does
 // NOT appear here — that would be a cross-feature import (assistant →

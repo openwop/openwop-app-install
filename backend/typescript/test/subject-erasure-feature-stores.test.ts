@@ -121,6 +121,7 @@ const FIELD_START = String.raw`(?:^|[{;,])[ \t]*`;
  * with the two-run recipe in the `FIELD_START` docblock: population
  * **117 -> 121**, ADDED 4, LOST 0. By name:
  *   assistant:pending-action   (`approvedByUserId`) — COVERED by features/assistant/erasure.ts
+ *                              (host/actionQueue/erasure.ts since core-shrink S10)
  *   kicktodo-wearable-link     (`providerUserId`)   — COVERED (eraseWearableLinksForSubject),
  *                              but BOUND FOR THE WRONG FIELD — see the note below
  *   strategy:cadence           (`ownerUserId`)      — COVERED (eraseSubjectStrategy -> eraseCadenceSubject)
@@ -502,7 +503,11 @@ const REVIEWED_EXEMPT = new Map<string, string>([
  * owning feature has to choose. Reclaimed today only by tenant teardown.
  */
 const ACTOR_ATTRIBUTED_DEBT = new Map<string, string>([
-  ['chatwidget:config', 'A public chat-widget configuration (`createdBy` + a minted token). The widget must keep working when its author leaves, so this is re-attribute-or-transfer, not delete.'],
+  // ── `chatwidget:config` WAS RECORDED HERE (the last entry). It left on
+  //    2026-12-01 (user decision): `eraseChatWidgetConfigSubject` in
+  //    chat-widget/widgetService.ts re-attributes `createdBy` to ERASED_USER_REF
+  //    and keeps the widget serving (token, allowlist and agent untouched).
+  //    `test/chatwidget-config-erasure.test.ts` witnesses it through eraseSubject.
   // ── `knowledge-sync:source` WAS RECORDED HERE and is not any more, and the
   //    removal is the point rather than a tidy-up. ADR 0605 Tier 3 added
   //    `SyncSource.createdBy`, which made the store actor-attributed and visible
@@ -671,7 +676,10 @@ const ACTOR_ATTRIBUTED_DEBT = new Map<string, string>([
  *  this ledger. Each feature now registers an eraser that re-attributes the actor field
  *  to `ERASED_USER_REF` (host/subjectActorReattribution.ts) and keeps the row; the
  *  re-attribution target the old notes asked for is that tombstone. Ledger 1, ceiling 1. */
-const ACTOR_DEBT_CEILING = 1; // Data A+ — six campaign-brief stores (13 -> 7); CAT-11 six org-config stores (7 -> 1)
+/*  ADR 0464 (2026-12-01, user decision) — 1 -> 0: `chatwidget:config` leaves this
+ *  ledger. Its eraser re-attributes `createdBy` and keeps the widget. The ledger is
+ *  EMPTY: every actor-attributed first-party store has an eraser or a reviewed reason. */
+const ACTOR_DEBT_CEILING = 0; // Data A+ — six campaign-brief stores (13 -> 7); CAT-11 six org-config stores (7 -> 1); chatwidget:config (1 -> 0)
 
 /** NO-GROWTH: debt may only shrink. Raising this is a deliberate, reviewable act.
  *  RAISED 4→5 (2026-08-15, the R3 subjectId widening): the WIDENED matcher found
@@ -947,9 +955,15 @@ function expandNestedTypes(src: string, body: string): string {
  * one: it does not add a SEVENTH SIGNAL, it makes the existing six actually see
  * the bodies they were written for.
  */
+/** Core-shrink S10.4 (ADR 1241): the content kernel moved row types a feature store still
+ *  uses into `src/host/contentKernel` (`EntityRecord`, the `entity:record` row). The index
+ *  read only `src/features`, so `entity:record` lost its `createdBy` signal and fell out of
+ *  the census when its type moved, though the row did not change. Feature declarations come
+ *  first and win on a name clash; the kernel only fills names no feature declares. */
+const CONTENT_KERNEL_ROOT = join(SRC_ROOT, 'host', 'contentKernel');
 const CROSS_FILE_TYPE_INDEX: ReadonlyMap<string, string> = (() => {
   const out = new Map<string, string>();
-  for (const file of walkFeatures()) {
+  for (const file of [...walkFeatures(), ...walk(CONTENT_KERNEL_ROOT)]) {
     const src = readFileSync(file, 'utf8');
     for (const m of src.matchAll(/\b(?:interface|type)\s+([A-Za-z_]\w*)/g)) {
       const body = typeBodyIn(src, m[1]!);
@@ -1100,6 +1114,15 @@ function featureRegistersEraser(file: string): boolean {
 const stores = enumerateSubjectBearingFeatureStores();
 
 describe('ADR 0464 — feature-owned subject-bearing stores', () => {
+  it('core-shrink W2c: the entities stores moved to the host content kernel, so the HOST gate governs them', () => {
+    // S10.4 moved entity:record's row type into host/contentKernel; W2c moved the store
+    // itself (with the entities service and its eraser). A feature census that still
+    // claimed it would double-govern it: subject-erasure-coverage.test.ts lists
+    // entity:type and entity:record as ERASED by eraseEntitiesSubject.
+    expect(existsSync(join(CONTENT_KERNEL_ROOT, 'entitiesService.ts'))).toBe(true);
+    for (const ns of ['entity:type', 'entity:record']) expect(stores.has(ns), `${ns} is not a feature store any more`).toBe(false);
+  });
+
   it('the enumeration is NON-VACUOUS (a broken walker would pass everything)', () => {
     // KB-3 raised the floor with the widening: 44 topic-signal stores + 49 added by
     // the actor signal. A floor below the pre-widening population would let the new
@@ -1186,8 +1209,10 @@ describe('ADR 0464 — feature-owned subject-bearing stores', () => {
     // store in the assistant feature (a literal outbound message body plus raw
     // recipient addresses). If the suffix-tolerant userId signal ever stops
     // seeing it, this gate goes back to reporting silence over it.
-    expect(stores.has('assistant:pending-action'), 'the \\w*UserId signal').toBe(true);
-    expect(stores.get('assistant:pending-action')?.signal).toBe('topic');
+    // Core-shrink S10 (ADR 1241 P5 Wave 2): the queue is HOST code now
+    // (`host/actionQueue/store.ts`), so this feature-directory gate no longer sees
+    // it. Its coverage is pinned where it went, in the COS-1 family case below.
+    expect(stores.has('assistant:pending-action'), 'the pending-action queue is host code now, not a feature store').toBe(false);
 
     // CONS-7 widening tripwires. Named individually because each exercises a
     // DIFFERENT half, and a single representative would let one half go blind:
@@ -1570,7 +1595,6 @@ describe('ADR 0464 — feature-owned subject-bearing stores', () => {
     for (const [ns, why] of [
       ['commerce-connect:listing-tombstone', 'the bare `by` signal — the row was reachable by NO eraser, NO purger and NO tenant teardown'],
       ['commerce-connect:paid-listing', 'the NESTED `stateMeta: { by: string }` signal'],
-      ['marketplace:pack-disable', 'the `disabledBy` signal'],
       ['marketplace:review', 'already visible via `authorId` — the ONE of thirteen that was'],
     ] as const) {
       expect(stores.has(ns), why).toBe(true);
@@ -1599,6 +1623,20 @@ describe('ADR 0464 — feature-owned subject-bearing stores', () => {
     const mktSrc = readFileSync(join(FEATURES_ROOT, 'marketplace', 'erasure.ts'), 'utf8');
     expect(/ANONYMIZE, DO NOT DELETE/.test(mktSrc)).toBe(true);
     expect(/RESIDUAL/.test(mktSrc), 'the eraser must name the identity spaces it cannot reach').toBe(true);
+
+    // Core-shrink S10 (ADR 1241 P5 Wave 2): `marketplace:pack-disable` (the
+    // `disabledBy` signal) is no longer a FEATURE store, so this feature-directory
+    // gate cannot see it. It moved with its eraser to `host/packEnablementStore.ts`,
+    // registered from the host boot list, so a build without the marketplace still
+    // erases it. Pinned here so the move cannot drop the coverage on the way.
+    const HOST_ROOT = join(FEATURES_ROOT, '..', 'host');
+    expect(stores.has('marketplace:pack-disable'), 'the deny store is host code now, not a feature store').toBe(false);
+    const hostStore = stripComments(readFileSync(join(HOST_ROOT, 'packEnablementStore.ts'), 'utf8'));
+    expect(hostStore.includes("'marketplace:pack-disable'"), 'the host module owns the namespace').toBe(true);
+    expect(/registerSubjectEraser\(\s*erasePackEnablementSubject\s*\)/.test(hostStore), 'and registers its eraser').toBe(true);
+    expect(/disabledBy:\s*ERASED_VALUE/.test(hostStore), 'anonymize the actor, never delete the deny row').toBe(true);
+    const hostBoot = stripComments(readFileSync(join(HOST_ROOT, 'hostSubjectErasers.ts'), 'utf8'));
+    expect(/registerPackEnablementErasure\(\)/.test(hostBoot), 'wired from the host eraser boot list').toBe(true);
   });
 
   it('MPL-7: the widening closes 4 of 13 — the NINE it does not reach are named, not implied', () => {
@@ -1646,11 +1684,25 @@ describe('ADR 0464 — feature-owned subject-bearing stores', () => {
   it('COS-1: the assistant family is COVERED, its per-store decisions are stated, and the stores this gate STILL cannot see are named', () => {
     // The five namespaces the gate CAN see must all read covered, and none may
     // sit in a debt ledger while covered (the debt would be a lie).
-    for (const ns of ['assistant:commitment', 'assistant:decision', 'assistant:meeting', 'assistant:stakeholder', 'assistant:pending-action']) {
+    for (const ns of ['assistant:commitment', 'assistant:decision', 'assistant:meeting', 'assistant:stakeholder']) {
       expect(stores.get(ns)?.hasEraser, `${ns} must be reached by features/assistant/erasure.ts`).toBe(true);
       expect(RECORDED_DEBT.has(ns), `${ns} is covered — the debt entry would now be false`).toBe(false);
       expect(ACTOR_ATTRIBUTED_DEBT.has(ns)).toBe(false);
     }
+    // Core-shrink S10 (ADR 1241 P5 Wave 2): the fifth, `assistant:pending-action`
+    // (the \w*UserId signal's find), moved with its eraser to the host action
+    // queue, registered from the host boot list so a build without the assistant
+    // still erases it. Pinned here so the move cannot drop the coverage.
+    expect(stores.has('assistant:pending-action'), 'the queue is host code now').toBe(false);
+    expect(RECORDED_DEBT.has('assistant:pending-action')).toBe(false);
+    const queueStore = stripComments(readFileSync(join(FEATURES_ROOT, '..', 'host', 'actionQueue', 'store.ts'), 'utf8'));
+    expect(queueStore.includes("'assistant:pending-action'"), 'the host module owns the namespace').toBe(true);
+    expect(/approvedByUserId\?:\s*string/.test(queueStore), 'the userId-shaped subject field is still there to erase').toBe(true);
+    const queueEraser = stripComments(readFileSync(join(FEATURES_ROOT, '..', 'host', 'actionQueue', 'erasure.ts'), 'utf8'));
+    expect(/registerSubjectEraser\(\s*eraseActionQueueSubject\s*\)/.test(queueEraser), 'the queue registers its eraser').toBe(true);
+    expect(/status:\s*a\.status === 'pending' \? 'rejected'/.test(queueEraser), 'and the cancel is still the load-bearing half').toBe(true);
+    const hostBoot = stripComments(readFileSync(join(FEATURES_ROOT, '..', 'host', 'hostSubjectErasers.ts'), 'utf8'));
+    expect(/registerActionQueueErasure\(\)/.test(hostBoot), 'wired from the host eraser boot list').toBe(true);
 
     // BLIND SPOTS, stated rather than implied — and this is the honest answer to
     // "does the fix make the stores visible to the gate, or merely add erasers
@@ -1970,6 +2022,7 @@ const SIGNAL_FREE_REVIEWED = new Map<string, string>([
   ['claude-code:presence', 'CHAN-F19 follow-up C: which instance a paired device\'s terminal is on: device id, instance id, connected and last-seen times. It names a device, not a person (terminalStore.ts); eraseClaudeCodeSubject deletes the subject\'s devices and their presence rows'],
   ['agent-deployment-pending-approvals', 'an open-approval claim: tenant, agent id, version, run id and created time'],
   ['agent-deployments', 'an agent version\'s deploy state: canary percent, channels, eval and run ids'],
+  ['analytics:excluded-daily', 'daily count per org of analytics events left out as automated; a number and a date, no user agent, address, session or visitor hash'],
   ['analytics:heat', 'daily heatmap counts per page, device and arm (views, clicks, scroll); page path only, no query'],
   ['analytics:heat-catalog', 'per-org list of page paths with first and last seen dates; keyed by a hash of tenant and org'],
   ['analytics:heat-page', 'legacy page index: tenant, org, page path, first and last seen'],
@@ -1996,6 +2049,7 @@ const SIGNAL_FREE_REVIEWED = new Map<string, string>([
   ['campaign-connectors:backfill', 'ad-platform backfill progress per tenant, org and platform: windows, lease, counts'],
   ['campaign-connectors:catalog-feed', 'product feed settings: enabled, version, catalog and merchant ids, language'],
   ['campaign-connectors:catalog-push', 'push ledger: platform, product item id, content hash and time'],
+  ['campaign-connectors:delivery-state', 'platform delivery state per dispatched campaign or ad: state, platform literal, sanitized policy text, times (ADR 0571 D3)'],
   ['campaign-connectors:perf', 'ad performance rows: campaign and ad set names, date, spend, clicks, conversions'],
   ['campaign-connectors:pixel', 'ad pixel config: platform, pixel id, ads customer id, conversion action names'],
   ['campaign-connectors:sync-state', 'sync cooldown per tenant, org and platform: last sync and success times, outcome'],
@@ -2070,19 +2124,13 @@ const SIGNAL_FREE_REVIEWED = new Map<string, string>([
   ['documents:canvasmap', 'a mapping row keyed tenant:org:canvasId to a document id'],
   ['email:engagement-by-contact-mark', 'a per-tenant backfill-done marker, keyed by tenant alone, with a timestamp'],
   ['email:webhook-config', 'a bounce-webhook registration: provider and enabled flag; the secret lives in BYOK'],
-  ['entity:count', 'a per-entity-type record count'],
-  ['entity:ref-idx', 'a reverse-reference pointer: tenant, target record key and source record key'],
-  ['entity:relationship', 'an entity-type relationship definition: from, to, cardinality, onDelete'],
-  ['entity:sysidx', 'ADR 1110: a product index marker: product id, name, type, price, currency, facets and listing flags; deliberately no createdBy'],
-  ['entity:sysidx-build', 'ADR 1110: a tenant waiting for a background index build (tenant, type, when)'],
-  ['entity:sysidx-built', 'ADR 1110: when a tenant index was last rebuilt'],
-  ['entity:sysidx-count', 'ADR 1110: a per-org row count'],
-  ['entity:sysidx-hour', 'ADR 1155 P3a: the UTC hour the index upkeep drift check last ran'],
-  ['entity:sysidx-manifest', 'ADR 1110: the index keys and projection hash of one row'],
-  ['entity:sysidx-pend', 'ADR 1110: an unfinished index write: row id, lease token and expiry'],
-  ['entity:taxonomy', 'a taxonomy definition: name and display name'],
-  ['entity:term', 'a taxonomy term: slug, label, order and parent'],
-  ['entity:term-idx', 'a term-membership pointer: tenant, term id and record key'],
+  // Core-shrink W2c (ADR 1241): entity:count, entity:ref-idx, entity:relationship,
+  // entity:taxonomy, entity:term and entity:term-idx moved to host/contentKernel with the
+  // entities service, so their reviews moved to the host gate (REVIEWED_EXEMPT there).
+  // Core-shrink S10.4 (ADR 1241): the seven entity:sysidx* stores moved to host/contentKernel with
+  // the system index, so the host gate (subject-erasure-coverage.test.ts) classifies them now.
+  // Five carry their reviews there as REVIEWED_EXEMPT; entity:sysidx and entity:sysidx-manifest
+  // go to ERASED, because the kanban card index (ADR 1155 P3b) puts the assignee id in them.
   ['env:environment', 'a deployment environment: name, order, protection and snapshot hash'],
   ['env:settings', 'per-tenant flag: whether promotion needs approval'],
   ['experiments:legacy-migration', 'a one-time migration marker keyed tenant::org::surface, with a timestamp'],
@@ -2114,7 +2162,6 @@ const SIGNAL_FREE_REVIEWED = new Map<string, string>([
   ['team-ledger:resync', 'the last resync day per tenant and ledger'],
   ['team-ledger:suggester-budget', 'a per-tenant daily classifier call count, keyed tenant:date'],
   ['team-ledger:suggester-done', 'an already-classified marker keyed by tenant and message ref'],
-  ['usage:rollup', 'per-tenant token and call totals by provider and model'],
   ['voice:realtime-config', 'per-tenant realtime provider and model; the credential is a BYOK ref'],
   ['webinars:event', 'a webinar record: provider event id, title, start time, connection and form ids'],
   ['webinars:form-binding', 'a binding row: form id, tenant, org, event id and connection id'],

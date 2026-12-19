@@ -6,7 +6,8 @@
  *
  * SAFETY SHAPE (the suggester's, ADR 0853 D3):
  *   - ENQUEUE on the one run-terminal seam (cheap; idempotent per run; always
- *     on — no toggle since 2026-10-07; the daily budget is the cost control);
+ *     on for a stamped run — a run is stamped only while the ledger toggle is on,
+ *     core-shrink W2c; the daily budget is the cost control);
  *   - CHECK on a bounded worker tick — never in-request (ADR 0699 D1) — with one
  *     headless call on the workspace's own model (not the quick class), produced text FENCED as untrusted, a strict
  *     parse, and a per-workspace daily budget;
@@ -41,7 +42,8 @@ import type { LedgerState } from './types.js';
 
 const log = createLogger('feature.team-intent-ledger.drift');
 
-/** The feature id model calls and suggestions are attributed to (no toggle: always on since 2026-10-07). */
+/** The feature id model calls and suggestions are attributed to (not a toggle; only a STAMPED run
+ *  is checked, and no run is stamped while the `team-intent-ledger` toggle is off). */
 export const DRIFT_FEATURE_ID = 'drift-detection';
 export const DRIFT_LIMITS = { producedChars: 8000, findings: 5, perTick: 5 } as const;
 export const driftDailyBudget = (): number => {
@@ -172,12 +174,24 @@ export const classifyDrift: DriftClassifier = async (tenantId, ledger, produced)
 
 /** One check from the per-workspace daily budget (shared by run and pull-request checks). */
 export async function takeDriftBudget(tenantId: string): Promise<boolean> {
-  const key = `${tenantId}:${today()}`;
-  const cur = await budget.get(key);
-  if ((cur?.count ?? 0) >= driftDailyBudget()) return false;
-  await budget.put({ key, tenantId, day: today(), count: (cur?.count ?? 0) + 1 });
-  return true;
+  const day = today();
+  const key = `${tenantId}:${day}`;
+  // ADR 0695 sweep (2026-12-19) — was get-then-put: concurrent run and pull-request
+  // checks all read N under the cap and all wrote N+1, so the daily budget could be
+  // overrun by the burst width. Bounded CAS loop, re-read each attempt. Exhaustion
+  // FAILS CLOSED (no check run), the safe side of a cap.
+  for (let attempt = 0; attempt < DRIFT_BUDGET_CAS_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await new Promise((res) => setTimeout(res, Math.random() * 25));
+    const cur = (await budget.get(key)) ?? null;
+    if ((cur?.count ?? 0) >= driftDailyBudget()) return false;
+    if (await budget.compareAndSwap(cur, { key, tenantId, day, count: (cur?.count ?? 0) + 1 })) return true;
+  }
+  log.warn('drift_budget_contention', { attempts: DRIFT_BUDGET_CAS_ATTEMPTS });
+  return false;
 }
+
+/** ADR 0695 sweep — the bound `usageRollup.ts` / `workflowBudgets.ts` use. */
+const DRIFT_BUDGET_CAS_ATTEMPTS = 8;
 
 /** One worker tick. Returns the number of runs checked. */
 export async function processDriftQueue(storage: Storage, classify: DriftClassifier = classifyDrift): Promise<number> {

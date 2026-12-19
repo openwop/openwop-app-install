@@ -22,13 +22,9 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
-import {
-  __resetAssistantStore,
-  listCommitments,
-  getPendingAction,
-  isAutoAllowEligible,
-} from '../src/features/assistant/assistantService.js';
-import { enqueueActionWithApproval, decideActionViaApproval } from '../src/features/assistant/actionApproval.js';
+import { __resetAssistantStore, listCommitments } from '../src/features/assistant/assistantService.js';
+import { getPendingAction, isAutoAllowEligible } from '../src/host/actionQueue/store.js';
+import { enqueueActionWithApproval, decideActionViaApproval } from '../src/host/actionQueue/approval.js';
 import { buildAssistantSurface } from '../src/features/assistant/surface.js';
 import { wrapForLLMPrompt } from '../src/host/promptInjectionGuard.js';
 import { builtinAgentTool } from '../src/host/agentToolProvider.js';

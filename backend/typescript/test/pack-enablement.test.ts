@@ -20,7 +20,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { __clearPackEnablement } from '../src/features/marketplace/packEnablementService.js';
+import { __clearPackEnablement } from '../src/host/packEnablementStore.js';
 
 let BASE: string;
 let server: http.Server;

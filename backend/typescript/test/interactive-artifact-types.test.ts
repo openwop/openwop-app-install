@@ -6,7 +6,7 @@
  * reopens to objects / drops chart's required `data` (`w27g2-iat-*` probes).
  */
 import { describe, it, expect, beforeAll } from 'vitest';
-import { registerInteractiveArtifactTypes } from '../src/features/interactive-artifacts/artifactTypes.js';
+import { registerInteractiveArtifactTypes } from '../src/host/interactiveArtifactTypes.js';
 import { getArtifactType, isRegisteredArtifactType, validateArtifact } from '../src/host/artifactTypes.js';
 
 beforeAll(() => { registerInteractiveArtifactTypes(); });

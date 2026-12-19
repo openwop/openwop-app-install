@@ -29,7 +29,7 @@ import { getApproval, getEmailSendApprovalHandler, listApprovals, type PendingAp
 import { DurableCollection, hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { emailSendReviewHash, withdrawReview } from '../src/features/email/sendApproval.js';
 import {
-  __resetEmailStore, createTemplate, createCampaign, sendCampaign, setSenderAddress, updateTemplate, getCampaign,
+  __resetEmailStore, createTemplate, createCampaign, sendCampaign, setEmailSender, updateTemplate, getCampaign,
   type EmailMessage, type Campaign,
 } from '../src/features/email/emailService.js';
 import { createContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
@@ -79,7 +79,7 @@ async function team() {
   const admin = client(); const adminId = await signup(admin, tenantId); await addMember(owner, orgId, adminId, ['admin']);
   const editor = client(); const editorId = await signup(editor, tenantId); await addMember(owner, orgId, editorId, ['editor']);
   const clientUser = client(); const clientId = await signup(clientUser, tenantId); await addMember(owner, orgId, clientId, ['editor']);
-  expect((await owner.put(E(orgId, '/settings'), { senderAddress: 'news@agency.test' })).status).toBe(200);
+  expect((await owner.put(E(orgId, '/settings'), { senderAddress: 'news@agency.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' })).status).toBe(200);
   const tpl: Res<{ templateId: string }> = await editor.post(E(orgId, '/templates'), { name: 'Launch', subject: 'Big news', body: 'Hello {{contact.name}}' });
   const cmp: Res<{ campaignId: string }> = await editor.post(E(orgId, '/campaigns'), { templateId: tpl.body.templateId });
   expect(cmp.status, JSON.stringify(cmp.body)).toBe(201);
@@ -534,7 +534,7 @@ describe('ADR 0905 D3/D4 — the service-level send gate', () => {
   beforeEach(async () => {
     await __resetEmailStore(); await __resetCrmStore(); await __resetConsentStore();
     delivered = [];
-    await setSenderAddress(T, T, 'sender@acme.test', 'u1');
+    await setEmailSender(T, T, { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
     for (const x of ['a', 'b', 'c']) await createContact({ tenantId: T, name: x, email: `${x}@x.com`, stage: 'lead' });
   });
 

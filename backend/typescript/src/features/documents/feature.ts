@@ -16,15 +16,41 @@ import { registerArtifactRoutes } from './artifactRoutes.js';
 import { buildDocumentsSurface, DOCUMENTS_SURFACE_POLICY } from './surface.js';
 import { setLaunchStudioDocumentResolver } from '../../host/launchStudioSurface.js';
 import { onCanvasDeleted } from '../../host/canvasLifecycle.js';
-import { getDocumentByIdForTenant, clearPromotedCanvasRefs, listDocumentsOwnedBy, deleteDocument, assetOwnerRefsOfDocuments } from './documentsService.js';
+import { getDocumentByIdForTenant, clearPromotedCanvasRefs, listDocumentsOwnedBy, deleteDocument, assetOwnerRefsOfDocuments, listDocumentsForTenant, canReadDocument, listVersions, getVersion, createTemplate } from './documentsService.js';
+import { registerDocumentArtifactSource } from '../../host/documentArtifactSource.js';
+
+/**
+ * Core-shrink S5 (ADR 1241 Wave 0) — the `document:` source of the artifact
+ * projection, the run-artifact store's document link, and the RFC 0142 emission
+ * witness reach this feature only through `host/documentArtifactSource.ts`.
+ * Idempotent; called from `registerRoutes` (boot) and by tests that drive those
+ * host modules without `createApp`.
+ */
+export function wireDocumentArtifactSource(): void {
+  registerDocumentArtifactSource({
+    getById: getDocumentByIdForTenant,
+    listForTenant: listDocumentsForTenant,
+    canRead: canReadDocument,
+    listVersions,
+    getVersion,
+    createEmissionTemplate: async ({ tenantId, orgId, name, artifactTypeId, createdBy }) => createTemplate({
+      tenantId, orgId, name, kind: 'doc',
+      outputFormat: 'markdown', promptBody: 'Produce a short conformance document.',
+      artifactTypeId, createdBy,
+    }),
+  });
+}
 import { registerAssetOwnerRefSource } from '../../host/assetOwnerRefSources.js';
 import { registerSubjectDependent } from '../../host/subjectDependents.js';
 import { registerDocumentsAgentTools } from './agentTools.js';
 import { registerDocumentsErasure } from './erasure.js';
+import { registerDocumentsShareResolvers } from './shareResolver.js';
 
 export const documentsFeature: BackendFeature = {
   id: 'documents',
   registerRoutes: (deps) => {
+    wireDocumentArtifactSource();
+    registerDocumentsShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     // ADR 1211 D6 — the owner backfill's `refs` source: the asset tokens each
     // document version shows, with the document's org and project.
     registerAssetOwnerRefSource('documents', assetOwnerRefsOfDocuments);

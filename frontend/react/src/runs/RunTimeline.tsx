@@ -31,9 +31,12 @@ import { CompactionNotice, findCompactionMarkers } from './CompactionNotice.js';
  *  - `node.completed` outputs `{ decision: 'auto' | 'notify-after' | 'approved', ruleId }`
  *    where `ruleId` is a policy rule (`ads.budget#esc0`, `plan.approve:client#default#preset`)
  *    or a resolver layer (`floor:fork-posture`, `ceiling:governance`, `agent:hitl`, `live:halt`);
- *  - `node.failed` error codes `autonomy_blocked` / `autonomy_rejected`.
+ *  - `node.failed` error codes `autonomy_rejected` and `BLOCKED_CODES`.
  */
 export type AutonomyBadge = { kind: 'auto' | 'notify-after' | 'approved'; ruleId: string } | { kind: 'blocked' | 'rejected' };
+/** The policy, or the campaign being paused, archived or deleted, blocked the step. The
+ *  backend keeps the same list (`isBlockedCode`, host/autonomyPolicy/enforce.ts). */
+const BLOCKED_CODES: ReadonlySet<unknown> = new Set(['autonomy_blocked', 'campaign_paused', 'campaign_archived', 'campaign_deleted']);
 const AUTONOMY_RULE_ID = /^(?:[a-z][a-z.-]*(?::[a-z]+)?#[a-z0-9#]+|(?:floor|ceiling|agent|live):[a-z-]+)$/;
 export function autonomyBadgeOf(ev: RunEventDoc | undefined): AutonomyBadge | null {
   if (!ev) return null;
@@ -45,7 +48,7 @@ export function autonomyBadgeOf(ev: RunEventDoc | undefined): AutonomyBadge | nu
   }
   if (ev.type === 'node.failed') {
     const code = (payload?.error as { code?: unknown } | undefined)?.code;
-    return code === 'autonomy_blocked' ? { kind: 'blocked' } : code === 'autonomy_rejected' ? { kind: 'rejected' } : null;
+    return BLOCKED_CODES.has(code) ? { kind: 'blocked' } : code === 'autonomy_rejected' ? { kind: 'rejected' } : null;
   }
   return null;
 }

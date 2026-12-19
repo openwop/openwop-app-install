@@ -106,6 +106,8 @@ export const messages = {
   telemetryRunsLabel: 'Runs · {{count}} awaiting approval',
   telemetryCycleLabel: 'Cycle time P50',
   telemetryCostLabel: 'Cost / cleared',
+  telemetryCostOlderForks_one: "{{count}} older forked run left out (its cost included the original run's)",
+  telemetryCostOlderForks_other: "{{count}} older forked runs left out (their cost included the original run's)",
   telemetryEscalationLabel: 'Escalation rate',
   telemetryOverrideLabel: 'Override rate · human step-ins',
   telemetryFalsePositiveLabel: 'False-positive',

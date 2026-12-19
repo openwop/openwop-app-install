@@ -1,8 +1,8 @@
 {
   "version": 1,
   "summary": {
-    "namespaces": 614,
-    "declared": 614,
+    "namespaces": 618,
+    "declared": 618,
     "undeclared": 0,
     "withPii": 362
   },
@@ -244,6 +244,82 @@
             "onDelete": "cascade"
           }
         ]
+      }
+    },
+    {
+      "namespace": "ads:delivery-request",
+      "declared": true,
+      "owner": "host",
+      "indexed": false,
+      "declaration": {
+        "owner": "host",
+        "description": "The last delivery status this app asked an ad platform for on one client org's platform campaign (paused or active), the reason kind and when, stamped after the platform confirmed the write",
+        "tenantKey": "id-prefix",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "permanent",
+          "reason": "one row per tenant and platform campaign, overwritten by the next confirmed write; kept like the dispatch ledger it annotates"
+        },
+        "schema": {
+          "type": "object",
+          "required": [
+            "key",
+            "tenantId",
+            "orgId",
+            "platform",
+            "platformCampaignId",
+            "status",
+            "by",
+            "at"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "platform": {
+              "enum": [
+                "meta",
+                "google",
+                "tiktok",
+                "linkedin"
+              ]
+            },
+            "platformCampaignId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "status": {
+              "enum": [
+                "paused",
+                "active"
+              ]
+            },
+            "by": {
+              "enum": [
+                "launch",
+                "cap",
+                "pacing",
+                "operator",
+                "promotion"
+              ]
+            },
+            "at": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
       }
     },
     {
@@ -699,13 +775,73 @@
       }
     },
     {
+      "namespace": "analytics:excluded-daily",
+      "declared": true,
+      "owner": "analytics",
+      "indexed": true,
+      "declaration": {
+        "owner": "analytics",
+        "description": "How many analytics events of an org were left out on one day because the caller was automated: a count, with no visitor field",
+        "tenantKey": "indexed",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "operational",
+          "days": 396
+        },
+        "schema": {
+          "type": "object",
+          "required": [
+            "id",
+            "tenantId",
+            "orgId",
+            "day",
+            "dayStart",
+            "automated",
+            "updatedAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "day": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+            },
+            "dayStart": {
+              "type": "string",
+              "minLength": 1
+            },
+            "automated": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "updatedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
       "namespace": "analytics:heat",
       "declared": true,
       "owner": "analytics",
       "indexed": true,
       "declaration": {
         "owner": "analytics",
-        "description": "A daily heatmap aggregate for one page, device and experiment arm: views, grid click counts, scroll depth buckets, section attention and bot count, with no visitor field",
+        "description": "A daily heatmap aggregate for one page, device and experiment arm: views, grid click counts, scroll depth buckets, first-screen totals, section attention and bot count, with no visitor field",
         "tenantKey": "indexed",
         "pii": [],
         "erasure": "not-subject-keyed",
@@ -912,7 +1048,14 @@
         "retention": {
           "kind": "operational",
           "days": 31
-        }
+        },
+        "references": [
+          {
+            "field": "replayId",
+            "target": "analytics:replay",
+            "onDelete": "cascade"
+          }
+        ]
       }
     },
     {
@@ -1495,10 +1638,10 @@
     {
       "namespace": "assistant:pending-action",
       "declared": true,
-      "owner": "assistant",
+      "owner": "host",
       "indexed": true,
       "declaration": {
-        "owner": "assistant",
+        "owner": "host",
         "description": "An outbound action the assistant drafted for approval: kind, payload, draft text, status, risk, reason, sources, recipient change, its approval and the users who edited or approved it",
         "tenantKey": "indexed",
         "pii": [
@@ -1694,7 +1837,8 @@
         "tenantKey": "indexed",
         "pii": [
           "vetoedBy",
-          "reason"
+          "reason",
+          "notify"
         ],
         "erasure": "eraser",
         "retention": {
@@ -2248,7 +2392,7 @@
       "indexed": false,
       "declaration": {
         "owner": "campaign-brief",
-        "description": "An audience persona of an org: name, role, buyer stage, pain points, objections, goals, audience notes, optional brand and the creating user",
+        "description": "An audience persona of an org: name, role, buyer stage, pain points, objections, goals, proof needs, the words they use, audience notes, optional brand and the creating user",
         "tenantKey": "id-prefix",
         "pii": [
           "createdBy"
@@ -2412,6 +2556,101 @@
         "retention": {
           "kind": "permanent",
           "reason": "no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it, and a send time consent drop deletes the row"
+        }
+      }
+    },
+    {
+      "namespace": "campaign-connectors:delivery-state",
+      "declared": true,
+      "owner": "campaign-connectors",
+      "indexed": false,
+      "declaration": {
+        "owner": "campaign-connectors",
+        "description": "What an ad platform last reported about one dispatched campaign or ad of an org: delivery and review state, the platform literal, sanitized policy or issue text, when it was observed and when it last changed",
+        "tenantKey": "id-prefix",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "permanent",
+          "reason": "one row per tenant, org, platform campaign and ad, overwritten by each sync"
+        },
+        "schema": {
+          "type": "object",
+          "required": [
+            "key",
+            "tenantId",
+            "orgId",
+            "platform",
+            "platformCampaignId",
+            "state",
+            "rawStatus",
+            "reasons",
+            "observedAt",
+            "changedAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "platform": {
+              "enum": [
+                "meta",
+                "google",
+                "tiktok",
+                "linkedin"
+              ]
+            },
+            "platformCampaignId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "platformAdId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "state": {
+              "enum": [
+                "active",
+                "paused",
+                "pending_review",
+                "rejected",
+                "limited",
+                "learning",
+                "ended",
+                "unknown"
+              ]
+            },
+            "rawStatus": {
+              "type": "string",
+              "maxLength": 60
+            },
+            "reasons": {
+              "type": "array",
+              "maxItems": 5,
+              "items": {
+                "type": "string",
+                "maxLength": 200
+              }
+            },
+            "observedAt": {
+              "type": "string",
+              "minLength": 1
+            },
+            "changedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
@@ -3092,10 +3331,11 @@
       "indexed": false,
       "declaration": {
         "owner": "campaign-orchestration",
-        "description": "A marketing campaign of an org: brief, name, objective, brand, personas, channels, kernel, budget, UTM schema, goal, product refs, autonomy binding, attention flags, channel state and the creating user, or a retired marker",
+        "description": "A marketing campaign of an org: brief, name, objective, brand, personas, channels, kernel, budget, UTM schema, goal, product refs, autonomy binding, attention flags, channel state, ads not confirmed paused, the creating user and the owning user, or a retired marker",
         "tenantKey": "id-prefix",
         "pii": [
-          "createdBy"
+          "createdBy",
+          "ownerUserId"
         ],
         "erasure": "eraser",
         "retention": {
@@ -4214,7 +4454,7 @@
         "pii": [
           "createdBy"
         ],
-        "erasure": "tenant-only",
+        "erasure": "eraser",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the widget"
@@ -4717,6 +4957,13 @@
           "kind": "operational",
           "days": 30
         },
+        "references": [
+          {
+            "field": "collaboratorId",
+            "target": "extcollab:c",
+            "onDelete": "cascade"
+          }
+        ],
         "schema": {
           "type": "object",
           "required": [
@@ -4806,6 +5053,13 @@
           "kind": "operational",
           "days": 30
         },
+        "references": [
+          {
+            "field": "key",
+            "target": "collab:attachment",
+            "onDelete": "cascade"
+          }
+        ],
         "schema": {
           "type": "object",
           "required": [
@@ -4852,6 +5106,13 @@
           "kind": "operational",
           "days": 30
         },
+        "references": [
+          {
+            "field": "key",
+            "target": "collab:attachment",
+            "onDelete": "cascade"
+          }
+        ],
         "schema": {
           "type": "object",
           "required": [
@@ -5408,7 +5669,8 @@
         "pii": [
           "contactId",
           "shippingAddress",
-          "createdBy"
+          "createdBy",
+          "source"
         ],
         "erasure": "eraser",
         "retention": {
@@ -6949,6 +7211,7 @@
         "pii": [
           "filledFields",
           "absorbedIdentifiers",
+          "survivorHeldIdentifiers",
           "actor"
         ],
         "erasure": "eraser",
@@ -8168,10 +8431,11 @@
       "indexed": false,
       "declaration": {
         "owner": "email",
-        "description": "The email settings of an org: verified sender address, extra approver roles and groups, and the last editor",
+        "description": "The email settings of an org: verified sender address, postal address for the marketing footer, extra approver roles and groups, and the last editor",
         "tenantKey": "id-prefix",
         "pii": [
           "senderAddress",
+          "postalAddress",
           "updatedBy"
         ],
         "erasure": "eraser",
@@ -8879,6 +9143,50 @@
       }
     },
     {
+      "namespace": "experiments:serve-defaults",
+      "declared": true,
+      "owner": "host",
+      "indexed": true,
+      "declaration": {
+        "owner": "host",
+        "description": "Whether one org is serving the default version of every public page and funnel (tests and tag rules switched off), and when that last changed",
+        "tenantKey": "indexed",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "permanent",
+          "reason": "a setting of the org, kept until it is changed"
+        },
+        "schema": {
+          "type": "object",
+          "required": [
+            "tenantId",
+            "orgId",
+            "on",
+            "changedAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "on": {
+              "type": "boolean"
+            },
+            "changedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
       "namespace": "extcollab:bound",
       "declared": true,
       "owner": "host",
@@ -8995,7 +9303,7 @@
       "indexed": true,
       "declaration": {
         "owner": "forms",
-        "description": "A form definition of an org: title, status, fields, routing flags, opt-in field, intake binding, template origin and the creating user",
+        "description": "A form definition of an org: title, status, fields, endings, routing flags, opt-in field, intake binding, template origin and the creating user",
         "tenantKey": "indexed",
         "pii": [
           "createdBy"
@@ -10020,7 +10328,7 @@
       "indexed": false,
       "declaration": {
         "owner": "kb",
-        "description": "A knowledge document in a collection: title, full text, source URL, page offsets, chunk count, revision, enrichment cache and the creating user",
+        "description": "A knowledge document in a collection: title, folder, grouped tags, review and expiry dates, full text, source URL, page offsets, chunk count, revision, enrichment cache and the creating user",
         "tenantKey": "id-prefix",
         "pii": [
           "createdBy",
@@ -10338,10 +10646,10 @@
     {
       "namespace": "marketplace:pack-disable",
       "declared": true,
-      "owner": "marketplace",
+      "owner": "host",
       "indexed": true,
       "declaration": {
-        "owner": "marketplace",
+        "owner": "host",
         "description": "A per-workspace deny row hiding one pack from authoring surfaces, with when and by whom it was disabled",
         "tenantKey": "indexed",
         "pii": [
@@ -14111,7 +14419,7 @@
         "erasure": "eraser",
         "retention": {
           "kind": "permanent",
-          "reason": "the newest 50 revisions per workflow are kept, plus the published one, the head and the newest of each day; deleted with the workflow"
+          "reason": "the newest 50 revisions per workflow are kept, plus every revision ever published, the head and the newest of each day; deleted with the workflow"
         },
         "references": [
           {
@@ -14179,6 +14487,10 @@
               "items": {
                 "type": "string"
               }
+            },
+            "publishedAt": {
+              "type": "string",
+              "minLength": 1
             }
           }
         }
@@ -14316,6 +14628,114 @@
           "reason": "kept until the subject switches, leaves that workspace or deletes their account"
         }
       }
+    }
+  ],
+  "purgeHooks": [
+    {
+      "id": "analytics-replay-blobs",
+      "owner": "analytics",
+      "covers": [
+        "analytics:replay",
+        "analytics:replay-playback-grant",
+        "analytics:replay-subject",
+        "external:replay-chunks"
+      ],
+      "description": "The tenant's session-replay recordings: chunk blobs in object storage, their subject pointers and playback grants, and an erased tombstone over each index row"
+    },
+    {
+      "id": "analytics:parquet-files",
+      "owner": "analytics",
+      "covers": [
+        "external:analytics-files",
+        "sql:analytics_event_outbox"
+      ],
+      "description": "The tenant's analytics outbox rows, then its Parquet files under analytics/events/tenant=<tenant>/ in every store this install exported to (ADR 1192)"
+    },
+    {
+      "id": "assistant",
+      "owner": "assistant",
+      "covers": [
+        "assistant:commitment:by-status",
+        "assistant:commitment:by-tenant"
+      ],
+      "description": "The tenant's commitment index rows, which the collection walk cannot attribute to a tenant"
+    },
+    {
+      "id": "byok-secret-envelope-quarantine",
+      "owner": "byok",
+      "covers": [
+        "external:secret-envelope-quarantine"
+      ],
+      "description": "The ADR 1190 migration's kept originals of the tenant's secrets, raw kv rows secret-envelope-quarantine:<store>:<key>"
+    },
+    {
+      "id": "chat-widget",
+      "owner": "chat-widget",
+      "covers": [
+        "chatwidget:tokenidx"
+      ],
+      "description": "The token-index rows of the tenant's surviving widgets"
+    },
+    {
+      "id": "connections",
+      "owner": "connections",
+      "covers": [
+        "connections:inbound-session",
+        "connections:pairing"
+      ],
+      "description": "The pairing and inbound-session pointers of the tenant's connections, which carry no tenant"
+    },
+    {
+      "id": "knowledge-sync",
+      "owner": "knowledge-sync",
+      "covers": [
+        "knowledge-sync:filestate"
+      ],
+      "description": "The per-file sync cursors of the tenant's sources"
+    },
+    {
+      "id": "media:blob-bytes",
+      "owner": "host",
+      "covers": [
+        "external:media-blobs"
+      ],
+      "description": "Media file bytes in object storage under media/<tenant>/ (ADR 1168); the media:bytes rows that name them go through the collection walk"
+    },
+    {
+      "id": "priority-matrix",
+      "owner": "priority-matrix",
+      "covers": [
+        "kanban:board",
+        "kanban:card",
+        "kanban:work-item",
+        "kanban:work-item-audit",
+        "kanban:work-item-dismissal",
+        "kanban:work-item-outbox",
+        "kanban:work-item-run",
+        "priority-matrix:schedule",
+        "priority-matrix:score",
+        "priority-matrix:vote",
+        "priority:evidence",
+        "priority:intake",
+        "priority:score-change"
+      ],
+      "description": "Each priority list's kanban board (its cards and their work items), then the list's scores, schedules, votes, intake and evidence rows and score-change history"
+    },
+    {
+      "id": "profiles:ws-share",
+      "owner": "profiles",
+      "covers": [
+        "profiles:ws-share"
+      ],
+      "description": "The workspace-share rows of the tenant's profiles"
+    },
+    {
+      "id": "tenant-op-lock",
+      "owner": "host",
+      "covers": [
+        "external:tenant-op-lock-rows"
+      ],
+      "description": "The tenant operation lock and generation rows (ADR 1223), raw kv rows <family>:<tenant> and <family>:<tenant>:generation"
     }
   ]
 }

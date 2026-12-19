@@ -23,7 +23,7 @@ import { sectionHtml } from '../src/features/publishing/sectionHtml.js';
 import type { Section } from '../src/features/cms/cmsService.js';
 import {
   createEntityType, updateEntityType, createEntity,
-} from '../src/features/entities/entitiesService.js';
+} from '../src/host/contentKernel/entitiesService.js';
 import { registerEntityContentResolvers, readPublicEntities } from '../src/features/entities/publicRead.js';
 import { createOrg } from '../src/host/accessControlService.js';
 import { createPage, transitionPage } from '../src/features/cms/cmsService.js';

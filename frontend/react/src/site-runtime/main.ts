@@ -18,7 +18,7 @@ import { setVisitorApiBase } from '../features/site/visitorApi.js';
 import {
   getVisitorKey, loadPosture, replayAllowedFor, storedChoice, subscribeVisitorConsent,
 } from '../features/site/visitorConsent.js';
-import { sendPageview } from '../features/site/visitorBeacon.js';
+import { trackPageview } from '../features/site/visitorSignal.js';
 import { reportWebVitals } from '../features/site/webVitalsBeacon.js';
 
 /** The CMS slug of the page this document shows, as the custom-domain rewrite
@@ -56,7 +56,7 @@ export async function startSiteRuntime(target: RuntimeTarget, opts: { mountBanne
     const vk = getVisitorKey(orgId);
     if (vk && !measured) {
       measured = true;
-      sendPageview(orgId, vk);
+      stops.push(trackPageview(orgId)); // with the visit's campaign tags and referrer
       reportWebVitals(orgId, vk);
       const page = pageSlugOf(window.location.pathname);
       if (page) {
@@ -74,6 +74,14 @@ export async function startSiteRuntime(target: RuntimeTarget, opts: { mountBanne
         .catch(() => undefined);
     }
   };
+
+  // A form the server put on this page (ADR 0295 correction 2026-12-15). It works
+  // without this; a lazy chunk, so a page with no form never loads it.
+  if (document.querySelector('form[data-owp-form]')) {
+    void import('../features/site/siteForm.js')
+      .then((m) => { stops.push(m.enhanceSiteForms(orgId)); })
+      .catch(() => undefined);
+  }
 
   const regime = await loadPosture(orgId);
   stops.push(subscribeVisitorConsent(apply));

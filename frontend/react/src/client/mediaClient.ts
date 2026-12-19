@@ -40,6 +40,9 @@ export const ACCEPTED_ATTACHMENT_MIME: readonly string[] = [
   'text/markdown',
   'application/json',
   'text/csv',
+  // ADR 1195 P2 — Word and Excel. The model sees a marker; a tool reads the text.
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 ];
 
 /** The `accept` attribute string for the `<input type="file">`. */
@@ -55,7 +58,7 @@ export function attachmentRejectionReason(file: File): string | null {
   // Some browsers leave `.md` files with an empty type; fall back by extension.
   const mime = mimeOf(file);
   if (!ACCEPTED_ATTACHMENT_MIME.includes(mime)) {
-    return `"${file.name}" is an unsupported type. Allowed: images, PDF, and .txt/.md/.json/.csv.`;
+    return `"${file.name}" is an unsupported type. Allowed: images, PDF, Word (.docx), Excel (.xlsx), and .txt/.md/.json/.csv.`;
   }
   if (file.size > MAX_ATTACHMENT_BYTES) {
     return `"${file.name}" is too large (max ${Math.floor(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MiB).`;
@@ -77,6 +80,8 @@ function mimeFromName(name: string): string {
     case 'json': return 'application/json';
     case 'txt': return 'text/plain';
     case 'pdf': return 'application/pdf';
+    case 'docx': return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    case 'xlsx': return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
     case 'png': return 'image/png';
     case 'jpg': case 'jpeg': return 'image/jpeg';
     case 'gif': return 'image/gif';

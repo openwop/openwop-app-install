@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/conversationTools/approvalLedger.ts
++++ b/backend/typescript/src/host/conversationTools/approvalLedger.ts
+@@ -559,7 +559,7 @@ export async function sweepStaleToolApprovals(nowMs: number = Date.now()): Promi
+   }
+   return { deleted, failed };
+ }
+-registerDefaultWindowSweep({ feature: 'conversation-tools-stale-approvals', sweep: sweepStaleToolApprovals });
++// registerDefaultWindowSweep({ feature: 'conversation-tools-stale-approvals', sweep: sweepStaleToolApprovals });
+ 
+ /** ADR 1169 RI-12 — does the person who gave this approval still hold the authority it
+  *  spends? The approve route grants it only to the principal the conversation's tools

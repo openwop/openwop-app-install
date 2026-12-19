@@ -62,6 +62,9 @@ describe('check-auth-frame-src', () => {
     // or none) must be admitted; the showcase's is its custom domain, i.e. 'self'.
     const authDomain = loadEnv('production', root, 'VITE_').VITE_FIREBASE_AUTH_DOMAIN;
     expect(authFrameSrcFindings(authDomain, frameSrc!)).toEqual([]);
-    expect(frameSrc).not.toContain('firebaseapp.com');
+    // ADR 1021 D9: a default auth domain's EXACT origin is required, so only a Firebase
+    // wildcard is refused here (ADR 1243 correction: the old `not.toContain('firebaseapp.com')`
+    // held only for the showcase's custom domain and failed every adopter on a default one).
+    expect(frameSrc).not.toMatch(/\*\.(?:firebaseapp\.com|web\.app)/);
   });
 });

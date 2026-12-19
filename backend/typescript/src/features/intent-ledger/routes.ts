@@ -13,6 +13,9 @@
  * ledger (`./inheritance.ts`): absent fields are pre-filled, and a write that drops
  * an inherited restriction is refused.
  *
+ * Core-shrink Wave 4 (ADR 1241 U13): every route asks the `intent-ledger` toggle
+ * first (404 while off). The store and the gate are host (`host/intentLedger/`).
+ *
  * conversationId == the chat sessionId. READ = conversation visibility (IDOR-safe
  * 404). WRITES = ADR 0896 D2 (`./authority.ts`, shared with the agent tool): EDIT
  * needs `workspace:write` + the owner; DECIDE (approve/reject) needs `workspace:write`
@@ -27,14 +30,14 @@
 import type { Request } from 'express';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { OpenwopError } from '../../types.js';
-import { tenantOf } from '../featureRoute.js';
+import { requireFeatureEnabled, tenantOf } from '../featureRoute.js';
 import { getConversationMeta, type ConversationMeta } from '../../host/conversationStore.js';
 import { isVisibleToAsync } from '../../host/conversationVisibility.js';
 import { personalTenantOf } from '../../host/requestSubject.js';
-import { getLedger, ledgerDigest, ledgerRevision, newLedgerId, validateLedgerInput, writeLedger } from './ledgerStore.js';
-import { ledgerToScope, readApprovalStamp } from './ledgerProjection.js';
+import { getLedger, ledgerDigest, ledgerRevision, newLedgerId, validateLedgerInput, writeLedger } from '../../host/intentLedger/store.js';
+import { ledgerToScope, readApprovalStamp } from '../../host/intentLedger/projection.js';
 import { reckonLedger, type ToolEvent } from './ledgerReckoning.js';
-import type { IntentLedger } from './types.js';
+import type { IntentLedger } from '../../host/intentLedger/types.js';
 import { assertKeepsInherited, missionInheritanceFor, prefillOf, withInheritedDefaults } from './inheritance.js';
 import { assertTransition, ledgerAuthorityOf, ledgerChanged, type LedgerAuthority } from './authority.js';
 import { createLogger } from '../../observability/logger.js';
@@ -43,7 +46,15 @@ const log = createLogger('features.intent-ledger');
 
 const RUN_SCAN_LIMIT = 200;
 
-// Always-on (toggle removed, 2026-06-24).
+/** Core-shrink Wave 4 (ADR 1241 U13) — the toggle id (= the feature id), default ON.
+ *  It came back so the product half could leave core for `chat-extras` (a bundle
+ *  member must be a toggle id). OFF hides the drafting surface and refuses these
+ *  routes (404) and the agent tools (`feature_disabled`); a mission already approved
+ *  KEEPS restricting tools, because the gate that reads it is host
+ *  (`host/conversationToolScope.ts`). */
+export const INTENT_LEDGER_TOGGLE = 'intent-ledger';
+export const INTENT_LEDGER_LABEL = 'Mission contracts';
+
 const BASE = '/host/openwop-app/intent-ledger/conversations/:conversationId';
 
 const actingUserOf = (req: Request): string | undefined => req.userId ?? req.principal?.principalId;
@@ -107,6 +118,7 @@ export function registerIntentLedgerRoutes(deps: RouteDeps): void {
   // anchor, and the contract read from the ledger, never from a run.
   app.get(`${BASE}/reckoning`, async (req, res, next) => {
     try {
+      await requireFeatureEnabled(req, INTENT_LEDGER_TOGGLE, INTENT_LEDGER_LABEL); // core-shrink W4 (ADR 1106 D3.5): 404 while off
       const tenantId = tenantOf(req);
       const conversationId = req.params.conversationId;
       await requireVisible(req, tenantId, conversationId);
@@ -134,6 +146,7 @@ export function registerIntentLedgerRoutes(deps: RouteDeps): void {
   // caller (nothing from a project they cannot read); `null` when nothing governs.
   app.get(`${BASE}/prefill`, async (req, res, next) => {
     try {
+      await requireFeatureEnabled(req, INTENT_LEDGER_TOGGLE, INTENT_LEDGER_LABEL); // core-shrink W4 (ADR 1106 D3.5): 404 while off
       const tenantId = tenantOf(req);
       const conversationId = req.params.conversationId;
       await requireVisible(req, tenantId, conversationId);
@@ -151,6 +164,7 @@ export function registerIntentLedgerRoutes(deps: RouteDeps): void {
   // writes enforce, so the page offers only controls the server will honour.
   app.get(BASE, async (req, res, next) => {
     try {
+      await requireFeatureEnabled(req, INTENT_LEDGER_TOGGLE, INTENT_LEDGER_LABEL); // core-shrink W4 (ADR 1106 D3.5): 404 while off
       const tenantId = tenantOf(req);
       const conversationId = req.params.conversationId;
       const meta = await requireVisible(req, tenantId, conversationId);
@@ -164,6 +178,7 @@ export function registerIntentLedgerRoutes(deps: RouteDeps): void {
   // this route used to replace a live mission with no revision and no decider).
   app.post(`${BASE}/draft`, async (req, res, next) => {
     try {
+      await requireFeatureEnabled(req, INTENT_LEDGER_TOGGLE, INTENT_LEDGER_LABEL); // core-shrink W4 (ADR 1106 D3.5): 404 while off
       const tenantId = tenantOf(req);
       const conversationId = req.params.conversationId;
       await requireEditor(req, tenantId, conversationId);
@@ -187,6 +202,7 @@ export function registerIntentLedgerRoutes(deps: RouteDeps): void {
 
   app.put(BASE, async (req, res, next) => {
     try {
+      await requireFeatureEnabled(req, INTENT_LEDGER_TOGGLE, INTENT_LEDGER_LABEL); // core-shrink W4 (ADR 1106 D3.5): 404 while off
       const tenantId = tenantOf(req);
       const conversationId = req.params.conversationId;
       await requireEditor(req, tenantId, conversationId);
@@ -208,6 +224,7 @@ export function registerIntentLedgerRoutes(deps: RouteDeps): void {
   for (const [verb, status] of [['approve', 'approved'], ['reject', 'rejected']] as const) {
     app.post(`${BASE}/${verb}`, async (req, res, next) => {
       try {
+        await requireFeatureEnabled(req, INTENT_LEDGER_TOGGLE, INTENT_LEDGER_LABEL); // core-shrink W4 (ADR 1106 D3.5): 404 while off
         const tenantId = tenantOf(req);
         const conversationId = req.params.conversationId;
         await requireDecider(req, tenantId, conversationId);

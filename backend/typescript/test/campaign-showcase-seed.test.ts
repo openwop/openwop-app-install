@@ -29,7 +29,7 @@ import {
   clearCampaignShowcase,
   countCampaignShowcase,
   CAMPAIGN_SHOWCASE_SEED_ACTOR,
-} from '../src/host/campaignShowcaseSeed.js';
+} from '../src/features/campaign-orchestration/campaignShowcaseSeed.js';
 import { listBrands, updateBrand } from '../src/features/brand/brandService.js';
 import { scoreComplianceDeterministic } from '../src/features/brand/scoring.js';
 import { listPersonas } from '../src/features/campaign-brief/personaService.js';

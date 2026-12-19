@@ -27,6 +27,10 @@
 //   node scripts/tracegate.mjs report  --lane <l> --run <dir>
 //   node scripts/tracegate.mjs status
 //   node scripts/tracegate.mjs sync    --remote <[user@]host:/abs/path/to/.git/tracegate>
+//   node scripts/tracegate.mjs export  --to <dir|gs://bucket/prefix> [--lane l] [--max-age-h 72]
+//   node scripts/tracegate.mjs import  --from <dir|gs://bucket/prefix> [--lane l] [--origin name]
+//     (ADR 1237 P3: the shared proof store — footprints with content proofs, the
+//      blobs and owner digests they need, and tombstones; see lib/tracegate-proof.mjs)
 //   node scripts/tracegate.mjs triage  --lane <l> --file <path> --verdict flake|hole
 //
 // The ledger lives in `$(git rev-parse --git-common-dir)/tracegate/`, so every
@@ -46,6 +50,8 @@ import { isEntryModule } from './lib/entry-module.mjs';
 import { ModuleMap } from './lib/tracegate-recorder.mjs';
 import { AGGREGATORS, RESOURCES, changedMessageKeys, i18nHit, importsOf, tableOf } from './lib/tracegate-i18n.mjs';
 import * as quarantine from './lib/quarantine.mjs';
+import { makeProof, platformMismatch } from './lib/tracegate-proof.mjs';
+import { makeRemote } from './lib/tracegate-remote.mjs';
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // OPENWOP_TRACEGATE_ROOT points the tool at another checkout (the self-test's
@@ -119,6 +125,28 @@ export const LANES = {
   backend: {
     dir: 'backend/typescript',
     global: new RegExp(`^(backend/typescript/(package(-lock)?\\.json|vitest\\.config\\.ts|tsconfig[^/]*\\.json|test/setup/)|package(-lock)?\\.json|\\.nvmrc|\\.node-version|${RECORDER})`),
+    // ADR 1237 P1 (SHADOW ONLY: decide() never reads these three).
+    // keyed: app code outside src/ whose functions the recorder keys (must match the
+    // `keyed` regex in backend/typescript/test/setup/tracegateRecorder.ts).
+    keyed: /^(contracts\/[^/]+\.ts|packs\/[^/]+\/[^/]+\.m?js)$/,
+    // kit: WHOLE-APP tests (they enumerate a registry: route table, stores, catalogs,
+    // ratchets), matched on their source. They keep today's rule under P1: a module-level
+    // proxy cannot see which registry entries they read (ADR 1237 E1: all 7 real misses of
+    // the split were one such test). Replaced by manifest entry reads (E3) when those land.
+    // `_router`: tests that walk the route table directly (Reflect.get(app, '_router')),
+    // which no accessor can mark.
+    kit: /_router|router\.stack|routeTable|listRoutes|registered[A-Z]\w*\(|all[A-Z]\w*(Stores|Routes|Features|Tools|Nodes|Collections|Hooks|Exporters|Erasers)\(|list(Registered|All)[A-Z]?\w*\(|getRegistered\w*\(|\.registry\b|Registry\(\)|registry\.(list|all|entries|keys|values)\(|ratchet|catalog/,
+    // entries: start-up data files read per ENTRY (src/host/tracegateEntry.ts). For each,
+    // the entry keys a change touches. The steward manifest's entry for a pack also
+    // stands for that pack's files: its trust verdict digests them.
+    entries: {
+      'packs/.steward-manifest.json': (before, after, changedPaths) => {
+        const keys = jsonEntryDiff(before, after, 'packs');
+        if (keys === null) return null;
+        for (const p of changedPaths) { const m = /^packs\/([^/]+)\//.exec(p); if (m) keys.add(m[1]); }
+        return keys;
+      },
+    },
   },
   frontend: {
     dir: 'frontend/react',
@@ -137,6 +165,18 @@ export const LANES = {
     projected: { 'frontend/react/test-live-fetch-allowlist.txt': (testFile, before, after) => liveFetchListed(before, testFile) !== liveFetchListed(after, testFile) },
   },
 };
+/** Keys of `obj[section]` whose value differs between two JSON texts, plus '*' when
+ *  anything outside that section changed; null when either side is unreadable. */
+export function jsonEntryDiff(before, after, section) {
+  let a, b;
+  try { a = before === null ? {} : JSON.parse(before); b = after === null ? {} : JSON.parse(after); } catch { return null; }
+  const out = new Set();
+  const sa = a?.[section] ?? {}, sb = b?.[section] ?? {};
+  for (const k of new Set([...Object.keys(sa), ...Object.keys(sb)])) if (JSON.stringify(sa[k]) !== JSON.stringify(sb[k])) out.add(k);
+  const rest = (o) => JSON.stringify(Object.fromEntries(Object.entries(o ?? {}).filter(([k]) => k !== section)));
+  if (rest(a) !== rest(b)) out.add('*');
+  return out;
+}
 function liveFetchListed(text, testFile) {
   if (text === null) return null;
   const rel = testFile.replace(/^frontend\/react\//, '');
@@ -256,6 +296,12 @@ export function model(src, file) {
     owner.fill(id(cls), st.getStart(sf), st.getEnd());
   }
   const spans = [];
+  // Characters inside a string, template, regex or JSX text literal: whitespace there
+  // is DATA ('alpha' → 'al pha' changes what the code sees), so neither keysAt() nor
+  // ownerDigests() may drop it, and a line inside such a literal is never "blank"
+  // because it looks like a comment. Found by the review of #6688 (ADR 1237 P3):
+  // both rules skipped a test after a space was put inside a constant it read.
+  const lit = new Uint8Array(src.length);
   // Iterative pre-order walk (outer before inner, so inner functions overwrite):
   // some generated files nest deeply enough to overflow a recursive walk.
   const stack = [[sf, []]];
@@ -268,20 +314,23 @@ export function model(src, file) {
       spans.push({ s: line(n.getStart(sf)), e: line(n.getEnd()), key });
       owner.fill(id(key), n.getStart(sf), n.getEnd());
     }
+    if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) || ts.isTemplateHead(n) || ts.isTemplateMiddle(n) || ts.isTemplateTail(n) || ts.isRegularExpressionLiteral(n) || ts.isJsxText(n)) lit.fill(1, n.getStart(sf), n.getEnd());
     const kids = []; n.forEachChild((k) => { kids.push(k); });
     for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i], c]);
   }
   const lines = src.split('\n');
   const lineStart = [0]; for (let i = 0; i < src.length; i++) if (src.charCodeAt(i) === 10) lineStart.push(i + 1);
+  const litLine = (l) => { const a = lineStart[l - 1], b = l < lineStart.length ? lineStart[l] : src.length; for (let i = a; i < b; i++) if (lit[i]) return true; return false; };
+  const BLANK_RE = /^\s*(\/\/.*|\/?\*.*|\*\/)?\s*$/;
   /** Owners of line l, optionally only of its columns [c0, c1). */
   const keysAt = (l, c0 = 0, c1 = Infinity) => {
     const ls = lineStart[l - 1]; if (ls === undefined) return ['<blank>'];
     const le = l < lineStart.length ? lineStart[l] : src.length;
     const a = Math.min(le, ls + c0), b = Math.min(le, ls + c1);
     const text = lines[l - 1] ?? '';
-    if (/^\s*(\/\/.*|\/?\*.*|\*\/)?\s*$/.test(text)) return ['<blank>'];
+    if (BLANK_RE.test(text) && !litLine(l)) return ['<blank>'];
     const out = new Set();
-    for (let i = a; i < b; i++) { const ch = src.charCodeAt(i); if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) out.add(names[owner[i]]); }
+    for (let i = a; i < b; i++) { const ch = src.charCodeAt(i); if (lit[i] || (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13)) out.add(names[owner[i]]); }
     return out.size ? [...out] : ['<blank>'];
   };
   /** Functions whose declaration STARTS on line l (what a V8 start offset maps to). */
@@ -294,7 +343,37 @@ export function model(src, file) {
   };
   const spanOf = (key) => spans.find((sp) => sp.key === key);
   const jsonImports = [...src.matchAll(/(?:from|import)\s*\(?\s*['"](\.{1,2}\/[^'"]+\.json)['"]/g)].map((m) => m[1]);
-  const m = { keysAt, fnsStartingAt, spanOf, consts, lines, jsonImports };
+  // ADR 1237 P3: the text each owner holds, hashed, so a footprint can be checked
+  // against a tree by CONTENT instead of by a diff from its commit. The same
+  // characters keysAt() would attribute: whitespace and comment-only lines are no
+  // one's. `<blank>` and `<import>` (erased) are left out, as invalidates() skips them.
+  // Each run of non-whitespace is hashed with a separator after it, so `a b` and
+  // `ab ` differ here as they do to the diff rule (review of #6688: without it the
+  // content rule reused a test the diff rule ran). Changing this changes every
+  // digest: bump MODS_VERSION in tracegate-proof.mjs.
+  let _owners = null;
+  const ownerDigests = () => {
+    if (_owners) return _owners;
+    const blankLine = lines.map((t, i) => BLANK_RE.test(t) && !litLine(i + 1));
+    const hs = new Map();
+    let li = 0, runOwner = -1, runStart = 0;
+    const flush = (end) => {
+      if (runOwner > 0 && end > runStart) { let h = hs.get(runOwner); if (!h) hs.set(runOwner, (h = crypto.createHash('sha256'))); h.update(src.slice(runStart, end)); h.update('\0'); }
+      runOwner = -1;
+    };
+    for (let i = 0; i < src.length; i++) {
+      const ch = src.charCodeAt(i);
+      // Inside a literal every character is content, whitespace and newlines included.
+      if (!lit[i] && (ch === 10 || ch === 32 || ch === 9 || ch === 13 || blankLine[li])) flush(i);
+      else { const o = owner[i]; if (o !== runOwner) { flush(i); runOwner = o; runStart = i; } }
+      if (ch === 10) li++;
+    }
+    flush(src.length);
+    _owners = {};
+    for (const [o, h] of hs) { const n = names[o]; if (n !== '<blank>' && n !== '<import>') _owners[n] = h.digest('hex').slice(0, 24); }
+    return _owners;
+  };
+  const m = { keysAt, fnsStartingAt, spanOf, consts, lines, jsonImports, ownerDigests };
   _model.set(ck, m);
   return m;
 }
@@ -327,7 +406,9 @@ function readFps(ln, testFile) {
   const d = testDir(ln, testFile);
   let names; try { names = fs.readdirSync(d).filter((f) => f.endsWith('.json.gz')); } catch { return []; }
   const out = [];
-  for (const n of names) { try { out.push(ungz(path.join(d, n))); } catch { /* torn write: ignore */ } }
+  // A footprint recorded at or before the file's newest tombstone is dead here, wherever it came from.
+  const tomb = proof.tombAt(ln, testFile, REPLAY.at ?? Infinity);
+  for (const n of names) { try { const fp = ungz(path.join(d, n)); if (!(Date.parse(fp.recordedAt ?? '') <= tomb)) out.push(fp); } catch { /* torn write: ignore */ } }
   // A replay sees only what the gate it replays could have seen.
   if (REPLAY.at !== null) return out.filter((f) => Date.parse(f.recordedAt ?? '') <= REPLAY.at).sort((a, b) => (b.recordedAt ?? '').localeCompare(a.recordedAt ?? ''));
   return out.sort((a, b) => (b.recordedAt ?? '').localeCompare(a.recordedAt ?? ''));
@@ -347,10 +428,34 @@ const droppedPath = (ln, testFile) => path.join(LEDGER, 'dropped-loaded', ln, pa
 function keepLoadedBeforeDrop(ln, testFile) {
   try {
     const fp = readFps(ln, testFile).find((f) => f.loaded);
-    if (fp) writeAtomic(droppedPath(ln, testFile), gz({ testFile, droppedAt: new Date().toISOString(), recordedAt: fp.recordedAt ?? null, commit: fp.commit ?? null, modules: getBlob(fp.loaded) }));
+    // `reads` too (2026-12-19): the repo files it read are as much its inputs as
+    // the modules it loaded, and the train judges a red from this record.
+    if (fp) writeAtomic(droppedPath(ln, testFile), gz({ testFile, droppedAt: new Date().toISOString(), recordedAt: fp.recordedAt ?? null, commit: fp.commit ?? null, modules: getBlob(fp.loaded), ...(fp.reads ? { reads: getBlob(fp.reads) } : {}) }));
   } catch { /* advisory: the train treats a missing record as unknown */ }
 }
-function dropFps(ln, testFile) { keepLoadedBeforeDrop(ln, testFile); try { fs.rmSync(testDir(ln, testFile), { recursive: true, force: true }); } catch { /* none */ } }
+// ADR 1237 P3: a drop also TOMBSTONES the file, so no sync or import can bring an
+// older green back from another ledger (readFps ignores anything at or before it).
+// `tomb`: the reason to tombstone (it kills every other ledger's older greens for
+// this file too), or null to drop only this ledger's footprints.
+function dropFps(ln, testFile, tomb = 'failed') { keepLoadedBeforeDrop(ln, testFile); if (tomb) proof.tombstone(ln, testFile, tomb); try { fs.rmSync(testDir(ln, testFile), { recursive: true, force: true }); } catch { /* none */ } }
+
+// ── content proofs (ADR 1237 P3, scripts/lib/tracegate-proof.mjs) ───────────
+// The answer a projected read gives one test, from the file's text alone (the
+// content rule has no "before" text to hand the diff rule's projection).
+const PROJECTED_ANSWERS = { 'frontend/react/test-live-fetch-allowlist.txt': (testFile, text) => liveFetchListed(text, testFile) };
+const proof = makeProof({
+  root: ROOT, ledger: LEDGER, host: HOST, fpVersion: FP_VERSION, keepPerTest: KEEP_PER_TEST,
+  maxAgeHours: () => MAX_AGE_HOURS, nowMs: () => nowMs(), model: (src, file) => model(src, file),
+  putBlob: (v) => putBlob(v), getBlob: (h) => getBlob(h), testDir: (l, f) => testDir(l, f),
+  projectedAnswer: (ln, r) => (ln.projected?.[r] ? PROJECTED_ANSWERS[r] ?? null : null),
+});
+export const exportStore = (o) => proof.exportStore(o);
+export const importStore = (o) => proof.importStore(o);
+// ADR 1237, the remote prover: proofs between machines through a bucket prefix.
+const remote = makeRemote({ host: HOST, ledger: LEDGER, root: ROOT, config: () => readConfig(), exportStore: (o) => proof.exportStore(o), importStore: (o) => proof.importStore(o) });
+export const remotePublish = (o = {}) => remote.publish(o);
+export const remoteFetch = (o = {}) => remote.fetchAll(o);
+export const remoteRole = () => remote.role();
 
 function args() {
   const a = process.argv.slice(3); const o = {};
@@ -412,13 +517,17 @@ export function ingest(o) {
     if (!verdict) { noVerdict++; continue; }
     // #6063 — the recorder could not take this file's coverage in time. No footprint
     // is evidence of nothing: drop any older one, so the file runs next time.
-    if (raw.noFootprint) { dropFps(ln.name, raw.testFile); noFootprint++; continue; }
+    // A PASSING file with no footprint is not evidence against anyone's older green,
+    // so only ours go (no tombstone); a failing one is tombstoned as a red.
+    if (raw.noFootprint) { dropFps(ln.name, raw.testFile, verdict.status === 'passed' ? null : 'failed'); noFootprint++; continue; }
     // ADR 0968 P2 shadow: judged against the footprints that existed BEFORE this
     // run, and BEFORE a red drops them, because a would-skip that failed is the
     // soundness signal. Never throws into ingest.
     let bootFp = null;
     if (raw.boot) {
-      try { bootFp = bootFields(ln, run, raw); shadowBoot(ln, raw, verdict, H, lock, bootFp, shadow); } catch { shadow.errors++; }
+      // ADR 1237 P1: a file that never booted carries the split too (n: 0, closed by the
+      // end-of-import mark). ADR 0968's boot shadow still judges booting files only.
+      try { bootFp = bootFields(ln, run, raw); if (raw.boot.n > 0) shadowBoot(ln, raw, verdict, H, lock, bootFp, shadow); } catch { shadow.errors++; }
     }
     if (verdict.status !== 'passed') { dropFps(ln.name, raw.testFile); dropped++; continue; } // a red file must run next time
     const keys = {}; const idents = new Set();
@@ -488,12 +597,27 @@ export function ingest(o) {
       }
       i18n = off ? { off } : { keys: putBlob(raw.i18n.keys), whole: raw.i18n.whole, direct: [...direct].sort() };
     }
+    // ADR 1237 P3: the content proof. Never fails the footprint: without one, the
+    // footprint is still reusable here by diff, just not elsewhere.
+    let pf = null;
+    try {
+      const pr = proof.proofForIngest(ln, H);
+      proof.recordMods(ln, H, raw.loaded);
+      const proj = proof.projAnswers(ln, raw.testFile, reads);
+      // P3b: the per-package key. Keyless (a form the static read cannot bound, or a
+      // recorder without pkgReads) or on failure, the footprint keeps the lockfile key.
+      let pk = {}; try { pk = proof.packageProof(ln, H, raw.loaded, { packages: raw.packages, pkgReads: raw.pkgReads, pkgUnmapped: raw.pkgUnmapped }); } catch { /* lockfile key */ }
+      pf = { ...pr, ...pk, ...(Object.keys(proj).length ? { proj } : {}) };
+    } catch { /* no proof */ }
     writeFp(ln.name, {
       ...(i18n ? { i18n } : {}),
+      ...(pf ? { proof: pf } : {}),
       // Older raw recorders could not observe a child's inputs. Unknown is
       // opaque, never evidence that no subprocess was used.
       subprocess: raw.subprocess !== false,
       v: FP_VERSION, lane: ln.name, testFile: raw.testFile, commit: H, node: raw.node, lock,
+      // The os and cpu it ran on (ADR 1237): ingest runs where the recorder ran.
+      platform: raw.platform ?? process.platform, arch: raw.arch ?? process.arch,
       loaded: putBlob(raw.loaded), reads: putBlob([...reads].sort()), unmapped: raw.unmapped,
       keys, consts: [...consts].sort(), durationMs: verdict.durationMs, recordedAt: new Date().toISOString(), host: HOST,
       ...(bootFp ? { boot: bootFp } : {}),
@@ -536,7 +660,8 @@ function bootFields(ln, run, raw) {
   // features register as their modules evaluate. A test file or test helper
   // evaluated then is the test's own code. Absent in footprints recorded before the
   // correction: those keep the old reading (import = test), which only absorbs less.
-  const isAppSrc = (p) => p.startsWith(ln.dir + '/src/') && !/\.(test|spec)\.tsx?$/.test(p) && !/(^|\/)(__tests__|test|tests)\//.test(p.slice(ln.dir.length + 5));
+  const isAppSrc = (p) => (p.startsWith(ln.dir + '/src/') && !/\.(test|spec)\.tsx?$/.test(p) && !/(^|\/)(__tests__|test|tests)\//.test(p.slice(ln.dir.length + 5)))
+    || !!ln.keyed?.test(p); // ADR 1237 P1: keyed app code outside src/ (contracts, pack entry modules)
   if (raw.boot.impExec) {
     const impBoot = {}, impTest = {};
     for (const [file, e] of Object.entries(raw.boot.impExec)) (isAppSrc(file) ? impBoot : impTest)[file] = e;
@@ -578,7 +703,11 @@ function bootFields(ln, run, raw) {
   const ds = raw.boot.digests ?? [];
   const digest = !raw.boot.error && ds.length && ds.length === raw.boot.n && !ds.some((d) => d.startsWith('error:'))
     ? crypto.createHash('sha256').update(ds.join('\n')).digest('hex').slice(0, 32) : null;
-  return { n: raw.boot.n, digest, only: putBlob({ keys, reads, testFiles: Object.keys(testKeys).sort(), testConsts: [...testConsts].sort() }) };
+  // ADR 1237 P1: entry-level reads made in the TEST phase (import-window entries are
+  // start-up's when app source made them; the recorder cannot tell the caller, so a
+  // test file's own import-time entry reads are filed as start-up — see the ADR).
+  const entries = raw.boot.entries?.test ?? null;
+  return { n: raw.boot.n, digest, p1: raw.boot.entries ? 1 : 0, only: putBlob({ keys, reads, testFiles: Object.keys(testKeys).sort(), testConsts: [...testConsts].sort(), ...(entries ? { entries } : {}) }) };
 }
 function shadowBoot(ln, raw, verdict, H, lock, bootFp, sh) {
   sh.booted++;
@@ -666,10 +795,10 @@ const _maps = new Map();
 function mapOffsets(run, ex) {
   let mm = _maps.get(ex.code);
   if (mm === undefined) {
-    try { mm = new ModuleMap(fs.readFileSync(path.join(run, 'codes', ex.code + '.js'), 'utf8')); } catch { mm = null; }
+    try { mm = new ModuleMap(fs.readFileSync(path.join(run, 'codes', ex.code + '.js'), 'utf8'), { raw: ex.raw === true }); } catch { mm = null; }
     _maps.set(ex.code, mm);
   }
-  if (!mm || !mm.mappings) return null;
+  if (!mm || !mm.mapped) return null;
   const lines = new Set();
   for (const off of ex.offs) { if (off < mm.prefix) continue; const l = mm.originalLine(off); if (l) lines.add(l); }
   return [...lines];
@@ -768,7 +897,8 @@ function invalidates(ln, testFile, fp, H, nodeVersion, lock, opts = {}) {
   // for its subprocesses from a reviewed classification. No gate passes this.
   if (fp.subprocess !== false && !opts.allowSubprocess) return 'opaque subprocess input';
   if (fp.node !== nodeVersion) return `node ${fp.node} → ${nodeVersion}`;
-  if (fp.lock !== lock && !REPLAY.ignoreLock) return 'lockfile changed';
+  { const pm = platformMismatch(fp); if (pm) return pm; }
+  if (fp.lock !== lock && !REPLAY.ignoreLock) return LOCK_CHANGED;
   const ageH = (nowMs() - Date.parse(fp.recordedAt)) / 3_600_000;
   if (!(ageH <= MAX_AGE_HOURS)) return `footprint older than ${MAX_AGE_HOURS} h (time-dependent tests)`;
   if (fp.commit === H) return null;
@@ -828,10 +958,23 @@ function invalidates(ln, testFile, fp, H, nodeVersion, lock, opts = {}) {
 // returned, and absorption then requires the boot digest at the footprint's
 // commit to equal the one just recorded. Keep its non-boot branches identical
 // to invalidates(): the self-test runs every decide() case through both.
-export function invalidatesBoot(ln, testFile, fp, H, nodeVersion, lock, digestNow) {
+// ADR 1237 P1 (`p1` true) — the start-up split as a selection rule, SHADOW ONLY:
+// - a change the test saw only through start-up is absorbed: what start-up
+//   built reaches a test through the functions it runs after start-up (measured per
+//   phase, count-mode coverage) and the ENTRIES it reads after start-up (entry marks);
+//   CORRECTED 2026-12-11 (#6717 review): an absorbed change now ALSO needs an equal boot
+//   digest (`digestNow`, select's --boot-digest), as for the boot shadow. Without one
+//   it is affected: an unrecorded dependence must never turn into a skip;
+// - keyed app code outside src/ (contracts, pack entry modules) is judged per function;
+// - an entry-level data file is judged by the entries the test read after start-up;
+// - a test that read a host-manifest section after start-up runs on any absorbed change
+//   (E3's per-commit manifest diff replaces that), and whole-app (kit) tests keep
+//   today's rule (decideP1).
+export function invalidatesBoot(ln, testFile, fp, H, nodeVersion, lock, digestNow, p1 = false) {
   if (fp.v !== FP_VERSION) return 'footprint format changed';
   if (fp.subprocess !== false) return 'opaque subprocess input';
   if (fp.node !== nodeVersion) return `node ${fp.node} → ${nodeVersion}`;
+  { const pm = platformMismatch(fp); if (pm) return pm; }
   if (fp.lock !== lock) return 'lockfile changed';
   const ageH = (Date.now() - Date.parse(fp.recordedAt)) / 3_600_000;
   if (!(ageH <= MAX_AGE_HOURS)) return `footprint older than ${MAX_AGE_HOURS} h (time-dependent tests)`;
@@ -841,8 +984,9 @@ export function invalidatesBoot(ln, testFile, fp, H, nodeVersion, lock, digestNo
   let loaded, reads, boot = null;
   try {
     loaded = new Set(getBlob(fp.loaded)); reads = getBlob(fp.reads);
-    if (fp.boot?.only) { const b = getBlob(fp.boot.only); boot = { keys: b.keys, reads: new Set(b.reads), testFiles: new Set(b.testFiles), testConsts: new Set(b.testConsts) }; }
+    if (fp.boot?.only) { const b = getBlob(fp.boot.only); boot = { keys: b.keys, reads: new Set(b.reads), testFiles: new Set(b.testFiles), testConsts: new Set(b.testConsts), entries: b.entries ?? null }; }
   } catch { return 'footprint blob missing'; }
+  if (p1 && !boot) return invalidates(ln, testFile, fp, H, nodeVersion, lock);
   const consts = new Set(fp.consts);
   let absorbed = null;
   const absorb = (why) => { absorbed ??= why; };
@@ -851,10 +995,13 @@ export function invalidatesBoot(ln, testFile, fp, H, nodeVersion, lock, digestNo
     if (ln.global.test(p) && !/\.(test|spec)\.tsx?$/.test(p)) return `global input ${p}`;
     if (p === testFile) return 'the test file changed';
     if (loaded.has(p)) {
-      const isSrc = p.startsWith(ln.dir + '/src/') && /\.tsx?$/.test(p) && !/\.(test|spec)\.tsx?$/.test(p);
+      const isSrc = (p.startsWith(ln.dir + '/src/') && /\.tsx?$/.test(p) && !/\.(test|spec)\.tsx?$/.test(p)) || (p1 && !!ln.keyed?.test(p));
       if (!isSrc) return `loaded module ${p}`;
       if (c.st === 'D') return `loaded module deleted ${p}`;
       if ((fp.unmapped ?? []).includes(p)) return `unmapped module ${p}`;
+      // A keyed module outside src/ that this footprint has no keys for was loaded but
+      // not keyed (recorded before P1): judged whole, as today.
+      if (p1 && !p.startsWith(ln.dir + '/src/') && !fp.keys[p] && !(boot?.keys[p])) return `loaded module ${p}`;
       if (ln.i18n && c.st === 'M') {
         const why = i18nVerdict(fp, p, c, H);
         if (why === null) continue;
@@ -886,16 +1033,71 @@ export function invalidatesBoot(ln, testFile, fp, H, nodeVersion, lock, digestNo
       if (proj(testFile, showAt(fp.commit, p), showAt(H, p))) return `projected input ${p} (its answer for this test changed)`;
       continue;
     }
+    // ADR 1237 P1: an entry-level source read only by start-up is judged by the entries
+    // the test read AFTER start-up. Read whole in the test phase, it is a plain read.
+    const entryFn = p1 ? ln.entries?.[p] : null;
+    if (entryFn && reads.includes(p) && boot?.reads.has(p)) {
+      const changed = entryFn(showAt(fp.commit, p), showAt(H, p), ch.map((x) => x.path));
+      const mine = boot.entries?.[p] ?? [];
+      if (changed === null) return `entry source ${p} unreadable`;
+      const hit = mine.find((k) => k === '*' || changed.has(k) || changed.has('*'));
+      if (hit) return `entry ${hit} of ${p}`;
+      absorb(`entry source ${p}`);
+      continue;
+    }
     for (const r of reads) {
       if (!(r === p || p.startsWith(r + '/'))) continue;
       if (boot && boot.reads.has(r)) { absorb(`read input ${p}`); continue; }
       return `read input ${p}`;
     }
   }
+  // ADR 1237 P1: entry sources also change through paths they stand for (a pack's files
+  // for its steward entry), even when the source file itself did not change.
+  if (p1 && boot?.entries) {
+    for (const [src, mine] of Object.entries(boot.entries)) {
+      const fn = ln.entries?.[src];
+      if (fn && !ch.some((x) => x.path === src)) {
+        const changed = fn('{}', '{}', ch.map((x) => x.path));
+        const hit = changed && mine.find((k) => changed.has(k) || (k === '*' && changed.size));
+        if (hit) return `entry ${hit} of ${src} (its files changed)`;
+      }
+      if (src.startsWith('manifest:') && absorbed) return `start-up change (${absorbed}) may change ${src}, which the test read after start-up`;
+    }
+  }
   if (!absorbed) return null;
+  // ADR 1237 P1 (#6717 review): an absorbed start-up change is skipped ONLY when the boot
+  // digest proves start-up built the same thing. No digest (the gate has none at select
+  // time today) or a changed one means affected, for P1 exactly as for the boot shadow.
   if (!fp.boot?.digest || !digestNow) return `boot-only (${absorbed}), but no boot digest to compare`;
   if (fp.boot.digest !== digestNow) return `boot-only (${absorbed}), and the boot outcome changed`;
   return null;
+}
+
+/**
+ * ADR 1237 P1 — the shadow decision: decide()'s shape over invalidatesBoot(p1).
+ * `phased` says whether any kept footprint carries the phase split; without one the
+ * verdict is today's. Whole-app (kit) tests keep today's rule. Never used to select.
+ */
+const _kitText = new Map();
+export function isKitTest(ln, testFile) {
+  if (!ln.kit) return false;
+  if (!_kitText.has(testFile)) { let t = ''; try { t = fs.readFileSync(path.join(ROOT, testFile), 'utf8'); } catch { /* gone: not kit */ } _kitText.set(testFile, ln.kit.test(t)); }
+  return _kitText.get(testFile);
+}
+export function decideP1(testFile, H, nodeVersion, lock, laneName = 'backend', digestNow = null) {
+  const ln = lane({ lane: laneName });
+  if (!ln.keyed && !ln.kit && !ln.entries) return { ...decide(testFile, H, nodeVersion, lock, laneName), phased: false };
+  const fps = readFps(ln.name, testFile);
+  if (!fps.length) return { run: true, reason: 'no footprint', phased: false };
+  const phased = fps.some((fp) => fp.boot?.only);
+  if (isKitTest(ln, testFile)) return { ...decide(testFile, H, nodeVersion, lock, laneName), phased, kit: true };
+  let first = null;
+  for (const fp of fps) {
+    const why = invalidatesBoot(ln, testFile, fp, H, nodeVersion, lock, digestNow, true);
+    if (!why) return { run: false, reason: fp.commit === H ? 'green at this commit' : `P1: green at ${fp.commit.slice(0, 9)}, nothing it depends on after start-up changed`, from: fp.commit, durationMs: fp.durationMs, phased };
+    first ??= why;
+  }
+  return { run: true, reason: first, phased };
 }
 
 /** decide()'s shape over invalidatesBoot — for the self-test's parity rows only. */
@@ -912,14 +1114,69 @@ export function shadowDecide(testFile, H, nodeVersion, lock, laneName = 'backend
   return { run: true, reason: first };
 }
 
+// ADR 1237 P3: a footprint whose commit this repository does not have (the other
+// Mac's train, a gc'd merge, the upstream repo of an adopter) is judged by its
+// CONTENT proof instead of being run. Where the commit IS here, the diff rule
+// decides, as before. `opts.rule = 'content'` judges by content alone (the
+// self-test's parity rows and the P3 measurement); never set on a gate path.
+const UNAVAILABLE = /^footprint commit \S+ unavailable$/;
+const LOCK_CHANGED = 'lockfile changed';
+/** Does this footprint carry a per-package key (ADR 1237 P3b)? The same test invalidatesContent() applies. */
+export function isPackageKeyed(fp) { return !!(fp.proof?.pkgs && fp.proof.roots && fp.proof.global2); }
+/** The reason a file gets when it RUNS on a lockfile change the package key would have absorbed (shadow). */
+export const LOCK_WOULD_REUSE = 'lockfile changed (the package key would have reused it: shadow, ADR 1253 D2)';
+/** The reason when the shadow itself could not answer. The file runs, as on any lockfile change. */
+export const LOCK_SHADOW_ERROR = 'lockfile changed (the package-key shadow errored: ADR 1253 D2)';
+/**
+ * ADR 1253 D2: the diff rule said "lockfile changed". Is the per-package key ASKED (in
+ * shadow) what it would have said? Only for a keyed footprint whose commit is
+ * definitely in this repository.
+ */
+export function lockGoesToPackages(why, fp, hasCommit) {
+  return why === LOCK_CHANGED && isPackageKeyed(fp) && hasCommit(fp.commit) === true;
+}
+/**
+ * P3b: does this footprint go to the content rule FIRST because its commit is not in
+ * this repository? Only on a definite "absent": a git error (hasCommit → null) takes
+ * the diff rule, which checks the whole lockfile before anything else (the stricter
+ * rule, never the looser).
+ */
+export function isForeign(fp, opts, hasCommit) {
+  return !!fp.proof && opts.rule !== 'content' && !opts.allowSubprocess && hasCommit(fp.commit) === false;
+}
 export function decide(testFile, H, nodeVersion, lock, laneName = 'backend', opts = {}) {
   const ln = lane({ lane: laneName });
   const fps = readFps(ln.name, testFile);
   if (!fps.length) return { run: true, reason: 'no footprint' };
   let first = null;
   for (const fp of fps) {
-    const why = invalidates(ln, testFile, fp, H, nodeVersion, lock, opts);
-    if (!why) return { run: false, reason: fp.commit === H ? 'green at this commit' : `green at ${fp.commit.slice(0, 9)}, nothing it depends on changed`, from: fp.commit, durationMs: fp.durationMs, subprocess: fp.subprocess !== false };
+    // P3b: a footprint whose commit this repository lacks goes to the content rule
+    // FIRST: the diff rule meets the lockfile hash before it asks for the commit, and
+    // an adopter's lockfile always differs from upstream's.
+    const foreign = isForeign(fp, opts, proof.hasCommit);
+    let why = opts.rule === 'content' || foreign ? 'content rule asked' : invalidates(ln, testFile, fp, H, nodeVersion, lock, opts);
+    let byContent = false;
+    // ADR 1253 D2, SHADOW ONLY: on "lockfile changed" for a package-keyed footprint whose
+    // commit is definitely here, ask the content rule what the per-package key would
+    // have said. The verdict does NOT change: the file still runs. Only the reason
+    // records that it would have been reused, so reasons-<host>.tsv counts them and a
+    // red packet whose prediction carries this reason is a would-be miss.
+    if (lockGoesToPackages(why, fp, proof.hasCommit) && !opts.allowSubprocess) {
+      // An error is its own reason: a shadow that throws on every file must not read as "zero would reuse".
+      let shadow; try { shadow = proof.invalidatesContent(ln, testFile, fp, H, nodeVersion, lock); } catch { shadow = undefined; }
+      if (shadow === null) why = LOCK_WOULD_REUSE;
+      else if (shadow === undefined) why = LOCK_SHADOW_ERROR;
+    }
+    if (why && fp.proof && (opts.rule === 'content' || foreign || UNAVAILABLE.test(why)) && !opts.allowSubprocess) {
+      // Either way the content verdict is the informative one: the diff rule only
+      // said it could not look.
+      why = proof.invalidatesContent(ln, testFile, fp, H, nodeVersion, lock); byContent = true;
+    }
+    if (!why) {
+      const reason = byContent ? `content proof from ${fp.origin ?? fp.host ?? 'this ledger'} (${fp.commit.slice(0, 9)}): nothing it depends on changed`
+        : fp.commit === H ? 'green at this commit' : `green at ${fp.commit.slice(0, 9)}, nothing it depends on changed`;
+      return { run: false, reason, from: fp.commit, durationMs: fp.durationMs, subprocess: fp.subprocess !== false, ...(byContent ? { byContent: true } : {}), ...(fp.origin ? { origin: fp.origin } : {}) };
+    }
     first ??= why;
   }
   return { run: true, reason: first };
@@ -951,8 +1208,31 @@ function readTsv(prefix) {
   }
   return rows;
 }
-export function entryBar(laneName) {
-  const obs = readTsv('shadow-').filter((r) => r.lane === laneName && (r.mode === 'shadow' || r.mode === 'enforce'));
+// ADR 1237 P1 (user decision 2026-12-08): the P1 rule earns enforcement on its OWN
+// counter, with the same bar and miss policy as the lane. An observation is a complete
+// gate's P1 row in which at least half the files were judged on a phase-split footprint
+// (a gate that recorded no phases cannot test the rule); a miss is a file P1 would have
+// skipped that failed (p1-misses-<host>.tsv), triaged like any other miss.
+export const P1_PHASED_MIN = 0.5;
+// ADR 1237 P1 — P1's OWN entry bar (the user's Q3 decision, #6717 review 2026-12-11),
+// stricter than any lane's: at least 10 clean gates over at least 7 days (never the
+// backend lane's 1-day early entry); reuses audited at 20% while young and never
+// below 10% after; and ANY P1 miss in the window suspends it (untriaged ones and
+// recheck timeouts included; only a `flake` triage lifts one), not ADR 1231's rate.
+export const P1_ENTRY = { observations: 10, days: 7, earlyAudit: 0.2, auditFloor: 0.1 };
+// ADR 1237 P1 — the dependence classes the recorder does not see yet (the ADR's "open
+// P1 gaps"). While any is listed, P1 never SELECTS a gate (not even under
+// OPENWOP_TRACEGATE_P1=enforce): it stays a shadow beside today's rule. Remove an entry
+// only in the PR that closes it in the recorder, with its own sabotage witness.
+export const P1_OPEN_GAPS = [
+  'constant reads (ORG_DELETE_OWN_CASCADE, BACKEND_FEATURES)',
+  'the _router walk',
+  'test-phase env reads',
+];
+export function entryBar(laneName, rule = 'lane') {
+  const obs = rule === 'p1'
+    ? readTsv('p1-shadow-').filter((r) => r.lane === laneName && Number(r.files) > 0 && Number(r.phased) / Number(r.files) >= P1_PHASED_MIN)
+    : readTsv('shadow-').filter((r) => r.lane === laneName && (r.mode === 'shadow' || r.mode === 'enforce'));
   // A miss triaged as a flake (`tracegate.mjs triage <file> flake`) is a test
   // problem, not a footprint hole: it NEVER counts (ADR 1231). A `hole` suspends.
   // The LATEST verdict for a (lane, file, head) decides (ADR 0980 P1, as upstream):
@@ -965,10 +1245,10 @@ export function entryBar(laneName) {
     .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
   const last = new Map(); for (const t of verdicts) last.set(`${t.lane}\0${t.file}\0${t.head}`, t.verdict);
   const verdictOf = (r) => last.get(`${r.lane}\0${r.file}\0${r.head}`);
-  const misses = readTsv('misses-').filter((r) => r.lane === laneName && verdictOf(r) !== 'flake');
+  const misses = readTsv(rule === 'p1' ? 'p1-misses-' : 'misses-').filter((r) => r.lane === laneName && verdictOf(r) !== 'flake');
   const now = Date.now(), day = 86_400_000;
   const first = obs.length ? Math.min(...obs.map((r) => Date.parse(r.at))) : now;
-  const bar = barFor(laneName);
+  const bar = rule === 'p1' ? { ...barFor(laneName), observations: P1_ENTRY.observations, days: P1_ENTRY.days, earlyAudit: P1_ENTRY.earlyAudit } : barFor(laneName);
   const inWindow = (r) => now - Date.parse(r.at) < MISS_SUSPEND_DAYS * day;
   const recent = misses.filter(inWindow);
   const holes = recent.filter((m) => verdictOf(m) === 'hole').length;
@@ -980,15 +1260,19 @@ export function entryBar(laneName) {
   const missRate = windowObs ? missGates / windowObs : (missGates ? 1 : 0);
   const rateMax = missRateMax();
   const policy = process.env.OPENWOP_TRACEGATE_ENTRY_POLICY === 'single-miss' ? 'single-miss' : 'rate';
-  const suspended = holes > 0 || (policy === 'single-miss' ? missGates > 0 : missRate > rateMax);
+  // P1: ANY non-flake miss suspends (untriaged and timed-out rechecks included).
+  const singleMiss = rule === 'p1' || policy === 'single-miss';
+  const suspended = holes > 0 || (singleMiss ? missGates > 0 : missRate > rateMax);
   const suspendWhy = holes > 0 ? `${holes} footprint HOLE(s) in the last ${MISS_SUSPEND_DAYS} days`
     : !suspended ? null
+      : rule === 'p1' ? `an un-triaged P1 MISS in the last ${MISS_SUSPEND_DAYS} days (P1 suspends on any miss)`
       : policy === 'single-miss' ? `an un-triaged MISS in the last ${MISS_SUSPEND_DAYS} days (single-miss policy)`
         : `un-triaged MISS rate ${(100 * missRate).toFixed(1)}% (${missGates}/${windowObs} gates) > ${(100 * rateMax).toFixed(1)}%`;
   const spanDays = (now - first) / day;
   const ok = spanDays >= bar.days && obs.length >= bar.observations && !suspended;
   // An early entry audits harder until the default bar would have been met.
-  const auditRate = spanDays < ENTRY_BAR.days && bar.earlyAudit !== undefined ? bar.earlyAudit : AUDIT_RATE;
+  let auditRate = spanDays < ENTRY_BAR.days && bar.earlyAudit !== undefined ? bar.earlyAudit : AUDIT_RATE;
+  if (rule === 'p1') auditRate = Math.max(auditRate, P1_ENTRY.auditFloor); // never below 10%
   // `recentMiss` is kept for its readers: it now means "the miss policy suspends".
   return {
     ok, spanDays: +spanDays.toFixed(1), observations: obs.length, recentMiss: suspended, missesTotal: misses.length, auditRate, bar,
@@ -1018,6 +1302,23 @@ export function modeDecision(laneName) {
   return { mode: 'enforce', why: `last complete full run ${Math.round(h)}h ago` };
 }
 export function effectiveMode(laneName) { return modeDecision(laneName).mode; }
+/**
+ * ADR 1237 P1 — does the start-up split rule SELECT this gate? Only when the lane itself
+ * is enforced AND P1's own entry bar is met (or OPENWOP_TRACEGATE_P1=enforce). Otherwise
+ * it stays a shadow beside today's rule; `off` drops it entirely.
+ */
+export function p1Decision(laneName, laneMode = effectiveMode(laneName)) {
+  const ln = LANES[laneName];
+  if (!ln?.keyed) return { mode: 'off', why: 'no P1 rule for this lane' };
+  const want = (process.env.OPENWOP_TRACEGATE_P1 || 'auto').toLowerCase();
+  if (want === 'off') return { mode: 'off', why: 'set by OPENWOP_TRACEGATE_P1' };
+  if (laneMode !== 'enforce') return { mode: 'shadow', why: `the lane is in ${laneMode}` };
+  // Uncertain means affected: with a known dependence class unrecorded, P1 never selects.
+  if (P1_OPEN_GAPS.length) return { mode: 'shadow', why: `open P1 gaps the recorder does not see yet: ${P1_OPEN_GAPS.join('; ')}` };
+  if (want === 'shadow' || want === 'enforce') return { mode: want, why: 'set by OPENWOP_TRACEGATE_P1' };
+  const bar = entryBar(laneName, 'p1');
+  return bar.ok ? { mode: 'enforce', why: 'P1 entry bar met' } : { mode: 'shadow', why: bar.recentMiss ? `P1 suspended: ${bar.suspendWhy}` : `P1 entry bar not met (${bar.observations}/${bar.bar.observations} observations over ${bar.spanDays}/${bar.bar.days} days)` };
+}
 // Called after a FULL run's stale checks passed (ci.sh, and the daemon nightly).
 export function fullDone(o) {
   const ln = lane(o);
@@ -1039,26 +1340,58 @@ export function reasonKey(r) {
     .replace(/^predictor error: [\s\S]*/, 'predictor error');
 }
 const REASONS_TOP = 10;
+/**
+ * ADR 1252 D2 — a run reason that names something THIS change touched in the test's own
+ * footprint (a function it executed, a module it loaded, a file it read, the test itself),
+ * as against a reason that would make it run on any change (no footprint yet, an old
+ * footprint, a new lockfile or Node, a quarantine). Those files are the likeliest to fail,
+ * so the gate starts them first: MEASURED 2026-12-18, 10 of a 35-PR batch's 13 real failures
+ * showed in the first ~10 minutes of a ~75-minute backend lane, and the gate still ran the
+ * rest before saying so. Order only: what runs and what counts as green are unchanged.
+ */
+const GENERIC_REASON = /^(no footprint|footprint |lockfile changed|node |global input |opaque subprocess input|predictor error|quarantined|content rule asked|boot shadow)/;
+export function isTargetedReason(reason) {
+  return typeof reason === 'string' && reason !== '' && !GENERIC_REASON.test(reason);
+}
 export function select(o) {
   const ln = lane(o);
   const run = o.run; if (!run) throw new Error('--run <dir> is required');
   const mode = o.mode || effectiveMode(ln.name);
   if (mode === 'shadow') { const d = modeDecision(ln.name); if (d.full) console.log(`tracegate (${ln.name}): running the FULL lane — ${d.why}.`); }
-  const auditRate = o.audit === undefined ? entryBar(ln.name).auditRate : Number(o.audit);
+  let auditRate = o.audit === undefined ? entryBar(ln.name).auditRate : Number(o.audit);
   const H = head(); const lock = lockHash(ln);
   const files = allTestFiles(ln);
   let nonblocking = new Set();
   try { nonblocking = new Set(quarantine.list({ lane: ln.name, tier: 'nonblocking', ledger: LEDGER, root: ROOT }).map((f) => `${quarantine.LANE_DIRS[ln.name]}/${f}`)); } catch { /* no quarantine: nothing forced */ }
-  const out = { lane: ln.name, mode, head: H, at: new Date().toISOString(), auditRate, decisions: {} };
+  const p1d = p1Decision(ln.name, mode);
+  const out = { lane: ln.name, mode, rule: p1d.mode === 'enforce' ? 'p1' : 'today', head: H, at: new Date().toISOString(), auditRate, decisions: {} };
   const selected = [];
   const why = new Map();
   let reuse = 0, audit = 0;
+  const today = {};
   for (const f of files) {
     let d; try { d = decide(f, H, process.version, lock, ln.name); } catch (e) { d = { run: true, reason: `predictor error: ${e.message}` }; }
     // ADR 1231: a NON-BLOCKING quarantined file always runs. Its red does not fail
     // the gate, so a reused verdict could hide it forever, and as a must-run file it
     // can never be logged as a MISS (its flakes must not feed the miss rate).
     if (!d.run && nonblocking.has(f)) d = { run: true, reason: 'quarantined non-blocking (ADR 1231): always runs' };
+    today[f] = d;
+  }
+  // ADR 1237 P1: the start-up split rule, beside today's (shadow) or in its place.
+  // --boot-digest: the boot outcome at H, when the gate has one (P2's boot-once). Without
+  // it P1 absorbs nothing: every start-up change runs its tests.
+  const digestNow = typeof o['boot-digest'] === 'string' ? o['boot-digest'] : (typeof o.bootDigest === 'string' ? o.bootDigest : null);
+  const p1 = p1d.mode === 'off' ? null : p1Shadow(ln, files, H, lock, today, p1d, digestNow);
+  if (p1) out.p1 = p1.decisions;
+  const primary = out.rule === 'p1' && p1 ? p1.decisions : today;
+  if (out.rule === 'p1' && !p1) out.rule = 'today';
+  // ADR 1237 P1 (#6717 review): P1's reuses are audited at the STRICTER of the
+  // lane's rate and P1's own early-entry rate (20% until P1's own 14-day bar would
+  // have been met), so a young P1 in an old lane is not audited at the lane's 5%.
+  if (out.rule === 'p1' && o.audit === undefined) out.auditRate = auditRate = Math.max(auditRate, entryBar(ln.name, 'p1').auditRate);
+  if (out.rule === 'p1') out.today = Object.fromEntries(Object.entries(today).map(([f, d]) => [f, { run: d.run, reason: d.reason }]));
+  for (const f of files) {
+    const d = { ...primary[f] };
     if (!d.run) {
       reuse++;
       if (mode === 'enforce' && Math.random() < auditRate) { d.audit = true; audit++; }
@@ -1071,12 +1404,18 @@ export function select(o) {
   fs.mkdirSync(run, { recursive: true });
   fs.writeFileSync(path.join(run, 'predict.json'), JSON.stringify(out));
   fs.writeFileSync(path.join(run, 'selected.txt'), selected.map((f) => path.join(ROOT, f)).join('\n') + (selected.length ? '\n' : ''));
+  // ADR 1252 D2 — the selected files this change touched, which each lane's vitest
+  // sequencer starts first (backend/typescript/vitest.config.ts, frontend/react/vitest.config.ts).
+  const first = selected.filter((f) => out.decisions[f]?.run && isTargetedReason(out.decisions[f].reason));
+  fs.writeFileSync(path.join(run, 'priority.txt'), first.map((f) => path.join(ROOT, f)).join('\n') + (first.length ? '\n' : ''));
+  if (first.length) console.log(`tracegate (${ln.name}): ${first.length} file(s) this change touched run first (ADR 1252 D2).`);
   // One row per gate, so a week of gates says what makes selections wide (ADR 0880).
   fs.mkdirSync(LEDGER, { recursive: true });
   const rl = path.join(LEDGER, `reasons-${HOST}.tsv`);
   if (!fs.existsSync(rl)) fs.writeFileSync(rl, 'at\tlane\tmode\thead\tfiles\tmust_run\ttop\n');
   fs.appendFileSync(rl, [out.at, ln.name, mode, H.slice(0, 12), files.length, files.length - reuse, JSON.stringify(top)].join('\t') + '\n');
   const bar = entryBar(ln.name);
+  if (p1d.mode !== 'off') console.log(`tracegate (${ln.name}): selection rule ${out.rule === 'p1' ? 'P1 (ADR 1237 start-up split)' : "today's"} — P1 ${p1d.mode}: ${p1d.why}.`);
   if (mode === 'enforce') {
     console.log(`tracegate (${ln.name}, enforce): running ${selected.length} of ${files.length} files — ${reuse - audit} verdicts reused, ${audit} of those re-run as an audit.`);
   } else {
@@ -1086,6 +1425,31 @@ export function select(o) {
   if (top.length) {
     console.log(`tracegate (${ln.name}): why ${files.length - reuse} file(s) must run (top ${Math.min(5, top.length)} of ${why.size} reasons):`);
     for (const [k, n] of top.slice(0, 5)) console.log(`  ${String(n).padStart(5)}  ${k}`);
+  }
+}
+
+/** ADR 1237 P1 shadow decisions for one gate; null when the lane has no P1 rule. Never throws. */
+function p1Shadow(ln, files, H, lock, today, p1d, digestNow = null) {
+  if (!ln.keyed) return null;
+  const t0 = Date.now();
+  try {
+    const decisions = {};
+    let run = 0, phased = 0, kit = 0, todayRun = 0;
+    for (const f of files) {
+      let d; try { d = decideP1(f, H, process.version, lock, ln.name, digestNow); } catch (e) { d = { run: true, reason: `predictor error: ${e.message}`, phased: false }; }
+      // A file today's selection forces (quarantine) is forced under P1 too.
+      if (!d.run && today[f]?.run && /quarantined/.test(today[f].reason ?? '')) d = { ...d, run: true, reason: today[f].reason };
+      decisions[f] = { run: d.run, reason: d.reason, ...(d.from ? { from: d.from } : {}), ...(d.durationMs !== undefined ? { durationMs: d.durationMs } : {}), ...(d.phased ? { phased: true } : {}), ...(d.kit ? { kit: true } : {}) };
+      if (d.run) run++;
+      if (d.phased) phased++;
+      if (d.kit) kit++;
+      if (today[f]?.run) todayRun++;
+    }
+    console.log(`tracegate (${ln.name}): P1 ${p1d.mode === 'enforce' ? '(ADR 1237, SELECTS this gate)' : 'shadow (ADR 1237, decides nothing)'} — the start-up split would run ${run} of ${files.length} files (today's rule: ${todayRun}); ${phased} file(s) have a phase-split footprint, the rest are judged by today's rule; ${kit} whole-app test(s) keep today's rule (${Math.round((Date.now() - t0) / 1000)} s).`);
+    return { decisions };
+  } catch (e) {
+    console.log(`tracegate (${ln.name}): P1 shadow failed (ignored): ${e.message}`);
+    return null;
   }
 }
 
@@ -1187,9 +1551,37 @@ export function report(o) {
   if (misses.length) {
     const ml = path.join(LEDGER, `misses-${HOST}.tsv`);
     if (!fs.existsSync(ml)) fs.writeFileSync(ml, 'at\tlane\thead\tfile\treason\n');
-    for (const m of misses) fs.appendFileSync(ml, [new Date().toISOString(), ln.name, pred.head.slice(0, 12), m, pred.decisions[m].reason].join('\t') + '\n');
+    // A verdict imported from another machine names that machine (ADR 1237, the
+    // remote prover): a hole there is its recorder's, not ours.
+    const why = (d) => (d.origin ? `${d.reason} [imported from ${d.origin}]` : d.reason);
+    for (const m of misses) fs.appendFileSync(ml, [new Date().toISOString(), ln.name, pred.head.slice(0, 12), m, why(pred.decisions[m])].join('\t') + '\n');
     // A missed file must never be reused again on the footprint that lied.
     for (const m of misses) dropFps(ln.name, m);
+  }
+  // ADR 1237 P1 shadow: a file the split rule would have SKIPPED that failed here is its
+  // soundness signal (a would-be miss). Logged per gate; nothing here reads it to select.
+  if (pred.p1 && complete) {
+    let p1Run = 0, p1Ms = 0, phased = 0; const p1Misses = [];
+    for (const [f, d] of Object.entries(pred.p1)) {
+      const ms = results.get(f)?.durationMs ?? pred.decisions[f]?.durationMs ?? 0;
+      if (d.phased) phased++;
+      if (d.run) { p1Run++; p1Ms += ms; continue; }
+      if (results.get(f)?.status === 'failed') p1Misses.push(f);
+    }
+    const p1Share = totalMs ? (100 * p1Ms / totalMs).toFixed(1) : '0.0';
+    const pl = path.join(LEDGER, `p1-shadow-${HOST}.tsv`);
+    if (!fs.existsSync(pl)) fs.writeFileSync(pl, 'at\tlane\tmode\thead\tfiles\tmust_run_today\tmust_run_p1\tphased\trun_time_pct_today\trun_time_pct_p1\tp1_misses\tmissed_files\n');
+    fs.appendFileSync(pl, [new Date().toISOString(), ln.name, pred.mode, pred.head.slice(0, 12), total, total - reusable, p1Run, phased, share, p1Share, p1Misses.length, JSON.stringify(p1Misses.slice(0, 20))].join('\t') + '\n');
+    // The gate's solo re-check (red recheck) reads this list: each P1 would-be miss is
+    // re-run alone and auto-triaged flake | hole like a lane miss.
+    fs.writeFileSync(path.join(o.run, 'p1-misses.txt'), p1Misses.map((m) => `${m}\n`).join(''));
+    if (p1Misses.length) {
+      const ml = path.join(LEDGER, `p1-misses-${HOST}.tsv`);
+      if (!fs.existsSync(ml)) fs.writeFileSync(ml, 'at\tlane\thead\tfile\treason\n');
+      const at = new Date().toISOString();
+      for (const f of p1Misses) fs.appendFileSync(ml, [at, ln.name, pred.head.slice(0, 12), f, String(pred.p1[f]?.reason ?? '').replace(/[\t\n]/g, ' ')].join('\t') + '\n');
+    }
+    console.log(`tracegate (${ln.name}): P1 ${pred.rule === 'p1' ? '(selected this gate)' : 'shadow'} (ADR 1237) — would have run ${p1Run} of ${total} files (${p1Share}% of the lane's test time; today ${share}%); ${phased} judged on a phase-split footprint; ${p1Misses.length} would-be miss(es)${p1Misses.length ? ': ' + p1Misses.slice(0, 5).join(', ') : ''}.`);
   }
   // ci.sh re-runs each miss (and every other failing file) alone before the gate exits (tg_recheck_reds).
   fs.writeFileSync(path.join(o.run, 'misses.txt'), misses.map((m) => `${m}\n`).join(''));
@@ -1221,7 +1613,10 @@ export function sync(o) {
   const r = remote.replace(/\/+$/, '');
   const rs = (...a) => { try { execFileSync('rsync', ['-a', ...a], { stdio: ['ignore', 'inherit', 'inherit'] }); return true; } catch { return false; } };
   let ok = true;
-  for (const d of ['fp', 'blobs']) {
+  // ADR 1237 P3: owner digests (mods/) and tombstones (tomb/) travel too. A
+  // tombstone must, or an older green synced back would outlive a red.
+  for (const d of ['fp', 'blobs', 'mods', 'tomb']) {
+    fs.mkdirSync(path.join(LEDGER, d), { recursive: true });
     // Ours first: rsync creates their directory if this is a brand-new ledger.
     ok = rs('--ignore-existing', `${LEDGER}/${d}/`, `${r}/${d}/`) && ok; // ours → theirs
     ok = rs('--ignore-existing', `${r}/${d}/`, `${LEDGER}/${d}/`) && ok; // theirs → ours
@@ -1240,7 +1635,11 @@ export function sync(o) {
 export function triage(o) {
   const ln = lane(o);
   if (!o.file || !['flake', 'hole'].includes(o.verdict)) throw new Error('triage needs --file <path> and --verdict flake|hole');
-  const misses = readTsv('misses-').filter((m) => m.lane === ln.name && m.file === o.file && (!o.head || m.head === o.head));
+  // ADR 1237 P1: a P1 would-be miss (p1-misses-) is triaged the same way; the verdict
+  // row is keyed (lane, file, head), so one row serves whichever log holds the miss.
+  const seen = new Set();
+  const misses = [...readTsv('misses-'), ...readTsv('p1-misses-')].filter((m) => m.lane === ln.name && m.file === o.file && (!o.head || m.head === o.head))
+    .filter((m) => { const k = `${m.lane}\0${m.file}\0${m.head}`; if (seen.has(k)) return false; seen.add(k); return true; });
   if (!misses.length) { console.log(`tracegate triage: no logged miss for ${o.file}${o.head ? ` at ${o.head}` : ''}.`); process.exitCode = 1; return; }
   const t = path.join(LEDGER, `triage-${HOST}.tsv`);
   if (!fs.existsSync(t)) fs.writeFileSync(t, 'at\tlane\tfile\thead\tverdict\n');
@@ -1341,6 +1740,10 @@ async function redRecheck(red, o) {
   try { fs.writeFileSync(path.join(o.run, 'machine.json'), JSON.stringify(snapshotSync())); } catch { /* the packet takes its own */ }
   let json = null; try { json = JSON.parse(fs.readFileSync(path.join(o.run, 'results.json'), 'utf8')); } catch { /* no report */ }
   let misses = []; try { misses = fs.readFileSync(path.join(o.run, 'misses.txt'), 'utf8').split('\n').filter(Boolean); } catch { /* none */ }
+  // ADR 1237 P1: the P1 rule's would-be misses (report() → p1-misses.txt) get the same
+  // alone re-run and auto-triage, so a load miss does not count against P1 until a
+  // person triages it. They run first, with the lane's misses.
+  let p1Misses = []; try { p1Misses = fs.readFileSync(path.join(o.run, 'p1-misses.txt'), 'utf8').split('\n').filter(Boolean); } catch { /* none */ }
   const failing = json ? red.failuresOf(json, ctx().root).map((f) => f.file) : [];
   const cfg = ctx().red.recheck;
   const h = head().slice(0, 12); // the ledger's head key
@@ -1348,17 +1751,26 @@ async function redRecheck(red, o) {
   const relOf = (f) => (f.startsWith(`${dir}/`) ? f.slice(dir.length + 1) : f);
   const logs = {};
   const solo = red.recheckAlone({
-    files: [...new Set([...misses, ...(cfg.mode === 'off' ? [] : failing)])], misses,
+    files: [...new Set([...misses, ...p1Misses, ...(cfg.mode === 'off' ? [] : failing)])], misses: [...new Set([...misses, ...p1Misses])],
     maxFiles: cfg.maxFiles, timeoutS: cfg.timeoutS, budgetS: cfg.budgetS,
     exec: (f, timeoutMs) => {
-      console.log(`tracegate (${o.lane}): re-running ${misses.includes(f) ? 'the MISS ' : ''}${relOf(f)} alone at ${h} …`);
+      console.log(`tracegate (${o.lane}): re-running ${misses.includes(f) ? 'the MISS ' : p1Misses.includes(f) ? 'the P1 would-be MISS ' : ''}${relOf(f)} alone at ${h} …`);
       logs[f] = path.join(os.tmpdir(), `owp-tg-recheck-${o.lane}-${process.pid}-${Object.keys(logs).length}.log`);
+      // ADR 0880 — under OPENWOP_CI_KEEP_RUN_ARTIFACTS=1 the gate names every byte it keeps.
+      if (process.env.OPENWOP_CI_KEEP_RUN_ARTIFACTS === '1') console.log(`ci run artifact (tracegate-recheck-${o.lane}): ${logs[f]}`);
       return runAlone(dir, relOf(f), timeoutMs, logs[f]);
     },
   });
   const rows = [];
   for (const [f, r] of Object.entries(solo.results)) {
     const miss = misses.includes(f);
+    // One triage row is keyed (lane, file, head), so it serves the lane's and P1's logs.
+    const p1Only = !miss && p1Misses.includes(f);
+    if (p1Only) {
+      const verdict = r.result === 'passed' ? 'flake' : r.result === 'timeout' ? null : 'hole';
+      if (verdict) triage({ lane: o.lane, file: f, head: h, verdict });
+      console.log(`tracegate (${o.lane}): the P1 would-be miss ${relOf(f)} ${r.result === 'passed' ? 'PASSED alone: a flake, it does not count against P1' : r.result === 'timeout' ? 'timed out alone: unchecked and not triaged, so it suspends P1 (P1 suspends on any miss)' : 'FAILS alone: a P1 hole, P1 is suspended'}.`);
+    }
     if (r.result === 'passed') {
       if (miss) { triage({ lane: o.lane, file: f, head: h, verdict: 'flake' }); rows.push(`${f}\tpassed`); }
       console.log(miss
@@ -1405,6 +1817,15 @@ if (isEntryModule(import.meta.url)) {
   else if (cmd === 'report') report(o);
   else if (cmd === 'status') status();
   else if (cmd === 'sync') sync(o);
+  else if (cmd === 'export') exportStore(o);
+  else if (cmd === 'import') importStore(o);
+  // Fail-open by design: these never exit non-zero for a transport problem.
+  else if (cmd === 'remote-publish') { const r = remotePublish({ force: o.force === true }); if (r.published !== undefined) console.log(`tracegate remote: published ${r.published} footprint(s) to ${r.to}`); }
+  else if (cmd === 'remote-import') {
+    const r = remoteFetch({ force: o.force === true });
+    if (r.hosts) console.log(`tracegate remote: imported ${r.taken} footprint(s) from ${Object.keys(r.hosts).length} other host(s)${Object.keys(r.hosts).length ? ` (${Object.entries(r.hosts).map(([h, v]) => `${h}: ${v.taken ?? Object.keys(v)[0]}`).join(', ')})` : ''}`);
+  }
+  else if (cmd === 'remote-status') console.log(`tracegate remote: host ${HOST}, role ${remote.role()}, store ${remote.storeRoot()}, gcloud ${remote.authOk() ? 'authenticated' : 'NOT authenticated'}`);
   else if (cmd === 'triage') triage(o);
   else if (cmd === 'full-done') fullDone(o);
   else if (cmd === 'replay') replay(o);

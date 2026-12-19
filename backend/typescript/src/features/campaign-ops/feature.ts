@@ -43,11 +43,15 @@ import { registerCampaignMcpReadTools } from './mcpTools.js';
 import { registerMcpChangeRequestStarter } from './externalRead.js';
 import { registerCollaborationRoutes, collabEnabledFor, EXTERNAL_COLLAB_TOGGLE } from './collaboration/routes.js';
 import { registerDefaultCollaborationSurface, registerGrantResourceKind } from '../../host/externalCollaborators.js';
+import { registerCampaignOpsShareResolvers } from './shareResolver.js';
+import { campaignOpsDemo } from './demoSeeders.js';
 
 export const campaignOpsFeature: BackendFeature = {
   id: CAMPAIGN_OPS_TOGGLE,
+  demo: campaignOpsDemo, // ADR 1241 S4 — this feature's example-data seeders
   dependsOn: ['cms'],
   registerRoutes: (deps) => {
+    registerCampaignOpsShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerCampaignOpsErasure();
     // Children inherit client scope, never approval/hash/request execution authority.
     registerInheritedRunMetadataKey(CAMPAIGN_OPS_RUN_STAMP, (raw) => {

@@ -65,6 +65,7 @@ vi.mock('../ClientMemoryPanel.js', () => ({ ClientMemoryPanel: () => null }));
 import { OperationsPage, stepReasonKey } from '../OperationsPage.js';
 import { fireAuthChanged } from '../../../client/config.js';
 import { splitChange } from '../ChangeDiff.js';
+import { reviewDueIso, reviewDueProblem } from '../ReviewDue.js';
 import { CampaignOpsError, type ChangeRequest, type ChangeSet, type ClientAccount } from '../campaignOpsClient.js';
 
 const client = (mode: 'preview' | 'live'): ClientAccount => ({ tenantId: 't', orgId: 'o1', displayName: 'Acme', status: 'active', mode, approvalPolicy: 'agency', createdAt: '', updatedAt: '' });
@@ -193,6 +194,83 @@ describe('OperationsPage', () => {
     await waitFor(() => expect(h.approveChangeSet).toHaveBeenCalledTimes(2));
     await within(reviewAgain).findAllByText(CONFLICT);
     expect(within(reviewAgain).queryByText('This change moved on since you opened it. The list has been refreshed.')).toBeNull();
+  });
+
+  describe('GOV-05: a due time on one review', () => {
+    const proposed: ChangeSet = { ...cs, status: 'proposed' };
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    /** A `datetime-local` value (local wall time, no zone) this many ms from now. */
+    const localIn = (ms: number): string => { const d = new Date(Date.now() + ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+    const HOUR = 3_600_000;
+    const sendButton = async () => screen.findByRole('button', { name: 'Send for review' });
+
+    it('sends the chosen time as an instant; with no time, sends none', async () => {
+      h.listChangeSets.mockResolvedValue([proposed]);
+      h.getChangeSetDiff.mockResolvedValue({ changeSet: proposed, diff: [] });
+      h.requestApproval.mockResolvedValue({ changeSet: proposed, approvalId: 'ap1' });
+      render(<OperationsPage />);
+      fireEvent.click(await sendButton());
+      await waitFor(() => expect(h.requestApproval).toHaveBeenLastCalledWith('o1', 'cs1', {}));
+      const local = localIn(26 * HOUR);
+      await waitFor(async () => expect(((await sendButton()) as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.change(screen.getByLabelText('Review due (optional)'), { target: { value: local } });
+      fireEvent.click(await sendButton());
+      await waitFor(() => expect(h.requestApproval).toHaveBeenLastCalledWith('o1', 'cs1', { dueAt: new Date(local).toISOString() }));
+      expect(h.requestApproval).toHaveBeenCalledTimes(2);
+    });
+
+    it('a time under an hour away, or past 13 days, is refused in words and nothing is sent', async () => {
+      h.listChangeSets.mockResolvedValue([proposed]);
+      h.getChangeSetDiff.mockResolvedValue({ changeSet: proposed, diff: [] });
+      render(<OperationsPage />);
+      const field = await screen.findByLabelText('Review due (optional)');
+      fireEvent.change(field, { target: { value: localIn(20 * 60_000) } });
+      fireEvent.click(await sendButton());
+      expect(await screen.findByText('Choose a time at least one hour from now.')).toBeTruthy();
+      fireEvent.change(field, { target: { value: localIn(14 * 24 * HOUR) } });
+      // Editing the value clears the old refusal before the next press.
+      expect(screen.queryByText('Choose a time at least one hour from now.')).toBeNull();
+      fireEvent.click(await sendButton());
+      expect(await screen.findByText('Choose a time within 13 days. A review closes after 14.')).toBeTruthy();
+      expect(h.requestApproval).not.toHaveBeenCalled();
+    });
+
+    it('a change in review shows its due time, marked overdue only once it has passed', async () => {
+      const soon = new Date(Date.now() + 5 * HOUR).toISOString();
+      h.listChangeSets.mockResolvedValue([{ ...cs, reviewDueAt: soon }]);
+      h.getChangeSetDiff.mockResolvedValue({ changeSet: cs, diff: [] });
+      const first = render(<OperationsPage />);
+      const line = await screen.findByTestId('review-due');
+      expect(line.textContent).toMatch(/^Review due /);
+      expect(within(line).queryByText('Overdue')).toBeNull();
+      // No due field on a change already in review: the time is fixed as review opens.
+      expect(screen.queryByLabelText('Review due (optional)')).toBeNull();
+      first.unmount();
+      h.listChangeSets.mockResolvedValue([{ ...cs, reviewDueAt: new Date(Date.now() - HOUR).toISOString() }]);
+      render(<OperationsPage />);
+      expect(within(await screen.findByTestId('review-due')).getByText('Overdue')).toBeTruthy();
+    });
+
+    it('a change in review with no due time shows no due line', async () => {
+      h.listChangeSets.mockResolvedValue([cs]);
+      h.getChangeSetDiff.mockResolvedValue({ changeSet: cs, diff: [] });
+      render(<OperationsPage />);
+      await screen.findByRole('region', { name: /Waiting for review/ });
+      expect(screen.queryByTestId('review-due')).toBeNull();
+    });
+
+    it('reviewDueProblem holds the server’s bounds; reviewDueIso reads local time', () => {
+      const now = Date.parse('2026-12-18T12:00:00.000Z');
+      const at = (ms: number): string => { const d = new Date(now + ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+      expect(reviewDueProblem('', now)).toBeNull();
+      expect(reviewDueProblem('not a date', now)).toBe('invalid');
+      expect(reviewDueProblem(at(59 * 60_000), now)).toBe('tooSoon');
+      expect(reviewDueProblem(at(HOUR), now)).toBeNull();
+      expect(reviewDueProblem(at(13 * 24 * HOUR), now)).toBeNull();
+      expect(reviewDueProblem(at(13 * 24 * HOUR + 60_000), now)).toBe('tooLate');
+      expect(reviewDueIso(at(HOUR))).toBe(new Date(now + HOUR).toISOString());
+      expect(reviewDueIso('  ')).toBeNull();
+    });
   });
 
   it('a job needing attention lists each page with its reason in plain words', async () => {

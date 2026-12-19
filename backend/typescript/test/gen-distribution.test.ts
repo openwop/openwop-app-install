@@ -12,11 +12,14 @@
  * unresolved-id manifest lives in this test's OWN temp dir, reached through the
  * generator's distribution-name path; nothing is added under distributions/.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { generate, checkBundleCatalog, subToggleParents } from '../../../scripts/gen-distribution.mjs';
+import { generate, checkBundleCatalog, subToggleParents, toggleCatalog, featureDefinitionSource } from '../../../scripts/gen-distribution.mjs';
+
+// These cases walk the whole source tree: seconds alone, past 15 s on a loaded machine.
+vi.setConfig({ testTimeout: 60_000 });
 
 describe('gen-distribution (ADR 0366 P1)', () => {
   it('default generates nothing — the checked-in registries are the build', () => {
@@ -29,6 +32,17 @@ describe('gen-distribution (ADR 0366 P1)', () => {
     expect(r.generated).toBe(true);
     expect(r.excludedBackend).toContain('sales-maps');
     expect(r.excludedFrontend).toContain('commerce-ucp'); // FE-only entry resolves too
+  });
+
+  it('core-shrink S8 — the dashboard tile registry is filtered by the same manifest', () => {
+    const src = generate('slim-proof', { write: false }).frontendTilesSource ?? '';
+    // excluded owners: import line AND list entry gone
+    for (const v of ['commerceDashboardTiles', 'promotionsDashboardTiles', 'dealersDashboardTiles', 'territoriesDashboardTiles', 'salesCommissionsDashboardTiles']) {
+      expect(src, v).not.toMatch(new RegExp(`\\b${v}\\b`));
+    }
+    // included owners stay (positive control)
+    expect(src).toMatch(/^import \{ crmDashboardTiles \} from '\.\/crm\/dashboardTiles\.js';$/m);
+    expect(src).toMatch(/^ {2}crmDashboardTiles,$/m);
   });
 
   it('a closure violation fails loudly with the dependent named', () => {
@@ -44,7 +58,7 @@ describe('gen-distribution (ADR 0366 P1)', () => {
     // the named bundles (commerce + its crm hard-dep) and core stay IN…
     expect(r.excludedBackend).not.toContain('commerce');
     expect(r.excludedBackend).not.toContain('crm');
-    expect(r.excludedBackend).not.toContain('orgs'); // core, never excludable
+    expect(r.excludedBackend).not.toContain('users'); // core, never excludable
     expect(r.excludedBackend).not.toContain('kb'); // always-on core, stays in
     // …every OTHER grouping is excluded (the sales bundle)…
     for (const f of ['dealers', 'sales-commissions', 'sales-maps', 'territories']) {
@@ -54,6 +68,9 @@ describe('gen-distribution (ADR 0366 P1)', () => {
     // Phase-4 flip; under Phase-2 these unbundled ids silently stayed in.
     expect(r.excludedBackend).toContain('voice');
     expect(r.excludedBackend).toContain('forms');
+    // Core-shrink Wave 1 (ADR 1241 U1): org invitations left core as a standalone
+    // feature, so an include-mode manifest that does not name it leaves it out.
+    expect(r.excludedBackend).toContain('orgs');
   });
 
   it('an unknown distribution fails', () => {
@@ -65,7 +82,7 @@ describe('gen-distribution (ADR 0366 P1)', () => {
     // distributions/ — the generator joins the name under that directory.
     const dir = mkdtempSync(join(tmpdir(), 'gen-dist-'));
     try {
-      writeFileSync(join(dir, 'unresolved.json'), JSON.stringify({ exclude: ['sales-mapz'] }), 'utf8');
+      writeFileSync(join(dir, 'unresolved.json'), JSON.stringify({ exclude: ['sales-mapz', 'manual-tests'] }) /* manual-tests: steward-only, every non-default manifest excludes it (ADR 1241 G4) */, 'utf8');
       const name = relative(join(REPO, 'distributions'), join(dir, 'unresolved'));
       expect(() => generate(name, { write: false })).toThrowError(/excluded id\(s\) resolve in NEITHER registry \(typo or convention drift\): sales-mapz$/);
     } finally {
@@ -101,9 +118,11 @@ describe('gen-distribution catalog invariants (ADR 0366 P4)', () => {
   });
 
   it('flags an always-on feature (no toggleDefault) left out of core', () => {
-    // goals is always-on (no toggleDefault) — excluding it from core must fail.
+    // users is always-on (no toggleDefault) — excluding it from core must fail.
+    // (This case used `goals` until core-shrink Wave 1 gave goals a toggle and
+    // moved it to the `agents` bundle; `users` is session substrate and stays.)
     const errs = checkBundleCatalog({ core: [], bundles: {} });
-    expect(errs.some((e) => /always-on feature 'goals'.*MUST be in core/.test(e))).toBe(true);
+    expect(errs.some((e) => /always-on feature 'users'.*MUST be in core/.test(e))).toBe(true);
   });
 
   it('flags a frontend-only always-on feature left out of core (core-audit M10)', () => {
@@ -112,22 +131,108 @@ describe('gen-distribution catalog invariants (ADR 0366 P4)', () => {
     // core passed. (This case used `access-hub` until wave 70, which has since
     // grown a backend half: it was caught by the BACKEND branch, so the
     // frontend-only branch went unwitnessed — a sabotage there stayed green.)
+    //
+    // core-shrink Wave 1: collab left core as a REVIEWED frontend-only standalone,
+    // so no real feature reaches this branch any more. It is witnessed with the
+    // reviewed table emptied and collab put in a sellable bundle: the reachability
+    // ledger (ADR 1241 U1) lets it leave core, but never be sold without a toggle.
     const feRegistry = readFileSync(join(REPO, 'frontend/react/src/features/registry.ts'), 'utf8');
     const beRegistry = readFileSync(join(REPO, 'backend/typescript/src/features/index.ts'), 'utf8');
     expect(feRegistry).toMatch(/import \{ collabFeature \}/);
     expect(beRegistry).not.toMatch(/import \{ collabFeature \}/);
     const real = JSON.parse(JSON.stringify(catalogOf())) as { core: string[]; bundles: Record<string, { label: string; features: string[] }> };
-    expect(real.core).toContain('collab');
-    real.core = real.core.filter((f) => f !== 'collab');
-    const errs = checkBundleCatalog(real);
+    expect(real.core).not.toContain('collab');
+    const sold = { ...real, bundles: { ...real.bundles, teams: { label: 'Teams', features: ['collab'] } } };
+    const errs = checkBundleCatalog(sold, { frontendStandalone: {} });
     expect(errs.filter((e) => /always-on feature 'collab'/.test(e))).toEqual([
-      "always-on feature 'collab' (no toggleDefault) MUST be in core — it cannot be excludable",
+      "always-on feature 'collab' (no toggleDefault) is in sellable bundle 'teams' — selling needs a toggle (ADR 0820 §1). Give it a toggle, or make it standalone or part of a `sellable: false` grouping (ADR 1241 U7)",
     ]);
+    // Positive control: the reviewed entry is what lets it out, and nothing else.
+    expect(checkBundleCatalog(real).filter((e) => /'collab'/.test(e))).toEqual([]);
   });
 
   it('a frontend-only feature gated by a registered toggle is NOT always-on (positive control)', () => {
     // design-system-gallery is frontend-only, standalone, and gated on `developer-tools`.
     expect(checkBundleCatalog().some((e) => /'design-system-gallery'/.test(e))).toBe(false);
+  });
+
+  it('a registry module that only re-exports its feature is judged by the definition, one hop (bookai#421)', () => {
+    // An adopter's registry may import a feature from a file that only re-exports it (Book AI's
+    // bookai/writing/entry.ts). Reading that file alone saw no toggle and called a gated page always-on.
+    const dir = mkdtempSync(join(tmpdir(), 'gen-dist-reexport-'));
+    try {
+      writeFileSync(join(dir, 'entry.tsx'), [
+        "export const suiteFeature = { id: 'suite-toggle', routes: [] };",
+        "export const writingFeature = { id: 'writing', routes: [{ path: '/w', nav: { featureId: 'documents' } }] };",
+        "export const loneFeature = { id: 'lone', routes: [] };",
+      ].join('\n'), 'utf8');
+      writeFileSync(join(dir, 'writing.ts'), "export { writingFeature } from './entry.js';\n", 'utf8');
+      writeFileSync(join(dir, 'lone.ts'), "export { loneFeature } from './entry.js';\n", 'utf8');
+      // The re-export is followed to the target's own declaration...
+      const writing = featureDefinitionSource(join(dir, 'writing.ts'), 'writingFeature');
+      expect(writing).toMatch(/featureId: 'documents'/);
+      // ...and only that declaration: a sibling's toggle id in the same file does not leak in.
+      expect(writing).not.toMatch(/suite-toggle/);
+      expect(featureDefinitionSource(join(dir, 'lone.ts'), 'loneFeature')).not.toMatch(/suite-toggle|documents/);
+      // A module that defines its feature is read whole, as before.
+      expect(featureDefinitionSource(join(dir, 'entry.tsx'), 'loneFeature')).toMatch(/suite-toggle/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * core-shrink Wave 1 (ADR 1241 P5, ADR 0958): `collab`, the collaborator's pages,
+ * leaves core as a reviewed frontend-only standalone. Red when it slides back into
+ * core, when a build can drop it while campaign-ops still mails invite links to it,
+ * or when anything makes it hideable or lockable in the collaborator's OWN workspace.
+ */
+describe('collab leaves core (core-shrink Wave 1, ADR 0958)', () => {
+  const tempManifest = (exclude: string[]): { name: string; cleanup: () => void } => {
+    const dir = mkdtempSync(join(tmpdir(), 'gen-dist-collab-'));
+    // manual-tests is steward-only: every non-default manifest must exclude it (ADR 1241 G4).
+    writeFileSync(join(dir, 'm.json'), JSON.stringify({ exclude: [...exclude, 'manual-tests'] }), 'utf8');
+    return { name: relative(join(REPO, 'distributions'), join(dir, 'm')), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  };
+
+  it('is standalone: in neither core nor a bundle, and an include-mode build leaves it out', () => {
+    const cat = catalogOf() as { core: string[]; bundles: Record<string, { features: string[] }> };
+    expect(cat.core).not.toContain('collab');
+    expect(Object.values(cat.bundles).flatMap((b) => b.features)).not.toContain('collab');
+    // The stock build is unchanged: it generates nothing and keeps every registry entry.
+    expect(generate('default', { write: false }).generated).toBe(false);
+    // An include-mode manifest that does not select it drops the frontend entry.
+    expect(generate('no-sales', { write: false }).excludedFrontend).toContain('collab');
+  });
+
+  it('a build that keeps campaign-ops cannot drop collab (its portal mails /collab/accept links)', () => {
+    const bad = tempManifest(['collab']);
+    try {
+      expect(() => generate(bad.name, { write: false })).toThrowError(/'campaign-ops' \(included\) needs frontend-only 'collab' \(excluded\)/);
+    } finally {
+      bad.cleanup();
+    }
+    const ok = tempManifest(['collab', 'campaign-ops', 'campaign-playbooks']);
+    try {
+      const r = generate(ok.name, { write: false });
+      expect(r.generated).toBe(true);
+      expect(r.excludedFrontend).toContain('collab');
+    } finally {
+      ok.cleanup();
+    }
+  });
+
+  it('stays ungated: no toggle can hide or lock it in the collaborator\'s own workspace (ADR 0958 row 10)', () => {
+    // Every answer on these pages comes from the GRANT's tenant, server-side
+    // (`routes/externalCollaborators.ts`). A route `featureId` would be read in the
+    // collaborator's workspace, where the agency's switch (e.g. the default-off
+    // `projects.client-portal`) is not theirs. A `collab` toggle, once sold, would let
+    // EntitlementGuard (keyed on the route owner) lock invitees out of accepting.
+    const routes = readFileSync(join(REPO, 'frontend/react/src/features/collab/routes.tsx'), 'utf8');
+    expect(routes).toMatch(/export const collabFeature: FrontendFeature = \{ id: 'collab', routes \}/);
+    expect(routes).not.toMatch(/\bfeatureId\s*:/);
+    expect(toggleCatalog().has('collab')).toBe(false);
   });
 });
 

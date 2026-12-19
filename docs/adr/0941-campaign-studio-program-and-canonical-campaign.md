@@ -703,3 +703,16 @@ before or during either mutation returns not-found, never a successful null or
 a write to the brief's successor. Untagged manual finalization still permits
 re-ignition. Live and storage-interleaving witnesses are authored; execution
 pending the next serialized validation slot.
+
+> **ADDED 2026-12-18 (Campaign Studio CMP-01): the canonical campaign carries an
+> owner.** `ownerUserId` is a user id of a member of the campaign's client (org),
+> set and cleared on the campaign PATCH and refused (422 `owner_not_a_member`)
+> for anyone else, in the same words for another client's member and for an
+> unknown id. It is a label: no access rule reads it. `GET …/campaigns/:id/owner`
+> returns the owner by name to a reader and adds the client's members only for a
+> caller who can edit the campaign. Personal data: the field is declared on the
+> store, the campaign eraser removes it (the campaign then has no owner), the
+> subject export lists `campaignsOwned`, and the audit entry records only that
+> the owner changed. Not built: start and end dates were already here; linked
+> assets still carry no brief version. Tests: `cmp01-campaign-owner.test.ts`.
+

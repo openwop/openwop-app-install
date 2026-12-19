@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/tenantTxContext.ts
++++ b/backend/typescript/src/storage/tenantTxContext.ts
+@@ -380,7 +380,7 @@
+ export function txFoldColumns(scope: DbTxScope, firstParam: number): { sql: string; params: string[] } {
+   if (!scope.tenantId) return { sql: '', params: [] };
+   const bypass = scope.hostJob !== undefined ? `, ${bypassColumns(scope.hostJob)}` : '';
+-  return { sql: `, set_config('app.tenant_id', $${firstParam}, true)${bypass}`, params: [scope.tenantId] };
++  return { sql: `, set_config('app.tenant_id', $${firstParam}, false)${bypass}`, params: [scope.tenantId] };
+ }
+ 
+ /** The narrow client surface `beginTenantTx` needs (`pg.PoolClient` satisfies it). */

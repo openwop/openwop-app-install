@@ -28,6 +28,8 @@ import {
   type GoalState,
   type GoalVerdict,
 } from './types.js';
+import { resolveOne } from '../../host/featureToggles/service.js';
+import { GOALS_TOGGLE } from './access.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 
@@ -407,6 +409,10 @@ export async function armContinuation(
     cronExpr: input.cronExpr,
     workflowId: input.workflowId,
     enabled: true,
+    // Core-shrink Wave 1 (ADR 0820 §7 / G6) — goals has a toggle now, so the
+    // daemon resolves it (toggle + plan) at every fire and auto-pauses on a
+    // plan lapse, like every other feature-owned job.
+    featureId: GOALS_TOGGLE,
     metadata: { goalId: id, purpose: GOAL_CONTINUATION_PURPOSE, ...(input.actingUserId !== undefined ? { actingUserId: input.actingUserId } : {}), ...(input.causedBy !== undefined ? { orgScopeSubject: input.causedBy } : {}) },
     // Per-fire inputs so the continuation workflow's declared variables are
     // seeded on every scheduled tick (not just when a live request supplies
@@ -716,6 +722,14 @@ export function ownsGoalContinuationJob(job: ScheduledJob): boolean {
 export async function goalContinuationFireGate(job: ScheduledJob, now: number = Date.now()): Promise<ScheduleSkipReason | null> {
   const goalId = job.metadata?.goalId;
   if (typeof goalId !== 'string') return 'goal-closed';
+  // Core-shrink Wave 1 — a continuation armed before `featureId` was stamped
+  // carries none, so the daemon's owning-feature gate skips it. Ask the same
+  // question here (toggle + plan, fail-closed). A stamped job was already asked.
+  if (!job.featureId) {
+    const access = await resolveOne(GOALS_TOGGLE, { tenantId: job.tenantId });
+    if (access?.blockedBy === 'plan') return 'plan-lapsed';
+    if (access?.enabled !== true) return 'feature-disabled';
+  }
   const row = await getGoalRow(job.tenantId, goalId);
   if (!row || isFixtureGoal(row) || row.state !== 'active') {
     // `GL2CD-7` — a job that outlived its goal (a failed best-effort disarm, an

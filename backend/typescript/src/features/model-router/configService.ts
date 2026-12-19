@@ -19,12 +19,12 @@ import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import type { ModelRouterConfig, RoutingRule, RoutingTarget, RuleCondition } from './routeTurn.js';
-import { ROUTABLE_PROVIDERS, isListedModel, isRoutableProvider } from './routableProviders.js';
+import { ROUTABLE_PROVIDERS, isListedModel, isRoutableProvider } from '../../host/routableProviders.js';
 import { ERASED_USER_REF, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
 import type { SubjectExportSections } from '../../host/subjectExport.js';
 
-export { ROUTABLE_PROVIDERS, isRoutableProvider } from './routableProviders.js';
+export { ROUTABLE_PROVIDERS, isRoutableProvider } from '../../host/routableProviders.js';
 
 const log = createLogger('features.model-router');
 

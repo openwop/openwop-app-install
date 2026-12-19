@@ -15,6 +15,7 @@ import { getAdsCampaignOwnershipChecker, isAdsOwnershipRefusal } from '../host/a
 import { OpenwopError } from '../types.js';
 import { runClientCollectionIds } from '../host/runClientKnowledge.js';
 import { APPROVAL_WAIT_KEY_PREFIX } from '../host/autonomyPolicy/waiters.js';
+import { runCampaignStopReason } from '../host/autonomyPolicy/enforce.js';
 import { confidenceEscalationFloor, multiAgentPhaseGates } from '../host/multiAgentPhases.js';
 import { declaredRunCredentialRefs } from '../host/runCredentials.js';
 import { createHash } from 'node:crypto';
@@ -24,7 +25,8 @@ import type { NodeContext, NodeModule, NodeOutcome } from '../executor/types.js'
 import { emitCost } from '../observability/costEmitter.js';
 import { createLogger } from '../observability/logger.js';
 import { registerCallAiFixtureNode } from './conformanceCallAiFixture.js';
-import { DurableCollection } from '../host/hostExtPersistence.js';
+import { registerWalkthroughNodes } from '../host/walkthroughNodes.js';
+import { DurableCollection, hostExtStorage } from '../host/hostExtPersistence.js';
 import { declareCollection } from '../host/dataCatalog.js';
 import { registerKvAgeOut } from '../host/kvAgeOut.js';
 import { invokeWithConnectionPrompt, resolveCapabilityWithPrompt } from '../host/connectionInterrupt.js';
@@ -3300,6 +3302,11 @@ const emailSendNode: NodeModule = {
       return { status: 'success', outputs: { sent: false, reason: 'send_not_approved', provider: connectorId, to: recipients, subject } };
     }
 
+    // ADR 0942 — the campaign this run belongs to may have been paused while the
+    // approval waited. A typed failure, never a quiet `sent:false`. The run ends.
+    const stop = await runCampaignStopReason({ storage: hostExtStorage(), tenantId: ctx.tenantId, runId: ctx.runId });
+    if (stop) return { status: 'failure', error: { code: stop, message: stop === 'campaign_deleted' ? 'Not sent: the campaign this run belongs to was deleted.' : `Not sent: the campaign is ${stop === 'campaign_paused' ? 'paused' : 'archived'}. Resume it, then start a new run.` } };
+
     // Approved → send the SAME bytes the preview rendered (renderEmailRequest is
     // pure over replay-stable inputs). No re-render from a mutable source.
     const r = await ctx.connectors.invoke(connectorId, { url: rendered.url, method: 'POST', body: rendered.body, contentType: 'application/json', authScheme: 'bearer' });
@@ -3942,6 +3949,10 @@ export function ensureNodesRegistered(): void {
   // ADR 0967: the RFC 0248 fixture node, on its own operator opt-in
   // (`OPENWOP_CONFORMANCE_CALLAI_FIXTURE`), refused in the auth posture.
   registerCallAiFixtureNode();
+  // ADR 0368 — the guided-walkthrough step + checkpoint nodes (and their pre-rename
+  // aliases). Host engine code since core-shrink Wave 4 (U14), so stored walkthrough
+  // and tutorial runs resolve in every build, with or without the walkthroughs feature.
+  registerWalkthroughNodes();
   registry.register(delayNode);
   registry.register(failNode);
   registry.register(approvalGateNode);

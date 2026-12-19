@@ -39,7 +39,7 @@ vi.mock('../brandClient.js', async (orig) => {
 // ADR 0891 BR2UX-1 — a partial lock now lists the org's members to pick editors from.
 vi.mock('../../../orgs/orgMembers.js', () => ({ loadOrgMembers: vi.fn(async () => []) }));
 
-import { BrandPage } from '../BrandPage.js';
+import { BrandPage, publishRuleOf } from '../BrandPage.js';
 
 function brand(over: Partial<Brand> = {}): Brand {
   return {
@@ -138,5 +138,61 @@ describe('brand editor — governance + failure visibility', () => {
     // Both directions: the second rule is held to the same rule.
     expect(offered(1)).toContain('social_posts');
     expect(offered(1)).not.toContain('email_sequence');
+  });
+});
+
+// Campaign Studio BRD-06 — the publish rule has a control (it could only be set by API).
+// Sabotages (each run, each red): the rule left out of the save payload reds 2 and 3;
+// `requireApproval` dropped by the save reds 2; a threshold above 100 sent as typed reds 3;
+// the control opening on 'off' for a brand with a rule reds 1.
+describe('brand editor — the publish rule (BRD-06)', () => {
+  const governanceSent = (): Record<string, unknown> => (updateBrand.mock.calls[0]![1] as { governance: Record<string, unknown> }).governance;
+
+  it('1. the control opens on the stored rule and states its effect and its scope', async () => {
+    listBrands.mockResolvedValue([brand({ governance: { lockLevel: 'none', allowedEditors: [], requireApproval: true, compliance: { blockPublish: 'threshold', blockThreshold: 75 } } })]);
+    await openEditor();
+    expect((screen.getByLabelText('Hold ads for approval') as HTMLSelectElement).value).toBe('threshold');
+    expect((screen.getByLabelText(/Lowest score that may go out/) as HTMLInputElement).value).toBe('75');
+    const effect = screen.getByTestId('publish-rule-effect').textContent ?? '';
+    expect(effect).toContain('Ads scoring below 75 wait for approval.');
+    expect(effect).toContain('This rule covers ads only.');
+  });
+
+  it('2. choosing "banned phrase" saves that rule and keeps the approval requirement', async () => {
+    listBrands.mockResolvedValue([brand({ governance: { lockLevel: 'none', allowedEditors: [], requireApproval: true } })]);
+    await openEditor();
+    expect(screen.queryByLabelText(/Lowest score that may go out/)).toBeNull(); // no threshold unless asked
+    fireEvent.change(screen.getByLabelText('Hold ads for approval'), { target: { value: 'critical' } });
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
+    await waitFor(() => expect(updateBrand).toHaveBeenCalledTimes(1));
+    expect(governanceSent()).toMatchObject({ requireApproval: true, compliance: { blockPublish: 'critical' } });
+  });
+
+  it('3. a threshold is saved as the number typed; out-of-range and blank values never reach the server as typed', async () => {
+    listBrands.mockResolvedValue([brand({ governance: { lockLevel: 'none', allowedEditors: [], requireApproval: false, compliance: { blockPublish: 'critical' } } })]);
+    await openEditor();
+    fireEvent.change(screen.getByLabelText('Hold ads for approval'), { target: { value: 'threshold' } });
+    fireEvent.change(screen.getByLabelText(/Lowest score that may go out/), { target: { value: '80' } });
+    expect(screen.getByTestId('publish-rule-effect').textContent).toContain('Ads scoring below 80 wait for approval.');
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
+    await waitFor(() => expect(updateBrand).toHaveBeenCalledTimes(1));
+    expect(governanceSent().compliance).toEqual({ blockPublish: 'threshold', blockThreshold: 80 });
+    // The field itself refuses these in a browser (min, max, whole numbers); the
+    // payload builder holds the same line for anything that gets past it.
+    expect(publishRuleOf('threshold', '250.7')).toEqual({ blockPublish: 'threshold', blockThreshold: 100 });
+    expect(publishRuleOf('threshold', '-5')).toEqual({ blockPublish: 'threshold', blockThreshold: 0 });
+    expect(publishRuleOf('threshold', '80.9')).toEqual({ blockPublish: 'threshold', blockThreshold: 80 });
+    expect(publishRuleOf('threshold', '  ')).toEqual({ blockPublish: 'threshold', blockThreshold: 60 });
+    expect(publishRuleOf('critical', '80')).toEqual({ blockPublish: 'critical' });
+  });
+
+  it('4. turning the rule off sends "off", not the old rule', async () => {
+    listBrands.mockResolvedValue([brand({ governance: { lockLevel: 'none', allowedEditors: [], requireApproval: false, compliance: { blockPublish: 'threshold', blockThreshold: 40 } } })]);
+    await openEditor();
+    fireEvent.change(screen.getByLabelText('Hold ads for approval'), { target: { value: 'off' } });
+    expect(screen.getByTestId('publish-rule-effect').textContent).toContain('Ads are not blocked on compliance.');
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
+    await waitFor(() => expect(updateBrand).toHaveBeenCalledTimes(1));
+    expect(governanceSent().compliance).toEqual({ blockPublish: 'off' });
   });
 });

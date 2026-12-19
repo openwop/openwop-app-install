@@ -10,7 +10,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { NavLink, useLocation } from 'react-router-dom';
 import { getMyProfile, setAgentPinned } from '../features/profiles/profilesClient.js';
-import { listRoster, type RosterEntry } from '../agents/rosterClient.js';
+import { listRoster } from '../agents/rosterListClient.js';
+import type { RosterEntry } from '../agents/rosterClient.js';
 // The portfolio-FREE resolver from the `roleTheme.ts` leaf, NOT
 // `roleTemplates.ts` — this file is entry-chunk chrome, and importing the full
 // role-template catalog here dragged ~7 kB of persona prompts + workflow

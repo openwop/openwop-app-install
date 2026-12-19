@@ -48,11 +48,12 @@ import { cleanString } from './boundedStrings.js';
 import { declarePiiFields } from './dataClassification.js';
 import { MIME_SIGNATURES, sniffImageType } from './allowedUploadMime.js';
 import { scanUpload, scannerRequiredButMissing } from './uploadScan.js';
-import { getGrant, registerCollaboratorEraseHook, registerCollaboratorPurgeHook, type GrantUse } from './externalCollaborators.js';
+import { getGrant, registerCollaboratorEraseHook, registerCollaboratorExportHook, registerCollaboratorPurgeHook, type GrantUse } from './externalCollaborators.js';
 import { extractFileText, FileTextError } from './fileTextExtraction.js';
 import { resolveOutsiderMediaAi } from './outsiderTurnCredential.js';
 import type { ClientToolScope } from './clientProjectTools.js';
 import { createLogger } from '../observability/logger.js';
+import type { SubjectExportSections } from './subjectExport.js';
 
 const log = createLogger('host.collabAttachments');
 
@@ -100,6 +101,10 @@ const attachments = new DurableCollection<CollabAttachment>('collab:attachment',
 declareCollection('collab:attachment', {
   owner: 'host', description: "A file an outside collaborator attached to a project chat turn: its name, type, size and scan result, held under the grant",
   tenantKey: 'indexed', pii: ['name'], erasure: 'eraser', retention: { kind: 'operational', days: ATTACHMENT_TTL_DAYS },
+  // ADR 1237 P5 — erasure reaches it through its collaborator: the collaborator's
+  // eraser runs this file's `CollaboratorEraseHook`, which deletes the row with its
+  // bytes and text. Declared so the catalog (and the Proofline probe) can see the path.
+  references: [{ field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }],
   // ADR 1182 P5 — mirrors `CollabAttachment`; a new field needs a line here.
   schema: {
     type: 'object',
@@ -117,6 +122,7 @@ const attachmentBytes = new DurableCollection<AttachmentBytes>('collab:attachmen
 declareCollection('collab:attachment-bytes', {
   owner: 'host', description: "The bytes of a collaborator's attachment, kept apart from its metadata row",
   tenantKey: 'indexed', pii: ['contentBase64'], erasure: 'eraser', retention: { kind: 'operational', days: ATTACHMENT_TTL_DAYS },
+  references: [{ field: 'key', target: 'collab:attachment', onDelete: 'cascade' }], // ADR 1237 P5 — deleted with its metadata row
   // ADR 1182 P5 — mirrors `AttachmentBytes`.
   schema: {
     type: 'object',
@@ -139,6 +145,7 @@ const attachmentTexts = new DurableCollection<AttachmentTextRow>('collab:attachm
 declareCollection('collab:attachment-text', {
   owner: 'host', description: "The text read from a collaborator's attachment, cached so a second read neither re-parses nor re-pays OCR",
   tenantKey: 'indexed', pii: ['text'], erasure: 'eraser', retention: { kind: 'operational', days: ATTACHMENT_TTL_DAYS },
+  references: [{ field: 'key', target: 'collab:attachment', onDelete: 'cascade' }], // ADR 1237 P5 — deleted with its file
   // ADR 1182 P5 — mirrors `AttachmentTextRow`.
   schema: {
     type: 'object',
@@ -436,6 +443,23 @@ export function registerCollabAttachments(): void {
     return n;
   };
   registerCollaboratorEraseHook(forget);
+  // ADR 1227 P2 — the export mirror of `forget`: each file the collaborator attached
+  // (name, type, size, when) and the text read from it when it was read. The bytes
+  // are the collaborator's own upload and stay downloadable through the portal; the
+  // export carries the metadata and text, not base64.
+  registerCollaboratorExportHook(async (c) => {
+    const rows: unknown[] = [];
+    for (const a of await attachments.listForTenantIndexed(c.tenantId)) {
+      if (a.tenantId !== c.tenantId || a.collaboratorId !== c.collaboratorId) continue;
+      const t = await attachmentTexts.get(a.key);
+      rows.push({
+        attachmentId: a.attachmentId, grantId: a.grantId, orgId: a.orgId, name: a.name, mime: a.mime, bytes: a.bytes, uploadedAt: a.uploadedAt,
+        ...(t && t.tenantId === c.tenantId ? { text: t.text, textTruncated: t.truncated } : {}),
+      });
+    }
+    const out: SubjectExportSections = rows.length ? { collaboratorAttachments: rows } : {};
+    return out;
+  });
   registerCollaboratorPurgeHook(forget);
 }
 

@@ -25,21 +25,23 @@
  * @see docs/adr/0941-campaign-studio-program-and-canonical-campaign.md
  */
 
+import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { CampaignRunWrongClientError, readCampaignRunTag, type CampaignRunTag } from '../../host/campaignRefs.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
-import { planExemptScopeOfRun, tenantToggleSubject } from '../../host/operatorPlanExemption.js';
+import { forwardedPlanExemption, launchPlanExemptSubject, planExemptScopeOfRun, tenantToggleSubject } from '../../host/operatorPlanExemption.js';
 import { runOrgScopeFilter, type Scope } from '../../host/accessControlService.js';
 import { getBrief } from '../campaign-brief/briefService.js';
 import { attachCampaignAssets, getCampaign, getCampaignByBrief, listCampaigns, finalizeFromBrief, recordChannelOutcome } from './campaignService.js';
 import { CAMPAIGN_CHANNELS } from '../campaign-brief/types.js';
 import { readCampaignLinks } from './campaignLinks.js';
-import { CHANNEL_OUTCOME_STATES, type CampaignChannel, type CampaignGoal, type ChannelOutcomeState, type MarketingCampaign } from './types.js';
+import { channelRunDeps, startChannel } from './channelRetry.js';
+import { CHANNEL_OUTCOME_STATES, stopOf, type CampaignChannel, type CampaignGoal, type ChannelOutcomeState, type MarketingCampaign } from './types.js';
 import { currentEffectContext } from '../../host/runEffectContext.js';
-import { autonomyToggleOn, CHOKEPOINT_CLASSES, closeVetoWindow, deliverAutonomyDigest, emitAutonomyNotice, markVetoNotified, openVetoWindow, vetoIdFor, decideGate, findRule, parseGateArgs, runAutonomyOf } from '../../host/autonomyPolicy/index.js';
+import { autonomyToggleOn, CHOKEPOINT_CLASSES, closeVetoWindow, deliverAutonomyDigest, emitAutonomyNotice, markVetoNotified, openVetoWindow, vetoIdFor, decideGate, findRule, parseGateArgs, runAutonomyOf, type ResolveInput } from '../../host/autonomyPolicy/index.js';
 import type { RunRecord } from '../../types.js';
 
 async function ownRun(scope: BundleScope): Promise<RunRecord | null> {
@@ -138,12 +140,13 @@ export function buildCampaignStudioSurface(scope: BundleScope): FeatureSurface {
           && prior.resolvedAt && data?.key === 'autonomy-gate' && data.autonomy === undefined) return { mode: 'legacy' };
       }
       const replaying = effect?.replaying === true;
-      let live: { campaignStatus?: 'draft' | 'active' | 'paused' | 'completed' | 'archived' } | undefined;
+      let live: ResolveInput['live'];
       if (!replaying) {
         let tag = null;
         try { tag = readCampaignRunTag(run.metadata as Record<string, unknown> | undefined); } catch { tag = null; }
         const campaign = tag ? await getCampaign(tenantId, tag.campaignId) : null;
-        if (campaign && tag && campaign.orgId === tag.orgId) live = { campaignStatus: campaign.status };
+        if (tag && !campaign) live = { campaignStatus: 'deleted' };
+        else if (campaign && tag && campaign.orgId === tag.orgId) live = { campaignStatus: stopOf(campaign) ?? campaign.status };
       }
       const verdict = decideGate({ run, actionClass, ...(stage ? { stage } : {}), facts, ...(contentHash ? { contentHash } : {}), toggleOn: await autonomyToggleOn(tenantId, planExemptScopeOfRun(tenantId, run.metadata as Record<string, unknown> | undefined)), ...(live ? { live } : {}) });
       // D5 — a class with no wired chokepoint (plan.approve, creative.review, …) is
@@ -275,6 +278,39 @@ export function buildCampaignStudioSurface(scope: BundleScope): FeatureSurface {
       const out = await recordChannelOutcome(tenantId, r.campaign.id, channel, { runId: scope.runId, state });
       if (!out) return { recorded: false, error: { code: 'campaign_not_found', message: 'The campaign this run belongs to no longer exists.' } };
       return { recorded: true, changed: out.changed, campaignId: out.campaign.id, channel, state };
+    },
+
+    /**
+     * ADR 1246 D3/D8 — Generate one channel of THIS run's campaign that has not
+     * started (`channelRetry.ts` `startChannel`, the route's own function). The
+     * campaign comes only from the run's tag. A person must be behind the run
+     * (its acting user; a causing member is not enough to start work) and hold
+     * `workspace:write` and `runs:create` on the campaign's client. The new
+     * run's id is derived from (tenant, this run, channel), so a re-entered node
+     * resolves the same run instead of starting a second; a replay fork serves
+     * the node's recorded result (role `side-effect`).
+     */
+    startChannel: async (args) => {
+      const channel = str(args.channel) as CampaignChannel;
+      if (!CAMPAIGN_CHANNELS.includes(channel)) throw new OpenwopError('validation_error', 'That is not a campaign channel.', 400, { field: 'channel', reason: 'unknown_channel' });
+      const deps = channelRunDeps();
+      if (!deps) throw new OpenwopError('internal_error', 'The channel starter is not wired.', 500, {});
+      const actingUserId = scope.actingUserId;
+      if (!actingUserId || !scope.runId) throw new OpenwopError('forbidden_scope', 'Starting a channel needs a person behind the run.', 403, { reason: 'no_acting_user' });
+      const r = await taggedCampaign(scope);
+      if (!r.ok) throw new OpenwopError(r.code === 'campaign_not_found' ? 'not_found' : 'forbidden_scope', r.message, r.code === 'campaign_not_found' ? 404 : 403, { reason: r.code });
+      for (const needed of ['workspace:write', 'runs:create'] as const) {
+        if (!(await runOrgScopeFilter(tenantId, actingUserId, [r.campaign.orgId], needed)).has(r.campaign.orgId)) {
+          throw new OpenwopError('forbidden_scope', 'You cannot start work for this client.', 403, { reason: 'forbidden_scope', requiredScope: needed });
+        }
+      }
+      const runId = `channel-start-${createHash('sha256').update([tenantId, scope.runId, channel].join('\u0000')).digest('hex').slice(0, 32)}`;
+      const out = await startChannel(deps, {
+        tenantId, campaign: r.campaign, channel, actingUserId, runId,
+        launchSubject: { userId: actingUserId, ...launchPlanExemptSubject(scope) },
+        ...forwardedPlanExemption(scope),
+      });
+      return { ...out };
     },
 
     /** Finalize a brief into its campaign (upsert by briefId). The node calls this. */

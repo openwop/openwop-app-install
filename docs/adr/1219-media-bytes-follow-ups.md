@@ -1,6 +1,6 @@
 # ADR 1219 — Media bytes follow-ups: measurement, expiry, ranged reads, a bytes table, Azure
 
-Status: Proposed
+Status: Accepted (P1, P3 implemented; P2 recorded (rows only); P4–P9 open)
 Date: 2026-12-03
 Plan tasks: BLOB-1, BLOB-3 (rejected), BLOB-6, BLOB-7, BLOB-8 (recorded), BLOB-9, BLOB-10, BLOB-11
 
@@ -67,6 +67,23 @@ and the store-shape deep pass (`GET /host/openwop-app/data-health?deep=true`,
 the `hostext:media:bytes:` group: rows, bytes, largest value). BLOB-1 is closed
 by reading both on the reference install and writing the numbers here, before
 and after the conversion. Production figure today: **unknown — not measured**.
+
+> **RECORDED 2026-12-10 (P2) — rows only; bytes are NOT measured.** The one
+> production fact in hand comes from Cloud Run logs, not from a database read
+> (this session may not read production databases, and did not):
+>
+> - On 2026-12-10 at 03:11Z, `app.openwop.dev` was switched to
+>   `OPENWOP_MEDIA_BYTES=auto`, with the user's approval.
+> - The `media-bytes-to-object-storage` backfill then logged `backfill_done`
+>   with `processed: 78`, in 4 batches, in about 12 s.
+>
+> What D1 asked for and this does not give: **byte totals, before or after, are
+> not measured**, and neither the `media-bytes` check nor the deep pass's
+> `hostext:media:bytes:` group was read. `processed: 78` is the job's own count of
+> rows it handled; it is not a reading of how many inline rows existed before,
+> nor of how many remain. D1 stays open for the byte figures. Closing it takes
+> one superadmin read of `GET /host/openwop-app/data-health?deep=true` on the
+> reference install, by someone allowed to make it.
 
 ### D2 — BLOB-3: no signed-URL redirect (rejected, as ADR 1168 decided)
 
@@ -164,6 +181,34 @@ Decision:
   A `206` shorter than asked, or a `200` with the whole body, is accepted and
   sliced; the result is the same bytes either way.
 
+> **DECIDED 2026-12-10 (P3), where D5 was silent:**
+>
+> - **`getRange` must also be kept OUT of a run's bundle, not only off the
+>   type.** `guardBlobWrites` used to spread the adapter (`...surface`), and the
+>   run-lane wrappers copy every key (`mapVerbs`), so an adapter method named
+>   `getRange` would have reached `ctx.storage.blob` at runtime whatever the
+>   type said. The guard now names the five `storage.blob` verbs. Test case 9
+>   pins the run bundle's keys.
+> - **The host's view is a type, `HostBlobSurface`** (`BlobSurface` plus an
+>   optional `getRange`), in `host/inMemorySurfaces.ts` beside `BlobSurface`.
+>   The memory, S3 and GCS factories return it; `mediaBlob()` is the only
+>   reader. The shared HTTP handling is `host/blob/blobRange.ts`.
+> - **A `200` is read only up to the range's end, then the body is
+>   cancelled,** so a server that ignores `Range` cannot make the host buffer
+>   the whole object. A `416` (range at or past the end) reads as empty bytes,
+>   not an error. A zero-length range makes no request.
+> - **The tenant is checked before any object read** (`readMediaAssetHead`).
+>   The old `readHead` downloaded the object and then checked. Test case 7.
+> - **`'table'` rows are not read here yet.** D5 names them; the table is P4.
+>   P4 adds that branch to `readMediaAssetHead`.
+> - **The fallback is byte-for-byte the old path,** including the up-to-two
+>   extra bytes that decoding whole base64 quanta returns. The ranged path
+>   returns exactly `min(maxBytes, size)` bytes. `imageDimensions` reads a
+>   prefix and is indifferent to either.
+> - **S3's `Range` header rides a SigV4 query-presigned URL unsigned** (the
+>   signature covers `host` only), which S3 permits. Witnessed against a fake
+>   store only; a real bucket is P9.
+
 ### D6 — BLOB-9: media leaves the cap's exempt list; enforcement is ADR 1220's
 
 BLOB-9 and plan DOC-10 are one mechanism: `checkValueSize` at the write seam.
@@ -201,6 +246,33 @@ does to stay under the cap:
   the tenant's rows name first, then the tenant prefix. The D3 table has no such
   problem (its `tenant_id` is re-stamped by the fold).
 - **This fix gates the ADR 1168 default flip to `auto`.**
+
+> **IMPLEMENTED 2026-12-05 (P1).** Witnessed first: `adr1219-media-fold.test.ts`
+> went red on the unchanged code (a folded asset resolved `null`, its delete
+> and the new tenant's teardown left the object). Three details the decision
+> did not spell out:
+>
+> - **The fold leaves `blobKey` alone, by construction.** It rewrites every
+>   top-level string of a row that holds the old tenant as a colon-bounded
+>   segment (`rekeyTenantSegment`), so a stored key COULD have been rewritten.
+>   It is not: the tenant sits URI-encoded behind `media/` (`anon:x` is
+>   `anon%3Ax`, preceded by `/`). Case 1 runs the real SQLite fold on an
+>   `anon:` tenant and asserts the key is unchanged.
+> - **The conversion stamps the key too.** `moveInlineMediaBytesPage` writes
+>   bytes to the blob backend, so it is a write-time writer (case 4).
+> - **Teardown reads rows narrowed by the tenant's text**
+>   (`listContainingText`), deletes only keys outside the tenant's own prefix,
+>   then walks the prefix as before.
+>
+> **Not covered, recorded rather than guessed:** a `'blob'` row written BEFORE
+> this change has no `blobKey`, and if it is folded (before or after this
+> change) its derived key names the new tenant and it still resolves `null`.
+> Such rows exist only where an operator set `OPENWOP_MEDIA_BYTES=auto|blob` by
+> hand: the default is `inline`, and no deploy pack or `deploy.env.example`
+> sets it (searched 2026-12-05; production's live env not read). Closing it
+> needs a stamp of `blobKey` on existing `'blob'` rows before any fold (a
+> conversion this ADR does not yet decide), or a search of the bucket by token.
+> Neither is in P1.
 
 ### D8 — BLOB-11: an Azure Blob adapter, tested on an emulator
 
@@ -248,6 +320,14 @@ does to stay under the cap:
 | P9 | ADR 1168 P2: live run on MinIO (local, zero spend) and GCS. **GCS needs a bucket: deferred to an install with budget, or the reference install's existing bucket if one is configured (not verified)** | upload, serve, expiry, teardown, fold | n/a |
 
 P1 comes first because it blocks ADR 1168's own default flip.
+
+### Implementation record
+
+| Phase | Change | Test |
+|---|---|---|
+| P1 | `blobKey` stored on `'blob'` rows by `storeMediaAsset` and `moveInlineMediaBytesPage`; reads and deletes use `blobKey ?? mediaBlobKey(tenantId, token)`; `purgeTenantMediaBlobs` deletes the keys the tenant's rows name, then its prefix (branch `fix/media-blob-key-survives-fold`) | `backend/typescript/test/adr1219-media-fold.test.ts` (red on the old code, green after) |
+| P2 | Recorded under D1 (2026-12-10): the switch to `auto` at 03:11Z and the backfill's `backfill_done` `processed: 78` (4 batches, ~12 s), from Cloud Run logs. **Byte totals not measured** | none (a reading) |
+| P3 | `getRange` on the memory, S3 and GCS blob adapters (`HostBlobSurface`, `host/blob/blobRange.ts`); `readHead` → `readMediaAssetHead`, which makes one ranged read for a `'blob'` row and falls back to `get` + slice for an adapter without `getRange`; `guardBlobWrites` names the five run verbs so `getRange` never reaches a run (branch `feat/adr1219-ranged-reads`) | `backend/typescript/test/adr1219-ranged-head.test.ts`: a 4 MB asset's head costs ≤ the 512 KiB prefix on S3 and GCS fakes that count bytes sent. Sabotage (`readHead` back to `resolveMediaAsset`, i.e. `get`): red |
 
 ## A+ exit test
 
@@ -320,6 +400,8 @@ the `storage.blob` capability does not change.
 
 - [ ] Production reading for D1. Assumed non-zero and small; nothing here depends
       on the number except the order of P5 and P9.
+      > **2026-12-10:** rows recorded (P2, under D1); bytes not measured, so this
+      > stays open.
 - [ ] Does the reference install have a GCS bucket configured? Not verified. If
       not, P9's GCS half waits for an install with budget.
 - [ ] `STORAGE EXTERNAL` and partial `substring` fetch are documented Postgres

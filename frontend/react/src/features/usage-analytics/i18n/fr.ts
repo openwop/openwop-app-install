@@ -34,4 +34,12 @@ export const messages = {
   costUnpriced: "—",
   costUnpricedHint: "Aucun tarif enregistré pour ce modèle : son coût est inconnu, pas nul.",
   costIncomplete: "{{count}} modèle(s) n’ont pas de tarif enregistré : leur coût est inconnu et les totaux ici sont incomplets.",
+  // Core-shrink W2 (w2b1) — the AI spend and Cost by model dashboard tile bodies,
+  // moved here from the `dashboard` catalog with the tiles (their labels stay there).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  aiSpendEmpty: 'Aucun usage IA enregistré pour l’instant.',
+  aiSpendCost: 'Coût',
+  aiSpendCalls: 'Appels',
+  aiSpendTopModel: 'Modèle principal',
+  costByModelEmpty: 'Aucun coût IA enregistré pour l’instant.',
 } as const;

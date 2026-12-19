@@ -479,6 +479,7 @@ const MCP_CLIENT_CODES: Record<string, McpOutcome> = {
   insecure_mcp_endpoint: 'not_allowed',
   connector_not_allowed: 'not_allowed',
   mcp_not_connected: 'not_connected',
+  upstream_unavailable: 'transport_error', // ADR 1214 P2 — nothing sent; the provider is down
   mcp_timeout: 'timeout',
   mcp_request_failed: 'transport_error',
   mcp_bad_response: 'transport_error',
@@ -761,6 +762,12 @@ export function recordKanbanWorkItemDelivery(
 /** A tutorial reader served the shipped seed over a stale, un-customized copy. */
 export function recordTutorialStaleSeedServed(reader: 'list' | 'get'): void {
   addCount('openwop.tutorials.stale_seed_served', 1, { reader });
+}
+
+/** ADR 1223 D4 — the tenant operation lock fence refused a stale holder's
+ *  write. `lockFamily` is the lock key before its first `:` (`crm-merge`). */
+export function recordTenantOpLockFenced(lockFamily: string): void {
+  addCount('openwop.tenant_op_lock.fenced', 1, { lock_family: lockFamily });
 }
 
 /* ── HTTP ─────────────────────────────────────────────────────────────────── */

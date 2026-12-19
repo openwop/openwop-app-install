@@ -361,6 +361,37 @@ describe('ADR 0946 P0 — VariantSet service', () => {
     expect(variantSetHash(c, [m('a', 'x')])).not.toBe(variantSetHash(c, [m('A', 'x')]));
   });
 
+  // CRV-11 — a set is scored when it is saved: every version carries its own
+  // diversity report, with the members that are too alike named. Sabotage (each
+  // run, each red): create not scoring; revise not scoring; revise keeping the
+  // previous version's report; the score not surviving the HTTP read.
+  it('scores diversity on create and on each revision, and the read returns it', async () => {
+    const { owner, campaign } = await setup();
+    // Two members of ONE concept, in one channel, with almost the same words.
+    const alike = { concepts: CONCEPTS, members: [
+      { ...copyMember('Save an hour every single day with FlashPick', 'm1') },
+      { ...copyMember('Save an hour every single day with FlashPick now', 'm2') },
+    ] };
+    const made = await owner.call<SetRes>('POST', path(campaign.id), alike);
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const d1 = made.body.variantSet.diversity;
+    expect(d1?.clusters).toEqual([{ memberIds: ['m1', 'm2'], distance: 0, adSet: 'meta.feed' }]);
+    expect(d1).toMatchObject({ copyMeasure: 'jaccard', imageMeasure: 'not_measured' });
+    expect(d1?.scoredAt).toBe(made.body.variantSet.createdAt);
+    // CONCEPTS differ on angle, hook, visual and format: 4 of the 5 axes.
+    expect(d1?.conceptDistance).toMatchObject({ mean: 0.8, min: 0.8 });
+
+    // Revise: the second member now says something else. No cluster on v2; v1 keeps its own.
+    const fixed = { baseVersion: 1, concepts: CONCEPTS, members: [alike.members[0], { ...copyMember('Teams of five onboard in an afternoon', 'm2') }] };
+    const revised = await owner.call<SetRes>('PUT', path(campaign.id, `/${made.body.variantSet.setId}`), fixed);
+    expect(revised.status, JSON.stringify(revised.body)).toBe(201);
+    expect(revised.body.variantSet.version).toBe(2);
+    expect(revised.body.variantSet.diversity?.clusters).toEqual([]);
+    expect(revised.body.variantSet.diversity?.scoredAt).toBe(revised.body.variantSet.createdAt);
+    const versions = await owner.call<{ versions: VariantSet[] }>('GET', path(campaign.id, `/${made.body.variantSet.setId}/versions`));
+    expect(versions.body.versions.map((v) => [v.version, v.diversity?.clusters.length])).toEqual([[2, 0], [1, 1]]);
+  });
+
   it('a re-executed create or revise (same id, same content) returns its own row, never a duplicate', async () => {
     const { tenantId, campaign } = await setup();
     const fresh = await getCampaign(tenantId, campaign.id);

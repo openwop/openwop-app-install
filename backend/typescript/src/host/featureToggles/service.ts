@@ -21,6 +21,7 @@ import { isSellableBundleFeature } from '../featureBundles.js';
 import { checkTenantEntitlement } from '../entitlementSeam.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
+import { ASSIGNMENT_HASH, type AssignmentHash } from '../variantAssignment.js';
 import { assignVariant } from './bucketing.js';
 import { packPresence } from '../../packs/registryInstaller.js';
 import { getFeatureDependencies, getFeatureDependents, getFeaturePacks, getFeatureRecommends, getToggleDefault, listToggleDefaults } from './registry.js';
@@ -193,6 +194,7 @@ function mergeStoredOverDefault(def: ToggleConfig, stored: ToggleConfig): Toggle
     ...def, // id + declared metadata (label/description/category/bucketUnit/salt)
     status: stored.status,
     ...(stored.killed ? { killed: true } : {}),
+    ...(stored.assignmentHash !== undefined ? { assignmentHash: stored.assignmentHash } : {}),
     ...(stored.variants !== undefined ? { variants: stored.variants } : {}),
     ...(stored.betaCohort !== undefined ? { betaCohort: stored.betaCohort } : {}),
     ...(stored.tenantOverrides !== undefined ? { tenantOverrides: stored.tenantOverrides } : {}),
@@ -322,6 +324,19 @@ function revisionConflict(id: string, current: string | null): OpenwopError {
   );
 }
 
+/** Does this config split traffic for anyone (globally or in one tenant)? */
+function splitsTraffic(c: ToggleConfig): boolean {
+  return (c.variants?.length ?? 0) > 0 || Object.values(c.tenantOverrides ?? {}).some((o) => (o.variants?.length ?? 0) > 0);
+}
+
+/** The hash a saved toggle keeps. A toggle that already splits traffic keeps the
+ *  one it has (none ⇒ legacy), so an edit never moves anyone to another variant; a
+ *  toggle that starts splitting now takes the current one. */
+function assignmentHashFor(prior: ToggleConfig | null, next: ToggleConfig): AssignmentHash | undefined {
+  if (!splitsTraffic(next)) return undefined;
+  return prior && splitsTraffic(prior) ? prior.assignmentHash : ASSIGNMENT_HASH;
+}
+
 /** Persist an admin-saved config (upsert). Caller validates first. */
 export async function saveConfig(
   config: ToggleConfig,
@@ -329,6 +344,9 @@ export async function saveConfig(
   opts: { expectedRevision?: string | null } = {},
 ): Promise<ToggleConfig> {
   const def = getToggleDefault(config.id);
+  const stored = opts.expectedRevision !== undefined || splitsTraffic(config) ? await store.get(config.id) : null;
+  const prior = stored ? (def ? mergeStoredOverDefault(def, stored) : stored) : def ?? null;
+  const assignmentHash = assignmentHashFor(prior, config);
   // Persist ONLY the admin's CHOICES (status/variants/cohort/overrides) + the
   // structural fields (bucketUnit/salt, taken from the def when available). The
   // declared DISPLAY metadata (label/description/category) is deliberately NOT
@@ -341,6 +359,7 @@ export async function saveConfig(
     ...(config.killed ? { killed: true } : {}),
     bucketUnit: def?.bucketUnit ?? config.bucketUnit,
     salt: def?.salt ?? config.salt,
+    ...(assignmentHash ? { assignmentHash } : {}),
     ...(config.variants !== undefined ? { variants: config.variants } : {}),
     ...(config.betaCohort !== undefined ? { betaCohort: config.betaCohort } : {}),
     ...(config.tenantOverrides !== undefined ? { tenantOverrides: config.tenantOverrides } : {}),
@@ -354,7 +373,6 @@ export async function saveConfig(
   if (opts.expectedRevision !== undefined) {
     // ADR 0819 §5 — the revision check IS the write: a CAS against the exact
     // row the editor loaded. A compare-then-put would only narrow the race.
-    const stored = await store.get(config.id);
     if (revisionOf(stored) !== opts.expectedRevision) throw revisionConflict(config.id, revisionOf(stored));
     await prepareToggleWrite(write);
     if (!(await storeToggleWrite(write, () => store.compareAndSwap(stored, next)))) {
@@ -768,7 +786,7 @@ export function resolveConfig(config: ToggleConfig, subject: ToggleSubject): Res
   // status 'on', or 'beta' (open, or closed + eligible) ⇒ enabled. Split traffic.
   const variant =
     variants && variants.length > 0
-      ? assignVariant(unitIdFor(config, subject), config.id, config.salt, variants)
+      ? assignVariant(unitIdFor(config, subject), config.id, config.salt, variants, config.assignmentHash)
       : null;
   const bindings = variant ? variants?.find((v) => v.key === variant)?.bindings : undefined;
   return { id: config.id, status, enabled: true, variant, ...(bindings ? { bindings } : {}) };

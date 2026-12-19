@@ -165,6 +165,7 @@ export function registerBrandAgentTools(): void {
           brandId: { type: 'string', description: 'The brand to audit against (from list-brands).' },
           content: { type: 'string', description: 'The content to score.' },
           channel: { type: 'string', enum: [...BRAND_CHANNELS], description: 'Apply this channel\'s length/voice rule (optional).' },
+          personaId: { type: 'string', description: 'Score against this persona\'s channel rule when one exists (optional).' },
         },
         required: ['brandId', 'content'],
         additionalProperties: false,
@@ -178,8 +179,10 @@ export function registerBrandAgentTools(): void {
       const brand = await readableBrand(scope.tenantId, scope.actingUserId, brandId);
       if (!brand) return { content: JSON.stringify({ report: null, note: 'Brand not found, or you lack read access to it.' }) };
       const extraBannedPhrases = await extraBannedFor(scope.tenantId, brand);
+      const scorePersona = typeof input.personaId === 'string' && input.personaId.trim() ? input.personaId.trim() : undefined;
       const report = scoreComplianceDeterministic(content, brand, {
         ...(asChannel(input.channel) ? { channel: asChannel(input.channel) } : {}),
+        ...(scorePersona ? { personaId: scorePersona } : {}),
         ...(extraBannedPhrases.length ? { extraBannedPhrases } : {}),
       });
       return { content: JSON.stringify({ brandId: brand.id, brandName: brand.name, report }) };

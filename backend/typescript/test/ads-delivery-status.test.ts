@@ -48,9 +48,10 @@ import { makeAdsAdapter, setAdsCampaignOwnershipChecker, setAdsCapChecker, type 
 import { checkLaunchAgainstCaps } from '../src/features/campaign-intel/spendCaps.js';
 import { setGovernancePolicy } from '../src/host/governanceService.js';
 import { getApproval, resolveApproval } from '../src/host/approvalService.js';
-import { __resetConnectionsStore, createSecretConnection } from '../src/features/connections/connectionsService.js';
+import { __resetCircuitBreakers, __resetConnectionsStore, createSecretConnection } from '../src/features/connections/connectionsService.js';
 import { registerProvider } from '../src/features/connections/providerRegistry.js';
 import { buildMetaStatusBody, buildGoogleStatusBody, type DeliveryStatus } from '../src/host/adsWire.js';
+import { getDeliveryRequests } from '../src/host/adsDeliveryRequests.js';
 
 interface Hit { method: string; path: string; body: Record<string, unknown> }
 const T = 'deliv-t';
@@ -60,6 +61,8 @@ let hits: Hit[] = [];
 const state: Record<string, string> = {}; // campaignId → platform-native status
 let readBarrier: { key: string; arrivals: Array<() => void> } | undefined;
 const malformedWrites = new Set<string>();
+/** A status write answered by this instead, and not applied. */
+const writeAnswers = new Map<string, { status: number; body: string }>();
 function respondToStatus(key: string, send: () => void): void {
   if (readBarrier?.key !== key) { send(); return; }
   readBarrier.arrivals.push(send);
@@ -90,6 +93,10 @@ beforeAll(async () => {
       const url = new URL(req.url ?? '/', 'http://x');
       const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
       hits.push({ method: req.method ?? '', path: url.pathname, body });
+      const target = req.method === 'POST' ? /^\/meta\/(\d+)$/.exec(url.pathname)?.[1]
+        ?? (url.pathname.endsWith('campaigns:mutate') ? `g${(body.operations as Array<{ update: { resourceName: string } }>)[0]!.update.resourceName.split('/').pop()}` : undefined) : undefined;
+      const answer = target ? writeAnswers.get(target) : undefined;
+      if (answer) { res.writeHead(answer.status, { 'content-type': answer.body.startsWith('<') ? 'text/html' : 'application/json' }); res.end(answer.body); return; }
       res.writeHead(200, { 'content-type': 'application/json' });
       // Meta: GET /meta/{id}?fields=status → {status}; POST /meta/{id} {status} → {success:true}
       const meta = /^\/meta\/(\d+)$/.exec(url.pathname);
@@ -133,7 +140,7 @@ afterAll(async () => {
   for (const k of ['OPENWOP_META_API_BASE', 'OPENWOP_GOOGLE_ADS_API_BASE', 'OPENWOP_GOOGLE_ADS_DEVELOPER_TOKEN', 'OPENWOP_ADS_VERIFIED_STATUS_WRITERS']) delete process.env[k];
   await new Promise<void>((r) => srv.close(() => r()));
 });
-beforeEach(() => { vi.restoreAllMocks(); hits = []; gov.fail = false; readBarrier = undefined; malformedWrites.clear(); process.env.OPENWOP_ADS_VERIFIED_STATUS_WRITERS = 'meta,google'; });
+beforeEach(() => { vi.restoreAllMocks(); hits = []; gov.fail = false; readBarrier = undefined; malformedWrites.clear(); writeAnswers.clear(); __resetCircuitBreakers(); process.env.OPENWOP_ADS_VERIFIED_STATUS_WRITERS = 'meta,google'; });
 
 const adapter = () => makeAdsAdapter({ storage, tenantId: T, runId: 'deliv-run', actingUserId: 'u1', orgId: T });
 const meta = (campaignId: string, status: 'paused' | 'active'): SetDeliveryStatusArgs => ({ platform: 'meta', adAccountId: 'act_1', campaignId, status, reason: { kind: 'operator' } });
@@ -168,6 +175,20 @@ describe('ADR 0952 P0 — setDeliveryStatus', () => {
     expect(g!.path).toBe('/google/customers/1234567890/campaigns:mutate');
     expect(g!.body).toEqual({ operations: [{ update: { resourceName: 'customers/1234567890/campaigns/202', status: 'PAUSED' }, updateMask: 'status' }] });
     expect(emitted.types.filter((t) => t === 'host.campaign.ads.paused')).toHaveLength(2);
+  });
+
+  it('ADR 0571 D4 — a confirmed write stamps what this app asked for and why; a refused one stamps nothing', async () => {
+    state['104'] = 'ACTIVE';
+    expect((await adapter().setDeliveryStatus(meta('104', 'paused'))).outcome).toBe('updated');
+    const stamped = (await getDeliveryRequests(T, T, [{ platform: 'meta', platformCampaignId: '104' }])).get('meta:104');
+    expect(stamped).toMatchObject({ status: 'paused', by: 'operator' });
+    // A launch waiting on approval wrote nothing to the platform: the stamp stays.
+    expect((await adapter().setDeliveryStatus(meta('104', 'active'))).outcome).toBe('requires_approval');
+    expect((await getDeliveryRequests(T, T, [{ platform: 'meta', platformCampaignId: '104' }])).get('meta:104')).toEqual(stamped);
+    // Another tenant never reads this tenant's stamp.
+    expect((await getDeliveryRequests('other-tenant', T, [{ platform: 'meta', platformCampaignId: '104' }])).size).toBe(0);
+    // Nor another client org of the same tenant.
+    expect((await getDeliveryRequests(T, 'other-org', [{ platform: 'meta', platformCampaignId: '104' }])).size).toBe(0);
   });
 
   it('activate is a LAUNCH: requires approval, proceeds once approved, then CONSUMES the approval so a re-launch asks again', async () => {
@@ -371,7 +392,7 @@ describe('ADR 0952 P0 — setDeliveryStatus', () => {
     const args = meta('705', 'active');
     const { mapKey } = await approveLaunch(args);
     malformedWrites.add('705');
-    expect(await adapter().setDeliveryStatus(args)).toEqual({ outcome: 'failed', error: 'bad_response' });
+    expect(await adapter().setDeliveryStatus(args)).toEqual({ outcome: 'failed', error: 'bad_response', mayBeRunning: true });
     expect(state['705']).toBe('ACTIVE');
     expect(JSON.parse((await storage.kvGet(mapKey))!)).toMatchObject({ launchClaim: { state: 'claimed' } });
     malformedWrites.clear();
@@ -381,6 +402,48 @@ describe('ADR 0952 P0 — setDeliveryStatus', () => {
     const before = writes().length;
     expect(await adapter().setDeliveryStatus(args)).toEqual({ outcome: 'refused', error: 'launch_outcome_unknown' });
     expect(writes()).toHaveLength(before);
+  });
+
+  const refusal = JSON.stringify({ error: { message: 'no permission' } });
+  it.each([
+    ['meta', '711', 403, refusal, 'no permission'],
+    ['meta', '712', 403, '<html>', 'http_403'],
+    ['meta', '713', 429, refusal, 'no permission'],
+    ['meta', '714', 200, refusal, 'no permission'],
+    ['google', '715', 403, refusal, 'no permission'],
+    ['google', '716', 400, '<html>', 'http_400'],
+  ] as const)('%s %s: a refusal (%i) gives the approval back, so the next launch runs once', async (platform, id, status, body, error) => {
+    const args = platform === 'meta' ? meta(id, 'active') : google(id, 'active');
+    const key = platform === 'meta' ? id : `g${id}`;
+    const { mapKey } = await approveLaunch(args);
+    const approved = await storage.kvGet(mapKey);
+    writeAnswers.set(key, { status, body });
+    expect(await adapter().setDeliveryStatus(args)).toEqual({ outcome: 'failed', error });
+    expect(await storage.kvGet(mapKey)).toBe(approved);
+    expect(await adapter().setDeliveryStatus(args), 'refused again, still not "unknown"').toEqual({ outcome: 'failed', error });
+    writeAnswers.clear();
+    hits = [];
+    const both = await Promise.all([adapter().setDeliveryStatus(args), adapter().setDeliveryStatus(args)]);
+    expect(both.filter((r) => r.outcome === 'updated'), JSON.stringify(both)).toHaveLength(1);
+    expect(writes()).toHaveLength(1);
+    expect(JSON.parse((await storage.kvGet(mapKey))!)).toMatchObject({ launchClaim: { state: 'completed' } });
+  });
+
+  it.each([
+    ['meta', '721', 408, refusal, 'no permission'],
+    ['meta', '722', 502, '<html>', 'bad_response'],
+    ['meta', '723', 503, refusal, 'no permission'],
+    ['meta', '724', 200, '{}', 'http_200'],
+    ['google', '725', 502, '<html>', 'bad_response'],
+  ] as const)('%s %s: an answer that decides nothing (%i) keeps the claim', async (platform, id, status, body, error) => {
+    const args = platform === 'meta' ? meta(id, 'active') : google(id, 'active');
+    await approveLaunch(args);
+    writeAnswers.set(platform === 'meta' ? id : `g${id}`, { status, body });
+    expect(await adapter().setDeliveryStatus(args)).toEqual({ outcome: 'failed', error, mayBeRunning: true });
+    writeAnswers.clear();
+    hits = [];
+    expect(await adapter().setDeliveryStatus(args)).toEqual({ outcome: 'refused', error: 'launch_outcome_unknown' });
+    expect(writes()).toHaveLength(0);
   });
 
   it('a confirmed write whose completion CAS fails stays claimed and cannot authorize a later launch', async () => {

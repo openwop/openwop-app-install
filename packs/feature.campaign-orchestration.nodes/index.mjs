@@ -350,6 +350,24 @@ export async function autonomyDigest(ctx) {
   return { status: 'success', outputs: { recipients: out.recipients ?? 0, items: out.items ?? 0 } };
 }
 
+/**
+ * ADR 1246 D3/D8 — Generate one channel of THIS run's campaign that has not
+ * started: its existing channel chain, from the brief, as finalize starts it.
+ * The campaign comes only from the run's own tag (never an input). The channel
+ * is config.channel, else inputs.channel. Role `side-effect`: a replay fork
+ * serves the recorded run id; a re-entered node resolves the same run (the host
+ * derives its id from this run and the channel).
+ */
+export async function startChannel(ctx) {
+  const cs = ctx.features && ctx.features['campaign-orchestration'];
+  if (!cs || typeof cs.startChannel !== 'function') {
+    throw Object.assign(new Error("host does not expose ctx.features['campaign-orchestration'].startChannel (ADR 1246)"), { code: 'host_capability_missing', capability: 'host.sample.campaign-studio' });
+  }
+  const channel = str((ctx.config ?? {}).channel) || str((ctx.inputs ?? {}).channel);
+  const out = await cs.startChannel({ channel });
+  return { status: 'success', outputs: { runId: out.runId, campaignId: out.campaignId, channel: out.channel, resumed: out.resumed === true } };
+}
+
 export const nodes = {
   'feature.campaign-orchestration.nodes.autonomy-digest': autonomyDigest,
   'feature.campaign-orchestration.nodes.autonomy-gate': autonomyGate,
@@ -357,6 +375,7 @@ export const nodes = {
   'feature.campaign-orchestration.nodes.setup-check': setupCheck,
   'feature.campaign-orchestration.nodes.finalize': finalize,
   'feature.campaign-orchestration.nodes.campaign-context': campaignContext,
+  'feature.campaign-orchestration.nodes.start-channel': startChannel,
 };
 
 export default nodes;

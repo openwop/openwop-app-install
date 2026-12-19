@@ -87,3 +87,29 @@ first. `terraform destroy` takes a final snapshot unless
 `db_skip_final_snapshot = true` (only for a throwaway stack).
 
 Rehearse a restore: `scripts/restore-drill.sh --tier <your tier> --pitr on`.
+
+## Alerts
+
+Alerts: unobservable on this pack until a two-severity alert drill is recorded in `docs/qualification/alert-drills/`.
+
+`alerts.tf` is off by default. Turn it on with:
+
+```hcl
+enable_alerts     = true
+alert_email       = "<where alerts go>"
+alerts_target_url = "https://<your domain on the ALB certificate>"   # EventBridge calls HTTPS only
+```
+
+It creates the alerts token, sets it on the task with `OPENWOP_ALERT_DELIVERY=cloudwatch`,
+and adds an EventBridge rule that runs the alert pass every 15 minutes. It also adds
+metric filters on the app's log group (`app_alert` per severity,
+`app_alert_heartbeat`, and `tenant_scope_refused` with no dimensions), an SNS email
+topic, and four alarms: a page, a ticket, the evaluator heartbeat missing for 45
+minutes, and SLO A1 (ALB 5xx share). **Confirm the SNS subscription from your
+inbox**, or no mail arrives.
+
+Cost: within the CloudWatch and EventBridge free tiers for this handful of alarms,
+**not verified by a run**. No CI here runs terraform, so run `terraform validate`
+and `terraform plan` first. Then prove delivery with `scripts/alert-test.sh` and
+report the arrival times. What each alert means is in
+[`docs/runbooks/data-alerts.md`](../../docs/runbooks/data-alerts.md).

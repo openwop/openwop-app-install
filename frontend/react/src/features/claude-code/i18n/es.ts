@@ -74,7 +74,6 @@ export const messages = {
   manageDevices: 'Gestionar dispositivos',
 
   // Terminal tab (ADR 0785 P2)
-  terminalTabLabel: 'Claude Code',
   terminalLoading: 'Cargando Claude Code…',
   terminalDevicesFailed: 'No se pudieron cargar tus dispositivos.',
   terminalNoDevicesTitle: 'Aún no hay un dispositivo vinculado',
@@ -96,8 +95,6 @@ export const messages = {
   terminalNewSession: 'Nueva sesión',
   terminalAria: 'Terminal de Claude Code',
   terminalWillStartWith: 'Empieza con:',
-  cmdkOpenHere: 'Abrir en Claude Code',
-  cmdkOpenHereHint: 'Inicia tu propio Claude Code con esto, en una pestaña nueva',
   terminalApproveAnywhere: 'Aprobar las solicitudes de permiso desde cualquier lugar',
   terminalApproveAnywhereHelp: 'Las solicitudes de Claude Code para usar una herramienta también aparecen en tu bandeja, para que respondas desde el móvil. Si nadie responde en unos minutos, la terminal te pregunta.',
   // Sección del panel del chat (ADR 0785 D5)

@@ -27,6 +27,7 @@ import { registerPrivateProjectProbe } from '../../host/runProjectAccess.js';
 import { PROJECTS_CLIENT_PORTAL_TOGGLE, registerProjectClientPortal } from './clientPortal.js';
 import { registerProjectClientThread } from './clientThread.js';
 import { registerProjectClientThreadRoutes } from './clientThreadRoutes.js';
+import { registerContentProjectLookup } from '../../host/contentKernel/namespace.js';
 
 export const projectsFeature: BackendFeature = {
   id: 'projects',
@@ -38,6 +39,9 @@ export const projectsFeature: BackendFeature = {
     registerProjectClientPortal(); // ADR 1099 D3 — the `project` grant kind behind `projects.client-portal`
     registerProjectClientThread(); // ADR 1099 D7 — client threads: the message tool, erasure, project-delete cascade
     registerProjectClientThreadRoutes(deps); // ADR 1099 D7 — members' threads and replies, the collaborator's own thread
+    // Core-shrink W2c (ADR 1241) — the content kernel's project-namespace check (a
+    // project-scoped entity type or taxonomy must name an existing project here).
+    registerContentProjectLookup(async (tenantId, projectId) => (await getProject(tenantId, projectId)) !== null);
 
     // ADR 0054 § Correction (2026-06-16) — the `project-collab` toggle is RETIRED;
     // the collaborative surfaces (members / visibility / chat) are now always-on.

@@ -22,7 +22,7 @@ import { createHostAdapterSuite } from '../src/host/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { ensureNodesRegistered } from '../src/bootstrap/nodes.js';
 import { registerWalkthroughAuthorTool, WALKTHROUGH_REGISTER_DRAFT_TOOL_ID } from '../src/features/walkthroughs/walkthroughAuthorTool.js';
-import { registerWalkthroughNodes } from '../src/features/walkthroughs/walkthroughNodes.js';
+import { registerWalkthroughNodes } from '../src/host/walkthroughNodes.js';
 import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { effectiveToolAllowlist } from '../src/host/agentToolAllowlistService.js';
 import { runChatToolLoop, type CompiledTool } from '../src/host/agentDispatch.js';

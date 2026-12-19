@@ -6,6 +6,7 @@
  */
 
 import type { ContentPart } from '../../providers/dispatch.js';
+import { OFFICE_MARKER_MIME } from '../../providers/officeMarkerMime.js';
 
 /** A multimodal user turn: the dispatch `ContentPart[]` shape (text/audio/image/file),
  *  sent by the composer for attachment turns. Turn content is OPAQUE on the RFC 0005
@@ -39,7 +40,9 @@ export function isContentParts(v: unknown): v is ContentPart[] {
  *  vision-eligibility invariant (attachment ⇒ vision-capable target). */
 export function hasAttachmentPart(content: unknown): boolean {
   if (!isContentParts(content)) return false;
-  return content.some((p) => p.type === 'image' || p.type === 'file');
+  // ADR 1195 P2 — an office file reaches the model as a text marker, so it needs
+  // no vision-capable target.
+  return content.some((p) => p.type === 'image' || (p.type === 'file' && !OFFICE_MARKER_MIME.has(p.mimeType)));
 }
 
 /** A part that actually carries payload — non-blank text, or media with bytes/url. */

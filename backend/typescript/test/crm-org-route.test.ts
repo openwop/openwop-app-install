@@ -47,7 +47,7 @@ afterAll(async () => {
 
 /** The response fields these cases read; `res.json()` is untyped and is
  *  narrowed to this ONE stated shape at the boundary in `call`. */
-interface Stage { stageId: string; name: string; probability: number }
+interface Stage { stageId: string; name: string; probability: number; outcome?: string }
 interface Row { companyId: string; dealId: string; taskId: string; activityId: string; body: string; customFields: Record<string, unknown> }
 interface Body {
   error: string; orgId: string; user: { userId: string };
@@ -414,6 +414,86 @@ describe('crm org surface — custom fields + import (Phase 3)', () => {
     const mapped = await owner.post(c(orgId, '/import'), { entityType: 'company', mapping: { Org: 'name' }, rows: [{ Org: 'Gamma' }] });
     expect(mapped.body.created).toBe(1);
     expect((await owner.get(c(orgId, '/companies?q=gamma'))).body.companies).toHaveLength(1);
+  });
+});
+
+// Campaign Studio CRM-05 (part) — a stage's outcome is set, not guessed from its name.
+// Sabotage (run, each red): the set outcome ignored in favour of the name; the name
+// read even when an outcome is set to open; a rename dropping a set outcome; an unknown
+// outcome accepted; the read not carrying the outcome in force; saving an outcome
+// re-statusing deals already on the stage; create dropping the outcome.
+describe('crm org surface — a stage says what it means (CRM-05)', () => {
+  const pipePath = (orgId: string, id: string): string => c(orgId, `/pipelines/${encodeURIComponent(id)}`);
+  const dealPath = (orgId: string, id: string): string => c(orgId, `/deals/${encodeURIComponent(id)}`);
+
+  it('the read carries the outcome in force for every stage, guessed only where none is set', async () => {
+    await enableCrm('on');
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const pipeline = (await owner.get(c(orgId, '/pipelines'))).body.pipelines[0];
+    expect(pipeline.stages.map((s) => [s.name, s.outcome])).toEqual([['New', 'open'], ['Qualified', 'open'], ['Proposal', 'open'], ['Won', 'won'], ['Lost', 'lost']]);
+  });
+
+  it('a renamed, non-English stage keeps the meaning a person set, and a set "open" beats a name that says won', async () => {
+    await enableCrm('on');
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const made = await owner.post(c(orgId, '/pipelines'), { name: 'Ventes', stages: [
+      { name: 'Nouveau', probability: 10 },
+      { name: 'Gagné', probability: 100, outcome: 'won' },
+      { name: 'Perdu', probability: 0, outcome: 'lost' },
+      { name: 'Won back later', probability: 40, outcome: 'open' },
+    ] });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    expect(made.body.stages.map((s) => s.outcome)).toEqual(['open', 'won', 'lost', 'open']);
+    const [nouveau, gagne, perdu, wonBack] = made.body.stages;
+    const deal = await owner.post(c(orgId, '/deals'), { title: 'Affaire', pipelineId: made.body.pipelineId });
+    expect(deal.body.status).toBe('open');
+    const move = async (stageId: string): Promise<string> => (await owner.patch(dealPath(orgId, deal.body.dealId), { stageId })).body.status;
+    expect(await move(gagne!.stageId)).toBe('won');
+    expect(await move(perdu!.stageId)).toBe('lost');
+    // The name contains "won"; a person said the stage is still open.
+    expect(await move(wonBack!.stageId)).toBe('open');
+    expect(await move(nouveau!.stageId)).toBe('open');
+    // A deal created straight onto a won stage is won.
+    expect((await owner.post(c(orgId, '/deals'), { title: 'Directe', pipelineId: made.body.pipelineId, stageId: gagne!.stageId })).body.status).toBe('won');
+  });
+
+  it('a patch that only renames keeps a set outcome; setting one does not re-status deals already there', async () => {
+    await enableCrm('on');
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const pipeline = (await owner.get(c(orgId, '/pipelines'))).body.pipelines[0];
+    const deal = await owner.post(c(orgId, '/deals'), { title: 'Sitting' }); // on "New", open
+    // Say "New" means won. The deal sitting on it is untouched.
+    const set = await owner.patch(pipePath(orgId, pipeline.pipelineId), { stages: pipeline.stages.map((s, i) => ({ stageId: s.stageId, name: s.name, probability: s.probability, ...(i === 0 ? { outcome: 'won' } : {}) })) });
+    expect(set.status, JSON.stringify(set.body)).toBe(200);
+    expect(set.body.stages[0]!.outcome).toBe('won');
+    expect((await owner.get(dealPath(orgId, deal.body.dealId))).body.status).toBe('open');
+    // A caller that knows nothing of outcomes renames the stage: the set outcome stays.
+    const renamed = await owner.patch(pipePath(orgId, pipeline.pipelineId), { stages: pipeline.stages.map((s, i) => ({ stageId: s.stageId, name: i === 0 ? 'Intake' : s.name, probability: s.probability })) });
+    expect(renamed.body.stages[0]).toMatchObject({ name: 'Intake', outcome: 'won' });
+    // Renaming "Won" (never set) to a word that says nothing makes it open again: that
+    // is the old behaviour, and why the screen now sends the outcome with every save.
+    const drift = await owner.patch(pipePath(orgId, pipeline.pipelineId), { stages: renamed.body.stages.map((s) => ({ stageId: s.stageId, name: s.name === 'Won' ? 'Signé' : s.name, probability: s.probability })) });
+    expect(drift.body.stages.find((s) => s.name === 'Signé')!.outcome).toBe('open');
+    // A deal moved onto the stage a person set takes its meaning.
+    const second = await owner.post(c(orgId, '/deals'), { title: 'Mover', stageId: pipeline.stages[1]!.stageId });
+    expect((await owner.patch(dealPath(orgId, second.body.dealId), { stageId: pipeline.stages[0]!.stageId })).body.status).toBe('won');
+    // A set outcome can be changed: the stage is set back to open, and the next deal moved there stays open.
+    const reopened = await owner.patch(pipePath(orgId, pipeline.pipelineId), { stages: drift.body.stages.map((s, i) => ({ stageId: s.stageId, name: s.name, probability: s.probability, ...(i === 0 ? { outcome: 'open' } : {}) })) });
+    expect(reopened.body.stages[0]!.outcome).toBe('open');
+    const third = await owner.post(c(orgId, '/deals'), { title: 'Later', stageId: pipeline.stages[1]!.stageId });
+    expect((await owner.patch(dealPath(orgId, third.body.dealId), { stageId: pipeline.stages[0]!.stageId })).body.status).toBe('open');
+  });
+
+  it('an outcome that is not one of the three is refused, on create and on update', async () => {
+    await enableCrm('on');
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const pipeline = (await owner.get(c(orgId, '/pipelines'))).body.pipelines[0];
+    for (const bad of ['closed', 'WON', 7, true, '']) {
+      expect((await owner.post(c(orgId, '/pipelines'), { name: 'P', stages: [{ name: 'S', outcome: bad }] })).status, String(bad)).toBe(400);
+      expect((await owner.patch(pipePath(orgId, pipeline.pipelineId), { stages: pipeline.stages.map((s) => ({ stageId: s.stageId, name: s.name, probability: s.probability, outcome: bad })) })).status, String(bad)).toBe(400);
+    }
+    // Nothing was changed by the refused writes.
+    expect((await owner.get(c(orgId, '/pipelines'))).body.pipelines).toHaveLength(1);
   });
 });
 

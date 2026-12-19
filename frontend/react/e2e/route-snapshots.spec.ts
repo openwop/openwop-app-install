@@ -105,13 +105,13 @@ async function loginWithBoundKey(page: Page, theme: string): Promise<void> {
   expect(bind.status(), await bind.text()).toBeLessThan(300);
 }
 
-test.describe('critical-route visual snapshots (ci:full)', () => {
+test.describe('critical-route visual snapshots (ci:full)', { tag: '@visual' }, () => {
   test.describe.configure({ timeout: 120_000 });
   // Baselines exist for a local browser on darwin and for the version-pinned
   // Playwright image's browser (ADR 0863 D9 P5). Any other renderer fails with the
   // remedy named, BEFORE a pixel compare that could only mislead — and never
   // silently skips (the ci.sh browser-lane rule).
-  test.beforeAll(({ browser }) => assertVisualRenderer(browser, 'route snapshots'));
+  test.beforeAll(({ browser }) => assertVisualRenderer(browser, 'route snapshots', 'route-snapshots.spec.ts'));
   test.use({ viewport: { width: 1280, height: 900 } });
 
   for (const { route, name, anonymous, boundKey } of ROUTES) {

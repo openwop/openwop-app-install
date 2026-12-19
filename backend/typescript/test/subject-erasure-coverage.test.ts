@@ -92,6 +92,26 @@ const ERASED = new Map<string, string>([
   ['subject-memory:note', 'subject-authored notes DELETED for the subject, AND the whole vector recall namespace purged for every key form — including dispatch turn-summaries, which carry no durable note row and so were never reachable by id (subjectMemory eraser + purgeNamespaceVectors, ADR 0666 D2)'],
   ['kanban:card', 'createdBy/assigneeId/description/blockerNote redacted via board-scoped walk (kanbanService eraser)'],
   ['kanban:board', 'ownerUserId/ownerSubject redacted (kanbanService eraser)'],
+  // Core-shrink S10.4 (ADR 1241) — the declared system index moved from features/entities to
+  // host/contentKernel/systemIndex.ts, which put its stores in this host denominator. In
+  // subject-erasure-feature-stores.test.ts these two were "reviewed signal-free" with a
+  // product-only reason, which was already stale: since ADR 1155 P3b the kanban card index
+  // writes markers whose KEY holds the assignee id and whose projection holds assigneeId and
+  // facets (kanbanService cardFactsOf / the `assignee` family), and its declareCollection
+  // says `pii: ['k', 'p']` / `pii: ['keys']`, `erasure: 'eraser'`. So they are classified by
+  // what they hold, not by the old reason. The eraser is the card's own: every card write,
+  // the eraser's included, goes through the index hooks (ratchet: adr1155-p3b-card-index),
+  // which re-derive the row's markers and delete the ones it no longer wants.
+  // Core-shrink W2c (ADR 1241): the entities service moved to host/contentKernel with
+  // its stores and its eraser (registered by host/hostSubjectErasers.ts).
+  ['entity:type', 'eraseEntitiesSubject (host/contentKernel/erasure.ts) — anonymizes `createdBy` on every entity type of the tenant (system types included); the schema is org infrastructure and is kept. Tenant-indexed, so ADR 0284 teardown reaches it. Witnessed in entities-subject-erasure.test.ts'],
+  ['entity:record', 'eraseEntitiesSubject (host/contentKernel/erasure.ts) — anonymizes `createdBy`/`updatedBy` on every entity row of the tenant (cms pages, crm rows, products, tickets and tutorials are rows here too); `values` are the tenant\'s own data model and are left to the owning feature or the tenant. Witnessed in entities-subject-erasure.test.ts and core-shrink-w2-w2c.test.ts (a build without the entities product)'],
+  ['entity:sysidx', 'eraseSubjectKanban (host/kanbanService.ts) — the subject\'s cards are rewritten with assigneeId → [erased] and facets dropped through the indexed card store (`cards.compareAndSwap` → afterSystemWrite), which deletes the old `assignee` marker (the id in its key) and rewrites the board markers\' projection. Product, order and media markers carry no subject (name/price/facets, status and time, collection and content hash). Tenant-keyed (`INDEX_SHAPE`), so ADR 0284 teardown deletes the tenant\'s key range. Witnessed in adr1155-p3b-card-index.test.ts'],
+  ['entity:sysidx-manifest', 'eraseSubjectKanban (host/kanbanService.ts) — the manifest lists a row\'s marker keys, so a card\'s lists its `assignee` key; the same indexed rewrite replaces the manifest with the new key set. Holds no other subject data (row id, keys, projection hash, counted flag). Tenant-keyed, so ADR 0284 teardown deletes the tenant\'s key range. Witnessed in adr1155-p3b-card-index.test.ts'],
+  // Core-shrink w2b2 (ADR 1241 P5, S10): the per-workspace pack deny store moved from
+  // features/marketplace to host/packEnablementStore.ts with its eraser (registered by
+  // host/hostSubjectErasers.ts), so it entered this host denominator. Namespace name kept.
+  ['marketplace:pack-disable', 'erasePackEnablementSubject (host/packEnablementStore.ts) — anonymizes `disabledBy` on the tenant\'s deny rows and keeps each row (the workspace curation is org state). Witnessed in subject-erasure-feature-stores.test.ts and core-shrink-w2-w2b2.test.ts (a build without the marketplace)'],
   ['scheduler:job', 'ownerUserId/ownerSubject anonymized + job disabled (enabled:false) so an ownerless job cannot keep firing (schedulingService eraser)'],
   ['canvas', 'ownerSubject anonymized (canvasSurface eraser)'],
   ['canvas:version', 'capturedBy → [erased] across all snapshots (ADR 0464 §1 incident 1; canvasSurface eraser)'],
@@ -101,6 +121,19 @@ const ERASED = new Map<string, string>([
   ['chat:tool-summary', 'per-call tool display summaries DELETED where actingUserId is a form of the subject (chatToolSummaries eraser, ADR 1040 D7 F3)'],
   ['chat:tool-summary-conv', 'the summaries\' conversation index; each row DELETED with the summary it points at (chatToolSummaries eraser, ADR 1040 D7 F3)'],
   ['chat:message-reactions', 'subjectRef reaction rows deleted (messageReactionsStore eraser)'],
+  // Core-shrink S10 (ADR 1241, W2b3) — the pending-action queue moved from features/assistant
+  // to host/actionQueue, which put it in this host denominator. Its eraser leg predates the
+  // move (COS-1); the host boot list now registers it with its ADR 1170 exporter.
+  ['assistant:pending-action', 'eraseActionQueueSubject (host/actionQueue/erasure.ts, COS-1 + ADR 0878 D4) — `payload`, `draft` and `recipientDiff` REDACTED and the two `*ByUserId` fields tombstoned by CAS; a still-pending row is CANCELLED (`rejected` + `erasedAt`, which `executeApprovedAction` refuses on); the row is KEPT as the record of what was drafted and how it was decided. Reached by recipient, decider, editor or the subject\'s source commitment (the assistant\'s linker). Registered by registerHostSubjectErasers; exportActionQueueSubject mirrors it'],
+  // Core-shrink S10 (ADR 1241) — the tool-approval ledger moved from features/conversation-tools
+  // to host/conversationTools, which put it in this host denominator. Its eraser predates the
+  // move (ADR 0834 D6); the host boot list now registers it with its ADR 1170 exporter.
+  ['conversation-tools:approval', 'eraseConversationToolApprovalsSubject (host/conversationTools/approvalLedger.ts, ADR 0834 D6 + ADR 1156 P2) — `resolvedBy` naming the subject → `[erased]` by CAS and the sealed input of a call they approved is dropped; the row is KEPT (a redacted approval is then dropped and re-asked, ADR 1169 RI-12). A still-pending row names no subject key and goes with its conversation. Registered by registerHostSubjectErasers; exportConversationToolApprovalsSubject mirrors it'],
+  // Core-shrink Wave 4 (ADR 1241 U13) — the intent-ledger store moved from
+  // features/intent-ledger to host/intentLedger, which put it in this host denominator. Its
+  // eraser predates the move (CONS-16); the host boot list now registers it with its ADR 1170
+  // exporter.
+  ['intent-ledger:ledgers', 'eraseIntentLedgerSubject (host/intentLedger/store.ts, CONS-16 + ADR 0896 D7b + CAT-11) — `approvedBy`/`rejectedBy` naming the subject → `[erased]` and a `goal` that mentions the subject blanked, each by CAS; the row is KEPT (the org\'s governance record, still enforced by the tool gate). Registered by registerHostSubjectErasers; exportIntentLedgerSubject mirrors it'],
   // ADR 0592 §8 — CLASSIFICATION MOVE (disclosed): this row lived in
   // REVIEWED_EXEMPT as "no-subject: locale config; updatedBy is operator
   // attribution" — but operator attribution IS a subject identifier (the
@@ -159,6 +192,8 @@ type Exemption = { reason: string; tenantTeardownClaim?: true };
  *  HONESTY assertion below requires an actual `tenantId` field to back (a purge keyed by
  *  tenantId can never reach a row that has none). */
 const REVIEWED_EXEMPT = new Map<string, Exemption>([
+  // RTE-07 — a client's serve-defaults switch: `{ tenantId, orgId, on, changedAt }`.
+  ['experiments:serve-defaults', { reason: 'RTE-07 per-org serve-defaults switch — the tenant, the org, a boolean and when it changed; no subject, actor or content' }],
   // ADR 1123 D2 — the burned-lookup-token ledger: `{ jti, tenantId, expiresAt }`, a
   // random token id and its expiry, kept only until the token could no longer
   // verify (kvAgeOut 1 day). The token names a user; the LEDGER does not, so there
@@ -212,6 +247,29 @@ const REVIEWED_EXEMPT = new Map<string, Exemption>([
   // unit counts only. Deliberately carries NO subject (the per-subject cap row is
   // the ADR 0693 store, erased by `eraseSubjectManagedUsage`).
   ['managed:feature-spend', { reason: 'ADR 0821 D4 per-(tenant, day, feature) managed AI spend — token/unit counts + featureId only, no subject identifier; purged on ADR 0284 tenant teardown (tenantOf)', tenantTeardownClaim: true }],
+  // Core-shrink S10.3 (ADR 1241) — moved from features/usage-analytics to host/usageRollup.ts.
+  // Reviewed signal-free as a feature store (subject-erasure-feature-stores.test.ts); the
+  // classification carries over with the store.
+  ['usage:rollup', { reason: 'per-tenant AI usage totals keyed tenant:provider:model — input/output token counts, a call count and updatedAt; no subject, actor or content (declared erasure: not-subject-keyed)' }],
+  // Core-shrink S10.4 (ADR 1241) — the system index bookkeeping moved from features/entities to
+  // host/contentKernel (systemIndex.ts, systemIndexSweep.ts). Reviewed signal-free as feature
+  // stores (subject-erasure-feature-stores.test.ts); the reasons carry over with the stores,
+  // re-checked against each row type here. Keys are `${tenantId}:${type}:${rowId}` or
+  // `${tenantId}:${type}:${orgId}`, and a row id is a card, order, product or media id.
+  // (entity:sysidx and entity:sysidx-manifest do hold a subject and are in ERASED above.)
+  // Core-shrink W2c (ADR 1241): moved with the entities service (reviews carried over
+  // from subject-erasure-feature-stores.test.ts, where they were signal-free).
+  ['entity:count', { reason: 'no-subject: a per-entity-type row count — {typeId, tenantId, count}; integers, no subject', tenantTeardownClaim: true }],
+  ['entity:ref-idx', { reason: 'no-subject: a reverse-reference pointer — tenant, target record key and source record key; ids only, no subject or content', tenantTeardownClaim: true }],
+  ['entity:relationship', { reason: 'no-subject: an entity-type relationship definition — from, to, cardinality, onDelete; schema, no subject', tenantTeardownClaim: true }],
+  ['entity:taxonomy', { reason: 'no-subject: a taxonomy definition — name and display name; schema, no subject', tenantTeardownClaim: true }],
+  ['entity:term', { reason: 'no-subject: a taxonomy term — slug, label, order and parent; no subject', tenantTeardownClaim: true }],
+  ['entity:term-idx', { reason: 'no-subject: a term-membership pointer — tenant, term id and record key; ids only, no subject', tenantTeardownClaim: true }],
+  ['entity:sysidx-pend', { reason: 'no-subject: ADR 1110 unfinished index write — PendRow {k, tenantId, type, id, dirty, lease, until, at, markedAt}: a row id, a random lease token and times; no subject, actor or content; deleted when its index pass completes', tenantTeardownClaim: true }],
+  ['entity:sysidx-count', { reason: 'no-subject: ADR 1110 per-org row count — CountRow {k, tenantId, orgId, type, count, sum}; integers per (tenant, type, org), no subject', tenantTeardownClaim: true }],
+  ['entity:sysidx-built', { reason: 'no-subject: ADR 1110 when a tenant index was last rebuilt — BuiltRow {k, tenantId, type, builtAt, v}; no subject', tenantTeardownClaim: true }],
+  ['entity:sysidx-build', { reason: 'no-subject: ADR 1110 round fix, a tenant waiting for a background index build — BuildRow {k, tenantId, type, at}; no subject', tenantTeardownClaim: true }],
+  ['entity:sysidx-hour', { reason: 'no-subject: ADR 1155 P3a host-global UTC-hour lease for the one index upkeep sweep\'s drift check ({k: \'hour\', hour}); no tenant dimension, no subject data' }],
   // ADR 0821 D2 — the per-(tenant, UTC month) plan-allowance draw counter.
   ['managed:plan-allowance-month', { reason: 'ADR 0821 D2 per-(tenant, month) plan AI-credit allowance counter — a single integer per tenant-month, no subject identifier; purged on ADR 0284 tenant teardown (tenantOf)', tenantTeardownClaim: true }],
   // ADR 0821 D6 — the per-(tenant, UTC month) plan run counter.
@@ -350,6 +408,7 @@ const REVIEWED_EXEMPT = new Map<string, Exemption>([
   ['workforce-status', { reason: 'no-subject: a tenant\'s workforce cutover decision {tenantId, workforceId, status, updatedAt} — no person or agent id; purged with the tenant (ADR 0775 D2)' }],
   ['ads:dispatch', { reason: 'no-subject: ad-platform dispatch records (external campaign/ad ids)' }],
   ['ads:spend-approval', { reason: 'no-subject: spend-approval pointer (spendKey→approvalId)' }],
+  ['ads:delivery-request', { reason: 'no-subject: the last delivery status this app asked one client org\'s platform campaign for, the reason kind and when (ADR 0571 D4); no person id' }],
   // ADR 1014 P5 — the revision HEAD of a user-authored agent: a pointer with no
   // author and no text. The revisions themselves moved to ERASED with ADR 1014 D8.
   ['user-agent-revision-heads', { reason: 'no-subject: ADR 1014 P5 pointer {tenantId, agentId, revision, contentKey hash}; no free text; purged with the agent\'s revisions and on ADR 0284 teardown', tenantTeardownClaim: true }],

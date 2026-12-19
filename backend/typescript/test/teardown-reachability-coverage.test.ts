@@ -233,6 +233,7 @@ const HOST_RESIDUAL_CLASSIFICATION: Record<string, { bucket: Bucket; reason: str
   'billing:erased-subscription': { bucket: 'EXEMPT', reason: '#5001 (MyndHyve R2): marker of Stripe subscriptions an account self-delete ended, MEANT to outlive the tenant wipe so the customer.subscription.* webhook cannot resurrect the erased tenant\'s billing rows; row is {subscriptionId, at} only (opaque sub_ id + timestamp, no tenant/customer/subject data); host-global kv age-out after 30 days (registerKvAgeOut billing:erased-subscription)' },
   'billing:webhook-event': { bucket: 'EXEMPT', reason: 'Stripe webhook-event dedup marker keyed by eventId; global idempotency, tenant resolved separately, no subject data' },
   'campaign-brief:briefversion': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type BriefVersion carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
+  'campaign-connectors:delivery-state': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type DeliveryStateRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows (ADR 0571 D3)' },
   'campaign-connectors:sync-state': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type SyncStateRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'campaign-intel:pacing': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type PacingMemo carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'campaign-journeys:enrollment': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type JourneyEnrollment carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
@@ -272,16 +273,13 @@ const HOST_RESIDUAL_CLASSIFICATION: Record<string, { bucket: Bucket; reason: str
   'documents:template': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type DocumentTemplate carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'documents:version': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type DocumentVersion carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'discovery:embedding-stale': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'ADR 1110 P3: row type StaleRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
-  'entity:count': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type TypeCountRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
-  'entity:ref-idx': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type RefIndexRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
-  'entity:sysidx': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'ADR 1110: row type MarkerRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
-  'entity:sysidx-build': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'ADR 1110 round fix: row type BuildRow carries a top-level tenantId field; tenant-keyed, so teardown deletes its key range' },
-  'entity:sysidx-built': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'ADR 1110: row type BuiltRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
-  'entity:sysidx-count': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'ADR 1110: row type CountRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
-  'entity:sysidx-hour': { bucket: 'EXEMPT', reason: 'ADR 1155 P3a: host-global UTC-hour lease for the one index upkeep sweep\'s drift check ({k, hour}); no tenant dimension, no subject data' },
-  'entity:sysidx-manifest': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'ADR 1110: row type ManifestRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
-  'entity:sysidx-pend': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'ADR 1110: row type PendRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
-  'entity:term-idx': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type TermIndexRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
+  // Core-shrink S10.4 (ADR 1241): the seven entity:sysidx* stores moved to host/contentKernel, out of
+  // this gate's src/features denominator. Their teardown story moved with them to the host gate
+  // (subject-erasure-coverage.test.ts): every row but entity:sysidx-hour is tenant-keyed with a
+  // top-level tenantId (tenantTeardownClaim there, checked against the row type); sysidx-hour is a
+  // host-global {k, hour} lease with no tenant dimension.
+  // Core-shrink W2c (ADR 1241): entity:count, entity:ref-idx and entity:term-idx followed, with the
+  // entities service; each has a top-level tenantId (tenantTeardownClaim in the host gate).
   'heartbeat-admin': { bucket: 'EXEMPT', reason: 'host-global singleton (HeartbeatAdminConfig id:\'default\'); operator fleet switch, no tenant/subject' },
   'managed-tier': { bucket: 'EXEMPT', reason: 'host-global singleton (ManagedTierConfig id:\'default\', ADR 0990); the operator\'s free-tier provider choice, no tenant/subject' },
   'kb:docrev': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type DocRevisionRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },

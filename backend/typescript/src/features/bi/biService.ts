@@ -26,8 +26,8 @@
  *    rather than bucketed, and a bounded count/sum series is zero-filled (D4).
  */
 import { OpenwopError } from '../../types.js';
-import type { EntityRecord, EntityTypeRecord } from '../entities/entitiesService.js';
-import { getEntityType, listSystemEntities, listLiveEntities } from '../entities/entitiesService.js';
+import type { EntityRecord, EntityTypeRecord } from '../../host/contentKernel/entitiesService.js';
+import { getEntityType, listSystemEntities, listLiveEntities } from '../../host/contentKernel/entitiesService.js';
 import { isStrictDate, type FieldSpec } from '../../host/customFields/index.js';
 import {
   AGGREGATES, METRIC_FILTER_OPS, KERNEL_METRIC_TYPES, KERNEL_METRIC_ROW_FILTER, TIME_BUCKETS,

@@ -10,6 +10,25 @@ npm run test:e2e:serial       # the @serial pass, workers=1
 npm run ci:e2e-report         # did the lane actually run, and was it green?
 ```
 
+### Screenshots never block a merge (ADR 1206)
+
+The two screenshot suites (`design-system.spec.ts` gallery, `route-snapshots.spec.ts`)
+are tagged `@visual` and run in **neither** gate pass: they failed only on intended UI
+changes. `npm run test:e2e:visual` runs them by hand. Instead:
+
+- `scripts/visual-rebaseline.sh <pr>` re-records them for a PR in the pinned renderer,
+  pushes the images to the PR branch, comments before/after/diff, and labels the PR
+  `visual-review` for a person to look at.
+- `scripts/visual-nightly.sh` renders `origin/main` and posts any drift to the release bus.
+
+### Functional specs: prefer roles and labels
+
+`scripts/check-e2e-locators.mjs` (in every gate) is a no-growth ratchet on brittle
+locators: CSS classes, `nth-child`, XPath, and clicked raw text. Use `getByRole(…, { name })`,
+`getByLabel`, or `getByTestId`. The quick check (`npm run ci:quick`) runs only the
+functional specs whose routes the diff reaches (`scripts/select-e2e-specs.mjs` says
+which, and why); the full gate runs them all.
+
 The lane needs a backend with the test seams. `scripts/ci.sh` boots one, picks free
 ports, and tears down **only the process it started**. Running the specs directly
 means booting one yourself — see *Running by hand* below.

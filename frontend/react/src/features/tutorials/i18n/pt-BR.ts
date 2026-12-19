@@ -8,6 +8,8 @@ export const messages = {
   emptyBody: 'Os passo a passo aparecerão aqui quando forem publicados.',
   notFoundTitle: 'Tutorial não encontrado',
   notFoundBody: 'Esse passo a passo não existe (ou foi renomeado).',
+  turnedOffTitle: 'Os tutoriais estão desativados',
+  turnedOffBody: 'Um administrador desativou os tutoriais neste espaço de trabalho. Seu progresso fica guardado e volta se eles forem reativados.',
   backToAll: 'Todos os tutoriais',
   whatYouLearn: 'O que você vai aprender',
   prerequisites: 'Antes de começar',

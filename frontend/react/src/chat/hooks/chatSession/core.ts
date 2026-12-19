@@ -8,13 +8,32 @@
  * import this from outside `hooks/chatSession/`.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { useApplyAnimation } from '../useApplyAnimation.js';
 import { useStorageSubject } from '../../../platform/useStorageSubject.js';
 import type { Subscription } from '../../../client/streamsClient.js';
 import type { ConversationTurn } from '../../conversationClient.js';
 import { loadSession, persistSession, freshSession } from '../../lib/chatPersistence.js';
-import type { ChatSession } from '../../types.js';
+import type { ChatSession, ChatMessage } from '../../types.js';
+import type { ChatSessionHeader } from '../../../client/chatSessionsClient.js';
+import type { DraftAgentContext } from '../../activeAgents/useActiveAgents.js';
+
+export type DraftHistoryLoadOutcome =
+  | { readonly owner: object; readonly sessionId: string; readonly epoch: number; readonly status: 'loading' | 'failed' | 'retired' }
+  | { readonly owner: object; readonly sessionId: string; readonly epoch: number; readonly status: 'ready';
+      readonly header: ChatSessionHeader; readonly messages: readonly ChatMessage[]; readonly rawHistoryEmpty: boolean; readonly conversationRunId: string | undefined };
+export interface OwnedDraftSession extends DraftAgentContext {
+  readonly workspaceId: string;
+  readonly clientOrgId: string | null;
+  onHistoryLoadOutcome(outcome: DraftHistoryLoadOutcome): void;
+}
+interface SessionLease {
+  owner: object | undefined;
+  scope: OwnedDraftSession | undefined;
+  alive: boolean;
+  epoch: object;
+  cleanups: Set<() => void>;
+}
 
 export interface UseChatSessionOpts {
   persist?: boolean;
@@ -27,7 +46,9 @@ export interface UseChatSessionOpts {
   /** Backend-keyed mode only: fired when the hook's session id changes away from
    *  the bound id (e.g. `reset()` mints a new chat in-place), so the tab container
    *  can re-key the tab to the new conversation id and not strand it. */
-  onSessionIdChange?: (sessionId: string) => void;
+  onSessionIdChange?: (sessionId: string, reason?: 'reset' | 'not_found') => void;
+  /** Existing chat only: private mounted-owner metadata for an unsent agent-link tab. */
+  draftAgentSession?: OwnedDraftSession;
   /** ADR 1040 D1 — an EMBED that persists (`EmbeddedConversation` with
    *  `persist`/`conversationId`). Persisted like any chat, but it is never the
    *  singleton main chat: it neither reads nor writes the shared current-session
@@ -58,8 +79,50 @@ export function useChatSessionCore(opts: UseChatSessionOpts) {
   const useCurrentCache = persist && !backendKeyed && !detached;
   const onSessionIdChange = opts.onSessionIdChange;
   const participants = opts.participants;
-  const [session, setSession] = useState<ChatSession>(() =>
-    backendKeyedSessionId ? freshSession(backendKeyedSessionId) : useCurrentCache ? loadSession() : freshSession());
+  const draftAgentSession = backendKeyed ? opts.draftAgentSession : undefined;
+  const draftOwner = draftAgentSession?.owner;
+  // One session state owner; provenance lives beside it and is never serialized.
+  // A same-id B owner cannot mistake retained raw A state for B's history.
+  const ownedSessionRef = useRef<SessionLease>({ owner: draftOwner, scope: undefined, alive: false, epoch: {}, cleanups: new Set() });
+  // The existing session lease owns local resources for ordinary, embedded and
+  // draft callers alike. This is disposal metadata, never tenant/auth authority.
+  const retireSessionWork = useCallback((): void => {
+    const lease = ownedSessionRef.current;
+    lease.epoch = {};
+    const cleanups = Array.from(lease.cleanups); lease.cleanups.clear();
+    for (const cleanup of cleanups) { try { cleanup(); } catch { /* release every owned resource */ } }
+  }, []);
+  const captureLifetime = useCallback(() => {
+    const lease = ownedSessionRef.current, epoch = lease.epoch;
+    const owns = (): boolean => ownedSessionRef.current === lease && lease.alive
+      && lease.epoch === epoch && lease.owner === draftOwner;
+    const isCurrent = (): boolean => owns() && (draftOwner === undefined || lease.scope?.isCurrent() === true) && owns();
+    const own = (cleanup: () => void): (() => void) => {
+      if (!isCurrent()) { try { cleanup(); } catch { /* an unowned resource cannot publish */ } }
+      else lease.cleanups.add(cleanup);
+      return () => { lease.cleanups.delete(cleanup); };
+    };
+    return { isCurrent, own };
+  }, [draftOwner]);
+  const [sessionState, setSessionState] = useState<{ owner: object | undefined; session: ChatSession }>(() => ({
+    owner: draftOwner,
+    session: backendKeyedSessionId ? freshSession(backendKeyedSessionId) : useCurrentCache ? loadSession() : freshSession(),
+  }));
+  const ownedPlaceholder = useMemo(() => draftOwner && backendKeyedSessionId ? freshSession(backendKeyedSessionId) : null, [draftOwner, backendKeyedSessionId]);
+  const session = sessionState.owner === draftOwner ? sessionState.session : (ownedPlaceholder ?? sessionState.session);
+  const setSession = useCallback((update: SetStateAction<ChatSession>): void => {
+    const current = ownedSessionRef.current;
+    const epoch = current.epoch;
+    if (!current.alive || current.owner !== draftOwner || (draftOwner !== undefined && !current.scope?.isCurrent())) return;
+    setSessionState((state) => {
+      const live = ownedSessionRef.current;
+      if (live !== current || !live.alive || live.epoch !== epoch || live.owner !== draftOwner || (draftOwner !== undefined && !live.scope?.isCurrent())) return state;
+      const previous = state.owner === draftOwner ? state.session : (ownedPlaceholder ?? state.session);
+      const next = typeof update === 'function' ? update(previous) : update;
+      if (ownedSessionRef.current !== current || !current.alive || current.epoch !== epoch) return state;
+      return next === state.session && state.owner === draftOwner ? state : { owner: draftOwner, session: next };
+    });
+  }, [draftOwner, ownedPlaceholder]);
   const [isSending, setIsSending] = useState(false);
   // True until a backend-keyed tab's one-shot mount-load resolves (ADR 0140 P5/P6 — so
   // the view shows a loading state, not the new-chat welcome, for a restored thread).
@@ -130,6 +193,27 @@ export function useChatSessionCore(opts: UseChatSessionOpts) {
    *  awaits `mountLoadRef` so a turn can't race ahead of the load. */
   const didMountLoadRef = useRef(false);
   const mountLoadRef = useRef<Promise<void> | null>(null);
+  useLayoutEffect(() => {
+    const lease: SessionLease = { owner: draftOwner, scope: undefined, alive: true, epoch: {}, cleanups: new Set() };
+    ownedSessionRef.current = lease;
+    if (draftOwner !== undefined && ownedPlaceholder) {
+      setIsHydrating(true);
+      setError(null);
+      setSessionState((state) => state.owner === draftOwner ? state : { owner: draftOwner, session: ownedPlaceholder });
+    }
+    return () => {
+      lease.alive = false;
+      if (ownedSessionRef.current === lease) retireSessionWork();
+      // Every caller retires pending work; StrictMode setup explicitly restarts.
+      if (ownedSessionRef.current === lease) {
+        loadEpochRef.current += 1;
+        didMountLoadRef.current = false;
+      }
+    };
+  }, [draftOwner, ownedPlaceholder, retireSessionWork]);
+  useLayoutEffect(() => {
+    if (ownedSessionRef.current.owner === draftOwner && ownedSessionRef.current.alive) ownedSessionRef.current.scope = draftAgentSession;
+  }, [draftOwner, draftAgentSession]);
 
   // Apply-animation: batches token deltas into ~one update per
   // animation frame. The flush callback appends the accumulated tail
@@ -153,8 +237,8 @@ export function useChatSessionCore(opts: UseChatSessionOpts) {
   });
 
   useEffect(() => {
-    if (persist) persistSession(session, { writeCurrentCache: useCurrentCache });
-  }, [session, persist, useCurrentCache]);
+    if (persist && captureLifetime().isCurrent()) persistSession(session, { writeCurrentCache: useCurrentCache });
+  }, [session, persist, useCurrentCache, captureLifetime]);
 
   // ADR 0434 / IDN-3 boot-window tri-state (IDN-11) — the LAST `content`
   // consumer, and the one that could not just re-read.
@@ -186,7 +270,7 @@ export function useChatSessionCore(opts: UseChatSessionOpts) {
     if (current.messages.length > 0) return; // a real thread — never discard it
     if (isSendingRef.current) return;         // a turn is in flight
     setSession(loadSession());
-  }, [subjectKey, useCurrentCache]);
+  }, [subjectKey, useCurrentCache, setSession]);
 
   /** Close + remove a workflow_run's SSE subscription. Safe to call
    *  even if the entry is missing (no-op). Stable (ref-only) so dependent
@@ -194,8 +278,8 @@ export function useChatSessionCore(opts: UseChatSessionOpts) {
   const closeWorkflowSub = useCallback((messageId: string): void => {
     const sub = workflowSubsRef.current.get(messageId);
     if (!sub) return;
-    sub.close();
     workflowSubsRef.current.delete(messageId);
+    sub.close();
   }, []);
 
   /** Tear down EVERY workflow_run subscription for the current session and
@@ -206,13 +290,14 @@ export function useChatSessionCore(opts: UseChatSessionOpts) {
    *  background for an abandoned session. Clearing the map also disarms any
    *  in-flight `heal()` — its identity guard sees the entry is gone. */
   const closeAllWorkflowSubs = useCallback((): void => {
-    for (const sub of workflowSubsRef.current.values()) sub.close();
+    const subscriptions = Array.from(workflowSubsRef.current.values());
     workflowSubsRef.current.clear();
+    for (const sub of subscriptions) { try { sub.close(); } catch { /* release every captured subscription */ } }
   }, []);
 
   return {
     // resolved options
-    persist, backendKeyedSessionId, backendKeyed, useCurrentCache, onSessionIdChange, detached, participants,
+    persist, backendKeyedSessionId, backendKeyed, useCurrentCache, onSessionIdChange, detached, participants, draftAgentSession, ownedSessionRef,
     // state
     session, setSession, isSending, setIsSending, isHydrating, setIsHydrating,
     thinkingAgentIdState, setThinkingAgentIdState, error, setError,
@@ -223,7 +308,7 @@ export function useChatSessionCore(opts: UseChatSessionOpts) {
     conversationCursorRef, workflowSubsRef, rehydrateWorkflowRunsRef,
     backendSessionsRef, persistedIdsRef, didMountLoadRef, mountLoadRef,
     // shared machinery
-    animation, closeWorkflowSub, closeAllWorkflowSubs,
+    animation, closeWorkflowSub, closeAllWorkflowSubs, captureLifetime, retireSessionWork,
   };
 }
 

@@ -3,6 +3,7 @@
  * extracted out of CrmPage.tsx per the ReportsTab.tsx precedent (CRMGAP-FE-10).
  * Zero behavior change from the inline version.
  */
+import { CrmExportButton } from './CrmExportButton.js';
 import { Button } from '../../ui/Button.js';
 import { useRef, useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
@@ -553,6 +554,7 @@ export function ContactsTab(): JSX.Element {
             comes back as a server 400 the user cannot act on. Refuse here and
             name the consequence, exactly as the deals form does. */}
         <Button variant="primary" type="submit" disabled={busy || !name.trim() || fieldDefsFailed}>{t('addContact')}</Button>
+        <CrmExportButton entity="contacts" />
         <p className="muted u-fs-12 u-m-0 u-w-full">
           {fieldDefsFailed ? (
             <>

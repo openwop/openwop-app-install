@@ -46,9 +46,12 @@ export interface AttributionRow {
   /** CMPUX-15: this campaign's budget currency (display label, no FX). */
   currency: string;
   spend: number;
-  revenue: number;
-  /** Platform-reported conversions (from the performance store). */
-  platformConversions: number;
+  /** ANL-17 — `null` when NO spend row for this campaign reports revenue. Unknown is
+   *  never a 0: a platform that cannot report revenue has not reported "no revenue". */
+  revenue: number | null;
+  /** Platform-reported conversions (from the performance store). `null` when no row
+   *  reports them. */
+  platformConversions: number | null;
   /** Analytics conversions last-click-attributed via utm_campaign. */
   webConversions: number;
   /** ADR 0956 D1 (A-1) — conversions whose PATH's last touch maps to this
@@ -64,10 +67,13 @@ export interface AttributionRow {
    *  by `analytics:identity-link` resolution at read time (a pure projection —
    *  no probabilistic matching, no merge; full CDP is a recorded non-goal). */
   knownContactConversions: number;
-  /** spend / webConversions — the attributed acquisition cost. */
-  attributedCpa: number;
-  /** revenue / spend — platform-reported (revenue is store-side). */
-  reportedRoas: number;
+  /** spend / webConversions — the attributed acquisition cost. `null` when there is
+   *  nothing to divide: no attributed conversion, or no spend row at all (a cost of 0
+   *  per result would claim the results were free). */
+  attributedCpa: number | null;
+  /** revenue / spend — platform-reported (revenue is store-side). `null` when revenue
+   *  is unreported or there is no spend. */
+  reportedRoas: number | null;
   lineage: {
     spendRows: number;
     latestSpendDate: string | null;
@@ -247,8 +253,11 @@ export async function buildAttribution(tenantId: string, orgId: string): Promise
     const spend = perf.reduce((s, r) => s + r.spend, 0);
     // Platform-REPORTED totals: a row whose platform cannot report the value
     // (ADR 0907 D3 `null`) contributes nothing rather than a fake 0.
-    const revenue = perf.reduce((s, r) => s + (r.revenue ?? 0), 0);
-    const platformConversions = perf.reduce((s, r) => s + (r.conversions ?? 0), 0);
+    // ANL-17 — and when NO row can report it, the total is unknown, not 0.
+    const revenueRows = perf.filter((r) => r.revenue !== null && r.revenue !== undefined);
+    const revenue = revenueRows.length > 0 ? revenueRows.reduce((s, r) => s + (r.revenue ?? 0), 0) : null;
+    const conversionRows = perf.filter((r) => r.conversions !== null && r.conversions !== undefined);
+    const platformConversions = conversionRows.length > 0 ? conversionRows.reduce((s, r) => s + (r.conversions ?? 0), 0) : null;
     // Only the primary (first-by-id) campaign for this join key owns its web
     // conversions — a shared key attributes once, never per-campaign.
     const isPrimaryForKey = byKey.get(joinKey)?.[0] === campaign.id;
@@ -270,13 +279,13 @@ export async function buildAttribution(tenantId: string, orgId: string): Promise
       // CMPUX-15: each row shows its own campaign's budget currency (no FX).
       currency: campaign.budget?.currency ?? 'USD',
       spend: Number(spend.toFixed(2)),
-      revenue: Number(revenue.toFixed(2)),
+      revenue: revenue === null ? null : Number(revenue.toFixed(2)),
       platformConversions,
       webConversions: mine.length,
       sessionLastClick: sessionLastClickBy.get(campaign.id) ?? 0,
       knownContactConversions,
-      attributedCpa: div(spend, mine.length),
-      reportedRoas: div(revenue, spend),
+      attributedCpa: perf.length > 0 && mine.length > 0 ? div(spend, mine.length) : null,
+      reportedRoas: revenue !== null && spend > 0 ? div(revenue, spend) : null,
       lineage: {
         spendRows: perf.length,
         latestSpendDate: perf.reduce<string | null>((m, r) => (m === null || r.date > m ? r.date : m), null),

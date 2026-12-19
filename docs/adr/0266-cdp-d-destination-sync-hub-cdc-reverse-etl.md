@@ -1,6 +1,11 @@
 # ADR 0266 — CDP-D: Destination-sync hub, field-mapping, CDC cursor & reverse-ETL write
 
-**Status:** in-progress (catalog + CDC watermark + field-map + prepare node/surface + bigquery-write provider shipped; warehouse LOAD is enabled via COMPOSITION — prepare -> authed core.openwop.http/openapi-call on the bigquery-write connection, no bespoke node per the reuse ruling)
+**Status:** implemented (decided 2026-12-19); the warehouse load is ADR 0292's governed write, not composition-only
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** implemented. Correction: the Status line's "warehouse LOAD is enabled via COMPOSITION" is out of date. ADR 0292 (CDP-D §6, governed BigQuery `insertAll`) replaced the composition-only load; see the ADR 0292 correction note below. Follow-up: build an admin UI for destination syncs before any graduation of this surface.
+>
+> Prior Status line, kept for the record: in-progress (catalog + CDC watermark + field-map + prepare node/surface + bigquery-write provider shipped; warehouse LOAD is enabled via COMPOSITION — prepare -> authed core.openwop.http/openapi-call on the bigquery-write connection, no bespoke node per the reuse ruling)
+
 **Date:** 2026-07-05
 **Depends on:** ADR 0262 (CDP program + rulings), ADR 0024 (Connections), ADR 0028 (connector-action governance), ADR 0037 (connector framework), ADR 0076 (BigQuery read-only — **loosened** here for the write variant), ADR 0020 (consent egress), the workflow executor + `core.openwop.http`/`adsAdapter`, RFC 0095 (connection packs), RFC 0099 (`TriggerEvent.source` — the streaming extension gate)
 **Part of:** CDP program (ADR 0262). CDP-D, Phase 1 (+ Phase 4 for streaming/warehouse).

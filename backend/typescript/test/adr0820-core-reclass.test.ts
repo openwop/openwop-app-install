@@ -116,7 +116,8 @@ describe('ADR 0820 §8.2 — the moved ids are sellable; consent is not', () => 
     'chat-widget', 'chat-deployment', 'service-desk', 'service-desk.widget', 'code-export', 'code-publish', 'code-sync'])('%s is in a bundle', (id) => {
     expect(isSellableBundleFeature(id)).toBe(true);
   });
-  it('consent is core (OFF makes consent permissive — a protection is never paid)', () => {
+  // Core-shrink W2d1 (ADR 1241 P5): consent left core as a STANDALONE feature, still never sold.
+  it('consent is never sellable (OFF makes consent permissive — a protection is never paid)', () => {
     expect(isSellableBundleFeature('consent')).toBe(false);
   });
   it.each(['evals', 'model-router', 'code-exec', 'scheduled-agent-chats', 'chat-widget'])('%s registers a default-ON toggle (it was always-on)', (id) => {

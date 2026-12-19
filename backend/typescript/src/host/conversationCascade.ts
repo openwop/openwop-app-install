@@ -30,6 +30,7 @@ import { deleteReadStateForConversation } from './conversationReadState.js';
 import { deleteToolSummariesForConversation } from './chatToolSummaries.js';
 import { deleteExchangeClaimsForConversation } from './conversationExchangeIdem.js';
 import { deleteUiStateForConversation } from './uiStateStore.js';
+import { deleteLedgerForConversation } from './intentLedger/store.js';
 import { afterEntityDeleted } from './entityDeleted.js';
 
 /**
@@ -61,6 +62,11 @@ export async function deleteConversationCompletely(
   await deleteToolSummariesForConversation(tenantId, conversationId); // ADR 1040 D7 F3
   await deleteExchangeClaimsForConversation(tenantId, conversationId);
   await deleteUiStateForConversation(tenantId, conversationId, messageIds);
+  // ADR 0288 P2 / core-shrink Wave 4 (ADR 1241 U13) — the conversation's mission
+  // ledger. A host store now, so a direct call like the sidecars above; it rode the
+  // lifecycle seam from the intent-ledger feature's boot, which a build may leave out.
+  // The run-stamped copies in run.metadata stay (replay-honest history).
+  await deleteLedgerForConversation(tenantId, conversationId);
   await fireConversationDeleted({ tenantId, conversationId, messageIds });
   // ADR 1188 compare mode. Grade fix DEL-6: only a delete that happened is
   // reported; a cascade re-run for a missing conversation is not evidence.

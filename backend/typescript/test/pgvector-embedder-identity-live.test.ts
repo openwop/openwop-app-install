@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { Pool } from 'pg';
 import {
-  createPgVectorVector, createTableSql, embedderColumnSql, embedderIndexSql, ensureEmbedderIndex, verifyPgVectorDimension,
+  ADVISORY_LOCK_CLASS, createPgVectorVector, createTableSql, embedderColumnSql, embedderIndexSql, ensureEmbedderIndex, verifyPgVectorDimension,
   registerPgVectorAdapter, verifyPgVectorBackend, pgVectorEmbedderIndexTask, type SqlRunner,
 } from '../src/host/vector/pgVectorVector.js';
 
@@ -254,12 +254,14 @@ describe('pgvector embedder upgrade at boot (live)', () => {
     expect(await indexValid(t)).toBe(false);
     // Another instance holding the builder lock: this one backs off and drops nothing.
     const holder = await pool!.connect();
-    await holder.query('SELECT pg_advisory_lock(hashtext($1))', [`openwop:embedder_idx:${t}_embedder_idx`]);
+    // The same two-key lock the builder tries (ADVISORY_TRY_LOCK_SQL); the one-key form
+    // is a different lock space and never made the second builder back off.
+    await holder.query(`SELECT pg_advisory_lock(hashtext($1), ${ADVISORY_LOCK_CLASS})`, [`openwop:embedder_idx:${t}_embedder_idx`]);
     const c = await pool!.connect();
     try {
       expect(await ensureEmbedderIndex(c, t, { lockTimeoutMs: 1000 })).toBe('busy');
       expect(await indexValid(t)).toBe(false);
-      await holder.query('SELECT pg_advisory_unlock(hashtext($1))', [`openwop:embedder_idx:${t}_embedder_idx`]);
+      await holder.query(`SELECT pg_advisory_unlock(hashtext($1), ${ADVISORY_LOCK_CLASS})`, [`openwop:embedder_idx:${t}_embedder_idx`]);
       expect(await ensureEmbedderIndex(c, t, { lockTimeoutMs: 1000 })).toBe('built');
     } finally {
       await c.query('SELECT pg_advisory_unlock_all()');

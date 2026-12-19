@@ -31,6 +31,9 @@ import { readSkippedTerminals } from '../lib/skippedTerminals.js';
  *  `updateWorkflowRun` / `closeWorkflowSub` helpers are owned by the hook
  *  (also used by `cancelWorkflowRun`) and passed in here. */
 export interface WorkflowRunHandlerContext {
+  /** Captured from the existing core lease by the caller. Optional for older
+   * standalone consumers; no subscription or remote cancellation authority. */
+  lifetime?: { isCurrent(): boolean; own(cleanup: () => void): () => void };
   runId: string;
   runMsgId: string;
   setSession: React.Dispatch<React.SetStateAction<ChatSession>>;
@@ -45,6 +48,26 @@ export interface WorkflowRunHandlerContext {
     patch: (prev: WorkflowRunState) => WorkflowRunState,
   ) => void;
   closeWorkflowSub: (messageId: string) => void;
+}
+
+function isCurrent(ctx: WorkflowRunHandlerContext): boolean {
+  return ctx.lifetime?.isCurrent() ?? true;
+}
+
+/** A local retry wait belongs to the same captured lease as its handler. */
+async function waitForInterruptRetry(ctx: WorkflowRunHandlerContext): Promise<void> {
+  if (!isCurrent(ctx)) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    let disown = (): void => {};
+    const finish = (): void => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); disown(); resolve();
+    };
+    const timer = setTimeout(finish, 250);
+    disown = ctx.lifetime?.own(finish) ?? (() => {});
+    if (settled) disown();
+  });
 }
 
 /** Outcome of a reconcile pass, consumed by the self-healing subscription
@@ -85,6 +108,7 @@ export interface ReconcileResult {
 export async function reconcileWorkflowRunFromLog(
   ctx: WorkflowRunHandlerContext,
 ): Promise<ReconcileResult> {
+  if (!isCurrent(ctx)) return { terminal: null, polled: false };
   const {
     runId, runMsgId, setSession,
     updateWorkflowRun, closeWorkflowSub,
@@ -96,6 +120,7 @@ export async function reconcileWorkflowRunFromLog(
   } catch {
     return { terminal: null, polled: false }; // leave live-stream state as-is
   }
+  if (!isCurrent(ctx)) return { terminal: null, polled: false };
 
   // Derive the authoritative node-level + terminal state from the log.
   const completed: string[] = [];
@@ -138,8 +163,8 @@ export async function reconcileWorkflowRunFromLog(
   // pending so the capture is skipped — but those handlers already persisted,
   // which is exactly the double-persist we want to avoid. The `status` patch
   // itself always applies (the updater runs on the next render regardless);
-  // only the persist side-effect is best-effort. Closing the sub is
-  // unconditional so cleanup never depends on the capture.
+  // only the persist side-effect is best-effort. The terminal close follows the
+  // node union below so its narrower stream lifetime cannot suppress backfill.
   if (terminal) {
     // Bind to a const so the narrowing survives into the closure below (a
     // captured `let` would re-widen to include null, forcing a `!` assertion).
@@ -172,7 +197,6 @@ export async function reconcileWorkflowRunFromLog(
     // a check of it here skipped the terminal save and left the suspended copy
     // (with its open wait) in the store.
     persistRunMessageSnapshot(ctx);
-    closeWorkflowSub(runMsgId);
   }
 
   // Union-merge node-level state (add-only → race-safe vs a live SSE write).
@@ -199,11 +223,20 @@ export async function reconcileWorkflowRunFromLog(
     };
   });
 
+  if (terminal) {
+    // A terminal log already cleared the open set above. Close after applying
+    // its node union; no additional interrupt read is needed for a finished run.
+    closeWorkflowSub(runMsgId);
+    return { terminal, polled: true };
+  }
+
   // Refresh the open-interrupt set from the authoritative read path so a
   // gap can't strand the next gate's card (never surfaced) or leave a
   // resolved card on screen. Empty on a terminal run → clears all.
+  if (!isCurrent(ctx)) return { terminal: null, polled: true };
   try {
     const open = await listOpenInterrupts(runId);
+    if (!isCurrent(ctx)) return { terminal: null, polled: true };
     setSession((s) => ({
       ...s,
       messages: s.messages.map((m) => m.id === runMsgId
@@ -222,12 +255,14 @@ export async function reconcileWorkflowRunFromLog(
  *  milestones (suspend / interrupt resolved) so a reopened chat restores the full
  *  card — terminal events persist via their own finalize path. */
 function persistRunMessageSnapshot(ctx: WorkflowRunHandlerContext): void {
+  if (!isCurrent(ctx)) return;
   const { runMsgId, setSession, persistMessage, sessionId, sessionTitle } = ctx;
   // Read + persist INSIDE the updater so we capture the message AFTER every state
   // change applied earlier this tick (reading via a let-then-check outside races
   // the updater, which runs during React's flush). Returns the same state (no
   // re-render); the upsert is idempotent so a StrictMode double-invoke is harmless.
   setSession((s) => {
+    if (!isCurrent(ctx)) return s;
     const snap = s.messages.find((m) => m.id === runMsgId);
     if (snap) void persistMessage(sessionId, sessionTitle, snap);
     return s;
@@ -239,6 +274,10 @@ function persistRunMessageSnapshot(ctx: WorkflowRunHandlerContext): void {
  *  `subscribeToRun(runId, { modes: ['updates'], ...makeWorkflowRunHandlers(ctx) })`. */
 export function makeWorkflowRunHandlers(
   ctx: WorkflowRunHandlerContext,
+  // A current terminal event deliberately closes its SSE before one final
+  // log backfill. That backfill belongs to the captured core lease, while
+  // retained stream callbacks/retry waits belong to the narrower closed bit.
+  terminalContext: WorkflowRunHandlerContext = ctx,
 ): Pick<SubscribeOptions, 'onEvent' | 'onError' | 'onTimeout'> {
   const {
     runId,
@@ -249,6 +288,7 @@ export function makeWorkflowRunHandlers(
   } = ctx;
   return {
     onEvent: async (ev: RunEventDoc) => {
+      if (!isCurrent(ctx)) return;
       const payload = (ev.payload as Record<string, unknown>) ?? {};
       const nodeId = ev.nodeId ?? (typeof payload.nodeId === 'string' ? payload.nodeId : undefined);
 
@@ -310,12 +350,16 @@ export function makeWorkflowRunHandlers(
         // strand the rest (the bug that left runs stuck at "Running").
         let open: readonly OpenInterrupt[] = [];
         for (let attempt = 0; attempt < 2; attempt++) {
+          if (!isCurrent(ctx)) return;
           try {
             open = await listOpenInterrupts(runId);
+            if (!isCurrent(ctx)) return;
             if (open.length > 0) break;
           } catch { /* try again */ }
-          if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
+          if (!isCurrent(ctx)) return;
+          if (attempt === 0) await waitForInterruptRetry(ctx);
         }
+        if (!isCurrent(ctx)) return;
         setSession((s) => ({
           ...s,
           messages: s.messages.map((m) => m.id === runMsgId
@@ -430,16 +474,15 @@ export function makeWorkflowRunHandlers(
           });
           return { ...s, messages: next };
         });
-        // CC-CHAT-6: persist from INSIDE an updater (persistRunMessageSnapshot). The
-    // `finalized` capture above is only set when React runs the updater eagerly, so
-    // a check of it here skipped the terminal save and left the suspended copy
-    // (with its open wait) in the store.
-    persistRunMessageSnapshot(ctx);
+        // This terminal event passed the stream entry check. Its queued snapshot
+        // belongs to the captured core lease after closing this stream, and still
+        // refuses a retired core epoch when React eventually drains the updater.
+        persistRunMessageSnapshot(terminalContext);
         closeWorkflowSub(runMsgId);
         // Final backfill: the run is done, so the log is now complete and
         // immutable — reconcile any node.completed the live stream skipped so
         // the step list shows the true N-of-N, not a frozen pre-suspend count.
-        void reconcileWorkflowRunFromLog(ctx);
+        void reconcileWorkflowRunFromLog(terminalContext);
       } else if (ev.type === 'run.failed') {
         const err = (payload.error as Record<string, string>) ?? { code: 'unknown', message: 'unknown failure' };
         setSession((s) => {
@@ -458,11 +501,7 @@ export function makeWorkflowRunHandlers(
           });
           return { ...s, messages: next };
         });
-        // CC-CHAT-6: persist from INSIDE an updater (persistRunMessageSnapshot). The
-    // `finalized` capture above is only set when React runs the updater eagerly, so
-    // a check of it here skipped the terminal save and left the suspended copy
-    // (with its open wait) in the store.
-    persistRunMessageSnapshot(ctx);
+        persistRunMessageSnapshot(terminalContext);
         closeWorkflowSub(runMsgId);
       } else if (ev.type === 'run.cancelled') {
         setSession((s) => {
@@ -477,11 +516,7 @@ export function makeWorkflowRunHandlers(
           });
           return { ...s, messages: next };
         });
-        // CC-CHAT-6: persist from INSIDE an updater (persistRunMessageSnapshot). The
-    // `finalized` capture above is only set when React runs the updater eagerly, so
-    // a check of it here skipped the terminal save and left the suspended copy
-    // (with its open wait) in the store.
-    persistRunMessageSnapshot(ctx);
+        persistRunMessageSnapshot(terminalContext);
         closeWorkflowSub(runMsgId);
       }
     },

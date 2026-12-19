@@ -19,7 +19,7 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { optionalCleanString } from '../../host/boundedStrings.js';
-import { bucketOf } from '../../host/variantAssignment.js';
+import { ASSIGNMENT_HASH, bucketOf, type AssignmentHash } from '../../host/variantAssignment.js';
 import { rankByPriority } from '../priority-matrix/scoring.js';
 import type { CriteriaSet } from '../priority-matrix/types.js';
 import { listProductsPage, getProducts, getProduct, listOrders, isPubliclyListed, type Product } from '../commerce/commerceService.js';
@@ -50,6 +50,9 @@ export interface RecoPlacement {
   segmentId?: string;
   /** 0..100 — the control cohort held back from recs so lift is measurable. */
   holdoutPct?: number;
+  /** The holdout's assignment hash, set when a holdout is turned on (absent ⇒
+   *  legacy djb2, so an existing holdout keeps its cohort). */
+  assignmentHash?: AssignmentHash;
   active: boolean;
   createdBy: string; createdAt: string; updatedAt: string;
 }
@@ -118,6 +121,7 @@ export async function createPlacement(input: {
     slot: coerceSlot(input.slot), source: coerceSource(input.source),
     ...(segmentId ? { segmentId } : {}),
     ...(holdoutPct !== undefined ? { holdoutPct } : {}),
+    ...(holdoutPct ? { assignmentHash: ASSIGNMENT_HASH } : {}),
     active: input.active !== false,
     createdBy: input.createdBy, createdAt: now, updatedAt: now,
   };
@@ -136,6 +140,8 @@ export async function updatePlacement(tenantId: string, orgId: string, placement
   if (patch.holdoutPct !== undefined) {
     const h = coerceHoldout(patch.holdoutPct);
     if (h === undefined) delete next.holdoutPct; else next.holdoutPct = h;
+    // Turning a holdout ON draws a new cohort; resizing a live one keeps its own.
+    if (h && !p.holdoutPct) next.assignmentHash = ASSIGNMENT_HASH;
   }
   if (patch.segmentId !== undefined) {
     const s = optionalCleanString(patch.segmentId, MAX.name);
@@ -365,7 +371,7 @@ export async function resolveRecommendations(input: ResolveInput): Promise<Resol
   // read a number that is not being enforced.
   const holdoutInert = !!placement.holdoutPct && placement.holdoutPct > 0 && !input.sessionKey;
   if (placement.holdoutPct && placement.holdoutPct > 0 && input.sessionKey) {
-    const inControl = bucketOf(input.sessionKey, placement.placementId, HOLDOUT_SALT) < placement.holdoutPct * 100;
+    const inControl = bucketOf(input.sessionKey, placement.placementId, HOLDOUT_SALT, placement.assignmentHash) < placement.holdoutPct * 100;
     if (inControl) return { placementId: placement.placementId, source: placement.source, variant: 'control', products: [] };
   }
   const holdoutNote = {

@@ -45,6 +45,9 @@ export interface Connection {
   /** ADR 1204 P2 — set when the connection cannot refresh and ends within a week:
    *  the moment to reconnect by. */
   reconnectBy?: string;
+  /** ADR 1214 D4 / P3 — the token expired and the last 3+ refreshes could not reach the
+   *  provider. The connection is still valid; reconnecting does not help. */
+  unreachable?: { lastFailureAt: string; attempts: number; nextAttemptAt?: string };
 }
 
 const base = `${config.baseUrl}/host/openwop-app`;
@@ -111,12 +114,14 @@ export async function beginOAuth(provider: string, returnTo = '/connections', op
 
 /** Health-probe a connection (refreshes an oauth2 token on the way). Never
  *  returns the secret — only `{ ok, status }`. */
-export async function testConnection(connectionId: string): Promise<{ ok: boolean; status: string }> {
+/** `providerUnavailable` (ADR 1214 P3): no credential because the provider could not be
+ *  reached, not because the connection needs reconnecting. */
+export async function testConnection(connectionId: string): Promise<{ ok: boolean; status: string; providerUnavailable?: true }> {
   const res = await fetch(
     `${base}/connections/${encodeURIComponent(connectionId)}/test`,
     fetchOpts({ method: 'POST', headers: jsonHeaders() }),
   );
-  return asJson<{ ok: boolean; status: string }>(res, 'testConnection');
+  return asJson<{ ok: boolean; status: string; providerUnavailable?: true }>(res, 'testConnection');
 }
 
 /** ADR 0783 D1 — make a connection a workflow data source rooted at `baseUrl`

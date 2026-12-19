@@ -31,8 +31,9 @@ vi.mock('../src/host/approvalService.js', async (importOriginal) => {
 
 import { createApp } from '../src/index.js';
 import { __clearToggleStore } from '../src/host/featureToggles/service.js';
-import { __resetAssistantStore, editPendingAction, getPendingAction } from '../src/features/assistant/assistantService.js';
-import { contentHashOf, decideActionViaApproval, enqueueActionWithApproval } from '../src/features/assistant/actionApproval.js';
+import { __resetAssistantStore } from '../src/features/assistant/assistantService.js';
+import { editPendingAction, getPendingAction } from '../src/host/actionQueue/store.js';
+import { contentHashOf, decideActionViaApproval, enqueueActionWithApproval } from '../src/host/actionQueue/approval.js';
 import { getApproval } from '../src/host/approvalService.js';
 
 const TENANT = 'default';

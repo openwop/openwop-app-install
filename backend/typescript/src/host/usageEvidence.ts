@@ -35,6 +35,8 @@ export interface UsageEvidence {
 
 export const EVIDENCE_BAR = { minSpanDays: 30, minActiveDays: 8, minQualifying: 2 } as const;
 const MAX_DAYS = 400;
+/** ADR 0695 sweep — the bound `usageRollup.ts` / `workflowBudgets.ts` use. */
+const EVIDENCE_CAS_ATTEMPTS = 8;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface EvidenceSummary {
@@ -52,16 +54,25 @@ export function usageEvidenceStore(namespace: string) {
     try {
       const iso = at.toISOString();
       const day = iso.slice(0, 10);
-      const prev = await rows.get(`${tenantId}:${subject}`);
-      if (prev && prev.tenantId !== tenantId) return;
-      const days = prev ? (prev.days.includes(day) ? prev.days : [...prev.days, day].sort().slice(-MAX_DAYS)) : [day];
-      const versions = prev ? (prev.versions.includes(version) ? prev.versions : [...prev.versions, version].sort((a, b) => a - b)) : [version];
-      await rows.put({
-        tenantId, subject,
-        firstAt: prev && prev.firstAt < iso ? prev.firstAt : iso,
-        lastAt: prev && prev.lastAt > iso ? prev.lastAt : iso,
-        days, count: (prev?.count ?? 0) + 1, versions,
-      });
+      // ADR 0695 sweep (2026-12-19) — was get-then-put, so concurrent records for
+      // one subject all read the same row and the last write won: lost counts AND
+      // lost `days` / `versions` entries, which are what the evidence bar reads.
+      // Bounded CAS loop, re-read and rebuilt each attempt.
+      for (let attempt = 0; attempt < EVIDENCE_CAS_ATTEMPTS; attempt += 1) {
+        if (attempt > 0) await new Promise((res) => setTimeout(res, Math.random() * 25));
+        const prev = (await rows.get(`${tenantId}:${subject}`)) ?? null;
+        if (prev && prev.tenantId !== tenantId) return;
+        const days = prev ? (prev.days.includes(day) ? prev.days : [...prev.days, day].sort().slice(-MAX_DAYS)) : [day];
+        const versions = prev ? (prev.versions.includes(version) ? prev.versions : [...prev.versions, version].sort((a, b) => a - b)) : [version];
+        const next: UsageEvidence = {
+          tenantId, subject,
+          firstAt: prev && prev.firstAt < iso ? prev.firstAt : iso,
+          lastAt: prev && prev.lastAt > iso ? prev.lastAt : iso,
+          days, count: (prev?.count ?? 0) + 1, versions,
+        };
+        if (await rows.compareAndSwap(prev, next)) return;
+      }
+      throw new Error(`lost ${EVIDENCE_CAS_ATTEMPTS} compare-and-swap attempts`);
     } catch (err) {
       log.warn('usage_evidence_record_failed', { namespace, error: err instanceof Error ? err.message : String(err) });
     }

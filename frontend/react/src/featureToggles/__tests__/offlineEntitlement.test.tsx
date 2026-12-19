@@ -15,11 +15,9 @@
  * `if (!settledOnce.current) setOffline(unreachable)`. Each single-guard sabotage
  * is a no-op by design; the probe aims at the state both read (`settledOnce`).
  *
- * FAC-REFRESH-ENT5XX-1 (BLOCKED-ON-PRODUCT, ADR 0873 D12 follow-up): a 5xx on the
- * ENTITLEMENT read during a refresh degrades to '*' inside its own catch, so the
- * refresh "succeeds" and a locked feature reads unlocked — the keep-the-previous-
- * answer branch is only reached when the ASSIGNMENTS read fails. Pinned below as
- * `it.fails` with the correct expectation.
+ * FAC-REFRESH-ENT5XX-1: a settled entitlement HTTP 5xx must enter the existing
+ * failed-refresh path rather than publish the presentation fallback as an answer.
+ * First-resolution/non-5xx/auth presentation and cache-grant rules stay distinct.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, cleanup, waitFor, act } from '@testing-library/react';
@@ -43,7 +41,7 @@ vi.mock('../../features/marketplace/marketplaceClient.js', () => ({
 vi.mock('../../platform/telemetry.js', () => ({ telemetry: { reportError: vi.fn(), reportEvent: vi.fn() } }));
 vi.mock('../../features/billing/dataExportClient.js', () => ({ listExportableFeatures: vi.fn(async () => []), downloadFeatureExport: vi.fn() }));
 
-import { FeatureAccessProvider, useFeatureAccess } from '../FeatureAccessContext.js';
+import { FeatureAccessProvider, useAllFeatureAccess, useFeatureAccess } from '../FeatureAccessContext.js';
 import { EntitlementGuard } from '../EntitlementGuard.js';
 import {
   clearLastKnownEntitlements,
@@ -63,6 +61,22 @@ const answeredFor = (tenantId: string, principalId = 'u-a') => ({ assignments: B
 /** An HTTP failure as the client throws it (`ToggleAdminError` carries `status`). */
 const httpError = (status: number): Error => Object.assign(new Error(`returned ${status}`), { status });
 const offlineError = () => new TypeError('Failed to fetch');
+
+/** Controlled HTTP leaf only; the real provider owns classification and state. */
+function heldEntitlementRead(): { promise: Promise<'*' | string[]>; refuse: (error: Error) => void } {
+  let rejectRead: ((error: Error) => void) | undefined;
+  let finished = false;
+  const promise = new Promise<'*' | string[]>((_resolve, reject) => { rejectRead = reject; });
+  return {
+    promise,
+    refuse(error) {
+      if (finished) return;
+      if (!rejectRead) throw new Error('fixture: the entitlement rejection handle is absent');
+      finished = true;
+      rejectRead(error);
+    },
+  };
+}
 
 beforeEach(() => {
   localStorage.clear();
@@ -267,20 +281,21 @@ describe('a failed refresh keeps the previous answer (D12 follow-up)', () => {
     await screen.findByText('enabled:false locked:false failed:true');
   });
 
-  // FAC-REFRESH-ENT5XX-1 — BLOCKED-ON-PRODUCT (ADR 0873 D12 follow-up). The
-  // correct outcome, asserted; it FAILS today because the entitlement read's own
-  // catch turns a 5xx into '*' and the refresh "succeeds" (FeatureAccessContext
-  // :118-123 never reaches :162). Fix-probe w50g3-fac-ent5xx-fix-r2 turns this red.
-  it.fails('FAC-REFRESH-ENT5XX-1: a 5xx on the ENTITLEMENT read during a refresh leaves a locked feature locked', async () => {
+  it('FAC-REFRESH-ENT5XX-1: a 5xx on the ENTITLEMENT read during a refresh leaves a locked feature locked', async () => {
     fetchEntitlements.mockResolvedValue(['crm']); // books is on but not entitled: locked
     probe();
     await screen.findByText('enabled:true locked:true failed:false');
-    fetchEntitlements.mockRejectedValue(httpError(503));
-    await refresh();
-    await waitFor(() => expect(fetchEntitlements).toHaveBeenCalledTimes(2));
-    // Let the refresh's whole promise chain settle before reading the answer.
-    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-    expect(screen.getByText('enabled:true locked:true failed:false')).toBeTruthy();
+    const held = heldEntitlementRead();
+    fetchEntitlements.mockReturnValue(held.promise);
+    try {
+      await refresh();
+      expect(fetchEntitlements).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('enabled:true locked:true failed:false')).toBeTruthy();
+      await act(async () => { held.refuse(httpError(503)); await held.promise.catch(() => undefined); });
+      expect(screen.queryByText('enabled:true locked:true failed:false')).toBeTruthy();
+    } finally {
+      await act(async () => { held.refuse(httpError(503)); await held.promise.catch(() => undefined); });
+    }
   });
 
   it('a 401 on refresh does not keep the previous answer', async () => {
@@ -370,5 +385,86 @@ describe('the offline path is in the entry STATIC graph (D12 x D6)', () => {
     expect(staticImports(guard)).toEqual(expect.arrayContaining(['./OfflineEntitlementState.js', './lastKnownEntitlement.js']));
     expect(guard).not.toMatch(/import\(\s*'\.\/(OfflineEntitlementState|lastKnownEntitlement)/);
     expect(staticImports(read('featureToggles/FeatureAccessContext.tsx'))).toContain('./lastKnownEntitlement.js');
+  });
+});
+
+
+describe('entitlement HTTP refresh boundary (FAC-REFRESH-ENT5XX-1)', () => {
+  function SnapshotProbe(): JSX.Element {
+    const { byId, allowedFeatures, loading, resolutionFailed, offline } = useAllFeatureAccess();
+    return <pre data-testid="access-answer">{JSON.stringify({ byId, allowedFeatures, loading, resolutionFailed, offline })}</pre>;
+  }
+  const snapshot = (): unknown => JSON.parse(screen.getByTestId('access-answer').textContent ?? 'null');
+  const assignments = (variant: string) => [{ id: 'books', status: 'on', enabled: true, variant }];
+  const expected = (variant: string, allowedFeatures: '*' | string[]) => ({
+    byId: { books: { id: 'books', status: 'on', enabled: true, variant } },
+    allowedFeatures, loading: false, resolutionFailed: false, offline: false,
+  });
+  async function reload(expectedCalls: number): Promise<void> {
+    const { reloadEntitlementsNow } = await import('../../client/entitlementRefresh.js');
+    await act(async () => { reloadEntitlementsNow(); });
+    await waitFor(() => expect(fetchEntitlements).toHaveBeenCalledTimes(expectedCalls));
+  }
+
+  for (const status of [500, 599]) {
+    it(`HTTP ${status} refresh keeps the full prior answer and cache, then accepts a genuine recovery`, async () => {
+      fetchAssignments.mockResolvedValue({ assignments: assignments('previous'), caller: { tenantId: 'ws:x', principalId: 'u-a' } });
+      fetchEntitlements.mockResolvedValue(['crm']);
+      render(<FeatureAccessProvider lastKnownFeatureIds={['books', 'crm']}><SnapshotProbe /></FeatureAccessProvider>);
+      await waitFor(() => expect(snapshot()).toEqual(expected('previous', ['crm'])));
+      expect(hasLastKnownEntitlement('crm')).toBe(true);
+      const cached = localStorage.getItem('openwop:offline-entitlement');
+      expect(cached).not.toBeNull();
+      const held = heldEntitlementRead();
+      fetchAssignments.mockResolvedValue({ assignments: assignments('failed-refresh'), caller: { tenantId: 'ws:y', principalId: 'u-a' } });
+      fetchEntitlements.mockReturnValue(held.promise);
+      try {
+        await reload(2);
+        expect(snapshot()).toEqual(expected('previous', ['crm']));
+        await act(async () => { held.refuse(httpError(status)); await held.promise.catch(() => undefined); });
+        expect(snapshot()).toEqual(expected('previous', ['crm']));
+        expect(localStorage.getItem('openwop:offline-entitlement')).toBe(cached);
+        expect(hasLastKnownEntitlement('crm')).toBe(true);
+        fetchAssignments.mockResolvedValue({ assignments: assignments('recovered'), caller: { tenantId: 'ws:y', principalId: 'u-a' } });
+        fetchEntitlements.mockResolvedValue(['books']);
+        await reload(3);
+        await waitFor(() => expect(snapshot()).toEqual(expected('recovered', ['books'])));
+        expect(hasLastKnownEntitlement('books')).toBe(true);
+        expect(hasLastKnownEntitlement('crm')).toBe(false);
+      } finally {
+        await act(async () => { held.refuse(httpError(status)); await held.promise.catch(() => undefined); });
+      }
+    });
+  }
+
+  for (const status of [401, 403]) {
+    it(`entitlement HTTP ${status} refresh revokes grants and retains its existing presentation fallback`, async () => {
+      fetchAssignments.mockResolvedValue({ assignments: assignments('previous'), caller: { tenantId: 'ws:x', principalId: 'u-a' } });
+      fetchEntitlements.mockResolvedValue(['books']);
+      render(<FeatureAccessProvider lastKnownFeatureIds={['books']}><SnapshotProbe /></FeatureAccessProvider>);
+      await waitFor(() => expect(snapshot()).toEqual(expected('previous', ['books'])));
+      expect(hasLastKnownEntitlement('books')).toBe(true);
+      fetchAssignments.mockResolvedValue({ assignments: assignments('auth-fallback'), caller: { tenantId: 'ws:x', principalId: 'u-a' } });
+      fetchEntitlements.mockRejectedValue(httpError(status));
+      await reload(2);
+      await waitFor(() => expect(snapshot()).toEqual(expected('auth-fallback', '*')));
+      expect(hasLastKnownEntitlement('books')).toBe(false);
+    });
+  }
+
+  it('HTTP 499 remains outside the 5xx refresh rule and cannot mint a grant', async () => {
+    fetchAssignments.mockResolvedValue({ assignments: assignments('previous'), caller: { tenantId: 'ws:x', principalId: 'u-a' } });
+    fetchEntitlements.mockResolvedValue(['crm']);
+    render(<FeatureAccessProvider lastKnownFeatureIds={['books', 'crm']}><SnapshotProbe /></FeatureAccessProvider>);
+    await waitFor(() => expect(snapshot()).toEqual(expected('previous', ['crm'])));
+    expect(hasLastKnownEntitlement('crm')).toBe(true);
+    const cached = localStorage.getItem('openwop:offline-entitlement');
+    expect(cached).not.toBeNull();
+    fetchAssignments.mockResolvedValue({ assignments: assignments('non-5xx-fallback'), caller: { tenantId: 'ws:x', principalId: 'u-a' } });
+    fetchEntitlements.mockRejectedValue(httpError(499));
+    await reload(2);
+    await waitFor(() => expect(snapshot()).toEqual(expected('non-5xx-fallback', '*')));
+    expect(localStorage.getItem('openwop:offline-entitlement')).toBe(cached);
+    expect(hasLastKnownEntitlement('books')).toBe(false);
   });
 });

@@ -99,7 +99,7 @@ describe('ADR 0419 Option D — central gate scoping', () => {
   it('gates ONLY sellable-bundle features, never core/standalone', () => {
     expect(isSellableBundleFeature('crm')).toBe(true);       // CRM bundle
     expect(isSellableBundleFeature('webinars')).toBe(true);  // Marketing bundle
-    expect(isSellableBundleFeature('orgs')).toBe(false);     // core
+    expect(isSellableBundleFeature('orgs')).toBe(false);     // standalone (left core, ADR 1241 U1)
     expect(isSellableBundleFeature('cms')).toBe(false);      // core
     expect(isSellableBundleFeature('billing')).toBe(false);  // core
     expect(isSellableBundleFeature('voice')).toBe(false);    // standalone

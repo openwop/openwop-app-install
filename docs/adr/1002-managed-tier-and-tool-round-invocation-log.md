@@ -502,3 +502,75 @@ schema. No RFC is needed.
   the replay source from `run.forkMode`, so resumed passes also read the log).
   No new imports reach the provider modules, so `vi.mock`/`importOriginal`
   order is unchanged.
+
+
+### Accepted correction — private native Google request identity (2026-11-09)
+
+Direct BYOK Google chat may use a per-loop native owner (ADR0975 correction).
+Its actual native contents affect the existing v2 request digest through
+namespaced providerOptions containing a protocol version and SHA256 of those
+contents; the existing portable/default digest recipe is unchanged. No opaque
+parts/signatures enter public messages, results, clarification, metadata or the
+InvocationLog. A finite versioned private locator in the EXISTING InvocationLog
+references the canonical ordinary result or existing typed failure envelope.
+There is no new store or public capability.
+
+Each adapter invocation allocates once, including each existing outer retry;
+locator writes/copies share that invocation's ordinal and exact attempt. Query
+own legacy+locator before source legacy+locator. Only null/undefined are absent;
+malformed present records fail closed. A valid first legacy record pins legacy
+behavior for the loop, including existing admitted later miss policy, with
+native capture permanently off. A valid native pair pins strict recorded replay;
+missing/corrupt pairs never dispatch live. The explicitly accepted optional
+private first miss is strict too. This does not change the public legacy miss
+policy. Current direct-chat scope supplies no replay source; this decision does
+not add a UI replay capability or automatically enable workflow-native replay.
+
+Canonical verified readback precedes locator write/copy. Replay validates finite
+schema/version/scope/attempt/ordinal/hash/outcome and rethrows existing recorded
+failure classes/codes. Best-effort live record loss does not replace an already
+completed answer/error; a later strict native replay refuses missing records.
+Fork copies canonical first then locator under its own identity; no alias chains.
+Acceptance: root0666 / independent0663, final de1460bc. Tests/runtime still owed.
+
+
+#### Legacy-pinned mixed-format clarification (root0684, 2026-11-09)
+
+After an old legacy hit selects LEGACY_PINNED, a later legacy miss preserves
+legacy lookup/live-on-miss. A native-only locator in a queried origin is still
+validated against the finite schema and exact binding, then ignored: no native
+canonical read, no opaque history and no switch to native. Query source legacy
+or dispatch the permitted legacy miss at the SAME allocated ordinal. Invalid
+legacy always refuses; legacy plus ANY present locator in the same origin is
+still a format conflict. Malformed/cross-tenant locator never becomes absence.
+This clarification does not change default public legacy callbacks or relax a
+strict miss after native provenance has been selected. Decision receipt:
+`google-native-legacy-pinning-root-clarification-0684/root-decision.json`
+SHA256 `914627eb40336d63385ad4f9e1c6f87607236ef7164ba3f43f032f48bac57388`.
+
+
+**Correction to the immediately preceding 0684 note (root0687, 2026-11-09):**
+Ignoring a valid native-only locator before a legacy live miss could write a
+legacy record beside that locator, creating a conflict on the next replay.
+Therefore the ignored-locator allowance above is superseded: after LEGACY_PINNED,
+ANY present native-only locator is incompatible and refuses before canonical
+read, provider dispatch or log write. Finite metadata is still validated, and
+malformed legacy or paired formats still refuse. Only genuine absence of BOTH
+formats across queried origins retains legacy live-on-miss at the same ordinal.
+Default public legacy adapter behavior remains unchanged. No aliases are deleted,
+rewritten or skipped to conceal the conflict. This source decision is unqualified
+until the original/fixed replay controls execute.
+
+
+**Correction on landing (Codex rescue, openwop-app#6535, 2026-12-06):** the
+"legacy live-on-miss" these two notes keep is withdrawn. Main's ADR 1002 refuses
+every unrecorded replay provider call, and a legacy-pinned miss is no exception:
+genuine absence of BOTH formats is `replay_source_missing`, with no dispatch and
+no write, exactly as `viaReplayLane`. A native-first miss stays a strict
+`native_record_invalid` refusal. Every LLM record the native lane writes (the
+canonical record, and a fork's legacy or canonical copy) carries its ADR 1142
+recipe-2 key, the copy carrying the source key verbatim. A source record is
+served only on an equal key (D8), so a mismatch is a refused miss. A locator is
+lane metadata, not a provider call, and carries no key.
+Tests: `google-native-replay.test.ts` (the legacy-pinned miss refusal, and the
+"ADR 1142 recipe-2 key on the native lane" cases).

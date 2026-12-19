@@ -308,6 +308,7 @@
  *      through the content writer (no version bump, no approval demotion).
  */
 import { featureSubjectErasers } from './featureContributions.js';
+import { BUILD_EXCLUDED_SUBJECT_ERASERS } from './subjectEraserExclusions.js';
 
 /*
  *  +1 (2026-11-04, ADR 1043 RELAY-LOG-RETENTION-1):
@@ -370,6 +371,14 @@ import { featureSubjectErasers } from './featureContributions.js';
  *      the copies. The same strip rule, by CAS per pending write.
  */
 /*
+ *  +1 (2026-12-17, core-shrink S10, ADR 1241 P5 Wave 2):
+ *    + `erasePackEnablementSubject` — NOT a newly covered store: the half of
+ *      `eraseMarketplaceSubject` that anonymized `marketplace:pack-disable`
+ *      `disabledBy`, moved with the deny store to `host/packEnablementStore.ts`
+ *      and registered from the host boot list. The marketplace left core, and a
+ *      build without it would otherwise have kept the rows (read by the host
+ *      pack-visibility seam) with no eraser. `eraseMarketplaceSubject` now covers
+ *      `marketplace:review` only.
  *  +11 (2026-11-28, ADR 1169/1170 CAT-11): catalog batch 11 found org records that
  *  name a member and that no eraser reached. Each eraser RE-ATTRIBUTES the actor
  *  fields to `ERASED_USER_REF` (host/subjectActorReattribution.ts) and keeps the row,
@@ -396,6 +405,21 @@ import { featureSubjectErasers } from './featureContributions.js';
  *    + `eraseExperimentCreatorSubject` — `experiments:experiment.createdBy`, reached
  *      before only through the cms eraser, so a host without cms never erased it.
  *    + `eraseServiceDeskIntakeConfigSubject` — `service-desk:config.updatedBy`.
+ */
+/*
+ *  +1 (2026-12-17, core-shrink S10, ADR 1241 P5 Wave 2, the action queue):
+ *    + `eraseActionQueueSubject` — NOT a newly covered store: the leg of
+ *      `eraseAssistantSubject` that redacted and cancelled `assistant:pending-action`
+ *      rows, moved with the queue to `host/actionQueue/erasure.ts` and registered
+ *      from the host boot list. The service desk's replies ride that queue, so a
+ *      build without the assistant would otherwise keep executable drafts with no
+ *      eraser. `eraseAssistantSubject` still runs the leg (through the host helper)
+ *      before it redacts the commitments that link an action to the subject.
+ *  Merge chain T16 (2026-12-17): this and `erasePackEnablementSubject` (the w2b2
+ *  note above) are the two core-shrink S10 splits in the train; with
+ *  `eraseEntitiesSubject` moving to the host boot list in W2c, the host
+ *  registered 44 erasers; with `eraseIntentLedgerSubject` moving there in core-shrink
+ *  Wave 4 (ADR 1241 U13) it registers 45 (`test/adr0464-host-subject-erasure.test.ts`).
  */
 export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   // ADR 1169/1170 CAT-11
@@ -428,6 +452,7 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   'eraseApprovals',
   'eraseAutonomyPolicySubject',
   'eraseAssistantSubject',
+  'eraseActionQueueSubject', // core-shrink S10 (ADR 1241) — split from eraseAssistantSubject
   'eraseBuilderPairSubject',
   'eraseBrandSubject',
   'eraseCampaignBriefSubject', // Data A+ — campaign-brief authors re-attributed
@@ -466,6 +491,7 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   'eraseKnowledgeSyncSubject',
   'eraseMediaSubject',
   'eraseMarketplaceSubject',
+  'erasePackEnablementSubject', // core-shrink S10 (ADR 1241) — split from eraseMarketplaceSubject
   'eraseNavigationSettingsSubject',
   'eraseNotificationSubject',
   'eraseOrgInvitationsSubject',
@@ -593,10 +619,56 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   // listed above. The four host-global operator stores are not erased (a tenant-scoped
   // DSAR must not rewrite host config). env:promotion keeps its actor by design (CAT-9).
   'eraseEmailSettingsSubject',
+  // ADR 0464 (2026-12-01, user decision) — the last actor-attributed debt: a chat
+  // widget's creator, re-attributed to ERASED_USER_REF with the widget kept serving.
+  'eraseChatWidgetConfigSubject',
 ]);
 
 /** ADR 1031 P2 — the host manifest plus every composed feature's declared
- *  `hostContributions.subjectErasers` (KickTodo's three). */
+ *  `hostContributions.subjectErasers` (KickTodo's three). This is the WHOLE
+ *  manifest, for every distribution; what one build expects is
+ *  `classifySubjectErasers` below. */
 export function expectedSubjectErasers(): Set<string> {
   return new Set([...EXPECTED_SUBJECT_ERASERS, ...featureSubjectErasers()]);
+}
+
+/**
+ * ADR 0586 D6 correction (2026-12-10, ADR 0366) — split the unregistered
+ * manifest entries into the two cases an operator must be able to tell apart:
+ *
+ *  - `excluded`: the build measured that it holds NO module of the eraser's
+ *    feature directory (`buildExcluded`, see `subjectEraserExclusions.ts`). No
+ *    store of that feature exists in this build. Reported, never counted as
+ *    failed.
+ *  - `missing`: everything else — host erasers, and any feature with even one
+ *    module in the bundle (composed or not, toggled on or off). Its data may
+ *    exist and nothing erased it. A typed failure (WF-CONS-2, unchanged).
+ *
+ * Feature composition and runtime toggles never decide `excluded`: a feature the
+ * build does not compose can still have its store pulled in by host code (a
+ * seeder, a migration), and a feature an admin switched off still holds the rows
+ * it wrote while it was on. Pure, so tests can drive it with any build's list.
+ */
+export function classifySubjectErasers(input: {
+  expected: Iterable<string>;
+  buildExcluded: ReadonlySet<string>;
+  live: ReadonlySet<string>;
+}): { missing: string[]; excluded: string[] } {
+  const missing: string[] = [];
+  const excluded: string[] = [];
+  for (const id of new Set(input.expected)) {
+    if (input.live.has(id)) continue;
+    if (input.buildExcluded.has(id)) excluded.push(id);
+    else missing.push(id);
+  }
+  return { missing: missing.sort(), excluded: excluded.sort() };
+}
+
+/** The classification for THIS build: the whole manifest against the build's
+ *  measured exclusion list and the given live eraser ids. */
+export function classifySubjectErasersForBuild(
+  live: ReadonlySet<string>,
+  buildExcluded: ReadonlySet<string> = new Set(BUILD_EXCLUDED_SUBJECT_ERASERS),
+): { missing: string[]; excluded: string[] } {
+  return classifySubjectErasers({ expected: expectedSubjectErasers(), buildExcluded, live });
 }

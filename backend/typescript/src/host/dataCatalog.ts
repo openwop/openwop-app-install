@@ -21,6 +21,7 @@
  */
 import { DurableCollection, registeredHostExtNamespaces, hostExtNamespaceIndexed } from './hostExtPersistence.js';
 import { registerCollectionSchema, type CollectionSchema } from './hostExtSchema.js';
+import { recordEntry } from './tracegateEntry.js';
 
 /** How long rows in a collection live. The retention sweep (Data A+ plan WS9)
  *  will act on this; today it is a declared fact the catalog reports. */
@@ -124,6 +125,7 @@ export function declareCollection(namespace: string, decl: CollectionDeclaration
 }
 
 export function collectionDeclaration(namespace: string): CollectionDeclaration | undefined {
+  recordEntry('manifest:stores', namespace);
   return DECLARATIONS.get(namespace);
 }
 
@@ -131,6 +133,7 @@ export function collectionDeclaration(namespace: string): CollectionDeclaration 
  *  backfill (ADR 1180 P3) reads it: a declared namespace that is not yet
  *  registered must not lose its rows to a registered parent prefix. */
 export function declaredCollectionNamespaces(): readonly string[] {
+  recordEntry('manifest:stores', '*');
   return [...DECLARATIONS.keys()];
 }
 
@@ -174,6 +177,69 @@ export interface DataCatalog {
   version: 1;
   summary: { namespaces: number; declared: number; undeclared: number; withPii: number };
   entries: DataCatalogEntry[];
+  /** ENV-N4 (ADR 1191 correction) — tenant purge hooks that declared what they
+   *  delete. Sorted by id. A hook absent here still runs; the teardown compare
+   *  reports its deletions as undeclared. */
+  purgeHooks?: PurgeHookDeclaration[];
+}
+
+/**
+ * ENV-N4 — what a tenant purge hook (`registerTenantPurgeHook`) deletes. Each
+ * `covers` item is a catalog namespace, `sql:<table>`, or `external:<store>` for
+ * data outside the feature store (a raw kv prefix, object storage, files). Kept
+ * apart from `entries`, so a raw store never reads as a mistyped namespace
+ * (CAT-1).
+ */
+export interface PurgeHookDeclaration {
+  id: string;
+  owner: string;
+  description: string;
+  covers: readonly string[];
+}
+
+const PURGE_HOOK_DECLARATIONS = new Map<string, PurgeHookDeclaration>();
+
+/**
+ * The closed list of `external:` and `sql:` stores a purge hook may claim to
+ * cover. The teardown compare counts such a cover as declared on the hook's word
+ * alone (no catalog entry backs it), so an open set let any hook mark any store
+ * covered just by naming it. A new store is added here, in review, with the hook
+ * that deletes it.
+ */
+// ADR 1235 A4: every `external:` entry carries an owner comment naming its ADR,
+// and every `sql:` entry names a table both migration ladders create
+// (test/adr1235-purge-hook-store-parity.test.ts).
+export const PURGE_HOOK_EXTERNAL_STORES: ReadonlySet<string> = new Set([
+  'external:analytics-files', // analytics, ADR 1192: Parquet files under analytics/events/tenant=<tenant>/
+  'external:media-blobs', // host, ADR 1168: media bytes under media/<tenant>/ in object storage
+  'external:postgres-tenant-schema', // host, ADR 0867: the tenant's Postgres schema and large objects
+  'external:replay-chunks', // analytics, ADR 0284: session-replay chunk blobs
+  'external:secret-envelope-quarantine', // byok, ADR 1190: raw kv rows secret-envelope-quarantine:<store>:<key>
+  'external:tenant-op-lock-rows', // host, ADR 1223: raw kv rows <family>:<tenant>[:generation]
+  'sql:analytics_event_outbox', // analytics, ADR 1192
+]);
+
+/** Declare what a tenant purge hook deletes. Idempotent for identical facts. */
+export function declarePurgeHook(decl: PurgeHookDeclaration): void {
+  if (!decl.owner.trim() || !decl.description.trim()) throw new Error(`declarePurgeHook(${decl.id}): owner and description are required`);
+  if (decl.covers.length === 0) throw new Error(`declarePurgeHook(${decl.id}): covers names nothing`);
+  for (const c of decl.covers) {
+    if (/^(external|sql):/.test(c)) {
+      if (!PURGE_HOOK_EXTERNAL_STORES.has(c)) throw new Error(`declarePurgeHook(${decl.id}): "${c}" is not in PURGE_HOOK_EXTERNAL_STORES (dataCatalog.ts); add it there in review`);
+      continue;
+    }
+    if (!/^[a-z0-9][a-z0-9._-]*(:[a-z0-9._-]+)*$/i.test(c)) throw new Error(`declarePurgeHook(${decl.id}): "${c}" is not a namespace, sql:<table> or external:<store>`);
+  }
+  const prior = PURGE_HOOK_DECLARATIONS.get(decl.id);
+  const canon = (d: PurgeHookDeclaration): string => JSON.stringify([d.owner, d.description, [...d.covers].sort()]);
+  if (prior && canon(prior) !== canon(decl)) throw new Error(`declarePurgeHook: "${decl.id}" is declared twice with different facts`);
+  PURGE_HOOK_DECLARATIONS.set(decl.id, { ...decl, covers: [...decl.covers].sort() });
+}
+
+/** Every declared purge hook, by id. */
+export function declaredPurgeHooks(): ReadonlyMap<string, PurgeHookDeclaration> {
+  recordEntry('manifest:stores', '*');
+  return PURGE_HOOK_DECLARATIONS;
 }
 
 /**
@@ -183,6 +249,7 @@ export interface DataCatalog {
  * — a declared store that no longer exists is a finding, not a silent pass.
  */
 export function buildDataCatalog(): DataCatalog {
+  recordEntry('manifest:stores', '*');
   const registered = new Set(registeredHostExtNamespaces());
   const names = new Set([...registered, ...DECLARATIONS.keys()]);
   const entries: DataCatalogEntry[] = [...names].sort().map((namespace) => {
@@ -206,5 +273,6 @@ export function buildDataCatalog(): DataCatalog {
       withPii: entries.filter((e) => (e.declaration?.pii.length ?? 0) > 0).length,
     },
     entries,
+    ...(PURGE_HOOK_DECLARATIONS.size > 0 ? { purgeHooks: [...PURGE_HOOK_DECLARATIONS.values()].sort((a, b) => a.id.localeCompare(b.id)) } : {}),
   };
 }

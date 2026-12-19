@@ -108,10 +108,14 @@ const base = (orgId: string): string => `${root}/consent/orgs/${encodeURICompone
  *  BEFORE the operator commits to an irreversible action. */
 export interface LegalHold { reason: string; since: string }
 
-export async function getPolicy(orgId: string): Promise<{ policy: ConsentPolicy; legalHold: LegalHold | null }> {
+/** PLT-10 — whether the server is told a visitor's country. `null`: an older
+ *  server that does not say. */
+export type RegionLookup = 'on' | 'off' | null;
+
+export async function getPolicy(orgId: string): Promise<{ policy: ConsentPolicy; legalHold: LegalHold | null; regionLookup?: RegionLookup }> {
   const res = await fetch(`${base(orgId)}/policy`, fetchOpts({ headers: authedHeaders() }));
-  const body = await asJson<{ policy: ConsentPolicy; legalHold?: LegalHold }>(res, 'getPolicy');
-  return { policy: body.policy, legalHold: body.legalHold ?? null };
+  const body = await asJson<{ policy: ConsentPolicy; legalHold?: LegalHold; regionLookup?: unknown }>(res, 'getPolicy');
+  return { policy: body.policy, legalHold: body.legalHold ?? null, regionLookup: body.regionLookup === 'on' || body.regionLookup === 'off' ? body.regionLookup : null };
 }
 
 export async function setPolicy(orgId: string, input: { regulatedRegions: string[]; defaultMode: DefaultMode }): Promise<ConsentPolicy> {
@@ -166,6 +170,8 @@ export interface SubjectErasureResult {
      *  threw) and not a success (nothing ran): a third class the receipt must
      *  name on its own line, never folded into `failedFeatures`. */
     missing?: string[];
+    /** PLT-12 — one line per store. Absent from a host older than this field. */
+    stores?: Array<{ store: string; outcome: 'erased' | 'nothing-found' | 'ran' | 'failed' | 'timed-out' | 'never-registered' | 'not-in-build'; rowsTouched?: number }>;
   };
 }
 

@@ -50,7 +50,15 @@ describe('STRAT-6 — strategy free-text declared PII', () => {
     const masked = maskPiiDeep({ summary: 'Jane will own Q3', rationale: 'see Bob', title: 'Growth' }) as Record<string, unknown>;
     expect(masked.summary).toMatch(/^pii_/);
     expect(masked.rationale).toMatch(/^pii_/);
-    expect(masked.title).toBe('Growth'); // title is operational, not over-masked
+    // Strategy does not declare `title` (it is operational for a strategy record).
+    // CORRECTED (ADR 1237 P2): this used to assert `maskPiiDeep` leaves `title`
+    // alone, which held only while no module that declares `title` globally was
+    // loaded. In the running app `team-intent-ledger/suggestions.ts` does (as it
+    // does `text` and `reason`, which logReasonCodes.ts relies on staying masked),
+    // so a booted process masks every `title` key. The test passed in a fresh
+    // per-file process and failed after any app boot in the same worker. The
+    // property STRAT-6 owns is strategy's own declaration, asserted here.
+    expect(isPiiField('strategy.record', 'title')).toBe(false);
   });
 });
 

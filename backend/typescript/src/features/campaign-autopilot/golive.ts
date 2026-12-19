@@ -25,8 +25,13 @@ import { listCampaignDispatchRecords, type AdPlatform } from '../../host/adsAdap
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError } from '../../types.js';
 import { CAMPAIGN_RUN_TAG_KEY, listCampaignRuns, stampCampaignRun } from '../campaign-orchestration/campaignRunTag.js';
-import type { ChannelOutcomeState, MarketingCampaign } from '../campaign-orchestration/types.js';
+import { stopOf, type ChannelOutcomeState, type MarketingCampaign } from '../campaign-orchestration/types.js';
 import { LAUNCH_CHAIN_ID } from './ids.js';
+import { runPreflight, type PreflightItemId } from '../campaign-orchestration/preflight.js';
+import { cancelScheduledLaunch } from './scheduledLaunch.js';
+
+/** Whether a feature is on for the caller's own subject (the preflight's channel check). */
+export type LaunchFeatureEnabled = (featureId: string) => Promise<boolean>;
 
 /** The campaign's channel ids, read off its own row (no import of campaign-brief, ADR 1154 D6). */
 type CampaignChannel = MarketingCampaign['channels'][number];
@@ -35,7 +40,11 @@ const log = createLogger('campaign-autopilot.go-live');
 
 export type LaunchBlocker =
   | { reason: 'campaign-closed'; status: MarketingCampaign['status'] }
-  | { reason: 'channel-not-approved'; channel: CampaignChannel; state: ChannelOutcomeState };
+  | { reason: 'channel-not-approved'; channel: CampaignChannel; state: ChannelOutcomeState }
+  // ADR 1154 D2 — the Launch step reads preflight (D6): the brief items block a
+  // launch too (`LAUNCH_PREFLIGHT_ITEMS`). Before this, a campaign whose brief
+  // had no channels, persona or value proposition went live with nothing.
+  | { reason: 'preflight'; item: PreflightItemId; missing?: string[] };
 
 export interface LaunchPlan {
   ready: boolean;
@@ -48,6 +57,14 @@ export interface LaunchPlan {
   handoffs: Array<{ channel: CampaignChannel; state: ChannelOutcomeState | 'unknown' }>;
 }
 
+/**
+ * The preflight items that block a launch: the brief's. The ad-account and
+ * channel-feature items gate drafting, not launching. At launch, ads with no
+ * account are a handoff (above), and a channel whose surface is off is skipped
+ * by its launch step and named.
+ */
+const LAUNCH_PREFLIGHT_ITEMS: ReadonlySet<PreflightItemId> = new Set(['brief', 'brief-complete']);
+
 /** States that block a launch: the channel's newest run has not been approved. */
 const NOT_APPROVED: ReadonlySet<ChannelOutcomeState> = new Set(['drafting', 'awaiting-review', 'rejected']);
 
@@ -57,9 +74,14 @@ const NOT_APPROVED: ReadonlySet<ChannelOutcomeState> = new Set(['drafting', 'awa
  * it from an approved one, so it is listed as a handoff in state `unknown` and
  * the Launch step says so.
  */
-export async function launchPlan(tenantId: string, campaign: MarketingCampaign): Promise<LaunchPlan> {
+export async function launchPlan(tenantId: string, campaign: MarketingCampaign, isEnabled: LaunchFeatureEnabled): Promise<LaunchPlan> {
   const blockers: LaunchBlocker[] = [];
-  if (campaign.status === 'completed' || campaign.status === 'archived') blockers.push({ reason: 'campaign-closed', status: campaign.status });
+  // A paused campaign is resumed first: launching would turn its ads back on.
+  const closed = stopOf(campaign) ?? campaign.status;
+  if (closed === 'completed' || closed === 'archived' || closed === 'paused') blockers.push({ reason: 'campaign-closed', status: closed });
+  for (const item of (await runPreflight(tenantId, campaign, isEnabled)).items) {
+    if (LAUNCH_PREFLIGHT_ITEMS.has(item.id) && item.status !== 'ok') blockers.push({ reason: 'preflight', item: item.id, ...(item.missing?.length ? { missing: item.missing } : {}) });
+  }
   const handoffs: LaunchPlan['handoffs'] = [];
   for (const channel of campaign.channels ?? []) {
     const state = campaign.channelState?.[channel]?.state;
@@ -85,7 +107,7 @@ export async function launchPlan(tenantId: string, campaign: MarketingCampaign):
 }
 
 /** The campaign's live launch run, if one is still running or waiting (on a spend approval). */
-async function liveLaunchRun(deps: StartRunDeps, tenantId: string, campaignId: string): Promise<string | null> {
+export async function liveLaunchRun(deps: StartRunDeps, tenantId: string, campaignId: string): Promise<string | null> {
   for (const row of await listCampaignRuns(tenantId, campaignId)) {
     if (row.parentRunId || row.forkOf || row.workflowId !== LAUNCH_CHAIN_ID) continue;
     const run = await deps.storage.getRun(row.runId);
@@ -103,7 +125,7 @@ export interface GoLiveResult { runId: string; campaignId: string; reused: boole
  */
 export async function goLive(
   deps: StartRunDeps,
-  input: { tenantId: string; campaign: MarketingCampaign; actingUserId: string; personalTenant?: string; planExempt?: true },
+  input: { tenantId: string; campaign: MarketingCampaign; actingUserId: string; isEnabled: LaunchFeatureEnabled; personalTenant?: string; planExempt?: true },
 ): Promise<GoLiveResult> {
   const { tenantId, campaign, actingUserId } = input;
   if (!campaign.briefId) {
@@ -120,7 +142,7 @@ export async function goLive(
     await recordIgnitionRun(tenantId, key, live);
     return { runId: live, campaignId: campaign.id, reused: true };
   }
-  const plan = await launchPlan(tenantId, campaign);
+  const plan = await launchPlan(tenantId, campaign, input.isEnabled);
   if (!plan.ready) {
     await releaseIgnition(tenantId, key);
     throw new OpenwopError('validation_error', 'This campaign is not ready to launch.', 422, { reason: 'launch_not_ready', blockers: plan.blockers });
@@ -145,6 +167,12 @@ export async function goLive(
     throw new OpenwopError('internal_error', 'The launch workflow could not start.', 502, { reason: 'dispatch_failed' });
   }
   await recordIgnitionRun(tenantId, key, runId);
+  // ADR 1246 D5 — launching now replaces a scheduled launch. Best effort: if the
+  // delete fails, the due job's gate still refuses (a launch run is going, or the
+  // campaign is live).
+  await cancelScheduledLaunch(tenantId, campaign.id).catch((err: unknown) => {
+    log.warn('campaign_go_live_schedule_cancel_failed', { tenantId, campaignId: campaign.id, error: err instanceof Error ? err.message : String(err) });
+  });
   log.info('campaign_go_live_started', { tenantId, campaignId: campaign.id, runId });
   return { runId, campaignId: campaign.id, reused: false };
 }

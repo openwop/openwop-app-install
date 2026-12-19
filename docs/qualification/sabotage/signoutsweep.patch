@@ -1,0 +1,11 @@
+--- a/frontend/react/src/platform/storage.ts
++++ b/frontend/react/src/platform/storage.ts
+@@ -424,7 +424,7 @@
+  *  beats `openwop-app.chat.` (pref). */
+ export function isSweptOnSignOut(key: string, area: StorageArea): boolean {
+   for (const spec of Object.values(STORAGE_KEYS) as StorageKeySpec[]) {
+-    if (spec.area === area && (key === spec.key || key.startsWith(`${spec.key}:`))) return SWEPT.has(spec.cls) && !spec.keepOnSignOut;
++    if (spec.area === area && key === spec.key) return SWEPT.has(spec.cls) && !spec.keepOnSignOut;
+   }
+   let best: StoragePrefixSpec | null = null;
+   for (const p of Object.values(STORAGE_PREFIXES) as StoragePrefixSpec[]) {

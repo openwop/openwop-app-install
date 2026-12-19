@@ -152,8 +152,9 @@ describe('ADR 0710 — run-notice audience', () => {
     expect(sla, 'approvalSla must fall back to a role, not to nothing').toContain('fallback.recipientRole');
     expect(sla, 'the bare conditional spread is gone').not.toContain('...(recipientUserId ? { recipientUserId } : {}),');
 
-    const exec = src('features/assistant/actionExecution.ts');
-    expect(exec, 'actionExecution must fall back to a role').toContain('runNoticeAudience({ tenantId })');
+    // Core-shrink S10 (ADR 1241 P5) — the failure receipt moved to the host action queue.
+    const exec = src('host/actionQueue/execution.ts');
+    expect(exec, 'the action queue\'s failure receipt must fall back to a role').toContain('runNoticeAudience({ tenantId })');
     expect(exec, 'the bare conditional spread is gone').not.toContain('...(decidedByUserId !== undefined ? { recipientUserId: decidedByUserId } : {}),');
   });
 

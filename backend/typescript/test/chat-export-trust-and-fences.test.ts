@@ -26,7 +26,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { transcriptToMarkdown, transcriptToJson } from '../src/features/chat-export/transcriptRenderer.js';
+import { transcriptToMarkdown, transcriptToJson } from '../src/host/transcriptRenderer.js';
 import type { ChatSessionRecord, ChatMessageRecord } from '../src/types.js';
 import { openStorage } from '../src/storage/index.js';
 import { registerConversationSearchAgentTools, CONVERSATIONS_SEARCH_TOOL_ID } from '../src/features/conversation-search/agentTools.js';

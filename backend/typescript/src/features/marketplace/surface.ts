@@ -13,7 +13,7 @@
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { surfaceStr as str, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { listListings, type Listing } from './listingService.js';
-import { disabledPacks } from './packEnablementService.js';
+import { disabledPacks } from '../../host/packEnablementStore.js';
 
 /** Project a listing to the node-facing shape (display fields only). */
 function project(l: Listing, disabled?: ReadonlySet<string>): Record<string, unknown> {

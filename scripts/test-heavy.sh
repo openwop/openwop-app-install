@@ -333,6 +333,52 @@ wait "$h" "$p1" "$p2" "$p3" "$p4"
 [ "$(paste -sd, "$order")" = "train,pre-pr,agent,health" ] && ok "served by class: train, pre-pr, agent, health" \
   || bad "class order (got: $(paste -sd, "$order"))"
 
+# 17b. prove (ADR 1237 P4; user decision 2026-12-08): the daemon's speculative
+#      proving ranks above agent and below pre-pr, queued in the reverse order.
+#      The owner name `*:prove` names the class without --class.
+: > "$order"
+rel="$TMP/release-17b"; rm -f "$rel"
+bash "$HEAVY" t:hold -- sh -c "while [ ! -e '$rel' ]; do sleep 0.2; done" 2>/dev/null & h=$!
+waitfor_holder t:hold
+bash "$HEAVY" t:agent-run -- sh -c "echo agent >> '$order'" 2>/dev/null & p1=$!
+waitfor_tickets 1
+bash "$HEAVY" tracegate-daemon:prove -- sh -c "echo prove >> '$order'" 2>/dev/null & p2=$!
+waitfor_tickets 2
+bash "$HEAVY" wt:ci -- sh -c "echo pre-pr >> '$order'" 2>/dev/null & p3=$!
+waitfor_tickets 3
+out=$(bash "$HEAVY" --status 2>&1)
+touch "$rel"
+wait "$h" "$p1" "$p2" "$p3"
+[ "$(paste -sd, "$order")" = "pre-pr,prove,agent" ] && ok "prove is served after pre-pr and before an earlier agent run" \
+  || bad "prove class order (got: $(paste -sd, "$order"))"
+case "$out" in *"[prove]"*) ok "an owner named *:prove queues as class prove" ;; *) bad "*:prove owner class: $out" ;; esac
+
+# 17c. Aging still beats prove: an agent run past the starvation bound goes before a
+#      fresh prove, so the new class cannot starve agent work.
+: > "$order"
+export OPENWOP_HEAVY_STARVE_S=3
+rel="$TMP/release-17c"; rm -f "$rel"
+bash "$HEAVY" t:hold -- sh -c "while [ ! -e '$rel' ]; do sleep 0.2; done" 2>/dev/null & h=$!
+waitfor_holder t:hold
+bash "$HEAVY" t:agent-aged -- sh -c "echo agent >> '$order'" 2>/dev/null & p1=$!
+waitfor_tickets 1; sleep 4
+bash "$HEAVY" --class prove t:prove-fresh -- sh -c "echo prove >> '$order'" 2>/dev/null & p2=$!
+waitfor_tickets 2; touch "$rel"
+wait "$h" "$p1" "$p2"
+unset OPENWOP_HEAVY_STARVE_S
+[ "$(paste -sd, "$order")" = "agent,prove" ] && ok "an aged agent run is served before a fresh prove" \
+  || bad "a fresh prove beat an aged agent (order: $(paste -sd, "$order"))"
+
+# 17d. prove has its own bounds: it gives up at OPENWOP_HEAVY_MAX_WAIT_PROVE, loudly,
+#      and the command does not run (the daemon's next tick re-plans).
+bash "$HEAVY" t:hold -- sleep 3 2>/dev/null & h=$!
+waitfor_holder t:hold
+marker="$TMP/prove-ran"
+OPENWOP_HEAVY_MAX_WAIT_PROVE=1 bash "$HEAVY" --class prove t:prove-impatient -- touch "$marker" 2>"$TMP/pw.err"; rc=$?
+wait "$h"
+[ "$rc" -eq 75 ] && [ ! -e "$marker" ] && grep -q "GAVE UP after 1s (prove max wait)" "$TMP/pw.err" \
+  && ok "a prove run gives up at its class's max wait, loudly" || bad "prove max wait (rc=$rc): $(cat "$TMP/pw.err")"
+
 # 18. --light never jumps a higher class (2026-12-03: light agent checks starved trains).
 : > "$order"
 rel="$TMP/release-18"; rm -f "$rel"
@@ -378,6 +424,108 @@ wait "$h" "$p1" "$p2"
 unset OPENWOP_HEAVY_STARVE_S
 [ "$(paste -sd, "$order")" = "health,train" ] && ok "a starved low class is served before a fresh train" \
   || bad "a starved health check was still jumped (order: $(paste -sd, "$order"))"
+
+# 19b. Aged FIFO (2026-12-07): once trains are aged too, the LONGEST-waiting aged
+#      waiter goes first, not the highest class. MEASURED 2026-12-07: aged trains
+#      were granted one after another while an older aged pre-pr waited 3 h+ and
+#      two agent jobs gave up at their 2 h bound. Red on the class-among-aged rule.
+: > "$order"
+export OPENWOP_HEAVY_STARVE_S=4
+rel="$TMP/release-19b"; rm -f "$rel"
+bash "$HEAVY" t:hold -- sh -c "while [ ! -e '$rel' ]; do sleep 0.2; done" 2>/dev/null & h=$!
+waitfor_holder t:hold
+bash "$HEAVY" t:agent-old -- sh -c "echo agent >> '$order'" 2>/dev/null & p1=$!
+waitfor_tickets 1; sleep 1.1
+bash "$HEAVY" --class train t:train-aged -- sh -c "echo train >> '$order'" 2>/dev/null & p2=$!
+waitfor_tickets 2; sleep 5   # both now past the bound; the agent has waited longer
+out=$(bash "$HEAVY" --status 2>&1)
+case "$out" in *"FIFO by enqueue time"*) ok "--status describes the aged-FIFO rule" ;; *) bad "--status rule text: $(printf '%s\n' "$out" | grep 'next up')" ;; esac
+touch "$rel"
+wait "$h" "$p1" "$p2"
+unset OPENWOP_HEAVY_STARVE_S
+[ "$(paste -sd, "$order")" = "agent,train" ] && ok "among aged waiters the longest-waiting goes first (aged agent before an aged train)" \
+  || bad "an aged train beat a longer-aged agent (order: $(paste -sd, "$order"))"
+
+# 19c. Below the age bound class still rules: a young train beats an earlier young agent.
+: > "$order"
+rel="$TMP/release-19c"; rm -f "$rel"
+bash "$HEAVY" t:hold -- sh -c "while [ ! -e '$rel' ]; do sleep 0.2; done" 2>/dev/null & h=$!
+waitfor_holder t:hold
+bash "$HEAVY" t:agent-young -- sh -c "echo agent >> '$order'" 2>/dev/null & p1=$!
+waitfor_tickets 1; sleep 1.1
+bash "$HEAVY" --class train t:train-young -- sh -c "echo train >> '$order'" 2>/dev/null & p2=$!
+waitfor_tickets 2; touch "$rel"
+wait "$h" "$p1" "$p2"
+[ "$(paste -sd, "$order")" = "train,agent" ] && ok "a young train still beats an earlier young agent" \
+  || bad "young class order (order: $(paste -sd, "$order"))"
+
+# 19d. Mixed versions: while a pre-2026-12-07 ticket (class=, no aged=fifo) is
+#      queued, the aged are ranked by class as before, so both copies agree on who
+#      is next (otherwise each waits for the other with the slot free).
+: > "$order"
+export OPENWOP_HEAVY_STARVE_S=4
+rel="$TMP/release-19d"; rm -f "$rel"
+bash "$HEAVY" t:hold -- sh -c "while [ ! -e '$rel' ]; do sleep 0.2; done" 2>/dev/null & h=$!
+waitfor_holder t:hold
+sleep 300 & oldp=$!
+printf 'old:main-health waiting since %s class=health\n' "$(date -u +%FT%TZ)" > "$OPENWOP_HEAVY_QUEUE_DIR/$(date +%s)-$oldp"
+bash "$HEAVY" t:agent-old -- sh -c "echo agent >> '$order'; kill $oldp" 2>/dev/null & p1=$!
+waitfor_tickets 2; sleep 1.1
+bash "$HEAVY" --class train t:train-aged -- sh -c "echo train >> '$order'" 2>/dev/null & p2=$!
+waitfor_tickets 3; sleep 5
+touch "$rel"
+wait "$h" "$p1" "$p2"; kill "$oldp" 2>/dev/null; wait "$oldp" 2>/dev/null
+unset OPENWOP_HEAVY_STARVE_S
+[ "$(paste -sd, "$order")" = "train,agent" ] && ok "a pre-12-07 ticket queued: the aged are ranked by class, as that copy ranks them" \
+  || bad "mixed-version aged order (got: $(paste -sd, "$order"))"
+
+# 19e. An aged agent waiter does not give up while only this slot's holder is
+#      ahead of it; its max wait still applies before it ages (arm 20).
+export OPENWOP_HEAVY_STARVE_S=1
+bash "$HEAVY" t:hold -- sleep 5 2>/dev/null & h=$!
+waitfor_holder t:hold
+marker="$TMP/aged-agent-ran"
+OPENWOP_HEAVY_MAX_WAIT_AGENT=2 OPENWOP_HEAVY_AGED_WAIT_X=10 bash "$HEAVY" t:agent-aged-patient -- touch "$marker" 2>"$TMP/aged.err"
+rc=$?
+wait "$h"
+unset OPENWOP_HEAVY_STARVE_S
+[ "$rc" -eq 0 ] && [ -e "$marker" ] && grep -q "aged, so the 2s max wait is held" "$TMP/aged.err" \
+  && ok "an aged agent waiter keeps its turn past its max wait behind a holder" || bad "aged agent gave up (rc=$rc): $(cat "$TMP/aged.err")"
+
+# 19f/19g. The held wait has a CEILING (AGED_WAIT_X x max wait, default 3): what
+#      is ahead is not always bounded. Each waiter runs under a 25 s cap here, so
+#      a ceiling that is gone fails the arm instead of hanging the suite.
+run_capped() { # run_capped <secs> <cmd...>: rc of cmd, or 254 if it had to be killed
+  local cap=$1 p i; shift
+  "$@" & p=$!
+  for i in $(seq 1 $(( cap * 4 ))); do kill -0 "$p" 2>/dev/null || { wait "$p"; return $?; }; sleep 0.25; done
+  kill -KILL "$p" 2>/dev/null; pkill -P "$p" 2>/dev/null; wait "$p" 2>/dev/null; return 254
+}
+# 19f. A live but stuck OLDER ticket (a SIGSTOPped waiter, or a reused pid) is
+#      never pruned and stays next: the aged agent behind it gives up at the ceiling.
+export OPENWOP_HEAVY_STARVE_S=1
+sleep 300 & stuckp=$!
+printf 'x:stuck waiting since %s class=agent aged=fifo\n' "$(date -u +%FT%TZ)" > "$OPENWOP_HEAVY_QUEUE_DIR/$(( $(date +%s) - 5 ))-$stuckp"
+marker="$TMP/behind-stuck-ran"; start=$(date +%s)
+OPENWOP_HEAVY_MAX_WAIT_AGENT=2 run_capped 25 bash "$HEAVY" t:behind-stuck -- touch "$marker" 2>"$TMP/stuck.err"; rc=$?
+took=$(( $(date +%s) - start ))
+kill "$stuckp" 2>/dev/null; wait "$stuckp" 2>/dev/null; rm -f "$OPENWOP_HEAVY_QUEUE_DIR"/*-"$stuckp"
+[ "$rc" -eq 75 ] && [ ! -e "$marker" ] && [ "$took" -ge 6 ] && grep -q "6s ceiling" "$TMP/stuck.err" \
+  && ok "an aged waiter behind a stuck live ticket gives up at the held-wait ceiling (exit 75, ${took}s)" \
+  || bad "behind a stuck ticket (rc=$rc, ${took}s): $(tail -2 "$TMP/stuck.err")"
+
+# 19g. The same behind a lease-less holder (an older heavy.sh: judged by pid alone, never expires).
+sleep 300 & oldh=$!
+mkdir -p "$OPENWOP_HEAVY_SLOT_DIR"
+printf 'owner=old:holder\npid=%s\nstarted=%s\n' "$oldh" "$(date -u +%FT%TZ)" > "$OPENWOP_HEAVY_SLOT_DIR/owner"
+marker="$TMP/behind-leaseless-ran"; start=$(date +%s)
+OPENWOP_HEAVY_MAX_WAIT_AGENT=2 run_capped 25 bash "$HEAVY" t:behind-leaseless -- touch "$marker" 2>"$TMP/leaseless.err"; rc=$?
+took=$(( $(date +%s) - start ))
+kill "$oldh" 2>/dev/null; wait "$oldh" 2>/dev/null; rm -rf "$OPENWOP_HEAVY_SLOT_DIR"
+unset OPENWOP_HEAVY_STARVE_S
+[ "$rc" -eq 75 ] && [ ! -e "$marker" ] && [ "$took" -ge 6 ] && grep -q "6s ceiling" "$TMP/leaseless.err" \
+  && ok "an aged waiter behind a lease-less holder gives up at the held-wait ceiling (exit 75, ${took}s)" \
+  || bad "behind a lease-less holder (rc=$rc, ${took}s): $(tail -2 "$TMP/leaseless.err")"
 
 # 20. Max wait is per class: an agent bound of 1 s gives up while a train waits on.
 bash "$HEAVY" t:hold -- sleep 3 2>/dev/null & h=$!
@@ -509,6 +657,17 @@ OPENWOP_HEAVY_LOAD1=1 bash "$HEAVY" --class train t:roomy -- sleep 120 2>/dev/nu
 waitfor_holder t:roomy; waitfor_samples 2
 bash "$HEAVY" --light --max-wait 1 t:not-beside -- true 2>/dev/null
 [ $? -eq 75 ] && ok "beside is off by default: a light job waits" || bad "a light job ran beside without the opt-in"
+# Beside shadow (ADR 1253 D5): with the switch off, the same rule is still asked,
+# and the wait a beside run would have removed lands in column 15. It changes
+# nothing about who runs: the three waiters below all still give up.
+bash "$HEAVY" --light --max-wait 3 t:shadow-light -- true 2>/dev/null
+[ $? -eq 75 ] && awk -F'\t' '$3=="t:shadow-light" && $6=="gave-up" && $15>=1 {f=1} END {exit !f}' "$HIST" \
+  && ok "beside off, room: a light waiter still waits, and its row records the wait a beside run would have saved" || bad "no beside-shadow seconds on a light waiter with room: $(grep 't:shadow-light' "$HIST")"
+bash "$HEAVY" --max-wait 2 t:shadow-heavy -- true 2>/dev/null
+awk -F'\t' '$3=="t:shadow-heavy" && $15=="0" {f=1} END {exit !f}' "$HIST" && ok "a heavy waiter has no beside-shadow seconds" || bad "a heavy waiter got shadow seconds: $(grep 't:shadow-heavy' "$HIST")"
+OPENWOP_HEAVY_PRESSURE_LEVEL=2 bash "$HEAVY" --light --max-wait 2 t:shadow-warn -- true 2>/dev/null
+awk -F'\t' '$3=="t:shadow-warn" && $15=="0" {f=1} END {exit !f}' "$HIST" && ok "under memory pressure a light waiter has no beside-shadow seconds" || bad "shadow seconds under memory pressure: $(grep 't:shadow-warn' "$HIST")"
+bash "$HEAVY" --status 2>/dev/null | grep -Eq "beside shadow: [1-9][0-9]* of [0-9]+ waiter" && ok "--status reports the beside shadow" || bad "--status has no beside-shadow line: $(bash "$HEAVY" --status 2>&1 | tail -3)"
 start=$(date +%s)
 OPENWOP_HEAVY_BESIDE=on bash "$HEAVY" --light --max-wait 3 t:beside -- sh -c 'echo "$OPENWOP_HEAVY_HELD"' >"$TMP/beside.out" 2>"$TMP/beside.err"
 rc=$?
@@ -529,9 +688,10 @@ OPENWOP_HEAVY_BESIDE=on bash "$HEAVY" --light --max-wait 1 t:no-room -- true 2>/
 kill "$h"; wait "$h" 2>/dev/null
 unset OPENWOP_HEAVY_NCPU OPENWOP_HEAVY_BESIDE_MIN_SAMPLES OPENWOP_HEAVY_RENEW_S OPENWOP_HEAVY_KILL_GRACE_S
 
-# 26. The history is append-only, one 14-field row per event, and --history prints it.
-bad_rows=$(awk -F'\t' '!/^#/ && NF != 14' "$HIST" | wc -l | tr -d ' ')
-[ "$bad_rows" -eq 0 ] && ok "every history row has 14 fields" || bad "$bad_rows history rows are malformed"
+# 26. The history is append-only, one 15-field row per event (the 15th is the
+#     beside shadow, ADR 1253 D5), and --history prints it.
+bad_rows=$(awk -F'\t' '!/^#/ && NF != 15' "$HIST" | wc -l | tr -d ' ')
+[ "$bad_rows" -eq 0 ] && ok "every history row has 15 fields" || bad "$bad_rows history rows are malformed"
 [ "$(bash "$HEAVY" --history 3 | wc -l | tr -d ' ')" -eq 3 ] && ok "--history N prints the last N rows" || bad "--history"
 
 # 27. The canonical-copy check (ADR 1232 D6): same bytes pass, drift and a missing copy fail.

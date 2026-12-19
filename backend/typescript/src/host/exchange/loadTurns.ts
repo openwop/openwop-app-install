@@ -9,6 +9,7 @@
 
 import type { Storage } from '../../storage/storage.js';
 import type { ConversationTurn } from '../conversation.js';
+import { TOOL_APPROVAL_SETTLED_EVENT, type UnreportedCall } from '../heldCallCard.js';
 import { CLARIFICATION_ANSWERED_EVENT, CLARIFICATION_REQUESTED_EVENT, type ChatAnswerRecord, type ChatAskRecord } from '../clarificationChat.js';
 
 /** Reconstruct the conversation's turns from the durable event log (sorted by
@@ -29,6 +30,8 @@ interface TurnsCacheEntry {
    *  same events in the same pass (conversationId → askId → record). */
   asks: Map<string, Map<string, ChatAskRecord>>;
   answers: Map<string, Map<string, ChatAnswerRecord>>;
+  /** ADR 1156 (2026-12-17) — approved calls that ran in failed turns since the last reply. */
+  unreported: Map<string, UnreportedCall[]>;
 }
 const turnsCache = new Map<string, TurnsCacheEntry>();
 const TURNS_CACHE_MAX_RUNS = 500; // oldest-entry eviction backstop
@@ -51,7 +54,7 @@ export async function loadTurns(storage: Storage, runId: string, conversationId:
     }
     // The cursor is EXCLUSIVE and the first event is sequence 0 (RFC 0171 §A.3),
     // so a fresh entry starts at -1; 0 skipped the run's first turn.
-    entry = { lastSeq: -1, byConversation: new Map(), asks: new Map(), answers: new Map() };
+    entry = { lastSeq: -1, byConversation: new Map(), asks: new Map(), answers: new Map(), unreported: new Map() };
     turnsCache.set(runId, entry);
   }
   // Drain new events in batches (fromSeq is EXCLUSIVE in the adapters).
@@ -75,8 +78,16 @@ export async function loadTurns(storage: Storage, runId: string, conversationId:
         store.set(p.conversationId, m);
         continue;
       }
+      if (e.type === TOOL_APPROVAL_SETTLED_EVENT) {
+        const s = e.payload as { askId?: unknown; toolName?: unknown; outcome?: unknown; replyFailed?: unknown };
+        if (s.replyFailed === true && s.outcome === 'ran' && typeof s.askId === 'string' && typeof s.toolName === 'string') {
+          entry.unreported.set(p.conversationId, [...(entry.unreported.get(p.conversationId) ?? []), { askId: s.askId, toolName: s.toolName }]);
+        }
+        continue;
+      }
       const turn = e.type === 'conversation.opened' ? p.initialTurn : e.type === 'conversation.exchanged' ? p.turn : undefined;
       if (!turn) continue;
+      if (turn.role === 'agent') entry.unreported.delete(p.conversationId); // that reply was told
       const list = entry.byConversation.get(p.conversationId) ?? [];
       list.push(turn);
       entry.byConversation.set(p.conversationId, list);
@@ -104,4 +115,11 @@ export async function loadClarificationState(
     asks: entry?.asks.get(conversationId) ?? new Map(),
     answers: entry?.answers.get(conversationId) ?? new Map(),
   };
+}
+
+/** ADR 1156 (2026-12-17) — the approved calls that ran in failed turns since the last agent
+ *  reply, from the same fold (it drains first). */
+export async function loadUnreportedCalls(storage: Storage, runId: string, conversationId: string): Promise<readonly UnreportedCall[]> {
+  await loadTurns(storage, runId, conversationId);
+  return turnsCache.get(runId)?.unreported.get(conversationId) ?? [];
 }

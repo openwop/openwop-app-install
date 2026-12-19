@@ -43,7 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
-import type { CollectionDeclaration, ReferenceDeclaration } from '../src/host/dataCatalog.js';
+import { declarePurgeHook, type CollectionDeclaration, type PurgeHookDeclaration, type ReferenceDeclaration } from '../src/host/dataCatalog.js';
 import type { CatalogEntryLike } from '../src/host/orphanScan.js';
 import { initHostExtPersistence, __resetHostExtPersistence, purgeTenantHostExt, registerTenantPurgeHook } from '../src/host/hostExtPersistence.js';
 import {
@@ -607,6 +607,27 @@ describe('ADR 1191 review — (10) the heartbeat and the onPurged path', () => {
     // It reaches the compare's undeclared list unless its id is a declared namespace.
     expect(undeclaredTouched(entries, { lane: 'account', steps: [], hostextNamespaces: ['purge-hook:adr1191-probe', 'purge-hook:w:parent'] }))
       .toEqual(['purge-hook:adr1191-probe']);
+  });
+
+  it('ENV-N4: a purge hook that declares what it deletes is declared; a cover the catalog does not declare keeps it undeclared', () => {
+    const hooks = new Map<string, PurgeHookDeclaration>([
+      ['raw-probe', { id: 'raw-probe', owner: 'host', description: 'a raw kv prefix', covers: ['external:media-blobs', 'sql:analytics_event_outbox'] }],
+      ['ns-probe', { id: 'ns-probe', owner: 'host', description: 'rows of a declared namespace', covers: ['w:parent'] }],
+      ['bad-probe', { id: 'bad-probe', owner: 'host', description: 'names an undeclared namespace', covers: ['not:declared'] }],
+      // Naming an external store or SQL table off the closed list covers nothing.
+      ['forged-probe', { id: 'forged-probe', owner: 'host', description: 'names stores off the list', covers: ['external:anything', 'sql:whatever'] }],
+    ]);
+    const touched = { lane: 'account' as const, steps: [], hostextNamespaces: ['purge-hook:raw-probe', 'purge-hook:ns-probe', 'purge-hook:bad-probe', 'purge-hook:forged-probe', 'purge-hook:undeclared-probe'] };
+    expect(undeclaredTouched(entries, touched, hooks)).toEqual(['purge-hook:bad-probe', 'purge-hook:forged-probe', 'purge-hook:undeclared-probe']);
+    // The registry refuses an unusable declaration and a conflicting re-declaration.
+    expect(() => declarePurgeHook({ id: 'x-envn4', owner: 'host', description: 'd', covers: [] })).toThrow(/covers names nothing/);
+    expect(() => declarePurgeHook({ id: 'x-envn4', owner: 'host', description: 'd', covers: ['not a store'] })).toThrow(/is not a namespace/);
+    // An external store or SQL table must be on the closed list, or the declaration fails.
+    expect(() => declarePurgeHook({ id: 'x-envn4-forged', owner: 'host', description: 'd', covers: ['external:a'] })).toThrow(/PURGE_HOOK_EXTERNAL_STORES/);
+    expect(() => declarePurgeHook({ id: 'x-envn4-forged', owner: 'host', description: 'd', covers: ['sql:users'] })).toThrow(/PURGE_HOOK_EXTERNAL_STORES/);
+    declarePurgeHook({ id: 'x-envn4', owner: 'host', description: 'd', covers: ['external:media-blobs'] });
+    declarePurgeHook({ id: 'x-envn4', owner: 'host', description: 'd', covers: ['external:media-blobs'] });
+    expect(() => declarePurgeHook({ id: 'x-envn4', owner: 'host', description: 'd', covers: ['external:analytics-files'] })).toThrow(/declared twice/);
   });
 });
 

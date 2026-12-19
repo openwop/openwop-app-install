@@ -197,6 +197,25 @@ The original 5231-byte 2489 rationale is preserved verbatim in Appendix A. These
 - **Evidence history:** frozen 2515 still delivered zero response patches for its actual 9 pairs/all 11 planned patches. Later full-body selection and2533's two new-file patches did not retrospectively complete it. Frozen2537's null ledger digest remains historical; 2540 separately acquired b771c3791fa8675dce286a463a36fa8d468eadbc190cd457491de4837f95f323.
 - **Resource/authority history:** historical Macguard labels remain historical source statements, not a proven permanent ban or reset condition. This task performs no guard action. The official metadata receipt and native application execution counts are separate evidence.
 
+### 7.1 Addendum — token publication and notification feed lifetimes (2026-12-01)
+
+Two lifetime gaps sit next to the transition owner, and neither is a second auth store:
+
+- **Firebase ID-token publication.** `onIdTokenChanged` and the demand refresher each start a
+  publication generation (a fresh frozen object, continuation identity only). A token read that
+  finishes after a newer SDK event or refresh has started does not publish, so a delayed token
+  for account A cannot land after B's. A changed user clears the published token before B's is
+  awaited, so A's credential is not attached in between. #6214's containment is kept: every
+  publish goes through `containAuthChangeDispatch`, so a throwing listener never clears a token
+  Firebase issued. A failed demand refresh keeps the last credential.
+- **Notification store.** `refresh` and the stream callbacks are fenced by the store's own
+  lifetime epoch, so a refresh or stream event from before a disconnect (or a sign-out and
+  sign-in) cannot repopulate the feed afterwards.
+
+Rescued from Codex's 945913dba6 (the rest of that commit is superseded by D2a, which reloads
+after a server-completed switch). Witnessed by `firebase.tokenPublication.test.ts` and
+`notificationStoreLifetime.test.tsx`.
+
 ## 8. Architectural assessment, qualification and falsification
 
 The selected design fits the existing owners and extension seams. Independent source review2572 and architecture review2590 support the bounded design acceptance recorded in section1. Acceptance proves no native correctness and does not remove the ordinary code/UX/NFR/gate/release requirements.

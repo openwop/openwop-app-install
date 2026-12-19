@@ -105,9 +105,10 @@ function schedulePersist(): void {
     persistScheduled = false;
     try {
       const trimmed = entries.slice(-PERSIST_MAX).map((e) => {
-        let out = e.responseBody && e.responseBody.length > PERSIST_RESPONSE_BYTES
-          ? { ...e, responseBody: e.responseBody.slice(0, PERSIST_RESPONSE_BYTES), responseTruncated: true }
-          : e;
+        const safe = redactEntryCredentials(e);
+        let out = safe.responseBody && safe.responseBody.length > PERSIST_RESPONSE_BYTES
+          ? { ...safe, responseBody: safe.responseBody.slice(0, PERSIST_RESPONSE_BYTES), responseTruncated: true }
+          : safe;
         // The live timeline can hold 100 × 2 KB; the mirror keeps its FIRST events (the
         // panel's labels say "first N") and records how many it dropped, so a restored
         // row can say it is partial instead of silently shrinking.
@@ -127,19 +128,24 @@ function schedulePersist(): void {
 
 /** Rehydrate the buffer from sessionStorage on boot. No-op if the buffer
  *  already has entries (don't clobber a live session) or the persisted state
- *  is absent/corrupt. */
+ *  is absent/corrupt. Existing mirrors are retired, sanitized, then rewritten
+ *  only when full capture is enabled; liveness/off modes do not read them. */
 function hydrateFromStorage(): void {
   if (!canPersist() || entries.length > 0) return;
   try {
     const raw = window.sessionStorage.getItem(STORAGE_KEY);
     if (!raw) return;
+    // Retire the old diagnostic mirror before exposing restored rows. Full capture
+    // rewrites only sanitized rows through notify; storage failures remain best-effort.
+    window.sessionStorage.removeItem(STORAGE_KEY);
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return;
     for (const e of parsed as NetworkEntry[]) {
       if (!e || typeof e.id !== 'string' || typeof e.url !== 'string') continue;
+      const safe = redactEntryCredentials({ ...e, path: typeof e.path === 'string' ? e.path : relativePath(e.url) });
       // A request still open when the page unloaded (an event stream usually is) has
       // no end we can know. Restored as-is it would read "still running" forever.
-      entries.push(e.finishedAt === undefined && e.error === undefined ? { ...e, unfinishedAtReload: true } : e);
+      entries.push(safe.finishedAt === undefined && safe.error === undefined ? { ...safe, unfinishedAtReload: true } : safe);
     }
   } catch {
     /* corrupt persisted state — ignore and start fresh */
@@ -155,7 +161,7 @@ function notify(): void {
 }
 
 function push(entry: NetworkEntry): void {
-  entries.push(entry);
+  entries.push(redactEntryCredentials(entry));
   if (entries.length > MAX_ENTRIES) entries.splice(0, entries.length - MAX_ENTRIES);
   notify();
 }
@@ -163,7 +169,7 @@ function push(entry: NetworkEntry): void {
 function update(id: string, patch: Partial<NetworkEntry>): void {
   const idx = entries.findIndex((e) => e.id === id);
   if (idx < 0) return;
-  entries[idx] = { ...entries[idx]!, ...patch };
+  entries[idx] = redactEntryCredentials({ ...entries[idx]!, ...patch });
   notify();
 }
 
@@ -217,12 +223,44 @@ const SECRET_FIELD_KEYS = new Set([
   'value', 'apikey', 'api_key', 'secret', 'password', 'privatekey', 'private_key', 'credential', 'token',
 ]);
 
-/** Best-effort JSON scrub: replace any secret-named string field (at any depth)
- *  with `[redacted]`. Returns the input verbatim when it isn't JSON or holds no
- *  secret-named field, so benign / non-JSON bodies pass through unchanged. */
+/** Query names are decoded once, case-insensitively. Reuse the body vocabulary
+ *  and cover the explicit OAuth credential spellings without treating every `key`
+ *  or arbitrary short value as a secret. This changes diagnostics, never transport. */
+const SECRET_QUERY_KEYS = new Set([
+  ...SECRET_FIELD_KEYS, 'access_token', 'refresh_token', 'id_token', 'client_secret', 'authorization',
+]);
+
+/** Preserve benign query bytes/order/duplicates. A malformed encoded NAME has no
+ *  safe classification, so discard its diagnostic value rather than echo it. The
+ *  lexical pass also works on a URL inside plain error text without a URL-parse
+ *  fallback that could return the original credential. This is not a universal
+ *  secret detector for unknown names, path tokens or arbitrary prose. */
+function redactCredentialQueries(text: string): { text: string; hasCredentialQuery: boolean } {
+  let hasCredentialQuery = false;
+  const redacted = text.replace(/([?&])([^=&#]*)(?:=[^&#]*)?/g, (field, separator: string, key: string) => {
+    let sensitive: boolean;
+    try {
+      sensitive = SECRET_QUERY_KEYS.has(decodeURIComponent(key.replace(/\+/g, ' ')).toLowerCase());
+    } catch {
+      sensitive = true;
+    }
+    if (!sensitive) return field;
+    hasCredentialQuery = true;
+    return `${separator}${key}=[redacted]`;
+  });
+  return { text: redacted, hasCredentialQuery };
+}
+
+/** Scrub secret-named JSON string fields and recognized credential-query syntax
+ *  inside diagnostic strings. Benign fields and non-JSON text are unchanged when
+ *  neither predicate matches; opaque unlabelled values need request-level suppression. */
 function scrubSecretFields(body: string): string {
   try {
     const parsed: unknown = JSON.parse(body);
+    if (typeof parsed === 'string') {
+      const safe = redactCredentialQueries(parsed).text;
+      return safe === parsed ? body : JSON.stringify(safe);
+    }
     if (parsed && typeof parsed === 'object') {
       let touched = false;
       const scrub = (o: Record<string, unknown>): void => {
@@ -231,6 +269,9 @@ function scrubSecretFields(body: string): string {
           if (SECRET_FIELD_KEYS.has(k.toLowerCase()) && typeof v === 'string') {
             o[k] = '[redacted]';
             touched = true;
+          } else if (typeof v === 'string') {
+            const safe = redactCredentialQueries(v).text;
+            if (safe !== v) { o[k] = safe; touched = true; }
           } else if (v && typeof v === 'object') {
             scrub(v as Record<string, unknown>);
           }
@@ -240,9 +281,9 @@ function scrubSecretFields(body: string): string {
       return touched ? JSON.stringify(parsed) : body;
     }
   } catch {
-    /* not JSON — already length-capped upstream; leave as-is */
+    /* Non-JSON diagnostics still need recognized credential-query redaction. */
   }
-  return body;
+  return redactCredentialQueries(body).text;
 }
 
 /** Strip plaintext credential material from a captured request body before it
@@ -265,6 +306,44 @@ export function redactResponseBody(path: string, body: string | undefined): stri
     return '[redacted: credential response body]';
   }
   return scrubSecretFields(body);
+}
+
+/** One recorder-owned boundary for live updates, subscriptions and old mirrors.
+ *  Keep the native request/response/error with the caller; only diagnostics change. */
+function redactEntryCredentials(entry: NetworkEntry): NetworkEntry {
+  const url = redactCredentialQueries(entry.url);
+  const path = redactCredentialQueries(entry.path);
+  const credentialRequest = url.hasCredentialQuery || path.hasCredentialQuery;
+  const error = typeof entry.error === 'string'
+    ? (credentialRequest
+      ? '[redacted: credential request error]'
+      : redactCredentialQueries(entry.error).text)
+    : undefined;
+  const requestBody = typeof entry.requestBody === 'string'
+    ? (credentialRequest ? '[redacted: credential request body]' : redactRequestBody(path.text, entry.requestBody))
+    : undefined;
+  const responseBody = typeof entry.responseBody === 'string'
+    ? (credentialRequest ? '[redacted: credential response body]' : redactResponseBody(path.text, entry.responseBody))
+    : undefined;
+  // Old mirrors are loosely admitted: omit malformed known payload slots rather
+  // than forwarding them through the entry spread. SSE keeps only real at/data
+  // pairs; no synthetic timestamp/event is manufactured for a malformed row.
+  const sseEvents = Array.isArray(entry.sseEvents)
+    ? entry.sseEvents
+      .filter((event) => event && typeof event === 'object' && typeof event.at === 'number' && Number.isFinite(event.at) && typeof event.data === 'string')
+      .map((event) => ({ at: event.at, data: credentialRequest ? '[redacted: credential response body]' : (redactResponseBody(path.text, event.data) ?? event.data) }))
+    : undefined;
+  // exactOptionalPropertyTypes: an optional slot is omitted, never set to undefined.
+  const { error: _e, requestBody: _q, responseBody: _r, sseEvents: _s, ...rest } = entry;
+  return {
+    ...rest,
+    url: url.text,
+    path: path.text,
+    ...(error !== undefined ? { error } : {}),
+    ...(requestBody !== undefined ? { requestBody } : {}),
+    ...(responseBody !== undefined ? { responseBody } : {}),
+    ...(sseEvents !== undefined ? { sseEvents } : {}),
+  };
 }
 
 export type RecorderMode = 'off' | 'liveness' | 'full';
@@ -459,7 +538,7 @@ function appendSseEvent(id: string, data: string): boolean {
   if (events.length >= MAX_SSE_EVENTS) return false;
   events.push({ at: Date.now(), data: data.length > MAX_SSE_EVENT_CHARS ? `${data.slice(0, MAX_SSE_EVENT_CHARS)}…` : data });
   const full = events.length >= MAX_SSE_EVENTS;
-  entries[idx] = { ...e, sseEvents: events, ...(full ? { sseEventsTruncated: true } : {}) };
+  entries[idx] = redactEntryCredentials({ ...e, sseEvents: events, ...(full ? { sseEventsTruncated: true } : {}) });
   notify();
   return !full;
 }

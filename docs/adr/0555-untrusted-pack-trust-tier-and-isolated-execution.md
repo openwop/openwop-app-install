@@ -771,7 +771,7 @@ The artifact is `.mjs`, not `.js`, and that is load-bearing: Node decides a
 | Adapter `guarantees` field | `src/host/isolationAdapter.ts` |
 
 Tests: `pack-isolation-escape.test.ts` (25), `pack-isolation-child-adapter.test.ts`
-(17), `pack-isolation-build-wiring.test.ts` (5), shared harness
+(17), `pack-isolation-build-wiring.test.ts` (5; **corrected 2026-12-18:** now 3, two source-text and constant-echo cases were deleted in the test-pruning pass), shared harness
 `test/support/isolatedPack.ts`.
 
 #### Sabotage table — 17 falsifications, every one observed red

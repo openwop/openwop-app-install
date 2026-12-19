@@ -127,6 +127,8 @@ const HOST_LEGACY_SILENT_READ_SITES = [
   ['features/priority-matrix/PriorityMatrixPage.tsx', 'error', 1],
   ['features/product-discovery/DiscoveryPage.tsx', 'error', 1],
   ['features/promotions/PromotionsPage.tsx', 'error', 1],
+  ['features/prompts/PromptLibraryPage.tsx', 'error', 1],
+  ['features/prompts/PromptLibraryPage.tsx', 'saveError', 1],
   ['features/publishing/PublishingPage.tsx', 'error', 1],
   ['features/recommendations/RecommendationsPage.tsx', 'error', 1],
   ['features/settings-shell/BudgetPanel.tsx', 'error', 1],
@@ -150,8 +152,6 @@ const HOST_LEGACY_SILENT_READ_SITES = [
   ['notifications/TeamsDeliverySection.tsx', 'error', 1],
   ['orgs/OrgsPage.tsx', 'error', 1],
   ['orgs/WorkspaceCreateSection.tsx', 'error', 1],
-  ['prompts/PromptLibraryPage.tsx', 'error', 1],
-  ['prompts/PromptLibraryPage.tsx', 'saveError', 1],
   ['prompts/PromptPickerInput.tsx', 'error', 1],
   ['registry/PackBrowser.tsx', 'error', 1],
   ['runs/ActiveRunsTab.tsx', 'listError', 1],
@@ -166,8 +166,8 @@ const HOST_LEGACY_SILENT_READ_SITES = [
   ['settings/AuditLogPage.tsx', 'error', 1],
   ['settings/AuditLogPage.tsx', 'exportError', 1],
   ['settings/EventBindingsPage.tsx', 'error', 1],
-  ['settings/HeartbeatSettingsPage.tsx', 'error', 1],
-  ['walkthroughs/WalkthroughsPage.tsx', 'error', 1],
+  ['features/heartbeat-admin/HeartbeatSettingsPage.tsx', 'error', 1],
+  ['features/walkthroughs/WalkthroughsPage.tsx', 'error', 1], // moved from walkthroughs/ (core-shrink Wave 4, U14)
   ['workforces/TraceSearchPanel.tsx', 'error', 1],
   ['workforces/WorkforcesGalleryPage.tsx', 'error', 1],
 ];

@@ -26,7 +26,8 @@ import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { resolveCallerUser } from '../users/usersGuards.js';
-import { requireString } from '../featureRoute.js';
+import { requireFeatureEnabled, requireString } from '../featureRoute.js';
+import { PROFILE_MEMORY_LABEL, PROFILE_MEMORY_TOGGLE } from './routes.js';
 import { getOrg, resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
 import {
   getProfileKnowledge,
@@ -76,6 +77,9 @@ export function registerProfileKnowledgeRoutes(deps: RouteDeps): void {
   // GET / — the caller's knowledge view.
   app.get(BASE, async (req, res, next) => {
     try {
+      // Core-shrink W2 (user decision 2026-12-17, "off means off") — the view is never
+      // refused: while Personal Memory is off nothing is retrieved for an agent, but the
+      // bindings and documents stay, so their owner must be able to see and remove them.
       const user = await resolveCallerUser(req);
       res.json(await getProfileKnowledge(user.tenantId, user.userId));
     } catch (err) { next(err); }
@@ -84,6 +88,7 @@ export function registerProfileKnowledgeRoutes(deps: RouteDeps): void {
   // POST /retrieve — query the caller's own corpus (docs + notes). Self-read.
   app.post(`${BASE}/retrieve`, async (req, res, next) => {
     try {
+      await requireFeatureEnabled(req, PROFILE_MEMORY_TOGGLE, PROFILE_MEMORY_LABEL); // core-shrink W2 — 404 while off
       const user = await resolveCallerUser(req);
       const query = requireString((req.body ?? {})?.query, 'query');
       res.json(await retrieveForProfile(user.tenantId, user.userId, query));
@@ -93,6 +98,7 @@ export function registerProfileKnowledgeRoutes(deps: RouteDeps): void {
   // POST /bindings — bind an existing collection (needs read in its org).
   app.post(`${BASE}/bindings`, async (req, res, next) => {
     try {
+      await requireFeatureEnabled(req, PROFILE_MEMORY_TOGGLE, PROFILE_MEMORY_LABEL); // core-shrink W2 — 404 while off
       const user = await resolveCallerUser(req);
       const collectionId = requireString((req.body ?? {})?.collectionId, 'collectionId');
       const col = (await listAllTenantCollections(user.tenantId, { subject: user.userId })).find((c) => c.collectionId === collectionId); // KBC-1 / ADR 0643 R3 Blocker 2 — the BIND door resolves the binder against the collection's subject
@@ -107,6 +113,9 @@ export function registerProfileKnowledgeRoutes(deps: RouteDeps): void {
   // own profile is always safe).
   app.delete(`${BASE}/bindings/:collectionId`, async (req, res, next) => {
     try {
+      // Core-shrink W2 review — deleting is never refused, whatever the toggle says: host
+      // retrieval keeps using a bound document while Personal Memory is off, so its owner
+      // must be able to remove it. Only reading and adding are toggle-gated.
       const user = await resolveCallerUser(req);
       await unbindCollection(user.tenantId, user.userId, req.params.collectionId);
       res.status(204).end();
@@ -116,6 +125,7 @@ export function registerProfileKnowledgeRoutes(deps: RouteDeps): void {
   // POST /collections — create + bind a collection (write in org).
   app.post(`${BASE}/collections`, async (req, res, next) => {
     try {
+      await requireFeatureEnabled(req, PROFILE_MEMORY_TOGGLE, PROFILE_MEMORY_LABEL); // core-shrink W2 — 404 while off
       const user = await resolveCallerUser(req);
       const orgId = orgOf(req);
       await requireOrgScope(user.tenantId, user.userId, orgId, 'workspace:write');
@@ -127,6 +137,7 @@ export function registerProfileKnowledgeRoutes(deps: RouteDeps): void {
   // POST /collections/:id/documents — ingest a text document (write in org).
   app.post(`${BASE}/collections/:collectionId/documents`, async (req, res, next) => {
     try {
+      await requireFeatureEnabled(req, PROFILE_MEMORY_TOGGLE, PROFILE_MEMORY_LABEL); // core-shrink W2 — 404 while off
       const user = await resolveCallerUser(req);
       const orgId = orgOf(req);
       await requireOrgScope(user.tenantId, user.userId, orgId, 'workspace:write');
@@ -138,6 +149,9 @@ export function registerProfileKnowledgeRoutes(deps: RouteDeps): void {
   // DELETE /collections/:id/documents/:docId — delete a document (write in org).
   app.delete(`${BASE}/collections/:collectionId/documents/:documentId`, async (req, res, next) => {
     try {
+      // Core-shrink W2 review — deleting is never refused, whatever the toggle says: host
+      // retrieval keeps using a bound document while Personal Memory is off, so its owner
+      // must be able to remove it. Only reading and adding are toggle-gated.
       const user = await resolveCallerUser(req);
       const orgId = orgOf(req);
       await requireOrgScope(user.tenantId, user.userId, orgId, 'workspace:write');

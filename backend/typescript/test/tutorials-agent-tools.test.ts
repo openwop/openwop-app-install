@@ -25,6 +25,15 @@ vi.mock('../src/features/tutorials/tutorialsService.js', () => service);
 const store = vi.hoisted(() => ({ listTutorialProgress: vi.fn() }));
 vi.mock('../src/features/tutorials/progressStore.js', () => store);
 
+// Core-shrink Wave 1 (ADR 1241 P5, W1d) — both tools now resolve the `tutorials`
+// toggle. This harness boots no toggle registry, so the access read is stubbed:
+// ON by default (every case below), OFF in the dedicated case at the end.
+const access = vi.hoisted(() => ({ resolveFeatureAccess: vi.fn() }));
+vi.mock('../src/host/agentToolKit.js', async (orig) => ({
+  ...(await orig<typeof import('../src/host/agentToolKit.js')>()),
+  resolveFeatureAccess: access.resolveFeatureAccess,
+}));
+
 const { registerTutorialsAgentTools, TUTORIALS_CATALOG_TOOL_ID, TUTORIALS_GET_TOOL_ID } =
   await import('../src/features/tutorials/agentTools.js');
 
@@ -53,6 +62,7 @@ beforeEach(() => {
   service.listTutorials.mockResolvedValue({ tutorials: [TUT], degraded: false });
   service.getTutorial.mockResolvedValue(TUT);
   store.listTutorialProgress.mockResolvedValue([PROGRESS]);
+  access.resolveFeatureAccess.mockResolvedValue({ enabled: true });
 });
 
 const call = (id: string, input: Record<string, unknown>, scope: BundleScope) => registered.get(id)!.run(input, scope);
@@ -160,5 +170,33 @@ describe('answers', () => {
     const out = JSON.parse((await call(TUTORIALS_CATALOG_TOOL_ID, {}, { tenantId: TENANT, actingUserId: ALICE })).content);
     expect(out.tutorials[0].completedSteps).toBe(1);
     expect(out.progressNote).toBeUndefined();
+  });
+});
+
+describe('core-shrink W1d — the tutorials toggle', () => {
+  it('both tools ask the tutorials toggle with the run scope', async () => {
+    const scope = { tenantId: TENANT, actingUserId: ALICE };
+    await call(TUTORIALS_CATALOG_TOOL_ID, {}, scope);
+    await call(TUTORIALS_GET_TOOL_ID, { tutorialId: TUT.id }, scope);
+    expect(access.resolveFeatureAccess).toHaveBeenCalledTimes(2);
+    for (const c of access.resolveFeatureAccess.mock.calls) expect(c).toEqual(['tutorials', scope]);
+  });
+
+  it('OFF: both tools refuse with feature_disabled and read nothing', async () => {
+    access.resolveFeatureAccess.mockResolvedValue({ enabled: false });
+    for (const [id, input] of [[TUTORIALS_CATALOG_TOOL_ID, {}], [TUTORIALS_GET_TOOL_ID, { tutorialId: TUT.id }]] as const) {
+      const out = await call(id, input, { tenantId: TENANT, actingUserId: ALICE });
+      expect(out.content).toContain('feature_disabled');
+    }
+    expect(service.listTutorials).not.toHaveBeenCalled();
+    expect(service.getTutorial).not.toHaveBeenCalled();
+    expect(store.listTutorialProgress).not.toHaveBeenCalled();
+  });
+
+  it('an unreadable toggle refuses too (fail closed, never a half-answer)', async () => {
+    access.resolveFeatureAccess.mockResolvedValue(null);
+    const out = await call(TUTORIALS_CATALOG_TOOL_ID, {}, { tenantId: TENANT, actingUserId: ALICE });
+    expect(out.content).toContain('feature_disabled');
+    expect(service.listTutorials).not.toHaveBeenCalled();
   });
 });

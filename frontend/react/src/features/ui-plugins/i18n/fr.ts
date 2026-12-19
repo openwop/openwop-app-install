@@ -50,4 +50,10 @@ export const messages = {
   tierTrusted: 'De confiance (signé)',
   tierCommunity: 'Communauté (bac à sable)',
   trustedLiveExplainer: "Ce plugin est signé par une clé épinglée par l'opérateur et s'exécute dans le cadre principal avec une intégration complète. La signature et la révocation sont revérifiées à chaque chargement.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  pluginsEmpty: 'Aucun plugin servi.',
+  pluginsServed: 'Servis',
+  pluginsTrusted: 'De confiance',
+  pluginsCommunity: 'Communauté',
 } as const;

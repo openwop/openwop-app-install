@@ -81,6 +81,8 @@ describe('UX-BLD-2 — an unavailable cost estimate never reads as a price', () 
           onOpenEvals={vi.fn()}
           costHeatmapOn={false}
           onToggleCostHeatmap={vi.fn()}
+          populationOn={false}
+          onTogglePopulation={vi.fn()}
           publish={null}
           onPublishChanges={vi.fn()}
           collab={null}

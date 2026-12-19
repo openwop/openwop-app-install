@@ -27,7 +27,8 @@ import { isTenantBulkTable } from '../src/storage/auditTenant.js';
 
 /** Child tables the teardown DELETEs via a run_id parent key. */
 const CASCADED_BY_RUN_ID = new Set([
-  'events', 'interrupts', 'invocation_log', 'invocation_claim', 'envelope_correlations',
+  // `envelope_correlations` left with ADR 1008 P1 (SQLite mig 62 dropped it).
+  'events', 'interrupts', 'invocation_log', 'invocation_claim',
   // ADR 0591 — the effect escape ledger. Run-keyed with no tenant_id (its rows
   // describe one run's effects), so it escapes introspection and only leaves
   // with the run. This guard is what caught it; the cascade is wired at all

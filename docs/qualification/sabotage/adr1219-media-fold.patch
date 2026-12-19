@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/inMemorySurfaces.ts
++++ b/backend/typescript/src/host/inMemorySurfaces.ts
+@@ -2194,7 +2194,7 @@ async function readMediaEntryRaw(token: string): Promise<MediaAssetEntry | null>
+  *  pre-1219 row that was ALREADY folded derives the wrong key; that case is
+  *  recorded in ADR 1219 P1, not guessed at here. */
+ function storedBlobKey(e: Pick<MediaAssetEntry, 'tenantId' | 'token' | 'blobKey'>): string {
+-  return e.blobKey ?? mediaBlobKey(e.tenantId, e.token);
++  return mediaBlobKey(e.tenantId, e.token);
+ }
+ 
+ async function deleteMediaBlob(e: Pick<MediaAssetEntry, 'tenantId' | 'token' | 'bytesAt' | 'blobKey'>): Promise<void> {

@@ -139,13 +139,11 @@ export async function reconcileStaleRequests(storage: Storage, mode: 'report' | 
   return report;
 }
 
-let installed = false;
-
-/** Subscribe once at boot. A second call is a no-op. */
+/** Subscribe at boot. A later boot in the same process REPLACES the subscription,
+ *  so requests retire against the live storage, not the first one this process
+ *  ever booted (ADR 1237 P2: the old once-flag kept the first boot's storage). */
 export function installRequestRetirement(storage: Storage): void {
-  if (installed) return;
-  installed = true;
-  getEventLog().subscribe((event) => {
+  getEventLog().subscribeAs('notifications.retire-requests', (event) => {
     void retireRequestsFor(storage, event);
   });
 }

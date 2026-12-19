@@ -97,3 +97,47 @@ That volume is on the same host as the database, so set
 point-in-time recovery: you can lose up to one interval. Rehearse a restore with
 `scripts/restore-drill.sh --tier small-team --newest-backup --dump <newest dump>`;
 see [`../RESTORE.md`](../RESTORE.md).
+
+Check every day that the sidecar is still writing dumps:
+`scripts/backup-age.sh --pack compose --container <the db-backup container>`
+exits 1 when the newest dump is over 25 hours old (ADR 1218 D4). Run it from
+cron and mail yourself on a non-zero exit; the one-line wrapper is in
+[`../RESTORE.md`](../RESTORE.md#watch-the-backup-age-every-day-adr-1218-d4).
+
+## Alerts
+
+Alerts: unobservable on this pack until a two-severity alert drill is recorded in `docs/qualification/alert-drills/`.
+
+The app writes an `app_alert` line when a Data Health check needs someone, but
+it never sends anything itself (ADR 1242 D6). On Compose the notifier sidecar
+delivers them:
+
+```bash
+# in .env
+OPENWOP_ALERTS_TOKEN=$(openssl rand -hex 32)
+OPENWOP_ALERT_WEBHOOK_URL=https://ntfy.sh/<a topic only you know>   # or a Slack-compatible webhook
+
+docker compose -f docker-compose.yml -f docker-compose.alerts.yml up -d
+```
+
+Every 15 minutes it asks the backend for an alert pass, reads what is firing,
+and posts each alert that starts or stops to your webhook, once. A backend that
+does not answer is posted as a page. The overlay also sets
+`OPENWOP_ALERT_DELIVERY=notifier`, which Data Health's Alerting check reports.
+
+**Prove it reaches you.** Run `scripts/alert-test.sh --url <your app>` with a
+superadmin token in `OPENWOP_TOKEN`. It writes one `page` and one `ticket` test
+alert. When both have arrived, report the times with the `--report` command it
+prints. The Alerting check then reads "tested" for 100 days.
+
+**Silence a signal** you are already handling:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.alerts.yml run --rm alert-notify \
+  node /notify/alert-notify.mjs --silence data.pool.pressure --for 24h
+```
+
+**The limit.** The notifier runs on the same host as the app. If the host goes
+down, nothing is posted. Add an uptime check on your public URL from somewhere
+else. What each alert means, and what to do, is in
+[`docs/runbooks/data-alerts.md`](../../docs/runbooks/data-alerts.md).

@@ -8,7 +8,6 @@ export const CORE_PAGE_SPOTLIGHTS: ReadonlyArray<readonly [string, string, strin
   ['workforces.page.view', '/workforces', 'workforces.page'],
   ['agent-templates.page.view', '/agents/templates', 'agent-templates.page'],
   ['roster.page.view', '/roster', 'roster.page'],
-  ['prompts.page.view', '/prompts', 'prompts.page'],
   ['memory.page.view', '/memory', 'memory.page'],
   ['capabilities.page.view', '/capabilities', 'capabilities.page'],
   ['cli.page.view', '/cli', 'cli.page'],

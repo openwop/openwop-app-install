@@ -21,7 +21,7 @@ import {
 } from '../src/features/cms/cmsService.js';
 import {
   createEntity, deleteEntityType, getEntityType, getSystemEntity, queryEntities, updateEntityType,
-} from '../src/features/entities/entitiesService.js';
+} from '../src/host/contentKernel/entitiesService.js';
 
 const T = 'tenant-kernel';
 const ORG = 'org-kernel';

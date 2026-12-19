@@ -94,6 +94,16 @@ describe('ads dry-run / preview (ADR 0167)', () => {
     ...extra,
   });
 
+  it('the platform payload carries no [src_N] source marker (ADR 0355, 2026-12-15)', async () => {
+    const marked = { headline: 'Pick faster [src_1]', description: 'Checkout in one tap [src_2]', bodyText: '40% faster checkout [src_1]. [New]', ctaText: 'LEARN_MORE' };
+    const out = await adapter().publishAd(args('meta', 'brief-DRY-MARKERS', { dryRun: true, copy: marked, campaignName: 'Summer Sale [src_1]' }));
+    expect(out.outcome).toBe('preview');
+    if (out.outcome !== 'preview') return;
+    const plan = JSON.stringify(out.plan);
+    expect(plan).not.toContain('src_');
+    expect(plan).toContain('40% faster checkout. [New]');
+  });
+
   it('Meta: returns a PAUSED plan (incl. the real creative step) and makes ZERO platform calls', async () => {
     const out = await adapter().publishAd(args('meta', 'brief-DRY-META', { dryRun: true }));
     expect(out.outcome).toBe('preview');

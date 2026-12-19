@@ -11,9 +11,13 @@ import { useTranslation } from 'react-i18next';
 import { formatCurrency, formatDateTime, formatNumber } from '../../i18n/format.js';
 import type { ReportMetric } from './reportsClient.js';
 
+/** The table never reads `previous`; accept the consumed fields without
+ * requiring unrendered comparison metadata at the public boundary. */
+export type ReportFigure = Pick<ReportMetric, 'value' | 'unit' | 'currency' | 'lineage'>;
+
 type TFn = ReturnType<typeof useTranslation>['t'];
 
-function MetricValue({ m, t }: { m: ReportMetric; t: TFn }): JSX.Element {
+function MetricValue({ m, t }: { m: ReportFigure; t: TFn }): JSX.Element {
   if (m.value === null) return <span className="muted">{t('reportsNotAvailable')}</span>;
   if (m.unit === 'currency') return <>{m.currency ? formatCurrency(m.value, m.currency) : t('reportsNoCurrency', { amount: formatNumber(m.value) })}</>;
   return <>{formatNumber(m.value)}</>;
@@ -38,7 +42,7 @@ function sourceLabel(source: string, t: TFn): string {
 }
 
 /** A plain-words label for a metric key (`kpi.spend` → "Ad performance: Spend"). */
-function metricLabel(key: string, m: ReportMetric, t: TFn): string {
+function metricLabel(key: string, m: ReportFigure, t: TFn): string {
   const dot = key.lastIndexOf('.');
   const name = key.slice(dot + 1);
   const section = SOURCE_KEYS[m.lineage.source] ? sourceLabel(m.lineage.source, t) : key.slice(0, dot);
@@ -46,7 +50,7 @@ function metricLabel(key: string, m: ReportMetric, t: TFn): string {
 }
 
 /** Every figure in the snapshot, sorted by key, in the `campaign-ops` namespace. */
-export function ReportFiguresTable({ metrics, title }: { metrics: Record<string, ReportMetric>; title: string }): JSX.Element {
+export function ReportFiguresTable({ metrics, title }: { metrics: Record<string, ReportFigure>; title: string }): JSX.Element {
   const { t } = useTranslation('campaign-ops');
   const rows = Object.entries(metrics).sort(([a], [b]) => a.localeCompare(b));
   return (

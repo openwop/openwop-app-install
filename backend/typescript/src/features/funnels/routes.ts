@@ -22,14 +22,17 @@ import { collectEvent } from '../cdp/collectService.js';
 import { isSubmissionHeld } from '../forms/formsService.js';
 import { createLogger } from '../../observability/logger.js';
 import {
-  listFunnels, getFunnel, createFunnel, updateFunnel, deleteFunnel,
+  listFunnels, getFunnel, createFunnel, cloneFunnel, updateFunnel, deleteFunnel,
   publishFunnel, unpublishFunnel, archiveFunnel,
   getPublishedFunnelBySlug, publicFunnelStep, setStepExperiment, stopStepExperiment, SERVER_OUTCOME_KINDS, funnelPublicUrl,
   type Funnel, type PublicFunnelStep,
 } from './funnelsService.js';
-import { stepExperimentResults } from './funnelStats.js';
-import { getFunnelStats, rebuildFunnelStats, FUNNEL_STATS_EVENT_WINDOW } from './funnelStats.js';
+import { stepExperimentResults, FUNNEL_STATS_PERIOD_DAYS, funnelStatsInPeriod, funnelStatsSince, type FunnelStatsPeriodDays } from './funnelStats.js';
+import { getFunnelStats, rebuildFunnelStats, typicalStepTime, FUNNEL_STATS_EVENT_WINDOW } from './funnelStats.js';
 import { resolveNextStepIx, STEP_OUTCOMES, type RoutingContext, type StepOutcome } from './funnelRouting.js';
+import { funnelStructureProblems } from './funnelStructure.js';
+import { funnelTestRun } from './funnelTestRun.js';
+import { servingDefaults } from '../../host/experiments/serveDefaults.js';
 
 const log = createLogger('funnels');
 const FEATURE = { toggleId: 'funnels', label: 'Funnels' };
@@ -46,13 +49,13 @@ function visitorKey(req: Request): string {
   return vk.length > 0 && vk.length <= MAX_VK ? vk : '';
 }
 
-/** Bounded utm_* extraction from the query string (first 5 keys). */
+/** Bounded utm_* extraction from the query string (first 6 keys: the six standard tags). */
 function utmParams(req: Request): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(req.query)) {
     if (!k.startsWith('utm_') || typeof v !== 'string') continue;
     out[k.slice(4).slice(0, 64)] = v.slice(0, 200);
-    if (Object.keys(out).length >= 5) break;
+    if (Object.keys(out).length >= 6) break;
   }
   return out;
 }
@@ -151,7 +154,9 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
       if (!funnel) throw new OpenwopError('not_found', 'Funnel not found.', 404, {});
       // ADR 0948 P6a — the one public URL (the platform viewer until custom-domain
       // funnels are served; never a link that would not work).
-      res.json({ funnel, publicUrl: await funnelPublicUrl(funnel, publicBaseUrl(req)) });
+      // FUN-06 — the routing mistakes of the funnel AS SAVED, so the editor can show
+      // them before anyone presses Publish (which refuses the blocking ones).
+      res.json({ funnel, publicUrl: await funnelPublicUrl(funnel, publicBaseUrl(req)), structureProblems: funnelStructureProblems(funnel.steps) });
     } catch (err) { next(err); }
   });
 
@@ -174,6 +179,17 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
       const funnel = await updateFunnel(tenantId, orgId, req.params.funnelId, { name: b.name, slug: b.slug, steps: b.steps, completionCta: b.completionCta, campaignId: b.campaignId, primaryHostname: b.primaryHostname, ...(b.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: b.expectedUpdatedAt } : {}) });
       if (!funnel) throw new OpenwopError('not_found', 'Funnel not found.', 404, {});
       res.json({ funnel });
+    } catch (err) { next(err); }
+  });
+
+  // FUN-10 — a draft copy in the same workspace. A create: `workspace:write`, and the
+  // copy is the caller's (`createdBy`). An optional `name` (the UI sends a localized one).
+  app.post(`${BASE}/funnels/:funnelId/clone`, async (req: Request, res: Response, next) => {
+    try {
+      const { user, orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'workspace:write');
+      const funnel = await cloneFunnel(tenantId, orgId, req.params.funnelId, { createdBy: user.userId, name: (req.body ?? {}).name });
+      if (!funnel) throw new OpenwopError('not_found', 'Funnel not found.', 404, {});
+      res.status(201).json({ funnel });
     } catch (err) { next(err); }
   });
 
@@ -221,7 +237,7 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/funnels/:funnelId/steps/:stepId/experiment`, async (req: Request, res: Response, next) => {
     try {
       const { orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'workspace:write');
-      const funnel = await setStepExperiment(tenantId, orgId, req.params.funnelId, req.params.stepId, (req.body ?? {}).variants);
+      const funnel = await setStepExperiment(tenantId, orgId, req.params.funnelId, req.params.stepId, (req.body ?? {}).variants, (req.body ?? {}).sameVisitorsAs);
       if (!funnel) throw new OpenwopError('not_found', 'Funnel not found.', 404, {});
       res.status(201).json({ funnel });
     } catch (err) { next(err); }
@@ -247,21 +263,66 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
 
   // ── Analytics (Phase 3 — authed reads over the DERIVED day rows) ──────────
 
+  // FUN-12 — the path one described visitor would take through the funnel AS SAVED
+  // (draft or live). A read: nothing is recorded, served or charged. `accepted` and
+  // `declined` are comma-separated step ids; link tags ride the usual `utm_*` params.
+  app.get(`${BASE}/funnels/:funnelId/test-run`, async (req: Request, res: Response, next) => {
+    try {
+      const { orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'workspace:read');
+      const funnel = await getFunnel(tenantId, orgId, req.params.funnelId);
+      if (!funnel) throw new OpenwopError('not_found', 'Funnel not found.', 404, {});
+      const known = new Set(funnel.steps.map((s) => s.stepId));
+      const outcomes: Record<string, StepOutcome> = {};
+      for (const outcome of STEP_OUTCOMES) {
+        const raw = req.query[outcome];
+        if (raw === undefined) continue;
+        if (typeof raw !== 'string') throw new OpenwopError('validation_error', `${outcome} must be a comma-separated list of step ids.`, 400, { field: outcome });
+        for (const stepId of raw.split(',').map((x) => x.trim()).filter(Boolean)) {
+          if (!known.has(stepId)) throw new OpenwopError('validation_error', `${outcome} names a step this funnel does not have: ${stepId.slice(0, 128)}`, 400, { field: outcome });
+          if (outcomes[stepId] !== undefined && outcomes[stepId] !== outcome) throw new OpenwopError('validation_error', 'A step cannot be both accepted and declined.', 400, { field: outcome, stepId });
+          outcomes[stepId] = outcome;
+        }
+      }
+      const utm = utmParams(req);
+      res.json({ funnelId: funnel.funnelId, updatedAt: funnel.updatedAt, visitor: { utm, outcomes }, ...funnelTestRun(funnel.steps, { utm, outcomes }) });
+    } catch (err) { next(err); }
+  });
+
   app.get(`${BASE}/funnels/:funnelId/stats`, async (req: Request, res: Response, next) => {
     try {
       const { orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'workspace:read');
       const funnel = await getFunnel(tenantId, orgId, req.params.funnelId);
       if (!funnel) throw new OpenwopError('not_found', 'Funnel not found.', 404, {});
-      const days = await getFunnelStats(tenantId, orgId, funnel.funnelId);
+      // FUN-07 — `?days=7|30|90` narrows the read to a period ending today (UTC).
+      // Absent = every day row there is. Anything else is refused, never ignored: a
+      // silently dropped filter would show all-time numbers under a period's label.
+      const daysQ = req.query.days;
+      let periodDays: FunnelStatsPeriodDays | null = null;
+      if (daysQ !== undefined) {
+        const n = typeof daysQ === 'string' && /^\d{1,3}$/.test(daysQ) ? Number(daysQ) : NaN;
+        if (!(FUNNEL_STATS_PERIOD_DAYS as readonly number[]).includes(n)) {
+          throw new OpenwopError('validation_error', `Query \`days\` must be one of: ${FUNNEL_STATS_PERIOD_DAYS.join(', ')}.`, 400, { field: 'days' });
+        }
+        periodDays = n as FunnelStatsPeriodDays;
+      }
+      const since = periodDays === null ? null : funnelStatsSince(periodDays);
+      const allDays = await getFunnelStats(tenantId, orgId, funnel.funnelId);
+      const days = funnelStatsInPeriod(allDays, since);
       // per-step totals in STEP ORDER (steps no longer on the funnel — e.g. a
       // removed step with history — are appended, tolerate-on-read)
       const totals = new Map<string, { views: number; completions: number; unattributed: number; revenue: number; orders: number; revenueByCurrency: Record<string, number> }>();
+      const timeBuckets = new Map<string, number[]>(); // ANL-04
       for (const row of days) {
         for (const [stepId, cell] of Object.entries(row.steps)) {
           const t = totals.get(stepId) ?? { views: 0, completions: 0, unattributed: 0, revenue: 0, orders: 0, revenueByCurrency: {} };
           t.views += cell.views; t.completions += cell.completions; t.unattributed += cell.unattributed ?? 0; t.revenue += cell.revenue; t.orders += cell.orders;
           for (const [code, amt] of Object.entries(cell.revenueByCurrency ?? {})) t.revenueByCurrency[code] = (t.revenueByCurrency[code] ?? 0) + amt;
           totals.set(stepId, t);
+          if (cell.timeBuckets) {
+            const sum = timeBuckets.get(stepId) ?? [];
+            cell.timeBuckets.forEach((n, i) => { sum[i] = (sum[i] ?? 0) + n; });
+            timeBuckets.set(stepId, sum);
+          }
         }
       }
       const known = new Set(funnel.steps.map((s) => s.stepId));
@@ -272,7 +333,12 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
         })),
         ...[...totals.entries()].filter(([id]) => !known.has(id))
           .map(([stepId, t]) => ({ stepId, kind: 'removed' as const, ...t })),
-      ].map((s) => ({ ...s, conversion: s.views > 0 ? Math.round((s.completions / s.views) * 1000) / 1000 : null }));
+      ].map((s) => ({
+        ...s,
+        conversion: s.views > 0 ? Math.round((s.completions / s.views) * 1000) / 1000 : null,
+        // ANL-04 — the typical time from first view to completion, as a range.
+        typicalTime: typicalStepTime(timeBuckets.get(s.stepId)),
+      }));
       res.json({
         funnelId: funnel.funnelId,
         steps,
@@ -280,7 +346,10 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
         // honesty: the rollup reads the most recent N events — older activity
         // ages out of views/completions (revenue joins ALL orders).
         eventWindow: FUNNEL_STATS_EVENT_WINDOW,
-        rebuiltAt: days.at(-1)?.rebuiltAt ?? null,
+        // The rollup's own freshness, whatever the period: a period with no rows is
+        // not a rollup that never ran.
+        rebuiltAt: allDays.at(-1)?.rebuiltAt ?? null,
+        period: { days: periodDays, since },
       });
     } catch (err) { next(err); }
   });
@@ -355,7 +424,12 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
           ...(offerOrder && offerToken ? { offer: { orderId: offerOrder.slice(0, 128), token: offerToken.slice(0, 128) } } : {}),
         });
       }
-      const ctx: RoutingContext = { ...(outcome ? { outcome } : {}), ...(Object.keys(utm).length ? { utm } : {}) };
+      // RTE-07 — an org on defaults ignores rules keyed on the visitor's link tags
+      // (outcome rules are the funnel's own flow and still apply). Read only when
+      // this funnel has such a rule and the visitor carries a tag.
+      const tagRules = Object.keys(utm).length > 0 && funnel.steps.some((s) => s.routing?.some((r) => r.when?.utm));
+      const plain = tagRules && await servingDefaults(tenantId, orgId);
+      const ctx: RoutingContext = { ...(outcome ? { outcome } : {}), ...(Object.keys(utm).length && !plain ? { utm } : {}) };
       const resolved = resolveNextStepIx(funnel.steps, from, ctx);
       if ('error' in resolved) throw new OpenwopError('validation_error', 'Unknown from step.', 400, { field: 'from' });
       const fromIx = funnel.steps.findIndex((s) => s.stepId === from);

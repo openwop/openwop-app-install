@@ -74,6 +74,10 @@ export function readCampaignRunTag(metadata: Readonly<Record<string, unknown>> |
   };
 }
 
+/** Which campaign a record that names only its brief belongs to. `deleted` is the owner's
+ *  own answer: the record's campaign is gone, whatever runs for the brief now. */
+export interface BriefRecordCampaign { campaignId: string; orgId?: string; deleted?: true }
+
 /** What the campaign owner answers about one campaign. */
 export interface CampaignRef { campaignId: string; orgId: string; briefId?: string }
 
@@ -82,6 +86,9 @@ export interface CampaignRefResolver {
   get(tenantId: string, campaignId: string): Promise<CampaignRef | null>;
   /** The campaign made for a brief, or null (never creates one). */
   forBrief(tenantId: string, briefId: string): Promise<CampaignRef | null>;
+  /** The campaign a record made from a brief at `madeAt` belongs to, deleted or not (a
+   *  deleted one is named so its records stay stopped), or null when it never had one. */
+  ofBriefRecord(tenantId: string, briefId: string, madeAt: string): Promise<BriefRecordCampaign | null>;
   /** The run tag for a run about this brief's campaign, or null when the brief has no campaign. */
   runTagForBrief(tenantId: string, briefId: string, opts: { role: CampaignRunRole; agentId?: string }): Promise<CampaignRunTag | null>;
 }
@@ -114,6 +121,12 @@ export async function assertCampaignRef(tenantId: string, orgId: string, campaig
  *  provenance read, never an authorization). */
 export async function campaignForBrief(tenantId: string, briefId: string): Promise<CampaignRef | null> {
   return resolver ? resolver.forBrief(tenantId, briefId) : null;
+}
+
+/** The campaign a record that names only its brief belongs to, deleted or not. For asking
+ *  whether that campaign is stopped; a back-link uses `campaignForBrief`. */
+export async function campaignOfBriefRecord(tenantId: string, briefId: string, madeAt: string): Promise<BriefRecordCampaign | null> {
+  return resolver ? resolver.ofBriefRecord(tenantId, briefId, madeAt) : null;
 }
 
 /** The run tag for a run about this brief, or null. */

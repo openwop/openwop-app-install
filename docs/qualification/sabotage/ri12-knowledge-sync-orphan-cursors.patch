@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/features/knowledge-sync/knowledgeSyncService.ts
++++ b/backend/typescript/src/features/knowledge-sync/knowledgeSyncService.ts
+@@ -1549,7 +1549,7 @@
+   }
+   return { deleted, failed };
+ }
+-registerDefaultWindowSweep({ feature: 'knowledge-sync-orphan-cursors', sweep: sweepOrphanSyncCursors });
++// registerDefaultWindowSweep({ feature: 'knowledge-sync-orphan-cursors', sweep: sweepOrphanSyncCursors });
+ 
+ /**
+  * Win the single-runner claim for one PASS over `source`.

@@ -47,21 +47,38 @@
  * passes) → all six workflow snapshot cases red; `mountPrefix` returning '' →
  * the full-path keying case red.
  */
+import { addSubjectNote, listSubjectNotes } from '../src/host/subjectMemory.js';
+import { orgSubject } from '../src/host/subject.js';
+import { createCoupon } from '../src/features/commerce/commerceService.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
 import { createApp } from '../src/index.js';
 import { toWireRunId } from '../src/host/v2Ids.js';
 import { getSetCookies } from './headerCookies.js';
+import { collectFeatureRatchetDeclarations } from './helpers/featureRatchetDeclarations.js';
+import { mergeFeatureDeclarations, reasonlessDeclarations, staleDeclarations } from './helpers/featureRatchetSeams.js';
 import { bareRunId } from './support/bareRunId.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getUser } from '../src/features/users/usersService.js';
 import { __readAttachmentForTests } from '../src/host/collabAttachments.js';
 import { PROJECTS_CLIENT_PORTAL_TOGGLE } from '../src/features/projects/clientPortal.js';
+import { createPage, transitionPage, updatePage } from '../src/features/cms/cmsService.js';
+import { createFunnel } from '../src/features/funnels/funnelsService.js';
+import { createDraft as createExperimentDraft } from '../src/features/experiments/experimentsService.js';
+import { createForm, recordSubmission, setFormStatus } from '../src/features/forms/formsService.js';
+import type { Storage } from '../src/storage/storage.js';
+import { randomUUID } from 'node:crypto';
+import { filmTimingHash, performanceEvent, type FilmPerformance } from '../../../contracts/filmPerformance.js';
+import { filmPlaybackHash } from '../../../contracts/filmPlayback.js';
+import type { FilmSpec } from '../../../contracts/films.js';
+import type { RunSweeperDeps } from '../src/host/runDispatchSweeper.js';
+import { createCollection as createKbCollection, ingestDocument as ingestKbDocument } from '../src/features/kb/kbService.js';
 
 const SECRET = 'ZQISO10SECRET';
 const T_A = 'org:iso10-alpha';
@@ -70,11 +87,13 @@ const B_SLUG = 'iso10-bravo';
 const WF_B = 'wf-iso10-b-private';
 const MSG_B = 'm-iso10-bravo-1';
 const ALLOWLIST_FILE = join(__dirname, 'adr1185-iso10-uncovered-routes.json');
+/** Read in `beforeAll`, not at import: the enforced replay sets it in a hook of its own that runs first. */
+const storageDsn = (): string => process.env.OPENWOP_ISO10_STORAGE_DSN || 'memory://';
 
 // ── HTTP clients (one cookie jar per tenant) ───────────────────────────────
 
-interface Reply { status: number; text: string; json: Record<string, unknown> | undefined }
-type Call = (method: string, path: string, body?: unknown) => Promise<Reply>;
+export interface Reply { status: number; text: string; json: Record<string, unknown> | undefined }
+export type Call = (method: string, path: string, body?: unknown, headers?: Record<string, string>) => Promise<Reply>;
 
 let BASE = '';
 let server: http.Server;
@@ -82,10 +101,10 @@ let registered: string[] = [];
 
 function client(): Call {
   let cookie = '';
-  return async (method, path, body) => {
+  return async (method, path, body, headers) => {
     const res = await fetch(`${BASE}${path}`, {
       method,
-      headers: { 'content-type': 'application/json', accept: 'application/json', ...(cookie ? { cookie } : {}) },
+      headers: { 'content-type': 'application/json', accept: 'application/json', ...(cookie ? { cookie } : {}), ...headers },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     for (const ck of getSetCookies(res.headers)) {
@@ -104,6 +123,13 @@ let bravo: Call;
 
 /** Bravo's seeded ids. */
 const ids = {
+  funnel: '',
+  cloneFunnel: '', // FUN-10 — bravo's funnel, for the clone route
+  experiment: '', // EXP-05 — bravo's draft experiment on bravo's page
+  kbRefreshCollection: '', // KNO-02 — bravo's knowledge collection and a document in it, for the refresh route
+  kbDoc: '',
+  clientNote: '', // a curated note in bravo's org memory (AGT-15)
+  coupon: '', // bravo's commerce coupon (COM-01)
   runWire: '', // bravo's uppercase run, as the protocol returned it (bound to bravo)
   run: '', // its bare storage id
   wfRun: '', // a run of bravo's own workflow (pins/from-run, revision)
@@ -112,15 +138,46 @@ const ids = {
   gateNode: '',
   gateInterruptId: '',
   session: '',
+  form: '', // bravo's form with one captured lead
+  submission: '',
   campaign: '', // bravo's campaign (ADR 1154 D8 launch routes)
+  brief: '', // bravo's campaign brief (ADR 1246 D7 draft routes)
   grant: '', // a grant bravo gave an outside collaborator on a bravo project (ADR 1197)
   attachment: '', // a file that collaborator attached under it
   asset: '', // ADR 1211 P0 — bravo's uploaded asset token
+  org: '', // bravo's own org (ADR 0391 blog door: it holds bravo's published post)
+  filmCanvas: '', // bravo's film canvas in that org (#6550 reviewed playback)
+  brand: '', // BRD-05 — bravo's brand; the marker is its name and its one banned phrase
+  filmRev: '', // its saved revision
+  filmTake: '', // bravo's saved rehearsal take
+  filmReviewHash: '', // the review hash bravo approved against
+  playback: '', // bravo's approved playback
+  kbCollection: '', // bravo's knowledge collection in that org (ADR 1250)
+  kbDocument: '', // its one document, filed and tagged with the marker
 };
+/** ADR 0391 (a) — bravo's published blog post, and the SPA shell the door serves instead. */
+const B_POST = 'iso10-blog-post';
+const SHELL = '<!doctype html><html><head><title>iso10 shell</title></head><body><div id="root"></div></body></html>';
+let shellFile = '';
 /** Alpha's own run, for the `:diff` probe (alpha's run against bravo's). */
 let alphaRunWire = '';
 /** Alpha's own client org, so the workflow-client probe passes the org check and reaches the owner gate. */
 let alphaOrgId = '';
+/** The app's own storage and host suite, for the enforced replay's daemon ticks. */
+let appStorage: Storage | null = null;
+let appHostSuite: RunSweeperDeps['hostSuite'] | null = null;
+
+/**
+ * ADR 1235 B1 — what the enforced replay's run-lifecycle scenario
+ * (`helpers/rlsRunLifecycleScenario.ts`) drives: the live app's base URL,
+ * Bravo's signed-in client and tenant, and the app's storage and host suite
+ * (the daemons do not start in `createApp`, so the scenario ticks them itself).
+ * Read only after this file's `beforeAll` ran.
+ */
+export function iso10LifecycleHarness(): { base: string; bravo: Call; tenantId: string; storage: Storage; hostSuite: RunSweeperDeps['hostSuite'] } {
+  if (!appStorage || !appHostSuite || !BASE) throw new Error('the ISO-10 harness is not up: its beforeAll has not run');
+  return { base: BASE, bravo, tenantId: T_B, storage: appStorage, hostSuite: appHostSuite };
+}
 
 // ── route registry ─────────────────────────────────────────────────────────
 
@@ -210,6 +267,14 @@ const saved = {
 const restore = (k: string, v: string | undefined): void => { if (v === undefined) delete process.env[k]; else process.env[k] = v; };
 
 beforeAll(async () => {
+  // ADR 1185 correction 2026-12-03 — the enforced replay
+  // (`adr1185-enforce-replay-postgres-live`) runs this same suite against a real
+  // Postgres whose tables carry the enforcing policy. Everywhere else: memory.
+  // The ENV stays `memory://` even then: ADR 0833 D8 refuses the test-login
+  // seam on a host whose env names a Postgres store (a deployment), with no
+  // escape hatch, and this suite signs in through that seam. Only the DSN handed
+  // to `createApp` changes, and only for a scratch database the replay made.
+  const STORAGE_DSN = storageDsn();
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
   process.env.OPENWOP_TEST_AUTH_ENABLED = 'true';
@@ -218,8 +283,10 @@ beforeAll(async () => {
   delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
   delete process.env.OPENWOP_TEST_SEAM_ENABLED;
   delete process.env.OPENWOP_PACKS_TEST_NAMESPACE_ENABLED;
-  const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  const app = await createApp({ port: 0, storageDsn: STORAGE_DSN, serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   registered = byIdRoutes(app);
+  appStorage = app.locals.storage as Storage;
+  appHostSuite = app.locals.hostSuite as RunSweeperDeps['hostSuite'];
   await new Promise<void>((r) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; r(); }); });
 
   alpha = client();
@@ -278,7 +345,7 @@ beforeAll(async () => {
 
   // ADR 1197 P2 — an outside collaborator on a bravo project, with a file attached
   // to the project chat. The file's name carries the marker.
-  for (const id of ['users', PROJECTS_CLIENT_PORTAL_TOGGLE]) {
+  for (const id of ['users', 'analytics', PROJECTS_CLIENT_PORTAL_TOGGLE]) {
     const t = getToggleDefault(id);
     if (t) await saveConfig({ ...t, status: 'on' }, 'test');
   }
@@ -286,6 +353,14 @@ beforeAll(async () => {
   const bOrg = await bravo('POST', '/host/openwop-app/orgs', { name: 'bravo client' });
   expect(bOrg.status, bOrg.text).toBe(201);
   const bOrgId = String(bOrg.json?.orgId ?? bOrg.json?.id);
+  ids.org = bOrgId;
+  // ADR 1250 — bravo's knowledge document; the folder and the tag carry the marker.
+  const kc = await bravo('POST', `/host/openwop-app/kb/orgs/${enc(bOrgId)}/collections`, { name: `kb ${SECRET}` });
+  expect(kc.status, kc.text).toBe(201);
+  ids.kbCollection = String(kc.json?.collectionId);
+  const kd = await bravo('POST', `/host/openwop-app/kb/orgs/${enc(bOrgId)}/collections/${enc(ids.kbCollection)}/documents`, { title: 'doc', text: `text ${SECRET}`, folder: SECRET, tags: { product: [SECRET] } });
+  expect(kd.status, kd.text).toBe(201);
+  ids.kbDocument = String(kd.json?.documentId);
   const bProject = await bravo('POST', '/host/openwop-app/projects', { orgId: bOrgId, name: `project ${SECRET}` });
   expect(bProject.status, bProject.text).toBeLessThan(300);
   const outsider = client();
@@ -314,19 +389,91 @@ beforeAll(async () => {
   expect(org.status, org.text).toBe(201);
   alphaOrgId = String(org.json?.orgId ?? org.json?.id);
 
+  // ADR 0391 (a) — a published blog post in bravo's org, carrying the marker.
+  const post = await createPage({ tenantId: T_B, orgId: ids.org, title: `bravo ${SECRET}`, slug: B_POST, sections: [{ type: 'richText', data: { text: SECRET } }], createdBy: 'bravo' });
+  await updatePage(T_B, ids.org, post.pageId, { kind: 'post' }, 'bravo');
+  await transitionPage(T_B, ids.org, post.pageId, 'publish', 'bravo');
+  shellFile = join(mkdtempSync(join(tmpdir(), 'iso10-blog-')), 'shell.html');
+  writeFileSync(shellFile, SHELL);
   // Bravo's campaign (ADR 1154 D8): the campaign toggles are default OFF, so turn
   // them on for this app; the owner control below proves the routes answer.
-  for (const id of ['campaign-orchestration', 'campaign-brief', 'campaign-autopilot']) {
+  for (const id of ['campaign-orchestration', 'campaign-brief', 'campaign-autopilot', 'campaign-ops', 'campaign-studio']) {
     const d = getToggleDefault(id);
     if (!d) throw new Error(`no toggle ${id}`);
     await saveConfig({ ...d, status: 'on' }, 'test');
   }
+  // KNO-02 — bravo's knowledge document, for the refresh route.
+  const kbCol = await createKbCollection(T_B, bOrgId, 'bravo', { name: `kb ${SECRET}` });
+  ids.kbRefreshCollection = kbCol.collectionId;
+  ids.kbDoc = (await ingestKbDocument(T_B, bOrgId, 'bravo', kbCol.collectionId, { title: `doc ${SECRET}`, text: `notes ${SECRET}` })).documentId;
+  // AGT-15 — a note in bravo's org memory, for the in-place edit route.
+  ids.clientNote = (await addSubjectNote(T_B, orgSubject(ids.org), `bravo note ${SECRET}`)).id;
   // Bravo's client org from the collaborator setup above.
   const camp = await bravo('POST', '/host/openwop-app/campaign-orchestration/campaigns', {
     orgId: bOrgId, name: `bravo ${SECRET}`, productName: SECRET,
   });
   expect(camp.status, camp.text).toBe(201);
   ids.campaign = String((camp.json?.campaign as { id?: string } | undefined)?.id);
+  // ADR 1246 D7 — bravo's brief, for the autosaved-draft routes.
+  const brf = await bravo('POST', '/host/openwop-app/campaign-brief/briefs', { orgId: bOrgId, name: `brief ${SECRET}`, productName: SECRET });
+  expect(brf.status, brf.text).toBe(201);
+  ids.brief = String((brf.json?.brief as { id?: string } | undefined)?.id);
+
+  // FUN-10 — bravo's draft funnel on bravo's page, for the clone route.
+  const funnelsOn = getToggleDefault('funnels');
+  if (!funnelsOn) throw new Error('no toggle funnels');
+  await saveConfig({ ...funnelsOn, status: 'on' }, 'test');
+  ids.cloneFunnel = (await createFunnel({ tenantId: T_B, orgId: bOrgId, createdBy: 'bravo', name: `clone me ${SECRET}`, slug: 'iso10-clone-me', steps: [{ kind: 'landing', pageId: post.pageId, name: SECRET }] })).funnelId;
+
+  // #6550 — bravo's film (the marker in its name), a saved rehearsal take, and
+  // an approved playback of it, all through the real routes.
+  for (const id of ['films', 'documents', 'forms', 'commerce', 'analytics', 'experiments']) { // experiments: RTE-07's serve-defaults switch
+    const d = getToggleDefault(id);
+    if (!d) throw new Error(`no toggle ${id}`);
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  // ADR 0330 correction 2026-12-15 — bravo's form with one captured lead.
+  const bForm = await createForm({ tenantId: T_B, orgId: bOrgId, title: `bravo ${SECRET}`, fields: [{ key: 'name', label: 'Name', type: 'text', required: true }], createToContact: true, createdBy: 'bravo' });
+  await setFormStatus(T_B, bOrgId, bForm.formId, 'published');
+  ids.form = bForm.formId;
+  ids.submission = (await recordSubmission(bForm, { name: SECRET }, {})).submissionId;
+  // FUN-12 — bravo's draft funnel, its one step named by the marker, on bravo's page.
+  const funnelsToggle = getToggleDefault('funnels');
+  if (!funnelsToggle) throw new Error('no toggle funnels');
+  await saveConfig({ ...funnelsToggle, status: 'on' }, 'test');
+  ids.funnel = (await createFunnel({ tenantId: T_B, orgId: bOrgId, createdBy: 'bravo', name: `bravo ${SECRET}`, steps: [{ kind: 'landing', pageId: post.pageId, name: SECRET }] })).funnelId;
+  // COM-01 — bravo's coupon, switched on.
+  ids.coupon = (await createCoupon({ tenantId: T_B, orgId: bOrgId, code: 'BRAVO10', type: 'percentage', value: 10, actor: 'bravo' })).couponId;
+  // EXP-05 — bravo's draft experiment on bravo's page (its measured traffic comes from Analytics).
+  for (const id of ['experiments', 'analytics']) {
+    const d = getToggleDefault(id);
+    if (!d) throw new Error(`no toggle ${id}`);
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  ids.experiment = (await createExperimentDraft(T_B, bOrgId, 'bravo', {
+    name: `bravo ${SECRET}`, surface: { kind: 'cms.page', ref: post.pageId },
+    arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: null, weight: 50 }],
+  })).experimentId;
+  // BRD-05 — bravo's brand. Its name and its banned phrase carry the marker.
+  const bb = await bravo('POST', '/host/openwop-app/brand/brands', { orgId: bOrgId, name: `bravo ${SECRET}`, keyPhrases: { bannedPhrases: [SECRET] } });
+  expect(bb.status, bb.text).toBe(201);
+  ids.brand = String((bb.json?.brand as { id?: string } | undefined)?.id);
+  const fc = await bravo('POST', `/host/openwop-app/films/orgs/${enc(bOrgId)}/canvases`, { name: `bravo ${SECRET}` });
+  expect(fc.status, fc.text).toBe(201);
+  ids.filmCanvas = String(fc.json?.canvasId ?? (fc.json?.canvas as { canvasId?: string } | undefined)?.canvasId);
+  const FR = `/host/openwop-app/films/orgs/${enc(bOrgId)}/canvases/${enc(ids.filmCanvas)}`;
+  const fp = await bravo('GET', `${FR}/presenter`);
+  expect(fp.status, fp.text).toBe(200);
+  const film = fp.json?.film as unknown as FilmSpec;
+  ids.filmRev = String(fp.json?.version);
+  const performance: FilmPerformance = { version: 1, filmHash: await filmTimingHash(film), durationMs: 1000, events: [performanceEvent(film, { step: 0, progress: 1, blank: false }, 0)] };
+  const tk = await bravo('POST', `${FR}/performances?revision=${ids.filmRev}`, { requestId: randomUUID(), name: `take ${SECRET}`, performance });
+  expect(tk.status, tk.text).toBe(201);
+  ids.filmTake = String(tk.json?.id);
+  ids.filmReviewHash = await filmPlaybackHash(film, null);
+  const pb = await bravo('POST', `${FR}/performances/playbacks?revision=${ids.filmRev}`, { requestId: randomUUID(), takeId: ids.filmTake, reviewed: true, reviewHash: ids.filmReviewHash });
+  expect(pb.status, pb.text).toBe(201);
+  ids.playback = String(pb.json?.id);
 }, 120_000);
 
 afterAll(async () => {
@@ -363,8 +510,20 @@ interface Case {
   /** A MUTATION whose effect `intact` cannot see on its own: Bravo's reads of
    *  the state it would change, taken before AND after the probe, must match. */
   snapshot?: () => Promise<string>;
-  /** Env the route reads at request time, set for this case only (an opt-in endpoint). */
-  env?: Record<string, string>;
+  /** Env the route reads at request time, set for this case only (an opt-in endpoint).
+   *  A function when a value exists only after setup (an org id). */
+  env?: Record<string, string> | (() => Record<string, string>);
+  /** Request headers for a route that answers by them (a crawler User-Agent). */
+  headers?: Record<string, string>;
+  /** A tenant-less public door: alpha's refusal is the SPA shell (200, the shell
+   *  byte for byte), not an error status. `refuse` is then ignored. */
+  shell?: true;
+  /** The non-vacuity control for a `shell` case: the same door, pointed at bravo's
+   *  data, must render it, so the shell is isolation and not a broken door. */
+  control?: () => Promise<void>;
+  /** Pins WHICH check refused alpha, when a deeper check would refuse alpha
+   *  with the same status even past a broken wall. */
+  refusedBy?: (r: Reply) => void;
 }
 
 const NF = [404];
@@ -510,6 +669,7 @@ const WORKFLOW_CASES: Case[] = [
   ...([
     ['GET', '/estimate'], ['GET', '/head'], ['GET', '/revisions'], ['GET', '/budget'], ['GET', '/eval-sets'],
     ['GET', '/eval-sets/es1'], ['GET', '/eval-results'], ['GET', '/eval-sets/es1/online'], ['GET', '/pins'],
+    ['GET', '/population'], // ADR 1254 B9 — the builder's "here now" read
   ] as const).map(([method, tail]): Case => ({
     routes: [`${method} /host/openwop-app/workflows/:workflowId${tail.replace('/es1', '/:evalSetId')}`],
     method, path: () => `${WF()}${tail}`, refuse: NF, ownerOk: true,
@@ -585,8 +745,57 @@ const campaignState = (): Promise<string> => reads([
   `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}`, `${CAMPAIGN_AP()}/launch-plan`, '/runs',
 ]);
 const CAMPAIGN_CASES: Case[] = [
+  // ADR 1246 D7 — the brief editor's autosave and its discard: the update's
+  // refusal, and bravo's brief (its content and its draft) untouched.
+  { routes: ['PUT /host/openwop-app/campaign-brief/briefs/:briefId/draft'], method: 'PUT', path: () => `${H}/campaign-brief/briefs/${enc(ids.brief)}/draft`, body: () => ({ objective: 'alpha' }), refuse: NF,
+    intact: async () => {
+      const r = await bravo('GET', `${H}/campaign-brief/briefs/${enc(ids.brief)}`);
+      expect(r.status, r.text).toBe(200);
+      expect(r.text).toContain(SECRET);
+      expect(r.text).not.toContain('"draft":'); // the brief has no draft key (its status is "draft")
+    } },
+  { routes: ['DELETE /host/openwop-app/campaign-brief/briefs/:briefId/draft'], method: 'DELETE', path: () => `${H}/campaign-brief/briefs/${enc(ids.brief)}/draft`, refuse: NF,
+    intact: async () => {
+      const r = await bravo('GET', `${H}/campaign-brief/briefs/${enc(ids.brief)}`);
+      expect(r.status, r.text).toBe(200);
+      expect(r.text).toContain(SECRET);
+    } },
+  { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/results'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/results`, refuse: NF, ownerOk: true },
+  // ADS-08 — the change history of a campaign's ads: the same refusal as the campaign.
+  { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/ad-changes'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/ad-changes`, refuse: NF, ownerOk: true },
+  // ADS-14 — a bulk-upload file built from the campaign's ad copy: the same refusal as the campaign.
+  { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/ad-upload/:platform'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/ad-upload/google?finalUrl=https%3A%2F%2Fa.example%2F`, refuse: NF },
+  // GEN-04 — the personas a draft can be written for: the same refusal as the campaign.
+  { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/personas'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/personas`, refuse: NF, ownerOk: true },
+  // GEN-05 — a channel draft's recorded checks: the same refusal as the campaign.
+  { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/channels/:channel/checks'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/channels/email_sequence/checks`, refuse: NF, ownerOk: true },
+  // CMP-01 — a campaign's owner: the same refusal as the campaign.
+  { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/owner'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/owner`, refuse: NF, ownerOk: true },
   { routes: ['GET /host/openwop-app/campaign-autopilot/campaigns/:campaignId/launch-plan'], method: 'GET', path: () => `${CAMPAIGN_AP()}/launch-plan`, refuse: NF, ownerOk: true },
   { routes: ['POST /host/openwop-app/campaign-autopilot/campaigns/:campaignId/go-live'], method: 'POST', path: () => `${CAMPAIGN_AP()}/go-live`, body: () => ({}), refuse: NF,
+    intact: async () => {
+      const r = await bravo('GET', `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}`);
+      expect(r.status, r.text).toBe(200);
+      expect(r.text).toContain(SECRET);
+    },
+    snapshot: campaignState },
+  // ADR 1246 D5 — setting or cancelling a scheduled launch: the same refusal as
+  // Go Live, before the time is read, and the campaign and its runs are untouched.
+  { routes: ['PUT /host/openwop-app/campaign-autopilot/campaigns/:campaignId/launch-schedule'], method: 'PUT', path: () => `${CAMPAIGN_AP()}/launch-schedule`,
+    body: () => ({ launchAt: new Date(Date.now() + 86_400_000).toISOString() }), refuse: NF, snapshot: campaignState },
+  { routes: ['DELETE /host/openwop-app/campaign-autopilot/campaigns/:campaignId/launch-schedule'], method: 'DELETE', path: () => `${CAMPAIGN_AP()}/launch-schedule`, refuse: NF, snapshot: campaignState },
+  // AGT-03 — retrying a channel starts a run: the same refusal, and the same
+  // state (the campaign and the runs list) must be untouched.
+  { routes: ['POST /host/openwop-app/campaign-orchestration/campaigns/:campaignId/channels/:channel/retry'], method: 'POST', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/channels/email_sequence/retry`, body: () => ({}), refuse: NF,
+    intact: async () => {
+      const r = await bravo('GET', `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}`);
+      expect(r.status, r.text).toBe(200);
+      expect(r.text).toContain(SECRET);
+    },
+    snapshot: campaignState },
+  // ADR 1246 D3 — Generate starts a channel's first run: the same refusal as a
+  // retry, and the campaign and the runs list untouched.
+  { routes: ['POST /host/openwop-app/campaign-orchestration/campaigns/:campaignId/channels/:channel/start'], method: 'POST', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/channels/email_sequence/start`, body: () => ({}), refuse: NF,
     intact: async () => {
       const r = await bravo('GET', `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}`);
       expect(r.status, r.text).toBe(200);
@@ -617,7 +826,189 @@ const ASSET_CASES: Case[] = [
   { routes: ['GET /host/openwop-app/assets/:token'], note: 'ASSET_ACCESS=enforce', method: 'GET', path: () => `${H}/assets/${ids.asset}`, refuse: NF, ownerOk: true, env: ASSET_ENFORCE },
 ];
 
+// ADR 0391 (a) — the `/blog/:slug` crawler door is tenant-less: it reads only
+// OPENWOP_PUBLIC_SITE_ORG_ID (here alpha's org), never the caller's tenant. Bravo's
+// published post under its own slug must be the shell for a crawler; the control
+// points the door at bravo's org and the same request renders the post.
+const BOT = 'Googlebot/2.1 (+http://www.google.com/bot.html)';
+const siteEnv = (orgId: () => string) => (): Record<string, string> => ({ OPENWOP_PUBLIC_SITE_ORG_ID: orgId(), OPENWOP_SPA_SHELL_FILE: shellFile });
+const BLOG_CASES: Case[] = [
+  { routes: ['GET /blog/:slug'], note: 'crawler at the site-org door', method: 'GET', path: () => `/blog/${B_POST}`, headers: { 'user-agent': BOT },
+    refuse: [200], shell: true, env: siteEnv(() => alphaOrgId),
+    control: async () => {
+      const prior = process.env.OPENWOP_PUBLIC_SITE_ORG_ID;
+      process.env.OPENWOP_PUBLIC_SITE_ORG_ID = ids.org;
+      try {
+        const own = await bravo('GET', `/blog/${B_POST}`, undefined, { 'user-agent': BOT });
+        expect(own.status, own.text.slice(0, 300)).toBe(200);
+        expect(own.text, 'the door pointed at bravo\'s org must render bravo\'s post').toContain(SECRET);
+      } finally { restore('OPENWOP_PUBLIC_SITE_ORG_ID', prior); }
+    } },
+];
+
+// #6550 — reviewed film playback. The routes load the canvas through the films
+// editor's org + canvas authorization, so alpha naming bravo's org is refused
+// 404 "Organization not found." before any canvas, take or playback lookup.
+// A 404 status alone would not prove the wall: past a broken org wall, the
+// tenant-scoped canvas load still refuses with its own 404 ("canvas '…' not
+// found"), and readTake/readPlayback would 404 after that. So every case pins
+// which check refused it: the org wall's message.
+const FILM_PB = () => `${H}/films/orgs/${enc(ids.org)}/canvases/${enc(ids.filmCanvas)}/performances/playbacks`;
+const filmPlaybacksIntact = async (): Promise<void> => {
+  const r = await bravo('GET', `${FILM_PB()}?revision=${ids.filmRev}`);
+  expect(r.status, r.text).toBe(200);
+  expect((r.json?.playbacks as Array<{ id?: string }> | undefined)?.map((p) => p.id), r.text).toEqual([ids.playback]);
+};
+const filmOrgWall = (r: Reply): void => {
+  expect(r.json?.message, r.text).toBe('Organization not found.');
+};
+const FILM_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/films/orgs/:orgId/canvases/:canvasId/performances/playbacks'], method: 'GET', path: () => `${FILM_PB()}?revision=${ids.filmRev}`, refuse: NF, ownerOk: true, refusedBy: filmOrgWall },
+  { routes: ['GET /host/openwop-app/films/orgs/:orgId/canvases/:canvasId/performances/playbacks/:playbackId'], method: 'GET', path: () => `${FILM_PB()}/${enc(ids.playback)}?revision=${ids.filmRev}`, refuse: NF, ownerOk: true, refusedBy: filmOrgWall },
+  { routes: ['POST /host/openwop-app/films/orgs/:orgId/canvases/:canvasId/performances/playbacks'], method: 'POST', path: () => `${FILM_PB()}?revision=${ids.filmRev}`,
+    body: () => ({ requestId: 'iso10-alpha-playback-request', takeId: ids.filmTake, reviewed: true, reviewHash: ids.filmReviewHash }), refuse: NF, intact: filmPlaybacksIntact, refusedBy: filmOrgWall },
+];
+
+// ADR 1250 — editing a knowledge document's folder and tags. The org wall refuses alpha
+// before the collection or the document is looked up; bravo's labels do not move.
+const KB_DOCS = () => `${H}/kb/orgs/${enc(ids.org)}/collections/${enc(ids.kbCollection)}/documents`;
+const kbLabels = async (): Promise<string> => {
+  const r = await bravo('GET', `${KB_DOCS()}/${enc(ids.kbDocument)}`);
+  expect(r.status, r.text).toBe(200);
+  expect(r.json?.folder, 'the snapshot must see the stored folder').toBe(SECRET);
+  return JSON.stringify([r.json?.folder, r.json?.tags]);
+};
+/** RTE-07 — a client's serve-defaults switch (every public page and funnel on its
+ *  default version). Alpha may neither read bravo's switch nor turn it on. */
+const SERVE_DEFAULTS = (): string => `${H}/experiments/orgs/${enc(ids.org)}/serve-defaults`;
+const SERVE_DEFAULTS_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/experiments/orgs/:orgId/serve-defaults'], method: 'GET', path: SERVE_DEFAULTS, refuse: NF, ownerOk: true, refusedBy: filmOrgWall },
+  { routes: ['PUT /host/openwop-app/experiments/orgs/:orgId/serve-defaults'], method: 'PUT', path: SERVE_DEFAULTS, body: () => ({ on: true }), refuse: NF, refusedBy: filmOrgWall,
+    intact: async () => {
+      const r = await bravo('GET', SERVE_DEFAULTS());
+      expect(r.status, r.text).toBe(200);
+      expect(r.json?.serveDefaults, 'alpha must not have switched bravo to defaults').toEqual({ on: false });
+    } },
+];
+const KB_CASES: Case[] = [
+  { routes: ['PATCH /host/openwop-app/kb/orgs/:orgId/collections/:collectionId/documents/:documentId'], method: 'PATCH', path: () => `${KB_DOCS()}/${enc(ids.kbDocument)}`,
+    body: () => ({ folder: 'injected', tags: { product: [] } }), refuse: NF, snapshot: kbLabels, refusedBy: filmOrgWall },
+  { routes: ['POST /host/openwop-app/kb/orgs/:orgId/collections/:collectionId/documents/labels'], method: 'POST', path: () => `${KB_DOCS()}/labels`,
+    body: () => ({ documentIds: [ids.kbDocument], folder: null, addTags: { product: ['injected'] } }), refuse: NF, snapshot: kbLabels, refusedBy: filmOrgWall },
+];
+
+// ADR 0295 correction 2026-12-15 — a form posted to the page it is on. The route
+// takes a post only on the bound custom domain of the org it names, so alpha on
+// the platform origin is refused before bravo's page is read.
+const FORM_SUBS = (): string => `${H}/forms/orgs/${enc(ids.org)}/forms/${enc(ids.form)}/submissions`;
+const FORM_CASES: Case[] = [
+  { routes: ['POST /host/openwop-app/public/:orgId/prerender/:slug'], method: 'POST', path: () => `${H}/public/${enc(ids.org)}/prerender/${B_POST}?owp_form=x`, body: () => ({ f_name: 'alpha' }), refuse: NF,
+    refusedBy: (r) => { expect(r.json?.message, r.text).toBe('There is no form to send here.'); } },
+  { routes: ['POST /host/openwop-app/forms/orgs/:orgId/forms/:formId/submissions/:submissionId/retry-contact'], method: 'POST', path: () => `${FORM_SUBS()}/${enc(ids.submission)}/retry-contact`, refuse: NF,
+    refusedBy: (r) => { expect(r.json?.message, r.text).toBe('Organization not found.'); },
+    intact: async () => { expect((await bravo('GET', FORM_SUBS())).text).toContain(SECRET); },
+    snapshot: () => reads([FORM_SUBS()]) },
+];
+
+/** FUN-12 — a funnel's reads by id: the funnel, its stats, and its test run. Each
+ *  answers bravo (the marker is in the funnel's name and its step) and 404s alpha. */
+const FUNNEL = (suffix = ''): string => `${H}/funnels/orgs/${enc(ids.org)}/funnels/${enc(ids.funnel)}${suffix}`;
+const FUNNEL_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/funnels/orgs/:orgId/funnels/:funnelId'], method: 'GET', path: () => FUNNEL(), refuse: NF, ownerOk: true,
+    control: async () => { expect((await bravo('GET', FUNNEL())).text).toContain(SECRET); } },
+  { routes: ['GET /host/openwop-app/funnels/orgs/:orgId/funnels/:funnelId/stats'], method: 'GET', path: () => FUNNEL('/stats'), refuse: NF, ownerOk: true },
+  { routes: ['GET /host/openwop-app/funnels/orgs/:orgId/funnels/:funnelId/test-run'], method: 'GET', path: () => FUNNEL('/test-run'), refuse: NF, ownerOk: true,
+    control: async () => { expect((await bravo('GET', FUNNEL('/test-run'))).text).toContain(SECRET); } },
+];
+
+/** EXP-05 — bravo's experiment by id, and its page's measured traffic. Each answers
+ *  bravo (the marker is in the experiment's name) and is the same 404 to alpha. */
+const EXPERIMENT = (suffix = ''): string => `${H}/experiments/orgs/${enc(ids.org)}/experiments/${enc(ids.experiment)}${suffix}`;
+const EXPERIMENT_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/experiments/orgs/:orgId/experiments/:experimentId'], method: 'GET', path: () => EXPERIMENT(), refuse: NF, ownerOk: true,
+    control: async () => { expect((await bravo('GET', EXPERIMENT())).text).toContain(SECRET); } },
+  { routes: ['GET /host/openwop-app/experiments/orgs/:orgId/experiments/:experimentId/traffic'], method: 'GET', path: () => EXPERIMENT('/traffic'), refuse: NF, ownerOk: true,
+    control: async () => { expect((await bravo('GET', EXPERIMENT('/traffic'))).json?.traffic).toEqual({ available: false, reason: 'no_visitors' }); } },
+];
+/** BRD-05 — bravo's brand by id: the brand itself, and a text checked against it.
+ *  The check answers bravo with the banned phrase it matched (the marker), so a
+ *  reply to alpha would carry it; alpha gets the brand GET's uniform 404. */
+const BRAND = (suffix = ''): string => `${H}/brand/brands/${enc(ids.brand)}${suffix}`;
+const BRAND_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/brand/brands/:brandId'], method: 'GET', path: () => BRAND(), refuse: NF, ownerOk: true,
+    control: async () => { expect((await bravo('GET', BRAND())).text).toContain(SECRET); } },
+  { routes: ['POST /host/openwop-app/brand/brands/:brandId/check'], method: 'POST', path: () => BRAND('/check'), body: () => ({ content: `text ${SECRET}` }), refuse: NF, ownerOk: true,
+    refusedBy: (r) => { expect(r.json?.report, r.text).toBeUndefined(); },
+    control: async () => {
+      const own = await bravo('POST', BRAND('/check'), { content: `text ${SECRET}` });
+      expect((own.json?.report as { hasBannedPhrase?: boolean } | undefined)?.hasBannedPhrase, own.text).toBe(true);
+    } },
+];
+
+/** FUN-10 — cloning bravo's funnel as alpha: refused, and bravo's funnel list (which a
+ *  copy would join) is the same before and after. */
+const FUNNEL_LIST = (): string => `${H}/funnels/orgs/${enc(ids.org)}/funnels`;
+const FUNNEL_CLONE_CASES: Case[] = [
+  { routes: ['POST /host/openwop-app/funnels/orgs/:orgId/funnels/:funnelId/clone'], method: 'POST', path: () => `${FUNNEL_LIST()}/${enc(ids.cloneFunnel)}/clone`, refuse: NF,
+    intact: async () => { expect(((await bravo('GET', FUNNEL_LIST())).json?.funnels as Array<{ slug?: string }> | undefined)?.map((f) => f.slug)).toContain('iso10-clone-me'); },
+    snapshot: () => reads([FUNNEL_LIST()]) },
+];
+
+/** KNO-02 — refreshing bravo's knowledge document as alpha: refused, and the document
+ *  reads the same to bravo before and after. */
+const KB_DOC = (): string => `${H}/kb/orgs/${enc(ids.org)}/collections/${enc(ids.kbRefreshCollection)}/documents/${enc(ids.kbDoc)}`;
+const KB_REFRESH_CASES: Case[] = [
+  { routes: ['POST /host/openwop-app/kb/orgs/:orgId/collections/:collectionId/documents/:documentId/refresh'], method: 'POST', path: () => `${KB_DOC()}/refresh`, refuse: NF,
+    snapshot: () => reads([KB_DOC()]) },
+];
+
+/** Campaign Studio ANL-06 — the tracking check answers per org: alpha asking for
+ *  bravo's org is told the org does not exist, and bravo's own read succeeds. */
+const ANALYTICS_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/analytics/orgs/:orgId/tracking-check'], method: 'GET', path: () => `${H}/analytics/orgs/${enc(ids.org)}/tracking-check`, refuse: NF, ownerOk: true,
+    refusedBy: (r) => { expect(r.json?.message, r.text).toBe('Organization not found.'); } },
+];
+
+/** Campaign Studio PAG-06 — the template library is static, but it is an editor
+ *  read of an org: alpha asking through bravo's org is refused like any other. */
+const CMS_TEMPLATE_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/cms/orgs/:orgId/page-templates'], method: 'GET', path: () => `${H}/cms/orgs/${enc(ids.org)}/page-templates`, refuse: NF, ownerOk: true },
+];
+
+// Campaign Studio AGT-15 — editing a client note in place. Alpha naming bravo's
+// org and note is told there is no such client, and bravo's note keeps its text.
+const CLIENT_NOTE_CASES: Case[] = [
+  { routes: ['PATCH /host/openwop-app/campaign-ops/clients/:orgId/memory/notes/:noteId'], method: 'PATCH',
+    path: () => `${H}/campaign-ops/clients/${enc(ids.org)}/memory/notes/${enc(ids.clientNote)}`, body: () => ({ content: 'alpha was here' }), refuse: NF,
+    refusedBy: (r) => { expect(r.json?.message, r.text).toBe('Client not found.'); },
+    intact: async () => {
+      expect((await listSubjectNotes(T_B, orgSubject(ids.org))).find((n) => n.id === ids.clientNote)?.content).toBe(`bravo note ${SECRET}`);
+    } },
+];
+
+// COM-01 — switching a coupon names an org and a coupon; alpha naming bravo's is
+// refused before the coupon is read, and bravo's coupon stays on.
+const COUPONS = (): string => `${H}/commerce/orgs/${enc(ids.org)}/coupons`;
+const COUPON_CASES: Case[] = [
+  { routes: ['PATCH /host/openwop-app/commerce/orgs/:orgId/coupons/:couponId'], method: 'PATCH', path: () => `${COUPONS()}/${enc(ids.coupon)}`, body: () => ({ active: false }), refuse: NF,
+    intact: async () => { const r = await bravo('GET', COUPONS()); expect((r.json?.coupons as Array<{ couponId: string; active: boolean }>).find((c) => c.couponId === ids.coupon)?.active, r.text).toBe(true); } },
+];
+
+// ANL-13 — the live visitor count names an org; alpha naming bravo's is refused
+// before any event is read, and bravo's own read answers.
+const LIVE_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/analytics/orgs/:orgId/live'], method: 'GET', path: () => `${H}/analytics/orgs/${enc(ids.org)}/live`, refuse: NF, ownerOk: true },
+];
+
+// ADR 0570 follow-up (ADR 1246 P3) — the plan picker's list names an org; alpha
+// naming bravo's is refused before any canvas is listed, and bravo's own read answers.
+const PLAN_LIST_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/campaign-studio/orgs/:orgId/plans'], method: 'GET', path: () => `${H}/campaign-studio/orgs/${enc(ids.org)}/plans`, refuse: NF, ownerOk: true },
+];
+
 const FAMILIES: Array<[string, Case[]]> = [
+  ['kb-refresh', KB_REFRESH_CASES],
+  ['funnel-clone', FUNNEL_CLONE_CASES],
   ['runs', RUN_CASES],
   ['interrupts', INTERRUPT_CASES],
   ['workflows', WORKFLOW_CASES],
@@ -625,6 +1016,20 @@ const FAMILIES: Array<[string, Case[]]> = [
   ['campaigns', CAMPAIGN_CASES],
   ['collab', COLLAB_CASES],
   ['assets', ASSET_CASES],
+  ['blog', BLOG_CASES],
+  ['films', FILM_CASES],
+  ['knowledge base', KB_CASES],
+  ['serve-defaults switch', SERVE_DEFAULTS_CASES],
+  ['forms', FORM_CASES],
+  ['funnels', FUNNEL_CASES],
+  ['analytics', ANALYTICS_CASES],
+  ['cms templates', CMS_TEMPLATE_CASES],
+  ['client-notes', CLIENT_NOTE_CASES],
+  ['coupons', COUPON_CASES],
+  ['analytics-live', LIVE_CASES],
+  ['experiments', EXPERIMENT_CASES],
+  ['brand', BRAND_CASES],
+  ['campaign-studio plans', PLAN_LIST_CASES],
 ];
 const COVERED = new Set(FAMILIES.flatMap(([, cs]) => cs.flatMap((c) => c.routes)));
 
@@ -638,8 +1043,9 @@ for (const [family, cases] of FAMILIES) {
   describe(`ADR 1185 ISO-10 — ${family}: alpha with bravo's ids`, () => {
     for (const c of cases) {
       it(`${c.method} ${c.routes.join(' + ')}${c.note ? ` (${c.note})` : ''} → ${c.refuse.join('/')}`, async () => {
-        const prior = Object.fromEntries(Object.keys(c.env ?? {}).map((k) => [k, process.env[k]]));
-        Object.assign(process.env, c.env ?? {});
+        const env = typeof c.env === 'function' ? c.env() : (c.env ?? {});
+        const prior = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+        Object.assign(process.env, env);
         try { await probe(c); } finally { for (const [k, v] of Object.entries(prior)) restore(k, v); }
       });
     }
@@ -648,8 +1054,14 @@ for (const [family, cases] of FAMILIES) {
 
 async function probe(c: Case): Promise<void> {
   const before = c.snapshot ? await c.snapshot() : undefined;
-  const r = await alpha(c.method, c.path(), c.body?.());
-  expect(c.refuse, `alpha got ${r.status}: ${r.text.slice(0, 300)}`).toContain(r.status);
+  const r = await alpha(c.method, c.path(), c.body?.(), c.headers);
+  if (c.shell) {
+    expect(r.status, r.text.slice(0, 300)).toBe(200);
+    expect(r.text, 'a tenant-less door answers alpha with the SPA shell, byte for byte').toBe(SHELL);
+  } else {
+    expect(c.refuse, `alpha got ${r.status}: ${r.text.slice(0, 300)}`).toContain(r.status);
+  }
+  c.refusedBy?.(r);
   expectNoBravoData(r);
   // The refusal came from the ROUTE, not the catch-all (a mistyped path is not isolation).
   expect(r.text.includes('No route matches this request.'), `${c.path()} reached no route`).toBe(false);
@@ -657,6 +1069,7 @@ async function probe(c: Case): Promise<void> {
     const own = await bravo(c.method, c.path().replace(rebound(ids.run), enc(ids.runWire)), c.body?.());
     expect(own.status, `owner control (bravo) got ${own.status}: ${own.text.slice(0, 300)}`).toBeLessThan(300);
   }
+  if (c.control) await c.control();
   if (c.intact) await c.intact();
   if (c.snapshot) expect(await c.snapshot(), "bravo's state moved under alpha's call").toBe(before);
 }
@@ -666,10 +1079,16 @@ async function probe(c: Case): Promise<void> {
 /** The allowlist's length when this suite landed. It may only go DOWN: lower it
  *  in the same PR that covers a route. A route added to the list (instead of
  *  covered) fails here even though the "new route" check would pass. */
-const MAX_UNCOVERED = 1444;
+const MAX_UNCOVERED = 1441;
 
 describe('ADR 1185 ISO-10 — every by-id route is covered or allowlisted (shrink-only)', () => {
   const allow: string[] = (JSON.parse(readFileSync(ALLOWLIST_FILE, 'utf8')) as { uncovered: string[] }).uncovered;
+  /** ADR 1031 P2 — a feature package's own uncovered routes, each with why
+   *  (`crossTenantUncoveredRoutes` in its ratchetDeclarations.ts). Outside MAX_UNCOVERED. */
+  let featureUncovered: Record<string, string> = {};
+  beforeAll(async () => {
+    featureUncovered = mergeFeatureDeclarations(await collectFeatureRatchetDeclarations(), 'crossTenantUncoveredRoutes');
+  });
 
   it(`the allowlist never grows past its ceiling (${MAX_UNCOVERED})`, () => {
     expect(allow.length).toBeLessThanOrEqual(MAX_UNCOVERED);
@@ -701,12 +1120,19 @@ describe('ADR 1185 ISO-10 — every by-id route is covered or allowlisted (shrin
   });
 
   it('a new by-id route is either covered here or allowlisted', () => {
-    const unaccounted = registered.filter((k) => !COVERED.has(k) && !allow.includes(k));
+    const unaccounted = registered.filter((k) => !COVERED.has(k) && !allow.includes(k) && !(k in featureUncovered));
     expect(unaccounted, 'cover these in this suite (preferred) or add them to adr1185-iso10-uncovered-routes.json').toEqual([]);
   });
 
   it('a covered route is NOT still allowlisted (the list only shrinks)', () => {
     expect(allow.filter((k) => COVERED.has(k)), 'remove these from adr1185-iso10-uncovered-routes.json').toEqual([]);
+    expect(Object.keys(featureUncovered).filter((k) => COVERED.has(k)), 'remove these from the feature\'s crossTenantUncoveredRoutes').toEqual([]);
+  });
+
+  it('feature-declared uncovered routes exist, are not also host-allowlisted, and say why', () => {
+    expect(staleDeclarations(featureUncovered, (k) => registered.includes(k)), 'stale feature entries: the route is gone').toEqual([]);
+    expect(Object.keys(featureUncovered).filter((k) => allow.includes(k)), 'listed both in the host allowlist and a feature declaration').toEqual([]);
+    expect(reasonlessDeclarations(featureUncovered)).toEqual([]);
   });
 
   it('the allowlist names only routes that exist, once each, sorted', () => {

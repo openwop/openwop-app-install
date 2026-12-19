@@ -240,17 +240,18 @@ describe('ADR 0490 — the eager/lazy namespace split stays safe', () => {
     };
     walk(SRC);
     expect(users.sort()).toEqual([
-      'agents/AgentHealthPanel.tsx',
-      'agents/RecurringTasksPanel.tsx',
       'agents/approvalsClient.ts',
       'assistantAction/AssistantActionFields.tsx',
       'chat/reviews/ReviewCard.tsx',
+      // Core-shrink Wave 2 (ADR 1241): the assistant's two panels moved into its feature.
+      'features/assistant/AgentHealthPanel.tsx',
+      'features/assistant/RecurringTasksPanel.tsx',
       'notifications/ApprovalsInbox.tsx',
       'notifications/NeedsYouInbox.tsx',
     ]);
     // Loaded WITHOUT suspending: listing it in the main hook blanked the whole inbox page
     // while the chunk loaded.
-    for (const f of ['notifications/ApprovalsInbox.tsx', 'notifications/NeedsYouInbox.tsx', 'agents/RecurringTasksPanel.tsx', 'agents/AgentHealthPanel.tsx']) {
+    for (const f of ['notifications/ApprovalsInbox.tsx', 'notifications/NeedsYouInbox.tsx', 'features/assistant/RecurringTasksPanel.tsx', 'features/assistant/AgentHealthPanel.tsx']) {
       expect(readFileSync(join(SRC, f), 'utf8'), f).toMatch(/useTranslation\('assistantAction', \{ useSuspense: false \}\)/);
     }
     for (const f of ['notifications/ApprovalsInbox.tsx', 'notifications/NeedsYouInbox.tsx', 'chat/reviews/ReviewCard.tsx', 'agents/AgentDrawer.tsx']) {
@@ -287,14 +288,19 @@ describe('ADR 0490 — the eager/lazy namespace split stays safe', () => {
       };
       walk(SRC);
       expect(readers, `${area} namespace read outside src/${area}/`).toEqual([]);
-      const nonLazy = importers.filter((i) => !(i.startsWith('chrome/features.tsx: ') && /lazy\(\(\) => import\(/.test(i)));
+      // Core-shrink W4 (w4a, ADR 1241 U8): the Data health and data catalog pages are
+      // route elements of the `data-health` FrontendFeature now. Its routes join FEATURES
+      // through featureRoutes() and render under the same route <Suspense> as the core
+      // manifest's, so that one route manifest may lazy-import them too. Named, not a glob.
+      const ROUTE_MANIFESTS = ['chrome/features.tsx: ', 'features/data-health/routes.tsx: '];
+      const nonLazy = importers.filter((i) => !(ROUTE_MANIFESTS.some((m) => i.startsWith(m)) && /lazy\(\(\) => import\(/.test(i)));
       expect(nonLazy, `src/${area}/ imported other than by a lazy route`).toEqual([]);
       expect(importers.length, `no lazy route for src/${area}/ found`).toBeGreaterThan(0);
     }
     // And all three lists defer the same areas.
     const res = readFileSync(join(SRC, 'i18n', 'resources.ts'), 'utf8');
     const vite = readFileSync(join(process.cwd(), 'vite.config.ts'), 'utf8');
-    for (const area of ['featureToggles', 'assistantAction', 'workforces', 'settings']) {
+    for (const area of ['featureToggles', 'assistantAction', 'workforces', 'settings', 'chatChannels', 'chatVoice', 'chatLibrary']) {
       expect(res, `${area} lazy loader`).toContain(`'/src/${area}/i18n/en.ts'`);
       expect(res, `${area} excluded from the eager glob`).toContain(`'!/src/${area}/i18n/en.ts'`);
       expect(vite.match(/\\\/src\\\/\(([a-zA-Z|]+)\)\\\/i18n\\\/en\\\.ts\$/)?.[1]?.split('|'), 'vite lazy-area regex').toContain(area);
@@ -302,7 +308,7 @@ describe('ADR 0490 — the eager/lazy namespace split stays safe', () => {
     // 2026-11-30 — the same areas are deferred for the lazy locales (pt-BR/fr/es):
     // the runtime partition's set and the vite locale branch must both name exactly
     // the `en` list, or a locale's catalog lands in a chunk the loader does not expect.
-    const lazyAreas = ['assistantAction', 'featureToggles', 'settings', 'workforces'];
+    const lazyAreas = ['assistantAction', 'chatChannels', 'chatLibrary', 'chatVoice', 'featureToggles', 'settings', 'workforces'];
     const set = res.match(/const LAZY_AREA_NAMESPACES[^=]*= new Set\(\[([^\]]*)\]\)/)?.[1];
     expect(set, 'LAZY_AREA_NAMESPACES declaration moved').toBeTruthy();
     expect([...set!.matchAll(/'([a-zA-Z]+)'/g)].map((m) => m[1]!).sort()).toEqual(lazyAreas);
@@ -310,6 +316,77 @@ describe('ADR 0490 — the eager/lazy namespace split stays safe', () => {
     const localeAreas = vite.match(/\\\/src\\\/\(([a-zA-Z|]+)\)\\\/i18n\\\/\(\?:pt-BR\|fr\|es\)\\\.ts\$/)?.[1]?.split('|');
     expect(localeAreas?.sort(), 'vite lazy-locale area regex').toEqual(lazyAreas);
   });
+
+  // Walks every importer of the surface catalogs (dynamic imports included): 3–4 s alone,
+  // past the 5 s default under a loaded train (load 56 on 2026-12-09, #6697 batch 1).
+  it('the `chat` SURFACE catalogs are read only by their lazily-imported surface, through a suspending hook', () => {
+    // 2026-12-08 — the `chat` area catalog split by surface (check-bundle-budget.mjs names this
+    // step for when the eager `i18n` chunk reaches its budget). The catalogs live in
+    // src/<ns>/i18n/ (so every catalog tool sees an ordinary area) while their readers stay in
+    // src/chat/. Safe only while (a) exactly these files read the namespace, (b) each reads it
+    // through `useTranslation(['chat', '<ns>'])`, which suspends until the catalog loads, never
+    // a bare `i18n.t`, and (c) each reader is reached only from inside its surface, whose entry
+    // files `chat` imports only through `lazy(() => import(...))`, so a <Suspense> boundary
+    // always sits above the suspending hook.
+    // Sabotage: a new reader outside the list, `useTranslation('chat')` on a reader that keeps a
+    // `chatVoice:` call, or a static import of LibraryPage from ChatTab each red one assertion.
+    const SURFACES: Record<string, { readers: string[]; entries: string[] }> = {
+      chatChannels: {
+        readers: ['ChannelBrowseDialog', 'ChannelCreateDialog', 'ChannelEmptyState', 'ChannelManageDialog', 'ChannelPresenceBar', 'ChannelRosterPanel', 'ChannelSchedulePanel', 'MemberPickers'].map((f) => `chat/conversations/${f}.tsx`),
+        entries: ['ChannelBrowseDialog', 'ChannelCreateDialog', 'ChannelEmptyState', 'ChannelManageDialog', 'ChannelPresenceBar', 'ChannelRosterPanel'].map((f) => `chat/conversations/${f}.tsx`),
+      },
+      chatVoice: {
+        readers: ['LiveVoiceController', 'RealtimeVoiceOnboarding', 'VoiceAgentPicker'].map((f) => `chat/voice/${f}.tsx`),
+        entries: ['chat/voice/LiveVoiceController.tsx'],
+      },
+      chatLibrary: {
+        readers: ['chat/artifacts/ArtifactViews.tsx', 'chat/artifacts/LibraryPage.tsx'],
+        entries: ['chat/artifacts/LibraryPage.tsx'],
+      },
+    };
+    const all: Array<{ rel: string; abs: string; src: string }> = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir)) {
+        const p = join(dir, entry);
+        if (statSync(p).isDirectory()) { if (entry !== '__tests__' && entry !== 'i18n') walk(p); continue; }
+        if (!/\.tsx?$/.test(entry) || /\.test\.tsx?$/.test(entry)) continue;
+        all.push({ rel: p.slice(SRC.length + 1).split(sep).join('/'), abs: p, src: readFileSync(p, 'utf8') });
+      }
+    };
+    walk(SRC);
+    // Static (value) importers of a file, and whether any importer reaches it through `lazy(() => import(...))`.
+    const staticImporters = (target: string): string[] => all.filter(({ abs, src }) => src.split('\n').some((line) => {
+      if (/^\s*import\s+type\b/.test(line) || /\bimport\(/.test(line)) return false;
+      return [...line.matchAll(/from\s+['"](\.\.?\/[^'"]+)['"]|^\s*import\s+['"](\.\.?\/[^'"]+)['"]/g)]
+        .some((m) => resolve(dirname(abs), (m[1] ?? m[2])!).replace(/\.js$/, '') === join(SRC, target).replace(/\.tsx?$/, ''));
+    })).map(({ rel }) => rel);
+    const lazyImporters = (target: string): string[] => all.filter(({ abs, src }) =>
+      [...src.matchAll(/lazy\(\s*\(\)\s*=>\s*import\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)/g)]
+        .some((m) => resolve(dirname(abs), m[1]!).replace(/\.js$/, '') === join(SRC, target).replace(/\.tsx?$/, ''))).map(({ rel }) => rel);
+    for (const [ns, { readers, entries }] of Object.entries(SURFACES)) {
+      const found = all.filter(({ rel, src }) => !rel.startsWith(`${ns}/`)
+        && (new RegExp(`useTranslation\\((\\[[^\\]]*)?['"]${ns}['"]|['"\`]${ns}:[a-zA-Z]|ns:\\s*\\[?\\s*['"]${ns}['"]`).test(src) || hookLoadedIn(src).has(ns)))
+        .map(({ rel }) => rel).sort();
+      expect(found, `${ns} read outside its surface`).toEqual([...readers].sort());
+      for (const r of readers) {
+        const src = all.find((f) => f.rel === r)!.src;
+        expect(src, `${r} loads ${ns} through the suspending hook`).toContain(`useTranslation(['chat', '${ns}'])`);
+        expect(src, `${r} reads ${ns} through a bare i18n.t`).not.toMatch(new RegExp(`i18n\\.t\\(\\s*['"\`]${ns}:`));
+        expect(staticImporters(r).filter((i) => !readers.includes(i)), `${r} statically imported from outside the ${ns} surface`).toEqual([]);
+      }
+      // A moved key must not be addressed by its OLD qualified name: `channelErrorCopy(e, t, 'chat:manageError')`
+      // passes the key as a plain string, so neither the hook check above nor check-i18n sees it, and it renders raw.
+      const moved = new Set([...readFileSync(join(SRC, ns, 'i18n', 'en.ts'), 'utf8').matchAll(/^ {2}([A-Za-z0-9_]+):/gm)].map((m) => m[1]!));
+      expect(moved.size, `${ns} catalog parsed`).toBeGreaterThan(0);
+      const stale = all.flatMap(({ rel, src }) => [...src.matchAll(/['"`]chat:([A-Za-z0-9_]+)['"`]/g)]
+        .filter((m) => moved.has(m[1]!)).map((m) => `${rel} chat:${m[1]}`));
+      expect(stale, `${ns} keys still addressed as chat:<key>`).toEqual([]);
+      for (const e of entries) {
+        expect(staticImporters(e), `${e} is a lazy entry, never a static import`).toEqual([]);
+        expect(lazyImporters(e).length, `no lazy(() => import()) of ${e}`).toBeGreaterThan(0);
+      }
+    }
+  }, 20_000);
 
   it('resources.ts and vite.config.ts name the SAME shell namespaces', () => {
     // Two hand-maintained lists: a mismatch puts a catalog in the lazy chunk

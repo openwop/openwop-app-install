@@ -1,0 +1,93 @@
+/**
+ * unique-kill: frontend/react/src/features/experiments/ExperimentsPage.tsx — the experiment list search matching any word, Finished including running tests, or the count showing the total
+ *
+ * Campaign Studio EXP-20 (part) — the experiment list can be searched and filtered
+ * by where a test ended.
+ *
+ * Sabotages (each run, each red): search matching the name only reds 1 and the
+ * rule case; any-word (OR) matching reds the rule case; "Finished" including
+ * running tests reds 2 and the rule case; the count showing the total reds 1 and
+ * 3; a filter that matches nothing rendering an empty table reds 3. Resetting the
+ * filter on a workspace switch is not tested here.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, cleanup, screen, fireEvent, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import '../../../i18n/index.js';
+import type * as EC from '../experimentsClient.js';
+
+const access = vi.hoisted(() => ({ useFeatureAccess: vi.fn() }));
+import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
+vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({ useFeatureAccess: access.useFeatureAccess }));
+const api = vi.hoisted(() => ({ listExperiments: vi.fn<typeof EC.listExperiments>(), getServeDefaults: vi.fn(async () => ({ on: false })) }));
+vi.mock('../experimentsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...api }));
+vi.mock('../../cms/cmsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Acme' }]), listPages: vi.fn(async () => []), listVersions: vi.fn(async () => []) }));
+vi.mock('../../funnels/funnelsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listFunnels: vi.fn(async () => []) }));
+
+const { ExperimentsPage, filterExperiments } = await import('../ExperimentsPage.js');
+
+const exp = (id: string, name: string, hypothesis: string, status: EC.ExperimentStatus): EC.Experiment => ({
+  experimentId: id, orgId: 'o1', name, hypothesis, surface: { kind: 'cms.page', ref: 'p1' },
+  arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: 'v2', weight: 50 }],
+  mode: 'decide', status, epochs: [], createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z',
+});
+const ROWS = [
+  exp('e1', 'Hero headline', 'A shorter headline lifts sign-ups', 'running'),
+  exp('e2', 'Pricing table', 'Annual first lifts revenue', 'concluded'),
+  exp('e3', 'Checkout button', 'Green button lifts sign-ups', 'promoted'),
+  exp('e4', 'Footer links', '', 'stopped'),
+  exp('e5', 'Old idea', 'Never ran', 'abandoned'),
+];
+const names = (): string[] => screen.queryAllByRole('link').map((a) => a.textContent ?? '').filter((n) => ROWS.some((r) => r.name === n));
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  access.useFeatureAccess.mockReturnValue(makeFeatureAccess({ enabled: true, loading: false }));
+  api.listExperiments.mockResolvedValue(ROWS);
+});
+afterEach(cleanup);
+
+describe('EXP-20 — experiment list search and filter', () => {
+  it('1. search reads the name and the hypothesis, and the count says how many are shown', async () => {
+    render(<MemoryRouter><ExperimentsPage /></MemoryRouter>);
+    await screen.findByRole('link', { name: 'Hero headline' });
+    expect(screen.getByTestId('experiments-count').textContent).toBe('Showing 5 of 5');
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search experiments' }), { target: { value: 'sign-ups' } });
+    await waitFor(() => expect(names()).toEqual(['Hero headline', 'Checkout button']));
+    expect(screen.getByTestId('experiments-count').textContent).toBe('Showing 2 of 5');
+  });
+
+  it('2. the status filter narrows to how a test ended, and combines with search', async () => {
+    render(<MemoryRouter><ExperimentsPage /></MemoryRouter>);
+    await screen.findByRole('link', { name: 'Hero headline' });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Show' }), { target: { value: 'finished' } });
+    await waitFor(() => expect(names()).toEqual(['Pricing table', 'Footer links']));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search experiments' }), { target: { value: 'pricing' } });
+    await waitFor(() => expect(names()).toEqual(['Pricing table']));
+  });
+
+  it('3. nothing matching says so and offers one button back to the full list', async () => {
+    render(<MemoryRouter><ExperimentsPage /></MemoryRouter>);
+    await screen.findByRole('link', { name: 'Hero headline' });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search experiments' }), { target: { value: 'zebra' } });
+    expect(await screen.findByText('No experiments match')).toBeTruthy();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.getByTestId('experiments-count').textContent).toBe('Showing 0 of 5');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search and filter' }));
+    await waitFor(() => expect(names()).toHaveLength(5));
+  });
+
+  it('the rule: every word must match; groups map to statuses', () => {
+    const ids = (q: string, g: Parameters<typeof filterExperiments>[2]): string[] => filterExperiments(ROWS, q, g).map((e) => e.experimentId);
+    expect(ids('', 'all')).toEqual(['e1', 'e2', 'e3', 'e4', 'e5']);
+    expect(ids('LIFTS sign-ups', 'all')).toEqual(['e1', 'e3']);
+    expect(ids('button lifts', 'all')).toEqual(['e3']);
+    expect(ids('headline revenue', 'all')).toEqual([]);
+    expect(ids('never', 'all')).toEqual(['e5']);
+    expect(ids('', 'running')).toEqual(['e1']);
+    expect(ids('', 'finished')).toEqual(['e2', 'e4']);
+    expect(ids('', 'promoted')).toEqual(['e3']);
+    expect(ids('', 'abandoned')).toEqual(['e5']);
+    expect(ids('', 'not_started')).toEqual([]);
+  });
+});

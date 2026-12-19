@@ -125,8 +125,11 @@ describe('detached promise latches cannot wedge forever (#3056)', () => {
     expect(LATCHES.length).toBeGreaterThanOrEqual(15);
     // …and it must find the two we know about by name, or the shape drifted.
     const names = LATCHES.map((l) => `${l.rel}:${l.name}`);
-    expect(names).toContain('features/publishing/routes.ts:shellRefreshing');
-    expect(names).toContain('host/systemSite.ts:ensuring');
+    expect(names).toContain('host/siteShell.ts:shellRefreshing');
+    // ADR 1237 P2 moved systemSite's latch (and seven siblings) into
+    // StorageScopedOnce, which the test below pins; marketingLegalPages keeps a
+    // module-scope latch of the old shape.
+    expect(names).toContain('host/marketingLegalPages.ts:ensuring');
   });
 
   it.each(LATCHES.map((l) => [`${l.rel} → ${l.name}`, l] as const))(
@@ -148,7 +151,7 @@ describe('detached promise latches cannot wedge forever (#3056)', () => {
     // The distinction the incident turned on. `publishing`'s refresh is the one
     // latch that is NOT awaited by its caller on the hot path, so clear-on-
     // rejection is insufficient for it by construction.
-    const shell = LATCHES.find((l) => l.rel === 'features/publishing/routes.ts' && l.name === 'shellRefreshing');
+    const shell = LATCHES.find((l) => l.rel === 'host/siteShell.ts' && l.name === 'shellRefreshing');
     expect(shell, 'the shell refresh latch vanished — update this tripwire').toBeDefined();
     expect(
       shell!.timeBound,
@@ -186,3 +189,24 @@ describe('detached promise latches cannot wedge forever (#3056)', () => {
     }
   });
 });
+
+// ADR 1237 P2 — eight `ensuring` latches moved out of module scope into
+// StorageScopedOnce (one memo per bound storage). The scan above cannot see a
+// latch inside a WeakMap, so the class carries the same property directly: a
+// failed attempt clears, so the next call retries instead of wedging.
+describe('StorageScopedOnce recovers from a FAILED attempt (#3056 property)', () => {
+  it('shares an in-flight attempt, clears on rejection, and retries', async () => {
+    const { StorageScopedOnce } = await import('../src/host/storageScopedOnce.js');
+    const once = new StorageScopedOnce<number>();
+    let calls = 0;
+    const failing = () => { calls++; return Promise.reject(new Error('seed failed')); };
+    const a = once.run(failing);
+    const b = once.run(failing);
+    expect(b).toBe(a); // concurrent callers share one attempt
+    await expect(a).rejects.toThrow('seed failed');
+    expect(calls).toBe(1);
+    await expect(once.run(async () => { calls++; return 7; })).resolves.toBe(7); // not wedged
+    expect(calls).toBe(2);
+  });
+});
+

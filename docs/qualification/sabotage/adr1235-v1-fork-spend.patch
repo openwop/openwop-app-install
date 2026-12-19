@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/observability/costEmitter.ts
++++ b/backend/typescript/src/observability/costEmitter.ts
+@@ -249,7 +249,7 @@ export function isInheritedSpend(run: CostForkProvenance | null | undefined, seq
+ export function isV1ForkStamp(run: CostForkProvenance & { metadata?: unknown }): boolean {
+   if (typeof run.parentRunId !== 'string' || run.parentRunId.length === 0 || !run.forkMode) return false;
+   const m = (typeof run.metadata === 'object' && run.metadata !== null ? run.metadata : {}) as Record<string, unknown>;
+-  return typeof m.costUsd === 'number' && m.costStampV === undefined;
++  return false;
+ }
+ 
+ export function aggregateCostByNode(

@@ -14,6 +14,7 @@ import { useFormat } from '../../i18n/useFormat.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { TableScroll } from '../../ui/DataTable.js';
 import { PageHeader } from '../../ui/PageHeader.js';
+import { TrackingCheck } from './TrackingCheck.js';
 import { Notice } from '../../ui/Notice.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { useOrgSelection } from '../../ui/useOrgSelection.js';
@@ -23,6 +24,7 @@ import { KeyFigureBand, type KeyFigureItem } from '../../ui/KeyFigure.js';
 import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
 import { AnalyticsEventCard, EventTypeBadge, EventDetail, TYPE_LABEL } from './AnalyticsViews.js';
+import { LiveVisitorsCard } from './LiveVisitorsCard.js';
 // StatusBadge/TYPE_STATUS now live in AnalyticsViews (shared by the card + column).
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { useOrgEffectiveAccess } from '../../client/useEffectiveAccess.js';
@@ -48,6 +50,7 @@ export function AnalyticsPage(): JSX.Element {
   // own read never started. Both facts, one value.
   const { orgs, orgId, setOrgId, orgsFailed, retry: retryOrgs } = useOrgSelection<Org>(listOrgs);
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
+  const [excludedAutomated, setExcludedAutomated] = useState(0);
   const [comparison, setComparison] = useState<AnalyticsComparison | null>(null);
   // ANL-UX-2 — the org's first-ever recorded event. `undefined` means this org
   // has NEVER reported (the honest "not installed" case); a value means the
@@ -87,11 +90,11 @@ export function AnalyticsPage(): JSX.Element {
   const load = useCallback((org: string, window: AnalyticsWindow) => {
     const seq = ++loadSeq.current;
     const fresh = (): boolean => seq === loadSeq.current;
-    setSummary(null); setEvents(null); setError(null); setActiveFigure(null); setComparison(null); setTrend(null); setFirstEventAt(undefined); setHistoryKnown(false);
+    setSummary(null); setEvents(null); setError(null); setActiveFigure(null); setComparison(null); setTrend(null); setFirstEventAt(undefined); setHistoryKnown(false); setExcludedAutomated(0);
     void getSummary(org, window)
-      .then(({ summary: s, comparison: c, firstEventAt: first, lifetime }) => {
+      .then(({ summary: s, comparison: c, firstEventAt: first, lifetime, excludedAutomated }) => {
         if (!fresh()) return;
-        setSummary(s); setComparison(c ?? null); setFirstEventAt(first); setHistoryKnown(lifetime !== undefined);
+        setSummary(s); setComparison(c ?? null); setFirstEventAt(first); setHistoryKnown(lifetime !== undefined); setExcludedAutomated(excludedAutomated ?? 0);
       })
       .catch((e) => { if (fresh()) setError(e instanceof Error ? e.message : ''); });
     // AN-R2-1 — a failed events read must not impersonate "No events.": the
@@ -132,6 +135,11 @@ export function AnalyticsPage(): JSX.Element {
   const sourceColumns: DataColumn<{ source: string; count: number }>[] = useMemo(() => [
     { key: 'source', header: t('colSource'), width: '1fr', sortValue: (r) => r.source, render: (r) => r.source },
     { key: 'count', header: t('colHits'), align: 'right', width: '100px', cellClassName: 'u-tabular', sortValue: (r) => r.count, render: (r) => f.number(r.count) },
+  ], [t, f]);
+
+  const engineColumns: DataColumn<{ engine: string; name: string; count: number }>[] = useMemo(() => [
+    { key: 'name', header: t('colAnswerEngine'), width: '1fr', sortValue: (r) => r.name, render: (r) => r.name },
+    { key: 'count', header: t('colVisits'), align: 'right', width: '100px', cellClassName: 'u-tabular', sortValue: (r) => r.count, render: (r) => f.number(r.count) },
   ], [t, f]);
 
   // ADR 0018 CWV fold-in — the Web Vitals p75 table. rating→chip (color-never-alone:
@@ -371,6 +379,11 @@ export function AnalyticsPage(): JSX.Element {
             </p>
           ) : null}
           {consentOn ? <p className="muted u-fs-12 u-m-0">{t('consentFilterNote')}</p> : null}
+          {/* ANL-16 — bots and automation are left out of every figure here; say how many. */}
+          {excludedAutomated > 0 ? <p className="muted u-fs-12 u-m-0" data-testid="automated-excluded">{t('automatedExcluded', { count: excludedAutomated })}</p> : null}
+
+          {/* ANL-13 — visitors right now; reads only once turned on. */}
+          <LiveVisitorsCard orgId={orgId} />
 
           <section className="surface-card u-flex u-flex-col u-gap-2">
             <h2 className="u-label-sm">{t('topPathsHeading')}</h2>
@@ -402,6 +415,23 @@ export function AnalyticsPage(): JSX.Element {
             />
           </section>
 
+          {/* ANL-15 — visits from AI answer engines, as their own channel. Absent
+              (an older server) is not the same as none, so the card is not drawn. */}
+          {summary.answerEngines !== undefined ? (
+            <section className="surface-card u-flex u-flex-col u-gap-2" data-testid="answer-engines">
+              <h2 className="u-label-sm">{t('answerEnginesHeading')}</h2>
+              <p className="u-m-0 u-fs-12 muted">{t('answerEnginesHelp')}</p>
+              <DataTable stack
+                rows={summary.answerEngines}
+                rowKey={(r) => r.engine}
+                columns={engineColumns}
+                caption={t('captionAnswerEngines')}
+                initialSort={{ key: 'count', dir: 'desc' }}
+                empty={<InlineState kind="empty" message={t('emptyAnswerEngines')} />}
+              />
+            </section>
+          ) : null}
+
           {summary.vitals && summary.vitals.length > 0 ? (
             <section className="surface-card u-flex u-flex-col u-gap-2">
               <h2 className="u-label-sm">{t('vitalsHeading')}</h2>
@@ -422,6 +452,7 @@ export function AnalyticsPage(): JSX.Element {
       </OrgSelectionState>
       <NavTelemetrySection />
       {orgId ? <BehaviorCaptureSection orgId={orgId} /> : null}
+      {orgId ? <TrackingCheck orgId={orgId} /> : null}
       {orgId ? <HeatmapSection orgId={orgId} /> : null}
       {orgId ? <ReplaySection orgId={orgId} /> : null}
       {/* ADR 0768 D5 — the feature's assistant in a Pocket. Honest scope: the agent's

@@ -95,13 +95,13 @@ export async function exportPortabilitySubject(tenantId: string, subjectKey: str
 }
 // Owning services per kind (static — portability is a LEAF feature; build-time
 // cycle checking beats lazy import()). Host services + the email→crm-precedent
-// feature imports (prompts, connections).
+// feature import (connections). The prompt library provides its kind through the
+// host seam (core-shrink W2).
 import { listRoster, createRosterEntry, getRosterEntry } from '../../host/rosterService.js';
 import { getAgentProfile, upsertAgentProfile } from '../../host/agentProfileService.js';
-import { assertRunOrgScope, listOrgs, runOrgScopeFilter } from '../../host/accessControlService.js';
 import { getJob, registerJob, listJobs, scheduleSubject } from '../../host/schedulingService.js';
 import { getChart, putChart } from '../../host/orgChartService.js';
-import { listEntriesUnfiltered, createEntry, canonicalPromptActor, readableBy as promptReadableBy, publishedBodyOf, VALID_VISIBILITY as VALID_PROMPT_VISIBILITY } from '../prompts/promptLibraryService.js';
+import { portabilityKindProvider } from '../../host/portabilityKindSeam.js';
 import { listConnections } from '../connections/connectionsService.js';
 import { resolveSubjectAccess, levelSatisfies } from '../../host/subjectAccess.js';
 
@@ -339,111 +339,18 @@ const KIND_HANDLERS: Record<ExportKind, KindHandler> = {
     },
   },
 
+  // Core-shrink W2 (ADR 1241 P5) — the prompt library owns this kind and provides it
+  // through the host seam (`features/prompts/portabilityProvider.ts`). A build
+  // without the library exports no prompts and skips each imported one.
   'prompt-template': {
     async exportItems(tenantId, caller) {
-      // ADR 0993 D7 (`CPC-16` for prompts) — the export is a READ door, so it
-      // answers what the exporter may READ: orgs they are a member of, and in them
-      // only entries `readableBy` grants. It used to hand any exporter every
-      // member's private entries in every org.
-      //
-      // No caller, no rows — checked BEFORE `runOrgScopeFilter`, which lets every
-      // org through for an undefined actor. Two identity spaces: membership is the
-      // raw request subject (what members are keyed on), ownership is the
-      // canonical `createdBy` space (`canonicalPromptActor`).
-      if (!caller) return [];
-      const owner = canonicalPromptActor(tenantId, caller);
-      const orgs = await listOrgs(tenantId);
-      const member = await runOrgScopeFilter(tenantId, caller, orgs.map((o) => o.orgId), 'workspace:read');
-      const items: ExportItem[] = [];
-      for (const org of orgs.filter((o) => member.has(o.orgId))) {
-        for (const e of (await listEntriesUnfiltered(tenantId, org.orgId)).filter((x) => promptReadableBy(x, owner))) {
-          // `/architect` H4 — a published body is the library's own, and no other
-          // tenant can resolve it, so the bundle carries the text itself.
-          const body = await publishedBodyOf(e);
-          items.push({
-            kind: 'prompt-template',
-            ref: `pt:${e.entryId}`,
-            // The wire has no org concept — carry the org INSIDE the payload.
-            payload: {
-              name: e.name,
-              orgId: org.orgId,
-              ...(e.description ? { description: e.description } : {}),
-              ...(e.tags?.length ? { tags: e.tags } : {}),
-              ...(e.promptRef ? { promptRef: e.promptRef } : {}),
-              ...(body ? { template: body } : {}),
-              // ADR 0694 D3b — carry `visibility`, so a round trip preserves intent.
-              visibility: e.visibility,
-            },
-          });
-        }
-      }
-      return items;
+      const provider = portabilityKindProvider('prompt-template');
+      return provider ? (await provider.exportItems(tenantId, caller)) as ExportItem[] : [];
     },
     async importItem(tenantId, actor, item) {
-      const name = str(item.payload.name);
-      if (!name) return { status: 'skipped', message: 'payload.name missing' };
-      const orgId = str(item.payload.orgId) || 'default';
-      const promptRef = str(item.payload.promptRef);
-      const template = item.payload.template && typeof item.payload.template === 'object' ? item.payload.template : undefined;
-      if (!promptRef && !template) return { status: 'skipped', message: 'payload.promptRef or payload.template is required by the prompt library' };
-      if (!actor || actor === 'import') {
-        return { status: 'skipped', message: `prompt '${name}' needs an authenticated importer (no subject on the request)` };
-      }
-      // ADR 0993 D7 (`/architect` H4) — writing an entry into an org takes the
-      // same `workspace:write` the create route asks for.
-      try {
-        await assertRunOrgScope(tenantId, actor, orgId, 'workspace:write');
-      } catch {
-        return { status: 'skipped', message: `prompt '${name}' needs write access to org ${orgId}` };
-      }
-      const owner = canonicalPromptActor(tenantId, actor);
-      // Idempotency: dedupe by (org, name) — among the entries the importer may
-      // READ, so a co-member's private name is not an existence oracle (D7).
-      const existing = (await listEntriesUnfiltered(tenantId, orgId)).find((e) => e.name === name && promptReadableBy(e, owner));
-      if (existing) return { status: 'skipped', message: `prompt '${name}' already present in org ${orgId}` };
-      // The claim is per IMPORTER for a private item (grade-code P61CD-5): a
-      // tenant-wide (org, name) claim told member B that member A had imported a
-      // private prompt of that name, and blocked B's import of it for good.
-      const importedVisibility = VALID_PROMPT_VISIBILITY.has(str(item.payload.visibility)) ? str(item.payload.visibility) : 'private';
-      const claimKey = importedVisibility === 'private' ? `${orgId}:${owner}:${name}` : `${orgId}:${name}`;
-      if (!(await claimImport(tenantId, 'prompt', claimKey, importedVisibility === 'private' ? owner : undefined))) {
-        return { status: 'skipped', message: `prompt '${name}' was already imported` };
-      }
-      // PLC-7 (ADR 0694 D3a/D3c) — `actor` here is the RAW request subject
-      // (`routes.ts` → `callerSubject(req) ?? 'import'` → `req.userId ??
-      // principalId`), but `createdBy` is compared against the CANONICAL
-      // `user.userId` on every read (`features/prompts/routes.ts:22` →
-      // `readableBy`). Stamping the raw id mints a row whose owner no read can
-      // ever produce — and combined with the `private` default below that row is
-      // readable by NOBODY, while still being re-exported by
-      // `listEntriesUnfiltered`. `promptSurface.ts:28-29` documents and fixes this
-      // exact hazard for the workflow surface; the fix had never been transferred
-      // here. Same rule, deliberately character-for-character.
-      // D3c — the subject-less refusal above runs BEFORE stamping. The `'import'`
-      // sentinel would canonicalize to a perfectly real-looking id, which is exactly
-      // why it must be rejected: a subject-less import has no owner to attribute the
-      // row to, and a row nobody can read is worse than an import that says it skipped.
-      await createEntry(tenantId, orgId, owner, {
-        name,
-        // A published body is REPUBLISHED (D4); only a binding is re-bound.
-        ...(template ? { template } : { promptRef }),
-        // ADR 0694 D3b, CORRECTED — an earlier draft defaulted an unspecified import
-        // to `org`, reasoning that "an import is an org-scoped act". That was WRONG
-        // and would have shipped a privacy DOWNGRADE: the exporter did not carry
-        // `visibility` at all, so EVERY round-tripped `private` prompt would have
-        // come back `org`-visible. My own fix would have created a fresh instance of
-        // the class it closes.
-        //
-        // The owner fix (D3a) is what actually closes `PLC-7`: with `createdBy` in the
-        // id space reads compare against, an imported `private` entry is readable by
-        // its importer instead of by nobody. Preserving the bundle's stated visibility
-        // — and defaulting to the conservative `private` when a foreign bundle names
-        // none — is therefore both sufficient and safe.
-        visibility: importedVisibility,
-        ...(str(item.payload.description) ? { description: str(item.payload.description) } : {}),
-        ...(Array.isArray(item.payload.tags) ? { tags: strArr(item.payload.tags) } : {}),
-      });
-      return { status: 'imported', message: `prompt '${name}' created in org ${orgId}` };
+      const provider = portabilityKindProvider('prompt-template');
+      if (!provider) return { status: 'skipped', message: `prompt '${str(item.payload.name) || item.ref}' was not imported: this build has no prompt library` };
+      return provider.importItem(tenantId, actor, item, { claimImport });
     },
   },
 

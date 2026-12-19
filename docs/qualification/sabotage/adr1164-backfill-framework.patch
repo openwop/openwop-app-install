@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/backfill/backfillRunner.ts
++++ b/backend/typescript/src/host/backfill/backfillRunner.ts
+@@ -225,7 +225,7 @@
+   if (current !== null) {
+     let lease: Lease | null = null;
+     try { lease = JSON.parse(current) as Lease; } catch { lease = null; }
+-    if (lease && lease.holder !== HOLDER && lease.expiresAt > now) return null; // a live peer holds it
++    if (lease && lease.holder !== HOLDER && lease.expiresAt > now && false) return null; // a live peer holds it
+   }
+   const { swapped } = await storage.kvCompareAndSwap(key, current, next);
+   return swapped ? next : null;

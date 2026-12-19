@@ -48,6 +48,7 @@
  * network seam.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { setShellOrgId, useShellOrgId } from './shellOrg.js';
 
 /** The shape every feature's `Org` shares; extra fields ride along untouched. */
 export interface OrgLike { orgId: string; name?: string }
@@ -80,6 +81,15 @@ export interface OrgSelectionOptions { scopeKey: string | number }
  *   says. Without this the hook would silently redirect every deep link to the
  *   first org, which is a quieter version of the same lie this hook exists to
  *   stop: showing one thing while claiming another.
+ *
+ * ADR 1107 D1 — inside the app shell (`ui/shellOrg`, a module store), a page
+ * with no `initialOrgId` PREFERS the shell's selected org, but only through a
+ * confirmed read: the preference is applied in the same `.then` that already
+ * validates `cur`, so an id the page's list does not contain falls back to the
+ * first org, and a failed read leaves `orgId` `''` and `orgsFailed` true exactly
+ * as before (the `OrgSelectionState` order is untouched). Choosing a LISTED org
+ * with `setOrgId`, or a deep link the read confirms, records it in the shell so
+ * the next page starts there. Outside the shell none of this runs.
  */
 export function useOrgSelection<T extends OrgLike>(
   listOrgs: () => Promise<T[]>,
@@ -88,7 +98,23 @@ export function useOrgSelection<T extends OrgLike>(
   options?: OrgSelectionOptions,
 ): OrgSelection<T> {
   const [orgs, setOrgs] = useState<readonly T[] | null>(null);
-  const [orgId, setOrgId] = useState(initialOrgId);
+  const [orgId, setOrgIdState] = useState(initialOrgId);
+  // `''` outside the app shell, where the store is inert (ui/shellOrg).
+  const shellOrgId = useShellOrgId();
+  /** The page made its own choice: the shell stops steering this page. */
+  const chosen = useRef(false);
+  /** What a confirmed read should prefer when the page has no selection of its
+   *  own. A ref, read inside `.then`, so the preference is the CURRENT one when
+   *  the read lands rather than the one captured when it was issued. */
+  const preferred = useRef(initialOrgId ? '' : shellOrgId);
+  const orgsRef = useRef<readonly T[] | null>(null);
+  // Refs are written after commit, never during render (the rule the scoped
+  // owner below keeps too): an abandoned render must not change what a
+  // still-committed read prefers.
+  useEffect(() => {
+    preferred.current = initialOrgId || chosen.current ? '' : shellOrgId;
+    orgsRef.current = orgs;
+  });
   const [orgsFailed, setOrgsFailed] = useState(false);
   const [reload, setReload] = useState(0);
   const scoped = options !== undefined;
@@ -111,8 +137,12 @@ export function useOrgSelection<T extends OrgLike>(
         setOrgs(o);
         setOrgsFailed(false);
         setAcceptedOwner(owner);
-        // Keep an existing selection if it is still present, else take the first.
-        setOrgId((cur) => (cur && o.some((x) => x.orgId === cur) ? cur : (o[0]?.orgId ?? '')));
+        // Keep an existing selection if it is still present, else the shell's
+        // selection if THIS list confirms it (ADR 1107 D1), else take the first.
+        const pref = preferred.current;
+        setOrgIdState((cur) => (cur && o.some((x) => x.orgId === cur)
+          ? cur
+          : pref && o.some((x) => x.orgId === pref) ? pref : (o[0]?.orgId ?? '')));
       })
       .catch(() => {
         if (!isCurrent()) return;
@@ -128,6 +158,31 @@ export function useOrgSelection<T extends OrgLike>(
     // passes an inline arrow.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, reload, owner, scoped]);
+
+  // ADR 1107 D1 — the shell's selection can arrive AFTER this page's read
+  // landed (the store looks up its workspace lazily). Until the page makes
+  // its own choice, follow it, but only to an org this page's list contains.
+  useEffect(() => {
+    if (!shellOrgId || initialOrgId || chosen.current || !orgs) return;
+    if (!orgs.some((x) => x.orgId === shellOrgId)) return;
+    setOrgIdState(shellOrgId);
+  }, [shellOrgId, initialOrgId, orgs]);
+
+  // A deep link the read CONFIRMED seeds the shell, so the next page starts
+  // where the link pointed (ADR 1107, "Pages that already take an org … seed the shell").
+  useEffect(() => {
+    if (!initialOrgId || orgId !== initialOrgId) return;
+    if (orgs?.some((x) => x.orgId === initialOrgId)) setShellOrgId(initialOrgId);
+  }, [initialOrgId, orgId, orgs]);
+
+  /** The page's own choice. Recorded in the shell only when it is an org the
+   *  page's current list contains, so the shell never learns an id the person
+   *  was not shown. */
+  const setOrgId = useCallback((id: string) => {
+    chosen.current = true;
+    setOrgIdState(id);
+    if (id && orgsRef.current?.some((x) => x.orgId === id)) setShellOrgId(id);
+  }, []);
 
   const retry = useCallback(() => {
     // Invalidate before React commits the retry effect, including an earlier

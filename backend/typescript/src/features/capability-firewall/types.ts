@@ -73,7 +73,10 @@ export type FirewallMode = 'default-allow' | 'shadow' | 'enforce';
  *  authority above the user — a tenant rule, the `enforce` default verdict, the platform
  *  floor — which only an approval raised for that ask satisfies. `policy` outranks
  *  `baseline`. */
-export type ApprovalOrigin = 'baseline' | 'policy';
+// Core-shrink S10 (ADR 1241): the type lives with the host approval ledger, which
+// stores it; re-exported here unchanged for the firewall.
+import type { ApprovalOrigin } from '../../host/conversationTools/types.js';
+export type { ApprovalOrigin };
 
 export interface CapabilityVerdict {
   decision: 'allow' | 'deny' | 'require-approval';

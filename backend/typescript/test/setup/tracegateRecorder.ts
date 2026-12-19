@@ -4,41 +4,41 @@
  * imported. The recorder itself is shared with the frontend lane and documented
  * in scripts/lib/tracegate-recorder.mjs.
  *
- * ADR 0968 P2: the boot digest is loaded only when `OPENWOP_TRACEGATE_BOOT=1`
- * (the daemon's runs; a gate never loads it). It imports no src module (it reads
+ * ADR 0968 P2 / ADR 1237 P1: the start-up phases (count-mode coverage, the boot and
+ * import-end marks, the boot digest) are recorded BY DEFAULT, in gates too: user
+ * decision 2026-12-08 (reversing the daemon-only choice of 2026-10-24; ~+12.5% backend
+ * wall time). `OPENWOP_TRACEGATE_BOOT=0` turns them off. The digest imports no src module (it reads
  * the registries this file's boot already evaluated), so loading it changes no
  * test's module graph; the recorder leaves it out of every footprint.
+ *
+ * CORRECTED 2026-12-11 (#6717 review): the decision's condition was "once P2's warm
+ * pool is ON". So the default is ON only in a warm worker (OPENWOP_TRACEGATE_WARM=1,
+ * set by P2's warm project); a cold lane pays nothing unless OPENWOP_TRACEGATE_BOOT=1.
+ * Merging this alone cannot add the cost. See `phasesByDefault`.
  */
-import { createRequire } from 'node:module';
 import path from 'node:path';
-import { afterAll, expect } from 'vitest';
-import { installRecorder } from '../../../../scripts/lib/tracegate-recorder.mjs';
+import { afterAll, beforeAll, expect } from 'vitest';
+import { installRecorder, phasesByDefault } from '../../../../scripts/lib/tracegate-recorder.mjs';
+import { evaluatedModule } from './evaluatedModule.js';
 
-const bootDigest = process.env.OPENWOP_TRACEGATE_BOOT === '1'
+const phases = phasesByDefault(process.env);
+const bootDigest = phases
   ? (await import('../support/tracegateBootDigest.js')).bootDigest
   : undefined;
 
-const srcDir = path.resolve(import.meta.dirname, '..', '..', 'src');
-// The registry lookup below reads vitest's module-runner state, an internal. It
-// is verified on this version only: any other makes every registry part of the
-// digest an error (loud in the shadow log), never a silently wrong digest.
-const VITEST_VERIFIED = '4.1.11';
-const vitestVersion = (createRequire(import.meta.url)('vitest/package.json') as { version: string }).version;
 await installRecorder({
   afterAll,
+  // ADR 1237 P1: the end-of-import mark (boot split only; a no-op hook otherwise).
+  beforeAll,
   expect,
+  // ADR 1237 P1: app code outside src/ that tests execute — the shared contracts and
+  // the vendored packs' entry modules — is keyed per function, like src/.
+  boot: phases,
+  keyed: /^(contracts\/[^/]+\.ts|packs\/[^/]+\/[^/]+\.m?js)$/,
   repoRoot: path.resolve(import.meta.dirname, '..', '..', '..', '..'),
   laneDir: 'backend/typescript',
-  // Registries come from the modules this file already evaluated (vitest's
-  // module runner keeps them on the worker state), so the digest imports nothing.
-  bootDigest: bootDigest && ((app: unknown) => bootDigest(app as never, (rel) => {
-    if (vitestVersion !== VITEST_VERIFIED) throw new Error(`vitest ${vitestVersion}: module lookup verified only on ${VITEST_VERIFIED}`);
-    const file = path.join(srcDir, `${rel}.ts`);
-    const runner = (globalThis as { __vitest_worker__?: { evaluatedModules?: { getModulesByFile(f: string): Set<{ evaluated: boolean; exports?: unknown }> | undefined } } }).__vitest_worker__?.evaluatedModules;
-    if (!runner) throw new Error('no vitest module runner state');
-    const node = [...(runner.getModulesByFile(file) ?? [])].find((n) => n.evaluated && n.exports);
-    if (!node) throw new Error(`not loaded: ${rel}`);
-    return node.exports;
-  })),
+  // Registries come from the modules this file already evaluated, so the digest
+  // imports nothing. evaluatedModule.ts says which vitest and vite it is verified on.
+  bootDigest: bootDigest && ((app: unknown) => bootDigest(app as never, (rel) => evaluatedModule(rel))),
   bootDigestFile: 'backend/typescript/test/support/tracegateBootDigest.ts',
 });

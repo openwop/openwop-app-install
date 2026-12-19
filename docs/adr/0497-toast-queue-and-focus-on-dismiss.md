@@ -1,6 +1,10 @@
 # ADR 0497 — Toast queue limit and focus-on-dismiss
 
-Status: **Proposed** — design only; not implemented. Written to be argued with.
+Status: Withdrawn (decided 2026-12-19)
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** withdrawn. The toast-queue half was measured dead. The focus-on-dismiss half cannot be settled in a design record; it needs a human assistive-technology pass first.
+>
+> Prior Status line, kept for the record: **Proposed** — design only; not implemented. Written to be argued with.
 
 ## Context
 

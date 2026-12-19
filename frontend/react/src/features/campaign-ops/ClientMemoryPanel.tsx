@@ -2,7 +2,7 @@
  * ADR 0944 P4 — the "Client memory" panel on the Operations page: what this
  * client's agents share, and only this client's.
  *
- * - Notes: the trusted facts people wrote (add, remove).
+ * - Notes: the trusted facts people wrote (add, edit in place, remove).
  * - Waiting for review: facts the agents suggested; nothing enters the memory
  *   until a person approves it.
  * - Knowledge: which of the client's own collections the agents search.
@@ -24,7 +24,7 @@ import { ConfirmDialog } from '../../ui/ConfirmDialog.js';
 import { useFormat } from '../../i18n/useFormat.js';
 import {
   addClientNote, decideClientNoteProposal, getClientMemorySources, listClientNoteProposals, listClientNotes,
-  listClientRecall, purgeClientMemory, removeClientNote, setClientMemorySources, CampaignOpsError,
+  listClientRecall, purgeClientMemory, removeClientNote, setClientMemorySources, updateClientNote, CampaignOpsError,
   type ClientMemorySources, type ClientNote, type ClientNoteProposal, type ClientRecallEntry,
 } from './campaignOpsClient.js';
 
@@ -51,6 +51,8 @@ function MemoryForClient({ orgId, clientName, agencyAdmin, onStatus }: ClientMem
   const [failed, setFailed] = useState(false);
   const [reload, setReload] = useState(0);
   const [draft, setDraft] = useState('');
+  // AGT-15 — the note being edited in place, and its working text.
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -111,14 +113,35 @@ function MemoryForClient({ orgId, clientName, agencyAdmin, onStatus }: ClientMem
         <h4 className="u-m-0">{t('memoryNotesTitle')}</h4>
         {data.notes.length === 0 ? <p className="muted u-m-0">{t('memoryNotesEmpty')}</p> : (
           <ul className="u-grid u-gap-2 u-m-0 u-p-0 u-list-none">
-            {data.notes.map((n) => (
+            {data.notes.map((n) => (editing?.id === n.id ? (
+              <li key={n.id} className="u-grid u-gap-2">
+                <TextareaField label={t('memoryEditLabel')} className="u-mb-0" value={editing.text} onChange={(e) => setEditing({ id: n.id, text: e.target.value })} rows={2} maxLength={2000} autoFocus />
+                <div className="u-flex u-gap-2">
+                  <Button size="sm" disabled={busy !== null || editing.text.trim().length === 0 || editing.text.trim() === n.content}
+                    onClick={() => void act(`edit:${n.id}`, async () => {
+                      const out = await updateClientNote(orgId, n.id, editing.text.trim(), n.content);
+                      if (mounted.current) setEditing(null);
+                      if (!out.recallUpdated) throw new Error(t('memoryEditRecallLag'));
+                    }, t('memoryNoteEdited'))}>
+                    {t('memoryEditSave')}
+                  </Button>
+                  <Button size="sm" variant="quiet" disabled={busy !== null} onClick={() => setEditing(null)}>{t('memoryEditCancel')}</Button>
+                </div>
+              </li>
+            ) : (
               <li key={n.id} className="u-flex u-items-start u-gap-2">
                 <span className="u-flex-1">{n.content}</span>
+                {/* Only a note a person wrote is editable; the server refuses the rest. */}
+                {n.contentTrust === 'trusted' && n.source !== 'auto-extract' ? (
+                  <Button size="sm" variant="quiet" aria-label={t('memoryEditAria', { text: short(n.content) })} disabled={busy !== null} onClick={() => { setError(null); setEditing({ id: n.id, text: n.content }); }}>
+                    {t('memoryEdit')}
+                  </Button>
+                ) : null}
                 <Button size="sm" variant="quiet" aria-label={t('memoryRemoveAria', { text: short(n.content) })} disabled={busy !== null} onClick={() => void act(`rm:${n.id}`, async () => { if (!(await removeClientNote(orgId, n.id)).recallCleared) throw new Error(t('memoryRemovePartial')); }, t('memoryNoteRemoved'))}>
                   {t('memoryRemove')}
                 </Button>
               </li>
-            ))}
+            )))}
           </ul>
         )}
         <TextareaField label={t('memoryAddLabel')} help={t('memoryAddHelp')} value={draft} onChange={(e) => setDraft(e.target.value)} rows={2} maxLength={2000} />

@@ -4,7 +4,8 @@
  *
  *   npm run kb:eval                      # print, and compare to baseline.json (local-hash only)
  *   npm run kb:eval -- --json            # the full report as JSON
- *   npm run kb:eval -- --write-baseline  # re-pin baseline.json (local-hash only)
+ *   npm run kb:eval -- --write-baseline  # re-pin baseline.json (local-hash only; keeps
+ *                                        # its `floors`, which only a person edits, ADR 1225 D3)
  *   KB_EVAL_PROVIDER=google GOOGLE_API_KEY=… npm run kb:eval
  *                                        # the same eval on gemini-embedding-001 (real spend:
  *                                        # ~45k tokens for the corpus + 180 query embeds)
@@ -21,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { initInMemorySurfaces } from '../../src/host/inMemorySurfaces.js';
 import { initHostExtPersistence } from '../../src/host/hostExtPersistence.js';
 import { openStorage } from '../../src/storage/index.js';
-import { formatReport, loadCorpus, runKbEval } from './harness.js';
+import { floorFailures, formatReport, loadCorpus, runKbEval, splitBaseline } from './harness.js';
 import { __setHeadlessEmbedderForTest } from '../../src/host/headlessAi.js';
 import { dispatchEmbeddings } from '../../src/providers/dispatch.js';
 
@@ -83,15 +84,21 @@ if (args.has('--json')) console.log(JSON.stringify(report, null, 2));
 else console.log(formatReport(report));
 
 const isLocal = report.embedder.startsWith('local:');
+// ADR 1225 D3 — the floors are read from the committed baseline and never computed here.
+const { pinned, floors } = splitBaseline(JSON.parse(readFileSync(baselinePath, 'utf8')) as unknown);
 if (args.has('--write-baseline')) {
   if (!isLocal) { console.error(`refusing to pin a baseline from a non-deterministic embedder (${report.embedder})`); process.exit(1); }
-  writeFileSync(baselinePath, `${JSON.stringify(report, null, 2)}\n`);
-  console.log(`\nbaseline written: ${baselinePath}`);
+  writeFileSync(baselinePath, `${JSON.stringify({ ...report, floors }, null, 2)}\n`);
+  console.log(`\nbaseline written: ${baselinePath} (floors kept: ${JSON.stringify(floors)})`);
 } else if (isLocal) {
-  const pinned = readFileSync(baselinePath, 'utf8');
-  if (pinned !== `${JSON.stringify(report, null, 2)}\n`) {
+  if (JSON.stringify(pinned) !== JSON.stringify(report)) {
     console.error('\nDRIFT: the local-hash numbers differ from baseline.json. If the change is intended, re-pin with --write-baseline and say why in the PR.');
     process.exit(1);
   }
   console.log('\nmatches baseline.json');
+}
+const below = floorFailures(report, floors);
+if (below.length > 0) {
+  console.error(`\nBELOW FLOOR: ${below.join('; ')}`);
+  process.exit(1);
 }

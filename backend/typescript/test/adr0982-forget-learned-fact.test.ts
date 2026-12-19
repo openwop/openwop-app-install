@@ -26,6 +26,8 @@ import { openStorage } from '../src/storage/index.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { registerProfileMemoryRoutes } from '../src/features/profile-memory/routes.js';
+import { profileMemoryFeature } from '../src/features/profile-memory/feature.js';
+import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { setExtractionGrant } from '../src/features/memory-auto-extract/grantService.js';
 import { extractConversationMemory } from '../src/features/memory-auto-extract/extractionBinding.js';
 import { addSubjectNote, listSubjectNotes, forgottenFactMatcher } from '../src/host/subjectMemory.js';
@@ -48,6 +50,8 @@ beforeAll(async () => {
     req.tenantId = `user:${sub}-home`;
     next();
   });
+  // Core-shrink W2 (ADR 1241) — the routes ask their toggle first; register its default (ON) as the boot does.
+  registerToggleDefault(profileMemoryFeature.toggleDefault!);
   registerProfileMemoryRoutes({ app } as never);
   app.use((err: { httpStatus?: number }, _req: unknown, res: express.Response, _next: unknown) => { res.status(err.httpStatus ?? 500).json({}); });
   server = await new Promise<Server>((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });

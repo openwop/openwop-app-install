@@ -10,6 +10,12 @@
 | 2 CMS section | `cmsClient` SectionType `'form'`; `SectionsEditor` FormSectionEditor (org→published-form picker, fallback-selectable existing id); `SectionRenderer` public case (lazy renderer, honest-empty) + editor preview |
 | 3 hosted page | `fillRoute.ts` `matchFormFillId` (encoding-tolerant, guarded decode) + `PublicFormPage` in the bare PublicShell via App.tsx; `formsClient.hostedFormUrl`; FormsPage dual-URL affordance. Tests: `fillRoute.test.ts` |
 | 4 i18n/docs | forms + cms namespaces ×4 locales; FEATURES/ROADMAP lockstep |
+
+> **CORRECTED 2026-12-15:** "one form renderer" is true of the SPA. A workspace's custom domain runs no
+> SPA, so `forms/siteForm.ts` renders the same form as HTML there (see the ADR 0295 correction). There is
+> still one definition, one validator and one submission path. The words are pinned to the SPA catalogs
+> by `site-form-strings-parity.test.ts`, and conditional visibility uses one rule (`lib/formVisibility.ts`).
+
 **Date:** 2026-07-10
 **Depends on:** ADR 0330 (Forms standalone — the primitive this composes),
 ADR 0017 (Forms), ADR 0009 (CMS + page builder — the section model),

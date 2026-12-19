@@ -6,6 +6,7 @@
  * `?brief=<id>` (the ADR 0336 spine). Sharing rides the generic sharing
  * surface once a brief is APPROVED (backend-gated).
  */
+import { BriefSharePanel } from './BriefSharePanel.js';
 import { Button } from '../../ui/Button.js';
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
@@ -16,7 +17,8 @@ import { TextField, TextareaField } from '../../ui/Field.js';
 import { confirm } from '../../ui/confirm.js';
 import { toast } from '../../ui/toast.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
-import { AlertIcon, ArrowLeftIcon, LockIcon, PlusIcon, TrashIcon, FileTextIcon, SaveIcon, ImageIcon } from '../../ui/icons/index.js';
+import { announce } from '../../ui/announce.js';
+import { AlertIcon, ArrowLeftIcon, ArrowRightIcon, LockIcon, PlusIcon, TrashIcon, FileTextIcon, SaveIcon, ImageIcon } from '../../ui/icons/index.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { formatDateTime } from '../../i18n/format.js';
 // The media feature OWNS media UX — reuse its picker + client (the ADR 0206 B4
@@ -26,10 +28,24 @@ import { absoluteServeUrl, listAssets, type MediaAsset } from '../media/mediaCli
 import {
   listOrgs, listBriefs, getBrief, createBrief, updateBrief, transitionBrief, deleteBrief,
   listVersions, diffBriefVersions, assembleMoodBoard, downloadPdf,
-  type CreativeBrief, type CreativeBriefVersion, type CreativeDirection, type Org,
+  BRIEF_PDF_AUDIENCES, type BriefPdfAudience,
+  type CreativeBrief, type CreativeBriefVersion, type CreativeDirection, type Org, type PlatformSpec,
 } from './creativeBriefsClient.js';
+import { PALETTE_MAX, SIZE_PX, nonHexEntries, paletteOverflow, parsePalette, parseSize } from './briefFields.js';
 import { RendersSection } from './RendersSection.js';
 import { AskCreativeDirector } from './AskCreativeDirector.js';
+
+/** CRV-03 — the board with one image moved one place earlier (-1) or later (+1).
+ *  `null` when the image is not on the board or is already at that end, so the
+ *  caller writes nothing. Every item keeps its note. */
+export function moveMoodItem<T extends { mediaAssetId: string }>(board: readonly T[], mediaAssetId: string, delta: -1 | 1): T[] | null {
+  const from = board.findIndex((m) => m.mediaAssetId === mediaAssetId);
+  const to = from + delta;
+  if (from === -1 || to < 0 || to >= board.length) return null;
+  const next = [...board];
+  [next[from], next[to]] = [next[to]!, next[from]!];
+  return next;
+}
 // ADR 0945 Q1 — the client's edit-mode opt-in, only when product-grounded creative is on.
 const GroundingSettingsPanel = lazy(() => import('./GroundingSettingsPanel.js'));
 
@@ -39,12 +55,20 @@ type DirectionRow = { key: string; label: string; rationale: string };
 
 const BRIEF_STATUSES = ['draft', 'review', 'approved'] as const;
 
+/** CRV-02 — true while the directions on the form would block approval: fewer than
+ *  two with a label, or a labelled one with no reason. Mirrors the server's
+ *  `validateBriefContent` (which is what actually refuses). */
+export function directionsShortOfApproval(rows: ReadonlyArray<{ label: string; rationale: string }>): boolean {
+  const labelled = rows.filter((d) => d.label.trim());
+  return labelled.length < 2 || labelled.some((d) => !d.rationale.trim());
+}
+
 /** CB82UX-4 — a diff names a field the way the form above it does (one name per
  *  field per locale), so these are the form's own label keys. */
 const DIFF_FIELD_LABEL: Readonly<Record<string, string>> = {
-  title: 'fieldTitle', assetType: 'fieldAssetType', sceneDescription: 'fieldScene', composition: 'fieldComposition',
+  title: 'fieldTitle', assetType: 'fieldAssetType', sceneDescription: 'fieldScene', subject: 'fieldSubject', composition: 'fieldComposition',
   cameraAngle: 'fieldCamera', lighting: 'fieldLighting', messagingIntent: 'fieldMessagingIntent', directions: 'fieldDirections',
-  platformSpec: 'fieldPlatform', brandPalette: 'issueField_brandPalette', moodBoard: 'moodBoardHeading',
+  platformSpec: 'fieldPlatform', brandPalette: 'fieldPalette', moodBoard: 'moodBoardHeading',
 };
 
 /** CB82UX-4 — a version-diff value as a person reads it, never raw JSON: text as
@@ -423,6 +447,7 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
   const [title, setTitle] = useState(brief.title);
   const [assetType, setAssetType] = useState(brief.assetType);
   const [scene, setScene] = useState(brief.sceneDescription);
+  const [subject, setSubject] = useState(brief.subject ?? '');
   const [composition, setComposition] = useState(brief.composition ?? '');
   const [cameraAngle, setCameraAngle] = useState(brief.cameraAngle ?? '');
   const [lighting, setLighting] = useState(brief.lighting ?? '');
@@ -442,6 +467,13 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
   // render accent vote while invisible.
   const [platform, setPlatform] = useState(brief.platformSpec?.platform ?? '');
   const [platformFormat, setPlatformFormat] = useState(brief.platformSpec?.format ?? '');
+  // CRV-01 — the exact size and the palette are edited here; the palette used to be
+  // display only, so a wrong colour could not be fixed on this page.
+  const [widthPx, setWidthPx] = useState(brief.platformSpec?.widthPx !== undefined ? String(brief.platformSpec.widthPx) : '');
+  const [heightPx, setHeightPx] = useState(brief.platformSpec?.heightPx !== undefined ? String(brief.platformSpec.heightPx) : '');
+  const [paletteText, setPaletteText] = useState((brief.brandPalette ?? []).join(', '));
+  const palette = useMemo(() => parsePalette(paletteText), [paletteText]);
+  const size = useMemo(() => parseSize(widthPx, heightPx), [widthPx, heightPx]);
   const [moodProduct, setMoodProduct] = useState('');
   const [versions, setVersions] = useState<CreativeBriefVersion[] | null>(null);
   const [diff, setDiff] = useState<Array<{ field: string; from: unknown; to: unknown }> | null>(null);
@@ -472,10 +504,11 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
     catch (e) { toast.error(e instanceof Error ? e.message : t('actionFailed')); return false; }
   };
 
+  const [pdfAudience, setPdfAudience] = useState<BriefPdfAudience>('internal');
   const exportPdf = async (): Promise<void> => {
     if (exporting) return;
     setExporting(true);
-    try { await downloadPdf(orgId, brief.briefId, brief.title); }
+    try { await downloadPdf(orgId, brief.briefId, brief.title, pdfAudience); }
     catch { toast.error(t('exportPdfFailed')); }
     finally { setExporting(false); }
   };
@@ -496,12 +529,39 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
     finally { setBusy(false); }
   };
 
+  // CRV-03 — arrange the board. Buttons, not drag alone: the same move works from
+  // a keyboard and a screen reader, and the new place is announced.
+  const moveMoodAsset = async (mediaAssetId: string, delta: -1 | 1): Promise<void> => {
+    const next = moveMoodItem(brief.moodBoard, mediaAssetId, delta);
+    if (!next) return;
+    setBusy(true);
+    try {
+      await updateBrief(orgId, brief.briefId, { moodBoard: next });
+      await onChanged();
+      announce(t('moodBoardMoved', { position: next.findIndex((m) => m.mediaAssetId === mediaAssetId) + 1, total: next.length }));
+    }
+    catch (e) { toast.error(e instanceof Error ? e.message : t('actionFailed')); }
+    finally { setBusy(false); }
+  };
+
   /** The write half of Save, without the busy/toast shell — so a lifecycle
    *  transition can persist the form first without double-toasting. */
   const saveFields = async (): Promise<void> => {
+    // A half or out-of-range size is refused here, before the write (the server
+    // refuses it too): nothing else on the form is saved around a size the
+    // designer could not use.
+    if (!size.ok) throw new Error(t('sizeInvalid', { min: SIZE_PX.min, max: SIZE_PX.max }));
+    const spec: PlatformSpec = {
+      ...(brief.platformSpec?.textRulePct !== undefined ? { textRulePct: brief.platformSpec.textRulePct } : {}),
+      ...(platform.trim() ? { platform: platform.trim() } : {}),
+      ...(platformFormat.trim() ? { format: platformFormat.trim() } : {}),
+      ...(size.size ?? {}),
+    };
     await updateBrief(orgId, brief.briefId, {
-        title, assetType, sceneDescription: scene,
+        title, assetType, sceneDescription: scene, subject,
         composition, cameraAngle, lighting, messagingIntent,
+        // An emptied palette is sent as [] — the server clears a field sent empty.
+        brandPalette: palette,
         directions: directions
           .map((d): CreativeDirection => ({ label: d.label.trim(), ...(d.rationale.trim() ? { rationale: d.rationale.trim() } : {}) }))
           .filter((d) => d.label), // drop empty rows (no label) on save
@@ -510,13 +570,7 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
       // Review fold-in: clearing BOTH fields with no textRulePct sends the
       // explicit `null` clear sentinel — omitting the key means "keep", so the
       // old omission silently resurrected the stored platform on every save.
-      ...(platform.trim() || platformFormat.trim() || brief.platformSpec?.textRulePct !== undefined
-        ? { platformSpec: {
-            ...(brief.platformSpec?.textRulePct !== undefined ? { textRulePct: brief.platformSpec.textRulePct } : {}),
-            ...(platform.trim() ? { platform: platform.trim() } : {}),
-            ...(platformFormat.trim() ? { format: platformFormat.trim() } : {}),
-          } }
-        : brief.platformSpec ? { platformSpec: null } : {}),
+      ...(Object.keys(spec).length > 0 ? { platformSpec: spec } : brief.platformSpec ? { platformSpec: null } : {}),
       moodBoard: brief.moodBoard,
     });
   };
@@ -542,6 +596,7 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
     title !== brief.title
     || assetType !== brief.assetType
     || scene !== brief.sceneDescription
+    || subject !== (brief.subject ?? '')
     || composition !== (brief.composition ?? '')
     || cameraAngle !== (brief.cameraAngle ?? '')
     || lighting !== (brief.lighting ?? '')
@@ -550,7 +605,10 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
        !== brief.directions.map((d) => `${d.label}|${d.rationale ?? ''}`).join('\n')
     || platform !== (brief.platformSpec?.platform ?? '')
     || platformFormat !== (brief.platformSpec?.format ?? '')
-  ), [title, assetType, scene, composition, cameraAngle, lighting, messagingIntent, directions, platform, platformFormat, brief]);
+    || widthPx.trim() !== (brief.platformSpec?.widthPx !== undefined ? String(brief.platformSpec.widthPx) : '')
+    || heightPx.trim() !== (brief.platformSpec?.heightPx !== undefined ? String(brief.platformSpec.heightPx) : '')
+    || palette.join('\n') !== (brief.brandPalette ?? []).join('\n')
+  ), [title, assetType, scene, subject, composition, cameraAngle, lighting, messagingIntent, directions, platform, platformFormat, widthPx, heightPx, palette, brief]);
 
   // An issue whose severity the server did not set is treated as an ERROR: a
   // rule we don't recognise must not be quietly downgraded to a suggestion.
@@ -605,9 +663,19 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
           {brief.status === 'draft' ? <Button variant="secondary" size="sm" disabled={busy} onClick={() => void transition('review')}>{dirty ? t('saveAndSendToReview') : t('sendToReview')}</Button> : null}
           {brief.status === 'review' ? <Button variant="secondary" size="sm" disabled={busy} onClick={() => void transition('approved')}>{dirty ? t('saveAndApprove') : t('approve')}</Button> : null}
           {brief.status !== 'draft' ? <Button variant="quiet" size="sm" disabled={busy} onClick={() => void transition('draft')}>{t('backToDraft')}</Button> : null}
+          <label className="u-flex u-gap-1 u-items-center">
+            <span className="visually-hidden">{t('pdfAudienceLabel')}</span>
+            <select value={pdfAudience} disabled={exporting} onChange={(e) => { const a = BRIEF_PDF_AUDIENCES.find((x) => x === e.target.value); if (a) setPdfAudience(a); }}>
+              {BRIEF_PDF_AUDIENCES.map((a) => <option key={a} value={a}>{t(`pdfAudience_${a}`)}</option>)}
+            </select>
+          </label>
+          {pdfAudience !== 'internal' ? <span className="u-label-sm muted" data-testid="pdf-audience-note">{t(brief.status === 'approved' ? `pdfAudienceNote_${pdfAudience}` : 'pdfAudienceNotApproved')}</span> : null}
           <Button variant="quiet" size="sm" disabled={busy || exporting} onClick={() => void exportPdf()}><FileTextIcon size={14} aria-hidden /> {exporting ? t('exporting') : t('exportPdf')}</Button>
         </div>
       </div>
+
+      {/* CRV-04 — share the brief from the brief (expires by default). */}
+      <BriefSharePanel orgId={orgId} briefId={brief.briefId} title={brief.title} approved={brief.status === 'approved'} dirty={dirty} />
 
       {/* CRB-G2 — the validator grades each issue `error` | `warning` AND names
           its field. Both were erased: every issue was joined into one WARNING
@@ -651,6 +719,7 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
         <TextField label={t('fieldAssetType')} value={assetType} onChange={(e) => setAssetType(e.target.value)} />
         <TextareaField label={t('fieldScene')} rows={3} value={scene} onChange={(e) => setScene(e.target.value)}
           required {...(fieldError('sceneDescription') ? { error: fieldError('sceneDescription') } : {})} />
+        <TextareaField label={t('fieldSubject')} help={t('fieldSubjectHelp')} rows={2} value={subject} onChange={(e) => setSubject(e.target.value)} />
         <TextareaField label={t('fieldComposition')} rows={2} value={composition} onChange={(e) => setComposition(e.target.value)} />
         <div className="u-flex u-gap-2 u-wrap">
           <TextField className="u-flex-1" label={t('fieldCamera')} value={cameraAngle} onChange={(e) => setCameraAngle(e.target.value)} />
@@ -666,9 +735,15 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
           <TextField className="u-flex-1" label={t('fieldPlatform')} help={t('fieldPlatformHelp')} value={platform} onChange={(e) => setPlatform(e.target.value)} placeholder="meta" />
           <TextField className="u-flex-1" label={t('fieldPlatformFormat')} value={platformFormat} onChange={(e) => setPlatformFormat(e.target.value)} placeholder="feed" />
         </div>
-        {(brief.brandPalette ?? []).length > 0 ? (
-          <p className="u-fs-13 muted u-m-0">{t('brandPaletteNote')} {(brief.brandPalette ?? []).map((c) => <code key={c}>{c}</code>)}</p>
-        ) : null}
+        {/* CRV-01 — the exact size to produce, and a palette that can be edited. */}
+        <div className="u-flex u-gap-2 u-wrap">
+          <TextField className="u-flex-1" label={t('fieldWidthPx')} inputMode="numeric" value={widthPx} onChange={(e) => setWidthPx(e.target.value)} placeholder="1080"
+            {...(!size.ok ? { error: t('sizeInvalid', { min: SIZE_PX.min, max: SIZE_PX.max }) } : { help: t('fieldSizeHelp') })} />
+          <TextField className="u-flex-1" label={t('fieldHeightPx')} inputMode="numeric" value={heightPx} onChange={(e) => setHeightPx(e.target.value)} placeholder="1350" />
+        </div>
+        <TextField label={t('fieldPalette')} help={t('fieldPaletteHelp', { max: PALETTE_MAX })} value={paletteText} onChange={(e) => setPaletteText(e.target.value)} />
+        {paletteOverflow(paletteText) > 0 ? <p className="u-fs-13 muted u-m-0" data-testid="palette-overflow">{t('paletteOverflow', { count: paletteOverflow(paletteText), max: PALETTE_MAX })}</p> : null}
+        {nonHexEntries(palette).length > 0 ? <p className="u-fs-13 muted u-m-0" data-testid="palette-notes">{t('paletteNotHex', { list: nonHexEntries(palette).join(', ') })}</p> : null}
         {brief.campaignBriefId ? (
           <p className="u-fs-13 muted u-m-0"><Link className="btn-link" to={`/campaign-brief?brief=${encodeURIComponent(brief.campaignBriefId)}`}>{t('fromCampaignBrief')}</Link></p>
         ) : null}
@@ -676,6 +751,9 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
           <span className="field-label">{t('fieldDirections')}</span>
           <div className="u-grid u-gap-2">
             {directions.length === 0 ? <span className="muted u-fs-13">{t('directionsEmpty')}</span> : null}
+            {/* CRV-02 — approval needs two directions, each with a reason; say so while
+                the form is short of it, before the approver meets the refusal. */}
+            {directionsShortOfApproval(directions) ? <span className="muted u-fs-13" data-testid="directions-needed">{t('directionsNeeded')}</span> : null}
             {directions.map((d) => (
               <div key={d.key} className="u-flex u-gap-2 u-wrap u-items-start">
                 {/* These two keep a visually-hidden label (the row is a repeated
@@ -716,8 +794,9 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
           // CS-UX-5: real thumbnails (media serveUrl) instead of raw asset ids;
           // an unresolvable id degrades to a labeled "missing asset" chip.
           <div className="card-grid">
-            {brief.moodBoard.map((m) => {
+            {brief.moodBoard.map((m, index) => {
               const a = assetsById.get(m.mediaAssetId);
+              const label = a?.name ?? m.mediaAssetId;
               return (
                 <figure key={m.mediaAssetId} className="surface-card u-flex u-flex-col u-gap-1 u-p-2 u-m-0">
                   <div className="media-thumb">
@@ -729,6 +808,12 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
                     {a ? <>{a.name}{m.note ? ` — ${m.note}` : ''}</> : <span className="chip chip--warning"><AlertIcon size={12} aria-hidden /> {t('moodBoardMissingAsset')}</span>}
                   </figcaption>
                   <div className="action-bar">
+                    {brief.moodBoard.length > 1 ? (
+                      <>
+                        <Button variant="quiet" disabled={busy || index === 0} aria-label={t('moodBoardMoveEarlierAria', { name: label })} onClick={() => void moveMoodAsset(m.mediaAssetId, -1)}><ArrowLeftIcon aria-hidden /></Button>
+                        <Button variant="quiet" disabled={busy || index === brief.moodBoard.length - 1} aria-label={t('moodBoardMoveLaterAria', { name: label })} onClick={() => void moveMoodAsset(m.mediaAssetId, 1)}><ArrowRightIcon aria-hidden /></Button>
+                      </>
+                    ) : null}
                     <Button variant="quiet" disabled={busy} aria-label={t('moodBoardRemoveAria', { name: a?.name ?? m.mediaAssetId })} onClick={() => void removeMoodAsset(m.mediaAssetId)}><TrashIcon aria-hidden /></Button>
                   </div>
                 </figure>

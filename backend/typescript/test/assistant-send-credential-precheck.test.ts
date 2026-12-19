@@ -21,8 +21,9 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { __clearToggleStore } from '../src/host/featureToggles/service.js';
-import { __resetAssistantStore, getPendingAction } from '../src/features/assistant/assistantService.js';
-import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/features/assistant/actionApproval.js';
+import { __resetAssistantStore } from '../src/features/assistant/assistantService.js';
+import { getPendingAction } from '../src/host/actionQueue/store.js';
+import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/host/actionQueue/approval.js';
 import { credentialFixSteps, runFailureReason } from '../src/features/assistant/actionExecution.js';
 import { upsertOAuthConnection, __setConnectionStatusForTests } from '../src/features/connections/connectionsService.js';
 import type { OAuthTokenMaterial } from '../src/features/connections/oauthFlow.js';

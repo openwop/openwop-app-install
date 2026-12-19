@@ -176,3 +176,63 @@ Two defects surfaced by the first real voice-clip send after the multimodal corr
    Fail-soft: transcription failure (no audio-capable provider, missing key, mock) leaves
    the turn audio-only — the model still hears the raw audio (prior behavior). Cost: one
    extra model call per voice-clip turn, on the same budget accounting as the reply.
+
+
+### Correction — 2026-11-09: failed-attempt presentation (accepted source direction)
+
+The dispatch-first canonical conversation contract remains unchanged: a failed
+exchange does not fabricate a user/agent turn pair and releases its existing
+exchange claim. A persisted private self-owned chat may explicitly retain one
+**noncanonical, browser-captured failed attempt** through the existing host chat
+message append/codec/merge owner, only for text and a verified durable asynchronous
+`openwop-app.ai.message-error` with `internal_error`. Session/run identity alone
+is not persistence consent: `persist:false` callers also stamp session IDs.
+
+The reserved row-metadata marker is normalized server-side against the owned
+session/run and exact existing event, with 32 KiB text / 4 KiB metadata / 256-event
+interval bounds and secret scrubbing. The event is verified; the submitted text
+remains browser-attested. No normative event field or new API shape is added.
+Generic POST/PUT cannot forge or rewrite the marker. DELETE tombstones dominate
+all display/actions; a branch carries historical provenance only, import cannot
+mint authority, and promotion/model history exclude these presentation rows.
+
+Saving reports an actual saved/not-saved result, never success from a swallowed
+write failure. Pending continuity binding is awaited without rebinding an old run;
+owner/load/session epochs fence stale work. Timeouts, synchronous errors, missing
+or ambiguous event evidence remain visibly unsaved/recoverable in this initial
+scope. There is no automatic provider retry or claim of rolled-back tool effects.
+
+Accepted by root decision 0729 and independent design review 0728; source and
+runtime qualification are separate. This note records accepted implementation
+direction, **not an implemented/qualified or deployed claim**.
+
+
+#### Source-review correction — 2026-11-09: bounded proof, truthful save, ordering and ownership
+
+The initial implementation proves the **complete event prefix through the error**
+within 256 events, independently of the browser cursor, as well as the original
+256-event interval check. It refuses longer prefixes rather than overlooking a
+canonical turn before that cursor. Long-history and no-event failures remain
+outside this narrow retention path; no all-failures claim follows.
+
+“Not saved” above is superseded for an unknown acknowledgement by **Save
+unconfirmed**: an append may have committed before its acknowledgement was lost.
+Optional continuity and failure-save waits are each bounded to five seconds;
+append cancellation and late-ack ownership checks do not retry the provider or
+undo an already-issued write. Normalized current rows expose the existing fresh
+Retry action; unsaved text stays recoverable without a dead Retry button, while
+historical and deleted rows offer no Retry.
+
+Canonical reconciliation merges against current functional state. Presentation
+units group a local prompt/error pair, order events within a run, and use total
+run/anchor keys across groups. A deleted normalized row retains only a private
+in-memory position anchor derived from its existing row reference: no recovered
+words, failure action, event authority or new persisted field. An old operation
+cannot apply queued state, animate, merge, or clear a newer operation's target or
+busy state after a session/load/auth ownership change. Shared export/search uses
+only finite recognized row metadata after tombstone handling, labeling captured
+and historical text; imports retain their existing untrusted whitelist.
+
+These are accepted source-review repairs and authored test obligations, not
+executed checks or deployed behavior. Earlier frozen proposals/review findings
+remain preserved.

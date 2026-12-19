@@ -17,6 +17,9 @@ export function funnelsErrorText(e: unknown, t: TFunction, fallbackKey: string, 
     if (e.reason === 'step_pages_unpublished') return t('funnels:errPagesUnpublished');
     if (e.reason === 'managed_by_experiments') return t('funnels:errManagedByExperiments');
     if (e.reason === 'stale_review') return t('funnels:errStaleReview');
+    // FUN-06 — the server's text names the steps in English; the funnel's own page
+    // lists them in the reader's language.
+    if (e.reason === 'funnel_structure') return t('funnels:errStructure');
     if (e.status === 400 && e.message) return e.message;
     // Any other conflict is still "something changed": say so, not "could not save".
     if (e.status === 409) return t('funnels:errConflict');

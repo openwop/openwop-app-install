@@ -36,16 +36,12 @@ function allToggleIds(): Set<string> {
  */
 const ALWAYS_ON_SURFACES: Record<string, string> = {
   'agent-knowledge': 'graduated to always-on (feature header); per-agent knowledge binding is core agent substrate',
-  assistant: 'graduated always-on (ADR 0010/0024); the assistant is core chat substrate',
   brand: 'graduated to core (ADR 0170); brand voice feeds every authoring surface',
   cms: 'graduated always-on (ADR 0027); pages are content-kernel rows',
-  goals: 'always-on, no toggle; goals are core workspace planning',
   kb: 'core always-on KB; no paid toggle exists (lapse de-index is workstream F)',
   media: 'the media library is core asset storage for every feature',
   notifications: 'in-app notifications are core',
   profiles: 'user profiles are identity substrate',
-  prompts: 'the prompt library is core chat substrate',
-  tutorials: 'always-on so tutorials can teach features a workspace may not have',
   users: 'user records are identity substrate',
   'workflow-author': 'graduated always-on (2026-06-19); authoring workflows is core',
 };

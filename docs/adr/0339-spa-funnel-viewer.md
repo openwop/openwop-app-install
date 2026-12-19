@@ -34,6 +34,9 @@ A public viewer at **`/fn/:orgId/:slug`** in the bare PublicShell (the
   provider; forms stays funnel-ignorant — the ADR 0330 discipline). The viewer
   provides `{ ...step.formContext, visitor: vk }`, so submissions attribute via
   the ADR 0332 sink with zero form-section configuration.
+  > **CORRECTED 2026-12-16:** the context moved to `features/site/formEmbed.tsx` when
+  > the front page began providing it, because a build can leave `forms` out (ADR 1106
+  > D4) and never `site`. `forms/render/embedContext` re-exports it, so embedders are unchanged.
 - **D3 — advance:** a form submission auto-advances (`onSubmitted` →
   `GET …/next?from=stepId&vk=`); every step also renders a **Continue** CTA
   (same call, no outcome) so non-capture steps have a path. `/next` keeps

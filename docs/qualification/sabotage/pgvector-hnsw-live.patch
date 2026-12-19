@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/vector/pgVectorVector.ts
++++ b/backend/typescript/src/host/vector/pgVectorVector.ts
+@@ -731,7 +731,7 @@
+     `count(*) FILTER (WHERE embedder_id = $5::text)::int AS mine ` +
+     `FROM ${t} WHERE tenant = $2 AND namespace = $3) ` +
+     `SELECT st.legacy, st.stamped, st.other, st.mine, m.id, m.metadata, m.score FROM st LEFT JOIN LATERAL (` +
+-    `(${sel}WHERE embedder_id = $5::text AND tenant = $2 AND namespace = $3 AND st.mine >= $6::int ` +
++    `(${sel}WHERE embedder_id = $5::text AND tenant = $2 AND namespace = $3 ` +
+     `ORDER BY embedding <=> $1::vector LIMIT $4) UNION ALL ` +
+     `(${sel}WHERE embedder_id = $5::text AND tenant = $2 AND namespace = $3 AND st.mine < $6::int ` +
+     `ORDER BY (embedding <=> $1::vector) + 0 LIMIT $4) UNION ALL ` +

@@ -40,6 +40,8 @@
 #
 #   OPENWOP_PG_LIVE_KEEP_DB=1   keep each scratch database (for debugging a red)
 #   OPENWOP_PG_LIVE_NICE=<n>    nice level for each vitest run (default 10)
+#   OPENWOP_PG_LIVE_REPORT_DIR=<dir>  copy each file's vitest JSON report there
+#                               as <n>.json (scripts/break-it.mjs, ADR 1216 D4)
 #
 # OPT-IN, NOT REQUIRED. `npm run ci` runs this lane only under
 # OPENWOP_CI_PG_LIVE=1. Making it required is blocked on provisioning Postgres
@@ -166,6 +168,12 @@ for f in "${FILES[@]}"; do
       --reporter=default --reporter=json --outputFile.json="$out" )
   rc=$?
   secs=$(( $(date +%s) - start ))
+  # ADR 1216 D4: scripts/break-it.mjs reads the per-file vitest report (which
+  # case failed, and where). The report dir is removed on exit, so a caller that
+  # needs it names a directory to copy it to.
+  if [ -n "${OPENWOP_PG_LIVE_REPORT_DIR:-}" ] && [ -f "$out" ]; then
+    mkdir -p "$OPENWOP_PG_LIVE_REPORT_DIR" && cp "$out" "$OPENWOP_PG_LIVE_REPORT_DIR/$n.json"
+  fi
   verdict="$(node -e '
     const fs = require("fs");
     let r; try { r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch { console.log("noreport 0 0 0 0"); process.exit(0); }

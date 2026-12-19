@@ -17,7 +17,11 @@ const access = vi.hoisted(() => ({ useFeatureAccess: vi.fn() }));
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({ useFeatureAccess: access.useFeatureAccess }));
 
-const api = vi.hoisted(() => ({ listExperiments: vi.fn<typeof EC.listExperiments>(), createExperiment: vi.fn<typeof EC.createExperiment>() }));
+const api = vi.hoisted(() => ({
+  listExperiments: vi.fn<typeof EC.listExperiments>(), createExperiment: vi.fn<typeof EC.createExperiment>(),
+  // RTE-07 — the list page reads the client's serve-defaults switch.
+  getServeDefaults: vi.fn<typeof EC.getServeDefaults>(),
+}));
 vi.mock('../experimentsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...api }));
 const cms = vi.hoisted(() => ({
   listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Acme' }]),
@@ -44,6 +48,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   access.useFeatureAccess.mockReturnValue(makeFeatureAccess({ enabled: true, loading: false }));
   api.listExperiments.mockResolvedValue([]);
+  api.getServeDefaults.mockResolvedValue({ on: false });
   api.createExperiment.mockResolvedValue(CREATED);
 });
 afterEach(cleanup);

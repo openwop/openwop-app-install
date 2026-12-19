@@ -25,6 +25,7 @@ import * as mediaStorage from '../features/media/mediaStorage.js';
 import { ensureSystemSiteOrg, SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG } from './systemSite.js';
 import { systemSiteSeedEnabled } from './systemSiteConfig.js';
 import { ASSUMED_MODEL_PNG_BASE64, REAL_MODEL_PNG_BASE64 } from './seed-data/blog/launchPostDiagrams.js';
+import { StorageScopedOnce } from './storageScopedOnce.js';
 
 const log = createLogger('host.systemSiteBlog');
 
@@ -146,13 +147,13 @@ async function doEnsure(): Promise<void> {
   await seedMarker.put({ id: 'seed', version: SEED_VERSION });
 }
 
-let ensuring: Promise<void> | null = null;
+// ADR 1237 P2 — once per bound storage, not per process (storageScopedOnce.ts).
+const ensuring = new StorageScopedOnce<void>();
 
 /** Idempotent, concurrency-collapsed boot ensure (the ensureSystemSiteDocs shape). */
 export function ensureSystemSiteBlog(): Promise<void> {
-  if (!ensuring) ensuring = doEnsure().catch((err) => { ensuring = null; throw err; });
-  return ensuring;
+  return ensuring.run(doEnsure);
 }
 
 /** Test-only: forget the in-process ensure so a test can re-run it. */
-export function __resetSystemSiteBlogEnsure(): void { ensuring = null; }
+export function __resetSystemSiteBlogEnsure(): void { ensuring.reset(); }

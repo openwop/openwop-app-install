@@ -2,13 +2,14 @@
  * ADR 0944 D1 — the fail-closed sentinel scopes the memory resolver
  * (`agentMemoryAdapter.ts` `resolveAgentMemory`) mints when a dispatch has no
  * scope it may use: `agent:<id>:no-actor` (a `per-user` agent with nobody acting,
- * ADR 0442) and `agent:<id>:no-org` (no readable client). No writer ever targets
+ * ADR 0442), `agent:<id>:no-org` (no readable client) and, core-shrink W2,
+ * `agent:<id>:personal-off` (a `per-user` agent whose person has Personal Memory off). No writer ever targets
  * one, so recall from it is always empty. A leaf module so dispatch can check it
  * without importing the resolver (which imports dispatch through subjectMemory).
  */
-const SENTINEL_SUFFIXES = [':no-actor', ':no-org'] as const;
+const SENTINEL_SUFFIXES = [':no-actor', ':no-org', ':personal-off'] as const;
 
-export function memorySentinelScope(agentScope: string, reason: 'no-actor' | 'no-org'): string {
+export function memorySentinelScope(agentScope: string, reason: 'no-actor' | 'no-org' | 'personal-off'): string {
   return `${agentScope}:${reason}`;
 }
 

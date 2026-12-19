@@ -74,6 +74,16 @@ param deployPosture string = 'cookie-per-visitor'
 @description('Comma-separated allowed SPA origins for CORS.')
 param corsOrigins string = ''
 
+@description('ADR 1242 — create the alert pass job, query rules and email action group (alerts.bicep). Off by default.')
+param enableAlerts bool = false
+
+@description('Where alerts are emailed. Required when enableAlerts is true.')
+param alertEmail string = ''
+
+@description('The alerts token (32+ chars; openssl rand -hex 32). Required when enableAlerts is true.')
+@secure()
+param alertsToken string = ''
+
 var dbName = 'openwop'
 
 // ── Observability ────────────────────────────────────────────────────────────
@@ -216,10 +226,10 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
         targetPort: 8080
         transport: 'http'
       }
-      secrets: [
+      secrets: concat([
         { name: 'session-secret', value: sessionSecret }
         { name: 'storage-dsn', value: storageDsn }
-      ]
+      ], enableAlerts ? [{ name: 'alerts-token', value: alertsToken }] : [])
     }
     template: {
       containers: [
@@ -227,7 +237,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           name: 'backend'
           image: image
           resources: { cpu: json('0.5'), memory: '1Gi' }
-          env: [
+          env: concat([
             { name: 'NODE_ENV', value: 'production' }
             { name: 'PORT', value: '8080' }
             { name: 'OPENWOP_DEPLOY_POSTURE', value: deployPosture }
@@ -243,11 +253,29 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
             { name: 'OPENWOP_SESSION_SECRET', secretRef: 'session-secret' }
             { name: 'OPENWOP_STORAGE_DSN', secretRef: 'storage-dsn' }
-          ]
+          ], enableAlerts ? [
+            // ADR 1242 — declared only when alerts.bicep creates the delivery.
+            { name: 'OPENWOP_ALERTS_TOKEN', secretRef: 'alerts-token' }
+            { name: 'OPENWOP_ALERT_DELIVERY', value: 'azure-monitor' }
+          ] : [])
         }
       ]
       scale: { minReplicas: 1, maxReplicas: 3 }
     }
+  }
+}
+
+module alerts 'alerts.bicep' = if (enableAlerts) {
+  name: 'openwop-alerts'
+  params: {
+    namePrefix: namePrefix
+    location: location
+    workspaceId: logs.id
+    environmentId: caEnv.id
+    appName: app.name
+    backendUrl: 'https://${app.properties.configuration.ingress.fqdn}'
+    alertEmail: alertEmail
+    alertsToken: alertsToken
   }
 }
 

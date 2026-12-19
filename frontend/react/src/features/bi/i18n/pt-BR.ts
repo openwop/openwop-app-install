@@ -96,4 +96,10 @@ export const messages = {
   adoptTitle: "Mover esta métrica para esta organização?",
   adoptBody: "“{{title}}” pertencerá só a esta organização. As outras organizações não poderão mais vê-la nem executá-la.",
   adoptConfirm: "Mover métrica",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Não foi possível carregar este bloco.',
+  biMetricEmpty: "Nenhum deal aberto fecha nos próximos 12 meses. Deals atrasados (data de fechamento já passada) não são contados aqui.",
+  biMetricLabel: "Pipeline aberto que fecha este mês",
+  biMetricAheadLabel: "Próximos 12 meses",
+  biMetricAria: "Pipeline aberto que fecha por mês nos próximos {{months}} meses, este mês {{latest}}",
 };

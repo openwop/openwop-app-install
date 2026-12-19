@@ -11,6 +11,8 @@
  *
  * @see docs/adr/0941-campaign-studio-program-and-canonical-campaign.md
  */
+import { UnconfirmedAdsList } from './UnconfirmedAdsList.js';
+import { DispatchDeliveryChips, useDeliverySection } from './DispatchDelivery.js';
 import { lazy, Suspense, useCallback, useEffect, useState, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -24,18 +26,26 @@ import { StepRail, type StepRailState } from '../../ui/StepRail.js';
 import { useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 import { useOrgSelection } from '../../ui/useOrgSelection.js';
 import { formatCurrencyMinor, formatDateTime, formatNumber } from '../../i18n/format.js';
+import { AdChangeHistory } from './AdChangeHistory.js';
 import { ArrowLeftIcon, MegaphoneIcon, PackageIcon, SparklesIcon } from '../../ui/icons/index.js';
 import { getProductsByIds, listProductsPage, type Product } from '../commerce/commerceClient.js';
 import { stageComposerDraft } from '../../chat/composerSeed.js';
 import { CampaignLedgerSection } from './CampaignLedgerSection.js';
+import { CampaignResultsPanel } from './CampaignResultsPanel.js';
+import { DecidedSoFar, LinkedWork, NextStepCard, StillAhead } from './CampaignOverview.js';
+import { CampaignPlansSection } from './CampaignPlansSection.js';
 import { StatusChip } from './CampaignStatusChip.js';
 import {
-  getCampaign, getCampaignLinks, updateCampaign, listOrgs, listDispatches,
+  getCampaign, getCampaignLinks, getCampaignWorkspace, updateCampaign, listOrgs, listDispatches,
   FeatureDisabledError, CAMPAIGN_STATUSES, CAMPAIGN_STRATEGIST_AGENT,
-  type MarketingCampaign, type CampaignStatus, type AdDispatch, type CampaignLinks, type CampaignProductRef, type LinkSection,
+  type MarketingCampaign, type CampaignStatus, type AdDispatch, type CampaignLinks, type CampaignProductRef, type WorkspaceBrief,
 } from './campaignStudioClient.js';
 import { BriefStepLinks, CreateBoard, PreflightChecklist } from './CampaignStepPanels.js';
-import { CAMPAIGN_STEPS, campaignStepPath, getCampaignProgress, isCampaignStep, type CampaignProgress, type CampaignStep } from './progressClient.js';
+import { LaunchEstimatePanel } from './LaunchEstimatePanel.js';
+import { CampaignGoalSection, GOAL_ANCHOR } from './CampaignGoalSection.js';
+import { CampaignScheduleSection } from './CampaignScheduleSection.js';
+import { CampaignOwnerSection } from './CampaignOwnerSection.js';
+import { CAMPAIGN_STEPS, campaignStepPath, getCampaignProgress, isCampaignStep, listCampaignPersonas, type CampaignPersonaOption, type CampaignProgress, type CampaignStep } from './progressClient.js';
 
 const CommandSection = lazy(() => import('./CommandSection.js').then((m) => ({ default: m.CommandSection })));
 const CampaignVariantsSection = lazy(() => import('./CampaignVariantsSection.js').then((m) => ({ default: m.CampaignVariantsSection })));
@@ -46,9 +56,18 @@ const AutonomyPolicyPanel = lazy(() => import('./autonomy/AutonomyPolicyPanel.js
 const VetoWindowsSection = lazy(() => import('./autonomy/VetoWindowsSection.js'));
 // ADR 1154 P5 — step depth. Each is lazy: a step's panel loads with its step.
 const CampaignReviewsSection = lazy(() => import('./CampaignReviewsSection.js').then((m) => ({ default: m.CampaignReviewsSection })));
+// ADR 1246 D7 — the Brief step edits the brief with the SAME editor as /campaign-brief.
+// Mounted only while campaign-brief is visible (a build without it never runs it).
+const BriefStepEditor = lazy(() => import('../campaign-brief/BriefStepEditor.js').then((m) => ({ default: m.BriefStepEditor })));
 const ReallocationPlansPanel = lazy(() => import('../campaign-intel/ReallocationPlansPanel.js').then((m) => ({ default: m.ReallocationPlansPanel })));
 
 type TFn = ReturnType<typeof useTranslation>['t'];
+
+/** How often, and for how long (40 × 3 s = 2 min), the Launch step re-reads progress after a launch starts. */
+/** ADR 1246 D7 — where back leads on the guided flow. */
+const STUDIO_HOME = '/campaign-studio';
+const LAUNCH_WATCH_INTERVAL_MS = 3000;
+const LAUNCH_WATCH_MAX_POLLS = 40;
 
 export function CampaignDetailPage(): JSX.Element {
   const { campaignId = '', step } = useParams();
@@ -83,6 +102,39 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
     try { setProgress(await getCampaignProgress(campaignId)); } catch { setProgress(null); setProgressFailed(true); }
   }, [campaignId]);
   useEffect(() => { if (guided) void loadProgress(); }, [guided, loadProgress]);
+  // GEN-04 — the brief's personas a channel draft can be written for (the retry dialog).
+  const [personas, setPersonas] = useState<CampaignPersonaOption[] | 'failed' | null>(null);
+  useEffect(() => {
+    if (!guided) return;
+    let live = true;
+    listCampaignPersonas(campaignId).then((p) => { if (live) setPersonas(p); }, () => { if (live) setPersonas('failed'); });
+    return () => { live = false; };
+  }, [guided, campaignId]);
+  // ADR 1246 D7 (P5) — the Create step's core-message banner reads the brief
+  // through the one workspace read; only on that step.
+  const [workspaceBrief, setWorkspaceBrief] = useState<WorkspaceBrief | null | 'failed' | undefined>(undefined);
+  useEffect(() => {
+    if (!guided || step !== 'create') return;
+    let live = true;
+    getCampaignWorkspace(campaignId).then((w) => { if (live) setWorkspaceBrief(w.brief); }, () => { if (live) setWorkspaceBrief('failed'); });
+    return () => { live = false; };
+  }, [guided, step, campaignId]);
+  // ADR 1154 P6 — the launch run finishes after the click. Re-read progress until
+  // the Launch step settles (done, or waiting on a person), so the rail and the
+  // status catch up without a reload. Bounded: the run may wait days on approvals.
+  const [watchingLaunch, setWatchingLaunch] = useState(false);
+  const launchState = progress?.steps.find((s) => s.step === 'launch')?.state;
+  const launchSettled = launchState === 'done' || launchState === 'needs-you';
+  useEffect(() => {
+    if (!watchingLaunch || launchSettled) return undefined;
+    let polls = 0;
+    const timer = setInterval(() => {
+      polls += 1;
+      if (polls > LAUNCH_WATCH_MAX_POLLS) { setWatchingLaunch(false); return; }
+      void loadProgress();
+    }, LAUNCH_WATCH_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [watchingLaunch, launchSettled, loadProgress]);
   /** Which sections show: all of them off the guided flow; one step's (or the overview's) on it. */
   const on = (where: CampaignStep | 'overview'): boolean => !guided || (step ?? 'overview') === where;
 
@@ -106,8 +158,22 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
     }
   }, [campaignId, loadLinks]);
   useEffect(() => { void load(); }, [load]);
+  // The progress read carries the server's status. When it differs from the row
+  // this page holds (a launch run set the campaign active, or another tab changed
+  // it), re-read the row, so the header never keeps a stale "Draft" beside a rail
+  // that already reads "launched" (local walk, 2026-12-05).
+  const progressStatus = progress?.status;
+  const heldStatus = campaign?.status;
+  useEffect(() => {
+    if (!progressStatus || !heldStatus || progressStatus === heldStatus) return;
+    let live = true;
+    void getCampaign(campaignId).then((c) => { if (live) setCampaign(c); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [progressStatus, heldStatus, campaignId]);
 
-  const back = (): void => { void navigate('/campaigns'); };
+  // ADR 1246 D7 (P4) — on the guided flow, back goes to the Studio home (the
+  // old /campaigns list is not part of the flow), shown as a breadcrumb.
+  const back = (): void => { void navigate(guided ? STUDIO_HOME : '/campaigns'); };
   // CC-HUB-2 — the Strategist used to open on an empty composer, so the person had
   // to say which campaign they meant. Stage a one-shot draft naming it (the CC-UX-2
   // / ADR 0334 5b precedent). It asks for readiness first and never starts the run:
@@ -131,7 +197,13 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
   return (
     <div>
       {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
-      <CampaignHeader t={t} campaign={campaign} onBack={back} onRun={run} onChanged={(c) => setCampaign(c)} onError={setError} />
+      {guided ? (
+        <nav aria-label={t('breadcrumbLabel')} className="u-fs-13 muted u-mb-2" data-testid="campaign-breadcrumb">
+          <Link to={STUDIO_HOME}>{t('breadcrumbStudio')}</Link> <span aria-hidden="true">/</span> <span aria-current="page">{campaign.name}</span>
+        </nav>
+      ) : null}
+      <CampaignHeader t={t} campaign={campaign} guided={guided} onBack={back} onRun={run} onChanged={(c) => setCampaign(c)} onError={setError} />
+      <AdPauseNotice t={t} campaign={campaign} onChanged={(c) => setCampaign(c)} onError={setError} />
       {/* R2 CO-SP-8 — facts the payload already carried and the detail threw
           away: objective, org, dates, the (cycle-checked!) parent reference.
           CO-SP-7 — the planned budget, WITH its ISO currency when recorded
@@ -158,6 +230,11 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
       </> : null}
 
       {guided && step === 'brief' && progress ? <BriefStepLinks briefId={campaign.briefId} step={progress.steps.find((s) => s.step === 'brief')} next={progress.next} /> : null}
+      {guided && step === 'brief' && campaign.briefId && featureVisible('campaign-brief') ? (
+        <Suspense fallback={<InlineState kind="loading" message={tc('loading')} />}>
+          <BriefStepEditor briefId={campaign.briefId} onChanged={() => void loadProgress()} />
+        </Suspense>
+      ) : null}
       {/* ADR 1154 correction (2026-12-04) — "Approve the message" led here and
           the step had no approve control: the kernel's approval lived only in
           the inbox and the chat. While the step needs a decision, the same
@@ -181,7 +258,8 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
       )}
 
       {guided && step === 'create' && progress ? (
-        <CreateBoard progress={progress} reviewPath={campaignStepPath(campaign.id, 'review')} />
+        <CreateBoard progress={progress} reviewPath={campaignStepPath(campaign.id, 'review')} campaignId={campaign.id} onRetried={() => void loadProgress()} {...(personas ? { personas } : {})}
+          {...(workspaceBrief !== undefined ? { brief: workspaceBrief } : {})} briefPath={campaignStepPath(campaign.id, 'brief')} />
       ) : on('create') ? (
       <section className="surface-card u-mb-4">
         <h2 className="u-mt-0 u-fs-16">{t('channelsTitle')}</h2>
@@ -193,8 +271,26 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
 
       {on('overview') ? <AttentionNotice t={t} campaign={campaign} onChanged={(c) => setCampaign(c)} onError={setError} /> : null}
 
+      {/* ADR 1246 D6 — the overview reads, never stores: what to do next and why,
+          what is decided, what is still ahead, everything linked, and recent
+          activity. The first three need the progress read, so they are guided only. */}
+      {guided && !step && progress ? <NextStepCard campaignId={campaign.id} progress={progress} /> : null}
+      {guided && !step ? <DecidedSoFar campaign={campaign} /> : null}
+      {guided && !step && progress ? <StillAhead campaignId={campaign.id} progress={progress} /> : null}
+      {on('overview') ? <LinkedWork campaignId={campaign.id} links={links} linksFailed={linksFailed} onRetry={() => void loadLinks(campaign.id)} /> : null}
+
+      {on('plan') ? <CampaignGoalSection campaign={campaign} onSaved={(c) => { setCampaign(c); if (guided) void loadProgress(); }} /> : null}
+
+      {on('plan') ? <CampaignScheduleSection campaign={campaign} onSaved={(c) => setCampaign(c)} /> : null}
+
+      {on('plan') ? <CampaignOwnerSection campaign={campaign} onSaved={(c) => setCampaign(c)} /> : null}
+
       {on('plan') ? <ProductsSection t={t} campaign={campaign} links={links} linksFailed={linksFailed}
         onSaved={(c) => { setCampaign(c); void loadLinks(c.id); }} onRetry={() => void loadLinks(campaign.id)} /> : null}
+
+      {/* The ADR 0570 follow-up (ADR 1246 P3) — the campaign's plans: Open, Unlink, "Link a plan". */}
+      {on('plan') ? <CampaignPlansSection campaign={campaign} links={links} linksFailed={linksFailed}
+        onChanged={() => void loadLinks(campaign.id)} onRetry={() => void loadLinks(campaign.id)} /> : null}
 
       {on('review') ? (
       <Suspense fallback={<InlineState kind="loading" message={tc('loading')} />}>
@@ -204,19 +300,27 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
       </Suspense>
       ) : null}
 
-      {guided && step === 'launch' && progress && !featureVisible('campaign-autopilot') ? <PreflightChecklist progress={progress} /> : null}
-      {on('launch') && featureVisible('campaign-autopilot') ? <Suspense fallback={null}><AutopilotSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
-      {on('launch') && featureVisible('campaign-autopilot') ? <Suspense fallback={null}><GoLiveSection key={campaign.id} campaignId={campaign.id} onStarted={() => void loadProgress()} /></Suspense> : null}
+      {/* ADR 1246 D5 (user decision 2026-12-17) — the guided Launch step is ONE
+          checklist and ONE launch button: the checklist (built-in items + the
+          advisory checks, failing first, each with its step and a fix link) and
+          Go Live. Autopilot (draft everything AND launch) is an alternative path,
+          not a step of this one, so it leaves the guided Launch step; it stays on
+          the page when the guided flow is off. */}
+      {guided && step === 'launch' && progress ? <PreflightChecklist progress={progress} campaignId={campaign.id} /> : null}
+      {guided && step === 'launch' && progress ? <LaunchEstimatePanel progress={progress} /> : null}
+      {!guided && featureVisible('campaign-autopilot') ? <Suspense fallback={null}><AutopilotSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
+      {on('launch') && featureVisible('campaign-autopilot') ? <Suspense fallback={null}><GoLiveSection key={campaign.id} campaignId={campaign.id} onStarted={() => { void loadProgress(); setWatchingLaunch(true); }} /></Suspense> : null}
       {on('create') ? <Suspense fallback={null}><CommandSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
       {on('create') && featureVisible('campaign-orchestration.variant-factory') ? <Suspense fallback={null}><CampaignVariantsSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
+      {guided && step === 'measure' ? <CampaignResultsPanel campaign={campaign} intelVisible={featureVisible('campaign-intel')} /> : null}
       {guided && step === 'measure' && featureVisible('campaign-intel') ? (
         <Suspense fallback={null}><ReallocationPlansPanel orgId={campaign.orgId} campaignId={campaign.id} /></Suspense>
       ) : null}
-      {on('measure') ? <CampaignLedgerSection campaignId={campaign.id} /> : null}
+      {/* ADR 1246 D6 — recent activity on the overview; Measure keeps it too. */}
+      {(on('overview') || on('measure')) && featureVisible('team-intent-ledger') ? <CampaignLedgerSection campaignId={campaign.id} /> : null}
 
       {on('launch') ? <LaunchState t={t} campaign={campaign} creativeBriefsOn={featureVisible('creative-briefs')} /> : null}
 
-      {on('plan') ? <LinkedWork t={t} links={links} linksFailed={linksFailed} onRetry={() => void loadLinks(campaign.id)} /> : null}
     </div>
   );
 }
@@ -247,7 +351,7 @@ function GuidedRail({ t, campaignId, step, progress, failed, onRetry, retryLabel
       <StepRail label={t('stepsLabel')} items={items} {...(step ? { currentId: step } : {})} />
       <p className="u-fs-13 u-mt-0">
         <strong>{t('nextLabel')}</strong>{' '}
-        <Link to={campaignStepPath(campaignId, nextStep)}>{t(`next_${camel(progress.next)}`)}</Link>
+        <Link to={`${campaignStepPath(campaignId, nextStep)}${progress.next === 'set-goal' ? `#${GOAL_ANCHOR}` : ''}`}>{t(`next_${camel(progress.next)}`)}</Link>
         {waiting > 0 ? <span className="muted"> · {t('reviewWaiting', { count: waiting })}</span> : null}
         {step ? <span> · <Link to={campaignStepPath(campaignId)}>{t('overviewLink')}</Link></span> : null}
       </p>
@@ -255,7 +359,7 @@ function GuidedRail({ t, campaignId, step, progress, failed, onRetry, retryLabel
   );
 }
 
-function CampaignHeader({ t, campaign, onBack, onRun, onChanged, onError }: { t: TFn; campaign: MarketingCampaign; onBack: () => void; onRun: () => void; onChanged: (c: MarketingCampaign) => void; onError: (m: string) => void }): JSX.Element {
+function CampaignHeader({ t, campaign, guided, onBack, onRun, onChanged, onError }: { t: TFn; campaign: MarketingCampaign; guided: boolean; onBack: () => void; onRun: () => void; onChanged: (c: MarketingCampaign) => void; onError: (m: string) => void }): JSX.Element {
   const [statusBusy, setStatusBusy] = useState(false);
   const setStatus = async (status: CampaignStatus): Promise<void> => {
     if (statusBusy) return;
@@ -266,7 +370,8 @@ function CampaignHeader({ t, campaign, onBack, onRun, onChanged, onError }: { t:
   };
   return (
     <div className="action-bar u-flex u-items-center u-gap-2 u-mb-4">
-      <Button variant="quiet" size="sm" onClick={onBack}><ArrowLeftIcon size={14} /> {t('backToCampaigns')}</Button>
+      {/* On the guided flow the breadcrumb above is the way back. */}
+      {guided ? null : <Button variant="quiet" size="sm" onClick={onBack}><ArrowLeftIcon size={14} /> {t('backToCampaigns')}</Button>}
       <h1 className="u-m-0 u-flex-1 u-fs-18">{campaign.name}</h1>
       <StatusChip status={campaign.status} t={t} />
       <SelectField label={t('statusLabel')} disabled={statusBusy} value={campaign.status} onChange={(e) => void setStatus(e.target.value as CampaignStatus)} className="u-mb-0">
@@ -274,6 +379,37 @@ function CampaignHeader({ t, campaign, onBack, onRun, onChanged, onError }: { t:
       </SelectField>
       <Button variant="primary" size="sm" onClick={onRun}><SparklesIcon size={13} /> {t('runWithStrategist')}</Button>
     </div>
+  );
+}
+
+/** A paused or archived campaign: which of its ads may still be running, with a
+ *  retry, and what resuming does and does not do. Never says an ad is paused that
+ *  the server did not confirm. Retrying sets the same status again. */
+function AdPauseNotice({ t, campaign, onChanged, onError }: { t: TFn; campaign: MarketingCampaign; onChanged: (c: MarketingCampaign) => void; onError: (m: string) => void }): JSX.Element | null {
+  const [busy, setBusy] = useState(false);
+  const { status, adPause } = campaign;
+  // Only Active resumes a stopped campaign, so one moved on to another status still shows this.
+  if (status !== 'paused' && status !== 'archived' && (status === 'active' || !campaign.stoppedFrom)) return null;
+  const retry = async (): Promise<void> => {
+    setBusy(true);
+    try { onChanged(await updateCampaign(campaign.id, { status })); }
+    catch (e) { onError(e instanceof Error ? e.message : t('actionFailed')); }
+    finally { setBusy(false); }
+  };
+  const left = adPause?.unconfirmed ?? [];
+  const open = !adPause || left.length > 0;
+  return (
+    <Notice variant={open ? 'warning' : 'info'}>
+      {!adPause ? <p className="u-m-0 u-fw-600">{t('adPauseUnknown')}</p> : null}
+      {left.length > 0 ? (
+        <>
+          <p className="u-m-0 u-fw-600">{t('adPauseTitle', { count: left.length })}</p>
+          <UnconfirmedAdsList ads={left} />
+        </>
+      ) : null}
+      <p className={open ? 'u-mt-1 u-mb-2' : 'u-m-0'}>{t(status === 'paused' ? 'adPauseResumeNote' : status === 'archived' ? 'adPauseArchivedNote' : 'adPauseStillStoppedNote')}</p>
+      {open ? <Button variant="secondary" size="sm" disabled={busy} onClick={() => void retry()}>{busy ? t('adPauseRetrying') : t('adPauseRetry')}</Button> : null}
+    </Notice>
   );
 }
 
@@ -292,7 +428,10 @@ function AttentionNotice({ t, campaign, onChanged, onError }: { t: TFn; campaign
     <Notice variant="warning">
       <p className="u-m-0 u-fw-600">{t('attentionTitle', { count: flags.length })}</p>
       <ul className="u-mt-1 u-mb-2">
-        {flags.map((f) => <li key={`${f.reason}:${f.productId}`}>{t('attention_product_deleted', { productId: f.productId, when: formatDateTime(f.at) })}</li>)}
+        {flags.map((f) => f.reason === 'product_deleted'
+          ? <li key={`${f.reason}:${f.productId}`}>{t('attention_product_deleted', { productId: f.productId, when: formatDateTime(f.at) })}</li>
+          // ADR 0571 D6 — the platform rejected or limited one of the campaign's ads.
+          : <li key={`${f.reason}:${f.platform}:${f.platformCampaignId}:${f.platformAdId ?? ''}`}>{t(`attention_ad_${f.state}`, { platform: t(`platform_${f.platform}`, { defaultValue: f.platform }), id: f.platformAdId ?? f.platformCampaignId, when: formatDateTime(f.at) })}</li>)}
       </ul>
       <Button variant="secondary" size="sm" disabled={busy} onClick={() => void dismiss()}>{t('attentionDismiss')}</Button>
     </Notice>
@@ -432,54 +571,13 @@ function ProductPicker({ t, campaign, onClose, onSaved }: { t: TFn; campaign: Ma
   );
 }
 
-/** ADR 0941 D1/P2 — the records that point up at this campaign, read through
- *  each owner. Each row says linked, off, or failed; never a silent empty. */
-function LinkedWork({ t, links, linksFailed, onRetry }: { t: TFn; links: CampaignLinks | null; linksFailed: boolean; onRetry: () => void }): JSX.Element {
-  type Row = { key: string; label: string; section: LinkSection<unknown> | undefined; names: (s: { items: unknown[] }) => string[] };
-  const rows: Row[] = links ? [
-    // The funnels section arrives with ADR 0948 (the funnel owns the edge); no row until the host sends it.
-    ...(links.funnels ? [{ key: 'funnels', label: t('linksFunnels'), section: links.funnels, names: () => links.funnels?.status === 'ok' ? links.funnels.items.map((f) => f.state === 'linked' ? (f.name ?? f.funnelId) : t('linkMissingNamed', { id: f.funnelId })) : [] }] : []),
-    { key: 'plans', label: t('linksPlans'), section: links.plans, names: () => [] },
-    { key: 'emailSends', label: t('linksEmailSends'), section: links.emailSends, names: () => [] },
-    { key: 'adDispatches', label: t('linksAdDispatches'), section: links.adDispatches, names: () => [] },
-    { key: 'opsAssets', label: t('linksOpsAssets'), section: links.opsAssets, names: () => links.opsAssets.status === 'ok' ? links.opsAssets.items.map((a) => a.label) : [] },
-    { key: 'runs', label: t('linksRuns'), section: links.runs, names: () => [] },
-  ] : [];
-  return (
-    <section className="surface-card u-mb-4" aria-labelledby="campaign-links-title">
-      <h2 id="campaign-links-title" className="u-mt-0 u-fs-16">{t('linksTitle')}</h2>
-      {linksFailed ? <InlineState kind="failed" message={t('linksFailed')} action={<Button variant="link" onClick={onRetry}>{t('retry')}</Button>} />
-        : !links ? <InlineState kind="loading" />
-        : (
-          <ul className="u-list-none u-m-0 u-p-0">
-            {rows.map((r) => (
-              <li key={r.key} className="list-row">
-                <span className="list-row-name u-fw-600">{r.label}</span>
-                <span className="list-row-name-line u-fs-13">
-                  {r.section?.status === 'ok' ? (
-                    <>
-                      <span className="chip chip--muted">{t('linksCount', { count: r.section.items.length })}</span>
-                      {r.names(r.section).slice(0, 3).map((n) => <span key={n} className="muted">{n}</span>)}
-                      {r.key === 'plans' && links.plans.status === 'ok' ? links.plans.items.slice(0, 3).map((p) => (
-                        <Link key={p.canvasId} className="btn-link" to={`/campaign-studio/plans/${encodeURIComponent(p.canvasId)}`}>{t('linksOpenPlan')}</Link>
-                      )) : null}
-                    </>
-                  ) : r.section?.status === 'unavailable' ? <span className="muted">{t('linksFeatureOff')}</span>
-                    : <span className="chip chip--danger">{t('linksSectionFailed')}</span>}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-    </section>
-  );
-}
-
 /** Launch state (campaign gap plan §5B B5): where each enabled channel's output
  *  lands (drafts in the owning surface — this posture is deliberate, a human
  *  publishes there) + the REAL ads dispatch ledger (PAUSED platform campaigns). */
 function LaunchState({ t, campaign, creativeBriefsOn }: { t: TFn; campaign: MarketingCampaign; creativeBriefsOn: boolean }): JSX.Element {
   const [dispatches, setDispatches] = useState<AdDispatch[] | null>(null);
+  // ADR 0571 D5 — the platform's delivery state for the ledger rows (own read).
+  const delivery = useDeliverySection(campaign.id, (dispatches?.length ?? 0) > 0);
   // R2 CO-SP-1 (Blocker) — a failed ledger read used to render "No live ad
   // dispatches yet", making real paused platform campaigns WITH BUDGETS
   // invisible while the empty copy asserted the false thing. A failure is a
@@ -522,8 +620,8 @@ function LaunchState({ t, campaign, creativeBriefsOn }: { t: TFn; campaign: Mark
                 : dispatches.length === 0 ? <span className="muted u-fs-13">{t('noDispatches')}</span>
                 : (
                   <ul className="u-list-none u-m-0 u-p-0" aria-label={t('dispatchListLabel')}>
-                    {/* R2 / CO-R2-1 — the "Created paused" chip is a claim about
-                        DISPATCH TIME, not a live platform read; say so once. */}
+                    {/* ADR 0571 — what this app asked for and what the platform
+                        last said are two facts; say which is which once. */}
                     <li className="u-fs-13 muted u-py-1">{t('ledgerStatusHint')}</li>
                     {dispatches.map((d) => (
                       // ORCH-G2 — the ledger row carries the platform-side name,
@@ -535,7 +633,7 @@ function LaunchState({ t, campaign, creativeBriefsOn }: { t: TFn; campaign: Mark
                       <li key={`${d.platform}:${d.platformCampaignId}`} className="u-py-1">
                         <span className="list-row-name-line">
                           <span className="chip chip--muted">{t(`platform_${d.platform}`, { defaultValue: d.platform })}</span>
-                          <span className="chip chip--warning">{t('dispatchPaused')}</span>
+                          <DispatchDeliveryChips dispatch={d} delivery={delivery} />
                           {d.campaignName ? <span className="u-fs-13 u-fw-600">{d.campaignName}</span> : null}
                         </span>
                         <span className="list-row-name-line u-fs-13 muted">
@@ -558,6 +656,7 @@ function LaunchState({ t, campaign, creativeBriefsOn }: { t: TFn; campaign: Mark
                         </span>
                       </li>
                     ))}
+                    <li><AdChangeHistory campaignId={campaign.id} /></li>
                   </ul>
                 )
               ) : target ? (

@@ -37,6 +37,7 @@ interface LoginBody { user?: { tenantId?: string; userId?: string }; tenantId?: 
 interface OrgBody { orgId: string }
 interface SummaryBody {
   summary: AnalyticsSummary;
+  excludedAutomated?: number;
   firstEventAt?: string;
   lifetime?: { firstEventAt?: string; uniqueVisitorsSince?: string };
 }
@@ -152,6 +153,22 @@ describe('Analytics: beacon + reporting', () => {
       if (prev === undefined) delete process.env.OPENWOP_ANALYTICS_BEACON_ORG_REQS_PER_MIN; else process.env.OPENWOP_ANALYTICS_BEACON_ORG_REQS_PER_MIN = prev;
       __resetOrgBeaconBudgetForTests();
     }
+  });
+
+  it.each(['form.submitted', 'commerce.order.paid'])('the beacon refuses %s, which only the server records', async (name) => {
+    const { owner, orgId } = await ownerWithOrg();
+    // Every spelling a test's goal would count: goals ignore case and outer spaces, and
+    // a long name is cut before it is stored (the last one would be stored as the name).
+    const spellings = [name, name.toUpperCase(), `  ${name}\n`, `${name}${' '.repeat(1024)}x`];
+    for (const type of ['conversion', 'event']) {
+      for (const spelling of spellings) {
+        const r = await pub.post(`/host/openwop-app/public-analytics/${orgId}/collect`, { type, name: spelling, sessionKey: 's-forge', props: { orderId: 'ord:x', total: 9999 } });
+        expect(r.status, `${type} ${JSON.stringify(spelling.slice(0, 40))}`).toBe(400);
+      }
+    }
+    expect((await owner.get<EventsBody>(`/host/openwop-app/analytics/orgs/${orgId}/events`)).body.events).toEqual([]);
+    // A site's own conversion name is still its own to send.
+    expect((await pub.post(`/host/openwop-app/public-analytics/${orgId}/collect`, { type: 'conversion', name: 'signup', sessionKey: 's-own' })).status).toBe(201);
   });
 
   it('public beacon records (consent off ⇒ permissive); reporting aggregates it', async () => {
@@ -282,6 +299,75 @@ describe('Analytics: beacon + reporting', () => {
     expect(byKey.get('ex1')!.experimentDropped).toEqual({ reason: 'unknown' });
     expect(byKey.get('ex2')!.experimentDropped).toEqual({ reason: 'unknown' });
     expect(byKey.get('ex3')!.experimentDropped, 'a non-object stamp was never a request').toBeUndefined();
+  });
+});
+
+// Campaign Studio ANL-16 — a bot, crawler, AI fetcher or automation posting to the main
+// intake is not a visitor: nothing is recorded, the day's excluded count goes up, and the
+// summary reports that count. After the consent decision: an unconsented caller leaves
+// no trace, not even a count.
+// Sabotage (routes.ts): removing the automated branch records the bot (total 4); not
+// counting leaves `excludedAutomated` 0; moving the branch above the consent gate counts
+// the unconsented bot. (excludedTraffic.ts) no org filter mixes two orgs of one tenant.
+// Run, one at a time: not dropping the bot; not counting; no org filter. The consent-order
+// sabotage was not run. The org-filter one first SURVIVED (the "other org" was in another
+// tenant, which the indexed read already scopes); the per-org case below was added for it.
+describe('ANL-16 — automated visits are left out of analytics and counted', () => {
+  const BROWSER = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15';
+  const hit = async (orgId: string, userAgent: string, body: Record<string, unknown>): Promise<{ status: number; body: { recorded?: boolean; reason?: string } }> => {
+    const res = await fetch(`${BASE}/host/openwop-app/public-analytics/${orgId}/collect`, { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': userAgent }, body: JSON.stringify(body) });
+    return { status: res.status, body: await res.json() as { recorded?: boolean; reason?: string } };
+  };
+
+  it('a browser is recorded; a crawler, an HTTP library and a page that reports automation are not, and are counted', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    const other = await ownerWithOrg();
+    expect((await hit(orgId, BROWSER, { type: 'pageview', path: '/home', sessionKey: 'h1' })).status).toBe(201);
+    for (const [ua, body] of [
+      ['Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)', { type: 'pageview', path: '/home' }],
+      ['curl/8.4.0', { type: 'conversion', name: 'signup' }],
+      [BROWSER, { type: 'pageview', path: '/home', automation: true }],
+    ] as const) {
+      const r = await hit(orgId, ua, body);
+      expect([r.status, r.body.recorded, r.body.reason], ua).toEqual([202, false, 'automated']);
+    }
+    const sum = await owner.get<SummaryBody>(`/host/openwop-app/analytics/orgs/${orgId}/summary`);
+    expect(sum.status).toBe(200);
+    expect(sum.body.summary.total, 'only the browser pageview is in the figures').toBe(1);
+    expect(sum.body.summary.byType).toMatchObject({ pageview: 1, conversion: 0 });
+    expect(sum.body.excludedAutomated).toBe(3);
+    // The window read counts today's exclusions too, and another org's count is its own.
+    expect((await owner.get<SummaryBody>(`/host/openwop-app/analytics/orgs/${orgId}/summary?days=7`)).body.excludedAutomated).toBe(3);
+    expect((await other.owner.get<SummaryBody>(`/host/openwop-app/analytics/orgs/${other.orgId}/summary`)).body.excludedAutomated).toBe(0);
+  });
+
+  it('the count is per org within one tenant, and per UTC day for a window', async () => {
+    const { countExcludedAutomated, excludedAutomatedSince } = await import('../src/features/analytics/excludedTraffic.js');
+    const t = `t-anl16-${Date.now()}`;
+    const day = (iso: string): Date => new Date(iso);
+    await countExcludedAutomated(t, 'org-a', day('2026-12-10T09:00:00Z'));
+    await countExcludedAutomated(t, 'org-a', day('2026-12-10T23:59:59Z'));
+    await countExcludedAutomated(t, 'org-a', day('2026-12-12T00:00:00Z'));
+    await countExcludedAutomated(t, 'org-b', day('2026-12-12T08:00:00Z'));
+    expect(await excludedAutomatedSince(t, 'org-a')).toBe(3);
+    expect(await excludedAutomatedSince(t, 'org-b')).toBe(1);
+    expect(await excludedAutomatedSince(t, 'org-c')).toBe(0);
+    // A window starting part-way through a day counts that whole day; an earlier day is out.
+    expect(await excludedAutomatedSince(t, 'org-a', '2026-12-10T12:00:00.000Z')).toBe(3);
+    expect(await excludedAutomatedSince(t, 'org-a', '2026-12-11T00:00:00.000Z')).toBe(1);
+    expect(await excludedAutomatedSince(t, 'org-a', '2026-12-13T00:00:00.000Z')).toBe(0);
+  });
+
+  it('an unconsented automated caller leaves no count', async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    try {
+      await enable('consent', 'on');
+      const r = await hit(orgId, 'curl/8.4.0', { type: 'pageview', sessionKey: 'nc1' });
+      expect([r.status, r.body.reason]).toEqual([202, 'consent']);
+    } finally {
+      await enable('consent', 'off');
+    }
+    expect((await owner.get<SummaryBody>(`/host/openwop-app/analytics/orgs/${orgId}/summary`)).body.excludedAutomated).toBe(0);
   });
 });
 

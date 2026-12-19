@@ -72,6 +72,17 @@ export const messages = {
   receiptNoRecord: 'Não havia registro de consentimento.',
   receiptRetry: 'A exclusão é idempotente — execute novamente; se continuar falhando, escale antes de dar a solicitação como concluída.',
   receiptMissing: 'Esperados, mas não registrados neste host: {{features}}.',
+  // PLT-12 — one line per store on the erasure receipt.
+  receiptStoresSummary_one: "O que aconteceu em cada sistema ({{count}})",
+  receiptStoresSummary_other: "O que aconteceu em cada sistema ({{count}})",
+  receiptStore_erased_one: "{{count}} linha excluída ou limpa.",
+  receiptStore_erased_other: "{{count}} linhas excluídas ou limpas.",
+  "receiptStore_nothing-found": "Verificado; nenhum dado desta pessoa foi encontrado.",
+  receiptStore_ran: "Executou sem erro. Não informa quantas linhas alterou.",
+  receiptStore_failed: "Falhou. Os dados desta pessoa ainda podem estar lá.",
+  "receiptStore_timed-out": "Não respondeu a tempo. Os dados desta pessoa ainda podem estar lá.",
+  "receiptStore_never-registered": "Esperado, mas nunca executou neste host.",
+  "receiptStore_not-in-build": "Não faz parte desta compilação, então não guarda dados.",
   receiptRowsTouched: '{{count}} linha(s) excluída(s) ou limpa(s).',
   eraseRefusedHeldTitle: 'Exclusão recusada — retenção legal',
   eraseRefusedHeldBody: 'A exclusão de "{{subjectKey}}" foi recusada: este espaço de trabalho está sob retenção legal. Nada foi excluído. Um superadministrador do espaço de trabalho precisa suspender a retenção antes que esta solicitação possa ser executada.',
@@ -192,4 +203,7 @@ export const messages = {
   dsarStatusOverdue: "Atrasada",
   dsarStatusDueSoon: "Vence em breve",
   dsarStatusOpen: "Aberta",
+  // Campaign Studio PLT-10 — say whether the server knows a visitor's country.
+  regionLookupOff: "Este servidor não sabe em que país cada visitante está, então o consentimento é pedido a todos, não importa o que esta lista diga.",
+  regionLookupOn: "Este servidor sabe o país de cada visitante. O consentimento é pedido aos visitantes das regiões acima; os demais seguem o modo padrão abaixo.",
 } as const;

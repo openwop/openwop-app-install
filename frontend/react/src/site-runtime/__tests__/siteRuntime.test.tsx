@@ -40,6 +40,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { __resetVisitorConsentForTests, recordChoice } from '../../features/site/visitorConsent.js';
+import { __resetVisitorSignalForTests } from '../../features/site/visitorSignal.js';
 import { setVisitorApiBase } from '../../features/site/visitorApi.js';
 import { pageSlugOf, readTarget, startSiteRuntime } from '../main.js';
 import { catalogLocale, mountBanner, shadowCss } from '../mountBanner.js';
@@ -151,6 +152,25 @@ describe('ADR 1015 — measuring', () => {
       await drain();
       expect(analyticsCalls().filter((c) => c.url.endsWith('/collect'))).toHaveLength(1);
     } finally { stop(); }
+  });
+
+  it('the pageview carries the campaign tags and the external referrer', async () => {
+    stubFetch(site('opt-out'));
+    __resetVisitorSignalForTests();
+    window.history.replaceState(null, '', '/?utm_source=news&utm_campaign=aug');
+    Object.defineProperty(document, 'referrer', { value: 'https://social.example/post/1?t=1', configurable: true });
+    const stop = await startSiteRuntime({ orgId: ORG, privacyHref: null }, { mountBanner: noBanner });
+    try {
+      const pv = analyticsCalls().filter((c) => c.url.endsWith('/collect'));
+      expect(pv).toHaveLength(1);
+      expect(JSON.parse(String(pv[0]!.init!.body))).toMatchObject({ utm: { source: 'news', campaign: 'aug' }, referrer: 'https://social.example/post/1' });
+      await waitFor(() => expect(analyticsCalls().some((c) => c.url.endsWith('/capture-config'))).toBe(true)); // the last request a visit makes, inside the stub
+    } finally {
+      stop();
+      Reflect.deleteProperty(document, 'referrer');
+      window.history.replaceState(null, '', '/');
+      sessionStorage.clear();
+    }
   });
 
   it('opt-in with no choice: nothing is measured until Accept, then it starts at once', async () => {

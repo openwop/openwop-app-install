@@ -43,6 +43,7 @@ import type { Storage } from '../storage/storage.js';
 import { OpenwopError } from '../types.js';
 import { eraseSecretEnvelopeQuarantine, eraseTenantSecretEnvelopeQuarantine } from './secretEnvelopeQuarantine.js';
 import { __hostExtStorage, hostExtStorage, keyableTenant, registerTenantPurgeHook } from '../host/hostExtPersistence.js';
+import { declarePurgeHook } from '../host/dataCatalog.js';
 
 const log = createLogger('byok.secretResolver');
 
@@ -657,6 +658,9 @@ export async function purgeTenantSecretQuarantine(tenantId: string): Promise<num
 }
 
 registerTenantPurgeHook('byok-secret-envelope-quarantine', purgeTenantSecretQuarantine);
+// ENV-N4 — a raw host-global kv prefix, not a host-extension collection.
+declarePurgeHook({ id: 'byok-secret-envelope-quarantine', owner: 'byok', covers: ['external:secret-envelope-quarantine'],
+  description: "The ADR 1190 migration's kept originals of the tenant's secrets, raw kv rows secret-envelope-quarantine:<store>:<key>" });
 
 /**
  * ADR 1190 grade ENV-2 — erase the quarantined original of a deleted secret in

@@ -57,6 +57,10 @@ behavior is byte-identical (its tests run unmodified, plus a new test asserts
 same math keyed `(visitorKey, experimentId, salt)` — sticky for the
 experiment's life because the salt is fixed at creation.
 
+> **Correction 2026-12-15:** a test created since then also fixes its hash
+> (`assignmentHash: 'sha256-v1'`); one without the field keeps the original. See the
+> ADR 0949 D3 correction.
+
 ### 2. Entity + service — `features/cms/pageExperimentsService.ts` (a content concern)
 
 `PageExperiment { experimentId, tenantId, orgId, pageId, name, status:
@@ -194,3 +198,60 @@ Sample-size honesty over fake precision.
   extraction is behavior-identical.
 - Frontend: `tsc --noEmit`, `eslint --max-warnings=0`, `npm run build`
   (i18n/CSS/token gates) — all green.
+
+## Correction 2026-12-15: every allowed visit sends a page view, with its source
+
+The front page sent a page view only when the response carried an experiment
+stamp, and no page view carried the visit's campaign tags or referrer. Pages the
+app serves were therefore missing from page counts and sources, and attribution
+had no touch to work from.
+
+- `FrontPage` now sends one page view for every page a visitor opens, once their
+  decision allows analytics (at once, or when they answer the banner). It is
+  stamped when there is an experiment. A rerender, a redirect to a renamed slug
+  or a later consent change never sends a second one.
+- The first page view of a document carries `utm` (`source`, `medium`,
+  `campaign`, `term`, `content`, `id`) and the external referrer without its
+  query. Later ones carry only tags in their own address.
+- The custom-domain runtime (ADR 1015) sends the same two fields.
+- `features/site/visitorSignal.ts` is the one reader of tags, referrer and key.
+  It keeps the tags for the visit in `sessionStorage` only while the decision is
+  `allowed`, and removes them on refusal.
+- Visits before this change cannot be filled in. Page counts for app-served
+  pages start from this release, so a step up in the reports is expected.
+
+### The same day: a test's conversions are recorded
+
+Nothing the app served ever recorded a conversion with a visitor's key, so every page
+test read 0 conversions. The tests passed because they posted conversion beacons that no
+page sends. Three actions now reach the results:
+
+- **Form submission.** `features/forms/formConversion.ts` records one `form.submitted`
+  conversion per accepted submission that carries a visitor key and passes the analytics
+  consent gate. It is called from the one public submit path (`publicSubmit.ts`), so a
+  form on an app-served page and one on a custom domain each count once, and a repeated
+  post or a lead retried into the CRM does not count again.
+- **Paid order.** `commerce.order.paid` carries the key of the visit that placed it
+  (ADR 0956, correction of the same date).
+- **Main button.** A tested page sends one `cta.clicked` event per page opened. It is an
+  `event`, never a `conversion`, so it does not change conversion totals.
+
+`features/cms/experimentConversions.ts` is the one tally, for this ADR's results and for
+ADR 0949's:
+
+- A conversion joins the test by the visitor's key. The variant still comes only from a
+  server-derived exposure, never from what the caller claims.
+- It counts once per visitor, only after their first exposure, and for 30 days.
+- A test with no goal, or with the goal `conversion`, counts any conversion. Another goal
+  counts only conversions with that name, plus conversions sent without a name.
+  `cta.clicked` counts only clicks stamped for that test. Tests made in the page editor
+  have no goal, so they count forms and orders but not clicks.
+- Form and order conversions are recorded by the server after the real action. The public
+  beacon refuses those two names (`form.submitted`, `commerce.order.paid`) with a 400,
+  in any letter case, because anyone can post to it. No page of ours ever sent them.
+  This does not make beacon conversions trustworthy: the beacon still accepts any other
+  conversion unproven, and one sent with no name counts for every goal except
+  `cta.clicked`. A caller who wants to inflate a test still can.
+
+Running tests keep their visitors and start counting from this release. Earlier form
+submissions and orders carried no key and stay uncounted.

@@ -11,6 +11,11 @@
  * block, flipping the embed-context merge order, dropping either onSubmitted
  * hook, mapping 404 to load-failed, or judging/sending `schema.fields` instead
  * of the visible ones. This file is the home of the 404 positive case.
+ *
+ * Campaign Studio FRM-06 — the timing token rides back untouched and adds
+ * nothing a visitor can see, reach or be asked. Sabotage (each run, each red):
+ * the token not sent; a token sent when the schema had none; the token rendered
+ * as a control.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
@@ -65,6 +70,42 @@ describe('PublicFormRenderer', () => {
     expect(onSubmitted).toHaveBeenCalledWith('sub:1');
     expect(posted.values?.name).toBe('Ada');
     expect(posted.values?._hp_ref).toBe(''); // untouched honeypot rides along empty
+  });
+
+  it('FRM-06: sends the timing token back untouched, and adds no control for it', async () => {
+    let posted: Record<string, unknown> = {};
+    mockFetch({
+      get: () => ok({ ...SCHEMA, timingToken: 'abc123.signature' }),
+      post: (body) => { posted = body as Record<string, unknown>; return ok({ ok: true, submissionId: 'sub:1' }, 201); },
+    });
+    const { container } = render(<PublicFormRenderer formId="form:1" />);
+    await screen.findByText('Contact us');
+    // What a person or a screen reader can reach: the two questions and the button.
+    // The decoy is the only other input, and it is hidden from both.
+    const reachable = [...container.querySelectorAll('input, textarea, select, button')].filter((el) => !el.closest('.visually-hidden'));
+    expect(reachable.map((el) => el.tagName)).toEqual(['INPUT', 'INPUT', 'BUTTON']);
+    expect(container.querySelectorAll('input[type="hidden"]')).toHaveLength(0);
+    expect(container.innerHTML).not.toContain('abc123.signature');
+    fireEvent.change(screen.getByLabelText(/Name/), { target: { value: 'Ada' } });
+    fireEvent.change(screen.getByLabelText(/Email/), { target: { value: 'ada@x.com' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+    await screen.findByText('We will be in touch.');
+    expect(posted.timing).toBe('abc123.signature');
+  });
+
+  it('FRM-06: a form handed out with no token sends none', async () => {
+    let posted: Record<string, unknown> = {};
+    mockFetch({
+      get: () => ok(SCHEMA),
+      post: (body) => { posted = body as Record<string, unknown>; return ok({ ok: true, submissionId: 'sub:1' }, 201); },
+    });
+    render(<PublicFormRenderer formId="form:1" />);
+    await screen.findByText('Contact us');
+    fireEvent.change(screen.getByLabelText(/Name/), { target: { value: 'Ada' } });
+    fireEvent.change(screen.getByLabelText(/Email/), { target: { value: 'ada@x.com' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+    await screen.findByText('We will be in touch.');
+    expect('timing' in posted).toBe(false);
   });
 
   it('blocks submit on client validation and marks the fields', async () => {
@@ -134,5 +175,83 @@ describe('PublicFormRenderer', () => {
     await screen.findByText('We will be in touch.');
     expect(posted.values?.shipping).toBe('domestic');
     expect(posted.values).not.toHaveProperty('region');
+  });
+});
+
+// Campaign Studio FRM-01 — a phone field is a `tel` input and a date field a `date` input
+// (the right keyboard on a phone, the browser's own date picker), and a bad phone is
+// stopped before the request with its own message.
+// Sabotage run: rendering both as `type="text"` reds the first case; dropping the format
+// check from submit validation reds the second.
+// Campaign Studio FRM-03 — the ending the server chose. Sabotage (run, each red):
+// the reply's message ignored; the link dropped; a non-https link or one with a
+// login rendered. (Each reply replaces the last ending, so a second submit
+// cannot show the first one's.)
+describe('FRM-03: the ending the answers reached', () => {
+  beforeEach(() => vi.restoreAllMocks());
+  afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); sessionStorage.clear(); });
+  const fill = async (): Promise<void> => {
+    await screen.findByText('Contact us');
+    fireEvent.change(screen.getByLabelText(/Name/), { target: { value: 'Ada' } });
+    fireEvent.change(screen.getByLabelText(/Email/), { target: { value: 'ada@x.com' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+  };
+
+  it('shows the reply\'s message and link in place of the form\'s own message, and forgets them on "submit another"', async () => {
+    let n = 0;
+    mockFetch({ get: () => ok(SCHEMA), post: () => (n++ === 0
+      ? ok({ ok: true, submissionId: 'sub:1', message: 'Book a call with sales.', linkUrl: 'https://example.com/book' }, 201)
+      : ok({ ok: true, submissionId: 'sub:2' }, 201)) });
+    render(<PublicFormRenderer formId="form:1" />);
+    await fill();
+    await screen.findByText('Book a call with sales.');
+    expect(screen.queryByText('We will be in touch.')).toBeNull();
+    const link = screen.getByTestId('form-ending-link');
+    expect([link.textContent, link.getAttribute('href'), link.getAttribute('rel')]).toEqual(['Continue', 'https://example.com/book', 'noopener']);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Submit another response' }));
+    await fill();
+    await screen.findByText('We will be in touch.');
+    expect(screen.queryByText('Book a call with sales.')).toBeNull();
+    expect(screen.queryByTestId('form-ending-link')).toBeNull();
+  });
+
+  it.each(['http://example.com/', 'javascript:alert(1)', '/thanks', 'https://user:pw@example.com/', 42])('never renders a link that is not a plain https address (%s)', async (linkUrl) => {
+    mockFetch({ get: () => ok(SCHEMA), post: () => ok({ ok: true, submissionId: 'sub:1', message: 'Done.', linkUrl }, 201) });
+    render(<PublicFormRenderer formId="form:1" />);
+    await fill();
+    await screen.findByText('Done.');
+    expect(screen.queryByTestId('form-ending-link')).toBeNull();
+  });
+});
+
+describe('FRM-01: phone and date controls', () => {
+  beforeEach(() => vi.restoreAllMocks());
+  afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); sessionStorage.clear(); });
+  const PD = { ...SCHEMA, fields: [{ key: 'phone', label: 'Phone', type: 'tel', required: true }, { key: 'visit', label: 'Visit day', type: 'date', required: false }] };
+
+  it('renders the native input types and posts the values as typed', async () => {
+    let posted: { values?: Record<string, unknown> } = {};
+    mockFetch({ get: () => ok(PD), post: (body) => { posted = body as typeof posted; return ok({ ok: true, submissionId: 'sub:1' }, 201); } });
+    render(<PublicFormRenderer formId="form:1" />);
+    await screen.findByText('Contact us');
+    const phone = screen.getByLabelText(/Phone/) as HTMLInputElement;
+    const visit = screen.getByLabelText(/Visit day/) as HTMLInputElement;
+    expect([phone.type, visit.type]).toEqual(['tel', 'date']);
+    fireEvent.change(phone, { target: { value: '+1 555 010 0199' } });
+    fireEvent.change(visit, { target: { value: '2026-12-18' } });
+    fireEvent.click(screen.getByRole('button', { name: /submit|send/i }));
+    await screen.findByText('We will be in touch.');
+    expect(posted.values).toMatchObject({ phone: '+1 555 010 0199', visit: '2026-12-18' });
+  });
+
+  it('a bad phone is stopped before the request and named at the field', async () => {
+    const fetchMock = mockFetch({ get: () => ok(PD), post: () => ok({ ok: true, submissionId: 'sub:1' }, 201) });
+    render(<PublicFormRenderer formId="form:1" />);
+    await screen.findByText('Contact us');
+    fireEvent.change(screen.getByLabelText(/Phone/), { target: { value: 'call me' } });
+    fireEvent.click(screen.getByRole('button', { name: /submit|send/i }));
+    expect((await screen.findAllByText(/Enter a phone number, for example/)).length).toBeGreaterThan(0);
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
   });
 });

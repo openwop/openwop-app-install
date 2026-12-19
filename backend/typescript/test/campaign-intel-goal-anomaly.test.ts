@@ -113,6 +113,79 @@ describe('planBudget (P1)', () => {
   });
 });
 
+// Campaign Studio INT-04 — a likely range, and confidence that does not add days
+// across platforms. Sabotage (run, each red): days summed across platforms; an
+// unweighted mean of days; the range built from a short last week or from one
+// week; best and worst swapped; the whole-history CPA left outside its range; a
+// range claimed with no platform that has two weeks; zero-conversion weeks counted.
+describe('planBudget range and confidence (INT-04)', () => {
+  const days = (platform: AdPlatform, from: number, n: number, over: Partial<CampaignPerformanceRecord>) =>
+    Array.from({ length: n }, (_, i) => rec(platform, `2026-${String(Math.floor((from + i - 1) / 28) + 3).padStart(2, '0')}-${String(((from + i - 1) % 28) + 1).padStart(2, '0')}`, over));
+  const GOAL = { totalBudgetMinor: 100_000, targetConversions: 50, horizonDays: 28 };
+
+  it('confidence rests on each platform\'s own days, weighted by budget — never the sum', () => {
+    // Three platforms, 20 days each, equal CPA: 60 days if added, 20 if not.
+    const thin = (['google', 'meta', 'linkedin'] as AdPlatform[]).flatMap((pf) => days(pf, 1, 20, {}));
+    const p = planBudget(thin, GOAL);
+    expect([p.confidenceDays, p.confidence]).toEqual([20, 'low']);
+    // One deep, cheap platform takes most of the budget; a thin, dear one takes little.
+    const mixed = [...days('google', 1, 70, { spend: 10, conversions: 1 }), ...days('meta', 1, 7, { spend: 90, conversions: 1 })];
+    const q = planBudget(mixed, GOAL);
+    // Weights 9:1 → google 90,000 × 70 days + meta 10,000 × 7 days = 63.7 → 64.
+    expect(q.platforms.map((x) => [x.platform, x.allocationMinor, x.dataPoints])).toEqual([['google', 90_000, 70], ['meta', 10_000, 7]]);
+    expect([q.confidenceDays, q.confidence]).toEqual([64, 'high']);
+    // The bands themselves: 21 and 60 days.
+    expect(planBudget(days('google', 1, 21, {}), GOAL).confidence).toBe('medium');
+    expect(planBudget(days('google', 1, 59, {}), GOAL).confidence).toBe('medium');
+    expect(planBudget(days('google', 1, 60, {}), GOAL).confidence).toBe('high');
+    expect(planBudget([], GOAL).confidenceDays).toBe(0);
+  });
+
+  it('the range is the same split at each platform\'s worst and best full week', () => {
+    // Week 1: $10 a conversion. Week 2: $20. Then two stray days at $5, which are not a week.
+    const g = [...days('google', 1, 7, { spend: 10, conversions: 1 }), ...days('google', 8, 7, { spend: 20, conversions: 1 }), ...days('google', 15, 2, { spend: 5, conversions: 1 })];
+    const p = planBudget(g, GOAL);
+    // Whole history: $220 / 16 = $13.75.
+    expect(p.platforms[0]).toMatchObject({ historicalCpaMinor: 1375, cpaRangeMinor: { best: 1000, worst: 2000 } });
+    expect(p.expectedConversions).toBe(72);            // floor(100,000 / 1,375)
+    expect(p.expectedRange).toEqual({ low: 50, high: 100 });
+    expect(p.verdict).toBe('feasible');                 // the verdict stays on the whole-history figure
+    // Two campaigns on one platform share each day: the day is their sum, so the
+    // same money and results split across two campaigns give the same range.
+    const split = g.flatMap((r) => [{ ...r, campaignName: 'One', spend: r.spend * 0.75, conversions: 0.5 }, { ...r, campaignName: 'Two', spend: r.spend * 0.25, conversions: 0.5 }]);
+    const viaTwo = planBudget(split, GOAL);
+    expect(viaTwo.platforms[0]).toMatchObject({ historicalCpaMinor: 1375, cpaRangeMinor: { best: 1000, worst: 2000 }, dataPoints: 16 });
+    expect(viaTwo.expectedRange).toEqual({ low: 50, high: 100 });
+  });
+
+  it('no range from under two full weeks, from weeks with no conversion, or from one steady week twice over', () => {
+    expect(planBudget(days('google', 1, 13, {}), GOAL).expectedRange).toBeUndefined();
+    expect(planBudget(days('google', 1, 13, {}), GOAL).platforms[0]!.cpaRangeMinor).toBeUndefined();
+    // Fourteen days, but the second week converted nothing: one usable week.
+    const dry = [...days('google', 1, 7, { spend: 10, conversions: 1 }), ...days('google', 8, 7, { spend: 10, conversions: 0 })];
+    expect(planBudget(dry, GOAL).expectedRange).toBeUndefined();
+    // Two identical weeks: a range of one point, said as such.
+    expect(planBudget(days('google', 1, 14, { spend: 10, conversions: 1 }), GOAL).expectedRange).toEqual({ low: 100, high: 100 });
+  });
+
+  it('a platform with no range counts at its own figure, and the whole-history figure never sits outside the range', () => {
+    const g = [...days('google', 1, 7, { spend: 10, conversions: 1 }), ...days('google', 8, 7, { spend: 20, conversions: 1 })];
+    const p = planBudget([...g, ...days('meta', 1, 5, { spend: 15, conversions: 1 })], GOAL);
+    const [google, meta] = [p.platforms.find((x) => x.platform === 'google')!, p.platforms.find((x) => x.platform === 'meta')!];
+    expect(meta.cpaRangeMinor).toBeUndefined();
+    const metaAt = Math.floor(meta.allocationMinor / meta.historicalCpaMinor);
+    expect(p.expectedRange).toEqual({ low: Math.floor(google.allocationMinor / 2000) + metaAt, high: Math.floor(google.allocationMinor / 1000) + metaAt });
+    expect(p.expectedRange!.low).toBeLessThanOrEqual(p.expectedConversions);
+    expect(p.expectedRange!.high).toBeGreaterThanOrEqual(p.expectedConversions);
+    // Two cheap weeks, then six dear stray days: the whole-history cost ($27.50) is
+    // above both weeks ($10, $12), so the range widens to hold it.
+    const skew = [...days('google', 1, 7, { spend: 10, conversions: 1 }), ...days('google', 8, 7, { spend: 12, conversions: 1 }), ...days('google', 15, 6, { spend: 66, conversions: 1 })];
+    const s2 = planBudget(skew, GOAL);
+    expect(s2.platforms[0]).toMatchObject({ historicalCpaMinor: 2750, cpaRangeMinor: { best: 1000, worst: 2750 } });
+    expect(s2.expectedRange).toEqual({ low: s2.expectedConversions, high: 100 });
+  });
+});
+
 describe('planBudget weekly pacing — partial last week (CC-PERF-1)', () => {
   // Live 2026-11-11 (build a1d1dccb7): 1500 over 30 days paced 5 × 300, so
   // the 2-day week 5 got a full 7-day week's money. Pacing is now ∝ days in

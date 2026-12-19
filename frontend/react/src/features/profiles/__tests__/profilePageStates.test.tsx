@@ -318,3 +318,41 @@ describe('the completeness "what next" caption (PROF-UX-14; `completenessMissing
     expect(screen.getByTestId('profile-completeness-next').textContent).toBe('Next: add somethingNew');
   });
 });
+
+// Campaign Studio PRO-01 / PRO-07 — growth interests have a field (the API accepted
+// them, the page never sent them). Sabotages (each run, each red): the field not sent
+// on save reds 2 and 3; the field not seeded from the stored profile reds 1; the list
+// sent unsplit reds 2.
+describe('growth interests on the profile (PRO-01)', () => {
+  const field = (): HTMLInputElement => screen.getByRole('textbox', { name: 'Growth interests (comma-separated)' }) as HTMLInputElement;
+
+  it('1. the field opens on the stored list, and on an older profile with none it is empty', async () => {
+    getMyProfile.mockResolvedValue({ ...PROFILE, growthInterests: ['video editing', 'paid social'] });
+    await mount();
+    expect(field().value).toBe('video editing, paid social');
+    cleanup();
+    getMyProfile.mockResolvedValue(PROFILE);
+    await mount();
+    expect(field().value).toBe('');
+  });
+
+  it('2. saving sends the list split and trimmed, beside interests and not in place of them', async () => {
+    getMyProfile.mockResolvedValue({ ...PROFILE, interests: ['protocols'] });
+    updateMyProfile.mockResolvedValue({ ...PROFILE, interests: ['protocols'], growthInterests: ['video editing', 'paid social'] });
+    await mount();
+    fireEvent.change(field(), { target: { value: ' video editing ,paid social, ' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save details' })); });
+    expect(updateMyProfile).toHaveBeenCalledTimes(1);
+    expect(updateMyProfile.mock.calls[0]![0]).toMatchObject({ interests: ['protocols'], growthInterests: ['video editing', 'paid social'] });
+  });
+
+  it('3. clearing the field sends an empty list, so a stored list can be removed', async () => {
+    getMyProfile.mockResolvedValue({ ...PROFILE, growthInterests: ['video editing'] });
+    updateMyProfile.mockResolvedValue(PROFILE);
+    await mount();
+    fireEvent.change(field(), { target: { value: '' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save details' })); });
+    expect(updateMyProfile.mock.calls[0]![0]).toMatchObject({ growthInterests: [] });
+  });
+});
+

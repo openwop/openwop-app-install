@@ -7,7 +7,9 @@ import { createDocument, getDocument, getVersion, listDocuments, addVersion, can
 import { OpenwopError } from '../../types.js';
 import { filmTimingHash, validateFilmPerformance, type FilmPerformance } from '../../../../../contracts/filmPerformance.js';
 import type { FilmSpec } from '../../../../../contracts/films.js';
-export interface PerformanceSource { tenantId: string; orgId: string; userId: string; sourceId: string; revision: string; film: FilmSpec }
+import type { FilmAppearance } from '../../../../../contracts/filmPlayback.js';
+import { registerFilmPlaybackRoutes } from './playbacks.js';
+export interface PerformanceSource { tenantId: string; orgId: string; userId: string; sourceId: string; revision: string; film: FilmSpec; appearance?: FilmAppearance | null }
 interface TakeContent { version: 1; sourceId: string; revision: string; performance: FilmPerformance }
 const digest = (s: string) => createHash('sha256').update(s).digest('hex');
 const missing = () => new OpenwopError('not_found', 'Rehearsal take not found.', 404);
@@ -31,6 +33,7 @@ async function readTake(s: PerformanceSource, id: string, hash: string): Promise
 }
 export function registerFilmPerformanceRoutes({ app }: Pick<RouteDeps, 'app'>, base: string,
   load: (req: Request, revision: string, need: 'read' | 'write') => Promise<PerformanceSource>): void {
+  registerFilmPlaybackRoutes({ app }, base, load, readTake);
   app.get(base, async (req, res, next) => { try {
     const revision = revisionOf(req);
     const source = await load(req, revision, 'read');

@@ -100,7 +100,8 @@ const RUN_404 = { error: 'not_found', message: 'Run not found.' };
 
 interface Snapshot {
   campaign: { id: string; orgId: string };
-  runs: Array<{ runId: string; status: string; role: string }>;
+  runs: Array<{ runId: string; status: string; role: string; costUsd?: number }>;
+  aiCost?: { usd: number | null; pricedRuns: number; unpricedRuns: number; liveRuns: number };
   nodes: Array<{ runId: string; nodeId: string; status: string }>;
   gates: Array<{ interruptId: string; runId: string; nodeId: string; kind: string }>;
   unavailable: Record<string, string>;
@@ -183,6 +184,14 @@ describe('ADR 0960 P0 — the command snapshot', () => {
     expect(res.raw).not.toContain(gate.token);
     expect(res.raw).not.toContain('"token"');
     expect(snap.unavailable).toMatchObject({ autonomy: 'campaign-orchestration.autonomy', playbook: 'campaign-playbooks' });
+    // AGT-02: a run still going is counted, and nothing is priced yet.
+    expect(snap.aiCost).toEqual({ usd: null, pricedRuns: 0, unpricedRuns: 0, liveRuns: 1 });
+    // Once the run has ended with the host's cost stamp, the snapshot carries it.
+    const stored = await storage.getRun(id);
+    await storage.updateRun(id, { status: 'cancelled', metadata: { ...(stored?.metadata ?? {}), costUsd: 0.125 } });
+    const after = await until(() => commandOf(cookieA, c.id), (r) => r.body?.command?.aiCost?.pricedRuns === 1);
+    expect(after.body.command.aiCost).toEqual({ usd: 0.125, pricedRuns: 1, unpricedRuns: 0, liveRuns: 0 });
+    expect(after.body.command.runs).toEqual([expect.objectContaining({ runId: id, costUsd: 0.125 })]);
   });
 
   it('a spoofed campaign tag in POST /runs metadata is stripped, so the run never reaches the snapshot', async () => {

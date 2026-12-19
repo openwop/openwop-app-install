@@ -3,6 +3,7 @@
  * CrmPage.tsx per the ReportsTab.tsx precedent (CRMGAP-FE-10). Zero behavior
  * change from the inline version.
  */
+import { CrmExportButton } from './CrmExportButton.js';
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { Link } from 'react-router-dom';
@@ -89,6 +90,7 @@ export function CompaniesTab({ orgId }: Props): JSX.Element {
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldName')}</span><input value={name} onChange={(e) => setName(e.target.value)} placeholder={t('companyNamePlaceholder')} /></label>
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldDomain')}</span><input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder={t('companyDomainPlaceholder')} /></label>
         <Button variant="primary" type="submit" disabled={busy || !name.trim()}>{t('addCompany')}</Button>
+        <CrmExportButton entity="companies" orgId={orgId} />
       </form>
       {/* One filterbar row (§4.5 rules 5+11+13). The search is SERVER-side
           (debounced), so the >3 gate reads the unfiltered load; an active query

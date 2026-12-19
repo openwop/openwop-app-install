@@ -186,7 +186,7 @@ interface NotificationStoreActions {
   disablePush: () => Promise<void>;
 
   // Internal — called by SSE handler
-  _ingest: (n: Notification) => void;
+  _ingest: (n: Notification, isCurrent?: () => boolean) => void;
 }
 
 type NotificationStore = NotificationStoreState & NotificationStoreActions;
@@ -338,10 +338,12 @@ function applyStatus(list: Notification[], id: string, status: NotificationStatu
   });
 }
 
-/** Monotonic connect/disconnect epoch. `connect()` captures it before its
- *  hydrate await and bails if it moved (a `disconnect()` or newer `connect()`
- *  ran during the await). Without this, the late-resuming connect attached an
- *  SSE subscription whose cleanup handle was then OVERWRITTEN by the newer
+/** Monotonic connect/disconnect epoch. Connect/refresh awaits and stream
+ *  callbacks retain their initiating lifetime. A disconnect or newer connect
+ *  retires their writes, errors and reconnects; a freshly invoked standalone
+ *  refresh is still allowed (ADR 1148 document-recovery correction).
+ *  Without this, the late-resuming connect attached an SSE subscription whose
+ *  cleanup handle was then OVERWRITTEN by the newer
  *  caller — an unreachable reconnect-forever stream that held a server SSE
  *  slot until the tab closed. Orphans accumulated to the per-tenant stream
  *  cap (the 2026-07-14 429 incident on `notifications/stream`). */
@@ -366,76 +368,78 @@ export const useNotificationStore = create<NotificationStore>((set, get) => ({
   async connect() {
     if (get().connectionStatus === 'connected' || get().connectionStatus === 'connecting') return;
     const epoch = ++connectEpoch;
-    set({ loading: true, connectionStatus: 'connecting', error: null });
+    let released = false;
+    let streamCleanup: (() => void) | null = null;
+    const current = (): boolean => !released && epoch === connectEpoch;
+    const onVisible = (): void => {
+      if (!current()) return;
+      // The visibility getter/refresh entry can reenter through application code.
+      if (document.visibilityState === 'visible' && current()) void get().refresh();
+    };
+    const release = (): void => {
+      if (released) return;
+      released = true; // callbacks from native cleanup are already retired
+      document.removeEventListener('visibilitychange', onVisible);
+      const cleanup = streamCleanup;
+      streamCleanup = null;
+      cleanup?.();
+    };
+    const previous = get()._sseCleanup;
+    set({ _sseCleanup: null, loading: true, connectionStatus: 'connecting', error: null });
     try {
-      // R2 IB-SP-1 (Blocker) — WITHOUT includeArchived the Archived tabs
-      // filtered a list that structurally never contained archived rows: an
-      // archived notification vanished on the next refresh while still in the
-      // DB, and the copy promised the opposite. The backend + client have
-      // supported this flag all along; the store never passed it.
+      // This epoch supersedes any prior transient-error stream, even if the new
+      // hydrate fails. Detach first; cleanup reentry must not erase a new owner.
+      previous?.();
+      if (!current()) return;
+      // R2 IB-SP-1: archived rows remain reachable; preserve the actual list query.
       const list = await listNotifications({ limit: 100, includeArchived: true });
-      // Superseded during the await (disconnect() or a newer connect() ran)?
-      // Then this call must not touch state and — critically — must not
-      // attach a stream: the newer caller's `_sseCleanup` write below would
-      // orphan it (see `connectEpoch`).
-      if (epoch !== connectEpoch) return;
+      if (!current()) return;
       set({
         notifications: [...list],
         unreadCount: recountUnread([...list], get().preferences),
         loading: false,
         connectionStatus: 'connected',
       });
-      // Adopt the authoritative, cross-device server preferences (ADR 0010
-      // Phase 2). Fire-and-forget so a slow/anon prefs fetch never blocks the
-      // live feed — it recounts unread when it lands.
+      // Publishing data may synchronously tear down this very connection.
+      if (!current()) return;
+      // Existing preference owner/lifecycle remains separate from this feed.
       void get().hydratePreferences();
-      // Attach SSE after hydrate. The fetch-stream client reconnects with
-      // capped backoff, so a transient `error` flip doesn't mean the feed
-      // is dead — `onOpen` flips back to `connected` on the next connect.
-      // `primed` skips the redundant backfill on the FIRST open (the
-      // `listNotifications` above just hydrated); every reconnect after
-      // that REST-backfills the gap, since this BE stream has no replay.
+      if (!current()) return;
+      // First open needs no duplicate list read; subsequent opens close the gap.
       let primed = false;
-      const cleanup = subscribeToNotifications({
+      streamCleanup = subscribeToNotifications({
         onNotification: (n) => {
-          // ADR 0074 — a `review.updated` frame is a transient cache hint, NOT
-          // an inbox row. Route it to the signal bus (the review-status store
-          // consumes it) and never `_ingest` it: no bell row, no unread bump.
+          if (!current()) return;
           if (n.type === REVIEW_UPDATED_SIGNAL_TYPE) {
             publishReviewSignal(n);
-            if (get().connectionStatus !== 'connected') set({ connectionStatus: 'connected' });
+            if (current() && get().connectionStatus !== 'connected') set({ connectionStatus: 'connected' });
             return;
           }
-          get()._ingest(n);
-          if (get().connectionStatus !== 'connected') {
+          get()._ingest(n, current);
+          if (current() && get().connectionStatus !== 'connected') {
             set({ connectionStatus: 'connected' });
           }
         },
         onOpen: () => {
-          set({ connectionStatus: 'connected' });
-          if (primed) void get().refresh();
+          if (!current()) return;
+          const backfill = primed;
           primed = true;
+          set({ connectionStatus: 'connected' });
+          if (current() && backfill) void get().refresh();
         },
-        onError: () => set({ connectionStatus: 'error' }),
+        onError: () => { if (current()) set({ connectionStatus: 'error' }); },
       });
-      // R2 IB-SP-3 — the emitter is process-local and its own docblock says
-      // the client backfills on tab focus; nothing did. On multi-instance
-      // deploys a notification emitted on another instance never reached a
-      // connected client until the stream happened to drop. Refresh whenever
-      // the tab becomes visible (cheap: one list read, only while connected).
-      const onVisible = (): void => {
-        if (document.visibilityState === 'visible') void get().refresh();
-      };
+      // A subscription may synchronously emit/reenter before returning its handle.
+      // Retire and release that late handle instead of installing it after teardown.
+      if (!current()) { release(); return; }
       document.addEventListener('visibilitychange', onVisible);
-      const composedCleanup = (): void => { document.removeEventListener('visibilitychange', onVisible); cleanup(); };
-      // Belt-and-braces: never overwrite a live cleanup handle — closing the
-      // straggler here is what keeps a logic slip above from leaking a stream.
       const prior = get()._sseCleanup;
       if (prior) prior();
-      set({ _sseCleanup: composedCleanup });
+      if (!current()) { release(); return; }
+      set({ _sseCleanup: release });
     } catch (err) {
-      // A stale connect's failure must not clobber the state a newer
-      // connect/disconnect owns.
+      release();
+      // Release may itself cause a newer connection. Never publish over it.
       if (epoch !== connectEpoch) return;
       set({
         loading: false,
@@ -446,26 +450,32 @@ export const useNotificationStore = create<NotificationStore>((set, get) => ({
   },
 
   disconnect() {
-    connectEpoch++; // invalidate any connect() still awaiting its hydrate
-    const c = get()._sseCleanup;
-    if (c) c();
-    set({ _sseCleanup: null, connectionStatus: 'disconnected' });
+    connectEpoch++;
+    const cleanup = get()._sseCleanup;
+    // Detach/publish BEFORE external cleanup, which can synchronously reconnect.
+    // No stale final write may erase that newer owner's state or cleanup handle.
+    set({ _sseCleanup: null, connectionStatus: 'disconnected', loading: false });
+    cleanup?.();
   },
 
   async refresh() {
+    const epoch = connectEpoch;
     try {
       const list = await listNotifications({ limit: 100, includeArchived: true }); // R2 IB-SP-1
+      if (epoch !== connectEpoch) return;
       set({
         notifications: [...list],
         unreadCount: recountUnread([...list], get().preferences),
         error: null,
       });
-      // R2 review F1 — if the INITIAL hydrate failed, connect() bailed before
-      // ever attaching the stream, so the "reconnecting / refreshes
-      // automatically" copy was a lie: nothing was reconnecting. A successful
-      // read with no stream attached re-runs connect() so the claim is true.
-      if (!get()._sseCleanup && get().connectionStatus !== 'connecting') void get().connect();
+      // set() notifies synchronously; teardown during that publication wins.
+      if (epoch !== connectEpoch) return;
+      // R2 review F1: a current successful retry of failed initial hydrate must
+      // still attach the missing stream. A disconnected owner permits fresh reads
+      // but no longer requests a stream. Use that existing state, not a new flag.
+      if (!get()._sseCleanup && get().connectionStatus === 'error') void get().connect();
     } catch (err) {
+      if (epoch !== connectEpoch) return;
       set({ error: err instanceof Error ? err.message : String(err) });
     }
   },
@@ -766,7 +776,10 @@ export const useNotificationStore = create<NotificationStore>((set, get) => ({
     }
   },
 
-  _ingest(n) {
+  _ingest(n, isCurrent = () => true) {
+    const epoch = connectEpoch;
+    const current = (): boolean => isCurrent() && epoch === connectEpoch;
+    if (!current()) return;
     let isNew = false;
     const prefs = get().preferences;
     set((s) => {
@@ -783,12 +796,15 @@ export const useNotificationStore = create<NotificationStore>((set, get) => ({
         unreadCount: next.filter((x) => x.status === 'unread' && shouldCountUnread(x, prefs)).length,
       };
     });
+    // A store subscriber may have disconnected while accepting the row.
+    if (!current()) return;
     // Fire the OS toast only for genuinely-new unread rows + when
     // preferences allow it (globalMute / per-type / quiet hours).
     // Permission gating happens inside `fireDesktopNotification`.
     if (isNew && n.status === 'unread' && shouldFireDesktop(n, prefs)) {
       fireDesktopNotification(n);
     }
+    if (!current()) return;
     // R2 IB-SP-10 (review-corrected) — announce ONLY a genuine arrival: the
     // badge is aria-hidden, so an arriving notification used to say nothing.
     // Announcing here (not from a count-rise effect in the bell) means initial

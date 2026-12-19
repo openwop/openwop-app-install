@@ -15,6 +15,8 @@ import { registerCampaignIntelRoutes } from './routes.js';
 import { buildCampaignIntelSurface, CAMPAIGN_INTEL_SURFACE_POLICY } from './surface.js';
 import { registerCampaignIntelAgentTools } from './agentTools.js';
 import { registerCampaignIntelErasure } from './erasure.js';
+import { registerCampaignIntelPreflightChecks } from './preflightChecks.js';
+import { registerCampaignIntelResultsSections } from './resultsSections.js';
 import { capBlocksIncrease, checkLaunchAgainstCaps } from './spendCaps.js';
 import { setAdsCapChecker, setAdsCapIncreaseChecker, setAdsCampaignOwnershipChecker } from '../../host/adsAdapter.js';
 import { orgOwnsAdCampaign } from './adOwnership.js';
@@ -41,6 +43,10 @@ export const campaignIntelFeature: BackendFeature = {
     // route's) also guards the core ad-budget-update node, which cannot import it.
     setAdsCampaignOwnershipChecker((tenantId, orgId, target) => orgOwnsAdCampaign(tenantId, orgId, target));
     registerCampaignIntelErasure();
+    // ADR 1246 D2.4 — the intel layer of the campaign results read.
+    registerCampaignIntelResultsSections();
+    // ADR 1246 D5 — the advisory spend-cap and tracking-tag launch checks.
+    registerCampaignIntelPreflightChecks();
   },
   surface: { id: 'campaign-intel', build: buildCampaignIntelSurface, orgPolicy: CAMPAIGN_INTEL_SURFACE_POLICY },
   requiredPacks: [

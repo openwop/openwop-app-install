@@ -11,7 +11,10 @@ import { registerExperimentSurface } from '../../host/experiments/adapters.js';
 import { getExperimentRow } from '../../host/experiments/store.js';
 import type { Experiment } from '../../host/experiments/types.js';
 import type { UnitObservation } from '../../host/experiments/rollup.js';
-import { analyticsEventsRetainedSince, listEventsForExperiment } from '../analytics/analyticsService.js';
+import { analyticsEventsRetainedSince, listEventsForExperiment, pageVisitorsInWindow } from '../analytics/analyticsService.js';
+import { getPage } from './cmsService.js';
+import { pageSlugOfPath } from './pagePath.js';
+import { goalOf, tallyExperiment } from './experimentConversions.js';
 import { CMS_PAGE_SURFACE, checkArmPromotable, finalizePagePromotion, restorePageBaseline, startExperiment, stopExperiment, validateCmsArms } from './pageExperimentsService.js';
 
 async function stored(e: Experiment): Promise<Experiment> {
@@ -40,19 +43,18 @@ export function registerCmsExperimentSurface(): void {
     restoreBaseline: (e, baselineRef, actor) => restorePageBaseline(e.tenantId, e.orgId, e.surface.ref, baselineRef, actor, e.name, e.experimentId, e.arms.find((arm) => arm.key === e.promotion?.winner)?.ref ?? null),
     checkPromotable: (e, armKey) => checkArmPromotable(e.tenantId, e.orgId, e.surface.ref, e.arms.find((a) => a.key === armKey)?.ref ?? null, armKey),
     async observe(e) {
-      const first = new Map<string, { arm: string; at: string }>();
-      const converted = new Set<string>();
-      for (const ev of await listEventsForExperiment(e.tenantId, e.orgId, e.experimentId)) {
-        // Only a server-derived stamp counts (ANL-18); a dropped stamp never does.
-        if (!ev.sessionKey || !ev.experiment || ev.experiment.derived !== true) continue;
-        if (ev.type === 'conversion') converted.add(ev.sessionKey);
-        const seen = first.get(ev.sessionKey);
-        if (!seen || ev.ts < seen.at) first.set(ev.sessionKey, { arm: ev.experiment.variant, at: ev.ts });
-      }
-      const units: UnitObservation[] = [...first].map(([k, v]) => ({ arm: v.arm, firstExposureAt: v.at, converted: converted.has(k) }));
+      const events = await listEventsForExperiment(e.tenantId, e.orgId, e.experimentId);
+      const units: UnitObservation[] = [...tallyExperiment(events, e.experimentId, goalOf(e)).visitors.values()];
       const retainedSince = await analyticsEventsRetainedSince(e.tenantId);
       const since = e.startedAt ?? e.createdAt;
       return { units, coverage: retainedSince && retainedSince > since ? 'partial' : 'complete', sourceRetainedSince: retainedSince };
+    },
+    // EXP-05 — the visitors this page has had, from its own page views.
+    async recentTraffic(e, sinceIso, untilIso) {
+      const page = await getPage(e.tenantId, e.orgId, e.surface.ref);
+      if (!page) return { units: 0, firstAt: null }; // deleting a page deletes its experiments; this is the race
+      const seen = await pageVisitorsInWindow(e.tenantId, e.orgId, (path) => pageSlugOfPath(path) === page.slug, sinceIso, untilIso);
+      return { units: seen.visitors, firstAt: seen.firstAt };
     },
   });
 }

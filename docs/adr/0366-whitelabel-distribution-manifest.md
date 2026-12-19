@@ -68,6 +68,19 @@ at the ONE existing seam — the flat registries (`BACKEND_FEATURES`,
    full gate suite (`npm run ci`: tsc, token/CSS/i18n gates, bundle budget,
    both vitest suites) plus a per-distribution boot-smoke. A slim build is
    exactly as verified as the full one.
+
+   > **Correction note (2026-12-10): superseded by ADR 1241** (`docs/adr/1241-distribution-scoped-build-and-gate.md`,
+   > Accepted 2026-12-10; first filed as Proposed the same day). Point 5
+   > was sound while nothing proved an excluded feature absent from the
+   > artifact: skipping its tests would have skipped tests of code that might
+   > still ship, and ADR 0630 later showed that it did. ADR 1241 keeps the
+   > steward's full gate on openwop-app but proposes that a distribution's
+   > gate drop the tests, typecheck and (optionally) source of features whose
+   > absence from that distribution's built artifacts is PROVEN (ADR 0630
+   > finished, plus an input-based artifact check). MEASURED there: KickTodo's
+   > merge-train gate ran 3,636 backend files (≈58 min), of which 176 are its
+   > own. ADR 1241 is accepted; until its P0 (the absence proof) lands, every
+   > distribution still runs the full suite as written here.
 6. **Toggles compose, not compete**: within any distribution, runtime
    toggles work unchanged (flips, canaries, tenantOverrides, the ADR-0194
    locks, the provenance/drift chips). Exclusion removes presence;

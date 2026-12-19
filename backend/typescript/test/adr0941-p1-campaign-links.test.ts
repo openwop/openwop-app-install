@@ -224,7 +224,7 @@ describe('ADR 0941 P1 — product refs', () => {
       ...Array.from({ length: 6 }, (_, i) => renameCampaign(s.tenantId, s.campaign.id, `Late ${i}`)),
     ]);
     const got = await getCampaign(s.tenantId, s.campaign.id);
-    expect(got?.attention?.map((a) => a.productId)).toEqual([s.product.productId]);
+    expect(got?.attention?.map((a) => (a.reason === 'product_deleted' ? a.productId : a.reason))).toEqual([s.product.productId]);
     expect(got?.productRefs).toBeUndefined();
     expect(got?.name).toMatch(/^(Name|Late) \d$/);
   });

@@ -49,7 +49,7 @@ vi.mock('../src/providers/managedProvider.js', async (importOriginal) => {
 import { registerFeatureAgentTool } from '../src/host/agentToolProvider.js';
 import { runConversationAgentToolTurn } from '../src/host/conversationToolLoop.js';
 import { ensureConversationMeta, setConversationCapabilityScope } from '../src/host/conversationStore.js';
-import { listToolApprovals, recordToolApprovalRequested, resolveToolApproval, boundApprovalLines, scopeFoldRows, REQUESTED_LINES_MAX, REQUESTED_LINE_MAX_CHARS } from '../src/features/conversation-tools/approvalLedger.js';
+import { listToolApprovals, recordToolApprovalRequested, resolveToolApproval, boundApprovalLines, scopeFoldRows, REQUESTED_LINES_MAX, REQUESTED_LINE_MAX_CHARS } from '../src/host/conversationTools/approvalLedger.js';
 import type { ResolvedAgentManifest } from '../src/executor/agentRegistry.js';
 import type { PrincipalAuth, RunRecord } from '../src/types.js';
 import type { ProviderPolicyResolver } from '../src/host/index.js';
@@ -241,7 +241,7 @@ describe('ADR 1156 D7 — only a signed-in person decides', () => {
   afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
 
   it('the predicate: a signed-in session or a person\'s OIDC bearer, never a key or the test seam', async () => {
-    const { isPersonSession } = await import('../src/features/conversation-tools/routes.js');
+    const { isPersonSession } = await import('../src/routes/conversationTools.js');
     const p = (auth: PrincipalAuth) => ({ principal: { principalId: OWNER, tenants: [T], token: '', auth } });
     expect(isPersonSession(p({ kind: 'subject' }))).toBe(true);
     expect(isPersonSession(p({ kind: 'api-key', issuer: OWNER, scopes: [] })), 'a key the owner minted is not the owner pressing a button').toBe(false);

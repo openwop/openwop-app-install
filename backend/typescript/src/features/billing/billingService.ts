@@ -26,7 +26,7 @@ import { fireSubscriptionInvoicePaid } from './subscriptionInvoiceHook.js';
 import {
   createStripeCheckoutSession, getStripeCheckoutSession, getStripeSubscription,
   createStripeTenantCustomer, cancelStripeSubscription, isPermanentStripeReadError, isMissingStripeCustomerError, STRIPE_API_VERSION,
-} from './stripeApi.js';
+} from '../../host/stripe/stripeApi.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import { recordLedgerCount } from '../../host/paywallFunnel.js';
 import { knownBundleIds, bundleFeatureIds, readBundleCatalog, isSellableBundleFeature } from '../../host/featureBundles.js';

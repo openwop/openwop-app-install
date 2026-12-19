@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/orphanScan.ts
++++ b/backend/typescript/src/host/orphanScan.ts
+@@ -146,7 +146,7 @@
+   known: (namespace: string) => boolean,
+ ): ReferencePlan {
+   const siblings = (declOf(source)?.references ?? []).filter((r) => r.field === ref.field);
+-  if (siblings.length > 1) return { kind: 'unresolvable', reason: `polymorphic: field "${ref.field}" is declared against ${siblings.length} targets` };
++  if (siblings.length >= 1) return { kind: 'unresolvable', reason: `polymorphic: field "${ref.field}" is declared against ${siblings.length} targets` };
+   if (ref.target.startsWith('sql:')) return { kind: 'unsupported', reason: `SQL table ${ref.target.slice(4)} has no generic point read` };
+   if (ref.target === 'run') return { kind: 'run' };
+   if (ref.target === 'wfreg') return { kind: 'wfreg' };

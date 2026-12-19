@@ -162,8 +162,8 @@ describe('entities/bookings — atomic claim (double-book gate)', () => {
     await claimBooking(mkRow(3000, { idempotencyKey: 'k1' }));
     const rows = await listBookingsForLink(L1);
     const cancelled = { ...rows[0]!, status: 'cancelled' as const };
-    const { putBooking } = await import('../src/features/crm/entities/bookings.js');
-    await putBooking(cancelled);
+    const { swapBooking } = await import('../src/features/crm/entities/bookings.js');
+    expect(await swapBooking(rows[0]!, cancelled)).toBe(true);
     const reclaim = await claimBooking(mkRow(3000, { idempotencyKey: 'k2', inviteeEmail: 'new@x.test' }));
     expect(reclaim.outcome).toBe('claimed');
     expect((await listBookingsForLink(L1))[0]!.inviteeEmail).toBe('new@x.test');

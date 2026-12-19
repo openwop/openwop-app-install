@@ -237,3 +237,28 @@ strand them. The genuine gaps were narrow, in orphaned/edge code:
 actionable fix was one orphaned pack's field-naming (`ads-image-generate`, FIXED + tested);
 everything else the audit flagged was a studio type, an ephemeral download, a graceful
 degrade, or an orphaned pack — correctly not a durable Library asset.
+
+## Addendum (2026-12-10) — core-shrink S5: the document source is a seam
+
+ADR 1241 Wave 0 item S5 (core review SYNTHESIS #7/#45). The executor path imported the
+Studio-bundle `documents` feature: `host/runArtifactStore.ts` (classification step 1,
+link a `{documentId}` output), `host/artifactProjection.ts` (the `document:` source of
+the workbench and the Library) and the RFC 0142 leg-B emission witness
+(`routes/artifactTypeSeam.ts`). They now read `host/documentArtifactSource.ts`, which
+the documents feature registers from `feature.ts` (`wireDocumentArtifactSource`, in
+`registerRoutes`). No behaviour change with documents composed.
+
+Unregistered, the seam is total and fails safe:
+
+- **Run outputs are never dropped.** Step 1 finds no document, so a `{documentId}`
+  output takes the path an unresolvable document already took: an untyped inline
+  `run-event` artifact (a document-backed typed envelope is still excluded from the
+  typed path). Every other output is stored exactly as before.
+- **Reads fail closed.** `document:` artifacts resolve to null (404, no existence leak),
+  list nowhere, and have no revisions or diff. Media and run-event sources are unchanged.
+- **The emission witness answers 404** ("needs the documents feature") rather than
+  starting a run whose emitting node is not composed.
+
+Witness: `core-shrink-s5-document-artifact-source.test.ts` (output parity with and
+without the source, the raw-store fallback equal to today's missing-document path,
+fail-closed reads, boot wiring, document link/resolve/list/diff parity, an import guard).

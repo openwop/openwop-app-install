@@ -132,3 +132,37 @@ it('clears a completed client-specific error on scope change', async () => {
   await selectClient('client-b');
   expect(screen.queryByText('Client A planner unavailable')).toBeNull();
 });
+
+// Campaign Studio INT-04 — the plan shows a likely range and what its confidence
+// rests on. Red when: the range line is dropped or shows the wrong ends; a plan
+// with no range does not say so; the days line is dropped, shown for a plan from an
+// older backend, or shown for a plan with no platforms.
+it('INT-04: shows the likely range and the days of history behind the confidence', async () => {
+  planBudget.mockResolvedValueOnce({ plan: { ...plan(''), expectedRange: { low: 50, high: 1200 }, confidenceDays: 20 } });
+  await view();
+  fillAndSubmit();
+  expect((await screen.findByTestId('goal-range')).textContent).toBe('Likely between 50 and 1,200, going by each platform’s worst and best week on record.');
+  expect(screen.getByTestId('goal-confidence-days').textContent).toBe('Confidence rests on about 20 days of history per platform, weighted by budget.');
+  expect(screen.queryByTestId('goal-no-range')).toBeNull();
+
+  // No range measured: said plainly, never a made-up one. One day reads as one day.
+  planBudget.mockResolvedValueOnce({ plan: { ...plan(''), confidenceDays: 1 } });
+  fillAndSubmit();
+  expect((await screen.findByTestId('goal-no-range')).textContent).toBe('No range yet: a range needs at least two full weeks of history on a platform.');
+  expect(screen.queryByTestId('goal-range')).toBeNull();
+  expect(screen.getByTestId('goal-confidence-days').textContent).toBe('Confidence rests on about 1 day of history per platform, weighted by budget.');
+
+  // A plan from an older backend carries neither field: no days line.
+  planBudget.mockResolvedValueOnce({ plan: plan('') });
+  fillAndSubmit();
+  await waitFor(() => expect(screen.queryByTestId('goal-confidence-days')).toBeNull());
+  expect(screen.getByTestId('goal-no-range')).toBeTruthy();
+
+  // No history at all: neither line, the no-history note stands alone.
+  planBudget.mockResolvedValueOnce({ plan: { ...plan(''), platforms: [], pacing: [], confidenceDays: 0, noteCode: 'no_history' } });
+  fillAndSubmit();
+  await waitFor(() => expect(screen.queryByTestId('goal-no-range')).toBeNull());
+  expect(screen.queryByTestId('goal-confidence-days')).toBeNull();
+  expect(screen.queryByTestId('goal-range')).toBeNull();
+});
+

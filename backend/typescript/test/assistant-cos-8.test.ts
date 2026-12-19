@@ -21,11 +21,9 @@
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { __clearToggleStore } from '../src/host/featureToggles/service.js';
-import {
-  __resetAssistantStore,
-  getPendingAction,
-} from '../src/features/assistant/assistantService.js';
-import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/features/assistant/actionApproval.js';
+import { __resetAssistantStore } from '../src/features/assistant/assistantService.js';
+import { getPendingAction } from '../src/host/actionQueue/store.js';
+import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/host/actionQueue/approval.js';
 import { setGovernancePolicy, __resetGovernanceStore } from '../src/host/governanceService.js';
 import { buildAssistantHealth } from '../src/features/assistant/health.js';
 

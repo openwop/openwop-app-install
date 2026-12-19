@@ -3,9 +3,9 @@
  *
  *  - ORCH-G1: the delete confirm carefully named the HARMLESS consequence ("the
  *    brief it came from is untouched") while omitting the consequential one.
- *    `deleteCampaign` clears asset usage, drops versions and fires the sibling
- *    prune seam — it never touches the ad platform. So real, paused Meta/Google
- *    campaigns survive the delete, now unreachable from this app.
+ *    The delete pauses the ads first (ADR 0952 D1) but removes nothing on the
+ *    platform. So real, paused Meta/Google campaigns survive it, now unreachable
+ *    from this app. An ad that could not be confirmed paused refuses the delete.
  *  - ORCH-G2: the dispatch ledger row carries the platform-side name, the DAILY
  *    BUDGET, the ad account and the dispatch time. All four were dropped,
  *    leaving an opaque platform id as the only fact about a live ad object.
@@ -33,16 +33,20 @@ import type { AdDispatch, MarketingCampaign } from '../campaignStudioClient.js';
 
 const listCampaigns = vi.fn<typeof C.listCampaigns>();
 const listDispatches = vi.fn<typeof C.listDispatches>();
+const deleteCampaign = vi.fn<typeof C.deleteCampaign>();
+const listAdChanges = vi.fn<typeof C.listAdChanges>();
 
 vi.mock('../campaignStudioClient.js', async (orig) => {
   const actual = await orig<typeof import('../campaignStudioClient.js')>();
   return {
     ...actual,
+    getCampaignOwner: vi.fn(async () => ({ owner: null, canAssign: false })),
     listCampaigns: (orgId?: string) => listCampaigns(orgId),
     listDispatches: (campaignId: string) => listDispatches(campaignId),
+    listAdChanges: (campaignId: string) => listAdChanges(campaignId),
     listOrgs: vi.fn<typeof actual.listOrgs>(async () => [{ orgId: 'org-1', name: 'Acme' }]),
     listBriefs: vi.fn<typeof actual.listBriefs>(async () => []),
-    deleteCampaign: vi.fn<typeof actual.deleteCampaign>(async () => {}),
+    deleteCampaign: (id: string, keep?: readonly C.UnconfirmedAd[]) => deleteCampaign(id, keep),
     // ADR 0941 D5 — the detail is its own route; it reads the campaign by id,
     // and a missing one is the route's 404 ("not found"), as in production.
     getCampaign: async (id: string): Promise<MarketingCampaign> => {
@@ -63,8 +67,11 @@ vi.mock('../campaignStudioClient.js', async (orig) => {
   };
 });
 vi.mock('../../../ui/toast.js', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+// ADR 0571 — the ledger's delivery read; its own tests: dispatchDelivery.test.tsx.
+vi.mock('../resultsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getCampaignResults: vi.fn(async () => ({ campaignId: 'x', sections: {} })) }));
 
 import { CampaignStudioPage } from '../CampaignStudioPage.js';
+import { CampaignAdsRunningError } from '../campaignStudioClient.js';
 import { CampaignDetailPage } from '../CampaignDetailPage.js';
 
 /** The list and the detail as the app routes them (ADR 0941 D5): a row opens the detail route. */
@@ -99,7 +106,8 @@ async function openDetail(): Promise<void> {
 }
 
 beforeEach(() => {
-  listCampaigns.mockReset(); listDispatches.mockReset();
+  listCampaigns.mockReset(); listDispatches.mockReset(); deleteCampaign.mockReset();
+  listAdChanges.mockReset().mockResolvedValue({ changes: [], truncated: false, campaignsNotRead: 0 });
   listCampaigns.mockResolvedValue([CAMPAIGN]);
   listDispatches.mockResolvedValue([DISPATCH]);
 });
@@ -157,3 +165,101 @@ describe('ORCH-G1: deleting discloses what survives on the ad platform', () => {
     expect(within(dialog).getByText(/cannot be undone/i)).toBeTruthy();
   });
 });
+
+describe('deleting a campaign whose ads could not be confirmed paused (ADR 0952 D1)', () => {
+  it('names the ads and deletes only once the person accepts those ads keep running', async () => {
+    const ads = [{ platform: 'meta', platformCampaignId: '1202', name: 'Spring ad', reason: 'not_supported' as const }];
+    deleteCampaign.mockRejectedValueOnce(new CampaignAdsRunningError('not deleted', ads)).mockResolvedValueOnce(undefined);
+    renderCampaigns();
+    fireEvent.click(await screen.findByRole('button', { name: /delete/i }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    const confirm = await screen.findByRole('button', { name: 'Delete, leave these ads running' });
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.textContent).toMatch(/Not deleted: 1 ad campaign may still be running/);
+    expect(dialog.textContent).toMatch(/Meta: Spring ad \(1202\)\. This workspace can't pause ads on this platform yet/);
+    expect(dialog.textContent).toMatch(/may keep running and spending/);
+    expect(deleteCampaign).toHaveBeenLastCalledWith('camp-1', []);
+    fireEvent.click(confirm);
+    await act(async () => {});
+    expect(deleteCampaign).toHaveBeenLastCalledWith('camp-1', ads);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+// Campaign Studio ADS-08 (part) — who changed this campaign's ads, from what to what.
+// Red when: the before or after value is dropped or swapped; a missing earlier value
+// is shown as a value instead of "Not recorded"; an automatic change names a person
+// or a person's change says "Automatic"; a failed read looks like "no changes"; the
+// truncated or not-read warnings are dropped or always shown; the panel reads when no
+// ad was dispatched; the scope note is missing; another campaign's history is asked for.
+describe('ADS-08 — the change history of a campaign’s ads', () => {
+  const change = (over: Partial<C.AdChange>): C.AdChange => ({ at: '2026-07-03T10:00:00.000Z', actor: 'user:ana', kind: 'budget', platform: 'meta', platformCampaignId: 'mc-1', ...over });
+  const cells = (): string[][] => screen.getAllByTestId('ad-change-row').map((r) => within(r).getAllByRole('cell').map((c) => c.textContent ?? ''));
+  async function open(): Promise<HTMLElement> {
+    renderCampaigns();
+    await act(async () => {});
+    fireEvent.click(await screen.findByRole('button', { name: /spring push/i }));
+    return screen.findByTestId('ad-changes');
+  }
+
+  it('each row says who, what, the value before and the value after', async () => {
+    listAdChanges.mockResolvedValue({ truncated: false, campaignsNotRead: 0, changes: [
+      change({ at: '2026-07-05T10:00:00.000Z', actor: 'system', kind: 'paused', delivery: { from: 'active', to: 'paused' }, reason: 'cap' }),
+      change({ at: '2026-07-04T10:00:00.000Z', kind: 'activated', delivery: { from: 'paused', to: 'active' }, reason: 'operator' }),
+      change({ at: '2026-07-03T10:00:00.000Z', kind: 'budget', campaignName: 'Spring prospecting', budget: { from: 5000, to: 7500 } }),
+      change({ at: '2026-07-02T10:00:00.000Z', kind: 'budget', budget: { to: 5000 } }),
+      change({ at: '2026-07-01T10:00:00.000Z', kind: 'published', budget: { to: 4000 }, delivery: { to: 'paused' } }),
+      change({ at: '2026-06-30T10:00:00.000Z', kind: 'approval-requested', reason: 'ads.publish' }),
+    ] });
+    const panel = await open();
+    expect(listAdChanges).toHaveBeenCalledWith('camp-1');
+    expect(within(panel).getByText('Changes made from this app. A change made on the ad platform itself is not recorded here.')).toBeTruthy();
+    const rows = cells().map((r) => r.slice(1)); // the first cell is the locale-formatted time
+    expect(rows).toEqual([
+      ['Automatic', 'Meta mc-1', 'Paused · spending cap reached', 'Running', 'Paused'],
+      ['user:ana', 'Meta mc-1', 'Started · by a person', 'Paused', 'Running'],
+      ['user:ana', 'Meta Spring prospecting', 'Daily budget changed', '5,000 a day (minor units)', '7,500 a day (minor units)'],
+      ['user:ana', 'Meta mc-1', 'Daily budget changed', 'Not recorded', '5,000 a day (minor units)'],
+      ['user:ana', 'Meta mc-1', 'Published', '—', '4,000 a day (minor units) · Paused'],
+      ['user:ana', 'Meta mc-1', 'Approval requested · to publish', '—', '—'],
+    ]);
+    expect(within(panel).queryByRole('alert')).toBeNull();
+    expect(within(panel).queryByText(/most recent changes/)).toBeNull();
+    expect(within(panel).queryByText(/not read/)).toBeNull();
+  });
+
+  it('a failed read is a failure, an empty one says so, and the cut-off warnings show only when true', async () => {
+    listAdChanges.mockRejectedValue(new Error('boom'));
+    let panel = await open();
+    expect(await within(panel).findByText('Couldn’t load the change history. Changes may have been made that are not shown here.')).toBeTruthy();
+    expect(within(panel).queryByTestId('ad-changes-empty')).toBeNull();
+    cleanup();
+
+    listAdChanges.mockResolvedValue({ changes: [], truncated: true, campaignsNotRead: 2 });
+    panel = await open();
+    expect((await within(panel).findByTestId('ad-changes-empty')).textContent).toBe('No changes recorded for these ads yet.');
+    cleanup();
+
+    listAdChanges.mockResolvedValue({ changes: [change({ budget: { to: 1 } })], truncated: true, campaignsNotRead: 2 });
+    panel = await open();
+    expect(await within(panel).findByText('Only the most recent changes are shown; older ones are in the workspace audit log.')).toBeTruthy();
+    expect(within(panel).getByText('2 platform campaigns were not read.')).toBeTruthy();
+    cleanup();
+
+    listAdChanges.mockResolvedValue({ changes: [change({ budget: { to: 1 } })], truncated: false, campaignsNotRead: 1 });
+    panel = await open();
+    expect(await within(panel).findByText('1 platform campaign was not read.')).toBeTruthy();
+    expect(within(panel).queryByText(/most recent changes/)).toBeNull();
+  });
+
+  it('with no ad dispatched there is no history panel and nothing is read', async () => {
+    listDispatches.mockResolvedValue([]);
+    renderCampaigns();
+    await act(async () => {});
+    fireEvent.click(await screen.findByRole('button', { name: /spring push/i }));
+    await screen.findByText(/No live ad dispatches yet/);
+    expect(screen.queryByTestId('ad-changes')).toBeNull();
+    expect(listAdChanges).not.toHaveBeenCalled();
+  });
+});
+

@@ -35,6 +35,18 @@ function snapError(snap: unknown): { code: string; message: string } | null {
   return e && typeof e.code === 'string' && typeof e.message === 'string' ? { code: e.code, message: e.message } : null;
 }
 
+function fenceContext(ctx: WorkflowRunHandlerContext, lifetime: NonNullable<WorkflowRunHandlerContext['lifetime']>): WorkflowRunHandlerContext {
+  const current = lifetime.isCurrent;
+  return {
+    ...ctx,
+    lifetime,
+    setSession: (update) => { if (current()) ctx.setSession(update); },
+    updateWorkflowRun: (id, patch) => { if (current()) ctx.updateWorkflowRun(id, patch); },
+    closeWorkflowSub: (id) => { if (current()) ctx.closeWorkflowSub(id); },
+    persistMessage: async (...args) => { if (current()) await ctx.persistMessage(...args); },
+  };
+}
+
 export function useWorkflowRunMentions(
   core: ChatSessionCore,
   deps: {
@@ -44,10 +56,9 @@ export function useWorkflowRunMentions(
 ) {
   const {
     session, setSession, setError, backendKeyed, subRef, workflowSubsRef,
-    rehydrateWorkflowRunsRef, closeWorkflowSub, closeAllWorkflowSubs,
+    rehydrateWorkflowRunsRef, closeWorkflowSub, closeAllWorkflowSubs, captureLifetime,
   } = core;
   const { persistMessage, persistOrUpdateMessage } = deps;
-
   useEffect(() => () => {
     subRef.current?.close();
     closeAllWorkflowSubs();
@@ -220,23 +231,56 @@ export function useWorkflowRunMentions(
    *  switched sessions / a newer sub replaced this one. Shared by the live dispatch
    *  path AND reopen rehydration. */
   const subscribeWorkflowRun = useCallback((ctx: WorkflowRunHandlerContext): void => {
+    const lifetime = captureLifetime(), current = lifetime.isCurrent;
+    if (!current()) return;
+    ctx = fenceContext(ctx, lifetime);
     const { runId, runMsgId } = ctx;
     const MAX_HEAL_FAILURES = 5;
     let healFailures = 0;
     const openSub = (): void => {
+      if (!current()) return;
+      let closed = false;
+      let disown = (): void => {};
+      // The existing subscription's closed bit also retires retained handlers
+      // and their waits when a stream heals/replaces within one core lease.
+      const waits = new Set<() => void>();
+      const subLifetime = {
+        isCurrent: (): boolean => !closed && current(),
+        own: (cleanup: () => void): (() => void) => {
+          if (closed || !current()) { cleanup(); return () => {}; }
+          waits.add(cleanup);
+          const release = lifetime.own(cleanup);
+          if (closed || !current()) cleanup();
+          return () => { waits.delete(cleanup); release(); };
+        },
+      };
+      const streamContext = fenceContext(ctx, subLifetime);
       const sub = subscribeToRun(runId, {
         modes: ['updates'],
         idleTimeoutMs: 5 * 60_000,
         absoluteTimeoutMs: 30 * 60_000,
-        ...makeWorkflowRunHandlers(ctx),
-        onTimeout: () => { void heal(sub); },
-        onError: () => { void heal(sub); },
+        ...makeWorkflowRunHandlers(streamContext, ctx),
+        onTimeout: () => { void heal(owned); },
+        onError: () => { void heal(owned); },
       });
-      workflowSubsRef.current.set(runMsgId, sub);
+      const owned: Subscription = { close: () => {
+        if (closed) return;
+        closed = true; disown();
+        if (workflowSubsRef.current.get(runMsgId) === owned) workflowSubsRef.current.delete(runMsgId);
+        const pending = Array.from(waits); waits.clear();
+        for (const release of pending) { try { release(); } catch { /* release every captured wait */ } }
+        sub.close();
+      } };
+      if (!current()) { owned.close(); return; }
+      workflowSubsRef.current.get(runMsgId)?.close();
+      if (!current()) { owned.close(); return; }
+      workflowSubsRef.current.set(runMsgId, owned);
+      disown = lifetime.own(owned.close);
     };
     const heal = async (deadSub: Subscription): Promise<void> => {
-      if (workflowSubsRef.current.get(runMsgId) !== deadSub) return;
+      if (!current() || workflowSubsRef.current.get(runMsgId) !== deadSub) return;
       const { terminal, polled } = await reconcileWorkflowRunFromLog(ctx);
+      if (!current()) return;
       if (terminal) return; // reconcile finalized + closed the sub
       if (polled) healFailures = 0;
       else if (++healFailures > MAX_HEAL_FAILURES) {
@@ -249,7 +293,7 @@ export function useWorkflowRunMentions(
       openSub();
     };
     openSub();
-  }, [workflowSubsRef]);
+  }, [workflowSubsRef, captureLifetime]);
 
   /** Re-attach to every NON-terminal workflow_run in a (re)loaded session: rebuild
    *  its node cards + HITL interrupt from the authoritative event log, then RESUME
@@ -259,6 +303,8 @@ export function useWorkflowRunMentions(
    *  Idempotent: skips runs already subscribed (a same-browser current session keeps
    *  its live subs). */
   const rehydrateWorkflowRuns = useCallback((sess: ChatSession): void => {
+    const lifetime = captureLifetime(), current = lifetime.isCurrent;
+    if (!current()) return;
     for (const m of sess.messages) {
       if (m.role !== 'workflow_run') continue;
       const wf = m.workflowRun;
@@ -268,20 +314,21 @@ export function useWorkflowRunMentions(
       if (workflowSubsRef.current.has(m.id)) continue; // already live
       // Re-attaching: a previous tab's "updates stopped" no longer applies.
       if (wf.streamLost) updateWorkflowRun(m.id, (prev) => ({ ...prev, streamLost: false }));
-      const ctx: WorkflowRunHandlerContext = {
+      const ctx = fenceContext({
         runId, runMsgId: m.id, setSession, persistMessage: persistOrUpdateMessage,
         sessionId: sess.id, sessionTitle: sess.title, updateWorkflowRun, closeWorkflowSub,
-      };
+      }, lifetime);
       void (async () => {
         // Rebuild cards + interrupts from the log first; subscribe only if the run
         // is still live (reconcile finalizes + skips the sub for a terminal run).
         const { terminal } = await reconcileWorkflowRunFromLog(ctx);
+        if (!current()) return;
         if (!terminal && !workflowSubsRef.current.has(m.id)) subscribeWorkflowRun(ctx);
       })();
     }
     // closeWorkflowSub is a stable hoisted fn; setSession is stable. (matches the
     // runWorkflowMention pattern.)
-  }, [persistOrUpdateMessage, updateWorkflowRun, subscribeWorkflowRun, closeWorkflowSub, setSession, workflowSubsRef]);
+  }, [persistOrUpdateMessage, updateWorkflowRun, subscribeWorkflowRun, closeWorkflowSub, setSession, workflowSubsRef, captureLifetime]);
 
   // Expose rehydrateWorkflowRuns to the earlier-declared mount effect +
   // loadSessionFromBackend via the ref (avoids a forward reference).
@@ -292,6 +339,8 @@ export function useWorkflowRunMentions(
    *  from dispatching with an empty `inputs.text` and silently emitting
    *  an empty string. */
   const runWorkflowMention = useCallback(async (entry: WorkflowMentionEntry, trailing?: string) => {
+    const lifetime = captureLifetime(), current = lifetime.isCurrent;
+    if (!current()) return;
     setError(null);
     // Preserve what the user actually typed so the chat history shows
     // `/hello-uppercase hello` (their intent) and not just the slug.
@@ -332,7 +381,9 @@ export function useWorkflowRunMentions(
     if (isBuilderWorkflow && !saved) {
       try {
         const { loadWorkflow } = await import('../../../builder/persistence/backendStore.js');
+        if (!current()) return;
         const remote = await loadWorkflow(entry.workflowId);
+        if (!current()) return;
         if (remote) { saved = remote; serverOwned = true; }
       } catch {
         // The server HAS it but the builder cannot materialize it (unknown node
@@ -340,6 +391,7 @@ export function useWorkflowRunMentions(
         serverOwned = true;
       }
     }
+    if (!current()) return;
     // Only a definitive miss is "deleted". A server copy we could not read for a
     // transport reason is attempted, and `POST /v1/runs` answers honestly.
     if (isBuilderWorkflow && !saved && !serverOwned && !backendListsWorkflow(entry.workflowId)) {
@@ -383,6 +435,7 @@ export function useWorkflowRunMentions(
     if (saved) {
       totalNodes = saved.nodes.length;
       const { serializeWithIdMap } = await import('../../../builder/schema/serialize.js');
+      if (!current()) return;
       const { backendIdToBuilder } = serializeWithIdMap(saved);
       const nameByBuilderId = new Map(saved.nodes.map((n) => [n.id, n.name]));
       for (const [backendId, builderId] of Object.entries(backendIdToBuilder)) {
@@ -436,6 +489,7 @@ export function useWorkflowRunMentions(
       // regression (the CHAIN-PROMPT-1 precedent).
       declared = [];
     }
+    if (!current()) return;
     if (declared.length > 0) {
       const required = declared.filter((v) => v.required);
       if (structured) inputs = { ...inputs, ...structured };
@@ -490,11 +544,13 @@ export function useWorkflowRunMentions(
       if (typeof supplied !== 'string' || supplied.trim() === '') {
         try {
           const active = await getActiveConfig();
+          if (!current()) return;
           const ref = active.valid ? active.config?.credentialRef : undefined;
           if (ref && !ref.startsWith('managed:')) runConfigurable = { version: 1, ai: { credentialRef: ref } };
         } catch { /* no binding readable — start the run without one */ }
       }
     }
+    if (!current()) return;
 
     const initial: WorkflowRunState = {
       slug: entry.slug,
@@ -554,6 +610,7 @@ export function useWorkflowRunMentions(
           import('../../../builder/persistence/registerClient.js'),
           import('../../../builder/persistence/definitionMetadata.js'),
         ]);
+        if (!current()) return;
         // ADR 0524 — register ONLY when the backend cannot already resolve it.
         // `saved` is a localStorage record; one written by a pre-ADR-0523 bundle
         // has no node `inputs`, and registering it would overwrite the server
@@ -570,12 +627,14 @@ export function useWorkflowRunMentions(
         let probe: unknown | null = null;
         let probeFailed = false;
         try { probe = await fetchRegisteredWorkflow(entry.workflowId); } catch { probeFailed = true; }
+        if (!current()) return;
         if (!probe && !probeFailed) {
           const def = serializeWorkflow(saved);
           // ADR 0440 P1 — carry the definition metadata. The route replaces the
           // definition wholesale, so registering without it erases walkthrough
           // flags, handoff gates, retention and chain provenance.
           await registerWorkflow({ ...def, metadata: definitionMetadataFor(saved) });
+          if (!current()) return;
         }
       }
       const created = await createRun(
@@ -594,8 +653,10 @@ export function useWorkflowRunMentions(
         // run server-side instead of creating a duplicate.
         { idempotencyKey: runMsgId },
       );
+      if (!current()) return;
       runId = created.runId;
     } catch (err) {
+      if (!current()) return;
       // ADR 0482 (ux-1) — createRun rejected by the owner-set daily budget
       // surfaces the honest budget sentence, keyed on the machine-readable
       // envelope reason (WopError.envelope.details.reason). The reason rides
@@ -653,7 +714,7 @@ export function useWorkflowRunMentions(
     // Open the self-healing live subscription (extracted so reopen-rehydration
     // reuses the exact same timeout/reconnect/reconcile behavior).
     subscribeWorkflowRun(ctx);
-  }, [session.id, session.title, session.messages.length, updateWorkflowRun, persistMessage, persistOrUpdateMessage, subscribeWorkflowRun, closeWorkflowSub, setError, setSession]);
+  }, [session.id, session.title, session.messages.length, updateWorkflowRun, persistMessage, persistOrUpdateMessage, subscribeWorkflowRun, closeWorkflowSub, setError, setSession, captureLifetime]);
 
   const cancelWorkflowRun = useCallback(async (messageId: string) => {
     const msg = session.messages.find((m) => m.id === messageId);

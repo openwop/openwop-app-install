@@ -10,6 +10,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
 import { Notice } from '../../ui/Notice.js';
 import { useFormat } from '../../i18n/useFormat.js';
+import { GoalField } from './GoalField.js';
 import type { Experiment, OptimizeConfig, OptimizeResults } from './experimentsClient.js';
 
 interface Props {
@@ -33,10 +34,7 @@ export function OptimizeConfigForm({ experiment, busy, onSaveConfig }: Pick<Prop
     <form className="surface-card u-p-4 surface-form" aria-label={t('optimizeConfigTitle')} onSubmit={(e) => { e.preventDefault(); submit(); }}>
       <h2 className="u-m-0">{t('optimizeConfigTitle')}</h2>
       <p className="u-label-sm muted u-m-0">{t('optimizeConfigLede')}</p>
-      <label className="u-grid u-gap-1">
-        <span className="u-label-sm">{t('fieldReward')}</span>
-        <input value={reward} onChange={(e) => setReward(e.target.value)} disabled={!editable} />
-      </label>
+      <GoalField label={t('fieldReward')} value={reward} onChange={setReward} disabled={!editable} surfaceKind={experiment.surface.kind} />
       <label className="u-grid u-gap-1">
         <span className="u-label-sm">{t('fieldFloor')}</span>
         <input inputMode="numeric" value={floor} onChange={(e) => setFloor(e.target.value)} disabled={!editable} />

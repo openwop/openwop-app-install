@@ -12,7 +12,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import {
-  __resetEmailStore, createTemplate, updateTemplate, getTemplate, createCampaign, sendCampaign, setSenderAddress,
+  __resetEmailStore, createTemplate, updateTemplate, getTemplate, createCampaign, sendCampaign, setEmailSender,
 } from '../src/features/email/emailService.js';
 import { createContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
 import { __resetConsentStore } from '../src/features/consent/consentService.js';
@@ -28,7 +28,7 @@ beforeAll(async () => {
 afterAll(() => { delete process.env.OPENWOP_EMAIL_LINK_BASE_URL; });
 
 describe('ADR 0256 — markdown email body', () => {
-  beforeEach(async () => { await __resetEmailStore(); await __resetCrmStore(); await __resetConsentStore(); await setSenderAddress(T, 'o1', 'sender@acme.test', 'u1'); });
+  beforeEach(async () => { await __resetEmailStore(); await __resetCrmStore(); await __resetConsentStore(); await setEmailSender(T, 'o1', { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1'); });
 
   it('persists the format on create and update (default is text)', async () => {
     const plain = await createTemplate({ tenantId: T, orgId: 'o1', name: 'P', subject: 'S', body: 'B', createdBy: 'u1' });

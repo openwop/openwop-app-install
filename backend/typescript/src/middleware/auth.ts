@@ -381,6 +381,9 @@ export const PUBLIC_PATH_PREFIXES = [
   // ADR 0391 (b) — the crawlable `/pricing` document door (publishing routes):
   // the `pricing` page of the configured site org, the same posture as `/p`.
   '/pricing',
+  // ADR 0391 (a) — the crawlable `/blog` + `/blog/:slug` document doors (publishing
+  // routes): published posts of the configured site org, the same posture as `/p`.
+  '/blog',
   // ADR 0281 — the dealer PARTNER PORTAL. The capability token in the path IS the
   // credential (the Sharing pattern): tenant/org/dealer resolve FROM the token,
   // never the request; a bad token 404s uniformly. Rides the global per-IP rate

@@ -85,4 +85,14 @@ describe('ADR 1019 — the exchange call site feeds the autotitle gates', () => 
     }
     expect(seen[0]!['userText']).toBe('plan a trip');
   });
+
+  // Core-shrink S1 (ADR 1241): both post-exchange features now reach the exchange through
+  // the observer seam. A default boot must register both, in BACKEND_FEATURES order.
+  it('a default boot registers the memory-auto-extract and chat-autotitle exchange observers', async () => {
+    const { exchangeObserverIds } = await import('../src/host/exchange/persistExchange.js');
+    const ids = exchangeObserverIds();
+    expect(ids).toContain('memory-auto-extract');
+    expect(ids).toContain('chat-autotitle');
+    expect(ids.indexOf('memory-auto-extract')).toBeLessThan(ids.indexOf('chat-autotitle'));
+  });
 });

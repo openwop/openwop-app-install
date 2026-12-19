@@ -15,13 +15,17 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { InlineState } from '../../ui/InlineState.js';
-import { getLedgerSummaries, type LedgerSummary } from '../projects/teamLedgerClient.js';
+import { getLedgerSummaries, type LedgerSummary } from '../team-intent-ledger/teamLedgerClient.js';
+import { useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 
 const MAX = 20; // the summaries route's cap
 
 export function StrategyLedgerRollup({ projectIds }: { projectIds: readonly string[] }): JSX.Element | null {
   const { t } = useTranslation('strategy');
-  const key = [...new Set(projectIds)].slice(0, MAX).join(',');
+  // Core-shrink W2c — the ledger is its own toggle again (leadership bundle): off, or
+  // left out of the build, renders nothing and reads nothing.
+  const ledgerOn = useFeatureVisible()('team-intent-ledger');
+  const key = ledgerOn ? [...new Set(projectIds)].slice(0, MAX).join(',') : '';
   const [state, setState] = useState<{ kind: 'loading' } | { kind: 'failed' } | { kind: 'ready'; summaries: LedgerSummary[] }>({ kind: 'loading' });
 
   useEffect(() => {

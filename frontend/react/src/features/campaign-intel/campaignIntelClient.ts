@@ -18,18 +18,32 @@ export interface CampaignForecast {
   creativeFatigue: { detected: boolean; firstHalfCtr: number; secondHalfCtr: number; dropPercent: number };
   projection: { days: number; projectedSpend: number; projectedConversions: number };
 }
-export interface OrgRef { orgId: string; name: string }
+/** `tenantId` comes with every org from `/orgs`; a root has orgId === tenantId. */
+export interface OrgRef { orgId: string; name: string; tenantId?: string }
 
 export class FeatureDisabledError extends Error {}
+
+/** A refused request, with the server's status and typed `details`, so a screen can
+ *  tell "you may not" (403) from "someone else changed it" (409) without reading prose. */
+export class CampaignIntelError extends Error {
+  constructor(message: string, readonly status: number, readonly reason?: string | undefined, readonly field?: string | undefined) { super(message); }
+}
 
 const base = `${config.baseUrl}/host/openwop-app/campaign-intel`;
 
 async function asJson<T>(res: Response, ctx: string): Promise<T> {
   if (!res.ok) {
     let detail = '';
-    try { detail = ((await res.json()) as { message?: string })?.message ?? ''; } catch { /* non-JSON */ }
+    let reason: string | undefined;
+    let field: string | undefined;
+    try {
+      const body = (await res.json()) as { message?: string; details?: { reason?: string; field?: string } } | null;
+      detail = body?.message ?? '';
+      reason = body?.details?.reason;
+      field = body?.details?.field;
+    } catch { /* non-JSON */ }
     if (res.status === 404 && /not enabled/i.test(detail)) throw new FeatureDisabledError(detail);
-    throw new Error(detail || `${ctx} returned ${res.status}`);
+    throw new CampaignIntelError(detail || `${ctx} returned ${res.status}`, res.status, reason, field);
   }
   return (await res.json()) as T;
 }
@@ -38,8 +52,9 @@ export async function getBudget(orgId: string): Promise<BudgetRecommendation> {
   return asJson<BudgetRecommendation>(await fetch(`${base}/budget?orgId=${encodeURIComponent(orgId)}`, fetchOpts({ headers: authedHeaders() })), 'getBudget');
 }
 export interface AttributionRow {
-  campaignId: string; name: string; joinKey: string; currency: string; spend: number; revenue: number;
-  platformConversions: number; webConversions: number; attributedCpa: number; reportedRoas: number;
+  campaignId: string; name: string; joinKey: string; currency: string; spend: number; revenue: number | null;
+  /** ANL-17 — `null` is "not reported" / "nothing to divide", never a 0. Older hosts send numbers. */
+  platformConversions: number | null; webConversions: number; attributedCpa: number | null; reportedRoas: number | null;
   /** ADR 0956 D1 — conversions whose touch path's last touch maps to this
    *  campaign (the visitor landed from it and converted later). Absent on an
    *  older backend. Shown beside `webConversions`, never summed with it. */
@@ -54,6 +69,9 @@ export interface AttributionReport {
   rows: AttributionRow[];
   email: Array<{ emailCampaignId: string; clicks: number; uniqueClicks: number; unsubscribes: number }>;
   unattributedConversions: number;
+  /** ADR 0956 D5 — the most frequent utm_campaign values that match no campaign
+   *  (null = the conversion carried none). Absent on an older backend. */
+  unattributedByCampaign?: Array<{ utmCampaign: string | null; count: number }>;
   /** ADR 0956 D1 — how the touch paths were built (absent on an older backend). */
   pathCoverage?: PathCoverage;
   lookbackDays?: number;
@@ -129,8 +147,12 @@ export async function saveAttributionSettings(orgId: string, settings: Attributi
   return asJson(await fetch(`${base}/orgs/${encodeURIComponent(orgId)}/attribution-settings`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ ...settings, expectedVersion }) })), 'saveAttributionSettings');
 }
 
-export async function getAttribution(orgId: string): Promise<AttributionReport> {
-  return asJson<AttributionReport>(await fetch(`${base}/attribution?orgId=${encodeURIComponent(orgId)}`, fetchOpts({ headers: authedHeaders() })), 'attribution');
+/** ADR 1154 D7 / ADR 1246 P1b — the optional `&campaignId=` of a per-campaign
+ *  read. The backend has filtered by it since D7; the client never sent it. */
+const campaignQ = (campaignId?: string): string => (campaignId ? `&campaignId=${encodeURIComponent(campaignId)}` : '');
+
+export async function getAttribution(orgId: string, campaignId?: string): Promise<AttributionReport> {
+  return asJson<AttributionReport>(await fetch(`${base}/attribution?orgId=${encodeURIComponent(orgId)}${campaignQ(campaignId)}`, fetchOpts({ headers: authedHeaders() })), 'attribution');
 }
 export interface PacingRow {
   campaignId: string; name: string; budget: number; currency: string; spend: number;
@@ -149,8 +171,8 @@ export interface Anomaly {
   platform: string; campaignName: string; metric: 'spend' | 'ctr' | 'cpa';
   date: string; value: number; mean: number; z: number; direction: 'spike' | 'drop';
 }
-export async function getAnomalies(orgId: string): Promise<Anomaly[]> {
-  const res = await fetch(`${base}/anomalies?orgId=${encodeURIComponent(orgId)}`, fetchOpts({ headers: authedHeaders() }));
+export async function getAnomalies(orgId: string, campaignId?: string): Promise<Anomaly[]> {
+  const res = await fetch(`${base}/anomalies?orgId=${encodeURIComponent(orgId)}${campaignQ(campaignId)}`, fetchOpts({ headers: authedHeaders() }));
   return (await asJson<{ anomalies: Anomaly[] }>(res, 'getAnomalies')).anomalies;
 }
 
@@ -172,7 +194,12 @@ export interface BudgetPlanDto {
   verdict: 'feasible' | 'stretch' | 'infeasible';
   impliedCpaMinor: number;
   expectedConversions: number;
+  /** INT-04 — the same split at each platform's worst and best recorded week. Absent
+   *  with under two full weeks of history, and from an older backend. */
+  expectedRange?: { low: number; high: number };
   confidence: 'high' | 'medium' | 'low';
+  /** INT-04 — days of history the confidence rests on, weighted by budget. Absent from an older backend. */
+  confidenceDays?: number;
   platforms: Array<{ platform: string; allocationMinor: number; expectedConversions: number; historicalCpaMinor: number }>;
   /** `expectedConversions` optional defensively: a mid-deploy older backend omits it. */
   pacing: Array<{ week: number; budgetMinor: number; expectedConversions?: number }>;
@@ -181,14 +208,28 @@ export interface BudgetPlanDto {
   noteParams?: Record<string, number>;
 }
 
+export interface BudgetGoalInput { totalBudgetMinor: number; targetConversions: number; horizonDays: number }
+/** INT-05 — "move `pct` (0..1) of `from`'s allocation to `to`". */
+export interface BudgetScenarioInput { from: string; to: string; pct: number }
+export interface BudgetScenarioResult { expectedConversions: number; delta: number }
+/**
+ * INT-05 — the plan for a goal plus one what-if shift. `scenario` is ABSENT when
+ * the server could not work the shift out (a platform not in the plan, the same
+ * platform twice, or a share outside 0..1): never read that as "no change".
+ */
+export async function planBudgetScenario(orgId: string, goal: BudgetGoalInput, scenario: BudgetScenarioInput): Promise<{ plan: BudgetPlanDto; scenario?: BudgetScenarioResult }> {
+  const res = await fetch(`${base}/plan-budget`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, ...goal, scenario }) }));
+  return asJson(res, 'planBudgetScenario');
+}
+
 export async function planBudget(orgId: string, goal: { totalBudgetMinor: number; targetConversions: number; horizonDays: number }): Promise<{ plan: BudgetPlanDto }> {
   const res = await fetch(`${base}/plan-budget`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, ...goal }) }));
   return asJson(res, 'planBudget');
 }
 
 /** ADR 0357 P4 — funnel + top/bottom performers. */
-export async function getOverview(orgId: string): Promise<{ funnel: Array<{ platform: string; impressions: number; clicks: number; conversions: number }>; performers: { top: Array<{ campaignName: string; platform: string; spend: number; roas: number }>; bottom: Array<{ campaignName: string; platform: string; spend: number; roas: number }> } }> {
-  const res = await fetch(`${base}/overview?orgId=${encodeURIComponent(orgId)}`, fetchOpts({ headers: authedHeaders() }));
+export async function getOverview(orgId: string, campaignId?: string): Promise<{ funnel: Array<{ platform: string; impressions: number; clicks: number; conversions: number }>; performers: { top: Array<{ campaignName: string; platform: string; spend: number; roas: number }>; bottom: Array<{ campaignName: string; platform: string; spend: number; roas: number }> } }> {
+  const res = await fetch(`${base}/overview?orgId=${encodeURIComponent(orgId)}${campaignQ(campaignId)}`, fetchOpts({ headers: authedHeaders() }));
   return asJson(res, 'getOverview');
 }
 
@@ -253,4 +294,45 @@ export async function proposeReallocationPlan(orgId: string): Promise<{ outcome:
 }
 export async function pauseCampaign(orgId: string, campaignId: string): Promise<{ results: Array<{ platform: string; campaignId: string; outcome: string; error?: string }> }> {
   return asJson(await fetch(`${base}/pause`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, campaignId }) })), 'pauseCampaign');
+}
+
+/** ADR 0956 D5 — tagged links: the org's naming rules, the server's checker, aliases. */
+export const UTM_PARAMS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term', 'utm_id'] as const;
+export type UtmParam = (typeof UTM_PARAMS)[number];
+export interface UtmPolicy { sources: string[]; mediums: string[]; required: UtmParam[]; case: 'lower' | 'any' }
+/** `canEdit` is the server's answer for this caller; absent on an older backend,
+ *  where the screen offers the edit and the write's own 403 decides. */
+export interface UtmPolicyView { policy: UtmPolicy; version: number; isDefault: boolean; canEdit?: boolean }
+export interface UtmViolation { param: UtmParam | 'url'; rule: 'missing' | 'not_allowed' | 'case' | 'invalid_url'; message: string }
+export interface UtmLintResult { url: string; violations: UtmViolation[] }
+export interface UtmLintReport { policyVersion: number; results: UtmLintResult[] }
+/** The checker route's own bounds: one call takes 1–100 links of at most 4096 characters. */
+export const UTM_LINT_MAX_LINKS = 100;
+export const UTM_LINT_MAX_LENGTH = 4096;
+export interface UtmAlias { utmCampaign: string; campaignId: string; createdAt: string }
+
+const orgPath = (orgId: string): string => `${base}/orgs/${encodeURIComponent(orgId)}`;
+
+export async function getUtmPolicy(orgId: string): Promise<UtmPolicyView> {
+  return asJson<UtmPolicyView>(await fetch(`${orgPath(orgId)}/utm-policy`, fetchOpts({ headers: authedHeaders() })), 'utmPolicy');
+}
+/** Save every rule; the server fills an omitted one with its default, so all are sent. */
+export async function saveUtmPolicy(orgId: string, policy: UtmPolicy, expectedVersion: number): Promise<UtmPolicyView> {
+  return asJson<UtmPolicyView>(await fetch(`${orgPath(orgId)}/utm-policy`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ ...policy, expectedVersion }) })), 'saveUtmPolicy');
+}
+/** The server's verdict on each link, in the order sent. A report that does not
+ *  answer for every link is a failed read, never "no problems". */
+export async function lintUtmLinks(orgId: string, urls: string[]): Promise<UtmLintReport> {
+  const report = await asJson<UtmLintReport>(await fetch(`${orgPath(orgId)}/utm-lint`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ urls }) })), 'utmLint');
+  if (!Array.isArray(report.results) || report.results.length !== urls.length) throw new Error('utmLint returned an incomplete report');
+  return report;
+}
+export async function listUtmAliases(orgId: string): Promise<{ aliases: UtmAlias[]; canEdit?: boolean }> {
+  return asJson<{ aliases: UtmAlias[]; canEdit?: boolean }>(await fetch(`${orgPath(orgId)}/utm-aliases`, fetchOpts({ headers: authedHeaders() })), 'utmAliases');
+}
+export async function setUtmAlias(orgId: string, utmCampaign: string, campaignId: string): Promise<void> {
+  await asJson<unknown>(await fetch(`${orgPath(orgId)}/utm-aliases`, fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ utmCampaign, campaignId }) })), 'setUtmAlias');
+}
+export async function deleteUtmAlias(orgId: string, utmCampaign: string): Promise<void> {
+  await asJson<unknown>(await fetch(`${orgPath(orgId)}/utm-aliases/${encodeURIComponent(utmCampaign)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() })), 'deleteUtmAlias');
 }

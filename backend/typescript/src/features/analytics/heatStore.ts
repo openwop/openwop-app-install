@@ -11,10 +11,11 @@
  * (ADR 0464 no-subject) and age out at 13 months (the CNIL audience-measurement
  * ceiling) on the ADR 0380 kv lane.
  *
- * Bounds (D3): a cell is a 2% square of the page (x, y as fractions of the
- * document) or a stable author-given element id; at most 500 cells per row, the
- * rest fold into `other`. At most 200 pages per org; a new page beyond that is
- * dropped and counted. Sections are capped at 100 per row. Increments are CAS'd,
+ * Bounds (D3): a click is one 2% square of the page (x, y as fractions of the
+ * document) in `clicks`, so a map can always be drawn, and, when it landed on one,
+ * also a stable element or section id in `named` (never instead of the square);
+ * at most 500 keys in each, the rest fold into `other`. At most 200 pages per org;
+ * a new page beyond that is dropped and counted. Sections are capped at 100 per row. Increments are CAS'd,
  * so concurrent batches never lose counts silently (an exhausted retry is logged).
  */
 
@@ -22,6 +23,7 @@ import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
+import { sectionAnchorId } from '../../host/sectionAnchor.js';
 import { createLogger } from '../../observability/logger.js';
 
 const log = createLogger('feature.analytics.heat');
@@ -52,14 +54,24 @@ export interface HeatRow {
   /** Start of `day` as ISO — the age-out timestamp. */
   dayStart: string;
   views: number;
+  /** Clicks by 2% square: every click once, so the values sum to the clicks. Rows
+   *  written before `named` existed also hold `s:<id>` keys here, for clicks stored
+   *  without a position. */
   clicks: Record<string, number>;
+  /** The same clicks by element or section (`s:<id>`), where one was named. */
+  named?: Record<string, number>;
   scroll: number[];
+  /** BEH-02 — the first screen ("the fold"), over the page views that reported it:
+   *  `sum` of each view's first screen as a share of the page, `views` that reported
+   *  one, and how many of those went `past` it. Three totals, no visit. Absent on a
+   *  row last written before 2026-12-18. */
+  fold?: { sum: number; views: number; past: number };
   attention: Record<string, { ms: number; views: number }>;
   bots: number;
   updatedAt: string;
 }
 export const HEAT_ROW_FIELDS: readonly (keyof HeatRow)[] = [
-  'tenantId', 'orgId', 'pageKey', 'arm', 'device', 'day', 'dayStart', 'views', 'clicks', 'scroll', 'attention', 'bots', 'updatedAt',
+  'tenantId', 'orgId', 'pageKey', 'arm', 'device', 'day', 'dayStart', 'views', 'clicks', 'named', 'scroll', 'fold', 'attention', 'bots', 'updatedAt',
 ];
 
 /** The org's page index, for the page picker and the page cap. */
@@ -85,7 +97,7 @@ const pageId = (p: Pick<HeatPage, 'tenantId' | 'orgId' | 'pageKey'>): string => 
 // so the index markers go with the rows (`acceptIndexed`).
 const rows = new DurableCollection<HeatRow>('analytics:heat', rowId, undefined, (r) => r.tenantId);
 declareCollection('analytics:heat', { // ADR 1169 P2
-  owner: 'analytics', description: 'A daily heatmap aggregate for one page, device and experiment arm: views, grid click counts, scroll depth buckets, section attention and bot count, with no visitor field', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 396 },
+  owner: 'analytics', description: 'A daily heatmap aggregate for one page, device and experiment arm: views, grid click counts, scroll depth buckets, first-screen totals, section attention and bot count, with no visitor field', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 396 },
 });
 const pages = new DurableCollection<HeatPage>('analytics:heat-page', pageId, undefined, (p) => p.tenantId);
 declareCollection('analytics:heat-page', { // ADR 1169 P2
@@ -105,8 +117,8 @@ registerKvAgeOut({ id: 'analytics:heat-catalog', prefix: 'hostext:analytics:heat
 // ───────────────────────── ingest shapes ────────────────────────────────────
 
 export type HeatEvent =
-  | { t: 'click'; cell: string }
-  | { t: 'scroll'; depth: number }
+  | { t: 'click'; cell: string; sel?: string }
+  | { t: 'scroll'; depth: number; fold?: number }
   | { t: 'attn'; section: string; ms: number };
 
 /** `g<x>.<y>` grid cell for fractional page coordinates, clamped. */
@@ -116,19 +128,24 @@ export function gridCell(x: number, y: number): string {
   return `g${ix}.${iy}`;
 }
 
-/** A stable, author-given element id (`data-owx-id` or `id`). Restricted to a
- *  markup-safe alphabet so free text can never become a cell key. */
-export function selectorCell(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const s = raw.trim();
-  return /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(s) ? `s:${s}` : null;
+/** A stable element id (`data-owx-id` or `id`) or stored section id. Restricted to
+ *  a markup-safe alphabet so free text can never become a key. */
+export function sectionKey(raw: unknown): string | null {
+  return typeof raw === 'string' ? sectionAnchorId(raw.trim()) : null;
 }
 
-export function sectionKey(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const s = raw.trim();
-  return /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(s) ? s : null;
+export function selectorCell(raw: unknown): string | null {
+  const s = sectionKey(raw);
+  return s ? `s:${s}` : null;
 }
+
+/** The app shell's `<main>`. Before 2026-12-15 a click on any part of an app-served
+ *  page without an id was stored under it; it says nothing about the click. */
+const PAGE_WRAPPER_CELL = 's:site-main';
+
+/** How far beyond the first screen a page view must reach to count as having gone
+ *  past it: half a percent of the page, so rounding in the browser is not a scroll. */
+export const FOLD_PAST_MARGIN = 0.005;
 
 function addCell(clicks: Record<string, number>, cell: string): void {
   if (cell in clicks || Object.keys(clicks).length < MAX_CELLS_PER_ROW) clicks[cell] = (clicks[cell] ?? 0) + 1;
@@ -136,14 +153,24 @@ function addCell(clicks: Record<string, number>, cell: string): void {
 }
 
 function apply(row: HeatRow, events: readonly HeatEvent[]): HeatRow {
-  const next: HeatRow = { ...row, clicks: { ...row.clicks }, scroll: [...row.scroll], attention: { ...row.attention } };
+  const named: Record<string, number> = { ...row.named };
+  const fold = { sum: row.fold?.sum ?? 0, views: row.fold?.views ?? 0, past: row.fold?.past ?? 0 };
+  const next: HeatRow = { ...row, clicks: { ...row.clicks }, named, scroll: [...row.scroll], fold, attention: { ...row.attention } };
   for (const e of events) {
-    if (e.t === 'click') addCell(next.clicks, e.cell);
-    else if (e.t === 'scroll') {
+    if (e.t === 'click') {
+      addCell(next.clicks, e.cell);
+      if (e.sel) addCell(named, e.sel);
+    } else if (e.t === 'scroll') {
       // One scroll report per page view: it counts the view and every bucket reached.
       next.views += 1;
       const reached = Math.min(SCROLL_BUCKETS - 1, Math.max(0, Math.floor(e.depth * (SCROLL_BUCKETS - 1) + 1e-9)));
       for (let i = 0; i <= reached; i++) next.scroll[i] = (next.scroll[i] ?? 0) + 1;
+      // A first screen of 0 is a page with no height yet: it says nothing, so it is not averaged.
+      if (e.fold !== undefined && e.fold > 0) {
+        fold.sum += e.fold;
+        fold.views += 1;
+        if (e.depth > e.fold + FOLD_PAST_MARGIN) fold.past += 1;
+      }
     } else {
       const cur = Object.hasOwn(next.attention, e.section) ? next.attention[e.section] : undefined;
       if (cur || Object.keys(next.attention).length < MAX_SECTIONS_PER_ROW) {
@@ -207,7 +234,7 @@ function emptyRow(input: HeatRecordInput): HeatRow {
   const day = dayOf(input.now);
   return {
     tenantId: input.tenantId, orgId: input.orgId, pageKey: input.pageKey, arm: input.arm, device: input.device,
-    day, dayStart: `${day}T00:00:00.000Z`, views: 0, clicks: {}, scroll: new Array<number>(SCROLL_BUCKETS).fill(0), attention: {}, bots: 0,
+    day, dayStart: `${day}T00:00:00.000Z`, views: 0, clicks: {}, named: {}, scroll: new Array<number>(SCROLL_BUCKETS).fill(0), fold: { sum: 0, views: 0, past: 0 }, attention: {}, bots: 0,
     updatedAt: input.now.toISOString(),
   };
 }
@@ -277,13 +304,26 @@ export interface HeatmapView {
   days: number;
   views: number;
   bots: number;
+  /** `g<x>.<y>` squares (and `other`), then `s:<id>` named elements. A click on a
+   *  named element is in both, so never sum across the two. */
   clicks: Array<{ cell: string; count: number }>;
+  /** Every click once, including old ones stored without a position. */
   totalClicks: number;
   /** Share of page views that reached each 5% depth step (index 0 = 0%). */
   scrollReach: number[];
+  /** BEH-02 — where the first screen ends on average, as a share of the page; the
+   *  page views that reported it; and the share of those that went past it. Absent
+   *  when none did (page views recorded before 2026-12-18 carry no first screen). */
+  fold?: FoldView;
+  /** The same per device, when `device` is `all`. Only devices that reported one. */
+  foldByDevice?: Array<FoldView & { device: DeviceClass }>;
   attention: Array<{ section: string; avgMs: number; views: number }>;
   arms: Array<{ arm: string; views: number; suppressed: boolean }>;
 }
+export interface FoldView { avg: number; views: number; past: number }
+
+type FoldTotals = { sum: number; views: number; past: number };
+const foldView = (f: FoldTotals): FoldView => ({ avg: f.sum / f.views, views: f.views, past: f.past / f.views });
 
 /** Aggregate a page's rows over the window (and device), optionally for one arm.
  *  An arm under MIN_ARM_VIEWS is reported as suppressed and its cells are NOT
@@ -303,30 +343,79 @@ export async function readHeatmap(input: {
   const armOk = wantArm === undefined || arms.some((a) => a.arm === wantArm && !a.suppressed);
   const selected = wantArm === undefined ? all : (armOk ? all.filter((r) => r.arm === wantArm) : []);
   const clicks = new Map<string, number>();
+  const named = new Map<string, number>();
+  let totalClicks = 0;
+  const bump = (m: Map<string, number>, k: string, n: number): void => { m.set(k, (m.get(k) ?? 0) + n); };
   const scroll = new Array<number>(SCROLL_BUCKETS).fill(0);
   const attention = new Map<string, { ms: number; views: number }>();
   let views = 0; let bots = 0;
+  const folds = new Map<DeviceClass, FoldTotals>();
   for (const r of selected) {
     views += r.views; bots += r.bots;
-    for (const [c, n] of Object.entries(r.clicks)) clicks.set(c, (clicks.get(c) ?? 0) + n);
+    if (r.fold && r.fold.views > 0) {
+      const cur = folds.get(r.device) ?? { sum: 0, views: 0, past: 0 };
+      folds.set(r.device, { sum: cur.sum + r.fold.sum, views: cur.views + r.fold.views, past: cur.past + r.fold.past });
+    }
+    for (const [c, n] of Object.entries(r.clicks)) {
+      totalClicks += n;
+      bump(c.startsWith('s:') ? named : clicks, c, n); // `s:` here: a row from before `named`
+    }
+    for (const [c, n] of Object.entries(r.named ?? {})) if (c !== OTHER_CELL) bump(named, c, n);
     r.scroll.forEach((n, i) => { scroll[i] = (scroll[i] ?? 0) + n; });
     for (const [s, a] of Object.entries(r.attention)) {
       const cur = attention.get(s) ?? { ms: 0, views: 0 };
       attention.set(s, { ms: cur.ms + a.ms, views: cur.views + a.views });
     }
   }
-  const sortedClicks = [...clicks].map(([cell, count]) => ({ cell, count })).sort((a, b) => b.count - a.count).slice(0, MAX_CELLS_PER_ROW);
+  named.delete(PAGE_WRAPPER_CELL);
+  const foldAll = [...folds.values()].reduce<FoldTotals>((a, f) => ({ sum: a.sum + f.sum, views: a.views + f.views, past: a.past + f.past }), { sum: 0, views: 0, past: 0 });
+  const byCount = (m: Map<string, number>): Array<{ cell: string; count: number }> =>
+    [...m].map(([cell, count]) => ({ cell, count })).sort((a, b) => b.count - a.count);
   return {
     pageKey: input.pageKey,
     device: input.device,
     days: input.days,
     views,
     bots,
-    clicks: sortedClicks,
-    totalClicks: [...clicks.values()].reduce((a, b) => a + b, 0),
+    // Every square is returned (the grid bounds them at GRID²), so no click drops off
+    // the map because other days had busier squares.
+    clicks: [...byCount(clicks), ...byCount(named).slice(0, MAX_CELLS_PER_ROW)],
+    totalClicks,
     scrollReach: scroll.map((n) => (views > 0 ? n / views : 0)),
+    ...(foldAll.views > 0 ? { fold: foldView(foldAll) } : {}),
+    ...(input.device === 'all' && foldAll.views > 0
+      ? { foldByDevice: DEVICE_CLASSES.flatMap((device) => { const f = folds.get(device); return f ? [{ device, ...foldView(f) }] : []; }) }
+      : {}),
     attention: [...attention].map(([section, a]) => ({ section, avgMs: a.views > 0 ? Math.round(a.ms / a.views) : 0, views: a.views })).sort((a, b) => b.avgMs - a.avgMs),
     arms,
+  };
+}
+
+/** BEH-18 — a map drawn from fewer page views than this mostly shows chance: one
+ *  visitor's clicks read as "where people click". The same number as an arm's floor. */
+export const MIN_MAP_VIEWS = 30;
+
+/** What the heat map read answers with: the view, whether it has enough page views to
+ *  be drawn, and the minimum it was held to. */
+export type HeatmapAnswer = HeatmapView & { minViews: number; sufficient: boolean };
+
+/**
+ * BEH-18 — hold back a map that has too few page views. The COUNTS stay (page views,
+ * clicks, bots, arms), so the reader is told exactly how far short it is; the SHAPES
+ * (click squares and named elements, scroll reach, attention) are not returned at all,
+ * so no screen, export or agent can draw or summarise them. Pure.
+ */
+export function withholdSmallMap(view: HeatmapView, minViews: number = MIN_MAP_VIEWS): HeatmapAnswer {
+  // The first screen is an average, so it is held to the same minimum as the map: over
+  // the page views that REPORTED one, which right after 2026-12-18 are fewer than `views`.
+  const { fold, foldByDevice, ...rest } = view;
+  if (view.views < minViews) return { ...rest, clicks: [], scrollReach: [], attention: [], minViews, sufficient: false };
+  const devices = (foldByDevice ?? []).filter((d) => d.views >= minViews);
+  return {
+    ...rest,
+    ...(fold && fold.views >= minViews ? { fold } : {}),
+    ...(fold && fold.views >= minViews && devices.length > 0 ? { foldByDevice: devices } : {}),
+    minViews, sufficient: true,
   };
 }
 

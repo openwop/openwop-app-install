@@ -19,6 +19,7 @@ import type { FeatureSurfaceBuilder, FeatureSurfaceOrgPolicy } from '../host/fea
 import type { Storage } from '../storage/storage.js';
 import type { HostAdapterSuite } from '../host/index.js';
 import type { ExampleDataSeeder } from '../host/exampleDataSeeders.js';
+import type { SeedOptions } from '../host/exampleDataSeed.js';
 import type { ChainBackedRoleMap } from '../host/chainBackedWorkflows.js';
 import type { FeatureHostContributions } from '../host/featureContributions.js';
 
@@ -66,9 +67,14 @@ export interface FeatureDaemonHandle {
  * feature (first-party or adopter) can join it without editing the host's lists.
  */
 export interface FeatureDemoContribution {
-  /** Seeders appended AFTER the host's own in the example-data registry (seed
-   *  order). Ids must not collide with a host seeder's (a boot error). */
+  /** This feature's example-data seeders. Seed order is the host's
+   *  `EXAMPLE_DATA_SEED_ORDER`; an id it does not list runs after every listed
+   *  one (ADR 1241 S4). Ids must not collide with another seeder's (an error). */
   seeders?: readonly ExampleDataSeeder[];
+  /** ADR 1241 S4 — work this feature adds to the first-load `seedEverything`
+   *  orchestrator (`host/seedEverything.ts`), run after the host's own steps in
+   *  registry order. Must be best-effort: catch and log its own failures. */
+  seedEverything?: (tenantId: string, storage: Storage, opts: SeedOptions) => Promise<void>;
   /** Toggle ids the demo provisioner enables for a demo tenant so the seeders
    *  above run instead of skipping (joins `DEMO_FEATURE_TOGGLE_IDS`). */
   enableToggles?: readonly string[];
@@ -171,6 +177,19 @@ export interface BackendFeature {
    * feature-toggle dependency graph at boot (`registerFeatureDependencies`).
    */
   dependsOn?: string[];
+  /**
+   * BUILD-scope hard dependencies (ADR 1241 P5, core-shrink W2d1): ids of
+   * features this one statically imports and must therefore SHIP with. Read
+   * only by `scripts/gen-distribution.mjs`, which folds them into the same
+   * closure as `dependsOn`: a distribution that includes this feature and
+   * excludes one of these is refused, and the import-closure check treats the
+   * edge as declared. Unlike `dependsOn` it has NO runtime effect: no
+   * disable-lock, and bundle activation does not switch it on. Use it when the
+   * target must be in the build but its toggle is a policy the tenant sets on
+   * its own (consent: OFF is permissive, and switching it ON for a tenant that
+   * enables crm would start denying sends).
+   */
+  buildRequires?: readonly string[];
   /**
    * Soft dependencies (ADR 0194) — ids of features this one works BETTER with but
    * does not require. Advisory only: surfaced as install/enable suggestions, never
@@ -283,4 +302,20 @@ export interface FeatureRatchetDeclarations {
    *  enforces: [file relative to this feature's directory, the token proving it
    *  reads THAT key]. */
   enforcedPlanLimitSites?: Readonly<Record<string, readonly [string, string]>>;
+  /** `adr1180-durable-list-ratchet` DOC-5 — this feature's reviewed full
+   *  cross-tenant `DurableCollection.list()` calls: file (relative to this
+   *  feature's directory) → [exact count, what the scan is and why it cannot read
+   *  a tenant slice]. Pinned exactly like a host row; a count that drops is red
+   *  until lowered here. Not part of the host COLLECTION_LIST_CEILING. */
+  durableListSites?: Readonly<Record<string, readonly [number, string]>>;
+  /** `adr1179-one-handle-per-namespace` — namespaces this feature deliberately
+   *  constructs more than one DurableCollection handle on: namespace → why. The
+   *  test still fails if such a namespace stops having several handles. */
+  hostExtSeveralHandles?: Readonly<Record<string, string>>;
+  /** `adr1185-iso10-cross-tenant-routes` — this feature's by-id routes the ISO-10
+   *  suite does not cover: the full route key (as the suite prints it, e.g.
+   *  `GET /v1/host/openwop-app/x/:id`) → why it is uncovered. Not part of the host
+   *  allowlist ceiling; a declared route that stops existing, or that the suite
+   *  now covers, is red. */
+  crossTenantUncoveredRoutes?: Readonly<Record<string, string>>;
 }

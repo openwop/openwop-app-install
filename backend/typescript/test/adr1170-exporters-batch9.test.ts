@@ -28,6 +28,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { registerDefaultShareResolvers } from './helpers/registerShareResolvers.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
@@ -55,6 +56,7 @@ import { createEntry } from '../src/features/prompts/promptLibraryService.js';
 import { createLink, exportSharingSubject } from '../src/features/sharing/sharingService.js';
 
 beforeAll(async () => {
+  registerDefaultShareResolvers(); // core-shrink S2 — what each owning feature's feature.ts does at boot
   initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-b9-')) });
   initHostExtPersistence(await openStorage('memory://'));
   registerDefaultCollaborationSurface({ enabledFor: async () => true, orgOpen: async () => true });

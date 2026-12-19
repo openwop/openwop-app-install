@@ -12,7 +12,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { Notice } from '../../ui/Notice.js';
-import { ProjectLedgerTab } from '../projects/ProjectLedgerTab.js';
+import { ProjectLedgerTab } from '../team-intent-ledger/ProjectLedgerTab.js';
 import { getProject, type Project } from '../projects/projectsClient.js';
 import { ensureCampaignProject, getCampaign } from './campaignStudioClient.js';
 

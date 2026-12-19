@@ -285,9 +285,14 @@ export function ExampleDataPage(): JSX.Element {
               {t('selectNone')}
             </Button>
           </div>
+          {/* Phone width: the grid's implicit `auto` column grows to the widest
+              card's min-content, so one unbreakable token in a description
+              (e.g. an env-var name) pushed every card past a 390px viewport.
+              `u-minw-0` lets the cards shrink to the list; `u-break-anywhere`
+              lets long tokens wrap inside them. */}
           <ul className="u-list-none u-mbox-t2 u-p-0 u-grid u-gap-2">
             {steps.map((s) => (
-              <li key={s.id} className="surface-card u-pad-2-3">
+              <li key={s.id} className="surface-card u-pad-2-3 u-minw-0">
                 <label className="u-flex u-gap-2-5 u-items-start u-cursor-pointer">
                   <input
                     type="checkbox"
@@ -296,8 +301,8 @@ export function ExampleDataPage(): JSX.Element {
                     aria-label={t('selectAria', { label: s.label })}
                     className="demodata-check"
                   />
-                  <span className="u-flex-1 u-minw-0">
-                    <span className="action-bar u-gap-2 u-items-center">
+                  <span className="u-flex-1 u-minw-0 u-break-anywhere">
+                    <span className="action-bar u-gap-2 u-wrap u-items-center">
                       <strong>{s.label}</strong>
                       <span className={s.count > 0 ? 'chip chip--success' : 'chip chip--muted'}>{t('countPresent', { n: formatNumber(s.count) })}</span>
                     </span>

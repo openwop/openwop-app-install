@@ -37,6 +37,7 @@ import { sendViaSmtp } from '../src/host/smtpSend.js';
 import type { SmtpTransportFactory, SmtpDialOptions, SmtpMessage } from '../src/host/smtpSend.js';
 import { makeEmailAdapter, emailSendProviders } from '../src/host/emailAdapter.js';
 import { __resetConnectionsStore, createSecretConnection } from '../src/features/connections/connectionsService.js';
+import { setEmailSender } from '../src/features/email/emailService.js';
 
 const blob = (over: Record<string, unknown> = {}): string =>
   JSON.stringify({ host: 'mail.smtp.test', port: 587, secure: false, user: 'mailer@x.com', pass: 's3cret-pw', ...over });
@@ -155,14 +156,17 @@ describe('SMTP transport + adapter dispatch (ADR 0201)', () => {
   beforeAll(async () => {
     process.env.OPENWOP_STORAGE_DSN = 'memory://';
     savedAllowPrivate = process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE;
+    process.env.OPENWOP_PUBLIC_BASE_URL = 'https://app.example.test'; // every marketing send carries an opt-out link on it
     process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE = 'true'; // reach the 127.0.0.1 dial target in tests
     const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
     storage = app.locals.storage;
     await __resetConnectionsStore();
+    await setEmailSender('tsmtp', 'tsmtp', { postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1'); // ADR 1249 — marketing email needs one
     await createSecretConnection({ tenantId: 'tsmtp', provider: 'smtp', kind: 'basic', secret: blob(), scope: 'user', userId: 'u1' });
     await storage.insertRun({ runId: 'run-smtp', workflowId: 'w', tenantId: 'tsmtp', status: 'pending', inputs: null, metadata: {}, configurable: {}, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' });
   });
   afterAll(() => {
+    delete process.env.OPENWOP_PUBLIC_BASE_URL;
     if (savedAllowPrivate === undefined) delete process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE; else process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE = savedAllowPrivate;
   });
 
@@ -192,6 +196,7 @@ describe('SMTP transport + adapter dispatch (ADR 0201)', () => {
   });
 
   it('fail-closed: no connection → email_not_connected (proves adapter DISPATCHES to smtp, not "unsupported")', async () => {
+    await setEmailSender('tsmtp-none', 'tsmtp-none', { postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1'); // ADR 1249 — else the postal refusal answers first
     const out = await makeEmailAdapter({ storage, tenantId: 'tsmtp-none', runId: 'run-smtp', actingUserId: 'u1' })
       .send({ ...args });
     expect(out).toEqual({ sent: false, provider: 'smtp', error: 'email_not_connected' });

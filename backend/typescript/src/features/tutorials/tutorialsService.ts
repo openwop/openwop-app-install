@@ -28,7 +28,7 @@
  * fallback that a tenant's kernel row supersedes the moment `entities` is on.
  */
 
-import { deleteSystemEntity, getSystemEntity, listAllSystemRowsBounded, listSystemEntities, mintSystemType, putSystemEntity } from '../entities/entitiesService.js';
+import { deleteSystemEntity, getSystemEntity, listAllSystemRowsBounded, listSystemEntities, mintSystemType, putSystemEntity } from '../../host/contentKernel/entitiesService.js';
 import { TUTORIAL_DOC_KIND, TUTORIAL_FIELD_KEYS, TUTORIAL_FIELDS, TUTORIAL_TYPE } from './tutorialType.js';
 import { SEED_TUTORIALS, type SeededTutorial } from './seedTutorials.js';
 import { registerFieldKindValidator, getFieldKindValidator } from '../../host/customFields/index.js';

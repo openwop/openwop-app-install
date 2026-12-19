@@ -14,11 +14,14 @@
 
 import { createHash } from 'node:crypto';
 import { createLogger } from '../observability/logger.js';
+import { campaignSendStop } from './campaignSendStop.js';
 import { stampConnectionUse } from './connectionInjection.js';
-import { brokeredPost, type AuthScheme, type BrokeredEgressDeps } from './brokeredEgress.js';
+import { brokeredPost, type AuthScheme, type BrokeredEgressDeps, type BrokeredPostOutcome } from './brokeredEgress.js';
 import { priorSend, recordSend, reserveSend, releaseSend } from './emailSentLedger.js';
 import { sendViaSmtp } from './smtpSend.js';
 import { consultRecipientEgressGuard, type EgressPurpose } from './recipientEgressGuard.js';
+import { marketingPostalAddress, marketingRecipients, unsubscribeRefusal, UnsubscribeLinkError, withUnsubscribe } from './marketingUnsubscribe.js';
+import { planGroup, sendGroup, type RecipientSkip } from './marketingGroupSend.js';
 import { bindChainSender, resolveChainPurpose, takeChainSendBudget } from './chainEmailPolicy.js';
 import { resolveConnectionCredential } from '../features/connections/connectionsService.js';
 import { emailHeaderFieldProblem, formatFromLine } from './emailHeaderFields.js';
@@ -69,6 +72,9 @@ export type EmailAdapterDeps = BrokeredEgressDeps & {
    *  binds `from` to the tenant's verified senders, admits `transactional` only for
    *  a workspace admin, and meters recipients. Every other caller omits it. */
   lane?: 'chain';
+  /** The run's abort signal. A marketing send to several people stops between them when it
+   *  fires; people not reached stay unsent and a retry reaches them. */
+  signal?: AbortSignal;
 };
 
 /** Args the integration pack passes to `ctx.email.send`. */
@@ -99,8 +105,9 @@ export interface EmailSendArgs {
    *  it yields exactly `List-Unsubscribe` + `List-Unsubscribe-Post`, and only for an
    *  `https:` URL on the host's `/public-email/u/` path, or (#6135) any path on the
    *  deployment's own `OPENWOP_PUBLIC_BASE_URL` origin, so a feature can serve its own
-   *  opt-out. Anything else is dropped. The integration pack does not pass it; the
-   *  campaign send and the transactional seam do. Not in the ledger key. */
+   *  opt-out. Anything else is dropped. The campaign send and the transactional seam
+   *  pass it; every other marketing send gets it, and the body footer, from
+   *  `marketingUnsubscribe.ts`. Ignored on the chain lane. Not in the ledger key. */
   listUnsubscribe?: { url: string };
 }
 export interface EmailSendResult {
@@ -108,6 +115,10 @@ export interface EmailSendResult {
   messageId?: string;
   provider: string;
   error?: string;
+  /** Marketing to several people: who was left out because they opted out, and why. */
+  skipped?: RecipientSkip[];
+  /** SMTP only: the server refused this message (its recipient or content), not the connection. */
+  rejected?: true;
 }
 
 export interface EmailAdapter {
@@ -336,7 +347,7 @@ export function makeEmailAdapter(deps: EmailAdapterDeps): EmailAdapter {
         // the ledger TTL and "Continue sending" reported the contact delivered
         // without a provider call, terminally. Stale reservations are released so
         // the retry reaches the provider; fresh ones answer retryable in-flight.
-        if (prior.messageId !== '') return { sent: true, provider, messageId: prior.messageId };
+        if (prior.messageId !== '') return { sent: true, provider, messageId: prior.messageId, ...(prior.skipped ? { skipped: prior.skipped } : {}) };
         const age = Date.now() - Date.parse(prior.createdAt);
         if (!(age >= 0 && age < reservationStaleMs())) { await releaseSend(key); }
         else return { sent: false, provider, error: 'email_send_in_flight' };
@@ -358,13 +369,30 @@ export function makeEmailAdapter(deps: EmailAdapterDeps): EmailAdapter {
 
       // ADR 0655 D1 — the egress floor, at the ONE owner every lane shares. After the
       // ledger short-circuit (a prior send is a recorded fact) and BEFORE the
-      // reservation (a refusal must never hold one). All-or-nothing per message.
-      const addresses = [...normalizeAddrs(args.to), ...normalizeAddrs(args.cc), ...normalizeAddrs(args.bcc)];
-      const verdict = await consultRecipientEgressGuard({ channel: 'email', tenantId: deps.tenantId, addresses, purpose });
+      // reservation (a refusal must never hold one). All-or-nothing per provider message.
+      // A marketing message to several people is planned and sent per person instead
+      // (`marketingGroupSend.ts`): one opt-out must not stop everyone else.
+      const people = purpose === 'marketing' ? marketingRecipients(args) : [];
+      if (!people) return { sent: false, provider, error: 'email_recipient_invalid' };
+      const needsLink = purpose === 'marketing' && (deps.lane === 'chain' || people.length > 1 || !args.listUnsubscribe);
+      const noLink = needsLink ? unsubscribeRefusal() : null;
+      if (noLink) return { sent: false, provider, error: noLink };
+      // ADR 1249 — and the sender's postal address. A broadcast brings both in its own footer.
+      const postal = needsLink ? await marketingPostalAddress({ tenantId: deps.tenantId, from: args.from, ...(deps.orgId ? { orgId: deps.orgId } : {}) }) : null;
+      if (postal && 'refusal' in postal) return { sent: false, provider, error: postal.refusal };
+      const group = people.length > 1 ? await planGroup(deps.tenantId, key, people) : null;
+      const addresses = group ? group.pending.map((p) => p.address) : purpose === 'marketing' ? normalizeAddrs(people)
+        : [...normalizeAddrs(args.to), ...normalizeAddrs(args.cc), ...normalizeAddrs(args.bcc)];
+      const verdict = group?.verdict ?? await consultRecipientEgressGuard({ channel: 'email', tenantId: deps.tenantId, addresses, purpose });
       if (!verdict.ok) {
         log.info('email_egress_refused', { tenantId: deps.tenantId, purpose, code: verdict.code, refused: verdict.refused, recipients: addresses.length });
         return { sent: false, provider, error: verdict.code };
       }
+
+      // ADR 0942 — the run's campaign is paused or archived: before the meter and the
+      // reservation, so a send refused here costs nothing.
+      const stop = await campaignSendStop(deps, purpose);
+      if (stop) return { sent: false, provider, error: stop };
 
       // ADR 0895 D3 — the chain lane's recipient meter, spent only by a send that
       // passed every refusal above.
@@ -372,6 +400,15 @@ export function makeEmailAdapter(deps: EmailAdapterDeps): EmailAdapter {
         log.info('email_chain_rate_limited', { tenantId: deps.tenantId, recipients: addresses.length });
         return { sent: false, provider, error: 'email_chain_rate_limited' };
       }
+
+      // Sender, purpose and meter are settled for everyone, so each person's send runs off the
+      // chain lane and goes through every other check above again, for them alone.
+      if (group) {
+        const { lane: _lane, ...single } = deps;
+        return await sendGroup({ tenantId: deps.tenantId, provider, key, plan: group, args, signal: deps.signal, sendOne: (a) => makeEmailAdapter(single).send(a) });
+      }
+      // The link is a stored row, so it is made last: after the reservation and the connection.
+      const finalArgs = async (): Promise<EmailSendArgs> => (postal && people[0] ? withUnsubscribe(deps, args, people[0], postal.address) : args);
 
       // DEF-3 — cross-instance guard: node execution is sequential per run, but a
       // ROUTE-driven send (org invites) can race the same key across instances /
@@ -393,25 +430,34 @@ export function makeEmailAdapter(deps: EmailAdapterDeps): EmailAdapter {
       // to the isolated `smtpSend` module (shares this ledger + stampConnectionUse).
       if (provider === SMTP_PROVIDER) {
         try {
-          const out = await sendViaSmtp(deps, args, key);
+          const out = await sendViaSmtp(deps, args, key, undefined, finalArgs);
           if (!out.sent) await releaseSend(key);
           return out;
         } catch (err) {
           await releaseSend(key);
+          if (err instanceof UnsubscribeLinkError) return { sent: false, provider, error: err.code };
           throw err;
         }
       }
 
       const spec = PROVIDERS[provider]!;
-      const r = await brokeredPost(deps, {
-        provider,
-        url: spec.url(),
-        body: spec.body(args, purpose),
-        contentType: spec.contentType,
-        authScheme: spec.authScheme,
-        ...(spec.authHeaderName ? { authHeaderName: spec.authHeaderName } : {}),
-      });
+      let r: BrokeredPostOutcome;
+      try {
+        r = await brokeredPost(deps, {
+          provider,
+          url: spec.url(),
+          body: async () => spec.body(await finalArgs(), purpose),
+          contentType: spec.contentType,
+          authScheme: spec.authScheme,
+          ...(spec.authHeaderName ? { authHeaderName: spec.authHeaderName } : {}),
+        });
+      } catch (err) {
+        await releaseSend(key); // thrown before the dial: nothing was sent
+        if (err instanceof UnsubscribeLinkError) return { sent: false, provider, error: err.code };
+        throw err;
+      }
       if (r.outcome === 'no_connection') { await releaseSend(key); return { sent: false, provider, error: 'email_not_connected' }; }
+      if (r.outcome === 'provider_unavailable') { await releaseSend(key); return { sent: false, provider, error: 'email_provider_unavailable' }; } // ADR 1214 P2
       if (r.outcome === 'insecure_base') { await releaseSend(key); return { sent: false, provider, error: 'insecure_email_base' }; }
       if (r.outcome === 'request_failed') { await releaseSend(key); return { sent: false, provider, error: r.timedOut ? 'email_timeout' : 'email_request_failed' }; }
 

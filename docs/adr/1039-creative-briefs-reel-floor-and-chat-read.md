@@ -212,3 +212,45 @@ check (D8); D7's CAS + ceiling; P1's manifest/fixture fallout.
 | P1 | #5532, merged `540b22b09` (2026-11-10): RED witnesses on unmodified main, D1–D5 backend + packs, the page (user-visible), grade-code fixes (B1: key registered on the run; node fail-fast), grade-ux fixes (announced needs-key state, coded failure reasons), pre-emptive agent-catalog mock for P3 | `adr1039-creative-briefs-write-floor`, `adr1039-reel-key`, `adr1039-reel-spend-and-aspect`, `adr1039-channel-brief-create-refusal`; FE `reelNeedsKey`, `clientErrorCode`. Each sabotage-witnessed (floor, cap, retry short-circuit, aspect, channel refusal, key on the run, reel race, needs-key state, envelope code) |
 | P2 | #5533, merged `48220b05a` (2026-11-10): D6 children-first `deleteBrief` (a failed child cascade keeps the brief, retryable), D7 `eraseCreativeBriefsSubject` (CAS tombstones; a lost CAS fails the eraser); actor-debt ceiling 13 from the test's own count | `adr1039-p2-brief-cascade-and-erasure` (5 cases, every guard sabotage-witnessed, two through a storage proxy) |
 | P3 | #5535, merged `2bb07a962` (2026-11-10): D8 `openwop:creative-briefs.get` + shared `assertOrgScope` gate with typed refusals, Creative Director allowlist/prompt/eval, "Ask the Creative Director" (save-first, canonical id), readable version diffs (`CB82UX-4`) | `adr1039-p3-creative-briefs-get-tool`; FE `askCreativeDirector`, `versionDiffValue`; schema-read exemption, safe-mode census and team-suite rows |
+
+| P1 | `9fead61e0` RED witnesses on unmodified main; `02b05e26c` D1–D5 backend + packs; `cfbbb104f` the page (user-visible); `350db3a11` grade-code fixes (B1 key on the run, node fail-fast); `74e0e2def` grade-ux fixes (announce, coded reasons) | `adr1039-creative-briefs-write-floor`, `adr1039-reel-key`, `adr1039-reel-spend-and-aspect`, `adr1039-channel-brief-create-refusal`; FE `reelNeedsKey`, `clientErrorCode`. Each sabotage-witnessed (floor, cap, retry short-circuit, aspect, channel refusal, needs-key state, envelope code) |
+| P2 | — | — |
+| P3 | — | — |
+
+
+### Accepted correction — 2026-11-11: original ownership of the save-to-chat handoff
+
+> **Rescue note — 2026-12-01 (what actually landed).** Written against an "auth scope snapshot"
+> API that main never adopted (dropped in the Codex rescue), this landed on main's identity
+> signal: the handoff records `getCurrentAuthChangeEvent()` at render and stages the chat draft
+> only while that same event is current (plus the mounted / view-generation / intent checks
+> below). The "workspace transition" and "non-settled scope" cases do not apply on main:
+> a workspace switch reloads the app (ADR 1148 D2a) and there is no pending auth phase.
+
+D8's dirty-save handoff must keep its original presentation owner across the
+save. Source review found a reachable schedule in which a successful held save
+finishes after auth/workspace retirement, a different brief, catalog change or
+unmount, and the old continuation stages a draft and navigates. This is a source
+finding, not a measured runtime failure or deployed prevalence claim.
+
+Capture the originating render's exact settled canonical auth snapshot and the
+local mounted/intent lifetime. Recheck that same snapshot, brief/org identity and
+canonical agent catalog eligibility/pack version after the save and immediately
+before the existing synchronous stage-and-navigate operation. Identity/catalog
+ABA retires the original intent. Do not capture a replacement snapshot after an
+await or clear a newer owner's composer draft. A newer explicit handoff retires
+an older held one. The already-issued save is not rolled back.
+
+A legitimate save can update this same brief's title, dirty state and callback.
+Those alone do not retire the handoff: use its current title only after proving
+the original owner, stable brief/org identity, intent and eligibility. The
+existing composer staging module and navigation API remain unchanged. The draft
+is editable and no AI call or send is performed by this handoff.
+
+The source-authored regression cases use the real composer staging/consumption
+and MemoryRouter, with held-save auth/workspace/ABA, unmount, identity/catalog
+retirement and current-positive controls. The four existing cases are retained.
+A selected original-source auth-retirement witness is proposed for a capable
+remote diagnostic; neither that witness nor the new repair has been executed.
+All new tests, statics, full canonical qualification and deployment verification
+remain UNRUN. This accepted correction is not an implemented/green claim.

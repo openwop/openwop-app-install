@@ -148,6 +148,9 @@ For each row whose record is v1:
 >   `media:blob-bytes`, `postgres-sql`, …) is declared either, and the catalog
 >   only holds host-extension namespaces, so how raw kv prefixes and purge
 >   hooks are catalogued is a decision for ADR 1169/1191, not a one-line entry.
+>   *Resolved 2026-12-02 (ENV-N4):* the hook now declares what it deletes
+>   (`external:secret-envelope-quarantine`), and the catalog lists it under
+>   `purgeHooks`. See ADR 1191 § "Correction — purge hooks declare what they delete".
 > - **The quarantine put no longer overwrites.** It is insert-if-absent
 >   (`kvCompareAndSwap(key, null, …)`): an attempt that finds a row already
 >   there (a peer's attempt in flight, or an original kept after a failed

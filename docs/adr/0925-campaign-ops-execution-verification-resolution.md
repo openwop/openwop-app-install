@@ -28,6 +28,11 @@ Nothing unresolved disappears from the operator's view.
   (`bootstrap/conformanceMemoryProbe.ts:201-212`). Ads delivery read-back is
   ADR 0571, Proposed and not started
   (`docs/adr/0571-ads-readonly-delivery-sync.md:79`). **This is net-new.**
+
+  > **CORRECTED 2026-12-19 (ADR 0571 revision):** ADR 0571 is now Accepted and
+  > built: `AdsAdapter.readDeliveryStates` (D2) is the ONE platform read of an
+  > ad's delivery/review state. P1's ads read-back MUST call it rather than add
+  > a second reader. It is `pending_sandbox` until a test-account run.
 - **Persist-before-act + `unknown` precedent: the UCP buyer.** It CAS-moves to
   `placing` before the call (`features/commerce/ucpBuyer/ucpBuyerService.ts:
   506-513`), keys the call `ucp-buy:${purchaseId}` (`:529`), sets `unknown` (not

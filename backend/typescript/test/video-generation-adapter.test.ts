@@ -39,6 +39,21 @@ describe('ctx.callVideoGenerator', () => {
     expect(r.usage?.videos).toBe(1);
   });
 
+  it('refuses a seed image (typed host_capability_missing), never drops it and reports success', async () => {
+    // ADR 0411 (2026-12-19): the core.openwop.ai.video-generate node schema accepts
+    // seedImageBase64 and the delegate spreads it into this request. Before the fix
+    // the mock returned a text-only video with success, the seed silently dropped.
+    await expect(adapter.callVideoGenerator!({ prompt: 'animate this', provider: 'mock', seedImageBase64: 'iVBORw0KGgo=' })).rejects.toMatchObject({
+      code: 'host_capability_missing', details: { field: 'seedImageBase64' },
+    });
+    await expect(adapter.callVideoGenerator!({ prompt: 'animate this', provider: 'replicate', seedImageBase64: 'iVBORw0KGgo=' })).rejects.toMatchObject({
+      code: 'host_capability_missing', details: { field: 'seedImageBase64' },
+    });
+    // An absent or empty seed is still plain text-to-video.
+    const r = await adapter.callVideoGenerator!({ prompt: 'no seed', provider: 'mock', seedImageBase64: '' });
+    expect(r.video.mimeType).toBe('video/mp4');
+  });
+
   it('rejects an empty prompt', async () => {
     await expect(adapter.callVideoGenerator!({ prompt: '   ', provider: 'mock' })).rejects.toMatchObject({ code: 'invalid_request' });
   });

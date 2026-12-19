@@ -26,9 +26,19 @@ import { createApp } from '../src/index.js';
 import { runWithEffectContext } from '../src/host/runEffectContext.js';
 import { recordDurableEffectEscape } from '../src/host/effectEscapeLedger.js';
 import { resetLogicalInvocationOrdinals } from '../src/host/effectIdentity.js';
+import type { Storage } from '../src/storage/storage.js';
 
 let server: http.Server;
 let BASE: string;
+/** The seam-ON app's storage: the process-wide ledger backend every case records into. */
+let storage: Storage;
+
+/** ADR 1222 D4 — the ledger is a keyed run child, so an escape for a run that
+ *  does not exist is refused; each case's run exists first, as in the executor. */
+async function seedRun(runId: string): Promise<void> {
+  const at = new Date().toISOString();
+  await storage.insertRun({ runId, workflowId: 'wf.adr0591-seam', tenantId: 'demo', status: 'running', inputs: {}, metadata: {}, configurable: {}, createdAt: at, updatedAt: at });
+}
 let offServer: http.Server;
 let OFF_BASE: string;
 const H = { 'content-type': 'application/json', authorization: 'Bearer dev-token' };
@@ -48,6 +58,7 @@ beforeAll(async () => {
   });
   process.env.OPENWOP_TEST_SEAM_ENABLED = 'true';
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  storage = app.locals.storage as Storage;
   await new Promise<void>((res) => {
     server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); });
   });
@@ -69,6 +80,7 @@ describe('ADR 0591 — effect-escape ledger seam', () => {
   it('reports the DURABLE per-identity count, and a double-fire at one identity reads as 2', async () => {
     resetLogicalInvocationOrdinals();
     const ctx = { runId: 'esc-run-1', replaying: false, nodeId: 'notify', tenantId: 'demo', attempt: 1 };
+    await seedRun(ctx.runId);
 
     // Pre-kill escape.
     await runWithEffectContext(ctx, async () => {
@@ -111,6 +123,7 @@ describe('ADR 0591 — effect-escape ledger seam', () => {
     // whichever side is not checked. This case records its OWN escape, so it
     // compares real data whatever order the cases run in.
     resetLogicalInvocationOrdinals();
+    await seedRun('esc-run-dual');
     await runWithEffectContext({ runId: 'esc-run-dual', replaying: false, nodeId: 'notify', tenantId: 'demo', attempt: 1 }, async () => {
       await recordDurableEffectEscape('notification:approval');
     });

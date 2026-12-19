@@ -5,9 +5,9 @@
  *   - asks once for the de-duplicated ids (strategy links + initiatives), capped;
  *   - nothing when no project is linked; a failed read is said.
  *
- * There is no toggle path: the team ledger is always on since 836a81994, and the
- * `useFeatureAccess` mock this file used to carry mocked a hook the component no
- * longer calls (no case ever set it off).
+ * Core-shrink W2c (ADR 1241): the ledger has a toggle again (it left core for the
+ * leadership bundle), so the roll-up follows `useFeatureVisible('team-intent-ledger')`:
+ * off (or left out of the build) renders nothing and reads nothing.
  *
  * Sabotage-witnessed (grade-tests w19, probes w19g5-ru-*): dropping the Set
  * de-dupe, raising the cap to 25, removing the empty-ids early return, mapping a
@@ -16,16 +16,20 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import type { getLedgerSummaries } from '../../projects/teamLedgerClient.js';
+import type { getLedgerSummaries } from '../../team-intent-ledger/teamLedgerClient.js';
 
-const h = vi.hoisted(() => ({ getLedgerSummaries: vi.fn<typeof getLedgerSummaries>() }));
-vi.mock('../../projects/teamLedgerClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getLedgerSummaries: h.getLedgerSummaries }));
+const h = vi.hoisted(() => ({ getLedgerSummaries: vi.fn<typeof getLedgerSummaries>(), ledgerOn: true }));
+vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
+  ...(await orig<Record<string, unknown>>()),
+  useFeatureVisible: () => (id?: string) => !id || (id === 'team-intent-ledger' && h.ledgerOn),
+}));
+vi.mock('../../team-intent-ledger/teamLedgerClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getLedgerSummaries: h.getLedgerSummaries }));
 
 import { StrategyLedgerRollup } from '../StrategyLedgerRollup.js';
 
 const at = (ids: string[]) => render(<MemoryRouter><StrategyLedgerRollup projectIds={ids} /></MemoryRouter>);
 
-beforeEach(() => { h.getLedgerSummaries.mockReset(); });
+beforeEach(() => { h.getLedgerSummaries.mockReset(); h.ledgerOn = true; });
 afterEach(cleanup);
 
 describe('StrategyLedgerRollup', () => {
@@ -60,5 +64,13 @@ describe('StrategyLedgerRollup', () => {
     h.getLedgerSummaries.mockRejectedValue(new Error('503'));
     at(['p1']);
     expect((await screen.findAllByText('The team ledgers could not be loaded.')).length).toBeGreaterThan(0);
+  });
+
+  it('the ledger toggle off: nothing rendered and nothing read (core-shrink W2c)', async () => {
+    h.ledgerOn = false;
+    const { container } = at(['p1']);
+    await Promise.resolve();
+    expect(container.innerHTML).toBe('');
+    expect(h.getLedgerSummaries).not.toHaveBeenCalled();
   });
 });

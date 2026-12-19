@@ -1,6 +1,15 @@
 # ADR 0696 — creator payouts move money: the transfer surface and who receives it
 
-Status: Proposed (2026-09-15) · resolves ADR 0445 OQ4 · no code before Accepted
+Status: Accepted (decided 2026-12-19, user, money): pay KickTodo creators by Stripe transfer
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** accepted. KickTodo creators are paid by Stripe transfer. Order of work:
+>
+> 1. A host "Stripe transfer" seam on the ONE Stripe client in openwop-app (`features/billing/stripeApi.ts`) lands first.
+> 2. The KickTodo repo implements payouts on that seam.
+> 3. Connect onboarding, minimums and reversals are tested.
+> 4. The rollout is staged.
+>
+> Prior Status line, kept for the record: Proposed (2026-09-15) · resolves ADR 0445 OQ4 · no code before Accepted
 
 ## Context
 

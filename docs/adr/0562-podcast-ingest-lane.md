@@ -1,6 +1,11 @@
 # ADR 0562 — Podcast ingest lane: published transcripts, chapters, and AI audio ingest
 
-Status: Proposed
+Status: Accepted (decided 2026-12-19); build all three lanes
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** accept all three and build: published feed transcripts, chapters, and the AI audio-ingest lane. The ingest lane is an agent pack plus a node pack driven through the one chat.
+>
+> Prior Status line, kept for the record: Proposed
+
 Date: 2026-08-14
 Feature: podcasts (extends ADR 0086 generation + ADR 0390 distribution — toggle id stable, no new toggle)
 Origin: UX_UPGRADE-podcasts round-2 deferrals PR2-2 (transcripts), PR2-7 (chapters), PR2-10 (AI ingest), queued explicitly as "the right build is an ingest/authoring lane (agent + node packs on the ONE chat, ADR 0058)".

@@ -346,4 +346,20 @@ export const messages = {
   shotRole_packaging: "Packaging",
   shotRole_label: "Label",
   shotRole_lifestyle: "Lifestyle",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  commerceEmpty: 'No sales yet.',
+  commerceRevenue: 'Revenue',
+  commerceOrders: 'Orders',
+  commerceAov: 'Avg order',
+  // Campaign Studio COM-01 — switch a coupon off and on.
+  couponOff: "off",
+  couponSwitchOff: "Switch off",
+  couponSwitchOn: "Switch on",
+  couponSwitchOffAria: "Switch off coupon {{code}}",
+  couponSwitchOnAria: "Switch on coupon {{code}}",
+  couponSwitchedOff: "{{code}} is off. It no longer works for new orders.",
+  couponSwitchedOn: "{{code}} is on again.",
+  couponSwitchCodeInUse: "Another active coupon already uses the code {{code}}. Switch that one off first.",
+  couponSwitchFailed: "{{code}} could not be changed. Try again.",
 } as const;

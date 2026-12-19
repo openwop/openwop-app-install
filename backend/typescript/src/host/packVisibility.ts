@@ -8,27 +8,27 @@
  * replay, and `:fork` never consult it (pack presence stays decoupled from any
  * gate, the ARCHITECTURE.md replay invariant).
  *
- * Inversion seam (the `setSubjectOrgResolver` pattern): the owning feature
- * (marketplace) registers the resolver at module load; core consults it without
- * importing the feature. Unregistered ⇒ EMPTY set — nothing is hidden by
- * default, because enablement is curation, not a security gate (feature toggles
- * + RBAC remain the behavior authority).
+ * The deny store is host code (`host/packEnablementStore.ts`, core-shrink S10,
+ * ADR 1241): it is the default resolver, so a build without the marketplace
+ * console still honours every saved deny row. `setDisabledPacksResolver` remains
+ * as an override (tests use it). Enablement is curation, not a security gate
+ * (feature toggles + RBAC remain the behavior authority).
  */
+
+import { disabledPacks } from './packEnablementStore.js';
 
 export type DisabledPacksResolver = (tenantId: string) => Promise<Set<string>>;
 
-let resolver: DisabledPacksResolver | null = null;
+let resolver: DisabledPacksResolver = disabledPacks;
 
-/** Register (or replace) the resolver. The marketplace feature owns the store. */
+/** Replace the resolver (an override; the default is the host deny store). */
 export function setDisabledPacksResolver(fn: DisabledPacksResolver): void {
   resolver = fn;
 }
 
-/** Pack names the tenant has disabled for authoring surfaces (empty when no
- *  resolver is registered, or on resolver failure — curation must never take
- *  down the catalog). */
+/** Pack names the tenant has disabled for authoring surfaces (empty on resolver
+ *  failure — curation must never take down the catalog). */
 export async function resolveDisabledPacks(tenantId: string): Promise<Set<string>> {
-  if (!resolver) return new Set();
   try {
     return await resolver(tenantId);
   } catch {
@@ -36,7 +36,7 @@ export async function resolveDisabledPacks(tenantId: string): Promise<Set<string
   }
 }
 
-/** Test-only: drop the registered resolver. */
+/** Test-only: restore the default resolver (the host deny store). */
 export function __resetDisabledPacksResolver(): void {
-  resolver = null;
+  resolver = disabledPacks;
 }

@@ -48,7 +48,7 @@ import { getCollection } from '../kb/kbService.js';
 import { kpiSummary, listRecords } from '../campaign-connectors/performanceService.js';
 import { topBottomPerformers } from '../campaign-intel/budgetPlanner.js';
 import { getProject, listVisibleProjects, resolveProjectAccess } from '../projects/projectsService.js';
-import { currentState, getLedger } from '../team-intent-ledger/ledgerStore.js';
+import { projectDecisionLedgerReader } from '../../host/projectDecisionLedger.js';
 import { canReadDocument, getDocument } from '../documents/documentsService.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -234,15 +234,21 @@ async function performanceSection(tenantId: string, orgId: string, sources: Clie
 }
 
 async function decisionsSection(tenantId: string, orgId: string, sources: ClientContextSource[], caller: SubjectCaller, subject: ToggleSubject): Promise<Section | null> {
+  // Core-shrink W2c (ADR 1241) — a SOFT read of the team ledger, which left core for
+  // the `leadership` bundle: through the host seam it registers, never an import. A
+  // build without it has no reader (and `featureAccessRefusal` reads its unknown
+  // toggle as "not gated"), so the section is left out: there are no ledgers to read.
+  const readLedger = projectDecisionLedgerReader();
+  if (!readLedger) return null;
   for (const featureId of ['team-intent-ledger', 'projects', 'documents']) {
     const refusal = await featureAccessRefusal(featureId, tenantId, subject);
     if (refusal) return { kind: 'decisions', text: unavailable('Approved decisions', refusal) };
   }
   const lines: string[] = [];
   for (const { project } of (await listVisibleProjects(tenantId, caller.subject)).filter((p) => p.project.orgId === orgId)) {
-    const ledger = await getLedger(tenantId, project.id);
+    const ledger = await readLedger(tenantId, project.id);
     if (!ledger) continue;
-    const ids = currentState(ledger, project).decisionDocumentIds.slice(-DECISIONS_PER_PROJECT);
+    const ids = ledger.decisionDocumentIds.slice(-DECISIONS_PER_PROJECT);
     if (ids.length === 0) continue;
     const documentIds: string[] = [];
     for (const id of ids) {

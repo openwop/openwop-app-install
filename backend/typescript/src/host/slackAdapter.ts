@@ -81,6 +81,7 @@ export function makeSlackAdapter(deps: SlackAdapterDeps): SlackAdapter {
         throw err;
       }
       if (r.outcome === 'no_connection') return { ok: false, error: 'slack_not_connected' };
+      if (r.outcome === 'provider_unavailable') return { ok: false, error: 'slack_provider_unavailable' }; // ADR 1214 P2
       if (r.outcome === 'insecure_base') return { ok: false, error: 'insecure_slack_base' };
       if (r.outcome === 'request_failed') return { ok: false, error: r.timedOut ? 'slack_timeout' : 'slack_request_failed' };
 

@@ -122,7 +122,8 @@ test('P2: the daemon runs each tick under a daemon lease, and polls mid-run unde
   // Every mid-run kill goes through yield_mid_run, which polls in EVERY mode: a broker
   // that ignores --yield (2026-10-26: a stale server) must not leave a gate waiting a batch.
   for (const m of d.matchAll(/^.*kill_tree "\$vp".*$/gm)) assert.match(m[0], /if yield_mid_run; then/, m[0]);
-  assert.match(d, /^yield_mid_run\(\) \{ gate_live; \}$/m);
+  // A live gate is asked FIRST, unconditionally; the class-prove rule (ADR 1237) only adds reasons to yield.
+  assert.match(d, /^yield_mid_run\(\) \{\n  gate_live && return 0\n/m);
   // A stale broker is checked BEFORE a lease is taken, and sends the tick to legacy yielding.
   assert.ok(d.indexOf('broker_stale; then') > 0 && d.indexOf('broker_stale; then') < d.indexOf('"$BROKER_MAIN" lease'), 'broker_stale is checked before the lease');
   assert.match(d, /broker_stale; then\n.*\n\s*DAEMON_YIELD=legacy tick_work; return 0/);

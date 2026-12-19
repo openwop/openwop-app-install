@@ -16,33 +16,83 @@
  *  the catalog default — resolved once at run start (host/runAiDefault.ts). */
 
 // XCH-PROD-2 — one schema literal, used by the first call AND the repair retry.
-const PLAN_RESPONSE_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['strategySummary', 'recommendations'],
+const BUDGET_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['min', 'max', 'currency'],
   properties: {
-    strategySummary: { type: 'string' },
-    recommendations: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: true,
-        required: ['assetType', 'executionRoute', 'rationale'],
-        properties: {
-          assetType: { type: 'string' },
-          assetDescription: { type: 'string' },
-          executionRoute: { type: 'string', enum: ['internal', 'contractor', 'agency', 'hybrid'] },
-          rationale: { type: 'string' },
-          budget: { type: 'object', additionalProperties: true },
-          timelineEstimate: { type: 'string' },
-        },
-      },
-    },
-    totalBudget: { type: 'object', additionalProperties: true },
-    timeline: { type: 'object', additionalProperties: true },
-    capabilityAssessment: { type: 'object', additionalProperties: true },
+    min: { type: 'number', minimum: 0 }, max: { type: 'number', minimum: 0 },
+    currency: { type: 'string', minLength: 1, maxLength: 8 },
+    breakdown: { type: 'array', maxItems: 40, items: { type: 'object', additionalProperties: false,
+      required: ['item', 'cost'], properties: { item: { type: 'string', maxLength: 120 }, cost: { type: 'number', minimum: 0 } } } },
   },
 };
+const PLAN_RESPONSE_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['strategySummary', 'recommendations'],
+  properties: {
+    strategySummary: { type: 'string', minLength: 1, maxLength: 2000 },
+    recommendations: { type: 'array', maxItems: 100, items: {
+      type: 'object', additionalProperties: true,
+      required: ['assetType', 'executionRoute', 'rationale', 'budget', 'timelineEstimate'],
+      properties: {
+        assetType: { type: 'string', minLength: 1, maxLength: 120 },
+        assetDescription: { type: 'string', maxLength: 2000 },
+        executionRoute: { type: 'string', enum: ['internal', 'contractor', 'agency', 'hybrid'] },
+        rationale: { type: 'string', minLength: 1, maxLength: 2000 }, budget: BUDGET_SCHEMA,
+        timelineEstimate: { type: 'string', minLength: 1, maxLength: 120 },
+      },
+    } },
+    totalBudget: BUDGET_SCHEMA,
+    timeline: { type: 'object', additionalProperties: false, properties: {
+      estimatedDeliveryDate: { type: 'string', maxLength: 40 },
+      milestones: { type: 'array', maxItems: 40, items: { type: 'object', additionalProperties: false,
+        required: ['date', 'deliverable'], properties: { date: { type: 'string', minLength: 1, maxLength: 40 }, deliverable: { type: 'string', minLength: 1, maxLength: 200 } } } },
+    } },
+    capabilityAssessment: { type: 'object', additionalProperties: false, properties: {
+      strengths: { type: 'array', maxItems: 40, items: { type: 'string', maxLength: 120 } },
+      gaps: { type: 'array', maxItems: 40, items: { type: 'string', maxLength: 120 } },
+      overallRecommendation: { type: 'string', maxLength: 2000 }, confidence: { type: 'number', minimum: 0, maximum: 1 },
+    } },
+  },
+};
+
+function record(value) { return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined; }
+function nonblank(value) { return typeof value === 'string' && value.trim().length > 0; }
+function completeBudget(value) {
+  const b = record(value);
+  return b && typeof b.min === 'number' && Number.isFinite(b.min) && b.min >= 0
+    && typeof b.max === 'number' && Number.isFinite(b.max) && b.max >= 0 && nonblank(b.currency);
+}
+/** Generation completeness is stricter than legacy generic sparse saves.
+ * Supplied-shape validation remains authoritative at savePlan, before any put;
+ * this feature check does not trust the host's shallow provider schema check. */
+function generatedPlanErrors(value) {
+  const data = record(value);
+  if (!data || !nonblank(data.strategySummary) || !Array.isArray(data.recommendations)) return ['A plan needs strategySummary and a recommendations array.'];
+  if (Object.keys(data).some((key) => !['strategySummary', 'recommendations', 'totalBudget', 'timeline', 'capabilityAssessment'].includes(key))) return ['The generated plan contains unsupported top-level fields.'];
+  if (data.recommendations.length > 100) return ['recommendations must contain at most 100 entries.'];
+  if (data.recommendations.length === 0) return []; // explicit sparse compatibility, not a verified estimate
+  const errors = [];
+  if (!completeBudget(data.totalBudget)) errors.push('totalBudget needs finite min/max and currency; low/high aliases are not supported.');
+  data.recommendations.forEach((value, i) => {
+    const r = record(value);
+    if (!r || !nonblank(r.assetType) || !nonblank(r.rationale) || !nonblank(r.timelineEstimate)
+      || !['internal', 'contractor', 'agency', 'hybrid'].includes(r.executionRoute) || !completeBudget(r.budget)) {
+      errors.push(`recommendations[${i}] needs assetType, executionRoute, rationale, timelineEstimate and a min/max/currency budget.`);
+    }
+  });
+  const t = record(data.timeline);
+  if (!t || !Array.isArray(t.milestones) || t.milestones.length === 0
+    || t.milestones.some((m) => !record(m) || !nonblank(m.date) || !nonblank(m.deliverable))) errors.push('timeline needs nonempty milestones with date and deliverable (relative weeks are acceptable).');
+  const c = record(data.capabilityAssessment);
+  if (!c || !Array.isArray(c.strengths) || !c.strengths.every((v) => typeof v === 'string')
+    || !Array.isArray(c.gaps) || !c.gaps.every((v) => typeof v === 'string') || !nonblank(c.overallRecommendation)
+    || typeof c.confidence !== 'number' || !Number.isFinite(c.confidence) || c.confidence < 0 || c.confidence > 1) errors.push('capabilityAssessment needs strengths/gaps arrays, overallRecommendation and confidence between zero and one.');
+  return errors.slice(0, 10);
+}
+function contentErrors(error) {
+  return error && error.code === 'validation_error' && error.details
+    && error.details.reason === 'production_plan_content_invalid' && Array.isArray(error.details.errors)
+    ? error.details.errors.filter((v) => typeof v === 'string').slice(0, 10).map((v) => v.slice(0, 400)) : undefined;
+}
 
 function ensureProduction(ctx) {
   const p = ctx.features && ctx.features.production;
@@ -145,7 +195,7 @@ export async function planGenerate(ctx) {
   const assets = strArr(i.assets);
   const assetLine = assets.length ? `ASSETS TO PRODUCE:\n${assets.map((a) => `- ${a}`).join('\n')}` : 'ASSETS: infer the asset set from the enabled channels.';
   const systemPrompt =
-    'You are a senior production strategist. Given the ranked internal team, external vendors, coverage gaps, and the assets to produce, recommend a per-asset execution route (internal / contractor / agency / hybrid) with a budget estimate, a timeline estimate, and a rationale. Prefer internal for covered capabilities; recommend contractors/agencies for gaps; use hybrid when a split is clearly better. Ground every recommendation in the provided context; do not invent team members or vendors. Reply with strict JSON only.';
+    'You are a senior production strategist. Given the ranked internal team, external vendors, coverage gaps, and the assets to produce, recommend a per-asset execution route (internal / contractor / agency / hybrid) with a budget estimate, a timeline estimate, and a rationale. Prefer internal for covered capabilities; recommend contractors/agencies for gaps; use hybrid when a split is clearly better. Ground every recommendation in the provided context; do not invent team members or vendors. Use the canonical keys min/max/currency for every budget and totalBudget, never low/high. Supply timeline.milestones with date/deliverable (use relative weeks when no real date is provided), not phases/criticalPath. Supply capabilityAssessment strengths/gaps arrays, overallRecommendation and confidence (0..1). A nonempty plan must include all these fields; estimates are not quotes or actual spend. Reply with strict JSON only.';
   const userParts = [
     `ENABLED CHANNELS: ${channels.join(', ') || '(none specified)'}`,
     context.teamCapabilitySection || 'INTERNAL TEAM: (none)',
@@ -155,62 +205,55 @@ export async function planGenerate(ctx) {
   ].filter(Boolean);
 
   let data;
-  try {
-    const ai = await ctx.callAI({
-      provider: str(i.provider) || undefined,
-      model: str(i.model) || undefined,
-      systemPrompt,
-      messages: [{ role: 'user', content: userParts.join('\n\n') }],
-      responseSchema: PLAN_RESPONSE_SCHEMA,
-    });
-    data = ai && typeof ai === 'object' ? ai.data : undefined;
-    // XCH-PROD-2 (LLM-EXCHANGE-AUDIT round 2): ONE bounded error-fed repair
-    // before failing — tell the model exactly what was missing.
-    if (!data || typeof data !== 'object' || typeof data.strategySummary !== 'string') {
-      const retry = await ctx.callAI({
-        provider: str(i.provider) || undefined,
-        model: str(i.model) || undefined,
-        systemPrompt,
-        messages: [
-          { role: 'user', content: userParts.join('\n\n') },
-          { role: 'assistant', content: JSON.stringify(data ?? null) },
-          { role: 'user', content: 'Your previous reply was INVALID: it must be a JSON object with a string `strategySummary` and a `recommendations` array (assetType, executionRoute, rationale per item). Return the corrected FULL plan object only.' },
-        ],
-        temperature: 0,
-        responseSchema: PLAN_RESPONSE_SCHEMA,
+  let plan;
+  let repairErrors = [];
+  // ONE existing feature repair budget, shared by completeness and durable
+  // content refusals. Provider/permission/storage/approval errors never retry.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const messages = [{ role: 'user', content: userParts.join('\n\n') }];
+      if (attempt === 1) messages.push(
+        { role: 'assistant', content: JSON.stringify(data ?? null).slice(0, 16000) },
+        { role: 'user', content: `Your previous plan was INVALID: ${repairErrors.join(' ')} Return the corrected FULL canonical plan object only.` },
+      );
+      const ai = await ctx.callAI({
+        provider: str(i.provider) || undefined, model: str(i.model) || undefined,
+        systemPrompt, messages, ...(attempt === 1 ? { temperature: 0 } : {}), responseSchema: PLAN_RESPONSE_SCHEMA,
       });
-      data = retry && typeof retry === 'object' ? retry.data : undefined;
+      data = ai && typeof ai === 'object' ? ai.data : undefined;
+    } catch (e) {
+      return { status: 'failed', error: { code: 'generation_failed', message: e instanceof Error ? e.message : 'plan generation failed' } };
     }
-  } catch (e) {
-    return { status: 'failed', error: { code: 'generation_failed', message: e instanceof Error ? e.message : 'plan generation failed' } };
+    repairErrors = generatedPlanErrors(data);
+    if (repairErrors.length === 0) {
+      try {
+        const saved = await p.savePlan({
+          orgId, ...(str(i.briefId) ? { briefId: str(i.briefId) } : {}),
+          ...(str(ctx.runId) ? { planId: `pln:run:${str(ctx.runId)}`, workflowRunId: str(ctx.runId) } : {}),
+          strategySummary: data.strategySummary, recommendations: data.recommendations,
+          totalBudget: data.totalBudget, timeline: data.timeline, capabilityAssessment: data.capabilityAssessment,
+        });
+        plan = record(saved) && record(saved.plan);
+        if (!plan || typeof plan.strategySummary !== 'string' || !Array.isArray(plan.recommendations)
+          || !record(plan.totalBudget) || !record(plan.timeline) || !record(plan.capabilityAssessment)) {
+          // Save may already have happened. Fail honestly; do not retry a
+          // malformed acknowledgement or claim a rollback.
+          return { status: 'failed', error: { code: 'plan_invalid', message: 'The saved plan response was incomplete; verify the existing plan before retrying.' } };
+        }
+        break;
+      } catch (e) {
+        const errors = contentErrors(e);
+        if (!errors || errors.length === 0) return { status: 'failed', error: { code: 'plan_invalid', message: e instanceof Error ? e.message : 'plan save failed' } };
+        repairErrors = errors;
+      }
+    }
+    if (attempt === 1) {
+      // XCH-PROD-2: no plan at all after the repair stays generation_empty; a plan that fails content checks is plan_invalid.
+      const d = record(data);
+      if (!d || !nonblank(d.strategySummary) || !Array.isArray(d.recommendations)) return { status: 'failed', error: { code: 'generation_empty', message: 'The provider returned no plan (after one repair attempt).' } };
+      return { status: 'failed', error: { code: 'plan_invalid', message: `The generated plan failed content validation after one repair: ${repairErrors.join(' ')}` } };
+    }
   }
-  if (!data || typeof data !== 'object' || typeof data.strategySummary !== 'string') {
-    return { status: 'failed', error: { code: 'generation_empty', message: 'The provider returned no plan (after one repair attempt).' } };
-  }
-
-  // 3) Persist the plan (idempotent per the run) — recorded output ⇒ replay-safe.
-  //    PIC-2: savePlan now REJECTS semantically-invalid model output with a typed
-  //    OpenwopError (never coerce-and-persist garbage). Catch it and FAIL the node
-  //    honestly instead of letting an uncaught throw escape — the PROD2-R4 lesson
-  //    (a node that throws instead of returning a typed status can take the whole
-  //    campaign spine down). The provider is already schema-constrained
-  //    (PLAN_RESPONSE_SCHEMA) + one repair above, so this is the durable backstop.
-  let saved;
-  try {
-    saved = await p.savePlan({
-      orgId,
-      ...(str(i.briefId) ? { briefId: str(i.briefId) } : {}),
-      ...(str(ctx.runId) ? { planId: `pln:run:${str(ctx.runId)}`, workflowRunId: str(ctx.runId) } : {}),
-      strategySummary: data.strategySummary,
-      recommendations: data.recommendations,
-      totalBudget: data.totalBudget,
-      timeline: data.timeline,
-      capabilityAssessment: data.capabilityAssessment,
-    });
-  } catch (e) {
-    return { status: 'failed', error: { code: 'plan_invalid', message: e instanceof Error ? e.message : 'the generated plan failed validation' } };
-  }
-  const plan = saved && typeof saved === 'object' ? saved.plan : undefined;
 
   // 4) Typed-artifact envelope (ADR 0055/0083) — the host persists a renderable
   //    production.plan artifact from this `outputs.artifact` envelope.
@@ -229,11 +272,11 @@ export async function planGenerate(ctx) {
       artifact: {
         artifactTypeId: 'production.plan',
         payload: {
-          strategySummary: data.strategySummary,
-          recommendations: Array.isArray(data.recommendations) ? data.recommendations : [],
-          ...(data.totalBudget ? { totalBudget: data.totalBudget } : {}),
-          ...(data.timeline ? { timeline: data.timeline } : {}),
-          ...(data.capabilityAssessment ? { capabilityAssessment: data.capabilityAssessment } : {}),
+          strategySummary: plan.strategySummary,
+          recommendations: plan.recommendations,
+          totalBudget: plan.totalBudget,
+          timeline: plan.timeline,
+          capabilityAssessment: plan.capabilityAssessment,
         },
         title: `Production plan${channels.length ? ` — ${channels.join(', ')}` : ''}`,
       },

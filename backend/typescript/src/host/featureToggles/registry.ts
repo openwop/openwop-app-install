@@ -10,6 +10,7 @@
 
 import { createLogger } from '../../observability/logger.js';
 import type { ToggleConfig } from './types.js';
+import { recordEntry } from '../tracegateEntry.js';
 
 const log = createLogger('featureToggles.registry');
 
@@ -38,11 +39,13 @@ export function registerToggleDefault(config: ToggleConfig): void {
 
 /** The default config for one toggle, or null if no feature declared it. */
 export function getToggleDefault(id: string): ToggleConfig | null {
+  recordEntry('manifest:features', id);
   return defaults.get(id) ?? null;
 }
 
 /** Every declared default, in declaration order. */
 export function listToggleDefaults(): ToggleConfig[] {
+  recordEntry('manifest:features', '*');
   return [...defaults.values()];
 }
 
@@ -122,6 +125,7 @@ function wouldCloseCycle(from: string, to: string): string[] | null {
 /** Test-only: the edges this registry actually ENFORCES (post cycle-guard), so a
  *  test can prove the declared graph and the enforced graph agree. */
 export function enforcedFeatureDependencies(): Record<string, string[]> {
+  recordEntry('manifest:features', '*');
   return Object.fromEntries([...dependencies].map(([k, v]) => [k, [...v]]));
 }
 
@@ -131,17 +135,20 @@ export function enforcedFeatureDependencies(): Record<string, string[]> {
  *  the cycle-free source the bundle-catalog projection needs (importing
  *  `BACKEND_FEATURES` would close an index → feature → routes cycle). */
 export function listRegisteredFeatureIds(): string[] {
+  recordEntry('manifest:features', '*');
   return [...dependencies.keys()];
 }
 
 /** The ids this feature declares it depends on (empty if none). */
 export function getFeatureDependencies(id: string): string[] {
+  recordEntry('manifest:features', id);
   return dependencies.get(id) ?? [];
 }
 
 /** The ids of features that declare a dependency ON `id` (its dependents), sorted.
  *  These are what a disable-lock protects: turning `id` off would orphan them. */
 export function getFeatureDependents(id: string): string[] {
+  recordEntry('manifest:features', '*');
   const out: string[] = [];
   for (const [featureId, deps] of dependencies) {
     if (deps.includes(id)) out.push(featureId);
@@ -167,6 +174,7 @@ export function registerFeatureRecommends(id: string, recs: readonly string[]): 
 
 /** The ids this feature recommends (empty if none). */
 export function getFeatureRecommends(id: string): string[] {
+  recordEntry('manifest:features', id);
   return recommends.get(id) ?? [];
 }
 
@@ -195,6 +203,7 @@ export function registerFeaturePacks(id: string, refs: readonly FeaturePackRef[]
 
 /** The pinned pack refs a feature declares (empty if none). */
 export function getFeaturePacks(id: string): FeaturePackRef[] {
+  recordEntry('manifest:packPins', `${id}/*`);
   const refs = featurePacks.get(id);
   if (!refs) return [];
   return (typeof refs === 'function' ? refs() : refs).map((r) => ({ name: r.name, version: r.version }));

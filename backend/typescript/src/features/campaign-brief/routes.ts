@@ -21,6 +21,7 @@ import {
 } from './personaService.js';
 import {
   listBriefs, getBrief, createBrief, updateBrief, deleteBrief, validateBrief, listBriefVersions, duplicateBrief,
+  saveBriefDraft, discardBriefDraft,
 } from './briefService.js';
 import { BUYER_STAGES, CAMPAIGN_CHANNELS, type CampaignBrief, type Persona } from './types.js';
 import { listVocEvidence, deleteVocEvidence, VOC_SENTIMENTS, type VocSentiment } from './vocService.js';
@@ -74,6 +75,39 @@ async function readablePersonas(req: Request, orgId?: string, brandId?: string):
     if (ok) out.push(p);
   }
   return out;
+}
+
+/**
+ * PLT-02 — a brief does not take a persona of ANOTHER client. A persona id the brief
+ * does not already carry, and that is a persona of a different client of this
+ * workspace, is refused. (Reading was already safe: the brief context drops such a
+ * persona. This stops the id being stored at all.)
+ *
+ * An id that matches no persona is NOT refused here: the brief's completeness check
+ * is where a missing persona is reported, and briefs are saved with ids of personas
+ * that were since deleted. The cost is that the two answers differ, so a caller who
+ * already holds another client's persona id learns it exists. Persona ids are
+ * random and are never listed across clients.
+ */
+async function refuseForeignPersonas(tenantId: string, orgId: string, raw: unknown, already: readonly string[]): Promise<void> {
+  if (!Array.isArray(raw)) return; // absent, or a shape the service's own cleaner drops
+  const known = new Set(already);
+  for (const id of raw) {
+    if (typeof id !== 'string' || id.length === 0 || known.has(id)) continue;
+    const persona = await getPersona(tenantId, id);
+    if (persona && persona.orgId !== orgId) {
+      throw new OpenwopError('validation_error', 'A persona on a brief must belong to the same client as the brief.', 422, { reason: 'persona_not_in_client', field: 'personaIds' });
+    }
+  }
+}
+
+/** CMP-02 — a present buying stage is one of the closed set, or null / '' to clear.
+ *  Anything else is a typed 400 naming the set, never a save that quietly drops it. */
+function refuseUnknownBuyerStage(raw: unknown): void {
+  if (raw === undefined || raw === null || raw === '') return;
+  if (typeof raw !== 'string' || !(BUYER_STAGES as readonly string[]).includes(raw)) {
+    throw new OpenwopError('validation_error', `buyerStage must be one of: ${BUYER_STAGES.join(', ')} (or null to clear).`, 400, { field: 'buyerStage' });
+  }
 }
 
 export function registerCampaignBriefRoutes(deps: RouteDeps): void {
@@ -167,6 +201,8 @@ export function registerCampaignBriefRoutes(deps: RouteDeps): void {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const orgId = requireString(body.orgId, 'orgId');
       await requireOrgScopeFor(req, orgId, 'workspace:write');
+      await refuseForeignPersonas(tenantOf(req), orgId, body.personaIds, []);
+      refuseUnknownBuyerStage(body.buyerStage);
       const brief = await createBrief(tenantOf(req), orgId, actingUserOf(req) ?? 'unknown', body);
       res.status(201).json({ brief });
     } catch (err) { next(err); }
@@ -191,7 +227,34 @@ export function registerCampaignBriefRoutes(deps: RouteDeps): void {
     try {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       const brief = await loadBriefScoped(req, 'workspace:write');
+      await refuseForeignPersonas(tenantOf(req), brief.orgId, (req.body as Record<string, unknown> | undefined)?.personaIds, brief.personaIds);
+      refuseUnknownBuyerStage((req.body as Record<string, unknown> | undefined)?.buyerStage);
       const updated = await updateBrief(tenantOf(req), brief.id, (req.body ?? {}) as Record<string, unknown>, actingUserOf(req) ?? 'unknown');
+      if (!updated) throw new OpenwopError('not_found', 'Brief not found.', 404, { briefId: brief.id });
+      res.json({ brief: updated });
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1246 D7 — the editor's autosave: a working copy beside the brief. Same
+  // bar and refusals as the update; the brief itself is never changed here.
+  app.put(`${BASE}/briefs/:briefId/draft`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const brief = await loadBriefScoped(req, 'workspace:write');
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      await refuseForeignPersonas(tenantOf(req), brief.orgId, body.personaIds, brief.personaIds);
+      refuseUnknownBuyerStage(body.buyerStage);
+      const updated = await saveBriefDraft(tenantOf(req), brief.id, body);
+      if (!updated) throw new OpenwopError('not_found', 'Brief not found.', 404, { briefId: brief.id });
+      res.json({ brief: updated });
+    } catch (err) { next(err); }
+  });
+
+  app.delete(`${BASE}/briefs/:briefId/draft`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const brief = await loadBriefScoped(req, 'workspace:write');
+      const updated = await discardBriefDraft(tenantOf(req), brief.id);
       if (!updated) throw new OpenwopError('not_found', 'Brief not found.', 404, { briefId: brief.id });
       res.json({ brief: updated });
     } catch (err) { next(err); }

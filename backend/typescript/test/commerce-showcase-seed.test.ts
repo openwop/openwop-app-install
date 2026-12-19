@@ -16,7 +16,7 @@ import {
   seedCommerceShowcase,
   clearCommerceShowcase,
   countCommerceShowcase,
-} from '../src/host/commerceShowcaseSeed.js';
+} from '../src/features/commerce/commerceShowcaseSeed.js';
 import { COMMERCE_SHOWCASE_ACTOR, SHOWCASE_COUPON } from '../src/host/seed-data/commerceShowcase.js';
 import { collectCatalog, listOrders, listCoupons, createProduct } from '../src/features/commerce/commerceService.js';
 import { resolveOne } from '../src/host/featureToggles/service.js';

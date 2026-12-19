@@ -8,6 +8,8 @@ export const messages = {
   emptyBody: 'Los recorridos aparecerán aquí cuando se publiquen.',
   notFoundTitle: 'Tutorial no encontrado',
   notFoundBody: 'Ese recorrido no existe (o se renombró).',
+  turnedOffTitle: 'Los tutoriales están desactivados',
+  turnedOffBody: 'Un administrador desactivó los tutoriales en este espacio de trabajo. Tu progreso se conserva y vuelve si se activan de nuevo.',
   backToAll: 'Todos los tutoriales',
   whatYouLearn: 'Qué aprenderás',
   prerequisites: 'Antes de empezar',

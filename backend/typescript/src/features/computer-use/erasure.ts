@@ -14,7 +14,7 @@
  * A tombstoned opener matches no actor, so an erased person's live session can no
  * longer be decided and fails its next authority recheck.
  */
-import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectEraser, type SubjectEraseReport, subjectEraserRowGuard } from '../../host/subjectErasure.js';
 import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
 import { createLogger } from '../../observability/logger.js';
 import type { CuAction } from './adapter.js';
@@ -35,28 +35,33 @@ const scrubAction = (a: CuAction): CuAction => {
 
 export async function eraseComputerUseSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
   if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 }; // never an unscoped sweep
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseComputerUseSubject');
   const forms = subjectKeyForms(subjectKey).forms;
   let rowsTouched = 0;
   for (const s of await listSessions(tenantId)) {
-    const opener = forms.has(s.createdBy);
-    const subject = s.applyContext ? forms.has(s.applyContext.subjectId) : false;
-    if (!opener && !subject) continue;
-    const { resultSummary: _r, error: _e, pendingAction, ...rest } = s;
-    const scrubbed: CuSession = {
-      ...rest,
-      task: '',
-      startUrl: originOnly(s.startUrl) ?? '',
-      createdBy: opener ? ERASED_USER_REF : s.createdBy,
-      ...(s.applyContext ? { applyContext: { ...s.applyContext, subjectId: subject ? ERASED_USER_REF : s.applyContext.subjectId } } : {}),
-      ...(pendingAction ? { pendingAction: scrubAction(pendingAction) } : {}),
-      steps: s.steps.map((st) => ({ ...st, action: scrubAction(st.action) })),
-    };
-    await putSession(scrubbed);
-    rowsTouched += 1;
+    await guard.row(async () => {
+      const opener = forms.has(s.createdBy);
+      const subject = s.applyContext ? forms.has(s.applyContext.subjectId) : false;
+      if (!opener && !subject) return;
+      const { resultSummary: _r, error: _e, pendingAction, ...rest } = s;
+      const scrubbed: CuSession = {
+        ...rest,
+        task: '',
+        startUrl: originOnly(s.startUrl) ?? '',
+        createdBy: opener ? ERASED_USER_REF : s.createdBy,
+        ...(s.applyContext ? { applyContext: { ...s.applyContext, subjectId: subject ? ERASED_USER_REF : s.applyContext.subjectId } } : {}),
+        ...(pendingAction ? { pendingAction: scrubAction(pendingAction) } : {}),
+        steps: s.steps.map((st) => ({ ...st, action: scrubAction(st.action) })),
+      };
+      await putSession(scrubbed);
+      rowsTouched += 1;
+    }, s.sessionId);
   }
   // ADR 1136 P2a — the person's attached-browser row holds no audit value: delete it.
-  rowsTouched += await eraseBrowserPresence(tenantId, forms);
+  rowsTouched += (await guard.row(() => eraseBrowserPresence(tenantId, forms), 'eraseBrowserPresence')) ?? 0;
   if (rowsTouched > 0) log.info('computer_use_subject_erased', { tenantId, rowsTouched });
+  guard.done();
   return { rowsTouched };
 }
 

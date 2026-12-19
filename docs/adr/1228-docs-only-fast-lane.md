@@ -55,6 +55,14 @@ frontend source imports or reads a `docs/**/*.md`.
    steps, `check-adr-refs` among them. Extracting instead of listing means a check added to
    the gate is a check the lane runs. Missing or doubled markers, or a block below a floor of
    10 checks, refuse: a lane that ran no checks must never read green. 7 s measured.
+
+   > **CORRECTED 2026-12-19 (Proofline exit check, release manager session 76):** the
+   > count saw only bare `node "$ROOT/scripts/…"` lines. ADR 1252 then prefixed every
+   > check with `sc`, so on main the lane counted 1 check and refused every run. It also
+   > ran the block without `sc` defined. The count now includes `sc` and `sc_in <dir>`
+   > runs (27 checks on 2026-12-19). The default floor is now 20, and the lane defines
+   > `sc` with ci.sh's keep-going rule: any red check fails it.
+   > `scripts/test-docs-lane.sh` checks the real block against the floor.
 2. **The vitest files a doc change can reach** (`docs-lane.mjs affected`), per lane. A file
    runs when any of these holds:
    - Tracegate's own `decide()` at the merged commit cannot reuse its verdict, for any reason

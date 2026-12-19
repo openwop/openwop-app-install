@@ -15,6 +15,8 @@ import { Field } from '../../ui/Field.js';
 import { Notice } from '../../ui/Notice.js';
 import { useFormat } from '../../i18n/useFormat.js';
 import { config, fetchOpts } from '../../client/config.js';
+import { VisitorConsentBanner } from '../site/VisitorConsentBanner.js';
+import { noteLanding, visitorSignal } from '../site/visitorSignal.js';
 
 interface PublicProduct {
   productId: string; type: string; name: string; description?: string;
@@ -62,6 +64,10 @@ export function StorefrontPage({ orgId }: { orgId: string }): JSX.Element {
     const qs = next.toString();
     window.history.replaceState(window.history.state, '', `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`);
   }, [params]);
+
+  // How this visit arrived, so an order can say which campaign it came from. The banner
+  // below loads the visitor's decision; nothing is kept or sent before it allows it.
+  useEffect(() => { noteLanding(orgId); }, [orgId]);
 
   useEffect(() => {
     // grade-code H2: an active flag so the LAST click wins, not the last response.
@@ -186,6 +192,8 @@ export function StorefrontPage({ orgId }: { orgId: string }): JSX.Element {
             </div>
           )
       ) : null}
+      {/* ADR 0860 D6 — a page that uses a visitor key always offers the choice. */}
+      <VisitorConsentBanner orgId={orgId} />
     </div>
   );
 }
@@ -233,6 +241,7 @@ function CheckoutForm({ orgId, cart, total, currency, onBack, onPlaced, onDropLi
           // validates it against a real affiliate; junk is dropped). Mount-
           // agnostic read (the storefront is a custom /store mount, not a Route).
           ...(refCode ? { ref: refCode } : {}),
+          ...(visitorSignal(orgId) ?? {}),
           lines: Object.entries(cart).map(([productId, l]) => ({ productId, quantity: l.qty })),
         }),
       }));

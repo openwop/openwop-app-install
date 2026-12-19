@@ -12,9 +12,11 @@
  * Posture (review B3 / ADR 0651 D4 lesson — a fail-open default is a shape): with
  * NO guard registered for a channel, a `marketing` message is REFUSED with
  * `<channel>_egress_guard_missing`; a `transactional` one proceeds with a warn.
- * All-or-nothing (review S6): a refusal for ANY recipient refuses the message —
- * one `to[]` is one provider call, and the verdict carries a COUNT, never an
- * address.
+ * All-or-nothing per PROVIDER MESSAGE (review S6): a refusal for ANY address asked
+ * about refuses it, and the verdict carries a COUNT, never an address. A
+ * transactional message with several recipients is one provider message. A marketing
+ * one is a message per person (ADR 0848 D7), so `marketingGroupSend.ts` asks here for
+ * one person at a time: an opt-out skips that person and stops nobody else.
  */
 import { createLogger } from '../observability/logger.js';
 

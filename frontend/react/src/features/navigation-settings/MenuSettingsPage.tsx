@@ -2,7 +2,10 @@
  * ADR 0139 Phase 4 — the Menu-settings editor (admin surface).
  *
  * Edits one overlay layer at a time — the caller's personalization ("My layout")
- * or the shared workspace default ("Workspace default", superadmin). The display
+ * or the shared workspace default ("Workspace default", superadmin). Both sit on
+ * the adopter's build-time base layer (ADR 1106 D2), which the editor shows
+ * through and never writes: "Reset" clears the edited layer, so the menu goes
+ * back to the layers beneath it (the adopter's menu, or the stock one). The display
  * groups every editable nav item by its DECLARED menu + effective header (so it includes
  * items the layer has hidden — you can re-show them); editing writes sparse
  * overrides into the active layer and saves via the NavConfig provider.
@@ -16,10 +19,11 @@
 import { Button } from '../../ui/Button.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { FEATURES, GROUP_LABEL_KEYS, groupRank } from '../../chrome/features.js';
+import { FEATURES, groupRank } from '../../chrome/features.js';
 import type { FeatureTier } from '../../chrome/featureTypes.js';
 import { useNavConfig } from '../../chrome/navConfig/NavConfigProvider.js';
-import { mergeLayers, nextHeaderId, isCustomId, authorityAllows } from '../../chrome/navConfig/resolveNav.js';
+import { effectiveMenuConfig, adopterNav, adopterHeaderKeys, nextHeaderId, isCustomId, authorityAllows } from '../../chrome/navConfig/resolveNav.js';
+import { ADOPTER_MENU_LAYER } from '../../chrome/navConfig/adopterMenu.js';
 import { EMPTY_MENU_CONFIG, EMPTY_MENU_CONFIG_BUNDLE, type HeaderDef, type ItemOverride, type MenuConfig } from '../../chrome/navConfig/types.js';
 import { useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 import { PageHeader } from '../../ui/PageHeader.js';
@@ -34,7 +38,7 @@ import { isAdminCaller, useEffectiveAccess } from '../../client/useEffectiveAcce
 import { useUnsavedRouteGuard } from '../../ui/useUnsavedChangesWarning.js';
 import type { NavGroup } from '../../chrome/features.js';
 import { resolveMenuPreview } from './menuPreview.js';
-import { navLabel } from '../../chrome/navText.js';
+import { navGroupTitle, navLabel } from '../../chrome/navText.js';
 
 type Scope = 'user' | 'tenant';
 const EDIT_TIERS: FeatureTier[] = ['workspace', 'admin'];
@@ -43,6 +47,7 @@ interface EditableItem {
   path: string;
   label: string;
   declaredTier: FeatureTier;
+  /** The stock declared group (`FEATURES[].nav.group`) — the resolver's fallback. */
   declaredGroup: string;
   alwaysOn: boolean;
   featureId?: string;
@@ -82,13 +87,21 @@ export function MenuSettingsPage(): JSX.Element {
   const dirty = useMemo(() => JSON.stringify(working) !== JSON.stringify(baseline), [working, baseline]);
   const confirmLeave = useUnsavedRouteGuard(dirty);
 
-  // The effective config used for DISPLAY: for the user layer, the tenant default
-  // shows through beneath the working personalization.
-  const merged = useMemo<MenuConfig>(
-    () => (scope === 'tenant' ? working : mergeLayers(bundle.tenant, working)),
-    [scope, working, bundle.tenant],
+  const adopter = ADOPTER_MENU_LAYER;
+  // What the edited layer sits on: the adopter layer, plus the tenant default
+  // under a personal layout. A choice equal to it is stored as NO override, so
+  // the layer stays sparse and follows later changes to the layers beneath.
+  const beneath = useMemo<MenuConfig>(
+    () => (scope === 'tenant' ? effectiveMenuConfig(adopter) : effectiveMenuConfig(adopter, bundle.tenant)),
+    [scope, adopter, bundle.tenant],
   );
-  const preview = useMemo(() => resolveMenuPreview(scope, working, bundle, isVisible, authority), [scope, working, bundle, isVisible, authority]);
+  // The effective config used for DISPLAY — the same three-layer merge the
+  // rails resolve (`adopter ← tenant ← user`).
+  const merged = useMemo<MenuConfig>(
+    () => (scope === 'tenant' ? effectiveMenuConfig(adopter, working) : effectiveMenuConfig(adopter, bundle.tenant, working)),
+    [scope, adopter, working, bundle.tenant],
+  );
+  const preview = useMemo(() => resolveMenuPreview(scope, working, bundle, isVisible, authority, adopter), [scope, working, bundle, isVisible, authority, adopter]);
 
   const switchScope = async (next: Scope) => {
     if (next === scope || !(await confirmLeave())) return;
@@ -107,7 +120,7 @@ export function MenuSettingsPage(): JSX.Element {
       if (f.nav.featureId && !isVisible(f.nav.featureId)) continue;
       out.push({
         path: f.path,
-        label: navLabel(f.nav, tn),
+        label: navLabel(adopterNav(f.nav, adopter.items[f.path]), tn),
         declaredTier: f.tier,
         declaredGroup: f.nav.group,
         alwaysOn: f.nav.lockVisible === true,
@@ -115,19 +128,30 @@ export function MenuSettingsPage(): JSX.Element {
       });
     }
     return out;
-  }, [isVisible, tn, authority]);
+  }, [isVisible, tn, authority, adopter]);
 
-  const effGroup = (it: EditableItem): string => {
-    const want = merged.items[it.path]?.group;
-    if (want && (want === it.declaredGroup || !isCustomId(want) || merged.headers.some((h) => h.id === want))) return want;
+  const groupIn = (cfg: MenuConfig, it: EditableItem): string => {
+    const want = cfg.items[it.path]?.group;
+    if (want && (want === it.declaredGroup || !isCustomId(want) || cfg.headers.some((h) => h.id === want))) return want;
     return it.declaredGroup;
   };
+  const effGroup = (it: EditableItem): string => groupIn(merged, it);
   const isHidden = (it: EditableItem): boolean => !it.alwaysOn && merged.items[it.path]?.hidden === true;
+  const hiddenBeneath = (it: EditableItem): boolean => beneath.items[it.path]?.hidden === true;
+  // The value to store for a visibility choice. Hiding writes `true` unless the
+  // layers beneath already hide it. Showing writes an explicit `false` ONLY over an
+  // ADOPTER hide (that is what the adopter layer needs), never over a workspace-
+  // default hide: a personal layout cannot re-show what the workspace hid — the
+  // pre-adopter rule, where showing always wrote nothing.
+  const visibleValue = (it: EditableItem, visible: boolean): boolean | undefined => {
+    if (!visible) return hiddenBeneath(it) ? undefined : true;
+    const tenantHides = scope === 'user' && bundle.tenant.items[it.path]?.hidden === true;
+    return adopter.items[it.path]?.hidden === true && !tenantHides ? false : undefined;
+  };
 
-  const labelForHeader = (id: string): string => {
-    const h = merged.headers.find((x) => x.id === id);
-    if (h?.label) return h.label;
-    return tn(GROUP_LABEL_KEYS[id] ?? '', { defaultValue: id });
+  const titleIn = (cfg: MenuConfig, id: string, tier: FeatureTier): string => {
+    const h = cfg.headers.find((x) => x.id === id);
+    return navGroupTitle({ id, label: h?.label || id, custom: !!h?.label, labelKey: adopterHeaderKeys(adopter.headers, tier).get(id) }, tn);
   };
 
   // The selectable headers for a tier: built-in groups any item declares there +
@@ -139,7 +163,7 @@ export function MenuSettingsPage(): JSX.Element {
     for (const it of items) if (it.declaredTier === tier) add(effGroup(it));
     for (const h of merged.headers) if (h.tier === tier) add(h.id);
     ids.sort((a, b) => (merged.headers.find((h) => h.id === a)?.order ?? groupRank(a)) - (merged.headers.find((h) => h.id === b)?.order ?? groupRank(b)));
-    return ids.map((id) => ({ id, label: labelForHeader(id) }));
+    return ids.map((id) => ({ id, label: titleIn(merged, id, tier) }));
   };
 
   // ── mutations on the active layer ──────────────────────────────────────────
@@ -163,7 +187,9 @@ export function MenuSettingsPage(): JSX.Element {
     if (!label) return;
     setWorking((w) => ({
       ...w,
-      headers: [...w.headers, { id: nextHeaderId(w.headers.map((h) => h.id)), tier, label, custom: true }],
+      // Mint against the layers beneath too: a custom id they already use would
+      // otherwise be merged into (and silently take over) their header.
+      headers: [...w.headers, { id: nextHeaderId([...beneath.headers, ...w.headers].map((h) => h.id)), tier, label, custom: true }],
     }));
   };
 
@@ -309,7 +335,7 @@ export function MenuSettingsPage(): JSX.Element {
                         id={h.id}
                         tier={tier}
                         label={h.label}
-                        deletable={isCustomId(h.id)}
+                        deletable={isCustomId(h.id) && working.headers.some((x) => x.id === h.id)}
                         onRename={(v) => renameHeader(h.id, tier, v)}
                         onRemove={() => void removeHeader(h.id)}
                         renameLabel={t('rename')}
@@ -322,9 +348,10 @@ export function MenuSettingsPage(): JSX.Element {
                               item={it}
                               groupId={h.id}
                               hidden={isHidden(it)}
+                              suggestedGroupLabel={titleIn(beneath, groupIn(beneath, it), tier)}
                               headerOptions={headersForTier(tier)}
-                              onHeader={(gid) => patchItem(it.path, { group: gid === it.declaredGroup ? undefined : gid })}
-                              onVisible={(v) => patchItem(it.path, { hidden: v ? undefined : true })}
+                              onHeader={(gid) => patchItem(it.path, { group: gid === groupIn(beneath, it) ? undefined : gid })}
+                              onVisible={(v) => patchItem(it.path, { hidden: visibleValue(it, v) })}
                             />
                           </li>
                         ))}
@@ -352,7 +379,7 @@ function MenuPreview({ workspace, admin }: { workspace: NavGroup[]; admin: NavGr
     ? <p className="muted u-fs-12">{t('previewEmpty')}</p>
     : groups.map((group) => (
       <div key={group.id} className="u-flex u-flex-col u-gap-1">
-        <strong className="u-fs-12">{group.custom ? group.label : tn(GROUP_LABEL_KEYS[group.id] ?? '', { defaultValue: group.label })}</strong>
+        <strong className="u-fs-12">{navGroupTitle(group, tn)}</strong>
         <ul className="menu-preview-list">
           {group.items.map((item) => <li key={item.to}>{navLabel(item, tn)}</li>)}
         </ul>
@@ -392,14 +419,14 @@ function HeaderRow({ id, label, deletable, onRename, onRemove, renameLabel, remo
   );
 }
 
-function ItemRow({ item, groupId, hidden, headerOptions, onHeader, onVisible }: {
+function ItemRow({ item, groupId, hidden, suggestedGroupLabel, headerOptions, onHeader, onVisible }: {
   item: EditableItem; groupId: string; hidden: boolean;
+  /** The group the layers beneath the edited one put this entry in. */
+  suggestedGroupLabel: string;
   headerOptions: { id: string; label: string }[];
   onHeader: (groupId: string) => void; onVisible: (v: boolean) => void;
 }): JSX.Element {
   const { t } = useTranslation('navigation-settings');
-  const { t: tn } = useTranslation('nav');
-  const declaredGroupLabel = tn(GROUP_LABEL_KEYS[item.declaredGroup] ?? '', { defaultValue: item.declaredGroup });
   // ADR 0641 — exhaustive; see TIER_LABEL_KEY note above. A second copy of the
   // ternary lived here, so the bug had two sites and one fix would have left one.
   const DECLARED_TIER_LABEL_KEY: Record<FeatureTier, string> = {
@@ -410,7 +437,7 @@ function ItemRow({ item, groupId, hidden, headerOptions, onHeader, onVisible }: 
     <div className="surface-card u-flex u-flex-col u-gap-3">
       <div className="u-minw-0">
         <div className="u-fs-13">{item.label}</div>
-        <div className="muted u-fs-11">{t('suggested', { tier: declaredTierLabel, group: declaredGroupLabel })}</div>
+        <div className="muted u-fs-11">{t('suggested', { tier: declaredTierLabel, group: suggestedGroupLabel })}</div>
       </div>
       {/* The route's tier selects its shell and authority boundary (ADR 0203).
           Menu Settings may reorganize within that boundary, never advertise a

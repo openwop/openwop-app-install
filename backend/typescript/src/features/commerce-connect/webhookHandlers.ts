@@ -6,7 +6,7 @@
  */
 import { createLogger } from '../../observability/logger.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
-import { toStripeMinorUnits, fromStripeMinorUnits } from '../billing/stripeApi.js';
+import { toStripeMinorUnits, fromStripeMinorUnits } from '../../host/stripe/stripeApi.js';
 import type { ConnectStripeEvent } from '../billing/connectEventHook.js';
 import {
   sellerRows, accountIndex, seenEvents, payouts, orders, orderSellerIndex,

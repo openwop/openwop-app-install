@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/analytics/analyticsQuery.ts
++++ b/backend/typescript/src/host/analytics/analyticsQuery.ts
+@@ -147,7 +147,7 @@
+   const wanted = new Set(days);
+   const out: Array<{ key: string; sizeBytes: number | null }> = [];
+   for (const e of await store.list(tenantPrefix(tenantId))) {
+-    const day = partFileDayFor(e.key, tenantId);
++    const day = /day=(\d{4}-\d{2}-\d{2})\//.exec(e.key)?.[1] ?? null;
+     if (day === null || !wanted.has(day)) continue;
+     out.push(e);
+     if (out.length > ANALYTICS_QUERY_MAX_FILES) throw new AnalyticsRangeError(`the range holds more than ${ANALYTICS_QUERY_MAX_FILES} export files; narrow it`);

@@ -24,6 +24,7 @@ import { openPostgresStorage } from '../src/storage/postgres/index.js';
 import { PROBE_SQL, resetTenantTxCountsForTests, tenantContextLatch, tenantTxCounts } from '../src/storage/tenantTxContext.js';
 import { runUnderContract, runUnderWorkerContract } from '../src/storage/eventEraAdapter.js';
 import type { Storage } from '../src/storage/storage.js';
+import { lastRunChildFkReconcile } from '../src/storage/postgres/runChildFks.js';
 
 const ENV = 'OPENWOP_DB_TENANT_CONTEXT';
 let storage: Storage;
@@ -32,6 +33,10 @@ let saved: string | undefined;
 let bootQueries: string[] = [];
 beforeAll(async () => {
   storage = await openPostgresStorage('postgres://test/test');
+  // ADR 1222 D3 — boot starts the run-child FK reconciler without awaiting it. It runs on its own
+  // connection under the bypass marker (a host job), so let it finish before any case reads the
+  // shared query log: its statements are not the transaction under test.
+  await vi.waitFor(() => expect(lastRunChildFkReconcile()).not.toBeNull(), { timeout: 10_000 });
   bootQueries = [...seen];
 });
 beforeEach(() => { saved = process.env[ENV]; delete process.env[ENV]; seen.length = 0; resetTenantTxCountsForTests(); });

@@ -16,7 +16,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { __clearToggleStore } from '../src/host/featureToggles/service.js';
 import { __resetAssistantStore } from '../src/features/assistant/assistantService.js';
-import { enqueueActionWithApproval } from '../src/features/assistant/actionApproval.js';
+import { enqueueActionWithApproval } from '../src/host/actionQueue/approval.js';
 import { getApproval, getAssistantActionProjector } from '../src/host/approvalService.js';
 import * as approvalService from '../src/host/approvalService.js';
 import { getReview, listReviews, type ReviewAuthCtx } from '../src/host/reviewProjection.js';

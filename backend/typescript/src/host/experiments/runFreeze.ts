@@ -67,7 +67,7 @@ export function assignAt(exp: Experiment, unitKey: string, asOf: string): UnitAs
   // A ramp epoch carries its band layout (ADR 0950 D3); the layout, not the
   // per-arm totals, decides which band a bucket falls in.
   const arms = epoch.layout ?? exp.arms.map((a) => ({ key: a.key, weight: epoch.weights[a.key] ?? 0 })).filter((a) => a.weight > 0);
-  const key = assignWeightedVariant(unitKey, exp.assignmentScope ?? exp.experimentId, exp.salt, arms);
+  const key = assignWeightedVariant(unitKey, exp.assignmentScope ?? exp.experimentId, exp.salt, arms, exp.assignmentHash);
   const arm = exp.arms.find((a) => a.key === key);
   return arm ? { arm, epoch: epoch.epoch, weights: epoch.weights } : null;
 }

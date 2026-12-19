@@ -145,8 +145,8 @@ const EMITTED: readonly string[] = [
   // features/users/emit.ts
   'host.users.user.provisioned', 'host.users.user.deactivated', 'host.users.user.reactivated', 'host.users.user.erased',
   // Already under the vendor org in-process (ADR 0674 renames).
-  'openwop-app.entities.entity-written', // features/entities/entitiesService.ts
-  'openwop-app.servicedesk.ticket-reply-approved', // features/assistant/actionExecution.ts
+  'openwop-app.entities.entity-written', // host/contentKernel/entitiesService.ts
+  'openwop-app.servicedesk.ticket-reply-approved', // features/service-desk/replyAction.ts
   'openwop-app.servicedesk.ticket-sla-breached', // features/service-desk/sla.ts
   'openwop-app.whatsapp.health-degraded', // features/whatsapp/health.ts
   // features/service-desk/tickets.ts — `ticketMutated(verb: 'created' | 'message-appended' | 'status-changed' | 'assigned')`.

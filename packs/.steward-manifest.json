@@ -317,9 +317,9 @@
       "digest": "de337885ef410e4593b5518cac7014eb2b57946f306ecbacd5567947c7a0e749"
     },
     "feature.campaign-autopilot.nodes": {
-      "version": "1.3.0",
+      "version": "1.4.0",
       "files": 2,
-      "digest": "2013714ce09a43833303690616fd50538ae5376b0cf2acbcae3dfd8798ae7f98"
+      "digest": "c9fba922b6d7078871f42f758a9c7d4c0ea2ee8dc7d540b1f47c9bf991857117"
     },
     "feature.campaign-brief.artifact-types": {
       "version": "1.0.0",
@@ -327,19 +327,19 @@
       "digest": "3f3dcee36f596797314bf9a514d1663016d992051e7d38d3f7893bb795fc9410"
     },
     "feature.campaign-brief.nodes": {
-      "version": "1.7.2",
+      "version": "1.7.3",
       "files": 2,
-      "digest": "71afa972e9c8e58543c7ebf785420d180965272397a74904dbc9385e606c8ea4"
+      "digest": "3a90d72b68aa6e8c82b849e7a6215eab7031afdde8f0febe59e176d816dc1b64"
     },
     "feature.campaign-channels.nodes": {
-      "version": "1.21.1",
-      "files": 4,
-      "digest": "a4f934e24f8f48a7953c058bf94ea21ce6e95946b3e322e364a4110088062d45"
+      "version": "1.23.0",
+      "files": 5,
+      "digest": "7b047c9477d9b83c49be59f4222eb6f9fbfa88b125d464ae5c965351fdc16105"
     },
     "feature.campaign-connectors.nodes": {
-      "version": "1.7.0",
+      "version": "1.7.1",
       "files": 2,
-      "digest": "7893a2146d7033f4ef8739053b0c35ee52467c9e0cf5760c5159659fcbd93b5f"
+      "digest": "41f715776dd1982f3cb5c27aad53b8a6f71f5bb8c83a7dc26726f2d8436ffa6a"
     },
     "feature.campaign-intel.nodes": {
       "version": "1.8.0",
@@ -347,9 +347,9 @@
       "digest": "a3f0e320d7d5be74c5c5db5cf1b37fbacae3192ef034b779a8a7e2c3ff9cfdfe"
     },
     "feature.campaign-journeys.nodes": {
-      "version": "1.10.0",
-      "files": 2,
-      "digest": "d50eaba9c36c6958bf903e4a2232e0908a7bc6c475beee0042a6e2ee9c275059"
+      "version": "1.11.0",
+      "files": 3,
+      "digest": "7d971db6fe2eac7c5d9f7135962870dfe690739c2d9382ed7721ef9e46ec09d3"
     },
     "feature.campaign-ops.nodes": {
       "version": "1.5.0",
@@ -357,9 +357,9 @@
       "digest": "28f9a46ba32d091ff93fa1e22a671f75d40e4725b3bc4d7d2979f70f66fed64d"
     },
     "feature.campaign-orchestration.nodes": {
-      "version": "1.8.0",
+      "version": "1.9.0",
       "files": 2,
-      "digest": "e14a57aed5ab4c83e450145e2504203bf9267c0f8094573357709aa709a27fa5"
+      "digest": "eb801efabae9a13f0e9ab728f917b331f760839cf5b721aa2dbeb08c7b44fb78"
     },
     "feature.campaign-playbooks.nodes": {
       "version": "1.0.0",
@@ -417,9 +417,9 @@
       "digest": "c8b9db9fe456597d016ec1dc35d39c864b590d89c23197408dab4af8f77f8647"
     },
     "feature.creative-briefs.nodes": {
-      "version": "1.5.0",
+      "version": "1.5.1",
       "files": 2,
-      "digest": "11037f9245979be946bcd1469d27a31a329a84e486fcc4e08912bd8edd2b8425"
+      "digest": "bdaebc7883bb0fa9b92ceb6e391c65e2b49b1ab5e64a5bd481033f291f5af84f"
     },
     "feature.creative-video.nodes": {
       "version": "1.4.0",
@@ -482,9 +482,9 @@
       "digest": "16fdc5b0f2569a237aa3670467cf550e051972bd3fcf0001196e17458eddcbec"
     },
     "feature.experiments.nodes": {
-      "version": "1.4.0",
+      "version": "1.5.0",
       "files": 2,
-      "digest": "57fabe5a45681f7d140f9b97614acd0e5d5b22e7b26dbdc0acfe0c6393a3266c"
+      "digest": "85f49a21716420ef11fc17ee1ed16d70b83bbe3035b8c90ac9198b8d3e10be09"
     },
     "feature.forms.nodes": {
       "version": "1.2.1",
@@ -512,9 +512,9 @@
       "digest": "130bb50754e9f76b007fe0ff644959d692d355e32e5add09bacdb9574e374a3d"
     },
     "feature.kb.nodes": {
-      "version": "1.3.0",
+      "version": "1.4.0",
       "files": 11,
-      "digest": "ca41927367c91b458374dc6ade87ee8ee58b3ae8b9f2c8ab173eca6473d8ed7b"
+      "digest": "0025e46be7014483761a98d95e1f2a040f93c0557d6759fbcdfb2a1519b560b3"
     },
     "feature.knowledge-sync.nodes": {
       "version": "1.0.1",
@@ -557,9 +557,9 @@
       "digest": "88e45fe5032c23b93d01b0cd303fc1803028b944eee9dd078d4a70579c3065aa"
     },
     "feature.production.nodes": {
-      "version": "1.2.1",
+      "version": "1.2.3",
       "files": 2,
-      "digest": "6b3dccd67e38ec27ab9df99973ef18c7b3f083ee9924791fb130581f7a0f321b"
+      "digest": "cbcfd39d057c64c57c5c82aa37d00668163d526934ece4566e999f5efc6bc549"
     },
     "feature.profiles.nodes": {
       "version": "1.2.0",
@@ -674,7 +674,7 @@
     "vendor.myndhyve.ads-platforms": {
       "version": "1.1.0",
       "files": 8,
-      "digest": "a60dd84b384cd6c2bb9831c1c898be308cd7d06a500c53100eb709323505536f"
+      "digest": "0c4000b45161e245e6fa0d9b70d1b9705eabf11f0830ad3995e92943c57eb23d"
     },
     "vendor.myndhyve.ads-policy": {
       "version": "1.1.0",
@@ -982,9 +982,9 @@
       "digest": "37b60ecc2ce2b91716bc9931db5eac12819940f0ee7841f478e9a6316fde0a7b"
     },
     "vendor.openwop-app.kb.agents": {
-      "version": "1.0.3",
+      "version": "1.0.4",
       "files": 2,
-      "digest": "3ac964cca2d59f3a809644e90f53716b24a8ab4408486822d1340b15b0d64097"
+      "digest": "34cbd8fcb7b450e77584ab2848b4c6f9992907bb04372fd1988d3825a8826cf8"
     },
     "vendor.openwop-app.marketplace.agents": {
       "version": "1.0.3",

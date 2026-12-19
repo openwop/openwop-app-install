@@ -419,6 +419,191 @@ camera move is built on this same seam.
 | P5 | Pack-build inlining (D3a): pinned compiler, generated `film-scenes-runtime.mjs`, `contracts/filmSceneDriver.ts`, app-build and startup pin checks, `scene_renderer_drift`, preview frame rule | **Draws identically on every path:** a fixture film with the host test renderer, sampled at fixed `(step, progress)` points including mid-cue, mid-reversal and mid-transition, is drawn by the live `FilmStage`, by the offline `film.html` (opened from `file:` in the same Chromium) and by the MP4 path's frame for the same time; each scene element's pixel region matches the stage's within ADR 1127's SSIM tolerance, and the evaluator state (`phase`, pose) is equal. A drifted pack copy is refused at startup for export (`scene_renderer_drift`) and the live stage still draws; the in-app release preview frame has `sandbox` without `allow-same-origin` |
 | P4 | ADR 1127 obligations: `renderCore` frame state carries `phase` and transition composites; job rasteriser runs the same modules in headless Chromium; `RenderResult` records renderer build hashes | Test renderer frames match between the live stage and the job within ADR 1127's SSIM tolerance; a render where a renderer cannot mount **fails typed** (`scene_renderer_unavailable`) instead of drawing the fallback |
 
+> **CORRECTED 2026-12-02 (T1 implementation, branch `feat/films-1208-transitions`).**
+> What T1 shipped differs from the table above in five places:
+>
+> 1. **The schema-checker generalisation moved from P1 into T1** (user direction when
+>    the build started). `checkSchema` takes `pattern` from the schema, defaults
+>    `required` to `[]`, checks `boolean`, and words its errors through
+>    `SchemaCheckOptions`; `FILM_CHECK` keeps every film message.
+>    `test/films-1208-identity.test.ts` pins every existing error path and message
+>    against a snapshot taken before any change. **One message changes, and not
+>    because of the generalisation:** adding `enter` to the scene object means a scene
+>    with notes plus ONE unknown key no longer trips the "more keys than fields" bound,
+>    so the next check names the key (`Unknown field: html.` instead of
+>    `Unknown fields are not permitted.`), at the same path, still refused. The test
+>    lists it by name; P1's `phase` will add the same kind of entry for poses.
+> 2. **P0 is not met yet.** ADR 1207 is being built in parallel, so "Back reverses a
+>    transition by ADR 1207's table" is witnessed against today's `moveFilm`: Back
+>    mid-transition cuts to the settled previous step, which is exactly what
+>    `composite(0)` shows. The transition is an ordinary timed step, so ADR 1207 P3's
+>    reversal applies to it with no transition-specific code; re-run
+>    `filmTransitions.test.tsx` when 1207 P3 lands.
+> 3. **`FilmTransition.overlay` is deferred to P3**, which defines the renderer
+>    contract it names. T1's interface is `{ id, composite }`.
+> 4. **An unknown transition id is refused on every path in T1**, reads included,
+>    because only host built-ins exist. Read tolerance for an adopter transition
+>    the install no longer has is decided with the adopter registry (P2).
+> 5. **The audience viewer's own reduced-motion preference also cuts a transition**
+>    (`FilmStage`'s `reducedMotion`), not only the presenter's transport. A
+>    transition mirrored from a presenter without reduced motion would otherwise
+>    still animate on a reduced-motion audience screen. Cue animation in the audience
+>    window is unchanged.
+>
+> No editor control for `enter` ships in T1 (it is not in T1's scope); film data
+> sets it.
+
+> **CORRECTED 2026-12-02 (P1 implementation, branch `feat/films-1208-p1-scene-contract`).**
+>
+> 1. **Where the registry comes from before P2.** `contracts/filmSceneRegistry.ts`
+>    exports `installFilmRegistry()`, the ONE registry both the backend and the browser
+>    pass to `validateFilm`. In P1 it is empty, so every `'scene'` element is refused
+>    on write and drawn as `alt` on read. P2 fills it from the generated adopter index;
+>    callers do not change.
+> 2. **The signature is `validateFilm(value, registry?, mode = 'write')`.** D4 names
+>    strict and tolerant paths; the mode argument is how a path says which it is. The
+>    default is strict, so a caller that forgets both fails closed. Rehearsal-take
+>    checks (`contracts/filmPerformance.ts`) and every browser load use `read`.
+> 3. **The bounded checker treats an object WITHOUT `additionalProperties: false` as
+>    open.** Only `FILM_SCHEMA`'s `params` is such an object (checked semantically);
+>    every other film object is closed as before, and a params schema that leaves an
+>    object open is refused (`filmParamsSchemaIssues`), so no params path can pass
+>    unknown keys silently.
+> 4. **The seed half of review M5 is pinned one level down.** The `from-artifact`
+>    route needs a real readable run, so `test/films-1208-writers.test.ts` captures
+>    the config the films feature hands the canvas-editor seam and checks that BOTH
+>    the save and the seed validator are the strict registry check. The save,
+>    presenter and audience routes are tested over HTTP
+>    (`test/films-1208-routes.test.ts`).
+> 5. **D5's first fallback ships now.** Until P3 draws anything, `FilmStage` shows a
+>    scene element's `alt` in its box and appends it to the stage label (never the
+>    params), exactly as for a missing image.
+> 6. **One more intentional message change.** Adding `phase` to the pose schema
+>    means `initial` with ONE unknown key now reports `Unknown field: <key>.` instead of
+>    `Unknown fields are not permitted.`, at the same path, still refused. Listed by
+>    name in `test/films-1208-identity.test.ts`.
+
+> **CORRECTED 2026-12-02 (P2 implementation, branch `feat/films-1208-p2-adopter-registry`).**
+>
+> 1. **P1's correction note 1 is overtaken: the install registry is per side, and
+>    callers changed.** The contract holds the pure `composeFilmRegistry` (and
+>    `EMPTY_FILM_REGISTRY`); it cannot import a Vite glob or a backend-generated
+>    module. The backend's copy is `backend/.../src/features/filmSceneRegistry.ts`
+>    (`installFilmRegistry()`, from the generated
+>    `src/features/adopterFilmScenes.generated.ts`). The browser's copy is
+>    `frontend/react/src/filmScenes/registry.ts` (`FILM_REGISTRY`, from an eager glob).
+>    Both call the same compose function, so both refuse the same things at boot.
+>    `contracts/filmPerformance.ts` now validates with `read` and NO registry: its
+>    callers already read the film through the install registry, and the contract
+>    stays free of install state.
+> 2. **Descriptor files export exactly one of `filmSceneDescriptor` or
+>    `filmTransitionDescriptor`.** A transition descriptor is `{ id }`. Descriptors
+>    are refused if they carry anything that is not JSON data (a function, for
+>    example) or any field outside `id`, `paramsSchema`, `maxParamsBytes` and
+>    `sourceSha256` (the D3a pin, format-checked now and enforced in P5).
+> 3. **The owner is checked on each side against what that side knows:** the backend
+>    against its ADR 1031 adopter feature directories, the browser against its adopter
+>    frontend features' `id` (which names the backend feature, ADR 1031 P2). The
+>    `openwop.` namespace is reserved for host built-ins.
+> 4. **An adopter transition the install no longer has is tolerated on read** (a cut),
+>    and refused on write, the same rule as an unknown renderer. This settles T1
+>    note 4.
+> 5. **"Refused at boot in development and in CI" for transitions is stricter.**
+>    Adopter transition modules are lazy, so their composites are checked when each
+>    module loads, in every environment: one that fails `filmTransitionIssues`, or
+>    whose module names another id, is never used (the stage cuts) and logs an error.
+> 6. **The harness lives in `contracts/filmSceneHarness.ts` and takes a surface
+>    factory.** jsdom has no canvas, so the host's own tests use a small software 2D
+>    surface. An adopter checks `OffscreenCanvas` support by passing an
+>    `OffscreenCanvas`-backed surface in a real browser. Beyond D7's list, it also traps
+>    `sessionStorage`, `Math.random`, `Date.now` and `performance.now`.
+> 7. **`contracts/adopter/` is an adopter-owned path.** It is gitignored-by-convention
+>    upstream, and the white-label zip build refuses to ship a tracked file there,
+>    like the other ADR 1031 paths.
+>
+> **DeckTalk's upstream asks (ADR-0097, decktalk#158), recorded 2026-12-02.** Each
+> has a DeckTalk stopgap. Decisions:
+>
+> - **U1, a backend registry seam outside `src/features/`: delivered in P2.** It is
+>   `src/features/filmSceneRegistry.ts`, the same seam the films routes use, not an
+>   adopter-only path. Adopter backend code calls
+>   `validateFilm(value, installFilmRegistry(), mode)` without importing
+>   `features/films`.
+> - **U2, per-renderer export status (`ok | scene_renderer_drift`) from the startup
+>   pin check, readable through U1: assigned to P5**, which builds that check.
+> - **U3, a `FILM_SCENE_COMPILER` constant (esbuild version and options) in
+>   `contracts/`: assigned to P5** (D3a).
+> - **U4, a host generator library: NOT taken.** D3a puts the generator in the
+>   adopter's pack build, not in host scope, so the adopter owns the whole script.
+>   Recorded as a follow-up. Revisit it if a second adopter needs the same
+>   generator.
+
+> **CORRECTED 2026-12-02 (P3 implementation, branch `feat/films-1208-p3-stage-scenes`).**
+>
+> 1. **`contracts/filmSceneDriver.ts` ships in P3, not P5.** The stage needs the
+>    shared-context driver to draw at all; P5 adds only the inlining and pin checks.
+>    It is self-contained (type imports only) so P5 can inline it unchanged.
+> 2. **Instance lifetime is the element's mount.** An instance exists while a scene
+>    element is on a rendered stage: the current scene, the outgoing scene of a
+>    running transition, and the presenter's "up next" preview. Leaving the stage
+>    disposes it. That satisfies "created when current or next, disposed when more
+>    than one scene away" without a separate scheduler. The document budget is 8
+>    live instances; past it an element shows `alt`.
+> 3. **`FilmTransition.overlay` lands here** (deferred from T1). It is typed loosely in
+>    `contracts/filmTransitions.ts`, structurally the browser's `FilmSceneRenderer`,
+>    because that module is shared with the backend, which has no DOM types. The stage
+>    draws it in a third layer above both scenes with `phase` = transition progress,
+>    only while the transition runs, and never under reduced motion.
+>    `filmTransitionOverlayIssues` (harness) checks that it draws nothing at both ends.
+>    The load-time check in the browser covers `composite` only, because it has no
+>    pixel surface to spare.
+> 4. **The registry, modules and driver reach the stage through a React context**
+>    (`filmScenes/context.ts`), defaulting to the install registry and the document
+>    driver. The presenter's two stages and the audience window therefore share one
+>    driver, and tests supply their own.
+> 5. **The render-scale ladder** (D7) steps on each element draw's measured time
+>    (down above 12 ms, up below 4 ms) and scales the canvas's pixel size; the
+>    renderer's `pixelRatio` is the device pixel ratio at `init`.
+
+> **CORRECTED 2026-12-02 (P5 host side, branch `feat/films-1208-p5-pins`).**
+> openwop-app builds only the host half of D3a; the pack generator and
+> `film-scenes-runtime.mjs` are DeckTalk's.
+>
+> 1. **The driver pin is a constant, not a startup hash.** The runtime image has no
+>    `contracts/` directory (only the builder stage does), so the backend cannot
+>    hash `contracts/filmSceneDriver.ts` at boot. `FILM_SCENE_DRIVER_SHA256` in
+>    `contracts/filmSceneCompiler.ts` is the pin; `test/films-1208-pins.test.ts` reds
+>    when the driver changes without it.
+> 2. **`sourceSha256` is now REQUIRED** in every adopter descriptor, transitions
+>    included ("the same rules", D6): a transition's `composite` and overlay are code
+>    the release inlines too. A transition descriptor is `{ id, sourceSha256 }`.
+> 3. **Startup status has three values, not two (U2):** `ok`, `scene_renderer_drift`
+>    (a mounted pack inlines a different source, a source that does not hash to its
+>    own claimed pin, or a different driver), and `not_packaged` (no mounted pack
+>    carries it). `filmExportIssues(film)` in `src/features/filmSceneRegistry.ts` (the U1
+>    seam) turns them into typed codes, `scene_renderer_drift` and
+>    `scene_renderer_unavailable`; the adopter's release and render code refuses on
+>    them. No new `OpenwopErrorCode` was added: the callers are host-extension code.
+>    The check imports a pack's runtime module only when the registry has adopter
+>    entries, so upstream it imports nothing.
+> 4. **`literalSha256` is not checked by the host.** Recomputing it needs the pinned
+>    compiler, so it stays in the adopter's test, as the "The test" bullet says.
+> 5. **The import rule lives in the app-build check**
+>    (`scripts/check-film-scene-pins.mjs`, `filmSceneImportIssues`, in the frontend
+>    `build` chain), which an adopter's generator may import. `FILM_SCENE_COMPILER`
+>    (U3) is in `contracts/filmSceneCompiler.ts`, pinned to the esbuild both
+>    lockfiles carry.
+> 6. **The preview-frame condition is a host component:** `filmScenes/FilmReleaseFrame`
+>    is the only in-app release preview. It sets `sandbox="allow-scripts"` (no
+>    `allow-same-origin`), loads only http(s) URLs, never `srcdoc`, and a ratchet test
+>    refuses `srcDoc` or `allow-same-origin` frames anywhere in the films code.
+> 7. **Not built here:** P5's cross-path acceptance (the stage, `film.html` from
+>    `file:` and the MP4 frame drawing a fixture identically). It needs DeckTalk's
+>    generator and release runtime and belongs to DeckTalk's P5 test.
+>
+> **P4 is not started.** It is obligations on ADR 1127, which is Proposed with no
+> `renderCore`, job rasteriser or `RenderResult`. It waits for ADR 1127's code.
+
 ## Replay, determinism and headless render
 
 - Everything a renderer or transition draws is a function of evaluator output

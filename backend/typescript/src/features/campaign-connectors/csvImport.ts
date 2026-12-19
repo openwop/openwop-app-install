@@ -141,6 +141,14 @@ const num = (raw: string | undefined): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
+/** Validate calendar components without Date's rollover or year 0–99 remapping. */
+function isCalendarDay(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1) return false;
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const lastDay = month === 2 ? (leapYear ? 29 : 28) : ([4, 6, 9, 11].includes(month) ? 30 : 31);
+  return day <= lastDay;
+}
+
 /** R2 CC-SP-9 — MM/DD is the default, but a swapped export must not silently
  *  land on the wrong day: a first component >12 is unambiguously DD/MM (parsed
  *  as such, flagged) — the old code built an invalid month and mislabelled the
@@ -148,7 +156,11 @@ const num = (raw: string | undefined): number | null => {
  *  valid dates, so the import can disclose the assumption ONCE. */
 function parseDate(raw: string | undefined): { iso: string; ambiguous: boolean; swapped: boolean } | null {
   const s = String(raw ?? '').trim();
-  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return { iso: s.slice(0, 10), ambiguous: false, swapped: false };
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  if (iso) {
+    if (!isCalendarDay(Number(iso[1]), Number(iso[2]), Number(iso[3]))) return null;
+    return { iso: s.slice(0, 10), ambiguous: false, swapped: false };
+  }
   const m = /^(\d{1,2})[/.](\d{1,2})[/.](\d{2,4})$/.exec(s); // MM/DD/YYYY (US default)
   if (m) {
     const yyyy = m[3].length === 2 ? `20${m[3]}` : m[3];
@@ -156,7 +168,7 @@ function parseDate(raw: string | undefined): { iso: string; ambiguous: boolean; 
     let dd = Number(m[2]);
     let swapped = false;
     if (mm > 12 && dd <= 12) { [mm, dd] = [dd, mm]; swapped = true; }
-    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return null;
+    if (!isCalendarDay(Number(yyyy), mm, dd)) return null;
     const ambiguous = !swapped && mm <= 12 && dd <= 12 && mm !== dd;
     return { iso: `${yyyy}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`, ambiguous, swapped };
   }

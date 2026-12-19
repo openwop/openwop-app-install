@@ -46,6 +46,10 @@ export type BrokeredCallDeps = Pick<BrokeredEgressDeps, 'tenantId' | 'actingUser
 
 export type BrokeredPostOutcome =
   | { outcome: 'no_connection' }
+  /** ADR 1214 P2 — the connection is fine, but its token expired and the provider
+   *  could not be reached to refresh it. Nothing was sent. Retry later; never ask the
+   *  person to reconnect. */
+  | { outcome: 'provider_unavailable'; provider: string; nextAttemptAt?: string }
   | { outcome: 'insecure_base' }
   /** ADR 1053 D1 — `connectFailed`: the dial itself failed (refused, unresolved,
    *  connect timeout), so no request byte reached the provider. A paid-send caller
@@ -95,7 +99,10 @@ export async function brokeredPost(
      *  endpoint embeds a public credential half (e.g. Twilio's `AccountSid` in
      *  the path). The builder runs host-side; it MUST only use the public half. */
     url: string | ((secret: string) => string);
-    body: string;
+    /** The body, or a builder called once the connection and the egress checks have passed,
+     *  for a body whose making has an effect (an unsubscribe link is a stored row). A builder
+     *  that throws propagates; nothing has been sent. */
+    body: string | (() => Promise<string>);
     contentType?: string;
     authScheme?: AuthScheme;
     /** Where the broker writes its resolved secret — default `authorization`; some
@@ -133,6 +140,7 @@ export async function brokeredPost(
     ...(opts.connectionId !== undefined ? { connectionId: opts.connectionId } : {}),
   });
   if (!resolved) return { outcome: 'no_connection' };
+  if (resolved && 'unavailable' in resolved) return { outcome: 'provider_unavailable', provider: resolved.unavailable.provider, ...(resolved.unavailable.nextAttemptAt ? { nextAttemptAt: resolved.unavailable.nextAttemptAt } : {}) };
   const url = typeof opts.url === 'function' ? opts.url(resolved.secret) : opts.url;
   // ADR 0187 — enforce the tenant egress firewall (+ SSRF baseline) before dial.
   await assertEgressAllowed(deps.tenantId, url);
@@ -153,11 +161,12 @@ export async function brokeredPost(
       return n !== authName && n !== 'content-type';
     }),
   );
+  const body = typeof opts.body === 'function' ? await opts.body() : opts.body;
   try {
     const res = await undiciFetch(url, {
       method: 'POST',
       headers: { 'content-type': opts.contentType ?? 'application/json; charset=utf-8', ...safeExtra, [authName]: authHeader(opts.authScheme ?? 'bearer', resolved.secret) },
-      body: opts.body,
+      body,
       dispatcher: webhookEgressDispatcher(),
       redirect: 'error',
       signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -171,6 +180,10 @@ export async function brokeredPost(
 
 export type BrokeredDerivedPostOutcome =
   | { outcome: 'no_connection' }
+  /** ADR 1214 P2 — the connection is fine, but its token expired and the provider
+   *  could not be reached to refresh it. Nothing was sent. Retry later; never ask the
+   *  person to reconnect. */
+  | { outcome: 'provider_unavailable'; provider: string; nextAttemptAt?: string }
   | { outcome: 'host_not_allowed'; host: string }
   | { outcome: 'insecure_base' }
   /** The exchange answered, but without a usable derived token. Nothing was posted.
@@ -240,6 +253,7 @@ export async function brokeredDerivedPost(
     ...(opts.orgOnly ? { orgOnly: true } : {}),
   });
   if (!resolved) return { outcome: 'no_connection' };
+  if (resolved && 'unavailable' in resolved) return { outcome: 'provider_unavailable', provider: resolved.unavailable.provider, ...(resolved.unavailable.nextAttemptAt ? { nextAttemptAt: resolved.unavailable.nextAttemptAt } : {}) };
   const failed = (err: unknown, phase: 'exchange' | 'post'): BrokeredDerivedPostOutcome => {
     const timedOut = err instanceof Error && err.name === 'TimeoutError';
     return { outcome: 'request_failed', timedOut, phase, ...(!timedOut && failedBeforeConnect(err) ? { connectFailed: true } : {}) };
@@ -290,6 +304,10 @@ export async function brokeredDerivedPost(
  *  never substring). */
 export type BrokeredFetchOutcome =
   | { outcome: 'no_connection' }
+  /** ADR 1214 P2 — the connection is fine, but its token expired and the provider
+   *  could not be reached to refresh it. Nothing was sent. Retry later; never ask the
+   *  person to reconnect. */
+  | { outcome: 'provider_unavailable'; provider: string; nextAttemptAt?: string }
   | { outcome: 'host_not_allowed'; host: string }
   | { outcome: 'insecure_base' }
   /** ADR 1035 D1 — an instance-scoped provider whose authorized connections are
@@ -395,6 +413,7 @@ export async function brokeredFetch(
     ...(opts.orgOnly ? { orgOnly: true } : {}),
   });
   if (!resolved) return { outcome: 'no_connection' };
+  if (resolved && 'unavailable' in resolved) return { outcome: 'provider_unavailable', provider: resolved.unavailable.provider, ...(resolved.unavailable.nextAttemptAt ? { nextAttemptAt: resolved.unavailable.nextAttemptAt } : {}) };
   if ('refused' in resolved) return { outcome: 'instance_refused', error: resolved.refused };
 
   // ADR 1035 D1 — the parsed `href` the pin checked is what is dispatched.

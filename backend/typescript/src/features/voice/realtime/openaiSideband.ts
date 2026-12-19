@@ -118,8 +118,8 @@ async function persistTranscript(s: SidebandSession, role: 'user' | 'assistant',
     // speaker may edit/delete it like a typed row. Assistant turns stay author-less.
     authorSubject: role === 'user' ? (s.authority?.subject ?? null) : null, createdAt: new Date().toISOString(),
   };
+  // ADR 0695 sweep (2026-12-19) — no `updateChatSession` bump after the append: `appendChatMessage` bumps `message_count` atomically, and writing back the count read before it lost concurrent appends' increments.
   await hostExtStorage().appendChatMessage(record);
-  await hostExtStorage().updateChatSession(s.tenantId, s.conversationId, { messageCount: session.messageCount + 1, updatedAt: new Date().toISOString() });
   // Publish the live-delivery event so an OPEN chat gets the turn immediately (not only on
   // reload). The OpenAI browser holds audio-only WebRTC — it never sees a transcript — so this
   // bus frame is the sole live path. 1:1/agent voice chats aren't multi-party, so the bus's
@@ -387,8 +387,8 @@ async function persistVoiceApprovalNotice(
       meta: JSON.stringify({ source: 'voice-realtime', ...meta }),
       authorSubject: null, createdAt: new Date().toISOString(),
     };
+    // ADR 0695 sweep (2026-12-19) — no `updateChatSession` bump after the append: `appendChatMessage` bumps `message_count` atomically, and writing back the count read before it lost concurrent appends' increments.
     await hostExtStorage().appendChatMessage(record);
-    await hostExtStorage().updateChatSession(s.tenantId, s.conversationId, { messageCount: session.messageCount + 1, updatedAt: new Date().toISOString() });
     publishChatMessageAppended(record, s.tenantId);
   } catch (err) {
     log.warn('voice_approval_notice_failed', { error: err instanceof Error ? err.message : String(err) });

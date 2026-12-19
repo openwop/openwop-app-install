@@ -52,7 +52,9 @@
  */
 import { readFileSync } from 'node:fs';
 import { relative } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { collectFeatureRatchetDeclarations } from './helpers/featureRatchetDeclarations.js';
+import { mergeFeatureDeclarations, reasonlessDeclarations } from './helpers/featureRatchetSeams.js';
 import { SRC_ROOT, scanDurableListSites, scanEmptyPrefixScans, sourceFiles } from './helpers/durableListSites.js';
 import { stripComments } from './helpers/stripComments.js';
 
@@ -88,7 +90,7 @@ const COLLECTION_LIST_SITES: Record<string, number> = {
   'features/connections/mcpReachVerifier.ts': 1,
   'features/connections/oauthClientStore.ts': 2,
   'features/connections/oauthFlow.ts': 2,
-  'features/conversation-tools/approvalLedger.ts': 2,
+  'host/conversationTools/approvalLedger.ts': 2,
   'features/creative-briefs/creativeBriefsService.ts': 2,
   'features/creative-briefs/render/renderService.ts': 1,
   'features/crm/entities/pipelines.ts': 1,
@@ -98,8 +100,8 @@ const COLLECTION_LIST_SITES: Record<string, number> = {
   'features/developer-keys/cliLogin.ts': 2, // census wave F eraseCliLoginSubject: sign-in rows carry no tenant index (24 h scratch, tenantKey field)
   'features/documents/documentsService.ts': 6,
   'features/documents/erasure.ts': 8,
-  'features/entities/entitiesService.ts': 4,
-  'features/entities/systemIndex.ts': 1,
+  'host/contentKernel/entitiesService.ts': 4, // core-shrink W2c — moved from features/entities with the kernel
+  'host/contentKernel/systemIndex.ts': 1,
   'features/environments/erasure.ts': 3,
   'features/funnels/funnelsService.ts': 2,
   'features/funnels/offerDecisions.ts': 1,
@@ -138,7 +140,7 @@ const COLLECTION_LIST_SITES: Record<string, number> = {
   'host/compensationLedger.ts': 6,
   'host/contentLocales.ts': 1,
   'host/customDomains.ts': 4,
-  'host/demoContentMarketingSeed.ts': 1,
+  'features/email/demoContentMarketingSeed.ts': 1,
   'host/dsarRequestLog.ts': 1,
   'host/durableQueue.ts': 2,
   'host/egressSentLedger.ts': 1,
@@ -181,7 +183,7 @@ const COLLECTION_LIST_CEILING = 331;
 const UNRESOLVED_LIST_SITES: Record<string, [number, string]> = {
   'features/agent-author/agentAuthorService.ts': [2, 'getAgentRegistry().list() / reg.list(): the in-memory agent registry, not a collection'],
   'features/campaign-ops/teamService.ts': [1, 'registry.list(): the in-memory agent registry'],
-  'features/entities/kernelAdapter.ts': [1, 'BLIND SPOT: cfg.legacy.list() — a config-object field; callers pass a DurableCollection (the legacy → kernel migration read)'],
+  'host/contentKernel/kernelAdapter.ts': [1, 'BLIND SPOT: cfg.legacy.list() — a config-object field; callers pass a DurableCollection (the legacy → kernel migration read)'],
   'features/priority-matrix/erasure.ts': [19, 'BLIND SPOT: stores destructured from __pmStoresForErasure() / __intakeStoresForErasure() / __federationStoreForErasure(), and __scoreChangesForErasure().list() — all DurableCollections (the DSAR eraser)'],
   'features/proposals/installedPacks.ts': [1, 'getAgentRegistry().list(): the in-memory agent registry'],
   'host/a2aCard.ts': [1, 'getAgentRegistry().list(): the in-memory agent registry'],
@@ -244,9 +246,18 @@ function diffLines(found: Record<string, number>, pinned: Record<string, number>
 
 describe('ADR 1180 DOC-5 — DurableCollection.list() no-growth ratchet', () => {
   const scan = scanDurableListSites();
+  /** ADR 1031 P2 — a feature package's own reviewed sites (`durableListSites` in its
+   *  ratchetDeclarations.ts), keyed src-relative like the host table. */
+  let featureSites: Record<string, [number, string]> = {};
+  beforeAll(async () => {
+    featureSites = mergeFeatureDeclarations(await collectFeatureRatchetDeclarations(), 'durableListSites', true) as Record<string, [number, string]>;
+  });
 
   it('the resolved list() call sites match the pinned table exactly', () => {
-    const lines = diffLines(scan.perFile, COLLECTION_LIST_SITES);
+    const declared = Object.fromEntries(Object.entries(featureSites).map(([f, [n]]) => [f, n]));
+    const overlap = Object.keys(declared).filter((f) => f in COLLECTION_LIST_SITES);
+    expect(overlap, 'a file is pinned both here and in a feature\'s durableListSites').toEqual([]);
+    const lines = diffLines(scan.perFile, { ...COLLECTION_LIST_SITES, ...declared });
     const total = Object.values(scan.perFile).reduce((a, b) => a + b, 0);
     expect(lines, `${HOW_TO_FIX}\nMeasured total ${total} (ceiling ${COLLECTION_LIST_CEILING}). Per-file change:\n${lines.join('\n')}`).toEqual([]);
   }, 120_000);
@@ -271,6 +282,11 @@ describe('ADR 1180 DOC-5 — DurableCollection.list() no-growth ratchet', () => 
         + `${lines.join('\n')}\nSites now:\n  ${scan.unresolved.join('\n  ')}`,
     ).toEqual([]);
   }, 120_000);
+
+  it('every feature-declared list() site says what it is', () => {
+    for (const [f, [n]] of Object.entries(featureSites)) expect(n, f).toBeGreaterThan(0);
+    expect(reasonlessDeclarations(featureSites)).toEqual([]);
+  });
 
   it('every unresolved row says what it is', () => {
     for (const [f, [, why]] of Object.entries(UNRESOLVED_LIST_SITES)) expect(why.length, f).toBeGreaterThan(10);

@@ -355,6 +355,20 @@ makes an immediate takeover safe for tabs still running the old build.
 >   and the grant store cannot be lazy: a lazy chunk would fail to load at the one
 >   moment it is needed. MEASURED cost: +1.0 kB gzip on the entry (128.3 kB of 129, 751 B left).
 
+> **Correction (2026-11-22, FAC-REFRESH-ENT5XX-1; source proposal, qualification pending):**
+> the entitlement read's inner HTTP catch consumed a refresh 5xx as `'*'`, so it
+> never reached the outer failed-refresh path described above. For a resolution
+> begun after the provider has settled, HTTP500–599 now propagates into that
+> existing path and preserves the complete previous presentation answer/paid-lock
+> state. It records no new last-known grant. The first-resolution HTTP fallback,
+> real positive `'*'`/older-host404, network/offline/retry rules and other HTTP
+> status handling remain unchanged. Entitlement401/403 still revoke grants then
+> use their existing presentation fallback; assignment401/403 still use the outer
+> refused-answer invalidation. These paths are deliberately not unified here.
+> Backend authorization, billing/Stripe/plan policy and grant key/TTL semantics
+> are unchanged. Native original/fixed/one-variable/restored checks, real paid
+> Campaign fixtures and full-gate qualification remain pending.
+
 **D11 — The rollback is a build with an empty table.**
 - **What it does.** Such a build ships a `sw.js` with no `fetch` listener, whose
   `activate` deletes all offline caches.

@@ -52,7 +52,7 @@ export interface ResolveInput {
   /** The frozen agent binding's explicit rules for this class (ADR 0943; absent until it ships). */
   agent?: { never?: boolean; hitl?: boolean } | null;
   /** Read live; may only raise severity. */
-  live?: { campaignStatus?: 'draft' | 'active' | 'paused' | 'completed' | 'archived'; emergencyHalt?: boolean };
+  live?: { campaignStatus?: 'draft' | 'active' | 'paused' | 'completed' | 'archived' | 'deleted'; emergencyHalt?: boolean };
 }
 
 export interface Resolution {
@@ -175,7 +175,7 @@ export function resolveCampaignAction(input: ResolveInput): Resolution {
   // Layer 5 — live tighten-only overlay.
   const live = input.live ?? {};
   if (external && live.emergencyHalt) raise(blocked('emergency_halt'), 'live', 'live:emergency_halt', 'live:halt');
-  if (external && (live.campaignStatus === 'paused' || live.campaignStatus === 'archived')) {
+  if (external && (live.campaignStatus === 'paused' || live.campaignStatus === 'archived' || live.campaignStatus === 'deleted')) {
     raise(blocked(`campaign_${live.campaignStatus}`), 'live', `live:campaign_${live.campaignStatus}`, 'live:campaign-status');
   }
 

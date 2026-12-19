@@ -13,7 +13,7 @@
  * Prices shown are the products' public list prices; tax and shipping are added at
  * payment (the storefront's own wording).
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { config, fetchOpts } from '../../../client/config.js';
 import { Notice } from '../../../ui/Notice.js';
@@ -21,6 +21,7 @@ import { Field } from '../../../ui/Field.js';
 import { Skeleton } from '../../../ui/Skeleton.js';
 import { Button } from '../../../ui/Button.js';
 import { useFormat } from '../../../i18n/useFormat.js';
+import { visitorSignal } from '../../site/visitorSignal.js';
 
 export interface StepOffer { productIds: string[]; bumpProductIds?: string[]; oneClickProductId?: string }
 export interface Purchase { orderId: string; ft: string }
@@ -42,9 +43,27 @@ async function readProducts(orgId: string, ids: string[]): Promise<OfferProduct[
   }
 }
 
-async function post(url: string, body: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
-  const r = await fetch(url, fetchOpts({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }));
+async function post(url: string, body: unknown, idempotencyKey?: string): Promise<{ status: number; body: Record<string, unknown> }> {
+  const headers: Record<string, string> = { 'content-type': 'application/json', ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}) };
+  const r = await fetch(url, fetchOpts({ method: 'POST', headers, body: JSON.stringify(body) }));
   return { status: r.status, body: (await r.json().catch(() => ({}))) as Record<string, unknown> };
+}
+
+/** A fresh key. `crypto.randomUUID` exists only in secure contexts, so a plain-http
+ *  posture falls back instead of throwing and breaking checkout (the storefront's rule). */
+const newKey = (): string => (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+  ? crypto.randomUUID()
+  : `fk-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+
+/**
+ * COM-02 — the idempotency key for one funnel checkout. The server returns the
+ * SAME order for a repeated key whatever the body says, so the key belongs to the
+ * cart, not to the page: a double submit or a retry of the same cart repeats the
+ * key (one order), and any change to what is being bought or who is buying mints
+ * a new one (never the earlier cart's order).
+ */
+export function checkoutKeyFor(held: { cart: string; key: string } | null, cart: string): { cart: string; key: string } {
+  return held && held.cart === cart ? held : { cart, key: newKey() };
 }
 
 /** The checkout step's offer: one product, optional add-ons, then payment. */
@@ -67,6 +86,8 @@ export function FunnelCheckoutPanel({ orgId, funnelId, stepId, offer, onDemoDone
   const [error, setError] = useState('');
   const [demo, setDemo] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const heldKey = useRef<{ cart: string; key: string } | null>(null);
+  const paying = useRef(false); // a second click in the same tick, before `busy` renders
 
   useEffect(() => {
     let active = true;
@@ -82,17 +103,24 @@ export function FunnelCheckoutPanel({ orgId, funnelId, stepId, offer, onDemoDone
   }, [orgId, offer.productIds, offer.bumpProductIds, attempt]);
 
   const pay = async (): Promise<void> => {
-    if (!choice) return;
+    if (!choice || paying.current) return;
+    paying.current = true;
     setBusy(true); setError('');
     try {
+      const bumpIds = Object.keys(picked).filter((id) => picked[id]).sort();
+      heldKey.current = checkoutKeyFor(heldKey.current, JSON.stringify([funnelId, stepId, choice, bumpIds, email.trim().toLowerCase(), save]));
       const r = await post(store(orgId, '/checkout'), {
         email, ...(name.trim() ? { name } : {}), savePaymentMethod: save,
         lines: [{ productId: choice, quantity: 1 }],
-        bumps: Object.keys(picked).filter((id) => picked[id]).map((productId) => ({ productId })),
+        bumps: bumpIds.map((productId) => ({ productId })),
         funnel: { funnelId, stepId },
-      });
+        ...(visitorSignal(orgId) ?? {}), // the visit to credit, only under consent
+      }, heldKey.current.key);
       if (r.status === 201 && typeof r.body.checkoutUrl === 'string') { window.location.assign(r.body.checkoutUrl); return; }
       if (r.status === 201) { setDemo(true); return; }
+      // The same cart is already being turned into an order (a double submit that
+      // reached the server): say it is in hand, never "payment failed".
+      if (r.status === 409 && ((r.body.details ?? {}) as { code?: unknown }).code === 'order_in_progress') { setError(t('offerPayInProgress')); return; }
       // ADR 1023 (grade-ux FN72UX-5) — a shopper reads OUR sentence in their language,
       // never the server's English refusal.
       const details = (r.body.details ?? {}) as { code?: unknown };
@@ -100,6 +128,7 @@ export function FunnelCheckoutPanel({ orgId, funnelId, stepId, offer, onDemoDone
     } catch {
       setError(t('offerPayFailed'));
     } finally {
+      paying.current = false;
       setBusy(false);
     }
   };

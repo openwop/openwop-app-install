@@ -61,7 +61,7 @@ vi.mock('../../../client/accessClient.js', async (importOriginal) => {
 });
 import { KnowledgeBasePage } from '../KnowledgeBasePage.js';
 import { announce } from '../../../ui/announce.js';
-import type { KbCollection, KbDocument, Org } from '../kbClient.js';
+import type { CollectionQuality, KbCollection, KbDocument, Org } from '../kbClient.js';
 import type { EffectiveAccess } from '../../../client/accessClient.js';
 
 const OWNER_ACCESS: EffectiveAccess = { roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'host:org:manage'], basis: 'member' };
@@ -72,9 +72,9 @@ const COLLECTION: KbCollection = {
   updatedAt: '2026-09-03T00:00:00.000Z', retrievalConfig: { mode: 'dense' },
 };
 /** Rendered from the quality report, so its presence means the report has settled. */
-const QUALITY_SETTLED = 'Embedded by: built-in model';
+const QUALITY_SETTLED = 'Keyword matching (built-in, no AI provider)';
 const RANKING_COLLECTION: KbCollection = { ...COLLECTION, retrievalConfig: { mode: 'hybrid+rerank' } };
-const RANKING_QUALITY = { collectionId: 'c1', enrichment: 'off' as const, embedder: { mode: 'local' as const, funding: 'none' as const, provider: 'local', model: 'local-hash-v1', available: true, pinned: false }, retrievalMode: 'hybrid+rerank' as const, indexState: 'current' as const };
+const RANKING_QUALITY = { collectionId: 'c1', enrichment: 'off' as const, embedder: { mode: 'local' as const, funding: 'none' as const, provider: 'local', model: 'local-hash-v1', available: true, pinned: false, kind: 'keyword' as const }, retrievalMode: 'hybrid+rerank' as const, indexState: 'current' as const };
 const TEXT_DOC: KbDocument = { documentId: 'd1', title: 'PTO Policy', source: { kind: 'text' }, chunkCount: 3, createdAt: '2026-09-03T00:00:00.000Z' };
 
 
@@ -101,7 +101,7 @@ const view = async (path = '/kb?org=o1&collection=c1'): Promise<void> => {
 
 describe('ADR 0904 D7 — AI context enrichment control', () => {
   it('offers AI context and shows its cost on the tenant key before it is enabled', async () => {
-    api.getQuality.mockResolvedValue([{ collectionId: 'c1', enrichment: 'off', enrichmentEstimateTokens: 12345, embedder: { mode: 'local' as const, funding: 'none' as const, provider: 'local', model: 'local-hash-v1', available: true, pinned: false }, retrievalMode: 'hybrid' as const, indexState: 'current' as const }]);
+    api.getQuality.mockResolvedValue([{ collectionId: 'c1', enrichment: 'off', enrichmentEstimateTokens: 12345, embedder: { mode: 'local' as const, funding: 'none' as const, provider: 'local', model: 'local-hash-v1', available: true, pinned: false, kind: 'keyword' as const }, retrievalMode: 'hybrid' as const, indexState: 'current' as const }]);
     await view();
     expect(screen.getByRole('option', { name: /AI context/ })).toBeTruthy();
     await waitFor(() => expect(screen.getByText(/about 12,345 tokens on your AI key/)).toBeTruthy());
@@ -109,7 +109,7 @@ describe('ADR 0904 D7 — AI context enrichment control', () => {
   });
 
   it('says so when AI context is on but the key no longer resolves', async () => {
-    api.getQuality.mockResolvedValue([{ collectionId: 'c1', enrichment: 'llm', enrichmentUnavailable: true, enrichmentEstimateTokens: 777, embedder: { mode: 'local' as const, funding: 'none' as const, provider: 'local', model: 'local-hash-v1', available: true, pinned: false }, retrievalMode: 'hybrid' as const, indexState: 'current' as const }]);
+    api.getQuality.mockResolvedValue([{ collectionId: 'c1', enrichment: 'llm', enrichmentUnavailable: true, enrichmentEstimateTokens: 777, embedder: { mode: 'local' as const, funding: 'none' as const, provider: 'local', model: 'local-hash-v1', available: true, pinned: false, kind: 'keyword' as const }, retrievalMode: 'hybrid' as const, indexState: 'current' as const }]);
     await view();
     await waitFor(() => expect(screen.getByText(/your AI key is unavailable — indexing without it/)).toBeTruthy());
     expect(screen.queryByText(/tokens on your AI key/)).toBeNull();
@@ -185,3 +185,42 @@ describe('ADR 0904 P7 — server-authoritative reranker control', () => {
     await waitFor(() => expect((screen.getByRole('combobox', { name: 'Reranker' }) as HTMLSelectElement).value).toBe('local'));
   });
 });
+
+/**
+ * ADR 1225 D1 / P1 — the embedder chip says what the built-in model does. `local-hash-v1`
+ * matches words, not meaning, so its chip reads "Keyword matching", never "Embedded by:
+ * built-in model". A resolved provider keeps its provenance line. Sabotage: render the
+ * provenance line whatever the kind ⇒ the keyword leg is red.
+ */
+describe('ADR 1225 D1 — the embedder kind chip', () => {
+  const quality = (embedder: Partial<CollectionQuality['embedder']> & Pick<CollectionQuality['embedder'], 'kind'>): CollectionQuality[] =>
+    [{ ...RANKING_QUALITY, retrievalMode: 'hybrid', embedder: { ...RANKING_QUALITY.embedder, ...embedder } }];
+
+  it('a keyword (built-in) collection reads "Keyword matching (built-in, no AI provider)"', async () => {
+    api.getQuality.mockResolvedValue(quality({ kind: 'keyword' }));
+    await view();
+    expect(await screen.findByText('Keyword matching (built-in, no AI provider)')).toBeTruthy();
+    expect(screen.queryByText(/Embedded by/)).toBeNull();
+  });
+
+  it('a semantic provider collection keeps its provenance line', async () => {
+    api.getQuality.mockResolvedValue(quality({ mode: 'provider', funding: 'byok', provider: 'openai', model: 'text-embedding-3-small', kind: 'semantic' }));
+    await view();
+    expect(await screen.findByText('Embedded by: openai text-embedding-3-small (your key)')).toBeTruthy();
+    expect(screen.queryByText(/Keyword matching/)).toBeNull();
+  });
+
+  it('an unresolved provider still says keyword search only', async () => {
+    api.getQuality.mockResolvedValue(quality({ mode: 'provider', funding: 'byok', available: false, kind: 'keyword' }));
+    await view();
+    expect(await screen.findByText('Embedder unavailable — keyword search only')).toBeTruthy();
+    expect(screen.queryByText(/Keyword matching \(built-in/)).toBeNull();
+  });
+});
+
+// KNO-12 — the page also asks which campaign briefs cite each document; a unit test must
+// not reach that read live. (`vi.mock` is hoisted, so its place in the file does not matter.)
+vi.mock('../../campaign-brief/campaignBriefClient.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../campaign-brief/campaignBriefClient.js')>()),
+  listBriefs: async () => [],
+}));

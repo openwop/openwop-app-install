@@ -95,6 +95,27 @@ read-then-`registerWorkflowDurable` has **no CAS** — precisely the shape of th
 definition every tenant runs." `APP_MIGRATIONS` is versioned, recorded, and
 single-shot by construction.
 
+### Correction 3 — account for the already-deferred no-write outcome (RESEED-ACCT-1)
+
+The legacy chain-driven migration helper's result omitted the already-deferred
+branch even though it incremented `examined`. Account for that branch with an
+explicit `alreadyDeferred` counter, separately from `rewritten`:
+
+`examined = rewritten + alreadyDeferred + skippedSensitive + absent + failed`.
+
+This is result accounting only. An already-deferred definition remains untouched;
+its revisions and ownership rows are not rewritten. Internal and required-input
+chains remain outside `examined`, and the existing absent → already-deferred →
+sensitive branch order is unchanged. Migration 14's caller logs the complete result.
+No migration marker is reset or replayed, no boot-path reseed is added, and the
+separate row-driven migration 16 helper is unchanged. Hosts that already recorded
+migration 14 do not run it again merely because this accounting correction exists.
+
+The associated ordinary regression first rewrites a real expansion-time definition,
+then checks second-pass accounting and preservation through the existing registry,
+revision and ownership APIs. This correction is a source proposal; native regression,
+causal sensitivity and full-gate qualification remain pending.
+
 ### Why this is replay-safe
 
 Node ids are **byte-identical** between the two modes — measured across all 169

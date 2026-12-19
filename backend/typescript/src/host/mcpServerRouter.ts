@@ -77,7 +77,8 @@ import {
 import { createLogger } from '../observability/logger.js';
 import { defangAngleFence } from './untrustedContent.js';
 import { classifyMcpRpcOutcome, recordMcpRequest, recordProtocolVersion } from '../observability/metricSeams.js';
-import { _resetToolSchemaCache } from './toolSchemaValidation.js';
+import { _resetToolSchemaCache, compileToolSchema } from './toolSchemaValidation.js';
+import { anonymousMcpTools, ANONYMOUS_MCP_MAX_STRING_ARG, ANONYMOUS_MCP_TOOL_ALLOWLIST } from './mcpAnonymousTools.js';
 
 const log = createLogger('host.mcpServerRouter');
 
@@ -152,7 +153,7 @@ async function dispatchMcpRequest(
   }
 }
 
-function initializeResult(requestedVersion?: unknown): Record<string, unknown> {
+function initializeResult(requestedVersion?: unknown, anonymous = false): Record<string, unknown> {
   // Mirrors the modelcontextprotocol.io initialize/result shape for the version
   // `host/mcpProfile.ts` says this host serves on THIS profile.
   //
@@ -189,13 +190,105 @@ function initializeResult(requestedVersion?: unknown): Record<string, unknown> {
       name: 'openwop-workflow-engine',
       version: '0.1.0',
     },
-    capabilities: {
-      tools: { listChanged: false },
-      resources: { listChanged: false, subscribe: false },
-      prompts: { listChanged: false },
-      logging: {},
-    },
+    // ADR 0557 (revised) — the anonymous lane advertises only what it serves:
+    // tools. Resources, prompts and logging are refused there, so claiming them
+    // would be a capability the gate does not honour.
+    capabilities: anonymous
+      ? { tools: { listChanged: false } }
+      : {
+        tools: { listChanged: false },
+        resources: { listChanged: false, subscribe: false },
+        prompts: { listChanged: false },
+        logging: {},
+      },
   };
+}
+
+// ─────────────────────────────────────────────────────────────────
+// ADR 0557 (REVISED 2026-12-19) — the ANONYMOUS public-docs lane
+// ─────────────────────────────────────────────────────────────────
+
+/**
+ * Dispatch one JSON-RPC request from an ANONYMOUS caller. The route sends a
+ * request here only when the operator switch is on, the public docs lane is
+ * open, and the request is on the LEGACY profile (`routes/mcp.ts`); everything
+ * else about an anonymous caller is refused there, before this runs.
+ *
+ * A closed method set: `initialize`, `ping`, `tools/list`, `tools/call`. Every
+ * other method — resources, prompts, sampling, elicitation, logging — is
+ * METHOD_NOT_FOUND, so no anonymous request can start a run or reach a model.
+ * `tools/list` and `tools/call` see ONLY the anonymous allowlist
+ * (`mcpAnonymousTools.ts`), never the registry; an unknown and a refused name
+ * get the same uniform "not exposed" answer the authenticated lane gives (no
+ * existence oracle).
+ *
+ * Untrusted inbound content (RFC 0020 §D, `mcp-server-untrusted-args`): the
+ * arguments are validated against the tool's `inputSchema` BEFORE the read, and
+ * every string argument is bounded to {@link ANONYMOUS_MCP_MAX_STRING_ARG}. They
+ * reach a retrieval index and a slug lookup, never a model, so there is nothing
+ * to fence: no run is created, so there is no run to stamp `untrusted` either.
+ */
+export async function dispatchAnonymous(request: JsonRpcRequest): Promise<JsonRpcResponse> {
+  const response = await dispatchAnonymousRequest(request);
+  recordMcpRequest(
+    'inbound',
+    request.method,
+    classifyMcpRpcOutcome(isErrorResponse(response) ? response.error.code : undefined),
+  );
+  return response;
+}
+
+async function dispatchAnonymousRequest(request: JsonRpcRequest): Promise<JsonRpcResponse> {
+  const id: JsonRpcId = request.id ?? null;
+  const params = request.params ?? {};
+  try {
+    switch (request.method) {
+      case 'initialize':
+        return rpcSuccess(id, initializeResult(params.protocolVersion, true));
+      case 'ping':
+        return rpcSuccess(id, {});
+      case 'tools/list':
+        return rpcSuccess(id, {
+          tools: (await anonymousMcpTools()).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+        });
+      case 'tools/call':
+        return await dispatchAnonymousToolCall(id, params);
+      default:
+        return rpcError(id, RPC_METHOD_NOT_FOUND, `method '${request.method}' is not available to anonymous callers`);
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log.error('mcp anonymous dispatch failed', { method: request.method, error: message });
+    return rpcError(id, RPC_INTERNAL_ERROR, 'internal error');
+  }
+}
+
+async function dispatchAnonymousToolCall(id: JsonRpcId, params: Record<string, unknown>): Promise<JsonRpcResponse> {
+  const startedAt = Date.now();
+  const name = params.name;
+  // The allowlist is checked HERE as well as at registration: the lane must not
+  // depend on every registrant having gone through the throwing register call.
+  const tool = typeof name === 'string' && ANONYMOUS_MCP_TOOL_ALLOWLIST.has(name)
+    ? (await anonymousMcpTools()).find((t) => t.name === name)
+    : undefined;
+  if (!tool) {
+    log.info('mcp_tool_denied', { toolName: typeof name === 'string' ? name : '', reason: 'anonymous_not_allowlisted', principalId: 'anonymous' });
+    return rpcError(id, RPC_INVALID_PARAMS, typeof name === 'string' && name ? `tool '${name}' not exposed` : 'tools/call requires params.name');
+  }
+  const rawArgs = params.arguments;
+  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
+  const validate = compileToolSchema(tool.inputSchema);
+  if (!validate(args)) {
+    return rpcError(id, RPC_INVALID_PARAMS, 'tool arguments failed inputSchema validation', { violations: validate.errors ?? [] });
+  }
+  for (const [key, value] of Object.entries(args)) {
+    if (typeof value === 'string' && value.length > ANONYMOUS_MCP_MAX_STRING_ARG) {
+      return rpcError(id, RPC_INVALID_PARAMS, `argument '${key}' exceeds ${ANONYMOUS_MCP_MAX_STRING_ARG} characters`);
+    }
+  }
+  const result = await tool.call(args);
+  log.info('mcp_tool_call', { toolName: tool.name, workflowId: '', outcome: 'completed', lane: 'anonymous', durationMs: Date.now() - startedAt });
+  return rpcSuccess(id, { content: [{ type: 'text', text: JSON.stringify(result) }], isError: false });
 }
 
 // ─────────────────────────────────────────────────────────────────

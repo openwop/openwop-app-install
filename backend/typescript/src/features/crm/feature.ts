@@ -54,12 +54,18 @@ import { GRADE_LEAD_WORKFLOW_ID, QUALIFY_LEAD_WORKFLOW_ID, ROUTE_LEAD_WORKFLOW_I
 import { registerRouteLeadStarter, startRouteLeadRun } from './leadIntel/routeRun.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportCrmData } from './dataExport.js';
+import { crmAppMigrations } from './appMigrations.js';
+import { registerCrmShareResolvers } from './shareResolver.js';
+import { crmDemo } from './demoSeeders.js';
+import { startCrmSnapshotDaemon } from './snapshotDaemon.js';
+import { listCrmOrgScopes } from './crmEntitiesService.js';
 
 /** ADR 0955 D3 — the `twilio` inbound observer (a stable fn: re-registering at re-boot is a no-op). */
 const onInboundSms = async ({ tenantId, body }: VerifiedInboundEvent): Promise<void> => { await applyInboundSmsKeyword(tenantId, body); };
 
 export const crmFeature: BackendFeature = {
   id: 'crm',
+  demo: crmDemo, // ADR 1241 S4 — this feature's example-data seeders
   // ADR 0439 gap GATE-3 / ADR 0446 [2] soft-read: crm's sign + booking services
   // fail-SOFTLY over these toggleable features via `await import()` in try/catch
   // with a `log.warn` fallback (`signService.ts` → `commerce` quote-render +
@@ -69,13 +75,21 @@ export const crmFeature: BackendFeature = {
   // effect). `sharing`/`media` are also soft-imported but always-on, so listing
   // them would be vacuous; only the toggleable targets belong here.
   recommends: ['commerce', 'documents'],
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d1; user decision Q15) — consent left core.
+  // Contacts, lead intel, SMS keywords and channel eligibility import the consent store,
+  // so every build that ships this feature must ship consent: without it the store
+  // would compile unregistered, and it reads an unregistered toggle as OFF
+  // (permissive). Build scope only: no disable-lock, no bundle pull-in.
+  buildRequires: ['consent'],
   // ADR 1151 correction (2026-12-02) — the qualification nodes are served on a
   // replay fork (role "side-effect"); their current admission (ADR 0954 D4: an
   // erased lead cannot replay) is checked by the executor BEFORE serving.
   hostContributions: {
+    appMigrations: crmAppMigrations, // ADR 1241 S4 — this feature's app-migration bodies
     replayAdmissions: Object.fromEntries(QUALIFICATION_REPLAY_ADMITTED_NODES.map((typeId) => [typeId, qualificationReplayAdmission])),
   },
   registerRoutes: (deps) => {
+    registerCrmShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerGmailSyncWorkflowFeature(); // ADR 0820 §7 / G6
     registerSignTransactionalTemplates(); // ADR 0905 D6 — the e-sign emails' kinds
     registerBookingTransactionalTemplates(); // ADR 0905 D6 — the booking emails' kinds
@@ -126,6 +140,12 @@ export const crmFeature: BackendFeature = {
   // Face 2 (ADR 0014 Phase 4): `ctx.features.crm` — the second reference surface,
   // proving the FeatureModule pattern generalizes. ADR 0837 D2 — the writers ask
   // what their HTTP doors ask (see CRM_SURFACE_POLICY).
+  // ADR 0210 §2 — weekly CRM pipeline snapshots (env-gated; default OFF like the
+  // other opt-in sweep daemons). Same gate as when `src/index.ts` started it
+  // (core-shrink S7, ADR 1241).
+  onStart: (ctx) => (process.env.OPENWOP_CRM_SNAPSHOT_ENABLED === 'true'
+    ? startCrmSnapshotDaemon({ storage: ctx.storage }, listCrmOrgScopes)
+    : null),
   surface: { id: 'crm', build: buildCrmSurface, orgPolicy: CRM_SURFACE_POLICY },
   // ADR 0954 (ADR 0941 D5 toggle rule) — lead intelligence is a SUB-toggle of
   // CRM: no `dependsOn`, AND-gated with `crm` in code. v0 lead scoring stays live

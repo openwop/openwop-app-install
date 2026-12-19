@@ -154,7 +154,29 @@ export interface EvalSuiteCapability {
   recordedFixtures?: true;
 }
 
+/**
+ * RFC 0244 §G / RFC 0245 §C — an operator MAY withhold `trials` or
+ * `fixtureErrors` (`OPENWOP_EVAL_SUITE_WITHHOLD=trials,fixtureErrors`). The
+ * host then refuses a suite that uses the feature, which is the only way to
+ * show the unadvertised-feature refusal on a host that implements it. Any
+ * other value fails closed: a typo must not silently advertise everything.
+ */
+const WITHHOLDABLE = ['trials', 'fixtureErrors'] as const;
+type Withheld = (typeof WITHHOLDABLE)[number];
+
+export function withheldEvalFeatures(): ReadonlySet<Withheld> {
+  const raw = process.env.OPENWOP_EVAL_SUITE_WITHHOLD?.trim();
+  if (!raw) return new Set();
+  const out = new Set<Withheld>();
+  for (const v of raw.split(',').map((x) => x.trim()).filter(Boolean)) {
+    if (!(WITHHOLDABLE as readonly string[]).includes(v)) throw new Error(`OPENWOP_EVAL_SUITE_WITHHOLD: ${JSON.stringify(v)} is not one of ${WITHHOLDABLE.join(', ')}`);
+    out.add(v as Withheld);
+  }
+  return out;
+}
+
 export function evalSuiteCapability(): EvalSuiteCapability {
+  const withheld = withheldEvalFeatures();
   const base: EvalSuiteCapability = {
     modes: [...IMPLEMENTED_MODES],
     maxTasksPerSuite: MAX_TASKS_PER_SUITE,
@@ -162,9 +184,9 @@ export function evalSuiteCapability(): EvalSuiteCapability {
   };
   if (!rfc0244WireAvailable()) return base;
   return {
-    ...base, trajectory: true, trials: { maxTrials: MAX_TRIALS }, fixtureMatching: true, regressionVerdict: true,
+    ...base, trajectory: true, ...(withheld.has('trials') ? {} : { trials: { maxTrials: MAX_TRIALS } }), fixtureMatching: true, regressionVerdict: true,
     // RFC 0245 §C (ADR 0929) — advertised only once the vendored schemas carry it.
-    ...(rfc0245WireAvailable() ? { fixtureErrors: true as const } : {}),
+    ...(rfc0245WireAvailable() && !withheld.has('fixtureErrors') ? { fixtureErrors: true as const } : {}),
     // RFC 0251 (ADR 0983) — root `evalModes` / `baselineRunId` on an eval create.
     ...(rfc0251WireAvailable() ? { baselineSelection: true as const } : {}),
     // RFC 0252 §A (ADR 0984) — requires fixtureMatching, which this branch always carries.

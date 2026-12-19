@@ -54,6 +54,49 @@ describe('CommandSection', () => {
     expect(screen.getAllByRole('link', { name: 'Open run' })[0]?.getAttribute('href')).toBe('/runs/r1');
   });
 
+  // AGT-02 — sabotage: showing $0 for `usd: null` reds 2; dropping the live or the
+  // unpriced note reds 1; dropping the "minimum" note on a truncated list reds 3.
+  it('AGT-02 1. shows the AI cost so far and says what it leaves out', async () => {
+    h.getCommand.mockResolvedValue({
+      ...SNAP,
+      runs: [...SNAP.runs, { ...SNAP.runs[0]!, runId: 'r2', status: 'completed', costUsd: 0.25 }],
+      aiCost: { usd: 1.5, pricedRuns: 3, unpricedRuns: 1, liveRuns: 2 },
+    });
+    mount();
+    const line = await screen.findByTestId('campaign-ai-cost');
+    expect(line.textContent).toContain('AI cost so far: $1.50, from 3 finished runs.');
+    expect(line.textContent).toContain('2 runs are still going and are not included.');
+    expect(line.textContent).toContain('1 finished run has no recorded cost.');
+    expect(line.textContent).not.toContain('minimum');
+    expect(screen.getByRole('list', { name: 'Runs' }).textContent).toContain('AI cost $0.2500');
+  });
+
+  it('AGT-02 2. no recorded cost is "not recorded", never $0; no runs or an older backend shows no line', async () => {
+    h.getCommand.mockResolvedValue({ ...SNAP, aiCost: { usd: null, pricedRuns: 0, unpricedRuns: 0, liveRuns: 1 } });
+    mount();
+    const line = await screen.findByTestId('campaign-ai-cost');
+    expect(line.textContent).toContain('AI cost so far: not recorded yet.');
+    expect(line.textContent).not.toContain('$');
+    cleanup();
+    h.getCommand.mockResolvedValue({ ...SNAP, aiCost: { usd: null, pricedRuns: 0, unpricedRuns: 0, liveRuns: 0 } });
+    mount();
+    await screen.findByRole('list', { name: 'Runs' });
+    expect(screen.queryByTestId('campaign-ai-cost')).toBeNull();
+    cleanup();
+    h.getCommand.mockResolvedValue(SNAP); // no aiCost field at all
+    mount();
+    await screen.findByRole('list', { name: 'Runs' });
+    expect(screen.queryByTestId('campaign-ai-cost')).toBeNull();
+  });
+
+  it('AGT-02 3. a truncated run list makes the figure a minimum, and says so', async () => {
+    h.getCommand.mockResolvedValue({ ...SNAP, runsTruncated: true, aiCost: { usd: 0, pricedRuns: 1, unpricedRuns: 0, liveRuns: 0 } });
+    mount();
+    const line = await screen.findByTestId('campaign-ai-cost');
+    expect(line.textContent).toContain('AI cost so far: $0, from 1 finished run.');
+    expect(line.textContent).toContain('Older runs are not included, so this is a minimum.');
+  });
+
   it('"Show graph" reads the executed definition and mounts the graph', async () => {
     h.getCommand.mockResolvedValue(SNAP);
     h.getDef.mockResolvedValue({ runId: 'r1', workflowId: 'campaign-studio.campaign-orchestration', definition: { nodes: [] } });

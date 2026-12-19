@@ -30,7 +30,7 @@
 .fp-calc__grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: var(--space-6); align-items: start; }
 .fp-calc__inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: var(--space-4); }
 .fp-calc__field { display: grid; gap: var(--space-1); font-size: var(--text-sm); color: var(--ink-2); }
-.fp-calc__field input { min-height: 44px; box-sizing: border-box; width: 100%; padding: var(--space-2) var(--space-3); font-family: var(--sans); font-size: var(--text-lg); color: var(--ink); background: var(--paper); border: 1px solid var(--rule-control); border-radius: var(--radius); }
+.fp-calc__field input { min-height: 44px; box-sizing: border-box; width: 100%; padding: var(--space-2) var(--space-3); font-family: var(--sans); font-size: var(--text-lg); color: var(--ink); background: var(--paper); border: 1px solid var(--rule-control, var(--rule)); border-radius: var(--radius); }
 .fp-calc__result { padding: var(--space-5); background: var(--site-card-bg, var(--paper)); border: 1px solid var(--rule-2); border-radius: var(--site-card-radius, var(--radius-lg)); display: grid; gap: var(--space-4); }
 .fp-calc__dates { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: var(--space-4); }
 .fp-calc__k { margin: 0 0 var(--space-1); font-family: var(--mono); font-size: var(--text-eyebrow); letter-spacing: 0.08em; text-transform: uppercase; color: var(--fp-eyebrow-color); }
@@ -41,7 +41,7 @@
 /* ADR 1105 D1/D9 — party views: the ADR 1080 D4 picker, then each party's
    needs beside a hero-queue card of what that party sees. */
 .fp-parties__pick { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-5); }
-.fp-parties .fp-parties__btn { min-height: 44px; padding: var(--space-2) var(--space-4); border: 1px solid var(--rule-control); border-radius: var(--radius-pill); font-weight: var(--weight-emphasis); color: var(--ink); background: transparent; }
+.fp-parties .fp-parties__btn { min-height: 44px; padding: var(--space-2) var(--space-4); border: 1px solid var(--rule-control, var(--rule)); border-radius: var(--radius-pill); font-weight: var(--weight-emphasis); color: var(--ink); background: transparent; }
 .fp-parties .fp-parties__btn[aria-pressed='true'], .fp-parties .fp-parties__btn[aria-pressed='true']:hover { color: var(--color-on-scrim); background: var(--clay-strong); border-color: var(--clay-strong); }
 .fp-parties__panel { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: var(--space-6); align-items: start; }
 .fp-parties__panel[hidden] { display: none; }
@@ -96,7 +96,7 @@
 .fp-gap__table th, .fp-gap__table td { padding: var(--space-2); border-bottom: 1px solid var(--rule); text-align: start; vertical-align: middle; }
 .fp-gap__table thead th { font-family: var(--mono); font-size: var(--text-eyebrow); letter-spacing: 0.08em; text-transform: uppercase; color: var(--fp-eyebrow-color); border-bottom-color: var(--rule-2); }
 .fp-gap__table tbody th { font-weight: var(--weight-emphasis); color: var(--ink); }
-.fp-gap__table input { min-height: 44px; box-sizing: border-box; inline-size: 100%; min-inline-size: 6rem; padding: var(--space-2); font-family: var(--sans); font-size: var(--text-body); color: var(--ink); background: var(--paper); border: 1px solid var(--rule-control); border-radius: var(--radius); }
+.fp-gap__table input { min-height: 44px; box-sizing: border-box; inline-size: 100%; min-inline-size: 6rem; padding: var(--space-2); font-family: var(--sans); font-size: var(--text-body); color: var(--ink); background: var(--paper); border: 1px solid var(--rule-control, var(--rule)); border-radius: var(--radius); }
 .fp-gap__over { font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap; }
 .fp-gap__over--late { color: var(--color-danger-text); font-weight: var(--weight-emphasis); }
 @media (max-width: 640px) {
@@ -112,8 +112,8 @@
 .fp-convo__grid { display: flex; flex-wrap: wrap; gap: var(--space-6); align-items: flex-start; }
 .fp-convo__asks { flex: 1 1 300px; display: flex; flex-direction: column; gap: var(--space-2); }
 .fp-convo__hint { margin: 0 0 var(--space-1); font-size: var(--text-sm); color: var(--ink-2); }
-.fp-convo .fp-convo__ask { min-height: 44px; padding: var(--space-3) var(--space-4); text-align: start; justify-content: flex-start; font-family: var(--sans); font-size: var(--text-body); font-weight: var(--weight-emphasis); line-height: 1.35; color: var(--ink); background: transparent; border: 1px solid var(--rule-control); border-radius: var(--radius); }
-.fp-convo .fp-convo__ask:hover { color: var(--ink); background: var(--paper-2); border-color: var(--rule-control); }
+.fp-convo .fp-convo__ask { min-height: 44px; padding: var(--space-3) var(--space-4); text-align: start; justify-content: flex-start; font-family: var(--sans); font-size: var(--text-body); font-weight: var(--weight-emphasis); line-height: 1.35; color: var(--ink); background: transparent; border: 1px solid var(--rule-control, var(--rule)); border-radius: var(--radius); }
+.fp-convo .fp-convo__ask:hover { color: var(--ink); background: var(--paper-2); border-color: var(--rule-control, var(--rule)); }
 .fp-convo .fp-convo__ask[aria-pressed='true'], .fp-convo .fp-convo__ask[aria-pressed='true']:hover { color: var(--color-on-scrim); background: var(--clay-strong); border-color: var(--clay-strong); font-weight: var(--weight-head); }
 .fp-convo__panel { flex: 999 1 460px; min-width: 0; border: 1px solid var(--rule-2); border-radius: var(--site-card-radius, var(--radius-lg)); background: var(--site-card-bg, var(--paper)); overflow: hidden; }
 .fp-convo__bar { margin: 0; display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: space-between; padding: var(--space-3) var(--space-4); background: var(--paper-2); border-bottom: 1px solid var(--rule-2); font-size: var(--text-sm); color: var(--ink-2); }
@@ -219,7 +219,7 @@
 .fp-dtree__q { margin: 0; font-family: var(--serif); font-weight: var(--weight-display); font-size: var(--text-title); line-height: 1.3; color: var(--ink); }
 .fp-dtree__outcome { margin: 0; font-family: var(--serif); font-weight: var(--weight-display); font-size: var(--text-display); line-height: 1.2; color: var(--ink); }
 .fp-dtree__options { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.fp-dtree .fp-dtree__option { min-height: 44px; padding: var(--space-2) var(--space-4); border: 1px solid var(--rule-control); border-radius: var(--radius); font-size: var(--text-body); font-weight: var(--weight-emphasis); color: var(--ink); background: transparent; }
+.fp-dtree .fp-dtree__option { min-height: 44px; padding: var(--space-2) var(--space-4); border: 1px solid var(--rule-control, var(--rule)); border-radius: var(--radius); font-size: var(--text-body); font-weight: var(--weight-emphasis); color: var(--ink); background: transparent; }
 .fp-dtree .fp-dtree__option:hover { color: var(--ink); background: var(--paper-2); }
 .fp-dtree__controls { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .fp-dtree__evidence { margin: 0; font-size: var(--text-sm); color: var(--ink-3); }
@@ -251,3 +251,110 @@
 .fp-hero__video { block-size: clamp(280px, 42vw, 620px); background: var(--paper-2); }
 .fp-hero__video-toggle { position: absolute; inset-block-end: var(--space-4); inset-inline-end: var(--space-4); display: inline-grid; place-items: center; inline-size: 40px; block-size: 40px; padding: 0; border: 1px solid var(--rule); border-radius: var(--radius-pill); background: var(--paper); color: var(--ink); cursor: pointer; }
 .fp-hero__video-toggle:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; }
+
+/* ADR 1243 D1 — a YouTube film behind its facade, and the player once pressed. */
+.fp-film--youtube .fp-film__embed { display: block; inline-size: 100%; block-size: auto; aspect-ratio: 16 / 9; border: 0; object-fit: cover; }
+.fp-film__blank { display: block; inline-size: 100%; aspect-ratio: 16 / 9; background: var(--tone-inverse-bg); }
+
+/* ADR 1243 D2 — film tiles that open a dialog. */
+.fp-film-tile { display: grid; gap: var(--space-2); inline-size: 100%; padding: 0; border: 0; background: none; color: var(--ink); text-align: start; cursor: pointer; font: inherit; }
+.fp-film-tile__frame { position: relative; display: block; overflow: hidden; border: 1px solid var(--rule-2); border-radius: var(--radius-lg); background: var(--paper-2); }
+.fp-film-tile__frame img, .fp-film-tile__frame .fp-film__blank { display: block; inline-size: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
+.fp-film-gallery__item--9x16 .fp-film-tile__frame img, .fp-film-gallery__item--9x16 .fp-film-tile__frame .fp-film__blank { aspect-ratio: 9 / 16; }
+.fp-film-gallery__item--1x1 .fp-film-tile__frame img, .fp-film-gallery__item--1x1 .fp-film-tile__frame .fp-film__blank { aspect-ratio: 1 / 1; }
+.fp-film-tile__play { position: absolute; inset-block-end: var(--space-3); inset-inline-start: var(--space-3); display: inline-grid; place-items: center; inline-size: 44px; block-size: 44px; border-radius: var(--radius-pill); background: var(--paper); color: var(--ink); }
+.fp-film-tile__title { font-weight: var(--weight-head); }
+.fp-film-tile:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 4px; border-radius: var(--radius-lg); }
+.fp-film-tile:hover .fp-film-tile__play { background: var(--clay-strong); color: var(--color-on-scrim); }
+.fp-film-dialog { inline-size: min(1100px, 94vw); max-inline-size: none; padding: 0; border: 0; border-radius: var(--radius-lg); background: var(--paper); color: var(--ink); }
+.fp-film-dialog::backdrop { background: color-mix(in srgb, var(--tone-inverse-bg) 80%, transparent); }
+.fp-film-dialog__body { display: grid; gap: var(--space-3); padding: var(--space-4); }
+.fp-film-dialog__close { justify-self: end; }
+.fp-film-dialog__video { display: block; inline-size: 100%; aspect-ratio: 16 / 9; background: var(--tone-inverse-bg); }
+.fp-film-dialog__text { margin: 0; color: var(--ink-2); font-size: var(--text-sm); }
+
+/* ADR 1243 D3 — an embedded page. */
+.fp-embed__frame { display: block; inline-size: 100%; block-size: 720px; border: 1px solid var(--rule-2); border-radius: var(--radius-lg); background: var(--paper); }
+.fp-embed--short .fp-embed__frame { block-size: 480px; }
+.fp-embed--tall .fp-embed__frame { block-size: 960px; }
+
+/* ADR 1243 D5 — the cta band's film and its pause control. */
+.fp-cta--film > .fp-cta__video { pointer-events: none; }
+.fp-cta__video-toggle { position: absolute; inset-block-end: var(--space-4); inset-inline-end: var(--space-4); z-index: 1; display: inline-grid; place-items: center; inline-size: 44px; block-size: 44px; padding: 0; border: 1px solid var(--rule); border-radius: var(--radius-pill); background: var(--paper); color: var(--ink); cursor: pointer; }
+.fp-cta__video-toggle:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; }
+
+/* ADR 1243 D4 — the downtime estimator. */
+.fp-dtc__head { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: var(--space-3); margin-block-end: var(--space-4); }
+.fp-dtc__step { margin: 0; font-family: var(--mono); font-size: var(--text-sm); color: var(--ink-3); }
+.fp-dtc__card { display: grid; gap: var(--space-4); padding: var(--space-6); border: 1px solid var(--rule-2); border-radius: var(--radius-lg); background: var(--paper); }
+.fp-dtc__progress { inline-size: 100%; block-size: 6px; appearance: none; border: 0; border-radius: var(--radius-pill); background: var(--paper-2); overflow: hidden; }
+.fp-dtc__progress::-webkit-progress-bar { background: var(--paper-2); }
+.fp-dtc__progress::-webkit-progress-value { background: var(--ink); }
+.fp-dtc__progress::-moz-progress-bar { background: var(--ink); }
+.fp-dtc__title { margin: 0; font-family: var(--serif); font-size: var(--text-title); font-weight: var(--weight-display); color: var(--ink); }
+.fp-dtc__lede, .fp-dtc__note { margin: 0; color: var(--ink-2); }
+.fp-dtc__help { margin: 0; color: var(--ink-3); font-size: var(--text-sm); }
+.fp-dtc__error { margin: 0; color: var(--color-danger-text); font-size: var(--text-sm); }
+.fp-dtc__guesses { margin: 0; padding: 0; border: 0; display: grid; gap: var(--space-2); }
+.fp-dtc__guesses legend { padding: 0; font-weight: var(--weight-head); }
+.fp-dtc__chips { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.fp-dtc .fp-dtc__chip { min-height: 44px; padding: var(--space-2) var(--space-4); border: 1px solid var(--rule-control, var(--rule)); border-radius: var(--radius-pill); }
+.fp-dtc .fp-dtc__chip[aria-pressed="true"] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.fp-dtc__grid { display: grid; gap: var(--space-4); grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); }
+.fp-dtc__field { display: grid; gap: var(--space-1); align-content: start; }
+.fp-dtc__field label { font-weight: var(--weight-head); }
+.fp-dtc__field :is(input:not([type="checkbox"]), select) { min-height: 44px; box-sizing: border-box; inline-size: 100%; padding-block: var(--space-2); padding-inline-start: var(--space-3); border: 1px solid var(--rule-control, var(--rule)); border-radius: var(--radius); background-color: var(--paper); color: var(--ink); font: inherit; }
+/* A select keeps the drawn arrow's room (#5883); an input pads both sides. */
+.fp-dtc__field input:not([type="checkbox"]) { padding-inline-end: var(--space-3); }
+.fp-dtc__check { display: flex; align-items: center; gap: var(--space-2); font-weight: normal; }
+.fp-dtc__slider { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(10rem, 3fr) auto; align-items: center; gap: var(--space-3); }
+.fp-dtc__slider input { inline-size: 100%; accent-color: var(--ink); }
+.fp-dtc__pill { min-inline-size: 3.5rem; padding: var(--space-1) var(--space-2); border-radius: var(--radius-pill); background: var(--paper-2); text-align: center; font-family: var(--mono); }
+.fp-dtc__total { margin: 0; display: flex; justify-content: space-between; }
+.fp-dtc__aov, .fp-dtc__headline, .fp-dtc__about { display: grid; gap: var(--space-1); padding: var(--space-4); border-radius: var(--radius-lg); background: var(--paper-2); }
+.fp-dtc__aov p, .fp-dtc__headline p, .fp-dtc__about p { margin: 0; }
+.fp-dtc__big { font-family: var(--serif); font-size: var(--text-display); font-weight: var(--weight-display); color: var(--ink); line-height: 1.1; }
+.fp-dtc__compare { margin: 0; padding: var(--space-3) var(--space-4); border-inline-start: 3px solid var(--clay-strong); background: var(--paper-2); }
+.fp-dtc__stats { display: grid; gap: var(--space-3); grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); margin: 0; }
+.fp-dtc__stats > div { padding: var(--space-4); border: 1px solid var(--rule-2); border-radius: var(--radius-lg); }
+.fp-dtc__stats dt { color: var(--ink-2); font-size: var(--text-sm); }
+.fp-dtc__stats dd { margin: var(--space-1) 0 0; font-size: var(--text-lg); font-weight: var(--weight-display); color: var(--clay-text); }
+.fp-dtc__level { display: grid; gap: var(--space-2); justify-items: start; padding: var(--space-5); border-radius: var(--radius-lg); background: var(--tone-inverse-bg); color: var(--tone-inverse-ink); }
+.fp-dtc__level p { margin: 0; }
+.fp-dtc__level .fp-dtc__help { color: var(--tone-inverse-ink); }
+.fp-dtc__level-text { font-size: var(--text-lg); font-weight: var(--weight-head); }
+.fp-dtc__kicker { font-family: var(--mono); font-size: var(--text-eyebrow); text-transform: uppercase; letter-spacing: 0.08em; }
+.fp-dtc__nav { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+@media (max-width: 639px) {
+  .fp-dtc__card { padding: var(--space-4); }
+  .fp-dtc__slider { grid-template-columns: 1fr auto; }
+  .fp-dtc__slider label { grid-column: 1 / -1; }
+}
+
+/* ADR 1243 D6 — a logo strip: one centred, wrapping row; no card, no border. */
+.fp-logos { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-5) var(--space-6); margin: 0; padding: 0; list-style: none; }
+.fp-logos__item { display: flex; align-items: center; }
+.fp-logos__img { display: block; inline-size: auto; max-inline-size: 12rem; max-block-size: calc(var(--space-6) + var(--space-4)); /* 48px */ block-size: auto; object-fit: contain; }
+.fp-logos__link { display: block; border-radius: var(--radius); }
+.fp-logos__link:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 4px; }
+.fp-logos--mono .fp-logos__img { filter: grayscale(1); opacity: 0.7; transition: filter var(--dur-ui) var(--ease-standard), opacity var(--dur-ui) var(--ease-standard); }
+.fp-logos--mono .fp-logos__item:hover .fp-logos__img, .fp-logos--mono .fp-logos__link:focus-visible .fp-logos__img { filter: none; opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .fp-logos--mono .fp-logos__img { transition: none; } }
+
+/* ADR 1243 D9 — a cover hero: the photo or film fills the section; the copy sits on it
+   over a scrim. The scrim is the inverse background at 78% where the copy starts (and
+   never under 55%), so the inverse ink keeps AA contrast whatever the picture shows. */
+.fp-hero--cover { position: relative; isolation: isolate; overflow: hidden; display: grid; align-items: end; min-block-size: min(80vh, 760px); padding-block: calc(var(--space-6) * 2); }
+.fp-hero__cover-media { position: absolute; inset: 0; z-index: -2; }
+.fp-hero__cover-media .fp-hero__video-frame { position: absolute; inset: 0; margin: 0; }
+.fp-hero__cover-media .fp-hero__photo { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; max-inline-size: none; margin: 0; border: 0; border-radius: 0; object-fit: cover; }
+.fp-hero__cover-media .fp-hero__video-toggle { z-index: 1; }
+.fp-hero--cover::before { content: ''; position: absolute; inset: 0; z-index: -1; pointer-events: none; background: linear-gradient(to top, color-mix(in srgb, var(--tone-inverse-bg) 78%, transparent) 0%, color-mix(in srgb, var(--tone-inverse-bg) 55%, transparent) 100%); }
+.fp-hero__cover-copy { position: relative; pointer-events: none; }
+.fp-hero__cover-copy > * { pointer-events: auto; }
+
+/* ADR 1243 D10 — a columns section's one button, centred under the grid. */
+.fp-cols__cta { display: flex; justify-content: center; grid-column: 1 / -1; margin-block-start: var(--space-6); }
+
+/* ADR 1243 D11 — the films gallery's "Load more" button, centred under the grid. */
+.fp-film-gallery__more { display: flex; justify-content: center; margin-block-start: var(--space-6); }

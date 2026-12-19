@@ -13,6 +13,7 @@
  * subject than the actor to `validate`.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
+import { registerDefaultShareResolvers } from './helpers/registerShareResolvers.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,10 +29,11 @@ const T = 'shp-tenant';
 const ORG = 'org-shp';
 
 beforeAll(async () => {
+  registerDefaultShareResolvers(); // core-shrink S2 — what each owning feature's feature.ts does at boot
   initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-shareprompt-')) });
   initHostExtPersistence(await openStorage('memory://'));
-  // No toggle setup: `sharing` is always-on (ADR 0434) and `prompts` declares no
-  // toggle, so the prompt resolver's `toggleId` is null (SHARE-1).
+  // `sharing` is always-on (ADR 0434). The prompt resolver gates on the `prompts`
+  // toggle (core-shrink W2), whose default (ON) the helper above registers (SHARE-1).
   // ADR 0887 D1 — a link is re-checked against its publisher on every read, so the
   // actors that mint here hold REAL memberships (a bare actor's link is dark).
   await createOrg({ tenantId: T, createdBy: 'u1', name: 'Org', orgId: ORG, ownerSubject: 'u1' });

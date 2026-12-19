@@ -5,6 +5,18 @@
 > - "The TLS/routing tier is operator infrastructure" is now true only of the one-time edge (`scripts/custom-domain-edge.sh`). Per-domain certificates come from the app through the `host/edgeCertificates/` port (P1). Under the default `manual` provider they are still issued by the operator.
 > - This ADR's P2 guard, described as "fail-closed", passed every host through when its lookup threw. ADR 0906 P0 closed that.
 > - Separately, no GCLB had ever been applied in production (ADR 0860 measurement; ADR 0384 correction).
+> **CORRECTED 2026-12-15:** P2 above says `public-forms` is excluded because its path has no
+> orgId to pin. That is still true of the JSON routes. It also meant a form on a custom domain did
+> nothing: the page is the prerender, and its `form` section was a heading and a note. Now:
+> - The page renders the real published form as plain HTML that works with no script.
+> - A visitor posts it to the page itself. The guard rewrites a `POST` on a CMS page path exactly as it
+>   does the `GET`, so the org is pinned. The form comes from the stored page section, never from the
+>   request, and it must belong to the workspace that owns the domain.
+> - Validation, the decoy, guards, burst ceiling, storage and sinks are the JSON API's own
+>   (`forms/publicSubmit.ts`). `host/publicFormPort.ts` joins publishing and forms.
+> - A page with a form is served `private, no-cache` and is never kept in the prerender memo.
+> - Live pages pick this up on their next load. No republish and no DNS change.
+> - A request over the rate limit still gets the JSON error, not a styled page.
 **Date:** 2026-07-06 · **Program:** [ADR 0293](0293-funnel-program.md) · **Closes:** FM-4
 (the ADR 0012 explicit deferral: "Custom domains + SSL + static export/deploy —
 Deferred (real hosting infra)")

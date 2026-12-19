@@ -26,7 +26,7 @@ import type { EvidenceItem } from './evidence.js';
 import { getContact } from '../contactsService.js';
 import { randomUUID } from 'node:crypto';
 import { ERASED, subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
-import { currentErasureRequest } from '../../../host/subjectErasure.js';
+import { currentErasureRequest, subjectEraserRowGuard } from '../../../host/subjectErasure.js';
 import { isErasureTombstoned, tombstoneId, tombstoneKeyForms, writeErasureTombstone } from '../../consent/consentService.js';
 
 export interface GradeReservationPin {
@@ -536,32 +536,37 @@ export async function eraseLeadAttribution(tenantId: string, subjectKey: string)
   const request = currentErasureRequest();
   const dsarHash = tombstoneId(tenantId, request?.tenantId === tenantId ? request.requestedKey : subjectKey);
   for (const form of forms) await writeErasureTombstone(tenantId, form, dsarHash);
+  // ADR 1237 P5 — one malformed profile is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseLeadAttribution');
   for (const observed of await profiles.listByPrefix(`${tenantId}::`)) {
     if (observed.tenantId !== tenantId) continue;
-    let done = false;
-    for (let n = 0; n < 5; n++) {
-      const row = await profiles.get(key(tenantId, observed.orgId, observed.contactId));
-      if (!row || row.closed) { done = true; break; }
-      const matches = (subject: string): boolean => tombstoneKeyForms(subject).some((form) => forms.includes(form));
-      const binder = matches(row.boundBy) || row.attributionPending?.subjectHashes.some((hash) => hashes.has(hash));
-      const routing = (row.owner && matches(row.owner)) || row.routingAttributionPending?.subjectHashes.some((hash) => hashes.has(hash))
-        || row.routingHistory?.some((decision) => routingSubjects(decision).some(matches));
-      if (!binder && !routing) { done = true; break; }
-      const next: StoredProfile = { ...row };
-      if (binder) { next.boundBy = ERASED; delete next.attributionPending; }
-      if (routing) {
-        if (next.owner && matches(next.owner)) { delete next.owner; next.unassigned = true; }
-        delete next.routingAttributionPending;
-        if (next.routingHistory) next.routingHistory = next.routingHistory.map((decision) => ({
-          ...decision, chosen: decision.chosen && matches(decision.chosen) ? ERASED : decision.chosen,
-          candidates: decision.candidates.map((subject) => matches(subject) ? ERASED : subject),
-          skipped: decision.skipped.map((skip) => matches(skip.subject) ? { ...skip, subject: ERASED } : skip),
-        }));
+    await guard.row(async () => {
+      let done = false;
+      for (let n = 0; n < 5; n++) {
+        const row = await profiles.get(key(tenantId, observed.orgId, observed.contactId));
+        if (!row || row.closed) { done = true; break; }
+        const matches = (subject: string): boolean => tombstoneKeyForms(subject).some((form) => forms.includes(form));
+        const binder = matches(row.boundBy) || row.attributionPending?.subjectHashes.some((hash) => hashes.has(hash));
+        const routing = (row.owner && matches(row.owner)) || row.routingAttributionPending?.subjectHashes.some((hash) => hashes.has(hash))
+          || row.routingHistory?.some((decision) => routingSubjects(decision).some(matches));
+        if (!binder && !routing) { done = true; break; }
+        const next: StoredProfile = { ...row };
+        if (binder) { next.boundBy = ERASED; delete next.attributionPending; }
+        if (routing) {
+          if (next.owner && matches(next.owner)) { delete next.owner; next.unassigned = true; }
+          delete next.routingAttributionPending;
+          if (next.routingHistory) next.routingHistory = next.routingHistory.map((decision) => ({
+            ...decision, chosen: decision.chosen && matches(decision.chosen) ? ERASED : decision.chosen,
+            candidates: decision.candidates.map((subject) => matches(subject) ? ERASED : subject),
+            skipped: decision.skipped.map((skip) => matches(skip.subject) ? { ...skip, subject: ERASED } : skip),
+          }));
+        }
+        if (await profiles.compareAndSwap(row, next)) { done = true; break; }
       }
-      if (await profiles.compareAndSwap(row, next)) { done = true; break; }
-    }
-    if (!done) throw new Error('lead_attribution_erase_conflict');
+      if (!done) guard.fail(observed.contactId, 'lead_attribution_erase_conflict');
+    }, observed.contactId);
   }
+  guard.done();
 }
 
 /** ADR 1170 P2 — the read half of `eraseLeadAttribution`, matched the SAME way

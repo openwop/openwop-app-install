@@ -314,4 +314,10 @@ export const messages = {
   priorityContextLoadFailed: "Não foi possível carregar os detalhes de prioridade, então as ideias vinculadas podem exibir o id em vez do título, e a posição e a pontuação estão ausentes — isso não significa que elas não estejam priorizadas.",
   chipsLoadFailed: "Não foi possível carregar o alinhamento estratégico — isso não significa que este projeto não esteja alinhado a nenhuma estratégia.",
   strategiesLoadFailed: "Não foi possível carregar as estratégias, então esta lista pode estar incompleta.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Não foi possível carregar este bloco.',
+  strategyEmpty: 'Nenhuma estratégia ainda.',
+  strategyOnTrack: 'No rumo',
+  strategyAtRisk: 'Em risco',
+  strategyOffTrack: 'Fora do rumo',
 } as const;

@@ -17,8 +17,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { initHostExtPersistence, DurableCollection } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
-import { mintSystemType, getSystemEntity, type EntityRecord } from '../src/features/entities/entitiesService.js';
-import { makeKernelAdapter } from '../src/features/entities/kernelAdapter.js';
+import { mintSystemType, getSystemEntity, type EntityRecord } from '../src/host/contentKernel/entitiesService.js';
+import { makeKernelAdapter } from '../src/host/contentKernel/kernelAdapter.js';
 
 interface Widget { id: string; tenantId: string; orgId: string; name: string; updatedAt: string }
 

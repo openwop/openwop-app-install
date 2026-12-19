@@ -12,7 +12,7 @@
  * horizon rather than the 7-day scratch TTL.
  */
 
-import { storeMediaAsset, deleteMediaAsset, resolveMediaAsset, listMediaAssetTokens, extendMediaAssetExpiry, capMediaAssetExpiry, type MediaOwner } from '../../host/inMemorySurfaces.js';
+import { storeMediaAsset, deleteMediaAsset, resolveMediaAsset, readMediaAssetHead, listMediaAssetTokens, extendMediaAssetExpiry, capMediaAssetExpiry, type MediaOwner } from '../../host/inMemorySurfaces.js';
 export type { MediaOwner } from '../../host/inMemorySurfaces.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { assetServeUrl } from '../../host/assetServePath.js';
@@ -51,12 +51,11 @@ export async function put(
 }
 
 /** #5928 ask 4 — the first `maxBytes` of a stored asset's bytes (an image header), or
- *  null when the ref is absent or another tenant's. Only that prefix of the stored
- *  base64 is decoded. A bucket-backed adapter would issue a ranged read here. */
+ *  null when the ref is absent or another tenant's. Only that prefix of an inline
+ *  row's base64 is decoded; bytes in object storage are read with ONE ranged
+ *  request (ADR 1219 D5), or `get` + slice on an adapter with no ranged read. */
 export async function readHead(tenantId: string, storageRef: string, maxBytes: number): Promise<Buffer | null> {
-  const entry = await resolveMediaAsset(storageRef);
-  if (!entry || entry.tenantId !== tenantId) return null;
-  return Buffer.from(entry.contentBase64.slice(0, Math.ceil(maxBytes / 3) * 4), 'base64');
+  return readMediaAssetHead(tenantId, storageRef, maxBytes);
 }
 
 /** ADR 0579 — tenant-scoped ref enumeration for the orphan sweep. */

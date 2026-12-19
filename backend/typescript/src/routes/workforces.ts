@@ -50,6 +50,7 @@ import type { HostAdapterSuite } from '../host/index.js';
 import { resolveTenantWorkflow } from '../host/resolveLaunchDefinition.js';
 import { listOwned } from '../host/workflowOwnership.js';
 import { filterClientReadableRuns } from '../host/runClientAccess.js';
+import { withTenantScope } from '../storage/eventEraAdapter.js';
 
 const WORKFORCE_STATUSES: readonly WorkforceStatus[] = ['shadow', 'piloting', 'production'];
 
@@ -177,7 +178,10 @@ async function dashboardRuns(
     return { runs: own, source: 'tenant' };
   }
   if (demoMode()) {
-    return { runs: await deps.storage.listRuns({ tenantId: SHOWCASE_TENANT, limit: 5000 }), source: 'showcase' };
+    // ADR 1185 D2a (review MEDIUM-6) — a request-time read of ANOTHER tenant's
+    // runs, by design: the demo showcase. Rescoped to that tenant (not a host
+    // scope), so under enforcement it reads the showcase tenant's rows and only those.
+    return { runs: await withTenantScope(SHOWCASE_TENANT, () => deps.storage.listRuns({ tenantId: SHOWCASE_TENANT, limit: 5000 })), source: 'showcase' };
   }
   return { runs: own, source: 'tenant' };
 }

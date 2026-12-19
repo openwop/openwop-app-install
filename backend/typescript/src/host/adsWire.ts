@@ -427,6 +427,85 @@ export function buildGoogleStatusBody(customerId: string, campaignId: string, st
   };
 }
 
+// ── ADR 0571 D2 — delivery and review STATE, read back from the platform ─────
+// What the platform says an ad or campaign is doing, mapped onto ONE closed
+// enum. Unrecognised literals map to `unknown`, never to a guessed state.
+//
+// The read is a different query from the metrics reader (other fields, another
+// endpoint on Meta), so it has its own sandbox gate rather than riding
+// `adsReaderEnabled`: a read never exercised against a test account is never
+// presented as working (ADR 0907 D2). An operator runs
+// `scripts/ads-sandbox-verify.mjs` and lists the platform in
+// `OPENWOP_ADS_VERIFIED_DELIVERY_READERS` (comma-separated).
+
+export const DELIVERY_STATES = ['active', 'paused', 'pending_review', 'rejected', 'limited', 'learning', 'ended', 'unknown'] as const;
+export type DeliveryState = (typeof DELIVERY_STATES)[number];
+
+export const ADS_DELIVERY_READER_STATUS: Readonly<Record<AdPlatform, 'live' | 'pending_sandbox' | 'none'>> = {
+  meta: 'pending_sandbox', google: 'pending_sandbox', tiktok: 'none', linkedin: 'none',
+};
+export function adsDeliveryReaderEnabled(platform: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const status = (ADS_DELIVERY_READER_STATUS as Record<string, 'live' | 'pending_sandbox' | 'none' | undefined>)[platform];
+  if (!status || status === 'none') return false;
+  if (status === 'live') return true;
+  return (env.OPENWOP_ADS_VERIFIED_DELIVERY_READERS ?? '').split(',').map((s) => s.trim().toLowerCase()).includes(platform);
+}
+
+/** Max reasons kept per observation, and max characters per reason. */
+export const DELIVERY_REASONS_MAX = 5;
+export const DELIVERY_REASON_MAX_CHARS = 200;
+
+/** Policy and issue text comes from the platform: untrusted display text. Keep
+ *  printable characters only (no control or bidi-override characters), collapse
+ *  whitespace, and truncate. */
+export function sanitizeDeliveryReason(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  // eslint-disable-next-line no-control-regex
+  const clean = raw.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+  return clean.length > DELIVERY_REASON_MAX_CHARS ? `${clean.slice(0, DELIVERY_REASON_MAX_CHARS - 1)}…` : clean;
+}
+export function sanitizeDeliveryReasons(raw: readonly unknown[]): string[] {
+  const out: string[] = [];
+  for (const r of raw) {
+    const s = sanitizeDeliveryReason(r);
+    if (s && !out.includes(s)) out.push(s);
+    if (out.length >= DELIVERY_REASONS_MAX) break;
+  }
+  return out;
+}
+
+/** Meta ad `effective_status` → state
+ *  (developers.facebook.com/docs/marketing-api/reference/adgroup/). */
+export function mapMetaEffectiveStatus(raw: unknown): DeliveryState {
+  switch (raw) {
+    case 'ACTIVE': return 'active';
+    case 'PAUSED': case 'CAMPAIGN_PAUSED': case 'ADSET_PAUSED': return 'paused';
+    case 'PENDING_REVIEW': case 'IN_PROCESS': case 'PENDING_BILLING_INFO': case 'PREAPPROVED': return 'pending_review';
+    case 'DISAPPROVED': return 'rejected';
+    case 'WITH_ISSUES': return 'limited';
+    case 'ARCHIVED': case 'DELETED': return 'ended';
+    default: return 'unknown';
+  }
+}
+
+/** Google `campaign.primary_status` → state. NOT_ELIGIBLE is `rejected` only
+ *  when a reason names a disapproval; otherwise the campaign is held back for
+ *  another reason (billing, budget, setup) and reads `limited`. */
+export function mapGooglePrimaryStatus(raw: unknown, reasons: readonly unknown[] = []): DeliveryState {
+  const disapproved = reasons.some((r) => typeof r === 'string' && r.includes('DISAPPROVED'));
+  switch (raw) {
+    case 'ELIGIBLE': return 'active';
+    case 'PAUSED': return 'paused';
+    case 'PENDING': return 'pending_review';
+    case 'LIMITED': case 'MISCONFIGURED': return disapproved ? 'rejected' : 'limited';
+    case 'NOT_ELIGIBLE': return disapproved ? 'rejected' : 'limited';
+    case 'LEARNING': return 'learning';
+    case 'ENDED': case 'REMOVED': return 'ended';
+    default: return 'unknown';
+  }
+}
+
 // ── ADR 0945 D6 / ADR 0952 — TikTok AI-generated-content self-disclosure ────
 // TikTok ads policy requires realistic AI-generated content in an ad to be
 // disclosed; Ads Manager has a self-disclosure toggle ("This ad contains

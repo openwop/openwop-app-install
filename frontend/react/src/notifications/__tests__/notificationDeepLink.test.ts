@@ -119,7 +119,7 @@ describe('FE↔BE round-trip (DL-C-3)', () => {
   const KNOWN_EMIT_SITES = [
     'host/escalationNotify.ts',
     'host/approvalSla.ts',
-    'features/assistant/actionApproval.ts',
+    'host/actionQueue/approval.ts',
     'features/claude-code/mcpTools.ts',
     'features/email/sendApproval.ts',
   ];

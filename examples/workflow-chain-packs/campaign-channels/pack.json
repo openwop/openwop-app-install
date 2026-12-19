@@ -1,8 +1,8 @@
 {
   "name": "core.openwop.workflows.campaign-channels",
-  "version": "1.6.0",
+  "version": "1.8.0",
   "kind": "workflow-chain",
-  "description": "The five campaign channel child workflows (ADR 0157) — generate→approve→publish DAGs the orchestration fans out over — migrated from the deprecated builtins (ADR 0472 P4). chainIds keep the original ids. v1.5.0 (user decision 2026-11-19): an approved draft is created in the real tool. Landing page → a draft CMS page, email sequence → draft email campaigns, ad variants → a PAUSED campaign when an ad account is given, else a draft ad-copy document, social posts → a draft social-calendar document. Creative briefs keep create-creative-briefs. A rejected or skipped channel creates nothing. Each chain also notes its channel's state on the run's campaign (ADR 1154 D4): awaiting review once a draft exists, approved once the post-approval step has run. The first note feeds the second, so it is never a terminal: a rejected draft still fails the run.",
+  "description": "The five campaign channel child workflows (ADR 0157) — generate→approve→publish DAGs the orchestration fans out over — migrated from the deprecated builtins (ADR 0472 P4). chainIds keep the original ids. v1.5.0 (user decision 2026-11-19): an approved draft is created in the real tool. Landing page → a draft CMS page, email sequence → draft email campaigns, ad variants → a PAUSED campaign when an ad account is given, else a draft ad-copy document, social posts → a draft social-calendar document. Creative briefs keep create-creative-briefs. A rejected or skipped channel creates nothing. Each chain also notes its channel's state on the run's campaign (ADR 1154 D4): awaiting review once a draft exists, approved once the post-approval step has run. The first note feeds the second, so it is never a terminal: a rejected draft still fails the run. v1.7.0 (GEN-06): each chain takes an optional `refineOp` parameter and hands it to generate; unset keeps a plain draft.",
   "keywords": [
     "Campaign"
   ],
@@ -12,7 +12,7 @@
   "chains": [
     {
       "chainId": "campaign-studio.channel.landing-page",
-      "version": "1.6.0",
+      "version": "1.8.0",
       "label": "Landing page",
       "description": "Generate a campaign landing page from the brief, approve it, then create it as a draft CMS page.",
       "parameters": {
@@ -30,6 +30,14 @@
           "model": {
             "type": "string",
             "description": "Model id for this chain's model-calling nodes. Must be offered by `provider` in the host catalog. Set it together with `provider`."
+          },
+          "refineOp": {
+            "type": "string",
+            "description": "Optional. A named way the draft should differ (one of the generate node's refine operations, for example simplify, shorten, more-technical, add-urgency, add-proof, change-angle). Leave unset for a plain draft from the brief."
+          },
+          "personaId": {
+            "type": "string",
+            "description": "Optional. Write this draft for ONE of the brief's personas (its id). It must be a persona of the brief; the generate node refuses any other. Leave unset to write for all of them."
           }
         },
         "required": [
@@ -56,7 +64,9 @@
               "briefId": "{{params.briefId}}",
               "channel": "landing_page",
               "provider": "{{params.provider}}",
-              "model": "{{params.model}}"
+              "model": "{{params.model}}",
+              "refineOp": "{{params.refineOp}}",
+              "personaId": "{{params.personaId}}"
             }
           },
           {
@@ -151,7 +161,7 @@
     },
     {
       "chainId": "campaign-studio.channel.ad-variants",
-      "version": "1.6.0",
+      "version": "1.8.0",
       "label": "Ad variants",
       "description": "Generate ad variants per platform, approve them, then create the campaign PAUSED on the ad platform, or a draft ad-copy document when no ad account is given (ADR 0167).",
       "parameters": {
@@ -193,6 +203,14 @@
           "euPoliticalAdvertising": {
             "type": "string",
             "description": "Google only: your declaration that the campaign does_not_contain or contains EU political advertising. Never filled in for you."
+          },
+          "refineOp": {
+            "type": "string",
+            "description": "Optional. A named way the draft should differ (one of the generate node's refine operations, for example simplify, shorten, more-technical, add-urgency, add-proof, change-angle). Leave unset for a plain draft from the brief."
+          },
+          "personaId": {
+            "type": "string",
+            "description": "Optional. Write this draft for ONE of the brief's personas (its id). It must be a persona of the brief; the generate node refuses any other. Leave unset to write for all of them."
           }
         },
         "required": [
@@ -219,7 +237,9 @@
               "briefId": "{{params.briefId}}",
               "channel": "ad_variants",
               "provider": "{{params.provider}}",
-              "model": "{{params.model}}"
+              "model": "{{params.model}}",
+              "refineOp": "{{params.refineOp}}",
+              "personaId": "{{params.personaId}}"
             }
           },
           {
@@ -321,7 +341,7 @@
     },
     {
       "chainId": "campaign-studio.channel.email-sequence",
-      "version": "1.6.0",
+      "version": "1.8.0",
       "label": "Email sequence",
       "description": "Generate a campaign email sequence, approve it, then create it as draft email campaigns (never sent).",
       "parameters": {
@@ -339,6 +359,14 @@
           "model": {
             "type": "string",
             "description": "Model id for this chain's model-calling nodes. Must be offered by `provider` in the host catalog. Set it together with `provider`."
+          },
+          "refineOp": {
+            "type": "string",
+            "description": "Optional. A named way the draft should differ (one of the generate node's refine operations, for example simplify, shorten, more-technical, add-urgency, add-proof, change-angle). Leave unset for a plain draft from the brief."
+          },
+          "personaId": {
+            "type": "string",
+            "description": "Optional. Write this draft for ONE of the brief's personas (its id). It must be a persona of the brief; the generate node refuses any other. Leave unset to write for all of them."
           }
         },
         "required": [
@@ -365,7 +393,9 @@
               "briefId": "{{params.briefId}}",
               "channel": "email_sequence",
               "provider": "{{params.provider}}",
-              "model": "{{params.model}}"
+              "model": "{{params.model}}",
+              "refineOp": "{{params.refineOp}}",
+              "personaId": "{{params.personaId}}"
             }
           },
           {
@@ -461,7 +491,7 @@
     },
     {
       "chainId": "campaign-studio.channel.creative-briefs",
-      "version": "1.5.0",
+      "version": "1.7.0",
       "label": "Creative briefs",
       "description": "Generate creative briefs per format, then approve — accept all or refine a format.",
       "parameters": {
@@ -479,6 +509,14 @@
           "model": {
             "type": "string",
             "description": "Model id for this chain's model-calling nodes. Must be offered by `provider` in the host catalog. Set it together with `provider`."
+          },
+          "refineOp": {
+            "type": "string",
+            "description": "Optional. A named way the draft should differ (one of the generate node's refine operations, for example simplify, shorten, more-technical, add-urgency, add-proof, change-angle). Leave unset for a plain draft from the brief."
+          },
+          "personaId": {
+            "type": "string",
+            "description": "Optional. Write this draft for ONE of the brief's personas (its id). It must be a persona of the brief; the generate node refuses any other. Leave unset to write for all of them."
           }
         },
         "required": [
@@ -505,7 +543,9 @@
               "briefId": "{{params.briefId}}",
               "channel": "creative_briefs",
               "provider": "{{params.provider}}",
-              "model": "{{params.model}}"
+              "model": "{{params.model}}",
+              "refineOp": "{{params.refineOp}}",
+              "personaId": "{{params.personaId}}"
             }
           },
           {
@@ -601,7 +641,7 @@
     },
     {
       "chainId": "campaign-studio.channel.social-posts",
-      "version": "1.6.0",
+      "version": "1.8.0",
       "label": "Social posts",
       "description": "Generate social posts, approve them, then create a draft social-calendar document (no live posting).",
       "parameters": {
@@ -619,6 +659,14 @@
           "model": {
             "type": "string",
             "description": "Model id for this chain's model-calling nodes. Must be offered by `provider` in the host catalog. Set it together with `provider`."
+          },
+          "refineOp": {
+            "type": "string",
+            "description": "Optional. A named way the draft should differ (one of the generate node's refine operations, for example simplify, shorten, more-technical, add-urgency, add-proof, change-angle). Leave unset for a plain draft from the brief."
+          },
+          "personaId": {
+            "type": "string",
+            "description": "Optional. Write this draft for ONE of the brief's personas (its id). It must be a persona of the brief; the generate node refuses any other. Leave unset to write for all of them."
           }
         },
         "required": [
@@ -645,7 +693,9 @@
               "briefId": "{{params.briefId}}",
               "channel": "social_posts",
               "provider": "{{params.provider}}",
-              "model": "{{params.model}}"
+              "model": "{{params.model}}",
+              "refineOp": "{{params.refineOp}}",
+              "personaId": "{{params.personaId}}"
             }
           },
           {

@@ -8,6 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { eventNameKey } from '../../host/eventNameKey.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
@@ -26,6 +27,7 @@ const log = createLogger('analytics');
 // Cross-feature READ (the documented precedent): resolve the opaque email-click
 // token through its owning service (ADR 0226) — never a direct store read.
 import { claimClickTokenForSession } from '../email/engagementService.js';
+import { answerEngineOf } from './answerEngines.js';
 
 /** ANL-12 — everything from the first `?` or `#` on is dropped (a referrer's
  *  query can carry the referring site's session/email; ours can carry `owx`). */
@@ -83,6 +85,16 @@ export interface AnalyticsEvent {
   visitorHash?: string;
   props?: Record<string, string | number | boolean>;
 }
+
+/** Conversions only this server records, after the real action: a stored form submission
+ *  and a paid order. Goals count them by name, so the public beacon refuses those names
+ *  (`routes.ts`): anyone can post to it. That covers these two names only. The beacon
+ *  still takes any other conversion, unproven, and one with no name serves any goal. */
+export const FORM_SUBMITTED_EVENT = 'form.submitted';
+export const ORDER_PAID_EVENT = 'commerce.order.paid';
+const SERVER_RECORDED_EVENTS: ReadonlySet<string> = new Set([FORM_SUBMITTED_EVENT, ORDER_PAID_EVENT]);
+/** Compared as it would be STORED: cut to length first, then normalised. */
+export const isServerRecordedEvent = (name: unknown): boolean => SERVER_RECORDED_EVENTS.has(eventNameKey(cap(name)));
 
 const MAX_STR = 1024;
 const MAX_PROPS_CHARS = 4096;
@@ -240,17 +252,45 @@ export function toEventView(e: AnalyticsEvent): AnalyticsEventView {
   };
 }
 
-/** Every event stamped for one experiment (ADR 0236 D1) — the cross-feature
+/** Every event stamped for one experiment (ADR 0236 D1), plus every conversion by a
+ *  visitor it was shown to — a form submission or a paid order carries the visitor's
+ *  key but no stamp, since it happens away from the tested page. The cross-feature
  *  READ the CMS results projection goes through (the resolveClickToken
  *  precedent: through the owning service, never a direct store read).
  *  Tenant+org-scoped; bounded only by the analytics retention purger. */
 export async function listEventsForExperiment(tenantId: string, orgId: string, experimentId: string): Promise<AnalyticsEvent[]> {
   // Tenant-INDEXED (EXP-1): the armed secondary index bounds the scan to this
   // tenant's rows instead of a full cross-tenant `events.list()`.
-  const all = await events.listForTenantIndexed(tenantId);
+  const all = (await events.listForTenantIndexed(tenantId)).filter((e) => e.orgId === orgId);
+  const exposed = new Set<string>();
+  for (const e of all) if (e.sessionKey && e.experiment?.id === experimentId && e.experiment.derived === true) exposed.add(e.sessionKey);
   // ANL-18 — dropped-stamp rows for this experiment ride along so the results
   // projection can COUNT what it refused (it never attributes them).
-  return all.filter((e) => e.orgId === orgId && (e.experiment?.id === experimentId || e.experimentDropped?.id === experimentId));
+  return all.filter((e) => e.experiment?.id === experimentId || e.experimentDropped?.id === experimentId
+    || (e.type === 'conversion' && e.sessionKey !== undefined && exposed.has(e.sessionKey)));
+}
+
+/**
+ * Campaign Studio EXP-05 — the distinct visitors (session keys) with a page view on a
+ * matching path in `[sinceIso, untilIso)`, and when the first of those views was.
+ * A visitor is counted once however many days they came back: a page test enrols a
+ * visitor once, so this is the rate at which a test on that page would fill.
+ * A view with no session key is a visitor who did not allow analytics. A page test
+ * never enrols them, so they are not counted. Automated visits are not stored here.
+ * The same through-the-service read as `listEventsForExperiment` (tenant-indexed).
+ */
+export async function pageVisitorsInWindow(
+  tenantId: string, orgId: string, matches: (path: string) => boolean, sinceIso: string, untilIso: string,
+): Promise<{ visitors: number; firstAt: string | null }> {
+  const seen = new Set<string>();
+  let firstAt: string | null = null;
+  for (const e of await events.listForTenantIndexed(tenantId)) {
+    if (e.orgId !== orgId || e.type !== 'pageview' || !e.sessionKey || !e.path) continue;
+    if (e.ts < sinceIso || e.ts >= untilIso || !matches(e.path)) continue;
+    seen.add(e.sessionKey);
+    if (firstAt === null || e.ts < firstAt) firstAt = e.ts;
+  }
+  return { visitors: seen.size, firstAt };
 }
 
 /** Every `conversion` event for a tenant+org — UNCAPPED (bounded only by the
@@ -323,6 +363,9 @@ export interface AnalyticsSummary {
   topPathsTotal?: number;
   utmSourcesTotal?: number;
   utmSources: { source: string; count: number }[];
+  /** ANL-15 — pageviews that arrived from an AI answer engine (a maintained list,
+   *  `answerEngines.ts`), by engine, most first. Empty = none in this window. */
+  answerEngines: { engine: string; name: string; count: number }[];
   /** ADR 0018 CWV fold-in — real-user Core Web Vitals, the p75 per metric over
    *  client-measured (approximate) samples. Absent when no `web-vital` events. */
   vitals?: { metric: string; p75: number; rating: VitalRating; count: number }[];
@@ -545,6 +588,7 @@ function computeSummary(all: AnalyticsEvent[]): AnalyticsSummary {
   const byType: Record<EventType, number> = { pageview: 0, event: 0, conversion: 0 };
   const paths = new Map<string, number>();
   const sources = new Map<string, number>();
+  const engines = new Map<string, { name: string; count: number }>();
   const sessions = new Set<string>();
   let keyedRows = 0;
   const vitalSamples = new Map<string, number[]>(); // metric → client-measured values
@@ -569,7 +613,15 @@ function computeSummary(all: AnalyticsEvent[]): AnalyticsSummary {
     if (e.sessionKey) { sessions.add(e.sessionKey); keyedRows += 1; }
     if (e.type === 'pageview' && e.path) paths.set(e.path, (paths.get(e.path) ?? 0) + 1);
     const src = e.utm?.source; if (src) sources.set(src, (sources.get(src) ?? 0) + 1);
+    // ANL-15 — a VISIT from an answer engine is a pageview; a later event or
+    // conversion in the same visit is not a second arrival.
+    if (e.type === 'pageview') {
+      const engine = answerEngineOf({ referrer: e.referrer, utmSource: src });
+      if (engine) engines.set(engine.id, { name: engine.name, count: (engines.get(engine.id)?.count ?? 0) + 1 });
+    }
   }
+  const answerEngines = [...engines.entries()].map(([engine, v]) => ({ engine, name: v.name, count: v.count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   const topPaths = [...paths.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([path, count]) => ({ path, count }));
   const utmSources = [...sources.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([source, count]) => ({ source, count }));
   // Aggregate p75 + rating per metric (rating derived server-side from p75, not
@@ -582,7 +634,7 @@ function computeSummary(all: AnalyticsEvent[]): AnalyticsSummary {
   // carries no hash relevance either way; excluded for consistency with total).
   const { uniques } = countDailyUniques(all.filter((e) => !(e.type === 'event' && e.name === 'web-vital')));
   return {
-    total: all.length - webVitalCount, byType, topPaths, utmSources,
+    total: all.length - webVitalCount, byType, topPaths, utmSources, answerEngines,
     // ANL-UX-15 — `sessions` is OMITTED when business rows exist but none carried a
     // sessionKey: a confident 0 was a claim about traffic the beacon never keyed.
     ...(keyedRows > 0 || all.length - webVitalCount === 0 ? { sessions: sessions.size } : {}),
@@ -695,6 +747,35 @@ export async function deleteSubjectEvents(tenantId: string, subjectKey: string):
   return { removed, failed, hashesReached: hashes.size };
 }
 
+/**
+ * Erasure of a person whose order or form came from a tracked visit. A contact's key never
+ * matches an event (events carry the visitor key), so the owning eraser names the person's
+ * orders or submissions and the visit comes off their events here: visitor key, campaign
+ * tags and referrer. The event stays, as the order and the submission do.
+ * Throws when a visit is still there, so the erasure is reported as failed.
+ */
+export const clearOrderEventVisits = (tenantId: string, orderIds: ReadonlySet<string>): Promise<number> =>
+  clearEventVisits(tenantId, ORDER_PAID_EVENT, 'orderId', orderIds);
+export const clearFormEventVisits = (tenantId: string, submissionIds: ReadonlySet<string>): Promise<number> =>
+  clearEventVisits(tenantId, FORM_SUBMITTED_EVENT, 'submissionId', submissionIds);
+
+async function clearEventVisits(tenantId: string, name: string, idProp: 'orderId' | 'submissionId', ids: ReadonlySet<string>): Promise<number> {
+  if (!tenantId || ids.size === 0) return 0;
+  let n = 0;
+  for (const e of await events.listForTenantIndexed(tenantId)) {
+    const id = e.props?.[idProp];
+    if (e.tenantId !== tenantId || e.name !== name || typeof id !== 'string' || !ids.has(id)) continue;
+    if (e.sessionKey === undefined && e.utm === undefined && e.referrer === undefined) continue;
+    const { sessionKey: _key, utm: _utm, referrer: _referrer, ...rest } = e;
+    // A swap, not a `put`: the visitor's own erasure may have deleted the row meanwhile.
+    if (await events.compareAndSwap(e, rest)) { n += 1; continue; }
+    if ((await events.get(e.eventId))?.sessionKey !== undefined) {
+      throw new OpenwopError('internal_error', `analytics: a ${name} event still names its visitor.`, 500, {});
+    }
+  }
+  return n;
+}
+
 // Register the analytics purge handler so Consent's data-subject delete cascades
 // here (the subject-erasure seam — ADR 0020 / 0018). Module-load once per process.
 // NAMED (not an anonymous arrow) so `eraseSubject`'s `failedFeatures` can name
@@ -776,6 +857,52 @@ async function advanceRetentionWatermark(tenantId: string, cutoffIso: string): P
 /** Events recorded before this instant may have been purged (null: none were). */
 export async function analyticsEventsRetainedSince(tenantId: string): Promise<string | null> {
   return (await watermarks.get(tenantId))?.purgedBefore ?? null;
+}
+
+/**
+ * Campaign Studio ANL-06 — the tracking check: has each kind of signal ever arrived
+ * for this org, and when did the last one? Three kinds this store can prove:
+ *   - `pageview`  a page view from the beacon;
+ *   - `form`      a stored form submission (`form.submitted`, server-recorded);
+ *   - `purchase`  a paid order (`commerce.order.paid`, server-recorded).
+ * The beacon refuses the two server-recorded names (`isServerRecordedEvent`), so a
+ * form or purchase line cannot be faked from a browser. Ad-platform events are not
+ * in this store and are not judged here.
+ *
+ * `lastAt` null means none is RETAINED, which is "never" only when `retainedSince` is
+ * null too; otherwise older events were purged and the answer is "none since then".
+ */
+export type TrackingSignal = 'pageview' | 'form' | 'purchase';
+export interface TrackingCheck {
+  signals: Array<{ signal: TrackingSignal; lastAt: string | null; count: number }>;
+  retainedSince: string | null;
+}
+
+const signalOf = (e: Pick<AnalyticsEvent, 'type' | 'name'>): TrackingSignal | null => {
+  if (e.type === 'pageview') return 'pageview';
+  if (e.type !== 'conversion' || !e.name) return null;
+  const key = eventNameKey(e.name);
+  return key === FORM_SUBMITTED_EVENT ? 'form' : key === ORDER_PAID_EVENT ? 'purchase' : null;
+};
+
+/** The fold, pure: one line per signal, always all three, in a fixed order. */
+export function foldTrackingCheck(rows: readonly Pick<AnalyticsEvent, 'type' | 'name' | 'ts'>[]): TrackingCheck['signals'] {
+  const acc: Record<TrackingSignal, { lastAt: string | null; count: number }> = {
+    pageview: { lastAt: null, count: 0 }, form: { lastAt: null, count: 0 }, purchase: { lastAt: null, count: 0 },
+  };
+  for (const e of rows) {
+    const signal = signalOf(e);
+    if (!signal) continue;
+    const a = acc[signal];
+    a.count += 1;
+    if (a.lastAt === null || e.ts > a.lastAt) a.lastAt = e.ts;
+  }
+  return (['pageview', 'form', 'purchase'] as const).map((signal) => ({ signal, ...acc[signal] }));
+}
+
+export async function trackingCheck(tenantId: string, orgId: string): Promise<TrackingCheck> {
+  const orgRows = (await events.listForTenantIndexed(tenantId)).filter((e) => e.orgId === orgId);
+  return { signals: foldTrackingCheck(orgRows), retainedSince: await analyticsEventsRetainedSince(tenantId) };
 }
 
 /** Test-only: clear the event store. */

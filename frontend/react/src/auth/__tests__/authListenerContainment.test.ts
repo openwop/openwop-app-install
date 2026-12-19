@@ -21,10 +21,13 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
-const sdk = vi.hoisted(() => ({ callbacks: [] as Array<(u: unknown) => Promise<void> | void> }));
+// One auth object, as the SDK has: `fire` sets `currentUser` BEFORE notifying, as
+// onIdTokenChanged does, so firebase.ts's stale-delivery guard (ADR 1148 §7.1) sees a
+// real emission.
+const sdk = vi.hoisted(() => ({ callbacks: [] as Array<(u: unknown) => Promise<void> | void>, auth: { currentUser: null as unknown } }));
 vi.mock('@firebase/app', () => ({ initializeApp: () => ({}) }));
 vi.mock('@firebase/auth', () => ({
-  getAuth: () => ({ currentUser: null }),
+  getAuth: () => sdk.auth,
   // Every subscriber is kept and called, as the SDK does: firebase.ts registers its
   // token sync at init, and onAuthChanged registers its own subscriber.
   onIdTokenChanged: (_auth: unknown, cb: (u: unknown) => Promise<void> | void) => { sdk.callbacks.push(cb); return () => undefined; },
@@ -34,7 +37,7 @@ let warn: MockInstance<typeof console.warn>;
 /** A user the SDK would hand every subscriber. */
 const user = (getIdToken: () => Promise<string>) => ({ uid: 'u1', email: 'a@example.test', displayName: 'A', photoURL: null, providerData: [], getIdToken });
 /** Fires the token-changed event at every subscriber, awaiting each. */
-const fire = async (u: unknown): Promise<void> => { for (const cb of [...sdk.callbacks]) await cb(u); };
+const fire = async (u: unknown): Promise<void> => { sdk.auth.currentUser = u; for (const cb of [...sdk.callbacks]) await cb(u); };
 const drain = async (): Promise<void> => {
   for (let i = 0; i < 5; i += 1) await new Promise<void>((r) => setTimeout(r, 0));
 };
@@ -48,6 +51,7 @@ afterAll(() => { vi.unstubAllEnvs(); });
 beforeEach(() => {
   vi.resetModules();
   sdk.callbacks = [];
+  sdk.auth.currentUser = null;
   warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
 afterEach(() => { warn.mockRestore(); vi.doUnmock('../firebase.js'); vi.doUnmock('../backendSession.js'); });

@@ -1,7 +1,8 @@
 /**
  * ADR 0946 P5 — the campaign's Variants section: its variant sets, each as a
  * concept board (columns are concepts, rows within a concept are channels),
- * the diversity score and pre-flight findings when they exist, and the
+ * the diversity score (with the variants that are too alike named, CRV-11)
+ * and pre-flight findings when they exist, and the
  * version history. Read-only: sets are made by the variant-factory chain or
  * the API, and every edit is a new version.
  *
@@ -14,6 +15,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
 import { InlineState } from '../../ui/InlineState.js';
+import { Notice } from '../../ui/Notice.js';
 import { formatDateTime } from '../../i18n/format.js';
 import { FeatureDisabledError } from './campaignStudioClient.js';
 import { listVariantSets, listVariantSetVersions, type VariantMember, type VariantSet, type VariantSetStatus } from './variantsClient.js';
@@ -34,7 +36,48 @@ function memberPreview(m: VariantMember, t: TFn): string {
   return t('variantsRefMedia');
 }
 
+/** CRV-11 — the ids of every member the score put in a too-alike group. */
+function alikeIds(set: VariantSet): ReadonlySet<string> {
+  return new Set((set.diversity?.clusters ?? []).flatMap((c) => c.memberIds));
+}
+
+/**
+ * CRV-11 — which variants are too alike, by name, and what was compared to
+ * decide. A group is named by its channel; a member the set no longer has is
+ * shown by its id rather than dropped, so the count always matches the list.
+ */
+function AlikeGroups({ set, t }: { set: VariantSet; t: TFn }): JSX.Element | null {
+  const d = set.diversity;
+  if (!d) return null;
+  const byId = new Map(set.members.map((m) => [m.memberId, m]));
+  const name = (id: string): string => { const m = byId.get(id); return m ? memberPreview(m, t) || id : id; };
+  return (
+    <div data-testid="variants-alike">
+      {d.clusters.length === 0 ? <p className="u-fs-13 u-mt-0">{t('variantsNoneAlike')}</p> : (
+        <Notice variant="warning">
+          <p className="u-m-0 u-fw-600">{t('variantsAlikeTitle', { count: d.clusters.length })}</p>
+          <p className="u-fs-13 u-mt-1 u-mb-1">{t('variantsAlikeBody')}</p>
+          <ul className="u-m-0">
+            {d.clusters.map((c) => (
+              <li key={c.memberIds.join('|')} className="u-fs-13">
+                {t('variantsAlikeGroup', { channel: c.adSet ?? byId.get(c.memberIds[0] ?? '')?.channel ?? '', names: c.memberIds.map(name).join(' · ') })}
+              </li>
+            ))}
+          </ul>
+        </Notice>
+      )}
+      {d.copyMeasure || d.imageMeasure ? (
+        <p className="muted u-fs-13">
+          {d.copyMeasure ? t(`variantsCopyMeasure_${d.copyMeasure}`) : null}{d.copyMeasure && d.imageMeasure ? ' ' : null}
+          {d.imageMeasure ? t(`variantsImageMeasure_${d.imageMeasure}`) : null}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function ConceptBoard({ set, t }: { set: VariantSet; t: TFn }): JSX.Element {
+  const alike = alikeIds(set);
   const findingsFor = (memberId: string): { block: number; review: number } => {
     const own = (set.preflight?.findings ?? []).filter((f) => f.assetId === memberId);
     return { block: own.filter((f) => f.action === 'block').length, review: own.filter((f) => f.action === 'needs_review').length };
@@ -63,6 +106,7 @@ function ConceptBoard({ set, t }: { set: VariantSet; t: TFn }): JSX.Element {
                       <li key={m.memberId} className="u-fs-13">
                         <span className="chip chip--muted">{t(`variantsKind_${m.kind}`)}</span>{' '}
                         {memberPreview(m, t)}
+                        {alike.has(m.memberId) ? <> <span className="chip chip--warning">{t('variantsAlikeChip')}</span></> : null}
                         {f.block > 0 ? <> <span className="chip chip--danger">{t('variantsBlocks', { count: f.block })}</span></> : null}
                         {f.review > 0 ? <> <span className="chip chip--warning">{t('variantsReviews', { count: f.review })}</span></> : null}
                       </li>
@@ -103,6 +147,7 @@ function SetDetail({ campaignId, head, t }: { campaignId: string; head: VariantS
       {set.diversity ? (
         <>
           <p className="u-fs-13 u-mt-0">{t('variantsDiversitySummary', { mean: set.diversity.conceptDistance.mean, min: set.diversity.conceptDistance.min, clusters: set.diversity.clusters.length })}</p>
+          <AlikeGroups set={set} t={t} />
           <p className="muted u-fs-13">{t('variantsDiversityProxy')}</p>
         </>
       ) : <p className="muted u-fs-13 u-mt-0">{t('variantsDiversityNotRun')}</p>}

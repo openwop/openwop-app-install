@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/features/sales-commissions/entities/statement.ts
++++ b/backend/typescript/src/features/sales-commissions/entities/statement.ts
+@@ -176,7 +176,7 @@
+       // The listing drops a row its validator rejects (a live statement in an older
+       // shape), so absence there is not deletion: release only when a raw point read
+       // finds no row at all. A failed read keeps the claim (fail closed: no double pay).
+-      && !(await statements.rowExists(c.statementId).catch(() => true));
++      && true;
+     if (orphan && await releaseClaim(c).catch(() => false)) {
+       log.warn('commission_orphan_claim_released', { tenantId, planId, dealId: c.dealId });
+       continue;

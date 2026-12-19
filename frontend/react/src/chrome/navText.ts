@@ -9,6 +9,7 @@
  */
 import type { TFunction } from 'i18next';
 import i18n from '../i18n/index.js';
+import { GROUP_LABEL_KEYS } from './features.js';
 
 /** The `nav`-namespace `t` from `useTranslation('nav')`; defaults to i18next's own. */
 type NavT = TFunction<'nav'>;
@@ -29,4 +30,17 @@ export function navLabel(item: NavWords, t: NavT = i18n.getFixedT(null, 'nav')):
 /** The entry's hint in the active language (`''` when it has none). */
 export function navHint(item: NavWords, t: NavT = i18n.getFixedT(null, 'nav')): string {
   return words(item.hintKey, item.hint, t);
+}
+
+interface GroupWords { id: string; label: string; custom?: boolean | undefined; labelKey?: string | undefined }
+
+/**
+ * A nav GROUP header's title in the active language. A literal from a menu
+ * layer (`custom`) wins; then an adopter header key (ADR 1106 D2); then the
+ * host's `GROUP_LABEL_KEYS` entry; then the group's English label.
+ */
+export function navGroupTitle(group: GroupWords, t: NavT = i18n.getFixedT(null, 'nav')): string {
+  if (group.custom) return group.label;
+  if (group.labelKey) return t(group.labelKey, { defaultValue: group.label });
+  return t(GROUP_LABEL_KEYS[group.id] ?? '', { defaultValue: group.label });
 }

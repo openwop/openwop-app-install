@@ -1,0 +1,20 @@
+{
+  "at": "2026-12-17T12:54:25Z",
+  "verdict": "FAIL",
+  "backupSeconds": 16,
+  "restoreSeconds": 18,
+  "totalSeconds": 47,
+  "schemaVersion": "59",
+  "sourceSchemaVersion": "59",
+  "tables": 46,
+  "tablesDifferingFromSource": 1,
+  "comparedToSource": true,
+  "tier": "small-team",
+  "pitr": false,
+  "targets": {"key":"small-team","drillRestoreBudgetMinutes":120,"rtoMinutes":240,"rpoSeconds":86400,"newestBackupMaxAgeHours":25},
+  "targetChecks": [{"target":"restore-time","verdict":"not-measured","detail":"the restore did not complete"},{"target":"newest-backup-age","verdict":"not-measured","detail":"pass --newest-backup with your newest backup to check its age"}],
+  "targetsMet": "partial",
+  "appVersion": "0.25.0",
+  "postgresMajor": 15,
+  "databaseBytes": 525499751
+}

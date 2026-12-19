@@ -24,7 +24,7 @@ import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { createEntity, createEntityType, updateEntityType } from '../src/features/entities/entitiesService.js';
+import { createEntity, createEntityType, updateEntityType } from '../src/host/contentKernel/entitiesService.js';
 
 let BASE: string;
 let server: http.Server;

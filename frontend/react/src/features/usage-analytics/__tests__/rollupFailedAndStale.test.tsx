@@ -43,9 +43,9 @@ import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatu
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
   useFeatureAccess: () => makeFeatureAccess({ enabled: true, status: 'on', isBeta: false, variant: null }),
 }));
-vi.mock('../../../client/usageAnalyticsClient.js', () => ({ listOrgs: vi.fn(), fetchUsageRollup: vi.fn() }));
+vi.mock('../usageAnalyticsClient.js', () => ({ listOrgs: vi.fn(), fetchUsageRollup: vi.fn() }));
 
-import { listOrgs, fetchUsageRollup, type UsageRollupRow } from '../../../client/usageAnalyticsClient.js';
+import { listOrgs, fetchUsageRollup, type UsageRollupRow } from '../usageAnalyticsClient.js';
 import { UsageDashboardPage } from '../UsageDashboardPage.js';
 
 const mockOrgs = vi.mocked(listOrgs);

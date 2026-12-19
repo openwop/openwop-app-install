@@ -136,20 +136,40 @@ declareCollection('media:upload-usage', { // ADR 1169 P2
  *  user a sliver of their daily budget, whereas charging after store would let
  *  a racing pair store unbounded bytes. */
 async function chargeUploadQuota(tenantId: string, bytes: number): Promise<string | null> {
-  const now = Date.now();
-  const prev = await _uploadUsage.get(tenantId);
-  const fresh = !prev || now - prev.windowStartMs >= QUOTA_WINDOW_MS;
-  const windowStartMs = fresh ? now : prev!.windowStartMs;
-  const usedBytes = fresh ? 0 : prev!.bytes;
-  const usedCount = fresh ? 0 : prev!.count;
-  if (usedCount + 1 > UPLOAD_TENANT_DAILY_COUNT) {
-    return `daily upload count limit reached (${UPLOAD_TENANT_DAILY_COUNT} files/day)`;
+  // CORRECTED 2026-12-19 (ADR 0695 sweep): the "acceptable at demo scale" note
+  // above understated this the same way ADR 0695's filed row did. The interleave
+  // is the Node event loop, so ONE instance loses every concurrent charge but one,
+  // and the per-IP limiter does not help when the burst comes from several
+  // clients of one tenant. The charge is now a bounded CAS loop, re-read and
+  // rebuilt each attempt. Exhaustion FAILS CLOSED (a refusal, nothing stored).
+  for (let attempt = 0; attempt < UPLOAD_QUOTA_CAS_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await new Promise((res) => setTimeout(res, Math.random() * 25));
+    const now = Date.now();
+    const prev = (await _uploadUsage.get(tenantId)) ?? null;
+    const fresh = !prev || now - prev.windowStartMs >= QUOTA_WINDOW_MS;
+    const windowStartMs = fresh ? now : prev!.windowStartMs;
+    const usedBytes = fresh ? 0 : prev!.bytes;
+    const usedCount = fresh ? 0 : prev!.count;
+    if (usedCount + 1 > UPLOAD_TENANT_DAILY_COUNT) {
+      return `daily upload count limit reached (${UPLOAD_TENANT_DAILY_COUNT} files/day)`;
+    }
+    if (usedBytes + bytes > UPLOAD_TENANT_DAILY_BYTES) {
+      return `daily upload byte limit reached (${Math.floor(UPLOAD_TENANT_DAILY_BYTES / (1024 * 1024))} MiB/day)`;
+    }
+    if (await _uploadUsage.compareAndSwap(prev, { tenantId, windowStartMs, bytes: usedBytes + bytes, count: usedCount + 1 })) return null;
   }
-  if (usedBytes + bytes > UPLOAD_TENANT_DAILY_BYTES) {
-    return `daily upload byte limit reached (${Math.floor(UPLOAD_TENANT_DAILY_BYTES / (1024 * 1024))} MiB/day)`;
-  }
-  await _uploadUsage.put({ tenantId, windowStartMs, bytes: usedBytes + bytes, count: usedCount + 1 });
-  return null;
+  log.warn('upload_quota_contention', { tenantId, attempts: UPLOAD_QUOTA_CAS_ATTEMPTS });
+  return 'the upload budget is busy right now, try again in a moment';
+}
+
+/** ADR 0695 sweep — the bound `usageRollup.ts` / `workflowBudgets.ts` use. */
+const UPLOAD_QUOTA_CAS_ATTEMPTS = 8;
+
+/** Test seams (ADR 0695 sweep witness) — the charge without the HTTP route, and the stored row. */
+export const __chargeUploadQuotaForTest = chargeUploadQuota;
+export async function __uploadUsageForTest(tenantId: string): Promise<{ bytes: number; count: number } | null> {
+  const row = await _uploadUsage.get(tenantId);
+  return row ? { bytes: row.bytes, count: row.count } : null;
 }
 
 export function registerMediaAssetRoutes(app: Express): void {

@@ -33,6 +33,14 @@ external CMS moves to Later phases.
   (`frontend/react/src/features/campaign-orchestration/CampaignStudioPage.tsx:335-340`).
   ADR 0570 (Proposed, unbuilt) would link a plan's channel node to its target
   entity (`docs/adr/0570-campaign-plan-execution-linking.md:8-30`).
+
+  > **CORRECTED 2026-12-19: 0570 superseded by 0941 + 1246.** ADR 0570 is not a
+  > live overlap. Its link model shipped as ADR 0941 (children point up at the
+  > campaign; a plan's campaign is its own row, `campaign-studio/planLinks.ts`, with
+  > one writer route), and its status surfaces as ADR 1246 (P3 linked work, P5
+  > per-channel Create cards). The plan↔campaign link UI it lacked landed under
+  > ADR 1246 P3 (see that ADR's implementation record). The sentence above is kept
+  > as the record of what was measured on 2026-10.
 - **The single owner of a campaign is `campaign-orchestration`**
   (`DurableCollection('campaign-orchestration:campaign')`,
   `features/campaign-orchestration/campaignService.ts:25`). Campaign ops

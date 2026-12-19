@@ -175,6 +175,26 @@ promotion.
   winner(arm) | no_difference | guardrail_breach(metric) | inconclusive_at_max`.
   "Significant" is never shown before `minDays` and `minSamplePerArm` are both met.
 
+> **Correction 2026-12-15: the sample size now gives the plan's power.**
+> `minSamplePerArm` came from the fixed-size z-test formula (Fleiss), but the verdict
+> is called by the mSPRT, which needs about twice as many visitors. A plan for 80%
+> power had about 41% at its own sample size, so tests ran long or ended
+> inconclusive. The decision rule is unchanged; the planner now uses its threshold.
+> - **Formula.** `msprtSampleSizePerArm` (`host/experiments/stats.ts`) finds the
+>   smallest n with (MDE − c(V))/√V ≥ z_power, where c(V) is the confidence-sequence
+>   half-width above, at level min(`alpha`, `fdrQ` / treatment arms) and τ = MDE.
+>   0.10 → 0.12 at 80% power is 7,438 per arm, not 3,841.
+> - **Verified** by seeded simulation through `lockPlan` and `decideVerdict`
+>   (`adr0949-decide-power.test.ts`): power within sampling error of the target over
+>   baselines from 2% to 50% and up to four arms; false positives under repeated
+>   looks at or below 1%.
+> - **Locked plans keep their number.** The plan is immutable and hashed. Their
+>   verdicts stay valid, but at the old size they had about half the stated chance to
+>   find the lift. They keep reading until `maxDays`. Unlocked drafts get the new
+>   number when they lock.
+> - **Knock-on.** ADR 0950's `minSamplePerArm / 4` units per ramp stage roughly
+>   doubles for plans locked from now on.
+
 **Optimize** answers "send more traffic to what is working now" and never claims a
 winner.
 
@@ -224,6 +244,18 @@ trailing 28-day traffic, launch returns `underpowered` (overridable, recorded).
   as Optimize over budget share across ad sets through ADR 0952's governed budget
   action. The UI says which one it is. A platform split is never presented as our own
   randomized test.
+
+> **Correction 2026-12-15: the hash is named by the record.** The shared djb2 hash
+> mixes badly. For ids of equal length, changing the experiment id only shifts every
+> unit's bucket by the same amount, so a visitor's arms in two tests were strongly
+> correlated (|r| above 0.1 in 230 of 276 simulated pairs, up to 0.84). Running tests
+> interfered with each other. New records carry `assignmentHash: 'sha256-v1'`
+> (`host/variantAssignment.ts`), stamped when an experiment, a CMS page test, a funnel
+> split, a splitting toggle or a ranking holdout is created, or when a draft that never
+> ran starts. A record without the field keeps djb2 for its whole life, restarts
+> included, so nobody in a running test changes arm. The string-id journey holdout
+> (`holdoutArm`) has no record to carry the field and stays on djb2; an `exp:` journey
+> split does not. Witness: `adr0949-assignment-hash.test.ts`.
 - **Exposure stamps** keep the ADR 0651 rule (server re-derives, client claim never
   counted); the stamp resolver delegates by `surface.kind`.
 
@@ -641,6 +673,17 @@ trailing 28-day traffic, launch returns `underpowered` (overridable, recorded).
 > than P1a would still see no CMS experiments, but production has not run one
 > since 2026-10-25.
 
+> **Correction 2026-12-15: a page test now sees its conversions, and its goal is used.**
+> The page adapter counted only conversion events stamped by the page, and no page sent
+> one, so every page test ended inconclusive. It also never read the plan's
+> `primaryMetric` or the Optimize `rewardMetric`. It now uses the tally described in the
+> ADR 0236 correction of the same date: form submissions, paid orders and main-button
+> clicks join by the visitor's key, filtered by the test's goal, once per visitor, within
+> 30 days of first exposure. The goal field suggests the recorded names. A running test
+> whose goal is a free-text name (say `signup`) counts only conversions sent with that
+> name or with none; to count forms, start a test with `form.submitted` or `conversion`.
+> Funnel step tests are unchanged: they count the step.
+
 ## Feature evaluation matrix
 
 | # | Dimension | Decision |
@@ -700,6 +743,33 @@ trailing 28-day traffic, launch returns `underpowered` (overridable, recorded).
 | P2c A1 | #5253 (`7412be26b`, deployed 2026-10-26; supersedes #5102) | `adr0949-p2c-a1-contract.test.ts` (renamed `adr0949-p2c-contract.test.ts` by A2): no CMS mirror write; the sweep imports never-read rows, deletes every row, never resurrects a deleted one and is idempotent; funnel writes store the full copy the rollback target reads; a pointer-only step is hydrated by every read and served publicly; a write over a pointer row succeeds and restores the full copy; a pointer with no engine row is never minted, is dropped on read, and its stop is a 404. Five sabotage witnesses (mirror write, resurrection, stored-row CAS, pointer write, mint guard), each red. The P1a test's mirror case is inverted |
 | P2c A2 | #5257 (`d8/0949-p2c-a2-pointer-writes`) | `adr0949-p2c-contract.test.ts`: a legacy split's every write stores the pointer and every read (including the public serve) returns the full experiment; a pre-P1b copy is imported by the read and then stored as a pointer; a copy whose engine row belongs to another step is kept whole; repeated writes over a pointer row succeed; an orphan pointer is never minted, is dropped on read, its stop is a 404, and the next write leaves it out; the promotion receipt CAS stores the pointer; a managed experiment keeps the full copy even after the engine ends it; a step stays linked to an ended experiment, shown as stopped, over a copy that says running. Five sabotage witnesses (identity `dehydrate`, no surface-ref check, `legacy` ignored, copy before link, CAS against the hydrated read), each red |
 
+> **ADDED 2026-12-18 (Campaign Studio EXP-09): a broken split stops the test.**
+> The Decide verdict has always called a sample-ratio mismatch `srm_halt`, and
+> the results page said "the test is halted". Nothing halted it: the surface
+> kept sending visitors into a split known to be broken until a person pressed
+> Stop.
+>
+> `stopBrokenSplits(tenant, org)` now acts on that same verdict. It stops every
+> running Decide experiment of one client whose verdict is `srm_halt`, through
+> the ordinary `stop` (the surface serves its own content again), and stamps
+> `autoStop` on the row with the time, the chi-square, the p-value and the
+> units per arm it saw. It leaves alone, and reports: Optimize experiments (the
+> split moves by design), legacy tests, plan-less ones, and one being promoted
+> (the ADR 0950 recheck rolls a broken stage back). Partial coverage is never
+> `srm_halt`, so partial data stops nothing.
+>
+> It runs as a workflow, not a daemon: node
+> `feature.experiments.nodes.split-watch` (pack 1.5.0, `role: side-effect`,
+> the org's write floor) and chain `experiments.split-watch` (chain pack
+> 1.2.0), which an operator schedules per client with the existing scheduler,
+> the same way as `experiments.optimize-loop`. A new always-on scan across
+> every tenant was weighed and not built: the demo database's daemons already
+> grow per tenant (EVID-4).
+>
+> Not built: notifying the experiment's owner (the stop is visible on the
+> experiment and in the run's output), scheduling it by default for every
+> client, and the same watch for legacy page and funnel tests.
+
 ## Alternatives weighed
 
 - **Grow `pageExperimentsService` into the engine.** Rejected: cms would own email,
@@ -750,3 +820,74 @@ server router, which is host work too.
   full-factorial. Assignment extends `host/variantAssignment.ts` (no second hash) and is
   frozen at run start (ADR 0099). The CRO Analyst narrates; it does not compute.
   Toggle `experiments` (OFF, tenant). Host-ext, no RFC.
+
+## Addition 2026-12-18 — the serve-defaults switch (Campaign Studio RTE-07)
+
+**Decision.** One switch per org returns every public page and funnel to its default
+version from the next request. It lives in `host/experiments/serveDefaults.ts`
+(`experiments:serve-defaults`, one row per org, no person on it; the actor goes to
+the audit chain as `experiment.serve-defaults`).
+
+**Where it acts** (each read is made only where a test or a tag rule exists):
+
+| Serving point | With the switch on |
+|---|---|
+| `publishing/publishingService.ts`, the public page read | the published page, no variant, no stamp |
+| `funnels/funnelsService.ts` `publicFunnelStep` | the step's own page, no stamp |
+| `funnels/routes.ts`, the advance | rules keyed on link tags do not fire; outcome rules still do |
+
+**What it does not do.** It changes no experiment row: tests stay running and keep
+their plans, epochs and weights, so switching off resumes them with the same
+assignments (assignment is a pure function of the visitor key). It does not cover
+run-based tests (journey splits, email sends): D3 freezes their assignment per run
+for replay, and overriding that would break replay. A test's results have a gap for
+the time the switch was on; nothing marks that gap on the results page yet.
+
+**Alternatives weighed.** Stopping every running test: not reversible to the same
+state, and it writes N rows. A workspace-wide toggle: a client's incident must not
+turn off another client's tests. A cached read: the requirement is "immediate", and
+one keyed read per request that already has a test is cheap.
+
+**Failure direction.** A switch that cannot be read answers ON (the default version
+is the safe one to show), the ADR 0849 D4 direction.
+
+**Routes.** `GET` and `PUT …/experiments/orgs/:orgId/serve-defaults` (`workspace:read`
+and `workspace:write`, behind the `experiments` toggle). Host-extension, no wire.
+
+| Part | Test |
+|---|---|
+| public page, immediate, both directions, authz, body | `test/cms-page-experiments.test.ts` |
+| funnel step split | `test/funnels-phase4.test.ts` |
+| funnel tag rule | `test/funnels-phase2.test.ts` |
+| cross-tenant | `test/adr1185-iso10-cross-tenant-routes.test.ts` |
+| the control | `frontend/.../experiments/__tests__/serveDefaultsSwitch.test.tsx` |
+
+### Addition: the duration estimate can use the page's measured traffic (Campaign Studio EXP-05) — 2026-12-18
+
+EXP-15 estimates how long a plan would take from a daily visitor figure the
+author types. For a page, the host already knows that figure.
+
+- **The reading.** `GET …/experiments/:id/traffic` answers the rate of NEW
+  visitors on the experiment's page over the last 14 whole UTC days (today is
+  left out). A visitor is counted once however often they came back, because a
+  test enrols a visitor once. A page first visited inside the window is averaged
+  from that day. One decimal, never below 0.1.
+- **Who counts.** Page views with a session key, on the page's public addresses
+  (`/`, `/pricing`, `/p/<slug>`, `/blog/<slug>`), in the experiment's org. A view
+  with no session key is a visitor who did not allow analytics; a page test never
+  enrols them, so the figure is the rate the test would actually fill at.
+- **Where it lives.** A new optional adapter method, `recentTraffic`. The CMS
+  adapter answers from Analytics through `pageVisitorsInWindow`; a surface
+  without the method answers `unsupported` (funnel steps, journeys, email).
+  The path rule is `cms/pagePath.ts`, a mirror of the site runtime's
+  `pageSlugOf`, pinned by the test.
+- **Gating.** The same as results: org-scoped, and a page's reading needs
+  Analytics (403 otherwise, never a zero).
+- **The page** shows the reading under the daily visitors field with a "Use this
+  figure" button. It is offered, never applied, never saved with the plan, and
+  never blocks the lock.
+
+Not built: a reading for funnel steps and run-based surfaces; a rate for the
+plan's conversion (the baseline is still typed); telling the author when the
+measured rate later drifts from the figure they planned with.
+

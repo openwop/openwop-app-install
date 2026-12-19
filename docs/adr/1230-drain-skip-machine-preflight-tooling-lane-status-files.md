@@ -160,6 +160,72 @@ Alternative weighed: `STATUS.md merge=union` in `.gitattributes`. Rejected: unio
 merges silently interleave lines when two sessions edit adjacent lines, and GitHub's
 merge does not honour custom merge drivers, so a PR could still show as conflicting.
 
+### D5 — A risky PR enters a drain train only with a review on its exact head; a real pause switch (added 2026-12-06)
+
+> **CORRECTION 2026-12-06 — the drain selected PRs with no regard to risk.** MEASURED:
+> `drain-backlog.sh` took any open, non-draft, non-conflicting PR (bus-READY ones
+> first), and it put #6618 — a deploy-rollback and gate-script PR with no review pass
+> — into a train while the release manager was holding it for review. `batch.sh`
+> (ADR 0976 / ADR 1169 F2a) already refused risky PRs without `local/review`; the drain,
+> which lands far more PRs, never did. The interim fix was commenting openwop-app out
+> of `night-repos`, which stops every PR, not only the risky ones.
+
+- **Classify before selection.** Each candidate is classified with the review lane's
+  own rules (`scripts/lib/risk-rules.mjs`, `--lane review`, plus the wide-diff rule
+  from `OPENWOP_BATCH_WIDE_FILES`) on its `gh pr diff --name-only` list. The rules are
+  read from the train repo's `origin/<base>` (`git show`), never from the drain's own
+  checkout: stale rules auto-passed #6626 on 12-04.
+- **Risky ⟹ `local/review = success` on the exact head** the listing returned. A
+  review on an older head does not count, and a `local/witness` alone is not a review.
+  A skip is logged as `drain: #N skipped — risky (<areas>), no local/review success
+  on <sha>`. Low-risk PRs behave as before.
+- **Fail closed.** A file list that cannot be read, rules that do not load, a status
+  that cannot be read, an `origin/<base>` whose tree git cannot read
+  (`git rev-parse --verify origin/<base>^{tree}`, checked first), or a repo that ships
+  `review-lane.mjs` without the rules: the PR is skipped and the log says why. So a
+  git read failure cannot make a repo with a review lane look like one without. A repo
+  that git CAN read and that has neither file at `origin/<base>` (today casavoga,
+  kicktodo, decktalk, bookai and myndhyve) has no review lane to ask, so it drains as
+  before, and the log says that once per pass ("PRs are not risk-checked"). **User
+  decision 2026-12-06** (relayed by the coordinator): repos with no review lane keep
+  draining as before, with that log line.
+- **The selection is re-checked in the slot.** A train can wait hours for the heavy
+  slot. Right before `merge-train.sh` runs, inside the slot, a wrapper re-asks three
+  things. Each has its own exit code and log line:
+  - **exit 10:** a pause file (global or this repo's) now exists (`drain-pause:`). The
+    train does not start, and the repo stops for the pass.
+  - **exit 9:** a risky PR's live head is not the reviewed head (`drain-pin:`).
+  - **exit 11:** `local/review` on that pinned head is no longer `success`
+    (`drain-review:`).
+
+  Exits 9 and 11 defer the PR for the pass; it is re-classified on the next one.
+- **`merge-train.sh` refuses a head it was not told to expect.** The reviewed heads
+  reach it as `OPENWOP_TRAIN_EXPECT_HEADS="<pr>:<sha> …"`. It reads the variable once
+  and drops it from the environment, so the gate never sees it. When it reads each
+  PR's head, a mismatch exits 1 before any gate runs
+  (`merge-train: #N head is <oid>, not the expected <sha>`), and the drain defers that
+  PR. `merge-train.sh` already pinned what it read and lands only that head, so a
+  reviewed risky head and the landed head can no longer differ.
+- **Pause switch.** `~/.config/openwop/drain.pause` (`OPENWOP_DRAIN_PAUSE_DIR`) stops
+  the drain from starting anything: no conflict sweep, no docs lane, no train.
+  `drain.pause.<name>` pauses one repo. Both are checked before every train, so a
+  pause takes effect at the next selection without a restart. They are checked again
+  inside the slot right before `merge-train.sh` starts, so a pause written while a
+  train waits for the slot stops it too. A train whose `merge-train.sh` has started
+  finishes. The log line is `drain: paused by <file> (<first line of the file>)`.
+  Commenting a repo out of `night-repos` still works as before.
+
+Test: `scripts/test-drain-review.sh` (32 checks, wired into `ci.sh` next to the
+main-health test), on the real `risk-rules.mjs`. It has a fake heavy slot whose
+"wait" can write a pause file or flip a review. `scripts/test-merge-train-bisect.sh`
+has the expected-heads case (3 checks). Sabotage witnesses (each guard broken, red
+shown, guard restored):
+- the selection's `local/review` check replaced by `true`: 12 red;
+- the in-slot review re-read removed: 2;
+- the in-slot pause check removed: 4;
+- the `origin/<base>` read check removed: 2 (an unreadable main trained every PR);
+- `merge-train.sh`'s expected-heads check removed: 3.
+
 ## Safety properties (BRIEF-common)
 
 - **No untested tree merges.** Nothing here changes what a train merges or its tree
@@ -182,6 +248,7 @@ merge does not honour custom merge drivers, so a PR could still show as conflict
 | P2 | D2 `preflight-machine.sh` + drain wiring | `scripts/test-preflight-machine.sh` (26), drain test case 8 |
 | P3 | D3 `lib/selftests-lane.sh` + `ci.sh` guards | `scripts/test-selftests-lane.sh` (21) |
 | P4 | D4 `status/`, `status-index.sh`, consumers | round-trip check; `check-adr-refs` witness |
+| P5 | D5 review-gated drain selection + `drain.pause` + in-slot re-check + `OPENWOP_TRAIN_EXPECT_HEADS` (2026-12-06) | `scripts/test-drain-review.sh` (32), `scripts/test-merge-train-bisect.sh` expected-heads case (3) |
 
 Sabotage witnesses (each broke the guard, showed red, restored): D1 accepting any
 gated sha (2 red), ignoring the log TTL (1), no machine preflight (6), no off switch
@@ -192,6 +259,13 @@ background lane unguarded (1); D4 `check-adr-refs` without the `status/` exclusi
 (3 dangling).
 
 ## Open questions
+
+- [x] D5: should a night repo with no review lane at `origin/<base>` drain as before,
+      or stop? **User decision 2026-12-06:** it keeps draining as before, with the
+      "not risk-checked" log line.
+- [ ] D5: `scripts/drain-backlog.sh` (and `night-run.sh`, `conflict-sweep.sh`) match no
+      risk rule, so a change to them alone is not routed to the review lane. Add them
+      to the `gate` pattern in `scripts/lib/risk-rules.mjs`.
 
 - [ ] Call `preflight-machine.sh --for train` from `merge-train.sh` and
       `--for deploy` from `deploy.sh` (both owned by other workstreams; one line each

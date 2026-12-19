@@ -52,6 +52,7 @@ import type { Storage } from '../storage/storage.js';
 import type { HostAdapterSuite } from '../host/index.js';
 import type { WorkflowDefinition } from '../executor/types.js';
 import { persistRunArtifact } from '../host/runArtifactStore.js';
+import { documentEmissionTemplateBinder } from '../host/documentArtifactSource.js';
 import { createLogger } from '../observability/logger.js';
 import { sendError } from '../middleware/errorEnvelope.js';
 
@@ -332,7 +333,12 @@ export function registerArtifactTypeSeamRoutes(app: Express, deps?: RunProduceDe
         return;
       }
 
-      const { createTemplate } = await import('../features/documents/documentsService.js');
+      // Core-shrink S5 (ADR 1241) — the emitting node belongs to the documents
+      // feature, reached through the document source it registers. Without it this
+      // host has no production emission path to witness, so it says so (404)
+      // instead of starting a run that cannot emit.
+      const createEmissionTemplate = documentEmissionTemplateBinder();
+      if (!createEmissionTemplate) { sendError(res, 404, 'not_found', 'The emission witness needs the documents feature, which this host does not compose.'); return; }
       const { registerWorkflow } = await import('../host/workflowsRegistry.js');
       const { programMock } = await import('../providers/dispatchMock.js');
       const { buildRunRecord, dispatchRunInBackground } = await import('../host/runDispatch.js');
@@ -340,9 +346,8 @@ export function registerArtifactTypeSeamRoutes(app: Express, deps?: RunProduceDe
 
       const orgId = 'org:conformance-artifacttypes';
       const nodeId = 'gen';
-      const tpl = await createTemplate({
-        tenantId: SEAM_TENANT, orgId, name: `RFC 0142 leg B (${artifactTypeId})`, kind: 'doc',
-        outputFormat: 'markdown', promptBody: 'Produce a short conformance document.',
+      const tpl = await createEmissionTemplate({
+        tenantId: SEAM_TENANT, orgId, name: `RFC 0142 leg B (${artifactTypeId})`,
         artifactTypeId, createdBy: 'conformance-runproduce',
       });
 

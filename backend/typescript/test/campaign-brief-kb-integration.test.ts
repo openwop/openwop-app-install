@@ -276,7 +276,9 @@ describe('generate-kernel over the REAL kb surface (citation shape, KB-CODE-1 se
     expect(out.status, JSON.stringify(out)).toBe('success');
     // The ADR 0355 P5 differentiation block is built from the PROJECTION's
     // competitors — this pins the production composition, not a mock.
-    expect(prompt).toContain('COMPETITORS: differentiate against AcmePick, RoboGrab');
+    // AGT-14: the names sit inside the untrusted fence, under the instruction line.
+    expect(prompt).toContain('COMPETITORS: differentiate against the competitors named below');
+    expect(prompt).toMatch(/BEGIN UNTRUSTED CONTENT \(from the brief's competitor list\)[^\n]*\nAcmePick, RoboGrab\nEND UNTRUSTED CONTENT/);
   });
 
   it('ADR 0403 P4: a TESTED hook reaches the channel-generation prompt through the REAL surface — a candidate does not', async () => {

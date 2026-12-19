@@ -127,6 +127,30 @@ describe('EM-SP-5 — a failed settings read blocks the save that would unset co
   });
 });
 
+describe('ADR 1249 — the postal address every marketing email shows', () => {
+  it('says why nothing can send, saves both settings together, and then stops saying it', async () => {
+    getEmailSettings.mockResolvedValue({ senderAddress: 'ops@acme.dev', configured: true, postalAddress: '' });
+    putEmailSettings.mockResolvedValue({ senderAddress: 'ops@acme.dev', configured: true, postalAddress: 'Acme Ltd, 1 Test Street, Testville' });
+    renderPage();
+    const notice = /marketing email can.t send yet/i;
+    expect((await screen.findAllByText(notice)).length).toBeGreaterThan(0);
+    const field = screen.getByLabelText(/postal address/i, { selector: 'textarea' });
+    expect(field.getAttribute('aria-describedby')).toBeTruthy(); // the hint that everyone can read it
+    fireEvent.change(field, { target: { value: 'Acme Ltd\n1 Test Street\nTestville' } });
+    fireEvent.click(screen.getByRole('button', { name: /save sender/i }));
+    await waitFor(() => expect(putEmailSettings).toHaveBeenCalledWith('org:1', { senderAddress: 'ops@acme.dev', postalAddress: 'Acme Ltd\n1 Test Street\nTestville' }));
+    await waitFor(() => expect(screen.queryAllByText(notice)).toEqual([]));
+    expect((field as HTMLTextAreaElement).value).toBe('Acme Ltd, 1 Test Street, Testville');
+  });
+
+  it('an editor reads it and is told to ask an admin', async () => {
+    getEmailSettings.mockResolvedValue({ senderAddress: 'ops@acme.dev', configured: true, postalAddress: '', canEdit: false });
+    renderPage();
+    expect((await screen.findAllByText(/a workspace admin needs to set the postal address/i)).length).toBeGreaterThan(0);
+    expect((screen.getByLabelText(/postal address/i, { selector: 'textarea' }) as HTMLTextAreaElement).readOnly).toBe(true);
+  });
+});
+
 describe('ADR 0848 D4 — the sender is an admin setting: an editor sees it read-only, with the reason', () => {
   it('canEdit:false makes the field read-only (still focusable, so the reason is read) and disables save', async () => {
     getEmailSettings.mockResolvedValue({ senderAddress: 'ops@acme.dev', configured: true, canEdit: false });
@@ -134,7 +158,7 @@ describe('ADR 0848 D4 — the sender is an admin setting: an editor sees it read
     const input = await screen.findByDisplayValue('ops@acme.dev') as HTMLInputElement;
     await waitFor(() => expect(input.readOnly).toBe(true));
     expect(input.disabled).toBe(false); // disabled would drop it from the Tab order and the hint would never be heard
-    expect(screen.getByText(/only workspace admins can change the sender address/i)).toBeTruthy();
+    expect(screen.getByText(/only workspace admins can change the sender settings/i)).toBeTruthy();
     expect(input.getAttribute('aria-describedby')).toBe('email-sender-admin-only');
     const save = screen.getByRole('button', { name: /save sender/i }) as HTMLButtonElement;
     expect(save.disabled).toBe(true);

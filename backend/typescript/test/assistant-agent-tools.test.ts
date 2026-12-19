@@ -25,7 +25,7 @@ import { readFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { upsertCommitmentBySource } from '../src/features/assistant/assistantService.js';
-import { enqueueActionWithApproval } from '../src/features/assistant/actionApproval.js';
+import { enqueueActionWithApproval } from '../src/host/actionQueue/approval.js';
 import { createAgentToolProvider, builtinAgentToolIds } from '../src/host/agentToolProvider.js';
 import {
   ASSISTANT_LIST_COMMITMENTS_TOOL_ID,

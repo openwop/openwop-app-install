@@ -2,9 +2,16 @@ import type { BackendFeature } from '../types.js';
 import { registerCanvasEditorRoutes } from '../canvasEditorRoutes.js';
 import { registerArtifactType } from '../../host/artifactTypes.js';
 import { FILM_SCHEMA, blankFilm, validateFilm, audienceFilm, type FilmSpec } from '../../../../../contracts/films.js';
+import { installFilmRegistry } from '../filmSceneRegistry.js';
 import { getAsset, viewAsset } from '../media/mediaService.js';
 import { registerFilmPerformanceRoutes } from './performances.js';
 import { OpenwopError } from '../../types.js';
+
+/** ADR 1208 D4: every write (save, seed) is strict against the install registry. */
+export const validateFilmWrite = (state: unknown) => validateFilm(state, installFilmRegistry(), 'write');
+/** ADR 1208 D4: reads (presenter, audience, rehearsal takes) tolerate only a renderer
+ * id the install no longer has; known renderers' params are still checked. */
+export const validateFilmRead = (state: unknown) => validateFilm(state, installFilmRegistry(), 'read');
 
 /** Shared host-local films; one canvas store/authority, no protocol advertisement. */
 export const filmsFeature: BackendFeature = {
@@ -20,8 +27,8 @@ export const filmsFeature: BackendFeature = {
       basePath: '/host/openwop-app/films', feature: { toggleId: 'films', label: 'Animated films' }, canvasTypeId: 'canvas.film',
       defaultOwnerToCaller: true,
       blankState: name => blankFilm(name) as unknown as Record<string, unknown>,
-      validate: state => ({ errors: validateFilm(state), warnings: [] }),
-      validateSeed: state => ({ errors: validateFilm(state), warnings: [] }),
+      validate: state => ({ errors: validateFilmWrite(state), warnings: [] }),
+      validateSeed: state => ({ errors: validateFilmWrite(state), warnings: [] }),
       extraRoutes: ({ app }, { org, authz, loadCanvas }) => {
         registerFilmPerformanceRoutes({ app }, `${org}/canvases/:canvasId/performances`, async (req, revision, need) => {
           const { tenantId, orgId, user } = await authz(req, need === 'write' ? 'workspace:write' : 'workspace:read');
@@ -29,7 +36,7 @@ export const filmsFeature: BackendFeature = {
             ? await loadCanvas(tenantId, orgId, req.params.canvasId, user.userId, 'write')
             : await loadCanvas(tenantId, orgId, req.params.canvasId, user.userId, 'read');
           if (String(c.version) !== revision) throw new OpenwopError('conflict', 'The film changed. Reload before saving or opening a rehearsal take.', 409);
-          const errors = validateFilm(c.state);
+          const errors = validateFilmRead(c.state);
           if (errors.length) throw new OpenwopError('validation_error', 'Film is invalid.', 422, { errors });
           return { tenantId, orgId, userId: user.userId, sourceId: `canvas:${c.canvasId}`, revision, film: c.state as unknown as FilmSpec };
         });
@@ -37,7 +44,7 @@ export const filmsFeature: BackendFeature = {
           try {
             const { tenantId, orgId, user } = await authz(req, 'workspace:read');
             const c = await loadCanvas(tenantId, orgId, req.params.canvasId, user.userId, 'read');
-            const errors = validateFilm(c.state);
+            const errors = validateFilmRead(c.state);
             if (errors.length) throw new OpenwopError('validation_error', 'Film is invalid.', 422, { errors });
             const film = c.state as unknown as FilmSpec;
             const ids = [...new Set(film.scenes.flatMap(s => s.elements.filter(e => e.kind === 'image').map(e => e.assetId!)))];
@@ -55,7 +62,7 @@ export const filmsFeature: BackendFeature = {
           try {
             const { tenantId, user, orgId } = await authz(req, 'workspace:read');
             const c = await loadCanvas(tenantId, orgId, req.params.canvasId, user.userId, 'read');
-            const errors = validateFilm(c.state);
+            const errors = validateFilmRead(c.state);
             if (errors.length) throw new OpenwopError('validation_error', 'Film is invalid.', 422, { errors });
             res.setHeader('Cache-Control', 'no-store');
             res.json({ canvasId: c.canvasId, version: c.version, film: audienceFilm(c.state as unknown as FilmSpec) });

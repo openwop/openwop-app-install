@@ -119,6 +119,18 @@ async function seeded(t: string, internal: { contentTrust?: 'trusted' | 'untrust
 const query = (t: string, col: string, q = 'forklift') => searchDetailed(t, 'o', col, q, 5, 'hybrid');
 
 describe('persisted lexical channel with real durable KB primaries', () => {
+  it('a folder or tag filter ranks the matching documents itself and never reads the index (ADR 1250)', async () => {
+    const f = sharedIndex(); setLexicalIndex(f.client()); process.env.OPENWOP_KB_LEXICAL_PERSIST_MIN_CHUNKS = '0';
+    const t = 'lex-filter'; const col = await seeded(t);
+    await ingestDocument(t, 'o', 'u', col, { title: 'Tagged', text: 'A forklift page.', tags: { type: ['page'] } }, { documentId: 'tagged' });
+    await query(t, col);
+    const searches = f.log.searches;
+    expect(searches, 'control: an unfiltered search reads the index').toBeGreaterThan(0);
+    const filtered = await searchDetailed(t, 'o', col, 'forklift', 5, 'hybrid', undefined, { tags: { type: ['page'] } });
+    expect(filtered.hits.map((h) => h.documentId)).toEqual(['tagged']);
+    expect(f.log.searches).toBe(searches);
+  });
+
   it('uses a ready index across client replacement, but source documents remain text/trust authority', async () => {
     const f = sharedIndex(); setLexicalIndex(f.client()); process.env.OPENWOP_KB_LEXICAL_PERSIST_MIN_CHUNKS = '0';
     // The primary is UNTRUSTED, so a forged `trusted` in the index is distinguishable.

@@ -1,6 +1,6 @@
 {
-  "_comment": "ADR 0052 §D2/§D7 — machine-readable release manifest and the single source of truth for REQUIRED UPGRADE STOPS. /cut-app-release PREPENDS each immutable vX.Y.Z release into `releases` (newest first) and sets `latest`. An upgrade tool reads `releases` to compute which required stops sit between a customer's current version and the target. `latest` names the newest stable (the moving alias the /install/ download points at). `requiredStop` (land on this version before going past it) and `rollingSafe` (the previous binary may keep running against this version's schema; false ⇒ stop every old instance first, even when skipping past it) are separate constraints (ADR 0052 §D2a); `node scripts/upgrade-plan.mjs <from> [<to>]` computes the plan. The per-entry field shape is documented in `_releaseShape` — that is a SCHEMA EXAMPLE, never a real release; do not parse it as one.",
-  "latest": "0.24.0",
+  "_comment": "ADR 0052 \u00a7D2/\u00a7D7 \u2014 machine-readable release manifest and the single source of truth for REQUIRED UPGRADE STOPS. /cut-app-release PREPENDS each immutable vX.Y.Z release into `releases` (newest first) and sets `latest`. An upgrade tool reads `releases` to compute which required stops sit between a customer's current version and the target. `latest` names the newest stable (the moving alias the /install/ download points at). `requiredStop` (land on this version before going past it) and `rollingSafe` (the previous binary may keep running against this version's schema; false \u21d2 stop every old instance first, even when skipping past it) are separate constraints (ADR 0052 \u00a7D2a); `node scripts/upgrade-plan.mjs <from> [<to>]` computes the plan. The per-entry field shape is documented in `_releaseShape` \u2014 that is a SCHEMA EXAMPLE, never a real release; do not parse it as one.",
+  "latest": "0.26.0",
   "_releaseShape": {
     "version": "X.Y.Z",
     "date": "YYYY-MM-DD",
@@ -18,6 +18,91 @@
     "notes": "CHANGELOG.md#xyz"
   },
   "releases": [
+    {
+      "version": "0.26.0",
+      "date": "2026-12-19",
+      "requiredStop": false,
+      "requiredStopReason": null,
+      "rollingSafe": true,
+      "rollingUnsafeReason": null,
+      "schemaVersion": {
+        "sqlite": 61,
+        "postgres": 59
+      },
+      "appMigrationVersion": 27,
+      "breakingConfig": [
+        "Marketing email needs a postal address per sending organization (ADR 1249, #6891): with none set, campaigns are refused (501, field postalAddress) and journeys, workflows and test sends fail with email_postal_address_missing, so upgrading stops all marketing email until an admin sets one. Transactional email is unchanged"
+      ],
+      "operatorActions": [
+        "Set a postal address for every organization that sends marketing email (Email page, beside the sender address; admins only). Until one is set, campaigns answer 501 with field postalAddress, and test sends, journeys and other workflow marketing emails fail with email_postal_address_missing. Every recipient can read the address. Transactional email is unchanged (ADR 1249)",
+        "If you narrow OPENWOP_BILLING_PLAN_FEATURES: add channels, or bundle:team-collaboration, to every plan whose workspaces should keep channels before upgrading; channels left core for the new sellable team-collaboration bundle (core-shrink Wave 3, ADR 1241 P5, #6960). Without it those workspaces lose channels",
+        "Fork adopters with an include-mode distribution manifest: channels is no longer core (core 29 \u2192 28); select it or the team-collaboration bundle if your build needs it. The default distribution excludes nothing and is unchanged (ADR 1241 P5 Wave 3, #6960)"
+      ],
+      "backfills": [],
+      "migrationRunnerChange": null,
+      "notes": "CHANGELOG.md#0260--2026-12-19"
+    },
+    {
+      "version": "0.25.1",
+      "date": "2026-12-17",
+      "requiredStop": false,
+      "requiredStopReason": null,
+      "rollingSafe": true,
+      "rollingUnsafeReason": null,
+      "schemaVersion": {
+        "sqlite": 61,
+        "postgres": 59
+      },
+      "appMigrationVersion": 27,
+      "breakingConfig": [],
+      "operatorActions": [
+        "If you narrow OPENWOP_BILLING_PLAN_FEATURES and price a bundle, add each feature that joined it in this release to every plan that should keep it before upgrading: entities (content), team-intent-ledger (leadership), interactive-artifacts (canvases), usage-analytics (governance), assistant (agents). The non-sellable chat-extras and monetization groupings need no plan change (ADR 1241 Wave 2, #6862, #6864, #6881)",
+        "Fork adopters with an include-mode distribution manifest: core-shrink Wave 2 (core 43 \u2192 29). assistant, billing, chat-export, consent, conversation-search, entities, interactive-artifacts, marketplace, memory-auto-extract, portability, profile-memory, prompts, team-intent-ledger and usage-analytics are no longer core; select them, their bundle or their grouping if your build needs them. The default distribution excludes nothing and is unchanged (ADR 1241 Wave 2, #6859, #6861, #6862, #6863, #6864, #6865, #6866, #6881)"
+      ],
+      "backfills": [],
+      "migrationRunnerChange": null,
+      "notes": "CHANGELOG.md#0251--2026-12-17"
+    },
+    {
+      "version": "0.25.0",
+      "date": "2026-12-16",
+      "requiredStop": false,
+      "requiredStopReason": null,
+      "rollingSafe": true,
+      "rollingUnsafeReason": null,
+      "schemaVersion": {
+        "sqlite": 61,
+        "postgres": 59
+      },
+      "appMigrationVersion": 27,
+      "breakingConfig": [
+        "OPENWOP_PG_RUN_CHILD_FK (new, default cold) and OPENWOP_AGENT_VERSIONS=on in a build without the agent-deployments feature now refuse boot: an unknown OPENWOP_PG_RUN_CHILD_FK value is refused, and OPENWOP_AGENT_VERSIONS=on needs agent-deployments composed (ADR 1222 P3, ADR 1241 Wave 1, #6797, #6800)",
+        "Postgres and SQLite: a write of a run child row (interrupts, annotations, envelope correlations, agent run activity, effect escape ledger) for a run that no longer exists is refused as run_not_found instead of writing an orphan; on Postgres, OPENWOP_PG_RUN_CHILD_FK=off restores the old behaviour (ADR 1222 D3/D4, #6797)",
+        "Tenant operation lock fence is on (ADR 1223 P1\u2013P4, #6728): a tenant-wide operation now fences concurrent writers instead of only re-checking; OPENWOP_TENANT_OP_FENCE=off restores re-check-only locks for one release",
+        "Marketing email needs a public https base URL: at least one of OPENWOP_EMAIL_LINK_BASE_URL, OPENWOP_OAUTH_CALLBACK_BASE_URL or OPENWOP_PUBLIC_BASE_URL must be an https address. Without one, marketing emails sent by journeys and workflows, which used to go out with no unsubscribe link, now fail with email_unsubscribe_base_missing and nothing is sent. A workflow send marked transactional is exempt only when the run acts for someone who manages the workspace (ADR 0848, #6828)"
+      ],
+      "operatorActions": [
+        "If you narrow OPENWOP_BILLING_PLAN_FEATURES and price the governance bundle, add agent-deployments and tool-output-compaction to every plan that should keep them before upgrading; both left core for governance in this release (ADR 1241 Wave 1, #6799, #6800)",
+        "Fork adopters with an include-mode distribution manifest: orgs, collab, tool-output-compaction, agent-deployments and chat-autotitle are no longer core (core 56 \u2192 51); if your build needs them, select the governance bundle (tool-output-compaction, agent-deployments), the chat-extras grouping (chat-autotitle), or the orgs and collab features (ADR 1241 Wave 1, #6788, #6791, #6799, #6800, #6801). The default distribution excludes nothing and is unchanged",
+        "Fork adopters with an include-mode distribution manifest: core-shrink Wave 1 continued (core 51 \u2192 43, also in the v0.25.0 tag). goals and task-deck joined the agents bundle (#6795, #6840); manual-tests and structured-handoffs left core (#6838); tutorials is a standalone feature with a default-on toggle (#6841); heartbeat-admin, managed-tier-admin and runtime-posture joined the non-sellable operator-console grouping (#6842). Select them if your build needs them; the default distribution excludes nothing and is unchanged",
+        "If you narrow OPENWOP_BILLING_PLAN_FEATURES and price the agents bundle, add goals and task-deck to every plan that should keep them (ADR 1241 Wave 1, #6795, #6840)"
+      ],
+      "backfills": [],
+      "migrationRunnerChange": "app migrations: feature-owned bodies in host-kept slots; a slot whose owner feature is not composed is recorded in __app_meta.app_migration_pending_owners and replayed when the owner returns (ADR 1241 S4, #6746 in batch #6780)",
+      "notes": "CHANGELOG.md#0250--2026-12-16",
+      "corrections": [
+        {
+          "date": "2026-12-17",
+          "change": "added a breakingConfig note (tenant operation lock fence, OPENWOP_TENANT_OP_FENCE) and two operatorActions (core-shrink Wave 1 continued, core 51 \u2192 43; goals and task-deck in the agents bundle)",
+          "reason": "tightening: the v0.25.0 tag (dd861ce217) carried these beyond the notes written at ef2cda9ad1 (#6728, #6795, #6838, #6840, #6841, #6842); recorded at the v0.25.1 cut under ADR 1235 E3"
+        },
+        {
+          "date": "2026-12-18",
+          "change": "added a breakingConfig note (Marketing email needs a public https base URL, ADR 0848)",
+          "reason": "tightening: the v0.25.0 tag (dd861ce217) carried #6828; the note was added by #6854 without a corrections record, recorded at the v0.25.1 notes amendment under ADR 1235 E3"
+        }
+      ]
+    },
     {
       "version": "0.24.0",
       "date": "2026-12-05",
@@ -37,18 +122,33 @@
       ],
       "operatorActions": [
         "Declare OPENWOP_RECOVERY_TIER to match your database (ADR 1201); unset is assumed small-team on Postgres, evaluation otherwise",
-        "Optional: with OPENWOP_MEDIA_BYTES=auto on an s3/gcs host, do not roll back below 0.24.0 afterwards (ADR 1168)"
+        "Optional: with OPENWOP_MEDIA_BYTES=auto on an s3/gcs host, do not roll back below 0.24.0 afterwards (ADR 1168)",
+        "Once secret-envelope has run, a release older than ADR 1183 can no longer read local secrets; if you may need that rollback, set OPENWOP_BYOK_SECRET_ENVELOPE_MIGRATION=hold on every revision before upgrading (ADR 1190 D6)"
       ],
       "backfills": [
         "audit-tenant-column",
         "run-children-tenant-column",
         "parent-tenant-columns",
+        "media-bytes-to-object-storage",
+        "media-legacy-asset-rows",
         "kv-namespace-stamp",
         "kv-json-copy",
         "secret-envelope"
       ],
       "migrationRunnerChange": "schema and app migrations run one step at a time under a cross-instance advisory lock, each with its own version stamp (ADR 1163, #6293)",
-      "notes": "CHANGELOG.md#0240--2026-12-05"
+      "notes": "CHANGELOG.md#0240--2026-12-05",
+      "corrections": [
+        {
+          "date": "2026-12-07",
+          "change": "added backfills media-bytes-to-object-storage and media-legacy-asset-rows",
+          "reason": "both conversions ship in the 0.24.0 code and run on boot; the published entry omitted them (ADR 1215, #6651; tightening per ADR 1235 E3)"
+        },
+        {
+          "date": "2026-12-07",
+          "change": "added operatorAction: set OPENWOP_BYOK_SECRET_ENVELOPE_MIGRATION=hold before upgrading if a rollback older than ADR 1183 may be needed",
+          "reason": "secret-envelope is one-way for releases older than ADR 1183 (ADR 1190 D6); the published entry did not say so (#6651; tightening per ADR 1235 E3)"
+        }
+      ]
     },
     {
       "version": "0.23.0",
@@ -66,7 +166,14 @@
         "OPENWOP_REGISTRY_TREE and OPENWOP_REGISTRY_LEGACY_V1_PATHS removed (RFC 0266, #6256): the installer reads only the registry's v2 tree; a registry without endpoints.v2 is refused at boot with registry_v2_tree_missing",
         "v1-signed chain packs are refused as workflow_chain_pack_signing_v1 (RFC 0266, #6256): install from the v2 tree, or run npm run chains:migrate-v2 and resubmit"
       ],
-      "notes": "CHANGELOG.md#0230--2026-11-27"
+      "notes": "CHANGELOG.md#0230--2026-11-27",
+      "corrections": [
+        {
+          "date": "2026-11-29",
+          "change": "added two breakingConfig notes (RFC 0266 removals)",
+          "reason": "tightening; the published entry had none (657b7a374, #6256); recorded 2026-12-07 under ADR 1235 E3"
+        }
+      ]
     },
     {
       "version": "0.22.0",
@@ -201,7 +308,14 @@
       },
       "appMigrationVersion": 26,
       "breakingConfig": [],
-      "notes": "CHANGELOG.md#0140--2026-11-15"
+      "notes": "CHANGELOG.md#0140--2026-11-15",
+      "corrections": [
+        {
+          "date": "2026-11-16",
+          "change": "requiredStop false\u2192true with requiredStopReason",
+          "reason": "tightening: the last release with the legacy env-key id rewrite (ADR 1045 CHAN-F18, 9e031c330); recorded 2026-12-07 under ADR 1235 E3"
+        }
+      ]
     },
     {
       "version": "0.13.0",
@@ -323,7 +437,14 @@
       },
       "appMigrationVersion": 24,
       "breakingConfig": [],
-      "notes": "CHANGELOG.md#070--2026-10-23"
+      "notes": "CHANGELOG.md#070--2026-10-23",
+      "corrections": [
+        {
+          "date": "2026-10-24",
+          "change": "rollingSafe added as true",
+          "reason": "the field did not exist when this version was tagged; added with the upgrade planner (ADR 0052 \u00a7D2a, 6e16353e8); recorded 2026-12-07 under ADR 1235 E3"
+        }
+      ]
     },
     {
       "version": "0.6.0",
@@ -340,7 +461,14 @@
       "breakingConfig": [
         "OPENWOP_PROPOSALS_ACTIVATION removed (ADR 0938 D2); it had no working effect"
       ],
-      "notes": "CHANGELOG.md#060--2026-10-20"
+      "notes": "CHANGELOG.md#060--2026-10-20",
+      "corrections": [
+        {
+          "date": "2026-10-24",
+          "change": "rollingSafe added as true",
+          "reason": "the field did not exist when this version was tagged; added with the upgrade planner (ADR 0052 \u00a7D2a, 6e16353e8); recorded 2026-12-07 under ADR 1235 E3"
+        }
+      ]
     },
     {
       "version": "0.5.1",
@@ -355,7 +483,14 @@
       },
       "appMigrationVersion": 24,
       "breakingConfig": [],
-      "notes": "CHANGELOG.md#051--2026-10-18"
+      "notes": "CHANGELOG.md#051--2026-10-18",
+      "corrections": [
+        {
+          "date": "2026-10-24",
+          "change": "rollingSafe added as true",
+          "reason": "the field did not exist when this version was tagged; added with the upgrade planner (ADR 0052 \u00a7D2a, 6e16353e8); recorded 2026-12-07 under ADR 1235 E3"
+        }
+      ]
     },
     {
       "version": "0.5.0",
@@ -370,7 +505,14 @@
       },
       "appMigrationVersion": 24,
       "breakingConfig": [],
-      "notes": "CHANGELOG.md#050--2026-10-18"
+      "notes": "CHANGELOG.md#050--2026-10-18",
+      "corrections": [
+        {
+          "date": "2026-10-24",
+          "change": "rollingSafe added as true",
+          "reason": "the field did not exist when this version was tagged; added with the upgrade planner (ADR 0052 \u00a7D2a, 6e16353e8); recorded 2026-12-07 under ADR 1235 E3"
+        }
+      ]
     },
     {
       "version": "0.4.0",
@@ -385,7 +527,14 @@
       },
       "appMigrationVersion": 22,
       "breakingConfig": [],
-      "notes": "CHANGELOG.md#040--2026-10-10"
+      "notes": "CHANGELOG.md#040--2026-10-10",
+      "corrections": [
+        {
+          "date": "2026-10-24",
+          "change": "rollingSafe added as true",
+          "reason": "the field did not exist when this version was tagged; added with the upgrade planner (ADR 0052 \u00a7D2a, 6e16353e8); recorded 2026-12-07 under ADR 1235 E3"
+        }
+      ]
     },
     {
       "version": "0.3.0",
@@ -403,10 +552,17 @@
         "OpenWOP v1 removed: /v1/* answers 410 (public read twins 308), discovery advertises only 2.0; OPENWOP_V1_RETIRED no longer exists (ADR 0812)",
         "Chain packs must pin every node reference exactly (typeId@x.y.z) or they are refused at load (ADR 0766)",
         "Registry packs must be signed for the v2 tree (ed25519-canonical-json) with engines admitting <3.0.0",
-        "OPENWOP_TRUSTED_PROXY_CIDRS (new) — set it when a public-address proxy other than Google's front end fronts the backend (ADR 0851)",
+        "OPENWOP_TRUSTED_PROXY_CIDRS (new) \u2014 set it when a public-address proxy other than Google's front end fronts the backend (ADR 0851)",
         "Scale-out hosts withhold memory-backed storage families; select OPENWOP_SURFACE_* shared backends (ADR 0867)"
       ],
-      "notes": "CHANGELOG.md#030--2026-10-09"
+      "notes": "CHANGELOG.md#030--2026-10-09",
+      "corrections": [
+        {
+          "date": "2026-10-24",
+          "change": "rollingSafe added as true",
+          "reason": "the field did not exist when this version was tagged; added with the upgrade planner (ADR 0052 \u00a7D2a, 6e16353e8); recorded 2026-12-07 under ADR 1235 E3"
+        }
+      ]
     },
     {
       "version": "0.2.0",
@@ -414,19 +570,26 @@
       "requiredStop": false,
       "requiredStopReason": null,
       "rollingSafe": false,
-      "rollingUnsafeReason": "Postgres migration 37 / SQLite 39 rename invocation_log.provider_key to invocation_id; a 0.1.0 process sharing the upgraded database fails on that table. Recorded 2026-10-24 (ADR 0052 §D2a): the 0.2.0 release notes said this, but the manifest had no field for it.",
+      "rollingUnsafeReason": "Postgres migration 37 / SQLite 39 rename invocation_log.provider_key to invocation_id; a 0.1.0 process sharing the upgraded database fails on that table. Recorded 2026-10-24 (ADR 0052 \u00a7D2a): the 0.2.0 release notes said this, but the manifest had no field for it.",
       "schemaVersion": {
         "sqlite": 48,
         "postgres": 46
       },
       "appMigrationVersion": 21,
       "breakingConfig": [
-        "Webhook: pre-spec `openwop-signature: t=…,v1=…` and `openwop-subscription-id` headers removed — verify with the OpenWOP-* / X-openwop-* family",
+        "Webhook: pre-spec `openwop-signature: t=\u2026,v1=\u2026` and `openwop-subscription-id` headers removed \u2014 verify with the OpenWOP-* / X-openwop-* family",
         "OPENWOP_RATELIMIT_IP_REQS_PER_MIN is now the WRITE budget; reads use OPENWOP_RATELIMIT_IP_READ_REQS_PER_MIN (ADR 0640)",
-        "OPENWOP_INTERRUPT_TOKEN_SECRET (new) — set it; the fallback is not a secret",
+        "OPENWOP_INTERRUPT_TOKEN_SECRET (new) \u2014 set it; the fallback is not a secret",
         "Not rolling-safe: stop the 0.1.0 binary before starting 0.2.0 (invocation_log column rename)"
       ],
-      "notes": "CHANGELOG.md#020--2026-09-27"
+      "notes": "CHANGELOG.md#020--2026-09-27",
+      "corrections": [
+        {
+          "date": "2026-10-24",
+          "change": "rollingSafe added as false with rollingUnsafeReason",
+          "reason": "the field did not exist when 0.2.0 was tagged; added with the upgrade planner (ADR 0052 \u00a7D2a, 6e16353e8); recorded 2026-12-07 under ADR 1235 E3"
+        }
+      ]
     },
     {
       "version": "0.1.0",
@@ -441,7 +604,14 @@
       },
       "appMigrationVersion": 1,
       "breakingConfig": [],
-      "notes": "CHANGELOG.md#010--2026-06-30"
+      "notes": "CHANGELOG.md#010--2026-06-30",
+      "corrections": [
+        {
+          "date": "2026-10-24",
+          "change": "rollingSafe added as true",
+          "reason": "the field did not exist when this version was tagged; added with the upgrade planner (ADR 0052 \u00a7D2a, 6e16353e8); recorded 2026-12-07 under ADR 1235 E3"
+        }
+      ]
     }
   ]
 }

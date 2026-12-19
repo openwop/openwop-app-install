@@ -22,6 +22,10 @@ export interface MergeEvent {
   filledFields: Record<string, string>;
   /** identifiers absorbed onto the survivor (incl. the source's email as an identifier). */
   absorbedIdentifiers: ContactIdentifier[];
+  /** ADR 1245 D5 — the absorbed identifiers the survivor ALREADY held before the
+   *  merge (both contacts had them). ABSENT on events recorded before ADR 1245 D5:
+   *  for those, which absorbed identifiers were shared is unknown. */
+  survivorHeldIdentifiers?: ContactIdentifier[];
   /** the source's deal/task/activity ids captured PRE-merge — the exact refs an
    *  unmerge restores to the source (ADR 0264). */
   refIds: ContactRefIds;
@@ -35,12 +39,12 @@ const log = createLogger('features.crm.merge-events');
 
 const store = new DurableCollection<MergeEvent>('crm:merge-event', (e) => e.mergeEventId, undefined, (e) => e.tenantId);
 declareCollection('crm:merge-event', { // ADR 1169 P2
-  owner: 'crm', description: 'An audit snapshot of one contact merge: survivor, source, filled fields, absorbed identifiers, refs and the acting user', tenantKey: 'indexed', pii: ['filledFields', 'absorbedIdentifiers', 'actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the substrate an unmerge replays; an erasure tombstones the filled fields and identifiers' },
+  owner: 'crm', description: 'An audit snapshot of one contact merge: survivor, source, filled fields, absorbed identifiers, refs and the acting user', tenantKey: 'indexed', pii: ['filledFields', 'absorbedIdentifiers', 'survivorHeldIdentifiers', 'actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the substrate an unmerge replays; an erasure tombstones the filled fields and identifiers' },
 });
 
 export async function recordMergeEvent(input: {
   tenantId: string; survivorId: string; sourceId: string;
-  filledFields: Record<string, string>; absorbedIdentifiers: ContactIdentifier[]; refIds: ContactRefIds; actor: string;
+  filledFields: Record<string, string>; absorbedIdentifiers: ContactIdentifier[]; survivorHeldIdentifiers?: ContactIdentifier[]; refIds: ContactRefIds; actor: string;
 }): Promise<void> {
   const row: MergeEvent = {
     mergeEventId: `merge:${randomUUID()}`,
@@ -49,6 +53,7 @@ export async function recordMergeEvent(input: {
     sourceId: input.sourceId,
     filledFields: input.filledFields,
     absorbedIdentifiers: input.absorbedIdentifiers,
+    ...(input.survivorHeldIdentifiers ? { survivorHeldIdentifiers: input.survivorHeldIdentifiers } : {}),
     refIds: input.refIds,
     actor: input.actor,
     mergedAt: new Date().toISOString(),

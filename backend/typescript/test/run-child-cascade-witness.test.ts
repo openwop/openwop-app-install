@@ -73,7 +73,7 @@ function leftovers(db: Database.Database, childTables: string[]): string[] {
 describe('RUNCASC-1 — every run-keyed child dies with its run, at every site', () => {
   it('the witness covers the tables the GEN-5 guard names (not vacuous)', () => {
     const { db, childTables } = setup();
-    expect(childTables).toEqual(expect.arrayContaining(['events', 'interrupts', 'invocation_log', 'invocation_claim', 'effect_escape_ledger', 'envelope_correlations']));
+    expect(childTables).toEqual(expect.arrayContaining(['events', 'interrupts', 'invocation_log', 'invocation_claim', 'effect_escape_ledger']));
     for (const t of childTables) {
       expect((db.prepare(`SELECT count(*) AS n FROM ${t} WHERE run_id = ?`).get(RUN) as { n: number }).n, `seed row in ${t}`).toBe(1);
     }

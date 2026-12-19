@@ -1,0 +1,10 @@
+--- a/backend/typescript/src/features/voice/realtime/boundConversation.ts
++++ b/backend/typescript/src/features/voice/realtime/boundConversation.ts
+@@ -37,6 +37,6 @@
+     if (meta?.type === 'channel') return 'lost';
+     return (await isVisibleToAsync(meta, tenantId, userId)) ? 'holds' : 'lost';
+   } catch {
+-    return 'unavailable';
++    return 'lost';
+   }
+ }

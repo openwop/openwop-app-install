@@ -130,6 +130,12 @@ export const whatsappFeature: BackendFeature = {
     bucketUnit: 'tenant',
     salt: 'whatsapp',
   },
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d1; user decision Q15) — consent left core.
+  // Send compliance (opt-in, the STOP ladder) imports the consent store,
+  // so every build that ships this feature must ship consent: without it the store
+  // would compile unregistered, and it reads an unregistered toggle as OFF
+  // (permissive). Build scope only: no disable-lock, no bundle pull-in.
+  buildRequires: ['consent'],
   requiredPacks: [
     'feature.whatsapp.nodes', // ADR 0394 P1 — the governed whatsapp.send node
     'vendor.openwop-app.whatsapp.agents', // ADR 0394 P2 — the scoped customer-service persona (Meta primary-functionality ban)

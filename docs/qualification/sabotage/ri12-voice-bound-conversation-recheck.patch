@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/features/voice/realtime/boundConversation.ts
++++ b/backend/typescript/src/features/voice/realtime/boundConversation.ts
+@@ -35,7 +35,7 @@
+     const meta = await getConversationMeta(tenantId, conversationId);
+     // The mint never binds a channel (ADR 0879 H3); a conversation that became one does not hold.
+     if (meta?.type === 'channel') return 'lost';
+-    return (await isVisibleToAsync(meta, tenantId, userId)) ? 'holds' : 'lost';
++    return 'holds';
+   } catch {
+     return 'unavailable';
+   }

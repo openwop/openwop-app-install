@@ -133,6 +133,14 @@ describe('classifyTerminalFailure', () => {
     expect(classifyTerminalFailure({ code: 'conflict', message: '  ' }).userMessage).toBe(GENERIC);
   });
 
+  it('a rejected approval gate says so, never "check the server logs", and never echoes the note', () => {
+    const rejected = classifyTerminalFailure({ code: 'approval_rejected', message: 'Approval gate rejected. note: call me on 555-0100' });
+    expect(rejected).toEqual({ category: 'unknown', action: 'abort', userMessage: 'An approver rejected this step, so the run stopped.' });
+    const timedOut = classifyTerminalFailure({ code: 'approval_rejected', message: 'Approval gate timed out (auto-rejected; reason: timeout).' });
+    expect(timedOut).toEqual({ category: 'timeout', action: 'abort', userMessage: 'Nobody decided this approval in time, so it was rejected and the run stopped.' });
+    for (const c of [rejected, timedOut]) expect(c.userMessage).not.toBe(GENERIC);
+  });
+
   it('keeps a stated message to one bounded line', () => {
     const out = classifyTerminalFailure({ code: 'validation_error', message: `Field\n  brief is required. ${'x'.repeat(400)}` }).userMessage;
     expect(out.startsWith('Field brief is required.')).toBe(true);

@@ -39,7 +39,7 @@ import {
   listOrdersPage, getOrder,
   listQuotes, createQuote, sendQuote, declineQuote, acceptQuote, createQuoteShareLink,
   listPriceLists, createPriceList, deletePriceList, resolvePrice,
-  listCoupons, createCoupon, commerceSummary, storefrontPath,
+  listCoupons, createCoupon, setCouponActive, commerceSummary, storefrontPath,
   CURRENCIES,
   type Org, type Product, type Order, type Quote, type PriceList, type CommerceSummary, type Coupon,
   type ProductFieldDef, type ProductFieldType,
@@ -914,7 +914,7 @@ function QuoteForm({ orgId, onDone }: { orgId: string; onDone: () => void }): JS
   );
 }
 
-function PricingTab({ orgId }: { orgId: string }): JSX.Element {
+export function PricingTab({ orgId }: { orgId: string }): JSX.Element {
   const { t } = useTranslation('commerce');
   const fmt = useFormat();
   const [lists, setLists] = useState<PriceList[] | null>(null);
@@ -924,6 +924,19 @@ function PricingTab({ orgId }: { orgId: string }): JSX.Element {
   // A failed coupon read must not render as "No coupons yet" — that is a
   // claim about the store we cannot make when the request never returned.
   const [couponsFailed, setCouponsFailed] = useState(false);
+  // COM-01 — the coupon being switched; its button waits for the answer.
+  const [switching, setSwitching] = useState<string | null>(null);
+  const switchCoupon = async (cp: Coupon): Promise<void> => {
+    setSwitching(cp.couponId);
+    try {
+      const saved = await setCouponActive(orgId, cp.couponId, !cp.active);
+      setCoupons((cur) => (cur ?? []).map((c) => (c.couponId === saved.couponId ? saved : c)));
+      toast.success(t(saved.active ? 'couponSwitchedOn' : 'couponSwitchedOff', { code: saved.code }));
+    } catch (e) {
+      // 409: another active coupon already uses the code.
+      toast.error(t((e as { status?: number }).status === 409 ? 'couponSwitchCodeInUse' : 'couponSwitchFailed', { code: cp.code }));
+    } finally { setSwitching(null); }
+  };
   const [loadError, setLoadError] = useState(false);
   const reload = useCallback(() => {
     setLoadError(false);
@@ -990,11 +1003,18 @@ function PricingTab({ orgId }: { orgId: string }): JSX.Element {
                 A pre-R2 row has no captured currency, so state the bare amount rather
                 than picking one — and free_shipping is not an amount at all. */}
             {coupons.map((cp) => (
-              <span key={cp.couponId} className="chip">
-                {cp.code} · {cp.type === 'percentage' ? `${cp.value}%`
-                  : cp.type === 'free_shipping' ? t('couponFreeShipping')
-                  : cp.currency ? fmt.currency(cp.value, cp.currency)
-                  : t('couponAmountNoCurrency', { value: cp.value })}
+              <span key={cp.couponId} className="u-flex u-gap-1 u-items-center" data-testid="coupon-row">
+                <span className={cp.active ? 'chip' : 'chip chip--muted'}>
+                  {cp.code} · {cp.type === 'percentage' ? `${cp.value}%`
+                    : cp.type === 'free_shipping' ? t('couponFreeShipping')
+                    : cp.currency ? fmt.currency(cp.value, cp.currency)
+                    : t('couponAmountNoCurrency', { value: cp.value })}
+                  {/* COM-01 — off is said in words, never by the muted colour alone. */}
+                  {cp.active ? null : <> · {t('couponOff')}</>}
+                </span>
+                <Button variant="quiet" size="sm" disabled={switching === cp.couponId} aria-label={t(cp.active ? 'couponSwitchOffAria' : 'couponSwitchOnAria', { code: cp.code })} onClick={() => void switchCoupon(cp)}>
+                  {t(cp.active ? 'couponSwitchOff' : 'couponSwitchOn')}
+                </Button>
               </span>
             ))}
           </div>

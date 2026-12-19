@@ -24,9 +24,11 @@ import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanContent, cleanString } from '../../host/boundedStrings.js';
 import { assignArm } from '../../host/experiments/assign.js';
+import { ASSIGNMENT_HASH, type AssignmentHash } from '../../host/variantAssignment.js';
 import { stickyAssign } from '../../host/experiments/sticky.js';
 import { assignAt } from '../../host/experiments/runFreeze.js';
 import { getExperimentRow } from '../../host/experiments/store.js';
+import { servingDefaults } from '../../host/experiments/serveDefaults.js';
 import { isFullStepExperiment, isManagedExperiment, linkedStepExperiment, releaseStepExperiment, resolveStepExperiment, storesAsPointer, saveStepExperiment, stepAssignmentScope, stepToEngine } from './stepExperimentsEngine.js';
 import { isNonRootWorkspaceOrg } from '../../host/accessControlService.js';
 import { getProduct, refuseUnlistedProduct } from '../commerce/commerceService.js';
@@ -41,6 +43,7 @@ import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subje
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
+import { describeStructureProblem, funnelStructureProblems } from './funnelStructure.js';
 
 const nowIso = (): string => new Date().toISOString();
 const MAX = { name: 200, slug: 80, stepName: 120, steps: 20, perOrg: 200, rulesPerStep: 10, utm: 200, variants: 4, variantKey: 40 } as const;
@@ -110,7 +113,13 @@ export interface StepExperiment {
   status: 'running' | 'stopped';
   /** Fixed at creation so assignment stays sticky for the experiment's life. */
   salt: string;
+  /** The assignment hash (absent ⇒ legacy djb2); fixed at creation like the salt. */
+  assignmentHash?: AssignmentHash;
   variants: StepExperimentVariant[];
+  /** EXP-04 — the step whose split this one shares its visitor groups with: a
+   *  visitor in `b` there is in `b` here. Fixed at creation, with that split's
+   *  salt, so it holds for this split's life whatever happens to the other. */
+  sameVisitorsAsStepId?: string;
   createdAt: string;
   stoppedAt?: string;
 }
@@ -501,6 +510,8 @@ export interface FunnelCreateInput {
    *  tenant + run id + node key). Never taken from a request body: the collection
    *  is keyed on `funnelId` alone, across tenants. */
   funnelId?: string;
+  /** FUN-10 — the complete-state CTA a copy carries over; validated like an edit's. */
+  completionCta?: unknown;
 }
 
 /** ADR 0948 P1 — the deterministic id a run's `create` node gets. The tenant is in
@@ -560,12 +571,14 @@ export async function createFunnelReporting(input: FunnelCreateInput): Promise<{
   await assertSlugFree(input.tenantId, input.orgId, slug);
   const steps = await coerceSteps(input.tenantId, input.orgId, input.steps);
   const campaignId = await coerceCampaignId(input.tenantId, input.orgId, input.campaignId);
+  const completionCta = input.completionCta === undefined || input.completionCta === null ? null : coerceCompletionCta(input.completionCta);
   const ts = nowIso();
   const funnel: Funnel = {
     funnelId: input.funnelId ?? randomUUID(), tenantId: input.tenantId, orgId: input.orgId,
     name, slug, status: 'draft', steps,
     createdBy: input.createdBy, createdAt: ts, updatedAt: ts,
     ...(campaignId ? { campaignId } : {}),
+    ...(completionCta ? { completionCta } : {}),
   };
   if (input.funnelId) {
     // Insert-if-absent: two concurrent deliveries of the same create write once.
@@ -578,6 +591,51 @@ export async function createFunnelReporting(input: FunnelCreateInput): Promise<{
   }
   await funnels.put(funnel);
   return { funnel, reused: false };
+}
+
+/**
+ * FUN-10 — a DRAFT copy of a funnel, in the same workspace. It goes through
+ * `createFunnel`, so every rule a new funnel meets applies to the copy too (the
+ * workspace limit, each step's page still existing, offers and bindings still valid).
+ *
+ * Carried over: the steps in order (kind, page, name, offer, webinar and application
+ * bindings), the routing rules, the campaign and the complete-state CTA.
+ * NOT carried over, each for a reason:
+ *  - step ids: every step gets a new id and each rule's `goto` is rewritten to it, so
+ *    the copy's visits and stats can never be counted against the original's steps;
+ *  - step experiments: an experiment is a running test with its own assignments and
+ *    results; a copy starts with none;
+ *  - the status, the publish time and the primary domain: a copy is a draft that is
+ *    not served anywhere until someone publishes it.
+ * The slug is the original's with `-copy` (then `-copy-2`, …), the first one free.
+ */
+export async function cloneFunnel(tenantId: string, orgId: string, funnelId: string, opts: { createdBy: string; name?: unknown }): Promise<Funnel | null> {
+  const source = await getFunnel(tenantId, orgId, funnelId);
+  if (!source) return null;
+  const given = cleanString(opts.name, MAX.name);
+  const name = given || `${source.name.slice(0, MAX.name - ' (copy)'.length)} (copy)`;
+  const taken = new Set((await listFunnelRows(tenantId, orgId)).filter((f) => f.status !== 'archived').map((f) => f.slug));
+  let slug = '';
+  for (let n = 1; n <= MAX.perOrg + 1 && !slug; n += 1) {
+    const suffix = n === 1 ? '-copy' : `-copy-${n}`;
+    const candidate = `${source.slug.slice(0, MAX.slug - suffix.length).replace(/-+$/, '')}${suffix}`;
+    if (!taken.has(candidate)) slug = candidate;
+  }
+  if (!slug) throw new OpenwopError('conflict', 'Could not find a free address for the copy. Rename a funnel and try again.', 409, { reason: 'clone_slug_exhausted' });
+  const newId = new Map(source.steps.map((s) => [s.stepId, randomUUID()]));
+  const steps = source.steps.map((s) => ({
+    stepId: newId.get(s.stepId)!, kind: s.kind, pageId: s.pageId,
+    ...(s.name ? { name: s.name } : {}),
+    ...(s.routing ? { routing: s.routing.map((r) => ({ ...r, goto: newId.get(r.goto) ?? r.goto })) } : {}),
+    ...(s.offer ? { offer: s.offer } : {}),
+    ...(s.webinar ? { webinar: s.webinar } : {}),
+    ...(s.application ? { application: s.application } : {}),
+  }));
+  return createFunnel({
+    tenantId, orgId, createdBy: opts.createdBy, name, slug, steps,
+    ...(source.campaignId ? { campaignId: source.campaignId } : {}),
+    ...(source.completionCta ? { completionCta: source.completionCta } : {}),
+  });
 }
 
 export interface FunnelUpdateInput {
@@ -777,6 +835,13 @@ export async function assertFunnelPublishable(tenantId: string, orgId: string, f
       throw new OpenwopError('validation_error', 'An application step needs a form of this organization.', 400, { field: 'steps', stepId: st.stepId });
     }
   }
+  // FUN-06 — a step no visitor can reach, or one no visitor can leave, is a mistake in
+  // every case (`funnelStructure.ts` reports only what is certain), so it is refused
+  // here and named, for a person and for the approval lane alike.
+  const broken = funnelStructureProblems(f.steps).filter((p) => p.blocksPublish);
+  if (broken.length > 0) {
+    throw new OpenwopError('validation_error', `Fix the funnel's routing before publishing. ${broken.map((p) => describeStructureProblem(p, f.steps)).join(' ')}`, 400, { field: 'steps', reason: 'funnel_structure', problems: broken });
+  }
   if (opts.requirePublishedPages) {
     const missing = await unpublishedStepPages(tenantId, orgId, f);
     if (missing.length > 0) {
@@ -891,7 +956,10 @@ export async function publicFunnelStep(tenantId: string, orgId: string, funnel: 
   if (!holdout || holdout.status !== 'published') return null;
   let pageSlug = holdout.slug;
   let stamp: { experimentId: string; variant: string } | undefined;
-  const exp = consentedVk ? await resolveStepExperiment(tenantId, orgId, funnel.funnelId, step.stepId, step.experiment) : null;
+  const found = consentedVk ? await resolveStepExperiment(tenantId, orgId, funnel.funnelId, step.stepId, step.experiment) : null;
+  // RTE-07 — an org on defaults serves the step's own page: no variant, no stamp.
+  // Read only where a split exists, so a funnel with none costs nothing.
+  const exp = found && !(await servingDefaults(tenantId, orgId)) ? found : null;
   // ADR 0949 P4 — an Optimize split keeps a returning visitor's first
   // exposure; ADR 0950 — a promotion ramp assigns by its epoch's band layout.
   const engineRow = exp?.engineMode ? await getExperimentRow(tenantId, orgId, exp.experimentId) : null;
@@ -953,7 +1021,37 @@ export function coerceExperimentVariants(raw: unknown): StepExperimentVariant[] 
 
 /** Create + start a step split (replaces any prior experiment on the step —
  *  a NEW experimentId/salt, so assignments never bleed between runs). */
-export async function setStepExperiment(tenantId: string, orgId: string, funnelId: string, stepId: string, rawVariants: unknown): Promise<Funnel | null> {
+/**
+ * EXP-04 — the split another step's split may share its visitor groups with.
+ *
+ * Sharing means hashing a visitor on the SAME scope and salt, so it only gives the
+ * same arm when the arms line up: the same keys, in the same order, at the same
+ * weights, on the same hash. A split whose weights move (Optimize, a promotion
+ * ramp) or that Experiments manages has its own assignment and cannot be shared.
+ * A split that itself shares is followed to its own source, so a chain of steps
+ * all hash on one scope. Returns the source step and the salt to copy.
+ */
+async function sharedGroupsSource(tenantId: string, orgId: string, f: Funnel, stepId: string, raw: unknown, variants: StepExperimentVariant[]): Promise<{ stepId: string; salt: string } | null> {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const refuse = (reason: string, message: string): never => {
+    throw new OpenwopError('validation_error', message, 400, { field: 'sameVisitorsAs', reason });
+  };
+  if (typeof raw !== 'string') return refuse('same_visitors_invalid', 'Name the step to share visitor groups with by its id.');
+  if (raw === stepId) return refuse('same_visitors_self', 'A step cannot share visitor groups with itself.');
+  const other = f.steps.find((s) => s.stepId === raw);
+  if (!other) return refuse('same_visitors_step_missing', 'The step to share visitor groups with is not in this funnel.');
+  const exp = await resolveStepExperiment(tenantId, orgId, f.funnelId, other.stepId, other.experiment);
+  if (!exp || exp.status !== 'running') return refuse('same_visitors_not_running', 'That step has no running split to share visitor groups with.');
+  if (exp.engineMode || await isManagedExperiment(tenantId, orgId, exp.experimentId)) {
+    return refuse('same_visitors_managed', 'That step\'s test is managed in Experiments, so its visitor groups cannot be shared.');
+  }
+  if ((exp.assignmentHash ?? null) !== ASSIGNMENT_HASH) return refuse('same_visitors_old_hash', 'That split predates the current assignment method. Restart it, then share its visitor groups.');
+  const same = exp.variants.length === variants.length && exp.variants.every((v, i) => v.key === variants[i]!.key && v.weight === variants[i]!.weight);
+  if (!same) return refuse('same_visitors_arms_differ', 'Both splits need the same variant keys, in the same order, at the same weights.');
+  return { stepId: exp.sameVisitorsAsStepId ?? other.stepId, salt: exp.salt };
+}
+
+export async function setStepExperiment(tenantId: string, orgId: string, funnelId: string, stepId: string, rawVariants: unknown, sameVisitorsAs?: unknown): Promise<Funnel | null> {
   const f = await getFunnel(tenantId, orgId, funnelId);
   if (!f) return null;
   if (f.status === 'archived') throw new OpenwopError('validation_error', 'An archived funnel cannot run experiments.', 400, {});
@@ -970,9 +1068,10 @@ export async function setStepExperiment(tenantId: string, orgId: string, funnelI
       throw new OpenwopError('validation_error', `Variant page not found in this workspace: ${v.pageId}`, 400, { field: 'variants' });
     }
   }
+  const shared = await sharedGroupsSource(tenantId, orgId, f, stepId, sameVisitorsAs, variants);
   const experiment: StepExperiment = {
-    experimentId: randomUUID(), status: 'running', salt: randomUUID().slice(0, 8),
-    variants, createdAt: nowIso(),
+    experimentId: randomUUID(), status: 'running', salt: shared ? shared.salt : randomUUID().slice(0, 8), assignmentHash: ASSIGNMENT_HASH,
+    variants, ...(shared && shared.stepId !== stepId ? { sameVisitorsAsStepId: shared.stepId } : {}), createdAt: nowIso(),
   };
   // ADR 0949 P1b — the engine first (the record), then the funnel row (the
   // pointer + rollback mirror), then the replaced experiment goes (as before,
@@ -1011,7 +1110,7 @@ export function assignStepVariant(funnel: Funnel, step: FunnelStep, consentedVk:
   const exp = step.experiment;
   if (!exp || exp.status !== 'running' || !consentedVk) return null;
   // ADR 0949 P1b — the engine's assignArm on the legacy scope (byte-identical).
-  const arm = assignArm({ ...stepToEngine(funnel.tenantId, funnel.orgId, funnel.funnelId, step.stepId, exp), assignmentScope: stepAssignmentScope(funnel.funnelId, step.stepId) }, consentedVk);
+  const arm = assignArm({ ...stepToEngine(funnel.tenantId, funnel.orgId, funnel.funnelId, step.stepId, exp), assignmentScope: stepAssignmentScope(funnel.funnelId, exp.sameVisitorsAsStepId ?? step.stepId) }, consentedVk);
   return arm ? exp.variants.find((v) => v.key === arm.key) ?? null : null;
 }
 

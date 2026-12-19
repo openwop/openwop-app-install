@@ -19,9 +19,11 @@ import { registerProductionRoutes } from './routes.js';
 import { buildProductionSurface } from './surface.js';
 import { registerProductionArtifactType } from './artifactTypes.js';
 import { registerProductionAgentTools } from './agentTools.js';
+import { productionDemo } from './demoSeeders.js';
 
 export const productionFeature: BackendFeature = {
   id: 'production',
+  demo: productionDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
     // ADR 0820 §7 / G6 — this feature OWNS its chain-backed workflows (registered
     // in `features/index.ts`): every launch resolves 'production' (toggle + plan).

@@ -39,12 +39,12 @@ describe('ChannelSchedulePanel — cron composition (SCHED-1)', () => {
     render(<ChannelSchedulePanel channelId="ch1" agents={[{ agentId: 'a1', displayName: 'Iris' }]} />);
     await waitFor(() => expect(list).toHaveBeenCalledWith('ch1'));
 
-    fireEvent.change(screen.getByLabelText('schedAgentLabel'), { target: { value: 'a1' } });
-    fireEvent.change(screen.getByLabelText('schedPromptLabel'), { target: { value: 'Standup summary' } });
-    fireEvent.change(screen.getByLabelText('schedCadenceLabel'), { target: { value: 'weekly' } });
-    fireEvent.change(await screen.findByLabelText('schedDayLabel'), { target: { value: '3' } }); // Wednesday
-    fireEvent.change(screen.getByLabelText('schedTimeLabel'), { target: { value: '14:30' } });
-    fireEvent.click(screen.getByText('schedCreateCta'));
+    fireEvent.change(screen.getByLabelText('chatChannels:schedAgentLabel'), { target: { value: 'a1' } });
+    fireEvent.change(screen.getByLabelText('chatChannels:schedPromptLabel'), { target: { value: 'Standup summary' } });
+    fireEvent.change(screen.getByLabelText('chatChannels:schedCadenceLabel'), { target: { value: 'weekly' } });
+    fireEvent.change(await screen.findByLabelText('chatChannels:schedDayLabel'), { target: { value: '3' } }); // Wednesday
+    fireEvent.change(screen.getByLabelText('chatChannels:schedTimeLabel'), { target: { value: '14:30' } });
+    fireEvent.click(screen.getByText('chatChannels:schedCreateCta'));
 
     await waitFor(() => expect(create).toHaveBeenCalled());
     const [channelId, body] = create.mock.calls[0]!;
@@ -55,9 +55,9 @@ describe('ChannelSchedulePanel — cron composition (SCHED-1)', () => {
   it('DAILY at the default time composes `0 9 * * *`', async () => {
     render(<ChannelSchedulePanel channelId="ch1" agents={[{ agentId: 'a1', displayName: 'Iris' }]} />);
     await waitFor(() => expect(list).toHaveBeenCalled());
-    fireEvent.change(screen.getByLabelText('schedAgentLabel'), { target: { value: 'a1' } });
-    fireEvent.change(screen.getByLabelText('schedPromptLabel'), { target: { value: 'Digest' } });
-    fireEvent.click(screen.getByText('schedCreateCta'));
+    fireEvent.change(screen.getByLabelText('chatChannels:schedAgentLabel'), { target: { value: 'a1' } });
+    fireEvent.change(screen.getByLabelText('chatChannels:schedPromptLabel'), { target: { value: 'Digest' } });
+    fireEvent.click(screen.getByText('chatChannels:schedCreateCta'));
     await waitFor(() => expect(create).toHaveBeenCalled());
     const [, body] = create.mock.calls[0]!;
     expect(body.cronExpr).toBe('0 9 * * *');
@@ -66,7 +66,7 @@ describe('ChannelSchedulePanel — cron composition (SCHED-1)', () => {
   it('with NO channel-member agents, shows guidance and no create form', async () => {
     render(<ChannelSchedulePanel channelId="ch1" agents={[]} />);
     await waitFor(() => expect(list).toHaveBeenCalled());
-    expect(screen.getByText('schedNoAgents')).toBeTruthy();
-    expect(screen.queryByLabelText('schedCadenceLabel')).toBeNull();
+    expect(screen.getByText('chatChannels:schedNoAgents')).toBeTruthy();
+    expect(screen.queryByLabelText('chatChannels:schedCadenceLabel')).toBeNull();
   });
 });

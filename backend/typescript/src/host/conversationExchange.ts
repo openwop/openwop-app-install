@@ -31,9 +31,10 @@ import { makeTurn, turnMessageId, type ConversationTurn } from './conversation.j
 import { participantRosterOf, isParticipant } from './multiPartyConversation.js';
 import { contextEconomy, logContextEconomyApplied } from './contextEconomy.js';
 import { windowTranscript, transcriptBudgetConfig } from './transcriptBudget.js';
-import { resolveConversationModelTarget, type ConversationModelTierInput } from '../features/model-router/applyRoute.js';
-import { resolveTurnModelRoute } from '../features/model-router/resolveRoute.js';
-import type { RoutingTarget } from '../features/model-router/routeTurn.js';
+// Core-shrink S3 (ADR 1241) — the model-router feature is reached through the
+// route seam, never imported; the conversation's own model choice is host code.
+import { resolveConversationModelTarget, type ConversationModelTierInput, type RoutingTarget } from './conversationModelTarget.js';
+import { resolveConversationTurnRoute } from './conversationModelRouteSeam.js';
 import { CREDENTIAL_PROVIDERS } from '../aiProviders/aiProvidersHost.js';
 import { OpenwopError, type InterruptRecord, type RunRecord } from '../types.js';
 import { stripSecretsFromPersisted } from '../byok/ephemeralRunSecrets.js';
@@ -53,16 +54,18 @@ import { authorizeConversationResolve } from './exchange/authorizeResolve.js';
 import { foldVoiceClipTranscript } from './exchange/transcribeAudio.js';
 import { asText, isContentParts, hasAttachmentPart, makeNoContribution, producedNothing } from './exchange/contentParts.js';
 import { resolvePersonaNames } from './agentIdentity.js';
-import { loadTurns, loadClarificationState } from './exchange/loadTurns.js';
+import { loadTurns, loadClarificationState, loadUnreportedCalls } from './exchange/loadTurns.js';
 import { prepareChatAnswer, readClarificationAnswer } from './exchange/chatAnswer.js';
 import { CLARIFICATION_ANSWERED_EVENT, CLARIFICATION_REQUESTED_EVENT, type ChatClarificationAsk } from './clarificationChat.js';
-import { TOOL_APPROVAL_REQUESTED_EVENT, TOOL_APPROVAL_SETTLED_EVENT } from './heldCallCard.js';
+import { TOOL_APPROVAL_REQUESTED_EVENT, TOOL_APPROVAL_SETTLED_EVENT, unreportedCallsNote } from './heldCallCard.js';
 import { applyCouncilTurn, councilTurnOf, gateRosterOf } from './exchange/councilTurn.js';
 import { dispatchReply, turnsToMessages, resolveModelProvenance, type ByokBudgetNotice, type DeepRunBudgetNotice, type ExchangeNotice } from './exchange/dispatchTurn.js';
 import { recordTurnAttribution, type ServedModel } from './turnAttribution.js';
-import { persistExchangedPair, mirrorTurnToChannel, autotitleAfterExchange, maybeExtractMemoryOnClose } from './exchange/persistExchange.js';
+import { persistExchangedPair, mirrorTurnToChannel, notifyExchangeObservers, notifyConversationClosed } from './exchange/persistExchange.js';
 import { notifyExchangeSettled } from './exchange/settledObservers.js';
 import { buildRunDispatchTurns, appendRunTurnDirect, type TurnRunDispatch } from './turnRunDispatch.js';
+import { runBackgroundTurn, type TurnGuard } from './exchange/backgroundTurn.js';
+import { withTenantScope } from '../storage/eventEraAdapter.js';
 
 // ── Public surface (preserved across the ADR 0327 P1 split) ────────────────
 export { loadTurns, __resetTurnsCacheForTests } from './exchange/loadTurns.js';
@@ -244,13 +247,15 @@ export async function handleConversationResolve(
     // ADR 0120 Phase 2d — consent-gated memory auto-extraction at conversation close
     // (runs once, on the full transcript). FAIL-CLOSED inside the op: no grant ⇒ no
     // LLM call, so an un-opted-in close pays one point-get and nothing more.
+    // Core-shrink S1 (ADR 1241): memory-auto-extract registers this as a close
+    // observer; with the feature left out of a build, nothing runs here.
     //
     // AWAITED (ADR 0699 D1). This used to be fire-and-forget, one line above this
     // `return` — i.e. the LLM call continued after the response flushed, where
     // `ARCHITECTURE.md:147` measures a detached continuation as "effectively never"
     // resumed under `cpu-throttling=true`. Awaiting is the only shape with guaranteed
     // CPU; the op bounds itself so a hung provider cannot wedge the close.
-    await maybeExtractMemoryOnClose(run, existing);
+    await notifyConversationClosed(run, existing);
     return { operation, conversationId, turns: [...existing, finalTurn] };
   }
 
@@ -387,7 +392,7 @@ export async function handleConversationResolve(
   // model. Decided BEFORE tool/deep eligibility so every lane judges the provider
   // that will actually answer. A managed/subscription/compat conversation (the
   // default) resolves `null` with no I/O.
-  const turnRoute = exchangeModelOverride ? null : await resolveTurnModelRoute({
+  const turnRoute = exchangeModelOverride ? null : await resolveConversationTurnRoute({
     tenantId: run.tenantId,
     runInputs: (run.inputs ?? {}) as { provider?: unknown; credentialRef?: unknown },
     credentialProviders: CREDENTIAL_PROVIDERS,
@@ -425,7 +430,11 @@ export async function handleConversationResolve(
       payload: { conversationId, ...(answeringId ? { speakerId: answeringId } : {}) },
     }).catch(() => { /* disclosure is best-effort; never fails the turn */ });
   }
-  const effectiveScaffold = groundingNotice ? `${groupNotedScaffold}\n\n${groundingNotice}` : groupNotedScaffold;
+  // ADR 1156 (2026-12-17) — an approved call that ran in a turn whose reply failed is in no
+  // stored turn; without this the retry could ask to run it again.
+  const unreported = await loadUnreportedCalls(storage, interrupt.runId, conversationId);
+  const effectiveScaffold = [groupNotedScaffold, groundingNotice, unreported.length ? unreportedCallsNote(unreported) : '']
+    .filter(Boolean).join('\n\n');
 
   // RFC 0101 (ADR 0040 Phase 6) — multi-party speaker enforcement. A board-group
   // conversation declares a participant ROSTER (its `agent:<id>` members). When a
@@ -709,7 +718,9 @@ export async function handleConversationResolve(
   // The generate → emit → commit body. Runs synchronously by default (its throw
   // becomes the route's clean 4xx/5xx); under the async flag it runs in the
   // background after the POST is acked (see below).
-  const finishExchange = async (): Promise<ConversationTurn[]> => {
+  // ADR 1238 — `guard` is the background supervisor's: present only on the async
+  // path, where a deadline may already have recorded this turn's failure.
+  const finishExchange = async (guard?: TurnGuard): Promise<ConversationTurn[]> => {
     // The agent reply's index, reserved before dispatch. ADR 1017 D2 hands its wire
     // message id to the tools, so it is ONE value used both there and in `makeTurn`
     // below: a tool's artifact names exactly the turn that is persisted.
@@ -727,6 +738,19 @@ export async function handleConversationResolve(
     // ADR 1156 — the turn's held-call cards, and what became of earlier cards' approvals.
     let heldCalls: readonly HeldCallAsk[] = [];
     let settledApprovals: readonly SettledApproval[] = [];
+    // ADR 1156 (2026-12-17) — for a turn that stores no reply (it failed, or its deadline
+    // passed): an approved call may have run, so its card must say so and the next turn must
+    // know (`loadUnreportedCalls`). Best-effort; never masks the turn's own error.
+    const settleWithoutReply = async (): Promise<void> => {
+      for (const st of settledApprovals) {
+        await log.append({
+          runId: interrupt.runId, nodeId: interrupt.nodeId, type: TOOL_APPROVAL_SETTLED_EVENT,
+          payload: stripSecretsFromPersisted({ conversationId, ...st, replyFailed: true }),
+        }).catch((err: unknown) => {
+          logger.error('tool_approval_settled_write_failed', { runId: interrupt.runId, conversationId, toolName: st.toolName, outcome: st.outcome, errorName: err instanceof Error ? err.name : 'unknown' });
+        });
+      }
+    };
     try {
       // ADR 0089 — tool-bearing agent: run the observe→act loop. A `null` return
       // (managed tier / non-tool provider / no resolvable tool / missing key)
@@ -744,6 +768,8 @@ export async function handleConversationResolve(
           // persisted at), so a tool's artifact can name its turn.
           turnMessageId: turnMessageId(conversationId, agentIndex, 'agent'),
           policyResolver: hostDeps.policyResolver, onEvent: onAgentEvent,
+          // ADR 1238 — after the deadline, no late invocation record may land.
+          ...(guard ? { turnAbandoned: guard.abandoned } : {}),
           ...(exchangeWebSearch !== undefined ? { webSearch: exchangeWebSearch } : {}),
           ...(exchangePermissionMode !== undefined ? { permissionMode: exchangePermissionMode } : {}),
           ...(hostDeps.callerPrincipal ? { callerPrincipal: hostDeps.callerPrincipal } : {}),
@@ -754,6 +780,7 @@ export async function handleConversationResolve(
           ...(hostDeps.toolScope ? { toolScope: hostDeps.toolScope } : {}),
         });
         if (toolTurn) {
+          settledApprovals = toolTurn.settledApprovals ?? []; // before any exit: a failed turn records them too
           if (toolTurn.error) {
             // The loop failed AFTER a tool may already have ignited a real run.
             // The throw below persists nothing (dispatch-first ⇒ cleanly
@@ -774,7 +801,6 @@ export async function handleConversationResolve(
           runDispatches = toolTurn.runDispatches ?? [];
           clarificationAsk = toolTurn.clarificationAsk;
           heldCalls = toolTurn.heldCalls ?? [];
-          settledApprovals = toolTurn.settledApprovals ?? [];
           toolText = toolTurn.text;
           served = toolTurn.served;
           // The tool path has no token streaming (callAIWithTools is non-stream);
@@ -787,10 +813,13 @@ export async function handleConversationResolve(
       if ('served' in reply && reply.served) served = reply.served;
       if ('budgetWarning' in reply && reply.budgetWarning) budgetNotice = reply.budgetWarning; // ADR 0178
     } catch (err) {
-      // Nothing was persisted (dispatch-first), so the turn is cleanly retryable.
+      await settleWithoutReply(); // before the release, so a retry reads it
+      // No turn was persisted (dispatch-first), so the turn is cleanly retryable.
       // Release the idempotency claim so a retry isn't told `in_progress` until
       // the stale window elapses — the exchange genuinely produced no turns.
-      if (exchangeKey) await releaseExchange(run.tenantId, conversationId, exchangeKey);
+      // ADR 1238 — not after the deadline: it already released, and a retry may
+      // hold the key by now.
+      if (exchangeKey && !guard?.abandoned()) await releaseExchange(run.tenantId, conversationId, exchangeKey);
       if (err instanceof OpenwopError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       // The managed free tier refuses with a machine-readable `err.code`
@@ -853,6 +882,11 @@ export async function handleConversationResolve(
     // checked, and never counted. A turn that produced nothing is not a reply to
     // rank. Awaited, never throws. If the persist below then fails, the row names a
     // turn that never appeared; nothing can rate it, and it ages out.
+    // ADR 1238 — the first durable write of the reply. After the deadline fired
+    // the failure is already on the log, so a late reply is discarded here; once
+    // past this line the deadline can no longer fire for this turn.
+    if (guard?.abandoned()) await settleWithoutReply();
+    guard?.beginCommit();
     if (served && !noContribution) {
       await recordTurnAttribution({
         tenantId: run.tenantId, wireMessageId: agentTurn.messageId, runId: interrupt.runId,
@@ -927,7 +961,8 @@ export async function handleConversationResolve(
 
     // ADR 0151 — first-exchange auto-titling (fire-and-forget + fail-closed in
     // the binding; emits `openwop-app.conversation.titled` so the FE rail/tab updates live).
-    autotitleAfterExchange({
+    // Core-shrink S1 (ADR 1241): chat-autotitle registers this as an exchange observer.
+    notifyExchangeObservers({
       run, chatSessionId, conversationId, nodeId: interrupt.nodeId,
       userText, replyText: completion, storage, served,
       // ADR 1019 D1 — only a chat's first exchange is titled.
@@ -963,22 +998,40 @@ export async function handleConversationResolve(
   // the HTTP turn / the ~60s CDN ceiling. It rides the run SSE like the flagged
   // async path. Non-tool turns keep the global-flag default.
   if (process.env.OPENWOP_CONVERSATION_EXCHANGE_ASYNC === 'true' || toolAgent) {
-    void finishExchange().catch(async (err) => {
-      const code = err instanceof OpenwopError ? err.code : 'internal_error';
-      const message = err instanceof Error ? err.message : String(err);
-      try {
-        await log.append({
-          runId: interrupt.runId, nodeId: interrupt.nodeId, type: 'openwop-app.ai.message-error',
-          // SR-1 parity: the provider error message is raw text — strip run
-          // secrets before persisting it to the durable event log.
-          payload: stripSecretsFromPersisted({ conversationId, turnIndex: nextIndex, code, message }),
-        });
-      } catch { /* best-effort terminal event */ }
-      // Idempotent with finishExchange's inner dispatch-catch release; covers a
-      // post-dispatch failure (emit/commit). A hard crash that skips even this is
-      // bounded by the STALE_MS TTL in claimExchange.
-      if (exchangeKey) { try { await releaseExchange(run.tenantId, conversationId, exchangeKey); } catch { /* best-effort */ } }
-    });
+    // ADR 1238 — the background turn is supervised: logged at start, settle and
+    // failure, and bounded by ONE deadline that writes the typed failure and
+    // releases the claim. It never rejects.
+    const target = resolveModelProvenance(run, exchangeModelOverride, modelTier, turnRoute);
+    // ADR 1238 / ADR 1189 — the turn outlives this request: the ack below ends
+    // the response, and the request's scope then carries NO tenant
+    // (`after-response`). Under enforced row-level security on `runs`, every
+    // append the turn makes after that (the reply's `conversation.exchanged`,
+    // or its typed `message-error`) was refused with TenantScopeMissingError,
+    // and the chat sat on "Thinking" (prod C6 smoke, 2026-12-14). Rebind the
+    // run's own tenant for the detached work, keeping the request's contract:
+    // `runUnderWorkerContract` would switch the turn's event reads to the
+    // worker contract (1), and this route is negotiated at 2.
+    void withTenantScope(run.tenantId, () => runBackgroundTurn(
+      {
+        runId: interrupt.runId, conversationId, turnIndex: nextIndex, toolAgent: Boolean(toolAgent),
+        ...(target?.provider ? { provider: target.provider } : {}), ...(target?.model ? { model: target.model } : {}),
+      },
+      {
+        writeErrorEvent: async ({ code, message, reason }) => {
+          await log.append({
+            runId: interrupt.runId, nodeId: interrupt.nodeId, type: 'openwop-app.ai.message-error',
+            // SR-1 parity: the provider error message is raw text — strip run
+            // secrets before persisting it to the durable event log.
+            payload: stripSecretsFromPersisted({ conversationId, turnIndex: nextIndex, code, message, ...(reason ? { reason } : {}) }),
+          });
+        },
+        // Idempotent with finishExchange's inner dispatch-catch release; covers a
+        // post-dispatch failure (emit/commit) and the deadline. A hard crash that
+        // skips even this is bounded by the STALE_MS TTL in claimExchange.
+        release: async () => { if (exchangeKey) await releaseExchange(run.tenantId, conversationId, exchangeKey); },
+      },
+      (guard) => finishExchange(guard),
+    ));
     // Ack: the user/agent turns are NOT yet emitted, so report the pre-exchange
     // turns. The client keeps its optimistic bubble until the SSE settle signal.
     // XCH-GRP-3: the deep degrade is decided BEFORE dispatch, so unlike the BYOK

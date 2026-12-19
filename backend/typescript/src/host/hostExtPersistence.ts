@@ -42,9 +42,11 @@
  * pub/sub (Postgres LISTEN/NOTIFY; in-process emitter on sqlite).
  */
 
-import type { KvWriteMeta, Storage } from '../storage/storage.js';
+import type { KvFencedOp, KvWriteMeta, Storage } from '../storage/storage.js';
+import { currentTenantOpLease, tenantOpGenerationKey, tenantOpLockFenced, tenantOpLockFenceUnsupported } from './tenantOpLock.js';
 import { createLogger } from '../observability/logger.js';
 import { checkValueSchema, observeReadSchema } from './hostExtSchema.js';
+import { recordEntry } from './tracegateEntry.js';
 
 const capLog = createLogger('hostext.value-cap');
 
@@ -186,6 +188,13 @@ export function isHostExtPersistenceInitialized(): boolean {
   return storageRef !== null;
 }
 
+/** ADR 1237 P2 — the bound storage as an identity key (never to read or write
+ *  through), so a boot-time memo can be scoped to the storage it seeded rather
+ *  than to the process. See storageScopedOnce.ts. */
+export function hostExtStorageIdentity(): object | null {
+  return storageRef;
+}
+
 /** Test-only: the bound storage handle, so route tests can assert persisted
  *  rows (e.g. server-side run.metadata stamps) the wire snapshot rightly omits. */
 export function __hostExtStorage(): Storage | null {
@@ -210,7 +219,26 @@ const HOSTEXT_COLLECTIONS: Array<{
   /** ADR 1180 P3 — the row's tenant read through this collection's own
    *  validator and `tenantOf`; `null` when the collection has no `tenantOf`. */
   tenantFromRaw: ((raw: string) => string | null) | null;
+  /** ADR 1237 P5 — the collection's own key functions, validator and write path,
+   *  for the generated probes (`src/proofline/probes.ts`) only. */
+  probe: HostExtCollectionProbe;
 }> = [];
+
+/** ADR 1237 P5 — what a generated probe needs to write one row the way the
+ *  collection's own writer would: its id and tenant functions, its validator
+ *  (to know whether a synthetic row would be read back at all), and `put`. */
+export interface HostExtCollectionProbe {
+  idOf: (item: unknown) => string;
+  tenantOf: ((item: unknown) => string) | null;
+  validate: ((parsed: unknown) => unknown) | null;
+  put: (item: unknown) => Promise<void>;
+}
+
+/** ADR 1237 P5 — the probe surface of the live collection for `namespace`, if any.
+ *  Probes only: production code writes through its own collection handle. */
+export function hostExtCollectionProbe(namespace: string): HostExtCollectionProbe | null {
+  return HOSTEXT_COLLECTIONS.find((c) => c.prefix === `hostext:${namespace}:`)?.probe ?? null;
+}
 
 /**
  * WF-SHARE-1 — delete cascades, keyed by NAMESPACE rather than by handle.
@@ -255,6 +283,7 @@ export function hostExtTenantOfRaw(prefix: string, raw: string): string | null {
  *  collections that declare `tenantOf`: the namespaces whose rows the stamp
  *  backfill must also give a `tenant_id`. A fresh array each call. */
 export function registeredTenantNamespaces(): readonly string[] {
+  recordEntry('manifest:stores', '*');
   return HOSTEXT_COLLECTIONS.filter((c) => c.tenantFromRaw !== null).map((c) => c.prefix.slice('hostext:'.length, -1));
 }
 
@@ -279,11 +308,13 @@ export function hostExtNamespacesWithSeveralHandles(): Array<{ namespace: string
  *  trailing `:`). The data catalog is built from this, so it is complete by
  *  construction for every collection constructed in this process. */
 export function registeredHostExtNamespaces(): string[] {
+  recordEntry('manifest:stores', '*');
   return HOSTEXT_COLLECTIONS.map((c) => c.prefix.slice('hostext:'.length, -1));
 }
 
 /** ADR 1169 — whether a registered collection keeps a tenant secondary index. */
 export function hostExtNamespaceIndexed(namespace: string): boolean | undefined {
+  recordEntry('manifest:stores', namespace);
   return HOSTEXT_COLLECTIONS.find((c) => c.prefix === `hostext:${namespace}:`)?.indexed;
 }
 
@@ -322,6 +353,13 @@ export const TENANT_PURGE_HOOK_PREFIX = 'purge-hook:';
  */
 export function keyableTenant(tenantId: string): boolean {
   return tenantId.length > 0 && !tenantId.includes('::');
+}
+
+/** The ids of every registered tenant purge hook, in registration order (the
+ *  data-catalog test checks each one declared what it deletes, grade ENV-N4). */
+export function registeredTenantPurgeHookIds(): string[] {
+  recordEntry('manifest:stores', '*');
+  return TENANT_PURGE_HOOKS.map((h) => h.id);
 }
 
 export function registerTenantPurgeHook(id: string, run: (tenantId: string) => Promise<number>): void {
@@ -442,7 +480,7 @@ export async function purgeTenantHostExt(
     let parsed: unknown;
     try { parsed = JSON.parse(value); } catch { return; }
     if (jsonTenantId(parsed) !== tenantId) return;
-    if (await storage.kvDelete(key)) ghostRows += 1;
+    if (await kvWriteDelete('hostext', key)) ghostRows += 1;
   };
   if (!storage.kvListPage) {
     for (const { key, value } of await storage.kvList('hostext:')) {
@@ -466,6 +504,71 @@ export async function purgeTenantHostExt(
     }
   }
   return { deleted, ghostRows, collections };
+}
+
+/*
+ * ADR 1223 D3 — THE feature-store write path. Every `host_ext_kv` write this
+ * file makes goes through `writeKv` (the typed `kvWrite*` wrappers below only
+ * narrow its result). When the current async context holds a tenant operation
+ * lease that is FENCED and still OPEN, the write runs as `Storage.kvFenced`
+ * against the lock's generation row, so a holder whose lock a newer holder took
+ * cannot write (`TenantOpLockLostError`, nothing written). Otherwise it is the
+ * plain method, exactly as before. A fenced lease on a backend without
+ * `kvFenced` writes unfenced and logs `tenant_op_lock_fence_unsupported` once.
+ * `adr1223-lock-fence.test.ts` refuses any other `.kv{Set,Delete,
+ * CompareAndSwap,CompareAndDelete,Fenced}(` call in this file.
+ */
+// fence-helper:begin
+async function writeKv(namespace: string, op: KvFencedOp): Promise<boolean | { swapped: boolean; actual: string | null }> {
+  const storage = requireStorage();
+  const lease = currentTenantOpLease();
+  if (lease !== undefined && lease.fenced && lease.open) {
+    if (storage.kvFenced) {
+      const out = await storage.kvFenced({ key: tenantOpGenerationKey(lease.key), expected: lease.fenceValue }, op);
+      if (out.fenced) throw tenantOpLockFenced(lease, namespace);
+      return out.result;
+    }
+    tenantOpLockFenceUnsupported(lease);
+  }
+  switch (op.kind) {
+    case 'set': await storage.kvSet(op.key, op.value, op.meta); return true;
+    case 'delete': return storage.kvDelete(op.key);
+    case 'cad': return storage.kvCompareAndDelete(op.key, op.expected, op.expectedVersion);
+    case 'cas': return storage.kvCompareAndSwap(op.key, op.expected, op.next, op.meta, op.expectedVersion);
+  }
+}
+// fence-helper:end
+
+function boolResult(r: boolean | { swapped: boolean; actual: string | null }): boolean {
+  if (typeof r !== 'boolean') throw new Error('hostext: a delete returned a swap result');
+  return r;
+}
+
+function swapResult(r: boolean | { swapped: boolean; actual: string | null }): { swapped: boolean; actual: string | null } {
+  if (typeof r === 'boolean') throw new Error('hostext: a compare-and-swap returned a boolean');
+  return r;
+}
+
+async function kvWriteSet(namespace: string, key: string, value: string, meta?: KvWriteMeta): Promise<void> {
+  await writeKv(namespace, { kind: 'set', key, value, ...(meta !== undefined ? { meta } : {}) });
+}
+
+async function kvWriteDelete(namespace: string, key: string): Promise<boolean> {
+  return boolResult(await writeKv(namespace, { kind: 'delete', key }));
+}
+
+async function kvWriteCompareAndDelete(namespace: string, key: string, expected: string, expectedVersion?: number): Promise<boolean> {
+  return boolResult(await writeKv(namespace, { kind: 'cad', key, expected, ...(expectedVersion !== undefined ? { expectedVersion } : {}) }));
+}
+
+async function kvWriteCompareAndSwap(
+  namespace: string, key: string, expected: string | null, next: string, meta?: KvWriteMeta, expectedVersion?: number,
+): Promise<{ swapped: boolean; actual: string | null }> {
+  return swapResult(await writeKv(namespace, {
+    kind: 'cas', key, expected, next,
+    ...(meta !== undefined ? { meta } : {}),
+    ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+  }));
 }
 
 function requireStorage(): Storage {
@@ -644,6 +747,12 @@ export class DurableCollection<T> {
       purge: (tenantId: string) => this.purgeTenantRows(tenantId),
       countFor: (tenantId: string, orgId?: string) => (this.shape.derived ? Promise.resolve(0) : this.countRowsFor(tenantId, orgId)),
       tenantFromRaw: this.tenantOf ? (raw: string) => this.tenantFromRaw(raw) : null,
+      probe: {
+        idOf: (item: unknown) => this.idOf(item as T),
+        tenantOf: this.tenantOf ? (item: unknown) => this.tenantOf!(item as T) : null,
+        validate: this.validate ? (parsed: unknown) => this.validate!(parsed) : null,
+        put: (item: unknown) => this.put(item as T),
+      },
     };
     if (at >= 0) HOSTEXT_COLLECTIONS[at] = entry; else HOSTEXT_COLLECTIONS.push(entry);
     // ADR 1179 — record every handle, so a second handle over one namespace is
@@ -756,7 +865,7 @@ export class DurableCollection<T> {
   async compareAndSwapRaw(id: string, expectedRaw: string, nextRaw: string): Promise<boolean> {
     if (this.tenantOf) throw new Error(`hostext '${this.name}': compareAndSwapRaw is only for collections without a tenant index`);
     checkValueSchema(this.name, nextRaw); // ADR 1182 DOC-7 (grade fix CS-3) — the raw lane is checked like every other write
-    return (await requireStorage().kvCompareAndSwap(this.key(id), expectedRaw, nextRaw)).swapped;
+    return (await kvWriteCompareAndSwap(this.name, this.key(id), expectedRaw, nextRaw)).swapped;
   }
 
   /** Read one entity by id (read-through). */
@@ -946,12 +1055,12 @@ export class DurableCollection<T> {
     // is missing is skipped + deleted). The reverse order left a committed row
     // permanently invisible to indexed reads (the backfill is sentinel-guarded
     // and runs at most once, so it never repairs a post-sentinel gap).
-    if (this.tenantOf) await requireStorage().kvSet(this.idxKey(this.tenantOf(item), id), this.markerValue(item)); // maintain index
+    if (this.tenantOf) await kvWriteSet(this.name, this.idxKey(this.tenantOf(item), id), this.markerValue(item)); // maintain index
     // ADR 1180 P5 — this write bumps the row's version, so any version recorded
     // for `item` is now stale; forgetting it keeps a later CAS of the same object
     // text-only rather than refusing a swap only this caller's own write raced.
     forgetVersion(item);
-    await requireStorage().kvSet(this.key(id), value, this.writeMeta(item));
+    await kvWriteSet(this.name, this.key(id), value, this.writeMeta(item));
   }
 
   /**
@@ -985,8 +1094,8 @@ export class DurableCollection<T> {
     const value = JSON.stringify(item);
     checkValueSize(this.name, value); // ADR 1180 DOC-10
     checkValueSchema(this.name, value); // ADR 1182 DOC-7
-    if (this.tenantOf) await requireStorage().kvSet(this.idxKey(this.tenantOf(item), id), this.markerValue(item));
-    const res = await requireStorage().kvCompareAndSwap(this.key(id), null, value, this.writeMeta(item));
+    if (this.tenantOf) await kvWriteSet(this.name, this.idxKey(this.tenantOf(item), id), this.markerValue(item));
+    const res = await kvWriteCompareAndSwap(this.name, this.key(id), null, value, this.writeMeta(item));
     return res.swapped;
   }
 
@@ -1010,7 +1119,7 @@ export class DurableCollection<T> {
     const id = this.idOf(expected);
     const key = this.key(id);
     // ADR 1180 P5 — text AND the version `expected` was read at, when known.
-    const removed = await requireStorage().kvCompareAndDelete(key, JSON.stringify(expected), takeVersionReadAt(expected, key));
+    const removed = await kvWriteCompareAndDelete(this.name, key, JSON.stringify(expected), takeVersionReadAt(expected, key));
     if (!removed) return false;
     const cascade = HOSTEXT_DELETE_HOOKS.get(this.prefix());
     if (cascade) await cascade(id);
@@ -1055,11 +1164,11 @@ export class DurableCollection<T> {
       // whose row is gone, which the indexed reads self-heal (skip + delete).
       // Marker-first would instead make a still-live row invisible to indexed
       // reads until re-put — the exact failure mode put()'s ordering avoids.
-      const removed = await requireStorage().kvDelete(this.key(id));
-      if (tenant) await requireStorage().kvDelete(this.idxKey(tenant, id));
+      const removed = await kvWriteDelete(this.name, this.key(id));
+      if (tenant) await kvWriteDelete(this.name, this.idxKey(tenant, id));
       return removed;
     }
-    return requireStorage().kvDelete(this.key(id));
+    return kvWriteDelete(this.name, this.key(id));
   }
 
   /**
@@ -1101,7 +1210,7 @@ export class DurableCollection<T> {
       if (rowTenant !== tenantId) continue;
       if (row !== null) {
         if (await this.delete(this.idOf(row))) deleted += 1;
-      } else if (await requireStorage().kvDelete(key)) {
+      } else if (await kvWriteDelete(this.name, key)) {
         deleted += 1; // validator-rejected legacy row — no marker exists to clean
       }
     }
@@ -1115,7 +1224,7 @@ export class DurableCollection<T> {
     // content scan already removed.
     if (this.tenantOf) {
       for (const { key } of await requireStorage().kvList(this.idxPrefix(tenantId))) {
-        await requireStorage().kvDelete(key).catch(() => undefined);
+        await kvWriteDelete(this.name, key).catch(() => undefined);
       }
     }
     return deleted;
@@ -1157,7 +1266,7 @@ export class DurableCollection<T> {
       // The row is already in hand, so the check is free; a foreign row is skipped and its
       // marker removed, like a stale one.
       if (row !== null && this.tenantOf(row) === tenantId) out.push(row);
-      else await requireStorage().kvDelete(m.key).catch(() => undefined); // self-heal a stale/foreign marker
+      else await kvWriteDelete(this.name, m.key).catch(() => undefined); // self-heal a stale/foreign marker
     }
     return out;
   }
@@ -1181,8 +1290,8 @@ export class DurableCollection<T> {
       if (parsed.p) { out.push(parsed.p); continue; }
       // Legacy/unprojected marker → read once, project, self-heal the marker.
       const row = await this.get(parsed.id);
-      if (row === null) { await storage.kvDelete(m.key).catch(() => undefined); continue; }
-      await storage.kvSet(m.key, this.markerValue(row)).catch(() => undefined);
+      if (row === null) { await kvWriteDelete(this.name, m.key).catch(() => undefined); continue; }
+      await kvWriteSet(this.name, m.key, this.markerValue(row)).catch(() => undefined);
       out.push(this.indexProjection(row));
     }
     return out;
@@ -1214,8 +1323,8 @@ export class DurableCollection<T> {
       const parsed = this.parseMarker(m.value);
       if (parsed.p) { out.push(parsed.p); continue; }
       const row = await this.get(parsed.id); // legacy bare-id marker → read once, project, self-heal
-      if (row === null) { await storage.kvDelete(m.key).catch(() => undefined); continue; }
-      await storage.kvSet(m.key, this.markerValue(row)).catch(() => undefined);
+      if (row === null) { await kvWriteDelete(this.name, m.key).catch(() => undefined); continue; }
+      await kvWriteSet(this.name, m.key, this.markerValue(row)).catch(() => undefined);
       out.push(this.indexProjection(row));
     }
     return out;
@@ -1235,7 +1344,7 @@ export class DurableCollection<T> {
     // would only rewrite identical markers, on whatever read comes first (ADR 1155 P0
     // measured 25,000 writes on one board GET), so record the backfill as done instead.
     if (await this.tenantIndexVerified()) {
-      await storage.kvSet(this.backfillKey, '1');
+      await kvWriteSet(this.name, this.backfillKey, '1');
       return;
     }
     for (const item of await this.list()) {
@@ -1244,9 +1353,9 @@ export class DurableCollection<T> {
       // until it is stamped, so no indexed read relies on this backfill for it.
       const tenantId = this.tenantOf(item);
       if (typeof tenantId !== 'string' || tenantId.length === 0) continue;
-      await storage.kvSet(this.idxKey(tenantId, this.idOf(item)), this.markerValue(item));
+      await kvWriteSet(this.name, this.idxKey(tenantId, this.idOf(item)), this.markerValue(item));
     }
-    await storage.kvSet(this.backfillKey, '1'); // sentinel — backfill complete
+    await kvWriteSet(this.name, this.backfillKey, '1'); // sentinel — backfill complete
   }
 
   // --- ADR 0866: deploy-safe adoption of the tenant index ---
@@ -1297,7 +1406,7 @@ export class DurableCollection<T> {
     let meta = this.parseAdoption(rawMeta);
     if (meta === null) {
       // Set-if-absent. A later `since` is always safe: it only delays verification.
-      await storage.kvCompareAndSwap(this.adoptionKey, rawMeta, JSON.stringify({ since: new Date(passStart).toISOString() }));
+      await kvWriteCompareAndSwap(this.name, this.adoptionKey, rawMeta, JSON.stringify({ since: new Date(passStart).toISOString() }));
       rawMeta = await storage.kvGet(this.adoptionKey);
       meta = this.parseAdoption(rawMeta) ?? { since: new Date(passStart).toISOString() };
     }
@@ -1312,7 +1421,7 @@ export class DurableCollection<T> {
       if (typeof tenantId !== 'string' || tenantId.length === 0) { skipped += 1; continue; }
       const key = this.idxKey(tenantId, this.idOf(row));
       if (marked.has(key)) continue;
-      await storage.kvSet(key, this.markerValue(row));
+      await kvWriteSet(this.name, key, this.markerValue(row));
       repaired += 1;
     }
     let next = meta;
@@ -1333,8 +1442,8 @@ export class DurableCollection<T> {
     if (next !== meta) {
       // Reset is conservative. Verification must not overwrite a reset from a
       // reconcile that overlapped an hour boundary or a slow earlier pass.
-      if (reset) await storage.kvSet(this.adoptionKey, JSON.stringify(next));
-      else await storage.kvCompareAndSwap(this.adoptionKey, rawMeta, JSON.stringify(next));
+      if (reset) await kvWriteSet(this.name, this.adoptionKey, JSON.stringify(next));
+      else await kvWriteCompareAndSwap(this.name, this.adoptionKey, rawMeta, JSON.stringify(next));
     }
     const verified = await this.tenantIndexVerified();
     // verifiedNow: this pass found the index unverified and left it verified.
@@ -1371,8 +1480,8 @@ export class DurableCollection<T> {
     // `expected: null` has no pre-existing marker to fall back on). A FAILED swap
     // then repairs the marker from the authoritative row, since the pre-written
     // marker described `next`, which never landed.
-    if (this.tenantOf) await requireStorage().kvSet(this.idxKey(this.tenantOf(next), id), this.markerValue(next));
-    const res = await requireStorage().kvCompareAndSwap(key, expectedRaw, nextRaw, this.writeMeta(next), expectedVersion);
+    if (this.tenantOf) await kvWriteSet(this.name, this.idxKey(this.tenantOf(next), id), this.markerValue(next));
+    const res = await kvWriteCompareAndSwap(this.name, key, expectedRaw, nextRaw, this.writeMeta(next), expectedVersion);
     // ADR 1180 P5 — a won swap's new version is known exactly when it was
     // version-guarded (+1) or an insert (1); record it so the caller's next CAS of
     // `next` stays version-checked. Otherwise forget any stale entry for `next`.
@@ -1383,16 +1492,16 @@ export class DurableCollection<T> {
     }
     if (!res.swapped && this.tenantOf) {
       const current = await this.get(id);
-      if (current === null) await requireStorage().kvDelete(this.idxKey(this.tenantOf(next), id)).catch(() => undefined);
+      if (current === null) await kvWriteDelete(this.name, this.idxKey(this.tenantOf(next), id)).catch(() => undefined);
       else {
         // ADR 0872 D3 — the winner may be a row with no tenant yet (no marker to repair).
-        if (this.tenantOf(current)) await requireStorage().kvSet(this.idxKey(this.tenantOf(current), id), this.markerValue(current)).catch(() => undefined);
+        if (this.tenantOf(current)) await kvWriteSet(this.name, this.idxKey(this.tenantOf(current), id), this.markerValue(current)).catch(() => undefined);
         // ADR 0848 H2 — the marker pre-written for `next` lives under NEXT's tenant. When
         // the row that won belongs to another tenant, that marker pointed the loser's
         // tenant index at the winner's row, and `listForTenantIndexed` does not re-check
         // the tenant: a lost insert race listed another tenant's row as the loser's own.
         if (this.tenantOf(current) !== this.tenantOf(next)) {
-          await requireStorage().kvDelete(this.idxKey(this.tenantOf(next), id)).catch(() => undefined);
+          await kvWriteDelete(this.name, this.idxKey(this.tenantOf(next), id)).catch(() => undefined);
         }
       }
     }
@@ -1402,11 +1511,11 @@ export class DurableCollection<T> {
   /** Test-only: remove every entity in this collection (and its tenant index). */
   async __clear(): Promise<void> {
     const storage = requireStorage();
-    for (const row of await storage.kvList(this.prefix())) await storage.kvDelete(row.key);
+    for (const row of await storage.kvList(this.prefix())) await kvWriteDelete(this.name, row.key);
     if (this.tenantOf) {
-      for (const row of await storage.kvList(`hostextidx:${this.name}:`)) await storage.kvDelete(row.key);
-      await storage.kvDelete(this.backfillKey);
-      await storage.kvDelete(this.adoptionKey);
+      for (const row of await storage.kvList(`hostextidx:${this.name}:`)) await kvWriteDelete(this.name, row.key);
+      await kvWriteDelete(this.name, this.backfillKey);
+      await kvWriteDelete(this.name, this.adoptionKey);
     }
   }
 }

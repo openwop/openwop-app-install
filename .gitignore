@@ -99,6 +99,8 @@ backend/typescript/vendor/*.wasm
 # in openwop-app, the adopter's src/adopter/ tree in a downstream)
 backend/typescript/src/features/adopterFeatures.generated.ts
 backend/typescript/src/features/adopterPackPins.generated.ts
+# ADR 1208 D3 — the generated index of adopter film descriptors (empty upstream)
+backend/typescript/src/features/adopterFilmScenes.generated.ts
 # ADR 1031 P2 — the generated `<feature>/styles.css` import list
 frontend/react/src/styles/features.generated.css
 

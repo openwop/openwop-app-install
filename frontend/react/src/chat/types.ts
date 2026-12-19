@@ -1,3 +1,4 @@
+import type { FailedAttemptReference, FailedAttemptHistory, FailureEvidence } from './lib/failedConversationAttempt.js';
 /**
  * Chat domain types — extracted from `hooks/useChatSession.ts` so the
  * hook file stays focused on the lifecycle. Imported by MessageBubble,
@@ -360,6 +361,12 @@ export interface ChatMessage {
   turnRef?: { conversationRunId: string; turnMessageId: string };
   /** Final-turn metadata for the assistant bubble. */
   meta?: {
+    /** Host presentation only; never provider/canonical conversation history. */
+    /** In-memory position only, derived from normalized row evidence; grants no retry or event authority. */
+    failedAttemptOrder?: { runId: string; turnIndex: number; sequence: number };
+    failedAttemptDraft?: { pairId: string; part: 'prompt' | 'error'; runId?: string; turnIndex?: number; sequence?: number; sessionId?: string; evidence?: FailureEvidence };
+    failedAttempt?: FailedAttemptReference;
+    failedAttemptHistory?: FailedAttemptHistory;
     runId?: string | undefined;
     provider?: string | undefined;
     model?: string | undefined;

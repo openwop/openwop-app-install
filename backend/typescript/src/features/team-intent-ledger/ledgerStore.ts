@@ -416,10 +416,13 @@ export async function markSeenVersion(ledger: TeamLedger, subject: string, raw: 
 /** ADR 0855 D3 — after a proposal or an accept, the re-sync check runs (awaited:
  *  cheap and model-free; fail-soft so it never fails the change itself). */
 type LedgerChangeListener = (ledger: TeamLedger) => Promise<void>;
-const changeListeners: LedgerChangeListener[] = [];
-export function onLedgerChanged(fn: LedgerChangeListener): void { changeListeners.push(fn); }
+// ADR 1237 P2 — keyed, so a repeat boot replaces its listener instead of appending
+// one bound to the previous boot's storage (a retained app per boot, and every
+// change re-synced against every earlier storage in the process).
+const changeListeners = new Map<string, LedgerChangeListener>();
+export function onLedgerChanged(key: string, fn: LedgerChangeListener): void { changeListeners.set(key, fn); }
 async function announceLedgerChanged(ledger: TeamLedger): Promise<void> {
-  for (const fn of changeListeners) {
+  for (const fn of changeListeners.values()) {
     try { await fn(ledger); } catch { /* a listener never fails the change */ }
   }
 }

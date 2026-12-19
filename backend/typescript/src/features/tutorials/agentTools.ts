@@ -26,11 +26,17 @@
  *
  * NOT added to the ADR 0315 default-on baseline — they are allowlisted to the
  * Tutor agent pack, which is its own ADR-level decision.
+ *
+ * Core-shrink Wave 1 (ADR 1241 P5, W1d; ADR 1106 D3.5): both tools resolve the
+ * `tutorials` toggle the routes ask, after the no-actor check, and refuse with
+ * the typed `feature_disabled` the model can relay when it is off.
  */
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { getTutorial, listTutorials } from './tutorialsService.js';
 import { listTutorialProgress } from './progressStore.js';
+import { featureUnavailable, resolveFeatureAccess } from '../../host/agentToolKit.js';
+import { TUTORIALS_LABEL, TUTORIALS_TOGGLE } from './access.js';
 
 export const TUTORIALS_CATALOG_TOOL_ID = 'openwop:tutorials.catalog';
 export const TUTORIALS_GET_TOOL_ID = 'openwop:tutorials.get';
@@ -54,6 +60,8 @@ export function registerTutorialsAgentTools(): void {
     },
     async run(_input, scope: BundleScope) {
       if (!scope.actingUserId) return { content: JSON.stringify(NO_ACTOR) };
+      const access = await resolveFeatureAccess(TUTORIALS_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, TUTORIALS_LABEL);
       const { tutorials, degraded } = await listTutorials(scope.tenantId);
       // Progress is per-subject: the Tutor sees the CALLER's, never a co-member's.
       //
@@ -114,6 +122,8 @@ export function registerTutorialsAgentTools(): void {
     },
     async run(input, scope: BundleScope) {
       if (!scope.actingUserId) return { content: JSON.stringify({ tutorial: null, note: NO_ACTOR.note }) };
+      const access = await resolveFeatureAccess(TUTORIALS_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, TUTORIALS_LABEL);
       const args = (input ?? {}) as { tutorialId?: unknown };
       const id = typeof args.tutorialId === 'string' ? args.tutorialId.trim() : '';
       if (!id) return { content: JSON.stringify({ tutorial: null, note: 'tutorialId is required' }) };

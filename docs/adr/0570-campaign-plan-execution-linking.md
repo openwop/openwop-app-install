@@ -1,6 +1,15 @@
 # ADR 0570 — Campaign plan→execution linking: channel nodes connect to the features that run them
 
-Status: Proposed
+Status: Superseded by ADR 0941 (link model) and ADR 1246 P3/P5 (status surfaces) (decided 2026-12-19)
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** superseded. Its intent shipped in a different shape. D1's doc field was rejected (ADR 0941 §P2 correction): children point up at the campaign, and plan↔campaign is a row. The D3 rule ("a failed read is not unlinked") is adopted in `campaignLinks.ts`. Per-channel status lives on the campaign page (ADR 1246 P5). D4 and D5 are moot.
+>
+> **Re-open criteria:** (a) users must tell apart several executions of the same channel type on the plan board (two email sequences in one campaign, say), which campaign-level `channels` cannot express; or (b) the plan canvas becomes where execution is driven. If (a) happens, model it as a child→campaign row with a `planNodeId`, never as a field on the canvas.
+>
+> Follow-up: build the missing plan-link UI, about one PR under ADR 1246 P3. The plan-link route has no frontend caller today: the plan editor should show "Part of campaign X" with link and unlink, and the campaign's Plan step should offer "Link a plan".
+>
+> Prior Status line, kept for the record: Proposed
+
 Date: 2026-08-14
 Feature: campaign-studio + campaigns (composes email, ads, funnels — no new toggle)
 Origin: UX_UPGRADE-campaigns R2 — CS-R2-2, "the sharpest gap … our email/ads

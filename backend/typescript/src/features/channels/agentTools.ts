@@ -8,7 +8,9 @@
  * (the tasks.deck convention; ARCHITECTURE.md read-tool contract).
  */
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
+import { featureUnavailable, resolveFeatureAccess } from '../../host/agentToolKit.js';
 import { listChannelsForViewer } from './channelService.js';
+import { CHANNELS_LABEL, CHANNELS_TOGGLE } from './routes.js';
 
 export const CHANNELS_LIST_TOOL_ID = 'openwop:channels.list';
 
@@ -29,6 +31,10 @@ export function registerChannelsAgentTools(): void {
         // a human subject has no channel view — not "there are no channels".
         return { content: JSON.stringify({ channels: [], note: 'No acting user on this turn — channel visibility requires a signed-in user.' }) };
       }
+      // Core-shrink W3 (ADR 1106 D3.5) — the access the route asks, as a typed refusal
+      // the model can relay, never an empty list that reads as "there are no channels".
+      const access = await resolveFeatureAccess(CHANNELS_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, CHANNELS_LABEL);
       const rows = await listChannelsForViewer(scope.tenantId, scope.actingUserId);
       return {
         content: JSON.stringify({

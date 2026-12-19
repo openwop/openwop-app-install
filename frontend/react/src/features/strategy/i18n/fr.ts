@@ -315,4 +315,10 @@ export const messages = {
   priorityContextLoadFailed: "Impossible de charger les détails de priorité : les idées liées peuvent afficher leur id au lieu de leur titre, et leur rang et leur score sont absents — cela ne signifie pas qu’elles ne sont pas priorisées.",
   chipsLoadFailed: "Impossible de charger l’alignement stratégique — cela ne signifie pas que ce projet n’est aligné sur aucune stratégie.",
   strategiesLoadFailed: "Les stratégies n'ont pas pu être chargées ; cette liste peut être incomplète.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  strategyEmpty: 'Aucune stratégie pour l’instant.',
+  strategyOnTrack: 'En bonne voie',
+  strategyAtRisk: 'À risque',
+  strategyOffTrack: 'Hors trajectoire',
 } as const;

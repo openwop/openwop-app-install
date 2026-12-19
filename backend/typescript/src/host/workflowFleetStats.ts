@@ -14,6 +14,7 @@
 import type { Storage } from '../storage/storage.js';
 import type { RunRecord } from '../types.js';
 import { getRegisteredWorkflowAsync } from './workflowsRegistry.js';
+import { isV1ForkStamp } from '../observability/costEmitter.js';
 
 export const STATS_WINDOW_ROWS = 2000;
 
@@ -44,6 +45,10 @@ export interface WorkflowStatsRow {
   costSamples: number;
   /** Daily cost buckets, oldest→newest, only days with spend. */
   costDaily: Array<{ day: string; usd: number }>;
+  /** ADR 1235 D2 — terminal forks whose cost stamp predates ADR 1226 D4 and
+   *  includes the parent's spend. Left out of every cost figure above, so the
+   *  figures under-count by their own spend rather than double-count. */
+  excludedV1Forks: number;
   /** Failed runs' last-active node (run.currentNodeId), top 3 by count.
    *  `label` is the node's display name on the CURRENT head when it still
    *  exists (ux-review H3: a raw node id is debug leakage on a product
@@ -78,7 +83,10 @@ function durationMs(r: RunRecord): number | null {
   return Number.isFinite(ms) && ms >= 0 ? ms : null;
 }
 
-function costUsdOf(r: RunRecord): number | null {
+/** A run's host-written cost stamp, or null when it has none the stats count.
+ *  Exported for the campaign's AI-cost line (AGT-02), so there is one reader. */
+export function costUsdOf(r: RunRecord): number | null {
+  if (isV1ForkStamp(r)) return null; // ADR 1235 D2: counted in excludedV1Forks
   const v = (r.metadata as Record<string, unknown> | undefined)?.costUsd;
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
 }
@@ -129,9 +137,13 @@ async function aggregateFleetStatsUncached(storage: Storage, tenantId: string): 
     // draft test-runs would otherwise tank successRate, mint hotspots for
     // nodes that never failed in production, and skew the percentiles.
     // Their SPEND stays counted (money is real) — disclosed separately.
+    // ADR 1226 D4 (B6WF-1): a REPLAY fork is out too. It re-reads its source's
+    // recorded outputs, so its cost stamp is its own spend (≈ 0), and counting
+    // it pulled the median/p95 cost estimate down. A branch fork re-executes
+    // for real and stays in.
     const isProduction = (r: RunRecord): boolean => {
       const m = (r.metadata ?? {}) as Record<string, unknown>;
-      return m.debug === undefined && m.eval === undefined && m.launch !== 'draft';
+      return m.debug === undefined && m.eval === undefined && m.launch !== 'draft' && r.forkMode !== 'replay';
     };
     const runs = allRuns.filter(isProduction);
     const nonProductionRuns = allRuns.length - runs.length;
@@ -193,6 +205,7 @@ async function aggregateFleetStatsUncached(storage: Storage, tenantId: string): 
       costUsdMedian: percentile(costs, 50),
       costUsdP95: percentile(costs, 95),
       costSamples: costs.length,
+      excludedV1Forks: allRuns.filter((r) => TERMINAL.has(r.status) && isV1ForkStamp(r)).length,
       costDaily: [...costDailyMap.entries()]
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([day, usd]) => ({ day, usd: Number(usd.toFixed(6)) })),

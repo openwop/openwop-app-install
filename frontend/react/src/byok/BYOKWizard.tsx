@@ -20,7 +20,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { PROVIDERS, COPILOT_CREDENTIAL_REF, COPILOT_DEFAULT_MODEL, type ProviderConfig, type ProviderModel } from './lib/providers.js';
 import { useAuth } from '../auth/useAuth.js';
-import { preferredRefForProvider, type BYOKActiveConfig } from './lib/useBYOKConfig.js';
+import { initialSavedRef, savedRefChoices, type BYOKActiveConfig } from './lib/useBYOKConfig.js';
 import { BYOKStepper } from './BYOKStepper.js';
 import { TryItFreeCard, ProviderGrid } from './ProviderGrid.js';
 import { ModelGrid } from './ModelGrid.js';
@@ -37,6 +37,13 @@ interface Props {
    * for a key the user has given us before.
    */
   storedRefs?: readonly string[];
+  /**
+   * The ref the workspace's chat is bound to now, if any. With two or more saved
+   * keys for the picked provider, the key step lets the member choose one and
+   * pre-selects this one when it belongs to that provider (ADR 0517 correction,
+   * 2026-12-16).
+   */
+  boundRef?: string | null;
 }
 
 const MANAGED_PENDING_KEY = 'openwop-app.byok.pendingManaged';
@@ -50,7 +57,7 @@ function managedCredentialRef(providerId: string): string {
   return `managed:${providerId}`;
 }
 
-export function BYOKWizard({ onComplete, onCancel, storedRefs = [] }: Props): JSX.Element {
+export function BYOKWizard({ onComplete, onCancel, storedRefs = [], boundRef = null }: Props): JSX.Element {
   const { t } = useTranslation('byok');
   const { user, signIn } = useAuth();
   const [step, setStep] = useState<'provider' | 'model' | 'key'>('provider');
@@ -156,20 +163,26 @@ export function BYOKWizard({ onComplete, onCancel, storedRefs = [] }: Props): JS
         />
       )}
 
-      {step === 'key' && provider && model && (
+      {step === 'key' && provider && model && (() => {
+        const choices = savedRefChoices(storedRefs, provider.id, boundRef);
+        const initial = initialSavedRef(choices, boundRef);
+        return (
         <KeyEntry
           provider={provider}
           model={model}
           // Store INTO the provider's existing ref when it has one, so a
           // deliberate replacement overwrites rather than orphaning (ADR 0517 fix B).
-          targetRef={preferredRefForProvider(storedRefs, provider.id) ?? `byok:${provider.id}`}
-          existingRef={preferredRefForProvider(storedRefs, provider.id)}
+          // With several saved refs, KeyEntry stores into the one the member chose.
+          targetRef={initial ?? `byok:${provider.id}`}
+          existingRef={initial}
+          existingRefs={choices}
           onBack={() => setStep('model')}
           onStored={async (credentialRef) => {
             await onComplete({ provider: provider.id, model: model.id, credentialRef });
           }}
         />
-      )}
+        );
+      })()}
     </div>
   );
 }

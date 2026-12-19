@@ -1,6 +1,14 @@
 # ADR 0538 — Webhook delivery signature headers: conform to webhooks.md v1.1
 
-Status: **Phase 1 implemented** (`fc18bec6f`, #3105) · Phase 2 **Proposed** (dated legacy-header removal)
+Status: implemented — Phase 1 (`fc18bec6f`, #3105); Phase 2 closed by ADR 0625 D9 (decided 2026-12-19)
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** implemented. ADR 0625 D9 closed Phase 2: the `OpenWOP-*` family now carries the spec values, and the combined `t=,v1=` encoding and `openwop-subscription-id` are gone.
+>
+> **Correction: the § Implementation record Phase 1 bullet has the header names swapped.** It says the worker "dual-emits the spec header `openwop-signature: t=<ts>,v1=<sig>` alongside the legacy `x-openwop-signature` / `x-openwop-signature-algorithm` pair". It was the other way round. The `X-openwop-*` set (`X-openwop-Signature: sha256=…`, `X-openwop-Signature-Algorithm: v1`) is the spec set (`webhooks.md` v1.1, this ADR's § Context table). The combined `openwop-signature: t=…,v1=…` was the legacy encoding.
+>
+> Follow-up: a live check that a sample receiver verifies both header families (`X-openwop-*` and `OpenWOP-*`) on a real delivery.
+>
+> Prior Status line, kept for the record: **Phase 1 implemented** (`fc18bec6f`, #3105) · Phase 2 **Proposed** (dated legacy-header removal)
 
 > **Status corrected 2026-08-11.** This read `Proposed` for a day after Phase 1 shipped.
 > That is not cosmetic: `docs/adr` `Status:` is the documented way to pick up unfinished

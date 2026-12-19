@@ -50,6 +50,7 @@ import { listRecords } from '../campaign-connectors/performanceService.js';
 import { listCampaigns } from '../campaign-orchestration/campaignService.js';
 import { optimizeBudget } from './intelligence.js';
 import { capBlocksIncrease } from './spendCaps.js';
+import { subjectEraserRowGuard } from '../../host/subjectErasure.js';
 
 const log = createLogger('campaign-intel.reallocation');
 
@@ -595,20 +596,25 @@ export async function plansNamingSubject(tenantId: string, forms: ReadonlySet<st
 
 /** Tombstone the proposer on this tenant's plans (the plans are the client's spend record and are kept). */
 export async function erasePlanCreators(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('erasePlanCreators');
   let touched = 0;
   for (const p of await plans.listByPrefix(`${tenantId}::`)) {
-    if (p.tenantId !== tenantId || !namesSubject(p, forms)) continue;
-    // ADR 1022 (CP71WF-28) — retry a lost CAS (a concurrent apply moves the
-    // plan); a skipped row would keep the erased person's id. The caps loop.
-    const key = `${p.tenantId}::${p.orgId}::${p.planId}`;
-    let done = false;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const current = await plans.get(key);
-      if (!current || current.tenantId !== tenantId || !namesSubject(current, forms)) { done = true; break; }
-      if (await plans.compareAndSwap(current, tombstonePlan(current, forms, tombstone))) { touched += 1; done = true; break; }
-    }
-    if (!done) throw new OpenwopError('conflict', 'Reallocation-plan creator erasure lost concurrent updates; retry.', 409);
+    await guard.row(async () => {
+      if (p.tenantId !== tenantId || !namesSubject(p, forms)) return;
+      // ADR 1022 (CP71WF-28) — retry a lost CAS (a concurrent apply moves the
+      // plan); a skipped row would keep the erased person's id. The caps loop.
+      const key = `${p.tenantId}::${p.orgId}::${p.planId}`;
+      let done = false;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const current = await plans.get(key);
+        if (!current || current.tenantId !== tenantId || !namesSubject(current, forms)) { done = true; break; }
+        if (await plans.compareAndSwap(current, tombstonePlan(current, forms, tombstone))) { touched += 1; done = true; break; }
+      }
+      if (!done) throw new OpenwopError('conflict', 'Reallocation-plan creator erasure lost concurrent updates; retry.', 409);
+    }, p.planId);
   }
+  guard.done();
   return touched;
 }
 

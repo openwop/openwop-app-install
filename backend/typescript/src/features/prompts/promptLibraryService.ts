@@ -25,7 +25,7 @@ import { semverCompare, type PromptKind, type PromptTemplate } from '../../host/
 import { getPromptsHostConfig } from '../../host/promptHostConfig.js';
 import { subjectKeyForms, ERASED, mentionsSubject, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
 import { rewriteRowsWithCas } from '../../host/subjectActorReattribution.js';
-import type { SubjectEraseReport } from '../../host/subjectErasure.js';
+import { subjectEraserRowGuard, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 
@@ -488,35 +488,42 @@ export async function deleteEntry(tenantId: string, orgId: string, entryId: stri
  */
 export async function eraseSubjectPromptEntries(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
   if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseSubjectPromptEntries');
   const forms = subjectKeyForms(subjectKey).forms;
   let rowsTouched = 0;
   for (const listed of await entries.listForTenant(tenantId)) {
-    if (listed.tenantId !== tenantId) continue;
-    // A concurrent edit makes the CAS lose; re-read and retry, bounded, and say so
-    // if it never lands (grade-code P61CD-11) rather than skip the row silently.
-    let e: PromptLibraryEntry | null = listed;
-    let done = false;
-    for (let attempt = 0; attempt < 3 && e && !done; attempt++) {
-      if (e.visibility === 'private' && forms.has(e.createdBy)) {
-        done = await cascadeDelete(e);
-      } else if (forms.has(e.createdBy) || forms.has(e.updatedBy)) {
-        const next: PromptLibraryEntry = {
-          ...e,
-          tags: [...e.tags],
-          createdBy: forms.has(e.createdBy) ? ERASED : e.createdBy,
-          updatedBy: forms.has(e.updatedBy) ? ERASED : e.updatedBy,
-          revision: (e.revision ?? 1) + 1,
-        };
-        done = await entries.compareAndSwap(e, next);
-      } else {
-        break; // not this subject's (any more)
+    await guard.row(async () => {
+      if (listed.tenantId !== tenantId) return;
+      // A concurrent edit makes the CAS lose; re-read and retry, bounded, and say so
+      // if it never lands (grade-code P61CD-11) rather than skip the row silently.
+      let e: PromptLibraryEntry | null = listed;
+      let done = false;
+      for (let attempt = 0; attempt < 3 && e && !done; attempt++) {
+        if (e.visibility === 'private' && forms.has(e.createdBy)) {
+          done = await cascadeDelete(e);
+        } else if (forms.has(e.createdBy) || forms.has(e.updatedBy)) {
+          const next: PromptLibraryEntry = {
+            ...e,
+            tags: [...e.tags],
+            createdBy: forms.has(e.createdBy) ? ERASED : e.createdBy,
+            updatedBy: forms.has(e.updatedBy) ? ERASED : e.updatedBy,
+            revision: (e.revision ?? 1) + 1,
+          };
+          done = await entries.compareAndSwap(e, next);
+        } else {
+          break; // not this subject's (any more)
+        }
+        if (done) rowsTouched += 1;
+        else e = await getEntryUnfiltered(listed.tenantId, listed.orgId, listed.entryId);
       }
-      if (done) rowsTouched += 1;
-      else e = await getEntryUnfiltered(listed.tenantId, listed.orgId, listed.entryId);
-    }
-    if (!done && e && (forms.has(e.createdBy) || forms.has(e.updatedBy))) {
-      log.warn('prompt_erasure_cas_lost', { tenantId, entryId: listed.entryId });
-    }
+      if (!done && e && (forms.has(e.createdBy) || forms.has(e.updatedBy))) {
+        log.warn('prompt_erasure_cas_lost', { tenantId, entryId: listed.entryId });
+        // ADR 1237 P5 — a row that still names the subject is a FAILED row: the erasure
+        // reports incomplete instead of success over a row it could not erase.
+        guard.fail(listed.entryId, 'prompt_erasure_cas_lost');
+      }
+    }, listed.entryId);
   }
   // CAT-11 (ADR 1169/1170) — an ORG entry's published body is kept as org
   // content, but a body whose text MENTIONS a form of the subject (an email or a
@@ -525,10 +532,13 @@ export async function eraseSubjectPromptEntries(tenantId: string, subjectKey: st
   // one. A body that names nobody is never touched.
   const mention = freeTextMentionForms(forms);
   if (mention.length > 0) {
-    const named = (await bodies.listForTenantIndexed(tenantId)).filter((b) => b.tenantId === tenantId && b.text !== ERASED && mentionsSubject(b.text, mention));
-    rowsTouched += await rewriteRowsWithCas(bodies, (b) => `${entryKey(b.tenantId, b.orgId, b.entryId)}:${b.version}`, named,
-      (b) => (b.text !== ERASED && mentionsSubject(b.text, mention) ? { ...b, text: ERASED } : null), 'prompts:entry-version');
+    // The tenant's bodies go to `rewriteRowsWithCas` whole: the match runs there, under
+    // the per-row guard, so one malformed body fails alone (ADR 1237 P5).
+    const tenantBodies = (await bodies.listForTenantIndexed(tenantId)).filter((b) => b.tenantId === tenantId);
+    rowsTouched += await rewriteRowsWithCas(bodies, (b) => `${entryKey(b.tenantId, b.orgId, b.entryId)}:${b.version}`, tenantBodies,
+      (b) => (b.text !== ERASED && mentionsSubject(b.text, mention) ? { ...b, text: ERASED } : null), 'prompts:entry-version', guard);
   }
+  guard.done();
   return { rowsTouched };
 }
 

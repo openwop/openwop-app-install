@@ -46,6 +46,48 @@ export interface FunnelStepDayStat {
    *  the cross-currency SUM — a bare number the UI must render UNLABELLED with
    *  a note when more than one code appears here (never one code's symbol). */
   revenueByCurrency: Record<string, number>;
+  /** ANL-04 — of this day's cohort completions, how long each took from the
+   *  visitor's FIRST view of the step to their FIRST completion of it, counted
+   *  into `STEP_TIME_BUCKETS_S`. A completion recorded before its view is not
+   *  timed, so the counts sum to at most `completions`. Absent on rows written
+   *  before this field (read as "not measured", never as zero seconds). */
+  timeBuckets?: number[];
+}
+
+/** ANL-04 — upper bounds, in seconds, of the time-to-complete buckets; the last
+ *  bucket is everything longer. Buckets, not a mean: one visitor who returns the
+ *  next day would otherwise set the number for everyone. */
+export const STEP_TIME_BUCKETS_S = [10, 30, 60, 120, 300, 900, 3600] as const;
+/** Fewer timed completions than this is too few to call typical. */
+export const STEP_TIME_MIN_SAMPLE = 5;
+
+export function stepTimeBucket(ms: number): number {
+  const s = ms / 1000;
+  const i = STEP_TIME_BUCKETS_S.findIndex((upper) => s < upper);
+  return i === -1 ? STEP_TIME_BUCKETS_S.length : i;
+}
+
+/** The typical (median) time to complete a step, as the bucket it falls in. */
+export interface StepTypicalTime {
+  /** Completions that could be timed. */
+  timed: number;
+  /** Index into the buckets, or `null` under `STEP_TIME_MIN_SAMPLE`. */
+  bucket: number | null;
+  /** The bucket's bounds in seconds; `toSeconds` is `null` for the open last bucket. */
+  fromSeconds: number | null;
+  toSeconds: number | null;
+}
+
+export function typicalStepTime(buckets: readonly number[] | undefined): StepTypicalTime {
+  const counts = Array.from({ length: STEP_TIME_BUCKETS_S.length + 1 }, (_, i) => Math.max(0, Math.floor(Number(buckets?.[i]) || 0)));
+  const timed = counts.reduce((a, b) => a + b, 0);
+  if (timed < STEP_TIME_MIN_SAMPLE) return { timed, bucket: null, fromSeconds: null, toSeconds: null };
+  // The lower median: the bucket holding the ceil(n/2)-th shortest time.
+  const target = Math.ceil(timed / 2);
+  let seen = 0;
+  let bucket = 0;
+  for (let i = 0; i < counts.length; i += 1) { seen += counts[i]!; if (seen >= target) { bucket = i; break; } }
+  return { timed, bucket, fromSeconds: bucket === 0 ? 0 : STEP_TIME_BUCKETS_S[bucket - 1]!, toSeconds: STEP_TIME_BUCKETS_S[bucket] ?? null };
 }
 
 export interface FunnelDayStat {
@@ -111,7 +153,7 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
   //    submission — the GC-FRM-2 key — else per event) on its own day, and never
   //    part of a conversion rate.
   // Two passes, so the result never depends on event order or equal timestamps.
-  interface StepEvt { type: 'view' | 'complete'; funnelId: string; stepId: string; visitor: string; submissionId: string; eventId: string; day: string }
+  interface StepEvt { type: 'view' | 'complete'; funnelId: string; stepId: string; visitor: string; submissionId: string; eventId: string; day: string; atMs: number }
   const evs: StepEvt[] = [];
   for (const evt of allEvents.slice(0, EVENT_WINDOW)) {
     if (evt.eventType !== 'funnel.step_viewed' && evt.eventType !== 'funnel.step_completed') continue;
@@ -123,7 +165,7 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
       funnelId: p.funnelId, stepId: p.stepId,
       visitor: typeof p.visitor === 'string' ? p.visitor : '',
       submissionId: typeof p.submissionId === 'string' ? p.submissionId : '',
-      eventId: evt.eventId, day: day(evt.at),
+      eventId: evt.eventId, day: day(evt.at), atMs: Date.parse(evt.at),
     });
   }
   const earliest = (m: Map<string, { funnelId: string; stepId: string; day: string }>, key: string, e: StepEvt): void => {
@@ -133,6 +175,17 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
   const firstView = new Map<string, { funnelId: string; stepId: string; day: string }>();
   for (const e of evs) if (e.type === 'view' && e.visitor) earliest(firstView, `${e.funnelId}|${e.stepId}|${e.visitor}`, e);
   for (const v of firstView.values()) touch(v.funnelId, v.day, v.stepId).views += 1;
+  // ANL-04 — each visitor's earliest view and earliest completion INSTANT per step.
+  // Kept apart from the day cohort above so the timing never depends on event order.
+  const firstViewAt = new Map<string, number>();
+  const firstDoneAt = new Map<string, number>();
+  for (const e of evs) {
+    if (!e.visitor || !Number.isFinite(e.atMs)) continue;
+    const m = e.type === 'view' ? firstViewAt : firstDoneAt;
+    const k = `${e.funnelId}|${e.stepId}|${e.visitor}`;
+    const prev = m.get(k);
+    if (prev === undefined || e.atMs < prev) m.set(k, e.atMs);
+  }
   const completed = new Set<string>();
   const unattributed = new Map<string, { funnelId: string; stepId: string; day: string }>();
   for (const e of evs) {
@@ -142,7 +195,16 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
     if (view) {
       if (completed.has(vkey)) continue;
       completed.add(vkey);
-      touch(view.funnelId, view.day, view.stepId).completions += 1;
+      const cell = touch(view.funnelId, view.day, view.stepId);
+      cell.completions += 1;
+      const viewedAt = firstViewAt.get(vkey);
+      const doneAt = firstDoneAt.get(vkey);
+      // A completion stamped before its view (clock skew, a view that arrived
+      // late) has no honest duration: it is counted, not timed.
+      if (viewedAt !== undefined && doneAt !== undefined && doneAt >= viewedAt) {
+        const buckets = (cell.timeBuckets ??= Array.from({ length: STEP_TIME_BUCKETS_S.length + 1 }, () => 0));
+        buckets[stepTimeBucket(doneAt - viewedAt)]! += 1;
+      }
       continue;
     }
     earliest(unattributed, e.visitor ? `v|${vkey}` : e.submissionId ? `s|${e.submissionId}` : `e|${e.eventId}`, e);
@@ -219,6 +281,25 @@ export async function getFunnelStats(tenantId: string, orgId: string, funnelId: 
 }
 
 export const FUNNEL_STATS_EVENT_WINDOW = EVENT_WINDOW;
+
+/** Campaign Studio FUN-07 — the periods the stats read can be narrowed to. */
+export const FUNNEL_STATS_PERIOD_DAYS = [7, 30, 90] as const;
+export type FunnelStatsPeriodDays = (typeof FUNNEL_STATS_PERIOD_DAYS)[number];
+
+/** The first UTC day of a period that ends today: 7 days is today and the six before. */
+export function funnelStatsSince(days: FunnelStatsPeriodDays, now: number = Date.now()): string {
+  return new Date(now - (days - 1) * 86_400_000).toISOString().slice(0, 10);
+}
+
+/**
+ * Day rows on or after `since`. A day row counts visitors by the day of their FIRST
+ * view of a step (ADR 1023 D5), so a period holds the visitors who first reached each
+ * step in it, with their completions whenever those happened. Orders and revenue are
+ * the ones placed in it. Pure.
+ */
+export function funnelStatsInPeriod(days: readonly FunnelDayStat[], since: string | null): FunnelDayStat[] {
+  return since === null ? [...days] : days.filter((d) => d.day >= since);
+}
 
 /** One step's totals as a planning agent reads them (the `step-stats` tool and the
  *  `ctx.features.funnels.stepStats` surface share this — ONE projection). */

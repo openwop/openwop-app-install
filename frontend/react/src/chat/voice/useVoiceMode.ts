@@ -21,7 +21,7 @@
  * summon, so the spoken question runs the SAME board interceptor + cadence as typed text
  * — voice adds zero new orchestration.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAudioRecorder, blobToBase64, recorderMimeType } from '../hooks/useAudioRecorder.js';
 import { appendVoiceAudio, bargeIn, commitVoiceTurn, endVoiceSession, openVoiceSession, speakReply, VoiceApiError } from './voiceClient.js';
 import { collectSpeakableTurns, type SpeakableTurn } from './turnQueue.js';
@@ -30,11 +30,22 @@ import { toast } from '../../ui/toast.js';
 import i18n from '../../i18n/index.js';
 import type { ChatMessage } from '../types.js';
 
+interface VoiceStart {
+  life: { live: boolean };
+  sessionId: string | null;
+  newSession: boolean;
+  closed: boolean;
+  pending: boolean;
+  retired: boolean;
+  isCurrent(): boolean;
+}
+
 export type VoicePhase = 'idle' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
 
 export interface UseVoiceModeArgs {
   agentId?: string;
   conversationId?: string;
+  canStart?: () => boolean;
   /** Submit the committed transcript as a normal chat turn (the chat generates the reply). */
   onSend: (text: string) => void;
   /** The chat's in-flight flag — its false-edge after a send marks the reply complete. */
@@ -91,12 +102,18 @@ function voiceConfigMessage(err: unknown): string | null {
   return null;
 }
 
-export function useVoiceMode({ agentId, conversationId, onSend, isSending, lastAssistantText, voiceAllTurns, messages, boardHandle }: UseVoiceModeArgs): UseVoiceModeResult {
+export function useVoiceMode({ agentId, conversationId, onSend, isSending, lastAssistantText, voiceAllTurns, messages, boardHandle, canStart }: UseVoiceModeArgs): UseVoiceModeResult {
   const recorder = useAudioRecorder();
   const [phase, setPhase] = useState<VoicePhase>('idle');
   const [error, setError] = useState<string | null>(null);
   const sessionRef = useRef<string | null>(null);
+  const sessionOwnerRef = useRef<VoiceStart | null>(null);
+  const startRef = useRef<VoiceStart | null>(null);
+  const lifeRef = useRef<{ live: boolean } | null>(null);
+  const workEpochRef = useRef<object>(Object.freeze({}));
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const playbackEpochRef = useRef<object>({});
+  const bargePendingRef = useRef(false);
   const awaitingReplyRef = useRef(false);
   const lastSpokenRef = useRef<string | null>(null);
   // Latest reply text, mirrored to a ref so `commitAndSend` can baseline it without a stale
@@ -132,7 +149,9 @@ export function useVoiceMode({ agentId, conversationId, onSend, isSending, lastA
   const configErrNotifiedRef = useRef(false);
 
   const stopAudio = useCallback(() => {
-    if (audioRef.current) { audioRef.current.pause(); audioRef.current = null; }
+    playbackEpochRef.current = {}; // Also retires synthesis that has not returned an Audio yet.
+    const audio = audioRef.current; audioRef.current = null;
+    if (audio) { audio.onended = null; audio.onerror = null; try { audio.pause(); } catch { /* release the session too */ } }
     const settle = playResolveRef.current;
     playResolveRef.current = null;
     settle?.();
@@ -148,23 +167,53 @@ export function useVoiceMode({ agentId, conversationId, onSend, isSending, lastA
   // the genuinely-stable `stopAudio` so cleanups run only when they should.
   const recorderRef = useRef(recorder);
   recorderRef.current = recorder;
+  const disposeStart = useCallback((request: VoiceStart): void => {
+    request.retired = true;
+    // Scoped cancellation cannot touch a replacement recording.
+    recorderRef.current.cancel(request);
+    if (request.newSession && request.sessionId && !request.closed) {
+      request.closed = true;
+      if (sessionOwnerRef.current === request) { sessionOwnerRef.current = null; sessionRef.current = null; }
+      void endVoiceSession(request.sessionId);
+    }
+    const owns = (): boolean => request.life.live && lifeRef.current === request.life && startRef.current === request;
+    setPhase((prior) => owns() ? 'idle' : prior);
+    setStarting((prior) => owns() ? false : prior);
+  }, []);
   const fullStop = useCallback(() => {
+    workEpochRef.current = Object.freeze({}); // Fence every held commit/synthesis before cleanup callbacks.
+    const request = startRef.current;
+    if (request) disposeStart(request);
+    startRef.current = null;
     recorderRef.current.cancel();
     stopAudio();
-    if (sessionRef.current) { void endVoiceSession(sessionRef.current); sessionRef.current = null; }
+    const sid = sessionRef.current; sessionRef.current = null;
+    const owner = sessionOwnerRef.current;
+    if (owner) owner.retired = true;
+    if (sid && !owner?.closed) { if (owner) owner.closed = true; void endVoiceSession(sid); }
+    sessionOwnerRef.current = null;
     awaitingReplyRef.current = false;
     queueRef.current = [];
+    drainingRef.current = false;
+    bargePendingRef.current = false;
     setQueuedCount(0);
     setSpeakingAgentId(null);
+    setStarting(false);
     setPhase('idle');
-  }, [stopAudio]);
+  }, [stopAudio, disposeStart]);
 
-  // Release everything on TRUE unmount only (stable deps — NOT `recorder`).
-  useEffect(() => () => {
-    recorderRef.current.cancel();
-    stopAudio();
-    if (sessionRef.current) void endVoiceSession(sessionRef.current);
-  }, [stopAudio]);
+  useLayoutEffect(() => {
+    const life = { live: true }; lifeRef.current = life;
+    return () => { life.live = false; if (lifeRef.current === life) fullStop(); };
+  }, [fullStop]);
+  const sessionGuard = useCallback((sid: string): (() => boolean) => {
+    const life = lifeRef.current, owner = sessionOwnerRef.current, epoch = workEpochRef.current;
+    const owns = (): boolean => !!life?.live && lifeRef.current === life && workEpochRef.current === epoch
+      && sessionRef.current === sid && sessionOwnerRef.current === owner && owner?.retired !== true;
+    // New-start admission does not revoke an already admitted live session.
+    // Its own stop/replacement/unmount epoch still retires every continuation.
+    return owns;
+  }, []);
 
   // GRADE-D3/VOXUX-3 — pin the walkie loop to the conversation it started in
   // (parity with the realtime path, #1318/#1320 — and a CORRECTNESS fix here
@@ -172,7 +221,7 @@ export function useVoiceMode({ agentId, conversationId, onSend, isSending, lastA
   // committed after a rail switch would file into the NEW conversation).
   const boundConversationRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (phaseRef.current !== 'idle' && boundConversationRef.current !== conversationId) {
+    if ((phaseRef.current !== 'idle' || startRef.current?.pending) && boundConversationRef.current !== conversationId) {
       fullStop();
       toast.info(i18n.t('chat:voiceEndedOnSwitch'));
     }
@@ -180,48 +229,72 @@ export function useVoiceMode({ agentId, conversationId, onSend, isSending, lastA
   }, [conversationId, fullStop]);
 
   const startListening = useCallback(async () => {
+    const life = lifeRef.current;
+    if (!life?.live || canStart?.() === false) return;
+    const previous = startRef.current;
+    if (previous?.pending) {
+      if (previous.isCurrent()) return;
+      disposeStart(previous);
+    }
+    const request: VoiceStart = { life, sessionId: null, newSession: false, closed: false, pending: true, retired: false,
+      isCurrent: () => life.live && lifeRef.current === life && startRef.current === request && !request.retired
+        && (!request.pending || canStart?.() !== false) };
+    startRef.current = request;
+    const owns = (): boolean => life.live && lifeRef.current === life && startRef.current === request;
+    const checkStart = (): void => { if (!request.isCurrent()) throw new Error('voice_start_retired'); };
     setError(null);
-    setStarting(true); // latch active NOW so the path isn't re-routed mid-open
+    setStarting(true);
     try {
-      if (!sessionRef.current) {
+      let sid = sessionRef.current;
+      if (!sid) {
         const { session } = await openVoiceSession({
-          ...(agentId ? { agentId } : {}),
-          ...(conversationId ? { conversationId } : {}),
-          mimeType: recorderMimeType(),
-        });
-        sessionRef.current = session.sessionId;
-        // Board voice mode — baseline the seen-set to the CURRENT thread so a
-        // fresh session never re-voices history, only turns that arrive live.
+          ...(agentId ? { agentId } : {}), ...(conversationId ? { conversationId } : {}), mimeType: recorderMimeType(),
+        }, checkStart);
+        request.sessionId = session.sessionId; request.newSession = true;
+        checkStart(); // Never publish a late ACK into the replacement session ref.
+        sid = session.sessionId; sessionRef.current = sid; sessionOwnerRef.current = request;
         if (voiceAllTurns) {
           seenRef.current = new Set((messagesRef.current ?? []).map((m) => m.id));
-          queueRef.current = [];
-          setQueuedCount(0);
+          queueRef.current = []; setQueuedCount(0);
         }
-      }
-      const sid = sessionRef.current;
-      await recorder.start({
-        timeslice: 250,
+      } else request.sessionId = sid;
+      checkStart();
+      const sessionId = sid;
+      await recorderRef.current.start({
+        owner: request, assertCurrent: checkStart, timeslice: 250,
         onChunk: (chunk) => { void (async () => {
-          if (!sid) return;
-          try { await appendVoiceAudio(sid, await blobToBase64(chunk)); } catch { /* a dropped chunk is non-fatal */ }
+          try {
+            if (!request.isCurrent()) return;
+            const audio = await blobToBase64(chunk);
+            if (request.isCurrent()) await appendVoiceAudio(sessionId, audio);
+          } catch { /* a dropped chunk is non-fatal */ }
         })(); },
       });
-      setPhase('listening');
+      checkStart(); request.pending = false;
+      setPhase((prior) => owns() && !request.retired ? 'listening' : prior);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not start voice.');
-      setPhase('idle');
+      const current = request.isCurrent();
+      disposeStart(request); // Own returned ID/media only; never global fullStop.
+      if (current) {
+        const message = err instanceof Error ? err.message : 'Could not start voice.';
+        setError((prior) => owns() ? message : prior);
+      }
     } finally {
-      setStarting(false);
+      setStarting((prior) => owns() ? false : prior);
     }
-  }, [agentId, conversationId, recorder, voiceAllTurns]);
+  }, [agentId, conversationId, voiceAllTurns, canStart, disposeStart]);
 
   const commitAndSend = useCallback(async () => {
     const sid = sessionRef.current;
     if (!sid) { setPhase('idle'); return; }
+    const current = sessionGuard(sid);
+    if (!current()) return;
     setPhase('transcribing');
-    await recorder.stop();
     try {
+      await recorderRef.current.stop();
+      if (!current()) return;
       const turn = await commitVoiceTurn(sid);
+      if (!current()) return;
       const text = turn.finalText.trim();
       if (text) {
         // Baseline the spoken text to the CURRENT reply so we only voice the NEXT one.
@@ -231,27 +304,34 @@ export function useVoiceMode({ agentId, conversationId, onSend, isSending, lastA
         // like typed text: each spoken question convenes a fresh board round (the
         // text `@@` semantics — the turn policy is the cost control).
         onSend(boardHandle ? `@@${boardHandle} ${text}` : text);
-        setPhase('thinking');
+        if (current()) setPhase('thinking');
       } else setPhase('idle'); // nothing heard
     } catch (err) {
+      if (!current()) return;
       setError(voiceConfigMessage(err) ?? (err instanceof Error ? err.message : 'Transcription failed.'));
       setPhase('idle');
     }
-  }, [recorder, onSend, boardHandle]);
+  }, [sessionGuard, onSend, boardHandle]);
 
   const onBargeIn = useCallback(async () => {
     const sid = sessionRef.current;
+    const current = sid ? sessionGuard(sid) : () => false;
+    if (!current()) return;
+    bargePendingRef.current = true;
     stopAudio();
-    if (sid) { try { await bargeIn(sid); } catch { /* best-effort */ } }
-    void startListening();
-  }, [stopAudio, startListening]);
+    try {
+      if (sid) { try { await bargeIn(sid); } catch { /* best-effort */ } }
+      if (current()) await startListening();
+    } finally { if (current()) bargePendingRef.current = false; }
+  }, [stopAudio, startListening, sessionGuard]);
 
   const toggle = useCallback(() => {
+    if (startRef.current?.pending && (startRef.current.isCurrent() || canStart?.() === false)) { fullStop(); return; }
     if (phase === 'idle') void startListening();
     else if (phase === 'listening') void commitAndSend();
     else if (phase === 'speaking') void onBargeIn();
     // 'transcribing' / 'thinking' are transient — ignore taps.
-  }, [phase, startListening, commitAndSend, onBargeIn]);
+  }, [phase, startListening, commitAndSend, onBargeIn, fullStop, canStart]);
 
   // Reply-complete edge (classic 1:1 walkie): we sent a voice turn, the chat finished
   // generating, and there's a new assistant message → voice it. Guarded against
@@ -265,28 +345,34 @@ export function useVoiceMode({ agentId, conversationId, onSend, isSending, lastA
     lastSpokenRef.current = reply;
     const sid = sessionRef.current;
     if (!sid) { setPhase('idle'); return; }
+    const current = sessionGuard(sid);
+    if (!current()) return;
+    const playbackEpoch = playbackEpochRef.current;
+    const playbackCurrent = (): boolean => current() && playbackEpochRef.current === playbackEpoch;
     void (async () => {
       try {
         const result = await speakReply(sid, reply);
+        if (!playbackCurrent()) return;
         if (result.cancelled || !result.audio?.url || typeof window === 'undefined') { setPhase('idle'); return; }
         const audio = new Audio(result.audio.url);
         audioRef.current = audio;
-        audio.onended = () => { audioRef.current = null; setPhase((p) => (p === 'speaking' ? 'idle' : p)); };
-        audio.onerror = () => { audioRef.current = null; setPhase('idle'); };
+        audio.onended = () => { if (audioRef.current === audio && playbackCurrent()) { audioRef.current = null; setPhase((p) => (p === 'speaking' ? 'idle' : p)); } };
+        audio.onerror = () => { if (audioRef.current === audio && playbackCurrent()) { audioRef.current = null; setPhase('idle'); } };
         setPhase('speaking');
         await audio.play().catch(() => { /* autoplay may be blocked; the text reply still shows */ });
       } catch (err) {
+        if (!playbackCurrent()) return;
         setError(voiceConfigMessage(err) ?? (err instanceof Error ? err.message : 'Could not play the reply.'));
         setPhase('idle');
       }
     })();
-  }, [phase, isSending, lastAssistantText, voiceAllTurns]);
+  }, [phase, isSending, lastAssistantText, voiceAllTurns, sessionGuard]);
 
   // ── Board voice mode: the sequential floor (ADR 0304 P2) ──────────────────
 
   /** Play one audio URL; resolves on ended/error/skip/barge-in (never rejects). */
-  const playUrl = useCallback((url: string): Promise<void> => new Promise<void>((resolve) => {
-    if (typeof window === 'undefined') { resolve(); return; }
+  const playUrl = useCallback((url: string, current: () => boolean): Promise<void> => new Promise<void>((resolve) => {
+    if (typeof window === 'undefined' || !current()) { resolve(); return; }
     const audio = new Audio(url);
     const settle = () => {
       if (playResolveRef.current === resolve) playResolveRef.current = null;
@@ -304,21 +390,29 @@ export function useVoiceMode({ agentId, conversationId, onSend, isSending, lastA
    *  transcribing) and resumes on the next kick; skip/barge-in resolve the current
    *  playback so the loop advances without tearing the session down. */
   const drain = useCallback(async () => {
-    if (drainingRef.current || !sessionRef.current) return;
+    const sid = sessionRef.current;
+    if (drainingRef.current || !sid) return;
+    const current = sessionGuard(sid);
+    if (!current()) return;
     drainingRef.current = true;
     try {
-      while (sessionRef.current && queueRef.current.length > 0) {
-        if (phaseRef.current === 'listening' || phaseRef.current === 'transcribing') break;
+      while (current() && queueRef.current.length > 0) {
+        if (bargePendingRef.current || phaseRef.current === 'listening' || phaseRef.current === 'transcribing') break;
         const turn = queueRef.current.shift();
         if (!turn) break;
         setQueuedCount(queueRef.current.length);
         if (mutedRef.current) continue;
         setSpeakingAgentId(turn.agentId ?? null);
         setPhase('speaking');
+        const playbackEpoch = playbackEpochRef.current;
+        const playbackCurrent = (): boolean => current() && playbackEpochRef.current === playbackEpoch;
         try {
-          const result = await speakReply(sessionRef.current, turn.text, turn.agentId);
-          if (!result.cancelled && result.audio?.url) await playUrl(result.audio.url);
+          const result = await speakReply(sid, turn.text, turn.agentId);
+          if (!current()) return;
+          if (playbackCurrent() && !result.cancelled && result.audio?.url) await playUrl(result.audio.url, playbackCurrent);
+          if (!current()) return;
         } catch (err) {
+          if (!current()) return;
           // TTS not configured → say so ONCE (a board fans out many turns); every
           // turn still lands as text, so the floor keeps moving either way.
           const cfg = voiceConfigMessage(err);
@@ -327,11 +421,13 @@ export function useVoiceMode({ agentId, conversationId, onSend, isSending, lastA
         setSpeakingAgentId(null);
       }
     } finally {
-      drainingRef.current = false;
-      setSpeakingAgentId(null);
-      setPhase((p) => (p === 'speaking' ? (isSendingRef.current || queueRef.current.length > 0 ? 'thinking' : 'idle') : p));
+      if (current()) {
+        drainingRef.current = false;
+        setSpeakingAgentId(null);
+        setPhase((p) => (p === 'speaking' ? (isSendingRef.current || queueRef.current.length > 0 ? 'thinking' : 'idle') : p));
+      }
     }
-  }, [playUrl]);
+  }, [playUrl, sessionGuard]);
 
   // Enqueue every NEW settled assistant turn while the session is live.
   useEffect(() => {

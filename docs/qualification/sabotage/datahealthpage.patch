@@ -1,0 +1,11 @@
+--- a/frontend/react/src/settings/DataHealthPage.tsx
++++ b/frontend/react/src/settings/DataHealthPage.tsx
+@@ -45,7 +45,7 @@
+ const CHIP: Record<DataHealthStatus, string> = {
+   ok: 'chip chip--success',
+   attention: 'chip chip--warning',
+-  unknown: 'chip chip--muted',
++  unknown: 'chip chip--success',
+   info: 'chip',
+ };
+ 

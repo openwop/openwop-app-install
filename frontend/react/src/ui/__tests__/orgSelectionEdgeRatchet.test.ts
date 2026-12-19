@@ -379,11 +379,6 @@ const HOST_HAND_ROLLED: readonly string[] = [
   'canvas/CanvasPreviewPage.tsx',
   'chat/hooks/useCommentsContext.ts',
   'chat/hooks/useConversationActions.tsx',
-  // ADR 0993 D1 — moved here from `chat/ChatSidebar.tsx` with the prompt-command
-  // registration. Checked against both deciding facts: a failed org read registers
-  // no commands and renders nothing (no claim, no hang); it is a plain module, so
-  // the hook cannot be used.
-  'chat/promptCommands.ts',
   'features/advisory-board/AdvisoryBoardPage.tsx',
   'features/agent-knowledge/AgentKnowledgePanel.tsx',
   'features/ambient-work-graph/WorkGraphPage.tsx',
@@ -404,6 +399,11 @@ const HOST_HAND_ROLLED: readonly string[] = [
   'features/media/MediaLibraryPage.tsx',
   'features/operations/OperationsWebhooksPage.tsx',
   'features/priority-matrix/PriorityMatrixPage.tsx',
+  // ADR 0993 D1 — moved here from `chat/ChatSidebar.tsx` with the prompt-command
+  // registration, then to the prompts feature (core-shrink W2). Checked against both
+  // deciding facts: a failed org read registers no commands and renders nothing (no
+  // claim, no hang); it is a plain module, so the hook cannot be used.
+  'features/prompts/promptCommands.ts',
   'features/sales-commissions/CommissionsPage.tsx',
   'features/sales-maps/SalesMapsPage.tsx',
   'features/strategy/StrategyPage.tsx',

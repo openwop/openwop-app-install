@@ -22,6 +22,7 @@ const CONFIG = '../../playwright.config.ts';
  *  `process.env` at MODULE SCOPE, so the module registry must be reset or every
  *  case would see whichever env the first import happened to observe. */
 async function resolveConfig(env: Record<string, string | undefined>): Promise<{
+  testIgnore?: string[];
   use: { baseURL: string; storageState: { origins: { origin: string }[] } };
   webServer: { command: string; url: string; reuseExistingServer: boolean; env?: Record<string, string> };
 }> {
@@ -111,5 +112,21 @@ describe('GATE-6 — the backend-address coupling that caused the split-backend 
       expect(key, 'webServer.env must not pin a backend address — the lane owns that')
         .not.toMatch(/BASE_URL|PROXY_TARGET|PORT/);
     }
+  });
+});
+
+describe('ADR 1210 D1 — the gate holds the visual specs out when the pinned lane is down', () => {
+  // scripts/ci.sh names them in OPENWOP_E2E_IGNORE and fails once, by name, instead
+  // of letting every screenshot fail with "snapshot doesn't exist". The shell half is
+  // scripts/test-pinned-visual-lane.sh; this is the config half of that wiring.
+  // Sabotage (witnessed): drop the testIgnore spread from the config → red.
+  it('ignores exactly the named spec files, wherever they sit', async () => {
+    const cfg = await resolveConfig({ OPENWOP_E2E_IGNORE: 'design-system.spec.ts, route-snapshots.spec.ts' });
+    expect(cfg.testIgnore).toEqual(['**/design-system.spec.ts', '**/route-snapshots.spec.ts']);
+  });
+
+  it('ignores nothing when the lane is up (empty or unset)', async () => {
+    expect((await resolveConfig({ OPENWOP_E2E_IGNORE: '' })).testIgnore).toBeUndefined();
+    expect((await resolveConfig({ OPENWOP_E2E_IGNORE: undefined })).testIgnore).toBeUndefined();
   });
 });

@@ -469,3 +469,35 @@ ADR 0786 D5 (`host:billing:manage`).
 > `scripts/check-billing-config.mjs` checks all of it (README § "Sell paid feature
 > bundles"). Tests: `test/billing-plan-ladder.test.ts` (14/19 red before the change),
 > `test/check-billing-config.test.ts` (7/7 red against the pre-0820 checker).
+
+> **Seam note, 2026-12-10 (core-shrink S8, ADR 1241 Wave 0).** The locked-page
+> upsell is a registry slot now. `featureToggles/LockedState` used to
+> lazy-import `features/marketplace/LockedUpgradePrompt` and `lockedUpsell`
+> itself. It now reads the first composed feature that declares
+> `FrontendFeature.lockedUpsell`: `{ resolve(featureId), targets() }`.
+> `marketplace` declares it with the same two dynamic imports, so the chunks and
+> the entry preload map are unchanged. The prompt module's new
+> `resolveLockedUpsell` does what `LockedState` did inline:
+> `resolveUpsell(featureId, await loadUpsellData())`, rendered as the prompt
+> followed by "Export your data". A distribution that composes no provider gets
+> the generic locked copy and the nav's `?feature=` links. That is the same
+> outcome as an unreadable catalog, so it fails honest.
+> `featureToggles/__tests__/lockedUpsellSlot.test.tsx` pins the provider, the
+> no-provider fallback, and that `LockedState` names no feature module. The
+> upsell arms are still pinned by `LockedState.test.tsx`, which now runs through
+> the slot. Deferred, not decided here: whether the upsell moves into `billing`,
+> as the core review suggests (D-shell-ops § marketplace).
+>
+> > **CORRECTED 2026-12-11 — "the chunks and the entry preload map are
+> > unchanged" was false.** `marketplace/routes.tsx` is in the ENTRY chunk, so
+> > its two `import()`s put `LockedUpgradePrompt`'s and `lockedUpsell`'s
+> > dependency lists into the entry's preload map. Before the slot, those calls
+> > sat in the lazy `LockedState` chunk. MEASURED: the entry grew to 131.1 kB
+> > gzip, 54 B over the 131.0 kB budget, and `check-bundle-budget` failed
+> > ci:quick. Fix: both members now take ONE hop to
+> > `features/marketplace/lockedUpsellSlot.ts`, which has no static value
+> > import. The entry holds one `import()` of it with an empty dependency
+> > list, and the two real imports and their preload maps live in that lazy
+> > chunk. Behaviour is unchanged: the same modules resolve the same upsell.
+> > The budget was not raised. `lockedUpsellSlot.test.tsx` now also pins that
+> > the hop module has no static value import.

@@ -130,6 +130,41 @@ dedup pairs, and regen outcomes are node outputs; per-persona fan-out merges det
   creation is idempotent on (campaignBriefId, title) with a `briefCreateErrors` count
   (CB-CODE-5).
 
+> **Correction 2026-12-15 (platform names).** Limits were matched on the exact name, so a
+> set the model called "Google Ads" or a post called "Twitter/X" had no length check, and
+> nothing said so. Names now resolve through one table
+> (`host/contentRules/platformNames.json`, generated into the pack), for ads and for posts
+> separately. A platform that is unknown, or has no limits on record, is listed in
+> `draft.limitsNotChecked` and warned about (`limits_not_checked`). The social prompt's
+> limits are generated from the table, and the post composer's `TEXT_LIMITS` reads it too.
+
+> **Correction 2026-12-15 (strict grounding).** Decision 2 let an `uncited` claim pass
+> strict with a warning, so leaving the citation out was the way past the check. Under
+> `strict`, a claim with no source now fails like an unsupported one, and the error names
+> it. The model first gets one repair that lists the failing claims. Discounts ("Save 20%
+> this week"), price terms ("0% interest") and promises ("100% committed") are offers, not
+> claims; "Save 40% on picking costs" is a claim. An offer counts only where it opens the
+> sentence or follows an instruction ("Order now and save 20%"): after a subject
+> ("Retailers save 25% this year") the same words are a claim, in every language. So is an
+> offer followed by anything but a time limit or a purchase, such as "20% off running shoes"
+> or "Save 20% through automation", and one after a label that does not announce an offer
+> ("Results: save 40%"). Draft text is read in linear time.
+> An ambiguous phrase is a claim: a false alarm costs one repair, a missed claim gets
+> published. Calls to action and a creative brief's
+> scene description are not scanned. A marker counts only when it names a retrieved source.
+> One real marker is enough beside an invented one, and that source must still support the
+> claim. A length cut keeps every citation in its own sentence. Best-effort and off are
+> unchanged. The knowledge block numbers its sources `[1]`, so `[N]` is read as `[src_N]`
+> when that source was retrieved.
+>
+> Source markers are for the review. An exit matches only `[src_N]`; other spellings a
+> model uses are rewritten to it at generation. SMS and social approvals are matched on the
+> text as it was approved, markers included. `stripSourceMarkers`
+> (`host/contentRules/sourceMarkers.ts`) removes them where content leaves it: the publish
+> nodes, the published page read, the email render, and the SMS, social and ads adapters.
+> Idempotency keys still hash the approved draft, so a re-run finds what it made before.
+> Documents created earlier, and the WhatsApp adapter, are not covered.
+
 ## Phase → implementation record
 
 | Phase | Ships | Evidence |
@@ -139,3 +174,29 @@ dedup pairs, and regen outcomes are node outputs; per-persona fan-out merges det
 | 3 | Named iteration ops (`more-like-this`/`add-urgency`/`more-technical`/`simplify`/`shorten`) | same |
 | 4 | `personaId` focused generation (the RFC 0126 per-item input) | same |
 | 5 | A/B pairs + hypothesis · brief `competitors[]` (validated, FE input, prompt block) | same + `campaign-brief` |
+
+### Addition: stock phrases and the variety shortfall on the quality report (Campaign Studio GEN-11) — 2026-12-18
+
+- **A maintained list.** `host/contentRules/similarity.ts` `GENERIC_PHRASES`
+  (English, 34 entries) holds stock phrases that make copy read as written by
+  nobody in particular: multi-word phrases and a few coined words. Ordinary words
+  a real product may need ("robust", "seamless", "leverage") are left out on
+  purpose. Packs read the generated copy (`scripts/gen-content-rules.mjs`).
+- **The finder.** `findGenericPhrases` matches whole words in any case, reads
+  hyphens and curly apostrophes as plain, counts every occurrence, and returns
+  the most frequent first. Pure, so replay-safe.
+- **On the report.** `scoreQuality` reads every copy field of the channel (source
+  markers removed first) and adds one `genericPhrasing` warning with
+  `code: 'generic_phrasing'`, up to eight `{ phrase, count }` entries and a
+  sentence naming the first five. It costs 2 points a phrase and 10 at most, so it
+  cannot fail a draft on its own.
+- **Variety.** The near-duplicate warning now says the shortfall: `distinct` of
+  `total` variants are really different (`distinctTextCount` groups duplicates
+  transitively).
+- Channels pack 1.23.0.
+
+Not built: replacing a stock phrase or a near-duplicate automatically (one more
+model call per draft, and a regenerated variant can duplicate another); lists for
+other languages; a per-brand list (a brand's own avoid phrases already do that
+through the brand check); showing the quality report on a screen.
+

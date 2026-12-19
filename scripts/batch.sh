@@ -151,7 +151,7 @@ risk_reasons() { # risk_reasons <base> <head>
 }
 # review_risk_of_files < <one changed path per line> — the REVIEW lane of the same
 # module: the batch rules plus the security areas (auth, erasure-tenant, payments,
-# egress, secrets). batch.sh auto requires local/review=success for any hit (ADR 1169 F2a/F4).
+# egress, secrets, the test recorder, the approval gate). batch.sh auto requires local/review=success for any hit (ADR 1169 F2a/F4).
 review_risk_of_files() {
   node "$ROOT/scripts/lib/risk-rules.mjs" reasons --lane review --wide "$WIDE"
 }
@@ -181,7 +181,7 @@ cmd_merge() {
   local info state base head oid draft tested landed risk
   [ -n "$PR" ] || die "usage: scripts/batch.sh merge $NAME <pr>" "name the PR to merge"
   claim
-  [ "$(feature_count)" -lt "$MAX" ] || die "$BRANCH already holds $MAX features (OPENWOP_BATCH_MAX)." "close this batch (ask the release manager for a slot), or open another batch for #$PR"
+  [ "$(feature_count)" -lt "$MAX" ] || die "$BRANCH already holds $MAX features (OPENWOP_BATCH_MAX)." "close this batch (scripts/batch.sh close $NAME; it queues in the heavy slot by itself), or open another batch for #$PR"
   info="$(gh pr view "$PR" --json state,baseRefName,headRefName,headRefOid,isDraft --jq '[.state,.baseRefName,.headRefName,.headRefOid,(.isDraft|tostring)]|@tsv')"
   IFS=$'\t' read -r state base head oid draft <<< "$info"
   [ "$state" = OPEN ] || die "#$PR is $state, not OPEN" "scripts/batch.sh status $NAME"
@@ -222,7 +222,7 @@ cmd_merge() {
     echo "batch: merged #$PR, but $BRANCH moved meanwhile, so its tree is not the one checked. The close gate checks it." >&2
   fi
   echo "$BRANCH: $(feature_count)/$MAX features"
-  echo "next: merge the next feature PR, or ask the release manager for a slot and run scripts/batch.sh close $NAME"
+  echo "next: merge the next feature PR, or run scripts/batch.sh close $NAME (it queues in the heavy slot by itself)"
 }
 
 # Merge origin/main into the batch (quick checks, then push). No-op when current.
@@ -242,7 +242,7 @@ next_step() { # next_step <features> <behind> <open> <batch pr>
   if [ -n "$3" ]; then echo "merge or retarget the open PRs against $BRANCH ($3): scripts/batch.sh merge $NAME <pr>"
   elif [ "$1" -eq 0 ]; then echo "open feature PRs with 'gh pr create --base $BRANCH' and merge them with scripts/batch.sh merge $NAME <pr>"
   elif [ "$2" -gt 0 ]; then echo "scripts/batch.sh sync $NAME (it is $2 commit(s) behind main)"
-  else echo "when the batch is complete, ask the release manager for a slot, then scripts/batch.sh close $NAME"; fi
+  else echo "when the batch is complete: scripts/batch.sh close $NAME (it queues in the heavy slot by itself)"; fi
 }
 
 cmd_status() {

@@ -1,0 +1,20 @@
+--- a/backend/typescript/src/storage/sqlite/schema.ts
++++ b/backend/typescript/src/storage/sqlite/schema.ts
+@@ -1227,7 +1227,7 @@
+     db.exec(`
+       CREATE TABLE IF NOT EXISTS analytics_event_outbox (
+         id TEXT PRIMARY KEY,
+-        tenant_id TEXT NOT NULL,
++        owner_tenant TEXT NOT NULL,
+         subject_ref TEXT NOT NULL,
+         event_type TEXT NOT NULL,
+         occurred_at TEXT NOT NULL,
+@@ -1238,7 +1238,7 @@
+         exported_at TEXT
+       );
+       CREATE INDEX IF NOT EXISTS idx_analytics_outbox_unexported ON analytics_event_outbox (created_at) WHERE exported_at IS NULL;
+-      CREATE INDEX IF NOT EXISTS idx_analytics_outbox_tenant ON analytics_event_outbox (tenant_id, occurred_at);
++      CREATE INDEX IF NOT EXISTS idx_analytics_outbox_tenant ON analytics_event_outbox (owner_tenant, occurred_at);
+     `);
+   },
+   58: () => {

@@ -20,7 +20,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
-import { runSystemIndexUpkeep } from '../src/features/entities/systemIndexSweep.js';
+import { runSystemIndexUpkeep } from '../src/host/contentKernel/systemIndexSweep.js';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import {
@@ -29,7 +29,7 @@ import {
 } from '../src/features/media/mediaService.js';
 import {
   __forgetVerifiedIndexes, afterSystemWrite, beforeSystemWrite, indexedTenantTotals, indexedTotals, registerStoreIndex,
-} from '../src/features/entities/systemIndex.js';
+} from '../src/host/contentKernel/systemIndex.js';
 
 let storage: Storage;
 let n = 0;

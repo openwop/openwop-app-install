@@ -1,6 +1,6 @@
 # ADR 1224 — SPA shell cache: no shared key; the origin is the shared truth
 
-Status: Proposed
+Status: Accepted. P1 (#6660) and P2 (#6650) are implemented. P3 was read on 2026-12-13 on four releases: every serving instance's first shell already carried the new bundle, so P4 is not triggered. The `spa_shell_changed` half of the exit test cannot fire under `deploy.sh`'s order (see "P3 reading" in the implementation record).
 Date: 2026-12-03
 Plan tasks: CON-7 (Data A+ plan, WS6)
 
@@ -111,6 +111,23 @@ Two cases are not covered by the bundle check, and a shared key covers neither:
   staleForMs }`, where `staleForMs` is the time since the last request on this
   instance that saw the old bundle answer as JavaScript (0 when unknown). No
   tenant data, no request data. One line per release per instance.
+
+  > **CORRECTED 2026-12-06 (P1):** the field is `reasonCode`, with the values
+  > `shell_changed_bundle_gone` and `shell_changed_ttl`, not `reason: 'bundle_gone' |
+  > 'ttl'` (and not `spa_shell_bundle_gone`, which would double every text
+  > search for the existing `spa_shell_bundle_gone` warning). The logger hashes `reason` as free text (ADR 0900 D2), so a probe
+  > could not count it; `reasonCode` is the closed vocabulary in
+  > `observability/logReasonCodes.ts`. The line also carries `bundle` and
+  > `previous` (bundle paths only). Found by the P1 test: the first draft logged
+  > `reason: "pii_…"`.
+  >
+  > **`staleForMs` is measured from serving, not from the clock (P1 review).**
+  > "Time since the last request that saw the old bundle live" counted idle
+  > time: an idle instance released at T+5 min and next hit at T+10 min logged
+  > 600 000 although its next request got the new shell. It is now the time
+  > from the last bundle check that saw the old bundle live to the last request
+  > this instance served the old shell, and `null` (not 0) when no check saw it
+  > live. The bar reads it unchanged.
 - `verify-deploy.sh` keeps polling after the first good answer until it has
   **six consecutive** good answers 5 s apart (30 s), so one healthy instance
   cannot hide a stale one, and prints the time of the last bad answer. Budget
@@ -181,6 +198,19 @@ lines and the six-in-a-row probe on three consecutive deploys; and a `/`
 request performs no storage call (asserted by a test that counts storage calls
 on the human-shell path: zero).
 
+> **CORRECTED 2026-12-13 (P3 reading): under `scripts/deploy.sh` the
+> `spa_shell_changed` half of this line never fires, and that is not a fault.**
+> The deploy creates a new backend revision about 35 s before the hosting
+> release. The new instance fetches the shell only when a browser asks it for
+> the human shell, and the first browser to do so is the probe, about 5 s after
+> the release. So the first shell each instance holds is already the new one.
+> `previous` is undefined, and there is no change to log. The line fires only
+> when a browser loads the human shell during that gap, or on a hosting-only
+> release. Under this deploy order, the bar is read from the probe's answers,
+> the request log and the absence of `spa_shell_bundle_gone`. The log line still
+> covers releases made outside `deploy.sh`, which is what white-label operators
+> do.
+
 ## Evaluation matrix
 
 | Question | Answer |
@@ -227,3 +257,62 @@ Host-extension only. Nothing on the OpenWOP wire changes. No RFC.
 - Assumption: `Storage.subscribe` is safe to hold for the life of the process
   from a feature module (the kanban fan-out does so). Checked only at the
   interface (`storage/storage.ts:2147-2156`), not at the listener.
+
+## Implementation record
+
+| Phase | Commit / PR | Test |
+|---|---|---|
+| P1 | #6660 (`383dbbcb3`, `11f9d1661`) | `adr0384-shell-url.test.ts`: the bundle-gone case serves the old shell 4 s after the live check, then logs `staleForMs` 4000; a TTL case with no check logs null; an idle instance (10 quiet minutes) logs 0. Sabotage, run: moving `shellCache = body` below the log line turns all three log cases red. |
+| P2 | #6650 (`59e283d9e`, `dc6554ed5`) | `scripts/test-verify-deploy-shell.sh` (9 checks, wired into `ci.sh` beside `test-deploy-gates.sh`). Sabotage, run 2026-12-07: forcing the streak compare to 1 ("stop at the first good answer") turns 2 of 9 checks red, both "third" checks (the stub that answers stale on every third request); setting the default streak to 1 turns 4 red. |
+
+> **P2 as built.** The probe moved out of `verify-deploy.sh` into
+> `scripts/lib/spa-shell-probe.sh` so it can be tested alone. It needs six good
+> answers in a row, 5 s apart, within `SHELL_CONVERGE_S` (90 s). It prints the
+> time of the last bad answer, which is the number P3 reads. One addition to D3:
+> when the budget is too short for six answers, the probe asks for as many as fit
+> (`budget / 5 + 1`). So `SHELL_CONVERGE_S=0`, which the gate tests'
+> stubs use, is still one look. The browser user-agent ratchet in
+> `test-deploy-gates.sh` now follows the probe into the lib file. P1 (the
+> `spa_shell_changed` log line) is not in this PR.
+
+### P3 reading, 2026-12-13
+
+Read from Firebase Hosting's release list for `app-openwop-dev`, each release's
+file list (its `assets/index-*.js`), and the Cloud Run request and application
+logs for `openwop-app-backend` from 10 Dec 15:00 to 13 Dec 14:40 UTC. This was a
+read-only measurement from Pro-4, with no deploy and no cloud spend.
+
+**Releases that changed the bundle.** Hosting-only releases on 12 Dec (01:53,
+02:44 rollback, 02:58) kept `index-1r_qSuuM.js`, so they do not count.
+
+| Release (UTC) | Bundle | New revision created | First browser `/` on it | Probe answers on `/` |
+|---|---|---|---|---|
+| 11 Dec 00:14:08 | `index-B8aMvXPh.js` | 01363, 00:12:57 | 00:14:12 (+4.5 s, the probe) | 6, 00:14:12 to 00:14:40 |
+| 11 Dec 01:17:05 | `index-1r_qSuuM.js` | 01364, 01:15:32 | 01:17:09 (+4.6 s, the probe) | 6, 01:17:09 to 01:17:37 |
+| 13 Dec 11:13:37 | `index-Dx7I98s_.js` | 01370, 11:11:57 | 11:13:42 (+5.0 s, the probe) | 7, 11:13:42 to 11:14:16 |
+| 13 Dec 14:13:53 | `index-BcICT1Yv.js` | 01371, 14:12:07 | 14:13:57 (+4.9 s, the probe) | 7, 14:13:57 to 14:14:36 |
+
+- **The probe passed on every deploy.** It stops at six good answers in a row
+  and otherwise keeps asking for 90 s (about 17 answers), so stopping at six or
+  seven means it passed. Six answers means all six were good. Seven means
+  exactly one bad answer, and the six good ones in a row must follow it, so the
+  bad one is the first (release +5 s).
+  So on all four, `/` served a working bundle by release +11 s at the latest,
+  inside the 15 s bar. The deploying machine's probe output names the bad answer
+  exactly; it was asked for on the release bus.
+- **No stale shell was served.** On the 14:13 release, the only browser to reach
+  the new instance before the release was an iPhone at 14:13:22. It got the
+  prerendered page (`publishing_doc_serve` outcome `prerender_served`), which
+  does not fetch the shell. The instance's first `human_shell` was 14:13:58.
+  The other three releases show no browser `/` request on the new revision
+  before the probe.
+- **Logs:** `spa_shell_changed` 0, `spa_shell_bundle_gone` 0. There was one
+  `spa_shell_fetch_failed` (12 Dec 11:10:22, a 5 s timeout, not near a release;
+  the last good shell kept serving). Info lines do reach the log
+  (`publishing_doc_serve` is info), so the zero is real, not a filter.
+
+**Verdict:** the bar holds on four consecutive bundle-changing releases, so P4
+(the broadcast) is not needed. The storage-call half of the exit test is P1's
+test. Follow-up, not built: a `spa_shell_loaded` info line on an instance's
+first fetch (bundle and ms since start) would let the log alone show this,
+without the request log.

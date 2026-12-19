@@ -124,6 +124,8 @@ export function sectionMarkdown(section: Section, baseUrl: string): string | nul
       // ADR 1060 — the illustrated visuals (receipt, …).
       const art = heroArtMarkdown(d);
       if (art) parts.push(art);
+
+      if (visual === 'form' && str(d.formId) && str(d.formHeading)) parts.push(`### ${str(d.formHeading)}`);
       return parts.join('\n\n');
     }
     case 'richText': {
@@ -134,7 +136,10 @@ export function sectionMarkdown(section: Section, baseUrl: string): string | nul
       const shot = d.visual === 'image' && str(d.imageToken)
         ? `\n\n![${str(d.alt)}](${vendorPublicBase(baseUrl)}/assets/${encodeURIComponent(str(d.imageToken))})${caption ? `\n\n*${caption}*` : ''}`
         : '';
-      return `${head()}${quote}${str(d.text)}${chat ? `\n\n${chat}` : ''}${shot}`;
+      const lede = str(d.lede);
+      const labels = arr(d.sourceLabels ?? d.sources).map(str).filter(Boolean);
+      const sources = labels.length ? `\n\n${labels.map((value) => `- ${value}`).join('\n')}` : '';
+      return `${head()}${quote}${lede ? `${lede}\n\n` : ''}${str(d.text)}${sources}${chat ? `\n\n${chat}` : ''}${shot}`;
     }
     case 'image': {
       const token = str(d.token);
@@ -157,9 +162,15 @@ export function sectionMarkdown(section: Section, baseUrl: string): string | nul
     }
     case 'columns': {
       const cols = Array.isArray(d.columns) ? d.columns : [];
+      // ADR 1243 D10 — the section's one button, as a link above the footnote.
+      const colCta = str(d.ctaLabel) && str(d.ctaUrl) ? `\n\n[${str(d.ctaLabel)}](${str(d.ctaUrl)})` : '';
+      // ADR 1243 D6 — a logo strip: each mark's alt text.
+      if (str(d.layout) === 'logos') {
+        return `${head()}${cols.map(obj).map((c) => `- ${str(c.alt)}`).join('\n')}${colCta}${str(d.note) ? `\n\n${str(d.note)}` : ''}`.trim();
+      }
       if (str(d.layout) === 'flow') {
         const steps = flowStepsMarkdown(cols.map(obj).map((c) => ({ label: c.title, status: c.status, text: c.text })));
-        return `${head()}${steps}${str(d.note) ? `\n\n${str(d.note)}` : ''}`;
+        return `${head()}${steps}${colCta}${str(d.note) ? `\n\n${str(d.note)}` : ''}`;
       }
       const ordered = str(d.layout) === 'steps' || str(d.layout) === 'timeline' || str(d.layout) === 'incidents'; // ADR 1063 D3
       const items = cols.map((c, i) => {
@@ -212,7 +223,7 @@ export function sectionMarkdown(section: Section, baseUrl: string): string | nul
       // ADR 1071 D1 — a feature head's headline number, as its words.
       const st = obj(d.stat);
       const stat = typeof st.value === 'number' && str(st.label) ? `${st.value} ${str(st.label)}\n\n` : '';
-      return `${head()}${stat}${diagram}${toggles}${items.join('\n')}${note ? `\n\n${note}` : ''}`;
+      return `${head()}${stat}${diagram}${toggles}${items.join('\n')}${colCta}${note ? `\n\n${note}` : ''}`;
     }
     // Live-data sections: the markdown carries the section's own chrome and a
     // followable pointer — the data resolves client-side and is never baked
@@ -288,6 +299,8 @@ export function sectionMarkdown(section: Section, baseUrl: string): string | nul
       return [
         head().trim(),
         lede,
+        str(d.text), // ADR 1247 — the split layout's body and button
+        str(d.ctaLabel) && str(d.ctaUrl) ? `[${str(d.ctaLabel)}](${str(d.ctaUrl)})` : '',
         title ? `**${title}**${length ? ` (${length})` : ''}` : '',
         str(d.caption), // ADR 1068 D1 — the visible caption
         str(d.description),

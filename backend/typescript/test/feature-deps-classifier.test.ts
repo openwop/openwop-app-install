@@ -54,10 +54,15 @@ describe('ADR 0446 feature-dependency classifier', () => {
     // exported surface stays ungated, so every inbound email edge is soft. Without the
     // SUBSCRIBER_ONLY_GATE entry these inbound email edges flip to [3] and this +
     // the [3]==0 test go red (six when measured 2026-08-18, `expected 6 to be +0`;
-    // five since ADR 0905 removed commerce→email).
-    for (const a of ['analytics', 'campaign-intel', 'campaign-journeys', 'crm', 'orgs']) {
+    // five since ADR 0905 removed commerce→email; four since core-shrink Wave 1
+    // removed orgs→email).
+    for (const a of ['analytics', 'campaign-intel', 'campaign-journeys', 'crm']) {
       expect(isCat(a, 'email', 2)).toBe(true);
     }
+    // Core-shrink Wave 1 (ADR 1241 Q16) — the orgs → email edge is GONE, not
+    // reclassified: invite delivery reads the host mail port (`host/orgMailPort.ts`)
+    // that the email feature fills, so orgs no longer imports email.
+    expect(edges.some((e) => e.a === 'orgs' && e.b === 'email')).toBe(false);
     const crmEmail = cat(2).find((e) => e.a === 'crm' && e.b === 'email');
     expect(crmEmail?.disposition).toContain('merge-lifecycle subscriber');
   });

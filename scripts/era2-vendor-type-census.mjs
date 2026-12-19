@@ -40,7 +40,12 @@ if (!DSN || !/^postgres/.test(DSN)) {
  *  protocol type and never reaches this rule. */
 const VENDOR = /^(?!openwop\.)[a-z][a-z0-9]*(-[a-z0-9]+)*\.[a-z][a-z0-9]*(-[a-z0-9]+)*(\.[a-z][a-z0-9]*(-[a-z0-9]+)*)?$/;
 
-const client = new pg.Client({ connectionString: DSN, application_name: 'era2-vendor-type-census' });
+// ADR 1185 correction 2026-12-03 (review LOW-10) — `runs` can carry an
+// enforcing row-level security policy. This is a host-wide, read-only operator
+// aggregate run as its own process, so its session says it is a host job (the
+// marker), or under enforcement the JOIN below would read no rows and report an
+// empty census. On a database with no policy the setting changes nothing.
+const client = new pg.Client({ connectionString: DSN, application_name: 'era2-vendor-type-census', options: '-c app.tenant_bypass=on' });
 await client.connect();
 try {
   // One pass. `type` is indexed only via (run_id, sequence), so this is a scan —

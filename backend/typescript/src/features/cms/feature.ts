@@ -14,6 +14,7 @@ import { startLegacyCmsExperimentContract } from './pageExperimentsService.js';
 import type { BackendFeature } from '../types.js';
 import { registerCmsExperimentStampResolver, registerLegacyMigrationOrgDeletedHook } from './pageExperimentsService.js';
 import { registerCmsRoutes } from './routes.js';
+import { registerCmsHeatSectionResolver } from './heatSectionLabels.js';
 import { registerContentProtocolRoutes } from './contentProtocolRoutes.js';
 import { registerCmsErasure } from './erasure.js';
 import { registerPageExperimentRoutes } from './pageExperimentsRoutes.js';
@@ -26,6 +27,7 @@ import { registerIntegrityGauge } from '../../host/integrityGauges.js';
 import { cmsIntegrityGauge } from './integrityGauge.js';
 import { registerCmsPlaybookContent } from './playbookContent.js';
 import { registerCmsAssetGrantProvider } from './assetGrantProvider.js';
+import { registerCmsShareResolvers } from './shareResolver.js';
 
 export const cmsFeature: BackendFeature = {
   id: 'cms',
@@ -49,6 +51,7 @@ export const cmsFeature: BackendFeature = {
     'vendor.openwop-app.cms.agents',
   ],
   registerRoutes: (deps) => {
+    registerCmsShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerCmsPlaybookContent(); // ADR 0959 D5 — this feature owns its playbook content kind
     // R3 (UX_UPGRADE-content known-open) — DSAR erasure; registered with the
     // routes (the documents/media precedent) so a tenant that used CMS is erasable.
@@ -70,6 +73,7 @@ export const cmsFeature: BackendFeature = {
     // read (consent-gated), results project over stamped analytics events.
     registerPageExperimentRoutes(deps);
     registerCmsExperimentStampResolver(); // ANLWF-3 / ADR 0651 D3
+    registerCmsHeatSectionResolver(); // ADR 0951 P1 — names the sections a heat map counted
     registerCmsExperimentSurface(); // ADR 0949 P2a — the `cms.page` experiment adapter
     // ADR 0949 P2c — the contract step: import never-read legacy page experiments
     // and empty `cms:pageexperiment`. A no-op once it is empty.

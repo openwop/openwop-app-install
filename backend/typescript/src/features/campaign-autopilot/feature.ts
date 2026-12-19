@@ -14,6 +14,10 @@ import { AUTOPILOT_CHAIN_ID, AUTOPILOT_TOGGLE, LAUNCH_CHAIN_ID } from './ids.js'
 import { setStageRunDeps } from './stageRun.js';
 import { registerCampaignAutopilotRoutes } from './routes.js';
 import { buildCampaignAutopilotSurface } from './surface.js';
+import { registerScheduledJobFireGate } from '../../host/scheduledJobFireGates.js';
+import { onCampaignDeleted } from '../../host/campaignLifecycle.js';
+import { cancelScheduledLaunch, launchFireGate, LAUNCH_JOB_PREFIX, ownsLaunchJob, setLaunchFireChecks } from './scheduledLaunch.js';
+import { launchPlan, liveLaunchRun } from './golive.js';
 
 export const campaignAutopilotFeature: BackendFeature = {
   id: AUTOPILOT_TOGGLE,
@@ -31,6 +35,19 @@ export const campaignAutopilotFeature: BackendFeature = {
     registerChainBackedWorkflow(LAUNCH_CHAIN_ID, { featureId: AUTOPILOT_TOGGLE });
     setStageRunDeps({ storage: deps.storage, hostSuite: deps.hostSuite });
     registerCampaignAutopilotRoutes(deps);
+    // ADR 1246 D5 — scheduled launch: a one-shot job on the one scheduler. Its gate
+    // makes Go Live's checks when the job is due, as the person who set it.
+    setLaunchFireChecks({
+      planReady: async (tenantId, campaign, actingUserId) => {
+        const { resolveOne } = await import('../../host/featureToggles/service.js');
+        const isEnabled = async (featureId: string): Promise<boolean> => (await resolveOne(featureId, { tenantId, userId: actingUserId }))?.enabled === true;
+        return (await launchPlan(tenantId, campaign, isEnabled)).ready;
+      },
+      hasLiveLaunchRun: async (tenantId, campaignId) => (await liveLaunchRun({ storage: deps.storage, hostSuite: deps.hostSuite }, tenantId, campaignId)) !== null,
+    });
+    registerScheduledJobFireGate('campaign-autopilot.scheduled-launch', { owns: ownsLaunchJob, gate: launchFireGate, refusal: 'dispatch-error', reservedJobIdPrefix: LAUNCH_JOB_PREFIX,
+      managedBy: { id: 'campaign-launch', message: "This schedule is a campaign's launch time. Change or cancel it on the campaign's Launch step." } });
+    onCampaignDeleted('campaign-autopilot.scheduled-launch', async ({ tenantId, campaignId }) => { await cancelScheduledLaunch(tenantId, campaignId); });
   },
   surface: { id: AUTOPILOT_TOGGLE, build: buildCampaignAutopilotSurface },
   requiredPacks: ['feature.campaign-autopilot.nodes'],

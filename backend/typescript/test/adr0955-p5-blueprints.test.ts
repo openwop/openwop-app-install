@@ -55,6 +55,7 @@ import { createSecretConnection } from '../src/features/connections/connectionsS
 import { setSmsSender } from '../src/features/crm/smsSenders.js';
 import { recordConsent, recordClientChannelConsent } from '../src/features/consent/consentService.js';
 import { setSendPolicy } from '../src/features/campaign-journeys/sendPolicy.js';
+import { setEmailSender } from '../src/features/email/emailService.js';
 import { addSuppression } from '../src/features/crm/suppressionService.js';
 import { bareRunId } from './support/bareRunId.js';
 
@@ -80,6 +81,7 @@ beforeAll(async () => {
   process.env.OPENWOP_SENDGRID_API_BASE = origin;
   process.env.OPENWOP_TWILIO_API_BASE = origin;
   process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE = 'true';
+  process.env.OPENWOP_PUBLIC_BASE_URL = 'https://app.example.test'; // every marketing send carries an opt-out link on it
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
   process.env.OPENWOP_TEST_AUTH_ENABLED = 'true';
@@ -93,6 +95,7 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(async () => {
   delete process.env.OPENWOP_SENDGRID_API_BASE; delete process.env.OPENWOP_TWILIO_API_BASE;
+  delete process.env.OPENWOP_PUBLIC_BASE_URL;
   await new Promise<void>((r) => stub.close(() => r()));
   await new Promise<void>((r) => server.close(() => r()));
 });
@@ -153,6 +156,8 @@ describe('ADR 0955 P5 — welcome-email-sms end to end (J955WF-5)', () => {
       const org = await owner.call('POST', '/host/openwop-app/orgs', { name: 'Client A (synthetic)' });
       const orgId = String(get(org.body, 'orgId'));
       await createClient({ tenantId, orgId, name: 'Client A (synthetic)', createdBy: userId });
+      // ADR 1249: a marketing email without the sender's postal address is not sent.
+      await setEmailSender(tenantId, orgId, { senderAddress: 'hello@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, userId);
       await createSecretConnection({ tenantId, provider: 'sendgrid', kind: 'api_key', secret: 'SG.testkey', scope: 'user', userId });
       const twilio = await createSecretConnection({ tenantId, provider: 'twilio', kind: 'basic', secret: 'ACp5:token', scope: 'user', userId });
       await setSmsSender({ tenantId, number: '+15550700001', orgId, connectionId: twilio.connectionId, boundBy: userId });
@@ -228,6 +233,7 @@ async function emailOnlyClient(tag: string): Promise<{ owner: ReturnType<typeof 
   const userId = String(get(first.body, 'user', 'userId') ?? '');
   const orgId = String(get((await holder.owner.call('POST', '/host/openwop-app/orgs', { name: `${tag} client (synthetic)` })).body, 'orgId'));
   await createClient({ tenantId, orgId, name: `${tag} client (synthetic)`, createdBy: userId });
+  await setEmailSender(tenantId, orgId, { senderAddress: 'hello@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, userId);
   await createSecretConnection({ tenantId, provider: 'sendgrid', kind: 'api_key', secret: 'SG.testkey', scope: 'user', userId });
   const email = `${tag}-contact-${randomBytes(2).toString('hex')}@acme.test`;
   const c = await holder.owner.call('POST', '/host/openwop-app/crm/contacts', { name: 'Sam', email });

@@ -580,6 +580,25 @@ describe('grade-code/grade-data — the re-wrap never ends with rows left under 
     expect(await resolver.resolveSecret('a')).toBe('plain-a2');
   });
 
+  it('ENV-N7. a damaged row a store reads as absent is counted `unreadable`, not dropped from the census', async () => {
+    boot({ key: K1, id: '1' });
+    await resolver.setSecret('a', 'plain-a');
+    rewrap.registerLocalCiphertextStore<string>({
+      name: 'zz-envn7-fake',
+      binding: (key) => ({ store: 'zz-envn7-fake', key }),
+      listKeys: async () => ['broken', 'gone'],
+      read: async () => null,
+      inspect: async (_s, key) => (key === 'broken' ? { state: 'malformed', token: 'not json' } : { state: 'absent' }),
+      swap: async () => false,
+      restore: async () => false,
+    });
+    try {
+      expect(await rewrap.countRowsByKeyId(storage)).toEqual({ '1': 1, unreadable: 1 });
+    } finally {
+      rewrap.__resetLocalCiphertextStoresForTests();
+    }
+  });
+
   it('KEY-2. a row sealed under a key no longer configured is reported at boot by id and count, never by material', async () => {
     boot({ key: K1, id: '1' });
     await resolver.setSecret('a', 'plain-a');
@@ -595,6 +614,21 @@ describe('grade-code/grade-data — the re-wrap never ends with rows left under 
     // With every id configured there is nothing to report.
     boot({ key: K2, id: '2', previous: `1:${K1}` });
     expect(await rewrap.warnRowsUnderMissingKeys(storage)).toEqual({});
+  });
+
+  it('KEY-2. a legacy v1 row no configured key opens is counted as unopened, not as present', async () => {
+    boot({ key: K2, id: '2' });
+    await storage.upsertEncryptedSecret('lost', legacyV1('plain-lost', K1), new Date().toISOString());
+    await storage.upsertEncryptedSecret('kept', legacyV1('plain-kept', K2), new Date().toISOString());
+    const ring = resolver.getLocalKeyring();
+    expect(await rewrap.countRowsByKeyId(storage, ring)).toEqual({ 'legacy-v1': 1, [rewrap.LEGACY_V1_UNOPENED]: 1 });
+    // Without a ring the census cannot tell, and says so by keeping the old bucket.
+    expect(await rewrap.countRowsByKeyId(storage)).toEqual({ 'legacy-v1': 2 });
+    expect(await rewrap.warnRowsUnderMissingKeys(storage, ring)).toEqual({ [rewrap.LEGACY_V1_UNOPENED]: 1 });
+    expect(allLogText()).not.toContain('plain-');
+    // Restoring the key that wrote it makes it present again.
+    boot({ key: K2, id: '2', previous: `1:${K1}` });
+    expect(await rewrap.countRowsByKeyId(storage, resolver.getLocalKeyring())).toEqual({ 'legacy-v1': 2 });
   });
 
   it('KEY-3. a key with a trailing newline or spaces is the same key', async () => {

@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/vector/embedderIdentity.ts
++++ b/backend/typescript/src/host/vector/embedderIdentity.ts
+@@ -79,7 +79,7 @@
+     return { eligible: all.filter((e) => e.embedderId === undefined), reembedNeeded: false };
+   }
+   const anyStamped = all.some((e) => e.embedderId !== undefined);
+-  const eligible = all.filter((e) => e.embedderId === queryEmbedderId || (!anyStamped && e.embedderId === undefined));
++  const eligible = all.filter((e) => e.embedderId !== undefined || !anyStamped);
+   const reembedNeeded = all.some((e) => e.embedderId !== queryEmbedderId);
+   return { eligible, reembedNeeded };
+ }

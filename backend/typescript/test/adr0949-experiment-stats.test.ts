@@ -14,7 +14,9 @@
  *   - CUPED: Deng, Xu, Kohavi & Walker (WSDM 2013) eqs. (4), (5); a 12-unit dataset
  *     computed independently from the per-unit rows.
  *   - Power: Fleiss pooled-null sample size; p 0.10 → 0.12, α 0.05, power 0.8 →
- *     3,841 per arm (the commonly published value).
+ *     3,841 per arm (the commonly published value). The mSPRT sizes were solved
+ *     independently in Python from the closed form. Their power is checked by
+ *     simulation in `adr0949-decide-power.test.ts`.
  *
  * Sabotage (run 2026-10-20): flipping the confidence-sequence sign of ln α,
  * dropping the BH step-up (using p ≤ q/m), and using `observed.length` as the
@@ -23,7 +25,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   alwaysValidPValue, benjaminiHochberg, chiSquareSurvival, cuped, defaultMixingVariance, minimumDetectableEffect,
-  msprtDifference, msprtProportions, normalCdf, normalQuantile, sampleRatioMismatch, sampleSizePerArm,
+  msprtDifference, msprtProportions, msprtSampleSizePerArm, normalCdf, normalQuantile, sampleRatioMismatch, sampleSizePerArm,
 } from '../src/host/experiments/stats.js';
 
 describe('special functions against standard tables', () => {
@@ -137,5 +139,10 @@ describe('power', () => {
   });
   it('the MDE solver inverts the sample size', () => {
     expect(minimumDetectableEffect(0.10, 3841, { alpha: 0.05, power: 0.8 })).toBeCloseTo(0.02, 4);
+  });
+  it('the mSPRT needs about twice as many, and the size is the smallest that reaches the power', () => {
+    expect(msprtSampleSizePerArm(0.10, 0.02, { alpha: 0.05, power: 0.8 })).toBe(7438);
+    expect(msprtSampleSizePerArm(0.10, 0.02, { alpha: 0.05 / 3, power: 0.8 })).toBe(8918);
+    expect(() => msprtSampleSizePerArm(0.99, 0.02, { alpha: 0.05, power: 0.8 })).toThrow(RangeError);
   });
 });

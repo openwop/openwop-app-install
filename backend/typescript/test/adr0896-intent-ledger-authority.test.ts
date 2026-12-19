@@ -38,8 +38,8 @@ import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { resolveConversationToolGate } from '../src/host/conversationToolScope.js';
 import { buildRunRecord } from '../src/host/runDispatch.js';
 import { INTENT_LEDGER_DRAFT_TOOL_ID, INTENT_LEDGER_GET_TOOL_ID } from '../src/features/intent-ledger/agentTools.js';
-import { getLedger, ledgerDigest, saveLedger } from '../src/features/intent-ledger/ledgerStore.js';
-import type { IntentLedger } from '../src/features/intent-ledger/types.js';
+import { getLedger, ledgerDigest, saveLedger } from '../src/host/intentLedger/store.js';
+import type { IntentLedger } from '../src/host/intentLedger/types.js';
 import type { RunRecord } from '../src/types.js';
 import type { Storage } from '../src/storage/storage.js';
 
@@ -47,8 +47,8 @@ import type { Storage } from '../src/storage/storage.js';
 // a revoke can land between the gate's read and its write (deterministically). Null ⇒
 // the real writer, untouched.
 const writeHook = vi.hoisted(() => ({ before: null as null | (() => Promise<void>) }));
-vi.mock('../src/features/intent-ledger/ledgerStore.js', async (importOriginal) => {
-  const orig = await importOriginal<typeof import('../src/features/intent-ledger/ledgerStore.js')>();
+vi.mock('../src/host/intentLedger/store.js', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('../src/host/intentLedger/store.js')>();
   return {
     ...orig,
     writeLedger: async (...args: Parameters<typeof orig.writeLedger>) => {
@@ -437,7 +437,7 @@ describe('D7b — the lifecycle writers keep the invariants', () => {
     const { owner, ownerId, conv, ledger } = await approvedMission();
     const revoked = (await owner('POST', IL(conv, '/reject'), version(ledger))).body.ledger!;
     expect(revoked.rejectedBy).toBe(ownerId); // IL2CD-5: a revoke is attributed
-    const { eraseIntentLedgerSubject } = await import('../src/features/intent-ledger/ledgerStore.js');
+    const { eraseIntentLedgerSubject } = await import('../src/host/intentLedger/store.js');
     await eraseIntentLedgerSubject(T, ownerId);
     const after = (await getLedger(T, conv))!;
     expect(after.approvedBy).not.toBe(ownerId);

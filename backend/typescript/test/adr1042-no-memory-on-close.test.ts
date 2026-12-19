@@ -29,7 +29,7 @@ vi.mock('../src/features/memory-auto-extract/extractionBinding.js', async (impor
   return { ...actual, extractConversationMemory };
 });
 
-const { maybeExtractMemoryOnClose } = await import('../src/host/exchange/persistExchange.js');
+const { maybeExtractMemoryOnClose } = await import('../src/features/memory-auto-extract/closeObserver.js');
 
 const run = (metadata: Record<string, unknown>): RunRecord => ({
   runId: 'r', workflowId: 'openwop-app.conversation', tenantId: 'user:t', status: 'waiting-input', inputs: {},

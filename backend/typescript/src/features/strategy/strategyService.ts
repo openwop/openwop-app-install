@@ -25,6 +25,7 @@ import { resolveOne } from '../../host/featureToggles/service.js';
 import { createLogger } from '../../observability/logger.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { subjectKeyForms, ERASED_USER_REF, freeTextMentionForms, mentionsSubject } from '../../host/subjectErasureRedaction.js';
+import { subjectEraserRowGuard } from '../../host/subjectErasure.js';
 import { redactStrategyText, strategyTextMentions, STRATEGY_TEXT_FIELDS } from './erasureText.js';
 import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { eraseCheckInSubject, listCheckInsForSubjectExport } from './checkIns.js';
@@ -631,41 +632,50 @@ function redactStrategySubject(s: Strategy, forms: ReadonlySet<string>): Strateg
 }
 
 export async function eraseSubjectStrategy(tenantId: string, subjectKey: string): Promise<void> {
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseSubjectStrategy');
   const forms = subjectKeyForms(subjectKey).forms;
   const mention = freeTextMentionForms(forms);
   for (const s of await strategies.list()) {
-    if (s.tenantId !== tenantId) continue;
-    // ADR 1169/1170 CAT-9 — summary / rationale / accountableExecutive that
-    // mention the subject (see `erasureText.ts`).
-    const textHit = strategyTextMentions(s, mention);
-    const next = textHit ? redactStrategyText(s, mention) : { ...s };
-    let touched = textHit;
-    if (forms.has(s.createdBy)) { next.createdBy = ERASED_USER_REF; touched = true; }
-    if (s.ownerUserId !== undefined && forms.has(s.ownerUserId)) { next.ownerUserId = ERASED_USER_REF; touched = true; }
-    const initiatives = s.initiatives.map((i) => {
-      if (i.ownerUserId === undefined || !forms.has(i.ownerUserId)) return i;
-      touched = true;
-      return { ...i, ownerUserId: ERASED_USER_REF };
-    });
-    if (!touched) continue;
-    // ADR 0845 STR3CD-10 — CAS like every other writer, so an erasure cannot erase a
-    // concurrent activation flip or auto-revert. Re-read and re-apply on a lost race
-    // (the redaction is a function of the CURRENT row, so a retry is safe).
-    let base: Strategy | null = s;
-    let row: Strategy = { ...next, initiatives };
-    let written: Strategy | null = null;
-    for (let attempt = 0; base && attempt < 5; attempt++) {
-      if (await strategies.compareAndSwap(base, row)) { written = row; break; }
-      base = await getStrategy(tenantId, s.id);
-      if (base) row = redactStrategySubject(base, forms);
-    }
-    // The strategy's knowledge-base document copies summary and rationale, so it
-    // is re-indexed from the redacted row (best-effort; the row is the record).
-    if (written && textHit) await indexStrategy(tenantId, written, written.createdBy).catch(() => {});
+    await guard.row(async () => {
+      if (s.tenantId !== tenantId) return;
+      // ADR 1169/1170 CAT-9 — summary / rationale / accountableExecutive that
+      // mention the subject (see `erasureText.ts`).
+      const textHit = strategyTextMentions(s, mention);
+      const next = textHit ? redactStrategyText(s, mention) : { ...s };
+      let touched = textHit;
+      if (forms.has(s.createdBy)) { next.createdBy = ERASED_USER_REF; touched = true; }
+      if (s.ownerUserId !== undefined && forms.has(s.ownerUserId)) { next.ownerUserId = ERASED_USER_REF; touched = true; }
+      const initiatives = s.initiatives.map((i) => {
+        if (i.ownerUserId === undefined || !forms.has(i.ownerUserId)) return i;
+        touched = true;
+        return { ...i, ownerUserId: ERASED_USER_REF };
+      });
+      if (!touched) return;
+      // ADR 0845 STR3CD-10 — CAS like every other writer, so an erasure cannot erase a
+      // concurrent activation flip or auto-revert. Re-read and re-apply on a lost race
+      // (the redaction is a function of the CURRENT row, so a retry is safe).
+      let base: Strategy | null = s;
+      let row: Strategy = { ...next, initiatives };
+      let written: Strategy | null = null;
+      for (let attempt = 0; base && attempt < 5; attempt++) {
+        if (await strategies.compareAndSwap(base, row)) { written = row; break; }
+        base = await getStrategy(tenantId, s.id);
+        if (base) row = redactStrategySubject(base, forms);
+      }
+      // Every CAS lost and the row still exists: it still holds the subject. A failed
+      // row (the eraser then fails, incomplete), never a silent success. A row deleted
+      // mid-race (base null) has nothing left to erase.
+      if (!written && base) { guard.fail(s.id, 'strategy_erasure_cas_lost'); return; }
+      // The strategy's knowledge-base document copies summary and rationale, so it
+      // is re-indexed from the redacted row (best-effort; the row is the record).
+      if (written && textHit) await indexStrategy(tenantId, written, written.createdBy).catch(() => {});
+    }, s.id);
   }
-  await eraseCheckInSubject(tenantId, forms);
-  await eraseRevisionSubject(tenantId, forms);
-  await eraseCadenceSubject(tenantId, forms);
+  await guard.row(() => eraseCheckInSubject(tenantId, forms), 'eraseCheckInSubject');
+  await guard.row(() => eraseRevisionSubject(tenantId, forms), 'eraseRevisionSubject');
+  await guard.row(() => eraseCadenceSubject(tenantId, forms), 'eraseCadenceSubject');
+  guard.done();
 }
 
 export async function hardDeleteStrategy(tenantId: string, id: string): Promise<boolean> {

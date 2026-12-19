@@ -100,4 +100,8 @@ export const messages = {
   moderatorOutOfCohort: "{{persona}} — chairing, not in this cohort",
   boardContextStaleBody: "We couldn’t refresh this boardroom’s saved record of the plans it was given, so that record is out of date. Your advisors are still grounded in the plans you can read, checked fresh on every turn.",
   boardContextStaleOpen: "Open the boardroom anyway",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  advisorCount: '{{n}} advisors',
+  advisoryEmpty: 'No advisory boards yet.',
 } as const;

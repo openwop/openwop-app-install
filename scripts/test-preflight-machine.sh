@@ -31,7 +31,7 @@ run() {  # run [VAR=val …] -- <preflight args>; output in $TMP/out, exit in $R
   local envs=()
   while [ "$1" != -- ]; do envs+=("$1"); shift; done; shift
   env -i HOME="$TMP" PATH="$TMP/bin:/usr/bin:/bin" OPENWOP_PM_GIT="$TMP/bin/git" OPENWOP_PM_SYSCTL="$TMP/bin/sysctl" \
-    OPENWOP_PM_UNAME=Darwin OPENWOP_PM_TIMEOUT_S=2 ${envs[@]+"${envs[@]}"} bash "$PM" --repo "$TMP/repo" "$@" > "$TMP/out" 2>&1
+    OPENWOP_PM_UNAME=Darwin OPENWOP_PM_TIMEOUT_S=10 ${envs[@]+"${envs[@]}"} bash "$PM" --repo "$TMP/repo" "$@" > "$TMP/out" 2>&1
   RC=$?
 }
 has() { grep -qF -- "$1" "$TMP/out"; }
@@ -58,8 +58,12 @@ run -- --for deploy
 [ "$RC" = 1 ] && has "✗ gcloud:" && ok "expired gcloud auth → fails for a deploy" || bad "gcloud expired, deploy (rc $RC)"
 run -- --for train
 [ "$RC" = 0 ] && has "! gcloud:" && ok "expired gcloud auth → advisory for a train (it needs no gcloud)" || bad "gcloud expired, train advisory (rc $RC): $(cat "$TMP/out")"
+# Only this case needs a short bound. Every other stub answers at once, but at
+# load 22 a stub `git --version` overran 2 s and reddened train T10's re-gate
+# (2026-12-14), passing 3/3 alone. So the default bound is 10 s, and this case
+# pins 2 s to prove a hang is cut off.
 fit; stub gcloud 'sleep 30'
-start=$(date +%s); run -- --for drain; took=$(( $(date +%s) - start ))
+start=$(date +%s); run OPENWOP_PM_TIMEOUT_S=2 -- --for drain; took=$(( $(date +%s) - start ))
 [ "$RC" = 1 ] && has "hung" && [ "$took" -lt 15 ] && ok "a hanging token refresh → fails within the bound (${took}s)" || bad "gcloud hang (rc $RC, ${took}s): $(cat "$TMP/out")"
 fit; rm -f "$TMP/bin/gcloud"
 run -- --for drain

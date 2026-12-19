@@ -1,13 +1,14 @@
 /**
  * ADR 0288 P2 (grade-data CHAT-1) — deleting a conversation via the REAL route
  * cleans every sidecar that previously orphaned: the four host-owned stores
- * (feedback, reactions, read-state, exchange-idem) directly, and the two
- * feature-owned ones through the conversation-lifecycle seam (intent-ledger's
- * per-conversation row point-deleted; comments on the deleted messages pruned).
+ * (feedback, reactions, read-state, exchange-idem, and since core-shrink Wave 4
+ * the intent ledger's per-conversation row) directly, and the feature-owned
+ * comments through the conversation-lifecycle seam (comments on the deleted
+ * messages pruned).
  * A bystander conversation's sidecars survive untouched.
  *
  * TST-CKB-7. Red when the cascade stops deleting feedback, reactions, or the
- * exchange-idem claims, or stops firing the lifecycle seam (ledger + comments).
+ * exchange-idem claims, or stops deleting the intent ledger, or stops firing the lifecycle seam (comments).
  * Read-state is a DOUBLE GUARD: `deleteConversationCompletely` deletes it directly
  * AND `deleteConversationMeta` (conversationStore.ts) cascades `deleteReadMarkersOf`,
  * so removing either alone stays green — only removing both reds this case.
@@ -20,7 +21,7 @@ import { setMessageFeedback, listFeedbackForTenant } from '../src/host/messageFe
 import { addReaction, listReactionsForConversation } from '../src/host/messageReactionsStore.js';
 import { setReadMarker, getReadMarker } from '../src/host/conversationReadState.js';
 import { claimExchange } from '../src/host/conversationExchangeIdem.js';
-import { saveLedger, getLedger } from '../src/features/intent-ledger/ledgerStore.js';
+import { saveLedger, getLedger } from '../src/host/intentLedger/store.js';
 import { createComment, listThread } from '../src/features/comments/commentsService.js';
 import { PREAUTHORIZED_CALLER } from '../src/host/subjectAccess.js';
 /** Issue 6109 — a comments read as an org member (internal threads included). */
@@ -67,7 +68,7 @@ async function makeConversation(title: string, msgId: string): Promise<{ session
 }
 
 describe('conversation deletion cleans sidecars (ADR 0288 P2)', () => {
-  it('host sidecars cleaned directly; intent-ledger + comments via the seam; bystander intact', async () => {
+  it('host sidecars (intent-ledger included) cleaned directly; comments via the seam; bystander intact', async () => {
     const doomed = await makeConversation('Doomed chat', 'msg-doomed-1');
     const keeper = await makeConversation('Keeper chat', 'msg-keeper-1');
     // The create response carries no tenantId; bearer-authed requests have no

@@ -35,7 +35,10 @@ const d = join(ledger, 'fp', lane, createHash('sha256').update(file).digest('hex
 const id = createHash('sha256').update(mods.join('\n')).digest('hex').slice(0, 40);
 writeFileSync(join(ledger, 'blobs', `${id}.json.gz`), gzipSync(JSON.stringify(mods)));
 // FP_COMMIT: the commit it was recorded at; FP_AT: when (default now).
-writeFileSync(join(d, 'h.json.gz'), gzipSync(JSON.stringify({ recordedAt: process.env.FP_AT || new Date().toISOString(), loaded: id, commit: process.env.FP_COMMIT || null, testFile: file })));
+// FP_READS: comma-separated repo files it READ (a second blob, as tracegate.mjs writes).
+const reads = (process.env.FP_READS || '').split(',').filter(Boolean); let rid;
+if (reads.length) { rid = createHash('sha256').update('r\n' + reads.join('\n')).digest('hex').slice(0, 40); writeFileSync(join(ledger, 'blobs', `${rid}.json.gz`), gzipSync(JSON.stringify(reads))); }
+writeFileSync(join(d, 'h.json.gz'), gzipSync(JSON.stringify({ recordedAt: process.env.FP_AT || new Date().toISOString(), loaded: id, ...(rid ? { reads: rid } : {}), commit: process.env.FP_COMMIT || null, testFile: file })));
 JS
 fp() { node "$TMP/fp.mjs" "$@"; }
 NEUTRAL=backend/typescript/src/host/analytics/analyticsQuery.ts
@@ -45,10 +48,57 @@ UL="$TMP/unit-ledger"; mkdir -p "$UL"
 UREPO="$TMP/urepo"; mkdir -p "$UREPO"; git -C "$UREPO" init -q -b main
 ( cd "$UREPO" && echo 0 > base.txt && git add -A && git -c user.email=t@t -c user.name=t commit -qm u0 && echo 1 > other.txt && git add -A && git -c user.email=t@t -c user.name=t commit -qm u1 )
 export FP_COMMIT="$(git -C "$UREPO" rev-parse HEAD~1)"
-for t in workflow-author-draft adr1192-analytics-parquet plain a b; do fp "$UL" "backend/typescript/test/$t.test.ts" "$NEUTRAL"; done
+for t in workflow-author-draft adr1192-analytics-parquet plain b; do fp "$UL" "backend/typescript/test/$t.test.ts" "$NEUTRAL"; done
+FP_READS=docs/qualification/ledger.json fp "$UL" backend/typescript/test/a.test.ts "$NEUTRAL"
 fp "$UL" backend/typescript/test/kb-cross-org-isolation.test.ts "$NEUTRAL" backend/typescript/src/storage/postgresKb.ts
 fp "$UL" backend/typescript/test/kb-cross-org.test.ts "$NEUTRAL" backend/typescript/src/storage/postgresKb.ts
 fp "$UL" backend/typescript/test/jwt-thing.test.ts "$NEUTRAL" backend/typescript/src/byok/textRedaction.ts
+# ADR 1229 correction (2026-12-11): loading a translation catalog or a types-only
+# module is not loading auth. The first three are the files batch/core-shrink-w0
+# was stopped on; their module lists carry the auth/byok catalogs exactly as the
+# real kept footprints did (contextPickerReads: auth/i18n/en.ts + byok/i18n/en.ts).
+FEN=frontend/react/src/features/advisory-board/AdvisoryBoardPage.tsx
+fp "$UL" frontend/react/src/features/advisory-board/__tests__/contextPickerReads.test.tsx "$FEN" frontend/react/src/auth/i18n/en.ts frontend/react/src/byok/i18n/en.ts frontend/react/src/auth/i18n/pt-BR.ts
+fp "$UL" frontend/react/src/canvas/__tests__/collabTypes.test.ts "$FEN" frontend/react/src/auth/i18n/en.ts frontend/react/src/byok/i18n/en.ts frontend/react/src/auth/authTypes.ts frontend/react/src/auth/authConstants.ts
+fp "$UL" frontend/react/scripts/__tests__/bundleBudgetHashNoise.test.ts frontend/react/scripts/check-bundle-budget.mjs
+fp "$UL" backend/typescript/test/whd18-certification-bundle-routes.test.ts "$NEUTRAL"
+fp "$UL" frontend/react/src/features/marketplace/__tests__/bundledPackHonesty.test.tsx "$FEN"
+# Real auth / payments code still makes a neutral test critical, catalog or not.
+fp "$UL" frontend/react/src/features/cms/__tests__/heroArt.test.tsx "$FEN" frontend/react/src/auth/i18n/en.ts frontend/react/src/auth/backendSession.ts
+fp "$UL" frontend/react/src/canvas/__tests__/collabReal.test.ts "$FEN" frontend/react/src/auth/i18n/en.ts frontend/react/src/auth/finalizeSession.ts
+fp "$UL" frontend/react/src/features/x/__tests__/profileLoad.test.tsx "$FEN" frontend/react/src/auth/session.ts
+fp "$UL" backend/typescript/test/report-totals.test.ts "$NEUTRAL" backend/typescript/src/features/billing/stripeApi.ts
+fp "$UL" frontend/react/src/features/x/__tests__/sneaky.test.tsx "$FEN" frontend/react/src/auth/authHelpers.ts
+fp "$UL" frontend/react/src/features/x/__tests__/unreadable.test.tsx "$FEN" frontend/react/src/auth/goneTypes.ts
+fp "$UL" frontend/react/src/features/x/__tests__/catalogIndex.test.tsx "$FEN" frontend/react/src/auth/i18n/index.ts
+fp "$UL" frontend/react/src/features/x/__tests__/catalogAndClient.test.tsx "$FEN" frontend/react/src/byok/i18n/en.ts frontend/react/src/byok/lib/byokClient.ts
+# A checkout holding the types-only / constants-only modules (read as TEXT), and
+# one named like them that holds code.
+UROOT="$TMP/uroot"; mkdir -p "$UROOT/frontend/react/src/auth"
+cat > "$UROOT/frontend/react/src/auth/authTypes.ts" <<'TS'
+/** Types only. */
+import type { User } from '../features/users/usersClient.js';
+export type Session = {
+  readonly user: User | null;
+  readonly resolved: boolean;
+};
+export interface Grant { id: string }
+export type Kind =
+  | 'a'
+  | 'b';
+export type { User };
+TS
+cat > "$UROOT/frontend/react/src/auth/authConstants.ts" <<'TS'
+// Literal constants only.
+export const SESSION_COOKIE = 'owp_session';
+export const MAX_AGE_S = 3600;
+export const STRICT: boolean = true;
+TS
+cat > "$UROOT/frontend/react/src/auth/authHelpers.ts" <<'TS'
+export type Session = { user: string | null };
+export const SESSION_COOKIE = 'owp_session';
+export function readSession(): Session { return { user: document.cookie }; }
+TS
 # Kept records, made by the REAL tracegate.mjs report dropping a failed file.
 realdrop() { # realdrop <ledger> <file> <module…>
   local led="$1" file="$2"; shift 2; fp "$led" "$file" "$@"
@@ -60,6 +110,7 @@ realdrop() { # realdrop <ledger> <file> <module…>
 realdrop "$UL" backend/typescript/test/dropped-neutral.test.ts "$NEUTRAL"
 realdrop "$UL" backend/typescript/test/dropped-storage.test.ts "$NEUTRAL" backend/typescript/src/storage/postgresKb.ts
 realdrop "$UL" backend/typescript/test/dropped-old.test.ts "$NEUTRAL"
+FP_READS=docs/qualification/kept.json realdrop "$UL" backend/typescript/test/dropped-reads.test.ts "$NEUTRAL"
 node -e '
   const z=require("zlib"),fs=require("fs"),c=require("crypto"),p=require("path");
   const f=p.join(process.argv[1],"dropped-loaded","backend",c.createHash("sha256").update("backend/typescript/test/dropped-old.test.ts").digest("hex").slice(0,32)+".json.gz");
@@ -103,12 +154,49 @@ eq('no footprint: the verdict is unknown (pre-1229 path), not critical', (await 
 eq('a footprint kept before the drop is read (neutral)', await crit('backend/typescript/test/dropped-neutral.test.ts'), null);
 eq('a footprint kept before the drop is read (storage/)', await crit('backend/typescript/test/dropped-storage.test.ts'), 'erasure-tenant');
 eq('a kept record older than 14 days is not used', await crit('backend/typescript/test/dropped-old.test.ts'), 'no-footprint');
+eq('a record kept by the real tracegate.mjs report keeps what the test READ', m.footprintOf('backend/typescript/test/dropped-reads.test.ts', UL)?.reads, ['docs/qualification/kept.json']);
+// ADR 1229 correction (2026-12-11): narrowed, not weakened.
+const UROOT = process.argv[6];
+const critR = async (f, t = '') => (await m.criticalArea(f, t, { ledger: UL, root: UROOT }))?.area ?? null;
+eq('contextPickerReads (loads the auth + byok i18n catalogs only) is NOT critical', await critR('frontend/react/src/features/advisory-board/__tests__/contextPickerReads.test.tsx'), null);
+eq('collabTypes loading catalogs + a types-only + a literal-constants auth module is NOT critical', await critR('frontend/react/src/canvas/__tests__/collabTypes.test.ts'), null);
+eq('bundleBudgetHashNoise (a JS build bundle, not a paid bundle) is NOT critical', await critR('frontend/react/scripts/__tests__/bundleBudgetHashNoise.test.ts'), null);
+eq('a certification bundle is not a paid bundle', await critR('backend/typescript/test/whd18-certification-bundle-routes.test.ts'), null);
+eq('a bundled pack is not a paid bundle', await critR('frontend/react/src/features/marketplace/__tests__/bundledPackHonesty.test.tsx'), null);
+eq('a paid-bundle test path is still payments', await critR('backend/typescript/test/bundle-gating-invariant.test.ts'), 'payments');
+eq('the bundle shop test path is still payments', await critR('frontend/react/src/features/marketplace/__tests__/BundleShopPage.test.tsx'), 'payments');
+eq('bundle purchase path is still payments', await critR('backend/typescript/test/adr0892-bundle-purchase-auto-enable.test.ts'), 'payments');
+eq('a test that loads auth/backendSession.ts (beside the catalog) is still critical', await critR('frontend/react/src/features/cms/__tests__/heroArt.test.tsx'), 'auth');
+eq('a test that loads auth/finalizeSession.ts is still critical', await critR('frontend/react/src/canvas/__tests__/collabReal.test.ts'), 'auth');
+eq('a test that loads auth/session.ts is still critical', await critR('frontend/react/src/features/x/__tests__/profileLoad.test.tsx'), 'auth');
+eq('a test that loads billing/stripeApi.ts is still critical', await critR('backend/typescript/test/report-totals.test.ts'), 'payments');
+eq('a types-and-constants module that also holds a function is still critical', await critR('frontend/react/src/features/x/__tests__/sneaky.test.tsx'), 'auth');
+eq('a module the checkout cannot read is still critical (not proven inert)', await critR('frontend/react/src/features/x/__tests__/unreadable.test.tsx'), 'auth');
+eq('i18n/index.ts is code, not a catalog: still critical', await critR('frontend/react/src/features/x/__tests__/catalogIndex.test.tsx'), 'auth');
+eq('a byok catalog beside byokClient.ts is still critical', await critR('frontend/react/src/features/x/__tests__/catalogAndClient.test.tsx'), 'secrets');
+eq('the auth and payments path words still fire', [await critR('frontend/react/src/auth/__tests__/x.test.ts'), await critR('backend/typescript/test/stripe-webhook-routing.test.ts')], ['auth', 'payments']);
+eq('catalog paths', ['frontend/react/src/auth/i18n/en.ts', 'frontend/react/src/auth/i18n/pt-BR.ts', 'frontend/react/src/i18n/locales/fr/ui.ts', 'x/locales/es.json', 'frontend/react/src/auth/i18n/index.ts', 'frontend/react/src/i18n/resources.ts', 'frontend/react/src/auth/en.ts'].map((p) => m.CATALOG_MODULE.test(p)), [true, true, true, true, false, false, false]);
+eq('types/constants text', [
+  m.isTypesOrConstantsOnly("export type A = { b: string };\nexport interface C {\n  d: number;\n}\n"),
+  m.isTypesOrConstantsOnly("export const K = 'v';\nexport const N = 3;\n"),
+  m.isTypesOrConstantsOnly("export const K = 'v';\nexport function f() { return 1; }\n"),
+  m.isTypesOrConstantsOnly("export const L = ['a', 'b'];\n"),
+  m.isTypesOrConstantsOnly("export const K = compute();\n"),
+  m.isTypesOrConstantsOnly("import { x } from './y.js';\nexport type A = typeof x;\n"),
+  m.isTypesOrConstantsOnly("export class S {}\n"),
+  m.isTypesOrConstantsOnly(''),
+], [true, true, false, false, false, false, false, false]);
+const r5 = await m.classifyPackets([{ id: 'p5', lane: 'frontend', head: 'abc', failed: ['frontend/react/src/features/advisory-board/__tests__/contextPickerReads.test.tsx', 'frontend/react/src/canvas/__tests__/collabTypes.test.ts', 'frontend/react/scripts/__tests__/bundleBudgetHashNoise.test.ts'].map((file) => ({ file, text: 'Error: Test timed out in 5000ms.', recheckAlone: 'passed' })) }], { ledger: UL, root: UROOT });
+eq('the batch/core-shrink-w0 frontend red is no longer a critical stop (frontend ⇒ unknown: one identical re-gate)', r5.class, 'unknown');
+const r6 = await m.classifyPackets([{ id: 'p6', lane: 'frontend', head: 'abc', failed: [{ file: 'frontend/react/src/features/cms/__tests__/heroArt.test.tsx', text: 'Error: Test timed out in 5000ms.', recheckAlone: 'passed' }] }], { ledger: UL, root: UROOT });
+eq('a red that loads auth/backendSession.ts is still a critical stop', r6.class, 'critical');
 const UR = process.argv[4];
 const pk = [{ id: 'p4', lane: 'backend', head: 'abc', failed: [{ file: 'backend/typescript/test/a.test.ts', text: 'Error: Test timed out in 5000ms.', recheckAlone: 'passed' }] }];
 const ck = (o) => m.classifyPackets(pk, { ledger: UL, root: UR, baseRef: 'HEAD', ...o });
 eq('diff of non-source files: still flaky', (await ck({ changed: ['f1.txt'] })).class, 'flaky');
 eq('diff touches critical source: unknown', (await ck({ changed: ['backend/typescript/src/storage/y.ts'] })).class, 'unknown');
 eq('diff changes a module the test loaded: unknown', (await ck({ changed: ['backend/typescript/src/host/analytics/analyticsQuery.ts'] })).class, 'unknown');
+eq('diff changes a file the test READ (not loaded): unknown', (await ck({ changed: ['docs/qualification/ledger.json'] })).class, 'unknown');
 eq('diff unreadable: unknown', (await ck({ changed: null })).class, 'unknown');
 eq('a diff check with no base ref: unknown', (await ck({ changed: ['f1.txt'], baseRef: undefined })).class, 'unknown');
 const fresh = (fp) => m.footprintStale('backend/typescript/test/a.test.ts', fp, { root: UR, baseRef: 'HEAD' });
@@ -118,6 +206,8 @@ eq('footprint with no commit', !!fresh({ modules: [N], commit: null, recordedAt:
 eq('footprint at a commit the checkout lacks (stale, reviewer demo)', /not in the train checkout/.test(fresh({ modules: [N], commit: 'deadbeef0000', recordedAt: NOW })), true);
 eq('footprint recorded over 72 h ago', /over 72 h ago/.test(fresh({ modules: [N], commit: C0, recordedAt: '2026-10-15T00:00:00Z' })), true);
 eq('a loaded module changed since the footprint commit', /other\.txt changed since its footprint/.test(fresh({ modules: ['other.txt'], commit: C0, recordedAt: NOW })), true);
+eq('a file it READ changed since the footprint commit', /other\.txt changed since its footprint/.test(fresh({ modules: [N], reads: ['other.txt'], commit: C0, recordedAt: NOW })), true);
+eq('a file under a directory it READ is covered; a sibling name is not', m.footprintHits({ modules: [], reads: ['docs/q'] }, ['docs/q/new.json', 'docs/qx.json', 'docs/q']), ['docs/q/new.json', 'docs/q']);
 eq('kb-cross-org-isolation timeout packet is NOT flaky', (await m.classifyPackets([{ id: 'p2', lane: 'backend', head: 'abc', failed: [{ file: 'backend/typescript/test/kb-cross-org-isolation.test.ts', text: 'Error: Test timed out in 5000ms.', recheckAlone: 'passed' }] }], { ledger: UL })).class, 'critical');
 const f = (file, kind, o = {}) => ({ file, lane: file.startsWith('frontend/') ? 'frontend' : 'backend', kind, critical: null, recheckAlone: 'passed', ...o });
 eq('verdict flaky', m.verdict([f('backend/typescript/test/a.test.ts', 'timeout'), f('backend/typescript/test/b.test.ts', 'load')]).class, 'flaky');
@@ -131,7 +221,7 @@ const c = await m.classifyPackets([{ id: 'p1', lane: 'backend', head: 'abc', fai
 eq('classifyPackets', [c.class, c.files[0].kind, c.files[0].miss, c.files[0].packets], ['flaky', 'timeout', true, ['p1']]);
 console.log(out.join('\n'));
 JS
-node "$TMP/unit-flaky.mjs" "$LIB/train-flaky.mjs" "$UL" "$UREPO" "$FP_COMMIT" > "$TMP/unit-flaky" 2>&1 || true
+node "$TMP/unit-flaky.mjs" "$LIB/train-flaky.mjs" "$UL" "$UREPO" "$FP_COMMIT" "$UROOT" > "$TMP/unit-flaky" 2>&1 || true
 while IFS= read -r l; do case "$l" in OK*) ok "${l#OK }" ;; BAD*) bad "${l#BAD }" ;; *) bad "unit output: $l" ;; esac; done < "$TMP/unit-flaky"
 
 # ── unit: train-window.mjs ───────────────────────────────────────────────────

@@ -131,7 +131,9 @@ export function registerFormContentSeamRoutes(app: Express): void {
           editable: true,
         })),
         // Surfaced so a failure names the catalog the host actually honours.
-        hostControls: [...FIELD_TYPES],
+        // ADR 0558 — minus `pageBreak`: a step marker is not a control a pack
+        // field can land on (packs speak the wire vocabulary, which has none).
+        hostControls: FIELD_TYPES.filter((t) => t !== 'pageBreak'),
       });
     } catch (err) {
       next(err);

@@ -19,13 +19,18 @@ import { join, relative } from 'node:path';
 const SRC = join(process.cwd(), 'src');
 
 const BASELINE: Record<string, number> = {
+  // Superadmin settings forms, not create forms; moved out of chrome into features (ADR 1241 W1b).
+  'features/heartbeat-admin/HeartbeatSettingsPage.tsx': 1,
+  'features/managed-tier-admin/FreeTierSettingsPage.tsx': 1,
   'features/advisory-board/AdvisoryBoardPage.tsx': 1,
   'features/agent-knowledge/AgentKnowledgePanel.tsx': 4,
   'features/brand/BrandPage.tsx': 1,
   'features/campaign-brief/CampaignBriefPage.tsx': 3,
-  'features/campaign-connectors/CampaignConnectorsPage.tsx': 2,
+  'features/campaign-connectors/CampaignConnectorsPage.tsx': 1,
   'features/campaign-intel/CampaignIntelPage.tsx': 1,
   'features/campaign-intel/SpendCapsPanel.tsx': 2,
+  // INT-05 — a what-if calculator: it adds a budget-split scenario to compare in the panel; nothing is created.
+  'features/campaign-intel/WhatIfPanel.tsx': 1,
   'features/campaign-ops/ClientCollaboratorsPanel.tsx': 2,
   'features/campaign-ops/OperationsPage.tsx': 3,
   'features/campaign-ops/TeamPanel.tsx': 1,
@@ -68,7 +73,7 @@ const BASELINE: Record<string, number> = {
   'features/priority-matrix/PriorityMatrixPage.tsx': 3,
   'features/product-discovery/DiscoveryPage.tsx': 3,
   'features/production/ProductionPage.tsx': 1,
-  'features/projects/ProjectLedgerTab.tsx': 1,
+  'features/team-intent-ledger/ProjectLedgerTab.tsx': 1, // core-shrink W2c — moved from features/projects
   'features/promotions/PromotionsPage.tsx': 1,
   'features/recommendations/RecommendationsPage.tsx': 2,
   'features/settings-shell/SecurityPanel.tsx': 1,

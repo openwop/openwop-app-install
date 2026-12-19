@@ -201,3 +201,44 @@ if ever wanted).
 | 2b — media/tables | implemented — tables (`@tiptap/extension-table`, resizable, GFM export) + images (`@tiptap/extension-image` via the shared `MediaPickerDialog` — tenant-scoped Media asset URL, `allowBase64:false`); slash `table` + Table/Image toolbar buttons; `orgId` added to the `EditorSurface` seam; md-export extended. Math (custom KaTeX node) + chart/embed (NodeViews + security) → Phase 2b-2 |
 | 2b-2 — math | implemented — a `mathBlock` KaTeX node (atom; NodeView via `katex.render`, `throwOnError:false` degrades to source) edited through a LaTeX modal (textarea + live preview); `∑` toolbar button (insert/edit selected); md-export → `$$…$$` (FE+BE). KaTeX split into its own lazy chunk (also shrank the markdown chunk 207→52 kB gz). Chart + embed (NodeViews + security review) → Phase 2b-3 |
 | 2b-3 — chart + embed | implemented — two atom nodes rendered via **`ReactNodeViewRenderer`** so they render identically in the surface AND the read-only renderer: `chartBlock` (reuses the chat `ChartRenderer` — inline SVG from a JSON spec, no charting lib) + `embedBlock` (reuses the chat `SandboxedArtifactFrame` — `sandbox="allow-scripts"` opaque-origin + `default-src 'none'` no-egress CSP + `srcDoc`-only). Each has a toolbar button (`BarChartIcon`/`MonitorIcon`) opening an insert/edit modal with a live preview. Content stored inline in the canvas PM-JSON (no new route/wire); md-export → fenced ` ```chart `/` ```html ` blocks (FE+BE), docx → italic placeholders; validator caps embed HTML at 512 KB. **Security posture:** an embed's script is neutralised even in a shared/public viewer's browser (no same-origin ⇒ no cookie/token access; no egress ⇒ no exfiltration) — the same isolation boundary the app already accepts for chat `interactive.html` artifacts. i18n ×4; schema + serializer + validator tests |
+
+
+### Accepted correction — 2026-11-11: staged drafts retain their original owner
+
+> **Rescue note — 2026-12-01 (what actually landed).** Codex wrote this against an "auth scope
+> snapshot" API that main never adopted (dropped in the Codex rescue). It landed on main's
+> existing identity signal instead: each stage records `getCurrentAuthChangeEvent()` and is
+> handed out only while that same event is current, across all four read paths (the one-shot
+> stage, the deck's claim and release, and per-tab targeted stages, which postdate this
+> text). There is no "pending" auth phase on main; workspace switches reload the app
+> (ADR 1148 D2a), which clears the module. Witness: `composerSeed.owner.test.ts`
+> (mutation-checked).
+
+Phase 5b's one-shot slot previously retained only text. Source review found that
+a valid A stage could wait for navigation/mount while auth or workspace scope
+retired, and a later B composer could consume A's text. Editable draft text is
+still private presentation state; one-shot consumption alone is not ownership.
+No runtime reproduction or deployed prevalence is established by this review.
+
+The existing slot now pairs its text with the original exact settled canonical
+auth snapshot. Staging while pending/unknown refuses. Consumption clears the
+one-shot slot and returns text only while that same snapshot remains current
+and settled; it never acquires the destination's newer authority. Auth/workspace/
+session/logout retirement and ABA cannot revive a staged draft. A same-owner
+credential refresh also retires the exact snapshot conservatively; a fresh
+explicit stage can then proceed. Empty text still clears the slot and a current
+new stage replaces a previous one.
+
+Public stage/take signatures, the existing live/submitting sink routing and the
+composer consumer APIs are unchanged. This adds no subscription, history,
+identity store, backend, wire shape or send/provider action. Each asynchronous
+producer must still prove its original ownership before staging; ADR 1039's
+save-to-chat correction handles that separate producer boundary. This change
+does not repair arbitrary stale producers that call stage under a later owner.
+
+Source-authored tests retain the existing one-shot/live/submitting assertions
+and add post-stage canonical retirement/ABA/pending cases, current positives and
+actual ChatInput mount/draft-key consumption with fresh-owner editing and no
+send. A selected original composer-source witness is prospective only. All new
+tests, statics, full canonical gate and deployment checks remain UNRUN; this
+accepted source correction is not an implemented or green claim.

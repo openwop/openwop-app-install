@@ -9,12 +9,14 @@ import { buildYourFirstFunnel } from './content/build-your-first-funnel.js';
 import { connectYourAi } from './content/connect-your-ai.js';
 import { openYourStorefront } from './content/open-your-storefront.js';
 import { campaignStudioFirstBrief } from './content/campaign-studio-first-brief.js';
+import { campaignStudioReviewToResults } from './content/campaign-studio-review-to-results.js';
 import { modelYourFirstPart } from './content/model-your-first-part.js';
 import { setUpClaudeCode } from './content/set-up-claude-code.js';
 
 export const TUTORIALS: TutorialData[] = [
   connectYourAi,
   campaignStudioFirstBrief,
+  campaignStudioReviewToResults,
   buildYourFirstFunnel,
   openYourStorefront,
   modelYourFirstPart,

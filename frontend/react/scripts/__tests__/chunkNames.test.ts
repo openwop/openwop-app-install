@@ -64,9 +64,11 @@ describe('check-bundle-budget — named overrides', () => {
     expect(r.code).toBe(1);
   });
 
-  it('does not count a lazy locale chunk as the eager i18n chunk', () => {
-    const r = runBudget([...HEALTHY.filter((f) => !f.startsWith('i18n-')), 'i18n-pt-BR-AbCdEf12.js']);
-    expect(r.out).toContain('PER_CHUNK_GZIP_BUDGET key "i18n" matches no built chunk');
+  // Was the `i18n` case until #6578 retired the `i18n` override (i18next 26 moved the
+  // runtime to its own chunk). The exact-name rule now covers every override key.
+  it('does not count a chunk that only shares the override prefix (katex-fonts) as katex', () => {
+    const r = runBudget([...HEALTHY.filter((f) => !f.startsWith('katex-')), 'katex-fonts-AbCdEf12.js']);
+    expect(r.out).toContain('PER_CHUNK_GZIP_BUDGET key "katex" matches no built chunk');
     expect(r.code).toBe(1);
   });
 

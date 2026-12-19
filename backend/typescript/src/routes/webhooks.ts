@@ -121,8 +121,9 @@ export function registerWebhookRoutes(app: Express, deps: Deps): void {
   const { storage } = deps;
 
   // Subscribe once at boot to fan out events to registered webhooks.
-  // The subscription persists for the lifetime of the process.
-  getEventLog().subscribe((event) => {
+  // The subscription persists for the lifetime of the process; a repeat boot in
+  // the same process replaces it (ADR 1237 P2), so only the live storage delivers.
+  getEventLog().subscribeAs('webhooks.fanout', (event) => {
     deliverToSubscribers(storage, event).catch((err) => {
       log.warn('webhook fanout error', { error: err instanceof Error ? err.message : String(err) });
     });

@@ -32,8 +32,9 @@ const BEACON_PREFIXES = [
 ];
 
 /** Org-bound public prefixes servable on a custom domain. `public-forms` is
- *  deliberately absent in v1: its path carries no orgId to pin (recorded in
- *  ADR 0295).
+ *  deliberately absent: its path carries no orgId to pin (recorded in ADR 0295).
+ *  A form on a customer's page is posted to that PAGE instead (`formPostRewrite`),
+ *  which is pinned to the bound org like every other document.
  *
  *  Derived through `vendorPath` (the canonical RFC 0181 root), never written as
  *  literals (ADR 0654 / ADR 0812). */
@@ -65,6 +66,8 @@ function seg(raw: string | undefined): string | null {
  *   /p/:slug                → the page prerender
  *   /pod/:show              → the podcast SHOW prerender
  *   /pod/:show/:episode     → the podcast EPISODE prerender
+ *   /sitemap.xml            → the org's sitemap, with this domain's URLs (PAG-09)
+ *   /robots.txt             → the org's robots file, naming this domain's sitemap
  */
 function documentRewrite(path: string, orgId: string): string | null {
   const base = `${vendorPath('/public')}/${encodeURIComponent(orgId)}`;
@@ -73,6 +76,11 @@ function documentRewrite(path: string, orgId: string): string | null {
   if (path === '/') return page('home');
   if (path === '/pricing') return page('pricing');
   if (path === '/blog') return `${base}/blog/prerender`;
+  // Campaign Studio PAG-09 — crawlers ask the origin root for these two, and a
+  // custom domain used to answer 404. GET/HEAD only: `formPostRewrite` admits
+  // page prerender targets alone.
+  if (path === '/sitemap.xml') return `${base}/sitemap.xml`;
+  if (path === '/robots.txt') return `${base}/robots.txt`;
 
   let m = /^\/blog\/([^/]+)$/.exec(path);
   if (m) { const s = seg(m[1]); return s === null ? null : page(s); }
@@ -89,6 +97,16 @@ function documentRewrite(path: string, orgId: string): string | null {
     return show === null || ep === null ? null : `${base}/podcasts/${encodeURIComponent(show)}/prerender/${encodeURIComponent(ep)}`;
   }
   return null;
+}
+
+/**
+ * A form posted to the page it is on (ADR 0295 correction 2026-12-15): the same
+ * rewrite as the page's GET, for CMS pages only. The blog index and the podcast
+ * pages hold no form, so a POST there stays a 404.
+ */
+function formPostRewrite(path: string, orgId: string): string | null {
+  const target = documentRewrite(path, orgId);
+  return target?.startsWith(`${vendorPath('/public')}/${encodeURIComponent(orgId)}/prerender/`) ? target : null;
 }
 
 /** Extract the `:orgId` segment right after a matched prefix. */
@@ -231,7 +249,9 @@ export function customDomainMiddleware() {
       // own 404 and is charged only to the client's miss bucket.
       const now = Date.now();
       const ip = clientIp(req);
-      const isDocument = (req.method === 'GET' || req.method === 'HEAD') && documentRewrite(req.path, bound.orgId) !== null;
+      const target = req.method === 'GET' || req.method === 'HEAD' ? documentRewrite(req.path, bound.orgId)
+        : req.method === 'POST' ? formPostRewrite(req.path, bound.orgId) : null;
+      const isDocument = target !== null;
       const pathOrg = isDocument ? null : orgFromPath(req.path);
       if (!isDocument && (pathOrg === null || pathOrg !== bound.orgId)) {
         if (over(ipWindows, `miss|${ip}`, now, missIpLimit(), 50_000)) {
@@ -259,19 +279,17 @@ export function customDomainMiddleware() {
         return;
       }
       // ADR 0384/0390/0391 — DOCUMENT paths on a bound host (`/`, `/p/:slug`,
-      // `/pricing`, `/blog[/:slug]`, `/pod/:show[/:episode]`, GET/HEAD only)
+      // `/pricing`, `/blog[/:slug]`, `/pod/:show[/:episode]`)
       // rewrite to the org's prerender routes: there is no SPA shell on a
       // customer hostname, so ALL clients (bots and humans) get the semantic
       // prerendered page — strictly better than the pre-0384 uniform 404. Every
       // rewrite target is inside the org-pinned public prefix, so the org
-      // equality invariant below holds by construction.
-      if (req.method === 'GET' || req.method === 'HEAD') {
-        const target = documentRewrite(req.path, bound.orgId);
-        if (target !== null) {
-          req.url = target;
-          next();
-          return;
-        }
+      // equality invariant below holds by construction. A POST to a page path is
+      // that page's form.
+      if (target !== null) {
+        req.url = target;
+        next();
+        return;
       }
       const orgId = orgFromPath(req.path);
       if (orgId === null || orgId !== bound.orgId) {

@@ -1,3 +1,4 @@
+import { FAILED_ATTEMPT, HISTORICAL_FAILED_ATTEMPT, failedPresentation, retryFailedPresentation } from './lib/failedConversationAttempt.js';
 /**
  * Single chat message bubble. User vs assistant differentiated by:
  *   - alignment (right vs left)
@@ -469,6 +470,9 @@ function MessageBubbleInner({ message, onRegenerate, onFeedback, onBranchFrom, b
         {!isUser && message.thoughts && (
           <ThoughtsDisclosure thoughts={message.thoughts} />
         )}
+        {(message.meta?.kind === FAILED_ATTEMPT || message.meta?.kind === HISTORICAL_FAILED_ATTEMPT || message.meta?.kind === 'failed-attempt-unsaved') && (
+          <p className="muted">{t(message.meta.kind === FAILED_ATTEMPT ? 'failedAttemptCaptured' : message.meta.kind === HISTORICAL_FAILED_ATTEMPT ? 'failedAttemptHistorical' : 'failedAttemptNotSaved')}</p>
+        )}
         {hasContent(message.content)
           ? <MessageRenderer content={message.content} markdown={!isUser} rendering={isUser ? undefined : message.meta?.rendering} />
           : message.isStreaming && !message.thoughts
@@ -540,7 +544,7 @@ function MessageBubbleInner({ message, onRegenerate, onFeedback, onBranchFrom, b
           <ErrorCard
             error={message.meta.error}
             {...(onReconfigureBYOK ? { onReconfigure: onReconfigureBYOK } : {})}
-            {...(onRegenerate ? { onRetry: () => onRegenerate(message.id) } : {})}
+            {...(onRegenerate && (!failedPresentation(message) || retryFailedPresentation(message)) ? { onRetry: () => onRegenerate(message.id) } : {})}
           />
         )}
         {!isUser && message.reasoning && (

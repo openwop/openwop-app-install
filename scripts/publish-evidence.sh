@@ -128,6 +128,12 @@ SIGNING_SECRET="${OPENWOP_BUNDLE_SIGNING_KEY_SECRET:-openwop-app-bundle-signing-
 CONF_SECRET="${OPENWOP_CONFORMANCE_KEY_SECRET:-openwop-conformance-api-key}"
 BIN="${OPENWOP_CONFORMANCE_BIN:-$ROOT/backend/typescript/node_modules/.bin/openwop-conformance}"
 GC=(--project "$OPENWOP_DEPLOY_PROJECT" --account "$OPENWOP_DEPLOY_ACCOUNT")
+# Every `gcloud storage` call below runs sequentially, with no multiprocessing
+# worker pool to orphan (147 orphaned workers, 2.9 GB, MEASURED 2026-12-01; see
+# scripts/lib/gcloud-storage.mjs). These calls are lock writes conditioned on a
+# generation, so they keep no timeout: a killed `cp` that landed would strand
+# the lock.
+export CLOUDSDK_STORAGE_PROCESS_COUNT=1 CLOUDSDK_STORAGE_THREAD_COUNT=1
 LOCK="$ORIGIN/.cut-lock.json"
 
 if [ "$PRINT_CONFIG" -eq 1 ]; then

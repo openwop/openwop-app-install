@@ -5,7 +5,9 @@
  *
  * - `unbound` — the run is not a campaign run (or there is no run: route lanes
  *   use synthetic `hostext:` ids), or it is bound but unstamped while the toggle
- *   is OFF. The chokepoint keeps today's behaviour.
+ *   is OFF. The chokepoint keeps today's behaviour. One exception: a
+ *   send, post or spend for a PAUSED or ARCHIVED campaign is resolved (and so blocked)
+ *   whatever the toggle says. Pausing is the campaign's own switch, not an autonomy rule.
  * - `proceed` / `blocked` / `approve` — the D3 resolution over the run's frozen
  *   stamp, the run's own floors (MCP origin, attended fork), the client floor and
  *   the live campaign status (both through seams; skipped on a replay), and the
@@ -22,7 +24,7 @@ import { createLogger } from '../../observability/logger.js';
 import { factsDigest, laneOf } from './compile.js';
 import { AUTONOMY_STAMP_KEY, autonomyOrgOf, clientBoundOrg, runAutonomyOf } from './frozen.js';
 import { DEFAULT_APPROVER } from './presets.js';
-import { resolveCampaignAction, type ResolveFloors, type ResolutionLayer } from './resolve.js';
+import { resolveCampaignAction, type ResolveFloors, type ResolveInput, type ResolutionLayer } from './resolve.js';
 import { NON_EXTERNAL_CLASSES, type ActionClass, type ApproverSpec, type Decision, type RiskFacts } from './types.js';
 
 const log = createLogger('autonomy-enforce');
@@ -31,6 +33,8 @@ const log = createLogger('autonomy-enforce');
 
 /** The org's ADR 0921 client account, or `null` when the org is not an agency client (no client floor then). */
 export type AutonomyClientResolver = (tenantId: string, orgId: string) => Promise<NonNullable<ResolveFloors['client']> | null>;
+/** The status that decides whether a campaign may act: `paused` / `archived` also for one
+ *  stopped and then marked draft or complete. `null`: there is no such campaign (any more). */
 export type AutonomyCampaignStatusResolver = (tenantId: string, campaignId: string) => Promise<'draft' | 'active' | 'paused' | 'completed' | 'archived' | null>;
 export type AutonomyToggleResolver = (tenantId: string) => Promise<boolean>;
 
@@ -71,6 +75,45 @@ function tagOf(metadata: unknown): { campaignId: string; orgId: string } | null 
   return isObj(tag) && typeof tag.campaignId === 'string' && typeof tag.orgId === 'string' ? { campaignId: tag.campaignId, orgId: tag.orgId } : null;
 }
 
+/** What a stopped campaign may not do even with autonomy off: send, post or spend.
+ *  Publishing a page or a report is the policy's to decide, so it is not here. */
+const STOPPED_WITHOUT_POLICY: ReadonlySet<ActionClass> = new Set<ActionClass>(['ads.publish', 'ads.launch', 'ads.budget', 'email.campaign-send', 'sms.send', 'social.post']);
+
+const CAMPAIGN_STOP_REASONS = ['campaign_paused', 'campaign_archived', 'campaign_deleted'] as const;
+export type CampaignStopReason = (typeof CAMPAIGN_STOP_REASONS)[number];
+const isStopReason = (v: unknown): v is CampaignStopReason => CAMPAIGN_STOP_REASONS.some((r) => r === v);
+/** Does this error code say the policy, or the campaign's own state, blocked the action?
+ *  The run timeline keeps the same list (`frontend/react/src/runs/RunTimeline.tsx`). */
+export const isBlockedCode = (code: unknown): boolean => code === 'autonomy_blocked' || isStopReason(code);
+
+/** Is this campaign stopped (D3 layer 5)? `null` when it is not, or when no campaign
+ *  owner is registered. Ask only about a campaign a tag, a link or a ledger row NAMES:
+ *  one that is gone (its retired marker, or no row at all) is `campaign_deleted`, never
+ *  "running". Throws when the status cannot be read: that is not "running" either. */
+export async function campaignStopReason(tenantId: string, campaignId: string): Promise<CampaignStopReason | null> {
+  if (!campaignStatusResolver) return null;
+  const status = await campaignStatusResolver(tenantId, campaignId);
+  if (status === null) return 'campaign_deleted';
+  return status === 'paused' ? 'campaign_paused' : status === 'archived' ? 'campaign_archived' : null;
+}
+
+/** The code a chokepoint reports for a blocked verdict: the stop when the campaign's own
+ *  state blocked it, else the policy. */
+export function blockedCode(verdict: { reason: string; layer: ResolutionLayer }): 'autonomy_blocked' | CampaignStopReason {
+  const r = verdict.reason;
+  return verdict.layer === 'live' && isStopReason(r) ? r : 'autonomy_blocked';
+}
+
+/** The same question for the campaign a RUN belongs to. `null` for a run with no
+ *  campaign, and on a replay (which re-derives nothing from live state, and whose
+ *  real effects the replay guard refuses anyway). */
+export async function runCampaignStopReason(deps: { storage: Pick<Storage, 'getRun'>; tenantId: string; runId: string }): Promise<CampaignStopReason | null> {
+  if (currentEffectContext()?.replaying === true || deps.runId.startsWith('hostext:')) return null;
+  const run = await deps.storage.getRun(deps.runId);
+  const tag = run && run.tenantId === deps.tenantId ? tagOf(run.metadata) : null;
+  return tag ? campaignStopReason(deps.tenantId, tag.campaignId) : null;
+}
+
 export async function enforceCampaignAction(
   deps: { storage: Pick<Storage, 'getRun'>; tenantId: string; runId: string },
   args: { actionClass: ActionClass; facts: RiskFacts; ceiling?: 'none' | 'approve' | 'blocked'; contentHash?: string },
@@ -79,7 +122,12 @@ export async function enforceCampaignAction(
   if (!run || run.tenantId !== deps.tenantId) return { kind: 'unbound' };
   const ra = runAutonomyOf(run);
   if (!ra.bound) return { kind: 'unbound' };
-  if (!ra.stamp && run.metadata?.[AUTONOMY_STAMP_KEY] === undefined && !(toggleResolver ? await toggleResolver(deps.tenantId) : false)) return { kind: 'unbound' };
+  // With autonomy off there is no policy to apply, but a stopped campaign still stops.
+  let stopWithoutPolicy: CampaignStopReason | null = null;
+  if (!ra.stamp && run.metadata?.[AUTONOMY_STAMP_KEY] === undefined && !(toggleResolver ? await toggleResolver(deps.tenantId) : false)) {
+    if (STOPPED_WITHOUT_POLICY.has(args.actionClass)) stopWithoutPolicy = await runCampaignStopReason(deps);
+    if (stopWithoutPolicy === null) return { kind: 'unbound' };
+  }
 
   const replaying = currentEffectContext()?.replaying === true;
   const orgId = autonomyOrgOf(run.metadata, ra.stamp);
@@ -87,24 +135,26 @@ export async function enforceCampaignAction(
   const tag = orgId ? { orgId, ...(campaignId ? { campaignId } : {}) } : null;
   const external = !NON_EXTERNAL_CLASSES.has(args.actionClass);
   const floors: ResolveFloors = { ...ra.floors };
-  let live: { campaignStatus?: 'draft' | 'active' | 'paused' | 'completed' | 'archived' } | undefined;
+  let live: ResolveInput['live'];
   if (!replaying && tag) {
     const client = external && clientResolver ? await clientResolver(deps.tenantId, tag.orgId) : null;
     if (client) floors.client = client;
     else if (external && clientBoundOrg(run.metadata)) floors.client = 'missing';
-    const status = campaignStatusResolver && tag.campaignId ? await campaignStatusResolver(deps.tenantId, tag.campaignId) : null;
-    if (status) live = { campaignStatus: status };
+    if (campaignStatusResolver && tag.campaignId) live = { campaignStatus: (await campaignStatusResolver(deps.tenantId, tag.campaignId)) ?? 'deleted' };
   }
   let r = resolveCampaignAction({
     policy: ra.policy, actionClass: args.actionClass, facts: args.facts, floors,
     ...(args.ceiling ? { ceiling: args.ceiling } : {}), ...(live ? { live } : {}),
   });
   if (!orgId) r = { ...r, decision: { outcome: 'blocked', reason: 'approver_org_mismatch' }, ruleId: 'floor:approver-org', layer: 'floor', reasons: ['floor:approver_org_mismatch'] };
+  // Nobody turned a policy on, so the stop is the only reason: not the fail-closed fallback
+  // policy, whose own block would win the tie, and not an approver no policy asked for.
+  if (stopWithoutPolicy) r = { ...r, decision: { outcome: 'blocked', reason: stopWithoutPolicy }, ruleId: 'live:campaign-status', layer: 'live', reasons: [`live:${stopWithoutPolicy}`] };
   const attended = ra.floors.forkPosture === 'attended';
 
   if (external && !replaying) {
     await appendAudit(deps.tenantId, 'campaign.autonomy.decision', {
-      ...(tag ?? {}),
+      ...(tag ?? (stopWithoutPolicy ? tagOf(run.metadata) : null) ?? {}),
       runId: run.runId,
       actionClass: args.actionClass,
       factsDigest: factsDigest(args.facts),

@@ -20,13 +20,36 @@ import { StateCard } from '../../ui/StateCard.js';
 import { LockIcon } from '../../ui/icons/index.js';
 import { useScopeWriteAccess } from '../../lib/writeAccess.js';
 import { BILLING_MANAGE_SCOPE } from '../billing/billingClient.js';
-import { bundleHref, COMPARE_HREF, type LockedUpsell } from './lockedUpsell.js';
+import { bundleHref, COMPARE_HREF, loadUpsellData, resolveUpsell, type LockedUpsell } from './lockedUpsell.js';
+import { ExportDataButton } from '../billing/ExportDataButton.js';
+import type { LockedUpsellView } from '../registry.js';
 
 // `LockedState` reaches this module (and the data half) through ONE dynamic
-// import, so none of these dependencies are listed in the entry chunk's preload map.
+// import (`marketplaceFeature.lockedUpsell.resolve`), so none of these dependencies
+// are listed in the entry chunk's preload map.
 export { loadUpsellData, resolveUpsell } from './lockedUpsell.js';
 // ADR 0820 §7 — the lock page's "Export your data" button, through the same hop.
 export { ExportDataButton } from '../billing/ExportDataButton.js';
+
+/**
+ * Core-shrink S8 — the `FrontendFeature.lockedUpsell.resolve` half: the upsell for
+ * `featureId` (null when no bundle sells it), rendered as the prompt followed by
+ * "Export your data", which renders only for an admin/owner (ADR 0820 §7).
+ */
+export async function resolveLockedUpsell(featureId: string): Promise<LockedUpsellView | null> {
+  const upsell = resolveUpsell(featureId, await loadUpsellData());
+  if (!upsell) return null;
+  return {
+    bundleId: upsell.bundle.id,
+    purchasable: upsell.purchasable,
+    render: ({ featureId: id, onUpsellClick }) => (
+      <>
+        <LockedUpgradePrompt upsell={upsell} onUpsellClick={onUpsellClick} />
+        <ExportDataButton featureId={id} />
+      </>
+    ),
+  };
+}
 
 export function LockedUpgradePrompt({ upsell, onUpsellClick }: {
   upsell: LockedUpsell;

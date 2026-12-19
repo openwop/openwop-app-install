@@ -108,4 +108,7 @@ export const messages = {
   portalExpiresNotice: 'Ele para de funcionar em {{date}}. Copie agora: ele não será mostrado de novo.',
   suspendConfirmTitle: 'Suspender {{name}}?',
   suspendConfirmBody: 'O link do parceiro para de funcionar até você reativá-lo. Os links também expiram 180 dias após a emissão, então talvez seja preciso emitir um novo.',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Não foi possível carregar este bloco.',
+  dealsEmpty: 'Nenhum registro de negócio ainda.',
 } as const;

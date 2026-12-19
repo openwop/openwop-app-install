@@ -47,6 +47,10 @@ export function composeBackendFeatures(
     // import cycle (a test that imports a feature module first). The array has always
     // tolerated that transient hole; the registry is complete by the time anything
     // reads it. Validate only what is defined, and return the array unchanged.
+    // CORRECTED 2026-12-08 (ADR 1237 P2): "complete by the time anything reads it"
+    // is false. The return below is a COPY, so a hole present now stays for the
+    // life of the process. That was harmless only while each test file ran in its
+    // own process; the warm test pool loads the registry first (warmReset.ts).
     if (f === undefined) continue;
     const prior = owner.get(f.id);
     if (prior) errors.push(`duplicate feature id '${f.id}': ${prior} and ${describe(f, isAdopter)} — feature ids are never shared or renamed`);

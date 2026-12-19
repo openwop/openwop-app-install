@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/features/promotions/promotionsService.ts
++++ b/backend/typescript/src/features/promotions/promotionsService.ts
+@@ -122,7 +122,7 @@
+   const { forms, raw } = subjectKeyForms(subjectKey);
+   const keys = new Set([...forms, raw].map((f) => f.toLowerCase()));
+   const out = (await promotions.listForTenantIndexed(tenantId))
+-    .filter((p) => p.tenantId === tenantId && keys.has(p.createdBy.toLowerCase()))
++    .filter((p) => p.tenantId === tenantId)
+     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.promotionId.localeCompare(b.promotionId))
+     .map((p) => ({ promotionId: p.promotionId, orgId: p.orgId, name: p.name, type: p.type, active: p.active, createdBy: p.createdBy, createdAt: p.createdAt, updatedAt: p.updatedAt }));
+   return out.length ? { promotionsCreated: out } : {};

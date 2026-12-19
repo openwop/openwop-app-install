@@ -28,8 +28,9 @@ import { declareCollection } from './dataCatalog.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
 import { sanitizeFreeText } from '../byok/textRedaction.js';
 import { defangUntrustedFence, fenceUntrustedBlock } from './untrustedContent.js';
-import { registerCollaboratorEraseHook, registerCollaboratorPurgeHook } from './externalCollaborators.js';
+import { registerCollaboratorEraseHook, registerCollaboratorExportHook, registerCollaboratorPurgeHook } from './externalCollaborators.js';
 import { createLogger } from '../observability/logger.js';
+import type { SubjectExportSections } from './subjectExport.js';
 
 const log = createLogger('host.collaboratorTurnMemory');
 
@@ -126,6 +127,19 @@ export function registerCollaboratorTurnMemory(): void {
     return n;
   };
   registerCollaboratorEraseHook(forget);
+  // ADR 1227 P2 — the export mirror of `forget`: the collaborator's own messages in
+  // each stored conversation. The agent's replies are left out: they are the firm's
+  // agent output, not the collaborator's data.
+  registerCollaboratorExportHook(async (c) => {
+    const rows = (await memories.listForTenantIndexed(c.tenantId))
+      .filter((m) => m.tenantId === c.tenantId && m.collaboratorId === c.collaboratorId)
+      .map((m) => ({
+        grantId: m.grantId, orgId: m.orgId, startedAt: m.startedAt, updatedAt: m.updatedAt,
+        messages: m.messages.filter((x) => x.role === 'collaborator').map((x) => ({ text: x.text, at: x.at })),
+      }));
+    const out: SubjectExportSections = rows.length ? { collaboratorConversations: rows } : {};
+    return out;
+  });
   // An org teardown deletes the org's collaborators: their conversations go with them.
   registerCollaboratorPurgeHook(forget);
 }

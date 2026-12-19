@@ -341,6 +341,21 @@ catches the typed failure and returns `status:'failed'` (code `plan_invalid`)
 rather than letting an uncaught throw escape — the PROD2-R4 lesson (a node that
 throws instead of returning a status can take the campaign spine down).
 
+**Source correction — 2026-11-21, PIC-8 (awaiting qualification):** the `production.plan` artifact
+projects its existing five content fields from the normalized plan returned by
+`savePlan`, after the durable write, rather than from the raw model reply.
+The service remains the only cleaner/vendor-authority boundary. A missing or
+malformed saved-plan acknowledgement returns the existing `plan_invalid` failure
+without an artifact; no fallback reuses raw model content. The ordinary PIC-8
+regression reads the persisted row and retains the USD/no-ghost-vendor oracles.
+This source implementation awaits real-service native/causal/type/build/full-gate
+and served qualification. Controlled-ACK node diagnostics do not prove service
+cleaning, persistence, package selection or repair closure.
+
+**Proposed clarification — 2026-11-22, PIC-7 (external source afterimage; architecture/code review and qualification UNRUN):** for NEW and DRAFT plan writes, a surviving matching vendor takes `name` and `type` from its current tenant+org directory record. The existing model-name presence filter and bounded model `matchReason` remain; unknown/foreign IDs still drop. Model type is advisory rather than a new whole-plan rejection. The historical PIC-2 wording above is not a new promise to reject vendor label types. No previously stored row is rewritten on read.
+
+For an existing non-draft plan, directory labels are already a stored content snapshot. After ordinary validation and filtering, a candidate uses the same recommendation position and surviving-vendor position's stored labels only when the vendor ID also matches. This is not an ID-only lookup: duplicate/order-sensitive legacy snapshots remain distinct. Every other cleaned content field, including rationale, vendor ID and order, still passes the existing ADR0728 equality/refusal. A same-intent retry after a directory rename can succeed without silently refreshing that stored snapshot; changing actual cleaned content still refuses before the write. Returning the plan to draft explicitly permits current directory labels on the next save. Existing status/generatedAt/timestamp/retry bookkeeping, validation order and concurrency limitations are unchanged. No node-pack bytes/interface/version/app pin or publication change is proposed; PIC-8's acknowledgement projection is separate. This proposal supplies no real-service/native/type/build/gate/served or publication qualification.
+
 **Residual (honest scope — a smaller follow-up):** an *absent* required per-rec
 field (`assetType`, `executionRoute`, `rationale`) is still **soft-defaulted** by
 the cleaners (`executionRoute`→'internal', `assetType`→'asset', `rationale`→'')
@@ -351,3 +366,115 @@ already drops hallucinated vendors and a directory-backed vendor's `type` is
 advisory, so a hard plan-reject on it would regress PIC-1's drop-and-keep. So the
 boundary is closed-world for **structure + present-value enums**, not yet for
 absent-required-field presence.
+
+
+## Correction — 2026-11-10: canonical generated content and artifact parity (1423)
+
+Actual private run1415 completed with a model response whose budgets used
+low/high and whose timeline used phases. The open nested generation schema
+accepted that shape. The durable cleaners read min/max and milestones, silently
+recording zero estimates and an empty timeline; the artifact retained raw values.
+These are corrupted draft estimates, not evidence of free production or spend.
+
+Supplied nonempty budget/timeline/assessment shapes now fail typed content
+validation BEFORE cleaning or writing, rather than reinterpret unsupported keys.
+Explicit finite zero remains valid. Currency cosmetic normalization and valid
+range ordering remain existing policy. Generic absent/empty placeholder callers
+remain compatible: required canonical record fields still contain defaults, which
+are unknown placeholders and NOT verified free estimates. Omitting them would
+require a separate backend/frontend record/schema/renderer compatibility change.
+No old records are migrated or rewritten; the legacy UI ambiguity remains debt.
+
+The production node independently requires complete canonical content for a
+nonempty generated recommendation set: total/per-item budgets, timeline milestones
+and assessment. A deliberate empty recommendation draft keeps the existing sparse
+control, not a claim of useful full planning. Completeness and durable content
+errors share ONE existing node-level repair budget. Only the typed
+production_plan_content_invalid refusal can invite that repair; provider,
+permission, storage and approved-content conflicts cannot. A malformed saved
+acknowledgement fails without retry or rollback claim.
+
+Artifact payload is projected only from the saved safe canonical content, making
+plan/store/artifact estimates and timeline agree. Global shallow provider schema
+checking and global typed-artifact downgrade policy are unchanged. Existing PIC-8
+is made ordinary with original currency/ghost-vendor assertions intact and additive
+canonical fixture completeness. PIC-7 directory-name integrity remains separate.
+All new source tests are authored, NOT_RUN; no model-semantic compliance, gate,
+deployment or live acceptance claim follows from a stubbed request-seam test.
+
+Ship node-pack patch1.2.1 with the matching central feature pin and only this
+pack's final two-file steward digest. Node port contracts remain1.0.0; no artifact
+schema or OpenWOP wire fields change. The generator check and all exact-tree
+qualification remain owed on a capable host. No registry publication, live pin-env
+change or public deployment is authorized by this source proposal.
+
+## Correction — 2026-11-10: recorded zero estimate presentation (1629)
+
+The legacy ambiguity documented in the 1423 correction remains: an absent/empty
+budget placeholder and an explicitly supplied zero can have identical persisted
+`min: 0, max: 0` values. A plan's approval, date or optional workflow run ID does
+not recover that lost origin. Neither a zero nor a warning proves that costs are
+missing, free, corrupt or verified.
+
+The existing plan detail now asks the reader to confirm whether each recorded
+exact zero-to-zero estimate is intended or still needs a cost estimate. It keeps
+the displayed amounts, estimate label, per-item timeline, status and approval
+actions unchanged. Positive and mixed zero-to-positive ranges do not receive this
+cue. This is localized informational presentation using the shared Notice, not
+a new validation, readiness or approval gate. Sparse plans with no recommendations
+do not gain an invented per-item estimate.
+
+No read/API/type/schema/normalization/migration/provenance change is made. No
+persisted amount or historical run output is rewritten, and the API/aggregate
+legacy provenance ambiguity remains open. Distinguishing future supplied and
+unknown values still needs a separately reviewed compatibility design. Focused
+HTTP-boundary UI controls are authored only; all app/type/lint/build/full-gate
+qualification remains unrun under the current local runtime guard.
+
+### Addition: the plan dialog shows who and which vendors back each route (Campaign Studio PRO-03) — 2026-12-18
+
+A saved plan records, per asset, `internalMatch` (suggested members with a reason,
+matching skills, gaps) and `matchingVendors` (directory vendors with a reason). The
+plan dialog showed the route and a rationale and none of that.
+
+- **Shown.** Under each recommendation: the people suggested (name, role, reason),
+  the skills that match, what is missing for the asset, and the vendors matched
+  (name, type, reason). `frontend/react/src/features/production/PlanMatches.tsx`.
+- **A check on the route, by arithmetic.** `routeConcerns` warns when an in-house
+  or hybrid route names nobody, and when a contractor, agency or hybrid route
+  matched no vendor on file. A blank name does not count. It reads only the saved
+  plan; it makes no call and judges nothing.
+- **What is and is not grounded, said on the screen.** A vendor is always a row of
+  the org's directory (PIC-1 drops any other at save). A person's name is the
+  model's and is not checked against the team, and the dialog says so.
+
+Not built: refusing or repairing a plan whose route is not backed (the model still
+chooses the route, and the save still accepts it); checking a suggested person
+against the team's profiles; showing the ranked team and vendors the planner was
+given, beside what it chose.
+
+### Addition: the plan dialog warns where a plan asks for more than it has (Campaign Studio PRO-06, part) — 2026-12-19
+
+`frontend/react/src/features/production/PlanScope.tsx`, under the estimate in the
+plan dialog. Every warning is arithmetic on the saved plan, and for the last one
+on the campaign brief the plan was made from (`plan.briefId`, read with the brief
+client). A plan with warnings can still be approved.
+
+| Warning | Rule |
+|---|---|
+| Skills | An in-house or hybrid item whose own match lists skills the team lacks |
+| Items over the total | The items' lowest costs add up to more than the plan's highest total (one currency only) |
+| Milestone after delivery | A milestone dated after the delivery date |
+| Delivery passed | The delivery date is before today and the plan is not completed |
+| Over the campaign budget | The plan's lowest total is more than the brief's whole budget (same currency) |
+
+- A date written in words is not compared; only `YYYY-MM-DD` is.
+- The brief's budget is in minor units; it is converted by the currency's own
+  minor unit, so yen are not divided by 100.
+- A budget that could not be read is said in the dialog and never passes as fine.
+
+Not built: a launch date (the brief has none to compare with); skills compared
+with the team's profiles directly, not through the plan's own list; a budget
+set aside for production, as distinct from the campaign's whole budget; the same
+warnings at the moment a plan is approved.
+

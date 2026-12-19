@@ -732,9 +732,9 @@ export async function createClaudeCodePermissionApproval(input: {
 }
 
 /**
- * The assistant-action decision handler, registered by the assistant FEATURE
- * at boot (core owns the hook; the feature depends on core, never the
- * reverse — the `connectionInjection`/`featureSurfaces` discipline). The
+ * The assistant-action decision handler, registered at boot by the host action
+ * queue (`host/actionQueue/approval.ts`; until core-shrink S10 it lived in the
+ * assistant feature — the hook stayed here either way). The
  * approvals routes call this for `actionId`-carrying approvals so the claim
  * path and the assistant's own approve/reject route share ONE implementation.
  */

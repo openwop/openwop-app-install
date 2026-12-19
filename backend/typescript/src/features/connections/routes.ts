@@ -51,6 +51,7 @@ import {
   upsertOAuthConnection,
   revokeConnection,
   probeConnection,
+  unreachableOf,
   type ConnectionScope,
   type Connection,
 } from './connectionsService.js';
@@ -385,7 +386,9 @@ export function registerConnectionsRoutes(deps: RouteDeps): void {
     const now = Date.now();
     res.json({ connections: (await listCallerConnections(req)).map((c) => {
       const reconnectBy = reconnectByOf(c, now);
-      return reconnectBy ? { ...c, reconnectBy } : c;
+      // ADR 1214 D4 / P3 — "Can't reach <provider>": expired token, 3+ transient refresh failures.
+      const unreachable = unreachableOf(c, now);
+      return { ...c, ...(reconnectBy ? { reconnectBy } : {}), ...(unreachable ? { unreachable } : {}) };
     }) });
   }));
 

@@ -88,6 +88,35 @@ describe('ADR 0951 P1 — heat capture', () => {
     expect(posts[0]!.body).toMatchObject({ page: 'pricing', sessionKey: 'vk-1' });
   });
 
+  // BEH-02 — sabotage: reading the first screen at page end reds the first case (the
+  // page grew); sending a first screen of 0 reds the second.
+  it('sends the first screen as a share of the page, as the visit first saw it, even when the page grows later', async () => {
+    stubFetch('opt-out');
+    await loadPosture(ORG);
+    const inner = window.innerHeight;
+    Object.assign(window, { innerHeight: 500 });
+    Object.defineProperty(document.documentElement, 'scrollHeight', { configurable: true, value: 2000 });
+    const stop = await startHeatCapture({ orgId: ORG, visitorKey: 'vk-1', page: 'pricing' });
+    Object.defineProperty(document.documentElement, 'scrollHeight', { configurable: true, value: 4000 }); // a lazy section arrived
+    stop();
+    Object.assign(window, { innerHeight: inner });
+    const scrolls = heatPosts().flatMap((p) => p.body?.events ?? []).filter((e) => e.t === 'scroll');
+    expect(scrolls).toEqual([{ t: 'scroll', depth: 0.25, fold: 0.25 }]); // never scrolled: reach and first screen agree
+  });
+
+  it('a window with no height sends no first screen', async () => {
+    stubFetch('opt-out');
+    await loadPosture(ORG);
+    const inner = window.innerHeight;
+    Object.assign(window, { innerHeight: 0 });
+    Object.defineProperty(document.documentElement, 'scrollHeight', { configurable: true, value: 2000 });
+    const stop = await startHeatCapture({ orgId: ORG, visitorKey: 'vk-1', page: 'pricing' });
+    stop();
+    Object.assign(window, { innerHeight: inner });
+    const scrolls = heatPosts().flatMap((p) => p.body?.events ?? []).filter((e) => e.t === 'scroll');
+    expect(scrolls).toEqual([{ t: 'scroll', depth: 0 }]);
+  });
+
   it('withdrawing analytics mid-visit drops the queue and stops capture', async () => {
     stubFetch('opt-out');
     await loadPosture(ORG);

@@ -77,7 +77,7 @@ export const SEAM_CALL_SITES: ReadonlyArray<{ file: string; effectKind: string; 
   { file: 'src/host/webhookEgressGuard.ts', effectKind: 'network-egress', seam: 'webhook.delivery' },
   { file: 'src/host/inMemorySurfaces.ts', effectKind: 'blob-write', seam: 'storage.blob-put' },
   { file: 'src/features/cms/surface.ts', effectKind: 'cms-write', seam: 'storage.cms-draft-page' },
-  { file: 'src/features/billing/stripeApi.ts', effectKind: 'payment', seam: 'provider.stripe' },
+  { file: 'src/host/stripe/stripeApi.ts', effectKind: 'payment', seam: 'provider.stripe' },
   { file: 'src/features/commerce/ucpBuyer/ucpBuyerService.ts', effectKind: 'payment', seam: 'provider.ucp-merchant' },
   { file: 'src/features/kb/embedBudget.ts', effectKind: 'network-egress', seam: 'http.kb-paid-embedding' },
   { file: 'src/features/kb/parsers/documentAi.ts', effectKind: 'network-egress', seam: 'http.kb-document-ai' },

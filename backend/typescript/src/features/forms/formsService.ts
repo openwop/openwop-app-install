@@ -20,9 +20,9 @@ import { onCrmRecordDeleted } from '../../host/crmRecordLifecycle.js';
 import { fireFormDeleted } from '../../host/formLifecycle.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
-import { runSubmissionSinks, type SubmissionCapture } from './submissionSinks.js';
+import { pendingSinkRetry, runSubmissionSinks, SINK_ATTEMPT_LEASE_MS, trackSinkRetry, type SinkRetryState, type SubmissionCapture } from './submissionSinks.js';
 import { formSubmissionCreated } from './emit.js';
-import { sanitizeWhen, visibleFieldKeys, type FieldWhen } from '../../host/formFieldConditions.js';
+import { fieldVisibility, firstMatchingRule, sanitizeAnswerCondition, sanitizeWhen, PAGE_BREAK_TYPE, type FieldWhen } from '../../host/formFieldConditions.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
@@ -30,13 +30,47 @@ import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/su
 
 const log = createLogger('forms.capture');
 
-export type FieldType = 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox';
+export type FieldType = 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox' | 'tel' | 'date' | 'pageBreak';
 /** `number` was added when ADR 0516 adopted the wire's portable field kinds
  *  (`chat-card-packs.md:81`, RFC 0071 Phase 2). It was a REAL gap, not a
  *  completeness exercise: the shipped RSVP starter declared `type:"number"`,
  *  which did not exist, and the loader silently coerced it to `text` — the
  *  workaround was to force a guest COUNT into a bounded select. */
-export const FIELD_TYPES: readonly FieldType[] = ['text', 'email', 'number', 'textarea', 'select', 'checkbox'];
+export const FIELD_TYPES: readonly FieldType[] = ['text', 'email', 'number', 'textarea', 'select', 'checkbox', 'tel', 'date', 'pageBreak'];
+/** ADR 0558 — `pageBreak` is the deliberate ADR 0516 catalog change of the
+ *  multi-page floor. It is a MARKER row, not a question: its `label` names the
+ *  step it opens, its optional `when` (the ADR 0808 grammar, one condition)
+ *  says when that step is shown, and it never carries a submitted value. It
+ *  counts toward `MAX_FIELDS` (user decision 2026-12-19). Not a wire type: a
+ *  form-content pack cannot author one (`formContentPackLoader` speaks the wire
+ *  vocabulary), so the agent and pack lanes are unchanged (P4, deferred). */
+export function isPageBreak(f: Pick<FormField, 'type'>): boolean {
+  return f.type === PAGE_BREAK_TYPE;
+}
+
+/** Campaign Studio FRM-01 — a phone number as a person types it: an optional leading
+ *  `+`, then digits with spaces, dots, hyphens and brackets, holding 5 to 15 digits
+ *  (15 is the E.164 maximum). It checks the SHAPE only: no country rules, and it does
+ *  not say the number exists. The value is stored as typed. The React mirror is
+ *  `render/fieldFormats.ts` `isPhoneShaped`; a test pins the two together. */
+export function isPhoneShaped(v: string): boolean {
+  const s = v.trim();
+  if (!/^\+?[0-9 ().-]{1,32}$/.test(s)) return false;
+  const digits = s.replace(/[^0-9]/g, '').length;
+  return digits >= 5 && digits <= 15;
+}
+
+/** FRM-01 — a real calendar day written `YYYY-MM-DD` (what `<input type="date">`
+ *  submits). `2026-02-30` is refused: `Date` would roll it into March. */
+export function isCalendarDate(v: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
+  if (!m) return false;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (y < 1 || mo < 1 || mo > 12 || d < 1) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  dt.setUTCFullYear(y); // years 1–99: Date.UTC reads them as 1901–1999
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
 
 /** ADR 0951 D2 — what a field collects, for behavior capture. Closed vocabulary. */
 export type FieldSensitivity = 'payment' | 'health' | 'credential';
@@ -87,6 +121,17 @@ export interface FormField {
 
 export type FormStatus = 'draft' | 'published';
 
+/** Campaign Studio FRM-03 — what a visitor sees after submitting, chosen by an
+ *  answer. Endings are judged in authored order against the answers that were
+ *  KEPT (a hidden question's answer is not); the first match wins, and with no
+ *  match the form's `submitMessage` (or the default) is shown. `linkUrl` is a
+ *  link the visitor may follow; the form never navigates by itself. */
+export interface FormEnding {
+  when: FieldWhen;
+  message: string;
+  linkUrl?: string;
+}
+
 /**
  * ADR 0246 (STRAT-PORTAL) — routes this form's submissions to a priority-matrix
  * intake list. This is the STRUCTURAL agent-write safety boundary: an anonymous
@@ -116,10 +161,19 @@ export interface FormDef {
    *  submission, in THIS form's own org. Off by default: a form opts in. Absent ⇒
    *  false (rows written before the flag existed file nothing). */
   createTicket?: boolean;
+  /** FRM-11 — send the form's creator an in-app notification for each clean
+   *  submission (`submissionAlert.ts`). Off by default; absent ⇒ false. */
+  alertOnSubmission?: boolean;
   /** ADR 0338 §D1 — the key of a `checkbox` field that is an EXPLICIT email
    *  marketing opt-in; the email feature's consent sink acts only on `true`. */
   emailOptInField?: string;
   submitMessage?: string;
+  /** FRM-03 — endings chosen by answer; absent ⇒ every visitor gets `submitMessage`. */
+  endings?: FormEnding[];
+  /** FRM-06 — also hold a public submission that carries no valid, fresh timing
+   *  token (`submitTiming.ts`). Off by default: an absent token is what a cached
+   *  page or an older open tab sends. Absent ⇒ false. */
+  strictSpamCheck?: boolean;
   intakeBinding?: IntakeBinding;
   /** ADR 0516 §Provenance — set ONLY when the form was instantiated from a
    *  `form-content` pack template. Absent means hand-authored: the two are
@@ -169,7 +223,7 @@ export interface Submission {
    *  person whose browser extension filled the decoy was told "Thanks — your
    *  submission was received" over a lead that existed nowhere. The only trace
    *  was a WARN line no operator surface reads. */
-  flagged?: 'honeypot' | 'guard' | 'burst';
+  flagged?: 'honeypot' | 'guard' | 'burst' | 'timing';
   /** ADR 0850 D2 — what the visitor was shown as the email opt-in, snapshotted at
    *  capture. The consent sink reads THIS, never the live form: an author who later
    *  re-designates the opt-in, or makes it required, must not change what an old
@@ -187,6 +241,9 @@ export interface Submission {
    *  this row, so a concurrent release fails its swap instead of moving occupancy
    *  the delete is about to credit back. A row carrying it reads as absent. */
   removing?: true;
+  /** ADR 0330 correction 2026-12-15 — a destination has not taken this lead yet.
+   *  `sinkRetry.ts` works it off; gone once it did or once it never will. */
+  sinkRetry?: SinkRetryState;
   createdAt: string;
 }
 
@@ -194,6 +251,13 @@ export interface Submission {
  *  declared here so the service can recognise an erased row without importing
  *  the eraser that imports it). */
 export const ERASED_SUBMISSION_VALUE = 'erased:subject';
+
+/** Erased on request. A row erased before `erasedAt` existed is known by its values
+ *  (FRM2CD-2). Nothing may be delivered from it. */
+export function isErasedSubmission(s: Pick<Submission, 'values' | 'erasedAt'>): boolean {
+  const values = Object.values(s.values ?? {});
+  return Boolean(s.erasedAt) || (values.length > 0 && values.every((v) => v === ERASED_SUBMISSION_VALUE));
+}
 
 /** A fixed decoy field the public render asks the client to include (hidden). A
  *  non-empty value on submit ⇒ probably a bot ⇒ the submission is QUARANTINED
@@ -203,7 +267,7 @@ export const HONEYPOT_FIELD = '_hp_ref';
 const MAX_FIELDS = 50;
 /** Per-field help text (F-G1) — a sentence of guidance, not a paragraph. */
 const MAX_DESCRIPTION = 300;
-const MAX_FIELD_LEN = 5_000;
+export const MAX_FIELD_LEN = 5_000;
 /** ADR 0516 Phase 2a — bounds on AUTHORED strings and option lists.
  *
  *  These sit here, on the shared create path, rather than in the form-content
@@ -228,11 +292,14 @@ const MAX_OPTION_LEN = 200;
  *  other authored string — it was missed in the first pass. */
 const MAX_SUBMIT_MESSAGE = 2_000;
 const MAX_VALUES_CHARS = 20_000;
+/** FRM-03 — endings are judged on every submit; ten covers a scored quiz. */
+export const MAX_ENDINGS = 10;
+const MAX_ENDING_URL = 2_000;
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
 const forms = new DurableCollection<FormDef>('forms:def', (f) => f.formId, undefined, (f) => f.tenantId);
 declareCollection('forms:def', { // ADR 1169 P2
-  owner: 'forms', description: 'A form definition of an org: title, status, fields, routing flags, opt-in field, intake binding, template origin and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the form' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'intakeBinding.listId', target: 'priority-matrix:list', onDelete: 'keep' }],
+  owner: 'forms', description: 'A form definition of an org: title, status, fields, endings, routing flags, opt-in field, intake binding, template origin and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the form' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'intakeBinding.listId', target: 'priority-matrix:list', onDelete: 'keep' }],
 });
 const submissions = new DurableCollection<Submission>('forms:submission', (s) => s.submissionId, undefined, (s) => s.tenantId);
 declareCollection('forms:submission', { // ADR 1169 P2
@@ -461,7 +528,8 @@ function sanitizeFields(input: unknown): FormField[] {
   if (input.length > MAX_FIELDS) throw new OpenwopError('validation_error', `A form may have at most ${MAX_FIELDS} fields.`, 400, {});
   const seen = new Set<string>();
   const earlier: string[] = [];
-  return input.map((raw, i) => {
+  const breakKeys = new Set<string>();
+  const out = input.map((raw, i) => {
     const f = (raw ?? {}) as Record<string, unknown>;
     const key = typeof f.key === 'string' ? f.key.trim() : '';
     if (!/^[a-zA-Z0-9_]{1,64}$/.test(key)) throw new OpenwopError('validation_error', `fields[${i}].key MUST match [a-zA-Z0-9_]{1,64}.`, 400, {});
@@ -473,6 +541,15 @@ function sanitizeFields(input: unknown): FormField[] {
     // PUBLIC fill page, so its length is a resource question, not a taste one.
     const rawLabel = typeof f.label === 'string' ? f.label.trim() : '';
     const label = rawLabel ? rawLabel.slice(0, MAX_LABEL) : key;
+    // ADR 0558 — a page break carries its step name and one optional condition,
+    // nothing else: it is never required and never collects a value. Its
+    // condition may name only an earlier DATA field (a break has no value).
+    if (type === 'pageBreak') {
+      const brk: FormField = { key, label, type, required: false };
+      if (f.when !== undefined && f.when !== null) brk.when = sanitizeWhen(refuseBreakRef(f.when, i, key, breakKeys), i, key, new Set(earlier));
+      breakKeys.add(key);
+      return brk;
+    }
     const field: FormField = { key, label, type, required: f.required === true };
     // Options are authored strings on a public page too — bound the COUNT and each
     // entry. A select with 100k options is a render-time denial of service that no
@@ -503,7 +580,7 @@ function sanitizeFields(input: unknown): FormField[] {
     // an empty help slot the renderer would draw as a blank line.
     const description = typeof f.description === 'string' ? f.description.trim().slice(0, MAX_DESCRIPTION) : '';
     if (description) field.description = description;
-    if (f.when !== undefined && f.when !== null) field.when = sanitizeWhen(f.when, i, key, new Set(earlier));
+    if (f.when !== undefined && f.when !== null) field.when = sanitizeWhen(refuseBreakRef(f.when, i, key, breakKeys), i, key, new Set(earlier));
     // ADR 0951 D2 — an unknown value is an authoring error, not silently dropped:
     // a mistyped "helth" would otherwise leave a health form recordable.
     if (f.sensitivity !== undefined && f.sensitivity !== null && f.sensitivity !== '') {
@@ -523,6 +600,28 @@ function sanitizeFields(input: unknown): FormField[] {
     earlier.push(key);
     return field;
   });
+  // ADR 0558 — every step holds at least one question. A break that ends the
+  // list, or sits straight after another, would open an empty page: refused by
+  // name rather than silently dropped (the builder names it as a blocker too).
+  out.forEach((f, i) => {
+    if (!isPageBreak(f)) return;
+    const next = out[i + 1];
+    if (!next || isPageBreak(next)) {
+      throw new OpenwopError('validation_error', `fields[${i}] is a page break that opens an empty step: put at least one field after it, or remove it.`, 400, { field: f.key, reason: 'empty_step' });
+    }
+  });
+  return out;
+}
+
+/** ADR 0558 — a condition on a page break collects no answer, so naming one is
+ *  refused with its own reason instead of the generic "not an earlier field". */
+function refuseBreakRef(when: unknown, i: number, key: string, breakKeys: ReadonlySet<string>): unknown {
+  const left = when && typeof when === 'object' ? (when as { left?: unknown }).left : undefined;
+  const m = typeof left === 'string' ? /^fields\.(.+)$/.exec(left) : null;
+  if (m && breakKeys.has(m[1]!)) {
+    throw new OpenwopError('validation_error', `fields[${i}].when names "${m[1]}", a page break, which collects no answer.`, 400, { field: key, reason: 'when_names_page_break' });
+  }
+  return when;
 }
 
 /** ADR 0246 — validate an intake binding against the form's own fields. `listId`
@@ -533,7 +632,8 @@ function sanitizeIntakeBinding(raw: unknown, fields: FormField[]): IntakeBinding
   const b = (raw ?? {}) as Record<string, unknown>;
   const listId = typeof b.listId === 'string' ? b.listId.trim() : '';
   if (!listId || listId.length > 200) throw new OpenwopError('validation_error', '`intakeBinding.listId` is required.', 400, { field: 'intakeBinding.listId' });
-  const keys = new Set(fields.map((f) => f.key));
+  // ADR 0558 — a page break collects no value, so it can never be mapped.
+  const keys = new Set(fields.filter((f) => !isPageBreak(f)).map((f) => f.key));
   const field = (name: 'titleField' | 'requesterField' | 'notesField', required: boolean): string | undefined => {
     const v = typeof b[name] === 'string' ? (b[name] as string).trim() : '';
     if (!v) {
@@ -582,9 +682,46 @@ const optInRequiredError = (key: string): OpenwopError => new OpenwopError(
   400, { field: 'emailOptInField', reason: 'opt_in_required' },
 );
 
+/** FRM-03 — an ending's link: https only, no embedded credentials. A public form
+ *  must not hand a visitor a `javascript:` link or one that carries a login. */
+function sanitizeEndingUrl(raw: unknown, i: number): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const refuse = (why: string): OpenwopError => new OpenwopError('validation_error', `endings[${i}].linkUrl ${why}`, 400, { field: `endings[${i}].linkUrl`, reason: 'ending_link_invalid' });
+  if (typeof raw !== 'string' || raw.length > MAX_ENDING_URL) throw refuse(`MUST be a string of at most ${MAX_ENDING_URL} characters.`);
+  let url: URL;
+  try { url = new URL(raw.trim()); } catch { throw refuse('MUST be a full https:// address.'); }
+  if (url.protocol !== 'https:') throw refuse('MUST be a full https:// address.');
+  if (url.username || url.password) throw refuse('MUST NOT carry a user name or password.');
+  return url.href;
+}
+
+/** Validate authored endings against `fields`. `null`, absent or `[]` ⇒ none. */
+function sanitizeEndings(input: unknown, fields: FormField[]): FormEnding[] | undefined {
+  if (input === undefined || input === null) return undefined;
+  if (!Array.isArray(input)) throw new OpenwopError('validation_error', '`endings` MUST be an array.', 400, { field: 'endings' });
+  if (input.length > MAX_ENDINGS) throw new OpenwopError('validation_error', `A form may have at most ${MAX_ENDINGS} endings.`, 400, { field: 'endings', reason: 'too_many_endings' });
+  const keys = new Set(fields.map((f) => f.key));
+  const out = input.map((raw, i): FormEnding => {
+    const e = (raw ?? {}) as Record<string, unknown>;
+    const when = sanitizeAnswerCondition(e.when, `endings[${i}].when`, keys);
+    const message = typeof e.message === 'string' ? e.message.trim().slice(0, MAX_SUBMIT_MESSAGE) : '';
+    if (!message) throw new OpenwopError('validation_error', `endings[${i}].message MUST be a non-empty string.`, 400, { field: `endings[${i}].message`, reason: 'ending_message_missing' });
+    const linkUrl = sanitizeEndingUrl(e.linkUrl, i);
+    return { when, message, ...(linkUrl ? { linkUrl } : {}) };
+  });
+  return out.length > 0 ? out : undefined;
+}
+
+/** FRM-03 — what to show after a submission whose kept answers are `values`. */
+export function endingFor(form: Pick<FormDef, 'endings' | 'submitMessage'>, values: Record<string, unknown>): { message?: string; linkUrl?: string } {
+  const match = form.endings ? firstMatchingRule(form.endings, values) : undefined;
+  if (match) return { message: match.message, ...(match.linkUrl ? { linkUrl: match.linkUrl } : {}) };
+  return form.submitMessage ? { message: form.submitMessage } : {};
+}
+
 export async function createForm(input: {
   tenantId: string; orgId: string; title: string; fields: unknown;
-  createToContact?: boolean; createTicket?: boolean; emailOptInField?: unknown; submitMessage?: string; intakeBinding?: unknown; createdBy: string;
+  createToContact?: boolean; createTicket?: boolean; alertOnSubmission?: boolean; strictSpamCheck?: boolean; emailOptInField?: unknown; submitMessage?: string; endings?: unknown; intakeBinding?: unknown; createdBy: string;
   /** Server-supplied only — see `FormDef.originTemplate`. Routes that create a
    *  form from a request body MUST NOT forward a client-provided value here. */
   originTemplate?: { templateId: string; packName: string; packVersion: string; templateVersion?: string };
@@ -594,6 +731,7 @@ export async function createForm(input: {
   const intakeBinding = sanitizeIntakeBinding(input.intakeBinding, fields);
   const emailOptInField = sanitizeEmailOptInField(input.emailOptInField, fields);
   if (optInIsRequired(emailOptInField, fields)) throw optInRequiredError(emailOptInField!);
+  const endings = sanitizeEndings(input.endings, fields);
   const form: FormDef = {
     formId: `form:${randomUUID()}`,
     tenantId: input.tenantId,
@@ -605,8 +743,11 @@ export async function createForm(input: {
     fields,
     createToContact: input.createToContact === true,
     ...(input.createTicket === true ? { createTicket: true } : {}),
+    ...(input.alertOnSubmission === true ? { alertOnSubmission: true } : {}),
+    ...(input.strictSpamCheck === true ? { strictSpamCheck: true } : {}),
     ...(emailOptInField ? { emailOptInField } : {}),
     ...(input.submitMessage ? { submitMessage: input.submitMessage.slice(0, MAX_SUBMIT_MESSAGE) } : {}),
+    ...(endings ? { endings } : {}),
     ...(intakeBinding ? { intakeBinding } : {}),
     ...(input.originTemplate ? { originTemplate: input.originTemplate } : {}),
     createdBy: input.createdBy,
@@ -618,7 +759,7 @@ export async function createForm(input: {
 }
 
 export async function updateForm(tenantId: string, orgId: string, formId: string, patch: {
-  title?: string; fields?: unknown; createToContact?: boolean; createTicket?: boolean; emailOptInField?: unknown; submitMessage?: string; intakeBinding?: unknown;
+  title?: string; fields?: unknown; createToContact?: boolean; createTicket?: boolean; alertOnSubmission?: boolean; strictSpamCheck?: boolean; emailOptInField?: unknown; submitMessage?: string; endings?: unknown; intakeBinding?: unknown;
 }): Promise<FormDef | null> {
   const existing = await getForm(tenantId, orgId, formId);
   if (!existing) return null;
@@ -630,6 +771,12 @@ export async function updateForm(tenantId: string, orgId: string, formId: string
   if (patch.createToContact !== undefined) next.createToContact = patch.createToContact === true;
   if (patch.createTicket !== undefined) {
     if (patch.createTicket === true) next.createTicket = true; else delete next.createTicket;
+  }
+  if (patch.alertOnSubmission !== undefined) {
+    if (patch.alertOnSubmission === true) next.alertOnSubmission = true; else delete next.alertOnSubmission;
+  }
+  if (patch.strictSpamCheck !== undefined) {
+    if (patch.strictSpamCheck === true) next.strictSpamCheck = true; else delete next.strictSpamCheck;
   }
   // ADR 0338 §D1 — validate against the NEXT fields; `null`/'' clears; a
   // fields-only patch that removes the designated checkbox clears it silently
@@ -653,6 +800,13 @@ export async function updateForm(tenantId: string, orgId: string, formId: string
     throw optInRequiredError(next.emailOptInField!);
   }
   if (patch.submitMessage !== undefined) next.submitMessage = patch.submitMessage.slice(0, MAX_SUBMIT_MESSAGE);
+  // FRM-03 — judged against the NEXT fields. `null` or `[]` clears. A fields-only
+  // patch re-checks the stored endings, so an ending whose question was removed
+  // is refused at save and never silently stops matching.
+  if (patch.endings !== undefined || (patch.fields !== undefined && next.endings)) {
+    const endings = sanitizeEndings(patch.endings !== undefined ? patch.endings : next.endings, next.fields);
+    if (endings) next.endings = endings; else delete next.endings;
+  }
   // Validate the binding against the NEXT fields (a same-patch field rename must
   // not orphan a mapping). `null` clears it.
   if (patch.intakeBinding !== undefined) {
@@ -716,6 +870,18 @@ export async function listSubmissions(tenantId: string, orgId: string, formId: s
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+const awaitsRetry = (s: Submission): boolean => s.sinkRetry?.nextAt !== undefined && !s.removing;
+/** Every submission, in any workspace, whose retry has a date. A scan of the whole
+ *  store: the text narrows in the database; the predicate decides. */
+export async function listSubmissionsAwaitingRetry(): Promise<Submission[]> {
+  return submissions.listContainingText('sinkRetry', awaitsRetry);
+}
+/** The same answer for leads the sweep already knows of: one point read each. */
+export async function getSubmissionsAwaitingRetry(submissionIds: string[]): Promise<Submission[]> {
+  const rows = await Promise.all(submissionIds.map((id) => submissions.get(id)));
+  return rows.filter((s): s is Submission => s !== null && awaitsRetry(s));
+}
+
 /** FORMS-3 (grade pass 2026-07-10) — the paged inbox read: newest-first,
  *  cursor = the last row's `createdAt~submissionId` (the chat-messages
  *  pattern), so the admin inbox stays O(page) to RENDER as forms grow toward
@@ -741,13 +907,27 @@ export async function listSubmissionsPage(tenantId: string, orgId: string, formI
   return { submissions: page, nextCursor, flaggedCount: stats.flaggedCount, droppedCount: stats.droppedCount };
 }
 
+/** Something was answered: not absent, null, blank or an unticked box. */
+function hasAnswer(v: unknown): boolean {
+  return !(v === undefined || v === null || v === false || (typeof v === 'string' && v.trim() === ''));
+}
+
 /** Validate raw submit values against the form's fields; returns the cleaned map. */
 export function validateValues(form: FormDef, values: Record<string, unknown>): Record<string, string | number | boolean> {
   if (JSON.stringify(values).length > MAX_VALUES_CHARS) throw new OpenwopError('validation_error', 'Submission too large.', 413, {});
   const out: Record<string, string | number | boolean> = {};
   // ADR 0808 — a field the visitor could not see is neither required nor kept.
-  const visible = visibleFieldKeys(form.fields, values);
+  const { visible, skipped } = fieldVisibility(form.fields, values);
   for (const f of form.fields) {
+    // ADR 0558 — a value for a field in a step the answers SKIP is refused, not
+    // dropped (user decision 2026-12-19): the client never shows that step, so
+    // a value there is a stale draft or a hand-made post, and dropping it would
+    // lose what the sender sent without saying so. The error names the step.
+    const step = skipped.get(f.key);
+    if (step !== undefined && hasAnswer(values[f.key])) {
+      const stepLabel = form.fields.find((x) => x.key === step)?.label ?? step;
+      throw new OpenwopError('validation_error', `Field \`${f.key}\` belongs to the step "${stepLabel}", which these answers skip; remove its value.`, 400, { field: f.key, reason: 'step_skipped', step });
+    }
     if (!visible.has(f.key)) continue;
     const v = values[f.key];
     const empty = v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
@@ -766,6 +946,13 @@ export function validateValues(form: FormDef, values: Record<string, unknown>): 
     if (v.length > MAX_FIELD_LEN) throw new OpenwopError('validation_error', `Field \`${f.key}\` is too long.`, 400, { field: f.key });
     if (f.type === 'email' && !EMAIL_RE.test(v)) throw new OpenwopError('validation_error', `Field \`${f.key}\` MUST be a valid email.`, 400, { field: f.key });
     if (f.type === 'select' && f.options && f.options.length > 0 && !f.options.includes(v)) throw new OpenwopError('validation_error', `Field \`${f.key}\` is not an allowed option.`, 400, { field: f.key });
+    // FRM-01 — both stored as strings: a phone as typed (trimmed), a date as YYYY-MM-DD.
+    if (f.type === 'tel') {
+      if (!isPhoneShaped(v)) throw new OpenwopError('validation_error', `Field \`${f.key}\` MUST be a phone number.`, 400, { field: f.key });
+      out[f.key] = v.trim();
+      continue;
+    }
+    if (f.type === 'date' && !isCalendarDate(v)) throw new OpenwopError('validation_error', `Field \`${f.key}\` MUST be a date written YYYY-MM-DD.`, 400, { field: f.key });
     if (f.type === 'number') {
       // Stored as a NUMBER, not the submitted string — `Submission.values`
       // already admits it, and a downstream consumer summing a guest count
@@ -843,6 +1030,7 @@ export async function recordSubmission(
     log.warn('submission_cap_refused', { tenantId: form.tenantId, formId: form.formId, cap: MAX_SUBMISSIONS_PER_FORM });
     throw new OpenwopError('rate_limited', 'This form has reached its submission capacity.', 429);
   }
+  const pending = pendingSinkRetry(form);
   const submission: Submission = {
     submissionId,
     tenantId: form.tenantId,
@@ -852,6 +1040,7 @@ export async function recordSubmission(
     meta,
     ...(flagged ? { flagged } : {}),
     ...optInSnapshot(form),
+    ...(!flagged && pending ? { sinkRetry: pending } : {}),
     createdAt: new Date().toISOString(),
   };
   // ADR 0584 (FORM-3) — the at-most-once guard is a CLAIM, not a read-then-write.
@@ -898,6 +1087,7 @@ export async function recordSubmission(
   // visitor still advances, in `features/funnels/routes.ts`). Both emitters are
   // required for the sentence above to hold; neither alone is sufficient.
   if (flagged) return submission;
+  if (capture) capture.delivered = true;
   return deliver(form, submission, capture);
 }
 
@@ -929,9 +1119,14 @@ async function deliver(form: FormDef, submission: Submission, capture?: Submissi
           if (submission.contactCreated) next.contactCreated = true;
         }
         if (submission.error && !cur.error) next.error = submission.error;
-        return next.contactId === cur.contactId && next.contactCreated === cur.contactCreated && next.error === cur.error ? null : next;
+        // An erased row is never delivered, so it has nothing left to retry.
+        if (submission.sinkRetry && !isErasedSubmission(cur)) next.sinkRetry = submission.sinkRetry;
+        else delete next.sinkRetry;
+        return next.contactId === cur.contactId && next.contactCreated === cur.contactCreated && next.error === cur.error && next.sinkRetry === cur.sinkRetry ? null : next;
       });
     } catch (err) {
+      // The row still carries its capture-time `sinkRetry`, due once that lease ends.
+      trackSinkRetry(submission.submissionId, Date.now() + SINK_ATTEMPT_LEASE_MS);
       log.warn('submission_marker_write_failed', { tenantId: form.tenantId, formId: form.formId, error: err instanceof Error ? err.message : String(err) });
     }
   }
@@ -1028,15 +1223,14 @@ export async function releaseSubmission(form: FormDef, submissionId: string, rel
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const cur = await getSubmission(form.tenantId, form.orgId, form.formId, submissionId);
     if (!cur) return null;
-    // FRM2CD-2 — a row erased before `erasedAt` existed is known by its values.
-    const tombstoned = Object.keys(cur.values ?? {}).length > 0 && Object.values(cur.values).every((v) => v === ERASED_SUBMISSION_VALUE);
-    if (cur.erasedAt || tombstoned) throw new OpenwopError('conflict', 'This submission was erased on request and cannot be released.', 409, { reason: 'submission_erased', submissionId });
+    if (isErasedSubmission(cur)) throw new OpenwopError('conflict', 'This submission was erased on request and cannot be released.', 409, { reason: 'submission_erased', submissionId });
     if (!cur.flagged) return { released: false, submission: cur };
     const stats = await submissionStatsOf(form.formId);
     if (stats.count >= MAX_SUBMISSIONS_PER_FORM) {
       throw new OpenwopError('rate_limited', 'This form has reached its submission capacity.', 429, { reason: 'form_capacity' });
     }
-    const next: Submission = { ...cur, releasedAt: new Date().toISOString(), releasedBy };
+    const pending = pendingSinkRetry(form);
+    const next: Submission = { ...cur, releasedAt: new Date().toISOString(), releasedBy, ...(pending ? { sinkRetry: pending } : {}) };
     delete next.flagged;
     if (!(await submissions.compareAndSwap(cur, next))) continue;
     await adjustCounts(form.formId, form.tenantId, { flaggedCount: -1, count: 1 });

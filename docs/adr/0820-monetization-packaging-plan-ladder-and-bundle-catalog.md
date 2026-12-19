@@ -93,6 +93,14 @@ A bundle that cannot be enforced is not priced. That would be the dishonest payw
 down. **Grandfathered exception:** crm, marketing and agents are already priced with known gaps (gating-audit
 rows). They stay priced, since no external customer has bought, and their gaps are first in the queue.
 
+> **Correction note (2026-12-10, ADR 1241 U7):** §1–§3 assumed every grouping in `bundles.json` is a sellable
+> job-to-be-done. The user accepted ADR 1241's decision U7: `bundles.json` may also carry **non-sellable
+> groupings** (`sellable: false`) — first `operator-console` (superadmin host config) and `monetization` (billing
+> and portability) — because those are build-scope groupings, not things a workspace buys. A `sellable: false`
+> grouping is exempt from pricing, from the store and from §3's sale-readiness rule, and §1's
+> bundle-ids-are-toggle-ids test applies to sellable groupings only. §1–§3 stand as written for every sellable
+> bundle. Source: the core review (`.git/probes/core-review/SYNTHESIS.md` §3 U7, D-ix).
+
 ### §4 — Bundle catalog (the proposed `bundles.json` diff)
 Composition changes (not yet applied; see §6 for the deploy order):
 

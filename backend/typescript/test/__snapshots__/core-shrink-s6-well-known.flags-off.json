@@ -1,0 +1,1179 @@
+{
+  "protocolVersion": "2.0",
+  "protocolVersions": [
+    "2.0"
+  ],
+  "preferredVersion": "2.0",
+  "minClientVersion": "2.0",
+  "eventLogSchemaVersion": 3,
+  "implementation": {
+    "name": "t",
+    "version": "0.0.1",
+    "vendor": "openwop-app"
+  },
+  "fixtures": [
+    "conformance-a2a-task-roundtrip",
+    "conformance-agent-identity",
+    "conformance-agent-low-confidence",
+    "conformance-agent-memory-cross-tenant",
+    "conformance-agent-memory-injection-budget",
+    "conformance-agent-memory-redaction",
+    "conformance-agent-memory-roundtrip",
+    "conformance-agent-memory-ttl",
+    "conformance-agent-pack-export",
+    "conformance-agent-pack-handoff-schema-validation",
+    "conformance-agent-pack-install",
+    "conformance-agent-pack-provenance",
+    "conformance-agent-reasoning",
+    "conformance-agent-reasoning-streaming",
+    "conformance-all-terminals-skipped",
+    "conformance-approval",
+    "conformance-approval-edit-accept",
+    "conformance-approval-refine",
+    "conformance-approval-reject-routed",
+    "conformance-approval-timeout",
+    "conformance-approval-timeout-approve",
+    "conformance-artifact-emit",
+    "conformance-budget-tool-calls",
+    "conformance-callai-attempt-accounting",
+    "conformance-cancellable",
+    "conformance-cap-breach",
+    "conformance-capability-missing",
+    "conformance-channel-ttl",
+    "conformance-clarification",
+    "conformance-clarification-nested",
+    "conformance-clarification-sensitive",
+    "conformance-configurable-schema",
+    "conformance-context-budget-multiturn",
+    "conformance-conversation-capability-negotiation",
+    "conformance-conversation-lifecycle",
+    "conformance-conversation-replay",
+    "conformance-conversation-vs-clarification",
+    "conformance-delay",
+    "conformance-dispatch-cancellable-child",
+    "conformance-dispatch-cross-worker-handoff",
+    "conformance-dispatch-cross-worker-handoff-child-a",
+    "conformance-dispatch-cross-worker-handoff-child-b",
+    "conformance-dispatch-deterministic-fail-child",
+    "conformance-dispatch-fanout-race",
+    "conformance-dispatch-fanout-waves",
+    "conformance-dispatch-input-mapping",
+    "conformance-dispatch-input-mapping-child",
+    "conformance-dispatch-input-mapping-no-default",
+    "conformance-dispatch-loop",
+    "conformance-dispatch-output-mapping",
+    "conformance-dispatch-output-mapping-child",
+    "conformance-dispatch-per-item",
+    "conformance-dispatch-per-item-mismatch",
+    "conformance-dispatch-per-worker-override",
+    "conformance-envelope-nl-to-format-engaged",
+    "conformance-envelope-recovery-applied",
+    "conformance-envelope-refusal",
+    "conformance-envelope-retry-attempted",
+    "conformance-envelope-retry-exhausted",
+    "conformance-envelope-truncated",
+    "conformance-envelope-truncation-cap-exhaustion",
+    "conformance-error-route-only",
+    "conformance-eval-counter-live",
+    "conformance-eval-counter-miss",
+    "conformance-eval-efficiency-ungated",
+    "conformance-eval-fixture-error",
+    "conformance-eval-fixture-miss",
+    "conformance-eval-memory-isolation",
+    "conformance-eval-recorded-drift",
+    "conformance-eval-recorded-replay",
+    "conformance-eval-recorded-source",
+    "conformance-eval-regression-base",
+    "conformance-eval-regression-candidate",
+    "conformance-eval-trajectory",
+    "conformance-eval-trajectory-gate",
+    "conformance-eval-trajectory-gate-mean",
+    "conformance-eval-trials",
+    "conformance-failure",
+    "conformance-idempotent",
+    "conformance-identity",
+    "conformance-interrupt-auth-required",
+    "conformance-interrupt-external-event",
+    "conformance-interrupt-form",
+    "conformance-interrupt-form-refused",
+    "conformance-interrupt-form-unbound",
+    "conformance-interrupt-parent-child-cancel",
+    "conformance-interrupt-parent-child-cancel-child",
+    "conformance-interrupt-quorum",
+    "conformance-mcp-tool-roundtrip",
+    "conformance-message-reducer",
+    "conformance-model-capability-insufficient",
+    "conformance-multi-agent-confidence-escalation",
+    "conformance-multi-agent-handoff",
+    "conformance-multi-agent-handoff-child",
+    "conformance-multi-node",
+    "conformance-multi-party-council",
+    "conformance-multi-party-council-oversize",
+    "conformance-noop",
+    "conformance-orchestrator-dispatch",
+    "conformance-orchestrator-low-confidence",
+    "conformance-orchestrator-terminate",
+    "conformance-phase4-nondet-tool",
+    "conformance-phase4-replay-divergence",
+    "conformance-prompt-all-four-kinds",
+    "conformance-prompt-end-to-end",
+    "conformance-purpose-relay",
+    "conformance-replay-effect",
+    "conformance-replay-effect-unreached",
+    "conformance-replay-side-effect",
+    "conformance-run-duration-breach",
+    "conformance-secret-resolve-then-fail",
+    "conformance-storage-probe",
+    "conformance-subworkflow-child",
+    "conformance-subworkflow-input-mapping",
+    "conformance-subworkflow-input-mapping-child",
+    "conformance-subworkflow-input-mapping-no-default",
+    "conformance-subworkflow-mid-run-mutation",
+    "conformance-subworkflow-mid-run-mutation-child",
+    "conformance-subworkflow-parent",
+    "conformance-subworkflow-skip-parent",
+    "conformance-table-schema-probe",
+    "conformance-version-fold",
+    "conformance-workflow-variable-format-advisory",
+    "openwop-smoke-byok-roundtrip",
+    "openwop-smoke-cost-emit"
+  ],
+  "extensions": {
+    "openwop-app.host": {
+      "notes": "OpenWOP reference application. Serving the v2 wire; not production-hardened.",
+      "demoMode": false,
+      "root": "/host/openwop-app/",
+      "rfc": "0181"
+    },
+    "openwop-app.host-surfaces": {
+      "surfaces": [
+        {
+          "name": "host.a2a",
+          "supported": true,
+          "note": "RFC 0076 §A. A2A 0.3 JSON-RPC client from host/a2aSurface.ts — discover/send/stream/tasks/pushConfig against any peer A2A agent; wire state-form normalized to the pack vocabulary. The workflow-side server methods (publishAgentCard/emit*/pushSend) are absent (ADR 1045); set OPENWOP_A2A_SERVER_ENABLED=true for the live server endpoint.",
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.aiProviders",
+          "supported": true,
+          "note": "BYOK via /host/openwop-app/byok/secrets.",
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.artifactTypes",
+          "supported": true,
+          "note": "ADR 0055 (RFC 0071/0075). Host artifact-type registry — host-native doc.* types with JSON-Schema validation, schemas served at /schemas/artifacts/{id}.schema.json, typed artifact.created emission from feature.documents.nodes. The kind:artifact-type pack tier IS implemented (artifactTypePackLoader registers pack types at boot; RFC 0071 schemaRef + inline schema both accepted).",
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.blobStorage",
+          "supported": true,
+          "note": "In-memory tier: presign() returns a synthetic data: URL (select OPENWOP_SURFACE_BLOB=s3 for real SigV4 presigns; the enterprise/auth posture boot guard requires a real backend).",
+          "implementation": "in-memory"
+        },
+        {
+          "name": "host.cache",
+          "supported": true,
+          "implementation": "in-memory"
+        },
+        {
+          "name": "host.canvas",
+          "supported": true,
+          "note": "Durable versioned shared-canvas store for vendor.myndhyve.canvas. read/write/create are real (optimistic-concurrency, shallow/deep/replace merge, field projection); crossCanvasInvoke spawns a real child run (depth/cycle guard, awaitTerminal, circuit breaker).",
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.chat",
+          "supported": true,
+          "note": "Bridges vendor.myndhyve.chat to the demo chat store (the same /host/openwop-app/chat tables the SPA reads). sendMessage/progressCard/updateCard run; the suspend-based gate nodes (phaseInputGate/approvalGate/clarificationGate) run via the ctx.suspend/ctx.interrupt primitive (re-invoke resume, interrupt.md).",
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.connectors",
+          "supported": true,
+          "note": "ADR 0037. connectorInvoker.invoke(providerId, {context,request}) resolves the acting user’s Connection through the broker + brokered egress (RFC 0093 SSRF + apiHosts pin + connections:use gate + RFC 0079 provenance). Per-provider reach is deploy-gated behind a configured Connection — unconfigured fails closed.",
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.db.nosql",
+          "supported": true,
+          "note": "tenant → datasource/collection → doc. Exact-match filters only ($-operators refused); $set/$unset updates. Real impls use MongoDB / DynamoDB / Firestore / CosmosDB.",
+          "implementation": "nested-map-document-store"
+        },
+        {
+          "name": "host.db.search",
+          "supported": true,
+          "note": "Token-frequency relevance score. Real impls use Elasticsearch / OpenSearch / Meilisearch / Typesense.",
+          "implementation": "naive-bag-of-words"
+        },
+        {
+          "name": "host.db.sql",
+          "supported": true,
+          "note": "better-sqlite3, one in-memory DB per tenant.",
+          "implementation": "sqlite-in-memory"
+        },
+        {
+          "name": "host.db.vector",
+          "supported": true,
+          "note": "O(n) cosine over an in-memory Map.",
+          "implementation": "brute-force-cosine"
+        },
+        {
+          "name": "host.fs",
+          "supported": true,
+          "note": "Sandboxed under <repo>/backend/typescript/data/host-fs.",
+          "implementation": "sandboxed-local-fs"
+        },
+        {
+          "name": "host.interrupts",
+          "supported": true,
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.kanban",
+          "supported": true,
+          "note": "Bridges vendor.myndhyve.kanban to the durable core work-item store (kanbanService.ts) — boards/cards are reusable across canvases. boardReview/timelinePlan/resourceMonitor are genuinely computed; automation rejects until a durable workflow-binding implementation is configured.",
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.knowledge",
+          "supported": true,
+          "note": "Lexical RAG retrieval (token-frequency over a seeded demo corpus) for vendor.myndhyve.knowledge-tools. Real retrieve-with-citations; lexical not semantic (sample host ships no embedding model).",
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.kvStorage",
+          "supported": true,
+          "note": "Demo only. Restarts wipe state.",
+          "implementation": "in-memory"
+        },
+        {
+          "name": "host.launchStudio",
+          "supported": true,
+          "note": "Multi-canvas studio backbone for vendor.myndhyve.launch-studio. getStudio returns a seeded demo studio; buildProjectContext/resolveLinkedArtifacts are pure derivations; task dispatch composes ctx.kanban.",
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.mcp",
+          "supported": false,
+          "note": "RFC 0020 (Active). Sample-host MCP server mount at /host/openwop-app/mcp; advertise streamable-http transport. OFF by default — set OPENWOP_MCP_SERVER_ENABLED=true.",
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.memory",
+          "supported": true,
+          "note": "RFC 0004 read-side (list/get); host writes a run-summary on completion. In-memory tier: restarts wipe state (select OPENWOP_SURFACE_MEMORY=durable to persist).",
+          "implementation": "in-memory"
+        },
+        {
+          "name": "host.messaging",
+          "supported": true,
+          "implementation": "in-memory"
+        },
+        {
+          "name": "host.observability",
+          "supported": true,
+          "note": "Routes through the workflow-engine logger.",
+          "implementation": "structured-logger"
+        },
+        {
+          "name": "host.queue",
+          "supported": true,
+          "implementation": "in-memory"
+        },
+        {
+          "name": "host.tableStorage",
+          "supported": true,
+          "note": "Demo only. No indexes; query is O(n).",
+          "implementation": "in-memory"
+        },
+        {
+          "name": "host.triggers",
+          "supported": true,
+          "note": "Trigger entry nodes (webhook/schedule/cron/email/mailhook/rss/form) surface the run-scoped ctx.triggerData payload; runs are started by the RFC 0083 trigger bridge, scheduler, and kanban paths. webhook-respond durably records the reply via ctx.respondToWebhook.",
+          "implementation": "workflow-engine"
+        },
+        {
+          "name": "host.webResearch",
+          "supported": true,
+          "note": "For vendor.myndhyve.web-research. fetchBatch is real (concurrent HTTP fetch + readable-text extraction); search is provider-gated — live when a BYOK secret web-search or OPENWOP_WEBSEARCH_API_KEY is set (Brave-shaped, OPENWOP_WEBSEARCH_BASE_URL override), else an honest demo result; research composes the two.",
+          "implementation": "workflow-engine"
+        }
+      ]
+    },
+    "openwop-app.canvas": {
+      "servedBy": {
+        "nodeContext": "ctx.canvas",
+        "nodePack": "vendor.myndhyve.canvas",
+        "adr": "0765"
+      },
+      "operations": [
+        "create",
+        "invoke",
+        "read",
+        "write"
+      ]
+    },
+    "openwop-app.chat": {
+      "servedBy": {
+        "nodeContext": "ctx.chat",
+        "nodePack": "vendor.myndhyve.chat",
+        "adr": "0765"
+      },
+      "operations": [
+        "emitCard",
+        "sendMessage",
+        "updateCard"
+      ]
+    },
+    "openwop-app.kanban": {
+      "servedBy": {
+        "nodeContext": "ctx.kanban",
+        "nodePack": "vendor.myndhyve.kanban",
+        "adr": "0765"
+      },
+      "operations": [
+        "automateRules",
+        "boardCreate",
+        "boardReview",
+        "resourceMonitor",
+        "taskAssign",
+        "timelinePlan"
+      ]
+    },
+    "openwop-app.knowledge": {
+      "servedBy": {
+        "nodeContext": "ctx.knowledge",
+        "nodePack": "vendor.myndhyve.knowledge-tools",
+        "adr": "0765"
+      },
+      "operations": [
+        "retrieve"
+      ]
+    },
+    "openwop-app.launch-studio": {
+      "servedBy": {
+        "nodeContext": "ctx.launchStudio",
+        "nodePack": "vendor.myndhyve.launch-studio",
+        "adr": "0765"
+      },
+      "operations": [
+        "buildProjectContext",
+        "getStudio",
+        "resolveLinkedArtifacts"
+      ],
+      "demoData": true
+    },
+    "openwop-app.web-research": {
+      "servedBy": {
+        "nodeContext": "ctx.webResearch",
+        "nodePack": "vendor.myndhyve.web-research",
+        "adr": "0765"
+      },
+      "operations": [
+        "fetchBatch",
+        "research",
+        "search"
+      ]
+    },
+    "openwop-app.messaging": {
+      "servedBy": {
+        "nodeContext": "ctx.messaging",
+        "nodePack": "vendor.myndhyve.entities",
+        "adr": "0769"
+      },
+      "operations": [
+        "dispatchEgressEnvelope"
+      ],
+      "unavailable": [
+        {
+          "node": "core.entities.projectCreate",
+          "needs": "ctx.entities"
+        },
+        {
+          "node": "core.workflow.assetDecisionGate",
+          "needs": "ctx.entities"
+        }
+      ]
+    },
+    "openwop-app.data-integration": {
+      "servedBy": {
+        "nodeContext": "ctx.dataIntegration",
+        "nodePack": "vendor.myndhyve.data-integration",
+        "adr": "0783"
+      },
+      "operations": [
+        "applyBinding",
+        "computeVariable",
+        "fetchA2A",
+        "fetchGraphql",
+        "fetchMCP",
+        "fetchRest",
+        "fetchVariable",
+        "transform"
+      ]
+    },
+    "openwop-app.rest-transport": {
+      "conditionalRunGet": true,
+      "contentEncodings": [
+        "br",
+        "gzip"
+      ],
+      "servedBy": {
+        "module": "host/restTransport.ts",
+        "adr": "0765"
+      }
+    },
+    "openwop-app.ai-providers": {
+      "subscriptionProviders": []
+    }
+  },
+  "limits": {
+    "status": "stable",
+    "since": "2.0",
+    "witness": "witnessable-gated",
+    "clarificationRounds": 5,
+    "maxNodeExecutions": 1000,
+    "maxRunDurationMs": 600000,
+    "maxRequestBodyBytes": 1048576,
+    "maxStreamAgeSec": 300
+  },
+  "triggerBridge": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "subscriptionStates": [
+      "active",
+      "paused",
+      "failed",
+      "dead-lettered"
+    ],
+    "dedup": true,
+    "retryPolicy": {
+      "maxAttempts": 3,
+      "backoff": "fixed"
+    },
+    "deadLetter": {
+      "retentionDays": 7,
+      "maxPageSize": 100
+    },
+    "sources": [
+      "queue",
+      "webhook",
+      "email",
+      "form"
+    ],
+    "ingestion": {
+      "externalSources": [
+        "webhook",
+        "email",
+        "form"
+      ],
+      "maxBodyBytes": 1048576,
+      "verification": [
+        "webhook-signature",
+        "email-dmarc",
+        "form-origin"
+      ],
+      "registrationEndpoint": true
+    }
+  },
+  "webhooks": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "signatureAlgorithms": [
+      "v1",
+      "standard-webhooks-1"
+    ],
+    "retryPolicy": {
+      "maxAttempts": 5,
+      "backoff": "exponential"
+    },
+    "secretRotation": {
+      "overlapSeconds": 86400
+    }
+  },
+  "auth": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "seam-gated",
+    "lanes": [
+      {
+        "lane": "api-key",
+        "issuers": [
+          "urn:openwop-app:env-key"
+        ],
+        "revocation": "next-request",
+        "minimumAssurance": "bearer"
+      },
+      {
+        "lane": "session",
+        "issuers": [
+          "urn:openwop-app:session"
+        ],
+        "revocation": "next-request",
+        "minimumAssurance": "bearer"
+      },
+      {
+        "lane": "anonymous",
+        "issuers": [
+          "urn:openwop-app:anon"
+        ],
+        "minimumAssurance": "bearer"
+      }
+    ]
+  },
+  "prompts": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "endpointsSupported": true,
+    "mutableLibrary": true,
+    "agentBindings": true,
+    "templateKinds": [
+      "system",
+      "user",
+      "few-shot",
+      "schema-hint"
+    ],
+    "variableSources": [
+      "input",
+      "variable",
+      "secret",
+      "context"
+    ],
+    "maxTemplateBytes": 65536,
+    "observability": "full"
+  },
+  "secrets": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "scopes": [
+      "tenant",
+      "user",
+      "run"
+    ],
+    "resolution": "host-managed"
+  },
+  "modelCapabilities": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "advertised": [
+      "discriminator-enum",
+      "function-calling",
+      "long-context",
+      "reasoning",
+      "structured-output",
+      "vision-input"
+    ],
+    "substitutionSupported": false
+  },
+  "aiProviders": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "providers": [
+      "anthropic",
+      "openai",
+      "google",
+      "minimax"
+    ],
+    "authModes": [
+      "apiKey"
+    ],
+    "input": {
+      "modalities": [
+        "text",
+        "image",
+        "document",
+        "audio"
+      ]
+    },
+    "selfHosted": false,
+    "callAccounting": {
+      "attempts": true,
+      "retryPolicy": true
+    },
+    "reasoning": {
+      "promptDirective": "advisory"
+    },
+    "tierOneSubsetCompliance": "warn",
+    "reliability": {
+      "events": [
+        "envelope.retry-attempted",
+        "envelope.retry-exhausted",
+        "envelope.refusal",
+        "envelope.truncated",
+        "envelope.nl-to-format-engaged",
+        "envelope.recovery-applied"
+      ],
+      "maxRetryAttempts": 3,
+      "completion": {
+        "distinguishesTruncation": true,
+        "truncationBudgetMultiplier": 2
+      }
+    }
+  },
+  "uiPlugins": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "isolation": "cross-origin-iframe",
+    "surfaces": [
+      "artifact-viewer",
+      "route",
+      "settings-panel",
+      "canvas-preview"
+    ],
+    "hostApi": [
+      "artifact.read",
+      "artifact.write",
+      "host.toast",
+      "host.navigate",
+      "host.announce"
+    ],
+    "maxEntryBytes": 2097152,
+    "served": true
+  },
+  "memory": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "attribution": {
+      "emitsWriteEvents": true
+    },
+    "injectionBudget": {
+      "tokenCounter": "chars"
+    }
+  },
+  "agents": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "reasoning": {
+      "verbosity": "full",
+      "tokenLimit": 512,
+      "streaming": true
+    },
+    "manifestRuntime": {
+      "handoffValidation": true
+    },
+    "roster": {
+      "installScope": "tenant"
+    },
+    "orgChart": {
+      "installScope": "tenant",
+      "departmentNesting": true,
+      "responsibilityView": true
+    },
+    "evalSuite": {
+      "modes": [
+        "golden",
+        "rubric",
+        "regression"
+      ],
+      "maxTasksPerSuite": 100,
+      "maxCostUsdPerSuite": 5,
+      "trajectory": true,
+      "trials": {
+        "maxTrials": 10
+      },
+      "fixtureMatching": true,
+      "regressionVerdict": true,
+      "fixtureErrors": true,
+      "baselineSelection": true,
+      "recordedFixtures": true
+    },
+    "dispatch": true,
+    "fanOut": {
+      "joinModes": [
+        "wait-all"
+      ],
+      "onChildFailureModes": [
+        "collect",
+        "absorb"
+      ],
+      "maxFanOut": 16,
+      "perItemInput": true
+    }
+  },
+  "httpClient": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "ssrfGuard": true,
+    "maxResponseBodyBytes": 10485760,
+    "requestTimeoutMs": 30000,
+    "methods": [
+      "GET",
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE",
+      "HEAD",
+      "OPTIONS"
+    ],
+    "safeFetch": {}
+  },
+  "multiPartyConversation": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "maxParticipants": 8
+  },
+  "providerUsage": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "costEstimates": true,
+    "currency": "USD"
+  },
+  "conversationTurnModelProvenance": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated"
+  },
+  "deadLetter": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated"
+  },
+  "artifactTypes": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "types": {
+      "app.audit": {
+        "validated": true,
+        "registrationSource": "pack",
+        "validation": "closed",
+        "export": [
+          "json"
+        ]
+      },
+      "app.research": {
+        "validated": true,
+        "registrationSource": "pack",
+        "validation": "closed",
+        "export": [
+          "json"
+        ]
+      },
+      "brand.kit": {
+        "validated": true,
+        "registrationSource": "pack",
+        "validation": "open"
+      },
+      "campaign-brief.ad-angle": {
+        "validated": true,
+        "registrationSource": "pack",
+        "validation": "open"
+      },
+      "campaign-brief.hook": {
+        "validated": true,
+        "registrationSource": "pack",
+        "validation": "open"
+      },
+      "campaign-brief.targeting-pack": {
+        "validated": true,
+        "registrationSource": "pack",
+        "validation": "open"
+      },
+      "campaign-brief.voc-evidence": {
+        "validated": true,
+        "registrationSource": "pack",
+        "validation": "open"
+      },
+      "canvas.app-builder": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "closed",
+        "export": [
+          "json"
+        ]
+      },
+      "canvas.cad": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "closed",
+        "export": [
+          "json",
+          "stl",
+          "gltf",
+          "png"
+        ]
+      },
+      "canvas.cad.bom": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "closed",
+        "export": [
+          "json",
+          "csv"
+        ]
+      },
+      "canvas.campaign": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "closed",
+        "export": [
+          "json",
+          "pdf"
+        ]
+      },
+      "canvas.drawing": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "closed",
+        "export": [
+          "svg",
+          "png"
+        ]
+      },
+      "canvas.film": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "closed"
+      },
+      "canvas.slides": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "closed",
+        "export": [
+          "slides",
+          "pdf"
+        ]
+      },
+      "code.execution-result": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "closed",
+        "export": [
+          "raw",
+          "json"
+        ]
+      },
+      "doc.board-agenda": {
+        "validated": true,
+        "registrationSource": "host",
+        "store": true,
+        "validation": "open",
+        "export": [
+          "pdf",
+          "slides",
+          "sheet"
+        ]
+      },
+      "doc.epic-brief": {
+        "validated": true,
+        "registrationSource": "host",
+        "store": true,
+        "validation": "open",
+        "export": [
+          "pdf",
+          "slides",
+          "sheet"
+        ]
+      },
+      "doc.markdown": {
+        "validated": true,
+        "registrationSource": "host",
+        "store": true,
+        "validation": "open",
+        "export": [
+          "pdf",
+          "slides",
+          "sheet"
+        ]
+      },
+      "doc.one-pager": {
+        "validated": true,
+        "registrationSource": "pack",
+        "store": true,
+        "validation": "open",
+        "export": [
+          "pdf",
+          "slides"
+        ]
+      },
+      "doc.prd": {
+        "validated": true,
+        "registrationSource": "host",
+        "store": true,
+        "validation": "open",
+        "export": [
+          "pdf",
+          "slides",
+          "sheet"
+        ]
+      },
+      "doc.rfp": {
+        "validated": true,
+        "registrationSource": "host",
+        "store": true,
+        "validation": "open",
+        "export": [
+          "pdf",
+          "slides",
+          "sheet"
+        ]
+      },
+      "doc.sow": {
+        "validated": true,
+        "registrationSource": "host",
+        "store": true,
+        "validation": "open",
+        "export": [
+          "pdf",
+          "slides",
+          "sheet"
+        ]
+      },
+      "interactive.chart": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "closed",
+        "export": [
+          "raw",
+          "json"
+        ]
+      },
+      "interactive.html": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "open",
+        "export": [
+          "html",
+          "raw"
+        ]
+      },
+      "interactive.mermaid": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "open",
+        "export": [
+          "raw",
+          "svg"
+        ]
+      },
+      "interactive.react": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "open",
+        "export": [
+          "raw"
+        ]
+      },
+      "production.plan": {
+        "validated": true,
+        "registrationSource": "host",
+        "validation": "open",
+        "export": [
+          "markdown",
+          "pdf"
+        ]
+      }
+    }
+  },
+  "scheduling": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "cron": true,
+    "delayed": true,
+    "maxFutureHorizon": "P366D"
+  },
+  "queueBus": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "backends": [
+      "in-memory"
+    ],
+    "deadLetterSupported": true
+  },
+  "kvStorage": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "atomicIncrement": true,
+    "compareAndSwap": true
+  },
+  "cache": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated"
+  },
+  "tableStorage": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "indexable": false,
+    "fullTextSearch": false
+  },
+  "vectorStore": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "backends": [
+      "in-memory"
+    ]
+  },
+  "sql": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "transactions": true,
+    "drivers": [
+      "sqlite"
+    ]
+  },
+  "blobStorage": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "presignSupported": false
+  },
+  "subWorkflow": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "claims-check",
+    "inputMapping": true
+  },
+  "idempotency": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "crossRegion": "single-region"
+  },
+  "runList": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "maxPageSize": 100,
+    "filters": [
+      "workflowId",
+      "status"
+    ]
+  },
+  "replay": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "modes": [
+      "replay",
+      "branch"
+    ],
+    "effectSeamsManifest": "/host/effect-seams"
+  },
+  "interrupt": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "tokenAlgs": [
+      "hs256"
+    ]
+  },
+  "eventLog": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "claims-check"
+  },
+  "conversationPrimitive": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "claims-check"
+  },
+  "feedback": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "targets": [
+      "run",
+      "event",
+      "node"
+    ],
+    "signals": [
+      "rating",
+      "correction",
+      "label",
+      "flag"
+    ]
+  },
+  "connections": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "packsSupported": true,
+    "providerRead": true
+  },
+  "forms": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "claims-check",
+    "contentPacks": true
+  },
+  "compensation": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "seam-gated",
+    "profileVersion": "1",
+    "orderingModels": [
+      "reverse-completion"
+    ],
+    "manualIntervention": true
+  },
+  "workflowChainPacks": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "witnessable-gated",
+    "subChains": {
+      "maxDepth": 8
+    }
+  },
+  "packs": {
+    "status": "experimental",
+    "since": "2.0",
+    "until": "2.1",
+    "witness": "claims-check"
+  }
+}

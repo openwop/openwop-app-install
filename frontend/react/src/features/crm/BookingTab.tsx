@@ -37,6 +37,13 @@ function fmtSlot(ms: number, tz: string, locale: string): string {
   } catch { return new Date(ms).toISOString(); }
 }
 
+/** ENG-01 — the offered gaps, plus the link's own value when it was set elsewhere
+ *  (the API accepts any whole number of minutes), so the select never shows blank. */
+const BUFFER_CHOICES = [0, 5, 10, 15, 30, 60];
+export function bufferChoices(current: number): number[] {
+  return BUFFER_CHOICES.includes(current) ? BUFFER_CHOICES : [...BUFFER_CHOICES, current].sort((a, b) => a - b);
+}
+
 export function BookingTab({ orgId }: Props): JSX.Element {
   const { t, i18n } = useTranslation('crm');
   const { t: tc } = useTranslation('common');
@@ -54,6 +61,10 @@ export function BookingTab({ orgId }: Props): JSX.Element {
   const [start, setStart] = useState('09:00');
   const [end, setEnd] = useState('17:00');
   const [duration, setDuration] = useState(30);
+  // ENG-01 — free time kept before and after each meeting. The server has taken
+  // these all along; no screen set them.
+  const [bufferBefore, setBufferBefore] = useState(0);
+  const [bufferAfter, setBufferAfter] = useState(0);
   const [description, setDescription] = useState('');
   const [location, setLocation] = useState('');
   const [videoLink, setVideoLink] = useState('');
@@ -61,13 +72,14 @@ export function BookingTab({ orgId }: Props): JSX.Element {
   const resetForm = (): void => {
     setEditingId(''); setTitle(''); setTz(browserTz());
     setDays(new Set([1, 2, 3, 4, 5])); setStart('09:00'); setEnd('17:00'); setDuration(30);
+    setBufferBefore(0); setBufferAfter(0);
     setDescription(''); setLocation(''); setVideoLink('');
   };
 
   // Review F4 — the schedule controls PREFILL with a collapse of the real
   // (possibly per-day / multi-duration) config, so "changed" must mean the
   // USER moved a control since beginEdit, never "differs from the original".
-  const editBaseline = useRef<{ days: string; start: string; end: string; duration: number } | null>(null);
+  const editBaseline = useRef<{ days: string; start: string; end: string; duration: number; bufferBefore: number; bufferAfter: number } | null>(null);
   const beginEdit = (link: BookingLink): void => {
     setEditingId(link.bookingLinkId);
     setTitle(link.title);
@@ -77,7 +89,8 @@ export function BookingTab({ orgId }: Props): JSX.Element {
     const en = link.weeklyHours[0]?.end ?? '17:00';
     const dur = link.durations[0] ?? 30;
     setDays(d); setStart(st); setEnd(en); setDuration(dur);
-    editBaseline.current = { days: [...d].sort().join(','), start: st, end: en, duration: dur };
+    setBufferBefore(link.bufferBeforeMin); setBufferAfter(link.bufferAfterMin);
+    editBaseline.current = { days: [...d].sort().join(','), start: st, end: en, duration: dur, bufferBefore: link.bufferBeforeMin, bufferAfter: link.bufferAfterMin };
     setDescription(link.description ?? '');
     setLocation(link.location ?? '');
     setVideoLink(link.videoLink ?? '');
@@ -160,6 +173,9 @@ export function BookingTab({ orgId }: Props): JSX.Element {
           timezone: tz,
           ...(hoursChanged ? { weeklyHours } : {}),
           ...(durationsChanged ? { durations: [duration] } : {}),
+          // Sent only when moved, like the hours: a title edit never rewrites them.
+          ...(!base || base.bufferBefore !== bufferBefore ? { bufferBeforeMin: bufferBefore } : {}),
+          ...(!base || base.bufferAfter !== bufferAfter ? { bufferAfterMin: bufferAfter } : {}),
           description: description.trim(),
           location: location.trim(),
           videoLink: videoLink.trim(),
@@ -172,6 +188,8 @@ export function BookingTab({ orgId }: Props): JSX.Element {
           ...(description.trim() ? { description: description.trim() } : {}),
           ...(location.trim() ? { location: location.trim() } : {}),
           ...(videoLink.trim() ? { videoLink: videoLink.trim() } : {}),
+          ...(bufferBefore > 0 ? { bufferBeforeMin: bufferBefore } : {}),
+          ...(bufferAfter > 0 ? { bufferAfterMin: bufferAfter } : {}),
         };
         const link = await createBookingLink(orgId, { title: title.trim(), timezone: tz, weeklyHours, durations: [duration], ...optional });
         toast.success(t('bookingCreated'));
@@ -269,9 +287,18 @@ export function BookingTab({ orgId }: Props): JSX.Element {
             <select value={duration} onChange={(e) => setDuration(Number(e.target.value))} className="u-w-auto">
               {[15, 30, 45, 60, 90].map((m) => <option key={m} value={m}>{t('bookingMinutes', { n: m })}</option>)}
             </select></label>
+          <label className="u-grid u-gap-1"><span className="u-label-sm">{t('bookingFieldBufferBefore')}</span>
+            <select value={bufferBefore} onChange={(e) => setBufferBefore(Number(e.target.value))} className="u-w-auto" aria-describedby="buffer-hint">
+              {bufferChoices(bufferBefore).map((m) => <option key={m} value={m}>{m === 0 ? t('bookingBufferNone') : t('bookingMinutes', { n: m })}</option>)}
+            </select></label>
+          <label className="u-grid u-gap-1"><span className="u-label-sm">{t('bookingFieldBufferAfter')}</span>
+            <select value={bufferAfter} onChange={(e) => setBufferAfter(Number(e.target.value))} className="u-w-auto" aria-describedby="buffer-hint">
+              {bufferChoices(bufferAfter).map((m) => <option key={m} value={m}>{m === 0 ? t('bookingBufferNone') : t('bookingMinutes', { n: m })}</option>)}
+            </select></label>
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('bookingFieldTimezone')}</span>
             <input value={tz} onChange={(e) => setTz(e.target.value)} aria-describedby="tz-hint" /></label>
         </div>
+        <span id="buffer-hint" className="u-fs-12 u-text-muted">{t('bookingBufferHint')}</span>
         <span id="tz-hint" className="u-fs-12 u-text-muted">{t('bookingTimezoneHint')}</span>
         <div className="u-flex u-gap-3 u-flex-wrap">
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('bookingFieldDescription')}</span>
@@ -306,6 +333,9 @@ export function BookingTab({ orgId }: Props): JSX.Element {
                 <strong className="u-fs-16">{link.title}</strong>
                 {statusChip(link.status)}
                 <span className="chip chip--muted"><ClockIcon size={13} /> {link.durations.map((d) => t('bookingMinutes', { n: d })).join(', ')}</span>
+                {link.bufferBeforeMin > 0 || link.bufferAfterMin > 0
+                  ? <span className="chip chip--muted" data-testid="booking-buffers">{t('bookingBufferChip', { before: link.bufferBeforeMin, after: link.bufferAfterMin })}</span>
+                  : null}
               </div>
               <div className="u-fs-12 u-text-muted">/book/{link.slug} · {link.timezone}</div>
               <div className="action-bar">

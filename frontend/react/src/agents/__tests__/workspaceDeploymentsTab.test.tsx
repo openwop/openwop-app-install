@@ -46,8 +46,6 @@ vi.mock('../rosterClient.js', async (orig) => ({
 }));
 // Self-fetching panels the overview composes — stubbed so this test asserts the
 // PIN lane, not their internals (each has its own coverage).
-vi.mock('../RecurringTasksPanel.js', () => ({ RecurringTasksPanel: () => null }));
-vi.mock('../AgentHealthPanel.js', () => ({ AgentHealthPanel: () => null }));
 // ADR 1014 P4b — the workspace probes whether this host serves deployments; each case sets the answer.
 type DeploymentsClient = typeof import('../../client/agentDeploymentsClient.js');
 const listDeployments = vi.hoisted(() => vi.fn<DeploymentsClient['listDeployments']>());

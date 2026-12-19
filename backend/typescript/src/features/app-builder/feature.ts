@@ -21,9 +21,12 @@ import { registerSyncBindingCleanup, registerAppBuilderErasure } from './syncBin
 import { registerAppBuilderMcpNodes } from './mcpControlNodes.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportAppBuilderData } from './dataExport.js';
+import { registerAppBuilderShareResolvers } from './shareResolver.js';
+import { appBuilderDemo } from './demoSeeders.js';
 
 export const appBuilderFeature: BackendFeature = {
   id: 'app-builder',
+  demo: appBuilderDemo, // ADR 1241 S4 — this feature's example-data seeders
   // ADR 0173 Phase 2 — the first `ctx.features['app-builder']` surface: `export`.
   // ADR 0835 D1 — the seam floor checks the deploy scope in the named org (the
   // surface re-checks it, plus the cases the floor skips).
@@ -31,6 +34,7 @@ export const appBuilderFeature: BackendFeature = {
   // Install the artifact type + the closed-world component catalog (the single
   // source for the agent prompt, the palette, and validation) + the editor routes.
   registerRoutes: (deps) => {
+    registerAppBuilderShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerFeatureDataExporter('app-builder', exportAppBuilderData); // ADR 0820 §7 — read-only export, served after a plan lapse
     registerAppBuilderArtifactType();
     registerAppBuilderComponents();

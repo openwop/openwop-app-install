@@ -95,3 +95,26 @@ server is created; it cannot be changed later. To delete the server, remove the
 lock first (`dbDeleteLock=false`, or delete the lock in the portal).
 
 Rehearse a restore: `scripts/restore-drill.sh --tier <your tier> --pitr on`.
+
+## Alerts
+
+Alerts: unobservable on this pack until a two-severity alert drill is recorded in `docs/qualification/alert-drills/`.
+
+`alerts.bicep` is a module of `main.bicep`, off by default. Turn it on with
+`enableAlerts=true alertEmail=<where alerts go> alertsToken=$(openssl rand -hex 32)`.
+
+It sets the token on the app with `OPENWOP_ALERT_DELIVERY=azure-monitor`, and adds a
+scheduled Container Apps job that runs the alert pass every 15 minutes. It also adds
+an email action group, scheduled-query rules for page lines, ticket lines and the
+evaluator heartbeat missing for 45 minutes, and a count-only saved search for
+`tenant_scope_refused`.
+
+**Not covered here: SLO A1 (5xx share).** Container Apps does not log requests by
+status, and its metric alerts cannot divide two series, so watch it with your own
+availability check.
+
+Cost: **this needs spend.** Scheduled-query rules bill per rule per month, and the
+job bills as Container Apps usage. No CI here runs bicep, so run
+`az bicep build --file main.bicep` and `what-if` first. Then prove delivery with
+`scripts/alert-test.sh` and report the arrival times. What each alert means is in
+[`docs/runbooks/data-alerts.md`](../../docs/runbooks/data-alerts.md).

@@ -14,9 +14,10 @@
  *
  * Re-graded (grade-tests w116): bytes and the pseudo string are exact literals
  * (a padding change or a '12 kB' now reds), and the ADR 0065 i18next init must
- * keep `showSupportNotice: false` (dropping it reds the last case).
+ * print nothing to the console (a vendor notice, as i18next 25 printed unless
+ * `showSupportNotice: false`, reds the last case).
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   formatNumber, formatCurrency, formatCurrencyMinor, formatPercent, formatList,
   formatRelativeTime, formatBytes, getFormatLocale, setFormatLocale,
@@ -145,10 +146,26 @@ describe('catalogs', () => {
 });
 
 describe('i18next init', () => {
-  // i18next >= 25 logs a Locize sponsorship notice on init unless this is false;
-  // a white-label public site must not print a third party's ad in its console.
-  it('suppresses the vendor support notice', async () => {
-    const { default: i18n } = await import('../index.js');
-    expect(i18n.options.showSupportNotice).toBe(false);
+  // i18next 25 logged a Locize sponsorship notice on init unless told not to;
+  // 26 removed it. A white-label public site must not print a third party's ad
+  // in its console, so a fresh init must stay silent whatever the version.
+  it('prints no vendor notice on init', async () => {
+    const { createInstance } = await import('i18next');
+    // i18next 25 printed the notice once per process and then set this flag, so
+    // an earlier init in this file would hide it. Clear it to test a first init.
+    delete (globalThis as Record<string, unknown>).__i18next_supportNoticeShown;
+    const printed: string[] = [];
+    const record = (...a: unknown[]): void => { printed.push(a.map(String).join(' ')); };
+    const spies = [
+      vi.spyOn(console, 'log').mockImplementation(record),
+      vi.spyOn(console, 'info').mockImplementation(record),
+      vi.spyOn(console, 'warn').mockImplementation(record),
+    ];
+    try {
+      await createInstance().init({ lng: 'en', resources: { en: { translation: {} } } });
+    } finally {
+      for (const s of spies) s.mockRestore();
+    }
+    expect(printed.filter((line) => /locize|support/i.test(line))).toEqual([]);
   });
 });

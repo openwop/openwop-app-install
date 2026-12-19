@@ -12,9 +12,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createLogger } from '../observability/logger.js';
 import { assertNoRetentionHold } from './retentionHold.js';
-import { expectedSubjectErasers } from './subjectEraserManifest.js';
+import { dsarSubjectHash } from './dsarSubjectHash.js';
+import { classifySubjectErasersForBuild } from './subjectEraserManifest.js';
+import { recordEntry } from './tracegateEntry.js';
 
-const log = createLogger('host.subjectErasure');
+import { subjectHashingLogger } from './subjectErasureLog.js';
+// Every subject identifier this file logs is hashed (subjectErasureLog.ts).
+const log = subjectHashingLogger(createLogger('host.subjectErasure'));
 
 /**
  * ADR 0657 D7 — the DSAR an eraser is running under.
@@ -42,6 +46,25 @@ export function currentErasureRequest(): ErasureRequestContext | undefined {
   return erasureRequest.getStore();
 }
 
+/** ADR 1245 D5 — the access export's twin of the erasure request context, so
+ *  `currentSubjectRequest` is defined under both. */
+const exportRequest = new AsyncLocalStorage<{ tenantId: string; requestedKey: string }>();
+
+/** Run `fn` as the access export requested for `requestedKey` (`subjectExport.ts`). */
+export function runUnderExportRequest<T>(tenantId: string, requestedKey: string, fn: () => Promise<T>): Promise<T> {
+  return exportRequest.run({ tenantId, requestedKey }, fn);
+}
+
+/**
+ * ADR 1245 D5 — the current DSAR (erasure or access export) as an identity object,
+ * or `undefined` outside both. One object per request, stable for its whole fan-out,
+ * so a feature can key per-request state on it (a `WeakMap`), e.g. which keys it
+ * derived ITSELF from a subject it already resolved.
+ */
+export function currentSubjectRequest(): object | undefined {
+  return erasureRequest.getStore() ?? exportRequest.getStore();
+}
+
 /**
  * CONS-30 (ADR 0657 D12) — per-eraser timeout. A single eraser awaiting a
  * store that never answers used to pin the WHOLE fan-out (and the DSAR route
@@ -63,6 +86,67 @@ class SubjectEraserTimeoutError extends Error {
     super(`subject eraser ${eraser} did not settle within ${ms} ms`);
     this.name = 'SubjectEraserTimeoutError';
   }
+}
+
+/**
+ * ADR 1237 P5 — the per-row guard for subject erasers. A store-walking eraser
+ * used to throw on the first malformed row (a string where it expected an array,
+ * a field that fails a validator), which ended its WHOLE feature's erasure for
+ * that subject: every later row, and every later store in the feature, kept the
+ * person's data. The generated subject probe found 14 erasers doing this.
+ *
+ * Wrap each row's work in `guard.row(...)`: a row that throws is logged and
+ * counted, and the loop goes on to the next row. `guard.done()` then throws
+ * `SubjectEraserRowError` if any row failed, so the fan-out still records the
+ * eraser as FAILED, by name: the erasure reports incomplete, never success with
+ * gaps. Call `done()` once, after every loop the eraser runs.
+ */
+export class SubjectEraserRowError extends Error {
+  /** The first failure's own `code` (e.g. `conflict` for a lost write race), else `subject_eraser_row_failed`. */
+  readonly code: string;
+  constructor(readonly eraser: string, readonly failedRows: number, readonly firstError: string, firstCode?: string) {
+    super(`subject eraser ${eraser}: ${failedRows} row(s) could not be erased (first: ${firstError})`);
+    this.name = 'SubjectEraserRowError';
+    this.code = firstCode ?? 'subject_eraser_row_failed';
+  }
+}
+
+export interface SubjectEraserRowGuard {
+  /** Run one row's erasure. A throw is recorded, not propagated; resolves `undefined` then. */
+  row<R>(work: () => Promise<R> | R, rowId?: string): Promise<R | undefined>;
+  /** Record a row that could not be erased without a throw (e.g. a lost write race). */
+  fail(rowId: string, error: string, code?: string): void;
+  /** How many rows have failed so far. */
+  readonly failedRows: number;
+  /** Throw `SubjectEraserRowError` if any row failed. */
+  done(): void;
+}
+
+export function subjectEraserRowGuard(eraser: string): SubjectEraserRowGuard {
+  let failedRows = 0;
+  let firstError = '';
+  let firstCode: string | undefined;
+  return {
+    async row<R>(work: () => Promise<R> | R, rowId?: string): Promise<R | undefined> {
+      try {
+        return await work();
+      } catch (err) {
+        const code: unknown = err !== null && typeof err === 'object' ? Reflect.get(err, 'code') : undefined;
+        this.fail(rowId ?? '?', err instanceof Error ? err.message : String(err), typeof code === 'string' ? code : undefined);
+        return undefined;
+      }
+    },
+    fail(rowId: string, error: string, code?: string): void {
+      failedRows += 1;
+      if (failedRows === 1) { firstError = error; firstCode = code; }
+      // The row id only: never the row, which holds the subject's data.
+      log.error('subject_eraser_row_failed', { eraser, rowId, error });
+    },
+    get failedRows() { return failedRows; },
+    done(): void {
+      if (failedRows > 0) throw new SubjectEraserRowError(eraser, failedRows, firstError, firstCode);
+    },
+  };
 }
 
 async function withEraserTimeout<T>(work: Promise<T>, ms: number, eraser: string): Promise<T> {
@@ -151,6 +235,7 @@ export function registerSubjectEraser(fn: SubjectEraser): void {
 
 /** The ids currently registered. */
 export function registeredSubjectEraserIds(): string[] {
+  recordEntry('manifest:dsar', '*');
   return erasers.map(subjectEraserId);
 }
 
@@ -174,9 +259,32 @@ export function missingSubjectErasers(): string[] {
   // which asserts a real `createApp()` against the manifest with no synthetic
   // registry anywhere near it. Stated here so the trade is visible at the code
   // that makes it, rather than inferred from a green suite.
-  if (syntheticRegistry) return [];
-  const live = new Set(registeredSubjectEraserIds());
-  return [...expectedSubjectErasers()].filter((id) => !live.has(id)).sort();
+  return classifyUnregisteredErasers().missing;
+}
+
+/**
+ * ADR 0586 D6 correction (ADR 0366) — unregistered manifest erasers whose feature
+ * directory has NO module in this build's bundle, measured from the esbuild
+ * metafile at build time (`subjectEraserExclusions.ts`). No store of theirs can
+ * be written, so there is nothing to erase. Reported apart from `missing` so the
+ * operator can see them, and never counted as failed. Composition and toggles
+ * never put an eraser here: if any module of its feature is bundled, it is
+ * `missing`. Always empty on the default build.
+ */
+export function excludedSubjectErasers(): string[] {
+  return classifyUnregisteredErasers().excluded;
+}
+
+function classifyUnregisteredErasers(): { missing: string[]; excluded: string[] } {
+  if (syntheticRegistry) return { missing: [], excluded: [] };
+  return classifySubjectErasersForBuild(new Set(registeredSubjectEraserIds()), buildExcludedOverride);
+}
+
+/** Test-only: stand in for a distribution build's compiled exclusion list (the
+ *  real one is frozen, and vitest always reads the default build's empty list). */
+let buildExcludedOverride: ReadonlySet<string> | undefined;
+export function __setBuildExcludedSubjectErasersForTest(ids: Iterable<string> | undefined): void {
+  buildExcludedOverride = ids === undefined ? undefined : new Set(ids);
 }
 
 /** True once a test seam has emptied the registry — see `missingSubjectErasers`. */
@@ -251,6 +359,12 @@ export function resolveLinkedSubjectKeys(tenantId: string, subjectKey: string): 
   return resolveSubjectKeys(tenantId, subjectKey);
 }
 
+/** ADR 1237 P5 — the generated probes' hook: told the name of each eraser just
+ *  before the fan-out calls it (the fan-out is sequential), so the probe can
+ *  attribute storage reads and writes to an eraser. Probes only; unset otherwise. */
+let eraserProbe: ((eraser: string) => void) | undefined;
+export function __setSubjectEraserProbe(fn: ((eraser: string) => void) | undefined): void { eraserProbe = fn; }
+
 /** Fan out a data-subject erasure to every registered feature (best-effort — one feature's
  *  failure must not block the others). The subject is first expanded to the full set of its
  *  linked identity keys (ADR 0381) UPFRONT, then each eraser is invoked once per key so a
@@ -294,6 +408,8 @@ async function eraseSubjectUnderRequest(
   const failedErasers = new Set<number>();
   let rowsTouched = 0;
   const reporting = new Set<number>();
+  const rowsByEraser = new Map<number, number>();
+  const timedOut = new Set<number>();
   // R2 CN-SP-6 — a failed eraser must be NAMEABLE to the operator (the market
   // bar is per-system outcomes; an anonymous index gives nothing to escalate
   // with). Registered erasers are named functions, so fn.name is free.
@@ -301,17 +417,23 @@ async function eraseSubjectUnderRequest(
   const timeoutMs = eraserTimeoutMs(); // CONS-30 — read once per fan-out, so a test can set it per call
   for (const key of keys) {
     for (let i = 0; i < erasers.length; i++) {
+      // ADR 1237 P5 (#6710 review): the probe is measurement and must never change an
+      // erasure. A probe that throws is swallowed here, OUTSIDE the eraser's own try,
+      // so it neither aborts the fan-out nor is booked as this eraser failing.
+      try { eraserProbe?.(eraserName(i)); } catch { /* measurement only */ }
       try {
         const report = await withEraserTimeout(Promise.resolve(erasers[i]!(tenantId, key)), timeoutMs, eraserName(i));
         if (report && typeof report.rowsTouched === 'number') {
           reporting.add(i);
           rowsTouched += report.rowsTouched;
+          rowsByEraser.set(i, (rowsByEraser.get(i) ?? 0) + report.rowsTouched);
         }
       } catch (err) {
         // CONS-30 — a timeout is a failure with the same shape as a throw (it
         // is in `failed` and NAMED in `failedFeatures`), logged under its own
         // event so an operator can tell "errored" from "never answered".
         failedErasers.add(i);
+        if (err instanceof SubjectEraserTimeoutError) timedOut.add(i);
         const event = err instanceof SubjectEraserTimeoutError ? 'subject_eraser_timeout' : 'subject_eraser_failed';
         log.error(event, {
           tenantId,
@@ -332,7 +454,17 @@ async function eraseSubjectUnderRequest(
   // feature read as a clean fan-out. It now counts as a failure, is named
   // alongside the ones that threw, and is reported separately so the operator
   // can tell "this system errored" from "this system never ran".
-  const missing = missingSubjectErasers();
+  // ADR 0586 D6 correction — `excluded` (no module of the eraser's feature is in
+  // this build's bundle, ADR 0366) is NOT a failure and not in `total`: no store
+  // of it exists. Any other unregistered eraser is still `missing`.
+  const { missing, excluded } = classifyUnregisteredErasers();
+  // Logged on EVERY DSAR, not only an incomplete one, so an auditor can see what
+  // this build skipped and why without reconstructing the build.
+  // The subject is HASHED here (the same reference the DSAR log and the consent
+  // decision carry): this line runs on every DSAR, so it must not spread the raw key.
+  log.info('subject_erasure_scope', {
+    tenantId, subjectHash: dsarSubjectHash(tenantId, subjectKey), registered: erasers.length, excludedCount: excluded.length, excluded,
+  });
   const failed = failedErasers.size + resolverFailures + missing.length;
   const failedFeatures = [...failedErasers].map(eraserName);
   for (let i = 0; i < resolverFailures; i += 1) failedFeatures.push('identity-link-resolution'); // one entry per failure — counts stay aligned
@@ -347,7 +479,7 @@ async function eraseSubjectUnderRequest(
   // expected population because `missing` supplies the difference.
   const total = erasers.length + missing.length;
   if (failed > 0) {
-    log.warn('subject_erasure_incomplete', { tenantId, subjectKey, failed, total, resolverFailures, missing, failedFeatures });
+    log.warn('subject_erasure_incomplete', { tenantId, subjectKey, failed, total, resolverFailures, missing, excluded, failedFeatures });
   }
   // WF-TWIN-3 / GEN-TWIN-4 — a fan-out where every REPORTING eraser touched
   // nothing is not a clean erasure, it is an unanswered question: either the
@@ -360,10 +492,40 @@ async function eraseSubjectUnderRequest(
       tenantId, subjectKey, keysResolved: keys.size, reportingErasers: reporting.size,
     });
   }
+  // Campaign Studio PLT-12 — one line per store, so the receipt can answer "what
+  // happened to my data in each system" and not only "how many failed". A failure
+  // on ANY of the subject's keys is the store's outcome, whatever its other keys did.
+  const stores: SubjectErasureStoreLine[] = erasers.map((_, i) => {
+    const store = eraserName(i);
+    if (failedErasers.has(i)) return { store, outcome: timedOut.has(i) ? 'timed-out' : 'failed' };
+    if (!reporting.has(i)) return { store, outcome: 'ran' };
+    const rows = rowsByEraser.get(i) ?? 0;
+    return { store, outcome: rows > 0 ? 'erased' : 'nothing-found', rowsTouched: rows };
+  });
+  for (const id of missing) stores.push({ store: id, outcome: 'never-registered' });
+  for (const id of excluded) stores.push({ store: id, outcome: 'not-in-build' });
   return {
-    total, failed, keysResolved: keys.size, resolverFailures, failedFeatures, missing,
-    rowsTouched, reportingErasers: reporting.size, foundNothing,
+    total, failed, keysResolved: keys.size, resolverFailures, failedFeatures, missing, excluded,
+    rowsTouched, reportingErasers: reporting.size, foundNothing, stores,
   };
+}
+
+/**
+ * PLT-12 — what one store's eraser did for this request.
+ *   - `erased`           it reported rows deleted or scrubbed (`rowsTouched` > 0);
+ *   - `nothing-found`    it reported, and found none of the subject's data;
+ *   - `ran`              it finished without reporting a count, so what it touched
+ *                        is not known. Never shown as "erased";
+ *   - `failed`           it threw on at least one of the subject's keys;
+ *   - `timed-out`        it did not answer in time on at least one key;
+ *   - `never-registered` the host expected it and it never ran;
+ *   - `not-in-build`     its feature is not in this build, so it holds no store.
+ */
+export interface SubjectErasureStoreLine {
+  store: string;
+  outcome: 'erased' | 'nothing-found' | 'ran' | 'failed' | 'timed-out' | 'never-registered' | 'not-in-build';
+  /** Present only when the eraser reported a count. */
+  rowsTouched?: number;
 }
 
 /** The outcome of a DSAR fan-out. `failed === 0` alone is NOT a success test —
@@ -375,6 +537,10 @@ export interface SubjectErasureResult {
   resolverFailures: number;
   failedFeatures: string[];
   missing: string[];
+  /** Manifest erasers whose feature has no module in this build's bundle
+   *  (ADR 0366, measured at build time). Not failed, not in `total`; listed so
+   *  the operator and the consent audit record see what was skipped. */
+  excluded: string[];
   /** Rows deleted/scrubbed, summed over erasers that REPORT (opt-in). */
   rowsTouched: number;
   /** How many erasers reported — `0` means `rowsTouched` measures nothing. */
@@ -382,6 +548,10 @@ export interface SubjectErasureResult {
   /** `true` when erasers reported and the TOTAL was zero — an erasure that
    *  reached nothing must not be recorded as `erasure_complete`. */
   foundNothing: boolean;
+  /** PLT-12 — one line per store: every registered eraser, then the missing and
+   *  the excluded ones. Identity-link resolver failures are not stores and are
+   *  not in it (they stay in `resolverFailures` / `failedFeatures`). */
+  stores: SubjectErasureStoreLine[];
 }
 
 /** Test-only: clear registered erasers. Marks the registry SYNTHETIC, which

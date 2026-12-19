@@ -8,7 +8,11 @@ export type CreativeBriefStatus = 'draft' | 'review' | 'approved';
 
 export interface CreativeDirection { label: string; rationale?: string }
 export interface MoodBoardItem { mediaAssetId: string; note?: string }
-export interface PlatformSpec { platform?: string; format?: string; textRulePct?: number }
+export interface PlatformSpec {
+  platform?: string; format?: string; textRulePct?: number;
+  /** CRV-01 — the exact size to produce, in pixels. Both or neither. */
+  widthPx?: number; heightPx?: number;
+}
 
 export interface CreativeBrief {
   briefId: string;
@@ -17,6 +21,8 @@ export interface CreativeBrief {
   title: string;
   assetType: string;
   sceneDescription: string;
+  /** CRV-01 — who or what the picture is of. */
+  subject?: string;
   composition?: string;
   cameraAngle?: string;
   lighting?: string;
@@ -75,7 +81,7 @@ export async function getBrief(orgId: string, briefId: string): Promise<Creative
   return asJson(res, 'getBrief');
 }
 
-export type BriefContent = Partial<Pick<CreativeBrief, 'title' | 'assetType' | 'sceneDescription' | 'composition' | 'cameraAngle' | 'lighting' | 'brandPalette' | 'messagingIntent' | 'directions' | 'moodBoard' | 'campaignBriefId'>> & {
+export type BriefContent = Partial<Pick<CreativeBrief, 'title' | 'assetType' | 'sceneDescription' | 'subject' | 'composition' | 'cameraAngle' | 'lighting' | 'brandPalette' | 'messagingIntent' | 'directions' | 'moodBoard' | 'campaignBriefId'>> & {
   /** R2 CRB-SP-7 — `null` is the explicit CLEAR sentinel (absent = keep). */
   platformSpec?: PlatformSpec | null;
 };
@@ -115,15 +121,19 @@ export async function assembleMoodBoard(orgId: string, briefId: string, criteria
   return asJson(res, 'assembleMoodBoard');
 }
 
+/** PRO-05 — who a brief PDF is written for. */
+export type BriefPdfAudience = 'internal' | 'contractor' | 'agency';
+export const BRIEF_PDF_AUDIENCES: readonly BriefPdfAudience[] = ['internal', 'contractor', 'agency'];
+
 /** Trigger the browser download of the brief's PDF. */
-export async function downloadPdf(orgId: string, briefId: string, title: string): Promise<void> {
-  const res = await fetch(`${base(orgId)}/briefs/${encodeURIComponent(briefId)}/pdf`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: '{}' }));
+export async function downloadPdf(orgId: string, briefId: string, title: string, audience: BriefPdfAudience = 'internal'): Promise<void> {
+  const res = await fetch(`${base(orgId)}/briefs/${encodeURIComponent(briefId)}/pdf`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ audience }) }));
   if (!res.ok) throw new Error(`pdf export returned ${res.status}`);
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${title.replace(/[^\w.-]+/g, '_').slice(0, 80)}.pdf`;
+  a.download = `${title.replace(/[^\w.-]+/g, '_').slice(0, 80)}${audience === 'internal' ? '' : `_${audience}`}.pdf`;
   a.click();
   URL.revokeObjectURL(url);
 }

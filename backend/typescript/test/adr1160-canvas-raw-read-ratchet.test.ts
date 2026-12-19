@@ -44,7 +44,10 @@ const HOST_REVIEWED: Record<string, [number, string]> = {
   'host/collab/collabRoom.ts': [3, 'system:the room persists for members the JOIN authorized (ADR 0886 D2)'],
   'routes/presentRemote.ts': [1, 'authorizePresentRemote: the token org must be the canvas org, then canvasWriteAllowed'],
   'routes/uiPlugins.ts': [1, 'resolveArtifact: type pin, then canvasReadAllowed'],
-  'features/sharing/sharingService.ts': [7, 'canvasEntitlement checks existence, then getCanvasForCaller plus the link-org match; the public resolvers serve links whose publisher the entitlement re-checks'],
+  // Core-shrink S2: the 7 reads that were in sharingService.ts moved with the resolvers (1 + 3 + 3, same count).
+  'features/sharing/shareResolverRegistry.ts': [1, 'canvasEntitlement checks existence, then getCanvasForCaller plus the link-org match'],
+  'features/app-builder/shareResolver.ts': [3, 'the public app_builder_canvas resolver serves links whose publisher canvasEntitlement re-checks'],
+  'features/slides/shareResolver.ts': [3, 'the public slides_canvas resolver serves links whose publisher canvasEntitlement re-checks'],
   'features/comments/commentsService.ts': [2, 'canvas_document / canvas_slides: the path-org match, then canvasReadAllowed'],
   'features/campaign-studio/routes.ts': [1, 'loadPlan: canvasReadAllowed and the project-org check, then canvasWriteAllowed'],
   'features/campaign-studio/planLinks.ts': [1, 'setPlanLink re-check after loadPlan authorized the caller (type only)'],
@@ -52,7 +55,7 @@ const HOST_REVIEWED: Record<string, [number, string]> = {
   'features/app-builder/syncWebhook.ts': [2, 'system:inbound sync, the binding org must be the canvas org; writes go through applyRepair as the binder'],
   'features/app-builder/canvasRetention.ts': [1, 'system:retention sweep of abandoned transient canvases'],
   'features/app-builder/dataExport.ts': [2, 'system:the tenant data export (admin, workspace-wide by contract)'],
-  'host/demoAppBuilderSeed.ts': [2, 'system:the demo seed reads its own deterministic ids'],
+  'features/app-builder/demoAppBuilderSeed.ts': [2, 'system:the demo seed reads its own deterministic ids'],
 };
 const REVIEWED: Record<string, [number, string]> = { ...HOST_REVIEWED, ...declaredPathTable<[number, string]>('adr1160.rawRead') };
 

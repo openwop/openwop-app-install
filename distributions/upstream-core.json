@@ -1,0 +1,29 @@
+{
+  "$doc": "ADR 1241 Q18: the core of the upstream release this tree was synced from, stamped once by openwop-app's build-whitelabel-zip.sh from the archived commit. Do not edit it: gen-distribution --check fails when it, its coreSha256 or distributions/bundles.json core disagree, and in a fork it is compared with the pinned commit. A fork adds to core in distributions/core-delta.json instead.",
+  "version": null,
+  "commit": "99682a61f109c1acbb23717a2ae9c971c80675af",
+  "core": [
+    "access-hub",
+    "agent-knowledge",
+    "ambient-work-graph",
+    "brand",
+    "capability-firewall",
+    "cms",
+    "connections",
+    "dashboard",
+    "developer-keys",
+    "kb",
+    "media",
+    "navigation-settings",
+    "notifications",
+    "profiles",
+    "projects",
+    "proposals",
+    "publishing",
+    "settings",
+    "sharing",
+    "users",
+    "workflow-author"
+  ],
+  "coreSha256": "1e1d9aaf8b48fa56087af5eb241240d6d0926932f9d0b17cf357ca9c2e027d27"
+}

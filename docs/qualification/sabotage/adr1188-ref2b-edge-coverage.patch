@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/deleteEngine.ts
++++ b/backend/typescript/src/host/deleteEngine.ts
+@@ -558,7 +558,7 @@ export function daysSinceLastDiff(s: DeleteEngineSummary, now: number): number {
+  *  CRM seam reports one of three). P2 switches these over one at a time. */
+ export const REF2B_SEAM_COLLECTIONS: readonly string[] = [
+   'crm:contact', 'crm:company', 'crm:deal', 'commerce:product', 'roster', 'connections:connection',
+-  'chat:conversation', 'access-orgs', 'wfreg', 'campaign-orchestration:campaign',
++  'chat:conversation', 'access-orgs', 'wfreg', 'campaign-orchestration:campaign', 'crm:task',
+ ];
+ 
+ /** How old a reference's last full clean read may be and still count. The scan

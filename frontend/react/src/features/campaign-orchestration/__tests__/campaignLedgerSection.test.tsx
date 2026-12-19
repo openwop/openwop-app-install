@@ -21,7 +21,7 @@ const h = vi.hoisted(() => ({
 }));
 vi.mock('../campaignStudioClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getCampaign: h.getCampaign, ensureCampaignProject: h.ensureCampaignProject }));
 vi.mock('../../projects/projectsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getProject: h.getProject }));
-vi.mock('../../projects/ProjectLedgerTab.js', () => ({
+vi.mock('../../team-intent-ledger/ProjectLedgerTab.js', () => ({
   ProjectLedgerTab: ({ project, canWrite }: { project: { id: string }; canWrite: boolean }) => <div data-testid="ledger">{`ledger:${project.id}:${String(canWrite)}`}</div>,
 }));
 

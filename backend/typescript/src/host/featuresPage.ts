@@ -24,6 +24,7 @@ import {
 } from '../features/cms/cmsService.js';
 import { ensureSystemSite, SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG } from './systemSite.js';
 import featurePages from './seed-data/featurePages.json';
+import { StorageScopedOnce } from './storageScopedOnce.js';
 
 const log = createLogger('host.featuresPage');
 
@@ -130,7 +131,8 @@ declareCollection('features-page-seed', { // ADR 1169 P2
   owner: 'host', description: 'The version of the features-page seed last applied to the system site', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row, overwritten when the seed version changes' },
 });
 
-let ensuring: Promise<Page> | null = null;
+// ADR 1237 P2 — once per bound storage, not per process (storageScopedOnce.ts).
+const ensuring = new StorageScopedOnce<Page>();
 
 async function findFeaturesPage(): Promise<Page | null> {
   const pages = await listPages(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG);
@@ -180,8 +182,7 @@ async function doEnsure(): Promise<Page> {
 
 /** Ensure the host-global published Features page exists (idempotent). */
 export function ensureFeaturesPage(): Promise<Page> {
-  if (!ensuring) ensuring = doEnsure().catch((err) => { ensuring = null; throw err; });
-  return ensuring;
+  return ensuring.run(doEnsure);
 }
 
 /** The current Features page, or null when absent (drives the dashboard count). */

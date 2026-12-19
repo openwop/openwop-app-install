@@ -471,6 +471,23 @@ function TutorialDetail({ tutorial }: { tutorial: TutorialData }): JSX.Element {
 
 export function TutorialsPage(): JSX.Element {
   const { t } = useTranslation('tutorials');
+  // Core-shrink Wave 1 (ADR 1241 P5, W1d) — the `tutorials` toggle. Only a
+  // RESOLVED off hides the page: while access is loading the shipped library
+  // renders as before (the toggle defaults ON), so the common case never flashes.
+  const access = useFeatureAccess('tutorials');
+  if (!access.loading && !access.enabled) {
+    return (
+      <section className="u-grid u-gap-4" data-walkthrough="tutorials.page">
+        <PageHeader eyebrow={t('eyebrow')} title={t('title')} />
+        <StateCard announce title={t('turnedOffTitle')} body={t('turnedOffBody')} />
+      </section>
+    );
+  }
+  return <TutorialsPageEnabled />;
+}
+
+function TutorialsPageEnabled(): JSX.Element {
+  const { t } = useTranslation('tutorials');
   const { tutorialId } = useParams();
   const tutorial = useTutorialDetail(tutorialId);
 

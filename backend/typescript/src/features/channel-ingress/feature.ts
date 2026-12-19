@@ -69,7 +69,7 @@ export const channelIngressFeature: BackendFeature = {
     registerChannelReplyTransports(deps.storage);
     // Round 3 — core refuses to re-bind/branch these sessions and keeps them out of search.
     registerChannelConversationCheck(isChannelConversation);
-    registerExchangeSettledObserver(makeSettledObserver({ storage: deps.storage }));
+    registerExchangeSettledObserver('channel-ingress.settled', makeSettledObserver({ storage: deps.storage }));
     // A revoked connection takes its approvals, pending requests and settings with it.
     onConnectionRevoked('channel-ingress', async ({ tenantId, connectionId }) => {
       await purgeLane(tenantId, laneKeyOf({ kind: 'connection', connectionId, provider: '' }));

@@ -5,6 +5,7 @@
  */
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 import { KbRequestError } from './kbRequestError.js';
+import type { DocumentFilter, DocumentLabels, DocumentTags, LabelChange } from './documentLabels.js';
 
 export interface Org { orgId: string; name: string }
 
@@ -43,7 +44,12 @@ export interface CollectionQuality {
   enrichmentEstimateTokens?: number;
   /** ADR 0904 — who embeds this collection (Vertex and BYOK Gemini share a model id, so
    *  the funding is named) and whether the vectors on disk match the configuration. */
-  embedder: { mode: 'local' | 'provider'; funding: 'none' | 'byok' | 'host'; provider: string; model: string; available: boolean; pinned: boolean };
+  embedder: {
+    mode: 'local' | 'provider'; funding: 'none' | 'byok' | 'host'; provider: string; model: string; available: boolean; pinned: boolean;
+    /** ADR 1225 D1 — `keyword`: the built-in hash (matches words, not meaning) or a
+     *  provider that does not resolve now; `semantic`: a resolved learned model. */
+    kind: 'semantic' | 'keyword';
+  };
   retrievalMode: RetrievalMode;
   availableRerankers?: RerankerKind[];
   indexState: 'current' | 'unbuilt' | 'stale' | 'reindexing';
@@ -66,9 +72,18 @@ export type RerankerKind = 'local' | 'connection' | 'vertex';
 export interface KbDocument {
   documentId: string;
   title: string;
-  source: { kind: 'text' } | { kind: 'media' } | { kind: 'url'; url?: string };
+  /** KNO-02 — for a web page: `fetchedAt` is when the stored text was read, `checkedAt`
+   *  the last time the page was read again and found the same. Absent on older rows. */
+  source: { kind: 'text' } | { kind: 'media' } | { kind: 'url'; url?: string; fetchedAt?: string; checkedAt?: string };
   chunkCount: number;
   createdAt: string;
+  /** ADR 1250 — absent on a document nobody has labelled. */
+  folder?: string;
+  tags?: DocumentTags;
+  /** KNO-10 — calendar days (`YYYY-MM-DD`), each the last good day. Past `expiresAt`
+   *  the document is left out of search and answers. Absent ⇒ not set. */
+  reviewBy?: string;
+  expiresAt?: string;
 }
 
 export interface SearchHit {
@@ -81,6 +96,10 @@ export interface SearchHit {
   score: number;
   /** ADR 0904 D4 — calibrated 0–1 relevance (what thresholds apply to). */
   relevance?: number;
+  /** ADR 0398 P1 — the headings above the passage, outermost first. */
+  headingPath?: string[];
+  /** ADR 0904 P2 — the 1-based PDF page the passage starts on. */
+  pageNumber?: number;
 }
 
 export interface RagResult {
@@ -88,7 +107,13 @@ export interface RagResult {
   contexts: SearchHit[];
   citations: Array<{ documentId: string; title: string }>;
   augmentedPrompt: string;
+  /** How well the collection covered the query: 0 passages, 1, or 2 and more. */
+  coverage?: RagCoverage;
 }
+export type RagCoverage = 'ok' | 'thin' | 'none';
+/** The relevance floor a strict campaign draft retrieves with (`STRICT_MIN_SCORE`
+ *  in `packs/feature.campaign-channels.nodes/index.mjs`). */
+export const STRICT_COVERAGE_FLOOR = 0.25;
 
 const root = `${config.baseUrl}/host/openwop-app`;
 const jsonHeaders = (): Record<string, string> => authedHeaders({ 'content-type': 'application/json' });
@@ -181,8 +206,8 @@ export async function getDocument(orgId: string, collectionId: string, documentI
   return asJson<KbDocumentDetail>(res, 'getDocument');
 }
 
-export async function ingestText(orgId: string, collectionId: string, title: string, text: string): Promise<KbDocument> {
-  const res = await fetch(`${col(orgId, collectionId)}/documents`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ title, text }) }));
+export async function ingestText(orgId: string, collectionId: string, title: string, text: string, labels?: DocumentLabels): Promise<KbDocument> {
+  const res = await fetch(`${col(orgId, collectionId)}/documents`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ title, text, ...labels }) }));
   return asJson<KbDocument>(res, 'ingestText');
 }
 
@@ -190,8 +215,8 @@ export async function ingestText(orgId: string, collectionId: string, title: str
  *  server-side (kbService). */
 /** ADR 0351 P4 — ingest a web page by URL (server-side SSRF-guarded fetch +
  *  readable extraction; the document is fenced untrusted). */
-export async function ingestUrl(orgId: string, collectionId: string, url: string, title?: string): Promise<KbDocument> {
-  const res = await fetch(`${col(orgId, collectionId)}/documents`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ url, ...(title ? { title } : {}) }) }));
+export async function ingestUrl(orgId: string, collectionId: string, url: string, title?: string, labels?: DocumentLabels): Promise<KbDocument> {
+  const res = await fetch(`${col(orgId, collectionId)}/documents`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ url, ...(title ? { title } : {}), ...labels }) }));
   return asJson<KbDocument>(res, 'ingestUrl');
 }
 
@@ -201,7 +226,7 @@ export async function setEnrichmentMode(orgId: string, collectionId: string, enr
   return (await asJson<{ collection: KbCollection }>(res, 'setEnrichmentMode')).collection;
 }
 
-export async function ingestFile(orgId: string, collectionId: string, input: { title: string; contentBase64: string; contentType: string }): Promise<KbDocument> {
+export async function ingestFile(orgId: string, collectionId: string, input: { title: string; contentBase64: string; contentType: string } & DocumentLabels): Promise<KbDocument> {
   const res = await fetch(`${col(orgId, collectionId)}/documents`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
   return asJson<KbDocument>(res, 'ingestFile');
 }
@@ -216,8 +241,8 @@ export interface IngestMediaCollectionResult {
 /** ADR 0398 P2 — ingest every extractable asset of a media collection as untrusted-fenced,
  *  stable-id KB documents (idempotent). One-shot snapshot; non-extractable assets are
  *  reported in `skipped` with a per-asset reason. */
-export async function ingestMediaCollection(orgId: string, collectionId: string, mediaCollectionId: string): Promise<IngestMediaCollectionResult> {
-  const res = await fetch(`${col(orgId, collectionId)}/ingest-media-collection`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ mediaCollectionId }) }));
+export async function ingestMediaCollection(orgId: string, collectionId: string, mediaCollectionId: string, labels?: DocumentLabels): Promise<IngestMediaCollectionResult> {
+  const res = await fetch(`${col(orgId, collectionId)}/ingest-media-collection`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ mediaCollectionId, ...labels }) }));
   return asJson<IngestMediaCollectionResult>(res, 'ingestMediaCollection');
 }
 
@@ -257,17 +282,43 @@ export async function getReindexJob(orgId: string, collectionId: string): Promis
   return (await asJson<{ job: ReindexJob | null }>(res, 'getReindexJob')).job;
 }
 
+/** KNO-02 — read a web-page document's address again. `changed` is false when the
+ *  page reads the same (only its checked date moves). */
+export async function refreshDocument(orgId: string, collectionId: string, documentId: string): Promise<{ changed: boolean; document: KbDocument }> {
+  const res = await fetch(`${col(orgId, collectionId)}/documents/${encodeURIComponent(documentId)}/refresh`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: '{}' }));
+  if (!res.ok) throw await requestError(res, 'refreshDocument');
+  return (await res.json()) as { changed: boolean; document: KbDocument };
+}
+
 export async function deleteDocument(orgId: string, collectionId: string, documentId: string): Promise<void> {
   const res = await fetch(`${col(orgId, collectionId)}/documents/${encodeURIComponent(documentId)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() }));
   if (!res.ok) throw await requestError(res, 'deleteDocument');
 }
 
-export async function search(orgId: string, collectionId: string, query: string, topK = 8): Promise<SearchHit[]> {
-  const res = await fetch(`${col(orgId, collectionId)}/search`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ query, topK }) }));
+/** ADR 1250 — change one document's folder and tags. A group that is sent replaces that
+ *  group; everything left out stays as it is. Nothing is indexed again. */
+export async function updateDocumentLabels(orgId: string, collectionId: string, documentId: string, change: LabelChange): Promise<KbDocument> {
+  const res = await fetch(`${col(orgId, collectionId)}/documents/${encodeURIComponent(documentId)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(change) }));
+  return asJson<KbDocument>(res, 'updateDocumentLabels');
+}
+
+export interface BulkLabelChange { folder?: string | null; addTags?: DocumentTags; removeTags?: DocumentTags }
+export type BulkLabelFailure = { documentId: string; reason: 'not_found' | 'conflict' | 'tag_limit' | 'write_failed' };
+export interface BulkLabelResult { updated: KbDocument[]; failed: BulkLabelFailure[] }
+
+/** ADR 1250 — the same change to many documents. Each is written on its own, so some can
+ *  succeed while others fail, and the result names both. */
+export async function bulkUpdateDocumentLabels(orgId: string, collectionId: string, documentIds: string[], change: BulkLabelChange): Promise<BulkLabelResult> {
+  const res = await fetch(`${col(orgId, collectionId)}/documents/labels`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ documentIds, ...change }) }));
+  return asJson<BulkLabelResult>(res, 'bulkUpdateDocumentLabels');
+}
+
+export async function search(orgId: string, collectionId: string, query: string, topK = 8, filter?: DocumentFilter): Promise<SearchHit[]> {
+  const res = await fetch(`${col(orgId, collectionId)}/search`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ query, topK, ...filter }) }));
   return (await asJson<{ results: SearchHit[] }>(res, 'search')).results;
 }
 
-export async function ragQuery(orgId: string, collectionId: string, query: string, topK = 8): Promise<RagResult> {
-  const res = await fetch(`${col(orgId, collectionId)}/rag`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ query, topK }) }));
+export async function ragQuery(orgId: string, collectionId: string, query: string, topK = 8, filter?: DocumentFilter, opts?: { minScore?: number }): Promise<RagResult> {
+  const res = await fetch(`${col(orgId, collectionId)}/rag`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ query, topK, ...filter, ...(opts?.minScore !== undefined ? { minScore: opts.minScore } : {}) }) }));
   return asJson<RagResult>(res, 'ragQuery');
 }

@@ -37,6 +37,16 @@ import { setInvocationBackend } from '../src/executor/invocationLog.js';
 import { resetLogicalInvocationOrdinals } from '../src/host/effectIdentity.js';
 import { getNotificationEmitter, setNotificationBackend } from '../src/notifications/emitter.js';
 
+/**
+ * ADR 1222 D4 — the effect escape ledger the emitter appends to is a keyed run
+ * child, so the run an effect belongs to must exist (as it does when the
+ * executor runs the node); an escape for a missing run is refused.
+ */
+async function seedRun(st: Storage, runId: string, tenantId: string): Promise<void> {
+  const at = new Date().toISOString();
+  await st.insertRun({ runId, workflowId: 'wf.adr0618', tenantId, status: 'running', inputs: {}, metadata: {}, configurable: {}, createdAt: at, updatedAt: at });
+}
+
 let storage: Storage;
 const KEY = { runId: 'r1', nodeId: 'n1', invocationId: 'inv-1' };
 const FRESH = { nowMs: 1_000_000, staleAfterMs: 600_000 };
@@ -170,6 +180,7 @@ describe('ADR 0618 — the notification seam declines to fire when it loses the 
   async function host(): Promise<{ st: Storage; dir: string }> {
     const dir = mkdtempSync(join(tmpdir(), 'adr0616-'));
     const st = await openStorage(`sqlite://${join(dir, 'c.db')}`);
+    await seedRun(st, CTX.runId, CTX.tenantId);
     setNotificationBackend(st);
     setEffectEscapeBackend(st);
     setInvocationBackend(st);
@@ -255,6 +266,7 @@ describe('ADR 0618 — the race, driven concurrently (G17 witness)', () => {
     setInvocationBackend(st);
 
     const ctx = { runId: 'run-race', replaying: false, nodeId: 'notify', tenantId: 't1', attempt: 1 };
+    await seedRun(st, ctx.runId, ctx.tenantId);
     const input = {
       tenantId: 't1',
       recipientUserId: 'u1',

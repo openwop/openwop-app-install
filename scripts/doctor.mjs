@@ -63,6 +63,16 @@ export function formatReport(report) {
     lines.push('', `Data conversions${report.conversions.paused ? ' (PAUSED)' : ''}:`);
     for (const j of jobs) {
       const left = j.remaining === null || j.remaining === undefined ? '' : ` · ${j.remaining} left`;
+      // ADR 1235 E1 — `not-applicable`: the conversion does not apply to this install.
+      if (j.status === 'not-applicable') {
+        lines.push(`  n/a      ${j.id} — ${j.description} (does not apply here${j.notApplicableReason ? `: ${j.notApplicableReason}` : ''})`);
+        continue;
+      }
+      // ADR 1235 E1 (grade) — started elsewhere, does not apply here: it blocks the next required stop.
+      if (j.stalledHere) {
+        lines.push(`  stalled  ${j.id} — ${j.description} (${j.processed} converted; started under an earlier setup, does not apply here${j.stalledHere.reason ? `: ${j.stalledHere.reason}` : ''}; blocks the next required stop)`);
+        continue;
+      }
       lines.push(`  ${j.status === 'done' ? 'done   ' : j.status === 'running' ? 'running' : 'pending'}  ${j.id} — ${j.description} (${j.processed} converted${left})`);
       if (j.lastError) lines.push(`           last error: ${j.lastError}`);
       const tallies = Object.entries(j.counters ?? {}).filter(([, n]) => typeof n === 'number');

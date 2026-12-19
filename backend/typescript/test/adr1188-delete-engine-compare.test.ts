@@ -24,7 +24,7 @@
  * complete compares, or across an incomplete one, or on an old summary row (15).
  * The `wfreg`, `access-orgs` and `chat:conversation` seams are covered in (11b)/(11c).
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -41,7 +41,7 @@ import { ORPHAN_SCAN_REPORT_KEY, referenceTrustKey, scanOrphans, mergeVerified, 
 import {
   compareDelete, buildReverseIndex, recordDeleteCompare, readDeleteEngineSummary, daysWithoutDiff,
   DELETE_ENGINE_SUMMARY_KEY, deleteEngineCompareEnabled, runDeleteCompare, __drainDeleteEngineCompares,
-  REF2B_MIN_COMPLETE_COMPARES, pendingDeleteEngineSkips, __resetPendingDeleteEngineSkips, type DeleteCompareResult,
+  REF2B_MIN_COMPLETE_COMPARES, pendingDeleteEngineSkips, __resetPendingDeleteEngineSkips, flushHeldDeleteEngineSkips, __holdDeleteEngineSkip, drainDeleteEngineForShutdown, drainDeleteEngineWithin, type DeleteCompareResult,
 } from '../src/host/deleteEngine.js';
 import { afterEntityDeleted, setEntityDeletedListener } from '../src/host/entityDeleted.js';
 import { declareCollection } from '../src/host/dataCatalog.js';
@@ -573,7 +573,7 @@ describe('ADR 1188 — the seams call afterEntityDeleted', () => {
   });
 });
 
-describe('ADR 1188 grade fixes (2026-11-29) — written while a peer train held the heavy slot: NOT YET RUN', () => {
+describe('ADR 1188 grade fixes (2026-11-29) — the compare never reads incomplete evidence as clean, and held skips survive drains, shutdown and lost writes', () => {
   it('DEL-1: with no orphan report, a reference with nothing left is unverified, never clean, and the compare is not complete', async () => {
     const s = await openStorage('memory://');
     await seed(s, 'u1');
@@ -658,7 +658,11 @@ describe('ADR 1188 grade fixes (2026-11-29) — written while a peer train held 
     // A field that is absent from every row is not evidence either.
     await s.kvDelete('hostext:t:ptr:o1');
     await put(s, 't:ptr', 'n1', { tenantId: T, other: 'c1' });
-    expect((await scanOrphans(s, { entries: refEntries })).verified).not.toContain(key);
+    const absent = await scanOrphans(s, { entries: refEntries });
+    expect(absent.verified).not.toContain(key);
+    // DEL-12: and it REVOKES the trust the empty pass granted (rows read, no id checked).
+    expect(absent.references.find((x) => x.source === 't:ptr')).toMatchObject({ scanned: 1, checked: 0 });
+    expect(mergeVerified({ ...empty, verified: trustList }, absent)).not.toContain(key);
     // DEL-10: trusted from the empty pass, then two rows whose ids never resolve
     // (below the suspect floor of 20, so `orphans`, not `suspect`): revoked.
     await s.kvDelete('hostext:t:ptr:n1');
@@ -780,6 +784,206 @@ describe('ADR 1188 grade fixes (2026-11-29) — written while a peer train held 
       if (prev === undefined) delete process.env.OPENWOP_DELETE_ENGINE_COMPARE; else process.env.OPENWOP_DELETE_ENGINE_COMPARE = prev;
       __resetPendingDeleteEngineSkips();
       __resetHostExtPersistence();
+      await s.close();
+    }
+  });
+
+  it('DEL-N3: held skips fold on their own (drain or shutdown); a lost CAS or a storage error keeps them held', async () => {
+    const s = await openStorage('memory://');
+    __resetPendingDeleteEngineSkips();
+    try {
+      const t = Date.parse('2026-12-02T00:00:00Z');
+      for (let i = 0; i < 3; i += 1) __holdDeleteEngineSkip('t1188n3:parent');
+      __holdDeleteEngineSkip('');
+      // A storage that never wins the CAS: nothing folds, nothing is lost.
+      const losing = new Proxy(s, {
+        get(target, prop) {
+          if (prop === 'kvCompareAndSwap') return async () => ({ swapped: false });
+          const v: unknown = Reflect.get(target, prop, target);
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      });
+      await flushHeldDeleteEngineSkips(losing, t);
+      expect(pendingDeleteEngineSkips().get('t1188n3:parent')).toBe(3);
+      // A storage that throws: the flush never throws, and the skips stay held.
+      const broken = new Proxy(s, {
+        get(target, prop) {
+          if (prop === 'kvGet') return async () => { throw new Error('down'); };
+          const v: unknown = Reflect.get(target, prop, target);
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      });
+      await expect(flushHeldDeleteEngineSkips(broken, t)).resolves.toBeUndefined();
+      expect(pendingDeleteEngineSkips().get('t1188n3:parent')).toBe(3);
+      // A working storage: folded once, as incomplete evidence, with no compare counted.
+      await flushHeldDeleteEngineSkips(s, t);
+      expect(pendingDeleteEngineSkips().size).toBe(0);
+      const sum = (await readDeleteEngineSummary(s))!;
+      expect(sum.skipped).toBe(4);
+      expect(sum.compares).toBe(0);
+      expect(sum.byCollection['t1188n3:parent']!.incomplete).toBe(3);
+      // Nothing held: no write at all.
+      const before = await s.kvGet(DELETE_ENGINE_SUMMARY_KEY);
+      await flushHeldDeleteEngineSkips(s, t + 1000);
+      expect(await s.kvGet(DELETE_ENGINE_SUMMARY_KEY)).toBe(before);
+    } finally {
+      __resetPendingDeleteEngineSkips();
+      await s.close();
+    }
+  });
+
+  // Review M4 — the triggers and the race, each witnessed on its own.
+  const passthrough = (target: Storage, prop: string | symbol): unknown => {
+    const v: unknown = Reflect.get(target, prop, target);
+    return typeof v === 'function' ? v.bind(target) : v;
+  };
+
+  it('DEL-N3 drain trigger: a compare that fails as the last one in flight has its skip folded when it settles', async () => {
+    const s = await openStorage('memory://');
+    let failSummaryReads = 1;
+    const flaky = new Proxy(s, {
+      get(target, prop) {
+        if (prop === 'kvGet') return async (k: string) => {
+          if (k === DELETE_ENGINE_SUMMARY_KEY && failSummaryReads > 0) { failSummaryReads -= 1; throw new Error('blip'); }
+          return target.kvGet(k);
+        };
+        return passthrough(target, prop);
+      },
+    });
+    initHostExtPersistence(flaky);
+    __resetPendingDeleteEngineSkips();
+    declareCollection('t1188d:lone', decl('field'));
+    const prev = process.env.OPENWOP_DELETE_ENGINE_COMPARE;
+    process.env.OPENWOP_DELETE_ENGINE_COMPARE = 'true';
+    setEntityDeletedListener(runDeleteCompare);
+    try {
+      afterEntityDeleted('t1188d:lone', T, 'x1');
+      await __drainDeleteEngineCompares();
+      expect(failSummaryReads).toBe(0); // the compare's own fold did fail
+      expect(pendingDeleteEngineSkips().size).toBe(0); // and the drain folded what it left
+      const sum = (await readDeleteEngineSummary(s))!;
+      expect(sum.byCollection['t1188d:lone']?.incomplete).toBe(1);
+      expect(sum.skipped).toBe(1);
+    } finally {
+      if (prev === undefined) delete process.env.OPENWOP_DELETE_ENGINE_COMPARE; else process.env.OPENWOP_DELETE_ENGINE_COMPARE = prev;
+      __resetPendingDeleteEngineSkips();
+      __resetHostExtPersistence();
+      await s.close();
+    }
+  });
+
+  it('DEL-N3 shutdown: drainDeleteEngineForShutdown folds what is held through the host storage', async () => {
+    const s = await openStorage('memory://');
+    initHostExtPersistence(s);
+    __resetPendingDeleteEngineSkips();
+    try {
+      __holdDeleteEngineSkip('t1188sd:c');
+      __holdDeleteEngineSkip('t1188sd:c');
+      await drainDeleteEngineForShutdown(Date.parse('2026-12-02T00:00:00Z'));
+      expect(pendingDeleteEngineSkips().size).toBe(0);
+      expect((await readDeleteEngineSummary(s))!.byCollection['t1188sd:c']?.incomplete).toBe(2);
+    } finally {
+      __resetPendingDeleteEngineSkips();
+      __resetHostExtPersistence();
+      await s.close();
+    }
+  });
+
+  it('shutdown cap: when the 2 s cap wins, the skips still held or mid-fold are counted, not lost silently', async () => {
+    const s = await openStorage('memory://');
+    // A wedged store: every summary read hangs, so the fold never finishes.
+    const wedged = new Proxy(s, {
+      get(t, k, r) {
+        if (k === 'kvGet') return () => new Promise<never>(() => {});
+        const v: unknown = Reflect.get(t, k, r);
+        return typeof v === 'function' ? v.bind(t) : v;
+      },
+    });
+    initHostExtPersistence(wedged);
+    __resetPendingDeleteEngineSkips();
+    try {
+      __holdDeleteEngineSkip('t1188cap:c');
+      __holdDeleteEngineSkip('t1188cap:c');
+      __holdDeleteEngineSkip('t1188cap:d');
+      expect(await drainDeleteEngineWithin(30)).toEqual({ outcome: 'capped', heldSkips: 3 });
+    } finally {
+      __resetPendingDeleteEngineSkips();
+      __resetHostExtPersistence();
+      await s.close();
+    }
+    // A store that answers drains inside the cap and reports nothing held.
+    const ok = await openStorage('memory://');
+    initHostExtPersistence(ok);
+    try {
+      __holdDeleteEngineSkip('t1188cap:e');
+      expect(await drainDeleteEngineWithin(5_000)).toEqual({ outcome: 'drained', heldSkips: 0 });
+      expect((await readDeleteEngineSummary(ok))!.byCollection['t1188cap:e']?.incomplete).toBe(1);
+    } finally {
+      __resetPendingDeleteEngineSkips();
+      __resetHostExtPersistence();
+      await ok.close();
+    }
+  });
+
+  it('shutdown drain failure: a drain that rejects logs the held skips and reports `failed`, never `drained`', async () => {
+    __resetPendingDeleteEngineSkips();
+    const lines: string[] = [];
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      lines.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    });
+    try {
+      __holdDeleteEngineSkip('t1188fail:c');
+      __holdDeleteEngineSkip('t1188fail:c');
+      __holdDeleteEngineSkip('t1188fail:d');
+      const r = await drainDeleteEngineWithin(5_000, Date.parse('2026-12-09T00:00:00Z'), () => Promise.reject(new Error('pool gone')));
+      expect(r).toEqual({ outcome: 'failed', heldSkips: 3 });
+    } finally {
+      write.mockRestore();
+      __resetPendingDeleteEngineSkips();
+    }
+    const logged = lines.filter((l) => l.includes('delete_engine_shutdown_drain_failed')).map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toMatchObject({ level: 'warn', heldSkips: 3, error: 'pool gone', capMs: 5_000 });
+    expect(lines.some((l) => l.includes('delete_engine_shutdown_cap_hit'))).toBe(false);
+  });
+
+  it('DEL-N4: two folds started together count the held skips once', async () => {
+    const s = await openStorage('memory://');
+    __resetPendingDeleteEngineSkips();
+    try {
+      const t = Date.parse('2026-12-02T00:00:00Z');
+      for (let i = 0; i < 5; i += 1) __holdDeleteEngineSkip('t1188n4:c');
+      await Promise.all([flushHeldDeleteEngineSkips(s, t), flushHeldDeleteEngineSkips(s, t), recordDeleteCompare(s, null, t)]);
+      const sum = (await readDeleteEngineSummary(s))!;
+      expect(sum.byCollection['t1188n4:c']?.incomplete).toBe(5);
+      expect(sum.skipped).toBe(6); // five held, plus the one null record
+      expect(pendingDeleteEngineSkips().size).toBe(0);
+    } finally {
+      __resetPendingDeleteEngineSkips();
+      await s.close();
+    }
+  });
+
+  it('DEL-N5: a window stored before firstAt existed gets one at its next compare', async () => {
+    const s = await openStorage('memory://');
+    try {
+      const t1 = Date.parse('2026-11-01T00:00:00Z');
+      const t2 = Date.parse('2026-12-01T00:00:00Z');
+      const fake = (collection: string): DeleteCompareResult => ({
+        version: 1, collection, id: 'x', target: 'gone', complete: true, orphanReport: 'ok', references: [],
+        totals: { references: 1, diffs: 0, missed: 0, refuseViolated: 0, kept: 0, ambiguous: 0, suspect: 0, notReached: 0, incomplete: 0, unverified: 0, reads: 2 },
+      });
+      await recordDeleteCompare(s, fake('t1188n5:c'), t1);
+      // Rewrite the stored window as an older release wrote it: no firstAt.
+      const raw = (await s.kvGet(DELETE_ENGINE_SUMMARY_KEY))!;
+      const old = JSON.parse(raw) as { byCollection: Record<string, Record<string, unknown>> };
+      delete old.byCollection['t1188n5:c']!.firstAt;
+      expect((await s.kvCompareAndSwap(DELETE_ENGINE_SUMMARY_KEY, raw, JSON.stringify(old))).swapped).toBe(true);
+      expect((await readDeleteEngineSummary(s))!.byCollection['t1188n5:c']?.firstAt).toBeUndefined();
+      await recordDeleteCompare(s, fake('t1188n5:c'), t2);
+      expect((await readDeleteEngineSummary(s))!.byCollection['t1188n5:c']?.firstAt).toBe(new Date(t2).toISOString());
+    } finally {
       await s.close();
     }
   });

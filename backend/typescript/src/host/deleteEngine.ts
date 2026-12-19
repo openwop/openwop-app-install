@@ -21,8 +21,12 @@
  * It DELETES NOTHING and writes no data row. Its only writes are one host-global
  * summary row (`delete-engine:summary`, counts and collection names only) for
  * Data Health and the doctor script. The REF-2b phase replaces the bespoke seams
- * with generated subscribers, one at a time, once compare mode has shown zero
- * diff for that collection for 14 days.
+ * with generated subscribers, one at a time, once the collection meets the
+ * EVIDENCE bar (`ref2bReadiness`, ADR 1188 correction 2026-12-03): the orphan
+ * scan's census has read every reference to it in full and found it clean, no
+ * compare since has differed or stayed incomplete, and the CI edge-coverage
+ * test is green. The first bar was 14 days of clean compares (`daysWithoutDiff`,
+ * still exported for display); it is no longer the bar.
  *
  * Reuses the ADR 1181 orphan scan's machinery instead of re-deriving it:
  * `planReference` (how an id maps to a target key, polymorphic and unresolvable
@@ -47,9 +51,10 @@
  * An unfinished check is never counted as clean (review HIGH-1): a reference
  * with nothing left but `truncated` or `skipped` rows is `incomplete`, a compare
  * is `complete` only when the target is confirmed gone and no reference is
- * `not-reached`, `suspect` or `incomplete`, and the REF-2b bar
- * (`daysWithoutDiff`) needs `REF2B_MIN_COMPLETE_COMPARES` complete compares in
- * its window, which restarts at the last diff OR the last incomplete compare.
+ * `not-reached`, `suspect` or `incomplete`, and the calendar count
+ * (`daysWithoutDiff`, display only since 2026-12-03) needs
+ * `REF2B_MIN_COMPLETE_COMPARES` complete compares in its window, which restarts
+ * at the last diff OR the last incomplete compare.
  *
  * End-of-wave grade fixes (2026-11-29, ADR 1188 correction note):
  *  - DEL-1 POSITIVE trust: a reference with nothing left reads `clean` only when
@@ -76,7 +81,7 @@ import { setEntityDeletedListener } from './entityDeleted.js';
 import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
 import {
   planReference, readLastOrphanReport, readSource, referenceKeyFor, referenceTrustKey, resolveReferencedKey, sampleIdFor, tenantOfRow, valuesAt,
-  type CatalogEntryLike, type OrphanScanReport, type OrphanScanWorkflowCatalog,
+  type CatalogEntryLike, type OrphanReferenceResult, type OrphanScanReport, type OrphanScanWorkflowCatalog,
 } from './orphanScan.js';
 
 const log = createLogger('host.deleteEngine');
@@ -521,12 +526,15 @@ export async function readDeleteEngineSummary(storage: Storage): Promise<DeleteE
 }
 
 /**
- * The REF-2b bar, in whole days: how long the scope (the install, or one deleted
- * collection) has gone with no diff AND no incomplete compare, counted from the
- * later of the last diff, the last incomplete compare, and the first compare.
- * It is 0 until at least `REF2B_MIN_COMPLETE_COMPARES` complete compares have
- * landed in that window: days with nothing actually checked are not evidence.
- * The switch-over needs 14.
+ * Whole days the scope (the install, or one deleted collection) has gone with
+ * no diff AND no incomplete compare, counted from the later of the last diff,
+ * the last incomplete compare, and the first compare. It is 0 until at least
+ * `REF2B_MIN_COMPLETE_COMPARES` complete compares have landed in that window:
+ * days with nothing actually checked are not evidence.
+ *
+ * CORRECTED 2026-12-03 (ADR 1188 P2 / REF-2b, user direction): this was the
+ * REF-2b bar (14 of these days). It no longer is; the bar is `ref2bReadiness`,
+ * which needs no waiting. Kept exported, for display.
  */
 export function daysWithoutDiff(s: DeleteEngineSummary, now: number, collection?: string): number {
   const w: DeleteEngineWindowCounts | undefined = collection ? s.byCollection[collection] : s;
@@ -539,9 +547,398 @@ export function daysWithoutDiff(s: DeleteEngineSummary, now: number, collection?
 }
 
 /** Whole days since the last diff (or since the first compare when none),
- *  for display only; NOT the REF-2b bar (that is `daysWithoutDiff`). */
+ *  for display only; NOT the REF-2b bar (that is `ref2bReadiness`). */
 export function daysSinceLastDiff(s: DeleteEngineSummary, now: number): number {
   return Math.max(0, Math.floor((now - Date.parse(s.lastDiffAt ?? s.since)) / DAY_MS));
+}
+
+// ── the REF-2b evidence bar (ADR 1188 P2, correction 2026-12-03) ──────────────
+
+/** The namespaces the eight bespoke seams report to `afterEntityDeleted` (the
+ *  CRM seam reports one of three). P2 switches these over one at a time. */
+export const REF2B_SEAM_COLLECTIONS: readonly string[] = [
+  'crm:contact', 'crm:company', 'crm:deal', 'commerce:product', 'roster', 'connections:connection',
+  'chat:conversation', 'access-orgs', 'wfreg', 'campaign-orchestration:campaign',
+];
+
+/** How old a reference's last full clean read may be and still count. The scan
+ *  runs once a day, so 48 hours tolerates one missed night and no more. */
+export const REF2B_CENSUS_MAX_AGE_MS = 48 * 3_600_000;
+
+/**
+ * Collections the census cannot speak for, each with why. The orphan scan reads
+ * a retired marker as a present row (only the engine reads it as gone, DEL-5),
+ * so a child row a campaign delete missed is NOT an orphan to the scan while the
+ * marker stays. Until the scan can tell, a clean census says nothing here.
+ */
+export const REF2B_CENSUS_BLIND: Readonly<Record<string, string>> = {
+  'campaign-orchestration:campaign': 'its delete leaves a retired marker in place of the row, which the orphan scan reads as present',
+  // The live rows of these three are in the entity kernel (`entity:record`); the
+  // namespace the references name is the read-dark legacy store. The scan
+  // resolves no id against it, so every reference reads as orphans (or never
+  // verified) whatever the bespoke delete did.
+  'crm:company': 'its live rows are in the entity kernel; the declared target is the read-dark legacy store',
+  'crm:deal': 'its live rows are in the entity kernel; the declared target is the read-dark legacy store',
+  'commerce:product': 'its live rows are in the entity kernel; the declared target is the legacy pre-kernel store',
+};
+
+/**
+ * Part 2 of the bar: the seam collections whose every inbound reference the CI
+ * test `test/adr1188-ref2b-edge-coverage.test.ts` shows the REAL bespoke delete
+ * handling (each edge `clean` or `refused`, the compare complete). That test
+ * fails when this list and what it observes differ, so the value in a build is
+ * that build's CI result. A running install cannot recompute it.
+ */
+export const REF2B_EDGE_COVERED: readonly string[] = ['crm:contact', 'roster', 'connections:connection', 'access-orgs', 'wfreg'];
+
+/**
+ * Seams whose bespoke delete does something the catalog engine would NOT do,
+ * each with what. The edge-coverage test shows every edge handled, so the seam
+ * reads edge-covered, but switching it changes behaviour. It reads
+ * `behaviour-change` (not ready) until the change is decided and its entry is
+ * removed here in the same change that switches the seam. The edge-coverage
+ * test pins these keys to the seams whose decoy rows it sees deleted.
+ */
+export const REF2B_BEHAVIOUR_CHANGE: Readonly<Record<string, string>> = {
+  'access-orgs': 'deleteOrg deletes teams, members, groups and custom roles by orgId in ANY tenant; the engine scopes to the deleted org\'s tenant and would leave another tenant\'s row',
+  // ADR 1235 A2 — found by the edge-coverage test's keep rows and whole-store diff.
+  'crm:contact': 'deleteContact also removes the contact\'s cdp:contact-ident rows (no reference to crm:contact is declared), writes an erasure tombstone and closes its lead-profile binding; the engine would do none of these',
+  'chat:conversation': 'the bespoke delete removes comments on the conversation\'s messages (resourceId `<conversationId>#<messageId>`, a polymorphic reference); the engine cannot match them and would leave them',
+  wfreg: 'deleteTenantWorkflow refuses while a scheduler job names the workflow (a `keep` edge); the engine would delete the workflow and keep the job',
+  'connections:connection': 'revokeConnection deletes the connection\'s stored secret in SQL (byok_secrets); the catalog engine has no SQL step and would leave the credential behind',
+  'campaign-orchestration:campaign': 'deleteCampaign writes a brief-id reservation row (campaign-orchestration:brief-index), which no reference declares; the engine would write none',
+};
+
+export type Ref2bReasonCode =
+  /** No stored orphan report (the nightly scan has not run, or its row is unreadable). */
+  | 'census-missing'
+  /** The field is declared against several targets, so neither the scan nor the
+   *  engine can check it. Blocks until the declaration can tell the targets apart. */
+  | 'census-polymorphic'
+  /** No pass has shown the field stores the id in the form searched for (`verified`). */
+  | 'census-unverified'
+  /** The last pass found rows pointing at a missing record. */
+  | 'census-orphans'
+  /** The last pass could not check it: `suspect`, `unchecked`, `unresolvable`,
+   *  `unsupported`, or its ids resolve in another tenant. */
+  | 'census-unchecked'
+  /** The last pass read only a sample of the source (`truncated`), or skipped values. */
+  | 'census-sampled'
+  /** No full clean read on record: not reached yet, or read only in part. */
+  | 'census-not-read'
+  /** Its last full clean read is older than `REF2B_CENSUS_MAX_AGE_MS`. */
+  | 'census-stale'
+  /** The census cannot see this collection's missed rows (`REF2B_CENSUS_BLIND`). */
+  | 'census-blind'
+  /** The CI edge-coverage test does not show this seam's bespoke delete handling
+   *  every inbound reference (`REF2B_EDGE_COVERED`). */
+  | 'edge-uncovered'
+  /** A compared delete left rows after the census this readiness stands on. */
+  | 'live-diff'
+  /** A compared delete could not be fully checked after that census. */
+  | 'live-incomplete'
+  /** Compare mode is off (`OPENWOP_DELETE_ENGINE_COMPARE=false`), so no delete
+   *  is being compared: "no diff" would mean "nobody looked". */
+  | 'live-unobserved'
+  /** The bespoke delete does something the engine would not (`REF2B_BEHAVIOUR_CHANGE`). */
+  | 'behaviour-change';
+
+/** What a not-ready reason asks for. `blocked`: cannot pass until the code
+ *  changes. `needs-action`: an operator can act. `waiting`: the next scan or
+ *  compares settle it. */
+export type Ref2bReasonKind = 'blocked' | 'needs-action' | 'waiting';
+
+/** ONE table for Data Health's counts, the page's chip and the doctor's text. */
+export const REF2B_REASON_KIND: Readonly<Record<Ref2bReasonCode, Ref2bReasonKind>> = {
+  'census-blind': 'blocked',
+  'census-polymorphic': 'blocked',
+  'edge-uncovered': 'blocked',
+  'behaviour-change': 'blocked',
+  'census-orphans': 'needs-action',
+  'census-sampled': 'needs-action',
+  'census-unchecked': 'needs-action',
+  'live-unobserved': 'needs-action',
+  'census-missing': 'waiting',
+  'census-not-read': 'waiting',
+  'census-stale': 'waiting',
+  'census-unverified': 'waiting',
+  'live-diff': 'waiting',
+  'live-incomplete': 'waiting',
+};
+
+/** A collection's overall state: `ready`, `ready-vacuous` (ADR 1235 A1), or the
+ *  most blocking kind among its reasons. */
+export function ref2bState(c: { ready: boolean; vacuous?: boolean; reasons: readonly { code: Ref2bReasonCode }[] }): 'ready' | 'ready-vacuous' | Ref2bReasonKind {
+  if (c.ready) return 'ready';
+  if (c.vacuous === true) return 'ready-vacuous';
+  const kinds = new Set(c.reasons.map((r) => REF2B_REASON_KIND[r.code]));
+  return kinds.has('blocked') ? 'blocked' : kinds.has('needs-action') ? 'needs-action' : 'waiting';
+}
+
+export interface Ref2bReason {
+  code: Ref2bReasonCode;
+  /** `source.field` of each reference the reason is about (empty for the
+   *  collection-wide reasons). Collection and field names only, never an id. */
+  references: string[];
+}
+
+export interface Ref2bCollectionReadiness {
+  collection: string;
+  /** All three parts of the bar hold. Part 2 (edge coverage) is read from
+   *  `REF2B_EDGE_COVERED`, which CI pins; it is not measured on the install. */
+  ready: boolean;
+  /**
+   * ADR 1235 A1 (EVB-1) — no reason holds it back, but no evidence from this
+   * install says the delete handles a reference: no required reference's
+   * clean read found rows (or none is required; a report from before
+   * `cleanWithRows` existed counts as none). Ready on the CI edge coverage
+   * alone. A complete compare is not evidence (it cannot tell rows removed from
+   * rows never there). Never true
+   * together with `ready`. The switch may use it only when the operator lists
+   * the seam in `OPENWOP_DELETE_ENGINE_ACCEPT_VACUOUS` (`ref2bSwitchPermitted`).
+   */
+  vacuous: boolean;
+  reasons: Ref2bReason[];
+  census: {
+    /** Inbound references the bar requires: every one that is not `keep`. */
+    required: number;
+    /** Of those, read in full, clean, verified and fresh. */
+    clean: number;
+    /** ADR 1235 A1 — of the clean ones, those whose clean read found rows
+     *  (`OrphanScanReport.cleanWithRows`). */
+    withRows: number;
+    /** The oldest full clean read among them: the census this readiness stands
+     *  on. Absent until every required reference has one. */
+    at?: string;
+  };
+  /** Compares after `census.at` (all of them when there is no census yet). */
+  live: { diffAfterCensus: boolean; incompleteAfterCensus: boolean };
+}
+
+export interface Ref2bReadiness {
+  version: 1;
+  at: string;
+  censusMaxAgeHours: number;
+  /** Part 2 of the bar cannot be MEASURED on a running install: it is the CI test
+   *  `test/adr1188-ref2b-edge-coverage.test.ts`, whose result this build carries
+   *  as `REF2B_EDGE_COVERED`. */
+  edgeCoverage: { source: 'ci'; covered: readonly string[] };
+  collections: Ref2bCollectionReadiness[];
+  /** The collections with `ready: true`. */
+  ready: string[];
+  /** ADR 1235 A1 — the collections with `vacuous: true`. */
+  vacuous: string[];
+}
+
+/** The last pass's verdict on one reference, when the stored report lists it
+ *  (it lists every reference that was not clean). */
+function lastVerdict(report: OrphanScanReport, ref: InboundReference): OrphanReferenceResult | undefined {
+  return report.references.find((r) => r.source === ref.source && r.field === ref.field && r.target === ref.target && (r.valuePrefix ?? '') === (ref.valuePrefix ?? ''));
+}
+
+function censusReason(report: OrphanScanReport, ref: InboundReference, now: number): Ref2bReasonCode | null {
+  if (ref.polymorphic) return 'census-polymorphic';
+  const listed = lastVerdict(report, ref);
+  if (listed) {
+    if (listed.status === 'orphans') return 'census-orphans';
+    if (listed.status === 'suspect' || listed.status === 'unchecked' || listed.status === 'unresolvable' || listed.status === 'unsupported' || listed.status === 'cross-tenant') return 'census-unchecked';
+    if (listed.truncated || listed.skipped > 0) return 'census-sampled';
+  }
+  const key = referenceTrustKey(ref.source, ref.field, ref.target, ref.valuePrefix);
+  const cleanAt = report.cleanAt?.[key];
+  if (cleanAt === undefined) return 'census-not-read';
+  // A timestamp that does not parse is no read on record (never "fresh": every
+  // comparison with NaN is false, which would pass the age test).
+  const readAt = Date.parse(cleanAt);
+  if (!Number.isFinite(readAt)) return 'census-not-read';
+  if (now - readAt > REF2B_CENSUS_MAX_AGE_MS) return 'census-stale';
+  if (!(report.verified ?? []).includes(key)) return 'census-unverified';
+  return null;
+}
+
+/**
+ * The REF-2b bar (ADR 1188 P2, correction 2026-12-03): whether a seam's delete
+ * path may be switched to the catalog engine, from evidence that exists now.
+ * Pure: the catalog, the stored orphan report and the compare summary in, a
+ * verdict per collection out.
+ *
+ *  1. CENSUS — every inbound reference that is not `keep` has a full clean read
+ *     by the orphan scan no older than 48 hours (`OrphanScanReport.cleanAt`) and
+ *     is `verified`. A row a bespoke delete ever missed is an orphan today, so a
+ *     full clean read covers every past delete of that collection at once.
+ *  2. EDGE COVERAGE — the seam is in `REF2B_EDGE_COVERED`, the list the CI
+ *     edge-coverage test pins. Read here, measured only in CI. It applies to the
+ *     seam collections; any other collection passed in is judged on 1 and 3.
+ *  3. NO LIVE DIFF — no compare of the collection differed or stayed incomplete
+ *     AFTER that census. A diff before it is covered by it (the rows it left
+ *     would be orphans); the summary's lifetime counters never reset, so they
+ *     cannot be the test. BEST-EFFORT between scans: a delete nobody compared
+ *     (a skipped compare still held in memory, a collection with no delete yet)
+ *     shows nothing here, and the next census is what covers it. With compare
+ *     mode off (`compareEnabled: false`) nothing is observed at all, which
+ *     reads `live-unobserved`, never ready.
+ *
+ * A seam in `REF2B_BEHAVIOUR_CHANGE` reads `behaviour-change` whatever the
+ * evidence. Never throws: a timestamp that does not parse counts against ready.
+ *
+ * `keep` references are not required: a dangling id is allowed there by
+ * declaration, and the engine never reads them.
+ */
+export function ref2bReadiness(
+  entries: readonly CatalogEntryLike[], report: OrphanScanReport | null, summary: DeleteEngineSummary | null, now: number,
+  /** `deleteEngineCompareEnabled()` of the install the evidence is from. Required:
+   *  a default would let "nobody looked" pass as "no diff". */
+  compareEnabled: boolean,
+  collections: readonly string[] = REF2B_SEAM_COLLECTIONS,
+): Ref2bReadiness {
+  const reverse = buildReverseIndex(entries);
+  const out: Ref2bCollectionReadiness[] = collections.map((collection) => {
+    const required = (reverse.get(collection) ?? []).filter((r) => r.onDelete !== 'keep');
+    const byCode = new Map<Ref2bReasonCode, string[]>();
+    const add = (code: Ref2bReasonCode, ref?: InboundReference): void => {
+      const list = byCode.get(code) ?? [];
+      if (ref) list.push(`${ref.source}.${ref.field}`);
+      byCode.set(code, list);
+    };
+    let clean = 0;
+    let withRows = 0;
+    let oldest: number | undefined;
+    const withRowsList: unknown = report?.cleanWithRows;
+    const hadRows = new Set(Array.isArray(withRowsList) ? withRowsList.filter((k): k is string => typeof k === 'string') : []);
+    if (report === null) {
+      if (required.length > 0) add('census-missing');
+    } else {
+      for (const ref of required) {
+        const why = censusReason(report, ref, now);
+        if (why !== null) { add(why, ref); continue; }
+        clean += 1;
+        const key = referenceTrustKey(ref.source, ref.field, ref.target, ref.valuePrefix);
+        if (hadRows.has(key)) withRows += 1;
+        // Finite: `censusReason` returned null, so the entry exists and parses.
+        const at = Date.parse(report.cleanAt?.[key] ?? '');
+        oldest = oldest === undefined ? at : Math.min(oldest, at);
+      }
+    }
+    if (collection in REF2B_CENSUS_BLIND && required.length > 0) add('census-blind');
+    const censusOk = clean === required.length && !byCode.has('census-blind');
+    // With no whole census to stand on, any diff or incomplete compare counts.
+    const since = censusOk && oldest !== undefined ? oldest : Number.NEGATIVE_INFINITY;
+    const w = summary?.byCollection[collection];
+    // A stamp that does not parse counts as AFTER the census (NaN > x is false,
+    // which would hide the diff). So does a missing one (EVB-2): the count says a
+    // diff or incomplete compare was recorded, and with no time on it nothing
+    // shows it came before the census.
+    const after = (iso: string | undefined): boolean => {
+      if (iso === undefined) return true;
+      const at = Date.parse(iso);
+      return !Number.isFinite(at) || at > since;
+    };
+    const diffAfterCensus = w !== undefined && w.withDiff > 0 && after(w.lastDiffAt);
+    const incompleteAfterCensus = w !== undefined && w.incomplete > 0 && after(w.lastIncompleteAt);
+    if (REF2B_SEAM_COLLECTIONS.includes(collection) && !REF2B_EDGE_COVERED.includes(collection)) add('edge-uncovered');
+    if (collection in REF2B_BEHAVIOUR_CHANGE) add('behaviour-change');
+    if (diffAfterCensus) add('live-diff');
+    if (incompleteAfterCensus) add('live-incomplete');
+    if (!compareEnabled) add('live-unobserved');
+    const passes = byCode.size === 0;
+    // ADR 1235 A1 (review): only a clean read WITH rows is evidence. A complete
+    // compare is not: it shows nothing points at the deleted id afterwards, which
+    // an empty source shows too, so it cannot tell "removed" from "never there".
+    const evidenced = withRows > 0;
+    return {
+      collection,
+      ready: passes && evidenced,
+      vacuous: passes && !evidenced,
+      reasons: [...byCode.entries()].map(([code, references]) => ({ code, references })),
+      census: { required: required.length, clean, withRows, ...(censusOk && oldest !== undefined && Number.isFinite(oldest) ? { at: new Date(oldest).toISOString() } : {}) },
+      live: { diffAfterCensus, incompleteAfterCensus },
+    };
+  });
+  return {
+    version: 1, at: new Date(Number.isFinite(now) ? now : Date.now()).toISOString(), censusMaxAgeHours: REF2B_CENSUS_MAX_AGE_MS / 3_600_000, edgeCoverage: { source: 'ci', covered: REF2B_EDGE_COVERED },
+    collections: out, ready: out.filter((c) => c.ready).map((c) => c.collection), vacuous: out.filter((c) => c.vacuous).map((c) => c.collection),
+  };
+}
+
+/** ADR 1235 A1 — the seams the operator accepts as `ready-vacuous` for the
+ *  switch: `OPENWOP_DELETE_ENGINE_ACCEPT_VACUOUS=<collection>[,<collection>…]`. */
+export function acceptedVacuousSeams(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+  return new Set((env.OPENWOP_DELETE_ENGINE_ACCEPT_VACUOUS ?? '').split(',').map((x) => x.trim()).filter((x) => x.length > 0));
+}
+
+/**
+ * ADR 1235 A1 / ADR 1188 P2 switch rule: a seam's delete may move to the engine
+ * when it reads `ready`, or `ready-vacuous` AND the operator listed it in
+ * `OPENWOP_DELETE_ENGINE_ACCEPT_VACUOUS` (the evidence is then the CI edge
+ * coverage alone, and the operator has said so). The P2 switch PR calls this;
+ * nothing switches on it yet.
+ */
+export function ref2bSwitchPermitted(c: Pick<Ref2bCollectionReadiness, 'collection' | 'ready' | 'vacuous'>, env: NodeJS.ProcessEnv = process.env): boolean {
+  return c.ready || (c.vacuous && acceptedVacuousSeams(env).has(c.collection));
+}
+
+/**
+ * ADR 1235 A3 (EVB-6) — the seams whose delete already runs through the engine.
+ * EMPTY until the P2 switch PR makes a delete path honour
+ * `OPENWOP_DELETE_ENGINE_OWNS` (ADR 1188 correction); that PR replaces this
+ * with the parsed flag. Reading the flag before any path honours it would report
+ * a switch that did not happen.
+ */
+export const DELETE_ENGINE_SWITCHED_SEAMS: readonly string[] = [];
+
+/** ADR 1235 A3 — the reasons that are evidence a switched delete went wrong. */
+export const REF2B_REGRESSION_CODES: ReadonlySet<Ref2bReasonCode> = new Set<Ref2bReasonCode>(['census-orphans', 'census-unchecked', 'live-diff', 'live-incomplete']);
+
+/** One switched seam that no longer meets the bar (ADR 1235 A3). */
+export interface Ref2bOwnedRegression {
+  collection: string;
+  /** The reasons, as in the readiness (codes and `source.field` names, never ids). */
+  reasons: Ref2bReason[];
+}
+
+/**
+ * ADR 1235 A3 — after a seam switches, a regression of its evidence is the
+ * mismatch signal: the nightly census shows orphans or loses a clean read
+ * (signal 2), or a compare of the engine's own delete reports `missed` or
+ * `incomplete`, an EXECUTION check (signal 3, `live-diff` / `live-incomplete`).
+ * Each switched seam the switch rule no longer permits is returned. There is no
+ * automatic revert: the response is to turn the seam's flag off.
+ */
+export function ref2bOwnedRegressions(readiness: Ref2bReadiness, switched: readonly string[], env: NodeJS.ProcessEnv = process.env): Ref2bOwnedRegression[] {
+  // Review: a regression is EVIDENCE that the switched delete went wrong:
+  // orphans or unreadable references in the census (signal 2), or a compare of
+  // the engine's own delete that differed or could not finish (signal 3). A scan
+  // that has not run or is stale, compare mode off, or a seam that only went
+  // ready-vacuous is not: it says "not known", and turning the flag off would
+  // answer a missing scan with a change.
+  return readiness.collections
+    .filter((c) => switched.includes(c.collection) && !ref2bSwitchPermitted(c, env))
+    .map((c) => ({ collection: c.collection, reasons: c.reasons.filter((r) => REF2B_REGRESSION_CODES.has(r.code)) }))
+    .filter((r) => r.reasons.length > 0);
+}
+
+/** ADR 1235 A3 — log each regression once per call as
+ *  `delete_engine_owned_regressed` (collection and reference names, never ids). */
+export function logOwnedRegressions(regressions: readonly Ref2bOwnedRegression[]): void {
+  for (const r of regressions) {
+    log.warn('delete_engine_owned_regressed', {
+      collection: r.collection,
+      reasons: r.reasons.map((x) => x.code),
+      references: [...new Set(r.reasons.flatMap((x) => x.references))],
+      action: `turn ${r.collection} off in OPENWOP_DELETE_ENGINE_OWNS`,
+    });
+  }
+}
+
+/** `ref2bReadiness` over the live catalog, the two stored rows and this
+ *  process's compare switch. An orphan report that cannot be read counts as
+ *  missing (never as clean). Data Health builds the same verdict from the rows
+ *  it has already read; this is the one-call form for a caller that has not. */
+export async function readRef2bReadiness(
+  storage: Storage, now: number = Date.now(), entries: readonly CatalogEntryLike[] = buildDataCatalog().entries, env: NodeJS.ProcessEnv = process.env,
+): Promise<Ref2bReadiness> {
+  const report = await readLastOrphanReport(storage).catch(() => null);
+  return ref2bReadiness(entries, report, await readDeleteEngineSummary(storage), now, deleteEngineCompareEnabled(env));
 }
 
 /** How one compare moves a scope's counters. `live` is neutral: nothing to check.
@@ -553,7 +950,7 @@ function foldWindow(c: DeleteEngineWindowCounts, r: DeleteCompareResult, nowIso:
   const neutral = r.target === 'live' || (installWide && r.target === 'unchecked');
   const incomplete = !r.complete && !neutral && r.totals.references > 0;
   const next: DeleteEngineWindowCounts = { ...c, compares: c.compares + 1 };
-  if (c.compares === 0 && c.firstAt === undefined) next.firstAt = nowIso; // DEL-2
+  if (c.firstAt === undefined) next.firstAt = nowIso; // DEL-2; DEL-N5: also a pre-firstAt row
   if (diff) { next.withDiff += 1; next.lastDiffAt = nowIso; }
   if (r.complete) next.complete += 1;
   if (incomplete) { next.incomplete += 1; next.lastIncompleteAt = nowIso; }
@@ -569,6 +966,8 @@ const EMPTY_WINDOW: DeleteEngineWindowCounts = { compares: 0, withDiff: 0, compl
  *  install-wide only). In memory: a burst of skips costs no write; the next
  *  recorded compare carries them. Bounded. */
 const pendingSkips = new Map<string, number>();
+/** Skips a fold has taken off `pendingSkips` and not yet written (shutdown log). */
+let foldingSkips = 0;
 
 function notePendingSkip(collection: string): void {
   const key = pendingSkips.has(collection) || pendingSkips.size < PENDING_MAX_COLLECTIONS ? collection : '';
@@ -589,12 +988,14 @@ function foldSkips(s: DeleteEngineSummary, skips: ReadonlyMap<string, number>, n
   }
 }
 
-function fold(prior: DeleteEngineSummary | null, r: DeleteCompareResult | null, nowIso: string, skips: ReadonlyMap<string, number> = new Map()): DeleteEngineSummary {
+/** `r`: a compare, `null` for one skip, or `'skips-only'` to fold just the held skips (DEL-N3). */
+function fold(prior: DeleteEngineSummary | null, r: DeleteCompareResult | null | 'skips-only', nowIso: string, skips: ReadonlyMap<string, number> = new Map()): DeleteEngineSummary {
   const s: DeleteEngineSummary = prior
     ? { ...prior, byCollection: { ...prior.byCollection }, byReference: { ...prior.byReference } }
     : { version: 1, since: nowIso, updatedAt: nowIso, skipped: 0, withUnverified: 0, ...EMPTY_WINDOW, byCollection: {}, byReference: {} };
   s.updatedAt = nowIso;
   foldSkips(s, skips, nowIso);
+  if (r === 'skips-only') return s;
   if (r === null) { s.skipped += 1; return s; }
   Object.assign(s, foldWindow(s, r, nowIso, true));
   if (r.totals.unverified > 0) { s.withUnverified += 1; s.lastUnverifiedAt = nowIso; }
@@ -622,22 +1023,61 @@ function fold(prior: DeleteEngineSummary | null, r: DeleteCompareResult | null, 
  *  CAS, a few tries; a lost update only loses a count, never data, and the
  *  held skips stay held for the next compare. */
 export async function recordDeleteCompare(storage: Storage, r: DeleteCompareResult | null, now: number = Date.now()): Promise<void> {
-  const skips = new Map(pendingSkips);
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const raw = await storage.kvGet(DELETE_ENGINE_SUMMARY_KEY);
-    const prior = raw === null ? null : parseSummary(raw); // unreadable: rebuilt below
-    const next = JSON.stringify(fold(prior, r, new Date(now).toISOString(), skips));
-    if ((await storage.kvCompareAndSwap(DELETE_ENGINE_SUMMARY_KEY, raw, next)).swapped) {
-      // Folded: take exactly what was folded off the tally (more may have arrived).
-      for (const [k, n] of skips) {
-        const left = (pendingSkips.get(k) ?? 0) - n;
-        if (left > 0) pendingSkips.set(k, left); else pendingSkips.delete(k);
-      }
-      return;
-    }
+  await foldIntoSummary(storage, r, now);
+}
+
+/** DEL-N3 — fold the held skips with no compare to carry them. Called when the
+ *  last in-flight compare settles and on shutdown, so a scale-down or a deploy
+ *  does not take them with the instance (the bar would overstate coverage).
+ *  No-op when nothing is held. Never throws. */
+export async function flushHeldDeleteEngineSkips(storage?: Storage, now: number = Date.now()): Promise<void> {
+  if (pendingSkips.size === 0) return;
+  let s: Storage | undefined = storage;
+  if (s === undefined) {
+    if (!isHostExtPersistenceInitialized()) return;
+    try { s = hostExtStorage(); } catch { return; }
   }
-  // DEL-9 — three lost CAS rounds: the count is lost (the held skips are not).
-  log.warn('delete_engine_summary_cas_lost', { collection: r?.collection ?? null, attempts: 3 });
+  const target = s;
+  // Review M2 — a host job of its own, like the compare (W3WF-2): the drain
+  // trigger runs in the settling request's async context, and the global
+  // summary key must not be written under that request's tenant scope.
+  try { await runUnderWorkerContract(() => foldIntoSummary(target, 'skips-only', now), { job: 'delete-engine-skip-flush' }); } catch (err) {
+    log.warn('delete_engine_held_skips_flush_failed', { held: pendingSkips.size, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+async function foldIntoSummary(storage: Storage, r: DeleteCompareResult | null | 'skips-only', now: number): Promise<void> {
+  // DEL-N4 — snapshot AND take the held skips before the CAS loop, so two
+  // concurrent folds cannot both count the same skips. A lost CAS puts them back.
+  const skips = new Map(pendingSkips);
+  pendingSkips.clear();
+  let taken = 0;
+  for (const n of skips.values()) taken += n;
+  foldingSkips += taken;
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const raw = await storage.kvGet(DELETE_ENGINE_SUMMARY_KEY);
+      const prior = raw === null ? null : parseSummary(raw); // unreadable: rebuilt below
+      const next = JSON.stringify(fold(prior, r, new Date(now).toISOString(), skips));
+      if ((await storage.kvCompareAndSwap(DELETE_ENGINE_SUMMARY_KEY, raw, next)).swapped) return;
+    }
+  } catch (err) {
+    // A storage error must not drop what was held. If the CAS did commit and only
+    // the reply was lost, the next fold counts these skips twice: that overstates
+    // `skipped` (less coverage claimed), never the evidence.
+    restoreSkips(skips);
+    throw err;
+  } finally {
+    foldingSkips -= taken;
+  }
+  // DEL-9 — three lost CAS rounds: the count is lost (the held skips are not:
+  // they go back on the tally for the next fold).
+  restoreSkips(skips);
+  log.warn('delete_engine_summary_cas_lost', { collection: r !== null && r !== 'skips-only' ? r.collection : null, attempts: 3 });
+}
+
+function restoreSkips(skips: ReadonlyMap<string, number>): void {
+  for (const [k, n] of skips) pendingSkips.set(k, (pendingSkips.get(k) ?? 0) + n);
 }
 
 /** DEL-3 — what an in-flight skip or a thrown compare adds: one in-memory
@@ -646,9 +1086,15 @@ export function pendingDeleteEngineSkips(): ReadonlyMap<string, number> {
   return new Map(pendingSkips);
 }
 
+/** Test seam: hold one skip, as a skipped or thrown compare would. */
+export function __holdDeleteEngineSkip(collection: string): void {
+  notePendingSkip(collection);
+}
+
 /** Test seam. */
 export function __resetPendingDeleteEngineSkips(): void {
   pendingSkips.clear();
+  foldingSkips = 0;
 }
 
 // ── the one call every bespoke delete seam makes ──────────────────────────────
@@ -660,6 +1106,8 @@ export function configureDeleteEngine(opts: { workflowCatalog?: OrphanScanWorkfl
 }
 
 const inFlight = new Set<Promise<void>>();
+/** DEL-N3 — the one held-skip flush running, if any. */
+let heldFlush: Promise<void> | null = null;
 
 /** Log the compare: counts, collection names and ids only, never row content. */
 function logCompare(tenantId: string | undefined, r: DeleteCompareResult, ms: number): void {
@@ -705,13 +1153,65 @@ export function runDeleteCompare(collection: string, tenantId: string | undefine
       notePendingSkip(collection);
       log.warn('delete_engine_compare_failed', { collection, id, error: err instanceof Error ? err.message : String(err) });
     }
-  }, { job: 'delete-engine-compare' }).finally(() => { inFlight.delete(p); });
+  }, { job: 'delete-engine-compare' }).finally(() => {
+    inFlight.delete(p);
+    // DEL-N3 — the burst is over: fold what it held now, not at some later
+    // compare this instance may never run.
+    // Tracked apart from `inFlight` so it never takes a compare's slot.
+    if (inFlight.size === 0 && pendingSkips.size > 0 && heldFlush === null) {
+      heldFlush = flushHeldDeleteEngineSkips(storage).finally(() => { heldFlush = null; });
+    }
+  });
   inFlight.add(p);
 }
 
 setEntityDeletedListener(runDeleteCompare);
 
+/** DEL-N3 (review M1) — shutdown: wait for the compares and the held-skip flush
+ *  already running, then fold whatever they left held. A plain flush at SIGTERM
+ *  would find `pendingSkips` empty while a drain flush holds them, return, and
+ *  let the pool close under that flush. The caller bounds this with a timer.
+ *  Never throws. */
+export async function drainDeleteEngineForShutdown(now: number = Date.now()): Promise<void> {
+  while (inFlight.size > 0 || heldFlush !== null) await Promise.allSettled([...inFlight, ...(heldFlush ? [heldFlush] : [])]);
+  await flushHeldDeleteEngineSkips(undefined, now);
+}
+
+/** Shutdown: {@link drainDeleteEngineForShutdown} bounded by `capMs`. When the
+ *  cap wins, the skips still held or mid-fold leave with the instance, so the
+ *  count is logged (`delete_engine_shutdown_cap_hit`) instead of vanishing
+ *  silently. A drain that rejects is logged the same way
+ *  (`delete_engine_shutdown_drain_failed`, with the error) and reported as
+ *  `failed`, never as `drained`. Returns what happened. Never throws.
+ *  `drain` is a test seam; production passes nothing. */
+export async function drainDeleteEngineWithin(
+  capMs: number,
+  now: number = Date.now(),
+  drain: (now: number) => Promise<void> = drainDeleteEngineForShutdown,
+): Promise<{ outcome: 'drained' | 'capped' | 'failed'; heldSkips: number }> {
+  let timer: NodeJS.Timeout | undefined;
+  const cap = new Promise<{ kind: 'capped' }>((resolve) => { timer = setTimeout(() => resolve({ kind: 'capped' }), capMs); timer.unref(); });
+  const settled = await Promise.race([
+    drain(now).then(
+      () => ({ kind: 'drained' as const }),
+      (err: unknown) => ({ kind: 'failed' as const, error: err instanceof Error ? err.message : String(err) }),
+    ),
+    cap,
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (settled.kind === 'drained') return { outcome: 'drained', heldSkips: 0 };
+  let heldSkips = foldingSkips;
+  for (const n of pendingSkips.values()) heldSkips += n;
+  const fields = { capMs, heldSkips, inFlight: inFlight.size, flushRunning: heldFlush !== null };
+  if (settled.kind === 'failed') {
+    log.warn('delete_engine_shutdown_drain_failed', { ...fields, error: settled.error });
+    return { outcome: 'failed', heldSkips };
+  }
+  log.warn('delete_engine_shutdown_cap_hit', fields);
+  return { outcome: 'capped', heldSkips };
+}
+
 /** Test seam: wait for every background compare started so far. */
 export async function __drainDeleteEngineCompares(): Promise<void> {
-  while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
+  while (inFlight.size > 0 || heldFlush !== null) await Promise.allSettled([...inFlight, ...(heldFlush ? [heldFlush] : [])]);
 }

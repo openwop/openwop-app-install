@@ -14,6 +14,8 @@ import {
   PACK, CHAT, OPERATOR, REGISTRY, MODEL, REF, DUMMY_KEY, SEED, SEED_TASK, EVIDENCE, TASK, OLD_ANSWER, LIVE_TRAP,
   childEnvironment, createFixture, integer, layout, record, text, writeCapsule, type Capsule,
 } from './support/coreAiOutcomeFixture.js';
+// Bounds a hung fixture child, sized for a loaded merge-train gate (see startHost).
+const BOOT_BOUND_MS = 60_000;
 
 interface Termination { code: number | null; signal: NodeJS.Signals | null }
 interface Host {
@@ -58,7 +60,10 @@ async function startHost(phase: 'old' | 'fresh'): Promise<Host> {
     // Only this exact fixture child is terminated; its actual close is still owed.
     if (!ended && proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
   }
-  const timer = setTimeout(() => { fail(new Error('Owned SQLite host did not reach actual startup admission')); }, 15000);
+  // A cold tsx boot of the whole host takes ~5 s quiet but overran 15 s at load
+  // 25-31 on 8 cores in merge trains T8/T8b (2026-12-13), passing alone each time.
+  // The bound guards a hung child, not boot speed, so it is sized for a loaded gate.
+  const timer = setTimeout(() => { fail(new Error('Owned SQLite host did not reach actual startup admission')); }, BOOT_BOUND_MS);
   const closed = new Promise<Termination>(resolve => {
     proc.once('close', (code, signal) => {
       ended = true; clearTimeout(timer);
@@ -185,7 +190,7 @@ function closed(phase: 'old' | 'fresh', pid: number): void {
   assert(capsule); const receipt = record(JSON.parse(readFileSync(join(capsule.root, phase + '-closed.json'), 'utf8')));
   expect(receipt).toEqual({ phase, pid, listenerClosed: true, storageCloseAttempted: true, lateBlocked: [], unexpected: [], failures: [] });
 }
-beforeAll(async () => { capsule = createFixture(); old = await startHost('old'); });
+beforeAll(async () => { capsule = createFixture(); old = await startHost('old'); }, BOOT_BOUND_MS + 30_000);
 afterAll(async () => {
   live = false;
   for (const proc of children) if (proc.exitCode === null && proc.signalCode === null && proc.pid !== undefined) proc.kill('SIGKILL');
@@ -277,4 +282,4 @@ it('serves the exact completed 1.5.2 nth outcomes after a genuine cold 1.6.0 upg
       invocationClaims: after.invocationClaims, toolInvocationWrites: after.toolInvocationWrites, toolEventWrites: after.toolEventWrites, usageWrites: after.usageWrites },
     liveCounters: { bodyEntries: positive.bodyEntries, providerCalls: Array.isArray(positive.provider) ? positive.provider.length : -1, invocationWrites: positive.invocationWrites, usageWrites: positive.usageWrites } }));
   const freshPid = fresh.proc.pid; assert(freshPid); await fresh.stop(); closed('fresh', freshPid);
-});
+}, 2 * BOOT_BOUND_MS + 60_000);

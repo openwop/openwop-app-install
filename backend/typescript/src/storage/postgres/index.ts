@@ -34,7 +34,7 @@
  * Postgres-backed flow gets per-tenant isolation for free.
  */
 
-import { Pool, type PoolClient, type PoolConfig } from 'pg';
+import { Client, Pool, type PoolClient, type PoolConfig } from 'pg';
 import { jsonbStringify, nulSafe } from '../jsonbSafe.js';
 import { createPubSubListener } from './pubsubListener.js';
 import { aggregateHostExtTenantActivity, HOSTEXT_ACTIVITY_ROW_CAP } from '../hostExtActivity.js';
@@ -45,7 +45,7 @@ import { withRemovalStamp } from '../runRetentionStamp.js';
 import { planHostExtRekey, rekeyTenantSegment, runBudgetBucketBelongsTo, runBudgetBucketTenant, tenantFoldNeedles, TENANT_FOLD_SUM_COLUMNS, quoteIdent } from '../tenantMigration.js';
 import { TERMINAL_RUN_STATUSES } from '@openwop/openwop';
 import { randomUUID } from 'node:crypto';
-import type { UsageLikeMatcher } from '../storage.js';
+import type { NotificationRetentionCandidate, UsageLikeMatcher } from '../storage.js';
 import type { IdempotentClaim } from '../../host/idempotentResponse.js';
 import type {
   ChatMessageRecord,
@@ -54,6 +54,7 @@ import type {
   EventRecord,
   InterruptRecord,
   NotificationRecord,
+  NotificationStatus,
   PushSubscriptionRecord,
   RunRecord,
   UserAgentRecord,
@@ -75,17 +76,19 @@ import type {
   RelayDeviceRecord,
 } from '../../messaging/types.js';
 import { egressExtraJson, applyEgressExtra } from '../../messaging/types.js';
-import { ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, kvMetaParams, type Storage } from '../storage.js';
+import { ACTIVE_RUN_GROUPS_CAP, ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, kvMetaParams, type KvFencedResult, type KvWriteMeta, type Storage } from '../storage.js';
 import { applyMigrationsLocked, withAdvisoryLock, APP_MIGRATION_LOCK_ID } from './schema.js';
 import { decodeRecord, foldConflictError, pageOf, planFoldCollisions, typedTableFoldPolicy, planCount, planDelete, planGet, planInsert, planDeleteIds, planPurgeSelect, planQuery, planSwap, planUpsert, type WritePlan } from '../typedTable.js';
 import { createLogger } from '../../observability/logger.js';
 import { beginTenantTx, beginTenantTxFolded, callSiteBelow, noteAutocommitStatement, probeTenantTxContext, resolveTxScope } from '../tenantTxContext.js';
 import { clearTxClientStamp, tenantRowShadowOn, txSiteOf, watchPgResult } from '../tenantRowShadow.js';
-import { noteDbShadowNotice, readPgRlsMode, rlsShadowReconcileSettled, startRlsShadowReconcile, stopRlsShadowRetry } from './rlsShadowPolicies.js';
+import { dbShadowSnapshot, effectivePgRlsMode, noteDbShadowNotice, readEnforcedCatalog, readPgRlsMode, rlsModeBinds, rlsShadowGroup1, rlsShadowReconcileSettled, startRlsShadowReconcile, stopRlsShadowRetry, targetShadowTables } from './rlsShadowPolicies.js';
+import { addRlsBoundTables, AMBIENT_MARKER_CACHE_MS, boundStatementScope, cachedFor, enforceGateFromCensus, flushRlsCensus, readAmbientMarker, RLS_CENSUS_FLUSH_MS, RLS_CENSUS_META_KEY as RLS_CENSUS_KEY, rlsRuntimeTables, scopeStorageMethods, setRlsCensusUrgentFlush, setRlsRuntimeTables } from '../rlsEnforce.js';
 import { isForwardExecutionEvent, RunLogClosedError, TERMINAL_RUN_EVENT_TYPES } from '../runLogClosure.js';
 import { nextChatMessageCreatedAt } from '../chatMessageOrder.js';
 import { startPoolPressureProbe } from '../../observability/saturationProbe.js';
-import { toolBoundaryKeyPatterns, clarificationCheckpointKeyPattern } from '../runKvKeys.js';
+import { createRunChildFkReconciler } from './runChildFks.js';
+import { RUN_CHILD_TABLES, RunChildRunMissingError, isRunChildTable, readRunChildFkMode, runChildKvKeys, runChildKvPatterns, runChildTableOfFk, runChildTenantKvPatterns, tenantRunKvPatterns, type RunChildTable } from '../runChildren.js';
 import { auditTenantOf, TENANT_BULK_EXEMPT_TABLES, RUN_CHILD_TENANT_TABLES, PARENT_TENANT_TABLES, PARENT_TENANT_SOURCE, isTenantBulkTable } from '../auditTenant.js';
 import { analyticsOutboxEnabled, noteAnalyticsOutboxInsertFailed, runAnalyticsOutboxFault, runEventOutboxRow, admitRunEventOutboxRow, validateAnalyticsOutboxRow, AnalyticsOutboxBudget, ANALYTICS_OUTBOX_LIMITS, ANALYTICS_DEAD_LETTER_FLOOR, type AnalyticsOutboxRow, type StoredAnalyticsOutboxRow, type AppendEventOptions } from '../analyticsOutbox.js';
 
@@ -482,6 +485,81 @@ async function tenantScopedTablesPg(pool: Pool): Promise<string[]> {
 const kvJsonCopyExpr = (v: number, flag: number): string => `(CASE WHEN $${flag}::boolean THEN $${v}::text END)::jsonb`;
 const KV_JSON_COPY_OF_2 = kvJsonCopyExpr(2, 7);
 
+/** ADR 1223 — the pool or a transaction's client. Every kv write statement
+ *  returns at most a `v` column. Passed as the object, not a bound function, so
+ *  the untenanted-statement counter (`callSiteBelow`) still names the helper
+ *  that issued the statement rather than a wrapper. */
+interface PgKvQuery {
+  query(sql: string, params: unknown[]): Promise<{ rows: Array<{ v: string }>; rowCount: number | null }>;
+}
+
+/** ADR 1223 — the kv write statements, shared by the unfenced methods and
+ *  `kvFenced` so both run the same SQL text. */
+async function kvSetSql(q: PgKvQuery, key: string, value: string, meta: KvWriteMeta | undefined, copy: boolean): Promise<void> {
+  // ADR 1180 P2 — `version` is bumped here, by the database, on every write;
+  // an omitted meta field keeps the stored stamp (COALESCE), never clears it.
+  // ADR 1180 P7 — `v_json` is REPLACED on every write (never COALESCEd: a
+  // stale copy of an older value would be wrong), NULL for a non-JSON value.
+  const kvWriteAt = new Date().toISOString();
+  await q.query(
+    `INSERT INTO host_ext_kv (k, v, updated_at, ns, tenant_id, expires_at, version, v_json)
+     VALUES ($1, $2, $3, $4, $5, $6, 1, ${KV_JSON_COPY_OF_2})
+     ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, updated_at = EXCLUDED.updated_at,
+       ns = COALESCE(EXCLUDED.ns, host_ext_kv.ns),
+       tenant_id = COALESCE(EXCLUDED.tenant_id, host_ext_kv.tenant_id),
+       expires_at = COALESCE(EXCLUDED.expires_at, host_ext_kv.expires_at),
+       version = host_ext_kv.version + 1, v_json = EXCLUDED.v_json`,
+    [key, value, kvWriteAt, ...kvMetaParams(meta), copy],
+  );
+}
+
+async function kvDeleteSql(q: PgKvQuery, key: string): Promise<boolean> {
+  const { rowCount } = await q.query(`DELETE FROM host_ext_kv WHERE k = $1`, [key]);
+  return (rowCount ?? 0) > 0;
+}
+
+async function kvCompareAndDeleteSql(q: PgKvQuery, key: string, expected: string, expectedVersion: number | undefined): Promise<boolean> {
+  // ADR 1180 P5 — a version, when given, is checked IN ADDITION to the text.
+  const { rowCount } = expectedVersion === undefined
+    ? await q.query('DELETE FROM host_ext_kv WHERE k = $1 AND v = $2', [key, expected])
+    : await q.query('DELETE FROM host_ext_kv WHERE k = $1 AND v = $2 AND version = $3', [key, expected, expectedVersion]);
+  return (rowCount ?? 0) > 0;
+}
+
+async function kvCompareAndSwapSql(
+  q: PgKvQuery, key: string, expected: string | null, next: string,
+  meta: KvWriteMeta | undefined, expectedVersion: number | undefined, copy: boolean,
+): Promise<{ swapped: boolean; actual: string | null }> {
+  const kvWriteAt = new Date().toISOString();
+  const [ns, tenantId, expiresAt] = kvMetaParams(meta);
+  if (expected === null) {
+    // Swap only if absent: INSERT … ON CONFLICT DO NOTHING is atomic.
+    const kvCasInsert = await q.query(
+      `INSERT INTO host_ext_kv (k, v, updated_at, ns, tenant_id, expires_at, version, v_json)
+       VALUES ($1, $2, $3, $4, $5, $6, 1, ${KV_JSON_COPY_OF_2})
+       ON CONFLICT (k) DO NOTHING RETURNING v`,
+      [key, next, kvWriteAt, ns, tenantId, expiresAt, copy],
+    );
+    if ((kvCasInsert.rowCount ?? 0) > 0) return { swapped: true, actual: next };
+    const kvCasNow = await q.query(`SELECT v FROM host_ext_kv WHERE k = $1`, [key]);
+    return { swapped: false, actual: kvCasNow.rows[0]?.v ?? null };
+  }
+  // Swap only if the current value matches: a single guarded UPDATE that
+  // bumps `version` (ADR 1180 P2). ADR 1180 P5: with `expectedVersion` the
+  // guard is text AND version; without it, text only, exactly as before.
+  // ADR 1180 P7: `v_json` is the copy of `next` ($3), flagged by $8.
+  const kvCasSetClause = `UPDATE host_ext_kv SET v = $3, updated_at = $4,
+       ns = COALESCE($5::text, ns), tenant_id = COALESCE($6::text, tenant_id),
+       expires_at = COALESCE($7::text, expires_at), version = version + 1,
+       v_json = ${kvJsonCopyExpr(3, 8)}`;
+  const kvCasUpdate = expectedVersion === undefined
+    ? await q.query(`${kvCasSetClause} WHERE k = $1 AND v = $2 RETURNING v`, [key, expected, next, kvWriteAt, ns, tenantId, expiresAt, copy])
+    : await q.query(`${kvCasSetClause} WHERE k = $1 AND v = $2 AND version = $9 RETURNING v`, [key, expected, next, kvWriteAt, ns, tenantId, expiresAt, copy, expectedVersion]);
+  if ((kvCasUpdate.rowCount ?? 0) > 0) return { swapped: true, actual: next };
+  const kvCasNow = await q.query(`SELECT v FROM host_ext_kv WHERE k = $1`, [key]);
+  return { swapped: false, actual: kvCasNow.rows[0]?.v ?? null };
+}
+
 /** ADR 1180 P7 — a JSONB copy the tenant fold's transaction could not cast. The
  *  failed statement aborted the transaction, so the fold rolls back and runs
  *  again with no copy for `key` (no savepoint per row: pg-mem cannot parse one,
@@ -672,10 +750,14 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
   // MUST stay under it, or connection acquisition times out and stalls in-flight
   // runs. Default 10; clamped ≥ 1.
   const poolMax = Math.max(1, Number(process.env.OPENWOP_PG_POOL_MAX ?? 10) || 10);
-  // ADR 1185 ISO-6b — refuse OPENWOP_PG_RLS=enforce (ISO-8 is not built) or an
-  // unknown value before anything connects: a typed boot error, never a silent
-  // fallback to a weaker mode than the operator asked for.
+  // ADR 1185 ISO-6b — refuse an unknown OPENWOP_PG_RLS value (or one the tenant
+  // switch contradicts) before anything connects: a typed boot error, never a
+  // silent fallback to a weaker mode than the operator asked for.
   readPgRlsMode();
+  // ADR 1185 correction 2026-12-03 — under `rehearse` / `enforce` the targeted
+  // tables are bound from the first statement: every storage method that
+  // touches one sends its scope with each statement it issues.
+  if (rlsModeBinds(effectivePgRlsMode())) addRlsBoundTables(targetShadowTables().tables);
   const pool = new Pool({
     max: poolMax,
     idleTimeoutMillis: 30_000,
@@ -712,13 +794,42 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
   // cached boolean read. The caller gets the same promise either way; the scope
   // is resolved here, synchronously, in the caller's async context.
   const boundQuery = pool.query.bind(pool);
+  /**
+   * ADR 1185 correction 2026-12-03 — one autocommit statement of a bound storage
+   * method, sent with the method's scope: `BEGIN` (the host marker rides it),
+   * the tenant setting, the statement, `COMMIT`. That is ADR 1185 D1 as
+   * measured (three more round trips with a tenant, two with a host job), paid
+   * only by an install that turned rehearsal or enforcement on, and only for
+   * methods on the tables it named.
+   */
+  async function runBoundStatement(bound: { method: string; declared: { tenantId?: string; hostJob?: string } }, args: unknown[]): Promise<unknown> {
+    const client = await pool.connect();
+    let destroy = false;
+    try {
+      await beginTenantTx(client, `stmt:${bound.method}`, bound.declared);
+      const out: unknown = await Reflect.apply(client.query, client, args);
+      await client.query('COMMIT');
+      return out;
+    } catch (err) {
+      // A client whose ROLLBACK failed may still hold the settings: never back to the pool.
+      try { await client.query('ROLLBACK'); } catch { destroy = true; }
+      throw err;
+    } finally {
+      client.release(destroy ? true : undefined);
+    }
+  }
   function countedQuery(...args: unknown[]): unknown {
+    const bound = boundStatementScope();
+    if (bound) return runBoundStatement(bound, args);
     noteAutocommitStatement(() => callSiteBelow(countedQuery));
     const out: unknown = Reflect.apply(boundQuery, undefined, args);
     if (tenantRowShadowOn()) watchPgResult(out, resolveTxScope({}, { countMismatch: false }), args[0]);
     return out;
   }
   Object.defineProperty(pool, 'query', { value: countedQuery, writable: true, configurable: true, enumerable: false });
+  // ADR 1223 — the kv write statements run on the pool (autocommit, through the
+  // counted query above) or on a transaction's client (`kvFenced`).
+  const poolKvQuery: PgKvQuery = pool;
   // ADR 1185 ISO-6a — a released client's transaction is over: drop its shadow
   // stamp (COMMIT / ROLLBACK already does; this covers a client released without one).
   pool.on('release', (_err: Error | undefined, client: object) => { clearTxClientStamp(client); });
@@ -755,8 +866,32 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
   // holding a pool slot for the duration of DDL.
   // ADR 1163 — serialised across instances by a session advisory lock: a second
   // instance booting at the same time waits, then finds the version current.
+  // ADR 1185 correction 2026-12-03 — tables that carry the ENFORCING policy from
+  // an earlier boot are bound before anything reads them, whatever this boot's
+  // env says (only OPENWOP_PG_RLS_ESCAPE=1 ever removes the policy; until then
+  // an unbound statement on such a table would read as an empty table).
+  // Review HIGH-3: a catalog that cannot be read FAILS the boot (only a missing
+  // row-level security catalog reads as "nothing enforced").
+  const rlsCatalog = await readEnforcedCatalog({ query: (sql, params) => boundQuery(sql, params) });
+  const enforcedAtBoot = rlsCatalog.tables;
+  if (enforcedAtBoot.length > 0) addRlsBoundTables(enforcedAtBoot, enforcedAtBoot);
   const migrationClient = await pool.connect();
+  // FORCE applies the policy to the owner too (ADR 1185 D4), so a migration that
+  // reads or backfills an enforced table would see no rows and report success.
+  // Review HIGH-3: the migration client carries the host marker for its SESSION
+  // on EVERY boot (another instance may enforce a table while this one migrates),
+  // and it is ALWAYS destroyed afterwards, never returned to the pool. The marker
+  // is the one session-level setting the ratchet allows
+  // (adr1185-tenant-bypass-ratchet). A database that refuses the setting can
+  // only run unmarked when nothing is enforced; with a table enforced it fails
+  // the boot rather than migrate blind.
   try {
+    try {
+      await migrationClient.query(`SELECT set_config('app.tenant_bypass', 'on', false), set_config('app.tenant_job', 'migration', false)`);
+    } catch (err) {
+      if (enforcedAtBoot.length > 0) throw err;
+      log.warn('pg_migration_marker_refused', { error: err instanceof Error ? err.message.slice(0, 300) : String(err), note: 'no table is enforced; migrating without the host marker' });
+    }
     const migrationStarted = Date.now();
     const result = await applyMigrationsLocked(migrationClient, {
       onWait: () => log.info('pg_schema_migration_waiting', { note: 'another instance holds the migration lock' }),
@@ -764,7 +899,8 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     });
     log.info('pg_schema_migration_done', { from: result.from, to: result.to, applied: result.applied.length, ms: Date.now() - migrationStarted });
   } finally {
-    migrationClient.release();
+    // A session that carried the host marker is never reused.
+    migrationClient.release(true);
   }
 
   // ADR 1189 review — probe the tenant setting once, after migrations, on a pool
@@ -783,7 +919,11 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
   // asks (default off: on a fresh install one catalog read, no DDL). NOT awaited:
   // every table change is bounded by a 2 s lock_timeout, a busy table is retried
   // in the background, and boot never waits on any of it.
-  void startRlsShadowReconcile(pool);
+  // ADR 1185 correction 2026-12-03 — `enforce` moves a table only past its gate
+  // (the build's coverage lists and this install's rehearsal census).
+  // Review HIGH-2 and condition (b) — the enforcement announcements, the
+  // catalog refresh and the ambient-marker probe are set up below, once the
+  // pub/sub listener exists; the reconcile starts there.
 
   // ── cross-instance pub/sub via LISTEN/NOTIFY ──
   // One physical channel (`openwop_host_ext`) multiplexes all logical channels;
@@ -800,6 +940,105 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     // Overridable for the Postgres-live test of a half-open connection; defaults 60 s / 10 s.
     ...(Number(process.env.OPENWOP_PUBSUB_PING_INTERVAL_MS) > 0 ? { pingIntervalMs: Number(process.env.OPENWOP_PUBSUB_PING_INTERVAL_MS) } : {}),
     ...(Number(process.env.OPENWOP_PUBSUB_PING_TIMEOUT_MS) > 0 ? { pingTimeoutMs: Number(process.env.OPENWOP_PUBSUB_PING_TIMEOUT_MS) } : {}),
+  });
+
+  // ── ADR 1185 correction 2026-12-03, review HIGH-2 — one cluster-wide view of
+  // what is enforced. An instance learns that a table became enforced (or was
+  // rolled back) in three ways: its own reconcile, an announcement on the
+  // pub/sub channel from the instance that changed it (sent BEFORE the DDL, so
+  // it binds first), and a catalog re-read at most every 60 s, off the request
+  // path. The re-read is the one that may NARROW the set; an announcement only
+  // adds, and is honoured for `RLS_ANNOUNCE_GRACE_MS` even if a re-read lands
+  // between the announcement and the DDL.
+  const RLS_CHANNEL = 'rls-enforce';
+  const RLS_REFRESH_MS = 60_000;
+  const RLS_ANNOUNCE_GRACE_MS = 120_000;
+  const announceWaitMs = Math.max(0, Number(process.env.OPENWOP_PG_RLS_ANNOUNCE_WAIT_MS ?? 5_000) || 0);
+  const announced = new Map<string, number>();
+  const applyDbEnforced = (tables: readonly string[]): void => {
+    const now = Date.now();
+    for (const [t, at] of announced) if (now - at > RLS_ANNOUNCE_GRACE_MS) announced.delete(t);
+    const enforced = [...new Set([...tables, ...announced.keys()])].sort();
+    const envBind = rlsModeBinds(effectivePgRlsMode()) ? targetShadowTables().tables : [];
+    setRlsRuntimeTables({ bind: [...new Set([...envBind, ...enforced])], enforced });
+  };
+  const onRlsMessage = (payload: string): void => {
+    try {
+      const msg: unknown = JSON.parse(payload);
+      if (typeof msg !== 'object' || msg === null) return;
+      const raw: unknown = Reflect.get(msg, 'tables');
+      const tables = Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string' && rlsShadowGroup1().includes(t)) : [];
+      const kind: unknown = Reflect.get(msg, 'k');
+      if (kind === 'intent') {
+        const now = Date.now();
+        for (const t of tables) announced.set(t, now);
+        addRlsBoundTables(tables, tables);
+        log.info('pg_rls_enforce_announced', { tables, note: 'another instance is about to enforce these tables; bound here first' });
+      } else if (kind === 'state') {
+        // Add-only: a `state` message may be stale or reordered behind a newer
+        // change, so it never narrows what this instance binds and refuses. Only
+        // this instance's own catalog read (the 60 s refresh) may narrow it.
+        if (tables.length > 0) addRlsBoundTables(tables, tables);
+      }
+    } catch { /* not ours */ }
+  };
+  let rlsUnsubscribe: (() => Promise<void>) | null = null;
+  let rlsRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  /** Architect condition (b): `app.tenant_bypass` on a brand-new autocommit connection. */
+  const freshAmbientMarker = async (): Promise<string> => {
+    // Outside the pool, so it gets the pool's bounds itself: a hung connect or
+    // statement must not hold a reconcile pass or a Data Health read forever.
+    const fresh = new Client({ connectionTimeoutMillis: 10_000, statement_timeout: 30_000, ...opts });
+    await fresh.connect();
+    try {
+      return await readAmbientMarker((sql, params) => fresh.query(sql, params));
+    } finally {
+      await fresh.end().catch(() => undefined);
+    }
+  };
+  const postureAmbientMarker = cachedFor(AMBIENT_MARKER_CACHE_MS, freshAmbientMarker);
+  if (rlsCatalog.applicable) {
+    try {
+      const marker = await freshAmbientMarker();
+      if (marker !== '') log.warn('pg_rls_marker_ambient', { value: marker.slice(0, 20), note: 'a new session already carries app.tenant_bypass (a database, role or DSN/PGOPTIONS default): every statement without a tenant sees every row, and no table can be enforced (ADR 1185 condition b)' });
+    } catch (err) {
+      log.warn('pg_rls_marker_probe_failed', { error: err instanceof Error ? err.message.slice(0, 300) : String(err) });
+    }
+    try {
+      rlsUnsubscribe = await pubsub.subscribe(RLS_CHANNEL, onRlsMessage);
+    } catch (err) {
+      log.warn('pg_rls_subscribe_failed', { error: err instanceof Error ? err.message.slice(0, 300) : String(err), note: 'this instance learns of enforcement from its catalog re-read only (every 60 s)' });
+    }
+    rlsRefreshTimer = setInterval(() => {
+      void readEnforcedCatalog({ query: (sql, params) => boundQuery(sql, params) }).then((r) => {
+        if (r.applicable) applyDbEnforced(r.tables);
+      }, (err: unknown) => {
+        // Unreadable: keep what is bound and refused (only a successful read narrows it).
+        log.warn('pg_rls_catalog_refresh_failed', { error: err instanceof Error ? err.message.slice(0, 300) : String(err) });
+      });
+    }, RLS_REFRESH_MS);
+    rlsRefreshTimer.unref?.();
+  }
+  const publishRls = async (msg: { k: 'intent' | 'state'; tables: string[] }): Promise<void> => {
+    await pool.query(`SELECT pg_notify($1, $2)`, [PUBSUB_CHANNEL, JSON.stringify({ c: RLS_CHANNEL, p: JSON.stringify(msg) })]);
+  };
+  // ADR 1222 D3 — run-child foreign keys, `NOT VALID`, by a reconciler boot does
+  // not await (a held lock leaves a table `pending` and retries every 3 minutes).
+  // An unknown OPENWOP_PG_RUN_CHILD_FK refuses the boot here, before any DDL.
+  readRunChildFkMode(process.env);
+  const runChildFks = createRunChildFkReconciler(pool, process.env);
+  void runChildFks.start();
+  void startRlsShadowReconcile(pool, process.env, {
+    enforceGate: enforceGateFromCensus(process.env, { ambientMarker: freshAmbientMarker }),
+    announce: async (tables) => {
+      await publishRls({ k: 'intent', tables });
+      if (announceWaitMs > 0) await new Promise((resolve) => setTimeout(resolve, announceWaitMs));
+    },
+    enforcedChanged: (enforced) => {
+      void publishRls({ k: 'state', tables: enforced }).catch((err: unknown) => {
+        log.warn('pg_rls_enforce_publish_failed', { error: err instanceof Error ? err.message.slice(0, 300) : String(err) });
+      });
+    },
   });
 
   const INSERT_RUN_SQL = `INSERT INTO runs (
@@ -1104,6 +1343,31 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return rows.length > 0;
     },
 
+    async countActiveRunsByNode({ tenantId, workflowId, readKeys, cap: wanted }) {
+      const cap = Math.max(1, Math.min(ACTIVE_RUN_GROUPS_CAP, wanted ?? ACTIVE_RUN_GROUPS_CAP));
+      // ADR 1254 §4.1 — ONE GROUP BY over the workflow's non-terminal runs. `read_meta`
+      // projects exactly `readKeys` (the keys the run-read decision reads) so the
+      // route decides access per group, never per run. Cap + 1 tells truncation.
+      const { rows } = await pool.query<{ revision: string | null; node_id: string | null; status: string; read_meta: Record<string, unknown> | null; n: number }>(
+        `SELECT metadata->>'definitionRevision' AS revision,
+                current_node_id AS node_id,
+                status,
+                COALESCE((SELECT jsonb_object_agg(k, metadata->k) FROM unnest($3::text[]) AS k WHERE metadata ? k), '{}'::jsonb) AS read_meta,
+                COUNT(*)::int AS n
+           FROM runs
+          WHERE tenant_id = $1 AND workflow_id = $2 AND NOT (status = ANY($4::text[]))
+          GROUP BY 1, 2, 3, 4
+          LIMIT $5`,
+        [tenantId, workflowId, [...readKeys], [...RUN_FINAL_STATUSES], cap + 1],
+      );
+      return {
+        groups: rows.slice(0, cap).map((r) => ({
+          revision: r.revision, nodeId: r.node_id, status: r.status, readMeta: r.read_meta ?? {}, count: Number(r.n),
+        })),
+        truncated: rows.length > cap,
+      };
+    },
+
     async listRunsPastRemoval(now, limit) {
       const { rows } = await pool.query<Row>(
         `SELECT * FROM runs WHERE removal_at IS NOT NULL AND removal_at < $1 ORDER BY removal_at ASC LIMIT $2`,
@@ -1238,7 +1502,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         return appended;
       } catch (err) {
         await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
-        throw err;
+        throw runChildFkViolation(err, input.runId) ?? err; // ADR 1222 D3 (a keyed `events`, mode `all`)
       } finally {
         client.release();
       }
@@ -1301,7 +1565,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         return out;
       } catch (err) {
         await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
-        throw err;
+        throw runChildFkViolation(err, runIds[0] ?? '') ?? err; // ADR 1222 D3 (a keyed `events`, mode `all`)
       } finally {
         client.release();
       }
@@ -1448,7 +1712,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
 
     async insertInterrupt(record) {
-      await pool.query(
+      await childWrite(record.runId, () => pool.query(
         `INSERT INTO interrupts (interrupt_id, run_id, node_id, kind, token, data, resume_schema, created_at, expires_at, resolved_at, resolved_value, tenant_id)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,(SELECT tenant_id FROM runs WHERE run_id = $2))`,
         [
@@ -1468,7 +1732,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
           record.resolvedAt ?? null,
           record.resolvedAt ? jsonbParam(record.resolvedValue ?? null) : null,
         ],
-      );
+      ));
     },
 
     async getInterrupt(interruptId) {
@@ -2279,7 +2543,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     async putInvocation({ runId, nodeId, attempt, invocationId }, result, opts) {
       // `presented_key` keeps the stored value when an update carries none —
       // the same property the sqlite twin gets from its COALESCE.
-      await pool.query(
+      await childWrite(runId, () => pool.query(
         `INSERT INTO invocation_log (run_id, node_id, attempt, invocation_id, result, created_at, presented_key, llm_cache_key, tenant_id)
          VALUES ($1,$2,$3,$4,$5,NOW(),$6,$7,(SELECT tenant_id FROM runs WHERE run_id = $1))
          ON CONFLICT (run_id, node_id, attempt, invocation_id) DO UPDATE SET
@@ -2288,19 +2552,19 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
            presented_key = COALESCE(EXCLUDED.presented_key, invocation_log.presented_key),
            llm_cache_key = COALESCE(EXCLUDED.llm_cache_key, invocation_log.llm_cache_key)`,
         [runId, nodeId, attempt, invocationId, jsonbParam(result), opts?.presentedKey ?? null, opts?.llmCacheKey ?? null],
-      );
+      ));
     },
     async claimInvocation({ runId, nodeId, invocationId }, { nowMs, staleAfterMs }) {
       // ONE statement: `INSERT … ON CONFLICT DO UPDATE … WHERE` is atomic, so the
       // insert-if-absent and the stale-takeover cannot interleave between two
       // instances. `rowCount > 0` iff THIS caller now holds the claim.
-      const res = await pool.query(
+      const res = await childWrite(runId, () => pool.query(
         `INSERT INTO invocation_claim (run_id, node_id, invocation_id, claimed_at, tenant_id)
          VALUES ($1,$2,$3,$4,(SELECT tenant_id FROM runs WHERE run_id = $1))
          ON CONFLICT (run_id, node_id, invocation_id) DO UPDATE SET claimed_at = $4
            WHERE invocation_claim.claimed_at < $5`,
         [runId, nodeId, invocationId, nowMs, nowMs - staleAfterMs],
-      );
+      ));
       return (res.rowCount ?? 0) > 0;
     },
     async releaseInvocationClaim({ runId, nodeId, invocationId }) {
@@ -2315,13 +2579,13 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     // very evidence the row exists to preserve. A duplicate `escape_seq` SHOULD
     // raise rather than silently collapse.
     async appendEffectEscape({ runId, nodeId, invocationId, effectKind, createdAt }) {
-      await pool.query(
+      await childWrite(runId, () => pool.query(
         // ADR 1185 ISO-9 — `tenant_id` is the run's, read in the same statement.
         `INSERT INTO effect_escape_ledger
            (run_id, node_id, invocation_id, effect_kind, created_at, tenant_id)
          VALUES ($1,$2,$3,$4,$5,(SELECT r.tenant_id FROM runs r WHERE r.run_id = $1))`,
         [runId, nodeId, invocationId, effectKind, createdAt],
-      );
+      ));
     },
 
     async listRunEffects(runId) {
@@ -2334,6 +2598,8 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
                 (result IS NOT NULL) AS completed, created_at AS at
            FROM invocation_log
           WHERE run_id = $1
+            -- ADR 1002 native lane: a locator row is lane metadata, not an effect.
+            AND (result IS NULL OR result->>'kind' IS DISTINCT FROM 'openwop-app.google-native-locator')
           ORDER BY created_at, node_id, attempt`,
         [runId],
       );
@@ -2497,33 +2763,18 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         // ADR 0889 EVD-2 — the tool-boundary capture is keyed by the run's TENANT,
         // so read it before the run row goes.
         const owner = await client.query<{ tenant_id: string }>(`SELECT tenant_id FROM runs WHERE run_id = $1`, [runId]);
-        await client.query(`DELETE FROM events WHERE run_id = $1`, [runId]);
-        await client.query(`DELETE FROM interrupts WHERE run_id = $1`, [runId]);
-        await client.query(`DELETE FROM invocation_log WHERE run_id = $1`, [runId]);
-        // ADR 0618 — see the sqlite adapter: run-keyed, cascades with the run.
-        await client.query(`DELETE FROM invocation_claim WHERE run_id = $1`, [runId]);
-        // ADR 0591 — mirrors sqlite: run-keyed, no tenant_id, retires with the run.
-        await client.query(`DELETE FROM effect_escape_ledger WHERE run_id = $1`, [runId]);
-        await client.query(`DELETE FROM annotations WHERE run_id = $1`, [runId]);
-        // Grade-pass DEL-1 (2026-07-15) — cascade parity with pruneTerminalRuns:
-        // the API delete previously orphaned envelope correlations, the agent
-        // activity index row, AND every runartifact kv row (the same gap the
-        // ADR 0287 correction closed for retention).
-        await client.query(`DELETE FROM envelope_correlations WHERE run_id = $1`, [runId]);
-        await client.query(`DELETE FROM agent_run_activity WHERE run_id = $1`, [runId]);
-        // Grade-data G3 (2026-07-09) — per-run kv write-throughs (variable bag /
-        // channel state / agent stamp) retire with the run (mirrors sqlite).
-        await client.query(`DELETE FROM host_ext_kv WHERE k = ANY($1::text[])`, [[`runvars:${runId}`, `runchans:${runId}`, `runagent:${runId}`]]);
-        const ridEsc = runId.replace(/[\\%_]/g, (m) => `\\${m}`);
-        await client.query(`DELETE FROM host_ext_kv WHERE k LIKE $1`, [`hostext:runartifact:${ridEsc}:%`]);
-        // ADR 1001 D3.1 — paused agent turns' continuation checkpoints.
-        await client.query(`DELETE FROM host_ext_kv WHERE k LIKE $1`, [clarificationCheckpointKeyPattern(runId)]);
-        // ADR 0889 EVD-2 — captured tool calls (PII-bearing inputs/results) and the
-        // capture index row retire with the run; they outlived it by up to 30 days.
         const tid = owner.rows[0]?.tenant_id;
-        if (tid) for (const pattern of toolBoundaryKeyPatterns(tid, runId)) await client.query(`DELETE FROM host_ext_kv WHERE k LIKE $1`, [pattern]);
+        // ADR 1222 D1 (verification 2026-12-14) — a run this caller cannot see
+        // deletes nothing. Under enforcement another tenant's run reads as absent,
+        // and the child tables that are not enforced (events, interrupts, …) would
+        // otherwise lose that run's rows to a delete by id from the wrong tenant.
+        if (!tid) { await client.query('COMMIT'); return false; }
+        // ADR 1222 D1 — every child from the one list (SQL tables and the
+        // run-keyed kv rows: variables, channels, agent stamp, artifacts,
+        // clarification checkpoints, the ADR 0889 tool-boundary capture).
+        await deleteRunChildrenPg(client, [{ runId, tenantId: tid }]);
         // ADR 1124 D1 — a deleted run appends no event, so retire its requests here.
-        if (tid) await stampDeletedRunRequests(client, tid, runId);
+        await stampDeletedRunRequests(client, tid, runId);
         const rr = await client.query(`DELETE FROM runs WHERE run_id = $1`, [runId]);
         await client.query('COMMIT');
         return (rr.rowCount ?? 0) > 0;
@@ -2718,11 +2969,11 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
 
     async insertAnnotation(record) {
-      await pool.query(
+      await childWrite(record.runId, () => pool.query(
         `INSERT INTO annotations (annotation_id, run_id, tenant_id, payload, created_at)
          VALUES ($1, $2, $3, $4, $5)`,
         [record.annotationId, record.runId, record.tenantId, jsonbStringify(record.payload), record.createdAt],
-      );
+      ));
     },
 
     async listAnnotations(runId) {
@@ -2761,42 +3012,13 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
           await client.query('COMMIT');
           return { runs: 0, childRows: 0 };
         }
-        let childRows = 0;
-        for (const child of ['events', 'interrupts', 'invocation_log', 'invocation_claim', 'effect_escape_ledger', 'envelope_correlations', 'annotations', 'agent_run_activity'] as const) {
-          const cr = await client.query(`DELETE FROM ${child} WHERE run_id = ANY($1::text[])`, [runIds]);
-          childRows += cr.rowCount ?? 0;
-        }
-        // Grade-data G3 — the runs' kv write-throughs retire with them.
-        const kvKeys = runIds.flatMap((rid) => [`runvars:${rid}`, `runchans:${rid}`, `runagent:${rid}`]);
-        const kvr = await client.query(`DELETE FROM host_ext_kv WHERE k = ANY($1::text[])`, [kvKeys]);
-        childRows += kvr.rowCount ?? 0;
-        // ADR 0287 correction — run ARTIFACTS retire with their run too. The
-        // `runartifact` DurableCollection keys rows
-        // `hostext:runartifact:<runId>:<nodeId>` (runArtifactStore.runArtifactKey)
-        // with NO tenant index (2-arg constructor), so a per-run prefix delete is
-        // complete; the prefix scan is served by host_ext_kv_k_pattern. Run ids
-        // are server-minted UUIDs (no LIKE metacharacters). Without this the
-        // sweep stranded every artifact row forever — 48k orphans-in-waiting
-        // (half the KV table) found in prod 2026-07-15.
-        for (const rid of runIds) {
-          // Escape LIKE metacharacters defensively: run ids are host-minted
-          // UUIDs today, but run_id is TEXT — an id containing %/_ must never
-          // widen the delete to other runs' artifacts.
-          // (Backslash is Postgres's DEFAULT LIKE escape char — no ESCAPE
-          // clause needed, and pg-mem can't parse one.)
-          const ridEsc = rid.replace(/[\\%_]/g, (m) => `\\${m}`);
-          const ar = await client.query(`DELETE FROM host_ext_kv WHERE k LIKE $1`, [`hostext:runartifact:${ridEsc}:%`]);
-          childRows += ar.rowCount ?? 0;
-          // ADR 1001 D3.1 — clarification continuation checkpoints retire too.
-          const cc = await client.query(`DELETE FROM host_ext_kv WHERE k LIKE $1`, [clarificationCheckpointKeyPattern(rid)]);
-          childRows += cc.rowCount ?? 0;
-        }
-        // ADR 0889 EVD-2 — the runs' tool-boundary capture retires with them (as deleteRun).
+        // ADR 1222 D1 — every child from the one list, SQL and kv. The kv rows
+        // include the run ARTIFACTS (ADR 0287 correction: 48k orphans-in-waiting
+        // found in prod 2026-07-15 before they retired with their run), the
+        // clarification checkpoints and the tool-boundary capture.
+        const removed = await deleteRunChildrenPg(client, picked.rows.map((r) => ({ runId: r.run_id, tenantId: r.tenant_id })));
+        const childRows = Object.values(removed).reduce((a, b) => a + b, 0);
         for (const { run_id: rid, tenant_id: tid } of picked.rows) {
-          for (const pattern of toolBoundaryKeyPatterns(tid, rid)) {
-            const br = await client.query(`DELETE FROM host_ext_kv WHERE k LIKE $1`, [pattern]);
-            childRows += br.rowCount ?? 0;
-          }
           await stampDeletedRunRequests(client, tid, rid); // ADR 1124 D1
         }
         const rr = await client.query(`DELETE FROM runs WHERE run_id = ANY($1::text[])`, [runIds]);
@@ -2804,6 +3026,23 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         return { runs: rr.rowCount ?? 0, childRows };
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+
+    async walkRunChildRuns(table, afterRunId, limit) {
+      if (!isRunChildTable(table)) throw new Error(`walkRunChildRuns: not a run-child table: ${String(table).slice(0, 60)}`);
+      const n = Math.max(1, Math.min(Math.floor(limit), 10_000));
+      const client = await pool.connect();
+      try {
+        await beginTenantTx(client, 'walkRunChildRuns', { hostJob: 'run-child-integrity-gauge' });
+        const { rows } = await client.query<{ run_id: string; live: boolean }>(walkRunChildRunsSql(table, '$1', '$2'), [afterRunId, n]);
+        await client.query('COMMIT');
+        return rows.map((r) => ({ runId: r.run_id, live: r.live === true }));
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
         throw err;
       } finally {
         client.release();
@@ -2853,23 +3092,18 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         let events = 0;
         let interrupts = 0;
         let otherRows = 0;
-        if (runIds.length > 0) {
-          const er = await client.query(`DELETE FROM events WHERE run_id = ANY($1::text[])`, [runIds]);
-          events = er.rowCount ?? 0;
-          const ir = await client.query(`DELETE FROM interrupts WHERE run_id = ANY($1::text[])`, [runIds]);
-          interrupts = ir.rowCount ?? 0;
-          // Grade-data G3 — per-run kv write-throughs (variables/channels/agent stamp).
-          const kvKeys = runIds.flatMap((rid) => [`runvars:${rid}`, `runchans:${rid}`, `runagent:${rid}`]);
-          otherRows += (await client.query(`DELETE FROM host_ext_kv WHERE k = ANY($1::text[])`, [kvKeys])).rowCount ?? 0;
+        {
+          // ADR 1222 D1 — every child from the one list. Before it, teardown
+          // named six of the eight tables and three of the run-keyed kv rows,
+          // so a tenant's run artifacts and clarification checkpoints (no
+          // tenant index) outlived the erasure.
           // NOTE: `idempotency` (the L1 HTTP response cache) is key-only BY DESIGN
           // on both backends — no run/tenant linkage exists to cascade on. Its rows
-          // age out via `pruneIdempotencyByPrefix` retention. (An earlier revision
-          // listed it here from a misread schema — the delete would have errored on
-          // pg for any tenant with runs; caught before it ever ran in prod.)
-          for (const child of ['invocation_log', 'invocation_claim', 'effect_escape_ledger', 'envelope_correlations'] as const) {
-            const cr = await client.query(`DELETE FROM ${child} WHERE run_id = ANY($1::text[])`, [runIds]);
-            otherRows += cr.rowCount ?? 0;
-          }
+          // age out via `pruneIdempotencyByPrefix` retention.
+          const removed = await deleteRunChildrenPg(client, runIds.map((runId) => ({ runId, tenantId })), { tenantWide: tenantId });
+          events = removed.events;
+          interrupts = removed.interrupts;
+          otherRows += Object.entries(removed).reduce((a, [t, n]) => (t === 'events' || t === 'interrupts' ? a : a + n), 0);
         }
         const sessionRows = await client.query<{ session_id: string }>(
           `SELECT session_id FROM chat_sessions WHERE tenant_id = $1`,
@@ -3277,39 +3511,6 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         inputTokens: typeof row.input_tokens === 'number' ? row.input_tokens : Number(row.input_tokens),
         outputTokens: typeof row.output_tokens === 'number' ? row.output_tokens : Number(row.output_tokens),
       };
-    },
-
-    async getEnvelopeCorrelation(runId, correlationId) {
-      const { rows } = await pool.query<{ outcome: string; envelope_type: string; recorded_at: Date | string }>(
-        `SELECT outcome, envelope_type, recorded_at FROM envelope_correlations
-           WHERE run_id = $1 AND correlation_id = $2`,
-        [runId, correlationId],
-      );
-      const row = rows[0];
-      if (!row) return null;
-      // pg returns TIMESTAMPTZ as Date; the interface uses ISO-string
-      // for backend-symmetry with the sqlite adapter.
-      const recordedAt = row.recorded_at instanceof Date
-        ? row.recorded_at.toISOString()
-        : row.recorded_at;
-      return {
-        outcome: JSON.parse(row.outcome) as unknown,
-        envelopeType: row.envelope_type,
-        recordedAt,
-      };
-    },
-
-    async putEnvelopeCorrelation(runId, correlationId, outcome, envelopeType, recordedAt) {
-      await pool.query(
-        `INSERT INTO envelope_correlations
-           (run_id, correlation_id, outcome, envelope_type, recorded_at)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (run_id, correlation_id) DO UPDATE SET
-           outcome       = EXCLUDED.outcome,
-           envelope_type = EXCLUDED.envelope_type,
-           recorded_at   = EXCLUDED.recorded_at`,
-        [runId, correlationId, jsonbStringify(outcome), envelopeType, recordedAt],
-      );
     },
 
     // ── chat sessions (Phase 2C.1) ────────────────────────────────────
@@ -3853,6 +4054,79 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return r.rows.map(rowToNotification);
     },
 
+    // ADR 0566 — retention candidates. IN-lists, not `= ANY($n)` (pg-mem
+    // matches nothing for ANY). Host-wide: the sweep names the held tenants.
+    async listNotificationRetentionCandidates(query) {
+      const params: unknown[] = [];
+      const ph = (v: unknown): string => { params.push(v); return `$${params.length}`; };
+      const excl = query.excludeTenantIds.length > 0
+        ? `tenant_id NOT IN (${query.excludeTenantIds.map((t) => ph(t)).join(', ')})`
+        : 'TRUE';
+      const toCandidate = (r: Row): NotificationRetentionCandidate => ({
+        notificationId: r.notification_id as string,
+        tenantId: r.tenant_id as string,
+        recipientUserId: (r.recipient_user_id as string | null) ?? null,
+        status: r.status as NotificationStatus,
+        createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : new Date(r.created_at as string).toISOString(),
+        ...(r.interrupt_id ? { interruptId: r.interrupt_id as string } : {}),
+        ...(r.approval_id ? { approvalId: r.approval_id as string } : {}),
+        ...(r.overflow != null ? { overflow: Number(r.overflow) } : {}),
+        ...(r.rank != null ? { rank: Number(r.rank) } : {}),
+      });
+      if (query.mode === 'age') {
+        let where = `created_at < ${ph(query.cutoffIso)} AND ${excl}`;
+        if (query.after) {
+          const a = ph(query.after.createdAt);
+          const b = ph(query.after.notificationId);
+          where += ` AND (created_at > ${a} OR (created_at = ${a} AND notification_id > ${b}))`;
+        }
+        const { rows } = await pool.query<Row>(
+          `SELECT notification_id, tenant_id, recipient_user_id, status, created_at, interrupt_id,
+                  metadata->>'approvalId' AS approval_id
+             FROM notifications WHERE ${where}
+            ORDER BY created_at ASC, notification_id ASC
+            LIMIT ${ph(query.limit)}`,
+          params,
+        );
+        return rows.map(toCandidate);
+      }
+      const max = ph(query.maxPerRecipient);
+      const { rows } = await pool.query<Row>(
+        `WITH totals AS (
+           SELECT tenant_id, recipient_user_id, COUNT(*) AS n
+             FROM notifications WHERE ${excl}
+            GROUP BY tenant_id, recipient_user_id
+           HAVING COUNT(*) > ${max}
+         ), ranked AS (
+           SELECT x.notification_id, x.tenant_id, x.recipient_user_id, x.status, x.created_at, x.interrupt_id,
+                  x.metadata->>'approvalId' AS approval_id,
+                  t.n - ${max} AS overflow,
+                  ROW_NUMBER() OVER (PARTITION BY x.tenant_id, x.recipient_user_id
+                    ORDER BY CASE x.status WHEN 'archived' THEN 0 ELSE 1 END, x.created_at ASC, x.notification_id ASC) AS rank
+             FROM notifications x
+             JOIN totals t ON t.tenant_id = x.tenant_id AND t.recipient_user_id IS NOT DISTINCT FROM x.recipient_user_id
+            WHERE x.status IN ('archived', 'read')
+         )
+         SELECT * FROM ranked WHERE rank <= overflow + ${ph(query.lookahead)}
+          ORDER BY tenant_id ASC, recipient_user_id ASC NULLS FIRST, rank ASC
+          LIMIT ${ph(query.limit)}`,
+        params,
+      );
+      return rows.map(toCandidate);
+    },
+
+    async deleteNotificationsForRetention({ notificationIds, createdBefore, statuses }) {
+      if (notificationIds.length === 0) return 0;
+      if (statuses && statuses.length === 0) return 0;
+      const params: unknown[] = [];
+      const ph = (v: unknown): string => { params.push(v); return `$${params.length}`; };
+      let where = `notification_id IN (${notificationIds.map((id) => ph(id)).join(', ')})`;
+      if (createdBefore) where += ` AND created_at < ${ph(createdBefore)}`;
+      if (statuses) where += ` AND status IN (${statuses.map((st) => ph(st)).join(', ')})`;
+      const r = await pool.query(`DELETE FROM notifications WHERE ${where}`, params);
+      return r.rowCount ?? 0;
+    },
+
     async insertPushSubscription(record) {
       // Upsert by endpoint — the same browser re-subscribing after key
       // rotation / permission re-grant produces a fresh subscriptionId
@@ -4115,12 +4389,12 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
 
     async recordAgentRunAttribution(row) {
-      await pool.query(
+      await childWrite(row.runId, () => pool.query(
         `INSERT INTO agent_run_activity (run_id, tenant_id, roster_id, agent_id, source, created_at)
          VALUES ($1,$2,$3,$4,$5,$6::timestamptz)
          ON CONFLICT (run_id) DO NOTHING`,
         [row.runId, row.tenantId, row.rosterId, row.agentId ?? null, row.source, row.createdAt],
-      );
+      ));
     },
     async deleteOrphanAgentRunActivity() {
       const { rowCount } = await pool.query(
@@ -4417,21 +4691,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return r.v;
     },
     async kvSet(key, value, meta) {
-      // ADR 1180 P2 — `version` is bumped here, by the database, on every write;
-      // an omitted meta field keeps the stored stamp (COALESCE), never clears it.
-      // ADR 1180 P7 — `v_json` is REPLACED on every write (never COALESCEd: a
-      // stale copy of an older value would be wrong), NULL for a non-JSON value.
-      const ts = new Date().toISOString();
-      await withKvJsonCopy(value, (copy) => pool.query(
-        `INSERT INTO host_ext_kv (k, v, updated_at, ns, tenant_id, expires_at, version, v_json)
-         VALUES ($1, $2, $3, $4, $5, $6, 1, ${KV_JSON_COPY_OF_2})
-         ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, updated_at = EXCLUDED.updated_at,
-           ns = COALESCE(EXCLUDED.ns, host_ext_kv.ns),
-           tenant_id = COALESCE(EXCLUDED.tenant_id, host_ext_kv.tenant_id),
-           expires_at = COALESCE(EXCLUDED.expires_at, host_ext_kv.expires_at),
-           version = host_ext_kv.version + 1, v_json = EXCLUDED.v_json`,
-        [key, value, ts, ...kvMetaParams(meta), copy],
-      ));
+      await withKvJsonCopy(value, (copy) => kvSetSql(poolKvQuery, key, value, meta, copy));
     },
     async kvList(keyPrefix, onVersion) {
       const escaped = keyPrefix.replace(/[\\%_]/g, '\\$&');
@@ -4492,7 +4752,9 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
     async dbIsolationPosture() {
       // ADR 1185 ISO-12 (observe half) — catalog reads only (isolationPosture.ts).
-      return readPgIsolationPosture(pool);
+      // Each Data Health read would otherwise open a connection outside the pool:
+      // the marker is read at most once a minute (failures are not cached).
+      return readPgIsolationPosture(pool, { ambientMarker: postureAmbientMarker });
     },
     async kvListUnstamped({ after, limit, tenantNamespaces, tenantOnly, maxBytes }) {
       // ADR 1180 P3 — byte order (`~>~` / `~<~`, the `kvListPage` order), so
@@ -4691,51 +4953,52 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       }
     },
     async kvDelete(key) {
-      const { rowCount } = await pool.query(`DELETE FROM host_ext_kv WHERE k = $1`, [key]);
-      return (rowCount ?? 0) > 0;
+      return kvDeleteSql(poolKvQuery, key);
     },
     async kvCompareAndDelete(key, expected, expectedVersion) {
-      // ADR 1180 P5 — a version, when given, is checked IN ADDITION to the text.
-      const { rowCount } = expectedVersion === undefined
-        ? await pool.query('DELETE FROM host_ext_kv WHERE k = $1 AND v = $2', [key, expected])
-        : await pool.query('DELETE FROM host_ext_kv WHERE k = $1 AND v = $2 AND version = $3', [key, expected, expectedVersion]);
-      return (rowCount ?? 0) > 0;
+      return kvCompareAndDeleteSql(poolKvQuery, key, expected, expectedVersion);
     },
     async kvCompareAndSwap(key, expected, next, meta, expectedVersion) {
-      const ts = new Date().toISOString();
-      const [ns, tenantId, expiresAt] = kvMetaParams(meta);
-      if (expected === null) {
-        // Swap only if absent: INSERT … ON CONFLICT DO NOTHING is atomic.
-        const ins = await withKvJsonCopy(next, (copy) => pool.query<{ v: string }>(
-          `INSERT INTO host_ext_kv (k, v, updated_at, ns, tenant_id, expires_at, version, v_json)
-           VALUES ($1, $2, $3, $4, $5, $6, 1, ${KV_JSON_COPY_OF_2})
-           ON CONFLICT (k) DO NOTHING RETURNING v`,
-          [key, next, ts, ns, tenantId, expiresAt, copy],
-        ));
-        if ((ins.rowCount ?? 0) > 0) return { swapped: true, actual: next };
-        const cur = await pool.query<{ v: string }>(`SELECT v FROM host_ext_kv WHERE k = $1`, [key]);
-        return { swapped: false, actual: cur.rows[0]?.v ?? null };
-      }
-      // Swap only if the current value matches: a single guarded UPDATE that
-      // bumps `version` (ADR 1180 P2). ADR 1180 P5: with `expectedVersion` the
-      // guard is text AND version; without it, text only, exactly as before.
-      // ADR 1180 P7: `v_json` is the copy of `next` ($3), flagged by $8.
-      const setClause = `UPDATE host_ext_kv SET v = $3, updated_at = $4,
-           ns = COALESCE($5::text, ns), tenant_id = COALESCE($6::text, tenant_id),
-           expires_at = COALESCE($7::text, expires_at), version = version + 1,
-           v_json = ${kvJsonCopyExpr(3, 8)}`;
-      const upd = await withKvJsonCopy(next, (copy) => expectedVersion === undefined
-        ? pool.query<{ v: string }>(
-          `${setClause} WHERE k = $1 AND v = $2 RETURNING v`,
-          [key, expected, next, ts, ns, tenantId, expiresAt, copy],
-        )
-        : pool.query<{ v: string }>(
-          `${setClause} WHERE k = $1 AND v = $2 AND version = $9 RETURNING v`,
-          [key, expected, next, ts, ns, tenantId, expiresAt, copy, expectedVersion],
-        ));
-      if ((upd.rowCount ?? 0) > 0) return { swapped: true, actual: next };
-      const cur = await pool.query<{ v: string }>(`SELECT v FROM host_ext_kv WHERE k = $1`, [key]);
-      return { swapped: false, actual: cur.rows[0]?.v ?? null };
+      return withKvJsonCopy(next, (copy) => kvCompareAndSwapSql(poolKvQuery, key, expected, next, meta, expectedVersion, copy));
+    },
+    async kvFenced(fence, op) {
+      // ADR 1223 D1/D2 — the fence read and the write in ONE transaction. The
+      // `FOR SHARE` read conflicts with the new lock holder's generation UPDATE,
+      // so either this transaction commits first (its write is ordered before
+      // everything the new holder reads) or it reads the new generation and
+      // writes nothing. A missing fence row is `fenced` (fail closed). The write
+      // is the same SQL the unfenced method runs. A JSONB refusal aborts the
+      // transaction, so `withKvJsonCopy`'s retry wraps the WHOLE transaction.
+      const runTx = async (copy: boolean): Promise<KvFencedResult> => {
+        const client = await pool.connect();
+        let destroy = false;
+        try {
+          await beginTenantTx(client, 'kvFenced');
+          const q: PgKvQuery = client;
+          const g = await q.query(`SELECT v FROM host_ext_kv WHERE k = $1 FOR SHARE`, [fence.key]);
+          if (g.rows[0]?.v !== fence.expected) {
+            await client.query('ROLLBACK');
+            return { fenced: true };
+          }
+          let result: boolean | { swapped: boolean; actual: string | null };
+          switch (op.kind) {
+            case 'set': await kvSetSql(q, op.key, op.value, op.meta, copy); result = true; break;
+            case 'delete': result = await kvDeleteSql(q, op.key); break;
+            case 'cad': result = await kvCompareAndDeleteSql(q, op.key, op.expected, op.expectedVersion); break;
+            case 'cas': result = await kvCompareAndSwapSql(q, op.key, op.expected, op.next, op.meta, op.expectedVersion, copy); break;
+          }
+          await client.query('COMMIT');
+          return { fenced: false, result };
+        } catch (err) {
+          // A client whose ROLLBACK failed may still hold the settings: never back to the pool.
+          try { await client.query('ROLLBACK'); } catch { destroy = true; }
+          throw err;
+        } finally {
+          client.release(destroy ? true : undefined);
+        }
+      };
+      const value = op.kind === 'set' ? op.value : op.kind === 'cas' ? op.next : null;
+      return value === null ? runTx(false) : withKvJsonCopy(value, runTx);
     },
 
     // ── ADR 1203 — typed tables (the `tables` port) ──
@@ -4845,14 +5108,73 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
 
     async close() {
+      if (rlsRefreshTimer) clearInterval(rlsRefreshTimer);
+      setRlsCensusUrgentFlush(null);
+      await rlsUnsubscribe?.().catch(() => undefined);
       pubsub.close();
       poolPressure.stop();
       stopRlsShadowRetry();
+      runChildFks.stop();
+      if (censusTimer) clearInterval(censusTimer);
       await rlsShadowReconcileSettled();
+      await runChildFks.settled();
+      await flushCensus();
       await pool.end();
     },
   };
-  return impl;
+
+  // ADR 1185 correction 2026-12-03 — the rehearsal census: this instance's
+  // record of scoped calls and would-be refusals, merged into one `__app_meta`
+  // row every few minutes and at close. Only while a table is rehearsed.
+  // Review MEDIUM-5 — the merge is ONE transaction that holds the row
+  // (`SELECT … FOR UPDATE`), so two instances flushing at once cannot drop each
+  // other's findings; and a new kind of would-be refusal is flushed within ten
+  // seconds (`setRlsCensusUrgentFlush`), not at the next five-minute tick.
+  const updateCensusRow = async (fn: (raw: string | null) => string): Promise<void> => {
+    const c = await pool.connect();
+    let destroy = false;
+    try {
+      // A host job's transaction (ADR 1189 TXC-4: no bare BEGIN in src/). The
+      // census row is install-wide, never a tenant's.
+      await beginTenantTx(c, 'rlsCensusMerge', { hostJob: 'rls-census' });
+      const now = new Date().toISOString();
+      await c.query(`INSERT INTO __app_meta (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING`, [RLS_CENSUS_KEY, '', now]);
+      const cur = await c.query<{ value: string }>(`SELECT value FROM __app_meta WHERE key = $1 FOR UPDATE`, [RLS_CENSUS_KEY]);
+      const next = fn(cur.rows[0]?.value ?? null);
+      await c.query(`UPDATE __app_meta SET value = $2, updated_at = $3 WHERE key = $1`, [RLS_CENSUS_KEY, next, now]);
+      await c.query('COMMIT');
+    } catch (err) {
+      try { await c.query('ROLLBACK'); } catch { destroy = true; }
+      throw err;
+    } finally {
+      c.release(destroy ? true : undefined);
+    }
+  };
+  let flushing: Promise<void> | null = null;
+  const flushCensus = async (): Promise<void> => {
+    if (flushing) return flushing;
+    const { bind, enforced } = rlsRuntimeTables();
+    const rehearsing = bind.filter((t) => !enforced.includes(t));
+    if (rehearsing.length === 0) return;
+    flushing = (async () => {
+      try {
+        await flushRlsCensus({ update: updateCensusRow }, rehearsing, new Date(), dbShadowSnapshot());
+      } catch (err) {
+        log.warn('pg_rls_census_flush_failed', { error: err instanceof Error ? err.message.slice(0, 300) : String(err) });
+      }
+    })().finally(() => { flushing = null; });
+    return flushing;
+  };
+  const censusTimer = rlsModeBinds(effectivePgRlsMode()) ? setInterval(() => { void flushCensus(); }, RLS_CENSUS_FLUSH_MS) : null;
+  censusTimer?.unref?.();
+  if (censusTimer) {
+    setRlsCensusUrgentFlush(() => { void flushCensus(); });
+    // Review HIGH-4: once at boot, so the window's "still reporting" stamp is
+    // current from the first minute, not five minutes in.
+    void flushCensus();
+  }
+
+  return scopeStorageMethods(impl);
 }
 
 function rowToRelayDevicePg(r: Row): RelayDeviceRecord {
@@ -5114,6 +5436,109 @@ async function decideIdempotentRow(
   // adapter-parity suite is what holds the two together.
   if (re.rowCount === 1) return { outcome: 'claimed', claimToken: reclaimToken, claimedAs: ns.endpoint, reclaimed: true };
   return { outcome: 'in-flight' };
+}
+
+/**
+ * ADR 1222 D2 — the gauge's walk: a loose index scan of `table`'s distinct
+ * `run_id` values after the cursor, at most `limit` of them, each with whether
+ * its run row exists. Every step is `ORDER BY run_id LIMIT 1` on the table's
+ * `run_id`-leading index, so the cost is one index probe per distinct run
+ * however many rows each run has. The other adapter runs the same text.
+ * `table` is a checked `RUN_CHILD_TABLES` constant.
+ */
+function walkRunChildRunsSql(table: RunChildTable, after: string, limit: string): string {
+  return `WITH RECURSIVE w(run_id, n) AS (
+      SELECT f.run_id, 1 FROM (SELECT run_id FROM ${table} WHERE run_id > ${after} ORDER BY run_id LIMIT 1) f
+      UNION ALL
+      SELECT (SELECT c.run_id FROM ${table} c WHERE c.run_id > w.run_id ORDER BY c.run_id LIMIT 1), w.n + 1
+        FROM w WHERE w.run_id IS NOT NULL AND w.n < ${limit}
+    )
+    SELECT w.run_id AS run_id, EXISTS (SELECT 1 FROM runs r WHERE r.run_id = w.run_id) AS live
+      FROM w WHERE w.run_id IS NOT NULL ORDER BY w.run_id`;
+}
+
+/** One literal statement per run-child table: the `Record` makes a table added
+ *  to `RUN_CHILD_TABLES` a compile error until it has its delete, and literal
+ *  table names keep the ADR 1185 scope map's SQL scan exact. */
+const RUN_CHILD_DELETE_SQL: Readonly<Record<RunChildTable, string>> = {
+  events: `DELETE FROM events WHERE run_id = ANY($1::text[])`,
+  interrupts: `DELETE FROM interrupts WHERE run_id = ANY($1::text[])`,
+  invocation_log: `DELETE FROM invocation_log WHERE run_id = ANY($1::text[])`,
+  invocation_claim: `DELETE FROM invocation_claim WHERE run_id = ANY($1::text[])`,
+  effect_escape_ledger: `DELETE FROM effect_escape_ledger WHERE run_id = ANY($1::text[])`,
+  annotations: `DELETE FROM annotations WHERE run_id = ANY($1::text[])`,
+  agent_run_activity: `DELETE FROM agent_run_activity WHERE run_id = ANY($1::text[])`,
+  dispatch_outbox: `DELETE FROM dispatch_outbox WHERE run_id = ANY($1::text[])`,
+};
+/** The same, for one run (`deleteRun`): a plain equality. pg-mem answers
+ *  `= ANY($1)` through a single-column index as empty (MEASURED on
+ *  `agent_run_activity`, `dispatch_outbox`, `envelope_correlations`,
+ *  `invocation_claim`, `host_ext_kv`), and the single-run path is the one its
+ *  tests drive; real Postgres treats both forms alike. */
+const RUN_CHILD_DELETE_ONE_SQL: Readonly<Record<RunChildTable, string>> = {
+  events: `DELETE FROM events WHERE run_id = $1`,
+  interrupts: `DELETE FROM interrupts WHERE run_id = $1`,
+  invocation_log: `DELETE FROM invocation_log WHERE run_id = $1`,
+  invocation_claim: `DELETE FROM invocation_claim WHERE run_id = $1`,
+  effect_escape_ledger: `DELETE FROM effect_escape_ledger WHERE run_id = $1`,
+  annotations: `DELETE FROM annotations WHERE run_id = $1`,
+  agent_run_activity: `DELETE FROM agent_run_activity WHERE run_id = $1`,
+  dispatch_outbox: `DELETE FROM dispatch_outbox WHERE run_id = $1`,
+};
+
+/**
+ * ADR 1222 D1 — delete every child of `runs`: each table of the one list
+ * (`RUN_CHILD_TABLES`), then the run-keyed kv rows. Runs inside the caller's
+ * transaction. `tenantWide` (tenant teardown only) replaces the per-run
+ * tool-boundary patterns with that tenant's two prefixes.
+ */
+async function deleteRunChildrenPg(
+  client: PoolClient,
+  runs: ReadonlyArray<{ runId: string; tenantId: string | null }>,
+  opts: { tenantWide?: string } = {},
+): Promise<Record<RunChildTable | 'kv', number>> {
+  const runIds = runs.map((r) => r.runId);
+  const counts = { kv: 0 } as Record<RunChildTable | 'kv', number>;
+  const one = runIds.length === 1;
+  for (const table of RUN_CHILD_TABLES) {
+    counts[table] = runIds.length === 0 ? 0
+      : (await client.query(one ? RUN_CHILD_DELETE_ONE_SQL[table] : RUN_CHILD_DELETE_SQL[table], [one ? runIds[0] : runIds])).rowCount ?? 0;
+  }
+  if (one) {
+    for (const k of runChildKvKeys(runIds[0]!)) counts.kv += (await client.query(`DELETE FROM host_ext_kv WHERE k = $1`, [k])).rowCount ?? 0;
+  } else if (runIds.length > 0) {
+    counts.kv += (await client.query(`DELETE FROM host_ext_kv WHERE k = ANY($1::text[])`, [runIds.flatMap(runChildKvKeys)])).rowCount ?? 0;
+  }
+  // Backslash is Postgres's default LIKE escape (pg-mem cannot parse an ESCAPE clause).
+  for (const { runId, tenantId } of runs) {
+    const patterns = opts.tenantWide ? runChildKvPatterns(runId) : [...runChildKvPatterns(runId), ...runChildTenantKvPatterns(tenantId, runId)];
+    for (const p of patterns) counts.kv += (await client.query(`DELETE FROM host_ext_kv WHERE k LIKE $1`, [p])).rowCount ?? 0;
+  }
+  if (opts.tenantWide) {
+    for (const p of tenantRunKvPatterns(opts.tenantWide)) counts.kv += (await client.query(`DELETE FROM host_ext_kv WHERE k LIKE $1`, [p])).rowCount ?? 0;
+  }
+  return counts;
+}
+
+/** ADR 1222 D3 — a 23503 raised by a run-child foreign key, as the typed error. */
+function runChildFkViolation(err: unknown, runId: string): RunChildRunMissingError | null {
+  if (typeof err !== 'object' || err === null) return null;
+  const e = err as { code?: unknown; constraint?: unknown; detail?: unknown };
+  if (e.code !== '23503') return null;
+  const table = runChildTableOfFk(e.constraint);
+  if (!table) return null;
+  // A multi-run batch names the offending run in the detail: `Key (run_id)=(<id>) is not present …`.
+  const named = typeof e.detail === 'string' ? /^Key \(run_id\)=\((.*)\) is not present/.exec(e.detail)?.[1] : undefined;
+  return new RunChildRunMissingError(table, named ?? runId);
+}
+
+/** Run a child write, mapping a run-child 23503 to `RunChildRunMissingError`. */
+async function childWrite<T>(runId: string, write: () => Promise<T>): Promise<T> {
+  try {
+    return await write();
+  } catch (err) {
+    throw runChildFkViolation(err, runId) ?? err;
+  }
 }
 
 async function stampDeletedRunRequests(client: PoolClient, tenantId: string, runId: string, at: string = new Date().toISOString()): Promise<number> {

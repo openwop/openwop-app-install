@@ -32,7 +32,7 @@ export function contactArmAt(exp: Experiment, contactId: string, epoch?: number)
   // so a contact gets the same arm outside a run as inside one.
   const bands = e.layout ?? exp.arms.map((a) => ({ key: a.key, weight: e.weights[a.key] ?? 0 })).filter((a) => a.weight > 0);
   if (bands.length === 0) return null;
-  const key = assignWeightedVariant(contactId, exp.assignmentScope ?? exp.experimentId, exp.salt, bands);
+  const key = assignWeightedVariant(contactId, exp.assignmentScope ?? exp.experimentId, exp.salt, bands, exp.assignmentHash);
   const arm: Arm | undefined = exp.arms.find((a) => a.key === key);
   return arm ? { arm: arm.key, ref: arm.ref, control: arm.key === exp.arms[0]?.key, epoch: e.epoch, status: exp.status } : null;
 }

@@ -233,6 +233,19 @@ describe('manage page — reschedule (CRMPUB2-2/14, CRMPUB-3/6)', () => {
     await waitFor(() => expect(cancelBooking).toHaveBeenCalledWith('tok2'));
   });
 
+  it('a busy calendar says to try again, not that the time is taken', async () => {
+    const NEW_SLOT = SLOT + 86_400_000;
+    getManageView.mockResolvedValue(VIEW);
+    getPublicSlots.mockResolvedValue({ slots: [NEW_SLOT], timezone: 'America/New_York' });
+    rescheduleBooking.mockRejectedValue(Object.assign(httpError(409), { reason: 'calendar_busy' }));
+    render(<PublicBookingManagePage token="tok1" />);
+    await screen.findByText('Intro call');
+    fireEvent.click(screen.getByRole('button', { name: /reschedule/i }));
+    fireEvent.click((await screen.findAllByRole('button', { name: /\d{1,2}:\d{2}/ }))[0]!);
+    expect(await screen.findByText(/busy right now.*try again/i)).toBeTruthy();
+    expect(screen.queryByText(/no longer available/i)).toBeNull();
+  });
+
   it('confirmationEmailed=false renders the no-email warning instead of implying delivery', async () => {
     const NEW_SLOT = SLOT + 86_400_000;
     getManageView.mockResolvedValue(VIEW);

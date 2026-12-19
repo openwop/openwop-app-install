@@ -1,8 +1,8 @@
 /**
  * ADR 0942 P5 — the run timeline's autonomy badge. It reads ONLY the campaign
  * autonomy gate's own result shape: `{decision, ruleId}` outputs on node.completed
- * (ruleId a policy rule or a resolver layer) or the `autonomy_blocked` /
- * `autonomy_rejected` failure codes.
+ * (ruleId a policy rule or a resolver layer), or a failure code that says the step
+ * was blocked (by the policy or a stopped campaign) or rejected.
  *
  * What turns it red: badging any node whose outputs merely carry `decision`
  * (the negative controls); reading the segment's LAST event instead of its
@@ -45,8 +45,10 @@ describe('autonomyBadgeOf', () => {
     expect(autonomyBadgeOf(completed(outputs))).toBeNull();
   });
 
-  it('reads the two failure codes, and nothing else', () => {
-    expect(autonomyBadgeOf(failed('autonomy_blocked'))).toEqual({ kind: 'blocked' });
+  it('reads the blocked codes (the policy, or a stopped campaign) and the rejected one, and nothing else', () => {
+    for (const code of ['autonomy_blocked', 'campaign_paused', 'campaign_archived', 'campaign_deleted']) {
+      expect(autonomyBadgeOf(failed(code)), code).toEqual({ kind: 'blocked' });
+    }
     expect(autonomyBadgeOf(failed('autonomy_rejected'))).toEqual({ kind: 'rejected' });
     expect(autonomyBadgeOf(failed('timeout'))).toBeNull();
   });

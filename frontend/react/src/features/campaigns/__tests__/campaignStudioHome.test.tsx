@@ -7,21 +7,42 @@
  *     its Review step, and links to the one inbox;
  *   - each campaign shows its six steps with the server's states, and "Next"
  *     links to the server's current step;
- *   - a brief with no campaign links to that brief;
+ *   - a brief with no campaign opens its campaign's Brief step (ADR 1154 D3,
+ *     created when opened), and "Start a brief" creates the brief and its
+ *     campaign together and opens that Brief step;
  *   - a section the server could not read is said so, never drawn as empty;
  *   - a failed read is a failure with a retry.
+ *
+ * ADR 1246 D7 (P4) — the home as designed:
+ *   - "New campaign" is the header's primary action, beside "Ask the Strategist"
+ *     (the one chat, scoped to the strategist);
+ *   - a "Needs you" item names its step, opens that step, and only a waiting
+ *     decision opens Review; the heading counts the items;
+ *   - the list filters All / In progress / Live / Archived with the server's
+ *     counts; a filter re-reads only the list;
+ *   - a row says "<Step>, step N of 6", "Goal not set yet" and when it was updated;
+ *   - the Library is five described cards, never the old hub pages.
  *
  * Sabotage: rendering the home on `campaigns.guided` alone reds the toggle
  * case; listing every campaign under "Needs you" reds that case; showing
  * "Nothing is waiting on you" when `sections.waiting` is `unknown` reds the
- * unknown case; drawing an empty home on a rejected read reds the failure case.
+ * unknown case; drawing an empty home on a rejected read reds the failure case;
+ * linking a brief row or "Start a brief" back to the briefs page (the walk's
+ * finding, 2026-12-05) reds both D3 cases.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import type { CampaignHome, HomeCampaign, StepState } from '../../campaign-orchestration/progressClient.js';
 
-const h = vi.hoisted(() => ({ getCampaignHome: vi.fn(), visible: new Set<string>() }));
+const h = vi.hoisted(() => ({
+  getCampaignHome: vi.fn(), visible: new Set<string>(),
+  campaignForBrief: vi.fn(), createCampaignWithBrief: vi.fn(), listOrgs: vi.fn(),
+}));
+vi.mock('../../campaign-orchestration/campaignStudioClient.js', async (orig) => ({
+  ...(await orig<Record<string, unknown>>()),
+  campaignForBrief: h.campaignForBrief, createCampaignWithBrief: h.createCampaignWithBrief, listOrgs: h.listOrgs,
+}));
 vi.mock('../../campaign-orchestration/progressClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getCampaignHome: h.getCampaignHome }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
@@ -35,6 +56,7 @@ vi.mock('../../../chrome/hubProjection.js', () => ({
 }));
 
 import { CampaignStudioHome } from '../CampaignStudioHome.js';
+import { formatRelativeTime } from '../../../i18n/format.js';
 import { CampaignStudioHubPage } from '../CampaignStudioHubPage.js';
 
 const NAMES = ['brief', 'plan', 'create', 'review', 'launch', 'measure'] as const;
@@ -56,7 +78,15 @@ const HOME: CampaignHome = {
 const showHome = (): void => {
   render(<MemoryRouter><CampaignStudioHome library={[{ to: '/brand', label: 'Brand' }]} /></MemoryRouter>);
 };
-const section = async (name: string): Promise<HTMLElement> => {
+function Where(): JSX.Element { return <div data-testid="where">{useLocation().pathname}</div>; }
+/** The home at `/`, and a stand-in for wherever it navigates. */
+const showHomeRouted = (): void => {
+  render(<MemoryRouter><Routes>
+    <Route path="/" element={<CampaignStudioHome library={[]} />} />
+    <Route path="*" element={<Where />} />
+  </Routes></MemoryRouter>);
+};
+const section = async (name: string | RegExp): Promise<HTMLElement> => {
   const heading = await screen.findByRole('heading', { name });
   return heading.closest('section, nav') as HTMLElement;
 };
@@ -65,6 +95,8 @@ beforeEach(() => {
   h.getCampaignHome.mockReset();
   h.getCampaignHome.mockResolvedValue(HOME);
   h.visible.clear();
+  h.campaignForBrief.mockReset(); h.createCampaignWithBrief.mockReset();
+  h.listOrgs.mockReset(); h.listOrgs.mockResolvedValue([{ orgId: 'org-a', name: 'Client A' }]);
 });
 afterEach(cleanup);
 
@@ -85,41 +117,114 @@ describe('ADR 1154 D9 — which page /campaign-studio is', () => {
     expect(h.getCampaignHome).not.toHaveBeenCalled();
   });
 
-  it('both on: the home, no tablist, and the hub routes become Library links', async () => {
+  it('both on: the home, no tablist, and the Library is described cards, never the old hub pages', async () => {
     h.visible.add('campaigns.guided'); h.visible.add('campaign-orchestration');
     showHub();
     const library = await section('Library');
     expect(screen.queryByRole('tablist')).toBeNull();
     const hrefs = within(library).getAllByRole('link').map((a) => a.getAttribute('href'));
-    // Personas are a tab of the brief page, so they are a Library link of their own.
-    expect(hrefs).toEqual(['/campaign-brief', '/campaigns', '/campaign-brief?tab=personas', '/brand', '/team', '/connections']);
+    // Personas are a tab of the brief page; Playbooks shows only while its hub
+    // route is visible (it is not in this hub). /campaign-brief and /campaigns
+    // themselves are hub pages and are not repeated.
+    expect(hrefs).toEqual(['/brand', '/campaign-brief?tab=personas', '/team', '/connections']);
+    expect(within(library).getByRole('link', { name: /Brand/ }).textContent).toContain('Voice, visuals and guardrails');
   });
 });
 
 describe('ADR 1154 D9 — the home', () => {
-  it('Needs you lists only campaigns with a decision waiting, linked to Review, with the inbox link', async () => {
+  it('Needs you lists only campaigns with something waiting, opens Review for a decision, with the inbox link', async () => {
     showHome();
-    const needs = await section('Needs you');
-    expect(within(needs).queryByRole('link', { name: 'Spring push' })).toBeNull();
-    expect(within(needs).getByRole('link', { name: 'Autumn sale' }).getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_b/review');
-    expect(within(needs).getByText('Waiting for a decision: 2')).toBeTruthy();
+    const needs = await section(/^Needs you/);
+    expect(within(needs).getByTestId('needs-count').textContent).toBe('1');
+    expect(within(needs).queryByText('Spring push')).toBeNull();
+    const item = within(needs).getByTestId('needs-item');
+    expect(within(item).getByText('Review')).toBeTruthy();
+    expect(within(item).getByRole('link', { name: 'Open Review: Autumn sale' }).getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_b/review');
+    expect(within(item).getByText('Waiting for a decision: 2')).toBeTruthy();
     expect(within(needs).getByRole('link', { name: 'Open the inbox' }).getAttribute('href')).toBe('/inbox');
   });
 
-  it('each campaign shows its six steps with the server states, and Next links to the current step', async () => {
+  it('a step that needs a person, with no decision waiting, opens that step, not Review', async () => {
+    h.getCampaignHome.mockResolvedValue({ ...HOME, campaigns: [campaign('cmp_c', 'Brief gap', ['needs-you'], { current: 'brief', next: 'complete-brief' })] });
     showHome();
-    const rail = await screen.findByRole('navigation', { name: 'Steps of Spring push' });
-    expect(within(rail).getAllByRole('link').map((a) => a.textContent)).toEqual(
-      ['1BriefDone', '2PlanIn progress', '3CreateNot started', '4ReviewNot started', '5LaunchNot started', '6MeasureNot started'],
-    );
+    const item = await screen.findByTestId('needs-item');
+    expect(within(item).getByText('Brief')).toBeTruthy();
+    expect(within(item).getByText('Finish the brief')).toBeTruthy();
+    expect(within(item).getByRole('link', { name: 'Open Brief: Brief gap' }).getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_c/brief');
+  });
+
+  it('a Needs-you item says why, in the workspace\'s words for the server\'s reason; an older server\'s step says its state', async () => {
+    const withReason = campaign('cmp_c', 'Brief gap', ['needs-you'], { current: 'brief', next: 'complete-brief' });
+    withReason.steps[0] = { step: 'brief', state: 'needs-you', reason: 'brief_incomplete' };
+    h.getCampaignHome.mockResolvedValue({ ...HOME, campaigns: [withReason, campaign('cmp_d', 'Old server', ['needs-you'], { current: 'brief', next: 'complete-brief' })] });
+    showHome();
+    const items = await screen.findAllByTestId('needs-item');
+    expect(within(items[0] as HTMLElement).getByText('Brief gap. The brief is missing required details.')).toBeTruthy();
+    expect(within(items[1] as HTMLElement).getByText('Old server. Needs you')).toBeTruthy();
+  });
+
+  it('the step bar draws each step from the server\'s state, never from its position', async () => {
+    // The brief went back to needs-you while the campaign stands at Review:
+    // position-only marking would draw Brief as done.
+    h.getCampaignHome.mockResolvedValue({ ...HOME, campaigns: [campaign('cmp_e', 'Back to brief', ['needs-you', 'done', 'done', 'in-progress'], { current: 'review', next: 'complete-brief' })] });
+    showHome();
+    const bar = await screen.findByRole('img', { name: 'Review, step 4 of 6' });
+    const marks = [...bar.querySelectorAll('.step-bar__seg')].map((el) => `${el.getAttribute('data-step')}:${el.classList.contains('step-bar__seg--done') ? 'done' : el.classList.contains('step-bar__seg--now') ? 'now' : '-'}`);
+    expect(marks).toEqual(['brief:-', 'plan:done', 'create:done', 'review:now', 'launch:-', 'measure:-']);
+  });
+
+  it('each row says where it is, its goal, when it was updated, and Next links to the current step', async () => {
+    h.getCampaignHome.mockResolvedValue({ ...HOME, campaigns: [{ ...HOME.campaigns[0]!, objective: 'Grow trials', goalSet: false }, { ...HOME.campaigns[1]!, objective: 'Clear stock', goalSet: true }] });
+    showHome();
+    expect((await screen.findByRole('img', { name: 'Plan, step 2 of 6' }))).toBeTruthy();
+    expect(screen.getByRole('img', { name: 'Create, step 3 of 6' })).toBeTruthy();
+    // Every segment: done / now / not started, for both rows.
+    const segs = (name: string): string[] => [...screen.getByRole('img', { name }).querySelectorAll('.step-bar__seg')]
+      .map((el) => (el.classList.contains('step-bar__seg--done') ? 'done' : el.classList.contains('step-bar__seg--now') ? 'now' : '-'));
+    expect(segs('Plan, step 2 of 6')).toEqual(['done', 'now', '-', '-', '-', '-']);
+    expect(segs('Create, step 3 of 6')).toEqual(['done', 'done', 'now', '-', '-', '-']);
+    const springRow = screen.getByRole('link', { name: 'Spring push' }).closest('tr') as HTMLElement;
+    expect(springRow.textContent).toContain('Goal not set yet');
+    expect(springRow.textContent).not.toContain('Grow trials');
+    const autumnRow = screen.getByRole('link', { name: 'Autumn sale' }).closest('tr') as HTMLElement;
+    expect(autumnRow.textContent).toContain('Clear stock');
+    expect(within(autumnRow).getAllByRole('cell')[3]?.textContent).toBe(formatRelativeTime(HOME.campaigns[1]!.updatedAt));
     const campaigns = await section('Campaigns');
     expect(within(campaigns).getByRole('link', { name: 'Set the goal' }).getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_a/plan');
     expect(within(campaigns).getByRole('link', { name: 'Decide what is waiting' }).getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_b/review');
   });
 
-  it('a brief with no campaign links to that brief', async () => {
-    showHome();
-    expect((await screen.findByRole('link', { name: 'Winter idea' })).getAttribute('href')).toBe('/campaign-brief?brief=b9');
+  it('a brief with no campaign opens its campaign at the Brief step, created when opened (D3)', async () => {
+    h.campaignForBrief.mockResolvedValue({ id: 'cmp-9' });
+    showHomeRouted();
+    expect(screen.queryByRole('link', { name: 'Winter idea' })).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Winter idea' }));
+    expect((await screen.findByTestId('where')).textContent).toBe('/campaign-studio/campaigns/cmp-9/brief');
+    expect(h.campaignForBrief).toHaveBeenCalledWith('b9');
+  });
+
+  it('a brief whose campaign cannot be opened says so and stays on the home', async () => {
+    h.campaignForBrief.mockRejectedValue(new Error('boom'));
+    showHomeRouted();
+    fireEvent.click(await screen.findByRole('button', { name: 'Winter idea' }));
+    // The exact copy (the Notice may also speak it through its live region, hence All).
+    const shown = await screen.findAllByText("This brief's campaign could not be opened. Try again.");
+    expect(shown[0]?.textContent).toBe("This brief's campaign could not be opened. Try again.");
+    expect(screen.queryByTestId('where')).toBeNull();
+  });
+
+  it('"New campaign" creates the brief and its campaign together and opens its Brief step (D3)', async () => {
+    h.createCampaignWithBrief.mockResolvedValue({ id: 'cmp-new' });
+    showHomeRouted();
+    expect(screen.queryByRole('link', { name: 'New campaign' })).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'New campaign' }));
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByRole('option', { name: 'Client A' });
+    fireEvent.change(within(dialog).getByLabelText(/Campaign name/), { target: { value: '  Spring launch  ' } });
+    fireEvent.change(within(dialog).getByLabelText(/Product/), { target: { value: 'Trail shoe' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create campaign' }));
+    expect((await screen.findByTestId('where')).textContent).toBe('/campaign-studio/campaigns/cmp-new/brief');
+    expect(h.createCampaignWithBrief).toHaveBeenCalledWith({ orgId: 'org-a', name: 'Spring launch', productName: 'Trail shoe' });
   });
 
   it('nothing waiting is said only when the server could say', async () => {
@@ -133,6 +238,41 @@ describe('ADR 1154 D9 — the home', () => {
     expect(screen.queryByText('Nothing is waiting on you.')).toBeNull();
     expect(screen.getByText('Could not load briefs.')).toBeTruthy();
     expect(screen.queryByText('Briefs with no campaign yet')).toBeNull();
+  });
+
+  it('"Ask the Strategist" opens the one chat scoped to the strategist', async () => {
+    showHome();
+    expect((await screen.findByRole('link', { name: 'Ask the Strategist' })).getAttribute('href'))
+      .toBe('/?agent=vendor.openwop-app.campaign-orchestration.agents.campaign-strategist');
+  });
+
+  it('filters re-read only the list, with the server counts; Needs you stays', async () => {
+    const counts = { all: 2, 'in-progress': 1, live: 1, archived: 3 };
+    h.getCampaignHome.mockImplementation(async (opts?: { view?: string }) => (opts?.view === 'archived'
+      ? { ...HOME, view: 'archived', counts, campaigns: [campaign('cmp_z', 'Old promo', ['done', 'done', 'done', 'done', 'done', 'done'], { status: 'archived', current: 'measure', next: 'view-results' })], briefsWithoutCampaign: [] }
+      : { ...HOME, view: 'all', counts }));
+    showHome();
+    const filters = await screen.findByRole('group', { name: 'Show campaigns' });
+    expect(within(filters).getAllByRole('button').map((b) => b.textContent)).toEqual(['All 2', 'In progress 1', 'Live 1', 'Archived 3']);
+    fireEvent.click(within(filters).getByRole('button', { name: /Archived/ }));
+    expect(await screen.findByRole('link', { name: 'Old promo' })).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Spring push' })).toBeNull();
+    expect(within(filters).getByRole('button', { name: /Archived/ }).getAttribute('aria-pressed')).toBe('true');
+    expect(h.getCampaignHome).toHaveBeenLastCalledWith({ view: 'archived' });
+    // Needs you is the unfiltered read's, and briefs belong to All / In progress only.
+    expect(screen.getByTestId('needs-item').textContent).toContain('Autumn sale');
+    expect(screen.queryByText('Briefs with no campaign yet')).toBeNull();
+  });
+
+  it('a filter whose read fails says so with a retry, never "No campaigns here."', async () => {
+    h.getCampaignHome.mockImplementation(async (opts?: { view?: string }) => {
+      if (opts?.view === 'live') throw new Error('boom');
+      return HOME;
+    });
+    showHome();
+    fireEvent.click(await screen.findByRole('button', { name: /^Live/ }));
+    expect(await screen.findByText('Could not load these campaigns.')).toBeTruthy();
+    expect(screen.queryByText('No campaigns here.')).toBeNull();
   });
 
   it('a failed read is a failure with a retry, never an empty home', async () => {

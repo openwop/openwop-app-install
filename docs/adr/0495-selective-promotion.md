@@ -1,6 +1,18 @@
 # ADR 0495 — Selective promotion (promoting a subset of config domains)
 
-Status: **Proposed** — design only; not implemented. Written to be argued with.
+Status: Rejected — Option C chosen (decided 2026-12-19), with re-open criteria
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** rejected; Option C (whole-snapshot promotion only) is chosen on purpose. Reasons, from the 2026-12-18 architect review:
+>
+> - The premise moved. `feature-toggles` is no longer a config domain (ADR 0819 §2), so the exact-match register is empty. The only domains, `publish-pointers` and `workflow-pins`, are both `apply-only`, so Problem 2 cannot happen today. The `/v1/host/…` paths above are retired; the routes are `/host/openwop-app/environments/*`.
+> - Moving one setting is already cheap and per item: per-workflow promote and rollback (ADR 0474), funnel publish in funnels, then "snapshot current state".
+> - Option B's derived snapshot is a state nobody verified (H1), and excluding a domain re-asserts the target's old payload over live (H2).
+>
+> **Re-open criteria.** Re-open only when (a) a named adopter asks for it, AND (b) either a domain exists with no per-item owner route, or an exact-match domain is registered. A revived design must be entry-level (per entry, like LaunchDarkly) and must ship, as conditions: a `baseHash` CAS on decide (H3), DEF-3 pre-flight blockers or a `requires` seam (H4), `derivedFrom` provenance (H5), and mint-at-request with a retention and erasure rule (H6).
+>
+> Same change: DEF-2 is closed in `docs/steward/UX_UPGRADE-environments.md`, and the two Environments rows in `FEATURES.md` now name the real domains and the apply-only restore.
+>
+> Prior Status line, kept for the record: **Proposed** — design only; not implemented. Written to be argued with.
 
 ## Context
 

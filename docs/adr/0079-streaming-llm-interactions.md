@@ -115,6 +115,7 @@ Replies type out live everywhere a human watches them form; the sidebar "thinkin
 - [x] **`exchangeKey` dedup — already exists.** `host/conversationExchangeIdem.ts` has a `claim(pending) → commit(committed)` lifecycle keyed `tenantId:conversationId:exchangeKey`; async holds the claim across the background dispatch and a mid-flight retry sees `pending` and does not re-dispatch.
 - [x] **HIGH (must-fix #1) — stale `pending` claim on failure/crash — DONE (Phase 3).** The async background `.catch` calls `releaseExchange` (idempotent with `finishExchange`'s inner dispatch-catch release), and `claimExchange` already carries the `STALE_MS` (180s) TTL so a hard crash mid-generation self-heals. `conversationExchange.ts`.
 - [x] **HIGH (must-fix #2) — terminal error event after the ack — DONE (Phase 3).** The same `.catch` emits a terminal `openwop-app.ai.message-error` event (`{ conversationId, turnIndex, code, message }`) on the run log. The FE's async settle-wait (`exchangeSettleSignal`) resolves on it, rethrows so the shared catch renders the classified `ErrorCard` bubble (code preserved) and drops the optimistic "thinking" bubble.
+  > **CORRECTED 2026-12-09 (ADR 1238):** the background `.catch` was the turn's only record and it logged nothing: a failed write of this event was swallowed, and a turn that never settled wrote nothing at all (prod, a native-Google BYOK turn stuck on "Thinking"). The background turn now runs under `runBackgroundTurn` (`host/exchange/backgroundTurn.ts`): logged at start, settle and failure, and bounded by one deadline (`OPENWOP_CONVERSATION_TURN_DEADLINE_MS`, default 170 s) that writes this event with `reason: turn_deadline_exceeded` and releases the claim. The payload gained an optional `reason`.
 
 ### Phase 3 implementation notes (flag-gated rollout)
 
@@ -157,3 +158,63 @@ Replies type out live everywhere a human watches them form; the sidebar "thinkin
 | 5 | Retire the `openwop-app.node.message` dual-emit (sole convention is `output.chunk`); document the streaming contract in `ARCHITECTURE.md` | _(this commit)_ | Verified no remaining consumers; comments updated. |
 
 The flagship (advisor/agent chat) streams live on all paths; the async ceiling-removal ships dark behind a flag pending a browser smoke. Correct the record inline (don't rewrite) if later work overturns a decision.
+
+
+### Correction — 2026-11-09: failed-attempt presentation (accepted source direction)
+
+The dispatch-first canonical conversation contract remains unchanged: a failed
+exchange does not fabricate a user/agent turn pair and releases its existing
+exchange claim. A persisted private self-owned chat may explicitly retain one
+**noncanonical, browser-captured failed attempt** through the existing host chat
+message append/codec/merge owner, only for text and a verified durable asynchronous
+`openwop-app.ai.message-error` with `internal_error`. Session/run identity alone
+is not persistence consent: `persist:false` callers also stamp session IDs.
+
+The reserved row-metadata marker is normalized server-side against the owned
+session/run and exact existing event, with 32 KiB text / 4 KiB metadata / 256-event
+interval bounds and secret scrubbing. The event is verified; the submitted text
+remains browser-attested. No normative event field or new API shape is added.
+Generic POST/PUT cannot forge or rewrite the marker. DELETE tombstones dominate
+all display/actions; a branch carries historical provenance only, import cannot
+mint authority, and promotion/model history exclude these presentation rows.
+
+Saving reports an actual saved/not-saved result, never success from a swallowed
+write failure. Pending continuity binding is awaited without rebinding an old run;
+owner/load/session epochs fence stale work. Timeouts, synchronous errors, missing
+or ambiguous event evidence remain visibly unsaved/recoverable in this initial
+scope. There is no automatic provider retry or claim of rolled-back tool effects.
+
+Accepted by root decision 0729 and independent design review 0728; source and
+runtime qualification are separate. This note records accepted implementation
+direction, **not an implemented/qualified or deployed claim**.
+
+
+#### Source-review correction — 2026-11-09: bounded proof, truthful save, ordering and ownership
+
+The initial implementation proves the **complete event prefix through the error**
+within 256 events, independently of the browser cursor, as well as the original
+256-event interval check. It refuses longer prefixes rather than overlooking a
+canonical turn before that cursor. Long-history and no-event failures remain
+outside this narrow retention path; no all-failures claim follows.
+
+“Not saved” above is superseded for an unknown acknowledgement by **Save
+unconfirmed**: an append may have committed before its acknowledgement was lost.
+Optional continuity and failure-save waits are each bounded to five seconds;
+append cancellation and late-ack ownership checks do not retry the provider or
+undo an already-issued write. Normalized current rows expose the existing fresh
+Retry action; unsaved text stays recoverable without a dead Retry button, while
+historical and deleted rows offer no Retry.
+
+Canonical reconciliation merges against current functional state. Presentation
+units group a local prompt/error pair, order events within a run, and use total
+run/anchor keys across groups. A deleted normalized row retains only a private
+in-memory position anchor derived from its existing row reference: no recovered
+words, failure action, event authority or new persisted field. An old operation
+cannot apply queued state, animate, merge, or clear a newer operation's target or
+busy state after a session/load/auth ownership change. Shared export/search uses
+only finite recognized row metadata after tombstone handling, labeling captured
+and historical text; imports retain their existing untrusted whitelist.
+
+These are accepted source-review repairs and authored test obligations, not
+executed checks or deployed behavior. Earlier frozen proposals/review findings
+remain preserved.

@@ -1,0 +1,10 @@
+--- a/backend/typescript/src/host/accessControlService.ts
++++ b/backend/typescript/src/host/accessControlService.ts
+@@ -504,6 +504,7 @@
+ 
+ /** Every member row of one tenant, by the full scan. The authoritative read. */
+ async function scanTenantMembers(tenantId: string): Promise<OrgMember[]> {
++  await members.list();
+   return (await members.list()).filter((m) => m.tenantId === tenantId);
+ }
+ 

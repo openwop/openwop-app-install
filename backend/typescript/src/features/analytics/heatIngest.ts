@@ -48,18 +48,23 @@ export function parseHeatBatch(body: Record<string, unknown>): HeatBatch {
   body.events.forEach((raw, i) => {
     const e = (raw ?? {}) as Record<string, unknown>;
     if (e.t === 'click') {
-      // A stable element id when the click landed on one, else the 2% grid square.
+      // Always the 2% grid square, so every click can be drawn on the map; plus
+      // the element or section id when the click landed on one.
       const sel = e.sel === undefined ? null : selectorCell(e.sel);
-      if (e.sel !== undefined && !sel) bad(`events[${i}].sel`, 'Field `sel` must be an element id (a letter, then letters, digits, `-` or `_`; ≤ 64).');
-      if (sel) { events.push({ t: 'click', cell: sel }); return; }
-      if (!fraction(e.x) || !fraction(e.y)) bad(`events[${i}]`, 'A click needs `x` and `y` as fractions of the page (0–1), or an element id `sel`.');
-      events.push({ t: 'click', cell: gridCell(e.x as number, e.y as number) });
+      if (e.sel !== undefined && !sel) bad(`events[${i}].sel`, 'Field `sel` must be an element or section id (a letter, then letters, digits, `-`, `_`, `.` or `:`; ≤ 160).');
+      // A tab opened before 2026-12-15 sends an element id INSTEAD of a position. That
+      // click cannot be drawn, so it is left out; the rest of its batch still counts.
+      if (sel && e.x === undefined && e.y === undefined) return;
+      if (!fraction(e.x) || !fraction(e.y)) bad(`events[${i}]`, 'A click needs `x` and `y` as fractions of the page (0–1).');
+      events.push({ t: 'click', cell: gridCell(e.x as number, e.y as number), ...(sel ? { sel } : {}) });
     } else if (e.t === 'scroll') {
       if (!fraction(e.depth)) bad(`events[${i}].depth`, 'Field `depth` must be the deepest fraction of the page reached (0–1).');
-      events.push({ t: 'scroll', depth: e.depth as number });
+      // The first screen as a share of the page. A tab opened before 2026-12-18 sends none.
+      if (e.fold !== undefined && !fraction(e.fold)) bad(`events[${i}].fold`, 'Field `fold` must be the first screen as a fraction of the page (0–1).');
+      events.push({ t: 'scroll', depth: e.depth as number, ...(e.fold !== undefined ? { fold: e.fold as number } : {}) });
     } else if (e.t === 'attn') {
       const section = sectionKey(e.section);
-      if (!section) bad(`events[${i}].section`, 'Field `section` must be a section id (a letter, then letters, digits, `-` or `_`; ≤ 64).');
+      if (!section) bad(`events[${i}].section`, 'Field `section` must be a section id (a letter, then letters, digits, `-`, `_`, `.` or `:`; ≤ 160).');
       if (typeof e.ms !== 'number' || !Number.isFinite(e.ms) || e.ms < 0) bad(`events[${i}].ms`, 'Field `ms` must be a non-negative number of milliseconds.');
       events.push({ t: 'attn', section: section as string, ms: e.ms as number });
     } else {

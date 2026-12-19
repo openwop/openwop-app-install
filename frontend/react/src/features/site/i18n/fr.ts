@@ -230,8 +230,8 @@ export const messages = {
 
   // The public visitor consent banner.
   consentTitle: "Mesure d’audience sur ce site",
-  consentBody: "Avec votre accord, nous comptons les pages vues, la vitesse des pages et les versions de page que vous voyez, pour améliorer ce site. Rien n’est compté tant que vous n’avez pas choisi. Vous pouvez changer d’avis à tout moment via « Choix de confidentialité », en bas de page.",
-  consentBodyChange: "Nous comptons les pages vues, la vitesse des pages et les versions de page que vous voyez, pour améliorer ce site, sauf si vous le désactivez. Vous pouvez changer d’avis à tout moment.",
+  consentBody: "Avec votre accord, nous comptons les pages vues, la vitesse des pages et les versions de page que vous voyez et, sur certaines pages, où les visiteurs cliquent et jusqu’où ils font défiler, pour améliorer ce site. Rien n’est compté tant que vous n’avez pas choisi. Vous pouvez changer d’avis à tout moment via « Choix de confidentialité », en bas de page.",
+  consentBodyChange: "Nous comptons les pages vues, la vitesse des pages et les versions de page que vous voyez et, sur certaines pages, où les visiteurs cliquent et jusqu’où ils font défiler, pour améliorer ce site, sauf si vous le désactivez. Vous pouvez changer d’avis à tout moment.",
   consentStateOn: "La mesure d’audience est activée pour vous.",
   consentStateOff: "La mesure d’audience est désactivée pour vous.",
   consentFailed: "Votre choix n’a pas pu être enregistré. Veuillez réessayer.",
@@ -244,7 +244,7 @@ export const messages = {
   consentStateUnset: "Vous n’avez pas encore choisi : la mesure d’audience est donc désactivée pour vous.",
   consentSavedOn: "Mesure d’audience activée.",
   consentSavedOff: "Mesure d’audience désactivée.",
-  consentBodyOptOut: "Nous comptons les pages vues, la vitesse des pages et les versions de page que vous voyez, pour améliorer ce site, sauf si vous le désactivez. L’enregistrement de session reste désactivé sauf si vous le cochez.",
+  consentBodyOptOut: "Nous comptons les pages vues, la vitesse des pages et les versions de page que vous voyez et, sur certaines pages, où les visiteurs cliquent et jusqu’où ils font défiler, pour améliorer ce site, sauf si vous le désactivez. L’enregistrement de session reste désactivé sauf si vous le cochez.",
   consentReplayLabel: "Autoriser aussi l’enregistrement de session.",
   consentReplayHint: "Enregistre votre parcours sur les pages pour repérer ce qui est difficile à utiliser. Tout le texte et les saisies de formulaire sont masqués avant de quitter votre navigateur, et les champs de paiement, de mot de passe et de santé ne sont jamais enregistrés.",
   consentReplayStateOn: "L’enregistrement de session est activé pour vous.",

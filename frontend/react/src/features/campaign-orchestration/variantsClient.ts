@@ -42,7 +42,10 @@ export interface VariantSet {
   members: VariantMember[];
   diversity?: {
     conceptDistance: { mean: number; min: number; axisCoverage: Record<string, number> };
-    clusters: Array<{ memberIds: string[] }>;
+    clusters: Array<{ memberIds: string[]; distance?: number; adSet?: string }>;
+    /** What was compared. `not_measured` = counted as alike without comparing. */
+    copyMeasure?: 'embedding' | 'jaccard' | 'not_measured';
+    imageMeasure?: 'perceptual_hash' | 'not_measured';
     embeddingModel?: string;
     scoredAt: string;
   };

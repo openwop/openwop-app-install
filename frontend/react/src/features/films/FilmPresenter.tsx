@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ForwardedRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { audienceFilm, evaluateFilm, filmSteps, validateFilm, type FilmSpec } from '../../../../../contracts/films.js';
+import { audienceFilm, evaluateFilm, filmSteps, filmTimeline, type FilmSpec } from '../../../../../contracts/films.js';
+import { filmReadIssues } from './filmValidation.js';
 import { Button } from '../../ui/Button.js';
 import { ModalPortal } from '../../ui/ModalPortal.js';
 import { FilmStage } from './FilmStage.js';
-import { validPosition, type FilmPosition } from './playback.js';
-
+import { filmPositionReport, validPosition, type FilmPosition, type FilmPositionReport } from './playback.js';
+import { useFilmPositionReporter } from './useFilmPositionReporter.js';
 import { useFilmTransport } from './useFilmTransport.js';
 import { FilmRehearsalControls } from './FilmRehearsalControls.js';
+import type { FilmAppearance } from '../../../../../contracts/filmPlayback.js';
 
 interface Snapshot { type: 'snapshot'; source: string; film: FilmSpec; position: FilmPosition; assetUrls: Record<string, string> }
 const channelName = (id: string) => `owp-film:${id}`;
@@ -19,13 +21,22 @@ function targetIsInput(target: EventTarget | null): boolean {
 /** Reusable manual presenter, pinned by source (e.g. canvas/version or project/revision).
  * No media capture, speech synthesis, auto narration or provider connection is used.
  */
-interface PresenterProps { film: FilmSpec; source: string; assetUrls?: Record<string, string>; performanceEndpoint?: string; onUnsavedChange?: (dirty: boolean) => void }
-export function FilmPresenter(props: PresenterProps): JSX.Element {
-  const { t } = useTranslation('films');
-  if (validateFilm(props.film).length) return <p role="alert">{t('invalid')}</p>;
-  return <ManualFilmPresenter key={props.source} {...props} />;
+export type { FilmPositionReport } from './playback.js';
+/** ADR 1207 D2 — what a key press can do, nothing more. `null` when the film is
+ * invalid (no presenter is mounted); a `source` change remounts and replaces it. */
+export interface FilmPresenterHandle { next(): void; back(): void }
+interface PresenterProps {
+  film: FilmSpec; source: string; assetUrls?: Record<string, string>; performanceEndpoint?: string; onUnsavedChange?: (dirty: boolean) => void;
+  appearance?: FilmAppearance | null; playbackHref?: (id: string) => string;
+  /** ADR 1207 D1 — the one outward position seam; see `FilmPositionReport`. */
+  onPosition?: (report: FilmPositionReport) => void;
 }
-function ManualFilmPresenter({ film, source, assetUrls = {}, performanceEndpoint, onUnsavedChange }: PresenterProps): JSX.Element {
+export const FilmPresenter = forwardRef<FilmPresenterHandle, PresenterProps>(function FilmPresenter(props, ref): JSX.Element {
+  const { t } = useTranslation('films');
+  if (filmReadIssues(props.film).length) return <p role="alert">{t('invalid')}</p>;
+  return <ManualFilmPresenter key={props.source} {...props} handle={ref} />;
+});
+function ManualFilmPresenter({ film, source, assetUrls = {}, performanceEndpoint, onUnsavedChange, appearance, playbackHref, onPosition, handle }: PresenterProps & { handle: ForwardedRef<FilmPresenterHandle> }): JSX.Element {
   const { t } = useTranslation('films');
   const [elapsed, setElapsed] = useState(0);
   const [audience, setAudience] = useState<'closed' | 'waiting' | 'connected' | 'blocked' | 'unsupported'>('closed');
@@ -43,6 +54,17 @@ function ManualFilmPresenter({ film, source, assetUrls = {}, performanceEndpoint
   const latest = useRef<Snapshot>({ type: 'snapshot', source, film: audienceFilm(film), position, assetUrls });
   const safeFilm = useMemo(() => audienceFilm(film), [film]);
   const steps = useMemo(() => filmSteps(film), [film]);
+  const timeline = useMemo(() => filmTimeline(film, { holds: false }), [film]);
+  const motion = transport.replayTake && !transport.playing ? null : transport.direction;
+  useFilmPositionReporter(filmPositionReport(steps, timeline, position, {
+    playing: transport.replayTake ? transport.playing : motion !== null,
+    direction: motion,
+    mode: transport.replayTake ? 'replay' : transport.capturing ? 'rehearsal' : 'live',
+  }), onPosition);
+  // Routed through the same `move` the buttons and keys use, so rehearsal capture,
+  // the audience snapshot and completion-first apply identically; a loaded replay
+  // take refuses it in the transport, as it does the disabled buttons.
+  useImperativeHandle(handle, () => ({ next: () => move('next'), back: () => move('back') }), [move]);
   const current = evaluateFilm(film, position.step, position.progress).scene;
   latest.current = { type: 'snapshot', source, film: safeFilm, position, assetUrls };
 
@@ -102,15 +124,15 @@ function ManualFilmPresenter({ film, source, assetUrls = {}, performanceEndpoint
     </header>
     <p className="muted">{t('instructions')}</p>
     <p role="status">{t(`audience_${audience}`)} {fullscreenError ? t('fullscreenError') : ''}</p>
-    {performanceEndpoint && <FilmRehearsalControls film={film} endpoint={performanceEndpoint} transport={transport} />}
+    {performanceEndpoint && <FilmRehearsalControls film={film} endpoint={performanceEndpoint} transport={transport} appearance={appearance ?? null} {...(playbackHref ? { playbackHref } : {})} />}
     <main className="film-presenter__main">
-      <section aria-label={t('current')}><FilmStage film={safeFilm} position={position} assetUrls={assetUrls} />
+      <section aria-label={t('current')}><FilmStage film={safeFilm} position={position} assetUrls={assetUrls} reducedMotion={reducedMotion} />
         <div className="film-toolbar">
           <Button disabled={!!transport.replayTake || position.step === 0} onClick={() => move('back')}>{t('back')}</Button>
-          <Button variant="primary" disabled={!!transport.replayTake || (position.step === steps.length - 1 && position.progress === 1)} onClick={() => move('next')}>{position.progress < 1 ? t('complete') : t('next')}</Button>
+          <Button variant="primary" disabled={!!transport.replayTake || (position.step === steps.length - 1 && position.progress === 1 && !transport.direction)} onClick={() => move('next')}>{transport.direction === 'forward' ? t('complete') : t('next')}</Button>
           <Button disabled={!!transport.replayTake} aria-pressed={position.blank} onClick={() => transport.blank()}>{position.blank ? t('show') : t('blank')}</Button>
           <Button disabled={!!transport.replayTake} onClick={() => transport.restart()}>{t('restart')}</Button>
-          <span role="status">{t('position', { current: position.step + 1, total: steps.length })} · {transport.replayTake ? t(transport.playing ? 'replayRunning' : 'replayPaused') : position.progress < 1 ? t('animating') : t('holding')}</span>
+          <span role="status">{t('position', { current: position.step + 1, total: steps.length })} · {transport.replayTake ? t(transport.playing ? 'replayRunning' : 'replayPaused') : transport.direction === 'reverse' ? t('reversing') : transport.direction ? t('animating') : t('holding')}</span>
         </div>
       </section>
       <aside><h2>{t('notes')}</h2><p className="film-notes">{current.notes || t('noNotes')}</p>
@@ -129,7 +151,17 @@ export function FilmAudience(): JSX.Element {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [disconnected, setDisconnected] = useState(false);
   const [fullscreenError, setFullscreenError] = useState(false);
+  // ADR 1208: a viewer who prefers reduced motion sees a scene transition as a cut,
+  // even when the presenter's own window animates it.
+  const [reducedMotion, setReducedMotion] = useState(() => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
   const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const query = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    if (!query) return;
+    const update = () => setReducedMotion(query.matches);
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
   useEffect(() => {
     // The authenticated app shell stays mounted for its authority lifecycle,
     // but it must not appear or receive focus on the shared audience screen.
@@ -147,7 +179,7 @@ export function FilmAudience(): JSX.Element {
     let last = Date.now();
     channel.onmessage = event => {
       const data = event.data as Snapshot;
-      if (data?.type !== 'snapshot' || data.source !== source || validateFilm(data.film).length || !validPosition(data.film, data.position)) return;
+      if (data?.type !== 'snapshot' || data.source !== source || filmReadIssues(data.film).length || !validPosition(data.film, data.position)) return;
       // Only bounded asset entries for known image elements, never arbitrary fields.
       const urls: Record<string, string> = {};
       for (const scene of data.film.scenes) for (const e of scene.elements) if (e.kind === 'image' && e.assetId) {
@@ -162,7 +194,7 @@ export function FilmAudience(): JSX.Element {
     return () => { window.clearInterval(timer); channel.close(); };
   }, []);
   return <ModalPortal><div className="film-audience" ref={root}>
-    {snapshot && !disconnected ? <FilmStage film={snapshot.film} position={snapshot.position} assetUrls={snapshot.assetUrls} /> : <p role="status">{t(disconnected ? 'disconnected' : 'waiting')}</p>}
+    {snapshot && !disconnected ? <FilmStage film={snapshot.film} position={snapshot.position} assetUrls={snapshot.assetUrls} reducedMotion={reducedMotion} /> : <p role="status">{t(disconnected ? 'disconnected' : 'waiting')}</p>}
     <Button className="film-audience__fullscreen" onClick={() => { if (!root.current?.requestFullscreen) setFullscreenError(true); else void root.current.requestFullscreen().catch(() => setFullscreenError(true)); }}>{t('fullscreen')}</Button>
     {fullscreenError && <p role="status">{t('fullscreenError')}</p>}
   </div></ModalPortal>;

@@ -37,6 +37,8 @@ import {
   transitionGoal,
   ContinuationModeError,
 } from '../src/features/goals/goalsService.js';
+import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
+import { goalsFeature } from '../src/features/goals/feature.js';
 
 const hostSuite: StartRunDeps['hostSuite'] = {
   workflowCatalog: { getWorkflow: async (id) => ({ workflowId: id, definition: { workflowId: id, nodes: [] } }) },
@@ -57,6 +59,11 @@ let storage: Storage;
 let deps: StartRunDeps;
 
 beforeEach(async () => {
+  // Core-shrink Wave 1 — goals has a toggle and stamps its continuation job
+  // `featureId: 'goals'`, so the daemon resolves that toggle at each fire. A
+  // booted host registers it from `goalsFeature`; this harness boots nothing, so
+  // it registers the same default (ON) itself, as `registerBackendFeatures` would.
+  registerToggleDefault(goalsFeature.toggleDefault!);
   storage = await openStorage('memory://');
   initHostExtPersistence(storage);
   await resetScheduling();

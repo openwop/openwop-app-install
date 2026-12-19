@@ -49,6 +49,15 @@
  *      same equality the identity index itself is built on, not a fuzzy or
  *      substring match, which is what keeps this from over-erasing.
  *
+ * THE SUBMISSION'S `form.submitted` EVENT (correction 2026-12-16). It carries the
+ * visitor key, campaign and referrer, and no email or contact id, and a person who was
+ * already a contact has no link to that key (ADR 0860 D7). So the visit comes off the
+ * event here, by submission id, as `clearOrderSourceForSubject` does for a paid order.
+ * Rows first, then events: `recordFormConversion` writes its event and then re-reads the
+ * row, so one of the two always clears an event written in between. Every erased
+ * submission of the workspace is named, not only this run's: a first run that cleared the
+ * row and failed on the event has removed the address a retry would match by.
+ *
  * WHAT THESE THREE LEGS DO NOT REACH — the RESIDUAL, named (ADR 0584
  * §Correction, FORM-ERASE-1). Leg 3 fires only for an EMAIL-SHAPED subject key
  * (`key.includes('@')`), so a respondent to a form that captures name + phone
@@ -97,7 +106,8 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { createLogger } from '../../observability/logger.js';
-import { patchSubmission, ERASED_SUBMISSION_VALUE, type Submission } from './formsService.js';
+import { clearFormConversionVisits } from './formConversion.js';
+import { isErasedSubmission, patchSubmission, ERASED_SUBMISSION_VALUE, type Submission } from './formsService.js';
 
 const log = createLogger('features.forms.erasure');
 
@@ -128,14 +138,17 @@ export async function eraseFormsSubject(tenantId: string, subjectKey: string): P
   // that is the over-erasure this exact-match rule exists to prevent.
   const emailShaped = key.includes('@');
   let touched = 0;
+  const erased = new Set<string>();
 
   for (const s of await submissions.listForTenantIndexed(tenantId)) {
     if (s.tenantId !== tenantId) continue;
+    if (isErasedSubmission(s)) erased.add(s.submissionId);
     const byContact = !!s.contactId && s.contactId === subjectKey;
     const bySession = !!s.meta?.sessionKey && s.meta.sessionKey === subjectKey;
     const byValue = emailShaped
       && Object.values(s.values ?? {}).some((v) => typeof v === 'string' && fold(v) === key);
     if (!byContact && !bySession && !byValue) continue;
+    erased.add(s.submissionId);
 
     // `contactId` is KEPT: it is an opaque pointer at a CRM row that
     // `crm/erasure.ts` anonymizes in the same fan-out, and dropping it here
@@ -158,13 +171,15 @@ export async function eraseFormsSubject(tenantId: string, subjectKey: string): P
       lastBuilt = null;
       const alreadyErased = Object.values(cur.values ?? {}).every((v) => v === ERASED_VALUE);
       const metaEmpty = Object.keys(cur.meta ?? {}).length === 0;
-      if (alreadyErased && metaEmpty && cur.erasedAt) return null; // idempotent — nothing left to do
+      if (alreadyErased && metaEmpty && cur.erasedAt && !cur.sinkRetry) return null; // idempotent — nothing left to do
       const values = Object.fromEntries(Object.keys(cur.values ?? {}).map((k) => [k, ERASED_VALUE]));
       lastBuilt = { ...cur, values, meta: {}, erasedAt: cur.erasedAt ?? new Date().toISOString() };
+      delete lastBuilt.sinkRetry; // an erased lead is never delivered (ADR 0330 correction 2026-12-15)
       return lastBuilt;
     });
     if (written !== null && written === lastBuilt) touched += 1;
   }
+  await clearFormConversionVisits(tenantId, erased);
 
   // Logged because a silent erasure is indistinguishable from one that never ran
   // — which is exactly how this package's absence went unnoticed.

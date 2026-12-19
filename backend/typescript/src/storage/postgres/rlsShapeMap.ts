@@ -122,7 +122,6 @@ export const RLS_SHAPE_MAP: Readonly<Record<string, RlsTableEntry>> = Object.fre
   idempotency: { shape: 'host-only', tenantKey: 'none', group: 'never', backends: BOTH, reason: 'Daemon leases (claimOnce/putOnce); HTTP idempotency moved to idempotent_response (ADR 0549).' },
   __app_meta: { shape: 'host-only', tenantKey: 'none', group: 'never', backends: BOTH, reason: 'Install metadata.' },
   __schema_version: { shape: 'host-only', tenantKey: 'none', group: 'never', backends: BOTH, reason: 'The migration runner.' },
-  envelope_correlations: { shape: 'retired', tenantKey: 'none', group: 'never', backends: BOTH, reason: 'The AI envelope was deleted (ADR 1007); no writer outside the adapter.' },
 });
 
 /** The mapped tables one backend's schema creates, sorted. */

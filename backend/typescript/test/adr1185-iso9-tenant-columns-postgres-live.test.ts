@@ -109,5 +109,19 @@ describe.skipIf(!envDsn)('ADR 1185 ISO-9 — tenant columns (real Postgres adapt
       const res = await raw.query(sql.replace(/\?/g, () => `$${++n}`), [...params]);
       return res.rows as Array<Record<string, unknown>>;
     },
+    // ADR 1222 D3: the NOT VALID key comes from a boot reconciler that boot does
+    // not await, so a missing run is refused once it has committed and written
+    // with a NULL tenant before. The SQLite file pins each outcome on its own.
+    orphanRunChild: 'either',
+    insertLegacyOrphanEscape: async ({ runId, createdAt }) => {
+      try {
+        await raw.query(`INSERT INTO effect_escape_ledger (run_id, node_id, invocation_id, effect_kind, created_at) VALUES ($1, 'n', 'i', 'http', $2)`, [runId, createdAt]);
+        return true;
+      } catch (err) {
+        // 23503: the key enforces new rows, so no orphan can be written now.
+        if ((err as { code?: unknown }).code === '23503') return false;
+        throw err;
+      }
+    },
   });
 });

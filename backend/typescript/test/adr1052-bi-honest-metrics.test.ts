@@ -31,7 +31,7 @@ import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { createEntityType, createEntity, updateEntityType, deleteEntityType } from '../src/features/entities/entitiesService.js';
+import { createEntityType, createEntity, updateEntityType, deleteEntityType } from '../src/host/contentKernel/entitiesService.js';
 import { createDeal } from '../src/features/crm/entities/deals.js';
 import { runMetric, deleteMetric } from '../src/features/bi/biService.js';
 import { metrics as metricRows, __metricsForErasure } from '../src/features/bi/metricStore.js';

@@ -494,3 +494,82 @@ describe('KB-2 R2 — the account-delete response + audit report the vector mirr
     expect(await storage.getRun('r-vec-partial'), 'the tenant\'s own rows ARE reclaimed').toBeNull();
   });
 });
+
+/**
+ * Core-shrink S9 (ADR 1241 Wave 0) — the account-deletion hook seam
+ * (`host/accountDeletion.ts`). This harness mounts the account route WITHOUT the
+ * billing feature, i.e. it is the "build without billing" the seam must serve:
+ * no hook runs, the account is deleted, and every subscription count reads 0 in
+ * the reply and the audit row (what the inline call returned for a tenant with
+ * no open subscription). A registered hook's counts reach both, and a hook that
+ * refuses stops the delete before anything is wiped (billing's 503 shape).
+ * `account-delete-billing-cancel.test.ts` covers the real billing hook end to end.
+ *
+ * Sabotage: drop `runAccountDeletionHooks` from `routes/account.ts` (or hard-code
+ * its counts) ⇒ the "counts reach" and "refusing hook" legs go red.
+ */
+describe('S9 — account-deletion hooks', () => {
+  async function deleteFor(sub: string): Promise<{ status: number; body: Record<string, unknown>; audit?: Record<string, unknown> }> {
+    const res = await callDelete(mintToken(sub));
+    const body = await res.json() as Record<string, unknown>;
+    const tenantId = await personalTenantOfSub(sub);
+    const row = (await storage.listAudit({ actionPrefix: 'account.delete' })).find((r) => r.resource === tenantId);
+    return { status: res.status, body, ...(row ? { audit: row.payload as Record<string, unknown> } : {}) };
+  }
+
+  it('no hook registered (a build without billing): the account is deleted and reports ZERO subscriptions', async () => {
+    const { registeredAccountDeletionHookIds } = await import('../src/host/accountDeletion.js');
+    expect(registeredAccountDeletionHookIds(), 'the precondition being modelled').toEqual([]);
+    const sub = 'firebase-uid-s9-nobilling';
+    const tenantId = await personalTenantOfSub(sub);
+    const now = new Date().toISOString();
+    await storage.insertRun({ runId: 'r-s9-nb', workflowId: 'wf', tenantId, status: 'completed', inputs: null, metadata: {}, configurable: {}, createdAt: now, updatedAt: now });
+    const { status, body, audit } = await deleteFor(sub);
+    expect(status).toBe(200);
+    expect(body.deleted).toBe(true);
+    expect(body.stripeSubscriptionsCanceled).toBe(0);
+    expect(audit).toMatchObject({ stripeSubscriptionsCanceled: 0, stripeSubscriptionsAlreadyEnded: 0, stripeSubscriptionsUnknown: 0 });
+    expect(await storage.getRun('r-s9-nb')).toBeNull();
+  });
+
+  it('a registered hook\'s counts reach the reply and the audit row, summed across hooks in order', async () => {
+    const { registerAccountDeletionHook, __unregisterAccountDeletionHookForTests } = await import('../src/host/accountDeletion.js');
+    const ran: string[] = [];
+    registerAccountDeletionHook({ id: 's9-b', order: 200, beforeDelete: async () => { ran.push('b'); return { subscriptions: { canceled: 1, alreadyEnded: 0, unknown: 1 } }; } });
+    registerAccountDeletionHook({ id: 's9-a', order: 100, beforeDelete: async () => { ran.push('a'); return { subscriptions: { canceled: 2, alreadyEnded: 1, unknown: 0 } }; } });
+    try {
+      const { status, body, audit } = await deleteFor('firebase-uid-s9-counts');
+      expect(status).toBe(200);
+      expect(ran).toEqual(['a', 'b']);
+      expect(body.stripeSubscriptionsCanceled).toBe(3);
+      expect(audit).toMatchObject({ stripeSubscriptionsCanceled: 3, stripeSubscriptionsAlreadyEnded: 1, stripeSubscriptionsUnknown: 1 });
+    } finally {
+      __unregisterAccountDeletionHookForTests('s9-a');
+      __unregisterAccountDeletionHookForTests('s9-b');
+    }
+  });
+
+  it('a hook that refuses stops the delete with ITS error, before anything is wiped, and later hooks do not run', async () => {
+    const { registerAccountDeletionHook, __unregisterAccountDeletionHookForTests } = await import('../src/host/accountDeletion.js');
+    let laterRan = false;
+    registerAccountDeletionHook({ id: 's9-refuse', order: 100, beforeDelete: async () => { throw new OpenwopError('service_unavailable', 'Your subscription could not be canceled at Stripe, so your account was not deleted. Try again in a few minutes.', 503, { billing: 'stripe_cancel_failed' }); } });
+    registerAccountDeletionHook({ id: 's9-later', order: 200, beforeDelete: async () => { laterRan = true; } });
+    const sub = 'firebase-uid-s9-refuse';
+    const tenantId = await personalTenantOfSub(sub);
+    const now = new Date().toISOString();
+    await storage.insertRun({ runId: 'r-s9-refuse', workflowId: 'wf', tenantId, status: 'completed', inputs: null, metadata: {}, configurable: {}, createdAt: now, updatedAt: now });
+    try {
+      const { status, body, audit } = await deleteFor(sub);
+      expect(status).toBe(503);
+      expect(body).toMatchObject({ error: 'service_unavailable', details: { billing: 'stripe_cancel_failed' } });
+      expect(laterRan).toBe(false);
+      expect(audit, 'no account.delete audit row for a refused delete').toBeUndefined();
+      expect(await storage.getRun('r-s9-refuse'), 'nothing wiped').not.toBeNull();
+    } finally {
+      __unregisterAccountDeletionHookForTests('s9-refuse');
+      __unregisterAccountDeletionHookForTests('s9-later');
+    }
+    // Retry once the hook stops refusing: the delete completes.
+    expect((await deleteFor(sub)).status).toBe(200);
+  });
+});

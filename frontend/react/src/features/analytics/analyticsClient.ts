@@ -23,6 +23,9 @@ export interface AnalyticsSummary {
   topPathsTotal?: number;
   utmSourcesTotal?: number;
   utmSources: { source: string; count: number }[];
+  /** ANL-15 — pageviews that arrived from an AI answer engine, by engine. Absent
+   *  from a server that does not report it; empty when there were none. */
+  answerEngines?: { engine: string; name: string; count: number }[];
   /** ADR 0018 CWV fold-in — real-user Core Web Vitals p75 per metric. */
   vitals?: { metric: string; p75: number; rating: 'good' | 'needs-improvement' | 'poor'; count: number }[];
 }
@@ -82,15 +85,29 @@ export interface AnalyticsLifetime { firstEventAt?: string; uniqueVisitorsSince?
 export async function getSummary(
   orgId: string,
   days?: AnalyticsWindow,
-): Promise<{ summary: AnalyticsSummary; comparison?: AnalyticsComparison; firstEventAt?: string; lifetime?: AnalyticsLifetime }> {
+): Promise<{ summary: AnalyticsSummary; comparison?: AnalyticsComparison; firstEventAt?: string; lifetime?: AnalyticsLifetime; excludedAutomated?: number }> {
   const res = await fetch(`${base(orgId)}/summary${windowQuery(days)}`, fetchOpts({ headers: authedHeaders() }));
-  const body = await asJson<{ summary: AnalyticsSummary; comparison?: AnalyticsComparison; firstEventAt?: string; lifetime?: AnalyticsLifetime }>(res, 'getSummary');
+  const body = await asJson<{ summary: AnalyticsSummary; comparison?: AnalyticsComparison; firstEventAt?: string; lifetime?: AnalyticsLifetime; excludedAutomated?: number }>(res, 'getSummary');
   return {
     summary: body.summary,
     ...(body.comparison ? { comparison: body.comparison } : {}),
     ...(body.firstEventAt ? { firstEventAt: body.firstEventAt } : {}),
     ...(body.lifetime && typeof body.lifetime === 'object' ? { lifetime: body.lifetime } : {}),
+    // ANL-16 — absent from an older backend, which is "unknown", never zero.
+    ...(typeof body.excludedAutomated === 'number' ? { excludedAutomated: body.excludedAutomated } : {}),
   };
+}
+
+/** ANL-06 — the tracking check: the last arrival of each signal for this org. */
+export type TrackingSignal = 'pageview' | 'form' | 'purchase';
+export interface TrackingCheck {
+  signals: Array<{ signal: TrackingSignal; lastAt: string | null; count: number }>;
+  /** Events before this instant may have been purged; null when none were. */
+  retainedSince: string | null;
+}
+export async function getTrackingCheck(orgId: string): Promise<TrackingCheck> {
+  const res = await fetch(`${base(orgId)}/tracking-check`, fetchOpts({ headers: authedHeaders() }));
+  return asJson<TrackingCheck>(res, 'getTrackingCheck');
 }
 
 export interface TrendPoint {
@@ -99,6 +116,23 @@ export interface TrendPoint {
    *  right-edge dip is the day still running, not a collapse in traffic. */
   partial?: boolean;
 }
+/** ANL-13 — distinct visitors with stored activity in the last few minutes. */
+export interface LiveVisitors {
+  visitors: number;
+  windowMinutes: number;
+  /** What was counted: daily visitor hashes, page sessions, both, or nothing. */
+  basis: 'visitor' | 'session' | 'mixed' | 'none';
+  /** Events with no identity: seen, not counted. */
+  unattributed: number;
+  /** The read hit its cap, so the true count may be higher. */
+  capped: boolean;
+  asOf: string;
+}
+export async function getLiveVisitors(orgId: string): Promise<LiveVisitors> {
+  const res = await fetch(`${base(orgId)}/live`, fetchOpts({ headers: authedHeaders() }));
+  return asJson<LiveVisitors>(res, 'getLiveVisitors');
+}
+
 /** R2 AN-R2-1 — per-UTC-day counts behind the trend chart (windowed only). */
 export async function getTrend(orgId: string, days: number): Promise<TrendPoint[]> {
   const res = await fetch(`${base(orgId)}/trend?days=${days}`, fetchOpts({ headers: authedHeaders() }));
@@ -133,17 +167,36 @@ export async function getBehaviorSettings(orgId: string): Promise<BehaviorSettin
 /** ADR 0951 P1 — heat maps (aggregate, identifier-free). */
 export type HeatDevice = 'all' | 'mobile' | 'tablet' | 'desktop';
 export interface HeatPageRef { pageKey: string; firstSeen: string; lastSeen: string }
+/** Which page section a counted section id is. `position` is its place on the page
+ *  now; absent for one no longer on it (or shown only to an experiment version). */
+export interface HeatSectionLabel { id: string; type: string; heading: string; position?: number }
+export interface HeatFold { avg: number; views: number; past: number }
 export interface HeatmapView {
   pageKey: string;
   device: HeatDevice;
   days: number;
   views: number;
   bots: number;
+  /** `g<x>.<y>` squares (each click once), then `s:<id>` elements and sections (the
+   *  same clicks again, by name). */
   clicks: Array<{ cell: string; count: number }>;
   totalClicks: number;
   scrollReach: number[];
+  /** BEH-02 — where the first screen ends on average (a share of the page), the page
+   *  views that reported it, and the share of those that went past it. Absent when too
+   *  few reported one, and from an older host. */
+  fold?: HeatFold;
+  /** The same per device, when all devices were asked for. */
+  foldByDevice?: Array<HeatFold & { device: Exclude<HeatDevice, 'all'> }>;
   attention: Array<{ section: string; avgMs: number; views: number }>;
   arms: Array<{ arm: string; views: number; suppressed: boolean }>;
+  /** BEH-18 — false when the page has fewer page views than `minViews`: the counts
+   *  above are real and the shapes (clicks, scrollReach, attention) are empty. Both
+   *  are absent from an older host, which is read as enough. */
+  sufficient?: boolean;
+  minViews?: number;
+  /** Names for the section ids above. Absent from an older host. */
+  sections?: HeatSectionLabel[];
 }
 export async function getHeatPages(orgId: string): Promise<HeatPageRef[]> {
   const res = await fetch(`${base(orgId)}/heatmap/pages`, fetchOpts({ headers: authedHeaders() }));

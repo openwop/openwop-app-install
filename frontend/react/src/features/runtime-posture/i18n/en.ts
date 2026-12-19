@@ -1,0 +1,41 @@
+/**
+ * `runtime-posture` namespace — the Runtime posture page (ADR 0742), the superadmin view of the Cloud Run posture.
+ * Moved out of `settings` with the page in core-shrink W1b (ADR 1241), so a
+ * distribution without the `operator-console` grouping ships none of it.
+ */
+export const messages = {
+  rpDeniedTitle: "Superadmin access required",
+  rpDeniedBody: "This page is superadmin-only. If you just signed in, the session may still be binding — try again. Otherwise your tenant is not in this installation’s superadmin allowlist.",
+  rpDeniedBodySuperadmin: "The host refused the read even though this session resolves as superadmin. That is a server-side authority answer, not a broken read — try again, and check the deployment’s superadmin configuration if it persists.",
+  rpEyebrow: "Admin",
+  rpTitle: "Runtime posture",
+  rpLede: "How this installation runs on Cloud Run: warm (one instance always on, CPU always allocated) or cold (scales to zero, CPU only while serving a request). Read live from Cloud Run.",
+  rpLoadFailedTitle: "Couldn’t load the runtime posture",
+  rpLoadFailedBody: "This is a failed read, not a posture. Nothing here says how the service is running. Try again.",
+  rpRetry: "Try again",
+  rpUnavailableTitle: "Posture can’t be read here",
+  rpUnavailableBody: "The live posture could not be read from Cloud Run: {{reason}}",
+  rpNotLive: "A configuration change is NOT live: revision {{rev}} exists but serves 0% of traffic. {{serving}} is still serving. Shift traffic to {{rev}} by name.",
+  rpNotLiveSplit: "Traffic is split across revisions, so no single posture is live.",
+  rpSettled: "Live: revision {{rev}} serves 100% of traffic.",
+  rpCurrentLabel: "Current posture",
+  rpPostureWarm: "Warm",
+  rpPostureCold: "Cold",
+  rpPostureCustom: "Custom",
+  rpDetail: "Minimum instances {{min}} · CPU {{cpu}} · revision {{rev}}",
+  rpCpuAlways: "always allocated",
+  rpCpuThrottled: "only during requests",
+  rpReadAt: "Read from Cloud Run ({{service}}, {{region}}) at {{at}}",
+  rpOptionWarmBody: "One instance always running with CPU always allocated. Runs start in well under a second, and background work (webhook delivery, retries, sweeps) keeps running between requests.",
+  rpOptionColdBody: "Scales to zero when idle; CPU only while a request is being served. First request after idle pays a cold start, and background work only advances while requests arrive.",
+  rpCostWarm: "≈ {{cost}}/month",
+  rpCostCold: "≈ {{cost}}/month idle (pay per request)",
+  rpCostNote: "Estimates at Cloud Run list price for this service’s CPU and memory. Excludes the free tier, request fees and networking. The bill is the real figure.",
+  rpRolloutNote: "A change rolls out a new revision. It is live only when this page shows that revision serving 100% of traffic.",
+  rpRequestWarm: "Request warm",
+  rpRequestCold: "Request cold",
+  rpRequested: "Change request recorded",
+  rpCommandsLabel: "Commands to apply the change",
+  rpRequestNoop: "Already in this posture",
+  rpCommandsHelp: "Nothing has been applied. This app holds no permission to change its own service; run these with an account that does, then reload this page.",
+} as const;

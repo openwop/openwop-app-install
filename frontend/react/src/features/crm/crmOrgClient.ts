@@ -10,10 +10,15 @@ export interface Org {
   orgId: string;
   name: string;
 }
+/** CRM-05 — what a deal moved onto a stage becomes. */
+export type StageOutcome = 'open' | 'won' | 'lost';
+export const STAGE_OUTCOMES: readonly StageOutcome[] = ['open', 'won', 'lost'];
 export interface PipelineStage {
   stageId: string;
   name: string;
   probability: number;
+  /** The outcome in force. Absent only from an older backend, which reads it from the stage's name. */
+  outcome?: StageOutcome;
 }
 export interface Pipeline {
   pipelineId: string;
@@ -112,7 +117,7 @@ export async function listPipelines(orgId: string): Promise<Pipeline[]> {
  *  chars, stage name 120, probability an integer 0–100 (clamped server-side). */
 export const PIPELINE_MAX = { stages: 24, name: 160, stageName: 120 } as const;
 
-export async function createPipeline(orgId: string, input: { name: string; stages: Array<{ name: string; probability: number }> }): Promise<Pipeline> {
+export async function createPipeline(orgId: string, input: { name: string; stages: Array<{ name: string; probability: number; outcome?: StageOutcome }> }): Promise<Pipeline> {
   const res = await fetch(`${orgBase(orgId)}/pipelines`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
   return asJson<Pipeline>(res, 'createPipeline');
 }
@@ -124,7 +129,7 @@ export async function createPipeline(orgId: string, input: { name: string; stage
 export async function updatePipeline(
   orgId: string,
   pipelineId: string,
-  patch: { name?: string; stages?: Array<{ stageId?: string; name: string; probability: number }> },
+  patch: { name?: string; stages?: Array<{ stageId?: string; name: string; probability: number; outcome?: StageOutcome }> },
 ): Promise<Pipeline> {
   const res = await fetch(`${orgBase(orgId)}/pipelines/${encodeURIComponent(pipelineId)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) }));
   return asJson<Pipeline>(res, 'updatePipeline');

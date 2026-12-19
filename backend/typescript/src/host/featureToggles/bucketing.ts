@@ -5,11 +5,11 @@
  * CMS page experiments reuse the SAME weighted/sticky/salted math, so it was
  * EXTRACTED to a shared pure helper rather than forked. This module keeps the
  * toggle engine's original import surface (hashString / bucketOf /
- * assignVariant over the toggle `Variant` type) — behavior is byte-identical.
+ * assignVariant over the toggle `Variant` type).
  */
 
 import type { Variant } from './types.js';
-import { assignWeightedVariant } from '../variantAssignment.js';
+import { assignWeightedVariant, type AssignmentHash } from '../variantAssignment.js';
 
 export { hashString, bucketOf } from '../variantAssignment.js';
 
@@ -19,6 +19,6 @@ export { hashString, bucketOf } from '../variantAssignment.js';
  * bucket-walk semantics (weights expected to sum to 100; defensively
  * normalized; last variant catches the rounding tail).
  */
-export function assignVariant(unitId: string, toggleId: string, salt: string, variants: Variant[]): string | null {
-  return assignWeightedVariant(unitId, toggleId, salt, variants);
+export function assignVariant(unitId: string, toggleId: string, salt: string, variants: Variant[], hash?: AssignmentHash): string | null {
+  return assignWeightedVariant(unitId, toggleId, salt, variants, hash);
 }

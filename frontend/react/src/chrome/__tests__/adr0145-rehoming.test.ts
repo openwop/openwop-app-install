@@ -150,7 +150,7 @@ describe('ADR 0145 — Models console', () => {
   it('ADR 0718 D1 — no inbound link sends a MODEL surface to the gamification board', () => {
     // The user-visible half. Both sites used to point at `/leaderboard`; the Arena one
     // was a BACK button, so it navigated out of the feature the user was in.
-    const tile = readFileSync(join(SRC, 'features/dashboard/tiles/ModelLeaderboardTile.tsx'), 'utf8');
+    const tile = readFileSync(join(SRC, 'features/evals/tiles/ModelLeaderboardTile.tsx'), 'utf8');
     const arena = readFileSync(join(SRC, 'features/evals/ArenaPage.tsx'), 'utf8');
     for (const [name, src] of [['ModelLeaderboardTile', tile], ['ArenaPage', arena]] as const) {
       expect(src, `${name} must not link to the bare /leaderboard`).not.toMatch(/to=?["'{ ]*['"]\/leaderboard['"]/);

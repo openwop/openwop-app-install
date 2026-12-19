@@ -146,6 +146,14 @@ async function seedPlan(tenantId: string, subId: string, status: SubscriptionSta
 }
 
 describe('MyndHyve R2 — self-delete cancels Stripe billing first', () => {
+  // Core-shrink S9 — the cancel is billing's account-deletion hook, registered by
+  // `billing/feature.ts` at boot. Dropping that registration reds the leg below
+  // (and every count assertion in this file).
+  it('the default build registers billing\'s account-deletion hook, then the campaign ads pause', async () => {
+    const { registeredAccountDeletionHookIds } = await import('../src/host/accountDeletion.js');
+    expect(registeredAccountDeletionHookIds()).toEqual(['billing', 'campaign-orchestration']);
+  });
+
   it('cancels the open plan and bundle subscriptions, skips an ended one, and reports the count', async () => {
     const me = await signIn('oidc:r2-cancel');
     await seedPlan(me.tenantId, 'sub_plan');

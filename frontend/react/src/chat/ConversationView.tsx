@@ -77,6 +77,11 @@ export interface ConversationViewProps {
 
   // Composer
   onSend: (text: string, attachments?: readonly ContentPart[]) => void;
+  /** Owner admission before routing/clearing; independent of feed hydration. */
+  canSubmit?: (text: string, hasAttachments: boolean) => boolean;
+  /** Current owner admission for a NEW voice start; an active call can still stop. */
+  canStartVoice?: () => boolean;
+  submitBlockedReason?: string;
   onCancel: (() => void | Promise<void>) | null;
   supportsAudioInput: boolean;
   supportsImageInput: boolean;
@@ -225,7 +230,7 @@ export function ConversationView(props: ConversationViewProps): JSX.Element {
   const { t } = useTranslation('chat');
   const {
     messages, tenantId, error, isSending, onPickSuggestion,
-    onSend, onCancel, supportsAudioInput, supportsImageInput, supportsPdfInput, agentEntries,
+    onSend, canSubmit, canStartVoice, submitBlockedReason, onCancel, supportsAudioInput, supportsImageInput, supportsPdfInput, agentEntries,
     onResolveInterrupt, onAnswerClarification, heldCallHost, onRegenerate, onFeedback, onReconfigureBYOK, onBranchFrom,
     hasOlderMessages, isLoadingEarlier, onLoadEarlier, isHydrating = false, progress, footerSlot,
     renderEmptyState, composerModifiers, voiceAgentId, voiceConversationId, voiceBoardActive, onVoiceSpeakingAgent, draftKey, commentsContext, onLiveTranscript, onReloadConversation,
@@ -337,6 +342,7 @@ export function ConversationView(props: ConversationViewProps): JSX.Element {
             isSending={isSending}
             messages={messages}
             onState={setLiveVoice}
+            {...(canStartVoice ? { canStart: canStartVoice } : {})}
             {...(onLiveTranscript ? { onLiveTranscript } : {})}
             {...(voiceBoardActive !== undefined ? { boardActive: voiceBoardActive } : {})}
           />
@@ -361,7 +367,9 @@ export function ConversationView(props: ConversationViewProps): JSX.Element {
           onSend={onSend}
           onCancel={onCancel}
           disabled={isSending}
-          disabledReason={isSending ? t('turnInFlight') : undefined}
+          disabledReason={isSending ? t('turnInFlight') : submitBlockedReason}
+          {...(canSubmit ? { canSubmit } : {})}
+          {...(canStartVoice ? { canStartVoice } : {})}
           placeholder={isSending ? t('generatingPlaceholder') : (composerPlaceholder ?? t('composerPlaceholder'))}
           supportsAudioInput={supportsAudioInput}
           supportsImageInput={supportsImageInput}

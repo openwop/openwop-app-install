@@ -31,6 +31,14 @@ vi.mock('../rosterClient.js', async (orig) => ({
   ...(await orig<typeof import('../rosterClient.js')>()),
   getAgentProfile, putAgentProfile,
 }));
+// ADR 1212 A3 — the panel reads the host's speech-provider list.
+vi.mock('../../byok/lib/speechProvidersClient.js', async (orig) => ({
+  ...(await orig<typeof import('../../byok/lib/speechProvidersClient.js')>()),
+  listSpeechProviders: async () => [
+    { id: 'minimax', label: 'MiniMax', managed: true, byok: true, voiceLookup: 'closed-set' },
+    { id: 'elevenlabs', label: 'ElevenLabs', managed: false, byok: true, voiceLookup: 'api' },
+  ],
+}));
 vi.mock('../../byok/lib/byokClient.js', async (orig) => ({
   ...(await orig<typeof import('../../byok/lib/byokClient.js')>()),
   listStoredRefs,
@@ -53,7 +61,7 @@ const mount = async (): Promise<void> => {
 };
 
 const UNKNOWN = /couldn.t be read|it is unknown/i;
-const NO_KEYS = /No keys stored yet/i;
+const NO_KEYS = /No key for this provider yet/i;
 
 afterEach(cleanup);
 beforeEach(() => {
@@ -93,7 +101,7 @@ describe('FRGATE-5 — "no keys" vs "keys unknown"', () => {
   });
 
   it('retry RE-RUNS only the key read and recovers', async () => {
-    listStoredRefs.mockRejectedValueOnce(new Error('503')).mockResolvedValueOnce(['byok:eleven']);
+    listStoredRefs.mockRejectedValueOnce(new Error('503')).mockResolvedValueOnce(['byok:elevenlabs']);
     await mount();
 
     expect(screen.getByText(UNKNOWN)).toBeTruthy();
@@ -103,7 +111,7 @@ describe('FRGATE-5 — "no keys" vs "keys unknown"', () => {
 
     expect(screen.queryByText(UNKNOWN)).toBeNull();
     // Recovered: the key the retry read is now offered, and no "none yet" line.
-    expect(screen.getByRole('option', { name: 'byok:eleven' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'byok:elevenlabs' })).toBeTruthy();
     expect(screen.queryByText(NO_KEYS)).toBeNull();
     // Only the refs read re-runs: re-reading the profile would discard edits the
     // user made to provider/voiceId since load.

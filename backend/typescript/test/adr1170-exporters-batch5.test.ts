@@ -36,7 +36,8 @@ import { createProject } from '../src/features/projects/projectsService.js';
 import { createLedger, proposeDelta, rejectDelta } from '../src/features/team-intent-ledger/ledgerStore.js';
 import { createAsset, createCollection as createMediaCollection } from '../src/features/media/mediaService.js';
 import { recordInboundMessage } from '../src/features/whatsapp/whatsappService.js';
-import { enqueuePendingAction, logDecision, recordMeeting, upsertCommitmentBySource, upsertStakeholder } from '../src/features/assistant/assistantService.js';
+import { enqueuePendingAction } from '../src/host/actionQueue/store.js';
+import { logDecision, recordMeeting, upsertCommitmentBySource, upsertStakeholder } from '../src/features/assistant/assistantService.js';
 import { createInvitation } from '../src/features/orgs/invitationsService.js';
 import { createSecretConnection } from '../src/features/connections/connectionsService.js';
 import { createGoal } from '../src/features/goals/goalsService.js';
@@ -184,8 +185,11 @@ describe('ADR 1170 P2 — exporters batch 5', () => {
     expect(rows(p, 'assistantCommitments')).toEqual([expect.objectContaining({ description: 'alice sends the deck' })]);
     expect(rows(p, 'assistantDecisions')).toEqual([expect.objectContaining({ statement: 'alice decided X' })]);
     expect(rows(p, 'assistantMeetings')).toEqual([expect.objectContaining({ title: 'Weekly', otherAttendees: 1 })]);
-    expect(rows(p, 'assistantActions')).toEqual([expect.objectContaining({ kind: 'email.send', roles: ['recipient'] })]);
-    const s = JSON.stringify(p.sections);
+    // Core-shrink S10 (ADR 1241): the pending-action queue and its exporter are host code now.
+    const q = await part(T, A, 'exportActionQueueSubject');
+    expect(rows(q, 'assistantActions')).toEqual([expect.objectContaining({ kind: 'email.send', roles: ['recipient'] })]);
+    expect(rows(p, 'assistantActions')).toEqual([]);
+    const s = JSON.stringify([p.sections, q.sections]);
     expect(s).not.toContain(B);
     expect(s).not.toContain('bob notes');
     expect(s).not.toContain('the draft body');

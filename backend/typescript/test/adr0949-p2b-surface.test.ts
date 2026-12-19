@@ -28,6 +28,10 @@ import { createPage } from '../src/features/cms/cmsService.js';
 import { buildExperimentsSurface } from '../src/features/experiments/surface.js';
 import { PACK_PINS } from '../src/features/packPins.js';
 
+// Campaign Studio EXP-01 — a plan locks only once the experiment says what it expects
+// and why, so every fixture that locks one carries this.
+const WHY = { hypothesis: 'A shorter hero lifts signups', rationale: { evidence: 'Most visitors leave before the form.', change: 'A shorter hero section.', audience: 'New visitors.' } } as const;
+
 let BASE: string;
 let server: http.Server;
 let n = 0;
@@ -66,20 +70,38 @@ const PLAN = { primaryMetric: { kind: 'conversion', name: 'signup' }, guardrails
 const ARMS = [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: null, weight: 50 }];
 
 describe('ADR 0949 P2b — ctx.features.experiments', () => {
+  // Campaign Studio EXP-01 — the agent's lock is refused like a person's until the
+  // hypothesis and rationale are written, and the surface carries `rationale` on create
+  // and update. Sabotage (surface.ts): not passing `rationale` through updateDraft reds this.
+  it('EXP-01: lock is refused until the rationale is written; create and update carry it', async () => {
+    const o = await owner();
+    const member = buildExperimentsSurface({ tenantId: o.tenantId, actingUserId: o.userId });
+    const made = await member.createDraft({ orgId: o.orgId, name: 'Hero', hypothesis: WHY.hypothesis, surface: { kind: 'cms.page', ref: o.page.pageId }, arms: ARMS, plan: PLAN }) as { experiment: { experimentId: string; rationale?: unknown } };
+    expect(made.experiment.rationale).toBeUndefined();
+    const experimentId = made.experiment.experimentId;
+    await expect(member.lockPlan({ orgId: o.orgId, experimentId })).rejects.toMatchObject({ code: 'validation_error', details: { reason: 'hypothesis_incomplete', missing: ['rationale.evidence', 'rationale.change', 'rationale.audience'] } });
+    const updated = await member.updateDraft({ orgId: o.orgId, experimentId, rationale: WHY.rationale }) as { experiment: { rationale?: unknown } };
+    expect(updated.experiment.rationale).toEqual(WHY.rationale);
+    const locked = await member.lockPlan({ orgId: o.orgId, experimentId }) as { experiment: { plan?: { planHash?: string } } };
+    expect(locked.experiment.plan?.planHash).toBeTruthy();
+    const two = await member.createDraft({ orgId: o.orgId, name: 'Two', ...WHY, surface: { kind: 'cms.page', ref: o.page.pageId }, arms: ARMS }) as { experiment: { rationale?: unknown } };
+    expect(two.experiment.rationale).toEqual(WHY.rationale);
+  });
+
   it('a member drafts, pre-registers and locks; a non-member is refused', async () => {
     const o = await owner();
     const member = buildExperimentsSurface({ tenantId: o.tenantId, actingUserId: o.userId });
-    const drafted = await member.createDraft({ orgId: o.orgId, name: 'Hero', surface: { kind: 'cms.page', ref: o.page.pageId }, arms: ARMS, plan: PLAN }) as { experiment: { experimentId: string; createdBy: string; planDraft: unknown }; proposed: boolean };
+    const drafted = await member.createDraft({ orgId: o.orgId, name: 'Hero', ...WHY, surface: { kind: 'cms.page', ref: o.page.pageId }, arms: ARMS, plan: PLAN }) as { experiment: { experimentId: string; createdBy: string; planDraft: unknown }; proposed: boolean };
     expect(drafted.proposed).toBe(true);
     expect(drafted.experiment.createdBy).toBe(o.userId);
     expect(drafted.experiment.planDraft).toMatchObject({ baselineRate: 0.1 });
     const locked = await member.lockPlan({ orgId: o.orgId, experimentId: drafted.experiment.experimentId }) as { experiment: { plan: { minSamplePerArm: number } } };
-    expect(locked.experiment.plan.minSamplePerArm).toBe(3841);
+    expect(locked.experiment.plan.minSamplePerArm).toBe(7438);
     await expect(member.updateDraft({ orgId: o.orgId, experimentId: drafted.experiment.experimentId, name: 'x' })).rejects.toMatchObject({ details: { reason: 'plan_locked' } });
 
     const stranger = buildExperimentsSurface({ tenantId: o.tenantId, actingUserId: o.outsiderId });
     await expect(stranger.list({ orgId: o.orgId })).rejects.toMatchObject({ code: 'forbidden_scope' });
-    await expect(stranger.createDraft({ orgId: o.orgId, name: 'Nope', surface: { kind: 'cms.page', ref: o.page.pageId }, arms: ARMS })).rejects.toMatchObject({ code: 'forbidden_scope' });
+    await expect(stranger.createDraft({ orgId: o.orgId, name: 'Nope', ...WHY, surface: { kind: 'cms.page', ref: o.page.pageId }, arms: ARMS })).rejects.toMatchObject({ code: 'forbidden_scope' });
     expect(((await member.list({ orgId: o.orgId })) as { experiments: unknown[] }).experiments).toHaveLength(1);
   });
 
@@ -87,7 +109,7 @@ describe('ADR 0949 P2b — ctx.features.experiments', () => {
     const o = await owner();
     const surface = buildExperimentsSurface({ tenantId: o.tenantId, actingUserId: o.userId });
     expect(surface).not.toHaveProperty('launch');
-    const { experiment } = await surface.createDraft({ orgId: o.orgId, name: 'Hero', surface: { kind: 'cms.page', ref: o.page.pageId }, arms: ARMS }) as { experiment: Record<string, unknown> };
+    const { experiment } = await surface.createDraft({ orgId: o.orgId, name: 'Hero', ...WHY, surface: { kind: 'cms.page', ref: o.page.pageId }, arms: ARMS }) as { experiment: Record<string, unknown> };
     // Positive control: the projection is the row (its id, arms, org), minus salt and tenant.
     expect(experiment).toMatchObject({ orgId: o.orgId, arms: ARMS, status: 'draft' });
     expect(experiment.experimentId).toEqual(expect.any(String));
@@ -95,7 +117,9 @@ describe('ADR 0949 P2b — ctx.features.experiments', () => {
     expect(experiment).not.toHaveProperty('tenantId');
     const got = await surface.get({ orgId: o.orgId, experimentId: experiment.experimentId }) as { experiment: Record<string, unknown> };
     expect(got.experiment).not.toHaveProperty('salt');
-    expect(await surface.powerCalc({ orgId: o.orgId, baselineRate: 0.1, mde: 0.02, alpha: 0.05, power: 0.8 })).toEqual({ samplePerArm: 3841 });
+    expect(await surface.powerCalc({ orgId: o.orgId, baselineRate: 0.1, mde: 0.02, alpha: 0.05, power: 0.8 })).toEqual({ samplePerArm: 7438 });
+    // Three variants against one control share the error budget, so each needs more.
+    expect(await surface.powerCalc({ orgId: o.orgId, baselineRate: 0.1, mde: 0.02, alpha: 0.05, power: 0.8, fdrQ: 0.05, arms: 4 })).toEqual({ samplePerArm: 8918 });
     await expect(surface.powerCalc({ orgId: o.orgId, baselineRate: 0.1, mde: 0.02, alpha: 2, power: 0.8 })).rejects.toMatchObject({ code: 'validation_error', details: { field: 'alpha' } });
   });
 });

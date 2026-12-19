@@ -170,6 +170,33 @@ describe('public booking — per-field errors (B-G2)', () => {
   });
 });
 
+describe('public booking — a busy calendar is not a taken time (ADR 0402, 2026-12-15)', () => {
+  async function claimRefusedWith(reason: string): Promise<void> {
+    withVisitorZone('America/New_York');
+    getPublicLink.mockResolvedValue(LINK);
+    getPublicSlots.mockResolvedValue({ slots: [SLOT], timezone: 'America/New_York' });
+    claimSlot.mockRejectedValue(Object.assign(new Error('refused'), { status: 409, reason }));
+    render(<PublicBookingPage slug="intro" />);
+    fireEvent.click(await screen.findByRole('button', { name: /12:00/ }));
+    fireEvent.change(await screen.findByLabelText(/your name/i), { target: { value: 'Ada' } });
+    fireEvent.change(screen.getByLabelText(/email/i), { target: { value: 'ada@example.test' } });
+    fireEvent.click(screen.getByRole('button', { name: /confirm|book/i }));
+  }
+
+  it('says to try again, and keeps the time and the details', async () => {
+    await claimRefusedWith('calendar_busy');
+    expect(await screen.findByText(/busy right now.*try again/i)).toBeTruthy();
+    expect(screen.queryByText(/no longer available/i)).toBeNull();
+    expect((screen.getByLabelText(/your name/i) as HTMLInputElement).value).toBe('Ada');
+  });
+
+  it('a taken time still goes back to the picker', async () => {
+    await claimRefusedWith('slot_taken');
+    expect(await screen.findByText(/no longer available/i)).toBeTruthy();
+    expect(screen.queryByLabelText(/your name/i)).toBeNull();
+  });
+});
+
 describe('public signing — the signer keeps a copy (S-G1)', () => {
   const VIEW: SignPublicView = {
     signRequestId: 'sr:1', title: 'Service agreement', status: 'sent', signerId: 'sg:1',

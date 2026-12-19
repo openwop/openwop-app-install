@@ -17,9 +17,7 @@
 
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, isAbsolute, normalize, relative } from 'node:path';
-import type Ajv2020 from 'ajv/dist/2020.js';
-import type { ValidateFunction } from 'ajv/dist/2020.js';
-import { SharedMetaAjv2020 } from './sharedMetaAjv.js';
+import { SchemaCompileChain } from './agentSchemaValidatorCache.js';
 import { getAgentRegistry, type ResolvedAgentManifest, type AgentSchemaValidator } from '../executor/agentRegistry.js';
 import { classifyPackDir } from '../host/packTrust.js';
 import { createLogger } from '../observability/logger.js';
@@ -42,13 +40,14 @@ export function evalSuiteRefSurvivesInstall(ref: string): boolean {
  *  if the schema is not a valid JSON Schema 2020-12 document (so the agent is
  *  skipped at load rather than failing opaquely at dispatch). `ajv` is fresh per
  *  pack-load, so a `$id` reused across packs never collides on a shared instance. */
-function compileValidator(ajv: Ajv2020, schema: unknown, kind: string): AgentSchemaValidator {
-  let fn: ValidateFunction;
+function compileValidator(chain: SchemaCompileChain, schemaText: string, schema: unknown, kind: string): AgentSchemaValidator {
+  let compiled: ReturnType<SchemaCompileChain['compile']>;
   try {
-    fn = ajv.compile(schema as object);
+    compiled = chain.compile(schemaText, schema);
   } catch (err) {
     throw new Error(`${kind} is not a valid JSON Schema 2020-12 document: ${err instanceof Error ? err.message : String(err)}`);
   }
+  const { fn, ajv } = compiled;
   return (value: unknown) => {
     const ok = fn(value) as boolean;
     return ok ? { ok: true } : { ok: false, errors: ajv.errorsText(fn.errors, { separator: '; ' }) };
@@ -267,7 +266,10 @@ export function loadAgentsFromManifest(packDir: string, opts: LoadAgentsOptions 
   // 2020-12 meta-schema instead of recompiling it per pack (~10 ms each, the
   // largest single cost of createApp). User schemas still compile here, so the
   // `$id` isolation above is unchanged.
-  const ajv = new SharedMetaAjv2020({ allErrors: true, strict: false });
+  // ADR 1237 P2 — compiled through a content-keyed chain, so a re-boot reuses the
+  // validators an identical pack compiled before (agentSchemaValidatorCache.ts
+  // keeps the per-pack instance and `$id` isolation exactly as before).
+  const schemas = new SchemaCompileChain();
 
   for (const raw of manifest.agents) {
     try {
@@ -302,13 +304,15 @@ export function loadAgentsFromManifest(packDir: string, opts: LoadAgentsOptions 
         const h = raw.handoff;
         if (typeof h.taskSchemaRef === 'string') {
           handoff.taskSchemaRef = h.taskSchemaRef;
-          handoff.taskSchema = JSON.parse(readUtf8(resolveRef(packDir, h.taskSchemaRef, 'handoff.taskSchemaRef'), 'handoff.taskSchemaRef'));
-          handoff.validateTask = compileValidator(ajv, handoff.taskSchema, 'handoff.taskSchemaRef');
+          const text = readUtf8(resolveRef(packDir, h.taskSchemaRef, 'handoff.taskSchemaRef'), 'handoff.taskSchemaRef');
+          handoff.taskSchema = JSON.parse(text);
+          handoff.validateTask = compileValidator(schemas, text, handoff.taskSchema, 'handoff.taskSchemaRef');
         }
         if (typeof h.returnSchemaRef === 'string') {
           handoff.returnSchemaRef = h.returnSchemaRef;
-          handoff.returnSchema = JSON.parse(readUtf8(resolveRef(packDir, h.returnSchemaRef, 'handoff.returnSchemaRef'), 'handoff.returnSchemaRef'));
-          handoff.validateReturn = compileValidator(ajv, handoff.returnSchema, 'handoff.returnSchemaRef');
+          const text = readUtf8(resolveRef(packDir, h.returnSchemaRef, 'handoff.returnSchemaRef'), 'handoff.returnSchemaRef');
+          handoff.returnSchema = JSON.parse(text);
+          handoff.validateReturn = compileValidator(schemas, text, handoff.returnSchema, 'handoff.returnSchemaRef');
         }
       }
 

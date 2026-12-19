@@ -60,4 +60,18 @@ export const messages = {
   missed: "Manquée",
   inertHint: "Elle n’a aucun workflow à exécuter, donc rien ne s’exécute.",
   creatorErasedHint: "La personne qui l’a créée a été supprimée, elle ne peut donc pas être reprise. Supprimez-la.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  briefingSeedPrompt: 'Mets en place un briefing matinal récurrent pour moi : chaque jour ouvré à 8h00, résume ce qui a changé dans cet espace de travail et ce qui demande mon attention aujourd’hui.',
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  briefingGone: 'Cette conversation n\'existe plus ou ne vous est pas visible. Choisissez un autre chat planifié.',
+  briefingPickLabel: 'Afficher la dernière mise à jour de',
+  briefingPickPlaceholder: 'Choisir une discussion planifiée…',
+  briefingSaving: 'Enregistrement…',
+  briefingSave: 'Enregistrer',
+  briefingEmpty: 'Aucune discussion d’agent planifiée pour l’instant. Demandez à un agent de vous envoyer un briefing récurrent.',
+  briefingCreateCta: 'Créer un briefing matinal',
+  briefingNotRunYet: 'Ce briefing n’a pas encore produit de mise à jour — elle apparaîtra ici après la prochaine exécution planifiée.',
+  briefingOpen: 'Ouvrir la conversation',
+  briefingAgentFallback: 'Agent',
+  scheduledAgentsEmpty: 'Aucun agent planifié à venir que vous pouvez voir.',
 } as const;

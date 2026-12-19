@@ -62,12 +62,12 @@ import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { CRM_LEAD_CAPTURE_TOOL_ID } from '../src/features/crm/agentTools.js';
 import { buildCrmSurface } from '../src/features/crm/surface.js';
 import type { BundleScope } from '../src/host/inMemorySurfaces.js';
-import { ensureContact, updateContact } from '../src/features/crm/contactsService.js';
+import { ensureContact, listContacts, updateContact } from '../src/features/crm/contactsService.js';
 import { createActivity, createDeal, createTask, getOrCreateDefaultPipeline, makeLinkValidators, updateDeal, updateTask } from '../src/features/crm/crmEntitiesService.js';
 import { createForm, recordSubmission, setFormStatus } from '../src/features/forms/formsService.js';
 import { flushWebinarContactImports, ingestWebinarEvent, type WebinarContactBatch } from '../src/features/webinars/webinarProcessor.js';
 import { seedDemoPeople } from '../src/host/demoPeopleSeed.js';
-import { clearDemoCrm, seedDemoCrm } from '../src/host/demoCrmSeed.js';
+import { clearDemoCrm, seedDemoCrm } from '../src/features/crm/demoCrmSeed.js';
 
 let BASE = '';
 let server: http.Server;
@@ -89,6 +89,8 @@ const IMPORTED = 'host.crm.contact.imported';
 interface Body {
   user: { userId: string }; orgId: string; contactId: string; bookingLinkId: string; slug: string;
   slots: Array<{ startUtcMs: number } | number>; created: number;
+  // CRM-12 — the import and its dry-run preview (#6910).
+  errors?: unknown; companies?: unknown; rows?: unknown; skipped?: number; details?: { field?: string };
 }
 interface Res<T = Body> { status: number; body: T }
 function client() {
@@ -391,5 +393,99 @@ describe('ADR 0627 D2 — transition guards decided on the landed row', () => {
     await updateContact(r.body.contactId!, { stage: 'qualified', name: 'Patch Me' });
     await settle();
     expect(ofType('host.crm.contact.updated', tenantId), 'a multi-key patch that changes nothing is still not an update').toHaveLength(1);
+  });
+});
+
+// Campaign Studio CRM-12 — `dryRun: true` on the import route is a preview: one verdict
+// per row, and nothing written (no row, no email claim, no `imported` event). The proof
+// that the preview is honest is the last step of each case: the SAME body without
+// `dryRun` then creates exactly the rows the preview said it would, and fails the rest.
+// Sabotage run, one at a time (orgRoutes.ts): no `dryRun` guard on the company create; no
+// existing-contact read; the contact preview falling through to the write; no return
+// after the preview's answer. Each turned its case red. The in-file repeat check has
+// no sabotage run against it.
+describe('CRM-12 — import dry run', () => {
+  const imp = (orgId: string): string => `${CRM}/orgs/${encodeURIComponent(orgId)}/import`;
+
+  it('contacts: a verdict per row, nothing written, and the real import then does what the preview said', async () => {
+    const c = client();
+    const { tenantId } = await signup(c);
+    const orgId = await orgOf(c);
+    const taken = `taken-${n++}@x.test`;
+    await ensureContact({ tenantId, email: taken, name: 'Already here', actor: 'user:seed' });
+    await settle();
+    const before = (await listContacts(tenantId)).length;
+    const eventsBefore = ofType(IMPORTED, tenantId).length;
+    const fresh = `fresh-${n++}@x.test`;
+    const body = { entityType: 'contact', rows: [
+      { name: 'New', email: fresh },
+      { name: 'Clash', email: taken.toUpperCase() },
+      { name: 'Repeat', email: ` ${fresh} ` },
+      { email: `noname-${n++}@x.test` },
+      { name: 'No email' },
+      'not a row',
+    ] };
+
+    const dry = await c.post(imp(orgId), { ...body, dryRun: true });
+    expect(dry.status, JSON.stringify(dry.body)).toBe(200);
+    expect(dry.body).toEqual({
+      entityType: 'contact', dryRun: true, created: 2, skipped: 0,
+      errors: [
+        { index: 1, message: 'A contact with this email already exists.' },
+        { index: 2, message: 'This email is also on row 1 of this file.' },
+        { index: 3, message: 'name is required' },
+        { index: 5, message: 'row is not an object' },
+      ],
+      rows: [
+        { index: 0, verdict: 'create' },
+        { index: 1, verdict: 'error', message: 'A contact with this email already exists.' },
+        { index: 2, verdict: 'error', message: 'This email is also on row 1 of this file.' },
+        { index: 3, verdict: 'error', message: 'name is required' },
+        { index: 4, verdict: 'create' },
+        { index: 5, verdict: 'error', message: 'row is not an object' },
+      ],
+    });
+    await settle();
+    expect((await listContacts(tenantId)).length, 'the preview wrote a contact').toBe(before);
+    expect(ofType(IMPORTED, tenantId).length, 'the preview announced an import').toBe(eventsBefore);
+
+    // The preview took no email claim: the same file now imports, and matches it row for row.
+    const real = await c.post(imp(orgId), body);
+    expect(real.status, JSON.stringify(real.body)).toBe(200);
+    expect('dryRun' in real.body || 'rows' in real.body).toBe(false);
+    expect(real.body.created).toBe(dry.body.created);
+    expect((real.body.errors as Array<{ index: number }>).map((e) => e.index)).toEqual([1, 2, 3, 5]);
+    expect((await listContacts(tenantId)).length).toBe(before + 2);
+    await settle();
+    expect(ofType(IMPORTED, tenantId).length).toBe(eventsBefore + 1);
+  });
+
+  it('companies: dedupe shows as skip, nothing is written, and the real import matches', async () => {
+    const c = client();
+    await signup(c);
+    const orgId = await orgOf(c);
+    const companies = async (): Promise<number> => ((await c.get(`${CRM}/orgs/${encodeURIComponent(orgId)}/companies`)).body.companies as unknown[]).length;
+    const before = await companies();
+    const body = { entityType: 'company', dedupeBy: 'name', mapping: { Org: 'name' }, rows: [{ Org: 'Alpha' }, { Org: 'Beta' }, { Org: 'alpha' }, { Other: 'x' }] };
+    const dry = await c.post(imp(orgId), { ...body, dryRun: true });
+    expect(dry.status, JSON.stringify(dry.body)).toBe(200);
+    expect(dry.body).toMatchObject({ dryRun: true, created: 2, skipped: 1, errors: [{ index: 3, message: 'name is required' }] });
+    expect((dry.body.rows as Array<{ verdict: string }>).map((r) => r.verdict)).toEqual(['create', 'create', 'skip', 'error']);
+    expect(await companies()).toBe(before);
+    const real = await c.post(imp(orgId), body);
+    expect([real.body.created, real.body.skipped, (real.body.errors as unknown[]).length]).toEqual([2, 1, 1]);
+    expect(await companies()).toBe(before + 2);
+  });
+
+  it('a `dryRun` that is not a boolean is refused, and writes nothing', async () => {
+    const c = client();
+    const { tenantId } = await signup(c);
+    const orgId = await orgOf(c);
+    const before = (await listContacts(tenantId)).length;
+    for (const dryRun of ['true', 'false', 1, 0, null]) {
+      const r = await c.post(imp(orgId), { entityType: 'contact', dryRun, rows: [{ name: 'X' }] });
+      expect([r.status, r.body.details?.field], JSON.stringify(dryRun)).toEqual([400, 'dryRun']);
+    }
+    expect((await listContacts(tenantId)).length).toBe(before);
   });
 });

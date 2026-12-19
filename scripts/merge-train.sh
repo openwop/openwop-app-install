@@ -61,6 +61,11 @@
 # ~25 min plus a bisect, because the drain re-selected it every time. Push a fix (a
 # new head) and it is gated again; OPENWOP_TRAIN_RETRY_RED=1 gates it anyway.
 #
+# ONLY HEADS THAT ALREADY PASSED (2026-11-30, opt-in). OPENWOP_TRAIN_REQUIRE_READY=1
+# drops, with a SKIP line, every PR whose exact head scripts/train-ready.mjs does not
+# call READY (a green Tracegate pre-gate verdict), so a train tests only the
+# combination. Pick the PRs with `node scripts/train-ready.mjs --candidates`.
+#
 # MAIN MOVED DURING THE GATE: the train is rebuilt on the new main and re-gated
 # once (OPENWOP_TRAIN_RETRIES, default 1) instead of being abandoned. Under
 # Tracegate the re-gate only runs what the new commits can affect.
@@ -184,6 +189,10 @@ fi
 # instead of skipped, and the train went red in every bisect half on that test.
 TRAIN_RETRY_RED="${OPENWOP_TRAIN_RETRY_RED:-0}"
 unset OPENWOP_TRAIN_RETRY_RED
+# OPENWOP_TRAIN_EXPECT_HEADS ("<pr>:<sha> …", from the drain, ADR 1230 D5) is the
+# same kind of instruction: read once, kept from the gate and its train self-tests.
+TRAIN_EXPECT_HEADS="${OPENWOP_TRAIN_EXPECT_HEADS:-}"
+unset OPENWOP_TRAIN_EXPECT_HEADS
 # ADR 1229 switches (see the header). Read once; the master switch wins.
 on1229() { [ "${OPENWOP_TRAIN_ADR1229:-on}" != off ] && [ "${!1:-on}" != off ]; }
 # The serial-lane list is an instruction from THIS script to one gate. A value
@@ -211,6 +220,16 @@ TRAIN="${OPENWOP_TRAIN_DIR:-$(dirname "$MAIN_CHECKOUT")/$(basename "$MAIN_CHECKO
 # OPENWOP_TRAIN_LOCK exists for self-tests that run this script against the real
 # clone from inside a live train's gate; never set it to run a second train.
 TRAIN_LOCK="${OPENWOP_TRAIN_LOCK:-${MAIN_CHECKOUT}-train.lock}"
+# The release branch the train builds on and lands into: the remote's default
+# branch (origin/HEAD), as drain-backlog.sh reads it, else `main`. Book AI's is
+# `bookai/main`, and a train hardcoded to origin/main could not run there
+# (2026-12-15; its #402 was gated by hand). OPENWOP_TRAIN_BASE overrides. The
+# comments below say "main" for this branch.
+# `|| true`: this script runs under `set -euo pipefail`, and a clone with no
+# origin/HEAD (every self-test fixture) must fall back to main, not exit here.
+TRAIN_BASE="${OPENWOP_TRAIN_BASE:-$(git -C "$ROOT" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)}"
+TRAIN_BASE="${TRAIN_BASE:-main}"
+BASE_REF="origin/$TRAIN_BASE"
 
 say() { printf '\n\033[1m▶ %s\033[0m\n' "$*"; }
 # One Node for the train's installs AND its gate (scripts/lib/pin-node.sh): a native
@@ -268,12 +287,19 @@ for pr in "${PRS[@]}"; do
   info="$(gh pr view "$pr" --json state,baseRefName,headRefName,headRefOid,isDraft --jq '[.state,.baseRefName,.headRefName,.headRefOid,(.isDraft|tostring)]|@tsv')"
   IFS=$'\t' read -r state base head oid draft <<< "$info"
   if [ "$state" != "OPEN" ]; then echo "merge-train: #$pr is $state, not OPEN" >&2; exit 1; fi
-  if [ "$base" != "main" ]; then echo "merge-train: #$pr targets '$base', not main — retarget it first (do not stack)" >&2; exit 1; fi
+  if [ "$base" != "$TRAIN_BASE" ]; then echo "merge-train: #$pr targets '$base', not $TRAIN_BASE — retarget it first (do not stack)" >&2; exit 1; fi
   if [ "$draft" = "true" ]; then echo "merge-train: #$pr is a draft" >&2; exit 1; fi
   git -C "$ROOT" fetch -q origin "$head"
   if [ "$(git -C "$ROOT" rev-parse "origin/$head")" != "$oid" ]; then
     echo "merge-train: #$pr head moved while fetching ($head) — run again" >&2; exit 1
   fi
+  # A caller that selected a PR at a known head (the drain, for a reviewed risky PR:
+  # ADR 1230 D5) passes "<pr>:<sha> …"; a head that moved since is not trained.
+  for want in $TRAIN_EXPECT_HEADS; do
+    if [ "${want%%:*}" = "$pr" ] && [ "${want#*:}" != "$oid" ]; then
+      echo "merge-train: #$pr head is $oid, not the expected ${want#*:} (OPENWOP_TRAIN_EXPECT_HEADS) — not training it" >&2; exit 1
+    fi
+  done
   HEADS+=("$pr:$head:$oid")
   echo "  #$pr  $head  ${oid:0:9}"
 done
@@ -306,17 +332,77 @@ if [ -z "$GATE_REF" ] && [ "$TRAIN_RETRY_RED" != 1 ]; then
   PRS=("${KEEP[@]}")
 fi
 
+# ── only heads that already passed alone (OPENWOP_TRAIN_REQUIRE_READY=1) ──────
+# scripts/train-ready.mjs classifies each exact head READY / RED / UNKNOWN from the
+# Tracegate daemon's pre-gate verdicts and the red-heads ledger above. With the flag
+# set, a non-READY PR is dropped with a SKIP line, so the train tests only the
+# COMBINATION of PRs whose own tests already passed. READY covers the two vitest
+# lanes only (train-ready.mjs says exactly what), so the train still runs the whole
+# gate. Off by default. A selector that cannot answer refuses the train: with the
+# flag set, gating unclassified heads would be the silent fallback it exists to stop.
+if [ -z "$GATE_REF" ] && [ "${OPENWOP_TRAIN_REQUIRE_READY:-0}" = 1 ]; then
+  heads_arg=""
+  for pr in "${PRS[@]}"; do entry="$(head_of_early "$pr")"; heads_arg="${heads_arg:+$heads_arg,}$pr=${entry##*:}"; done
+  if ! ready_tsv="$(OPENWOP_TRAIN_RED_LEDGER="$RED_LEDGER" node "$ROOT/scripts/train-ready.mjs" --heads "$heads_arg" --tsv)"; then
+    echo "merge-train: OPENWOP_TRAIN_REQUIRE_READY=1 but scripts/train-ready.mjs could not classify the heads — not gating." >&2
+    exit 1
+  fi
+  KEEP=()
+  for pr in "${PRS[@]}"; do
+    line="$(printf '%s\n' "$ready_tsv" | awk -F'\t' -v p="$pr" '$1==p {print; exit}')"
+    cls="$(printf '%s' "$line" | cut -f2)"; why="$(printf '%s' "$line" | cut -f3-)"
+    if [ "$cls" = READY ]; then
+      echo "  READY #$pr: $why"; KEEP+=("$pr")
+    else
+      echo "  SKIP #$pr: not READY (${cls:-unclassified}: ${why:-no line from train-ready.mjs}) — OPENWOP_TRAIN_REQUIRE_READY=1"
+    fi
+  done
+  if [ "${#KEEP[@]}" -eq 0 ]; then
+    echo "merge-train: no PR's current head is READY (OPENWOP_TRAIN_REQUIRE_READY=1). Nothing to gate." >&2
+    exit 1
+  fi
+  PRS=("${KEEP[@]}")
+fi
+
 # ── build the train ──────────────────────────────────────────────────────────
 # build_train <pr>… — origin/main plus each listed PR head, merged in order.
 # Sets BASE_OID and TRAIN_TREE. Returns 1 (after explaining) if a PR does not merge.
 head_of() { local want="$1" e; for e in "${HEADS[@]}"; do [ "${e%%:*}" = "$want" ] && { echo "$e"; return 0; }; done; return 1; }
 # ADR 1199 — the cars the TRAIN must land (gh pr merge cannot reproduce their
 # tree), one "<pr>:<tree before the car>:<the car's last train commit>" each: a
-# car the hook allocated versions for, or whose merge conflicts it resolved.
+# car the hook allocated versions for, or whose merge conflicts it resolved, or
+# one whose clean merge GitHub would not reproduce (github_merges_alike).
 ALLOC_HOOK="scripts/train-allocate-versions.sh"
 ALLOCS=()
+# Every car, in the same "<pr>:<tree before>:<last train commit>" form: a car
+# GitHub refuses to merge although git merges it cleanly can still land by tree.
+CARS=()
+car_of() { local want="$1" e; for e in "${CARS[@]:-}"; do [ "${e%%:*}" = "$want" ] && { echo "$e"; return 0; }; done; return 1; }
 alloc_of() { local want="$1" e; for e in "${ALLOCS[@]:-}"; do [ "${e%%:*}" = "$want" ] && { echo "$e"; return 0; }; done; return 1; }
 has_alloc_hook() { [ "${OPENWOP_TRAIN_ALLOCATE:-on}" != off ] && [ -f "$TRAIN/$ALLOC_HOOK" ]; }
+# github_merges_alike <car oid> — would GitHub's own merge of the car onto the
+# train before it give the train's tree? The train merges in a worktree, where
+# the repo's .gitattributes apply (merge=union, say); GitHub's server-side merge
+# does not apply them, so a car that merged cleanly here can be refused there as
+# conflicting, after a green gate, halfway through landing. That merge is redone
+# here the way GitHub does it: in the repository with no worktree, where in-tree
+# attributes are not read. A conflict, or another tree, means the car must land
+# by tree, like an allocated one.
+# bare_merge_tree <repo dir> <a> <b> — git's merge of a and b as GitHub makes it
+# (no worktree attributes); prints the tree, fails on a conflict. Run from inside
+# the git dir: git reads in-tree attributes by the current directory, even with
+# --git-dir and core.bare (measured on git 2.39).
+bare_merge_tree() {
+  local common out
+  common="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)"
+  out="$(cd "$common" && git --git-dir="$common" -c core.bare=true merge-tree --write-tree "$2" "$3" 2>/dev/null)" || return 1
+  head -1 <<<"$out"
+}
+github_merges_alike() {
+  local tree
+  tree="$(bare_merge_tree "$TRAIN" "$(git -C "$TRAIN" rev-parse HEAD^1)" "$1")" || return 1
+  [ "$tree" = "$(git -C "$TRAIN" rev-parse 'HEAD^{tree}')" ]
+}
 # resolve_merge <pr> <head> <oid> — the car's merge stopped on conflicts. The
 # hook may resolve conflicts in files that are DERIVED (a version line, a
 # digest, a lock its tools rewrite), and must leave any other conflict alone,
@@ -340,8 +426,11 @@ resolve_merge() {
 # just merged (HEAD of the train) and commit what it changed. Returns 1 on failure.
 allocate_versions() {
   local pr="$1" head="$2" oid="$3" resolved="${4:-0}" before out
-  has_alloc_hook || return 0
   before="$(git -C "$TRAIN" rev-parse 'HEAD^1')"
+  if ! has_alloc_hook; then
+    [ "$resolved" != 1 ] || ALLOCS+=("$pr:$(git -C "$TRAIN" rev-parse "$before^{tree}"):$(git -C "$TRAIN" rev-parse HEAD)")
+    return 0
+  fi
   if ! out="$(cd "$TRAIN" && OPENWOP_TRAIN_GATE=1 bash "$ALLOC_HOOK" allocate "$before" "$oid" "$BASE_OID" 2>&1)"; then
     printf '%s\n' "$out" | sed 's/^/    /' >&2
     echo "merge-train: #$pr: $ALLOC_HOOK could not allocate versions for it (output above). Nothing was gated." >&2
@@ -365,17 +454,17 @@ allocate_versions() {
 }
 build_train() {
   git -C "$ROOT" fetch -q origin
-  BASE_OID="$(git -C "$ROOT" rev-parse origin/main)"
+  BASE_OID="$(git -C "$ROOT" rev-parse "$BASE_REF")"
   if [ ! -d "$TRAIN" ]; then
     say "creating the train worktree at $TRAIN"
-    git -C "$ROOT" worktree add -q --detach "$TRAIN" origin/main
+    git -C "$ROOT" worktree add -q --detach "$TRAIN" "$BASE_REF"
   fi
   if [ -n "$(git -C "$TRAIN" status --porcelain)" ]; then
     echo "merge-train: $TRAIN has uncommitted changes — not touching it" >&2; exit 1
   fi
   git -C "$TRAIN" checkout -q --detach "$BASE_OID"
-  ALLOCS=()
-  local pr entry head oid merge_out merged resolved
+  ALLOCS=(); CARS=()
+  local pr entry head oid merge_out merged resolved before
   for pr in "$@"; do
     entry="$(head_of "$pr")"
     IFS=: read -r pr head oid <<< "$entry"
@@ -397,7 +486,15 @@ build_train() {
       fi
       return 1
     fi
+    # A clean merge that only the repo's own merge attributes made clean: GitHub
+    # would refuse it, so the train lands it by tree (as a resolved car).
+    if [ "$resolved" = 0 ] && ! github_merges_alike "$oid"; then
+      resolved=1
+      echo "  #$pr  merged cleanly only under the repo's .gitattributes; GitHub's merge would differ, so the train lands it by tree"
+    fi
+    before="$(git -C "$TRAIN" rev-parse 'HEAD^1^{tree}')"
     allocate_versions "$pr" "$head" "$oid" "$resolved" || return 1
+    CARS+=("$pr:$before:$(git -C "$TRAIN" rev-parse HEAD)")
   done
   TRAIN_TREE="$(git -C "$TRAIN" rev-parse 'HEAD^{tree}')"
   say "train built on ${BASE_OID:0:9} — tree ${TRAIN_TREE:0:12} (#$*)"
@@ -422,11 +519,15 @@ if [ -f "$ROOT/scripts/lib/release-bus.sh" ]; then
     local rc="$1" merged="" red=""
     merged="$(IFS=,; echo "${MERGED[*]:-}")"; red="$(IFS=,; echo "${CULPRITS[*]:-}")"
     printf '{"kind":"gate","phase":"result","prs":"%s","exit":%s,"merged":"%s","red":"%s","base":"%s","tree":"%s","main":"%s","where":"%s","flaky":"%s","result":"%s"}' \
-      "$BUS_PRS" "$rc" "$merged" "$red" "${BASE_OID:-}" "${TRAIN_TREE:-}" "$(git -C "$ROOT" rev-parse -q --verify origin/main 2>/dev/null || true)" "${GATE_WHERE:-}" "${FLAKY_LANDED:-}" \
+      "$BUS_PRS" "$rc" "$merged" "$red" "${BASE_OID:-}" "${TRAIN_TREE:-}" "$(git -C "$ROOT" rev-parse -q --verify "$BASE_REF" 2>/dev/null || true)" "${GATE_WHERE:-}" "${FLAKY_LANDED:-}" \
       "$([ "$rc" -eq 0 ] && { [ -n "${FLAKY_LANDED:-}" ] && echo GREEN-WITH-FLAKY || echo GREEN; } || { [ -n "$red" ] && echo "RED #${red//,/ #}" || echo "STOPPED rc=$rc"; })"
   }
   release_bus_hold "gate-$(hostname -s 2>/dev/null || hostname)-$$" gate train_bus_end --prs "$BUS_PRS" --base "$BASE_OID" --tree "$TRAIN_TREE"
   release_bus publish "{\"kind\":\"gate\",\"phase\":\"start\",\"prs\":\"$BUS_PRS\",\"base\":\"$BASE_OID\",\"tree\":\"$TRAIN_TREE\"}"
+  # ADR 1253 P0 — share this machine's gate timing logs (as of the gates before
+  # this one) so another machine can read the baseline. Detached and fail-open:
+  # it never delays the train, and nothing reads its result.
+  if [ -f "$ROOT/scripts/stage-times-share.mjs" ]; then ( node "$ROOT/scripts/stage-times-share.mjs" push >/dev/null 2>&1 & ) || true; fi
 else
   release_bus() { return 0; }
 fi
@@ -531,6 +632,82 @@ gate_train() {
   fi
 }
 
+# request_merge <pr> <head> — ask GitHub to merge the PR at exactly <head>; print
+# what gh said. Its exit code is not the result (see the header): the caller
+# reads the PR's state.
+request_merge() {
+  if [ "$OWN_FREEZE" -eq 1 ]; then
+    bash "$ROOT/scripts/release-freeze.sh" merge "$1" --holder "$OPENWOP_FREEZE_HOLDER" --match-head-commit "$2" 2>&1 || true
+  else
+    gh pr merge "$1" --merge --match-head-commit "$2" 2>&1 || true
+  fi
+}
+# land_plain <pr> <gated head> — land a car the train did not allocate for.
+# GitHub can refuse a merge git makes cleanly: its `mergeable` verdict is
+# computed asynchronously and, on 2026-12-10 (an adopter's train T12e, during
+# a GitHub Pull Requests incident), it held "has merge conflicts" for minutes on
+# two cars that git merges with no conflict. So a refusal is not taken as a
+# conflict on GitHub's word: git redoes the merge of main and the gated head as
+# GitHub would. A real conflict stops the train as before. A clean one is asked
+# again, OPENWOP_TRAIN_MERGE_RETRIES times (default 3) OPENWOP_TRAIN_MERGE_RETRY_S
+# seconds apart (default 30); still refused, the car lands by tree through
+# land_allocated, whose push makes GitHub recompute, and whose checks (main's
+# tree is the train's tree before the car; the head is the gated one) hold.
+# A retry is only safe onto the main the train expects at this car (MAIN_AT, a
+# COMMIT: NOW_OID for the first car, then the merge each landing made). A clean
+# merge onto a main a peer moved since would land the car onto a tree nobody
+# gated, and the final tree check would only notice after main was ungated. So
+# after any refusal, a main that is not MAIN_AT stops the train, as a refusal
+# did before. Commits, not trees: under ADR 1228 the train may sit on a main
+# whose tree is not the gated before-tree. The check runs right after each
+# refusal (no point waiting on a moved main), and AGAIN, after a fresh fetch,
+# right before each retry request (after the sleep, when a peer may have landed)
+# and right before the land-by-tree fallback. What remains is the moment between
+# that fetch and GitHub acting on the request; GitHub's merge API has no base
+# precondition to close it, and the final tree check reports it.
+# main_unmoved <pr> <when> — fetch; 0 if origin/main is MAIN_AT, else say so, 1.
+# A failed fetch is a stop, never a pass: every caller runs it under `||`, where
+# bash ignores set -e, and a stale origin/main still reads as MAIN_AT. Fetches
+# fail most during the GitHub incidents this retry path exists for.
+main_unmoved() {
+  local tip want="${MAIN_AT:-unknown}"
+  git -C "$ROOT" fetch -q origin || { echo "merge-train: could not fetch origin to re-check main ($2); stopping, #$1 not merged. Earlier PRs in this train ARE merged." >&2; return 1; }
+  tip="$(git -C "$ROOT" rev-parse "$BASE_REF")"
+  [ -n "${MAIN_AT:-}" ] && [ "$tip" = "$MAIN_AT" ] && return 0
+  echo "merge-train: #$1 was refused, and main moved since the train expected it (expected ${want:0:9}, now ${tip:0:9}; seen $2): landing it now would put it onto a tree nobody gated — stopping. #$1 is NOT merged; earlier PRs in this train ARE." >&2
+  return 1
+}
+land_plain() {
+  local pr="$1" expected="$2" said state tip car n=0
+  local retries="${OPENWOP_TRAIN_MERGE_RETRIES:-3}" wait_s="${OPENWOP_TRAIN_MERGE_RETRY_S:-30}"
+  while :; do
+    if [ "$n" -gt 0 ]; then main_unmoved "$pr" "after the wait, before retry $n" || return 1; fi
+    said="$(request_merge "$pr" "$expected")"
+    state="$(gh pr view "$pr" --json state --jq .state)"
+    [ "$state" != MERGED ] || return 0
+    [ "$state" = OPEN ] || { echo "merge-train: #$pr is $state after merge — stopping. Earlier PRs in this train ARE merged.${said:+ GitHub said: $(tr '\n' ' ' <<<"$said")}" >&2; return 1; }
+    git -C "$ROOT" fetch -q origin || { echo "merge-train: could not fetch origin to re-check main (right after the refusal); stopping, #$pr not merged. Earlier PRs in this train ARE merged." >&2; return 1; }
+    tip="$(git -C "$ROOT" rev-parse "$BASE_REF")"
+    if ! bare_merge_tree "$ROOT" "$tip" "$expected" >/dev/null; then
+      echo "merge-train: #$pr is OPEN after merge, and git also finds a conflict between main (${tip:0:9}) and its gated head — stopping. Earlier PRs in this train ARE merged.${said:+ GitHub said: $(tr '\n' ' ' <<<"$said")}" >&2
+      return 1
+    fi
+    if [ -z "${MAIN_AT:-}" ] || [ "$tip" != "$MAIN_AT" ]; then
+      main_unmoved "$pr" "right after the refusal" || { [ -z "$said" ] || echo "             GitHub said: $(tr '\n' ' ' <<<"$said")" >&2; return 1; }
+    fi
+    n=$((n + 1))
+    if [ "$n" -gt "$retries" ]; then break; fi
+    echo "  #$pr  GitHub refused the merge (${said:+$(tr '\n' ' ' <<<"$said" | cut -c1-160)}), but git merges it cleanly onto main; asking again in ${wait_s}s ($n/$retries)"
+    sleep "$wait_s"
+  done
+  main_unmoved "$pr" "before landing by tree" || return 1
+  if ! car="$(car_of "$pr")"; then
+    echo "merge-train: #$pr is still refused by GitHub and the train has no record of its gated tree — stopping. Earlier PRs in this train ARE merged." >&2
+    return 1
+  fi
+  echo "  #$pr  still refused after $retries retries though git merges it cleanly; landing it by its gated tree"
+  land_allocated "$pr" "$expected" "$car"
+}
 # land_allocated <pr> <gated head> <entry> — ADR 1199. Land a car the train
 # allocated for or resolved. GitHub stays the only writer to main:
 #   1. main's tree must be the train's tree before this car (else stop: something
@@ -547,8 +724,8 @@ gate_train() {
 land_allocated() {
   local pr="$1" expected="$2" alloc="$3" before_tree commit tip state live branch u i
   IFS=: read -r _ before_tree commit <<< "$alloc"
-  git -C "$ROOT" fetch -q origin
-  tip="$(git -C "$ROOT" rev-parse origin/main)"
+  git -C "$ROOT" fetch -q origin || { echo "merge-train: could not fetch origin to check main before landing #$pr by tree; stopping, #$pr not merged. Earlier PRs in this train ARE merged." >&2; return 1; }
+  tip="$(git -C "$ROOT" rev-parse "$BASE_REF")"
   if [ "$(git -C "$ROOT" rev-parse "$tip^{tree}")" != "$before_tree" ]; then
     echo "merge-train: main's tree before #$pr (${tip:0:9}) is not the train's tree before it. Not landing #$pr or anything after it." >&2
     echo "             Earlier PRs in this train ARE merged. Re-run the train for the rest." >&2
@@ -584,8 +761,8 @@ land_allocated() {
     echo "merge-train: #$pr is $state after merge (its branch moved after the update?) — stopping. Earlier PRs in this train ARE merged." >&2
     return 1
   fi
-  git -C "$ROOT" fetch -q origin
-  if [ "$(git -C "$ROOT" rev-parse 'origin/main^{tree}')" != "$(git -C "$ROOT" rev-parse "$commit^{tree}")" ]; then
+  git -C "$ROOT" fetch -q origin || { echo "merge-train: #$pr merged, but origin could not be fetched to check main's tree. Stopping; treat main as unverified." >&2; return 1; }
+  if [ "$(git -C "$ROOT" rev-parse "$BASE_REF^{tree}")" != "$(git -C "$ROOT" rev-parse "$commit^{tree}")" ]; then
     echo "merge-train: #$pr merged, but main's tree is NOT the gated tree after it (something else landed). Stopping; treat main as ungated." >&2
     return 1
   fi
@@ -664,7 +841,7 @@ docs_moved_ok() {
   [ "$grc" -eq 0 ] || { DOCS_WHY="the static checks or a history reader are RED on the gated tree plus $DOCS_PATHS"; return 1; }
   # Still the main that was checked?
   git -C "$ROOT" fetch -q origin
-  [ "$(git -C "$ROOT" rev-parse origin/main)" = "$NOW_OID" ] || { DOCS_WHY="main moved again during the docs check"; return 1; }
+  [ "$(git -C "$ROOT" rev-parse "$BASE_REF")" = "$NOW_OID" ] || { DOCS_WHY="main moved again during the docs check"; return 1; }
   DOCS_OVERLAY_TREE="$ov"
 }
 
@@ -678,10 +855,10 @@ merge_train() {
     remote_gate_check_accept || exit 1
   fi
   git -C "$ROOT" fetch -q origin
-  NOW_OID="$(git -C "$ROOT" rev-parse origin/main)"
+  NOW_OID="$(git -C "$ROOT" rev-parse "$BASE_REF")"
   EXPECT_TREE="$TRAIN_TREE"
   if [ "$NOW_OID" != "$BASE_OID" ]; then
-    echo "merge-train: origin/main moved during the gate (${BASE_OID:0:9} → ${NOW_OID:0:9})." >&2
+    echo "merge-train: $BASE_REF moved during the gate (${BASE_OID:0:9} → ${NOW_OID:0:9})." >&2
     # ADR 1228: a main that moved ONLY by docs-lane merges no test of this train
     # can see lands without a re-gate, onto the gated tree plus those docs.
     if docs_moved_ok; then
@@ -726,32 +903,37 @@ merge_train() {
   local alloc
   # ADR 1232 D3: heavy.sh must not stop a train at its max hold mid-merge.
   [ -z "${OPENWOP_HEAVY_PHASE_FILE:-}" ] || echo merging > "$OPENWOP_HEAVY_PHASE_FILE" 2>/dev/null || true
+  # MAIN_AT: the main COMMIT the train expects before the next car (land_plain
+  # retries only onto it). It starts at the main the train checked above, and
+  # advances to each landing's merge commit only when that commit's first parent
+  # is MAIN_AT, i.e. nothing else landed in between; otherwise it is cleared, and
+  # any later refusal stops the train.
+  MAIN_AT="$NOW_OID"
+  local landed
   for pr in "$@"; do
     expected="$(head_of "$pr")"; expected="${expected##*:}"
     say "merging #$pr"
     if alloc="$(alloc_of "$pr")"; then
       land_allocated "$pr" "$expected" "$alloc" || exit 1
-      continue
-    fi
-    if [ "$OWN_FREEZE" -eq 1 ]; then
-      bash "$ROOT/scripts/release-freeze.sh" merge "$pr" --holder "$OPENWOP_FREEZE_HOLDER" --match-head-commit "$expected" >/dev/null 2>&1 || true
     else
-      gh pr merge "$pr" --merge --match-head-commit "$expected" >/dev/null 2>&1 || true   # exit code is not the result — see header
+      land_plain "$pr" "$expected" || exit 1
     fi
-    state="$(gh pr view "$pr" --json state --jq .state)"
-    if [ "$state" != "MERGED" ]; then
-      echo "merge-train: #$pr is $state after merge — stopping. Earlier PRs in this train ARE merged." >&2
-      exit 1
+    git -C "$ROOT" fetch -q origin
+    landed="$(git -C "$ROOT" rev-parse "$BASE_REF")"
+    if [ -n "$MAIN_AT" ] && [ "$(git -C "$ROOT" rev-parse -q --verify "$landed^1" 2>/dev/null)" = "$MAIN_AT" ]; then
+      MAIN_AT="$landed"
+    else
+      MAIN_AT=""
     fi
   done
   [ -z "${OPENWOP_HEAVY_PHASE_FILE:-}" ] || : > "$OPENWOP_HEAVY_PHASE_FILE" 2>/dev/null || true
   git -C "$ROOT" fetch -q origin
-  LANDED_TREE="$(git -C "$ROOT" rev-parse 'origin/main^{tree}')"
+  LANDED_TREE="$(git -C "$ROOT" rev-parse "$BASE_REF^{tree}")"
   if [ "$LANDED_TREE" = "$EXPECT_TREE" ]; then
     if [ "$EXPECT_TREE" = "$TRAIN_TREE" ]; then
-      say "merged $# PR(s); main is $(git -C "$ROOT" rev-parse --short origin/main) and its tree is the tree that was gated"
+      say "merged $# PR(s); main is $(git -C "$ROOT" rev-parse --short "$BASE_REF") and its tree is the tree that was gated"
     else
-      say "merged $# PR(s); main is $(git -C "$ROOT" rev-parse --short origin/main) and its tree is the gated tree plus the docs-only merges ($DOCS_PATHS)"
+      say "merged $# PR(s); main is $(git -C "$ROOT" rev-parse --short "$BASE_REF") and its tree is the gated tree plus the docs-only merges ($DOCS_PATHS)"
     fi
   else
     echo "merge-train: merged, but main's tree (${LANDED_TREE:0:12}) is NOT the expected tree (${EXPECT_TREE:0:12}; gated ${TRAIN_TREE:0:12})." >&2
@@ -820,6 +1002,9 @@ classify_red() {
     cls=unknown; why="every failing file passes alone (not classed: no packet text)"
   fi
   [ -n "$files" ] || { echo "  red: no failing files readable from the red packets"; return 0; }
+  # ADR 1253 D6: one parseable line, so a drain that sees this train leave its whole
+  # batch open can name the failing files and the open PRs that touch them.
+  echo "merge-train: failing files: $(printf '%s\n' "$files" | grep . | tr '\n' ' ' | sed 's/ *$//')"
   if [ "$cls" = assertion ]; then
     RED_CLASS=assertion; RED_WHY="$why"; echo "  red: $why — a real red, not re-run as a flake"; return 0
   fi
@@ -914,12 +1099,33 @@ train_verdict() {   # train_verdict <gated commit> → VERDICT, VERDICT_REASON
     });' 2>/dev/null)" || return 0
   VERDICT="${parsed%%$'\t'*}"; VERDICT_REASON="${parsed#*$'\t'}"
 }
+# ADR 1253 D3 / P4, ADVISORY: which car does the red point at, from what the
+# failing tests loaded (scripts/train-blame.mjs)? It prints one line and logs the
+# prediction; blame_settle logs what the bisect then left open, so the two can be
+# scored (`node scripts/train-blame.mjs score`). It decides NOTHING: the train
+# bisects exactly as before, and every failure here is swallowed.
+# OPENWOP_TRAIN_BLAME=off skips it.
+BLAME_ASKED=""
+BLAME_VOID=""   # set when a bisect half did not build: it was never gated, so the bisect has no full answer
+blame_note() {   # blame_note <gated commit> <pr>…
+  local h="$1" pr entry cars=""; shift
+  [ "${OPENWOP_TRAIN_BLAME:-on}" != off ] && [ -f "$ROOT/scripts/train-blame.mjs" ] || return 0
+  for pr in "$@"; do entry="$(head_of "$pr" 2>/dev/null)" || continue; cars="${cars:+$cars,}$pr=${entry##*:}"; done
+  [ -n "$cars" ] || return 0
+  ( cd "$ROOT" && node scripts/train-blame.mjs predict --head "$h" --base "$BASE_OID" --train "$TRACEGATE_TRAIN_ID" --cars "$cars" --since "${GATE_STARTED:-}" 2>/dev/null | sed 's/^/  /' ) || true
+  BLAME_ASKED=1
+}
+blame_settle() {   # the bisect is over: log the cars it left open (none = no culprit found)
+  [ -n "$BLAME_ASKED" ] && [ -f "$ROOT/scripts/train-blame.mjs" ] || return 0
+  ( cd "$ROOT" && node scripts/train-blame.mjs actual --train "$TRACEGATE_TRAIN_ID" --culprits "$(IFS=,; echo "${CULPRITS[*]:-}")" >/dev/null 2>&1 ) || true
+}
 verdict_stops() {   # verdict_stops <gated commit> <pr>… — 0, and the train stops, on do-not-bisect
   local h="$1"; shift
   [ -z "$GATE_REF" ] || return 1
   [ "$h" != "$TRACEGATE_VERDICT_DONE" ] || return 1   # already asked: it said bisect
   train_verdict "$h"
   echo "  red verdict for #$* at ${h:0:9} (train $TRACEGATE_TRAIN_ID): $VERDICT — $VERDICT_REASON"
+  blame_note "$h" "$@"
   case "$VERDICT" in
     do-not-bisect:*) ;;
     *) TRACEGATE_VERDICT_DONE="$h"; return 1 ;;
@@ -931,11 +1137,12 @@ verdict_stops() {   # verdict_stops <gated commit> <pr>… — 0, and the train 
 
 # A gated half's train, kept while its sibling gates (both halves are gated
 # before either is acted on, so the sibling rule above can see both).
-save_state() { printf '%s|%s|%s|%s|%s' "$BASE_OID" "$TRAIN_TREE" "$(git -C "$TRAIN" rev-parse HEAD)" "$GATE_STARTED" "${ALLOCS[*]:-}"; }
+save_state() { printf '%s|%s|%s|%s|%s|%s' "$BASE_OID" "$TRAIN_TREE" "$(git -C "$TRAIN" rev-parse HEAD)" "$GATE_STARTED" "${ALLOCS[*]:-}" "${CARS[*]:-}"; }
 restore_state() {
-  local allocs
-  IFS='|' read -r BASE_OID TRAIN_TREE TRAIN_HEAD GATE_STARTED allocs <<< "$1"
+  local allocs cars
+  IFS='|' read -r BASE_OID TRAIN_TREE TRAIN_HEAD GATE_STARTED allocs cars <<< "$1"
   ALLOCS=(); [ -z "$allocs" ] || read -r -a ALLOCS <<< "$allocs"
+  CARS=(); [ -z "$cars" ] || read -r -a CARS <<< "$cars"
   git -C "$TRAIN" checkout -q --detach "$TRAIN_HEAD"
 }
 
@@ -1040,7 +1247,7 @@ settle() {
     return 0
   fi
   if [ -n "$GATE_REF" ]; then
-    echo; echo "probe GREEN: origin/main ${BASE_OID:0:9} + ${GATE_REF} (tree ${TRAIN_TREE:0:12})"
+    echo; echo "probe GREEN: $BASE_REF ${BASE_OID:0:9} + ${GATE_REF} (tree ${TRAIN_TREE:0:12})"
     MERGED+=("$@"); return 0
   fi
   if [ "$DO_MERGE" -eq 0 ]; then
@@ -1119,7 +1326,7 @@ bisect_halves() {
   REMOTE_ELIGIBLE=0   # P6: bisection sub-gates run locally
   if on1229 OPENWOP_TRAIN_ONE_SIDED && [ "$DO_MERGE" -eq 1 ] && [ -z "$GATE_REF" ]; then
     say "train RED — bisecting: #${left[*]} | #${right[*]} (one-sided: the left half first)"
-    if build_train "${left[@]}"; then gate_train "${left[@]}" || lrc=$?; lstate="$(save_state)"; fi
+    if build_train "${left[@]}"; then gate_train "${left[@]}" || lrc=$?; lstate="$(save_state)"; else BLAME_VOID=1; fi
     if [ -n "$lstate" ] && [ "$lrc" -eq 0 ]; then
       restore_state "$lstate"; settle 0 0 "${left[@]}"
       [ -z "$STOP_VERDICT" ] || return 0
@@ -1140,9 +1347,9 @@ bisect_halves() {
     say "left half #${left[*]} is RED — gating the right half #${right[*]} on the same main before acting on either"
   else
     say "train RED — bisecting: #${left[*]} | #${right[*]} (gating both halves before acting on either)"
-    if build_train "${left[@]}"; then gate_train "${left[@]}" || lrc=$?; lstate="$(save_state)"; fi
+    if build_train "${left[@]}"; then gate_train "${left[@]}" || lrc=$?; lstate="$(save_state)"; else BLAME_VOID=1; fi
   fi
-  if build_train "${right[@]}"; then gate_train "${right[@]}" || rrc=$?; rstate="$(save_state)"; fi
+  if build_train "${right[@]}"; then gate_train "${right[@]}" || rrc=$?; rstate="$(save_state)"; else BLAME_VOID=1; fi
   if [ -n "$lstate" ] && [ "$lrc" -ne 0 ]; then restore_state "$lstate"; verdict_stops "$TRAIN_HEAD" "${left[@]}" && return 0; fi
   if [ -n "$rstate" ] && [ "$rrc" -ne 0 ]; then restore_state "$rstate"; verdict_stops "$TRAIN_HEAD" "${right[@]}" && return 0; fi
   if [ -n "$lstate" ] && [ "$lrc" -eq 0 ]; then restore_state "$lstate"; settle 0 0 "${left[@]}"; fi
@@ -1193,9 +1400,15 @@ for batch in "${BATCHES[@]}"; do
   fi
 done
 if [ -n "$GATE_REF" ] && [ "${#CULPRITS[@]}" -gt 0 ]; then
-  echo "probe RED: origin/main ${BASE_OID:0:9} + ${GATE_REF}" >&2
+  echo "probe RED: $BASE_REF ${BASE_OID:0:9} + ${GATE_REF}" >&2
   exit 1
 fi
+# Score a prediction only against a real bisect answer. None of these is one: a
+# stop or a not-a-PR; --no-bisect (it blames every car); a half or batch that did
+# not build (never gated, so an empty CULPRITS would read as "no culprit"); more
+# than one batch (one train id, several predictions). BLAME_VOID covers the bisect
+# halves whose failed build is recorded nowhere else.
+if [ -z "$STOP_VERDICT" ] && [ "${#NOT_A_PR[@]}" -eq 0 ] && [ "$BISECT" = 1 ] && [ "${#CONFLICTED[@]}" -eq 0 ] && [ -z "$BLAME_VOID" ] && [ "${#BATCHES[@]}" -le 1 ]; then blame_settle; fi
 if [ -n "$STOP_VERDICT" ]; then
   OPEN_PRS=()
   for pr in "${PRS[@]}"; do

@@ -20,6 +20,7 @@ import type {
 } from '../inMemorySurfaces.js';
 import { requireDurableStorage, scanPrefix } from './durableStore.js';
 import { readEmbedderId, selectComparable } from '../vector/embedderIdentity.js';
+import { readDocumentIds, rowsInDocuments } from '../vector/documentScope.js';
 import { cosine, tokenize, assertSafeFilter, matchesFilter, project, applySort } from './queryHelpers.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -92,14 +93,15 @@ export function createDurableVector(scope: BundleScope): VectorSurface {
       }
       return { upserted: arr.length };
     },
-    async query({ namespace, vector, topK, embedderId }) {
+    async query({ namespace, vector, topK, embedderId, documentIds }) {
       const q = vector as number[];
       const eid = readEmbedderId(embedderId);
       const entries = await listParsed<VectorEntry>(prefix(namespace), 'vector.query');
       // A stored row with a non-string embedderId is treated as unstamped (legacy).
       const rows = entries.map(({ value: e }) => (typeof e.embedderId === 'string' ? e : { ...e, embedderId: undefined }));
       const { eligible, reembedNeeded } = selectComparable(rows, eid);
-      const results = eligible.map((e) => ({ id: e.id, score: cosine(q, e.vector), metadata: e.metadata }));
+      // ADR 1250 D3 — the document restriction applies before the sort and the cut.
+      const results = rowsInDocuments(eligible, readDocumentIds(documentIds)).map((e) => ({ id: e.id, score: cosine(q, e.vector), metadata: e.metadata }));
       results.sort((a, b) => b.score - a.score);
       const k = typeof topK === 'number' && topK > 0 ? topK : 10;
       return { matches: results.slice(0, k), ...(reembedNeeded ? { reembedNeeded: true } : {}) };

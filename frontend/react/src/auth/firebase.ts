@@ -165,6 +165,9 @@ let auth: Auth | null = null;
 let app: FirebaseApp | null = null;
 let authMod: AuthMod | null = null;
 let cachedUser: User | null = null;
+// Continuation identity only, never a second credential/UID store. Both SDK
+// emissions and demand refreshes supersede older held token promises (incl ABA).
+let tokenPublication: object = Object.freeze({});
 /** Memoized init so concurrent first-callers share one SDK load + initializeApp. */
 let initPromise: Promise<Auth | null> | null = null;
 
@@ -202,8 +205,24 @@ async function ensureInitAsync(): Promise<Auth | null> {
     cachedUser = auth.currentUser;
     // Keep the cache in sync + propagate the fresh ID token to the shared
     // client/config cache so authedHeaders() reads it synchronously on fetch.
-    am.onIdTokenChanged(auth, async (u) => {
+    const instance = auth;
+    const beginTokenPublication = (u: User | null): (() => boolean) => {
+      const generation = Object.freeze({});
+      tokenPublication = generation;
+      return () => auth === instance && instance.currentUser === u
+        && cachedUser === u && tokenPublication === generation;
+    };
+    am.onIdTokenChanged(instance, async (u) => {
+      // A delayed delivery from an obsolete SDK instance/user cannot even retire
+      // the real current publication generation or replace the cached SDK user.
+      if (auth !== instance || instance.currentUser !== u) return;
+      const changedUser = cachedUser !== u;
       cachedUser = u;
+      const current = beginTokenPublication(u);
+      // Do not keep attaching A's credential while B's token is still awaited.
+      // This ordinary invalidation may reenter; never resume over a newer SDK event.
+      if (changedUser && current()) containAuthChangeDispatch('onIdTokenChanged', () => setCurrentIdToken(null));
+      if (!current()) return;
       // #6214 — the `try` covers ONLY `getIdToken()`. It used to wrap the
       // dispatch too, so a throwing auth-change listener took the catch, replaced
       // the valid token Firebase had just issued with null, and the tab acted
@@ -213,7 +232,10 @@ async function ensureInitAsync(): Promise<Auth | null> {
       if (u) {
         try { token = await u.getIdToken(); } catch { token = null; }
       }
-      containAuthChangeDispatch('onIdTokenChanged', () => setCurrentIdToken(token));
+      // ADR 1148 §1.3 — publish only if no newer SDK event or demand refresh has
+      // superseded this one while the token was awaited (a stale A token must not
+      // land after B's).
+      if (current()) containAuthChangeDispatch('onIdTokenChanged', () => setCurrentIdToken(token));
     });
     // The sync fetch path can SEE that the cached token expired but cannot await a
     // new one, so it calls this. The SDK's proactive refresh is a `setTimeout` and
@@ -222,13 +244,16 @@ async function ensureInitAsync(): Promise<Auth | null> {
     // past the SDK's own cache; the result lands via `onIdTokenChanged` above (and
     // directly, in case the value is unchanged and no event fires).
     registerIdTokenRefresher(() => {
-      const u = auth?.currentUser ?? cachedUser;
-      if (!u) return;
+      const u = instance.currentUser;
+      if (auth !== instance || !u || cachedUser !== u) return;
+      const current = beginTokenPublication(u);
       void u.getIdToken(true).then(
         // #6214 — contained: a listener failure here used to escape as an
         // unhandled rejection (the rejection handler below cannot catch it).
-        (token) => { containAuthChangeDispatch('idTokenRefresh', () => setCurrentIdToken(token)); },
-        () => { /* offline / revoked — the cooldown throttles the retry */ },
+        // ADR 1148 §1.3 — a superseded refresh never publishes over a newer token.
+        (token) => { if (current()) containAuthChangeDispatch('idTokenRefresh', () => setCurrentIdToken(token)); },
+        // Offline / revoked: keep the last credential; the cooldown throttles the retry.
+        () => { /* a failed refresh never clears a token */ },
       );
     });
     return auth;

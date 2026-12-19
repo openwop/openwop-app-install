@@ -4,6 +4,8 @@
  *
  * Gate order on a transition (ADR 1005 D3; each refusal writes nothing):
  *   1. advertised, else 404 (also the reserved `roster` / `org-chart` ids);
+ *      then the workspace's `agent-deployments` toggle, else 404, and its plan
+ *      entitlement, else 403 (core-shrink Wave 1, ADR 1241: `requireFeatureEnabled`);
  *   2. key-lane scope: a key that declares scopes needs the literal `deploy:*`;
  *   3. membership authority (`packs:publish`), BEFORE anything is loaded, so a
  *      caller without it learns nothing about which versions exist;
@@ -25,6 +27,7 @@ import { resolveAgentForTenant } from '../../host/agentVisibility.js';
 import { fromWireRunId } from '../../host/v2Ids.js';
 import { canonicalDecider } from '../../host/delegatedSubject.js';
 import { canonicalReviewerUserId } from '../../host/approverResolution.js';
+import { requireFeatureEnabled } from '../featureRoute.js';
 import { agentDeploymentFacet } from './capability.js';
 import { applyTransition, audit, isReservedAgent, listDeployments } from './service.js';
 import { DEPLOYMENT_STATES, DEPLOYMENT_TRANSITIONS, wireView, type DeploymentTransition, type TransitionRequest } from './types.js';
@@ -53,6 +56,21 @@ async function baselineOf(req: Request, agentId: string): Promise<string | undef
   if (!a) throw notFound(`agent '${agentId}' is not installed on this host`);
   // An agent's version on this host is its pack's (RFC 0070 packs version agents).
   return a.packVersion || undefined;
+}
+
+/** The feature's toggle (core-shrink Wave 1, ADR 1241: agent-deployments left core for `governance`). */
+export const AGENT_DEPLOYMENTS_FEATURE = { toggleId: 'agent-deployments', label: 'Agent deployments' } as const;
+
+/**
+ * `gate`, then the workspace switch: the toggle (404 when off) and, for a sellable
+ * bundle feature, the plan (403). The advertisement is checked first, so a host
+ * that does not serve the facet answers exactly as before. Every route of this
+ * feature enters through here (ADR 1106 D3.5 mover rule).
+ */
+export async function gateEnabled(req: Request): Promise<string> {
+  const agentId = gate(req);
+  await requireFeatureEnabled(req, AGENT_DEPLOYMENTS_FEATURE.toggleId, AGENT_DEPLOYMENTS_FEATURE.label);
+  return agentId;
 }
 
 export async function holdsMemberScope(req: Request): Promise<boolean> {
@@ -143,7 +161,7 @@ export function registerAgentDeploymentV2Routes(deps: RouteDeps): void {
 
   // listAgentDeployments
   app.get('/agents/:agentId/deployments', wrap(async (req, res) => {
-    const agentId = gate(req);
+    const agentId = await gateEnabled(req);
     await requireProtocolScope(req, 'runs:read');
     const baseline = await baselineOf(req, agentId);
     res.json((await listDeployments(tenantOf(req), agentId, baseline)).map(wireView));
@@ -151,7 +169,7 @@ export function registerAgentDeploymentV2Routes(deps: RouteDeps): void {
 
   // transitionAgentDeployment
   app.post('/agents/:agentId/deployments', wrap(async (req, res) => {
-    const agentId = gate(req);
+    const agentId = await gateEnabled(req);
     const tenant = tenantOf(req);
     const principal = req.principal?.principalId ?? callerSubject(req) ?? 'anonymous';
     // A refusal creates no management run (RFC 0254 §D), so it is audited on the

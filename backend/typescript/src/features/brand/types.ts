@@ -241,7 +241,21 @@ export interface ComplianceIssue {
   severity: 'error' | 'warning' | 'info';
   description: string;
   suggestion?: string;
+  /** Campaign Studio BRD-05 — which rule this is, so a screen can say where it came
+   *  from: the brand's own banned list, a parent brand's, the voice's avoid list, the
+   *  channel's avoid list, the casual-word list, or the channel's length limit. */
+  rule?: ComplianceRule;
+  /** The phrase the rule names (banned and avoid rules), as the brand wrote it. */
+  phrase?: string;
+  /** The casual words found (the formality rule), every one, in list order. */
+  words?: string[];
+  /** Where in the checked text the rule matched: `[start, end)` offsets, in order,
+   *  at most `MAX_ISSUE_SPANS`. For the length rule, the part past the limit. */
+  spans?: Array<{ start: number; end: number }>;
+  /** Phrases of the brand's own the writer could use instead (its sample phrases). */
+  alternatives?: string[];
 }
+export type ComplianceRule = 'banned' | 'banned-inherited' | 'avoid' | 'channel-avoid' | 'casual' | 'length';
 
 /** The deterministic compliance report (Phase 2). The node (Phase 3) blends in
  *  an LLM leg to produce the final 0–100 `overallScore`. */

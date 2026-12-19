@@ -387,3 +387,45 @@ gradually and is fine at the default window; a scale gap, not a defect), and a
 "read to the end" gate before signing (S-G2 — a hard scroll gate has real
 accessibility hazards for linear screen-reader reading and for short documents,
 so it wants a deliberate decision rather than a drive-by).
+
+## Correction note: bookings can no longer overlap (2026-12-15)
+
+§a made the claim atomic on `(link, slotUtc)` only. Availability was checked before the
+write, so two claims at the same moment with different lengths, or neighbours inside each
+other's buffers, were both confirmed. Two links of the same person never saw each other's
+bookings at all.
+
+- **The resource is the host's calendar**: the link's `ownerUserId` inside the tenant,
+  across every link that person owns (any org, any status). Each booking keeps its own
+  link's buffers. A link whose owner was erased stands alone. The public slot list reads
+  the same calendar, so a second link stops offering a time the first one sold.
+- **Check and write are one step**, under `withTenantOpLock` on that calendar
+  (`bookingService.claimOnCalendar`). Claims wait up to 10 s, then get a 409
+  `calendar_busy`. The lock is a lease, not a fence, so every claim also looks again after
+  its own write and withdraws if it finds an overlap.
+- **Reschedule** claims the new time and releases the old one in the same step. The old
+  booking does not block its own new time, and it stays confirmed if the new time is
+  taken. A retry after a crash between the two writes finishes the move.
+- **The link is read again under the lock.** A claim that waited while its link was disabled
+  or deleted books nothing, and deleting a link sweeps its bookings under the same lock.
+- **A move records where it went.** The cancelled row carries `movedTo`, the new booking's id.
+  A move that did not see its own release succeed reads the old row again. Moved to its own
+  new booking: that booking stands (a retry finished the move, or the store's answer was
+  lost). Still confirmed, cancelled, or moved elsewhere: the new booking is withdrawn. If the
+  old row cannot tell (unreadable, or the freed time already has another visitor), the new
+  booking is kept and `booking_move_unconfirmed` is logged: the host can see and fix a double
+  booking, not a lost one. A retry changes the new booking before it releases the old one,
+  so the earlier attempt can no longer withdraw it.
+- **A claim is accepted only after the second look.** It is written with `unchecked`, and the
+  attempt that finds no overlap clears the mark. A retry that finds an unchecked claim looks
+  for itself: an overlap withdraws the claim, as in the first attempt. A claim already
+  accepted is never withdrawn by a retry, because the visitor was told it is confirmed.
+- A move or cancellation applies only to the booking it was asked for. The row id is the
+  time, so a freed time that someone else has booked carries the same id.
+- Changes to a booking are compare-and-swap (`swapBooking`), so a late write cannot
+  overwrite a visitor who has since claimed the freed slot.
+
+Existing overlapping bookings are left as they are: both keep their time blocked and can be
+cancelled or moved. The only stored changes are the optional `movedTo` and
+`unchecked`, which hold no personal data. External calendars are still not consulted
+(open question above).

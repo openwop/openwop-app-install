@@ -30,7 +30,7 @@ export const FORMS_LIST_SUBMISSIONS_TOOL_ID = 'openwop:forms.list-submissions';
 const FORM_INTERNAL = new Set(['tenantId', 'createdBy']);
 // ADR 0850 — `releasedBy` is an operator id and `removing` an internal claim;
 // neither is a fact about the lead (grade-code FRM2CD-11).
-const SUB_INTERNAL = new Set(['tenantId', 'orgId', 'releasedBy', 'removing']);
+const SUB_INTERNAL = new Set(['tenantId', 'orgId', 'releasedBy', 'removing', 'sinkRetry']);
 /** ADR 0850 D6 — the read is a bounded page, never the whole log (up to 50 000
  *  rows) into the model's context. */
 const DEFAULT_LIMIT = 50;

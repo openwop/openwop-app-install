@@ -23,6 +23,7 @@ import { Skeleton } from '../../ui/Skeleton.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { listOrgs, type Org } from './crmOrgClient.js';
 import { ContactsTab } from './ContactsTab.js';
+import { DuplicatesTab } from './DuplicatesTab.js';
 import { CompaniesTab } from './CompaniesTab.js';
 import { DealsTab } from './DealsTab.js';
 import { TasksTab } from './TasksTab.js';
@@ -37,9 +38,10 @@ import { SignTab } from './SignTab.js';
  *  resolution (gap-analysis §5B / Phase B4), which hid the affordance on any
  *  host that hadn't happened to seed a "sales-execution" roster entry. */
 const SALES_AGENT_ID = 'vendor.openwop-app.crm.agents.sales-ops';
-type Tab = 'contacts' | 'companies' | 'deals' | 'tasks' | 'booking' | 'esign' | 'reports' | 'gmailsync';
+type Tab = 'contacts' | 'duplicates' | 'companies' | 'deals' | 'tasks' | 'booking' | 'esign' | 'reports' | 'gmailsync';
 const TABS: { id: Tab; labelKey: string }[] = [
   { id: 'contacts', labelKey: 'tabContacts' },
+  { id: 'duplicates', labelKey: 'tabDuplicates' },
   { id: 'companies', labelKey: 'tabCompanies' },
   { id: 'deals', labelKey: 'tabDeals' },
   { id: 'tasks', labelKey: 'tabTasks' },
@@ -90,7 +92,7 @@ export function CrmPage(): JSX.Element {
     );
   }
 
-  const needsOrg = tab !== 'contacts';
+  const needsOrg = tab !== 'contacts' && tab !== 'duplicates'; // both are workspace-wide
   const orgPicker = orgs && orgs.length > 0 ? (
     <select value={orgId} onChange={(e) => setOrgId(e.target.value)} className="u-w-auto" aria-label={t('orgPickerLabel')}>
       {orgs.map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
@@ -128,6 +130,7 @@ export function CrmPage(): JSX.Element {
 
       <TabPanel idBase="crm" tabId={tab}>
         {tab === 'contacts' ? <ContactsTab /> : null}
+        {tab === 'duplicates' ? <DuplicatesTab /> : null}
         {/* HG-4 — the noun and the branch ORDER (failed → zero-orgs → children)
             are `OrgSelectionState`'s now. This page had it inverted (the skeleton
             was checked ABOVE the zero-org branch); every org-scoped tab is the

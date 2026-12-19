@@ -61,6 +61,7 @@ import { createLogger } from '../../observability/logger.js';
 import { runUnderWorkerContract } from '../../storage/eventEraAdapter.js';
 import { registerTenantPurgeHook } from '../hostExtPersistence.js';
 import { getRetentionHold, listHeldTenantsFrom } from '../retentionHold.js';
+import { declarePurgeHook } from '../dataCatalog.js';
 import { loadAnalyticsEngine, tryAcquireAnalyticsEngineSlot, type AnalyticsEngine, type AnalyticsParquetRow } from './analyticsEngine.js';
 import { createLocalAnalyticsStore, deleteAnalyticsPrefix, makeExportScratchDir, resolveAnalyticsStorePlan, type AnalyticsFileStore } from './analyticsFileStore.js';
 import { ANALYTICS_EVENTS_PREFIX, batchIdFor, decodeTenantSegment, partFileKey, tenantPrefix, utcDay } from './analyticsLayout.js';
@@ -736,6 +737,8 @@ export async function purgeTenantAnalyticsFiles(tenantId: string, store?: Analyt
   return n;
 }
 registerTenantPurgeHook('analytics:parquet-files', (tenantId) => purgeTenantAnalyticsFiles(tenantId));
+declarePurgeHook({ id: 'analytics:parquet-files', owner: 'analytics', covers: ['external:analytics-files', 'sql:analytics_event_outbox'],
+  description: "The tenant's analytics outbox rows, then its Parquet files under analytics/events/tenant=<tenant>/ in every store this install exported to (ADR 1192)" });
 
 const ORPHAN_SWEEP_EVERY_MS = 86_400_000;
 /** Most orphan candidates one sweep checks (each costs two indexed reads). */
@@ -753,6 +756,10 @@ export interface OrphanSweepResult {
   /** Of those, prefixes with no anchor, purged. */
   purged: number;
   files: number;
+  /** PQ-N5 — candidate prefixes kept because their tenant is under legal hold.
+   *  Counted BEFORE the anchor reads (the hold row can itself anchor the tenant),
+   *  so a held tenant counts here whether or not it is anchored. Never in `purged`. */
+  skippedHold: number;
   /** PQ-9 — where the next sweep resumes (the cap was hit), or null (done). */
   nextAfter: string | null;
 }
@@ -783,20 +790,26 @@ export interface OrphanSweepResult {
  */
 export async function sweepOrphanAnalyticsPrefixes(storage: Storage, opts: { store?: AnalyticsFileStore; env?: NodeJS.ProcessEnv; now?: Date; after?: string | null } = {}): Promise<OrphanSweepResult> {
   const env = opts.env ?? process.env;
-  const result: OrphanSweepResult = { outcome: 'swept', checked: 0, purged: 0, files: 0, nextAfter: null };
+  const result: OrphanSweepResult = { outcome: 'swept', checked: 0, purged: 0, files: 0, skippedHold: 0, nextAfter: null };
   if ((env.OPENWOP_ANALYTICS_ORPHAN_SWEEP ?? '').trim().toLowerCase() === 'off') return { ...result, outcome: 'off' };
   const configured = Number(env.OPENWOP_ANON_TENANT_RETENTION_DAYS ?? 0);
   const days = Number.isFinite(configured) && configured > 0 ? Math.trunc(configured) : ORPHAN_SWEEP_DEFAULT_MIN_AGE_DAYS;
   const now = opts.now ?? new Date();
   const cutoffDay = new Date(now.getTime() - days * 86_400_000).toISOString().slice(0, 10);
-  const store = opts.store ?? resolveAnalyticsStorePlan(env).store;
+  // PQ-N5 — every store a purge reaches (the current one and each remembered
+  // local directory), not only the current one: an orphan left in an old
+  // directory was otherwise never found. An explicit `store` limits it to that one.
+  const stores = opts.store ? [opts.store] : await purgeStores(storage, env);
   const newestDay = new Map<string, string>();
-  for (const e of await store.list(ANALYTICS_EVENTS_PREFIX)) {
-    const m = /^analytics\/events\/tenant=([^/]+)\/day=(\d{4}-\d{2}-\d{2})\//.exec(e.key);
-    if (!m) continue;
-    const prev = newestDay.get(m[1]);
-    if (prev === undefined || m[2] > prev) newestDay.set(m[1], m[2]);
+  for (const st of stores) {
+    for (const e of await st.list(ANALYTICS_EVENTS_PREFIX)) {
+      const m = /^analytics\/events\/tenant=([^/]+)\/day=(\d{4}-\d{2}-\d{2})\//.exec(e.key);
+      if (!m) continue;
+      const prev = newestDay.get(m[1]);
+      if (prev === undefined || m[2] > prev) newestDay.set(m[1], m[2]);
+    }
   }
+  const held = await listHeldTenantsFrom(storage);
   const after = opts.after ?? null;
   for (const segment of [...newestDay.keys()].sort()) {
     if (after !== null && segment <= after) continue;
@@ -808,16 +821,23 @@ export async function sweepOrphanAnalyticsPrefixes(storage: Storage, opts: { sto
     // PQ-9 — resume past the last candidate checked, so a run of 200 anchored
     // prefixes at the top cannot hide the orphans after them for ever.
     if (result.checked >= ORPHAN_SWEEP_MAX_TENANTS) result.nextAfter = segment;
+    // PQ-N5 — a held tenant is kept (the purge would skip it anyway) and counted
+    // as held, not as purged. Checked before the anchor reads: the hold row itself
+    // can anchor the tenant, which would hide every hold from this count.
+    if (held.has(tenantId)) { result.skippedHold += 1; continue; }
     const anchored = (await storage.listTenantActivity(tenantId, 1)).length > 0
       || (await storage.listHostExtTenantActivity(tenantId, 1)).length > 0
       || (await storage.listChatSessions(tenantId, 1)).length > 0
       || (storage.analyticsOutboxHasTenant ? await storage.analyticsOutboxHasTenant(tenantId) : false);
     if (anchored) continue;
     // PQ-10 — files only; the outbox rows stay (they are not orphan files).
-    result.files += await purgeTenantAnalyticsFiles(tenantId, store, { storage, env, outbox: false });
+    result.files += await purgeTenantAnalyticsFiles(tenantId, opts.store, { storage, env, outbox: false });
     result.purged += 1;
   }
+  // Review LOW — the purged event only when something was purged, so an alert on
+  // it never fires for a sweep that only found held tenants.
   if (result.purged > 0) log.info('analytics_orphan_prefixes_purged', { ...result });
+  else if (result.skippedHold > 0) log.info('analytics_orphan_prefixes_held', { ...result });
   return result;
 }
 

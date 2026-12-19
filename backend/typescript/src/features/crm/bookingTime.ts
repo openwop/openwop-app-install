@@ -131,10 +131,24 @@ export interface SlotConfig {
 export interface ClaimedSlot {
   startUtcMs: number;
   durationMin: number;
+  /** The padding of the link this booking was made on. Absent: the same padding as
+   *  the link being listed (one link's own bookings). */
+  bufferBeforeMin?: number;
+  bufferAfterMin?: number;
 }
 
 const MS_MIN = 60_000;
 const MS_DAY = 86_400_000;
+
+/** The time a meeting reserves: its slot plus the padding around it, `[s, e)`. */
+export function reservedInterval(b: Required<ClaimedSlot>): { s: number; e: number } {
+  return { s: b.startUtcMs - b.bufferBeforeMin * MS_MIN, e: b.startUtcMs + (b.durationMin + b.bufferAfterMin) * MS_MIN };
+}
+
+/** Two meetings conflict when the times they reserve overlap. Touching is fine. */
+export function intervalsOverlap(a: { s: number; e: number }, b: { s: number; e: number }): boolean {
+  return a.s < b.e && b.s < a.e;
+}
 
 /**
  * Generate the available slot start instants (UTC ms, ascending) for `cfg`
@@ -158,10 +172,9 @@ export function generateSlots(cfg: SlotConfig, fromMs: number, toMs: number, now
   // meetings conflict when their reserved intervals overlap, so the free gap
   // between adjacent bookings holds both the after-pad of one and the before-pad
   // of the next. Both the candidate AND every claimed booking are padded.
-  const padBefore = cfg.bufferBeforeMin * MS_MIN;
-  const padAfter = cfg.bufferAfterMin * MS_MIN;
-  const claimedIntervals = claimed.map((c) => ({ s: c.startUtcMs - padBefore, e: c.startUtcMs + c.durationMin * MS_MIN + padAfter }));
-  const slotDurationMs = cfg.durationMin * MS_MIN;
+  // Each booking keeps its OWN link's padding (one person can have several links).
+  const padding = { bufferBeforeMin: cfg.bufferBeforeMin, bufferAfterMin: cfg.bufferAfterMin };
+  const claimedIntervals = claimed.map((c) => reservedInterval({ ...padding, ...c }));
 
   const out: number[] = [];
   // Walk each calendar day the window can touch, in the link's zone. Start one
@@ -182,9 +195,8 @@ export function generateSlots(cfg: SlotConfig, fromMs: number, toMs: number, now
         if (startUtc < windowStart || startUtc > latest) continue;
         // De-dupe (the day-cursor overlap can revisit the same local date).
         if (out.includes(startUtc)) continue;
-        const pStart = startUtc - padBefore;
-        const pEnd = startUtc + slotDurationMs + padAfter;
-        const conflict = claimedIntervals.some((ci) => pStart < ci.e && ci.s < pEnd);
+        const candidate = reservedInterval({ startUtcMs: startUtc, durationMin: cfg.durationMin, ...padding });
+        const conflict = claimedIntervals.some((ci) => intervalsOverlap(candidate, ci));
         if (!conflict) out.push(startUtc);
       }
     }

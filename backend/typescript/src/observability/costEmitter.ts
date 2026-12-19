@@ -180,8 +180,77 @@ export function snapshotCostRollup(runId: string): CostRollup | null {
  * Returns the run's total computed usd (0 when none) so the ADR 0482 §2
  * spend-day fold at the same terminal seam consumes the SAME figure without
  * a second event scan.
+ *
+ * ADR 1226 D4 (P1) — the stamp is the run's OWN spend. On a fork, a
+ * `provider.usage` event the fork copied or replayed from its source
+ * (`isInheritedSpend`) folds into `costInheritedUsd`, never `costUsd`,
+ * `costTokens`, `costByNode` or `costByModel`, and the return (the budget
+ * counter's input) is the own figure, so a fork no longer charges the daily
+ * budget for its parent's spend. A fork that only inherited is stamped
+ * `costUsd: 0` so the never-overwrite key still guards it. The fold pages the
+ * whole log (it used to stop at 5,000 events and under-stamp a longer run),
+ * writes `costStampV: 2` and a per-model split `costByModel`. Stamps written
+ * before this (no `costStampV`) are never rewritten.
  */
 export const COST_BY_NODE_TOP_N = 8;
+/** ADR 1226 D4 — the stamp rule this fold writes (`costStampV`). A stamp
+ *  without the key is version 1: on a fork it may include inherited spend. */
+export const COST_STAMP_VERSION = 2;
+/** ADR 1226 D4 — the fold pages the run's whole log, this many events a read. */
+export const COST_FOLD_PAGE_SIZE = 1000;
+export const COST_BY_MODEL_TOP_N = 8;
+
+export interface ModelCost { usd: number; in: number; out: number }
+
+/** ADR 1226 D4 — `{ "<provider>/<model>": { usd, in, out } }`, top 8 by spend
+ *  plus `__other` (the remainder, the in-process rollup lane, and events that
+ *  name no provider and model), usd rounded to 6 decimals. Null when no event
+ *  named a model (never a lone `__other`, as `aggregateCostByNode`). */
+export function aggregateCostByModel(perModel: ReadonlyMap<string, ModelCost>, unattributed: ModelCost): Record<string, ModelCost> | null {
+  if (perModel.size === 0) return null;
+  const round6 = (n: number): number => Number(n.toFixed(6));
+  const sorted = [...perModel.entries()].sort((a, b) => b[1].usd - a[1].usd);
+  const other: ModelCost = { ...unattributed };
+  for (const [, v] of sorted.slice(COST_BY_MODEL_TOP_N)) { other.usd += v.usd; other.in += v.in; other.out += v.out; }
+  const out: Record<string, ModelCost> = {};
+  for (const [key, v] of sorted.slice(0, COST_BY_MODEL_TOP_N)) out[key] = { usd: round6(v.usd), in: v.in, out: v.out };
+  if (round6(other.usd) > 0 || other.in > 0 || other.out > 0) out.__other = { usd: round6(other.usd), in: other.in, out: other.out };
+  return out;
+}
+
+/** The fork provenance the fold reads off the run row. */
+export interface CostForkProvenance { parentRunId?: string; parentSeq?: number; forkMode?: 'replay' | 'branch' }
+
+/** ADR 1226 D4 — is this event's spend copied or replayed from the fork's
+ *  source, rather than the run's own? A run with no fork provenance owns all of
+ *  it. A `replay` fork owns no `provider.usage` event: its prefix is copied and
+ *  its tail serves the source's recorded calls again, re-emitting their payloads
+ *  verbatim (RFC 0041 §C). A `branch` fork's copy is the events BELOW
+ *  `parentSeq`: the `:fork` copy loop appends the source's first `fromSeq`
+ *  events into the empty log before anything else, so they take sequences
+ *  `0 … fromSeq-1`, and the row records `parentSeq = fromSeq` (pinned against
+ *  the real route by test/adr1226-p1-fork-run-cost.test.ts). The event AT
+ *  `parentSeq` is the fork's own first event, so the test is strict `<`. */
+export function isInheritedSpend(run: CostForkProvenance | null | undefined, sequence: number | undefined): boolean {
+  if (!run || typeof run.parentRunId !== 'string' || run.parentRunId.length === 0 || !run.forkMode) return false;
+  if (run.forkMode === 'replay') return true;
+  return typeof run.parentSeq === 'number' && typeof sequence === 'number' && sequence < run.parentSeq;
+}
+
+/**
+ * ADR 1235 D2 (RCOST-2) — a fork whose cost stamp predates ADR 1226 D4 (no
+ * `costStampV`). Its `costUsd` includes the parent's spend, and the
+ * never-overwrite rule forbids re-folding it, so readers that SUM spend skip
+ * it and report how many they skipped (ADR 0482: under-count rather than
+ * double-count). A plain v1 stamp is unaffected: it never held anyone else's
+ * spend. A budget bound (goals) keeps counting it: there, over-counting is the
+ * safe side.
+ */
+export function isV1ForkStamp(run: CostForkProvenance & { metadata?: unknown }): boolean {
+  if (typeof run.parentRunId !== 'string' || run.parentRunId.length === 0 || !run.forkMode) return false;
+  const m = (typeof run.metadata === 'object' && run.metadata !== null ? run.metadata : {}) as Record<string, unknown>;
+  return typeof m.costUsd === 'number' && m.costStampV === undefined;
+}
 
 export function aggregateCostByNode(
   perNode: ReadonlyMap<string, number>,
@@ -208,52 +277,94 @@ export function aggregateCostByNode(
 
 export async function stampRunCostOnTerminal(
   storage: {
-    listEvents(runId: string, opts?: { fromSeq?: number; limit?: number }): Promise<readonly { type: string; nodeId?: string; payload?: unknown }[]>;
+    listEvents(runId: string, opts?: { fromSeq?: number; limit?: number }): Promise<readonly { type: string; sequence?: number; nodeId?: string; payload?: unknown }[]>;
     mergeRunMetadata(runId: string, patch: Record<string, unknown>, opts?: { ifAbsentKey?: string }): Promise<boolean>;
+    /** ADR 1226 D4 — the fork provenance (`parentRunId`, `parentSeq`,
+     *  `forkMode`) that splits own from inherited spend. */
+    getRun(runId: string): Promise<CostForkProvenance | null | undefined>;
   },
   runId: string,
 ): Promise<number> {
   try {
     let usd = 0;
+    let inheritedUsd = 0;
     let tokensIn = 0;
     let tokensOut = 0;
     let sawTokens = false;
     // ADR 0482 §1 — per-node attribution rides the same single event scan.
     const perNode = new Map<string, number>();
     let unattributedUsd = 0;
-    // Durable lane: fold the run's own provider.usage events (bounded read —
-    // the event log is per-run and already capped by the executor's budgets).
-    for (const ev of await storage.listEvents(runId, { limit: 5000 })) {
-      if (ev.type !== 'provider.usage') continue;
-      const p = (ev.payload ?? {}) as { costEstimateUsd?: unknown; inputTokens?: unknown; outputTokens?: unknown };
-      if (typeof p.costEstimateUsd === 'number' && Number.isFinite(p.costEstimateUsd)) {
-        usd += p.costEstimateUsd;
-        if (typeof ev.nodeId === 'string' && ev.nodeId.length > 0) {
-          perNode.set(ev.nodeId, (perNode.get(ev.nodeId) ?? 0) + p.costEstimateUsd);
-        } else {
-          unattributedUsd += p.costEstimateUsd;
+    // ADR 1226 D4 — per-model attribution, own spend only.
+    const perModel = new Map<string, ModelCost>();
+    const unattributedModel: ModelCost = { usd: 0, in: 0, out: 0 };
+    const fork = await storage.getRun(runId);
+    // Durable lane: fold the run's provider.usage events, the WHOLE log, a
+    // page at a time (ADR 1226 D4: a single 5,000-event read under-stamped a
+    // longer run and nothing reported it). The cursor is exclusive.
+    let cursor = -1;
+    for (;;) {
+      const page = await storage.listEvents(runId, { fromSeq: cursor, limit: COST_FOLD_PAGE_SIZE });
+      for (const ev of page) {
+        if (ev.type !== 'provider.usage') continue;
+        const p = (ev.payload ?? {}) as { costEstimateUsd?: unknown; inputTokens?: unknown; outputTokens?: unknown; provider?: unknown; model?: unknown };
+        const cost = typeof p.costEstimateUsd === 'number' && Number.isFinite(p.costEstimateUsd) ? p.costEstimateUsd : null;
+        if (isInheritedSpend(fork, ev.sequence)) {
+          if (cost !== null) inheritedUsd += cost;
+          continue;
         }
+        const inTok = typeof p.inputTokens === 'number' && Number.isFinite(p.inputTokens) ? p.inputTokens : null;
+        const outTok = typeof p.outputTokens === 'number' && Number.isFinite(p.outputTokens) ? p.outputTokens : null;
+        if (cost !== null) {
+          usd += cost;
+          if (typeof ev.nodeId === 'string' && ev.nodeId.length > 0) {
+            perNode.set(ev.nodeId, (perNode.get(ev.nodeId) ?? 0) + cost);
+          } else {
+            unattributedUsd += cost;
+          }
+        }
+        if (inTok !== null) { tokensIn += inTok; sawTokens = true; }
+        if (outTok !== null) { tokensOut += outTok; sawTokens = true; }
+        const bucket = typeof p.provider === 'string' && p.provider.length > 0 && typeof p.model === 'string' && p.model.length > 0
+          ? (perModel.get(`${p.provider}/${p.model}`) ?? { usd: 0, in: 0, out: 0 })
+          : unattributedModel;
+        bucket.usd += cost ?? 0; bucket.in += inTok ?? 0; bucket.out += outTok ?? 0;
+        if (bucket !== unattributedModel) perModel.set(`${p.provider as string}/${p.model as string}`, bucket);
       }
-      if (typeof p.inputTokens === 'number' && Number.isFinite(p.inputTokens)) { tokensIn += p.inputTokens; sawTokens = true; }
-      if (typeof p.outputTokens === 'number' && Number.isFinite(p.outputTokens)) { tokensOut += p.outputTokens; sawTokens = true; }
+      // A short page is the end. So is a page without a numeric sequence to
+      // advance the cursor from (a reader that ignores paging) — never loop.
+      const last = page.length > 0 ? page[page.length - 1]!.sequence : undefined;
+      if (page.length < COST_FOLD_PAGE_SIZE || typeof last !== 'number' || last <= cursor) break;
+      cursor = last;
     }
     // In-process lane (conformance fixture node — no provider.usage event).
+    // It is never copied (keyed by this run's id, in this process), so it is
+    // always the run's own.
     const rollup = runCostRollups.get(runId);
     if (rollup) {
       usd += rollup.usd ?? 0;
       unattributedUsd += rollup.usd ?? 0;
+      unattributedModel.usd += rollup.usd ?? 0;
       if (rollup.tokens) {
         tokensIn += rollup.tokens.input ?? 0;
         tokensOut += rollup.tokens.output ?? 0;
+        unattributedModel.in += rollup.tokens.input ?? 0;
+        unattributedModel.out += rollup.tokens.output ?? 0;
         sawTokens = true;
       }
     }
-    if (usd <= 0 && !sawTokens) return 0;
+    const inheritedR = Number(inheritedUsd.toFixed(6));
+    if (usd <= 0 && !sawTokens && !(inheritedR > 0)) return 0;
     const costByNode = aggregateCostByNode(perNode, unattributedUsd);
+    const costByModel = aggregateCostByModel(perModel, unattributedModel);
     const wrote = await storage.mergeRunMetadata(runId, {
-      ...(usd > 0 ? { costUsd: Number(usd.toFixed(6)) } : {}),
+      // A fork that only inherited still writes `costUsd: 0`, so the
+      // never-overwrite key below guards its stamp like any other.
+      ...(usd > 0 ? { costUsd: Number(usd.toFixed(6)) } : inheritedR > 0 ? { costUsd: 0 } : {}),
       ...(sawTokens ? { costTokens: { input: tokensIn, output: tokensOut } } : {}),
       ...(costByNode ? { costByNode } : {}),
+      ...(costByModel ? { costByModel } : {}),
+      ...(inheritedR > 0 ? { costInheritedUsd: inheritedR } : {}),
+      costStampV: COST_STAMP_VERSION,
     }, { ifAbsentKey: 'costUsd' });
     // ADR 0482 review C1 — the return is the FOLD TICKET: the budget counter
     // consumes only spend this call actually WROTE. A skipped merge (an

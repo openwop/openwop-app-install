@@ -1,0 +1,783 @@
+{
+  "$doc": [
+    "ADR 1106 D4 / P3 (ADR 1236 PR 9): the import-closure allowlist. Read by scripts/gen-distribution.mjs through scripts/lib/distribution-import-closure.mjs, which says what an edge is.",
+    "One site per (importing file, feature): a module that stays in a build imports the package of a feature that build may exclude. `features` lists every such edge into an EXCLUDABLE feature (registered minus core) and into each core feature in `auditCore`; each feature is judged as if excluded alone.",
+    "A string site is BACKLOG: known and unguarded. Generation lets it pass and prints it, because the build still ships the package. An object site is GUARDED: it names the guard that keeps the code from running when the feature is absent, and the test that proves it (the file must exist).",
+    "An edge NOT listed here fails generation for any distribution that excludes its feature, and fails `gen-distribution --check` on today's tree. A listed site that matches no import fails --check too: remove it. The list is exact.",
+    "SHRINK-ONLY: the site count must equal the last ceilingHistory record. Shrinking appends a lower record; growing appends a higher one, and its `why` is the reason the list grew. Each feature group carries a `why`: what reaches the feature and through which seam.",
+    "Not here: frontend importers outside src/features/ (App.tsx, chat/, i18n/). ADR 0630 layer 1 owns those (scripts/feature-import-boundary.allowlist.json). Adopter code (src/adopter/) is checked at generation and left out of this list."
+  ],
+  "ceilingHistory": [
+    {
+      "date": "2026-12-08",
+      "count": 444,
+      "why": "First inventory (ADR 1106 P3), measured on 85adbdf78: 444 sites, 27 of them guarded dashboard tiles. P4 and P5 shrink it one seam at a time."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 439,
+      "why": "Merge of origin/main (b17e28103c) into #6704. 7 sites gone: core-shrink S1 (#6754) cut persistExchange x memory-auto-extract; S7 (#6751) moved the src/index.ts boot and daemon edges for ambient-work-graph, billing, crm, destination-sync and knowledge-sync into their features; S10.5 (bceb0d58e2) moved registerAllRoutes x publishing into host/siteShell.ts. 2 surfaced: S8 (61043f6232) registered frontend entries for docs and podcasts, so BlogPostPage x docs and ProjectDetailPage x podcasts became edges into excludable features. Net 444 - 7 + 2."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 432,
+      "why": "Batch core-shrink-w0: #6746 (core-shrink S4, app-migration slots) merged after #6704. host/appMigrations.ts no longer imports advisory-board, commerce, crm, dealers, priority-matrix, sales-maps or strategy: each feature now owns its migration bodies (features/<id>/appMigrations.ts) and the host keeps the slots. 7 sites gone, none added. Net 439 - 7 = 432."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 430,
+      "why": "Batch core-shrink-w0: #6758 (core-shrink S9, account-deletion hook seam) merged. routes/account.ts no longer imports billing or consent: each registers its account-deletion hook. 2 sites gone, none added. Net 432 - 2 = 430."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 427,
+      "why": "Batch core-shrink-w0: #6747 (core-shrink S3, model-route seam) merged. The chat loop no longer imports model-router: host/conversationExchange.ts, host/conversationToolLoop.ts and host/exchange/dispatchTurn.ts read the route through the seam. 3 sites gone, none added. Net 430 - 3 = 427."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 424,
+      "why": "Batch core-shrink-w0: #6748 (core-shrink S5, document source seam) merged. The executor path no longer imports documents: host/artifactProjection.ts, host/runArtifactStore.ts and routes/artifactTypeSeam.ts read documents through the seam. 3 sites gone, none added. Net 427 - 3 = 424."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 422,
+      "why": "Batch core-shrink-w0: #6749 (core-shrink S6, discoveryFacets seam) merged. routes/discovery.ts no longer imports cdp or goals: each contributes its discovery facet through the seam. 2 sites gone, none added. Net 424 - 2 = 422."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 421,
+      "why": "Batch core-shrink-w0: #6734 (core-shrink S10.3) merged. recordUsage and the usage:rollup store moved into host/, so host/exchange/dispatchTurn.ts no longer imports usage-analytics (one of the three edges ADR 1106 P3 names). 1 site gone, none added. Net 422 - 1 = 421."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 415,
+      "why": "Batch core-shrink-w0: #6757 (core-shrink S2, registerShareResolver seam) merged. features/sharing/sharingService.ts no longer imports app-builder, campaign-ops, chat-export, cms, commerce, creative-briefs or documents: each product feature registers its own share resolver. The conversation resolver moved verbatim into features/sharing/coreShareResolvers.ts, so its chat-export import (transcriptRenderer) moved with it and is listed there. 7 sites gone, 1 moved. Net 421 - 7 + 1 = 415."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 413,
+      "why": "Core-shrink Wave 1 (#6788, ADR 1241 Q16): org invitations read the host mail port (host/orgMailPort.ts) that the email feature fills, so features/orgs/invitationsService.ts and features/orgs/inviteDelivery.ts no longer import email. 2 sites gone, none added. Net 415 - 2 = 413."
+    },
+    {
+      "date": "2026-12-13",
+      "count": 388,
+      "why": "core-shrink S8 (#6741), merged after the core-shrink-w0 batch: 25 dashboard tile modules moved from features/dashboard/tiles/ into their owning features (features/<dir>/tiles/), so dashboard -> advisory-board, analytics, bi, campaign-connectors, campaign-intel, campaign-orchestration, commerce, crm, csm, dealers, documents, funnels, priority-matrix, production, promotions, sales-commissions, strategy, territories and ui-plugins are no longer edges; the bi group held only its tile and is gone. The tiles are listed in features/dashboardTiles.registry.ts, which gen-distribution filters like registry.ts and scanTree now skips the same way (alsoRegistries). Net 413 - 25 = 388 (re-recorded on top of #6788's 413 record when origin/main c4bf0b8740 was merged in)."
+    },
+    {
+      "date": "2026-12-14",
+      "count": 389,
+      "why": "#6550 (ADR 1162, reviewed film playback) adds features/films/playbacks.ts, which stores approved playback records as Documents the same way films/performances.ts already does (documentsService create/get/list/addVersion). 1 site added, none gone. Net 388 + 1 = 389 (re-recorded on top of core-shrink S8's 388 when origin/main was merged in; was 413 + 1 = 414)."
+    },
+    {
+      "date": "2026-12-12",
+      "count": 413,
+      "why": "#6735 (core-shrink S10.4) merged with main after batch core-shrink-w0: the entities system index and upkeep sweep moved into host/contentKernel, so features/media/mediaService.ts and host/kanbanService.ts no longer import entities. 2 sites gone, none added. Net 415 - 2 = 413."
+    },
+    {
+      "date": "2026-12-14",
+      "count": 386,
+      "why": "#6735 (core-shrink S10.4) merged with origin/main 4e07d1b2a5 (after #6741 S8, #6808, #6800, #6783, #6801): the 2026-12-12 record above is this branch's own, kept from before the merge and re-appended after main's records. Its 2 sites (features/media/mediaService.ts and host/kanbanService.ts x entities, gone with the system index and upkeep sweep moving into host/contentKernel) are still gone on top of main's 388. Net 388 - 2 = 386."
+    },
+    {
+      "date": "2026-12-15",
+      "count": 387,
+      "why": "#6735 (core-shrink S10.4) merged with origin/main 5ba44c17a2 (after #6550's films/playbacks x documents record of 389): the 2026-12-12 and 2026-12-14 records above are this branch's own, kept from before the merge and re-appended after main's records. Its 2 sites (features/media/mediaService.ts and host/kanbanService.ts x entities, gone with the system index and upkeep sweep moving into host/contentKernel) are still gone on top of main's 389. Net 389 - 2 = 387."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 412,
+      "why": "#6733 (core-shrink S10.2, chat-export access predicate and transcript renderer to host) merged after batch core-shrink-w0. authorizeConversationRead moved to host/conversationExportAccess.ts and the transcript renderer to host/transcriptRenderer.ts, so conversation-search, sharing's coreShareResolvers and host/chatArtifactScope.ts no longer import chat-export. 3 sites gone, none added; the chat-export group is removed. Net 415 - 3 = 412."
+    },
+    {
+      "date": "2026-12-14",
+      "count": 385,
+      "why": "#6733 (core-shrink S10.2) merged with origin/main 4e07d1b2a5 (after #6741 S8, #6808, #6800, #6783, #6801). The 2026-12-11 412 record above is this branch's own, kept from before the merge and re-appended after main's records. Its 3 sites (conversation-search, sharing's coreShareResolvers and host/chatArtifactScope.ts x chat-export, gone with the access predicate and transcript renderer moving to host/) are still gone on top of main's 388. Net 388 - 3 = 385."
+    },
+    {
+      "date": "2026-12-16",
+      "count": 384,
+      "why": "#6733 (core-shrink S10.2) merged with origin/main ef2cda9ad1 (after #6735 S10.4's 387, #6791, #6811) for the ADR 1241 merge chain 6733 -> 6738 -> 6737 -> 6795. The 2026-12-11 and 2026-12-14 records above are this branch's own, kept and re-appended after main's records. Its 3 sites (conversation-search, sharing's coreShareResolvers and host/chatArtifactScope.ts x chat-export) are still gone on top of main's 387. Net 387 - 3 = 384."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 413,
+      "why": "#6738 (core-shrink S10.7, host consent seam) merged after batch core-shrink-w0. Core publishing asks host/consentSeam.ts (the consent feature registers its port; absent, non-essential purposes are denied) instead of importing consent, so publishingService.ts and publishing/routes.ts no longer import it. 2 sites gone, none added. Net 415 - 2 = 413."
+    },
+    {
+      "date": "2026-12-14",
+      "count": 386,
+      "why": "#6738 (core-shrink S10.7) merged with origin/main 4e07d1b2a5 (after #6741 S8, #6808, #6800, #6783, #6801). The 2026-12-11 413 record above is this branch's own, kept from before the merge and re-appended after main's records. Its 2 sites (publishingService.ts and publishing/routes.ts x consent, gone behind host/consentSeam.ts) are still gone on top of main's 388. Net 388 - 2 = 386."
+    },
+    {
+      "date": "2026-12-16",
+      "count": 382,
+      "why": "#6738 (core-shrink S10.7) merged with #6733's chain tip 77a4c30c10 (which holds origin/main ef2cda9ad1) for the ADR 1241 merge chain 6733 -> 6738 -> 6737 -> 6795. #6733's records (ending at its 2026-12-16 384) follow main's, then this branch's own 2026-12-11 and 2026-12-14 records. Its 2 sites (features/publishing/publishingService.ts and routes.ts x consent, now behind host/consentSeam.ts) are still gone on top of #6733's 384. Net 384 - 2 = 382."
+    },
+    {
+      "date": "2026-12-11",
+      "count": 406,
+      "why": "#6737 (core-shrink S10.6, the ONE Stripe client to host/stripe/stripeApi.ts) merged after batch core-shrink-w0. Nine commerce and commerce-connect modules imported billing only for the Stripe client and its helpers; they now import host/stripe/stripeApi.ts (webhookHandlers.ts keeps a type-only import, which is not an edge). 9 sites gone, none added. Net 415 - 9 = 406."
+    },
+    {
+      "date": "2026-12-14",
+      "count": 379,
+      "why": "#6737 (core-shrink S10.6) merged with origin/main 4e07d1b2a5 (after #6741 S8, #6808, #6800, #6783, #6801). The 2026-12-11 406 record above is this branch's own, kept from before the merge and re-appended after main's records. Its 9 sites (commerce and commerce-connect modules x billing, gone with the ONE Stripe client moving to host/stripe/stripeApi.ts) are still gone on top of main's 388. Net 388 - 9 = 379."
+    },
+    {
+      "date": "2026-12-16",
+      "count": 373,
+      "why": "#6737 (core-shrink S10.6) merged with #6738's chain tip 8ab90b1288 (which holds #6733 and origin/main ef2cda9ad1) for the ADR 1241 merge chain 6733 -> 6738 -> 6737 -> 6795. #6733's and #6738's records (ending at #6738's 2026-12-16 382) follow main's, then this branch's own 2026-12-11 and 2026-12-14 records. Its 9 sites (commerce and commerce-connect modules x billing, gone with the Stripe client moving to host/stripe/stripeApi.ts) are still gone on top of #6738's 382. Net 382 - 9 = 373."
+    },
+    {
+      "date": "2026-12-16",
+      "count": 376,
+      "why": "Batch landing of the open PRs on origin/main 5621092213. #6819 (ADR 1246 P1a) and #6832 (visitor conversions) add campaign and analytics reads of their owning features instead of private copies; #6841 (tutorials leaves core) removes host/exampleDataSeeders.ts x tutorials. Their own records (391, 386) were measured on older mains and are replaced by this one."
+    },
+    {
+      "date": "2026-12-17",
+      "count": 354,
+      "why": "#6745 (core-shrink S4, demo seeders, ADR 1241) landed on origin/main dd861ce217 through #6784: 19 seed modules moved from host/ into their owning features, so their host sites are gone and only the edges a moved seed still has into ANOTHER excludable feature are listed under its new path. Measured by scripts/gen-distribution.mjs --check on the merged tree."
+    },
+    {
+      "date": "2026-12-17",
+      "count": 299,
+      "why": "Core-shrink Wave 2 (ADR 1241 P5, merge chain T16 on origin/main 2ee610c2d0): consent leaves core (buildRequires consent declares its edges) and orderSource x analytics goes; billing and portability leave for monetization (buildRequires billing declares the commerce edges); entities' kernel moved to host/contentKernel; team-intent-ledger's frontend left projects (two guarded frontend sites come); marketplace leaves core and commerce-connect declares buildRequires marketplace; S10 moves the pending-action queue to host/actionQueue, and the assistant leaves core for agents. Measured 354 -> 299."
+    },
+    {
+      "date": "2026-12-18",
+      "count": 300,
+      "why": "#6895 (PAG-12): cms' pre-publish checklist lists forms to say whether each form section's form is published. Backlog, not guarded: without forms the list read fails and the section reads 'unknown', which the checklist never reports as missing."
+    },
+    {
+      "date": "2026-12-18",
+      "count": 301,
+      "why": "#6974 (AGT-03): a channel retry reads the campaign's brief and the chosen persona to start the new run. Backlog, not guarded: without campaign-brief there is no brief, so the campaign has nothing to retry."
+    },
+    {
+      "date": "2026-12-19",
+      "count": 300,
+      "why": "Core-shrink Wave 3 (ADR 1241 S10, channels): the channel access predicates moved to host/channelAccess.ts, so scheduled-agent-chats no longer imports the channels package. Measured 301 -> 300 (on top of #6974)."
+    },
+    {
+      "date": "2026-12-19",
+      "count": 299,
+      "why": "Core-shrink Wave 4 (w4b, ADR 1241 U13, intent-ledger split): the mission store and its projection moved to host/intentLedger/, so host/conversationToolScope.ts no longer imports the intent-ledger package; the id leaves auditCore with core. Measured 300 -> 299."
+    },
+    {
+      "date": "2026-12-19",
+      "count": 296,
+      "why": "Core-shrink Wave 4 (ADR 1241 U14, walkthroughs): the retired-chain map moved to host/retiredChainAliases.ts and the demo seed into the feature (demo.seeders), so host/seedWorkflows.ts, routes/workflows.ts and the host seed no longer import the walkthroughs package. Measured 299 -> 296 (on top of U13)."
+    },
+    {
+      "date": "2026-12-19",
+      "count": 298,
+      "why": "#7058 (KNO-12) and #7046 (PRO-06) each read campaign briefs. KNO-12's DocumentUsedIn is guarded: the feature-off answer renders nothing. PRO-06's PlanScope is backlog, not guarded: without campaign-brief the budget read fails and the panel says the check could not be made, never that the plan is fine. Measured 296 -> 298."
+    },
+    {
+      "date": "2026-12-19",
+      "count": 299,
+      "why": "ADR 1246 P6 (#7071): the campaign's Brief step renders campaign-brief's shared BriefEditor, so CampaignDetailPage x campaign-brief is a new edge, guarded on useFeatureVisible('campaign-brief'). Measured 298 -> 299 (on top of batch 7)."
+    }
+  ],
+  "auditCore": {
+    "ambient-work-graph": "ADR 0820 §8.4 folds it into workflow-author; its edges go with the fold.",
+    "developer-keys": "ADR 1106 D5 group C: stays in core (decision Q2). Listed because ADR 1106 P3 asks for its known edges, which are what hold it in core.",
+    "cms": "ADR 1106 D5 group C: stays in core (decision Q2). Listed because ADR 1106 P3 asks for its known edges, which are what hold it in core.",
+    "publishing": "ADR 1106 D5 group C: stays in core (decision Q2). Listed because ADR 1106 P3 asks for its known edges, which are what hold it in core.",
+    "brand": "ADR 1106 D5 group C: stays in core (decision Q2). Listed because ADR 1106 P3 asks for its known edges, which are what hold it in core."
+  },
+  "features": {
+    "advisory-board": {
+      "why": "Demo seeders (advisoryBoardSeed, demoOpsPlanningSeed, strategyShowcaseSeed) create boards through its service, and appMigrations lazy-loads its feature for a data migration.",
+      "sites": [
+        "backend/typescript/src/features/strategy/demoOpsPlanningSeed.ts",
+        "backend/typescript/src/features/strategy/strategyShowcaseSeed.ts"
+      ]
+    },
+    "ambient-work-graph": {
+      "why": "The dashboard tile is toggle-guarded.",
+      "sites": [
+        {
+          "file": "frontend/react/src/features/dashboard/tiles/SuggestedAutomationsTile.tsx",
+          "guard": "dashboard/allTiles.ts gives this tile owningFeatureToggle 'ambient-work-graph', and resolveTiles drops it when useFeatureVisible('ambient-work-graph') is false, which it is for a toggle the build never registered (fail-closed). The tile's lazy chunk and the client it imports still ship, unrun.",
+          "test": "frontend/react/src/features/dashboard/__tests__/resolveTiles.test.ts"
+        }
+      ]
+    },
+    "analytics": {
+      "why": "Other features read its event store with no analytics toggle check: campaign-intel attribution, cdp identity, cms experiments, commerce recordEvent, crm lead signals, forms session linking, strategy metric sync.",
+      "sites": [
+        "backend/typescript/src/features/campaign-intel/attribution.ts",
+        "backend/typescript/src/features/cdp/identityService.ts",
+        "backend/typescript/src/features/cms/experimentSurface.ts",
+        "backend/typescript/src/features/cms/pageExperimentsService.ts",
+        "backend/typescript/src/features/commerce/commerceService.ts",
+        "backend/typescript/src/features/crm/leadIntel/signals.ts",
+        {
+          "file": "backend/typescript/src/features/forms/formConversion.ts",
+          "guard": "recordFormConversion resolves the 'analytics' toggle first and returns when it is off, which it is for a toggle the build never registered. The event writer and consent gate it imports still ship, unrun.",
+          "test": "backend/typescript/test/page-test-conversions.test.ts"
+        },
+        "backend/typescript/src/features/forms/publicSubmit.ts",
+        "backend/typescript/src/features/strategy/metricSync.ts"
+      ]
+    },
+    "app-builder": {
+      "why": "sharingService projects shared apps through it; routes/uiPlugins.ts and the app-builder demo seeder validate app documents with its validateAppDoc.",
+      "sites": [
+        "backend/typescript/src/routes/uiPlugins.ts"
+      ]
+    },
+    "billing": {
+      "why": "Marketplace pages (the bundle shop, the credit-pack strip and the lock page's upsell) call billing's client and its ExportDataButton; the marketplace split moves them behind a slot owned by the monetization grouping. The commerce and commerce-connect edges are DECLARED since core-shrink W2d2 (`buildRequires: ['billing']`, ADR 1241 U3), so a build that ships either must ship billing and they are no longer listed here.",
+      "sites": [
+        "frontend/react/src/features/marketplace/BundleShopPage.tsx",
+        "frontend/react/src/features/marketplace/CreditPacksStrip.tsx",
+        "frontend/react/src/features/marketplace/LockedUpgradePrompt.tsx"
+      ]
+    },
+    "brand": {
+      "why": "campaign-brief, campaign-ops and creative-briefs read brands and voice rules; host/siteBrand.ts and host/systemBrand.ts read and write the white-label brand (ADR 0170); two demo seeders create brands. Group C.",
+      "sites": [
+        "backend/typescript/src/features/campaign-brief/briefContext.ts",
+        "backend/typescript/src/features/campaign-ops/clientContext.ts",
+        "backend/typescript/src/features/campaign-ops/clientService.ts",
+        "backend/typescript/src/features/campaign-orchestration/campaignShowcaseSeed.ts",
+        "backend/typescript/src/features/creative-briefs/render/renderService.ts",
+        "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
+        "backend/typescript/src/host/siteBrand.ts",
+        "backend/typescript/src/host/systemBrand.ts"
+      ]
+    },
+    "cad": {
+      "why": "media's erasure path lazy-imports cad's mesh assets to delete them with the media row.",
+      "sites": [
+        "backend/typescript/src/features/media/erasure.ts"
+      ]
+    },
+    "campaign-brief": {
+      "why": "brand, campaign-channels, campaign-orchestration and funnels read briefs; campaign-intel's frontend uses its currency helpers; two demo seeders create briefs and personas.",
+      "sites": [
+        "backend/typescript/src/features/brand/feature.ts",
+        "backend/typescript/src/features/campaign-channels/agentTools.ts",
+        "backend/typescript/src/features/campaign-orchestration/agentTools.ts",
+        "backend/typescript/src/features/campaign-orchestration/campaignShowcaseSeed.ts",
+        "backend/typescript/src/features/campaign-orchestration/channelRetry.ts",
+        "backend/typescript/src/features/campaign-orchestration/preflight.ts",
+        "backend/typescript/src/features/campaign-orchestration/progress.ts",
+        "backend/typescript/src/features/campaign-orchestration/routes.ts",
+        "backend/typescript/src/features/campaign-orchestration/surface.ts",
+        "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
+        "backend/typescript/src/features/funnels/generateService.ts",
+        "frontend/react/src/features/campaign-intel/MultiTouchSection.tsx",
+        "frontend/react/src/features/campaign-intel/SpendCapsPanel.tsx",
+        {
+          "file": "frontend/react/src/features/kb/DocumentUsedIn.tsx",
+          "guard": "listBriefs throws FeatureDisabledError when campaign-brief is off, and useBriefUse turns that into 'off', which renders nothing; a build without the feature answers the same 404.",
+          "test": "frontend/react/src/features/kb/__tests__/readHonesty.test.tsx"
+        },
+        "frontend/react/src/features/production/PlanScope.tsx",
+        {
+          "file": "frontend/react/src/features/campaign-orchestration/CampaignDetailPage.tsx",
+          "guard": "ADR 1246 P6: the page lazy-imports campaign-brief's BriefStepEditor and mounts it on the Brief step only while useFeatureVisible('campaign-brief') is true, which it is not for a toggle the build never registered (fail-closed). The editor's chunk still ships, unrun.",
+          "test": "frontend/react/src/features/campaign-orchestration/__tests__/campaignGuidedFlow.test.tsx"
+        }
+      ]
+    },
+    "campaign-channels": {
+      "why": "campaign-orchestration's agent tools read its channel workflow ids.",
+      "sites": [
+        "backend/typescript/src/features/campaign-orchestration/agentTools.ts"
+      ]
+    },
+    "campaign-connectors": {
+      "why": "campaign-intel and campaign-ops read ad-performance records and connector settings; the campaign showcase seeder writes records.",
+      "sites": [
+        "backend/typescript/src/features/campaign-intel/adOwnership.ts",
+        "backend/typescript/src/features/campaign-intel/agentTools.ts",
+        "backend/typescript/src/features/campaign-intel/attribution.ts",
+        "backend/typescript/src/features/campaign-intel/budgetPlanner.ts",
+        "backend/typescript/src/features/campaign-intel/pacing.ts",
+        "backend/typescript/src/features/campaign-intel/reallocation.ts",
+        "backend/typescript/src/features/campaign-intel/reconciliation.ts",
+        "backend/typescript/src/features/campaign-intel/resultsSections.ts",
+        "backend/typescript/src/features/campaign-intel/routes.ts",
+        "backend/typescript/src/features/campaign-intel/spendCaps.ts",
+        "backend/typescript/src/features/campaign-intel/surface.ts",
+        "backend/typescript/src/features/campaign-ops/clientContext.ts",
+        "backend/typescript/src/features/campaign-ops/externalRead.ts",
+        "backend/typescript/src/features/campaign-ops/reports/sectionSources.ts",
+        "backend/typescript/src/features/campaign-orchestration/campaignShowcaseSeed.ts"
+      ]
+    },
+    "campaign-intel": {
+      "why": "campaign-brief lints URLs with it; campaign-ops reads performers, reallocation and attribution for client context and reports; campaign-orchestration's detail page lazy-loads its reallocation panel.",
+      "sites": [
+        "backend/typescript/src/features/campaign-brief/surface.ts",
+        "backend/typescript/src/features/campaign-ops/clientContext.ts",
+        "backend/typescript/src/features/campaign-ops/externalRead.ts",
+        "backend/typescript/src/features/campaign-ops/reports/sectionSources.ts",
+        "frontend/react/src/features/campaign-orchestration/CampaignDetailPage.tsx"
+      ]
+    },
+    "campaign-journeys": {
+      "why": "The CDP demo seeder enrolls contacts in a journey.",
+      "sites": [
+        "backend/typescript/src/features/cdp/demoCdpSeed.ts"
+      ]
+    },
+    "campaign-ops": {
+      "why": "campaign-journeys reads its clients and run stamps; campaign-orchestration lists its assets; sharing resolves its approval and report share links (the backend service and the shared-link page); the agency-ops demo seeder writes and purges its rows.",
+      "sites": [
+        "backend/typescript/src/features/campaign-journeys/journeyService.ts",
+        "backend/typescript/src/features/campaign-journeys/surface.ts",
+        "backend/typescript/src/features/campaign-orchestration/campaignLinks.ts",
+        "frontend/react/src/features/sharing/SharedSharePage.tsx"
+      ]
+    },
+    "campaign-orchestration": {
+      "why": "campaign-connectors, campaign-intel, campaign-ops and funnels read campaigns; the campaign-ops and campaign studio pages import its modules; two demo seeders finalize campaigns.",
+      "sites": [
+        "backend/typescript/src/features/campaign-connectors/performanceService.ts",
+        "backend/typescript/src/features/campaign-connectors/syncService.ts",
+        "backend/typescript/src/features/campaign-intel/adOwnership.ts",
+        "backend/typescript/src/features/campaign-intel/attribution.ts",
+        "backend/typescript/src/features/campaign-intel/pacing.ts",
+        "backend/typescript/src/features/campaign-intel/reallocation.ts",
+        "backend/typescript/src/features/campaign-intel/spendCaps.ts",
+        "backend/typescript/src/features/campaign-intel/utmGovernance.ts",
+        "backend/typescript/src/features/campaign-ops/externalRead.ts",
+        "backend/typescript/src/features/campaign-ops/reports/reportService.ts",
+        "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
+        "backend/typescript/src/features/funnels/funnelsService.ts",
+        "backend/typescript/src/features/funnels/generateService.ts",
+        "frontend/react/src/features/campaign-ops/OperationsPage.tsx",
+        "frontend/react/src/features/campaigns/CampaignStudioHome.tsx"
+      ]
+    },
+    "campaign-studio": {
+      "why": "campaign-orchestration lists a campaign's plans through it.",
+      "sites": [
+        "backend/typescript/src/features/campaign-orchestration/campaignLinks.ts",
+        "backend/typescript/src/features/campaign-orchestration/progress.ts"
+      ]
+    },
+    "cdp": {
+      "why": "consent validates purposes against its vocabulary; crm, funnels and service-desk read collected events or identities; src/index.ts reconciles event receipts and starts the segment-entry daemon; routes/discovery.ts and routes/runs.ts read data residency; routes/purposePropagationSeam.ts reads purpose labels; the CDP demo seeder writes events.",
+      "sites": [
+        "backend/typescript/src/features/consent/consentService.ts",
+        "backend/typescript/src/features/consent/routes.ts",
+        "backend/typescript/src/features/crm/leadIntel/signals.ts",
+        "backend/typescript/src/features/funnels/experimentSurface.ts",
+        "backend/typescript/src/features/funnels/formsAttributionSink.ts",
+        "backend/typescript/src/features/funnels/funnelStats.ts",
+        "backend/typescript/src/features/funnels/routes.ts",
+        "backend/typescript/src/features/service-desk/intake.ts",
+        "backend/typescript/src/index.ts",
+        "backend/typescript/src/routes/purposePropagationSeam.ts",
+        "backend/typescript/src/routes/runs.ts"
+      ]
+    },
+    "claude-code": {
+      "why": "computer-use's remote executor drives paired devices through it.",
+      "sites": [
+        "backend/typescript/src/features/computer-use/remoteExecutor.ts"
+      ]
+    },
+    "cms": {
+      "why": "The public site is built on cms pages (host/systemSite*, featuresPage, comparisonPage, marketing pages, ADR 0027); publishing, docs, funnels, comments, media, sharing, campaign-intel and campaign-orchestration read pages; appMigrations moves pages onto the entities kernel; two demo seeders write pages; the frontend site and docs pages render cms content, and other frontend features use its client and SYSTEM_SITE_ORG. The dashboard tile is toggle-guarded. Group C.",
+      "sites": [
+        "backend/typescript/src/features/campaign-intel/adMap.ts",
+        "backend/typescript/src/features/campaign-orchestration/variants/variantSetService.ts",
+        "backend/typescript/src/features/comments/commentsService.ts",
+        "backend/typescript/src/features/docs/docsKnowledgeService.ts",
+        "backend/typescript/src/features/docs/docsService.ts",
+        "backend/typescript/src/features/docs/routes.ts",
+        "backend/typescript/src/features/docs/surface.ts",
+        "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
+        "backend/typescript/src/features/funnels/experimentSurface.ts",
+        "backend/typescript/src/features/funnels/formsAttributionSink.ts",
+        "backend/typescript/src/features/funnels/funnelsService.ts",
+        "backend/typescript/src/features/media/routes.ts",
+        "backend/typescript/src/features/publishing/assetGrantProvider.ts",
+        "backend/typescript/src/features/publishing/publishingService.ts",
+        "backend/typescript/src/features/publishing/routes.ts",
+        "backend/typescript/src/features/publishing/sectionHtml.ts",
+        "backend/typescript/src/features/publishing/sectionMarkdown.ts",
+        "backend/typescript/src/host/appMigrations.ts",
+        "backend/typescript/src/host/comparisonPage.ts",
+        "backend/typescript/src/host/featuresPage.ts",
+        "backend/typescript/src/host/marketingContentPages.ts",
+        "backend/typescript/src/host/marketingLegalPages.ts",
+        "backend/typescript/src/host/systemSite.ts",
+        "backend/typescript/src/host/systemSiteBlog.ts",
+        "backend/typescript/src/host/systemSiteDocs.ts",
+        "backend/typescript/src/host/systemSiteSeo.ts",
+        "frontend/react/src/features/comments/CommentsPage.tsx",
+        {
+          "file": "frontend/react/src/features/dashboard/tiles/ContentStatusTile.tsx",
+          "guard": "dashboard/allTiles.ts gives this tile owningFeatureToggle 'cms', and resolveTiles drops it when useFeatureVisible('cms') is false, which it is for a toggle the build never registered (fail-closed). The tile's lazy chunk and the client it imports still ship, unrun.",
+          "test": "frontend/react/src/features/dashboard/__tests__/resolveTiles.test.ts"
+        },
+        "frontend/react/src/features/docs/docsToc.ts",
+        "frontend/react/src/features/experiments/ExperimentDetailPage.tsx",
+        "frontend/react/src/features/experiments/ExperimentsPage.tsx",
+        "frontend/react/src/features/funnels/FunnelDetailPage.tsx",
+        "frontend/react/src/features/funnels/viewer/FunnelViewerPage.tsx",
+        "frontend/react/src/features/media/MediaLibraryPage.tsx",
+        "frontend/react/src/features/publishing/PublishingPage.tsx",
+        "frontend/react/src/features/publishing/publishingClient.ts",
+        "frontend/react/src/features/site/BlogPage.tsx",
+        "frontend/react/src/features/site/BlogPostPage.tsx",
+        "frontend/react/src/features/site/CatalogView.tsx",
+        "frontend/react/src/features/site/EditThisPageLink.tsx",
+        "frontend/react/src/features/site/FrontPage.tsx",
+        "frontend/react/src/features/site/PricingPage.tsx"
+      ]
+    },
+    "comments": {
+      "why": "cms, creative-briefs, kb and priority-matrix prune comment threads when they delete a resource; document-editor and slides mount its CommentsPanel.",
+      "sites": [
+        "backend/typescript/src/features/cms/cmsService.ts",
+        "backend/typescript/src/features/creative-briefs/creativeBriefsService.ts",
+        "backend/typescript/src/features/kb/kbService.ts",
+        "backend/typescript/src/features/priority-matrix/priorityMatrixService.ts",
+        "frontend/react/src/features/document-editor/DocumentEditorSurface.tsx",
+        "frontend/react/src/features/document-editor/DocumentToolbarExtras.tsx",
+        "frontend/react/src/features/slides/definition.tsx"
+      ]
+    },
+    "commerce": {
+      "why": "campaign-connectors, campaign-orchestration, creative-briefs, crm, funnels, sharing and strategy read products, orders or quotes; appMigrations moves products onto the kernel; routes/ucpRefMerchant.ts serves the reference UCP merchant; five demo seeders write catalog rows; campaign-orchestration's detail page reads products.",
+      "sites": [
+        "backend/typescript/src/features/campaign-connectors/catalogFeed.ts",
+        "backend/typescript/src/features/campaign-orchestration/campaignLinks.ts",
+        "backend/typescript/src/features/campaign-orchestration/routes.ts",
+        "backend/typescript/src/features/campaign-orchestration/variants/variantSetService.ts",
+        "backend/typescript/src/features/creative-briefs/fidelityService.ts",
+        "backend/typescript/src/features/crm/leadIntel/signals.ts",
+        "backend/typescript/src/features/crm/signTargets.ts",
+        "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
+        "backend/typescript/src/features/funnels/funnelStats.ts",
+        "backend/typescript/src/features/funnels/funnelsService.ts",
+        "backend/typescript/src/features/strategy/metricSync.ts",
+        "backend/typescript/src/routes/ucpRefMerchant.ts",
+        "frontend/react/src/features/campaign-orchestration/CampaignDetailPage.tsx"
+      ]
+    },
+    "commerce-connect": {
+      "why": "commerce's routes and funnels ask it who settles a storefront charge (ADR 0877 resolveStorefrontSettlement).",
+      "sites": [
+        "backend/typescript/src/features/commerce/routes.ts",
+        "backend/typescript/src/features/funnels/funnelsService.ts"
+      ]
+    },
+    "creative-briefs": {
+      "why": "campaign-orchestration variants, comments and sharing read creative briefs; the campaign showcase seeder creates one.",
+      "sites": [
+        "backend/typescript/src/features/campaign-orchestration/campaignShowcaseSeed.ts",
+        "backend/typescript/src/features/campaign-orchestration/variants/variantSetService.ts",
+        "backend/typescript/src/features/comments/commentsService.ts"
+      ]
+    },
+    "crm": {
+      "why": "campaign-connectors, campaign-journeys, cdp, dealers, funnels, production, sales-commissions, sharing, strategy and webinars read contacts, deals, companies, segments or activities; host/smsAdapter.ts reads suppression and senders; appMigrations moves CRM rows onto the kernel; five demo seeders write or read CRM rows; the dealers, sales-commissions and sales-maps frontends use its org client.",
+      "sites": [
+        "backend/typescript/src/features/campaign-connectors/audienceService.ts",
+        "backend/typescript/src/features/campaign-journeys/experimentSurface.ts",
+        "backend/typescript/src/features/campaign-journeys/journeyService.ts",
+        "backend/typescript/src/features/campaign-journeys/sendTime.ts",
+        "backend/typescript/src/features/campaign-journeys/smsSend.ts",
+        "backend/typescript/src/features/cdp/demoCdpSeed.ts",
+        "backend/typescript/src/features/cdp/identityService.ts",
+        "backend/typescript/src/features/cdp/routes.ts",
+        "backend/typescript/src/features/cdp/segmentEntryDaemon.ts",
+        "backend/typescript/src/features/dealers/entities/dealer.ts",
+        "backend/typescript/src/features/funnels/stepOutcome.ts",
+        "backend/typescript/src/features/production/routes.ts",
+        "backend/typescript/src/features/sales-commissions/demoSalesCommissionsSeed.ts",
+        "backend/typescript/src/features/sales-commissions/entities/statement.ts",
+        "backend/typescript/src/features/sharing/sharingService.ts",
+        "backend/typescript/src/features/strategy/metricSync.ts",
+        "backend/typescript/src/features/webinars/feature.ts",
+        "backend/typescript/src/features/webinars/webinarProcessor.ts",
+        "backend/typescript/src/features/webinars/webinarSyncService.ts",
+        "backend/typescript/src/host/smsAdapter.ts",
+        "frontend/react/src/features/dealers/dealersClient.ts",
+        "frontend/react/src/features/sales-commissions/commissionsClient.ts",
+        "frontend/react/src/features/sales-maps/SalesMapsPage.tsx"
+      ]
+    },
+    "csm": {
+      "why": "The ops-planning demo seeder creates CSM accounts.",
+      "sites": [
+        "backend/typescript/src/features/strategy/demoOpsPlanningSeed.ts"
+      ]
+    },
+    "custom-domains": {
+      "why": "funnels' detail page lists custom domains through its client.",
+      "sites": [
+        "frontend/react/src/features/funnels/FunnelDetailPage.tsx"
+      ]
+    },
+    "dealers": {
+      "why": "appMigrations rekeys legacy partner tokens; the dealers demo seeder writes dealers; sales-maps' page lists outlets.",
+      "sites": [
+        "frontend/react/src/features/sales-maps/SalesMapsPage.tsx"
+      ]
+    },
+    "destination-sync": {
+      "why": "routes/purposePropagationSeam.ts checks purpose propagation; the CDP demo seeder creates syncs.",
+      "sites": [
+        "backend/typescript/src/features/cdp/demoCdpSeed.ts",
+        "backend/typescript/src/routes/purposePropagationSeam.ts"
+      ]
+    },
+    "developer-keys": {
+      "why": "middleware/auth.ts verifies API keys on every request (ADR 1106 names this edge); access-hub, claude-code, entities and voice issue, verify or read keys; routes/adminVault.ts and routes/credentialLaneSeams.ts list, issue and revoke keys; appMigrations rewrites undeclared key scopes; the CDP demo seeder issues keys. Group C.",
+      "sites": [
+        "backend/typescript/src/features/access-hub/summary.ts",
+        "backend/typescript/src/features/cdp/demoCdpSeed.ts",
+        "backend/typescript/src/features/claude-code/pairingService.ts",
+        "backend/typescript/src/features/claude-code/terminalSockets.ts",
+        "backend/typescript/src/features/entities/feature.ts",
+        "backend/typescript/src/features/entities/routes.ts",
+        "backend/typescript/src/features/voice/voiceAuthority.ts",
+        "backend/typescript/src/host/appMigrations.ts",
+        "backend/typescript/src/middleware/auth.ts",
+        "backend/typescript/src/routes/adminVault.ts",
+        "backend/typescript/src/routes/credentialLaneSeams.ts"
+      ]
+    },
+    "discovery": {
+      "why": "The merchandising demo seeder creates collections and merch rules and rebuilds product embeddings.",
+      "sites": [
+        "backend/typescript/src/features/commerce/demoMerchandisingSeed.ts"
+      ]
+    },
+    "docs": {
+      "why": "The public blog page (site/BlogPostPage.tsx) builds its table of contents with docs' docsToc helper. Surfaced when core-shrink S8 (61043f6232) gave docs a frontend registry entry, which made it excludable on the frontend.",
+      "sites": [
+        "frontend/react/src/features/site/BlogPostPage.tsx"
+      ]
+    },
+    "document-editor": {
+      "why": "documents' detail page converts HTML with its htmlToDocumentJson.",
+      "sites": [
+        "frontend/react/src/features/documents/DocumentDetailPage.tsx"
+      ]
+    },
+    "documents": {
+      "why": "chat-export, creative-briefs, crm signing, document-editor, films, notebooks, podcasts, priority-matrix, sharing, strategy and team-intent-ledger create, read or render documents; host/artifactProjection.ts and host/runArtifactStore.ts read documents as run artifacts; routes/artifactTypeSeam.ts creates templates; the content-marketing seeder writes documents.",
+      "sites": [
+        "backend/typescript/src/features/campaign-ops/clientContext.ts",
+        "backend/typescript/src/features/chat-export/asDocumentService.ts",
+        "backend/typescript/src/features/creative-briefs/routes.ts",
+        "backend/typescript/src/features/crm/signService.ts",
+        "backend/typescript/src/features/crm/signTargets.ts",
+        "backend/typescript/src/features/document-editor/routes.ts",
+        "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
+        "backend/typescript/src/features/films/performances.ts",
+        "backend/typescript/src/features/films/playbacks.ts",
+        "backend/typescript/src/features/notebooks/notebooksService.ts",
+        "backend/typescript/src/features/podcasts/podcastsService.ts",
+        "backend/typescript/src/features/priority-matrix/priorityMatrixService.ts",
+        "backend/typescript/src/features/strategy/agentTools.ts",
+        "backend/typescript/src/features/strategy/routes.ts",
+        "backend/typescript/src/features/team-intent-ledger/decisions.ts",
+        "backend/typescript/src/features/team-intent-ledger/driftCheck.ts",
+        "backend/typescript/src/features/team-intent-ledger/ledgerStore.ts",
+        "backend/typescript/src/features/team-intent-ledger/runContext.ts"
+      ]
+    },
+    "email": {
+      "why": "analytics, campaign-intel, campaign-journeys, campaign-ops, campaign-orchestration, crm and sharing (share-code mail) read engagement, templates or email settings; the content-marketing seeder writes templates and campaigns.",
+      "sites": [
+        "backend/typescript/src/features/analytics/analyticsService.ts",
+        "backend/typescript/src/features/campaign-intel/attribution.ts",
+        "backend/typescript/src/features/campaign-journeys/experimentSurface.ts",
+        "backend/typescript/src/features/campaign-journeys/journeyService.ts",
+        "backend/typescript/src/features/campaign-journeys/sendTime.ts",
+        "backend/typescript/src/features/campaign-journeys/smsSend.ts",
+        "backend/typescript/src/features/campaign-ops/adapters/emailTemplate.ts",
+        "backend/typescript/src/features/campaign-ops/reports/reportService.ts",
+        "backend/typescript/src/features/campaign-ops/reports/sectionSources.ts",
+        "backend/typescript/src/features/campaign-orchestration/campaignLinks.ts",
+        "backend/typescript/src/features/campaign-orchestration/variants/variantSetService.ts",
+        "backend/typescript/src/features/crm/bookingService.ts",
+        "backend/typescript/src/features/crm/segmentsService.ts",
+        "backend/typescript/src/features/sharing/shareCodeMail.ts"
+      ]
+    },
+    "entities": {
+      "why": "bi's metrics page lists entity types through the entities client. Core-shrink W2c (ADR 1241, U4): the kernel the other readers used (cms, commerce, crm, job-search, service-desk, tutorials, bi's service and two host demo seeders) moved to host/contentKernel, so only the product's own client is left to import.",
+      "sites": [
+        "frontend/react/src/features/bi/MetricsPage.tsx"
+      ]
+    },
+    "experiments": {
+      "why": "cms' page-experiments panel uses its gate checklist.",
+      "sites": [
+        "frontend/react/src/features/cms/PageExperimentsPanel.tsx"
+      ]
+    },
+    "forms": {
+      "why": "crm, email, funnels, service-desk and webinars register form submission sinks or read forms; routes/formContentSeam.ts creates forms; the content-marketing seeder writes forms; cms' section renderer lazy-loads the public form renderer; the funnels and webinars pages list forms; cms' pre-publish checklist reads the forms list to say whether each form section's form is published (PAG-12; a failed read is 'unknown', never 'missing').",
+      "sites": [
+        "backend/typescript/src/features/crm/formsSubmissionSink.ts",
+        "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
+        "backend/typescript/src/features/email/formsConsentSink.ts",
+        "backend/typescript/src/features/funnels/formsAttributionSink.ts",
+        "backend/typescript/src/features/funnels/funnelsService.ts",
+        "backend/typescript/src/features/funnels/routes.ts",
+        "backend/typescript/src/features/funnels/stepOutcome.ts",
+        "backend/typescript/src/features/service-desk/intake.ts",
+        "backend/typescript/src/features/webinars/formsSubmissionSink.ts",
+        "backend/typescript/src/features/webinars/routes.ts",
+        "backend/typescript/src/routes/formContentSeam.ts",
+        "frontend/react/src/features/cms/SectionRenderer.tsx",
+        "frontend/react/src/features/cms/useFormSectionStates.ts",
+        "frontend/react/src/features/funnels/FunnelDetailPage.tsx",
+        "frontend/react/src/features/funnels/viewer/FunnelViewerPage.tsx",
+        "frontend/react/src/features/webinars/WebinarsPage.tsx"
+      ]
+    },
+    "funnels": {
+      "why": "campaign-intel maps ads to funnels; commerce's routes resolve funnel steps and offer tokens; environments publishes funnels; the experiments page lists funnels.",
+      "sites": [
+        "backend/typescript/src/features/campaign-intel/adMap.ts",
+        "backend/typescript/src/features/commerce/routes.ts",
+        "backend/typescript/src/features/environments/domains/publishPointersDomain.ts",
+        "frontend/react/src/features/experiments/ExperimentsPage.tsx"
+      ]
+    },
+    "notebooks": {
+      "why": "podcasts checks notebook access; projects' routes read and delete notebook projects.",
+      "sites": [
+        "backend/typescript/src/features/podcasts/podcastsAccess.ts",
+        "backend/typescript/src/features/projects/routes.ts"
+      ]
+    },
+    "podcasts": {
+      "why": "The project page (projects/ProjectDetailPage.tsx) renders the podcast studio as a project tab (ADR 0084 correction). Backlog until a guard and its test are named. Surfaced when core-shrink S8 (61043f6232) gave podcasts a frontend registry entry, which made it excludable on the frontend.",
+      "sites": [
+        "frontend/react/src/features/projects/ProjectDetailPage.tsx"
+      ]
+    },
+    "priority-matrix": {
+      "why": "comments, crm propensity, recommendations and strategy read lists and scores; appMigrations lazy-loads its feature for a data migration; two demo seeders write lists.",
+      "sites": [
+        "backend/typescript/src/features/comments/commentsService.ts",
+        "backend/typescript/src/features/crm/propensityService.ts",
+        "backend/typescript/src/features/recommendations/recommendationsService.ts",
+        "backend/typescript/src/features/strategy/demoOpsPlanningSeed.ts",
+        "backend/typescript/src/features/strategy/routes.ts",
+        "backend/typescript/src/features/strategy/strategyService.ts",
+        "backend/typescript/src/features/strategy/strategyShowcaseSeed.ts",
+        "backend/typescript/src/features/strategy/timeline.ts"
+      ]
+    },
+    "production": {
+      "why": "campaign-orchestration reads production plans; the production demo seeder writes plans.",
+      "sites": [
+        "backend/typescript/src/features/campaign-orchestration/routes.ts",
+        "backend/typescript/src/features/campaign-orchestration/surface.ts"
+      ]
+    },
+    "promotions": {
+      "why": "The merchandising demo seeder writes promotions.",
+      "sites": [
+        "backend/typescript/src/features/commerce/demoMerchandisingSeed.ts"
+      ]
+    },
+    "publishing": {
+      "why": "docs and podcasts reuse its HTML document and prerender helpers; host/systemSiteBlog.ts and host/systemSiteSeo.ts write SEO; the cms page edits SEO through its client. Group C.",
+      "sites": [
+        "backend/typescript/src/features/docs/routes.ts",
+        "backend/typescript/src/features/podcasts/podcastPrerender.ts",
+        "backend/typescript/src/features/podcasts/publicRoutes.ts",
+        "backend/typescript/src/host/systemSiteBlog.ts",
+        "backend/typescript/src/host/systemSiteSeo.ts",
+        "frontend/react/src/features/cms/CmsPage.tsx"
+      ]
+    },
+    "recommendations": {
+      "why": "The merchandising demo seeder creates placements and rebuilds affinity.",
+      "sites": [
+        "backend/typescript/src/features/commerce/demoMerchandisingSeed.ts"
+      ]
+    },
+    "sales-maps": {
+      "why": "appMigrations rekeys legacy geocodes; the sales-maps demo seeder geocodes; the territories page reads its region catalog.",
+      "sites": [
+        "frontend/react/src/features/territories/TerritoriesPage.tsx"
+      ]
+    },
+    "slides": {
+      "why": "The shared-link page lazy-loads its shared deck viewer.",
+      "sites": [
+        "frontend/react/src/features/sharing/SharedSharePage.tsx"
+      ]
+    },
+    "strategy": {
+      "why": "advisory-board reads strategies as board context; appMigrations lazy-loads its feature for a data migration; two demo seeders write strategies; the advisory-board, priority-matrix and projects pages use its client and components.",
+      "sites": [
+        "backend/typescript/src/features/advisory-board/service.ts",
+        "frontend/react/src/features/advisory-board/AdvisoryBoardPage.tsx",
+        "frontend/react/src/features/priority-matrix/PriorityListPage.tsx",
+        "frontend/react/src/features/projects/ProjectDetailPage.tsx"
+      ]
+    },
+    "territories": {
+      "why": "sales-commissions computes attainment from the active territory model; the territories demo seeder writes models and quotas; the sales-maps page reads attainment.",
+      "sites": [
+        "backend/typescript/src/features/sales-commissions/entities/statement.ts",
+        "frontend/react/src/features/sales-maps/SalesMapsPage.tsx"
+      ]
+    },
+    "ui-plugins": {
+      "why": "canvas-packs' editor page mounts plugin frames.",
+      "sites": [
+        "frontend/react/src/features/canvas-packs/PackCanvasEditorPage.tsx"
+      ]
+    },
+    "voice": {
+      "why": "access-hub's summary reads the realtime provider.",
+      "sites": [
+        "backend/typescript/src/features/access-hub/summary.ts"
+      ]
+    },
+    "webinars": {
+      "why": "funnels reads marketing events; funnels' detail page lists webinar events.",
+      "sites": [
+        "backend/typescript/src/features/funnels/formsAttributionSink.ts",
+        "backend/typescript/src/features/funnels/funnelsService.ts",
+        "backend/typescript/src/features/funnels/stepOutcome.ts",
+        "frontend/react/src/features/funnels/FunnelDetailPage.tsx"
+      ]
+    },
+    "whatsapp": {
+      "why": "service-desk delivers and ingests tickets over WhatsApp through it.",
+      "sites": [
+        "backend/typescript/src/features/service-desk/delivery.ts",
+        "backend/typescript/src/features/service-desk/intake.ts",
+        "backend/typescript/src/features/service-desk/tickets.ts"
+      ]
+    },
+    "team-intent-ledger": {
+      "why": "Strategy's roll-up and the campaign page's ledger section reuse the ledger's client and tab (they imported them from projects until the ledger's frontend left it, core-shrink W2c). campaign-ops' client context no longer imports it: it reads a project's decisions through host/projectDecisionLedger.ts, which the ledger registers (W2c).",
+      "sites": [
+        {
+          "file": "frontend/react/src/features/campaign-orchestration/CampaignLedgerSection.tsx",
+          "guard": "Its only renderer, CampaignDetailPage, mounts it only while useFeatureVisible('team-intent-ledger') is true, which it is not for a toggle the build never registered (fail-closed). The section's chunk and the ledger tab it imports still ship, unrun.",
+          "test": "frontend/react/src/features/campaign-orchestration/__tests__/campaignGuidedFlow.test.tsx"
+        },
+        {
+          "file": "frontend/react/src/features/strategy/StrategyLedgerRollup.tsx",
+          "guard": "The roll-up renders nothing and calls no client unless useFeatureVisible('team-intent-ledger') is true, which it is not for a toggle the build never registered (fail-closed). The ledger client it imports still ships, unrun.",
+          "test": "frontend/react/src/features/strategy/__tests__/strategyLedgerRollup.test.tsx"
+        }
+      ]
+    }
+  }
+}

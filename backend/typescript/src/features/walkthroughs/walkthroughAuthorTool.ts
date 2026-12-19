@@ -20,7 +20,7 @@ import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import { registerWorkflow, getRegisteredWorkflowAsync } from '../../host/workflowsRegistry.js';
 import { recordRevision } from '../../host/workflowRevisions.js';
 import { recordOwnership } from '../../host/workflowOwnership.js';
-import { WALKTHROUGH_STEP_TYPE_ID, WALKTHROUGH_CHECKPOINT_TYPE_ID } from './walkthroughNodes.js';
+import { WALKTHROUGH_STEP_TYPE_ID, WALKTHROUGH_CHECKPOINT_TYPE_ID } from '../../host/walkthroughNodes.js';
 import { withLifecycle } from '../../host/workflowLifecycle.js';
 import { validateWorkflowDefinition } from '../../host/workflowDefinitionValidation.js';
 import type { WorkflowDefinition } from '../../executor/types.js';

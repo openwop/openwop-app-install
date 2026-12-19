@@ -12,6 +12,30 @@
  * @see https://api.minimax.io/v1/t2a_v2
  */
 
+/**
+ * ADR 1212 H1 — the provider ANSWERED and refused: a 4xx status, or (MiniMax)
+ * a 200 whose `base_resp` carries a non-zero status code. No audio was produced,
+ * so nothing was charged and a retry of the same logical call may dispatch again.
+ *
+ * Everything else a dispatcher throws — a 5xx (a gateway 502/504 can sit in front
+ * of work that completed), a network error, an abort or timeout, a body that
+ * could not be read, a 2xx with no audio — is an UNKNOWN outcome: the
+ * provider may have synthesized (and billed) the audio. The adapter keeps the
+ * call's invocation claim for those, so a retry is refused rather than paid for
+ * twice. The message is unchanged from the plain `Error` this replaced.
+ */
+export class SpeechProviderRefusal extends Error {
+  constructor(message: string, readonly status?: number) {
+    super(message);
+    this.name = 'SpeechProviderRefusal';
+  }
+}
+
+/** The throw for a non-2xx answer: a refusal for 4xx, an unknown outcome for the rest. */
+function httpFailure(message: string, status: number): Error {
+  return status >= 400 && status < 500 ? new SpeechProviderRefusal(message, status) : new Error(message);
+}
+
 const MINIMAX_DEFAULT_BASE_URL = 'https://api.minimax.io/v1';
 const DEFAULT_SPEECH_MODEL = 'speech-2.5-hd-preview';
 
@@ -106,7 +130,7 @@ export async function dispatchSpeechMiniMax(args: DispatchSpeechArgs): Promise<D
 
   if (!res.ok) {
     const snippet = (await res.text().catch(() => '')).slice(0, 300);
-    throw new Error(`minimax_t2a_${res.status}: ${snippet}`);
+    throw httpFailure(`minimax_t2a_${res.status}: ${snippet}`, res.status);
   }
 
   const body = (await res.json().catch(() => ({}))) as MiniMaxT2AResponse;
@@ -114,7 +138,11 @@ export async function dispatchSpeechMiniMax(args: DispatchSpeechArgs): Promise<D
   if (typeof hex !== 'string' || hex.length === 0) {
     const status = body.base_resp?.status_code;
     const msg = body.base_resp?.status_msg ?? 'no audio in response';
-    throw new Error(`minimax_t2a_no_audio: status_code=${status ?? 'unknown'} ${msg}`.slice(0, 300));
+    const message = `minimax_t2a_no_audio: status_code=${status ?? 'unknown'} ${msg}`.slice(0, 300);
+    // A non-zero base_resp code is MiniMax refusing the request (bad key, bad
+    // voice, …): an answer, not an unknown outcome. A bare 200 with no audio is not.
+    if (typeof status === 'number' && status !== 0) throw new SpeechProviderRefusal(message);
+    throw new Error(message);
   }
 
   return {
@@ -162,7 +190,7 @@ export async function dispatchSpeechOpenAI(args: DispatchSpeechArgs): Promise<Di
 
   if (!res.ok) {
     const snippet = (await res.text().catch(() => '')).slice(0, 300);
-    throw new Error(`openai_tts_${res.status}: ${snippet}`);
+    throw httpFailure(`openai_tts_${res.status}: ${snippet}`, res.status);
   }
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.length === 0) throw new Error('openai_tts_no_audio: empty response body');
@@ -237,7 +265,7 @@ export async function dispatchSpeechGoogle(args: DispatchSpeechArgs): Promise<Di
 
   if (!res.ok) {
     const snippet = (await res.text().catch(() => '')).slice(0, 300);
-    throw new Error(`google_tts_${res.status}: ${snippet}`);
+    throw httpFailure(`google_tts_${res.status}: ${snippet}`, res.status);
   }
   const body = (await res.json().catch(() => ({}))) as GeminiTtsResponse;
   const part = body.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
@@ -250,6 +278,26 @@ export async function dispatchSpeechGoogle(args: DispatchSpeechArgs): Promise<Di
 }
 
 const ELEVENLABS_DEFAULT_BASE_URL = 'https://api.elevenlabs.io';
+
+/** The ElevenLabs API origin: `ELEVENLABS_BASE_URL` when set, else the public
+ *  host. ONE reader, shared by synthesis and the voice lookup (ADR 1212 A1). */
+export function elevenLabsBaseUrl(): string {
+  return (process.env.ELEVENLABS_BASE_URL ?? ELEVENLABS_DEFAULT_BASE_URL).replace(/\/$/, '');
+}
+
+/** ADR 1212 A1 — is `voiceId` one of the closed set of voices the resolver for
+ *  `provider` passes through unchanged? The SAME sets `resolveMiniMaxVoice`,
+ *  `resolveOpenAIVoice` and `resolveGoogleVoice` read, so "verified" here means
+ *  "synthesis will use exactly this voice, not a substituted default". `null`
+ *  for a provider with no closed set (ElevenLabs voices are per account). */
+export function isKnownClosedSetVoice(provider: string, voiceId: string): boolean | null {
+  switch (provider) {
+    case 'minimax': return KNOWN_MINIMAX_VOICES.has(voiceId);
+    case 'openai': return KNOWN_OPENAI_VOICES.has(voiceId);
+    case 'google': return KNOWN_GOOGLE_VOICES.has(voiceId);
+    default: return null;
+  }
+}
 const ELEVENLABS_DEFAULT_MODEL = 'eleven_turbo_v2_5'; // low-latency model for conversational voice
 
 /**
@@ -260,7 +308,7 @@ const ELEVENLABS_DEFAULT_MODEL = 'eleven_turbo_v2_5'; // low-latency model for c
  * `speech_synthesis_failed` by the adapter (mirrors the OpenAI/Google paths).
  */
 export async function dispatchSpeechElevenLabs(args: DispatchSpeechArgs): Promise<DispatchSpeechResult> {
-  const baseUrl = (process.env.ELEVENLABS_BASE_URL ?? ELEVENLABS_DEFAULT_BASE_URL).replace(/\/$/, '');
+  const baseUrl = elevenLabsBaseUrl();
   const model = args.model ?? ELEVENLABS_DEFAULT_MODEL;
   const startedAt = Date.now();
 
@@ -277,7 +325,7 @@ export async function dispatchSpeechElevenLabs(args: DispatchSpeechArgs): Promis
 
   if (!res.ok) {
     const snippet = (await res.text().catch(() => '')).slice(0, 300);
-    throw new Error(`elevenlabs_tts_${res.status}: ${snippet}`);
+    throw httpFailure(`elevenlabs_tts_${res.status}: ${snippet}`, res.status);
   }
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.length === 0) throw new Error('elevenlabs_tts_no_audio: empty response body');

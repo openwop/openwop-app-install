@@ -4,8 +4,8 @@
  * the existing chat-session title and emitting a `openwop-app.conversation.titled` host event the FE
  * consumes live. A BACKEND side-effect feature: no routes, no store of its own (it writes
  * through the existing `chatSessions` title) — this entry DECLARES the toggle default and
- * the binding is *called from* `conversationExchange` (the established core→feature seam,
- * exactly like `memory-auto-extract`). `registerRoutes` is intentionally a no-op.
+ * `registerRoutes` registers the exchange observer (core-shrink S1, ADR 1241): core calls
+ * `notifyExchangeObservers` and never imports this feature.
  *
  * Toggle default ON, bucketed per USER (a personal UX preference; per-user opt-out, or a
  * workspace can disable it org-wide via the panel). OFF ⇒ the FE substring placeholder is
@@ -15,10 +15,14 @@
  */
 import type { BackendFeature } from '../types.js';
 import { AUTOTITLE_TOGGLE_ID } from './binding.js';
+import { registerExchangeObserver } from '../../host/exchange/persistExchange.js';
+import { chatAutotitleExchangeObserver } from './exchangeObserver.js';
 
 export const chatAutotitleFeature: BackendFeature = {
   id: 'chat-autotitle',
-  registerRoutes: () => { /* side-effect feature — no backend routes (ADR 0151) */ },
+  // Side-effect feature — no backend routes (ADR 0151). The boot hook registers the
+  // exchange observer (core-shrink S1); idempotent by id across repeat boots.
+  registerRoutes: () => { registerExchangeObserver(chatAutotitleExchangeObserver); },
   toggleDefault: {
     id: AUTOTITLE_TOGGLE_ID,
     label: 'Auto-name conversations',

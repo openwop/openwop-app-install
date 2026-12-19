@@ -8,6 +8,8 @@ export const messages = {
   emptyBody: 'Walkthroughs will appear here as they are published.',
   notFoundTitle: 'Tutorial not found',
   notFoundBody: 'That walkthrough does not exist (or was renamed).',
+  turnedOffTitle: 'Tutorials are turned off',
+  turnedOffBody: 'An admin has turned tutorials off for this workspace. Your progress is kept and comes back if they are turned on again.',
   backToAll: 'All tutorials',
   whatYouLearn: "What you'll learn",
   prerequisites: 'Before you start',

@@ -1367,8 +1367,51 @@ transaction site, counts; no row data).
 | Var | Value | Effect |
 |---|---|---|
 | `OPENWOP_TENANT_SHADOW` | `log` | App layer: each query result returned to a tenant's request is checked for another tenant's rows (Postgres and SQLite). |
-| `OPENWOP_PG_RLS` | `shadow` | Database layer: on `runs`, `dispatch_outbox`, `idempotent_response`, `workspace_files`, `chat_sessions`, `ENABLE` + `FORCE ROW LEVEL SECURITY` and one permissive policy `openwop_shadow` that admits every row and `RAISE WARNING`s on a mismatch (at most 10 per transaction). `off` (the default) removes the policy, the flags and the two `openwop_rls_shadow_*` functions at the next boot. **Accepted values: unset, empty, `off`, `shadow`** (case-insensitive). Anything else **refuses to boot** with `pg_rls_mode_refused`, including `enforce` (not built yet) and a typo such as `shadw`: check the value before you roll it out. |
+| `OPENWOP_PG_RLS` | `shadow` | Database layer: on `runs`, `dispatch_outbox`, `idempotent_response`, `workspace_files`, `chat_sessions`, `ENABLE` + `FORCE ROW LEVEL SECURITY` and one permissive policy `openwop_shadow` that admits every row and `RAISE WARNING`s on a mismatch (at most 10 per transaction). `off` (the default) removes the policy, the flags and the two `openwop_rls_shadow_*` functions at the next boot. **Accepted values: unset, empty, `off`, `shadow`, `rehearse`, `enforce`** (case-insensitive; the last two are the enforcement steps below and refuse to boot with `OPENWOP_DB_TENANT_CONTEXT=off`). Anything else **refuses to boot** with `pg_rls_mode_refused`, a typo such as `shadw` included: check the value before you roll it out. `off` never removes an ENFORCING policy on its own (see Roll back below). |
 | `OPENWOP_PG_RLS_TABLES` | `runs,chat_sessions` | Narrows the database layer. **Set and empty** removes it from every table: the rollback lever, no deploy. Only the five tables above are accepted in this release. |
+
+### Tenant isolation enforcement (ADR 1185, correction 2026-12-03)
+
+Opt-in per install, Postgres only. An install that sets nothing keeps today's
+behaviour. The steps, and what each one costs:
+
+| Step | Set | What happens |
+|---|---|---|
+| 1. Rehearse | `OPENWOP_PG_RLS=rehearse` | The same shadow policies as `shadow`. In addition, every storage call on those tables sends its tenant (or its named host reason) with each statement, in its own short transaction: up to three more round trips per statement on those five tables. Nothing is refused. Every call enforcement WOULD refuse is counted and logged as `rls_enforce_would_refuse`. |
+| 2. Read | **Settings → Data health** → *Tenant isolation enforcement* | Per table: ready, or blocked and why. A table is ready after `OPENWOP_PG_RLS_CENSUS_MIN_HOURS` (default 4, floor 1) of rehearsal with no would-be refusal, with real traffic seen (`OPENWOP_PG_RLS_CENSUS_MIN_COVERAGE_PCT`, default 25% of the table's storage methods), and still reporting: the last flush under an hour old (`census-stale` otherwise; each instance flushes at boot, every five minutes, and within ten seconds of a new kind of would-be refusal). After a rollback the window starts again at the rollback (`census-escaped`). A build whose CI replay has not covered every storage method on a table reports `replay-uncovered` for it on every install. The page reads what the DATABASE enforces, and says `mixed` when this instance's mode disagrees with it. |
+| 3. Enforce | `OPENWOP_PG_RLS=enforce` (optionally `OPENWOP_PG_RLS_ENFORCE_TABLES=runs,…` to go table by table) | At boot each ready table's policy is swapped for the enforcing one in one transaction (the same 2 s lock bound as above). A table that is not ready stays rehearsed and is reported `blocked`; nothing is enforced on an unread or failing gate. Enforced: a statement sees only its own tenant's rows, and a storage call with no tenant is refused before it reaches the database (a 500, logged as `tenant_scope_refused`). |
+| Roll back | `OPENWOP_PG_RLS_ESCAPE=1` (the ONLY rollback lever) | At the next boot the enforcing policy is swapped back (one transaction per table), and the time is recorded in `__app_meta` (`rls-enforce-state:v1`): the gate then needs a whole fresh rehearsal window after it before that table can be enforced again. **`OPENWOP_PG_RLS=rehearse` / `shadow` / `off`, or a table left out of `OPENWOP_PG_RLS_ENFORCE_TABLES`, does NOT roll back**: enforcement is one decision for the whole database, so such a boot (a superseded revision, an operator script) keeps the policy, binds the table from the catalog and logs `pg_rls_enforce_kept`. Use `scripts/update-env.sh`, never a bare `gcloud run services update`. |
+| Knobs | `OPENWOP_PG_RLS_CENSUS_ACK_BEFORE=<ISO time>` | The operator has read every DATABASE-shadow finding (`db-cross-tenant`, `db-null-row`) up to this past time and judged it expected (typically a request naming another tenant's id that its route then refused). Those findings stop holding a table back. A call with no scope or the wrong tenant argument can never be acknowledged. A time in the future acknowledges nothing. |
+| | `OPENWOP_PG_RLS_ANNOUNCE_WAIT_MS` (default 5000) | Before it enforces a table, the instance announces it to every instance on the `openwop_host_ext` channel and waits this long, so the others bind the table (send a scope, refuse a call without one) before the policy exists. An instance that missed the announcement learns it at its next catalog read, at most 60 s later. Each Postgres instance holds that channel's LISTEN connection from its pool. |
+
+- **Roll every instance to `rehearse` before any instance goes to `enforce`.**
+  An instance that runs `off` or `shadow` sends no tenant with its autocommit
+  statements, so against an enforced table it reads nothing. The gate makes a
+  direct `off` → `enforce` impossible on a fresh install (no census), but a
+  superseded revision that is still alive (CLAUDE.md, ADR 0802) must already be
+  on `rehearse` or later when the new one enforces.
+- **Backups.** With a table enforced, `pg_dump --enable-row-security` succeeds
+  and dumps NO rows of it. Add `PGOPTIONS='-c app.tenant_bypass=on'`
+  (`scripts/restore-drill.sh` does). Cloud SQL's managed export is unverified
+  (ADR 1185 Q6): run a restore drill, with row counts, after enforcing.
+- **Exactly one database login.** The host scope under enforcement is the
+  transaction-local setting `app.tenant_bypass`, not a database role (ADR 1185
+  D2 and its 2026-12-03 ruling). Any role that can reach these tables can set
+  it, so marker-based enforcement supports exactly ONE login: the app's. The
+  gate refuses a table while another role (or `PUBLIC`) holds privileges on it
+  (`other-login-has-access`), and Data Health turns attention if one appears
+  after. A second login (a reporting user, a BI tool) needs ADR 1185 ISO-5b's
+  separate host login first.
+- **No default marker.** Never set `app.tenant_bypass` at the database, role or
+  connection level (`ALTER DATABASE … SET`, `ALTER ROLE … SET`, `PGOPTIONS` or
+  `options` in `OPENWOP_STORAGE_DSN`): every statement without a tenant would
+  then see every row. The gate refuses (`marker-ambient`) and Data Health turns
+  attention. Operator tools that need it (`scripts/restore-drill.sh`,
+  `scripts/era2-vendor-type-census.mjs`) set it for their own session only.
+- **What it does not cover.** Only the five group-1 tables. Enforcement turns an
+  app bug (a missing filter, another tenant's id) into an empty result or an
+  error. It is not a defence against arbitrary SQL or a compromised request
+  path (ADR 1185, ruling of 2026-12-03). SQLite has no row-level security.
 
 Operator notes:
 
@@ -1408,6 +1451,29 @@ Operator notes:
   worker (the warning function is `PARALLEL RESTRICTED`). Index paths are
   unchanged for every statement shape the app issues on these tables
   (`test/adr1185-rls-shadow-postgres-live.test.ts`).
+
+### 11c. Run-child foreign keys (on by default — ADR 1222 D3/D4)
+
+A run's child rows (interrupts, annotations, envelope correlations, the agent
+activity index, the effect escape ledger) now refuse a write for a run that
+does not exist, instead of writing an orphan. Nothing existing is deleted or
+checked: on Postgres each of those five tables gets a foreign key to `runs`
+added `NOT VALID` (new rows only, no table scan) by a boot reconciler that
+never holds boot. It takes each table's lock for milliseconds under a 2 s
+timeout and retries every 3 minutes if the lock is busy (logged
+`pg_run_child_fk_pending`). SQLite checks the run row in the same transaction
+instead (no foreign key). Validating the existing rows is a later, separate
+step (ADR 1222 P8).
+
+| Var | Value | Effect |
+|---|---|---|
+| `OPENWOP_PG_RUN_CHILD_FK` | `cold` (default) | The five low-write tables above carry the key (Postgres) or the append check (SQLite). |
+| | `all` | Adds `events`, `invocation_log` and `invocation_claim`. Not the default until the write-path bench (ADR 1222 P4) passes. |
+| | `off` | Drops the keys at the next boot (metadata only, no row touched) and turns the SQLite check off: the rollback lever. |
+
+Any other value **refuses to boot** (`run_child_fk_mode_refused`). Settings →
+Data health → *Run history integrity* shows the nightly count of rows whose run
+is gone and whether the keys are on.
 
 ### 12. KMS key for BYOK envelope encryption
 
@@ -1534,7 +1600,7 @@ and keep it unset or well in the future.
    | Inbound trigger signing secrets (`host/triggerIngestionService.ts` `loadIngestSecret`) | The signed-ingest request throws; there is no dedicated log line | Send one signed test post to a trigger subscription and confirm it is accepted |
    | App-builder GitHub sync webhook secret (`features/app-builder/syncWebhook.ts`) | The inbound sync webhook throws before verifying; no dedicated log line | Redeliver a push from the repository's webhook settings and confirm it is acknowledged |
    | A2A push credentials (`host/a2aTaskStore.ts`) | The push is skipped and logs `a2a_push_delivery_failed`; the task's state is unaffected | No new `jsonPayload.msg="a2a_push_delivery_failed"` lines whose `reason` is an error class name (such as `Error`; a refused delivery logs its own reason instead) after the rotation |
-   | Conversation-tools approval ledger sealed inputs (`features/conversation-tools/approvalLedger.ts` `openSealedInput`) | Silent: the approved call is not run automatically, and the model has to repeat it | Approve one tool call in chat and confirm it runs without the model asking again |
+   | Conversation-tools approval ledger sealed inputs (`host/conversationTools/approvalLedger.ts` `openSealedInput`) | Silent: the approved call is not run automatically, and the model has to repeat it | Approve one tool call in chat and confirm it runs without the model asking again |
 3. To see which key names have wrapped tenant secrets (read-only):
    ```sql
    SELECT encrypted_record::jsonb->>'kmsKeyName' AS kms_key, count(*)
@@ -1676,6 +1742,9 @@ It is also what lets the app CSP's `frame-src` stay at `'self'` plus two Google
 hosts: ADR 1021 removed the `https://*.firebaseapp.com` wildcard, so a deploy
 whose auth domain IS the default must list that exact origin in `frame-src`
 (`npm run build` fails otherwise, via `scripts/check-auth-frame-src.mjs`).
+`frame-src` also admits `https://www.youtube-nocookie.com` (the CMS YouTube films,
+ADR 1243 D1). A deploy that sets `OPENWOP_CMS_EMBED_ORIGINS` (the CMS `embed` section,
+ADR 1243 D3) must add the same origins to `frame-src`, and keep the two in step.
 **Post-deploy, after any change to the app CSP:** do a real Google sign-in on
 the deployed site (app.openwop.dev for the demo); a headless check cannot drive
 the OAuth popup (`check-csp-runtime.mjs` says the same).
@@ -2432,6 +2501,8 @@ rotation/revocation recipe: [`docs/trusted-pack-publishing.md`](docs/trusted-pac
 
 A distribution manifest (`distributions/<name>.json`) composes a build: include-mode (`"bundles": ["commerce"]` — core + named bundles; the licensing-safe direction) or exclude-mode (Phase-1). Build with `OPENWOP_DISTRIBUTION=<name>` set for BOTH halves (`npm --prefix backend/typescript run build`, `npm --prefix frontend/react run build`); the generated registries tree-shake excluded features out of both artifacts, and the build REFUSES to fall back to the full registry silently. Validate every manifest + the bundle catalog with `node scripts/gen-distribution.mjs --check` (or `npm run ci:distribution`, which also builds the slim proof). Deploy per distribution exactly like the default (backend first, then hosting); the slim boot must stay green under `OPENWOP_REQUIRE_BEHAVIOR=true`.
 
+**A distribution that leaves out `operator-console` has no data alerts and no Operations console (ADR 1241 U8).** The non-sellable `operator-console` grouping holds `data-health` and `operations` (with the heartbeat, free-tier and runtime-posture consoles). Data health owns the token-only alerts routes (`/host/openwop-app/data-health/alerts` and `…/alerts/evaluate`), so the alert notifier (`scripts/alert-notify.mjs`, the Compose sidecar, the Fly/Render cron) and the Azure pass driver (`deploy/azure/alerts.bicep`) get a 404 there and page `notifier.backend-unreachable`. `scripts/preflight-deploy.sh`'s hint to read `/host/openwop-app/operations/profile-census` needs `operations` too. Keep the grouping in any include-mode manifest for an install you alert on; the default build always has it.
+
 **Chunk budgets do not transfer between distributions — a SLIM build can make a chunk BIGGER (measured 2026-08-28).** `check-bundle-budget` runs after `vite build` and is calibrated against the DEFAULT build. Excluding features can *inflate* an individual chunk, so a named distribution can fail the gate with nothing actually being too big:
 
 | build | `DocumentEditorPage` |
@@ -2485,6 +2556,18 @@ call time (no rebuild), all merge-updatable via `--update-env-vars`:
   > means **180 days on an install created on 0.24.0 or later** (durable
   > storage only). Installs created earlier keep the old meaning (unset = keep
   > forever). `0` is still off everywhere. Data Health shows which applies.
+- `OPENWOP_NOTIFICATIONS_RETENTION_DAYS` + `OPENWOP_NOTIFICATIONS_MAX_PER_RECIPIENT`
+  — ADR 0566 inbox retention, a leg of the same hourly sweep (so it also needs
+  `OPENWOP_RETENTION_SWEEP_ENABLED=true`). Both OFF unless set (`0`/unset = off).
+  Recommended values: **180** days and **2000** rows. The age window deletes rows
+  older than N days whatever their status; the cap trims each recipient's rows
+  above N, archived rows first, then read rows, oldest first, and never an unread
+  row. A row linked to an OPEN approval or interrupt is never deleted; a link that
+  no longer resolves protects its row only until it is twice the window old.
+  Held tenants are skipped. Each tick logs `notification_retention_swept`
+  `{deleted, exempt, tenants}` and writes one `governance.retention.purged` audit
+  row per tenant (feature `notifications`). Preview with the dry run below first:
+  it reports `notifications.ageWouldDelete` / `capWouldDelete` / `exempt`.
 - `OPENWOP_RETENTION_SWEEP_DRY_RUN=true` — preview before you enable any of
   the above. Each hourly tick logs `retention_dry_run` (would-delete counts
   per store, engine tables, ADR 0371 run candidates, anon-tenant candidates)

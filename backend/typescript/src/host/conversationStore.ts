@@ -24,7 +24,7 @@ import { createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
 import { setReadMarker, deleteReadMarkersOf } from './conversationReadState.js';
 import { subjectScope, type Subject } from './subject.js';
-import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectEraser, subjectEraserRowGuard } from './subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, ERASED_USER_REF, subjectKeyForms } from './subjectErasureRedaction.js';
 import { createLogger } from '../observability/logger.js';
@@ -712,27 +712,32 @@ export async function markRead(tenantId: string, conversationId: string, subject
  *  in the tenant, without deleting any conversation. */
 export async function eraseSubjectConversations(tenantId: string, subjectKey: string): Promise<void> {
   if (!tenantId || !subjectKey) return;
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseSubjectConversations');
   // ADR 0879 D0 — participant refs and dmKey segments are `userRef(<id>)`, so
   // `user:<hash>` is stored as `user:user:<hash>`. The forms include that spelling
   // (ADR 0464 correction, DSAR-DBL); the dmKey used to be checked against a set
   // without it, so an erased person's id survived in every DM key.
   const forms = subjectKeyForms(subjectKey).forms;
   for (const m of await metas.listByPrefix(`${tenantId}:`)) {
-    const ownerHit = m.ownerUserId !== undefined && forms.has(m.ownerUserId);
-    const partHit = m.participants.some((p) => forms.has(p.subjectRef));
-    const subjHit = m.ownerSubject?.kind === 'user' && forms.has(m.ownerSubject.id);
-    const dmHit = m.dmKey !== undefined && m.dmKey.split('|').some((seg) => forms.has(seg));
-    if (!ownerHit && !partHit && !subjHit && !dmHit) continue;
-    const next: ConversationMeta = {
-      ...m,
-      participants: m.participants.map((p) => (forms.has(p.subjectRef) ? { ...p, subjectRef: ERASED_USER_REF } : p)),
-      updatedAt: now(),
-    };
-    if (ownerHit) next.ownerUserId = ERASED;
-    if (subjHit) next.ownerSubject = { kind: 'user', id: ERASED };
-    if (dmHit) next.dmKey = m.dmKey!.split('|').map((seg) => (forms.has(seg) ? ERASED_USER_REF : seg)).join('|');
-    await metas.put(next);
+    await guard.row(async () => {
+      const ownerHit = m.ownerUserId !== undefined && forms.has(m.ownerUserId);
+      const partHit = m.participants.some((p) => forms.has(p.subjectRef));
+      const subjHit = m.ownerSubject?.kind === 'user' && forms.has(m.ownerSubject.id);
+      const dmHit = m.dmKey !== undefined && m.dmKey.split('|').some((seg) => forms.has(seg));
+      if (!ownerHit && !partHit && !subjHit && !dmHit) return;
+      const next: ConversationMeta = {
+        ...m,
+        participants: m.participants.map((p) => (forms.has(p.subjectRef) ? { ...p, subjectRef: ERASED_USER_REF } : p)),
+        updatedAt: now(),
+      };
+      if (ownerHit) next.ownerUserId = ERASED;
+      if (subjHit) next.ownerSubject = { kind: 'user', id: ERASED };
+      if (dmHit) next.dmKey = m.dmKey!.split('|').map((seg) => (forms.has(seg) ? ERASED_USER_REF : seg)).join('|');
+      await metas.put(next);
+    }, m.conversationId);
   }
+  guard.done();
 }
 
 /** Register the conversation-store DSAR eraser (idempotent — the seam dedupes by

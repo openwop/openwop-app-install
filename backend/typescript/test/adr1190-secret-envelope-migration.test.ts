@@ -605,6 +605,18 @@ describe('ADR 1190 review — a v1 row written after done reopens the job', () =
     expect(msg).toContain(mig.SECRET_ENVELOPE_MIGRATION_ENV);
     expect(msg).toContain('older than ADR 1183');
     expect(msg).not.toContain('plain-left-15b');
+    // ADR 1215 D4 (MAN-W4-3): no required stop yet, so step (1) is the previous release.
+    expect(msg).toContain('(1) go back to the previous release;');
+    expect((err as InstanceType<typeof runner.BackfillIncompleteError>).finishOn).toBeUndefined();
+  });
+
+  it('15c. once a required stop is named, the refusal sends the operator to it (ADR 1215 D4)', () => {
+    const counts = { legacy: 1, quarantined: 0, duplicateCopies: 0, done: false };
+    const named = new mig.LegacySecretsNotRetiredError(counts, '0.30.0');
+    expect(named.finishOn).toBe('0.30.0');
+    expect(named.message).toContain('(1) go back to release 0.30.0, the required stop this conversion finishes on;');
+    expect(named.message).not.toContain('previous release');
+    expect(new mig.LegacySecretsNotRetiredError(counts).message).toContain('(1) go back to the previous release;');
   });
 });
 

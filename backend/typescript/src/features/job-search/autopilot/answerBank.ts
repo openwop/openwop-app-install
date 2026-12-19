@@ -47,6 +47,7 @@
  * an employer under their name without them having seen it.
  */
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { createLogger } from '../../../observability/logger.js';
 import { declareCollection } from '../../../host/dataCatalog.js';
 import { declarePiiFields } from '../../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
@@ -241,10 +242,23 @@ export async function answerFor(
  * show which answers are earning their keep.
  */
 export async function noteAnswerUsed(tenantId: string, subjectId: string, questionKey: string, now: number): Promise<void> {
-  const row = await answers.get(rowKey(tenantId, subjectId, questionKey));
-  if (!row) return;
-  await answers.put({ ...row, usageCount: row.usageCount + 1, updatedAt: new Date(now).toISOString() });
+  // ADR 0695 sweep (2026-12-19) — was a plain get-then-put, so concurrent
+  // applications using one answer all read N and wrote N+1. Bounded CAS loop,
+  // re-read and rebuilt each attempt. The count is a signal, not a gate, so
+  // exhaustion warns instead of failing the application that used the answer.
+  const key = rowKey(tenantId, subjectId, questionKey);
+  for (let attempt = 0; attempt < USAGE_CAS_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await new Promise((res) => setTimeout(res, Math.random() * 25));
+    const row = await answers.get(key);
+    if (!row) return;
+    if (await answers.compareAndSwap(row, { ...row, usageCount: row.usageCount + 1, updatedAt: new Date(now).toISOString() })) return;
+  }
+  answerLog.warn('answer_usage_count_contention', { attempts: USAGE_CAS_ATTEMPTS });
 }
+
+/** ADR 0695 sweep — the bound `usageRollup.ts` / `workflowBudgets.ts` use. */
+const USAGE_CAS_ATTEMPTS = 8;
+const answerLog = createLogger('feature.job-search.answer-bank');
 
 /**
  * ADR 0464 — subject erasure. DELETE, not redact.

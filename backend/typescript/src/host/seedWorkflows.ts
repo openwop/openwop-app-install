@@ -42,7 +42,7 @@ const log = createLogger('seed-workflows');
 export { seedWorkflowId } from './workflowId.js';
 import { seedWorkflowId } from './workflowId.js';
 import { HostExtValueSchemaError } from './hostExtSchema.js';
-import { RETIRED_CHAIN_ALIASES } from '../features/walkthroughs/walkthroughIds.js';
+import { RETIRED_CHAIN_ALIASES } from './retiredChainAliases.js';
 
 /** ADR 0507 — a chain carrying `x-openwop-sensitive` is the ONE input that makes
  *  deferred expansion produce different node ids than expansion-time (sensitive
@@ -186,17 +186,19 @@ export async function seedZeroConfigWorkflows(tenantId: string): Promise<{ seede
  * Idempotent by construction: a definition already carrying
  * `metadata.expansionMode === 'deferred'` is left untouched, so a re-run (or a
  * host that already migrated) is a no-op rather than a rewrite. Ownership rows
- * are NOT touched — this rewrites the shared definition only.
+ * are NOT touched — this rewrites the shared definition only. `alreadyDeferred`
+ * accounts for that no-write outcome separately from `rewritten`.
  */
-export async function reseedChainWorkflowsDeferred(): Promise<{ examined: number; rewritten: number; skippedSensitive: number; absent: number; failed: number }> {
+export async function reseedChainWorkflowsDeferred(): Promise<{ examined: number; rewritten: number; alreadyDeferred: number; skippedSensitive: number; absent: number; failed: number }> {
   // SESS-1 (/grade-code) — `failed` exists because the first version of this result
   // could NOT express failure. Per-chain errors were swallowed into `log.warn` and
   // none of the counters moved, so a migration where every chain threw reported
   // `rewritten: 0` and looked like a clean no-op. Shipping a result object blind to
   // its own failures, in a change about failures nobody can see, was the one thing
-  // this work had no excuse for. The caller logs all five and the invariant below
-  // makes a silent loss impossible.
-  let examined = 0, rewritten = 0, skippedSensitive = 0, absent = 0, failed = 0;
+  // this work had no excuse for. The caller logs the complete result. RESEED-ACCT-1
+  // also accounts for the no-write branch so every examined chain lands in one
+  // outcome: rewritten + alreadyDeferred + skippedSensitive + absent + failed.
+  let examined = 0, rewritten = 0, alreadyDeferred = 0, skippedSensitive = 0, absent = 0, failed = 0;
   // ORDERING TRAP — `runAppMigrations` fires at `index.ts:186`; the chain registry
   // is not populated until `loadWorkflowChainPacks` at `index.ts:427`. Iterating
   // `listChains()` without this would examine ZERO chains, rewrite nothing, and
@@ -218,7 +220,7 @@ export async function reseedChainWorkflowsDeferred(): Promise<{ examined: number
       // the seeder's job on next tenant seed; creating it now would seed rows for
       // chains this host may never have offered.
       if (!existing) { absent += 1; continue; }
-      if ((existing.metadata as { expansionMode?: unknown } | undefined)?.expansionMode === 'deferred') continue;
+      if ((existing.metadata as { expansionMode?: unknown } | undefined)?.expansionMode === 'deferred') { alreadyDeferred += 1; continue; }
       if (hasSensitiveParam(chain.parameters)) { skippedSensitive += 1; continue; }
       const expanded = expandChain(chain, { deferred: true });
       const name = (typeof existing.metadata?.name === 'string' && existing.metadata.name.trim())
@@ -245,7 +247,7 @@ export async function reseedChainWorkflowsDeferred(): Promise<{ examined: number
       log.warn('reseed_deferred_skipped', { chainId: chain.chainId, error: String(err) });
     }
   }
-  return { examined, rewritten, skippedSensitive, absent, failed };
+  return { examined, rewritten, alreadyDeferred, skippedSensitive, absent, failed };
 }
 
 /** Result of the ROW-DRIVEN deferred conversion (PHBC-5). Every stored seed row

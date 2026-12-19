@@ -423,6 +423,8 @@ export type NotificationType =
   // ADR 0049 — a kanban card was assigned to a person (addressed notification,
   // delivered via the ADR 0050 `recipientUserId` channel).
   | 'task.assigned'
+  // FRM-11 — a form that opted in received a response (addressed to its creator).
+  | 'form.submitted'
   // ADR 0855 D2 — a drift finding sent back to the person who started the run.
   | 'team-ledger.drift-sent-back'
   // ADR 0074 — a review (interrupt/approval) changed state. NOT an inbox
@@ -867,6 +869,9 @@ export type OpenwopErrorCode =
   // 500 and never "recorded" (the analytics beacon).
   | 'consent_unreadable'
   | 'credential_unavailable'
+  // ADR 1214 P2 — the connection is valid but its provider could not be reached to
+  // refresh an expired token (v2 error envelope; category network, retry).
+  | 'upstream_unavailable'
   // Managed-provider preflight in POST /v1/runs (routes/runs.ts): an
   // anon caller submitting a workflow that pins any node to a
   // `managed:*` credentialRef. Same code the managed dispatch path

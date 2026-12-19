@@ -46,7 +46,7 @@ export interface VetoRecord {
 
 const vetoes = new DurableCollection<VetoRecord>('autonomy:veto', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('autonomy:veto', { // ADR 1169 P2
-  owner: 'host', description: 'The veto window of one campaign step: run, gate, action class, rule, frozen notify spec, deadline, status, and who vetoed it and why', tenantKey: 'indexed', pii: ['vetoedBy', 'reason'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept as the record of the gate while its campaign exists; deleted with the campaign (ADR 1169 RI-9), and a campaign-less window only by tenant teardown' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+  owner: 'host', description: 'The veto window of one campaign step: run, gate, action class, rule, frozen notify spec, deadline, status, and who vetoed it and why', tenantKey: 'indexed', pii: ['vetoedBy', 'reason', 'notify'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept as the record of the gate while its campaign exists; deleted with the campaign (ADR 1169 RI-9), and a campaign-less window only by tenant teardown' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
 });
 
 export const vetoIdFor = (tenantId: string, runId: string, gateKey: string): string =>
@@ -139,14 +139,54 @@ export async function vetoesCastBy(tenantId: string, forms: ReadonlySet<string>)
     .sort((a, b) => (a.closedAt ?? '').localeCompare(b.closedAt ?? '') || a.vetoId.localeCompare(b.vetoId));
 }
 
+/** ADR 1227 P2 (found by the PRV-5 harness) — the frozen notify spec can name a
+ *  person (`notify.subjectRefs`), and the eraser used to leave them there. On a
+ *  CLOSED window they are now dropped from the list (the other recipients are
+ *  kept). An OPEN window keeps its notify spec untouched: `mayVeto`
+ *  (campaign-orchestration routes) reads eligibility from it, so stripping the
+ *  only named vetoer would let the step proceed at its deadline with nobody able
+ *  to stop it. Once such a window closes, the subject's id is kept until a
+ *  repeat erasure request, the campaign's deletion, or tenant teardown: no
+ *  automatic pass scrubs it (ADR 1227 D2, `D2_OPEN_VETO_WINDOWS`; follow-up:
+ *  a host-owned pending-scrub row applied at close). */
+function notifyNames(r: VetoRecord, forms: ReadonlySet<string>): boolean {
+  return (r.notify.subjectRefs ?? []).some((ref) => forms.has(ref));
+}
+
+/** ADR 1227 P2 — the read half of the notify scrub, for the access export: each
+ *  veto window whose frozen notify spec names the person. Only the membership is
+ *  returned (the window's id, campaign and status), never the other recipients. */
+export async function vetoWindowsNaming(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ vetoId: string; campaignId?: string; status: VetoStatus; namedInNotify: true }>> {
+  return (await vetoes.listForTenantIndexed(tenantId))
+    .flatMap((r) => (r.tenantId === tenantId && notifyNames(r, forms)
+      ? [{ vetoId: r.vetoId, ...(r.campaignId !== undefined ? { campaignId: r.campaignId } : {}), status: r.status, namedInNotify: true as const }]
+      : []))
+    .sort((a, b) => a.vetoId.localeCompare(b.vetoId));
+}
+
+function withoutSubject(notify: NotifySpec, forms: ReadonlySet<string>): NotifySpec {
+  const kept = (notify.subjectRefs ?? []).filter((ref) => !forms.has(ref));
+  const { subjectRefs: _dropped, ...rest } = notify;
+  return kept.length ? { ...rest, subjectRefs: kept } : rest;
+}
+
 export async function eraseVetoSubjects(tenantId: string, forms: ReadonlySet<string>, erasedRef: string): Promise<number> {
   let n = 0;
   for (const row of await vetoes.listForTenantIndexed(tenantId)) {
     for (let attempt = 0; ; attempt++) {
       const r = await vetoes.get(row.key);
-      if (!r || r.tenantId !== tenantId || !r.vetoedBy || !forms.has(r.vetoedBy)) break;
+      if (!r || r.tenantId !== tenantId) break;
+      const voted = !!r.vetoedBy && forms.has(r.vetoedBy);
+      // Never an open window: see `notifyNames`.
+      const notified = r.status !== 'open' && notifyNames(r, forms);
+      if (!voted && !notified) break;
       if (attempt === 6) throw new Error('Veto subject erasure remained contended');
-      if (await vetoes.compareAndSwap(r, { ...r, vetoedBy: erasedRef, reason: undefined })) { n++; break; }
+      const next: VetoRecord = {
+        ...r,
+        ...(voted ? { vetoedBy: erasedRef, reason: undefined } : {}),
+        ...(notified ? { notify: withoutSubject(r.notify, forms) } : {}),
+      };
+      if (await vetoes.compareAndSwap(r, next)) { n++; break; }
     }
   }
   return n;

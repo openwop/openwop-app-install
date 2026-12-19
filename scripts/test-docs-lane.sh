@@ -249,7 +249,10 @@ mk_ci() {   # mk_ci <n checks> <one of them fails: 0|1> [markers: 1|0|2]
   { echo '#!/usr/bin/env bash'; echo 'echo before-block'
     [ "${3:-1}" = 0 ] || echo '# >>> static checks'
     [ "${3:-1}" != 2 ] || echo '# >>> static checks'
-    for i in $(seq 1 "$1"); do echo "step \"c$i\""; echo "node \"\$ROOT/scripts/c.mjs\" $i"; done
+    # ci.sh's real shapes: `sc node …` (ADR 1252), `sc_in <dir> node …` and a bare `node …`.
+    for i in $(seq 1 "$1"); do echo "step \"c$i\""
+      case $((i % 3)) in 0) echo "sc node \"\$ROOT/scripts/c.mjs\" $i" ;; 1) echo "sc_in \"\$ROOT\" node \"\$ROOT/scripts/c.mjs\" $i" ;; *) echo "node \"\$ROOT/scripts/c.mjs\" $i" ;; esac
+    done
     [ "${3:-1}" = 0 ] || echo '# <<< static checks'
     echo 'exit 99'; } > scripts/ci.sh
   echo "import { appendFileSync } from 'node:fs'; if (process.argv[2] === '3' && $2) process.exit(1); appendFileSync('ran.txt', process.argv[2] + '\\n');" > scripts/c.mjs
@@ -257,9 +260,23 @@ mk_ci() {   # mk_ci <n checks> <one of them fails: 0|1> [markers: 1|0|2]
 }
 mk_ci 4 0; if OPENWOP_DOCSLANE_STATIC_FLOOR=4 bash "$ROOT/scripts/lib/docs-lane-static.sh" "$F" >/dev/null 2>&1 && [ "$(wc -l < ran.txt | tr -d ' ')" = 4 ]; then ok "runs every check in the block, and only the block"; else bad "the block did not run as written"; fi
 mk_ci 4 1; if OPENWOP_DOCSLANE_STATIC_FLOOR=4 bash "$ROOT/scripts/lib/docs-lane-static.sh" "$F" >/dev/null 2>&1; then bad "a red check in the block read as green"; else ok "a red check in the block is red"; fi
+# c3 is `sc node …`: sc records the red and goes on (ci.sh's keep-going rule), and the lane is still red.
+[ "$(cat ran.txt 2>/dev/null | tr '\n' ' ')" = "1 2 4 " ] && ok "...an sc-wrapped red is recorded, the remaining checks still run, and the lane ends red" || bad "keep-going: ran '$(cat ran.txt 2>/dev/null | tr '\n' ' ')' (want '1 2 4 ')"
 mk_ci 4 0 0; if OPENWOP_DOCSLANE_STATIC_FLOOR=1 bash "$ROOT/scripts/lib/docs-lane-static.sh" "$F" >/dev/null 2>&1; then bad "missing markers read as green"; else ok "missing markers refuse (a lane with no checks is never green)"; fi
 mk_ci 4 0 2; if OPENWOP_DOCSLANE_STATIC_FLOOR=1 bash "$ROOT/scripts/lib/docs-lane-static.sh" "$F" >/dev/null 2>&1; then bad "a doubled marker read as green"; else ok "a doubled marker refuses"; fi
-mk_ci 2 0; if bash "$ROOT/scripts/lib/docs-lane-static.sh" "$F" >/dev/null 2>&1; then bad "a block below the floor read as green"; else ok "a block below the floor (10 checks) refuses"; fi
+mk_ci 2 0; if bash "$ROOT/scripts/lib/docs-lane-static.sh" "$F" >/dev/null 2>&1; then bad "a block below the floor read as green"; else ok "a block below the floor (20 checks) refuses"; fi
+# The REAL ci.sh block: its sc-prefixed checks are counted (a count of bare
+# `node` lines saw 1 of them and refused every run on main), and the count clears
+# the default floor. A floor of 999 refuses before any check runs and prints the count.
+real_n="$(OPENWOP_DOCSLANE_STATIC_FLOOR=999 bash "$ROOT/scripts/lib/docs-lane-static.sh" "$ROOT" 2>&1 >/dev/null | sed -n 's/.*runs only \([0-9]*\) checks.*/\1/p' || true)"
+if [ -n "$real_n" ] && [ "$real_n" -ge 20 ]; then ok "the real ci.sh block counts $real_n checks, at or over the default floor of 20"; else bad "the real ci.sh block counts '${real_n:-?}' checks (want >= 20): the docs lane refuses on main"; fi
+# ...and the floor still means something on that block: keep only its first 19
+# checks and the lane refuses before running anything.
+awk -v re='^[[:space:]]*((sc|sc_in[[:space:]]+[^[:space:]]+)[[:space:]]+)?(node|bash)[[:space:]]+(--test[[:space:]]+)?"[$]ROOT/scripts/' \
+  '/^# >>> static checks/ { b = 1 } /^# <<< static checks/ { b = 0 } b && $0 ~ re { if (++k > 19) next } { print }' "$ROOT/scripts/ci.sh" > scripts/ci.sh
+G add -A >/dev/null; G commit -qm trimmed >/dev/null
+trim_out="$(bash "$ROOT/scripts/lib/docs-lane-static.sh" "$F" 2>&1)" && trim_rc=0 || trim_rc=$?
+case "$trim_rc:$trim_out" in 1:*"runs only 19 checks (floor 20)"*) ok "the real block cut to 19 checks refuses at the floor" ;; *) bad "the real block cut to 19 checks: rc $trim_rc, $(tail -1 <<<"$trim_out")" ;; esac
 cd "$ROOT"
 # check-adr-refs, for real, on a real checkout: a duplicate ADR number is RED.
 if git -C "$ROOT" rev-parse --verify -q HEAD >/dev/null && [ -d "$ROOT/docs/adr" ]; then

@@ -156,11 +156,12 @@ describe('ADR 0140 — backend-keyed not_found breaks the remount→404→re-key
     expect(tab.result.current.session.messages).toEqual([]);
     expect(tab.result.current.error).toBeNull();
     // The tab is told to re-key to that fresh id…
-    expect(onSessionIdChange).toHaveBeenCalledWith(tab.result.current.session.id);
+    expect(onSessionIdChange).toHaveBeenCalledExactlyOnceWith(tab.result.current.session.id, 'not_found');
     // …and CRUCIALLY the fresh id is created server-side first, so the remount's
     // load resolves 200 (empty) instead of 404 → the loop terminates.
     expect(vi.mocked(createChatSession)).toHaveBeenCalledWith(
       expect.objectContaining({ sessionId: tab.result.current.session.id }),
+      expect.any(Function), // The existing client checks the same live lease at request preparation.
     );
 
     tab.unmount();

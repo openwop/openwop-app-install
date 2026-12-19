@@ -65,7 +65,11 @@
  *
  *  • `assistant:pending-action` — REDACT `payload`/`recipientDiff`/`draft`/the
  *    two `*ByUserId`s, KEEP the row and its `status`; and if it is still
- *    `pending`, CANCEL it. The row's EXISTENCE is the audit record that an
+ *    `pending`, CANCEL it. (Core-shrink S10, ADR 1241 P5: the queue moved to
+ *    `host/actionQueue/`, and this leg with it — `host/actionQueue/erasure.ts`,
+ *    registered from the host boot list. This module still computes which
+ *    commitments are the subject's and hands them to that leg before it redacts
+ *    them, below.) The row's EXISTENCE is the audit record that an
  *    action was drafted and how it was decided ("rejected, not deleted — the
  *    audit trail is the point"). The cancel is the load-bearing half: a pending
  *    action is EXECUTABLE, and approving it after the subject's erasure would
@@ -146,13 +150,14 @@ import { declarePiiFields } from '../../host/dataClassification.js';
 import { getCard, updateCardFields } from '../../host/kanbanService.js';
 import { createLogger } from '../../observability/logger.js';
 import { freeTextMentionForms, mentionsSubject as mentionsSubjectText, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { subjectEraserRowGuard, type SubjectEraserRowGuard } from '../../host/subjectErasure.js';
 import type { SubjectExportSections } from '../../host/subjectExport.js';
-import { casUpdateCommitment, casUpdatePendingAction, isCommitmentRow } from './assistantService.js';
+import { casUpdateCommitment, isCommitmentRow } from './assistantService.js';
+import { erasePendingActionsForSubject } from '../../host/actionQueue/erasure.js';
 import type {
   Commitment,
   Decision,
   Meeting,
-  PendingAction,
   PersonRef,
   StakeholderProfile,
 } from './assistantService.js';
@@ -182,7 +187,8 @@ export const ERASED_VALUE = 'erased:subject';
 const ERASED_PERSON: PersonRef = { kind: 'email', address: ERASED_VALUE };
 
 // The SAME namespaces + key + tenant functions as `assistantService.ts` — this
-// module reads and writes the SAME rows. Declared here rather than exported from
+// module reads and writes the SAME rows. (The fifth store, `assistant:pending-action`,
+// is host code now and its eraser lives beside it: `host/actionQueue/erasure.ts`.) Declared here rather than exported from
 // the service so the erasure seam does not widen five public surfaces (the
 // `features/crm/erasure.ts` precedent). `test/assistant-erasure.test.ts` asserts
 // the two declarations stay identical.
@@ -190,7 +196,6 @@ const commitments = new DurableCollection<Commitment>('assistant:commitment', (c
 const decisions = new DurableCollection<Decision>('assistant:decision', (d) => d.decisionId, undefined, (d) => d.tenantId);
 const meetings = new DurableCollection<Meeting>('assistant:meeting', (m) => m.meetingId, undefined, (m) => m.tenantId);
 const stakeholders = new DurableCollection<StakeholderProfile>('assistant:stakeholder', (s) => s.stakeholderId, undefined, (s) => s.tenantId);
-const pendingActions = new DurableCollection<PendingAction>('assistant:pending-action', (a) => a.actionId, undefined, (a) => a.tenantId);
 
 /**
  * PII declaration — the CLASSIFICATION seam, which is a different seam from
@@ -214,7 +219,6 @@ declarePiiFields('assistant.commitment', ['owner', 'description', 'source'], { m
 declarePiiFields('assistant.decision', ['decidedBy', 'statement', 'rationale', 'source'], { maskGloballyByFieldName: false });
 declarePiiFields('assistant.meeting', ['attendees', 'title', 'transcriptKbDocId'], { maskGloballyByFieldName: false });
 declarePiiFields('assistant.stakeholder', ['person', 'notes'], { maskGloballyByFieldName: false });
-declarePiiFields('assistant.pendingAction', ['payload', 'draft', 'recipientDiff', 'approvedByUserId', 'editedByUserId'], { maskGloballyByFieldName: false });
 
 /** Case-folded comparison key for an address-shaped subject key. */
 const fold = (v: string): string => v.trim().toLowerCase();
@@ -262,44 +266,31 @@ function personMatches(person: PersonRef | undefined, subjectKey: string): boole
   return false;
 }
 
+/** Is this commitment the subject's (owned by them, or naming their address)? */
+function isSubjectCommitment(c: Commitment, subjectKey: string): boolean {
+  return personMatches(c.owner, subjectKey) || mentionsSubject(c, subjectKey);
+}
+
 /**
- * Addresses a pending action would egress to, folded.
+ * Core-shrink S10 — the SOURCE LINKER the host queue's eraser and exporter use to
+ * reach an action through the commitment it was drafted from (registered from the
+ * assistant's boot). Read only: the same leg-0 match `eraseAssistantSubject` uses.
  *
- * `payload.to` is a UNION — `string[]` OR a bare `string`. Both arms are
- * SENDABLE: the pack's `email.send` leg coerces a scalar
- * (`packs/feature.assistant.nodes/index.mjs`, the `Array.isArray(payload.to) ?
- * … : typeof payload.to === 'string' ? [payload.to] : []` ladder), the
- * missing-fields validator accepts it, and `actionApproval.ts summarize`
- * renders it. So the scalar arm is not a hypothetical shape.
- *
- * BRACES ARE LOAD-BEARING HERE. This was written unbraced —
- * `if (Array.isArray(to)) for (…) if (…) push; else if (typeof to === 'string')
- * push` — and the `else` bound to the INNER `if`, parking the scalar arm inside
- * the `for` body where a non-array `to` can never reach it. Measured: array →
- * `["dana@x.com"]`, scalar → `[]`. The consequence was not cosmetic: a `pending`
- * `email.send` drafted to a bare-string recipient matched NONE of the three
- * predicates in leg 1 (`byAddress` false from this bug, `byDecider` false
- * because the subject is the recipient not the approver, `bySource` false
- * because the linked commitment's owner is the principal), so it kept its
- * `draft`, its `payload.to` and its `status:'pending'`, and took no `erasedAt` —
- * which is also the key `executeApprovedAction` refuses on. A later approval
- * would have mailed the person who asked to be forgotten.
- * `test/assistant-erasure.test.ts` covers BOTH arms; a fixture set that uses
- * only arrays is green over this bug, which is exactly how it shipped.
+ * ADR 1237 P5 — one malformed row is a failed row, never the end of the walk. With
+ * the caller's row guard (the queue eraser passes its own), a bad row is recorded
+ * there and the eraser fails it after every other row has been handled. Without one
+ * (the exporter), a local guard collects the failures and throws once the walk is
+ * done, so a bad row is never silently dropped from the link set.
  */
-function actionAddresses(a: PendingAction): string[] {
-  const out: string[] = [];
-  const to = (a.payload as { to?: unknown }).to;
-  if (Array.isArray(to)) {
-    for (const v of to) {
-      if (typeof v === 'string') out.push(fold(v));
-    }
-  } else if (typeof to === 'string') {
-    out.push(fold(to));
+export async function subjectCommitmentIdsFor(tenantId: string, subjectKey: string, guard?: SubjectEraserRowGuard): Promise<ReadonlySet<string>> {
+  if (!tenantId || !subjectKey) return new Set();
+  const rows = guard ?? subjectEraserRowGuard('subjectCommitmentIdsFor');
+  const ids = new Set<string>();
+  for (const c of await commitments.listForTenantIndexed(tenantId)) {
+    await rows.row(() => { if (c.tenantId === tenantId && isSubjectCommitment(c, subjectKey)) ids.add(c.commitmentId); }, c.commitmentId);
   }
-  for (const v of a.recipientDiff?.before ?? []) out.push(fold(v));
-  for (const v of a.recipientDiff?.after ?? []) out.push(fold(v));
-  return out;
+  if (!guard) rows.done();
+  return ids;
 }
 
 /**
@@ -314,79 +305,30 @@ function actionAddresses(a: PendingAction): string[] {
  * matched against the commitment ids BEFORE those commitments are redacted,
  * because redaction removes the evidence that linked them.
  */
-/**
- * ADR 0878 D4 — the service-desk eraser's hop into the approval queue. A drafted
- * support reply carries no subject ref (`payload` is `{ ticketId }`), so the leg-1
- * predicates above can never match it — but its `draft` answers, and its `reason`
- * names, the erased requester's thread. Redact + cancel every `servicedesk.reply`
- * on the ticket, and its approval's proposal. Same CAS as leg 1; idempotent.
- */
-export async function eraseServiceDeskReplyDrafts(tenantId: string, ticketId: string): Promise<number> {
-  if (!tenantId || !ticketId) return 0;
-  let touched = 0;
-  for (const listed of await pendingActions.listForTenantIndexed(tenantId)) {
-    if (listed.kind !== 'servicedesk.reply' || (listed.payload as { ticketId?: unknown }).ticketId !== ticketId) continue;
-    const out = await casUpdatePendingAction(tenantId, listed.actionId, (a) => {
-      const ts = new Date().toISOString();
-      return {
-        ...a,
-        draft: ERASED_VALUE,
-        ...(a.reason !== undefined ? { reason: ERASED_VALUE } : {}),
-        status: a.status === 'pending' ? 'rejected' : a.status,
-        erasedAt: a.erasedAt ?? ts,
-        updatedAt: ts,
-      };
-    });
-    if (out.ok) touched += 1;
-    if (listed.approvalId) {
-      const { redactApprovalProposal } = await import('../../host/approvalService.js');
-      if (await redactApprovalProposal(tenantId, listed.approvalId)) touched += 1;
-    }
-  }
-  return touched;
-}
-
 export async function eraseAssistantSubject(tenantId: string, subjectKey: string): Promise<void> {
   if (!tenantId || !subjectKey) return; // fail-closed — never a tenant-wide sweep
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseAssistantSubject');
   let touched = 0;
 
   // ── leg 0: which commitments are the subject's? (READ ONLY) ───────────────
   // Computed first because leg 1 reaches a pending action through
   // `sourceCommitmentId`, and leg 2 destroys the `owner` that proves the link.
   const tenantCommitments = await commitments.listForTenantIndexed(tenantId);
-  const subjectCommitmentIds = new Set(
-    tenantCommitments.filter((c) => personMatches(c.owner, subjectKey) || mentionsSubject(c, subjectKey)).map((c) => c.commitmentId),
-  );
+  const subjectCommitmentIds = new Set<string>();
+  for (const c of tenantCommitments) {
+    await guard.row(() => { if (isSubjectCommitment(c, subjectKey)) subjectCommitmentIds.add(c.commitmentId); }, c.commitmentId);
+  }
 
   // ── leg 1: pending actions — redact, and CANCEL anything still executable ──
-  for (const listed of await pendingActions.listForTenantIndexed(tenantId)) {
-    const matches = (a: PendingAction): boolean =>
-      actionAddresses(a).includes(fold(subjectKey))
-      || a.approvedByUserId === subjectKey || a.editedByUserId === subjectKey
-      || (a.sourceCommitmentId !== undefined && subjectCommitmentIds.has(a.sourceCommitmentId));
-    if (!matches(listed)) continue;
-    // ADR 0862 D2 (architect H2) — redact the CURRENT row through the shared CAS, never a
-    // spread of the list read: a stale `put` here could wipe an `executionRunId` (or a
-    // decision) written since the list, which is exactly what the reopen guard reads.
-    const out = await casUpdatePendingAction(tenantId, listed.actionId, (a) => {
-      const ts = new Date().toISOString();
-      const next: PendingAction = {
-        ...a,
-        payload: {},
-        draft: ERASED_VALUE,
-        // The cancel. A `pending` row is executable; every other status is already
-        // terminal and must keep its decided value (the audit trail is the point).
-        status: a.status === 'pending' ? 'rejected' : a.status,
-        erasedAt: a.erasedAt ?? ts,
-        updatedAt: ts,
-      };
-      delete next.recipientDiff;
-      if (a.approvedByUserId !== undefined) next.approvedByUserId = ERASED_VALUE;
-      if (a.editedByUserId !== undefined) next.editedByUserId = ERASED_VALUE;
-      return next;
-    });
-    if (out.ok) touched += 1;
-  }
+  // Core-shrink S10 — the leg is the host queue's (`host/actionQueue/erasure.ts`),
+  // which also runs on its own from the host boot list. Called HERE as well, with
+  // the ids leg 0 just computed, so the link is used before leg 2 destroys it
+  // whatever order the erasers run in. Idempotent: a second pass is a no-op.
+  touched += await erasePendingActionsForSubject(tenantId, subjectKey, subjectCommitmentIds, guard);
+  // ADR 1237 P5 — leg 2 destroys the `owner` that links a pending action to the
+  // subject (leg 0). If a leg-1 row failed, stop here so a retry can still find it.
+  guard.done();
 
   // ── leg 2: commitments — redact the owner (and the description on a match) ─
   //
@@ -408,53 +350,62 @@ export async function eraseAssistantSubject(tenantId: string, subjectKey: string
   // it already handles correctly. Idempotent: a re-run writes the same
   // tombstone, and a deleted card yields `null` from `updateCardFields`.
   for (const listed of tenantCommitments) {
-    if (!subjectCommitmentIds.has(listed.commitmentId)) continue;
-    // ADR 0862 (grade-code) — redact the CURRENT row through the shared CAS, and follow
-    // ITS back-ref: a spread of the leg-0 read would drop a `kanbanCardId` set since, and
-    // the card it names would keep the subject's text.
-    const out = await casUpdateCommitment(tenantId, listed.commitmentId, (c) => ({
-      ...c, owner: ERASED_PERSON, description: ERASED_VALUE, updatedAt: new Date().toISOString(),
-    }));
-    if (!out) continue;
-    const c = out.next;
-    touched += 1;
-    if (c.kanbanCardId) {
-      const card = await getCard(c.kanbanCardId);
-      if (card) {
-        // `description` only when the card HAS one — patching it unconditionally
-        // would mint a tombstone field on a card that never carried the text.
-        await updateCardFields(c.kanbanCardId, {
-          title: ERASED_VALUE,
-          ...(card.description !== undefined ? { description: ERASED_VALUE } : {}),
-        });
-        touched += 1;
+    await guard.row(async () => {
+      if (!subjectCommitmentIds.has(listed.commitmentId)) return;
+      // ADR 0862 (grade-code) — redact the CURRENT row through the shared CAS, and follow
+      // ITS back-ref: a spread of the leg-0 read would drop a `kanbanCardId` set since, and
+      // the card it names would keep the subject's text.
+      const out = await casUpdateCommitment(tenantId, listed.commitmentId, (c) => ({
+        ...c, owner: ERASED_PERSON, description: ERASED_VALUE, updatedAt: new Date().toISOString(),
+      }));
+      if (!out) return;
+      const c = out.next;
+      touched += 1;
+      if (c.kanbanCardId) {
+        const card = await getCard(c.kanbanCardId);
+        if (card) {
+          // `description` only when the card HAS one — patching it unconditionally
+          // would mint a tombstone field on a card that never carried the text.
+          await updateCardFields(c.kanbanCardId, {
+            title: ERASED_VALUE,
+            ...(card.description !== undefined ? { description: ERASED_VALUE } : {}),
+          });
+          touched += 1;
+        }
       }
-    }
+    }, listed.commitmentId);
   }
 
   // ── leg 3: decisions — redact WHO, keep WHAT ──────────────────────────────
   for (const d of await decisions.listForTenantIndexed(tenantId)) {
-    if (!personMatches(d.decidedBy, subjectKey)) continue;
-    await decisions.put({ ...d, decidedBy: ERASED_PERSON });
-    touched += 1;
+    await guard.row(async () => {
+      if (!personMatches(d.decidedBy, subjectKey)) return;
+      await decisions.put({ ...d, decidedBy: ERASED_PERSON });
+      touched += 1;
+    }, d.decisionId);
   }
 
   // ── leg 4: meetings — element-level removal from attendees[] ──────────────
   for (const m of await meetings.listForTenantIndexed(tenantId)) {
-    const kept = (m.attendees ?? []).filter((p) => !personMatches(p, subjectKey));
-    if (kept.length === (m.attendees ?? []).length) continue;
-    await meetings.put({ ...m, attendees: kept });
-    touched += 1;
+    await guard.row(async () => {
+      const kept = (m.attendees ?? []).filter((p) => !personMatches(p, subjectKey));
+      if (kept.length === (m.attendees ?? []).length) return;
+      await meetings.put({ ...m, attendees: kept });
+      touched += 1;
+    }, m.meetingId);
   }
 
   // ── leg 5: stakeholders — DELETE ──────────────────────────────────────────
   for (const s of await stakeholders.listForTenantIndexed(tenantId)) {
-    if (!personMatches(s.person, subjectKey)) continue;
-    await stakeholders.delete(s.stakeholderId);
-    touched += 1;
+    await guard.row(async () => {
+      if (!personMatches(s.person, subjectKey)) return;
+      await stakeholders.delete(s.stakeholderId);
+      touched += 1;
+    }, s.stakeholderId);
   }
 
   if (touched > 0) log.info('assistant_subject_erased', { tenantId, rows: touched });
+  guard.done();
 }
 
 /**
@@ -468,39 +419,22 @@ export async function eraseAssistantSubject(tenantId: string, subjectKey: string
  *    the `other-participant` marker;
  *  - `assistantDecisions`: decisions recorded as theirs (statement, rationale);
  *  - `assistantMeetings`: meetings they attended (title, times). Only their own
- *    attendee entry; the rest are counted, never named;
- *  - `assistantActions`: drafted actions addressed to them or decided or edited
- *    by them: kind, status, times and which role is theirs.
- * Left out: provider source refs (message, file and calendar ids, urls), kanban
- * back-refs, an action's draft body, payload and other recipients, and the
- * other approver or editor ids. Read only.
+ *    attendee entry; the rest are counted, never named.
+ * The `assistantActions` section moved with the queue (core-shrink S10) to
+ * `host/actionQueue/erasure.ts exportActionQueueSubject`; it still reaches an
+ * action through a commitment that is theirs, via `subjectCommitmentIdsFor`.
+ * Left out: provider source refs (message, file and calendar ids, urls) and kanban
+ * back-refs. Read only.
  */
 export async function exportAssistantSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
   if (!tenantId || !subjectKey) return {};
   const tenantCommitments = (await commitments.listForTenantIndexed(tenantId)).filter((c) => c.tenantId === tenantId);
-  const mine = tenantCommitments.filter((c) => personMatches(c.owner, subjectKey) || mentionsSubject(c, subjectKey));
-  const mineIds = new Set(mine.map((c) => c.commitmentId));
+  const mine = tenantCommitments.filter((c) => isSubjectCommitment(c, subjectKey));
   const commitmentRows = mine.map((c) => ({
     commitmentId: c.commitmentId, owner: personMatches(c.owner, subjectKey) ? c.owner : 'other-participant',
     description: c.description, status: c.status, ...(c.dueAt !== undefined ? { dueAt: c.dueAt } : {}),
     ...(c.projectId !== undefined ? { projectId: c.projectId } : {}), createdAt: c.createdAt, updatedAt: c.updatedAt,
   }));
-  const actionRows: unknown[] = [];
-  for (const a of await pendingActions.listForTenantIndexed(tenantId)) {
-    if (a.tenantId !== tenantId) continue;
-    const roles: string[] = [];
-    if (actionAddresses(a).includes(fold(subjectKey))) roles.push('recipient');
-    if (a.approvedByUserId === subjectKey) roles.push('approver');
-    if (a.editedByUserId === subjectKey) roles.push('editor');
-    if (a.sourceCommitmentId !== undefined && mineIds.has(a.sourceCommitmentId)) roles.push('commitment-owner');
-    if (!roles.length) continue;
-    actionRows.push({
-      actionId: a.actionId, kind: a.kind, status: a.status, roles,
-      ...(a.sourceCommitmentId !== undefined && mineIds.has(a.sourceCommitmentId) ? { sourceCommitmentId: a.sourceCommitmentId } : {}),
-      ...(a.editedAt !== undefined && a.editedByUserId === subjectKey ? { editedAt: a.editedAt } : {}),
-      createdAt: a.createdAt, updatedAt: a.updatedAt,
-    });
-  }
   const decisionRows = (await decisions.listForTenantIndexed(tenantId))
     .filter((d) => d.tenantId === tenantId && personMatches(d.decidedBy, subjectKey))
     .map((d) => ({ decisionId: d.decisionId, statement: d.statement, ...(d.rationale !== undefined ? { rationale: d.rationale } : {}), decidedBy: d.decidedBy, decidedAt: d.decidedAt, ...(d.projectId !== undefined ? { projectId: d.projectId } : {}) }));
@@ -527,6 +461,5 @@ export async function exportAssistantSubject(tenantId: string, subjectKey: strin
     ...(commitmentRows.length ? { assistantCommitments: commitmentRows } : {}),
     ...(decisionRows.length ? { assistantDecisions: decisionRows } : {}),
     ...(meetingRows.length ? { assistantMeetings: meetingRows } : {}),
-    ...(actionRows.length ? { assistantActions: actionRows } : {}),
   };
 }

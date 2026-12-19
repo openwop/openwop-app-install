@@ -10,6 +10,9 @@
  */
 import { build } from 'esbuild';
 import { isolationWorkerBuildOptions } from './lib/isolation-worker-build.mjs';
+import {
+  backendBundleOptions, bundledFiles, excludableErasers, exclusionsModuleSource, featureEraserRegistrations,
+} from './lib/subject-eraser-exclusions.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
@@ -27,7 +30,9 @@ const distribution = process.env.OPENWOP_DISTRIBUTION ?? 'default';
 // fail loud — never silently build the full registry.
 const genScript = join(repoRoot, 'scripts/gen-distribution.mjs');
 if (existsSync(genScript)) {
-  execFileSync('node', [genScript], { stdio: 'inherit', env: process.env });
+  // `--backend`: this is the backend image's registry, so the ADR 1241 Q5
+  // shipped-feature rules apply (a frontend build of the same manifest skips them).
+  execFileSync('node', [genScript, '--backend'], { stdio: 'inherit', env: process.env });
 } else if (distribution !== 'default') {
   console.error(`OPENWOP_DISTRIBUTION=${distribution} but ${genScript} is missing (build context without the repo root) — refusing to build the full registry silently.`);
   process.exit(1);
@@ -41,7 +46,6 @@ const { generateAdopterFeatures } = await import('./gen-adopter-features.mjs');
 const adopter = generateAdopterFeatures({ pkgRoot });
 if (adopter.features.length > 0) console.log(`adopter features: ${adopter.features.join(', ')}`);
 
-const REGISTRY = resolve(pkgRoot, 'src/features/index.ts');
 const GENERATED = resolve(pkgRoot, 'src/features/index.distribution.ts');
 const useDistribution = distribution !== 'default';
 if (useDistribution && !existsSync(GENERATED)) {
@@ -50,30 +54,40 @@ if (useDistribution && !existsSync(GENERATED)) {
 }
 
 rmSync(join(pkgRoot, 'lib'), { recursive: true, force: true });
-await build({
-  entryPoints: [join(pkgRoot, 'src/index.ts')],
-  bundle: true,
-  platform: 'node',
-  target: 'node22',
-  format: 'esm',
-  outfile: join(pkgRoot, 'lib/index.js'),
-  packages: 'external',
-  sourcemap: true,
-  banner: { js: "import { createRequire } from 'module'; const require = createRequire(import.meta.url);" },
-  plugins: useDistribution ? [{
-    // Substitute at LOAD time, keyed on the RESOLVED absolute path — immune
-    // to import-specifier variance ('./features/index.js', '../features/…'),
-    // which an onResolve filter is not (two of five importers aliased, the
-    // rest resolved canonically and BOTH registries landed in the bundle).
-    name: 'distribution-registry-substitute',
-    setup(b) {
-      b.onLoad({ filter: /src[\\/]features[\\/]index\.ts$/ }, (args) => {
-        if (resolve(args.path) !== REGISTRY) return undefined;
-        return { contents: readFileSync(GENERATED, 'utf8'), loader: 'ts', resolveDir: dirname(REGISTRY) };
-      });
-    },
-  }] : [],
-});
+if (!useDistribution) {
+  // Default: no substitution; the checked-in exclusion list is empty, so every
+  // manifest eraser is expected (ADR 0586 D6 correction).
+  await build(backendBundleOptions(pkgRoot));
+} else {
+  // ADR 0586 D6 correction (ADR 0366) — two passes. Pass 1 measures what the
+  // bundle actually contains (the metafile); an eraser is excludable only when
+  // no module of its feature directory is in it. Pass 2 compiles that list in.
+  const registrySource = readFileSync(GENERATED, 'utf8');
+  const measure = await build({ ...backendBundleOptions(pkgRoot, { registrySource }), write: false, metafile: true });
+  const bundled = bundledFiles(measure.metafile, pkgRoot, pkgRoot);
+  const registrations = featureEraserRegistrations(pkgRoot);
+  const excluded = excludableErasers(bundled, registrations);
+  // ADR 1241 Q5 — a retained (shipped, then dropped) feature's erasers must be
+  // bundled and so expected. One that measures excludable means the eraser-only
+  // import did not land, and a DSAR would report it `excluded` over old rows.
+  const retainedDirs = JSON.parse(/\/\/ Q5-RETAINED-DIRS: (\[.*\])/.exec(registrySource)?.[1] ?? '[]');
+  const dropped = registrations.filter((r) => retainedDirs.includes(r.dir) && excluded.includes(r.id)).map((r) => r.id);
+  if (dropped.length > 0) {
+    console.error(`ADR 1241 Q5: retained eraser(s) measured excludable — the eraser-only retention did not bundle them: ${dropped.join(', ')}. Refusing to build.`);
+    process.exit(1);
+  }
+  const final = await build({
+    ...backendBundleOptions(pkgRoot, { registrySource, exclusionsSource: exclusionsModuleSource(excluded, distribution) }),
+    metafile: true,
+  });
+  // The list imports nothing, so pass 2 must bundle exactly what pass 1 measured.
+  const after = bundledFiles(final.metafile, pkgRoot, pkgRoot);
+  if (after.size !== bundled.size || [...after].some((f) => !bundled.has(f))) {
+    console.error('subject-eraser exclusions: the second pass bundled a different module set than the first measured — refusing to ship an unmeasured exclusion list.');
+    process.exit(1);
+  }
+  console.log(`subject erasers excluded by reachability (${excluded.length}): ${excluded.join(', ') || 'none'}`);
+}
 
 // ADR 0555 P2 — a SECOND artifact: the pack-isolation worker entry.
 //

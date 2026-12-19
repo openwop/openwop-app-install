@@ -158,7 +158,7 @@ describe('reportRetentionDryRun — every leg, read-only', () => {
     // ADR 1177 P1: the declared-class report is not a knob-gated leg; it rides
     // every dry run (report only), so it is checked apart from the legs.
     const { classes, ...legs } = r;
-    expect(legs).toEqual({ governance: [], engine: { terminalRuns: null, webhookDeliveries: null }, runRetention: null, anonTenants: null });
+    expect(legs).toEqual({ governance: [], engine: { terminalRuns: null, webhookDeliveries: null }, runRetention: null, anonTenants: null, notifications: null });
     expect(classes === undefined || Array.isArray(classes.rows)).toBe(true);
   });
 });

@@ -1,7 +1,13 @@
 # ADR 0557 — Public docs as MCP tools on the RFC 0020 inbound mount
 
-Status: Proposed
+Status: implemented (revised scope), 2026-12-19, #7030: anonymous, rate-limited, read-only `docs_search` / `docs_get` over PUBLIC docs only. Off unless `OPENWOP_MCP_ANON_DOCS_ENABLED=true`.
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** revise, then accept and build. **The revision:** the server gives anonymous, rate-limited, read-only access to the EXISTING `docs_search` and `docs_get` tools, over PUBLIC docs only. No new tools, no write paths, and no non-public docs on the anonymous lane. Where the text below goes further than that, this note wins.
+>
+> Prior Status lines, kept for the record: Proposed; then "Accepted (revised 2026-12-19): anonymous, rate-limited, read-only `docs_search` / `docs_get` over PUBLIC docs only".
+
 Date: 2026-08-13
+Implemented: 2026-12-19. **Status is now `implemented`**: the revision is built as recorded in "REVISED 2026-12-19 (user, release manager session 76)" at the end of this file. (The two lines were folded into the single `Status: implemented` line above on 2026-12-19, after #7022 and #7030 both landed.)
 Origin: UX_UPGRADE-docs round 3 (/feature-refinement over the 2026-08-07
 competitive refresh) — "Docs MCP servers are standard (Mintlify `<site>/mcp`,
 Stripe `mcp.stripe.com`, GitBook MCP + one-click connectors)"; agent traffic
@@ -117,3 +123,111 @@ The market row implies "an MCP server" as a standalone endpoint; expressed here
 as workflows on the EXISTING mount (composition over a parallel server). The
 row's implicit anonymity is split into a phase behind an explicit budget rather
 than assumed.
+
+## REVISED 2026-12-19 (user, release manager session 76)
+
+> **The user's decision, verbatim (ADR triage, `DECISIONS.md` row 0557):**
+> "REVISE to anonymous, rate-limited, read-only access to existing
+> docs_search/docs_get for PUBLIC docs only; then accept + build".
+>
+> The text above is kept as the reasoning trail. Where it disagrees with this
+> section, this section wins. What changed against the Proposed text:
+>
+> - **No new tools.** The Proposed `docs-list` / `docs-get-markdown` pair and
+>   the `docs.mcp` sub-toggle are dropped. The anonymous lane serves the
+>   EXISTING ADR 0392 P3 tools, `docs_search` and `docs_get`, with the same
+>   names, descriptions and `inputSchema` (`DOCS_MCP_TOOLS` is still the one
+>   source). The optional `docs_list` navigation tool was skipped for the same
+>   reason: the decision says "existing" tools.
+> - **Anonymity is decided, not deferred to a Phase 2.** Anonymous callers are
+>   admitted, behind an operator switch, a per-IP budget and the public docs
+>   gate. Authenticated callers keep the ADR 0392 lane unchanged.
+> - **The anonymous lane mints NO runs.** The "Against" case above (anonymous
+>   callers creating workflow runs) is answered by not creating any: an
+>   anonymous `tools/call` is a direct read, not an expose-tool run.
+
+### The decision as built
+
+1. **Who.** Only a caller the mount would otherwise refuse as anonymous (no
+   principal, or a host-minted `anon:` session while `anonymousActor` is not
+   advertised and the test seam is off). Every other caller takes today's path
+   byte-for-byte: authenticated principals, the test seam, and a host that
+   advertises RFC 0132 `anonymousActor`.
+2. **What.** A closed method set: `initialize` (advertising `tools` only),
+   `ping`, `tools/list`, `tools/call`. `tools/list` shows exactly
+   `docs_get` + `docs_search`; every other tool name and every other method
+   (resources, prompts, sampling, elicitation, logging, completion) is refused.
+   The allowlist is a closed constant, `ANONYMOUS_MCP_TOOL_ALLOWLIST`
+   (`host/mcpAnonymousTools.ts`). A feature that registers a name outside it
+   fails at boot, and the enumeration and the call both re-check it.
+3. **Over which docs.** The tenant comes from the RESOURCE: the public site
+   org (`OPENWOP_PUBLIC_SITE_ORG_ID`), resolved through `publicDocsTenant`
+   (`host/publicDocsLane.ts`), the ONE public-docs gate the `/docs` doors, the
+   nav read, `llms.txt` and the sitemap already share. A doc is returned only
+   if it is PUBLISHED, in the `docs` collection, in THAT org. Drafts, non-docs
+   pages, docs in another org of the same tenant, and anything in another
+   tenant are unreachable. The reads are the tenant surface's own `searchDocs`
+   / `getDoc` (`features/docs/surface.ts`), narrowed to the site org
+   (`features/docs/publicDocsMcp.ts`), so the two lanes share one definition
+   of "a published doc".
+4. **Read-only, untrusted input.** Arguments are validated against the tool's
+   `inputSchema` before any read (`mcp-server-untrusted-args`), and every
+   string argument is bounded to 512 characters on this lane. They reach a
+   retrieval index and a slug lookup, never a model, and no run is created, so
+   there is no run to stamp `trustBoundary: 'untrusted'` and no content to
+   fence.
+5. **Rate limit.** `enforceMcpAnonIpRateLimit` (`middleware/rateLimit.ts`), the
+   per-IP twin of the existing per-principal MCP budget: same sliding window,
+   same canonical 429 with `Retry-After`, reason `mcp_anon_ip_rate`. It counts
+   every anonymous request, list and call alike, and runs before any storage
+   read. `OPENWOP_MCP_ANON_IP_REQS_PER_MIN`, default 20, floored at 1 (an
+   unbounded anonymous lane is not a setting). Per-IP, not per-principal,
+   because the cookie posture mints a fresh session for every credential-less
+   request, so a per-principal bucket would never fill.
+6. **Off by default.** `OPENWOP_MCP_ANON_DOCS_ENABLED=true` is the operator
+   switch, default unset (off), so a fresh install's mount refuses anonymous
+   callers exactly as before. With it on, the lane is still CLOSED (the same
+   401) unless the mount is enabled, a public site org is configured, and the
+   `docs` toggle is on for that org's tenant.
+7. **Legacy profile only (RFC 0153 §E).** An anonymous principal on the
+   current `2026-07-28` profile must be refused unless the host advertises
+   `anonymousActor`. This lane does not advertise it, so a current-profile
+   anonymous request keeps its 401 and the conformance leg
+   `mcp-current-auth-boundary` stays true with the lane on. Serving the lane on
+   the current profile would need the RFC 0132 advertisement and is out of
+   scope here.
+8. **No audit-chain row per anonymous request** (the ADR 1045 / H53 reasoning
+   on the unauthenticated branch: a durable chain append per anonymous request
+   would hand an anonymous caller unbounded writes). Each request is logged
+   (`mcp_anonymous_docs_request`, `mcp_tool_call` with `lane: 'anonymous'`,
+   `mcp_tool_denied` with reason `anonymous_not_allowlisted`).
+
+### Residuals, stated
+
+- **Bearer-enforced deployments** (`OPENWOP_AUTH_ENFORCE_BEARER=true`) refuse a
+  credential-less request in the auth middleware, before the mount, so the
+  lane is reachable only in the cookie posture (the demo's). The mount path
+  was deliberately NOT added to `PUBLIC_PATH_PREFIXES`: that would make the
+  whole mount credential-optional and CSRF-exempt.
+- **Search cost.** An anonymous `docs_search` runs the site tenant's KB
+  retrieval. The per-IP budget and the 512-character bound are the cap; the
+  budget is per instance (the fleet half applies when shared limits are on).
+  **Embedding cost (CORRECTED 2026-12-19, release-manager review of #7030):**
+  the lane reaches no chat model, but `docs_search` may embed the query for
+  retrieval, so an anonymous caller can spend embedding-provider cost. That
+  cost is capped only by the same per-IP budget and the 512-character bound.
+- **Not advertised.** No discovery field claims anonymous MCP access; the
+  "Connect your agent" affordance on `/docs` stays deferred.
+
+### Implementation record
+
+| Phase | What | Where | Verified by |
+|---|---|---|---|
+| Revision build | anonymous lane: allowlist seam, legacy-codec dispatcher, route gate, per-IP budget, public read scope | `host/mcpAnonymousTools.ts`, `host/mcpServerRouter.ts` (`dispatchAnonymous`), `routes/mcp.ts` (`serveAnonymousDocsLane`), `middleware/rateLimit.ts` (`enforceMcpAnonIpRateLimit`), `features/docs/publicDocsMcp.ts`, `features/docs/surface.ts` (`searchDocs` / `getDoc` / `docsReadScope`) | `test/adr0557-anonymous-docs-mcp.test.ts`; sabotage witnesses posted on the PR (public predicate, allowlist, rate limit) |
+
+### Operator note
+
+To turn the lane on in a deployment: `OPENWOP_MCP_SERVER_ENABLED=true`,
+`OPENWOP_PUBLIC_SITE_ORG_ID=<org>`, the `docs` toggle on for that org's
+tenant, and `OPENWOP_MCP_ANON_DOCS_ENABLED=true`. Optionally tune
+`OPENWOP_MCP_ANON_IP_REQS_PER_MIN` (default 20).

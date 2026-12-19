@@ -160,6 +160,16 @@ describe('ADR 1164 — backfill runner (real SQLite adapter)', () => {
     expect(err).toBeInstanceOf(BackfillIncompleteError);
     expect((err as BackfillIncompleteError).pending).toEqual(['gate-never-ran', 'gate-also-not']);
     expect((err as Error).message).toMatch(/would lose the rows not yet converted/);
+    // ADR 1215 D4 — omitted, the refusal says "the previous release"; with
+    // `finishOn`, it names the stop release to run, and nothing else changes.
+    expect((err as Error).message).toMatch(/Run the previous release until/);
+    const named = await assertBackfillsDone(storage, ['gate-done', 'gate-never-ran'], { finishOn: '0.25.0' }).catch((e: unknown) => e);
+    expect(named).toBeInstanceOf(BackfillIncompleteError);
+    expect((named as BackfillIncompleteError).pending).toEqual(['gate-never-ran']);
+    expect((named as BackfillIncompleteError).finishOn).toBe('0.25.0');
+    expect((named as Error).message).toMatch(/Run release 0\.25\.0 until its Data Health page shows every conversion complete, then upgrade\./);
+    expect((named as Error).message).not.toMatch(/previous release/);
+    await expect(assertBackfillsDone(storage, ['gate-done'], { finishOn: '0.25.0' })).resolves.toBeUndefined();
   });
 
   it('9b. rows written during a pass are caught by one re-check before the job is marked done (review M2)', async () => {

@@ -19,9 +19,9 @@ import {
   __forgetCatalogIndexReady, catalogIndexGauge, createProduct, deleteProduct, getProduct, iterateCatalog,
   listProductsPage, updateProduct, type Product,
 } from '../src/features/commerce/commerceService.js';
-import { getEntityType, getSystemEntity, type EntityRecord } from '../src/features/entities/entitiesService.js';
-import { __clearSystemIndex, indexedCount, repairSystemIndex } from '../src/features/entities/systemIndex.js';
-import { runSystemIndexUpkeep } from '../src/features/entities/systemIndexSweep.js';
+import { getEntityType, getSystemEntity, type EntityRecord } from '../src/host/contentKernel/entitiesService.js';
+import { __clearSystemIndex, indexedCount, repairSystemIndex } from '../src/host/contentKernel/systemIndex.js';
+import { runSystemIndexUpkeep } from '../src/host/contentKernel/systemIndexSweep.js';
 
 const TYPE = 'commerce.product';
 const ORG = 'org-catalog';
@@ -133,7 +133,7 @@ describe('ADR 1110 D1 — crash ordering and races', () => {
     const T = tenant();
     const p = await make(T, 'Fresh');
     const rec = must(await getSystemEntity(T, TYPE, p.productId), 'the product row');
-    const { beforeSystemWrite } = await import('../src/features/entities/systemIndex.js');
+    const { beforeSystemWrite } = await import('../src/host/contentKernel/systemIndex.js');
     await beforeSystemWrite(TYPE, T, p.productId, withProduct(rec, { name: 'Later' }));
     expect((await repairSystemIndex({ limit: 10 })).held).toBe(1);   // fresh: left alone
     expect(await storage.kvList('hostext:entity:sysidx-pend:')).toHaveLength(1); // the intent survives
@@ -146,7 +146,7 @@ describe('ADR 1110 D1 — crash ordering and races', () => {
     // The process dies after the intent and the row write, before any marker moves.
     const rec = must(await getSystemEntity(T, TYPE, p.productId), 'the product row');
     const renamed = withProduct(rec, { name: 'After' });
-    const { beforeSystemWrite } = await import('../src/features/entities/systemIndex.js');
+    const { beforeSystemWrite } = await import('../src/host/contentKernel/systemIndex.js');
     await beforeSystemWrite(TYPE, T, p.productId, renamed);
     await storage.kvSet(`hostext:entity:record:${rec.recordKey}`, JSON.stringify(renamed));
     expect(familyIds(await markerIds(T), 'n')[0]).toContain(':before:');
@@ -173,8 +173,8 @@ describe('ADR 1110 D1 — crash ordering and races', () => {
   it('a write that lands while another sync holds the lease is picked up before the lease is released', async () => {
     const T = tenant();
     const p = await make(T, 'First');
-    const { afterSystemWrite, beforeSystemWrite, configureSystemIndex, syncRow } = await import('../src/features/entities/systemIndex.js');
-    const { getSystemEntity: read, iterateSystemEntities } = await import('../src/features/entities/entitiesService.js');
+    const { afterSystemWrite, beforeSystemWrite, configureSystemIndex, syncRow } = await import('../src/host/contentKernel/systemIndex.js');
+    const { getSystemEntity: read, iterateSystemEntities } = await import('../src/host/contentKernel/entitiesService.js');
     let interleaved = false;
     configureSystemIndex({
       scanRows: iterateSystemEntities,

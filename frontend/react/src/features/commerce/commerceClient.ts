@@ -163,6 +163,8 @@ export const resolvePrice = (orgId: string, params: { productId: string; contact
 
 export const listCoupons = async (orgId: string): Promise<Coupon[]> => (await get<{ coupons: Coupon[] }>(`${orgBase(orgId)}/coupons`, 'listCoupons')).coupons;
 export const createCoupon = (orgId: string, body: Record<string, unknown>): Promise<Coupon> => post(`${orgBase(orgId)}/coupons`, body, 'createCoupon');
+/** COM-01 — switch a coupon off (the code stops working for new orders) or back on. */
+export const setCouponActive = (orgId: string, couponId: string, active: boolean): Promise<Coupon> => patch(`${orgBase(orgId)}/coupons/${encodeURIComponent(couponId)}`, { active }, 'setCouponActive');
 
 export const commerceSummary = (orgId: string): Promise<CommerceSummary> => get(`${orgBase(orgId)}/reports/summary`, 'commerceSummary');
 

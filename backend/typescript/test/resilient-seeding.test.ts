@@ -22,6 +22,9 @@ import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
 import { registerToggleDefault, __resetToggleDefaults } from '../src/host/featureToggles/registry.js';
 import { resolveOne, purgeTenantOverrides, __clearToggleStore, enableTenantOverride, getStoredConfig } from '../src/host/featureToggles/service.js';
+// ADR 1241 S4 — the seeder registry reads the feature contributions, recorded when
+// the feature registry loads.
+import '../src/features/index.js';
 import { runExampleDataSeed } from '../src/host/exampleDataSeeders.js';
 import type { StepResult } from '../src/host/exampleDataSeeders.js';
 import { provisionDemoFeatures } from '../src/host/demoProvision.js';

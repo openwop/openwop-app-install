@@ -306,6 +306,61 @@ Migrations, versioning, release artifacts, and the skill are all host-internal. 
 | D2a — `rollingSafe` field, `scripts/upgrade-plan.mjs` planner + validator, release-gate check (2026-10-24) | implemented | `test/upgrade-plan.test.ts` — real manifest validates; the v0.2.0 contradiction is caught; every source→target pair plans; required-stop split; downgrade refused; CLI |
 | D2a follow-up — boot refuses an older binary on a non-rolling-safe schema | open | — |
 
+## Addendum — feature-owned app-migration bodies (ADR 1241 S4, 2026-12-10)
+
+`host/appMigrations.ts` imported crm, commerce, strategy, priority-matrix,
+advisory-board, dealers and sales-maps code to run nine §D5 entries, so no
+distribution could exclude those features (ADR 1241 core review, finding D-vi).
+
+**Decision.** The host keeps every numbered SLOT (`version`, `name`, and a new
+`owners` list). The owning feature contributes the BODY on
+`hostContributions.appMigrations[name]` (`host/featureContributions.ts`). A slot's
+`run` calls each owner's body in `owners` order.
+
+- **The sequence never depends on what is composed.** `APP_MIGRATIONS` stays
+  contiguous `1..27`, `latestAppMigration()` stays 27, and
+  `scripts/check-migration-integrity.mjs` and `scripts/migration-guard.mjs` read the
+  same `version:` literals as before.
+- **An owner that is not composed is skipped, recorded, and replayed later.** The slot
+  logs `app_migration_owner_absent` and adds the (slot, owner) pair to a durable
+  record next to the counter (`__app_meta.app_migration_pending_owners`). The counter
+  still advances, as §D5 requires.
+
+  > **CORRECTED 2026-12-10 (review of #6746):** the first draft only logged and
+  > claimed the excluded feature had "no rows to migrate". Nothing enforces that. An
+  > install that already holds legacy `crm:company` rows, or plaintext partner tokens
+  > (entry 25, the ADR 1034 D9 fix), and drops the feature for one release would
+  > otherwise never migrate them once the feature returns.
+
+  On every boot, after the pending slots, `runAppMigrations` runs each recorded pair
+  whose owner is composed again, in slot order (version, then `owners` order). It
+  runs the body first and clears the pair after, so a crash re-runs an idempotent
+  body and never skips it. The log uses the same logger and the `app_migration_apply`
+  event, with `feature` and `replay: true` added. Pairs whose owner is still absent
+  stay recorded. The unlocked pre-check also returns early when no recorded pair has
+  a composed owner, so a normal boot still opens no lock.
+- **Fail closed when "absent" cannot be told from "broken".** An owner that IS
+  composed but contributes no body throws, both in the slot and on replay. So does a
+  composed feature list with an import-cycle hole (an undefined entry has no id). A
+  dropped declaration or a broken import can never let the counter skip a slot.
+- **An owned slot never runs against an unrecorded registry.** Otherwise it would
+  no-op silently and the counter would skip it for good. A bare caller (a script or
+  a test that never loaded `features/index.ts`) gets the registry loaded by the
+  slot, as entry 23 already did. If the registry is still unrecorded, the slot
+  throws.
+- Slot 24 has three owners (strategy, priority-matrix, advisory-board). They run in
+  the order the old loop used. The per-target step is the shared
+  `grandfatherPlanningToggle`.
+- Core-owned entries (cms 9, profiles 18, users 20) and the background jobs are
+  unchanged. They import core features only.
+
+Pinned by `test/app-migration-feature-slots.test.ts`: the slot list and owners, the
+body coverage (no missing and no orphan bodies), and owner order. It also pins the
+exclude-then-include cycle: every skipped body runs exactly once, in slot order, and
+a partial re-include replays only that owner's pairs. Last, it covers the fail-closed
+cases (composed with no body, an import-cycle hole) and checks that
+`appMigrations.ts` imports no non-core feature.
+
 ## References
 
 - WordPress — [Version Numbering](https://make.wordpress.org/core/handbook/about/release-cycle/version-numbering/), [Releasing Minor Versions](https://make.wordpress.org/core/handbook/about/release-cycle/releasing-minor-versions/), [`dbDelta()`](https://developer.wordpress.org/reference/functions/dbdelta/), [Upgrading WordPress](https://developer.wordpress.org/advanced-administration/upgrade/upgrading/)

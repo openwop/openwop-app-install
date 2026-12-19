@@ -18,7 +18,7 @@
  * webm/opus on Chromium, falling back to whatever the browser does.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import i18n from '../../i18n/index.js';
 
 export interface RecordedAudio {
@@ -34,6 +34,9 @@ export interface RecordedAudio {
 export interface StartRecordingOpts {
   onChunk?: (chunk: Blob) => void;
   timeslice?: number;
+  /** Optional pending-start lifetime; ordinary clip callers omit both fields. */
+  owner?: object;
+  assertCurrent?: () => void;
 }
 
 export interface UseAudioRecorderResult {
@@ -46,7 +49,7 @@ export interface UseAudioRecorderResult {
   /** Stop the in-flight recording. Resolves with the captured audio. */
   stop: () => Promise<RecordedAudio | null>;
   /** Abort + discard any in-flight recording. */
-  cancel: () => void;
+  cancel: (owner?: object) => void;
   /** RT-8 (clip variant) — analysis-only mic tap for the recording waveform; null when
    *  not recording or where AudioContext is unavailable (recording itself unaffected). */
   inputAnalyser: AnalyserNode | null;
@@ -76,113 +79,146 @@ export function useAudioRecorder(): UseAudioRecorderResult {
   const [isRecording, setIsRecording] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [inputAnalyser, setInputAnalyser] = useState<AnalyserNode | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const analysisCtxRef = useRef<AudioContext | null>(null);
-  const chunksRef = useRef<BlobPart[]>([]);
-  const startedAtRef = useRef<number>(0);
-  const stopResolveRef = useRef<((value: RecordedAudio | null) => void) | null>(null);
-
-  // RT-8 (clip variant): tear the analysis tap down with the recording.
-  const closeAnalysis = useCallback(() => {
-    const ctx = analysisCtxRef.current;
-    analysisCtxRef.current = null;
-    if (ctx) { try { void ctx.close(); } catch { /* already closed */ } }
-    setInputAnalyser(null);
+  type Life = { alive: boolean };
+  type Start = { life: Life; owner: object | undefined; retired: boolean; assertCurrent: (() => void) | undefined };
+  type Recording = { request: Start; recorder: MediaRecorder; release(): void; resolve: ((audio: RecordedAudio | null) => void) | null };
+  const lifeRef = useRef<Life | null>(null);
+  const startRef = useRef<Start | null>(null);
+  const recordingRef = useRef<Recording | null>(null);
+  const current = useCallback((request: Start): boolean => {
+    const owns = (): boolean => request.life.alive && lifeRef.current === request.life
+      && startRef.current === request && !request.retired;
+    if (!owns()) return false;
+    try { request.assertCurrent?.(); } catch { return false; }
+    return owns(); // Caller admission may synchronously replace/cancel the request.
   }, []);
-
-  useEffect(() => () => {
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    const ctx = analysisCtxRef.current;
-    if (ctx) { try { void ctx.close(); } catch { /* already closed */ } }
+  const cancel = useCallback((owner?: object) => {
+    const request = startRef.current;
+    if (owner !== undefined && request?.owner !== owner) return;
+    if (request) request.retired = true;
+    startRef.current = null; // Retire pending permission before releasing callbacks.
+    const recording = recordingRef.current;
+    recordingRef.current = null;
+    if (recording) {
+      recording.release();
+      recording.resolve?.(null); recording.resolve = null;
+      try { if (recording.recorder.state !== 'inactive') recording.recorder.stop(); } catch { /* already stopped */ }
+    }
+    if (lifeRef.current?.alive) { setInputAnalyser(null); setIsRecording(false); }
   }, []);
+  useLayoutEffect(() => {
+    const life = { alive: true }; lifeRef.current = life;
+    return () => { life.alive = false; if (lifeRef.current === life) cancel(); };
+  }, [cancel]);
 
   const start = useCallback(async (opts?: StartRecordingOpts) => {
-    if (!isSupported || isRecording) return;
+    const life = lifeRef.current;
+    if (!life?.alive || !isSupported || recordingRef.current) return;
+    opts?.assertCurrent?.();
+    if (!life.alive || lifeRef.current !== life) return;
+    if (startRef.current && current(startRef.current)) return;
+    const request: Start = { life, owner: opts?.owner, retired: false, assertCurrent: opts?.assertCurrent };
+    startRef.current = request;
     setError(null);
-    chunksRef.current = [];
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch (err) {
+      if (!current(request)) return;
+      startRef.current = null;
       const reason = err instanceof Error ? err.message : String(err);
       setError(i18n.t('chat:micAccessDenied', { reason }));
+      if (opts?.assertCurrent) throw err;
       return;
     }
-    streamRef.current = stream;
+    let released = false;
+    let analysis: AudioContext | null = null;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      for (const track of stream.getTracks()) { try { track.stop(); } catch { /* release every owned track */ } }
+      try { if (analysis) void analysis.close().catch(() => {}); } catch { /* already closed */ }
+    };
+    if (!current(request)) {
+      release();
+      if (opts?.assertCurrent) throw new Error('voice_start_retired');
+      return;
+    }
     const mimeType = pickMimeType();
     let rec: MediaRecorder;
     try {
       rec = new MediaRecorder(stream, { mimeType });
     } catch (err) {
-      stream.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
+      release();
+      if (!current(request)) return;
+      startRef.current = null;
       setError(err instanceof Error ? err.message : String(err));
+      if (opts?.assertCurrent) throw err;
       return;
     }
+    const chunks: BlobPart[] = [];
+    const startedAt = Date.now();
+    const recording: Recording = { request, recorder: rec, release, resolve: null };
     rec.ondataavailable = (e) => {
+      if (recordingRef.current !== recording || !current(request)) return;
       if (e.data && e.data.size > 0) {
-        chunksRef.current.push(e.data);
+        chunks.push(e.data);
         opts?.onChunk?.(e.data); // STREAMING mode — emit each chunk live
       }
     };
     rec.onstop = () => {
-      const blob = new Blob(chunksRef.current, { type: mimeType });
-      const durationSeconds = Math.max(0.1, (Date.now() - startedAtRef.current) / 1000);
-      streamRef.current?.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-      recorderRef.current = null;
-      closeAnalysis();
-      setIsRecording(false);
-      stopResolveRef.current?.({ blob, mimeType, durationSeconds });
-      stopResolveRef.current = null;
+      release();
+      if (recordingRef.current !== recording) return;
+      const admitted = current(request);
+      const blob = new Blob(chunks, { type: mimeType });
+      const durationSeconds = Math.max(0.1, (Date.now() - startedAt) / 1000);
+      recordingRef.current = null;
+      if (startRef.current === request) startRef.current = null;
+      if (admitted) { setInputAnalyser(null); setIsRecording(false); }
+      recording.resolve?.(admitted ? { blob, mimeType, durationSeconds } : null);
+      recording.resolve = null;
     };
     rec.onerror = (e) => {
+      if (recordingRef.current !== recording || !current(request)) return;
       const reason = (e as ErrorEvent).message ?? i18n.t('chat:unknownRecorderError');
       setError(reason);
     };
-    recorderRef.current = rec;
-    startedAtRef.current = Date.now();
+    if (!current(request)) { release(); return; }
+    recordingRef.current = recording;
     // Streaming mode emits a chunk every `timeslice` ms (default 250ms); record-to-blob
     // mode (no onChunk) emits one chunk on stop.
-    if (opts?.onChunk) rec.start(opts.timeslice ?? 250);
-    else rec.start();
+    try {
+      if (opts?.onChunk) rec.start(opts.timeslice ?? 250);
+      else rec.start();
+    } catch (error) {
+      release();
+      if (recordingRef.current === recording) { recordingRef.current = null; startRef.current = null; }
+      if (life.alive && lifeRef.current === life) setError(error instanceof Error ? error.message : String(error));
+      if (opts?.assertCurrent) throw error;
+      return;
+    }
     // RT-8 (clip variant) — analysis-only tap for the recording waveform. Guarded:
     // where AudioContext is unavailable (jsdom, exotic embeds) there is simply no
     // waveform; the recording itself is unaffected.
     try {
-      const ctx = new AudioContext();
+      const ctx = new AudioContext(); analysis = ctx;
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
       ctx.createMediaStreamSource(stream).connect(analyser);
-      analysisCtxRef.current = ctx;
-      setInputAnalyser(analyser);
+      if (current(request)) setInputAnalyser(analyser);
     } catch { /* no analyser → no waveform */ }
-    setIsRecording(true);
-  }, [isSupported, isRecording, closeAnalysis]);
+    if (current(request)) setIsRecording(true);
+    else if (recordingRef.current === recording) cancel(request.owner);
+  }, [isSupported, current, cancel]);
 
   const stop = useCallback(async () => {
-    const rec = recorderRef.current;
-    if (!rec || rec.state === 'inactive') return null;
+    const recording = recordingRef.current;
+    if (!recording || recording.recorder.state === 'inactive') return null;
     return new Promise<RecordedAudio | null>((resolve) => {
-      stopResolveRef.current = resolve;
-      rec.stop();
+      recording.resolve = resolve;
+      recording.recorder.stop();
     });
   }, []);
-
-  const cancel = useCallback(() => {
-    const rec = recorderRef.current;
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
-    if (rec && rec.state !== 'inactive') {
-      stopResolveRef.current = () => {/* discard */};
-      try { rec.stop(); } catch { /* ignore */ }
-    }
-    recorderRef.current = null;
-    chunksRef.current = [];
-    closeAnalysis();
-    setIsRecording(false);
-  }, [closeAnalysis]);
 
   return { isSupported, isRecording, error, start, stop, cancel, inputAnalyser };
 }

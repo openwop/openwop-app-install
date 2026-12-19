@@ -1,6 +1,6 @@
 # ADR 1221 — The class retention sweep, its operator confirmation, and growth budgets
 
-Status: Proposed
+Status: Accepted — P6 (the daily namespace snapshot, provisional budgets and the `storage-growth` check) is implemented in #6805; P1–P5 and P7 are not started
 Date: 2026-12-03
 Plan tasks: RET-4, RET-6, RET-7
 
@@ -309,8 +309,39 @@ Needs ADR 1220 P3 and P4 (the writer, the index, the stamp conversion).
 | P3 | D1, D4, D5: the sweep leg in `report` mode only, with the batch knobs; timing measured on a small Postgres | sweep with no confirmation deletes nothing; a failed hold read deletes nothing; unresolved row under a hold is kept. Sabotage: skip the delete-time class re-check and a reclassified namespace loses rows | `OPENWOP_RETENTION_CLASS_SWEEP=off` |
 | P4 | D2, D3: confirmation records, routes, audit, auto-cover rules, `auto` mode | a namespace added after the confirmation is not swept; a stale `wouldDelete` is a 409; first-seen-empty is covered; every action writes its audit row. Sabotage: match coverage on class only, not `(ns, window)` | revoke; or `report` mode |
 | P5 | D6: the page, the `class-retention` check, locales | `dataRetentionPage.test.tsx`: confirm is disabled without a fresh report; non-superadmin gets the route's 403. Sabotage: enable the button unconditionally | remove the nav entry; routes stay gated |
-| P6 | D8: daily snapshot, budgets, `storage-growth` check. **Budget values blocked on 30 days of snapshots** | a seeded namespace over its budget produces the code and the log line; a timeout reads `unmeasured`. Sabotage: treat a timeout as zero rows | `OPENWOP_STORAGE_GROWTH_GAUGE=false` |
+| P6 | D8: daily snapshot, budgets, `storage-growth` check. **Budget values blocked on 30 days of snapshots.** Built 2026-12-13 with provisional budgets (see "P6, as built") | a seeded namespace over its budget produces the code and the log line; a timeout reads `unmeasured`. Sabotage: treat a timeout as zero rows | `OPENWOP_STORAGE_GROWTH_GAUGE=false` |
 | P7 | D7: fold `kvAgeOut` stores, a few per PR, behind the ratchet | per store: same rows deleted before and after on a fixture; ratchet count falls | re-add the registration |
+
+### P6, as built (2026-12-13)
+
+- **Measurement.** `runStorageGrowthGaugeOnce` (`host/storageGrowthGauge.ts`)
+  now also calls `runNamespaceGrowthDailyOnce`, under its own lease
+  (`storage-growth-gauge:day`, one UTC day, `kvCompareAndSwap`). The hourly
+  half's return value and lease are unchanged. `kvNamespaceStats` gets every
+  registered AND declared `hostext:` prefix and a 30-second time box in the
+  process (`NAMESPACE_STATS_TIMEOUT_MS`); on Postgres the pool's 30 s
+  `statement_timeout` also bounds the statement.
+- **Store.** Raw kv rows, the same pattern as the orphan scan's
+  `orphan-scan:last`: one row per day (`storage-growth-gauge:snapshot:YYYY-MM-DD`)
+  and an index row (`storage-growth-gauge:snapshots`) of the kept days. 90 are
+  kept, and the older rows are deleted. A timeout or a throw stores
+  `{status:'unmeasured', reason}` with no `groups` field, so it cannot be read
+  as zero rows. A backend without `kvNamespaceStats` stores `unsupported`.
+- **Budgets** are `CLASS_BUDGETS` / `PERMANENT_GROWTH_RULE` with
+  `BUDGETS_PROVISIONAL = true`, in MiB. The permanent rule is judged only
+  against a **measured** snapshot exactly 30 days back.
+- **Check.** `storage-growth` in `features/data-health/service.ts`:
+  `within-budget` (`ok`), `over-budget` (`info` while provisional, a typed
+  `overBudget` list of at most five), `unmeasured` (`params.reason`: `not-run`
+  and `unsupported` are `info`; `timeout`, `error`, `stale` (latest snapshot
+  over 2 days old) and `unreadable` are `unknown`), `off`. Localized in all
+  four catalogs (`dhStorageGrowth*`).
+- **Left out, on purpose.** D8's scratch extra rule (expired rows older than
+  two windows) needs P2's per-namespace expired count, which does not exist
+  yet. Per-namespace budget overrides belong to the page (P5 / RET-7).
+- **Tests.** `test/adr1221-namespace-growth.test.ts` (10). Sabotage witness:
+  storing a timeout as a measured day with no groups reddens the timeout and
+  throw tests (2 of 10 red); restored by copy.
 
 ## A+ exit test
 

@@ -9,7 +9,7 @@ import { subjectKeyForms, ERASED_USER_REF } from '../subjectErasureRedaction.js'
 import { registerSubjectExporter, type SubjectExportSections } from '../subjectExport.js';
 import { autonomyActorRows, eraseAutonomyActors } from './store.js';
 import { digestItemsFor, eraseDigestItemsFor } from './notify.js';
-import { eraseVetoSubjects, vetoesCastBy } from './veto.js';
+import { eraseVetoSubjects, vetoesCastBy, vetoWindowsNaming } from './veto.js';
 
 export async function eraseAutonomyPolicySubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
   if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 };
@@ -25,6 +25,8 @@ export async function eraseAutonomyPolicySubject(tenantId: string, subjectKey: s
  *  - `autonomyPoliciesSaved`: each custom policy version they saved (name, not rules).
  *  - `autonomyDigestNotices`: the daily-digest notices queued for them.
  *  - `autonomyVetoesCast`: each veto they cast, with their reason.
+ *  - `autonomyVetoWindowsNamed`: each veto window whose notify spec names them
+ *    (id, campaign, status only; never the other recipients). ADR 1227 P2.
  * Read only.
  */
 export async function exportAutonomyPolicySubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
@@ -33,11 +35,13 @@ export async function exportAutonomyPolicySubject(tenantId: string, subjectKey: 
   const { bindings, policies } = await autonomyActorRows(tenantId, forms);
   const digest = await digestItemsFor(tenantId, forms);
   const vetoes = await vetoesCastBy(tenantId, forms);
+  const named = await vetoWindowsNaming(tenantId, forms);
   return {
     ...(bindings.length ? { autonomyBindingsSet: bindings } : {}),
     ...(policies.length ? { autonomyPoliciesSaved: policies } : {}),
     ...(digest.length ? { autonomyDigestNotices: digest } : {}),
     ...(vetoes.length ? { autonomyVetoesCast: vetoes } : {}),
+    ...(named.length ? { autonomyVetoWindowsNamed: named } : {}),
   };
 }
 

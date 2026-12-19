@@ -19,7 +19,7 @@
  * before the `user:` spelling carries a bare user id; it reads as a missing
  * conversation, so only the user it names may read it.
  */
-import { authorizeConversationRead } from '../features/chat-export/access.js';
+import { authorizeConversationRead } from './conversationExportAccess.js';
 import { OpenwopError } from '../types.js';
 
 export type ChatArtifactLane = 'chat-code' | 'chat-viz';

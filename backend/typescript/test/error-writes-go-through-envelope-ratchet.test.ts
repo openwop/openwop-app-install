@@ -65,6 +65,9 @@ const FEATURES_BASELINE: Record<string, number> = {
   'features/app-builder/routes.ts': 1,
   // The declined-checkout 402 ({ declined, reason }) the checkout client reads, not an error envelope; the exit guard still makes it no-store.
   'features/commerce/routes.ts': 1,
+  // ADR 1242: the alerts-token refusal must be byte-for-byte the app's catch-all 404 (src/index.ts),
+  // which writes directly, so a wrong token cannot be told from a missing route; sendError would add headers.
+  'features/data-health/alertsToken.ts': 1,
 };
 
 function noGrowth(dir: string, baseline: Record<string, number>): { grew: string[]; shrank: string[] } {

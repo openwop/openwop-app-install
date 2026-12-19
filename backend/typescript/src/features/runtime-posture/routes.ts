@@ -12,6 +12,7 @@
 import { sendErrorBody } from '../../middleware/errorEnvelope.js';
 import { createLogger } from '../../observability/logger.js';
 import { requireSuperadmin } from '../../host/superadmin.js';
+import { requireFeatureEnabled } from '../featureRoute.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { readLivePosture } from './liveRead.js';
 import { ChangeRequestInvalidError, changeCommands, validateChangeRequest } from './service.js';
@@ -25,6 +26,8 @@ export function registerRuntimePostureRoutes(deps: RouteDeps, read: typeof readL
   app.get(BASE, async (req, res, next) => {
     try {
       requireSuperadmin(req);
+      // Core-shrink W1b (ADR 1241): operators first, then the console's own toggle.
+      await requireFeatureEnabled(req, 'runtime-posture', 'Runtime posture');
       res.json(await read());
     } catch (err) {
       next(err);
@@ -34,6 +37,8 @@ export function registerRuntimePostureRoutes(deps: RouteDeps, read: typeof readL
   app.post(`${BASE}/change-requests`, async (req, res, next) => {
     try {
       requireSuperadmin(req);
+      // Core-shrink W1b (ADR 1241): operators first, then the console's own toggle.
+      await requireFeatureEnabled(req, 'runtime-posture', 'Runtime posture');
       let wanted: { warm: boolean };
       try {
         wanted = validateChangeRequest(req.body);

@@ -18,7 +18,11 @@ import { LAZY_EN_NAMESPACES, isLazyLocaleNamespace, lazyLocaleNamespaces, loadLo
 
 const CASES = [
   { ns: 'workforces', key: 'galleryTitle', copy: 'Your AI workforces' },
-  { ns: 'settings', key: 'hbRetry', copy: 'Try again' },
+  { ns: 'settings', key: 'auditRetry', copy: 'Try again' },
+  // 2026-12-08 — the `chat` area catalog split by surface (namespaceSplit.test.ts pins the readers).
+  { ns: 'chatChannels', key: 'createChannelTitle', copy: 'New channel' },
+  { ns: 'chatVoice', key: 'voiceRtOnbGetKey', copy: 'Get a key' },
+  { ns: 'chatLibrary', key: 'libraryEyebrow', copy: 'LIBRARY' },
 ] as const;
 
 describe('lazy route-only area catalogs', () => {
@@ -42,7 +46,10 @@ describe('lazy route-only area catalogs', () => {
 // (first assertion reds); routing it to neither partition reds the copy assertion.
 const LOCALE_CASES = [
   { ns: 'workforces', key: 'galleryTitle', copy: 'Vos effectifs d’IA' },
-  { ns: 'settings', key: 'hbRetry', copy: 'Réessayer' },
+  { ns: 'settings', key: 'auditRetry', copy: 'Réessayer' },
+  { ns: 'chatChannels', key: 'createChannelTitle', copy: 'Nouveau canal' },
+  { ns: 'chatVoice', key: 'voiceRtOnbGetKey', copy: 'Obtenir une clé' },
+  { ns: 'chatLibrary', key: 'libraryEyebrow', copy: 'BIBLIOTHÈQUE' },
 ] as const;
 
 describe('lazy route-only area catalogs — lazy locales', () => {

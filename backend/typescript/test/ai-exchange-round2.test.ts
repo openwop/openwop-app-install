@@ -19,17 +19,23 @@ import { generateKernel } from '../../../packs/feature.campaign-brief.nodes/inde
 import { extract } from '../../../packs/core.openwop.ai/index.mjs';
 import { retrieverMultiQuery } from '../../../packs/core.openwop.rag/index.mjs';
 
+// The production surface acknowledges a save as { plan } (features/production/surface.ts),
+// and savePlan's cleaners always return totalBudget, timeline and capabilityAssessment objects.
+const saveAck = (p: Record<string, unknown>) => ({
+  plan: { planId: 'plan-1', ...p, totalBudget: p.totalBudget ?? {}, timeline: p.timeline ?? { milestones: [] }, capabilityAssessment: p.capabilityAssessment ?? {} },
+});
+
 describe('production.plan-generate bounded repair (XCH-PROD-2)', () => {
   const features = {
     production: {
       buildContext: async () => ({ teamCapabilitySection: 'TEAM: x', vendorSection: 'VENDORS: y', gaps: [] }),
-      savePlan: async (p: Record<string, unknown>) => ({ planId: 'plan-1', ...p }),
+      savePlan: async (p: Record<string, unknown>) => saveAck(p),
     },
   };
 
   it('repairs once with the failure named, then persists the corrected plan', async () => {
     const saved: Array<Record<string, unknown>> = [];
-    const spyFeatures = { production: { ...features.production, savePlan: async (p: Record<string, unknown>) => { saved.push(p); return { planId: 'plan-1', ...p }; } } };
+    const spyFeatures = { production: { ...features.production, savePlan: async (p: Record<string, unknown>) => { saved.push(p); return saveAck(p); } } };
     const calls: Array<{ messages: Array<{ role: string; content: string }> }> = [];
     const replies = [
       { data: { nope: true } }, // invalid — no strategySummary

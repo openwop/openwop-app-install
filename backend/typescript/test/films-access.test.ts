@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { filmTimingHash, performanceEvent, type FilmPerformance } from '../../../contracts/filmPerformance.js';
 import type { FilmSpec } from '../../../contracts/films.js';
-import { addVersion, getVersion } from '../src/features/documents/documentsService.js';
+import { addVersion, getVersion, getDocument } from '../src/features/documents/documentsService.js';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -120,5 +120,62 @@ describe('revision-bound private rehearsal takes', () => {
     expect((await owner.call('PATCH', `${root}/${canvasId}`, { state: changed, expectedVersion: Number(revision) })).status).toBe(200);
     expect((await owner.call('GET', endpoint)).status).toBe(409);
     expect((await owner.call('GET', `${root}/${canvasId}/performances?revision=${Number(revision) + 1}`)).body.takes).toEqual([]);
+  }, 60_000);
+});
+
+describe('reviewed automatic film playback', () => {
+  it('copies only a caller-owned saved take, preserves its source and grants no extra source authority', async () => {
+    const { filmPlaybackHash } = await import('../../../contracts/filmPlayback.js');
+    const { getCanvasForTenant } = await import('../src/host/canvasSurface.js');
+    for (const id of ['films', 'documents', 'projects']) await saveConfig({ ...getToggleDefault(id)!, status: 'on' }, 'test');
+    const tenant = 'org:film-playbacks'; const owner = await login(tenant, 'playback-owner');
+    const org = await owner.call('POST', '/host/openwop-app/orgs', { name: 'Playback client' }); const orgId = org.body.orgId!;
+    const project = await owner.call('POST', '/host/openwop-app/projects', { orgId, name: 'Open client project' }); expect(project.status).toBe(201);
+    const film = blankFilm('Reviewed story'); film.scenes[0]!.notes = 'PRIVATE-APPROVAL-NOTES';
+    const canvas = await createCanvasForTenant(tenant, { canvasTypeId: 'canvas.film', ownerSubject: { kind: 'project', id: project.body.id! }, initialState: film as unknown as Record<string, unknown> });
+    const root = `/host/openwop-app/films/orgs/${orgId}/canvases/${canvas.canvasId}`;
+    const endpoint = `${root}/performances?revision=1`, approvals = `${root}/performances/playbacks?revision=1`;
+    const performance: FilmPerformance = { version: 1, filmHash: await filmTimingHash(film), durationMs: 4000, events: [
+      performanceEvent(film, { step: 0, progress: 1, blank: false }, 0), performanceEvent(film, { step: 1, progress: 0, blank: false }, 2000),
+      performanceEvent(film, { step: 1, progress: .5, blank: true }, 2250), performanceEvent(film, { step: 0, progress: 1, blank: false }, 3000),
+    ] };
+    const take = await owner.call('POST', endpoint, { requestId: randomUUID(), name: 'PRIVATE-APPROVAL-TAKE', performance }); expect(take.status).toBe(201);
+    const body = { requestId: randomUUID(), takeId: take.body.id!, reviewed: true, reviewHash: await filmPlaybackHash(film, null) };
+    expect((await owner.call('POST', approvals, { ...body, reviewed: false })).status).toBe(400);
+    expect((await owner.call('POST', approvals, { ...body, reviewHash: 'a'.repeat(64) })).status).toBe(409);
+    expect((await owner.call('POST', approvals, { ...body, performance })).status).toBe(400);
+    const made = await owner.call('POST', approvals, body); expect(made.status).toBe(201); expect(made.cache).toBe('no-store');
+    const id = made.body.id!, playback = `${root}/performances/playbacks/${id}?revision=1`;
+    expect((await owner.call('POST', approvals, body)).body.id).toBe(id);
+    const secondTake = await owner.call('POST', endpoint, { requestId: randomUUID(), name: 'Other private timing', performance });
+    expect((await owner.call('POST', approvals, { ...body, takeId: secondTake.body.id })).status).toBe(409);
+    expect((await getCanvasForTenant(tenant, canvas.canvasId))!.version).toBe(1);
+    expect((await owner.call('GET', `${root}/performances/${take.body.id}?revision=1`)).body.performance).toEqual(performance);
+    const original = await getVersion(tenant, orgId, id, `${id}:1`); expect(original).not.toBeNull();
+    expect((await getDocument(tenant, orgId, id))!.title).toBe('Approved film playback');
+    expect(JSON.parse(original!.content)).not.toHaveProperty('film');
+    expect(original!.content).not.toContain('Reviewed story');
+    expect(original!.content).not.toContain('PRIVATE-APPROVAL-NOTES');
+    await addVersion(tenant, orgId, id, { content: '{}', baseVersionId: original!.versionId, producedBy: { kind: 'user', id: owner.userId } });
+    const reader = await login(tenant, 'playback-reader'); await createMember({ tenantId: tenant, orgId, subject: reader.userId, displayName: 'Reader', roles: ['viewer'] });
+    const audience = await reader.call('GET', playback); expect(audience.status).toBe(200); expect(audience.cache).toBe('no-store');
+    expect(audience.body.performance).toEqual(performance);
+    expect(Object.keys(audience.body).sort()).toEqual(['appearance', 'assetUrls', 'createdAt', 'film', 'id', 'missingMedia', 'performance', 'revision']);
+    expect(JSON.stringify(audience.body)).not.toContain('PRIVATE-APPROVAL'); expect(JSON.stringify(audience.body)).not.toContain(take.body.id);
+    expect((await reader.call('GET', `${root}/performances/${take.body.id}?revision=1`)).status).toBe(404);
+    expect((await reader.call('GET', approvals)).body).toEqual({ playbacks: [], next: null });
+    expect((await reader.call('POST', approvals, body)).status).toBe(403);
+    const editor = await login(tenant, 'playback-editor'); await createMember({ tenantId: tenant, orgId, subject: editor.userId, displayName: 'Editor', roles: ['editor'] });
+    expect((await editor.call('POST', approvals, { ...body, requestId: randomUUID() })).status).toBe(404);
+    const foreign = await login('org:foreign-playback', 'foreign-playback-reader'); expect((await foreign.call('GET', playback)).status).toBe(404);
+    expect((await fetch(base + playback)).status).toBe(401);
+    expect((await owner.call('GET', approvals)).body).toMatchObject({ playbacks: [{ id }] });
+    // Current private project membership, not an old approval link, is authority.
+    expect((await owner.call('PATCH', `/host/openwop-app/projects/${project.body.id}/visibility`, { visibility: 'private' })).status).toBe(200);
+    expect((await reader.call('GET', playback)).status).toBe(404);
+    expect((await owner.call('GET', playback)).status).toBe(200);
+    const changed = structuredClone(film); changed.title = 'New source revision';
+    expect((await owner.call('PATCH', root, { state: changed, expectedVersion: 1 })).status).toBe(200);
+    expect((await owner.call('GET', playback)).status).toBe(409);
   }, 60_000);
 });

@@ -68,6 +68,30 @@ takeShared({ scope, key, limit, windowS, cost = 1 }):
   limiter**, marked `degraded: true` and logged once per minute.
 - MyndHyve failed open everywhere; this keeps that only for reads.
 
+> **CORRECTED 2026-12-07 (user decision): a read that returns a person's data
+> across workspaces fails CLOSED.** The "reads fail open" rule above was written
+> for the approval-page GET, a single public page. The ADR 1170 self-serve export
+> (`GET /host/openwop-app/account/data-export`, scope `account.data-export`) took
+> it too, and that was the wrong call for that route: it returns a person's data
+> from **every** workspace they belong to, and under `open` a shared-store failure
+> fell back to a per-process window that does not know about exports already
+> counted in the shared store. A store hiccup therefore let a throttled person
+> export again (once per instance per window). The export now uses `closed`: when
+> the count cannot be read or swapped it answers 503 `service_unavailable`
+> (`details.reason: rate_limit_unavailable`) with `Retry-After: 5`, serves no
+> export body, and spends nothing. The rule this leaves: `open` is for reads that
+> return no personal data; a read that can return personal data is `closed`.
+>
+> Found on the way, same change: the `closed` 503 never carried the `Retry-After`
+> header this section promises. `unavailable()` put the hint in
+> `details.retryAfterS`, but the error envelope builds the header only from
+> `details.retryAfterSeconds`. It now sets both, so every `closed` caller (the
+> portal, recipient verification, the run windows) sends the header.
+>
+> Known limit, unchanged: the window is FIXED (D1), so "1 per 60 s" admits at most
+> 2 exports in any sliding 60 s (one at the end of a window, one at the start of
+> the next).
+
 ### D3 — Where it applies
 
 - **ADR 0924 public portal (required before P1 ships):** per token 20 requests /

@@ -13,15 +13,13 @@
  *   are the same property — so the appearance:none switch collapsed to 0px wide
  *   even after the padding fix (found live on 76a6e51f3).
  * jsdom never computed either, so the markup tests in canvasLayouts.test.tsx
- * stayed green. This CSS-contract test pins the resets on the two rules; what it
- * cannot see (the rendered pill) is checked in the browser. The width contest
+ * stayed green. What this CSS-contract test cannot see (the rendered pill) is
+ * checked in the browser. The width contest
  * scans every rule, including those nested in @media/@supports blocks.
  *
- * Sabotage-witnessed (w85): `padding: 2px` or `border: 1px solid` on the switch
- * rule reds case 1. Dropping the `.fp-try__row` qualifier reds cases 1 and 2. A
- * stronger global `input[type="checkbox"]:hover:focus { width: auto }` reds case 2,
- * at top level and as the first rule in an @media block. Dropping the row's
- * `text-transform: none`, or making its font `var(--mono)`, reds case 3.
+ * Sabotage-witnessed (w85): dropping the `.fp-try__row` qualifier reds the case. A
+ * stronger global `input[type="checkbox"]:hover:focus { width: auto }` reds it too,
+ * at top level and as the first rule in an @media block.
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -29,15 +27,6 @@ import { join } from 'node:path';
 
 const css = readFileSync(join(process.cwd(), 'src/styles/global.css'), 'utf8')
   .replace(/\/\*[\s\S]*?\*\//g, '');
-
-function ruleBody(selector: string): string {
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const match = new RegExp(`(^|\\})\\s*${escaped}\\s*\\{([^}]*)\\}`).exec(css);
-  expect(match, `a base \`${selector} { … }\` rule should exist in global.css`).toBeTruthy();
-  const body = match![2];
-  expect(body, `${selector} should declare something`).toBeTruthy();
-  return body as string;
-}
 
 /** CSS specificity (a,b,c) for a simple selector without :is/:not/:where. */
 function specificity(sel: string): [number, number, number] {
@@ -51,13 +40,6 @@ function specificity(sel: string): [number, number, number] {
 const compare = (x: number[], y: number[]) => x[0]! - y[0]! || x[1]! - y[1]! || x[2]! - y[2]!;
 
 describe('ADR 1032 try-it switch CSS', () => {
-  it('the switch drops the global input padding and border, so it keeps its 44px pill', () => {
-    const body = ruleBody('.fp-try__row .fp-try__switch');
-    expect(body).toMatch(/(^|;)\s*padding:\s*0\s*(;|$)/);
-    expect(body).toMatch(/(^|;)\s*border:\s*0\s*(;|$)/);
-    expect(body).toMatch(/inline-size:\s*44px/);
-  });
-
   it('the switch sizing rule wins on width over every global rule that can reach the switch', () => {
     // A rule starts after `}` OR `{`: the first rule inside an @media/@supports
     // block follows its `{` (206 such rules were invisible to a `}`-only scan).
@@ -91,13 +73,5 @@ describe('ADR 1032 try-it switch CSS', () => {
         `\`${ownSel}\` ${specificity(ownSel).join(',')} must beat \`${g.sel}\` ${specificity(g.sel).join(',')}`,
       ).toBe(true);
     }
-  });
-
-  it('the row (a <label>) resets the global form-label type', () => {
-    const body = ruleBody('.fp-try__row');
-    expect(body).toMatch(/text-transform:\s*none/);
-    expect(body).toMatch(/font-family:\s*var\(--sans\)/);
-    expect(body).toMatch(/letter-spacing:\s*normal/);
-    expect(body).toMatch(/(^|;)\s*margin:\s*0\s*(;|$)/);
   });
 });

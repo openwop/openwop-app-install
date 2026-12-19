@@ -207,3 +207,28 @@ This copy ships in 4 locales.
 | UX-grade fixes | `276ba0be7` | `loadFailedGuard.test.tsx` (preview staleness, fallback draft, read-only) |
 
 Filed, not done: `MR66UX-11` (rule reordering and a "never reached" marker), `MR66UX-14` (undo on Remove), `MR66UX-16` (console landmark name), `MR66CD-10` (config read-modify-write race), `MR66CD-14`, `MR66CD-15`. Grades and evidence: `docs/steward/workflows-assessment/2026-10-31-model-router.md`.
+
+## Addendum (2026-12-10) — core-shrink S3: the chat loop reaches the router through a host seam
+
+ADR 1241 Wave 0 item S3 (core review SYNTHESIS finding #44): the three chat modules
+(`host/conversationExchange.ts`, `host/conversationToolLoop.ts`,
+`host/exchange/dispatchTurn.ts`) imported this feature, so a Governance-bundle feature
+compiled into every build. No behaviour change:
+
+- **Moved to host, byte-for-byte except imports and a header note:**
+  `applyRoute.ts` → `host/conversationModelTarget.ts` (the conversation's own
+  model-choice precedence, including the legacy-stamp read of R1, which a chat build
+  needs whether or not the router ships) and `routableProviders.ts` →
+  `host/routableProviders.ts` (the read gate's allowlist; the feature's write gate
+  imports it from there). `RoutingTarget` is re-declared structurally in host.
+- **New seam** `host/conversationModelRouteSeam.ts`: `resolveConversationTurnRoute`
+  answers `null` when nothing is registered, which is exactly what
+  `resolveTurnModelRoute` answers with the feature OFF, so the turn keeps the
+  conversation's own model. `feature.ts` registers `resolveTurnModelRoute` from
+  `registerRoutes` (`wireModelRouterSeam`). A throwing resolver degrades to `null`.
+- **Replay:** unchanged. The route is still decided per exchange and never stamped (D3).
+- **Witness:** `core-shrink-s3-model-route-seam.test.ts` (default null, seam ↔ direct
+  routing parity over a 7-turn matrix, boot wiring, fork/replay target equality with and
+  without the router, an import guard on the six host files) and a new leg in
+  `adr1016-model-router-per-turn.test.ts` (an exchange with no router registered answers
+  on the own model; re-registered, it routes again).

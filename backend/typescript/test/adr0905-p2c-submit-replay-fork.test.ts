@@ -27,7 +27,7 @@ import { createOrg, createMember, listOrgs } from '../src/host/accessControlServ
 import { ERASED_SUBJECT_SENTINEL, eraseApprovalSubject, getEmailSendApprovalHandler, listApprovals } from '../src/host/approvalService.js';
 import { startWorkflowRun } from '../src/host/runStarter.js';
 import type { HostAdapterSuite } from '../src/host/index.js';
-import { createTemplate, createCampaign, setSenderAddress, getCampaign } from '../src/features/email/emailService.js';
+import { createTemplate, createCampaign, setEmailSender, getCampaign } from '../src/features/email/emailService.js';
 import { withdrawReview } from '../src/features/email/sendApproval.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { RunRecord } from '../src/types.js';
@@ -80,7 +80,7 @@ describe('ADR 0905 D5 — submit-for-review through the real executor', () => {
     await createMember({ tenantId: TENANT, orgId, subject: other, displayName: 'Other admin', roles: ['admin'] });
     const reviewer = 'email-cause-independent-admin';
     await createMember({ tenantId: TENANT, orgId, subject: reviewer, displayName: 'Independent admin', roles: ['admin'] });
-    await setSenderAddress(TENANT, orgId, 'news@acme.test', 'test');
+    await setEmailSender(TENANT, orgId, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'test');
     const tpl = await createTemplate({ tenantId: TENANT, orgId, name: 'Cause', subject: 'S', body: 'B', createdBy: 'test' });
     const cmp = await createCampaign({ tenantId: TENANT, orgId, templateId: tpl.templateId, createdBy: 'test' });
     const workflowId = 'wf.adr0905.cause-submit';
@@ -122,7 +122,7 @@ describe('ADR 0905 D5 — submit-for-review through the real executor', () => {
   it('the source run submits once; a replay fork serves the outcome and opens no second review', async () => {
     const orgId = (await listOrgs(TENANT)).find((o) => o.name === 'Email Replay')?.orgId
       ?? (await createOrg({ tenantId: TENANT, createdBy: 'test', name: 'Email Replay', ownerSubject: DEV_SUBJECT })).orgId;
-    await setSenderAddress(TENANT, orgId, 'news@acme.test', 'test');
+    await setEmailSender(TENANT, orgId, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'test');
     const tpl = await createTemplate({ tenantId: TENANT, orgId, name: 'N', subject: 'S', body: 'B', createdBy: 'test' });
     const cmp = await createCampaign({ tenantId: TENANT, orgId, templateId: tpl.templateId, createdBy: 'test' });
     registerWorkflow({

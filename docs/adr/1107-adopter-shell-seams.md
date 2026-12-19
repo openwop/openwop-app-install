@@ -3,6 +3,9 @@
 Status: Accepted (2026-11-12). The user accepted the recommended answer to all
 four open questions (recorded at the end). Nothing is built yet.
 
+> **2026-12-08:** ADR 1236 §4 sets the delivery order for P1–P4 (PRs 4–8 there), and
+> its N4 refines D2 (home path vs home element).
+
 Requested in openwop/openwop-app#5788 (casavoga-0e, from CasaVoga's audit of the
 signed-in app as a white-label adopter; its local version is CasaVoga ADR
 CV-0187). It is the companion to #5786, whose menu and core decisions are ADR
@@ -64,6 +67,35 @@ for the choice: a shell-level `OrgSelectionProvider` mounted in the app shell.
 This is presentation and convenience only. It does not change which orgs a
 person can read, so it is not an authorization change.
 
+> **CORRECTED 2026-12-08 (P2, ADR 1236 PR 6): the read is a preference, not a
+> seeded `initialOrgId`.** Seeding the hook's initial state would hand a page
+> the stored id before its org read confirmed it, and in the three-argument
+> form a FAILED read keeps the initial id, so a stored id would show beside
+> `orgsFailed`. The hook instead prefers the shell's id inside the same `.then`
+> that already validates the current selection: the failed state stays
+> `orgsFailed: true, orgId: ''`, and a stale id falls back to the first org. An
+> explicit `initialOrgId` (a deep link) still wins and, once confirmed, seeds the
+> shell. Two smaller points the text above left open: the shell records only an
+> org that was in the page's list, and `chrome/OrgSelectionProvider` resolves
+> the workspace for the storage key only when the first consumer mounts.
+> Storage key: `openwop-app.shell.org:${tenantId}:${userId}` (class `ref`,
+> swept on sign-out). Tests: `frontend/react/src/ui/__tests__/shellOrg.test.tsx`,
+> `backend/typescript/test/adr1107-p2-shell-org-route.test.ts`.
+
+> **CORRECTED 2026-12-09 (P2, same PR): a module-level store, not a provider in
+> the shell.** The first cut mounted `OrgSelectionProvider` in `App.tsx`. That put
+> the selection module and its workspace lookup in the ENTRY chunk, and the build
+> failed `check-bundle-budget` (134.1 kB gzip against 131.0 kB). `ui/shellOrg.ts`
+> is now a module store imported only by `useOrgSelection` and adopter pages,
+> which are lazy route chunks; `App.tsx` is unchanged. The module is a singleton,
+> so every page still shares one selection. It looks up the person (the storage
+> subject, which also re-keys it on sign-in and sign-out) and the workspace
+> (`ensureWireTenant`) only when the first consumer mounts. It is inert unless
+> the shell's root `.app-shell` is in the document, which keeps a page rendered
+> on its own exactly as before; a provider gave that for free. The sign-out sweep
+> still clears the key (`platform/storage.ts`). The previous note's mention of
+> `chrome/OrgSelectionProvider` is superseded by this one.
+
 ### D2 — An adopter home: same address, the adopter's element
 
 > **AMENDED 2026-11-11, before decision (#5793 part 3).** The first draft let an
@@ -105,6 +137,27 @@ Three rules keep it honest:
 The duplicate-namespace guard stays: an adopter still cannot replace a whole
 namespace, only named keys in it.
 
+> **CORRECTED 2026-12-08 (P4, ADR 1236 PR 8): merged as each catalog loads, not
+> by a post-load `addResourceBundle`.** Most namespaces are lazy (ADR 0490 and its
+> locale follow-up): they reach i18next through the on-demand backend in
+> `i18n/index.ts`. Adding an override bundle for a namespace that has not loaded
+> yet would make i18next treat the namespace as present, so the backend would
+> never fetch the stock catalog and every other key in it would render raw. The
+> overrides are therefore applied in `i18n/resources.ts` at each place a catalog
+> is produced (the eager `en` bundle, each lazy `en` namespace, a lazy locale's
+> shell chunk and each lazy locale namespace), with the same deep-overwrite
+> result. Also settled in P4: the file exports `const overrides`; the build rules
+> are check 6 of `scripts/check-i18n.mjs` (the file must be literal so the gate
+> can read it); the runtime loader `i18n/adopterOverrides.ts` re-refuses `auth`
+> and `consent`; and the key and placeholders are checked against the stock
+> catalog of the override's own locale (cross-locale parity already makes the key
+> sets equal). The merge is compiled in only when the directory
+> `src/adopter/i18n/overrides/` exists: `vite.config.ts` defines the build constant
+> `__ADOPTER_WORDING__` from that check, and with it false the merge code and the
+> override module fold out of the bundle. The stock i18n chunk is therefore
+> byte-identical, which mattered because it was within 70 B of its 156 kB budget
+> and the always-on version added about 530 B gzip.
+
 ### D4 — App-scoped tokens, and the six missing ones
 
 **Scoping.** The app gets aliases `--app-<token>` that fall back to the shared
@@ -135,6 +188,48 @@ becomes a migration with a ratchet.
 The sidebar foot overlapping the last entries at a larger type scale is checked
 in a browser in the D4 PR. It is not guessed from CSS.
 
+> **CORRECTED 2026-12-08 (P1a as built, ADR 1236 PR 4).** Where the code differs
+> from D4 above, the code wins:
+>
+> - **The app does not read the aliases rule by rule.** Rewriting app rules to
+>   `var(--app-*)` cannot separate the app from the public site: the base controls,
+>   chat and dialogs are one set of rules drawn in both shells, and the app's
+>   dialogs, menus and toasts portal to `<body>`, outside `.app-shell`. Instead
+>   `body:has(.app-shell)` points each shared type and radius token at its alias
+>   (13: the three faces, the seven sizes, `--radius`, `--radius-lg`,
+>   `--radius-pill`). The public shell never renders beside `.app-shell`, and the
+>   CMS preview is an iframe, so `.fp-*` keeps the shared tokens. For an adopter the
+>   result is what D4 promised: set `--app-*`, and no `:root:has(.app-shell)` rule.
+> - **The new tokens are brand-facing `--app-*` aliases, all unset** (corrected
+>   again the same day after review of #6692): `--app-page-title-font/-weight`,
+>   `--app-label-font/-case`, `--app-chip-radius`, `--app-focus-ring-color/-width/-offset`
+>   and `--app-control-height`. A first cut put `--focus-ring-color` and the rest on
+>   `:root`, but the global ring, `label`, `.chip`, `.inline-link` and `.linklike` are
+>   also drawn on the public site, so a brand value would have moved it, and would
+>   have replaced the `.fp-tone--inverse` band's lighter ring colour. Now the base
+>   token is defined only in the shell-scope block, from the alias; rules read it with
+>   today's value as the fallback, so public rules never see a brand value.
+> - **Floors:** rings are `max(2px, …)` (the bold-focus pref `max(3px, width + 1px)`),
+>   and control heights `max(24px, …)` (WCAG 2.5.8), so a brand cannot remove either.
+> - **Font scale:** a size alias must be written `calc(<px> * var(--font-scale, 1))`; a
+>   bare literal ignores the person's font-scale pref. Documented in DESIGN.md §2 and
+>   tested, not enforced: a scale applied in the shell block would double-scale the
+>   unset aliases, which are already scaled.
+> - **Reach:** the shell scope is `body:has(.app-shell, .app-gate)`, so it covers the
+>   signed-in shell, its portals and the sign-in wall. It does not cover the
+>   route-loading skeleton drawn before either mounts, `site`-tier routes (`SiteShell`
+>   is a `.public-shell`), or the first paint of a hard load. Browsers without `:has()`
+>   draw the stock look and ignore the aliases.
+> - **Select values are not mono or uppercase** in the code (`input, textarea,
+>   select` is `var(--sans)` with no case), so `--label-*` does not touch `select`.
+> - **`--control-height` is `36px`,** and only the 36px controls read it. The 30px
+>   sidebar-head and 32px controls keep their literals, and so do the round 36px
+>   chat buttons, whose width is the same number.
+> - **Focus rings:** 13 of the 89 `:focus-visible` rules in `global.css` move (the
+>   app rules that drew exactly `2px solid var(--clay-text)` at `2px`). The public
+>   rules with that value and every other value stay as they are.
+> - `--app-footer-*` and `appFooterText` are P1b (ADR 1236 PR 5).
+
 ## Alternatives
 
 - **Org in the URL** (`?org=` on every page) instead of shell state. Rejected as
@@ -154,7 +249,7 @@ in a browser in the D4 PR. It is not guessed from CSS.
 | P1 | D4 tokens: app aliases, the six new tokens, `appFooterText` | `check-css-tokens` resolves every new token. A computed-style test shows the stock values unchanged. A brand fixture sets `--app-text-body` and the `.fp-*` site's computed size stays the same. DESIGN.md updated |
 | P2 | D1 shell org | Hook test: a choice on page A is page B's initial; a stale stored id falls back to the first org; a failed org read keeps the `orgsFailed` state (`OrgSelectionState` order). Route test: a stored id for an org the person cannot read changes nothing server-side |
 | P3 | D2 adopter home | A fixture `element` renders at `/dashboard`, and `/`, the logo and the pinned entry still reach it. An unknown tile id fails the build. A saved personal layout beats `tiles`. An absent file reproduces today's dashboard (`defaultLayoutFrom` parity) |
-| P4 | D3 wording overrides | Build fixture: a missing key fails, mismatched placeholders fail, and an `auth` override fails. A real override shows in the page. 4-locale parity unchanged |
+| P4 | D3 wording overrides | Build fixture: a missing key fails, mismatched placeholders fail, and an `auth` override fails. A real override shows in the page. 4-locale parity unchanged. **Done 2026-12-08 (ADR 1236 PR 8):** `scripts/__tests__/adopterWordingGate.test.ts`, `src/i18n/__tests__/adopterOverrides.test.ts` |
 | P5 | CasaVoga swaps its three header pickers, its `:root:has(.app-shell)` rules and its class overrides for the seams | CasaVoga's own tests; then it drops CV-0187's local version |
 
 ## Open questions (the user's decisions)

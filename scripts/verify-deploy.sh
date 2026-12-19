@@ -333,37 +333,19 @@ fi
 # default budget is comfortably past it.
 SHELL_CONVERGE_S="${SHELL_CONVERGE_S:-90}"
 if [ "$CHECK_FRONTEND" -eq 1 ] && [ "$fail" -eq 0 ]; then
-  # A BROWSER user-agent. A bare curl reads the UA-branched bot prerender,
-  # which is cached separately for an hour — so the default agent would probe a
-  # different document than the one a visitor gets, and pass while `/` is down.
-  UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
-  shell_ok=0; shell_why=""; waited=0
-  while :; do
-    sh_body=$(curl -fsS -A "$UA" --connect-timeout 5 --max-time 15 "$BASE/?cb=$(date +%s%N)" 2>/dev/null)
-    asset=$(grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' <<<"$sh_body" | head -1)
-    if [ -z "$asset" ]; then
-      # NOT a skip. A shell with no bundle reference is a broken shell; treating
-      # "I could not find what I came to check" as absence of a problem is the
-      # empty-plus-exit-0 mistake H90 removed one layer down.
-      shell_why="\`/\` returned no assets/index-*.js reference at all"
+  # ADR 1224 D3 / P2: six good answers in a row, 5 s apart, not the first good
+  # one, so one refreshed instance cannot hide a stale one. The probe and its
+  # reasoning live in scripts/lib/spa-shell-probe.sh.
+  # shellcheck source=lib/spa-shell-probe.sh
+  . "$(dirname "${BASH_SOURCE[0]}")/lib/spa-shell-probe.sh"
+  if SPA_SHELL_BUDGET_S="$SHELL_CONVERGE_S" spa_shell_probe "$BASE"; then
+    if [ -n "$SPA_SHELL_LAST_BAD" ]; then
+      echo "  spa shell  OK       module served, ${SPA_SHELL_NEED} in a row by ${SPA_SHELL_WAITED}s (last bad answer at ${SPA_SHELL_LAST_BAD}s — the post-deploy window, ADR 1224 bar ≤ 20s)"
     else
-      ct=$(curl -sS -o /dev/null -A "$UA" --connect-timeout 5 --max-time 15 \
-             -w '%{content_type}' "$BASE/$asset" 2>/dev/null)
-      case "$ct" in
-        *javascript*|*ecmascript*) shell_ok=1; break ;;
-        *) shell_why="$asset served as '${ct:-<none>}' — the SPA rewrite answered, so the bundle is GONE" ;;
-      esac
-    fi
-    [ "$waited" -ge "$SHELL_CONVERGE_S" ] && break
-    sleep 10; waited=$((waited+10))
-  done
-  if [ "$shell_ok" -eq 1 ]; then
-    if [ "$waited" -gt 0 ]; then
-      echo "  spa shell  OK       module served (converged after ${waited}s — the post-deploy TTL window)"
-    else
-      echo "  spa shell  OK       module served"
+      echo "  spa shell  OK       module served, ${SPA_SHELL_NEED} in a row (no bad answer)"
     fi
   else
+    shell_why="$SPA_SHELL_WHY"
     echo "  spa shell  BROKEN after ${SHELL_CONVERGE_S}s — $shell_why"
     echo "             Anonymous visitors get text/html where a module is expected and the"
     echo "             SPA never boots. This does NOT self-heal (the TTL is a floor, not a"

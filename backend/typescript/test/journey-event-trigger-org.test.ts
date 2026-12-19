@@ -25,6 +25,10 @@
  * `event_has_no_org` line AND by the `other_org` comparison (`undefined === bound` is false);
  * deleting either alone changes nothing (w88 probe: vacuous), deleting both reds cases 1-2.
  *
+ * The last case follows one run past its start: the welcome series a real new-contact event
+ * starts enrolls THAT contact and parks at the sign-off. The contact event names its contact
+ * as `entityId`; the pack read only `contactId`, so every such run failed at enroll.
+ *
  * Red on main before the fix (A's journey also started for B's event). Sabotage-witnessed:
  * removing the dispatcher's scope check or the journeys resolver's registration turns the
  * first two cases red; removing the route refusal, or putting contact events in the
@@ -42,6 +46,8 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getChain, expandChain } from '../src/host/workflowChainPackLoader.js';
 import { registerWorkflow } from '../src/host/workflowsRegistry.js';
 import { createClient } from '../src/features/campaign-ops/clientService.js';
+import { setPolicy } from '../src/features/consent/consentService.js';
+import { listEnrollments } from '../src/features/campaign-journeys/journeyService.js';
 import { createHostEventBinding, emitHostEvent } from '../src/host/hostEventDispatcher.js';
 
 let server: http.Server;
@@ -190,3 +196,23 @@ describe('which events can start a client\'s journey (#5562, decision A)', () =>
   });
 });
 
+describe('a new-contact event starts a journey for that contact', () => {
+  it('POST /crm/contacts → the welcome series enrolls them and waits for its sign-off', async () => {
+    const ws = await workspace('jorg-enroll');
+    // An opt-out workspace: a brand-new contact has no consent record yet.
+    await setPolicy(ws.tenantId, { defaultMode: 'opt-out' });
+    const def = expandChain(getChain('campaign-journeys.welcome-series')!.chain, { params: { triggerEventName: 'host.crm.contact.created', senderEmail: 'hello@acme.test' } });
+    registerWorkflow(def);
+    await createHostEventBinding({ tenantId: ws.tenantId, eventType: 'host.crm.contact.created', workflowId: def.workflowId, createdBy: ws.userId });
+    const created = await ws.owner.call('POST', '/host/openwop-app/crm/contacts', { name: 'Noor', email: 'noor@acme.test' });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const contactId = String(created.body.contactId);
+    await vi.waitFor(async () => {
+      const [run] = await storage.listRuns({ tenantId: ws.tenantId, workflowId: def.workflowId });
+      expect(run, 'the event started a run').toBeTruthy();
+      expect(run!.metadata, 'the stored trigger names the contact only as entityId').toMatchObject({ triggerData: { eventName: 'host.crm.contact.created', payload: { entityType: 'contact', entityId: contactId } } });
+      expect(run!.status, JSON.stringify(run!.error ?? null)).toMatch(/^waiting/);
+    }, { timeout: 8_000, interval: 25 });
+    expect((await listEnrollments(ws.tenantId, 'welcome-series')).map((e) => e.contactId)).toEqual([contactId]);
+  });
+});

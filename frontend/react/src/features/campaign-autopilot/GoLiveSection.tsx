@@ -18,15 +18,17 @@ import { Button } from '../../ui/Button.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { Notice } from '../../ui/Notice.js';
 import { formatNumber } from '../../i18n/format.js';
-import { AutopilotError, getLaunchPlan, goLive, type LaunchBlocker, type LaunchPlan } from './autopilotClient.js';
+import { AutopilotError, getLaunchPlan, goLive, type LaunchBlocker, type LaunchPlan, type ScheduledLaunch } from './autopilotClient.js';
+import { ScheduleLaunchControl } from './ScheduleLaunchControl.js';
 
-type Load = { kind: 'loading' } | { kind: 'failed' } | { kind: 'ready'; plan: LaunchPlan; canLaunch: boolean };
+type Load = { kind: 'loading' } | { kind: 'failed' } | { kind: 'ready'; plan: LaunchPlan; canLaunch: boolean; scheduled: ScheduledLaunch | null };
 type Start = { kind: 'idle' } | { kind: 'busy' } | { kind: 'started'; reused: boolean } | { kind: 'failed'; why: 'forbidden' | 'not-ready' | 'other' };
 
 function blockerText(t: TFunction<'campaign-autopilot'>, b: LaunchBlocker): string {
-  return b.reason === 'campaign-closed'
-    ? t('goLiveBlockClosed', { status: t(`goLiveStatus_${b.status}`, { defaultValue: b.status }) })
-    : t('goLiveBlockChannel', { channel: t(`goLiveChannel_${b.channel}`, { defaultValue: b.channel }), state: t(`goLiveState_${b.state}`, { defaultValue: b.state }) });
+  if (b.reason === 'campaign-closed') return t('goLiveBlockClosed', { status: t(`goLiveStatus_${b.status}`, { defaultValue: b.status }) });
+  // The preflight items' own labels, the ones the Autopilot checklist above shows.
+  if (b.reason === 'preflight') return t('goLiveBlockPreflight', { item: t(`item_${b.item}`, { defaultValue: b.item }) });
+  return t('goLiveBlockChannel', { channel: t(`goLiveChannel_${b.channel}`, { defaultValue: b.channel }), state: t(`goLiveState_${b.state}`, { defaultValue: b.state }) });
 }
 
 export function GoLiveSection({ campaignId, onStarted }: { campaignId: string; onStarted?: () => void }): JSX.Element {
@@ -35,14 +37,16 @@ export function GoLiveSection({ campaignId, onStarted }: { campaignId: string; o
   const [start, setStart] = useState<Start>({ kind: 'idle' });
   const generation = useRef(0);
 
-  const refresh = useCallback(async () => {
+  // `quiet`: re-read in place, keeping the plan on screen (after a launch starts,
+  // to drop a launch that was set for later). A quiet read that fails changes nothing.
+  const refresh = useCallback(async (quiet = false) => {
     const epoch = ++generation.current;
-    setLoad({ kind: 'loading' });
+    if (!quiet) setLoad({ kind: 'loading' });
     try {
       const out = await getLaunchPlan(campaignId);
       if (epoch === generation.current) setLoad({ kind: 'ready', ...out });
     } catch {
-      if (epoch === generation.current) setLoad({ kind: 'failed' });
+      if (epoch === generation.current && !quiet) setLoad({ kind: 'failed' });
     }
   }, [campaignId]);
   useEffect(() => {
@@ -63,6 +67,8 @@ export function GoLiveSection({ campaignId, onStarted }: { campaignId: string; o
       if (epoch !== generation.current) return;
       setStart({ kind: 'started', reused: out.reused });
       onStarted?.();
+      // Go Live clears a launch set for later (ADR 1246 D5): read the plan again.
+      void refresh(true);
     } catch (e) {
       if (epoch !== generation.current) return;
       const why = e instanceof AutopilotError && e.status === 403 ? 'forbidden' : e instanceof AutopilotError && e.reason === 'launch_not_ready' ? 'not-ready' : 'other';
@@ -83,14 +89,6 @@ export function GoLiveSection({ campaignId, onStarted }: { campaignId: string; o
       ) : null}
       {load.kind === 'ready' ? (
         <>
-          {load.plan.blockers.length > 0 ? (
-            <div className="u-mb-3">
-              <p className="u-mb-1 u-fw-600">{t('goLiveBlockedTitle')}</p>
-              <ul className="u-m-0" aria-label={t('goLiveBlockedTitle')}>
-                {load.plan.blockers.map((b, i) => <li key={i}>{blockerText(t, b)}</li>)}
-              </ul>
-            </div>
-          ) : null}
           <ul className="u-list-none u-p-0 u-m-0 u-mb-3" aria-label={t('goLivePlanLabel')}>
             <li className="u-flex u-gap-2 u-items-center u-mb-2">
               <span className={load.plan.ads.length > 0 ? 'chip chip--warning' : 'chip chip--muted'}>{t('goLiveChannel_ad_variants')}</span>
@@ -117,6 +115,19 @@ export function GoLiveSection({ campaignId, onStarted }: { campaignId: string; o
         </Button>
         <Button variant="secondary" size="sm" disabled={load.kind === 'loading'} onClick={() => void refresh()}>{t('recheck')}</Button>
       </div>
+      {/* ADR 1246 D5 — why the button is disabled sits right under it. */}
+      {load.kind === 'ready' && load.plan.blockers.length > 0 ? (
+        <div className="u-mt-2" id="campaign-go-live-blocked">
+          <p className="u-mb-1 u-fw-600 u-fs-13">{t('goLiveBlockedTitle')}</p>
+          <ul className="u-m-0 u-fs-13" aria-label={t('goLiveBlockedTitle')}>
+            {load.plan.blockers.map((b, i) => <li key={i}>{blockerText(t, b)}</li>)}
+          </ul>
+        </div>
+      ) : null}
+      {/* ADR 1246 D5 — launch later. Hidden for a closed campaign and once a launch started here. */}
+      {load.kind === 'ready' && start.kind !== 'started' && !load.plan.blockers.some((b) => b.reason === 'campaign-closed') ? (
+        <ScheduleLaunchControl key={load.scheduled?.launchAt ?? 'none'} campaignId={campaignId} scheduled={load.scheduled} canLaunch={load.canLaunch} onChanged={() => void refresh()} />
+      ) : null}
     </section>
   );
 }

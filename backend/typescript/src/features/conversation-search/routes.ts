@@ -17,6 +17,12 @@ import type { Request, Response, NextFunction } from 'express';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import type { ConversationType } from '../../host/conversationStore.js';
 import { searchVisibleConversations } from './searchEngine.js';
+import { requireFeatureEnabled } from '../featureRoute.js';
+
+/** Core-shrink W2 (ADR 1241) — the toggle id (= the feature id), default ON.
+ *  `feature.ts` spells it literally for gen-distribution. */
+export const CONVERSATION_SEARCH_TOGGLE = 'conversation-search';
+export const CONVERSATION_SEARCH_LABEL = 'Conversation search';
 
 const MAX_LIMIT = 50;
 const VALID_TYPES: ReadonlySet<string> = new Set<ConversationType>(['agent', 'person', 'group', 'workspace']);
@@ -34,6 +40,8 @@ export function registerConversationSearchRoutes(deps: RouteDeps): void {
 
   const handle = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
+      // Core-shrink W2 (ADR 1106 D3.5) — the toggle first: 404 while it is off.
+      await requireFeatureEnabled(req, CONVERSATION_SEARCH_TOGGLE, CONVERSATION_SEARCH_LABEL);
       // Mirror the chat-sessions list route EXACTLY (`tenantFromReq` +
       // `actingUserOf`): tenant from the session (`_anon` for bearer probes, NOT
       // `default`), acting-user from the session/principal (undefined for

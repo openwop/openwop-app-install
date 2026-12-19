@@ -1,6 +1,6 @@
 # ADR 1216 — The contract release and the qualification evidence
 
-Status: Proposed
+Status: Accepted (P1 implemented; P2 run for every row of the 90-row inventory, two rows blocked on a red control: see the implementation record and its 2026-12-08 correction)
 Date: 2026-12-03
 Plan tasks: QUA-1, QUA-2, QUA-3, QUA-5, QUA-7, QUA-8 (QUA-4 and QUA-6 are ADR 1218)
 
@@ -165,12 +165,24 @@ and none of these names matches the bundle's steward-report filter):
 **The runner.** `scripts/break-it.mjs <id>|--all`: in a scratch worktree at the
 named commit, run the test file unpatched (the control: must be green), apply
 the patch (`git apply --check` first), run the file again (must be red, on the
-named case), discard the worktree, write the row. Live ratchets run through
+named case), discard the worktree, write the row. Before it applies anything
+it refuses a patch that touches a path its row's `guards` do not name, or any
+test, fixture or baseline (`TEST_PATH`) even inside a directory guard; git
+lists the paths, renames and deletions included. Live ratchets run through
 `pg-live-lane.sh`. Runs are serial, through `heavy.sh`.
 
 **Outcomes a row may record:** `red` (the pass), `green-under-sabotage` (the
 ratchet does not ratchet: a finding, filed in the tracker), `control-red`,
-`patch-stale` (the code moved; the patch is rewritten, the old row kept).
+`patch-stale` (the code moved; the patch is rewritten, the old row kept). The
+steward test `adr1216-sabotage-paths` applies every patch to HEAD, so a stale
+patch shows up as a red gate on the change that moved the code, not only on the
+next runner pass. That check needs `.git`, so it is not shipped: the
+white-label zip has none, and an adopter who edits a patched file is not
+breaking this inventory. The runner refuses to run in the main checkout (a
+sabotage patch is applied in place, where another session's commit or gate
+could pick it up), stops a batch whose revert left the tree dirty, reverts
+before exiting on SIGINT or SIGTERM, and `--unrun` counts a row as done only
+with a `red` run on its current patch.
 
 **The inventory is a committed list, seeded from two scans and then reviewed by
 hand:** test files for ADRs 1163–1203 and 1215–1227 that match the ratchet
@@ -186,6 +198,45 @@ prose witness is not carried over as a row.
 - `test/steward/adr1216-ratchet-inventory.test.ts` (steward lane, not shipped):
   the two scans find no test file absent from the inventory. An operator's own
   ratchet tests are never asked for ledger rows.
+
+> **Corrections 2026-12-05 (P1, as built):**
+>
+> 1. **Three scans, not two.** `scripts/lib/ratchet-scan.mjs` adds the prose
+>    scan: a test file named on a "sabotage" line of an in-scope ADR document.
+>    That is the "every sabotage those ADRs recorded in prose" sentence above,
+>    made mechanical. The keyword list also gained "only shrinks", "may only
+>    shrink", "cannot grow", "must not grow", "closed set" and "census", which
+>    is how `adr1179-one-handle-per-namespace` ("may only shrink") was found.
+>    MEASURED at `25562fe3b`: keyword 27, header 40, prose 18, union 69. A hand
+>    review of the other 79 test files those ADRs own added 6 rows; an ADR
+>    number is not membership (the `ri12-*` and `adr1169-*` files name the data
+>    catalog ADR's pre-renumber number, 1169, and belong to the plan). The
+>    inventory is **79 rows over 62 files**, 15 scan hits `excluded` with a
+>    reason (non-plan ADRs 1193–1197, a CI-script test, one keyword false hit).
+>    The assumed 30 to 50 rows (Open questions) was low.
+> 2. **The runner works in the checkout it is started from, not a scratch
+>    worktree.** A scratch worktree needs its own `npm ci` per run, which on
+>    this 8 GB machine is a heavy step of its own. Instead `break-it.mjs`
+>    refuses a dirty tree (its own ledger file excepted), applies the patch
+>    inside the heavy slot, reverts it in a `finally` and on SIGINT/SIGTERM,
+>    and after the slot checks with `git apply -R --check` that the patch is
+>    gone and the tree is clean again. The commit it records is `HEAD`.
+> 3. **A fifth outcome, `red-off-case`.** "Must be red, on the named case" needs
+>    a name for the run that is red on a different case, or red because the
+>    file failed to load: that is not a witness of the ratchet. `red` is
+>    recorded only when the named case failed on an assertion.
+> 4. **Rows without a red run say why, in `open`.** The shipped test asks every
+>    row for a `red` run whose `patchSha256` equals the current patch, or an
+>    `open` value: `pending-run`, or the finding its latest run recorded
+>    (`green-under-sabotage …`, `red-off-case …`, `control-red …`). A row cannot
+>    keep `open` once it has a red run. `pending-run` exists for P2; the A+ exit
+>    test still needs none left.
+> 5. **Live files the lane does not drive.** `pgvector-hnsw-live` and
+>    `pgvector-embedder-identity-live` read `OPENWOP_PGVECTOR_EMBEDDER_TEST_DSN`
+>    (a local `openwop_vec*` database), not `OPENWOP_PG_TEST_DSN`, so their rows
+>    carry `dsnEnv` and run under backend vitest with that variable. A live run
+>    that skips any case is not a green control. `pg-live-lane.sh` gained
+>    `OPENWOP_PG_LIVE_REPORT_DIR` so the runner can read which case failed.
 
 ### D5 — The two-instance fault run (QUA-3)
 
@@ -304,6 +355,47 @@ pass R4 by having no such shape. The recovery tier changes nothing here.
 Rollback. P1–P6 and P9: revert the commit; no stored data changes. P7 and P8:
 the previous binary plus the pre-upgrade backup (ADR 0052 D3). That is why they
 are gated and `rollingSafe: false`.
+
+## Implementation record
+
+| Phase | Commit | What | Evidence |
+|---|---|---|---|
+| P1 | `25562fe3b` | `docs/qualification/` (inventory, 79 patches, ledger), `scripts/break-it.mjs`, `scripts/lib/ratchet-scan.mjs`, `test/adr1216-break-it-ledger.test.ts`, `test/steward/adr1216-ratchet-inventory.test.ts` | see the PR body: both tests seen red under their own sabotage, then green |
+| P2 | (the ledger commit on this branch) | every row run once at `d4464acef` through the heavy slot, runner `claude-session-63927b55` | `break-it-ledger.json`: 79 runs, **77 `red`** on the named case, **0 `green-under-sabotage`**, **2 `control-red`** (below) |
+
+> **Findings 2026-12-06 (P2).** No ratchet in the inventory is vacuous: each of
+> the 77 runnable rows went red on its named case under its patch. Two rows
+> could not be judged, because their test file is red **without** any patch on
+> local PostgreSQL 15.20 + pgvector 0.8.7 (both use
+> `OPENWOP_PGVECTOR_EMBEDDER_TEST_DSN`, and are driven by no lane):
+> `pgvector-hnsw-live` (ANN recall 0.934 against its 0.95 floor, and "a second
+> builder that does not hold the advisory lock backs off" reads `built`, not
+> `busy`) and `pgvector-embedder-identity-live` (the same second-builder
+> back-off). They carry `open: control-red …` in `ratchets.json`. Fixing them
+> is not this ADR's work; they need an owner under ADR 1184 / ADR 1225. P2 is
+> done for every row except these two, and the A+ exit test's first line stays
+> open until they have a green control and a red run (and the grader re-runs
+> the ledger, D7).
+
+> **CORRECTED 2026-12-08 — the counts above are the first pass's, not this
+> branch's.** Main moved for two days while this PR waited, so the inventory
+> grew and three patches went stale. MEASURED at the head that carries this
+> note:
+> - **90 rows over the scans, 20 `excluded`** (was 79 and 15). Five scan hits
+>   main added (`c62f2eb05`: three rows, and two "census" keyword false hits
+>   excluded), then eight ratchets that landed since the branch was cut and
+>   three more exclusions (`894e0a9c1`: the two ADR 1195 office-attachment
+>   tests, not a plan ADR, and the #6671 tenant-scope behaviour test).
+> - **Three ADR 1185 patches rewritten** after #6620 moved the code they
+>   sabotage (`1f41cc55d`); the old runs stay in the ledger, told apart by
+>   `patchSha256`, and each rewritten patch has its own red run (`80be0d3b7`).
+> - **Ledger: 93 runs, 91 `red`, 2 `control-red`, 0 `green-under-sabotage`.**
+>   By row on its current patch: **88 rows red on their named case**, the same
+>   two `pgvector-*-live` rows `control-red`. No row is `pending-run`; the
+>   three that were (`adr1188-ref2b-edge-coverage`, `adr1219-media-fold`,
+>   `adr1226-p1-fork-run-cost`) were run 2026-12-08 and went red.
+> - The "77 runnable rows" sentence above is therefore now 88. The finding is
+>   unchanged: no ratchet in the inventory is vacuous.
 
 ## A+ exit test
 

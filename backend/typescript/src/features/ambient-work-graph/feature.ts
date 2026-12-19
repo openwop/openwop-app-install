@@ -17,6 +17,7 @@
  */
 import type { BackendFeature } from '../types.js';
 import { registerAmbientWorkGraphRoutes } from './routes.js';
+import { startWorkGraphDaemon } from './workGraphSweep.js';
 import './erasure.js'; // ADR 0930 D5 — side-effect: registers the work-graph subject eraser + PII declaration at feature load
 
 // ALWAYS-ON (toggle removed — graduation 2026-06-24). The suggestions page + on-demand
@@ -26,4 +27,10 @@ import './erasure.js'; // ADR 0930 D5 — side-effect: registers the work-graph 
 export const ambientWorkGraphFeature: BackendFeature = {
   id: 'ambient-work-graph',
   registerRoutes: (deps) => { registerAmbientWorkGraphRoutes(deps); },
+  // ADR 0137 — opt-in ambient work-graph sweep (env-gated; per-tenant toggle checked
+  // inside; the GET route reads stored suggestions, an explicit refresh sweeps on demand).
+  // Same gate as when `src/index.ts` started it (core-shrink S7, ADR 1241).
+  onStart: (ctx) => (process.env.OPENWOP_WORKGRAPH_SWEEP_ENABLED === 'true'
+    ? startWorkGraphDaemon({ storage: ctx.storage }, ctx.listRosterTenants)
+    : null),
 };

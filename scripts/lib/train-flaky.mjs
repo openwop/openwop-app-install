@@ -100,7 +100,10 @@ export function failureKind(text) {
 export const CRITICAL_PATH_WORDS = [
   ['auth', /auth(?!or)|authority|oidc|saml|scim|(^|[^a-z])sso([^a-z]|$)|csrf|log-?in|sign-?in|session|api-?key|principal|identity|impersonat|rbac|permission|access-?control|(^|\/)(orgs?|users?)[-_.]|invit/i],
   ['erasure-tenant', /tenant|erasure|eraser|(^|[^a-z])erase|dsar|gdpr|consent|portability|legal-?hold|retention|purge|delet|cascade|destructive|subject|(^|[^a-z])rls([^a-z]|$)|row-?level/i],
-  ['payments', /stripe|billing|payment|payout|refund|commerce|checkout|invoice|storefront|dispute|entitlement|paid|bundle|pricing|subscription|seller/i],
+  // `bundle` means a PAID feature bundle (ADR 0419/0892), not a JS build bundle
+  // (bundleBudgetHashNoise, check-bundle-budget), a bundled pack, or a
+  // certification bundle (ADR 1229 correction, 2026-12-11).
+  ['payments', /stripe|billing|payment|payout|refund|commerce|checkout|invoice|storefront|dispute|entitlement|paid|(?<!certification-?)bundle(?![dr]|-?(budget|size|hash|split|stats))|pricing|subscription|seller/i],
   ['migration', /migration|migrate|\/migrations?\//i],
   ['secrets', /secret|byok|\bkms|kms[A-Z_-]|redact|credential|encrypt|vault/i],
 ];
@@ -112,7 +115,8 @@ export const CRITICAL_FILES = new Map([
 ]);
 // The critical areas, as scripts/lib/risk-rules.mjs defines them for SOURCE files.
 // egress is included: #6610 (ADR 1231) counts it, and the two must not disagree.
-export const CRITICAL_AREAS = new Set(['auth', 'erasure-tenant', 'payments', 'migration', 'secrets', 'egress']);
+// approvals too (#6843): it guards which tool calls may run.
+export const CRITICAL_AREAS = new Set(['auth', 'erasure-tenant', 'payments', 'migration', 'secrets', 'egress', 'approvals']);
 // ADR 1229 review-lane correction (2026-12-03): a NAME cannot decide this. A
 // timeout's stack never reaches src/, and ~175 security tests have names the
 // words miss (kb-cross-org-isolation, service-account-jwt). So the test is judged
@@ -122,6 +126,40 @@ export const CRITICAL_AREAS = new Set(['auth', 'erasure-tenant', 'payments', 'mi
 // `criticalReason` (ADR 1231); converge on ONE helper once both land (ADR 1229 Q6).
 export const CRITICAL_NAME = /(^|[^a-z])(auth|oidc|saml|scim|sso|session|csrf|cookie|login|principal|tenant|rls|isolation|erasure|eraser|dsar|gdpr|consent|portability|retention|purge|stripe|billing|payment|commerce|checkout|refund|payout|invoice|migration|migrate|secret|byok|kms|vault|credential|redact|encrypt|signing|api-?key|egress|ssrf|outbound)/i;
 const LANE_DIRS = { backend: 'backend/typescript', frontend: 'frontend/react' };
+
+// ADR 1229 correction (2026-12-11): a module that holds no behaviour cannot make
+// a test critical by being loaded. Almost every frontend test loads
+// src/auth/i18n/en.ts through i18next, so "it loads auth/" stopped every
+// frontend red as critical and a batch whose 21 failing files all passed alone
+// could not land (batch/core-shrink-w0, two gates). Two kinds are inert:
+//   - a translation catalog: a file named for a locale tag directly under an
+//     i18n/ or locales/ directory (or under i18n/<tag>/), .ts or .json;
+//   - a types-only or literal-constants module: .d.ts, or a file whose every
+//     top-level statement is a type, an interface, a type-only import/export,
+//     or `export const NAME = <one string/number/boolean literal>;`. That is
+//     judged from the file's TEXT in the train checkout; unreadable ⇒ not inert.
+// Real code in the same directories (auth/backendSession.ts, auth/firebase.ts,
+// byok/lib/byokClient.ts) is still critical.
+const LOCALE_TAG = String.raw`[a-z]{2,3}(?:-(?:[A-Z]{2}|[A-Z][a-z]{3}|\d{3}))?`;
+export const CATALOG_MODULE = new RegExp(String.raw`(^|/)(i18n|locales?)/(${LOCALE_TAG}/[A-Za-z][A-Za-z0-9_-]*|${LOCALE_TAG})\.(ts|json)$`);
+const TOP_LEVEL_INERT = [
+  /^$/,
+  /^(export\s+)?(declare\s+)?(type|interface)\s/,
+  /^import\s+type\s/,
+  /^export\s+type\s*\{/,
+  /^export\s+(const|let)\s+[A-Za-z_$][\w$]*(\s*:\s*[\w$.<>[\]| ]+)?\s*=\s*('[^'\\\n]*'|"[^"\\\n]*"|`[^`$\\\n]*`|-?\d[\d_.eE+-]*|true|false)\s*(as\s+const\s*)?;?$/,
+  /^[})\]|&>]/, // the closing or continuation line of a multi-line type
+];
+export function isTypesOrConstantsOnly(src) {
+  const s = String(src).replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  if (!s.trim()) return false; // an empty read proves nothing
+  return s.split('\n').every((l) => /^\s/.test(l) || TOP_LEVEL_INERT.some((re) => re.test(l.trimEnd())));
+}
+export function inertModule(mod, root) {
+  if (CATALOG_MODULE.test(mod) || /\.d\.ts$/.test(mod)) return true;
+  if (!/\.[cm]?[jt]sx?$/.test(mod) || !root) return false;
+  try { return isTypesOrConstantsOnly(readFileSync(join(root, mod), 'utf8')); } catch { return false; }
+}
 
 let riskRules = null;
 async function loadRiskRules() {
@@ -146,7 +184,27 @@ export function defaultLedger(root) {
 }
 /** The modules a test loaded in its newest Tracegate footprint (repo-relative), or null. */
 export function loadedModules(file, ledger) { return footprintOf(file, ledger)?.modules ?? null; }
-/** The newest footprint (live, else the one kept before the drop): { modules, commit, recordedAt, source } or null. */
+/**
+ * Every repo path a footprint says the test depends on: the modules it LOADED and
+ * the repo files it READ. A test that reads a data file (a ledger, a fixture, a
+ * sabotage patch it hashes) depends on it as much as on a module it imports.
+ * Watching only `loaded` missed that (2026-12-19: adr1216-break-it-ledger went red
+ * on main because #7014 changed two patches the test hashes, and a car changing
+ * the ledger JSON it reads was invisible to blame and to the flaky checks).
+ */
+export function watchedPaths(fp) { return [...(fp?.modules ?? []), ...(fp?.reads ?? [])]; }
+/**
+ * The paths among `paths` the footprint covers: an exact loaded or read path, or a
+ * file under a directory the test read (a `reads` entry can be a directory it
+ * listed). The same rule as Tracegate's own reuse check (tracegate.mjs, "read
+ * input"), so a file ADDED under such a directory counts (review lane, #7068).
+ */
+export function footprintHits(fp, paths) {
+  const exact = new Set(watchedPaths(fp));
+  const dirs = (fp?.reads ?? []).filter(Boolean);
+  return paths.filter((p) => exact.has(p) || dirs.some((d) => p.startsWith(`${d}/`)));
+}
+/** The newest footprint (live, else the one kept before the drop): { modules, reads, commit, recordedAt, source } or null. */
 export function footprintOf(file, ledger) {
   const lane = Object.keys(LANE_DIRS).find((l) => file.startsWith(`${LANE_DIRS[l]}/`)); if (!lane || !ledger) return null;
   const d = join(ledger, 'fp', lane, createHash('sha256').update(file).digest('hex').slice(0, 32));
@@ -156,8 +214,12 @@ export function footprintOf(file, ledger) {
       try { const fp = JSON.parse(gunzipSync(readFileSync(join(d, n))).toString('utf8')); if (!newest || (fp.recordedAt ?? '') > (newest.recordedAt ?? '')) newest = fp; } catch { /* torn */ }
     }
     if (newest?.loaded) {
-      const mods = JSON.parse(gunzipSync(readFileSync(join(ledger, 'blobs', `${newest.loaded}.json.gz`))).toString('utf8'));
-      if (Array.isArray(mods)) return { modules: mods, commit: newest.commit ?? null, recordedAt: newest.recordedAt ?? null, source: 'live' };
+      const blob = (id) => JSON.parse(gunzipSync(readFileSync(join(ledger, 'blobs', `${id}.json.gz`))).toString('utf8'));
+      const mods = blob(newest.loaded);
+      // A footprint with a `reads` blob that cannot be read is not used: a partial
+      // list would clear a test of a change to a file it reads.
+      const reads = newest.reads ? blob(newest.reads) : [];
+      if (Array.isArray(mods) && Array.isArray(reads)) return { modules: mods, reads, commit: newest.commit ?? null, recordedAt: newest.recordedAt ?? null, source: 'live' };
     }
   } catch { /* fall through to the record kept before the drop */ }
   return droppedFootprint(file, ledger, lane);
@@ -175,7 +237,9 @@ export function droppedFootprint(file, ledger, lane = Object.keys(LANE_DIRS).fin
     const r = JSON.parse(gunzipSync(readFileSync(join(ledger, 'dropped-loaded', lane, `${createHash('sha256').update(file).digest('hex').slice(0, 32)}.json.gz`))).toString('utf8'));
     if (r.testFile !== file || !Array.isArray(r.modules)) return null;
     if (!(Date.now() - Date.parse(r.droppedAt ?? '') <= DROPPED_MAX_DAYS * 864e5)) return null;
-    return { modules: r.modules, commit: r.commit ?? null, recordedAt: r.recordedAt ?? null, source: 'kept' };
+    // A record kept before reads were kept (2026-12-19) has none: it clears a test
+    // only of changes to what it loaded, as before.
+    return { modules: r.modules, reads: Array.isArray(r.reads) ? r.reads : [], commit: r.commit ?? null, recordedAt: r.recordedAt ?? null, source: 'kept' };
   } catch { return null; }
 }
 // A footprint describes the tree it was recorded on (review lane, round 5,
@@ -194,8 +258,7 @@ export function footprintStale(file, fp, { root, baseRef, now = Date.now() }) {
   try { git(['merge-base', '--is-ancestor', fp.commit, baseRef]); } catch { return `its footprint's commit ${String(fp.commit).slice(0, 12)} is not an ancestor of main's base`; }
   let changed;
   try { changed = git(['diff', '--name-only', fp.commit, 'HEAD']).split('\n').filter(Boolean); } catch { return `the diff since its footprint's commit ${String(fp.commit).slice(0, 12)} could not be read`; }
-  const watch = new Set([...fp.modules, file]);
-  const hit = changed.filter((c) => watch.has(c));
+  const hit = [...new Set([...footprintHits(fp, changed), ...changed.filter((c) => c === file)])];
   if (hit.length) return `${hit.slice(0, 3).join(', ')}${hit.length > 3 ? ', …' : ''} changed since its footprint (${String(fp.commit).slice(0, 12)})`;
   return null;
 }
@@ -206,7 +269,7 @@ export async function criticalArea(file, text, { root = process.cwd(), ledger } 
   if (hit) return { area: 'named', why: `its name names a critical area (${hit[2].toLowerCase()})` };
   const rr = await loadRiskRules();
   if (!rr) return { area: 'unknown', why: 'risk-rules.mjs is unavailable, so what it loads cannot be checked' };
-  const critOf = (mod) => rr.RULES.find((r) => CRITICAL_AREAS.has(r.id) && r.pattern.test(mod));
+  const critOf = (mod) => (inertModule(mod, root) ? undefined : rr.RULES.find((r) => CRITICAL_AREAS.has(r.id) && r.pattern.test(mod)));
   let src = ''; try { src = readFileSync(join(root, file), 'utf8'); } catch { /* judged by its footprint */ }
   for (const spec of importsOf(src)) {
     const rel = posix.normalize(posix.join(posix.dirname(file), spec)).replace(/\.(m?js)$/, '.ts');
@@ -283,7 +346,7 @@ export async function classifyPackets(packets, opts = {}) {
     const crit = await criticalArea(r.file, r.text, opts);
     const noFp = crit?.area === 'no-footprint';
     const fpr = footprintOf(r.file, led);
-    const touched = changed.size ? (fpr?.modules ?? []).filter((m) => changed.has(m)) : [];
+    const touched = changed.size ? footprintHits(fpr, [...changed]) : [];
     // Whenever a diff check is asked for, the footprint must also be fresh
     // against its OWN commit; without a base ref it cannot be judged.
     const stale = opts.changed === undefined || noFp ? null

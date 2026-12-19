@@ -95,6 +95,8 @@ export interface WorkflowCardStats {
   successRate: number | null;
   p95Ms: number | null;
   costUsdTotal: number;
+  /** ADR 1235 D2 — older forked runs left out of `costUsdTotal`. */
+  excludedV1Forks?: number;
   topFailures: Array<{ nodeId: string; label?: string; count: number }>;
 }
 
@@ -121,7 +123,7 @@ function WorkflowStatChips({ stats, workflowId }: { stats?: WorkflowCardStats | 
         <span className="chip chip--muted u-fs-10" title={t('statsP95Title')}>{t('statsP95', { s: formatNumber(stats.p95Ms / 1000, { maximumFractionDigits: 1 }) })}</span>
       ) : null}
       {stats.costUsdTotal > 0 ? (
-        <span className="chip chip--muted u-fs-10" title={t('statsCostTitle')}>{formatUsd(stats.costUsdTotal)}</span>
+        <span className="chip chip--muted u-fs-10" title={(stats.excludedV1Forks ?? 0) > 0 ? `${t('statsCostTitle')} ${t('fleetCostOlderForks', { count: stats.excludedV1Forks })}` : t('statsCostTitle')}>{formatUsd(stats.costUsdTotal)}</span>
       ) : null}
       {stats.topFailures.length > 0 ? (
         // Grade-ux #5 — the hotspot is a RAIL, not an inert label: it opens

@@ -20,7 +20,7 @@ import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, rea
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
@@ -210,6 +210,16 @@ describe('D5 — normalizeSandboxResult / readJsonCapped', () => {
     const r = await runWasiSandboxedCode({ language: 'python', code: 'f=open("/tmp/big","wb")\nfor i in range(400): f.write(b"A"*1048576)\nf.close()\nprint("WROTE")', timeoutMs: 60_000 });
     expect(r.stdout).not.toContain('WROTE');
     expect(r.stderr).toBe('sandbox_disk_limit');
+  }, T);
+
+  it('checks scratch size on completion even before the periodic watchdog fires', async () => {
+    // Keep the watchdog dormant to reproduce a short-lived guest deterministically.
+    // The actual WASI worker and wall-clock timeout still run on real time.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const r = await runWasiSandboxedCode({ language: 'python', code: 'f=open("/tmp/big","wb")\nfor i in range(400): f.write(b"A"*1048576)\nf.close()\nprint("WROTE")', timeoutMs: 60_000 });
+      expect(r).toMatchObject({ exitCode: 1, stdout: '', stderr: 'sandbox_disk_limit', timedOut: false });
+    } finally { vi.useRealTimers(); }
   }, T);
 
   it('a print loop is bounded by the same watchdog (the capture file counts)', async () => {

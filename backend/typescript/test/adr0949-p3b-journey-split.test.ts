@@ -53,6 +53,10 @@ import { addSuppression } from '../src/features/crm/suppressionService.js';
 import { mintToken, recordClick, recordOpen } from '../src/features/email/engagementService.js';
 import { bareRunId } from './support/bareRunId.js';
 
+// Campaign Studio EXP-01 — a plan locks only once the experiment says what it expects
+// and why, so every fixture that locks one carries this.
+const WHY = { hypothesis: 'A shorter hero lifts signups', rationale: { evidence: 'Most visitors leave before the form.', change: 'A shorter hero section.', audience: 'New visitors.' } } as const;
+
 let server: http.Server;
 let storage: Storage;
 let BASE = '';
@@ -204,13 +208,13 @@ describe('ADR 0949 P3b — 3. the journey.split adapter', () => {
     expect(adapter.unit).toBe('contact');
     expect(adapter.supportedMetrics).toEqual(['unsubscribe', 'complaint', 'hard_bounce']);
     const arms = [{ key: 'control', ref: null, weight: 50 }, { key: 'treatment', ref: null, weight: 50 }];
-    const d = await createDraft(tenantId, 'org-a', 'u', { name: 'Welcome split', surface: { kind: JOURNEY_SPLIT_SURFACE, ref: 'welcome' }, arms });
+    const d = await createDraft(tenantId, 'org-a', 'u', { name: 'Welcome split', ...WHY, surface: { kind: JOURNEY_SPLIT_SURFACE, ref: 'welcome' }, arms });
     expect(d.unit).toBe('contact');
-    await expect(createDraft(tenantId, 'org-a', 'u', { name: 'x', surface: { kind: JOURNEY_SPLIT_SURFACE, ref: 'welcome' }, arms: [{ key: 'control', ref: null, weight: 34 }, { key: 'treatment', ref: null, weight: 33 }, { key: 'c', ref: null, weight: 33 }] })).rejects.toThrow(/exactly two arms/);
-    await expect(createDraft(tenantId, 'org-a', 'u', { name: 'x', surface: { kind: JOURNEY_SPLIT_SURFACE, ref: 'welcome' }, arms: [arms[0], { key: 'treatment', ref: 'page-1', weight: 50 }] })).rejects.toThrow(/reference no content/);
+    await expect(createDraft(tenantId, 'org-a', 'u', { name: 'x', ...WHY, surface: { kind: JOURNEY_SPLIT_SURFACE, ref: 'welcome' }, arms: [{ key: 'control', ref: null, weight: 34 }, { key: 'treatment', ref: null, weight: 33 }, { key: 'c', ref: null, weight: 33 }] })).rejects.toThrow(/exactly two arms/);
+    await expect(createDraft(tenantId, 'org-a', 'u', { name: 'x', ...WHY, surface: { kind: JOURNEY_SPLIT_SURFACE, ref: 'welcome' }, arms: [arms[0], { key: 'treatment', ref: 'page-1', weight: 50 }] })).rejects.toThrow(/reference no content/);
     await lockPlan(tenantId, 'org-a', d.experimentId, PLAN);
     await launch(tenantId, 'org-a', d.experimentId, 'u');
-    const d2 = await createDraft(tenantId, 'org-a', 'u', { name: 'Second', surface: { kind: JOURNEY_SPLIT_SURFACE, ref: 'welcome' }, arms });
+    const d2 = await createDraft(tenantId, 'org-a', 'u', { name: 'Second', ...WHY, surface: { kind: JOURNEY_SPLIT_SURFACE, ref: 'welcome' }, arms });
     await lockPlan(tenantId, 'org-a', d2.experimentId, PLAN);
     await expect(launch(tenantId, 'org-a', d2.experimentId, 'u')).rejects.toMatchObject({ details: { reason: 'surface_busy' } });
   });

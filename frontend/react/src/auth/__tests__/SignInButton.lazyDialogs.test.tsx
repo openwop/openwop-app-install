@@ -58,6 +58,7 @@ vi.mock('../../features/users/usersClient.js', () => ({ logout: vi.fn(async () =
 vi.mock('../downloadMyData.js', () => ({ downloadMyData: vi.fn(() => new Promise(() => {})) }));
 
 import { SignInButton } from '../SignInButton.js';
+import { downloadMyData } from '../downloadMyData.js';
 import { currentAnnouncements } from '../../ui/announce.js';
 
 function mount(): void {
@@ -120,5 +121,18 @@ describe('SignInButton — lazy dialogs, eager side effects (CLNP-8)', () => {
     await waitFor(() => expect(item.getAttribute('aria-disabled')).toBe('true'));
     expect(currentAnnouncements().polite).toMatch(/Preparing/i);
     expect(document.activeElement).toBe(item);
+  });
+
+  // The export module is loaded on click (off the entry chunk). Pins that the
+  // click still reaches it and a finished export closes the menu. Sabotage that
+  // turns it red: drop the call, or destructure a name the module does not export.
+  it('Download My Data loads the export on click, runs it once, and closes the menu when it finishes', async () => {
+    vi.mocked(downloadMyData).mockClear().mockResolvedValueOnce({ ok: true, complete: true });
+    h.user = { displayName: 'Ada Lovelace', email: 'ada@example.test', uid: 'u1', photoURL: null, providerIds: ['google.com'] };
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Ada Lovelace' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /download my data/i }));
+    await waitFor(() => expect(screen.queryByRole('menuitem', { name: /download my data/i })).toBeNull());
+    expect(downloadMyData).toHaveBeenCalledTimes(1);
   });
 });

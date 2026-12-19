@@ -541,3 +541,74 @@ egress population to exactly it). The FW2-UX-1 refresh is witnessed through the 
   UI says why. Legacy/conformance flows only.
 - `FW2-D8` **Announce a new hold to screen readers** (FW2-UX-8): the control's text
   changes but is not a live region.
+
+### Correction — 2026-12-15: approvals are keyed by a private call occurrence and bound to their arguments
+
+Ported from Codex's 2026-11-11 correction (merge `8136896e16`, kept on the rescue pins
+until now), adapted to main.
+
+**The gap.** The scope gate and the firewall asked the turn's `ApprovalGrant` about a call
+under the provider's call id, and the grant remembered its answer under that id. A provider
+call id is not unique within a turn: Gemini's ids repeat across model rounds, and a fallback
+loop starts its numbering again. A later call with the same id got the earlier call's answer,
+so one approval could let through a second call, with different arguments, that nobody
+approved. The memo also never looked at the arguments again once it had answered.
+
+**The fix.**
+- `runChatToolLoop` mints a private occurrence key for every actual call: a random namespace
+  per loop invocation plus an ordinal. Both approval gates use it. It never reaches an event,
+  a provider request, a pending approval or a recorded replay; public call ids are unchanged.
+- The grant keeps the canonical digest of the arguments each occurrence was first asked about.
+  A later query on that occurrence with different arguments refuses it for good: no other row
+  is chosen and a spent row is not refunded. Reordered keys digest the same and still match.
+- Arguments that cannot be digested (a `BigInt`, a cycle) refuse the occurrence inside the
+  grant. The firewall's generic evaluation-error path does not decide the approval.
+- The baseline/policy origin rule, tool-wide in-app grants and the channel rule (exact
+  call-grain approvals, single use) are unchanged.
+
+**Adapted from the Codex version (2026-12-16).** Main's ADR 1156 came later than that
+correction, and the private key alone would have broken three things in it.
+
+- *Card outcomes.* The settle step found a spent approval's result by the event's call id,
+  which repeats. The loop now hands each `agent.toolReturned` event to its caller with the
+  call's private key (`onCallReturned`), and `settledFromSpent` looks the result up by that key.
+  The key stays in memory: it is on no event, result, log or provider request.
+- *A model fallback.* When the first model failed (a 429 or a 404), the fallback model started
+  the turn over. With per-call keys a call that had already run on an approval was then asked
+  for again. A failed attempt now returns a `ToolLoopCarry` and the fallback goes on from it: the
+  calls and their results, the tools that ran (the firewall still sees the whole combination),
+  the held asks, the rounds spent, and the repeat and refusal guards. Results cross as the
+  text the first model would have read, already fenced and shortened. Native provider parts and
+  provider call ids do not cross. Calls the host runs on approval run only in the first attempt.
+- *Approved calls on a direct Google key.* This was already broken on main. The host-run round
+  has no model reply, so the native session's `acceptModel()` threw
+  `google_native_continuation_invalid`: the approval was spent and the call never ran. The loop
+  now leaves the native session out of that round, and the results reach the model as history.
+  The session itself is as strict as before: it still refuses a result with no matching call.
+
+No wire, ledger schema, route or capability changes.
+
+### Correction — 2026-12-17: a one-call approval is claimed before its call runs
+
+**The gap.** ADR 1156 P2 (calls the host runs) and channel turns already took an approval out
+of the ledger before running. Two paths did not: an in-app call the model repeats itself, and
+a voice call. Both deleted the approval after the tool had run, so two turns at once, or two
+voice calls at once, could each read the same approved row and each run the action.
+
+**The fix.**
+- `ApprovalGrant.claimForRun(callKey)` deletes the row the gates chose for that call
+  (compare-and-delete). The loop and the voice bridge ask it last, right before the tool runs.
+  If the row is gone, or the ledger cannot answer, the call does not run. The chat loop
+  reports `approval_no_longer_available`; voice returns `denied`.
+- The loop's type requires it, so a new caller cannot leave it out.
+- Tool-wide (`conversation`) approvals are never claimed. Rows a turn claimed before its loop
+  (channel turns, ADR 1156 P2) are not claimed twice.
+- A claimed approval stays used if the tool then fails. The person is asked again.
+
+**A model fallback keeps earned rounds.** `ToolLoopCarry.roundsLeft` carries the rounds left,
+with any that a tool's unfinished work earned (ADR 0773 B.7). Before, the fallback model got the
+base budget less the rounds spent, so a turn that had earned more could get a single round. The
+documented total still holds across both attempts.
+
+**Dropped from Codex's `052e9601c3`.** Its "Missing output" change is not ported: CC-BLD-1
+(`dec3fdc21c`, `41db3ee9f9`) replaced it. Its UUID-failure approval test is ported.

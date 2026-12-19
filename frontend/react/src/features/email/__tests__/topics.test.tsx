@@ -18,6 +18,7 @@ const listCampaigns = vi.fn<typeof EC.listCampaigns>();
 const createCampaign = vi.fn<typeof EC.createCampaign>();
 const createTopic = vi.fn<typeof EC.createTopic>();
 const listTopics = vi.fn<typeof EC.listTopics>();
+const listBounceWebhooks = vi.fn<typeof EC.listBounceWebhooks>();
 const TOPICS: Awaited<ReturnType<typeof EC.listTopics>> = { topics: [{ topicId: 'tp1', orgId: 'org:1', name: 'Webinars', createdAt: AT, updatedAt: AT }], max: 20 };
 
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
@@ -29,6 +30,7 @@ vi.mock('../emailClient.js', async (importOriginal) => ({
   createCampaign: (...a: Parameters<typeof EC.createCampaign>) => createCampaign(...a),
   createTopic: (...a: Parameters<typeof EC.createTopic>) => createTopic(...a),
   listTopics: (...a: Parameters<typeof EC.listTopics>) => listTopics(...a),
+  listBounceWebhooks: (...a: Parameters<typeof EC.listBounceWebhooks>) => listBounceWebhooks(...a),
   listTemplates: async (): Promise<EC.EmailTemplate[]> => [{ templateId: 'tpl1', orgId: 'org:1', name: 'Welcome', subject: 's', body: 'b', createdAt: AT, updatedAt: AT }],
   listSends: async () => [],
   listSegments: async () => [],
@@ -65,6 +67,21 @@ describe('ADR 0905 D7 — topics on the Email page', () => {
     await waitFor(() => expect(createTopic).toHaveBeenCalledWith('org:1', { name: 'Product updates' }));
     await waitFor(() => expect(listTopics).toHaveBeenCalledTimes(reads + 1));
     expect(listTopics).toHaveBeenLastCalledWith('org:1');
+  });
+
+  // Campaign Studio LIF-07 — the webhook set-up is a disclosure: nothing is read
+  // until it is opened, and opening it reads this org's set-up.
+  it('the bounce webhook set-up reads only when opened', async () => {
+    listCampaigns.mockResolvedValue([]);
+    listBounceWebhooks.mockResolvedValue([]);
+    renderPage();
+    const open = await screen.findByRole('button', { name: t('email:bounceShow') });
+    expect(open.getAttribute('aria-expanded')).toBe('false');
+    expect(listBounceWebhooks).not.toHaveBeenCalled();
+    fireEvent.click(open);
+    await waitFor(() => expect(listBounceWebhooks).toHaveBeenCalledWith('org:1'));
+    expect(await screen.findByText(t('email:bounceNone'))).toBeTruthy();
+    expect(screen.getByRole('button', { name: t('email:bounceHide') }).getAttribute('aria-expanded')).toBe('true');
   });
 
   it('a campaign row names its topic', async () => {

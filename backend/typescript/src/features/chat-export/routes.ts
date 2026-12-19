@@ -17,11 +17,17 @@ import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { OpenwopError } from '../../types.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { chatAuthorSubject } from '../../host/chatAuthorSubject.js';
-import { transcriptToJson, transcriptToMarkdown } from './transcriptRenderer.js';
+import { transcriptToJson, transcriptToMarkdown } from '../../host/transcriptRenderer.js';
 import { parseOpenwopExport, parseChatGptExport } from './importParser.js';
 import { importConversation, IDEMPOTENCY_KEY } from './importService.js';
-import { authorizeConversationRead } from './access.js';
+import { authorizeConversationRead } from '../../host/conversationExportAccess.js';
 import { isChannelIngressConversation } from '../../host/channelConversationGuard.js';
+import { requireFeatureEnabled } from '../featureRoute.js';
+
+/** Core-shrink W2 (ADR 1241) — the toggle id (= the feature id), default ON.
+ *  `feature.ts` spells it literally for gen-distribution. */
+export const CHAT_EXPORT_TOGGLE = 'chat-export';
+export const CHAT_EXPORT_LABEL = 'Conversation export and import';
 
 /** An ASCII file name from a conversation title (header-safe; any title, any language). */
 export function exportFileName(title: string, ext: 'md' | 'json'): string {
@@ -44,6 +50,8 @@ export function registerChatExportRoutes(deps: RouteDeps): void {
 
   app.get('/host/openwop-app/chat-export/:sessionId', async (req, res, next) => {
     try {
+      // Core-shrink W2 (ADR 1106 D3.5) — the toggle first: 404 while it is off.
+      await requireFeatureEnabled(req, CHAT_EXPORT_TOGGLE, CHAT_EXPORT_LABEL);
       const tenantId = req.tenantId ?? '_anon';
       const actingUserId = req.userId ?? req.principal?.principalId;
       const sessionId = req.params.sessionId;
@@ -73,6 +81,8 @@ export function registerChatExportRoutes(deps: RouteDeps): void {
   // `host/toModelToolResult.ts:101`). See `importService.ts`'s docblock.
   app.post('/host/openwop-app/chat-export/import', async (req, res, next) => {
     try {
+      // Core-shrink W2 (ADR 1106 D3.5) — the toggle first: 404 while it is off.
+      await requireFeatureEnabled(req, CHAT_EXPORT_TOGGLE, CHAT_EXPORT_LABEL);
       const tenantId = req.tenantId ?? '_anon';
       const userId = req.userId ?? req.principal?.principalId;
       // CXC-1 (ADR 0119 grade pass) — the WRITE must resolve an owning identity, in

@@ -83,6 +83,17 @@ export const messages = {
   // CONS-UX-27 — erasers the host expected but that never registered here: a
   // third class, on its own line, never inside the failed-systems sentence.
   receiptMissing: 'Expected but not registered on this host: {{features}}.',
+  // PLT-12 — one line per store on the erasure receipt.
+  receiptStoresSummary_one: "What happened in each system ({{count}})",
+  receiptStoresSummary_other: "What happened in each system ({{count}})",
+  receiptStore_erased_one: "{{count}} row deleted or scrubbed.",
+  receiptStore_erased_other: "{{count}} rows deleted or scrubbed.",
+  "receiptStore_nothing-found": "Checked; none of this person's data was found.",
+  receiptStore_ran: "Ran without error. It does not report how many rows it changed.",
+  receiptStore_failed: "Failed. This person's data may still be there.",
+  "receiptStore_timed-out": "Did not answer in time. This person's data may still be there.",
+  "receiptStore_never-registered": "Expected, but it never ran on this host.",
+  "receiptStore_not-in-build": "Not part of this build, so it holds no data.",
   // CONS-UX-28
   receiptRowsTouched: '{{count}} row(s) deleted or scrubbed.',
   // CONS-UX-33 — a legal-hold refusal is a DURABLE state on the page, not a toast.
@@ -208,4 +219,7 @@ export const messages = {
   dsarStatusOverdue: "Overdue",
   dsarStatusDueSoon: "Due soon",
   dsarStatusOpen: "Open",
+  // Campaign Studio PLT-10 — say whether the server knows a visitor's country.
+  regionLookupOff: "This server is not told which country a visitor is in, so every visitor is asked to opt in, whatever this list says.",
+  regionLookupOn: "This server is told each visitor’s country. Visitors in the regions above are asked to opt in; others follow the default below.",
 } as const;

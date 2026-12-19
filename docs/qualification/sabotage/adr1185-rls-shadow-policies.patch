@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/postgres/rlsShadowPolicies.ts
++++ b/backend/typescript/src/storage/postgres/rlsShadowPolicies.ts
+@@ -120,7 +120,7 @@ export function readPgRlsMode(env: NodeJS.ProcessEnv = process.env): PgRlsMode {
+   if (v === '' || v === 'off') return 'off';
+   if (v === 'shadow') return 'shadow';
+   if (v === 'rehearse' || v === 'enforce') {
+-    if (!dbTenantContextSwitchOn(env)) {
++    if (false) {
+       throw new PgRlsModeRefusedError(v, `OPENWOP_PG_RLS=${v} needs transactions to carry the tenant, and OPENWOP_DB_TENANT_CONTEXT=off turns that off. Unset one of them.`);
+     }
+     return v;

@@ -11,6 +11,7 @@ import { casRewrite } from './casRewrite.js';
 import { ATTRIBUTION_MODELS, isAttributionModel, type AttributionModel } from './attributionModels.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { createLogger } from '../../observability/logger.js';
+import { subjectEraserRowGuard } from '../../host/subjectErasure.js';
 
 const log = createLogger('campaign-intel.attribution-settings');
 
@@ -100,11 +101,16 @@ export async function attributionSettingsSavedBy(tenantId: string, forms: Readon
 }
 
 export async function eraseAttributionSettingsActors(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseAttributionSettingsActors');
   let n = 0;
   for (const r of await rows.listForTenantIndexed(tenantId)) {
-    if (r.tenantId !== tenantId || !forms.has(r.updatedBy)) continue;
-    if (await casRewrite(rows, `${r.tenantId}::${r.orgId}`, (x) => x.tenantId === tenantId && forms.has(x.updatedBy), (x) => ({ ...x, updatedBy: tombstone }), 'Attribution settings')) n += 1;
+    await guard.row(async () => {
+      if (r.tenantId !== tenantId || !forms.has(r.updatedBy)) return;
+      if (await casRewrite(rows, `${r.tenantId}::${r.orgId}`, (x) => x.tenantId === tenantId && forms.has(x.updatedBy), (x) => ({ ...x, updatedBy: tombstone }), 'Attribution settings')) n += 1;
+    }, r.orgId);
   }
+  guard.done();
   return n;
 }
 

@@ -36,7 +36,9 @@ export const NO_ADOPTER_DIR = '/src/.host-only-build-no-adopter/features/';
 // `/src/adopter/chrome/` too: chrome/features.tsx globs the adopter's own
 // `knownPathCollisions.ts` (ADR 0718 × ADR 1031). Left alone, that one module
 // reached the host-only bundle and failed the leak check below on KickTodo.
-const GLOB_LITERAL = /(['"`])\/src\/adopter\/(?:features|chrome)\//g;
+// And `/src/adopter/menu.ts`: chrome/navConfig/adopterMenu.ts globs the adopter's
+// default menu (ADR 1106 D2), which would fail the same leak check.
+const GLOB_LITERAL = /(['"`])\/src\/adopter\/(?:features\/|chrome\/|(?=menu\.ts['"`]))/g;
 const CSS_ADOPTER_IMPORT = /^[ \t]*@import\s+(['"])[^'"\n]*\/adopter\/features\/[^'"\n]*\1[^;\n]*;[ \t]*\r?\n?/gm;
 
 /**

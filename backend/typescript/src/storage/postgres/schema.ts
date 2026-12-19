@@ -1311,6 +1311,47 @@ export const MIGRATIONS: Record<number, (client: Queryable) => Promise<void>> = 
     await client.query(`SET LOCAL lock_timeout = '5s'`);
     await client.query(`ALTER TABLE messaging_routing_rules ALTER COLUMN workflow_id DROP NOT NULL;`);
   },
+  60: async () => {
+    // migration-kind: expand
+    // ADR 1008 P1 — a deliberate NO-OP that marks a code change, not a schema
+    // change. Mirrors sqlite mig 62, which drops `envelope_correlations` there.
+    //
+    // From this version on no binary reads, writes or deletes
+    // `envelope_correlations`: ADR 1007 deleted its only writer, and ADR 1008
+    // P1 deleted its storage methods and its run-child cascade deletes. Every
+    // binary BEFORE this version still deletes from it (in deleteRun, the
+    // retention prune, tenant teardown and the run-child gauge), so dropping
+    // the table under such a binary would fail those paths. That happens during
+    // a rolling deploy (the previous revision keeps serving, and keeps running
+    // its daemons, while this one boots) and after a rollback.
+    //
+    // So the drop is a separate CONTRACT step, Postgres mig 61 (ADR 1008 P2),
+    // declared `expands=pg:60`: the migration guard (ADR 1169 F6) lets it run
+    // only once this version has been live and healthy for the contract
+    // window, i.e. once no deployed revision or rollback target still names the
+    // table. SQLite has one process and no rolling deploy, so it drops at once.
+  },
+  61: async (client) => {
+    // migration-kind: contract expands=pg:60
+    // ADR 1008 P2 — drop `envelope_correlations` (created by mig 3, indexed by
+    // mig 4). Mirrors sqlite mig 62 (the drop there, one release earlier) and
+    // sqlite mig 63 (the lockstep no-op).
+    //
+    // A CONTRACT: every binary before pg mig 60 still deletes from this table,
+    // so this may run only once mig 60 has been live and healthy for the
+    // contract window (ADR 1169 F6; `scripts/migration-guard.mjs` reads the
+    // declaration above and refuses the deploy until then). No binary from mig
+    // 60 on names the table (`adr1222-run-children` guards that). Production
+    // held 0 rows, with 0 inserts and 0 deletes ever recorded (measured
+    // read-only, 2026-12-19).
+    //
+    // Dropping the table drops its index and the ADR 1222 run foreign key the
+    // reconciler put on it. The lock wait is bounded like migs 53 and 56–59: a
+    // contended step rolls back whole and the next boot retries it. IF EXISTS,
+    // so a re-run is a no-op.
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await client.query(`DROP TABLE IF EXISTS envelope_correlations;`);
+  },
 };
 
 /** Highest defined migration — DERIVED from MIGRATIONS, never a hand-bumped cap.

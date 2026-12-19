@@ -108,4 +108,7 @@ export const messages = {
   portalExpiresNotice: 'Deja de funcionar el {{date}}. Cópialo ahora: no se vuelve a mostrar.',
   suspendConfirmTitle: '¿Suspender a {{name}}?',
   suspendConfirmBody: 'Su enlace de socio deja de funcionar hasta que lo reactives. Los enlaces también caducan 180 días después de emitirse, así que quizá tengas que emitir uno nuevo.',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'No se pudo cargar este mosaico.',
+  dealsEmpty: 'Aún no hay registros de oportunidades.',
 } as const;

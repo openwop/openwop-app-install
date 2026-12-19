@@ -4,26 +4,53 @@
  * (0019) call, plus a `ctx.features.consent` surface + `feature.consent.nodes`
  * (ADR 0014). No agent pack (honest — consent is a policy gate, not an AI surface).
  * Off by default (a new product surface; off ⇒ permissive, honest opt-in).
+ *
+ * > CORRECTED 2026-12-17 (core-shrink Wave 2, ADR 1241 P5, W2d1; user decision
+ * > Q15): consent left core as a STANDALONE feature. Its toggle is unchanged
+ * > (`consent`, default OFF, so the stock distribution behaves exactly as
+ * > before), and it is never in a sellable bundle, so it is never plan-gated.
+ * > Every feature that statically imports the consent store now declares
+ * > `buildRequires: ['consent']` (crm, email, analytics, cdp, campaign-journeys,
+ * > destination-sync, funnels, campaign-connectors, whatsapp; build scope only,
+ * > no disable-lock), so a distribution that ships any of them must ship
+ * > consent too; one without them ships no
+ * > consent, and core then asks `host/consentSeam.ts`, which denies every
+ * > non-essential purpose. No host module imports this package: core publishing
+ * > reads visitor consent through that seam (S10), the account delete hashes
+ * > through `host/subjectKeyHash.ts` (S9), and the CDP showcase's consent rows
+ * > are this feature's own `demo-consent` seeder (`exampleData.ts`,
+ * > `demo.seeders`). The erasers and exporters are reached from `subjectData.ts`
+ * > (ADR 1241 Q5), so a distribution that drops consent after shipping it keeps
+ * > them.
  */
 
 import type { BackendFeature } from '../types.js';
 import { registerConsentRoutes } from './routes.js';
-import { registerConsentErasure } from './erasure.js';
-import { registerTopicOptOutLifecycle } from './topicOptOuts.js';
-import { registerClientChannelConsentLifecycle } from './clientChannelConsent.js';
+import { registerSubjectData } from './subjectData.js';
+import { demoConsentSeeder } from './exampleData.js';
 import { buildConsentSurface } from './surface.js';
+import { registerVisitorConsentPort } from './visitorConsent.js';
+
+// Core-shrink S10 (ADR 1241): composing the feature registers its answers on the host
+// consent seam (host/consentSeam.ts), which core publishing asks. Here, at this
+// module's load, and nowhere else: only the feature registry imports this module, so
+// a distribution without consent leaves the seam empty and it denies (Q15, W2d1).
+registerVisitorConsentPort();
 
 export const consentFeature: BackendFeature = {
   id: 'consent',
   registerRoutes: (deps) => {
     registerConsentRoutes(deps);
-    // ADR 0657 D1 — the consent eraser on the host fan-out, toggle-independent (the
-    // ADR 0655 D1 precedent): every ADR 0381-resolved key gets the record deleted AND
-    // the tombstone written, from BOTH erase doors.
-    registerConsentErasure();
-    registerTopicOptOutLifecycle(); // ADR 0905 D7 — topic opt-outs: eraser + merge union
-    registerClientChannelConsentLifecycle(); // ADR 0955 Q7 — per-client SMS grants: eraser + merge (false wins)
+    // ADR 0657 D1 / ADR 0905 D7 / ADR 0955 Q7 — the consent record, topic opt-out and
+    // per-client grant erasers (+ exporters, merge hooks), toggle-independent. One
+    // module, so a distribution that drops consent after shipping it keeps them (Q5).
+    registerSubjectData();
   },
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d1) — the CDP showcase's consent rows, moved
+  // out of the CDP showcase seeder (host/demoCdpSeed.ts then; features/cdp/demoCdpSeed.ts
+  // since S4), so the showcase no longer imports this package. `consent` is
+  // already in the host demo toggle list (host/demoProvision.ts).
+  demo: { seeders: [demoConsentSeeder] },
   // Face 2 (ADR 0014): `ctx.features.consent` — the same isAllowed/record helper,
   // exposed to workflow nodes (single enforcement path).
   //

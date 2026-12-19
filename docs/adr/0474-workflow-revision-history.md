@@ -146,6 +146,17 @@ interrupt-resume).
   `approvalService.ts:2000-2013`). NEVER pruned: the published revision, the
   current head. A pruned revision pinned by an ancient run degrades that run's
   re-resolve to head-by-id — exactly today's behavior, stated on the run.
+
+  > **Correction 2026-12-18 (ADR 1254 §3.0): ever-published revisions are never
+  > pruned.** "The published revision" above meant only the CURRENT pin, so a
+  > revision published, then superseded by a newer publish, could be pruned on a
+  > busy editing day while a run that started on it was still waiting (a
+  > multi-day journey wait). That run then resumed on the HEAD draft. Each
+  > revision row now carries a write-once `publishedAt`, stamped by
+  > `markRevisionPublished` from the promote verb, the environments pin restore
+  > and a shared-workflow fork that carries a pin; `pruneRevisions` skips every
+  > row that has it. The rollback route stamps nothing: it moves the head, not
+  > the pin.
 - `deleteRegisteredWorkflow` cascades revision rows (all 5 delete callers
   inherit — GC, teardown, DELETE route, seeds).
 - Tenant teardown reaches revisions via the tenant extractor (the hostext walk)

@@ -55,7 +55,7 @@ import '../src/features/notifications/preferencesRoutes.js';
 import { eraseSubjectPromptEntries, exportSubjectPromptEntries } from '../src/features/prompts/promptLibraryService.js';
 import '../src/features/csm/accountsService.js';
 import '../src/features/podcasts/podcastsService.js';
-import { registerIntentLedgerErasure } from '../src/features/intent-ledger/ledgerStore.js';
+import { registerIntentLedgerErasure } from '../src/host/intentLedger/store.js';
 import { registerProjectsErasure } from '../src/features/projects/projectsService.js';
 import { registerPriorityMatrixErasure } from '../src/features/priority-matrix/erasure.js';
 import { registerApprovalHandoffErasure } from '../src/features/structured-handoffs/approvalHandoffs.js';

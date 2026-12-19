@@ -1,0 +1,11 @@
+--- a/frontend/react/src/settings/DataHealthPage.tsx
++++ b/frontend/react/src/settings/DataHealthPage.tsx
+@@ -539,7 +539,7 @@
+       <h2 id="dh-recovery">{t('dhRecoveryHeading')}</h2>
+       <p className="u-text-sm">
+         <strong>{tierName(r.tier, t)}</strong>{' '}
+-        <span className={r.declared ? 'chip' : 'chip chip--muted'}>{r.declared ? t('dhRecoveryChipDeclared') : t('dhRecoveryChipAssumed')}</span>
++        <span className={r.declared ? 'chip' : 'chip chip--muted'}>{t('dhRecoveryChipDeclared')}</span>
+         {r.tier === 'small-team' ? <>{' '}<span className="chip">{r.pitr ? t('dhRecoveryPitrOn') : t('dhRecoveryPitrOff')}</span></> : null}
+       </p>
+       <dl className="run-stats u-mt-2">

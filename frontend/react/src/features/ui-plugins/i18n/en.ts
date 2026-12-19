@@ -51,4 +51,10 @@ export const messages = {
   tierTrusted: 'Trusted (signed)',
   tierCommunity: 'Community (sandboxed)',
   trustedLiveExplainer: 'This plugin is signed by an operator-pinned key and runs in the main frame with full UI integration. Signature and revocation are re-verified on every load.',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  pluginsEmpty: 'No plugins served.',
+  pluginsServed: 'Served',
+  pluginsTrusted: 'Trusted',
+  pluginsCommunity: 'Community',
 } as const;

@@ -1,9 +1,11 @@
 import { readFileSync } from 'node:fs';
-import { configDefaults, defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig, type ViteUserConfig as UserConfig } from 'vitest/config';
 // ADR 1031 — generate the adopter-feature registry module (gitignored) at config
 // load, so a bare `vitest run` (Tracegate, the gate, an editor) never compiles
 // against a missing or stale one. A no-op write when nothing changed.
 import { generateAdopterFeatures } from './scripts/gen-adopter-features.mjs';
+import { coldTestFiles, recyclingForksPool, warmRssDir } from './test/setup/warmPool.js';
+import { PrioritySequencer } from './test/setup/prioritySequencer.js';
 
 generateAdopterFeatures();
 
@@ -19,7 +21,18 @@ const serialLaneExclude = process.env.OPENWOP_VITEST_EXCLUDE_LIST
       .filter(Boolean)
   : [];
 
-export default defineConfig({
+type Reporters = NonNullable<NonNullable<UserConfig['test']>['reporters']>;
+type ReporterEntry = Extract<Reporters, unknown[]>[number];
+function extraReporters(): ReporterEntry[] {
+  const out: ReporterEntry[] = ['default'];
+  if (process.env.OPENWOP_TRACEGATE_RECORD) {
+    out.push(['json', { outputFile: `${process.env.OPENWOP_TRACEGATE_RECORD}/${process.env.OPENWOP_TRACEGATE_RESULTS_NAME || 'results.json'}` }]);
+  }
+  if (process.env.OPENWOP_VITEST_VERDICTS) out.push('./test/setup/verdictReporter.ts');
+  return out;
+}
+
+const base = {
   test: {
     globals: false,
     environment: 'node',
@@ -54,6 +67,11 @@ export default defineConfig({
     setupFiles: [
       // ADR 0880 — FIRST, so modules the other setup files load are mapped too.
       ...(process.env.OPENWOP_TRACEGATE_RECORD ? ['test/setup/tracegateRecorder.ts'] : []),
+      // ADR 1028 P3 prep — the tracegate-ci PACKAGE's recorder, for `tracegate-package.sh
+      // record backend` only, as the frontend has had since P1b. Never beside the fork's: two
+      // recorders would share one V8 session. Without it the package records nothing here,
+      // so P3's 20 compared backend gates could never start.
+      ...(process.env.TRACEGATE_RECORD && !process.env.OPENWOP_TRACEGATE_RECORD ? ['tracegate-ci/vitest-setup'] : []),
       'test/setup/isolatePackDir.ts',
       'test/setup/testServerKeepAlive.ts',
       ...(process.env.OPENWOP_CI_CLOCKSHIFT === '1' ? ['test/setup/clockShift.ts'] : []),
@@ -63,8 +81,57 @@ export default defineConfig({
     // exactly vitest's default. The gate's serial lane records into the SAME run
     // dir under another name (OPENWOP_TRACEGATE_RESULTS_NAME) and ci.sh merges it
     // into results.json before `tracegate.mjs report` reads it.
-    ...(process.env.OPENWOP_TRACEGATE_RECORD
-      ? { reporters: ['default', ['json', { outputFile: `${process.env.OPENWOP_TRACEGATE_RECORD}/${process.env.OPENWOP_TRACEGATE_RESULTS_NAME || 'results.json'}` }]] }
+    // ADR 1237 P2 — OPENWOP_VITEST_VERDICTS=<file> appends each file's verdict and
+    // pool (warm/cold) as JSON lines, for the gate's warm-vs-cold A/B.
+    ...(process.env.OPENWOP_TRACEGATE_RECORD || process.env.OPENWOP_VITEST_VERDICTS
+      ? { reporters: extraReporters() }
       : {}),
+    // ADR 1252 D2 — under the gate, start the files this change touched first
+    // (Tracegate's priority.txt). Order only; unset, vitest's own order.
+    ...(process.env.OPENWOP_TRACEGATE_RECORD ? { sequence: { sequencer: PrioritySequencer } } : {}),
   },
-});
+} satisfies UserConfig;
+
+// ADR 1237 P2 — the warm pool. Every test file runs in a WARM worker
+// (`isolate: false`: the module graph survives from file to file, so a file
+// after the worker's first starts in ~15 ms instead of ~2 s) EXCEPT the files
+// that swap modules, which run cold as before. test/setup/warmPool.ts has the
+// split and the recycling pool, test/setup/warmReset.ts the per-file reset, and
+// test/warm-pool-cold-routing.test.ts keeps every module-swapping file cold.
+// `OPENWOP_VITEST_POOL=cold` is today's behaviour exactly: one project, a fresh
+// process per file. The gate runs its FULL backend lane that way (scripts/ci.sh).
+//
+// CORRECTED 2026-12-09 (user decision, option B): COLD IS THE DEFAULT. The first
+// train with warm partial lanes went red on 65 warm-only failures in ~20 files:
+// state that one file leaves in a module singleton (a KMS client, a closed DB
+// handle, host-ext storage, cleared import-time registrations…) and a later file
+// in the same worker inherits. Until those classes are fixed at the source, warm
+// runs only where it is asked for: `OPENWOP_VITEST_POOL=warm` (the FULL lane's
+// warm A/B pass, scripts/lib/proofline-ab-lane.sh, in report mode).
+const laneDir = import.meta.dirname;
+const coldPool = process.env.OPENWOP_VITEST_POOL !== 'warm';
+const coldFiles = coldPool ? [] : coldTestFiles(laneDir);
+const { include, ...baseTest } = base.test;
+
+export default coldPool
+  ? defineConfig(base)
+  : defineConfig({
+    test: {
+      ...baseTest,
+      projects: [
+        {
+          extends: true,
+          test: {
+            name: 'warm',
+            include,
+            exclude: coldFiles,
+            isolate: false,
+            pool: recyclingForksPool(),
+            setupFiles: ['test/setup/warmReset.ts'],
+            env: { OPENWOP_TRACEGATE_WARM: '1', OPENWOP_WARM_RSS_DIR: warmRssDir() },
+          },
+        },
+        ...(coldFiles.length ? [{ extends: true as const, test: { name: 'cold', include: coldFiles, isolate: true } }] : []),
+      ],
+    },
+  });

@@ -310,6 +310,10 @@ interface Snapshot {
 /** Per-node live status painted onto the canvas during a run overlay. */
 export type NodeRunStatus = 'running' | 'completed' | 'failed' | 'suspended';
 
+/** ADR 0476/0482/1254 — what the canvas heat numbers mean: failed-run counts,
+ *  the latest run's per-node USD, or the in-flight runs at each node now. */
+export type HeatMode = 'failures' | 'cost' | 'population';
+
 /** Terminal status of the overlaid run itself, for the canvas banner. */
 export type OverlayRunStatus = 'running' | 'completed' | 'failed' | 'cancelled';
 
@@ -404,9 +408,11 @@ export interface BuilderState {
    *  the stats window). Null when the heatmap is off. Ephemeral.
    *  ADR 0482 §6 — the SAME slice carries the cost heatmap: `failureHeatMode`
    *  says what the numbers mean ('failures' = counts over the stats window;
-   *  'cost' = the LATEST terminal run's per-node USD from its costByNode stamp). */
+   *  'cost' = the LATEST terminal run's per-node USD from its costByNode stamp).
+   *  ADR 1254 P1 — and 'population' = the in-flight runs at each node now
+   *  ("here now"), for the head revision. One vocabulary at a time. */
   failureHeat: Record<string, number> | null;
-  failureHeatMode: 'failures' | 'cost';
+  failureHeatMode: HeatMode;
   /** ADR 0481 §4 — true while a multiplayer room owns this workflow's head:
    *  the debounced backend autosave is SUSPENDED (the room's derive writes
    *  the head). Ephemeral — never snapshotted or persisted. */
@@ -530,7 +536,7 @@ export interface BuilderState {
   removeDebugPin(builderNodeId: string): void;
   /** ADR 0476 — set/clear the heatmap values (ADR 0482: `mode` labels them;
    *  defaults to 'failures' so existing callers are unchanged). */
-  setFailureHeat(heat: Record<string, number> | null, mode?: 'failures' | 'cost'): void;
+  setFailureHeat(heat: Record<string, number> | null, mode?: HeatMode): void;
   /** ADR 0481 — suspend/resume the backend autosave for a live room. */
   setCollabLive(live: boolean): void;
   /** ADR 0481 D5 — mirror the awareness peers for the canvas markers. */

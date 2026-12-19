@@ -222,6 +222,25 @@ describe('ADR 0962 P1 — one client per call, the agency\'s RBAC', () => {
     expect(JSON.parse(gates.text)).toMatchObject({ clientId: orgA, gates: [], truncated: false });
   });
 
+  it('campaign_explain names a step refused because the campaign was stopped as blocked, like a policy block', async () => {
+    await setAgents(orgA, 'read');
+    const now = new Date().toISOString();
+    const runId = `run-a-${randomBytes(4).toString('hex')}`;
+    await insertRunWithStartContext(storage, {
+      runId, workflowId: 'wf.any', tenantId: TENANT, status: 'failed', inputs: {},
+      metadata: { campaignOrchestration: stampCampaignRun(campaignA, { role: 'spine' }) }, configurable: {}, createdAt: now, updatedAt: now,
+    }, { admission: { plan: 'exempt:test-fixture' } });
+    const codes = ['autonomy_blocked', 'campaign_paused', 'campaign_archived', 'campaign_deleted', 'autonomy_rejected', 'timeout'];
+    for (const code of codes) {
+      await storage.appendEvent({ runId, eventId: `${runId}-${code}`, type: 'node.failed', nodeId: code, payload: { error: { code, message: 'x' } }, timestamp: now });
+    }
+    const out = await tool(operator, 'campaign_explain', { clientId: orgA, runId });
+    expect(out.isError, out.text).toBe(false);
+    expect(JSON.parse(out.text).decisions).toEqual([
+      ...codes.slice(0, 4).map((step) => ({ step, decision: 'blocked' })), { step: 'autonomy_rejected', decision: 'rejected' },
+    ]);
+  });
+
   it('D3: the tool\'s own run is client-stamped, with the approver org', async () => {
     await setAgents(orgA, 'read');
     const listRunIds = async (): Promise<string[]> => (await storage.listRuns({ tenantId: TENANT, workflowId: 'campaign-studio.mcp.list', limit: 500 })).map((r) => r.runId);

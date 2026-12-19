@@ -92,4 +92,7 @@ export const messages = {
   activateRowLabel: "Activar {{name}}",
   minSpendPositive: "Un umbral de carrito necesita un gasto mínimo mayor que 0.",
   fixedRewardPositive: "Una recompensa fija debe ser mayor que 0.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'No se pudo cargar este mosaico.',
+  promotionsEmpty: 'No hay promociones activas.',
 } as const;

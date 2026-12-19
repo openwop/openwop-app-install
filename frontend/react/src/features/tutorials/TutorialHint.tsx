@@ -25,6 +25,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { TUTORIALS } from './registry.js';
+import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { fetchTutorialProgress } from './tutorialsClient.js';
 
 const DISMISS_KEY = 'openwop-app.tutorials.hintsDismissed';
@@ -47,6 +48,15 @@ function teachesRoute(surfaces: readonly string[] | undefined, pathname: string)
 }
 
 export function TutorialHint(): JSX.Element | null {
+  // Core-shrink Wave 1 (ADR 1241 P5, W1d) — no hint, and no progress read, once
+  // the `tutorials` toggle resolves OFF. While access is loading the hint behaves
+  // as before (the toggle defaults ON).
+  const access = useFeatureAccess('tutorials');
+  if (!access.loading && !access.enabled) return null;
+  return <TutorialHintEnabled />;
+}
+
+function TutorialHintEnabled(): JSX.Element | null {
   const { t } = useTranslation('tutorials');
   const { pathname } = useLocation();
   const [dismissed, setDismissed] = useState<string[]>(readDismissed);

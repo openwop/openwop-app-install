@@ -8,7 +8,7 @@
  *     "no products"; the picker reads the CAMPAIGN org's catalog, refuses two
  *     primaries before any write, and saves the refs it shows;
  *   - Attention: the flag renders and "Mark as reviewed" clears it (attention: []);
- *   - Linked work: a section that failed reads "Couldn't load", a feature that is
+ *   - Linked work ("Everything in this campaign", ADR 1246 D6): a section that failed reads "Couldn't load", a feature that is
  *     off reads "Feature off", neither as "0 linked".
  *
  * Sabotage: mapping a failed links read to empty sections reds "a failed links
@@ -42,6 +42,7 @@ const h = vi.hoisted(() => ({
 }));
 vi.mock('../campaignStudioClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
+  getCampaignOwner: vi.fn(async () => ({ owner: null, canAssign: false })),
   getCampaign: h.getCampaign,
   getCampaignLinks: h.getCampaignLinks,
   updateCampaign: h.updateCampaign,
@@ -206,7 +207,7 @@ describe('ADR 0941 P3 — campaign detail', () => {
       funnels: { status: 'ok', items: [{ funnelId: 'f1', state: 'linked', name: 'Lead magnet' }] },
     });
     open();
-    const region = await screen.findByRole('region', { name: 'Linked work' });
+    const region = await screen.findByRole('region', { name: 'Everything in this campaign' });
     const row = (label: string): HTMLElement => within(region).getByText(label).closest('li') as HTMLElement;
     await waitFor(() => expect(row('Email sends').textContent).toMatch(/Couldn't load/));
     expect(row('Plans').textContent).toMatch(/Feature off/);
@@ -217,7 +218,7 @@ describe('ADR 0941 P3 — campaign detail', () => {
 
   it('no funnels row until the host sends that section (ADR 0948 owns the edge)', async () => {
     open();
-    const region = await screen.findByRole('region', { name: 'Linked work' });
+    const region = await screen.findByRole('region', { name: 'Everything in this campaign' });
     await waitFor(() => expect(within(region).getByText('Plans')).toBeTruthy());
     expect(within(region).queryByText('Funnels')).toBeNull();
   });
@@ -252,5 +253,48 @@ describe('CC-HUB-2 — Run with the Strategist names the campaign', () => {
     const draft = takeStagedComposerDraft();
     expect(draft).toBe('Check whether campaign “Spring push” (cmp_a, brief b1, organization org-a) is ready with campaign-orchestration.status, and tell me what will run before you start anything.');
     expect(takeStagedComposerDraft()).toBeNull(); // one-shot: taken once
+  });
+});
+
+describe('a paused campaign and its ads (ADR 0952 D1)', () => {
+  const at = '2026-12-15T10:00:00.000Z';
+  const unconfirmed = [{ platform: 'meta', platformCampaignId: '1202', adAccountId: 'act_1', name: 'Spring ad', reason: 'timed_out' as const }];
+
+  it('names the ads that may still be running, and Retry sets the same status again', async () => {
+    h.getCampaign.mockResolvedValue({ ...CAMPAIGN, status: 'paused', adPause: { at, unconfirmed } });
+    h.updateCampaign.mockResolvedValue({ ...CAMPAIGN, status: 'paused', adPause: { at, unconfirmed: [] } });
+    open();
+    expect(await screen.findByText('1 ad campaign may still be running and spending.')).toBeTruthy();
+    expect(screen.getByText('Meta: Spring ad (1202). The platform did not answer in time.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Pause its ads now' }));
+    await waitFor(() => expect(screen.queryByText(/may still be running/)).toBeNull());
+    expect(h.updateCampaign).toHaveBeenCalledWith('cmp_a', { status: 'paused' });
+    expect(screen.getByText(/Resuming does not turn its ads back on/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Pause its ads now' })).toBeNull();
+  });
+
+  it('a campaign paused before its ads were paused with it says they may still be running', async () => {
+    h.getCampaign.mockResolvedValue({ ...CAMPAIGN, status: 'paused' });
+    open();
+    expect(await screen.findByText(/stopped before its ads were paused with it/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Pause its ads now' })).toBeTruthy();
+  });
+
+  it('a paused campaign marked complete still lists them, and Retry keeps the status', async () => {
+    h.getCampaign.mockResolvedValue({ ...CAMPAIGN, status: 'completed', stoppedFrom: 'paused', adPause: { at, unconfirmed } });
+    h.updateCampaign.mockResolvedValue({ ...CAMPAIGN, status: 'completed', stoppedFrom: 'paused', adPause: { at, unconfirmed: [] } });
+    open();
+    expect(await screen.findByText('1 ad campaign may still be running and spending.')).toBeTruthy();
+    expect(screen.getByText(/it is still stopped/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Pause its ads now' }));
+    await waitFor(() => expect(h.updateCampaign).toHaveBeenCalledWith('cmp_a', { status: 'completed' }));
+  });
+
+  it('a running campaign shows neither', async () => {
+    h.getCampaign.mockResolvedValue({ ...CAMPAIGN, status: 'active' });
+    open();
+    expect(await screen.findByRole('heading', { name: 'Spring push' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Pause its ads now' })).toBeNull();
+    expect(screen.queryByText(/Resuming does not turn/)).toBeNull();
   });
 });

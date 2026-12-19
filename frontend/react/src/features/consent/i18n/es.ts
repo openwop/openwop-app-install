@@ -72,6 +72,17 @@ export const messages = {
   receiptNoRecord: 'No había registro de consentimiento.',
   receiptRetry: 'El borrado es idempotente: vuelve a ejecutarlo; si sigue fallando, escala antes de dar la solicitud por completada.',
   receiptMissing: 'Esperados pero no registrados en este host: {{features}}.',
+  // PLT-12 — one line per store on the erasure receipt.
+  receiptStoresSummary_one: "Qué pasó en cada sistema ({{count}})",
+  receiptStoresSummary_other: "Qué pasó en cada sistema ({{count}})",
+  receiptStore_erased_one: "{{count}} fila eliminada o depurada.",
+  receiptStore_erased_other: "{{count}} filas eliminadas o depuradas.",
+  "receiptStore_nothing-found": "Revisado; no se encontró ningún dato de esta persona.",
+  receiptStore_ran: "Se ejecutó sin errores. No informa cuántas filas cambió.",
+  receiptStore_failed: "Falló. Los datos de esta persona pueden seguir ahí.",
+  "receiptStore_timed-out": "No respondió a tiempo. Los datos de esta persona pueden seguir ahí.",
+  "receiptStore_never-registered": "Se esperaba, pero nunca se ejecutó en este host.",
+  "receiptStore_not-in-build": "No forma parte de esta compilación, así que no guarda datos.",
   receiptRowsTouched: '{{count}} fila(s) eliminada(s) o depurada(s).',
   eraseRefusedHeldTitle: 'Borrado rechazado: retención legal',
   eraseRefusedHeldBody: 'El borrado de "{{subjectKey}}" fue rechazado: este espacio de trabajo está bajo retención legal. No se eliminó nada. Un superadministrador del espacio de trabajo debe levantar la retención antes de que esta solicitud pueda ejecutarse.',
@@ -192,4 +203,7 @@ export const messages = {
   dsarStatusOverdue: "Vencida",
   dsarStatusDueSoon: "Vence pronto",
   dsarStatusOpen: "Abierta",
+  // Campaign Studio PLT-10 — say whether the server knows a visitor's country.
+  regionLookupOff: "Este servidor no sabe en qué país está cada visitante, así que se pide el consentimiento a todos, diga lo que diga esta lista.",
+  regionLookupOn: "Este servidor conoce el país de cada visitante. A los visitantes de las regiones anteriores se les pide el consentimiento; los demás siguen el modo predeterminado de abajo.",
 } as const;

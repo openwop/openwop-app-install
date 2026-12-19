@@ -15,12 +15,16 @@
 
 import type { BackendFeature } from '../types.js';
 import { registerSalesMapsRoutes } from './routes.js';
+import { salesMapsAppMigrations } from './appMigrations.js';
+import { salesMapsDemo } from './demoSeeders.js';
 
 export const salesMapsFeature: BackendFeature = {
   id: 'sales-maps',
+  demo: salesMapsDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
     registerSalesMapsRoutes(deps);
   },
+  hostContributions: { appMigrations: salesMapsAppMigrations }, // ADR 1241 S4 — this feature's app-migration bodies
   toggleDefault: {
     id: 'sales-maps',
     label: 'Dynamic Sales Maps',

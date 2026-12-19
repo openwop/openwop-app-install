@@ -327,6 +327,83 @@ present in source but never imported), and RUNTIME (`missing` counts into
 anonymous function, because `fn.name` is both the operator-facing label and the
 manifest key.
 
+> **CORRECTED 2026-12-10 — the expected set was blind to ADR 0366
+> distributions.** The manifest is one fixed list, but a distribution build leaves
+> features out at BUILD time (`scripts/gen-distribution.mjs` writes a registry
+> without their imports, so their eraser modules are tree-shaken away). Every
+> such eraser was counted as `missing`, so every DSAR on a slim distribution
+> reported `failed > 0`, and callers that record `ok: failed === 0`
+> (`routes/account.ts`) logged a partial failure, including for features with no
+> code at all in that build. This was live on CasaVoga, which leaves out territories,
+> sales-commissions, dealers, job-search, whatsapp, claude-code and more.
+> DeckTalk and KickTodo leave out more still. The BOOT pin could not pass on any
+> slim build either.
+>
+> The fix keeps D6's guarantee and narrows only what counts as expected.
+> **"Not composed" is not "absent", so composition must not decide it.**
+> `gen-distribution` removes a feature's `feature.ts` import and registry entry,
+> and nothing else. esbuild still bundles every module of that feature that
+> host code imports. Measured on slim-proof: `host/exampleDataSeeders.ts →
+> host/demoTerritoriesSeed.ts → features/territories/entities/territories.ts`,
+> with no feature gate. territories is not composed and its eraser does not
+> register, yet its rows can be written. A first draft of this fix (review-lane
+> block B1 on #6731) classified by composition and would have reported
+> `failed: 0` over those rows. On slim-proof all 8 eraser-owning features it
+> leaves out are still reachable this way. On no-sales, 47 of the 60 erasers that
+> composition would have excluded stay expected; 13 are excludable.
+>
+> - **The rule is bundle reachability.** An eraser registered under
+>   `src/features/<dir>/` may be `excluded` only when the bundle holds NO module
+>   under `src/features/<dir>/`. Host erasers are never excludable, and that
+>   includes an eraser a feature registers but whose function is DEFINED outside
+>   its directory, traced through the import (review B1': the two experiments
+>   erasers live in `host/experiments/`, whose stores composed cms code writes on
+>   no-sales, where experiments is left out). The list is
+>   computed at build time from the esbuild metafile
+>   (`scripts/lib/subject-eraser-exclusions.mjs`): `scripts/build.mjs` bundles once
+>   to measure, then compiles the list into `src/host/subjectEraserExclusions.ts`
+>   in a second pass. It refuses to ship if the two passes bundled different
+>   modules. The checked-in module is the default build's list, which is empty,
+>   so tests and the default build expect every eraser. The runtime never reads
+>   `OPENWOP_DISTRIBUTION` and never consults composition or toggles.
+> - An unregistered eraser on that list is reported as `excluded` on
+>   `SubjectErasureResult`. It is not in `failed` and not in `total`. Every other
+>   unregistered eraser is still `missing` and still fails the DSAR. That includes
+>   a feature an admin has toggled OFF: it is bundled, and it may hold data from
+>   when it was on.
+> - **Auditability.** `excluded` is logged on every DSAR
+>   (`subject_erasure_scope`, with the subject hashed by `dsarSubjectHash`, never
+>   the raw key), written to the consent governance decision
+>   (`detail.excludedErasers`), and returned on the access export
+>   (`SubjectExportResult.excludedErasers`).
+> - **Export side** (ADR 1170, the ADR 1237 `erasers-have-exporters` rule). It
+>   compares registered erasers with registered exporters and has no runtime
+>   expected set, so it did not have the same false failure. The same rule
+>   applies: an exporter or exemption may name only erasers registered in its own
+>   feature directory or in host code (all 164 names checked; the source pin now
+>   requires it). An excluded eraser's directory has no bundled module, so its
+>   exporter is absent too and the rule stays consistent. The export still has no
+>   check for an exporter that should have registered and did not. That gap is
+>   older than this change and is not closed here.
+> - **ADR 1241 Q5** (once shipped, a feature's eraser and exporter keep shipping
+>   after the feature is dropped) is not enforced here. Reachability answers
+>   "can this build write the store", not "does a deployment already hold rows
+>   from an earlier build". Q5 needs the build-tool check against the last
+>   deployed manifest that ADR 1241 P0 plans. Registering each eraser from the
+>   module that owns its store (so a reachable store always brings its eraser)
+>   would serve Q5 and would also turn many of today's `missing` reports into
+>   working erasures. That is the stronger follow-up, and it is not done here.
+>   *(2026-12-11: the Q5 check is built. See ADR 1241's Q5 addendum. A
+>   distribution's committed shipped-feature ledger makes each dropped feature's
+>   `subjectData.ts` ship eraser-only, so that eraser is bundled, runs, and is
+>   never `excluded`.)*
+>
+> Tests: `test/subject-eraser-build-exclusions.test.ts` bundles the backend for
+> default, slim-proof and no-sales with the build's own esbuild options. It fails
+> if any excludable eraser has a reachable module, and it pins the measured
+> territories path. `test/subject-eraser-manifest.test.ts` covers the runtime
+> split, the audit outputs and the exporter co-location (LAYER 1c).
+
 ### D7 — the ADR 0464 feature gate resolves row types across files (CONS-7)
 
 `typeBodyIn` was same-file only, so a store whose row type lives in a sibling

@@ -1,6 +1,6 @@
 # ADR 1218 — Recovery operations and drills
 
-Status: Proposed
+Status: Accepted (2026-12-09). P1, P4, P5 implemented; P8 (the first L2 drill) recorded 2026-12-17; the rest open
 Date: 2026-12-03
 Plan tasks: REC-1 (record), REC-4, REC-5, REC-7, REC-8, SEC-4, QUA-4, QUA-6, WL-17
 
@@ -190,6 +190,16 @@ the process observed (ADR 1167 D2). `attention` raises the ADR 1217 D6 banner,
 which is the in-app half of the alert. An install that never reports keeps
 today's `unknown` and is never nagged about a drill it never claimed to run.
 
+> **Amended 2026-12-17 (ADR 1242 D7, P5):** the route accepts a third kind,
+> `{ "kind": "alert-test", "at": …, "receivedAt": { "page": …, "ticket": … } }`:
+> an operator's report that both test alerts arrived. It is stored under its own
+> `__app_meta` key (`recovery_observation_alert_test`), audited as
+> `data_health.alert_test_reported`, and read only by the `alerting` check
+> (`tested` / `test-stale`, 100 days, this decision's quarterly line). It does
+> not change the `backups` or `restore-drill` checks. A receipt before `at`, or
+> more than 24 hours after it, is refused. ADR 1242 D4's split of the drill
+> outcomes into `restore-drill` landed earlier (P0b).
+
 ### D5 — Key rotation: the runbooks are run, starting with the free one (SEC-4)
 
 **Local-key rotation drill, zero spend, now.** On the home machine, against the
@@ -332,6 +342,77 @@ Rollback. Every phase is a script, a document, a template default for new
 installs, or one additive route: revert the commit. P5's two `__app_meta` keys
 are ignored by an older binary. No drill writes to a source database.
 
+## Implementation record
+
+| Phase | State | What landed | Evidence (test, and the sabotage that reddened it) |
+|---|---|---|---|
+| P1 | implemented 2026-12-09 | `restore-drill.sh`: `appVersion`, `postgresMajor`, `databaseBytes` in the report; `--record <dir>`; `--report-to <url>`. `scripts/lib/recovery-report.mjs` (shared helper). `docs/qualification/restore-drills/`, `docs/qualification/key-rotation-drills/` and `deploy/drills/`, each with a README | `adr1201-restore-drill-targets.test.ts` cases 11–15. Sabotage: the report writes `"scratchDsn": "$SCRATCH"` → case 12 red |
+| P2 | open | | blocked on ADR 1215 P4 |
+| P3 | open | | blocked on P2 |
+| P4 | implemented 2026-12-09 | `scripts/backup-age.sh` for `compose` and `gcp`; exit codes 0/1/2/3; the threshold from `deploy/recovery-tiers.json`. `aws`, `azure`, `fly`, `render` exit 3 | `adr1218-backup-age.test.ts` (26 h → 1, 24 h → 0, and cases 2–9). Sabotage: `MAX_AGE_H=26` hard-coded → case 2 red |
+| P5 | implemented 2026-12-09 | `POST /host/openwop-app/data-health/recovery-observations` (superadmin, closed-world, audited); the `backups` codes `reported-fresh`, `reported-stale`, `drill-overdue`, `drill-failed`; the Data Health page in en, es, fr, pt-BR | `adr1167-data-health.test.ts` (the two `ADR 1218 D4` describes, route test through `createApp` + `listen` + a session cookie); `dataHealthPage.test.tsx` "ADR 1218 D4". Sabotage: `reported-fresh` returns `ok` → red |
+| P6–P11 | open | | as the phased plan says |
+
+> **Decided 2026-12-09, building P1, P4 and P5, where the text above is silent.**
+> The original text is unchanged; these notes fill its gaps.
+>
+> 1. **`appVersion`** is the restored data's own `__app_meta.app_version`: the
+>    release that last started on that data, which is what makes two drills
+>    comparable. `null` when the data has none. `postgresMajor` is the scratch
+>    server's `server_version_num / 10000`. `databaseBytes` is
+>    `pg_database_size` of the scratch database after the restore.
+> 2. **`--record` file names.** `<UTC date>-<tier>.json`, `untiered` when no tier
+>    was given. A second drill on the same day gets `-2`, `-3`, never an
+>    overwrite. The README keeps everything above a marker line as written and
+>    regenerates only the table below it, so each directory keeps its own
+>    introduction.
+> 3. **`--record` refuses a report with a connection detail.** Before copying, it
+>    scans the report for any `scheme://` URL, the `--scratch` and `--source`
+>    DSNs, and their host names (four characters or longer, so a one-letter user
+>    name cannot match every report). A hit fails the drill (exit 1) and files
+>    nothing. The test is the primary check (D6); this is the runtime half.
+> 4. **"The two result directories"** are `docs/qualification/restore-drills/`
+>    and `docs/qualification/key-rotation-drills/` (the boundaries table).
+>    `deploy/drills/` from D6 ships too, with only its README; case 13 pins that
+>    upstream never ships a result there. `key-rotation-drills/` holds a README
+>    only until P3.
+> 5. **`backup-age.sh` tier.** `--tier`, else `OPENWOP_RECOVERY_TIER`, else
+>    `small-team`: both packs it reads run Postgres, where the app assumes the
+>    same (`resolveRecoveryTier`). `--pitr` is accepted to pick the target row,
+>    as in the drill. On `evaluation` it prints the age and exits 0.
+> 6. **`backup-age.sh` compose source.** `--dir <path>` reads dumps on this
+>    machine; `--container <name>` runs `pg_restore --list` inside the running
+>    `db-backup` sidecar, which is how the `pgbackups` volume is reachable on a
+>    Docker Desktop or Colima host. Every `openwop-*.dump` is read by its header
+>    and the newest wins; a `.partial` file is never read, and an unreadable
+>    header is skipped with a message. `gcp` takes the newest `SUCCESSFUL`
+>    backup's `endTime` from `gcloud sql backups list --format=json`.
+> 7. **`--report-to <url>`** (both scripts) takes the app's base URL, as
+>    `doctor.mjs --url` does, and appends the route. The token comes from
+>    `OPENWOP_TOKEN` (also `doctor.mjs`'s), never a flag, so it stays out of the
+>    process list and shell history. A failed post is printed and does not change
+>    the exit code: the exit code is the measurement, and a backup report that
+>    stops arriving turns the check `reported-stale` after 25 hours by itself.
+>    `restore-drill.sh --report-to` needs `--tier`, since the route needs one.
+> 8. **The route's body** is validated closed-world: the exact key sets of D4,
+>    times as ISO-8601 instants with a zone (a bare date or a zone-less time is
+>    refused), at most five minutes in the future, `source` one of the six pack
+>    names. It is stored with the server's `reportedAt` under the `__app_meta`
+>    keys `recovery_observation_backup` and `recovery_observation_drill`, and
+>    audited as `data_health.backup_reported` or `data_health.drill_reported`. A
+>    stored value that no longer validates reads as no report.
+> 9. **One check, one code.** When several outcomes hold, the most severe is
+>    shown: `drill-failed`, then `reported-stale`, then `drill-overdue`, then
+>    `reported-fresh`. `reported-stale` carries `stale: "report"` when the last
+>    report is over 25 hours old (the scheduled check stopped; named first,
+>    since a backup is never newer than the report that carried it) and
+>    `stale: "backup"` otherwise. A passing, recent drill reported with no backup
+>    report keeps `unobservable-targets`: a drill says nothing about how old the
+>    newest backup is. The 25 hours are the tier's `newestBackupMaxAgeHours`.
+> 10. **Not built here:** D6's release-skill warning (a drill over 100 days old in
+>     `docs/qualification/restore-drills/`). It belongs to the release skill, not
+>     to P1, and is still open.
+
 ## A+ exit test
 
 1. *(Plan: "a drill restores to a point 10 minutes before a deliberate bad
@@ -426,3 +507,126 @@ templates and evidence files. Key formats and rotation are host-internal
 - **`DEPLOY.md`, "Rotating the BYOK KMS key" (not an ADR; the coordinator
   decides).** Add one line: "This runbook has not been run as a drill. ADR 1218
   D5 records what has."
+
+## P7 record (2026-12-17): the qualification table and the Compose runner
+
+**What landed.** `docs/qualification/packs.json` (one row per pack and tier,
+twelve rows), `docs/qualification/packs.md` generated from it by
+`scripts/qualification-table.mjs` (`--check` for staleness), and
+`scripts/qualify-compose.sh`, which runs D8's three steps on the Compose pack at
+`small-team`. Evidence goes to `docs/qualification/packs/compose/`, one file per
+step. Test: `adr1218-qualification-table.test.ts`. Sabotage:
+`docs/qualification/sabotage/adr1218-qualification-table.patch` marks the
+Compose install `passed` with an evidence file that does not exist (case 3 red).
+
+**Rows today.** Every step is `not-run`, with its reason:
+- `compose`/`small-team`: pending the first run of the runner. Its upgrade
+  step also waits for the v0.1.0 fixture (ADR 1215 P6); the oldest built fixture
+  is 0.22.0. The runner takes `--fixture <version>`, and its evidence records
+  `oldestSupported: false` for anything but 0.1.0, so a run on 0.22.0 is
+  recorded honestly and does not satisfy D8 step 2.
+- `compose`/`production`: above Compose's ceiling (ADR 1201 D9).
+- `gcp`, `aws`, `azure`, `fly`, `render`, both tiers: needs a funded install.
+
+**Decisions the runner makes** (it shares the steward's Docker engine with other
+work, and must work on any engine):
+1. **Its own Compose project** (`-p openwop-qual…`, refused otherwise), so its
+   containers, network and volumes are its own. Teardown is
+   `docker compose -p <project> down -v`, per step and on exit. It never prunes,
+   and never stops or removes a container it did not start; the test reads the
+   script for both.
+2. **Refusals before anything starts:** a project that already has containers;
+   free engine memory under `--min-free-mb` (default 2048: the engine's total
+   minus what running containers use now); a port it needs already taken;
+   Compose older than 2.24 (the loopback port override needs `!override`).
+3. **Loopback only.** The web and database ports bind to 127.0.0.1. Secrets are
+   generated per run into a 0600 file under a temp directory deleted on exit.
+4. **Step 1's "checks the tier does not cover"** are the configuration states
+   ADR 1242 D5 exempts: `object-storage/none`, `secret-wrapping/local`,
+   `media-bytes/in-database`. Any other `attention` fails the step.
+5. **Step 3 drills the backup sidecar's newest dump** into a scratch database on
+   the stack's own Postgres, with `--tier small-team --newest-backup`. It passes
+   only on `verdict: PASS` and `targetsMet: all`. It needs PostgreSQL 16+ client
+   tools on the host (the stack runs 16).
+
+Not yet run anywhere: the runner's first real run is the qualification itself,
+on the release manager's machine, through `heavy.sh`. Its evidence and the
+`packs.json` update follow in their own PR.
+
+## P8, the first L2 drill (2026-12-17)
+
+The user approved L2 on 2026-12-17 (about $1 of egress, production data on the
+home machine under D2's handling rules), and in the same answer decided QUA-6:
+qualify Compose at `small-team` only; the five cloud packs and every
+`production` row stay `not-run: needs a funded install`.
+
+**Run.** On Pro-4, through the Cloud SQL Auth Proxy, into the scratch database
+`openwop_l2_drill` on the local Postgres 15, which the drill dropped when it
+wrote its report. The DSN was read from Secret Manager into the process and
+never printed; the filed reports hold no connection detail (scanned).
+
+| Run | Verdict | Restore | Notes |
+|---|---|---|---|
+| 1 (12:53Z) | FAIL | 18 s | Every check passed except event order: 205 runs out of sequence. |
+| 2 (12:57Z) | PASS, targets partial | 20 s of a 120-min budget | After the fix below. Backup age not measured: a fresh dump has none (`--newest-backup` needs `--dump`). |
+
+**The copy was deleted.** The restored scratch database (`openwop_l2_drill`,
+on the steward's local Postgres) was dropped when the run exited, and the
+drill's temporary dump file was removed by its own cleanup; checked afterwards
+(no such database, no dump file). This record holds counts only: no row data,
+no DSN.
+
+Measured: schema version 59, app version 0.25.0, 46 tables, 525 MB restored
+(the dump is 49 MB), dump 13–16 s. One table (`idempotency`) differed by a few
+rows: the source took writes during the dump. This answers the open question on
+the production database's size and L2's cost: well under the 10 GB disk, and
+the egress of a 49 MB dump.
+
+**The finding.** All 205 runs start at sequence 1 instead of 0, with no gap and
+no duplicate after that; 202 of them start with `run.started`. The production
+database itself holds the same 205 (counted read-only), so the restore
+preserved them exactly. They date from May to July 2026 (201) and September
+2026 (4); none is newer. It is reported for the data owner; it is not a
+restore failure.
+
+> **CORRECTED 2026-12-17 (review by d9): the `runs` table is not empty.** This
+> paragraph said it was, and inferred a lost sequence-0 event from that. The
+> count behind it was taken without the RLS marker: production enforces row
+> security on `runs`, and a session without `app.tenant_bypass=on` sees zero
+> rows of it with no error. The drill itself was not affected. Read-only, through
+> the same proxy and DSN (counts only):
+> - The drill's `PGOPTIONS` reads back `app.tenant_bypass=on`; without it the
+>   setting is unset. Neither the stored DSN nor the drill's source DSN carries
+>   `options=`.
+> - The five tables with row security (`chat_sessions`, `dispatch_outbox`,
+>   `idempotent_response`, `runs`, `workspace_files`) all have
+>   `relrowsecurity` and `relforcerowsecurity` true. With the marker: 326, 0,
+>   0, 5,938 and 1 rows. Without it: 0 each.
+> - So the drill's source and restored counts were real, and its PASS stands.
+>
+> **The 205 runs, joined with the marker.** 202 have a `runs` row, all paused
+> (`waiting-approval` 148, `waiting-input` 54). 198 of them have no
+> `event_log_schema_version`: they are every pre-v3 run on this install (all 5
+> from May, 99 from June and 94 from July; none from before August is in
+> sequence). The pre-v3 event log numbered from 1, so these are an old format,
+> not lost events. The other 4 are v3 runs from September, the only real
+> anomaly. The remaining 3 out-of-sequence `run_id`s have no `runs` row; their
+> first event is `ui.a2ui-surface`.
+>
+> **The drill now reads the marker back** from the source and the restored
+> session, prints it, and refuses (source: exit 2) or fails (restored) when it
+> does not read `on`. A DSN's own `options=` replaces `PGOPTIONS`, which is how
+> both sides could have read 0 and passed. Test:
+> `adr1201-restore-drill-targets.test.ts`, "prints the RLS marker of each
+> session and refuses without it".
+
+**The fix to the drill.** The drill judges the restore. With `--source`, the
+same event-order count is now read from the source: equal counts are a warning
+("the restore preserved them"), and only breakage the restore added fails.
+Without `--source` any broken run still fails. `adr1201-restore-drill-targets`
+case 18 (sabotage: accepting any source count turns it red); case 13 now
+regenerates the table from the README and the filed results.
+
+**QUA-4.** The second drill (L2 again, with D5's local-key rotation) is due on
+or after **2027-02-25**, 70 days after this one.
+

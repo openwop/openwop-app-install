@@ -31,6 +31,7 @@ import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import { listOrgs, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { listFunnels, getFunnel, createFunnel, updateFunnel, FUNNEL_STEP_KINDS } from './funnelsService.js';
+import { describeStructureProblem, funnelStructureProblems } from './funnelStructure.js';
 import type { StartRunDeps } from '../../host/runStarter.js';
 import { OpenwopError } from '../../types.js';
 import { runnableBlueprints, FILLED_BY_GENERATE, FUNNEL_ARCHITECT_AGENT_ID } from './blueprints.js';
@@ -168,6 +169,9 @@ export function registerFunnelsAgentTools(deps: StartRunDeps): void {
             ...(s.offer ? { offer: s.offer } : {}), ...(s.webinar ? { webinar: s.webinar } : {}), ...(s.application ? { application: s.application } : {}),
           })),
         },
+        // FUN-06 — what a publish would refuse (and what it would only warn about),
+        // so a revision can fix the routing before asking to publish.
+        structureProblems: funnelStructureProblems(funnel.steps).map((p) => ({ ...p, message: describeStructureProblem(p, funnel.steps) })),
       });
     },
   });

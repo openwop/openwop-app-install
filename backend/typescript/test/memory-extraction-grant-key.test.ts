@@ -31,6 +31,8 @@ import { openStorage } from '../src/storage/index.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { registerMemoryExtractRoutes } from '../src/features/memory-auto-extract/routes.js';
+import { memoryAutoExtractFeature } from '../src/features/memory-auto-extract/feature.js';
+import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { setExtractionGrant, getExtractionGrant } from '../src/features/memory-auto-extract/grantService.js';
 import { extractConversationMemory } from '../src/features/memory-auto-extract/extractionBinding.js';
 import { countSubjectNotes, listSubjectNotes } from '../src/host/subjectMemory.js';
@@ -55,6 +57,8 @@ beforeAll(async () => {
     (req as { tenantId?: string }).tenantId = req.header('x-active') ?? home;
     next();
   });
+  // Core-shrink W2 (ADR 1241) — the routes ask their toggle first; register its default (ON) as the boot does.
+  registerToggleDefault(memoryAutoExtractFeature.toggleDefault!);
   registerMemoryExtractRoutes({ app } as never);
   // Echo the refusal's code and reason, so a case can tell WHICH guard answered.
   app.use((err: { httpStatus?: number; code?: string; details?: { reason?: unknown } }, _req: unknown, res: express.Response, _next: unknown) => {

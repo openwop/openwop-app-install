@@ -85,6 +85,32 @@ async function asJson<T>(res: Response, ctx: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+// ── CRM-06 — duplicate review. The routes are ADR 0209 §1 and ADR 0264; they are
+// tenant-scoped like contacts, and merge and unmerge need `workspace:write`.
+/** Contacts that share one email (compared without case). */
+export interface ContactDuplicateGroup { key: string; contacts: Contact[] }
+/** One recorded merge. `unmergedAt` set means it has been undone. */
+export interface ContactMergeEvent { mergeEventId: string; survivorId: string; sourceId: string; filledFields: Record<string, string>; mergedAt: string; unmergedAt?: string }
+
+export async function listDuplicateContacts(): Promise<ContactDuplicateGroup[]> {
+  const res = await fetch(`${base}/duplicates?entityType=contact`, fetchOpts({ headers: authedHeaders() }));
+  return (await asJson<{ groups: ContactDuplicateGroup[] }>(res, 'listDuplicateContacts')).groups;
+}
+/** Merge `sourceContactId` INTO `survivorId`. The source is removed; its deals, tasks and activity move. */
+export async function mergeContact(survivorId: string, sourceContactId: string): Promise<Contact> {
+  const res = await fetch(`${base}/contacts/${encodeURIComponent(survivorId)}/merge`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ sourceContactId }) }));
+  return asJson<Contact>(res, 'mergeContact');
+}
+export async function listContactMergeEvents(): Promise<ContactMergeEvent[]> {
+  const res = await fetch(`${base}/merge-events`, fetchOpts({ headers: authedHeaders() }));
+  return (await asJson<{ events: ContactMergeEvent[] }>(res, 'listContactMergeEvents')).events;
+}
+/** Undo one merge: the removed contact comes back with what it had. */
+export async function unmergeContact(mergeEventId: string): Promise<void> {
+  const res = await fetch(`${base}/merge-events/${encodeURIComponent(mergeEventId)}/unmerge`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: '{}' }));
+  await asJson<unknown>(res, 'unmergeContact');
+}
+
 export async function listContacts(): Promise<Contact[]> {
   const res = await fetch(`${base}/contacts`, fetchOpts({ headers: authedHeaders() }));
   return (await asJson<{ contacts: Contact[] }>(res, 'listContacts')).contacts;

@@ -10,8 +10,9 @@
  */
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
-import { benjaminiHochberg, defaultMixingVariance, msprtProportions, sampleRatioMismatch, sampleSizePerArm, SRM_ALPHA } from './stats.js';
+import { benjaminiHochberg, defaultMixingVariance, msprtProportions, msprtSampleSizePerArm, sampleRatioMismatch, SRM_ALPHA } from './stats.js';
 import type { Arm, Experiment, PlanInput, PreRegistration } from './types.js';
+import { feasibilityOf, type Feasibility } from './feasibility.js';
 
 /** The primary metric is a conversion. Guardrails name a metric the surface's
  *  adapter reports (`supportedMetrics`); the service refuses any other at lock
@@ -19,6 +20,8 @@ import type { Arm, Experiment, PlanInput, PreRegistration } from './types.js';
 export const SUPPORTED_PRIMARY_METRICS = ['conversion'] as const;
 export const MIN_DAYS_FLOOR = 7;
 export const MAX_DAYS_CAP = 180;
+/** Most arms an experiment can have, control included. */
+export const MAX_ARMS = 8;
 
 const bad = (field: string, message: string): never => {
   throw new OpenwopError('validation_error', message, 400, { field });
@@ -80,22 +83,61 @@ export function planHash(plan: Omit<PreRegistration, 'lockedAt' | 'planHash'>, a
   return createHash('sha256').update(canonical({ plan, arms: arms.map((a) => ({ key: a.key, ref: a.ref, weight: a.weight })) })).digest('hex');
 }
 
+/**
+ * Units per arm for the plan's power under the rule `decideVerdict` applies: the
+ * mSPRT with τ = MDE, then Benjamini–Hochberg at `fdrQ` over the treatment arms. A
+ * lone winner must clear BH's strictest step, `fdrQ / treatments`. A plan whose
+ * `alpha` is tighter is sized for `alpha`, so the confidence sequence (and the ADR
+ * 0950 G5 gate that reads it) excludes zero too.
+ */
+function requiredSamplePerArm(p: Pick<PlanInput, 'baselineRate' | 'mde' | 'alpha' | 'power' | 'fdrQ'>, armCount: number): number {
+  const treatments = Math.max(1, armCount - 1);
+  return msprtSampleSizePerArm(p.baselineRate, p.mde, { alpha: Math.min(p.alpha, p.fdrQ / treatments), power: p.power, tau2: defaultMixingVariance(p.mde) });
+}
+
 /** The power calculator for a request or a run: a typed 400 for inputs that do
- *  not describe two rates in (0, 1) at a sensible alpha and power. */
-export function powerCalc(raw: { baselineRate: unknown; mde: unknown; alpha: unknown; power: unknown }): number {
+ *  not describe two rates in (0, 1) at a sensible alpha and power. Without `fdrQ`
+ *  and `arms` it sizes one treatment against the control at `alpha`. */
+export function powerCalc(raw: { baselineRate: unknown; mde: unknown; alpha: unknown; power: unknown; fdrQ?: unknown; arms?: unknown }): number {
   const baselineRate = num(raw.baselineRate, 'baselineRate', 0, 1);
   const mde = num(raw.mde, 'mde', 0, 1);
   if (baselineRate + mde >= 1) bad('mde', 'baselineRate + mde must stay below 1.');
-  return sampleSizePerArm(baselineRate, mde, { alpha: num(raw.alpha, 'alpha', 0, 0.2), power: num(raw.power, 'power', 0.5, 1) });
+  const alpha = num(raw.alpha, 'alpha', 0, 0.2);
+  const power = num(raw.power, 'power', 0.5, 1);
+  const fdrQ = raw.fdrQ === undefined ? alpha : num(raw.fdrQ, 'fdrQ', 0, 0.2);
+  const arms = raw.arms === undefined ? 2 : num(raw.arms, 'arms', 2, MAX_ARMS, true);
+  if (!Number.isInteger(arms)) bad('arms', 'arms must be a whole number.');
+  return requiredSamplePerArm({ baselineRate, mde, alpha, power, fdrQ }, arms);
+}
+
+/** EXP-15 — the power calculation plus, when the caller states the page's daily
+ *  visitors, how long the test would take and whether that is worth running. A
+ *  daily figure that is not a number above 0 is a typed 400, never ignored. */
+export function powerPlan(raw: Parameters<typeof powerCalc>[0] & { dailyUnits?: unknown }): { samplePerArm: number; feasibility?: Feasibility } {
+  const samplePerArm = powerCalc(raw);
+  if (raw.dailyUnits === undefined) return { samplePerArm };
+  const dailyUnits = num(raw.dailyUnits, 'dailyUnits', 0, 1_000_000_000);
+  const arms = raw.arms === undefined ? 2 : Number(raw.arms);
+  return { samplePerArm, feasibility: feasibilityOf(samplePerArm, arms, dailyUnits) };
 }
 
 /** Lock: derive the per-arm sample size and hash the plan. */
 export function lockPlan(input: PlanInput, arms: readonly Arm[], now: string): PreRegistration {
-  // Each treatment arm is compared with the control: power each comparison at
-  // the plan's alpha (BH controls the false discovery rate across them).
-  const minSamplePerArm = sampleSizePerArm(input.baselineRate, input.mde, { alpha: input.alpha, power: input.power });
+  const minSamplePerArm = requiredSamplePerArm(input, arms.length);
   const body = { ...input, minSamplePerArm };
   return { ...body, lockedAt: now, planHash: planHash(body, arms) };
+}
+
+/**
+ * EXP-06 — is the locked plan still the one that was registered? Recomputes the
+ * fingerprint over the stored plan and arms and compares it with the one taken at
+ * lock time. The service refuses every edit after the lock, so `false` means the
+ * row was changed by something that did not go through it (a direct write, a
+ * restore, a merge). The results say so. The promotion gates do not read it yet.
+ */
+export function planIsIntact(plan: PreRegistration, arms: readonly Arm[]): boolean {
+  const { lockedAt: _lockedAt, planHash: stored, ...body } = plan;
+  return planHash(body, arms) === stored;
 }
 
 export type VerdictKind = 'insufficient_data' | 'running' | 'srm_halt' | 'winner' | 'no_difference' | 'guardrail_breach' | 'inconclusive_at_max';

@@ -45,3 +45,16 @@ describe('CC-BRIEF-2 — messaging prose is kept whole or refused, never cut', (
     expect((e.details as { reason?: string }).reason).toBe('too_long');
   });
 });
+
+describe('campaign labels are kept whole or refused, never rewritten', () => {
+  const LONG = 'Spring_2026_Newsletter_Existing_Customers_Wave_2';
+  it('keeps a long campaign name exactly (red before: a redaction marker)', async () => {
+    const b = await createBrief('t1', 'org-1', 'u1', { name: 'Utm', utm: { source: 'newsletter', campaign: LONG } });
+    expect(b.utm).toEqual({ source: 'newsletter', campaign: LONG });
+    expect((await updateBrief('t1', b.id, { utm: { campaign: `${LONG}_B` } }))?.utm).toEqual({ campaign: `${LONG}_B` });
+  });
+  it('refuses one over the limit instead of cutting it', async () => {
+    await expect(createBrief('t1', 'org-1', 'u1', { name: 'Utm', utm: { campaign: 'a b '.repeat(40) } }))
+      .rejects.toMatchObject({ code: 'validation_error', details: { field: 'utm.campaign', reason: 'too_long' } });
+  });
+});

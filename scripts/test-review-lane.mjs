@@ -29,6 +29,13 @@
  *   the vacuous-witness check removed reds "--witness";
  *   the schemas rule's limit of 3 dropped reds "classification" (batch.sh parity);
  *   the skip pattern unanchored reds "test loosening" (a fixture string is not a skip).
+ * And on 2026-12-17 (the large-diff fallback):
+ *   localDiff's fetched-head === headRefOid check removed reds "fetched head is not headRefOid";
+ *   the fallback diffing base..head (two dots) instead of base...head reds "HTTP 406".
+ * And after the review lane blocked 7b35e8a102 (quoted names read as low risk):
+ *   the fallback's names read without -z (C-quoted) reds "never C-quoted";
+ *   the fallback's names read without --no-renames reds "never C-quoted" (old path lost);
+ *   unquoteGitPath returning its input reds "never C-quoted" and "C-quoted diff --git headers".
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -54,8 +61,9 @@ fs.appendFileSync(path.join(D, 'calls.log'), JSON.stringify(a) + '\\n');
 const read = (f) => fs.readFileSync(path.join(D, f), 'utf8');
 const sts = (sha) => { const f = path.join(D, 'statuses-' + sha + '.json'); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : []; };
 if (a[0] === 'pr' && a[1] === 'view') { process.stdout.write(read('view-' + a[2] + '.json')); process.exit(0); }
-if (a[0] === 'pr' && a[1] === 'diff' && a.includes('--name-only')) { process.stdout.write(read('names-' + a[2] + '.txt')); process.exit(0); }
-if (a[0] === 'pr' && a[1] === 'diff') { process.stdout.write(read('diff-' + a[2] + '.patch')); process.exit(0); }
+const too = (k) => { if (fs.existsSync(path.join(D, k + '-' + a[2]))) { process.stderr.write('could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of files (300).'); process.exit(1); } };
+if (a[0] === 'pr' && a[1] === 'diff' && a.includes('--name-only')) { too('refuse-names'); process.stdout.write(read('names-' + a[2] + '.txt')); process.exit(0); }
+if (a[0] === 'pr' && a[1] === 'diff') { too('refuse-diff'); process.stdout.write(read('diff-' + a[2] + '.patch')); process.exit(0); }
 if (a[0] === 'api' && a[1] === '-X') {
   const sha = a[3].split('/').pop(); const f = {}; for (let i = 4; i < a.length; i += 2) { const [k, ...v] = a[i + 1].split('='); f[k] = v.join('='); }
   const all = sts(sha); all.push(f); fs.writeFileSync(path.join(D, 'statuses-' + sha + '.json'), JSON.stringify(all)); process.stdout.write('{}'); process.exit(0);
@@ -97,7 +105,7 @@ function fixture() {
     const all = statuses(sha); all.push({ state: 'success', context: 'local/witness', description });
     writeFileSync(join(dir, `statuses-${sha}.json`), JSON.stringify(all));
   };
-  return { dir, lane, latest, bus, postedShas, addPr, witness, done: () => rmSync(dir, { recursive: true, force: true }) };
+  return { dir, env, lane, latest, bus, postedShas, addPr, witness, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 const PAYMENTS = 'backend/typescript/src/features/billing/checkout.ts';
@@ -139,7 +147,40 @@ test('classification: the batch lane is byte-identical to batch.sh\'s old greps;
   const areaOf = (f) => classify([f], { lane: 'review' }).areas;
   for (const f of ['backend/typescript/src/features/connections/oauthFlow.ts', 'backend/typescript/src/host/credentialGate.ts', 'backend/typescript/src/host/connectionLifecycle.ts']) assert.deepEqual(areaOf(f), ['auth'], `${f} is auth`);
   for (const f of ['backend/typescript/src/providers/speechVoices.ts', 'backend/typescript/src/aiProviders/aiProvidersHost.ts']) assert.deepEqual(areaOf(f), ['secrets'], `${f} is secrets`);
+  // 2026-12-16: #6839 (the recorder) and #6835 (the approval gate) both rated low risk.
+  for (const f of ['backend/typescript/test/setup/tracegateRecorder.ts', 'backend/typescript/test/support/tracegateBootDigest.ts', 'backend/typescript/vitest.config.ts', 'frontend/react/src/test/tracegate-recorder.ts', 'frontend/react/vitest.config.ts']) assert.deepEqual(areaOf(f), ['recorder'], `${f} is recorder`);
+  for (const f of ['backend/typescript/src/host/agentDispatch.ts', 'backend/typescript/src/host/conversationToolLoop.ts', 'backend/typescript/src/host/conversationTools/approvalLedger.ts', 'backend/typescript/src/host/laneFirewall.ts', 'backend/typescript/src/host/approverResolution.ts',
+    'backend/typescript/src/features/capability-firewall/firewallHook.ts', 'backend/typescript/src/features/conversation-tools/routes.ts', 'backend/typescript/src/routes/conversationTools.ts', 'backend/typescript/src/routes/interrupts.ts',
+    'backend/typescript/src/routes/approvals.ts', 'backend/typescript/src/routes/approvalDelegations.ts', 'backend/typescript/src/host/interruptVoterBinding.ts', 'backend/typescript/src/host/interruptToken.ts',
+    'backend/typescript/src/host/agentToolPermissions.ts', 'backend/typescript/src/host/agentToolAllowlistService.ts', 'backend/typescript/src/host/autonomyPolicy/selfApproval.ts', 'backend/typescript/src/executor/approvalGateTimeout.ts']) assert.deepEqual(areaOf(f), ['approvals'], `${f} is approvals`);
+  for (const f of ['backend/typescript/test/adr0834-turn-occurrences.test.ts', 'frontend/react/src/test/__tests__/tracegatePackageKeys.test.ts', 'backend/typescript/src/host/conversationTitle.ts']) assert.deepEqual(areaOf(f), [], `${f} stays low risk`);
+  assert.equal(classify(['backend/typescript/test/setup/tracegateRecorder.ts', 'backend/typescript/src/host/agentDispatch.ts'], { lane: 'batch' }).reasons.length, 0, 'neither area is in the batch lane (batch.sh merge); batch.sh auto reads the review lane');
   assert.deepEqual(areaOf('backend/typescript/src/features/crm/routes.ts'), [], 'an ordinary feature route stays low risk');
+});
+
+test('ADR 1235 B2: an RLS diff needs a local/pg-live run on its head; the agent cannot pass it without one', () => {
+  const f = fixture();
+  try {
+    const RLS = 'backend/typescript/src/storage/storageScopeMap.ts';
+    f.addPr(9, { files: [RLS] });
+    f.witness('areas=erasure-tenant; red on sabotage: adr1185-storage-scope-map');
+    const r = f.lane(['9', '--gate-only']);
+    assert.equal(r.code, 1, r.out);
+    assert.match(f.latest('local/review').description, /touches the RLS surface \(1 file\(s\)\) with no local\/pg-live run on this head/);
+    const p = f.lane(['9', '--post', 'success', '--sha', HEAD, '--reason', 'looks fine']);
+    assert.equal(p.code, 1, p.out);
+    assert.match(p.out, /no local\/pg-live run/);
+    // With the live files passed on this head, the gate waits for the agent as usual.
+    const all = JSON.parse(readFileSync(join(f.dir, `statuses-${HEAD}.json`), 'utf8'));
+    all.push({ state: 'success', context: 'local/pg-live', description: 'pg-live: both passed' });
+    writeFileSync(join(f.dir, `statuses-${HEAD}.json`), JSON.stringify(all));
+    f.lane(['9', '--gate-only']);
+    assert.equal(f.latest('local/review').state, 'pending');
+    // A non-RLS low-risk diff never asks for it.
+    f.addPr(10, { files: ['docs/notes.md'] });
+    f.lane(['10', '--gate-only']);
+    assert.equal(f.latest('local/review').state, 'success');
+  } finally { f.done(); }
 });
 
 test('no witness: --gate-only posts failure on the head and sends a fix request; the agent cannot pass it', () => {
@@ -280,4 +321,174 @@ test('--witness posts only when the sabotage really reds the command, and always
     // The lane now accepts the witnessed area.
     assert.equal(JSON.parse(f.lane(['13', '--json']).out).witness.missing.length, 0);
   } finally { f.done(); }
+});
+
+/**
+ * A fake origin: a bare repo whose main moved on after the PR branched, and whose
+ * refs/pull/<n>/head (one per PR number) is the PR head (as GitHub serves it). Returns the clone the
+ * lane fetches into, and the PR head sha.
+ */
+function fakeOrigin(f, ...prs) {
+  const G = (cwd, ...a) => {
+    const r = spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', cwd, ...a], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${a.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  const origin = join(f.dir, 'origin.git');
+  const work = join(f.dir, 'work');
+  const clone = join(f.dir, 'clone');
+  mkdirSync(work);
+  G(f.dir, 'init', '-q', '--bare', origin);
+  G(work, 'init', '-q', '-b', 'main');
+  writeFileSync(join(work, 'README.md'), 'base\n');
+  G(work, 'add', '-A'); G(work, 'commit', '-qm', 'base');
+  G(work, 'checkout', '-qb', 'feature');
+  mkdirSync(join(work, 'backend/typescript/src/middleware'), { recursive: true });
+  writeFileSync(join(work, AUTH), 'export const auth = true;\n');
+  writeFileSync(join(work, 'README.md'), 'base\nfeature\n');
+  G(work, 'add', '-A'); G(work, 'commit', '-qm', 'feature');
+  const head = G(work, 'rev-parse', 'HEAD');
+  G(work, 'checkout', '-q', 'main');
+  writeFileSync(join(work, 'main-only.txt'), 'landed on main after the PR branched\n');
+  G(work, 'add', '-A'); G(work, 'commit', '-qm', 'main moves on');
+  G(work, 'push', '-q', origin, 'main:refs/heads/main', ...prs.map((n) => `feature:refs/pull/${n}/head`));
+  G(f.dir, 'clone', '-q', origin, clone);
+  return { clone, head };
+}
+
+test('a diff GitHub refuses (HTTP 406, > 300 files) is read from a local fetch of the exact head', () => {
+  const f = fixture();
+  try {
+    const { clone, head } = fakeOrigin(f, 21);
+    f.addPr(21, { files: ['decoy-from-view-files.txt'], head, patch: 'never served' });
+    writeFileSync(join(f.dir, 'names-21.txt'), 'decoy-from-gh-names.txt\n');
+    writeFileSync(join(f.dir, 'refuse-names-21'), ''); writeFileSync(join(f.dir, 'refuse-diff-21'), '');
+    f.env.OPENWOP_REVIEW_LANE_GIT_DIR = clone;
+    const r = f.lane(['21', '--json']);
+    assert.equal(r.code, 0, r.out);
+    const p = JSON.parse(r.out);
+    // Names come from the diff (three dots: main-only.txt landed on main after the
+    // branch, so it is not the PR's), never from view.files.
+    assert.deepEqual(p.files.map((x) => x.path).sort(), ['README.md', AUTH]);
+    assert.deepEqual(p.areas, ['auth'], 'risk is classified from the local names');
+    assert.equal(p.diffUnavailable, false);
+    assert.equal(p.diffTruncated, false);
+    assert.match(p.diff, /diff --git a\/backend\/typescript\/src\/middleware\/auth\.ts/);
+    assert.doesNotMatch(p.diff, /main-only/);
+    assert.equal(p.diffSource.names, 'local');
+    assert.equal(p.diffSource.patch, 'local');
+    assert.match(p.diffSource.local.reason, /HTTP 406/);
+    assert.equal(p.diffSource.local.headSha, head);
+    assert.equal(p.diffSource.local.base, 'main');
+    assert.equal(p.headSha, head);
+    assert.equal(p.gate.state, 'failure', 'still risky with no witness');
+
+    // gh serves the names but not the patch, and no fallback is possible: the
+    // diff is unavailable exactly as before, so the lane may only block.
+    f.addPr(22, { files: [AUTH], head });
+    writeFileSync(join(f.dir, 'refuse-diff-22'), '');
+    f.env.OPENWOP_REVIEW_LANE_GIT_DIR = join(f.dir, 'not-a-repo');
+    mkdirSync(f.env.OPENWOP_REVIEW_LANE_GIT_DIR);
+    const u = JSON.parse(f.lane(['22', '--json']).out);
+    assert.equal(u.diffUnavailable, true);
+    assert.equal(u.diffSource.names, 'gh');
+    assert.equal(u.diffSource.patch, null);
+    assert.ok(u.diffSource.local.error, 'the fallback failure is recorded');
+    assert.match(u.gate.why.join('; '), /the diff could not be read/);
+  } finally { f.done(); }
+});
+
+test('the local fallback refuses when the fetched head is not headRefOid', () => {
+  const f = fixture();
+  try {
+    const { clone } = fakeOrigin(f, 23, 24);
+    f.addPr(23, { files: [AUTH], head: HEAD }); // gh says HEAD; origin's pull ref is another commit
+    writeFileSync(join(f.dir, 'refuse-names-23'), ''); writeFileSync(join(f.dir, 'refuse-diff-23'), '');
+    f.env.OPENWOP_REVIEW_LANE_GIT_DIR = clone;
+    const r = f.lane(['23', '--json']);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /fetched head [0-9a-f]{12} is not its headRefOid a{12}/);
+    // Even when gh served the names, a patch from the wrong head is refused, not used.
+    f.addPr(24, { files: [AUTH], head: HEAD });
+    writeFileSync(join(f.dir, 'refuse-diff-24'), '');
+    const s = f.lane(['24', '--gate-only']);
+    assert.equal(s.code, 1, s.out);
+    assert.match(s.out, /is not its headRefOid/);
+    assert.equal(f.latest('local/review'), undefined, 'nothing was posted');
+  } finally { f.done(); }
+});
+
+const NONASCII = 'backend/typescript/src/features/billing/chéckout.ts';
+const MOVED_FROM = 'backend/typescript/src/features/billing/stripeKey.ts';
+const MOVED_TO = 'lib/stripeKey.ts';
+const TABBED = 'backend/typescript/test/tab\there "q".test.ts';
+
+test('fallback names are never C-quoted: a non-ASCII risky path classifies, a rename lists its old path, a quoted header is parsed', () => {
+  const f = fixture();
+  const G = (cwd, ...a) => {
+    const r = spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', cwd, ...a], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${a.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  try {
+    const origin = join(f.dir, 'origin.git');
+    const work = join(f.dir, 'work');
+    const clone = join(f.dir, 'clone');
+    mkdirSync(join(work, 'backend/typescript/src/features/billing'), { recursive: true });
+    mkdirSync(join(work, 'backend/typescript/test'), { recursive: true });
+    G(f.dir, 'init', '-q', '--bare', origin);
+    G(work, 'init', '-q', '-b', 'main');
+    writeFileSync(join(work, MOVED_FROM), 'export const key = "sk_live_from_env";\n');
+    writeFileSync(join(work, TABBED), "it('refunds', () => {\n  expect(fee).toBe(200);\n});\n");
+    G(work, 'add', '-A'); G(work, 'commit', '-qm', 'base');
+    G(work, 'checkout', '-qb', 'feature');
+    mkdirSync(join(work, 'lib'));
+    G(work, 'mv', MOVED_FROM, MOVED_TO); // a pure rename OUT of the payments path
+    writeFileSync(join(work, NONASCII), 'export const charge = 1;\n');
+    writeFileSync(join(work, TABBED), "it.skip('refunds', () => {\n  expect(fee).toBe(200);\n});\n");
+    G(work, 'add', '-A'); G(work, 'commit', '-qm', 'feature');
+    const head = G(work, 'rev-parse', 'HEAD');
+    G(work, 'push', '-q', origin, 'main:refs/heads/main', 'feature:refs/pull/25/head');
+    G(f.dir, 'clone', '-q', origin, clone);
+
+    f.addPr(25, { files: ['decoy.txt'], head, patch: 'never served' });
+    writeFileSync(join(f.dir, 'refuse-names-25'), ''); writeFileSync(join(f.dir, 'refuse-diff-25'), '');
+    f.env.OPENWOP_REVIEW_LANE_GIT_DIR = clone;
+    const r = f.lane(['25', '--json']);
+    assert.equal(r.code, 0, r.out);
+    const p = JSON.parse(r.out);
+    assert.deepEqual(p.files.map((x) => x.path).sort(), [MOVED_FROM, NONASCII, TABBED, MOVED_TO].sort());
+    const areasOf = (path) => p.files.find((x) => x.path === path)?.areas;
+    assert.deepEqual(areasOf(NONASCII), ['payments'], 'the non-ASCII path is a real name, so the payments rule matches it');
+    assert.deepEqual(areasOf(MOVED_FROM), ['payments'], 'the file moved out of billing/ still lists its old path');
+    assert.deepEqual(p.areas, ['payments']);
+    // The tab-and-quote name is still C-quoted in the patch header; parseDiff unquotes it.
+    assert.deepEqual(p.testLoosening.flagged.map((t) => [t.file, t.why]), [[TABBED, ['adds 1 skip/only/todo']]]);
+    assert.equal(p.gate.state, 'failure');
+    assert.match(p.gate.why.join('; '), /no sabotage witness for: payments/);
+
+    // gh's own --name-only list quotes the same way; it is unquoted too.
+    f.addPr(26, { files: [NONASCII], head });
+    writeFileSync(join(f.dir, 'names-26.txt'), '"backend/typescript/src/features/billing/ch\\303\\251ckout.ts"\n');
+    const q = JSON.parse(f.lane(['26', '--json']).out);
+    assert.deepEqual(q.files.map((x) => x.path), [NONASCII]);
+    assert.deepEqual(q.areas, ['payments']);
+  } finally { f.done(); }
+});
+
+test('parseDiff reads C-quoted diff --git headers (non-ASCII, tab, quote, backslash)', () => {
+  const body = ['@@ -1,2 +1,2 @@', "-  it('refunds the fee', () => {", "+  it.skip('refunds the fee', () => {", ''];
+  const files = parseDiff([
+    'diff --git "a/backend/typescript/test/m\\303\\266ney.test.ts" "b/backend/typescript/test/m\\303\\266ney.test.ts"', ...body,
+    'diff --git "a/t/x\\ty\\"z\\\\.test.ts" "b/t/x\\ty\\"z\\\\.test.ts"', ...body,
+    'diff --git a/plain old.test.ts "b/new\\tname.test.ts"', ...body,
+    'diff --git a/a.test.ts b/a.test.ts', ...body,
+  ].join('\n'));
+  assert.deepEqual(files.map((x) => [x.oldPath, x.path]), [
+    ['backend/typescript/test/möney.test.ts', 'backend/typescript/test/möney.test.ts'],
+    ['t/x\ty"z\\.test.ts', 't/x\ty"z\\.test.ts'],
+    ['plain old.test.ts', 'new\tname.test.ts'],
+    ['a.test.ts', 'a.test.ts'],
+  ]);
+  assert.equal(findTestLoosening(files).flagged.length, 4, 'every quoted file reaches the loosening check');
 });

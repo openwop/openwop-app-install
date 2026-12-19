@@ -82,6 +82,25 @@ export function WorkflowCompletionCard({ run, onPreviewArtifact, onOpenArtifact 
 
   const unavailable = run.runUnavailable === true;
 
+  // A person rejected an approval gate (RFC 0223 `approval_rejected`). The run
+  // ends `failed` on the wire, but nothing went wrong: it was a decision. So it
+  // reads as a neutral outcome, never the red failure, and it does not take the
+  // assertive channel (only the danger tone does). The reviewer's reason, when
+  // they gave one, is the message.
+  if (run.status === 'failed' && run.error?.code === 'approval_rejected') {
+    return (
+      <CompletionShell tone="muted" iconKind="ban" title={translate('workflowRejected')}>
+        <Meta items={[stepCount, elapsed]} />
+        {run.error.message ? <div className="muted wfcomplete-error">{run.error.message}</div> : null}
+        {run.runId && (
+          <Actions>
+            <OpenRunLink runId={run.runId} unavailable={unavailable} />
+          </Actions>
+        )}
+      </CompletionShell>
+    );
+  }
+
   if (run.status === 'failed') {
     return (
       <CompletionShell tone="danger" iconKind="alert" title={translate('workflowFailed')}>

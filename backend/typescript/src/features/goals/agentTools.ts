@@ -7,10 +7,10 @@
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import { assertTenantScope } from '../../host/accessControlService.js';
 import { OpenwopError } from '../../types.js';
-import { GOALS_READ } from './access.js';
+import { GOALS_LABEL, GOALS_READ, GOALS_TOGGLE } from './access.js';
 import { listGoals } from './goalsService.js';
 import type { GoalState } from './types.js';
-import { toolError } from '../../host/agentToolKit.js';
+import { featureUnavailable, resolveFeatureAccess, toolError } from '../../host/agentToolKit.js';
 
 export const GOALS_LIST_TOOL_ID = 'openwop:goals.list';
 
@@ -39,6 +39,10 @@ export function registerGoalsAgentTools(): void {
       // the sibling read-tools (documents/app-builder/…). A system-initiated / scheduled
       // turn with no human principal must not enumerate the workspace's standing goals.
       if (!scope.actingUserId) return { content: JSON.stringify({ goals: [] }) };
+      // Core-shrink Wave 1 (ADR 1106 D3.5) — the access the route asks (toggle +
+      // plan via `resolveOne`), as a typed refusal the model can relay.
+      const access = await resolveFeatureAccess(GOALS_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, GOALS_LABEL);
       // ADR 0908 D1 — the read the route asks (`workspace:read` in the tenant),
       // in its req-less form for the acting user, as the surface seam asks it.
       // `listGoals` never returns the conformance fixture to this lane (D4).

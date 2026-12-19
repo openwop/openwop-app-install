@@ -1,6 +1,17 @@
 # ADR 0906 — Custom domains: automated edge certificates (Certificate Manager DNS authorization) behind a provider port
 
-**Status:** Accepted (2026-10-17). Track 1 (P0–P3) and P4a are **merged** (§ Implementation record). Track 2 decisions were recorded 2026-10-18 (§ Decisions recorded); live changes wait on the snapshot, a reviewed plan and an explicit go.
+**Status:** implemented (P0–P5; decided 2026-12-19). `CDE-1` closed
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** done and live. Record it as implemented, P0–P5.
+>
+> - **P4 was complete:** the step-5 adapter env is live, the step-6 test certificate was issued 2026-10-19, and `openwop.davidtufts.me` is served through the new edge.
+> - **P5 cutover is done:** the user changed the GoDaddy DNS. The old classic load balancer (`myndhyve-pages-*`) was deleted with the user's yes, after a snapshot. That closes `CDE-1` in `docs/steward/TODO.md`.
+> - **Cost:** about $18/month. That is the "Forwarding Rule Minimum Global" charge on `myndhyve-prod`, the flat minimum for up to 5 rules, since about Oct 31. The IP, data and certificates cost $0.
+>
+> The § Implementation record rows for P4 and P5 above are the state as of 2026-10-18, kept as history.
+>
+> Prior Status line, kept for the record: Accepted (2026-10-17). Track 1 (P0–P3) and P4a are **merged** (§ Implementation record). Track 2 decisions were recorded 2026-10-18 (§ Decisions recorded); live changes wait on the snapshot, a reviewed plan and an explicit go.
+
 **Date:** 2026-10-17
 **Feature:** `custom-domains` (extends ADR 0295; closes its "certificate-map automation from the domain
 rows is the recorded follow-on"). No new toggle.

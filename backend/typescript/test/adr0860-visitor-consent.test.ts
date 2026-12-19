@@ -18,18 +18,19 @@
 import http from 'node:http';
 import { Socket, type AddressInfo } from 'node:net';
 import type { Request } from 'express';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { listEvents } from '../src/features/analytics/analyticsService.js';
-import { contactForSession } from '../src/features/analytics/identityLinkService.js';
+import { contactForSession, eraseSubjectLinks } from '../src/features/analytics/identityLinkService.js';
 import { isAllowed, setPolicy } from '../src/features/consent/consentService.js';
 import { regionIsRegulated, visitorRegionOf } from '../src/features/consent/visitorRegion.js';
 import { findContactByEmail } from '../src/features/crm/contactsService.js';
 import { listActivities } from '../src/features/crm/crmEntitiesService.js';
 import { instrumentBody } from '../src/features/email/engagementService.js';
-import { assignWeightedVariant } from '../src/host/variantAssignment.js';
+import { assignWeightedVariant, type AssignmentHash } from '../src/host/variantAssignment.js';
 import { listCollectedEvents } from '../src/features/cdp/collectService.js';
 import { listSubmissions } from '../src/features/forms/formsService.js';
 import { createPage, setLocalePublishState, updateContentLanguageSettings } from '../src/features/cms/cmsService.js';
@@ -55,7 +56,7 @@ afterAll(async () => { await new Promise<void>((res) => server.close(() => res()
 interface Body {
   orgId?: string; subjectToken?: string; regime?: string; pageId?: string; slug?: string;
   versions?: Array<{ versionId: string; snapshot: { title: string } }>;
-  experimentId?: string; salt?: string; variants?: Array<{ key: string; versionId: string | null; weight: number }>;
+  experimentId?: string; salt?: string; assignmentHash?: AssignmentHash; variants?: Array<{ key: string; versionId: string | null; weight: number }>;
   experiment?: { variant?: string }; sections?: unknown; funnel?: { funnelId: string };
   formId?: string; submissionId?: string;
 }
@@ -256,7 +257,7 @@ async function runningExperiment(owner: ReturnType<typeof client>, orgId: string
   expect((await owner.post(cms(orgId, `/pages/${pageId}/experiments/${e.experimentId}/start`))).status).toBe(200);
   for (let i = 0; i < 500; i++) {
     const vk = `vk-exp-${i}`;
-    if (assignWeightedVariant(vk, e.experimentId!, e.salt!, e.variants ?? []) === 'legacy') return { slug: pub2.body.slug!, vk };
+    if (assignWeightedVariant(vk, e.experimentId!, e.salt!, e.variants ?? [], e.assignmentHash) === 'legacy') return { slug: pub2.body.slug!, vk };
   }
   throw new Error('no legacy visitor');
 }
@@ -393,8 +394,10 @@ describe('ADR 0860 D7 — a form submit links a session only to a contact it cre
     const T = 'user:adr0860-replay';
     const { formId } = await publishedForm(T);
     const body = { values: { name: 'Dee', email: 'dee-0860@example.com' }, clientKey: 'ck-1' };
-    expect((await pub.post(`/host/openwop-app/public-forms/${formId}/submit`, { ...body, sessionKey: 'vk-first' })).status).toBe(201);
+    // The first visitor allows analytics (since 2026-12-15 only then does the row keep
+    // their key, which is what the replay guard compares).
     await withGeo(async () => {
+      expect((await pub.post(`/host/openwop-app/public-forms/${formId}/submit`, { ...body, sessionKey: 'vk-first' }, geo('JP'))).status).toBe(201);
       expect((await pub.post(`/host/openwop-app/public-forms/${formId}/submit`, { ...body, sessionKey: 'vk-second' }, geo('JP'))).status).toBe(201);
     });
     expect(await contactForSession(T, 'vk-second')).toBeNull();
@@ -402,10 +405,42 @@ describe('ADR 0860 D7 — a form submit links a session only to a contact it cre
     // session's consented replay links. Without it, either guard could rot green.
     const row = (await listSubmissions(T, orgOf.get(formId)!, formId)).find((x) => x.meta.sessionKey === 'vk-first');
     expect(row?.contactCreated).toBe(true);
+    await eraseSubjectLinks(T, 'vk-first'); // the first submit linked it; only the replay can now
+    expect(await contactForSession(T, 'vk-first')).toBeNull();
     await withGeo(async () => {
       expect((await pub.post(`/host/openwop-app/public-forms/${formId}/submit`, { ...body, sessionKey: 'vk-first' }, geo('JP'))).status).toBe(201);
     });
     expect(await contactForSession(T, 'vk-first')).toBe(row?.contactId);
+  });
+
+  it("the visitor's key is stored on the lead only when analytics is allowed; the lead is always stored", async () => {
+    const T = 'user:adr0860-key';
+    const { formId, orgId } = await publishedForm(T);
+    await setPolicy(T, { defaultMode: 'opt-in' });
+    const choose = async (analytics: boolean): Promise<string> => (await pub.post(`/host/openwop-app/public-consent/${orgId}`, { categories: { analytics } })).body.subjectToken!;
+    const submit = async (who: string, extra: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const r = await pub.post(`/host/openwop-app/public-forms/${formId}/submit`, { values: { name: who, email: `${who}-0860@example.com` }, sessionKey: `vk-${who}`, ...extra });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      const row = (await listSubmissions(T, orgId, formId)).find((x) => x.submissionId === r.body.submissionId);
+      expect(row?.values.name, 'the lead itself').toBe(who);
+      return { ...row?.meta };
+    };
+    expect(await submit('yes', { consentToken: await choose(true) })).toMatchObject({ sessionKey: 'vk-yes' });
+    expect(await submit('no', { consentToken: await choose(false) })).not.toHaveProperty('sessionKey');
+    expect(await submit('unasked', {})).not.toHaveProperty('sessionKey');
+    expect(await submit('forged', { consentToken: 'forged' })).not.toHaveProperty('sessionKey');
+
+    // The consent store cannot be read: no key, and the lead still lands.
+    const consentToken = await choose(true);
+    const get = DurableCollection.prototype.get;
+    let failed = 0;
+    const down = vi.spyOn(DurableCollection.prototype, 'get').mockImplementation(async function (this: DurableCollection<unknown>, id: string) {
+      if (String(Reflect.get(this, 'name')).startsWith('consent:')) { failed += 1; throw new Error('store down'); }
+      return get.call(this, id);
+    });
+    try { expect(await submit('outage', { consentToken })).not.toHaveProperty('sessionKey'); }
+    finally { down.mockRestore(); }
+    expect(failed, 'the consent store was really asked').toBeGreaterThan(0);
   });
 
   it('an invalid token still records the lead, links nothing, and is a refusal for funnel attribution (grade-code M1)', async () => {

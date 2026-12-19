@@ -32,9 +32,12 @@ import { buildStrategySurface } from './surface.js';
 import { registerStrategyAgentTools } from './agentTools.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportStrategyData } from './dataExport.js';
+import { strategyAppMigrations } from './appMigrations.js';
+import { strategyDemo } from './demoSeeders.js';
 
 export const strategyFeature: BackendFeature = {
   id: 'strategy',
+  demo: strategyDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
     registerFeatureDataExporter('strategy', exportStrategyData); // ADR 0820 §7 — read-only export, served after a plan lapse
     // CFP-1 / ADR 0080 §Phase C — the Strategy Analyst's REAL conversational
@@ -50,6 +53,7 @@ export const strategyFeature: BackendFeature = {
     registerSubjectExporter(exportSubjectStrategy, { mirrors: ['eraseSubjectStrategy'] });
   },
   surface: { id: 'strategy', build: buildStrategySurface },
+  hostContributions: { appMigrations: strategyAppMigrations }, // ADR 1241 S4 — this feature's app-migration bodies
   toggleDefault: {
     id: STRATEGY_TOGGLE_ID,
     label: 'Strategy',

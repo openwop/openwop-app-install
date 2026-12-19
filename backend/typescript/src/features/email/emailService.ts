@@ -13,8 +13,10 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { insertOwnedOrConflict } from '../../host/ownedInsert.js';
 import { OpenwopError } from '../../types.js';
-import { assertCampaignRef } from '../../host/campaignRefs.js';
+import { assertCampaignRef, campaignOfBriefRecord } from '../../host/campaignRefs.js';
+import { campaignStopReason, type CampaignStopReason } from '../../host/autonomyPolicy/enforce.js';
 import { smsBodyProblem } from '../../host/smsText.js';
+import { stripSourceMarkers } from '../../host/contentRules/sourceMarkers.js';
 import { listContacts, type Contact, type ContactStage } from '../crm/contactsService.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
@@ -27,12 +29,14 @@ import { getSegment, resolveSegmentMembers } from '../crm/segmentsService.js';
 import { checkChannelEligibility } from '../crm/channelEligibility.js';
 import { noteFirstSend, recordSends, senderPaused, warmupRemaining } from '../crm/senderHealth.js';
 import { assertSenderAuthenticated } from './senderAuth.js';
-import { instrumentBodyWithUnsubscribe, mintToken, renderHtmlBody, deleteSubjectEngagement, exportSubjectEngagementEvents } from './engagementService.js';
+import { emailLinkBase, linkBaseMissing, postalAddressMissing, instrumentBodyWithUnsubscribe, mintToken, renderHtmlBody, deleteSubjectEngagement, exportSubjectEngagementEvents } from './engagementService.js';
 import { deleteSubjectBounceCounts, exportSubjectBounceCount } from './bounceWebhooks.js';
 import { renderMarkdownBody } from './safeMarkdown.js';
 import { createLogger } from '../../observability/logger.js';
 import { vendorPublicBase } from '../featureRoute.js';
 import { resolveApproval } from '../../host/approvalService.js';
+import { registerOrgMailPort } from '../../host/orgMailPort.js';
+import type { CampaignSequenceStep } from './sequencePlan.js';
 
 const bridgeLog = createLogger('email.activityBridge');
 const svcLog = createLogger('email.service');
@@ -148,6 +152,10 @@ export interface Campaign {
   /** ADR 0905 D7 — the org topic this campaign is about (absent ⇒ the org's general
    *  list). Recipients who opted out of the topic are skipped at send. */
   topicId?: string;
+  /** Campaign Studio LIF-14 — what the AI-drafted sequence planned for this email
+   *  (its place, delay, other subject lines). Set once, when the draft is published;
+   *  a record for the email page, never a schedule. */
+  sequence?: CampaignSequenceStep;
   createdBy: string; createdAt: string; updatedAt: string;
 }
 
@@ -239,6 +247,9 @@ export interface EmailSettings {
   tenantId: string; orgId: string;
   /** Verified sender address campaigns send from. Empty ⇒ sending unconfigured. */
   senderAddress: string;
+  /** ADR 1249 — the postal address printed in the footer of every marketing email from this
+   *  org, one line. Absent ⇒ marketing email is refused. It can be somebody's home. */
+  postalAddress?: string;
   /** ADR 0905 D3 — who besides the org's admins (`host:members:manage`) may approve a
    *  campaign send: ADR 0075 accessControl role / group refs (the agency → client
    *  review). Stamped onto each approval row at submit. Absent ⇒ admins only. */
@@ -250,7 +261,7 @@ const settings = new DurableCollection<EmailSettings>('email:settings', (s) => `
 // Census wave G — `updatedBy` is the member who last saved the org's email settings.
 declarePiiFields('email:settings', ['updatedBy'], { maskGloballyByFieldName: false });
 declareCollection('email:settings', { // ADR 1169 P2
-  owner: 'email', description: 'The email settings of an org: verified sender address, extra approver roles and groups, and the last editor', tenantKey: 'id-prefix', pii: ['senderAddress', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place' },
+  owner: 'email', description: 'The email settings of an org: verified sender address, postal address for the marketing footer, extra approver roles and groups, and the last editor', tenantKey: 'id-prefix', pii: ['senderAddress', 'postalAddress', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place' },
 });
 
 // ── ADR 0905 D7 — subscription topics (definitions; opt-outs are consent's) ──
@@ -312,6 +323,19 @@ export async function getEmailSettings(tenantId: string, orgId: string): Promise
   return row && row.tenantId === tenantId && row.orgId === orgId ? row : null;
 }
 
+// Core-shrink Wave 1 (ADR 1241 Q16) — fill the host mail port org invitations read,
+// so `features/orgs` never imports this feature. Registered when this module loads,
+// which is whenever the email feature is composed. The transport is imported on
+// first use: `brokeredProvider` imports this module, so a static import would cycle.
+registerOrgMailPort({
+  senderAddress: async (tenantId, orgId) => (await getEmailSettings(tenantId, orgId))?.senderAddress || undefined,
+  openTransactional: async ({ storage, tenantId, orgId, actingUserId, runId }) => {
+    const { makeBrokeredCampaignProvider } = await import('./brokeredProvider.js');
+    // ADR 0655 D1 — an org's transactional mail is not marketing: a bounced address's owner still gets it.
+    return makeBrokeredCampaignProvider({ storage, tenantId, orgId, actingUserId, ...(runId ? { runId } : {}), purpose: 'transactional' });
+  },
+});
+
 /** ADR 0895 D1 — the tenant's configured senders (every org), for the chain lane's
  *  sender binding. `root` is the workspace-root org's (`orgId === tenantId`). */
 export async function listVerifiedSenders(tenantId: string): Promise<{ all: string[]; root?: string }> {
@@ -321,13 +345,51 @@ export async function listVerifiedSenders(tenantId: string): Promise<{ all: stri
 }
 
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAX_POSTAL_ADDRESS = 300;
+/** ADR 1249 — one line: typed line breaks become commas. Refused: control characters, and the
+ *  characters the body renderers read as markup or a link, so the footer says what was typed. */
+export function normalizePostalAddress(raw: string): string {
+  const refuse = (message: string): never => { throw new OpenwopError('validation_error', message, 400, { field: 'postalAddress' }); };
+  if (raw.length > MAX_POSTAL_ADDRESS * 2) refuse(`postalAddress can be at most ${MAX_POSTAL_ADDRESS} characters.`);
+  const line = raw.split(/\r\n|[\r\n]/).map((l) => l.trim().replace(/,$/, '').trim()).filter(Boolean).join(', ').replace(/[ \t]+/g, ' ');
+  if (line === '') return '';
+  if (line.length > MAX_POSTAL_ADDRESS) refuse(`postalAddress can be at most ${MAX_POSTAL_ADDRESS} characters.`);
+  if (/[\p{Cc}\u2028\u2029<>*`[\]]/u.test(line) || line.includes('://')) refuse('postalAddress must be plain text: no links and none of < > * ` [ ].');
+  if (line.length < 10 || !/\p{L}/u.test(line)) refuse('postalAddress must be a full postal address, such as street, city, region and postcode.');
+  return line;
+}
+
+/** ADR 1249 — the postal address for a marketing email sent as `from`. The org that owns the
+ *  sender decides: the sending org if it is one of them, otherwise the one address they agree on.
+ *  Orgs that share a sender but not an address give null, and the send is refused: the wrong
+ *  business's address is worse than no send. A sender no org has configured (a workspace with no
+ *  sender settings) uses the sending org's address, then the workspace root's. */
+export async function postalAddressForSender(tenantId: string, from: string, orgId?: string): Promise<string | null> {
+  const rows = (await settings.listForTenant(tenantId)).filter((r) => r.tenantId === tenantId);
+  const of = (id: string | undefined, among: EmailSettings[]): string | undefined => among.find((r) => r.orgId === id)?.postalAddress;
+  const sender = from.trim().toLowerCase();
+  const owners = rows.filter((r) => sender !== '' && r.senderAddress.trim().toLowerCase() === sender);
+  if (owners.length === 0) return of(orgId, rows) ?? of(tenantId, rows) ?? null;
+  const own = of(orgId, owners);
+  if (own) return own;
+  const all = [...new Set(owners.map((r) => r.postalAddress).filter((a): a is string => !!a))];
+  return all.length === 1 ? all[0]! : null;
+}
+
 export async function setSenderAddress(tenantId: string, orgId: string, senderAddress: string, updatedBy: string): Promise<EmailSettings> {
-  const trimmed = senderAddress.trim();
+  return setEmailSender(tenantId, orgId, { senderAddress }, updatedBy);
+}
+
+/** Set the sender, the postal address, or both. An absent field keeps its value; '' unsets it. */
+export async function setEmailSender(tenantId: string, orgId: string, patch: { senderAddress?: string; postalAddress?: string }, updatedBy: string): Promise<EmailSettings> {
+  const prior = await getEmailSettings(tenantId, orgId);
+  const trimmed = (patch.senderAddress ?? prior?.senderAddress ?? '').trim();
+  const postal = patch.postalAddress === undefined ? prior?.postalAddress : normalizePostalAddress(patch.postalAddress);
   if (trimmed !== '' && !EMAIL_SHAPE.test(trimmed)) {
     throw new OpenwopError('validation_error', 'senderAddress must be a valid email address (or empty to unset).', 400, { field: 'senderAddress' });
   }
-  const prior = await getEmailSettings(tenantId, orgId);
   const row: EmailSettings = {
+    ...(postal ? { postalAddress: postal } : {}),
     ...(prior?.approverRoleRefs ? { approverRoleRefs: prior.approverRoleRefs } : {}),
     ...(prior?.approverGroupRefs ? { approverGroupRefs: prior.approverGroupRefs } : {}),
     tenantId, orgId, senderAddress: trimmed, updatedBy, updatedAt: new Date().toISOString(),
@@ -346,6 +408,7 @@ export async function setEmailApprovers(tenantId: string, orgId: string, refs: {
   const groups = [...new Set(refs.groupRefs.filter(Boolean))];
   const row: EmailSettings = {
     tenantId, orgId, senderAddress: prior?.senderAddress ?? '',
+    ...(prior?.postalAddress ? { postalAddress: prior.postalAddress } : {}),
     ...(roles.length ? { approverRoleRefs: roles } : {}),
     ...(groups.length ? { approverGroupRefs: groups } : {}),
     updatedBy, updatedAt: new Date().toISOString(),
@@ -375,7 +438,8 @@ export interface EmailMessage {
   attachments?: { filename: string; content: string; contentType: string }[];
   /** ADR 0848 D7 — RFC 8058 one-click unsubscribe: the SAME `/u/:token` URL the
    *  footer carries. A brokered provider turns it into the `List-Unsubscribe` +
-   *  `List-Unsubscribe-Post` header pair; absent on test and transactional sends. */
+   *  `List-Unsubscribe-Post` header pair. Absent on a test send (the adapter adds the
+   *  footer and header to any marketing message without one) and on transactional mail. */
   listUnsubscribe?: { url: string };
 }
 export interface EmailProvider { id: string; send(msg: EmailMessage): Promise<void> }
@@ -443,7 +507,7 @@ export function neutralizeContactValue(v: string, opts: { markdown?: boolean } =
 
 function interpolate(s: string, raw: { name: string; email: string; company: string }, opts: { markdown?: boolean } = {}): string {
   const vars = { name: neutralizeContactValue(raw.name, opts), email: neutralizeContactValue(raw.email, opts), company: neutralizeContactValue(raw.company, opts) };
-  return s.replace(/\{\{\s*contact\.(name|email|company)\s*\}\}/g, (_m, k: string) => (k === 'name' ? vars.name : k === 'email' ? vars.email : vars.company));
+  return stripSourceMarkers(s).replace(/\{\{\s*contact\.(name|email|company)\s*\}\}/g, (_m, k: string) => (k === 'name' ? vars.name : k === 'email' ? vars.email : vars.company));
 }
 
 // ── templates ──
@@ -700,7 +764,7 @@ export async function getCampaign(tenantId: string, orgId: string, campaignId: s
   const c = await campaigns.get(campaignId);
   return c && c.tenantId === tenantId && c.orgId === orgId ? c : null;
 }
-export async function createCampaign(input: { tenantId: string; orgId: string; templateId: string; stage?: ContactStage; segmentId?: string; topicId?: string; createdBy: string; campaignId?: string; sourceBriefId?: string; marketingCampaignId?: string }): Promise<Campaign> {
+export async function createCampaign(input: { tenantId: string; orgId: string; templateId: string; stage?: ContactStage; segmentId?: string; topicId?: string; createdBy: string; campaignId?: string; sourceBriefId?: string; marketingCampaignId?: string; sequence?: CampaignSequenceStep }): Promise<Campaign> {
   // Idempotent on a caller-supplied deterministic id — a re-run/fork of a publish node
   // returns the existing campaign instead of minting a duplicate (replay-safe) — onto a
   // row this (tenant, org) OWNS only (ADR 0848 D1, #4485). The validation below runs on
@@ -735,7 +799,7 @@ export async function createCampaign(input: { tenantId: string; orgId: string; t
     return {
       campaignId, tenantId: input.tenantId, orgId: input.orgId, templateId: input.templateId,
       audience: { ...(input.stage ? { stage: input.stage } : {}), ...(input.segmentId ? { segmentId: input.segmentId } : {}) },
-      status: 'draft' as const, ...(input.topicId ? { topicId: input.topicId } : {}), ...(input.sourceBriefId ? { sourceBriefId: input.sourceBriefId } : {}), ...(input.marketingCampaignId ? { marketingCampaignId: input.marketingCampaignId } : {}), createdBy: input.createdBy, createdAt: now, updatedAt: now,
+      status: 'draft' as const, ...(input.topicId ? { topicId: input.topicId } : {}), ...(input.sourceBriefId ? { sourceBriefId: input.sourceBriefId } : {}), ...(input.marketingCampaignId ? { marketingCampaignId: input.marketingCampaignId } : {}), ...(input.sequence ? { sequence: input.sequence } : {}), createdBy: input.createdBy, createdAt: now, updatedAt: now,
     };
   });
   return row;
@@ -986,7 +1050,8 @@ export async function sendTestEmail(
   if (!campaign) throw new OpenwopError('not_found', 'Campaign not found.', 404, { campaignId });
   const template = await getTemplate(tenantId, orgId, campaign.templateId);
   if (!template) throw new OpenwopError('validation_error', 'Campaign template not found.', 400, { templateId: campaign.templateId });
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+  // Length first: the pattern is quadratic on a long run of dots (15 s at 100,000).
+  if (to.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
     throw new OpenwopError('validation_error', '`to` must be a valid email address.', 400, { field: 'to' });
   }
   // Review F4 — the sender check comes FIRST: with no sender configured the
@@ -1025,6 +1090,28 @@ export async function sendCampaign(
   opts: { resend?: boolean; provider?: EmailProvider; limit?: number } = {},
 ): Promise<Campaign | null> {
   return withSendLock(`${tenantId}::${campaignId}`, () => sendCampaignSerialized(tenantId, orgId, campaignId, opts));
+}
+
+/**
+ * ADR 0942 D3 layer 5 — is the MarketingCampaign this email belongs to stopped, or gone?
+ * The link is `marketingCampaignId`, else (rows from before it) the brief it was drafted
+ * from. An email with neither is never held.
+ */
+export async function marketingCampaignStop(campaign: Campaign): Promise<CampaignStopReason | 'campaign_status_unreadable' | null> {
+  try {
+    let linked = campaign.marketingCampaignId;
+    if (!linked && campaign.sourceBriefId) {
+      const ref = await campaignOfBriefRecord(campaign.tenantId, campaign.sourceBriefId, campaign.createdAt);
+      if (ref && (ref.orgId === undefined || ref.orgId === campaign.orgId)) {
+        if (ref.deleted) return 'campaign_deleted';
+        linked = ref.campaignId;
+      }
+    }
+    return linked ? await campaignStopReason(campaign.tenantId, linked) : null;
+  } catch (e) {
+    svcLog.warn('marketing campaign status unreadable; email held', { campaignId: campaign.campaignId, error: e instanceof Error ? e.message : String(e) });
+    return 'campaign_status_unreadable';
+  }
 }
 
 async function sendCampaignSerialized(
@@ -1075,6 +1162,10 @@ async function sendCampaignSerialized(
     );
   }
 
+  // ADR 1249 — every marketing email names a postal address. Refused before any dispatch.
+  const postalAddress = emailSettings?.postalAddress;
+  if (!postalAddress) throw postalAddressMissing({ campaignId });
+
   // C4 (ADR 0218): engagement instrumentation needs an ABSOLUTE, browser-reachable
   // backend base for the tracked-link + unsubscribe routes.
   //
@@ -1083,17 +1174,21 @@ async function sendCampaignSerialized(
   // public base shipped marketing mail with no opt-out at all, and no RFC 8058 header
   // could be built. That used to be called "honest degradation"; a marketing send with
   // no way to leave the list is non-compliant, so it is refused before any dispatch.
-  // `||` over trimmed values, not `??`: an EMPTY env var must fall through to the next,
-  // or `OPENWOP_EMAIL_LINK_BASE_URL=''` would hide a valid public base and 501 every send.
-  const linkBase = [process.env.OPENWOP_EMAIL_LINK_BASE_URL, process.env.OPENWOP_OAUTH_CALLBACK_BASE_URL, process.env.OPENWOP_PUBLIC_BASE_URL]
-    .map((v) => (v ?? '').trim()).find((v) => v !== '')?.replace(/\/+$/, '') ?? '';
+  const linkBase = emailLinkBase();
   if (!linkBase) {
-    throw new OpenwopError(
-      'capability_not_provided',
-      'This deployment has no public base URL, so campaign emails could not carry an unsubscribe link. Set OPENWOP_PUBLIC_BASE_URL (or OPENWOP_EMAIL_LINK_BASE_URL) to send campaigns.',
-      501,
-      { campaignId, field: 'linkBase' },
-    );
+    throw linkBaseMissing({ campaignId });
+  }
+  // ADR 0942 — a stopped campaign HOLDS its email (a deleted one, for good). Refused before the pin and
+  // before any ledger row, so the email keeps its state and its approval, nobody is marked
+  // skipped, and sending it after the campaign resumes reaches everyone once.
+  const held = await marketingCampaignStop(campaign);
+  if (held) {
+    throw new OpenwopError('conflict', held === 'campaign_status_unreadable'
+      ? 'Could not read the status of the campaign this email belongs to; nothing was sent. Try again shortly.'
+      : held === 'campaign_deleted'
+        ? 'The campaign this email belongs to was deleted, so nothing was sent. To send this content, create a new email.'
+        : `The campaign this email belongs to was ${held === 'campaign_paused' ? 'paused' : 'archived'} and has not been set to Active since, so nothing was sent. The email is kept: set the campaign to Active, then send it.`,
+    409, { campaignId, reason: held });
   }
   // ADR 0955 D7 — a sender paused by the deliverability breaker sends no marketing email; the
   // whole pass is refused up front (no per-recipient rows: nobody chose to be skipped).
@@ -1176,7 +1271,11 @@ async function sendCampaignSerialized(
   const freqWindowStartIso = new Date(Date.now() - freqWindowDays * 86_400_000).toISOString();
 
   let passFailed = 0;
+  let heldMidPass = false;
   for (const contact of batch) {
+    // ADR 0942 — the campaign can be paused while a batch runs. The rest of the batch gets
+    // no ledger row, so the email stays `sending` and "Continue sending" picks them up.
+    if (await marketingCampaignStop(campaign)) { heldMidPass = true; break; }
     const log = (status: SendStatus, error?: string): SendLog => ({ sendId: `snd:${randomUUID()}`, tenantId, campaignId, contactId: contact.contactId, status, ts: new Date().toISOString(), ...(generation ? { generation } : {}), ...(error ? { error } : {}) });
     if (!contact.email) { stats.skipped += 1; await sendLogs.put(log('skipped', 'no_email')); continue; }
     // ADR 0955 D2 — the ONE per-channel check the journeys use too (`crm/channelEligibility`),
@@ -1216,7 +1315,7 @@ async function sendCampaignSerialized(
     try {
       // ADR 0848 D7a — `linkBase` is guaranteed above, so every message is instrumented
       // and carries its unsubscribe link (or the send is refused inside, EM-19).
-      const instrumented = await instrumentBodyWithUnsubscribe(interpolate(template.body, vars, { markdown: template.format === 'markdown' }), linkBase, { tenantId, campaignId, orgId: campaign.orgId, contactId: contact.contactId, email: contact.email });
+      const instrumented = await instrumentBodyWithUnsubscribe(interpolate(template.body, vars, { markdown: template.format === 'markdown' }), linkBase, { tenantId, campaignId, orgId: campaign.orgId, contactId: contact.contactId, email: contact.email, postalAddress });
       const body = instrumented.body;
       let html: string | undefined;
       {
@@ -1276,7 +1375,7 @@ async function sendCampaignSerialized(
   // under-counts sends, which raises the rates — the safe direction).
   if (stats.sent > 0) await noteFirstSend(tenantId, campaign.orgId).catch(() => undefined);
   if (stats.sent > 0) await recordSends(tenantId, campaign.orgId, stats.sent).catch((e) => svcLog.warn('sender_health_send_count_failed', { campaignId, error: e instanceof Error ? e.message : String(e) }));
-  const exhausted = batch.length === pending.length && passFailed === 0;
+  const exhausted = batch.length === pending.length && passFailed === 0 && !heldMidPass;
   // Derive honest stats: each contact counts ONCE, by its latest ledger row
   // (a retried failure that eventually sends is 'sent', not 'failed'+'sent').
   const latestByContact = new Map<string, SendLog>();
@@ -1520,7 +1619,7 @@ registerSubjectEraser(emailEraser);
  * Census wave G (user decision 2026-11-28) — the org's email settings keep their
  * sender and approvers after the member who saved them leaves, so each row is
  * KEPT and `updatedBy` becomes the erased-user tombstone. The `senderAddress` is
- * the org's sending mailbox, not the editor, and stays. Keys start with
+ * the org's sending mailbox and `postalAddress` its mailing address, not the editor's, and both stay. Keys start with
  * `${tenantId}::` and the store has no tenant index, so rows list by key prefix.
  */
 export async function eraseEmailSettingsSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
@@ -1540,7 +1639,7 @@ async function exportEmailSettingsSubject(tenantId: string, subjectKey: string):
   const { forms } = subjectKeyForms(subjectKey);
   const saved = (await settings.listByPrefix(`${tenantId}::`))
     .filter((s) => s.tenantId === tenantId && forms.has(s.updatedBy))
-    .map((s) => ({ orgId: s.orgId, senderAddress: s.senderAddress, updatedBy: s.updatedBy, updatedAt: s.updatedAt }));
+    .map((s) => ({ orgId: s.orgId, senderAddress: s.senderAddress, ...(s.postalAddress ? { postalAddress: s.postalAddress } : {}), updatedBy: s.updatedBy, updatedAt: s.updatedAt }));
   return saved.length ? { emailSettingsSaved: saved } : {};
 }
 registerSubjectExporter(exportEmailSettingsSubject, { mirrors: ['eraseEmailSettingsSubject'] });

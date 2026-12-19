@@ -16,7 +16,7 @@
 
 import { useMediaQuery } from '../ui/useMediaQuery.js';
 import { Button } from '../ui/Button.js';
-import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ComboboxWiring } from './lib/comboboxWiring.js';
 import { useTranslation } from 'react-i18next';
 import { useAudioRecorder, blobToBase64, type RecordedAudio } from './hooks/useAudioRecorder.js';
@@ -113,6 +113,10 @@ interface Props {
   /** When provided AND `disabled` is true (turn in flight), Send morphs into Stop. */
   onCancel?: (() => void | Promise<void>) | null;
   disabled?: boolean;
+  /** Optional synchronous owner admission, checked again after attachment prep.
+   * Does not change Stop/in-flight semantics; false preserves the whole draft. */
+  canSubmit?: (text: string, hasAttachments: boolean) => boolean;
+  canStartVoice?: () => boolean;
   placeholder?: string;
   /** ADR 0192 D8 — channel-scoped `@` entries; absent ⇒ the tenant-wide list. */
   mentionEntries?: readonly AgentMentionEntry[];
@@ -188,6 +192,8 @@ export function ChatInput({
   onSend,
   onCancel,
   disabled,
+  canSubmit,
+  canStartVoice,
   placeholder,
   mentionEntries,
   disabledReason,
@@ -242,10 +248,11 @@ export function ChatInput({
   // from the persisted draft on first mount (no flash) so a refresh/crash restores
   // in-progress text. The effects below keep it in sync as the user types and
   // re-load it when `draftKey` changes (conversation switch).
-  const [text, setText] = useState(() => takeStagedComposerDraft(draftKey) ?? (draftKey ? readDraft(draftKey) : ''));
+  const [text, setText] = useState(() => draftKey ? readDraft(draftKey) : '');
   // CC-UX-2 — expose the live text by key, so a tab re-key carries it to the new key.
   const liveTextRef = useRef(text);
-  liveTextRef.current = text;
+  const committedDraft = useRef<{ key: string | undefined; text: string; initialized: boolean }>({ key: undefined, text: '', initialized: false });
+  const submittingDraft = useRef(false);
   useEffect(() => (draftKey ? registerComposerText(draftKey, () => liveTextRef.current) : undefined), [draftKey]);
   // ADR 0768 B2 — a picked `/workflow`'s typed inputs, staged for the dispatch on send.
   const [slashInputs, setSlashInputs] = useState<SlashInputsState | null>(null);
@@ -290,17 +297,24 @@ export function ChatInput({
   const recorder = useAudioRecorder();
 
   // Re-load the draft when the key changes (e.g. switching conversations swaps
-  // in that conversation's own in-progress text). Skips the initial mount —
-  // useState already seeded from the same key — so it never clobbers what the
-  // user is actively typing.
-  const lastDraftKey = useRef(draftKey);
-  useEffect(() => {
-    if (lastDraftKey.current === draftKey) return;
-    lastDraftKey.current = draftKey;
-    // A staged draft (5b) wins over the switched-in conversation's persisted
-    // draft — the deep-link that staged it is the reason for this switch.
-    setText(takeStagedComposerDraft(draftKey) ?? (draftKey ? readDraft(draftKey) : ''));
-  }, [draftKey]);
+  // in that conversation's own in-progress text). The initial committed setup
+  // also consumes its exact one-shot stage; ordinary typing only publishes
+  // the actual text and never re-reads another key.
+  useLayoutEffect(() => {
+    const previous = committedDraft.current;
+    if (!previous.initialized || previous.key !== draftKey) {
+      if (previous.initialized && previous.key) writeDraft(previous.key, previous.text);
+      // Consume a one-shot only after commit, not in a replayed initializer.
+      const next = takeStagedComposerDraft(draftKey) ?? (draftKey ? readDraft(draftKey) : '');
+      committedDraft.current = { key: draftKey, text: next, initialized: true };
+      liveTextRef.current = next;
+      if (next !== text) setText(next);
+    } else {
+      committedDraft.current = { key: draftKey, text, initialized: true };
+      liveTextRef.current = text;
+    }
+  }, [draftKey, text]);
+
 
   // ADR 0565 — live-seed lane: the selection-rewrite affordance seeds THIS
   // already-mounted composer (no navigation, so the mount-time stage above
@@ -336,9 +350,23 @@ export function ChatInput({
   // restores it. No-op when no key is supplied (ephemeral embeds).
   useEffect(() => {
     if (!draftKey) return;
-    const id = setTimeout(() => writeDraft(draftKey, text), 250);
+    const id = setTimeout(() => {
+      const current = committedDraft.current;
+      if (current.key === draftKey && current.text === text) writeDraft(draftKey, text);
+    }, 250);
     return () => clearTimeout(id);
   }, [draftKey, text]);
+
+  // A reload/unmount can precede 250ms. Flush only the actual committed key/text;
+  // never resurrect the old draft during a synchronous accepted submission.
+  useEffect(() => {
+    const flush = (): void => {
+      const current = committedDraft.current;
+      if (!submittingDraft.current && current.initialized && current.key) writeDraft(current.key, current.text);
+    };
+    window.addEventListener('pagehide', flush);
+    return () => { window.removeEventListener('pagehide', flush); flush(); };
+  }, []);
 
   // Warm the workflow @-mention cache from the backend ownership index on
   // mount (ADR 0163 follow-on) so the caller's REAL owned workflows are
@@ -400,7 +428,7 @@ export function ChatInput({
   }
 
   async function submit(): Promise<void> {
-    if (disabled) return;
+    if (disabled || canSubmit?.(text.trim(), pendingAudio !== null || pendingFiles.length > 0) === false) return;
     if (!text.trim() && !pendingAudio && pendingFiles.length === 0) return;
     if (fileLane) {
       // The lane stores the files itself; nothing becomes a model part here.
@@ -432,16 +460,21 @@ export function ChatInput({
       setAttachError(err instanceof Error ? err.message : t('attachmentFailed'));
       return;
     }
+    if (canSubmit?.(text.trim(), attachments.length > 0) === false) return;
     if (slashInputs) stageSlashInputs(slashInputs.slug, toRunInputs(slashInputs.variables, slashInputs.values));
     markSubmittingComposer(liveSink);
-    onSend(text.trim(), attachments.length > 0 ? attachments : undefined);
-    setText('');
-    // A sent message is no longer a draft — drop it immediately so a refresh
-    // right after sending doesn't resurrect the just-sent text.
-    if (draftKey) writeDraft(draftKey, '');
-    setPendingAudio(null);
-    clearPendingFiles(pendingFiles);
-    setAttachError(null);
+    submittingDraft.current = true;
+    try {
+      onSend(text.trim(), attachments.length > 0 ? attachments : undefined);
+      setText('');
+      if (draftKey) writeDraft(draftKey, '');
+      if (committedDraft.current.key === draftKey) committedDraft.current = { key: draftKey, text: '', initialized: true };
+      setPendingAudio(null);
+      clearPendingFiles(pendingFiles);
+      setAttachError(null);
+    } finally {
+      submittingDraft.current = false;
+    }
   }
 
   function onKey(e: React.KeyboardEvent<HTMLTextAreaElement>): void {
@@ -471,7 +504,8 @@ export function ChatInput({
     }
   }
 
-  const canSend = !disabled && (text.trim().length > 0 || pendingAudio !== null || pendingFiles.length > 0);
+  const canSend = !disabled && canSubmit?.(text.trim(), pendingAudio !== null || pendingFiles.length > 0) !== false
+    && (text.trim().length > 0 || pendingAudio !== null || pendingFiles.length > 0);
 
   // ADR 0768 P1 — sigil chips. Both place the caret after the sigil so the
   // picker (which reads text + cursorPos) opens on the next render.
@@ -792,6 +826,7 @@ export function ChatInput({
           // nothing (which subsumes "hide the mic when audio is unsupported").
           const canSendAudio = recorder.isSupported && supportsAudioInput !== false;
           const canLive = liveVoice?.available === true;
+          const startBlocked = canStartVoice?.() === false;
           if (liveVoice?.active) {
             // RT-8 — the live pill: the real-audio waveform (mic = clay, model = azure)
             // beside the hot stop button. The waveform only renders once the session's
@@ -896,7 +931,7 @@ export function ChatInput({
             return (
               <Menu label={t('voiceMenuLabel')} triggerTitle={t('voiceMenuLabel')}
                 triggerClassName="chatinput-mic-btn" triggerContent={<MicIcon size={18} />}
-                items={[liveItem, audioItem]} disabled={disabled ?? false} dropUp />
+                items={[liveItem, audioItem]} disabled={!!disabled || startBlocked} dropUp />
             );
           }
           if (canSendAudio) {
@@ -909,7 +944,7 @@ export function ChatInput({
           }
           if (canLive) {
             return (
-              <button type="button" onClick={() => liveVoice?.onToggle()} disabled={disabled}
+              <button type="button" onClick={() => liveVoice?.onToggle()} disabled={!!disabled || startBlocked}
                 title={t('voiceLiveStartTitle')} aria-label={t('voiceLiveStartAria')} className="chatinput-mic-btn">
                 <MicIcon size={18} />
               </button>

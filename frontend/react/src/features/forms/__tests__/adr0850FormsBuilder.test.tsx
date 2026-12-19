@@ -24,10 +24,11 @@
  * `disabled` half is the one this case pins.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { FormsRequestError, type FormDef, type Submission } from '../formsClient.js';
 import { whenProblem } from '../FieldWhenEditor.js';
+import { endingLinkOk, endingProblem, endingsForSave, followRename } from '../FormEndingsEditor.js';
 
 /**
  * The ONE typed formsClient double (grade-tests wave 8): the REAL module is
@@ -44,6 +45,7 @@ const client = vi.hoisted(() => ({
   setFormStatus: vi.fn<FC['setFormStatus']>(), listIntakeLists: vi.fn<FC['listIntakeLists']>(),
   listSubmissionsPage: vi.fn<FC['listSubmissionsPage']>(), listSubmissions: vi.fn<FC['listSubmissions']>(),
   deleteSubmission: vi.fn<FC['deleteSubmission']>(), releaseSubmission: vi.fn<FC['releaseSubmission']>(),
+  retrySubmissionContact: vi.fn<FC['retrySubmissionContact']>(),
   listFormTemplates: vi.fn<FC['listFormTemplates']>(), createFormFromTemplate: vi.fn<FC['createFormFromTemplate']>(),
 }));
 vi.mock('../formsClient.js', async (orig) => ({ ...(await orig<FC>()), ...client }));
@@ -79,6 +81,39 @@ beforeEach(() => {
   client.getForm.mockResolvedValue(form());
   client.listIntakeLists.mockResolvedValue([]);
   client.listSubmissionsPage.mockResolvedValue({ submissions: [], nextCursor: null, flaggedCount: 0, droppedCount: 0 });
+});
+
+describe('ADR 0330 correction 2026-12-15 — a lead that did not reach CRM', () => {
+  const page = (over: Partial<Submission>) => ({ submissions: [sub({ error: 'contact_create_failed', ...over })], nextCursor: null, flaggedCount: 0, droppedCount: 0 });
+
+  it('says it is being retried, and offers no button, while an automatic try is planned', async () => {
+    client.listSubmissionsPage.mockResolvedValue(page({ sinkRetry: { attempts: 2, nextAt: '2026-01-03T00:05:00.000Z' } }));
+    renderDetail();
+    expect((await screen.findByText('Not in CRM yet, retrying')).className).toContain('chip--warning');
+    expect(screen.getByText(/tried again automatically/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Add to CRM again' })).toBeNull();
+  });
+
+  it('offers the retry once the tries are over (or predate them), and shows the outcome on the row', async () => {
+    client.listSubmissionsPage.mockResolvedValue(page({}));
+    client.retrySubmissionContact.mockResolvedValueOnce({ delivered: false, submission: sub({ error: 'contact_create_failed', sinkRetry: { attempts: 7 } }) });
+    client.retrySubmissionContact.mockResolvedValueOnce({ delivered: true, submission: sub({ contactId: 'crm:1' }) });
+    renderDetail();
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to CRM again' }));
+    await waitFor(() => expect(toasts.error).toHaveBeenCalledWith(expect.stringMatching(/still couldn’t be added/)));
+    expect(client.retrySubmissionContact).toHaveBeenCalledWith('o1', 'f1', 's1');
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Add to CRM again' }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to CRM again' }));
+    await waitFor(() => expect(toasts.success).toHaveBeenCalledWith('Added to CRM.'));
+    expect(screen.queryByRole('button', { name: 'Add to CRM again' })).toBeNull();
+  });
+
+  it('never offers it for a failure that cannot pass, or for an erased person', async () => {
+    client.listSubmissionsPage.mockResolvedValue({ submissions: [sub({ error: 'no_contact_fields' }), sub({ submissionId: 's2', error: 'contact_create_failed', erasedAt: '2026-01-04T00:00:00.000Z' })], nextCursor: null, flaggedCount: 0, droppedCount: 0 });
+    renderDetail();
+    await screen.findByText('no contact fields');
+    expect(screen.queryByRole('button', { name: 'Add to CRM again' })).toBeNull();
+  });
 });
 
 describe('ADR 0850 D3/D5 — held rows', () => {
@@ -313,3 +348,131 @@ describe('ADR 0850 D7 — conditional visibility is authorable', () => {
     expect(whenProblem([{ key: 'x', type: 'text', when: { type: 'truthy', left: 'fields.later' } }, { key: 'later', type: 'text' }], 0)).toBe('controller');
   });
 });
+
+// Campaign Studio FRM-11 — the per-form response alert. Sabotages (each run, each
+// red): the box not seeded from the saved form reds 2; the flag not sent on save
+// reds 1 and 2; the explanation shown while off reds 1.
+// Campaign Studio FRM-03 — endings chosen by answer. Sabotage (run, each red):
+// endings not sent on save; an empty link sent; a broken ending saved; a rename
+// leaving the ending behind; a question after... (any question may be chosen)
+// limited to earlier ones; the stored endings not loaded; a non-https link passing.
+describe('FRM-03 — endings chosen by answer', () => {
+  const FIELDS: FormDef['fields'] = [
+    { key: 'size', label: 'Team size', type: 'select', required: true, options: ['Small', 'Large'] },
+    { key: 'agree', label: 'Agree', type: 'checkbox', required: false },
+    { key: 'notes', label: 'Notes', type: 'text', required: false },
+  ];
+  const large = { when: { type: 'equals' as const, left: 'fields.size', right: 'Large' }, message: 'Sales will call.' };
+  const save = (): void => { fireEvent.click(screen.getByRole('button', { name: /^save/i })); };
+
+  it('pure rules: what blocks an ending, what is sent, and how a rename is followed', () => {
+    expect(endingProblem(FIELDS, large)).toBeNull();
+    expect(endingProblem(FIELDS, { ...large, when: { ...large.when, left: 'fields.gone' } })).toBe('controller');
+    expect(endingProblem(FIELDS, { ...large, when: { ...large.when, right: 'Huge' } })).toBe('option');
+    expect(endingProblem(FIELDS, { when: { type: 'contains', left: 'fields.notes', right: ' ' }, message: 'x' })).toBe('value');
+    expect(endingProblem(FIELDS, { when: { type: 'equals', left: 'fields.agree', right: 'yes' }, message: 'x' })).toBe('operator');
+    // The LAST question is as good as the first: an ending is judged after every answer.
+    expect(endingProblem(FIELDS, { when: { type: 'contains', left: 'fields.notes', right: 'urgent' }, message: 'x' })).toBeNull();
+    expect(endingProblem(FIELDS, { ...large, message: '  ' })).toBe('message');
+    expect(endingProblem(FIELDS, { ...large, message: 'x'.repeat(2_001) })).toBe('message');
+    expect(endingProblem(FIELDS, { ...large, linkUrl: 'http://example.com' })).toBe('link');
+    expect(['', undefined, ' https://example.com/a '].map(endingLinkOk)).toEqual([true, true, true]);
+    expect(['example.com', 'javascript:alert(1)', 'https://u:p@example.com', `https://example.com/${'a'.repeat(2_000)}`].map(endingLinkOk)).toEqual([false, false, false, false]);
+    expect(endingsForSave([{ ...large, message: ' Hi ', linkUrl: '  ' }, { ...large, linkUrl: ' https://example.com ' }]))
+      .toEqual([{ when: large.when, message: 'Hi' }, { when: large.when, message: 'Sales will call.', linkUrl: 'https://example.com' }]);
+    expect(followRename([large, { ...large, when: { type: 'truthy', left: 'fields.agree' } }], 'size', 'team')[0]!.when.left).toBe('fields.team');
+    expect(followRename([large, { ...large, when: { type: 'truthy', left: 'fields.agree' } }], 'size', 'team')[1]!.when.left).toBe('fields.agree');
+  });
+
+  it('adds an ending on any question and saves it', async () => {
+    client.getForm.mockResolvedValue(form({ fields: FIELDS }));
+    client.updateForm.mockResolvedValue(form({ fields: FIELDS }));
+    renderDetail();
+    fireEvent.click(await screen.findByRole('button', { name: 'Add an ending' }));
+    const question = screen.getByLabelText('Question for ending 1');
+    expect(within(question).getAllByRole('option').map((o) => (o as HTMLOptionElement).value)).toEqual(['size', 'agree', 'notes']);
+    // A new ending has no message yet: it is named, and the save is blocked.
+    expect(screen.getByTestId('form-ending-problem').textContent).toBe('This ending needs a message of up to 2,000 characters.');
+    expect(screen.getByText(/Ending 1 is not complete/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Value for ending 1'), { target: { value: 'Large' } });
+    fireEvent.change(within(screen.getByTestId('form-ending')).getByLabelText('Message'), { target: { value: ' Sales will call. ' } });
+    fireEvent.change(within(screen.getByTestId('form-ending')).getByLabelText(/Link to offer/), { target: { value: 'http://example.com' } });
+    expect(screen.getByTestId('form-ending-problem').textContent).toBe('The link must be a full https:// address with no user name or password.');
+    fireEvent.change(within(screen.getByTestId('form-ending')).getByLabelText(/Link to offer/), { target: { value: '' } });
+    expect(screen.queryByTestId('form-ending-problem')).toBeNull();
+    save();
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalled());
+    expect(client.updateForm.mock.calls[0]![2].endings).toEqual([{ when: { type: 'equals', left: 'fields.size', right: 'Large' }, message: 'Sales will call.' }]);
+  });
+
+  it('opens with the stored endings, follows a key rename, and removing one saves the rest', async () => {
+    const stored = [large, { when: { type: 'truthy' as const, left: 'fields.agree' }, message: 'Thanks for agreeing.', linkUrl: 'https://example.com/next' }];
+    client.getForm.mockResolvedValue(form({ fields: FIELDS, endings: stored }));
+    client.updateForm.mockResolvedValue(form({ fields: FIELDS, endings: stored }));
+    renderDetail();
+    await screen.findByLabelText('Question for ending 2');
+    const cards = screen.getAllByTestId('form-ending');
+    expect((within(cards[1]!).getByLabelText('Message') as HTMLInputElement).value).toBe('Thanks for agreeing.');
+    expect((within(cards[1]!).getByLabelText(/Link to offer/) as HTMLInputElement).value).toBe('https://example.com/next');
+    expect(within(screen.getByLabelText('Rule for ending 2')).getAllByRole('option').map((o) => o.textContent)).toEqual(['is ticked', 'is not ticked']);
+    // Rename the first question's key: its ending follows.
+    fireEvent.change(screen.getByDisplayValue('size'), { target: { value: 'team' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Remove ending 2' }));
+    expect(screen.getAllByTestId('form-ending')).toHaveLength(1);
+    save();
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalled());
+    const sent = client.updateForm.mock.calls[0]![2];
+    expect(sent.endings).toEqual([{ when: { type: 'equals', left: 'fields.team', right: 'Large' }, message: 'Sales will call.' }]);
+    expect(sent.fields![0]!.key).toBe('team');
+  });
+
+  it('at ten no more can be added; removing them all clears them, and a form that never had one sends none', async () => {
+    client.getForm.mockResolvedValue(form({ fields: FIELDS, endings: Array.from({ length: 10 }, () => large) }));
+    client.updateForm.mockResolvedValue(form());
+    renderDetail();
+    expect(((await screen.findByRole('button', { name: 'Add an ending' })) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText('A form can have up to 10 endings.')).toBeTruthy();
+    for (let n = 10; n >= 1; n--) fireEvent.click(screen.getByRole('button', { name: `Remove ending ${n}` }));
+    expect((screen.getByRole('button', { name: 'Add an ending' }) as HTMLButtonElement).disabled).toBe(false);
+    save();
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalled());
+    expect(client.updateForm.mock.calls[0]![2].endings).toEqual([]);
+
+    // A form that never had an ending saves exactly as it did before endings existed.
+    cleanup(); client.updateForm.mockClear();
+    client.getForm.mockResolvedValue(form({ fields: FIELDS }));
+    renderDetail();
+    fireEvent.change(await screen.findByDisplayValue('Contact Us'), { target: { value: 'Renamed' } });
+    save();
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalled());
+    expect('endings' in client.updateForm.mock.calls[0]![2]).toBe(false);
+  });
+});
+
+describe('FRM-11 — notify the creator of each new response (per form, default off)', () => {
+  it('1. starts unticked, explains itself once ticked, and saves `alertOnSubmission: true`', async () => {
+    client.updateForm.mockResolvedValue(form({ alertOnSubmission: true }));
+    renderDetail();
+    const box = await screen.findByRole('checkbox', { name: /notify the form’s creator/i });
+    expect((box as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByText(/never includes the answers/)).toBeNull();
+    fireEvent.click(box);
+    expect(screen.getByText(/never includes the answers/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalled());
+    expect(client.updateForm.mock.calls[0]![2]).toMatchObject({ alertOnSubmission: true });
+  });
+
+  it('2. a form saved with the alert on opens ticked, and unticking saves `false`', async () => {
+    client.getForm.mockResolvedValue(form({ alertOnSubmission: true }));
+    client.updateForm.mockResolvedValue(form());
+    renderDetail();
+    const box = await screen.findByRole('checkbox', { name: /notify the form’s creator/i });
+    expect((box as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(box);
+    fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+    await waitFor(() => expect(client.updateForm).toHaveBeenCalled());
+    expect(client.updateForm.mock.calls[0]![2]).toMatchObject({ alertOnSubmission: false });
+  });
+});
+

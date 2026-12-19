@@ -233,8 +233,8 @@ export const messages = {
 
   // The public visitor consent banner.
   consentTitle: "Analytics on this site",
-  consentBody: "With your permission, we count page views, page speed and which page versions you see, to improve this site. Nothing is counted until you choose. You can change this at any time from “Privacy choices” at the bottom of the page.",
-  consentBodyChange: "We count page views, page speed and which page versions you see, to improve this site, unless you turn it off. You can change this at any time.",
+  consentBody: "With your permission, we count page views, page speed and which page versions you see and, on some pages, where people click and how far they scroll, to improve this site. Nothing is counted until you choose. You can change this at any time from “Privacy choices” at the bottom of the page.",
+  consentBodyChange: "We count page views, page speed and which page versions you see and, on some pages, where people click and how far they scroll, to improve this site, unless you turn it off. You can change this at any time.",
   consentStateOn: "Analytics is on for you.",
   consentStateOff: "Analytics is off for you.",
   consentFailed: "Your choice could not be saved. Please try again.",
@@ -247,7 +247,7 @@ export const messages = {
   consentStateUnset: "You have not chosen yet, so analytics is off for you.",
   consentSavedOn: "Analytics turned on.",
   consentSavedOff: "Analytics turned off.",
-  consentBodyOptOut: "We count page views, page speed and which page versions you see, to improve this site, unless you turn it off. Session recording stays off unless you tick it.",
+  consentBodyOptOut: "We count page views, page speed and which page versions you see and, on some pages, where people click and how far they scroll, to improve this site, unless you turn it off. Session recording stays off unless you tick it.",
   consentReplayLabel: "Also allow session recording.",
   consentReplayHint: "Records how you move through pages to find what is hard to use. All text and form entries are hidden before anything leaves your browser, and payment, password and health fields are never recorded.",
   consentReplayStateOn: "Session recording is on for you.",

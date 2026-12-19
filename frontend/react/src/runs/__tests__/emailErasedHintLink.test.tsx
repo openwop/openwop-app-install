@@ -92,6 +92,21 @@ describe('run detail — email egress hint destinations (ADR 0657 D7 / CONS-UX-2
     expect(screen.queryByRole('link', { name: /consent page/i })).toBeNull();
   });
 
+  it('a missing public address explains itself and offers no page that cannot fix it', async () => {
+    api.getRun.mockResolvedValue(failedRun('email_unsubscribe_base_missing'));
+    view();
+    expect(await screen.findByText(/could not carry an unsubscribe link and was not sent/i)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /email page/i })).toBeNull();
+    expect(screen.queryByRole('link', { name: /consent page/i })).toBeNull();
+  });
+
+  it('a missing postal address links the Email page, where an admin sets it', async () => {
+    api.getRun.mockResolvedValue(failedRun('email_postal_address_missing'));
+    view();
+    expect(await screen.findByText(/has no postal address set/i)).toBeTruthy();
+    expect(screen.getByRole('link', { name: /email page/i }).getAttribute('href')).toBe('/email');
+  });
+
   it('an unknown code gets neither hint nor link', async () => {
     api.getRun.mockResolvedValue(failedRun('something_else'));
     view();

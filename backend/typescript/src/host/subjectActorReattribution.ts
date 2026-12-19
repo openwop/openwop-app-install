@@ -22,6 +22,7 @@
  */
 import type { DurableCollection } from './hostExtPersistence.js';
 import { ERASED_USER_REF } from './subjectErasureRedaction.js';
+import { subjectEraserRowGuard, type SubjectEraserRowGuard } from './subjectErasure.js';
 
 const ATTEMPTS = 5;
 
@@ -41,9 +42,14 @@ export function rowsNamingSubject<T extends object>(rows: readonly T[], fields: 
 /**
  * Apply `rewrite` to each row, compare-and-swap, re-reading and retrying a lost
  * race. `rewrite` returns the next row, or null when the row no longer needs a
- * change (which also ends the retry). Throws when a row still needs a change
- * after the last attempt. Returns the rows changed. Shared by the actor
- * re-attribution below and by free-text scrubs that follow the same rules.
+ * change (which also ends the retry). Returns the rows changed. Shared by the
+ * actor re-attribution below and by free-text scrubs that follow the same rules.
+ *
+ * ADR 1237 P5 — one row never stops the rest. A row whose `rewrite` throws (a
+ * malformed row) or that still needs a change after the last attempt is a
+ * FAILED row; every other row is still rewritten. With the eraser's `guard`,
+ * failed rows are recorded there and the eraser's later stores still run (it
+ * calls `guard.done()` at its end). Without one, this throws after the last row.
  */
 export async function rewriteRowsWithCas<T extends object>(
   collection: DurableCollection<T>,
@@ -51,24 +57,24 @@ export async function rewriteRowsWithCas<T extends object>(
   rows: readonly T[],
   rewrite: (row: T) => T | null,
   label: string,
+  guard?: SubjectEraserRowGuard,
 ): Promise<number> {
+  const own = guard ?? subjectEraserRowGuard(label);
   let touched = 0;
-  const exhausted: string[] = [];
   for (const listed of rows) {
-    let cur: T | null = listed;
-    let done = false;
-    for (let attempt = 0; attempt < ATTEMPTS && cur; attempt += 1) {
-      const next = rewrite(cur);
-      if (!next) { done = true; break; }
-      if (await collection.compareAndSwap(cur, next)) { touched += 1; done = true; break; }
-      cur = await collection.get(idOf(listed));
-    }
-    if (!cur) done = true; // deleted meanwhile: nothing left naming the subject
-    if (!done) exhausted.push(idOf(listed));
+    await own.row(async () => {
+      let cur: T | null = listed;
+      for (let attempt = 0; attempt < ATTEMPTS && cur; attempt += 1) {
+        const next = rewrite(cur);
+        if (!next) return;
+        if (await collection.compareAndSwap(cur, next)) { touched += 1; return; }
+        cur = await collection.get(idOf(listed));
+      }
+      // deleted meanwhile: nothing left naming the subject
+      if (cur) own.fail(idOf(listed), `${label}: 1 row(s) still name the subject after ${ATTEMPTS} attempts`);
+    }, idOf(listed));
   }
-  if (exhausted.length > 0) {
-    throw new Error(`${label}: ${exhausted.length} row(s) still name the subject after ${ATTEMPTS} attempts`);
-  }
+  if (!guard) own.done();
   return touched;
 }
 

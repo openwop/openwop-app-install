@@ -11,7 +11,7 @@ import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { openStorage } from '../src/storage/index.js';
 import { seedDemoPeople } from '../src/host/demoPeopleSeed.js';
-import { seedDemoProduction, clearDemoProduction, countDemoProduction } from '../src/host/demoProductionSeed.js';
+import { seedDemoProduction, clearDemoProduction, countDemoProduction } from '../src/features/production/demoProductionSeed.js';
 import { listVendors, listPlans } from '../src/features/production/productionService.js';
 import { listOrgs } from '../src/host/accessControlService.js';
 

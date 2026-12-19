@@ -38,6 +38,12 @@ set -euo pipefail
 # ADR 0991 — nothing the gate runs may publish to the cross-machine release bus
 # (the train that RUNS this gate publishes for it, outside this process).
 export OPENWOP_RELEASE_BUS=off
+# ADR 1242 D7 — nothing pages from inside a gate. Every deliverer (the app's
+# alert emitter and evaluate endpoint, scripts/alert-test.sh, the notifier)
+# refuses while this marker is set, and every child process inherits it: the
+# merge train, certify, e2e boots. A test that exercises emission clears it
+# for itself (test/adr1242-*.test.ts).
+export OPENWOP_IN_GATE=1
 
 # A git hook runs with GIT_DIR (and in a linked worktree GIT_INDEX_FILE etc.)
 # exported. Every fixture below that does `git init`/`git config` in a temp dir
@@ -54,6 +60,22 @@ if [ -f "$ROOT/scripts/lib/pin-node.sh" ]; then . "$ROOT/scripts/lib/pin-node.sh
 # ADR 0976 — quick mode runs no suite, so it neither queues behind a running gate
 # nor registers with the broker as one.
 QUICK="${OPENWOP_CI_QUICK:-0}"
+# ADR 1253 P0 — when this gate was first entered, before the heavy-slot queue and
+# the preflight wait (both `exec` back into this script, so it travels in the
+# environment). Read once below, for the `wait` row of the stage-times log.
+export CI_ENTERED_AT="${CI_ENTERED_AT:-$(date +%s)}"
+
+# ADR 1253 D1 — has this exact commit already passed this exact gate on this
+# machine (scripts/lib/gate-verdict.sh says what "exact" covers)? MEASUREMENT
+# ONLY: the gate always runs, and a hit is logged as a `would-reuse` row. There
+# is no mode that skips; the library's header says why.
+GATE_REUSE_HIT=""
+if [ -f "$ROOT/scripts/lib/gate-verdict.sh" ]; then
+  # shellcheck source=lib/gate-verdict.sh
+  . "$ROOT/scripts/lib/gate-verdict.sh"
+  if [ "$QUICK" = 1 ]; then gate_verdict_init "$ROOT" quick "$@" || true; else gate_verdict_init "$ROOT" full "$@" || true; fi
+  GATE_REUSE_HIT="$(gate_verdict_lookup)" || GATE_REUSE_HIT=""
+fi
 
 # ADR 0974 — register this gate with the Tracegate broker in OBSERVE mode: it
 # waits for nothing and changes nothing; it records what the broker would have
@@ -155,7 +177,62 @@ ledger_append() { # ledger_append <path> <outcome>
 # Every step banner carries the gate's elapsed time (ADR 0863), so a log answers
 # "where did the time go" without anyone having to re-run with timestamps.
 CI_T0=$(date +%s)
-step() { printf '\n\033[1m▶ %s\033[0m \033[2m[+%ss]\033[0m\n' "$*" "$(( $(date +%s) - CI_T0 ))"; }
+# ADR 1253 P0 — each step, lane and join also lands as a row in
+# <git-common-dir>/stage-times-<host>.tsv (scripts/lib/stage-times.sh). A log,
+# never a gate input. (Guarded: a test fixture may copy this script without it.)
+if [ -f "$ROOT/scripts/lib/stage-times.sh" ]; then
+  # shellcheck source=lib/stage-times.sh
+  . "$ROOT/scripts/lib/stage-times.sh"
+  case "${CI_ENTERED_AT:-}" in ''|*[!0-9]*) CI_ENTERED_AT=$CI_T0 ;; esac   # an inherited non-number must not stop the gate
+  stage_row wait "heavy slot + preflight" "$(( CI_ENTERED_AT - CI_T0 ))" "$(( CI_T0 - CI_ENTERED_AT ))" 0
+  if [ -n "${GATE_REUSE_HIT:-}" ]; then
+    stage_row would-reuse "gate (this commit was green at $GATE_REUSE_HIT)" 0 0 0
+    echo "gate verdict (shadow, ADR 1253 D1): this exact commit passed this gate at $GATE_REUSE_HIT; running it again (this log never skips a gate)."
+  fi
+else
+  stage_row() { :; }; stage_open() { :; }; stage_close() { :; }; stage_lane_enter() { :; }
+fi
+unset CI_ENTERED_AT   # a gate this one starts measures its own wait
+step() { stage_open "$*"; CI_LAST_STEP="$*"; printf '\n\033[1m▶ %s\033[0m \033[2m[+%ss]\033[0m\n' "$*" "$(( $(date +%s) - CI_T0 ))"; }
+
+# >>> keep-going statics (ADR 1252 D1; scripts/test-ci-statics-keep-going.sh extracts this block)
+# A static check that fails no longer stops the gate on the spot. The gate records
+# it and runs the remaining static checks, then stops before the first suite with
+# the whole list. MEASURED 2026-12-18 (the 35-PR Campaign Studio batch): four gate
+# runs in a row each stopped on ONE static failure (a pack version, the backend
+# typecheck, the import closure, the frontend lint and build), so each finding
+# cost a full restart. One run would have named all four.
+# Only one-shot external commands go through `sc` (a `||` turns off `set -e`
+# inside a function or subshell, so never wrap one of those). A failure in a step
+# that is NOT wrapped still stops the gate at once, and the EXIT trap then prints
+# the static failures collected so far. OPENWOP_CI_STATICS_KEEP_GOING=0 stops at
+# the first failure, as before.
+CI_LAST_STEP=""
+STATIC_FAILS=()
+sc() { # sc <command…> — run one static check; on red, record it and go on
+  local rc=0
+  "$@" || rc=$?
+  [ "$rc" -eq 0 ] && return 0
+  [ "${OPENWOP_CI_STATICS_KEEP_GOING:-1}" != 0 ] || exit "$rc"
+  local cmd="$*"
+  STATIC_FAILS+=("${CI_LAST_STEP:-static check} — ${cmd//$ROOT\//} (exit $rc)")
+  printf '\033[31m✗ static check failed (exit %s): recorded; the gate runs the remaining static checks and stops before the suites (OPENWOP_CI_STATICS_KEEP_GOING=0 stops here)\033[0m\n' "$rc"
+}
+in_dir() ( cd "$1" && shift && "$@" ) # in_dir <dir> <command…> — in a subshell, so the gate's cwd never moves
+sc_in() { sc in_dir "$@"; } # sc_in <dir> <command…> — sc, from <dir>
+statics_summary() { # print the recorded static failures, if any (the EXIT trap calls it too)
+  [ "${#STATIC_FAILS[@]}" -gt 0 ] || return 0
+  printf '\n\033[1;31m✗ %s static check(s) failed:\033[0m\n' "${#STATIC_FAILS[@]}"
+  printf '    %s\n' "${STATIC_FAILS[@]}"
+}
+statics_verdict() { # after the last static check: stop here if any failed
+  [ "${#STATIC_FAILS[@]}" -gt 0 ] || return 0
+  statics_summary
+  STATIC_FAILS=()
+  echo "The suites did not run: fix the static checks above first."
+  exit 1
+}
+# <<< keep-going statics
 skip() { printf '\n\033[2m↷ skipped %s\033[0m\n' "$*"; }
 
 # ── DEBT-3: make a load-induced red run SELF-DIAGNOSING ────────────────────────
@@ -216,12 +293,13 @@ bg_lane_start() { # bg_lane_start <name> <fn>
   local name="$1" fn="$2" log
   if [ "${OPENWOP_CI_SERIAL_LANES:-0}" = 1 ]; then "$fn"; return; fi
   log="$(mktemp "${TMPDIR:-/tmp}/owp-ci-lane-$name.XXXXXX")"
+  [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ] || printf 'ci run artifact (background-%s): %s\n' "$name" "$log"
   # The lane times itself (ADR 0880 step 4): once Tracegate shrinks the vitest
   # lanes, a background lane can become the critical path, and the join line
   # below says which one and by how much.
   # An EXIT trap, never `"$fn" || rc=$?`: a `||` would switch off `set -e` inside
   # the lane, and a lane that failed mid-way would then report green.
-  ( _s=$(date +%s); trap 'echo "  (background lane '"$name"' ran $(( $(date +%s) - _s ))s)"' EXIT; "$fn" ) > "$log" 2>&1 < /dev/null &
+  ( _s=$(date +%s); stage_lane_enter "$name"; trap '_rc=$?; stage_close "$_rc"; stage_row lane-total "'"$name"'" "$(( _s - CI_T0 ))" "$(( $(date +%s) - _s ))" "$_rc"; echo "  (background lane '"$name"' ran $(( $(date +%s) - _s ))s)"' EXIT; "$fn" ) > "$log" 2>&1 < /dev/null &
   BG_LANES="$BG_LANES $name:$!:$log"
   echo "  running in the background: $name (pid $!, log $log)"
 }
@@ -235,7 +313,9 @@ bg_lane_join() { # bg_lane_join <name>
   local t0; t0=$(date +%s)
   wait "$pid" || rc=$?
   BG_LANES="$rest"
-  cat "$log"; rm -f "$log"
+  cat "$log"
+  if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then rm -f "$log"; fi
+  stage_row join "$1" "$(( t0 - CI_T0 ))" "$(( $(date +%s) - t0 ))" "$rc"
   echo "  (the gate waited $(( $(date +%s) - t0 ))s for background lane $1 at this join)"
   [ "$rc" -eq 0 ] || { echo "background lane '$1' FAILED (exit $rc)"; exit "$rc"; }
 }
@@ -246,10 +326,13 @@ bg_lanes_live() { # print the names of background lanes still running
 }
 bg_lanes_kill() {
   local e pid
-  for e in $BG_LANES; do pid="${e#*:}"; gate_kill_tree "${pid%%:*}"; rm -f "${pid#*:}"; done
+  for e in $BG_LANES; do
+    pid="${e#*:}"; gate_kill_tree "${pid%%:*}"
+    if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then rm -f "${pid#*:}"; fi
+  done
   BG_LANES=""
 }
-trap 'rc=$?; bg_lanes_kill; bash "$ROOT/scripts/preflight-suite.sh" --release >/dev/null 2>&1; [ "$rc" -ne 0 ] && ci_load_note; exit $rc' EXIT
+trap 'rc=$?; statics_summary; stage_close "$rc"; stage_row run-total gate 0 "$(( $(date +%s) - CI_T0 ))" "$rc"; if command -v gate_verdict_record >/dev/null 2>&1; then gate_verdict_record "$rc" "$ROOT" || true; fi; bg_lanes_kill; bash "$ROOT/scripts/preflight-suite.sh" --release >/dev/null 2>&1; [ "$rc" -ne 0 ] && ci_load_note; exit $rc' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -351,9 +434,20 @@ for d in backend/typescript frontend/react; do
   shasum -a 256 "$ROOT/$d/package-lock.json" | cut -d' ' -f1 > "$ROOT/$d/node_modules/.openwop-ci-lock-sha"
 done
 
+# >>> adopter check (ADR 1210 D2; scripts/test-adopter-check.sh extracts this block)
+# A white-label fork's own gate, scripts/adopter-check.sh, which upstream never
+# ships. Run first among the checks (it is meant to take seconds) and in quick
+# mode too, so a train is never green on a tree its fork's pre-push refuses.
+# Absent: printed as skipped, never silently green. Contract: scripts/lib/adopter-check.sh.
+step "adopter check: the fork's own scripts/adopter-check.sh (ADR 1210 D2)"
+# shellcheck source=lib/adopter-check.sh
+. "$ROOT/scripts/lib/adopter-check.sh"
+adopter_check "$ROOT" gate
+# <<< adopter check
+
 # >>> static checks (ADR 1228: scripts/lib/docs-lane-static.sh runs exactly this block for the docs lane)
 step "vendored schemas: load-bearing drift guard"
-node "$ROOT/scripts/check-vendored-schemas.mjs"
+sc node "$ROOT/scripts/check-vendored-schemas.mjs"
 
 # ADR 0550 (H48) — the vendored fixture tree and the pinned conformance package
 # are two independent inputs to one behaviour: the HOST loads only
@@ -361,10 +455,10 @@ node "$ROOT/scripts/check-vendored-schemas.mjs"
 # package copy. They drifted silently for months — 7 files missing at the pin —
 # and H47 caught it only because it happened to touch two of them by hand.
 step "vendored fixtures: parity with the pinned conformance suite (ADR 0550 / H48)"
-node "$ROOT/scripts/check-vendored-fixtures.mjs"
+sc node "$ROOT/scripts/check-vendored-fixtures.mjs"
 
 step "ADR numbering: every 'ADR NNNN' resolves, and resolves UNIQUELY (CRMGAP-17)"
-node "$ROOT/scripts/check-adr-refs.mjs"
+sc node "$ROOT/scripts/check-adr-refs.mjs"
 
 # v1 retirement is ATOMIC and gated on the EOS clock (2026-12-04, ADR 0642), so
 # this canNOT demand zero — `versioning.md` §1.1 requires a 1.x preferredVersion
@@ -372,17 +466,17 @@ node "$ROOT/scripts/check-adr-refs.mjs"
 # migration surface does not GROW: every new /v1/ call site is one more thing to
 # move on cutover day, and the SPA already carries 630 of them.
 step "chain-pack event names: a protocol event or a registered vendor org (ADR 0683)"
-node "$ROOT/scripts/check-pack-event-names.mjs"
+sc node "$ROOT/scripts/check-pack-event-names.mjs"
 
 step "v1 reliance: the migration surface does not grow (ADR 0642)"
-node "$ROOT/scripts/check-v1-reliance.mjs"
+sc node "$ROOT/scripts/check-v1-reliance.mjs"
 
 # ADR 0548's program roll-up is DERIVED from its children's Status lines. The
 # hand-kept version trailed six program merges before anyone noticed, and no
 # gate could say so — the only test citing 0548 pins wire negative space, not
 # the roll-up. Now a child ADR moving reds here until the umbrella is re-read.
 step "docs: ADR 0548 program roll-up matches its children"
-node "$ROOT/scripts/adr-rollup.mjs" --check
+sc node "$ROOT/scripts/adr-rollup.mjs" --check
 
 # ADR 0556 P0 — the STATIC half of the cardinality lint. An unbounded metric
 # label (tenant/run/user id, a resolved URL path) turns a metric into a
@@ -391,7 +485,7 @@ node "$ROOT/scripts/adr-rollup.mjs" --check
 # can see it — so it is a gate, not a review item. The runtime half
 # (`guardAttributes`) covers labels whose NAME is computed at the call site.
 step "metric labels: no unbounded dimension in METRIC_CATALOG (ADR 0556 P0)"
-node "$ROOT/scripts/check-metric-labels.mjs"
+sc node "$ROOT/scripts/check-metric-labels.mjs"
 
 # replay.md requirement 4 — every pack-manifest node must declare a role from
 # the closed taxonomy, and the derived floor snapshot must be current. A missing
@@ -400,12 +494,12 @@ node "$ROOT/scripts/check-metric-labels.mjs"
 # `core.storage.blob-put` (ADR 0563) and the ten `core.openwop.http.*` senders
 # (the ADR 0533 correction) each shipped a replay that re-fired a real effect.
 step "side-effect floor: manifest roles declared + snapshot current (replay.md req 4)"
-node "$ROOT/scripts/gen-side-effect-floor.mjs" --check
+sc node "$ROOT/scripts/gen-side-effect-floor.mjs" --check
 
 # openwop#1763 `cors-preflight-admits` — the preflight allow-list's spec half is
 # GENERATED from the pinned OpenAPI (both majors); a stale snapshot fails here.
 step "cors preflight: allow-list spec half matches the pinned OpenAPI"
-node "$ROOT/scripts/gen-cors-request-headers.mjs" --check
+sc node "$ROOT/scripts/gen-cors-request-headers.mjs" --check
 
 # ADR 0572 P2 — the served-set ratchet. Per the steward's ruling (#999), a typeId
 # is discharged only by SERVING the source run's recorded outcome; a guarded-seam
@@ -442,7 +536,7 @@ STEWARD_LANE=1
 [ "$STEWARD_LANE_MODE" = take ] || STEWARD_LANE=0
 if [ "$STEWARD_LANE" = 1 ]; then
   step "served-set ratchet: undischarged floor may only shrink (ADR 0572 P2)"
-  node "$ROOT/scripts/gen-served-set.mjs" --check
+  sc node "$ROOT/scripts/gen-served-set.mjs" --check
 else
   step "served-set ratchet: SKIPPED — docs/steward/ absent (adopter bundle; the steward lane is stripped by build-whitelabel-zip.sh)"
 fi
@@ -454,7 +548,7 @@ fi
 # them exit 0 having checked NOTHING (#3070 class). A gate that cannot fail is
 # worse than no gate; this one fails first.
 step "entry guards: no hand-rolled import.meta.url/argv[1] comparison (zero gate)"
-node "$ROOT/scripts/check-entry-guard.mjs"
+sc node "$ROOT/scripts/check-entry-guard.mjs"
 
 # H98 — the root Dockerfile moved to `npm ci` in #2680/#2696 and the OTHER build
 # configs did not, for months, because nothing looked. `npm install` on npm >= 11.5
@@ -462,13 +556,13 @@ node "$ROOT/scripts/check-entry-guard.mjs"
 # present-but-unloadable). This gate carries a REQUIRED-paths floor so a glob that
 # stops matching fails loudly instead of printing a clean scan of nothing.
 step 'build configs: `npm ci`, never `npm install` (zero gate)'
-node "$ROOT/scripts/check-build-installs.mjs"
+sc node "$ROOT/scripts/check-build-installs.mjs"
 
 step "feature-dependency map: docs/FEATURE-DEPENDENCIES.md is current (ADR 0446)"
-node "$ROOT/scripts/gen-feature-deps.mjs" --check
+sc node "$ROOT/scripts/gen-feature-deps.mjs" --check
 
 step "content-rules tables: every pack's generated copy matches the host table (ADR 0946 D3)"
-node "$ROOT/scripts/gen-content-rules.mjs" --check
+sc node "$ROOT/scripts/gen-content-rules.mjs" --check
 
 # ADR 0555 P0 — `steward` trust is attested by a COMMITTED digest per vendored
 # pack, never by "it was in the packs dir" (which two env vars can redefine).
@@ -476,36 +570,53 @@ node "$ROOT/scripts/gen-content-rules.mjs" --check
 # drifted pack stops dispatching. This step is the tripwire that keeps the
 # manifest and the vendored bytes from parting company.
 step "steward manifest: packs/.steward-manifest.json matches the vendored packs (ADR 0555 P0)"
-node "$ROOT/scripts/gen-steward-manifest.mjs" --check
+sc node "$ROOT/scripts/gen-steward-manifest.mjs" --check
 
 # The bundle strips .claude/ and .agents/ with the steward lane; the rule for
 # when this skips lives in scripts/lib/steward-lane.sh (skill_mirror_lane).
 if [ "$(skill_mirror_lane "$ROOT" "$STEWARD_LANE_MODE")" = take ]; then
   step "agent-skill mirror: .agents/skills matches .claude/skills"
-  node "$ROOT/scripts/check-agent-skill-mirror.mjs"
+  sc node "$ROOT/scripts/check-agent-skill-mirror.mjs"
 else
   step "agent-skill mirror: SKIPPED — .claude/skills and .agents/skills absent (adopter bundle; stripped by build-whitelabel-zip.sh)"
 fi
 
 step "root docs: only adopter deliverables at the repo root (steward reports live in docs/steward/)"
-node "$ROOT/scripts/check-root-docs.mjs"
+sc node "$ROOT/scripts/check-root-docs.mjs"
 step "default page drift: the ADR 0027 default home page exists TWICE and must agree"
-node "$ROOT/scripts/check-default-page-drift.mjs"
-step "pinned visual baselines: every -pinned image was rendered beside its -darwin twin (ADR 0863 D9)"
-node "$ROOT/scripts/check-pinned-baselines.mjs"
+sc node "$ROOT/scripts/check-default-page-drift.mjs"
+step "pinned visual baselines: every visual spec has -pinned baselines, every -darwin twin was rendered beside its -pinned image (ADR 1210 D1, ADR 0863 D9)"
+sc node "$ROOT/scripts/check-pinned-baselines.mjs"
+step "e2e locators: brittle locators (CSS class, nth, XPath, clicked raw text) may only shrink (no-growth ratchet)"
+# A functional spec that finds its element by class, position or copy goes red on an
+# intended restyle, reorder or copy edit. The specs stay in the gate; this keeps them from
+# getting MORE brittle. Its behaviour test and the touched-route selector's are pure node
+# over temp fixtures (~1 s), so they run here, where the quick check runs them too.
+sc node "$ROOT/scripts/check-e2e-locators.mjs"
+sc node --test "$ROOT/scripts/test-check-e2e-locators.mjs" "$ROOT/scripts/test-select-e2e-specs.mjs"
+# Its behaviour, and the lane finder's (find, start, one-line refusal): stub docker, no browser.
+sc bash "$ROOT/scripts/test-pinned-visual-lane.sh"
+
+step "test admission: a NEW test file names the break only it catches (grandfather list may only shrink)"
+# The suite grew by 572 test files in 25 days while 1 was deleted (measured 2026-12-18).
+# A new CASE in an existing file needs nothing; a new FILE needs a `unique-kill:` line.
+# The script skips only in an adopter bundle (both steward markers absent) and FAILS
+# when the list is missing from the full repo, so deleting the list cannot disarm it.
+node "$ROOT/scripts/check-test-admission.mjs"
+node --test "$ROOT/scripts/test-check-test-admission.mjs"
 
 step "chain packs: content changed ⇒ version bumped (the registry copy WINS — ADR 0370)"
-node "$ROOT/scripts/check-pack-version-bump.mjs"
+sc node "$ROOT/scripts/check-pack-version-bump.mjs"
 # ADR 0525 — a pack's schema `$id` must name that pack's CURRENT version. Ported
 # from openwop-registry, where the same check had lived only as an inline CI
 # heredoc and could not be run locally; running it HERE, where node packs are
 # authored, found 122 drifts the registry would only have seen at publish time.
-node "$ROOT/scripts/check-pack-schema-ids.mjs"
+sc node "$ROOT/scripts/check-pack-schema-ids.mjs"
 # ADR 0525 — a steward data-probe must be able to MATCH what it claims to
 # measure. A wrong predicate returns 0 rows, and 0 rows is what most of these
 # declare "healthy" — so a broken probe reads as a passing one.
 if [ "$STEWARD_LANE" = 1 ]; then
-  node "$ROOT/scripts/check-steward-probes.mjs"
+  sc node "$ROOT/scripts/check-steward-probes.mjs"
 else
   echo "check-steward-probes: SKIPPED — docs/steward/ absent (adopter bundle)"
 fi
@@ -529,6 +640,10 @@ step "gate tooling: the gate's own port/process helpers (GATE-5)"
 # found only by running the failure case, so those probes are assertions now.
 bash "$ROOT/scripts/test-gate-tooling.sh"
 node --test "$ROOT/scripts/test-ci-e2e-evidence.mjs"
+node --test "$ROOT/scripts/test-stage-times.mjs"
+node --test "$ROOT/scripts/test-stage-verdicts.mjs"
+node --test "$ROOT/scripts/test-gate-verdict.mjs"
+node --test "$ROOT/scripts/test-stage-times-share.mjs"
 
 step "heavy slot: one heavy step at a time machine-wide (ADR 1166 D2)"
 # The slot is what keeps per-PR checks from swapping the machine into false
@@ -537,14 +652,26 @@ step "heavy slot: one heavy step at a time machine-wide (ADR 1166 D2)"
 bash "$ROOT/scripts/test-heavy.sh"
 step "node pin: the gate runs the Node major .nvmrc names, whatever PATH starts with"
 bash "$ROOT/scripts/test-pin-node.sh"
+step "adopter check slot: present-green passes, present-red fails the gate and the push, absent prints skipped (ADR 1210 D2)"
+bash "$ROOT/scripts/test-adopter-check.sh"
 
-step "night window: the window is a mechanism, not a convention (ADR 1166 P4)"
-# It refuses outside the window, picks PRs smallest-first, runs nothing on a
-# dry-run, and refuses to deploy without the user's approval file.
+step "release pass: a mechanism, not a convention, at any hour (ADR 1166 P4)"
+# It runs at any hour (the night window is retired; old window settings are
+# ignored), picks PRs smallest-first, runs nothing on a dry-run, and refuses to
+# deploy without the user's approval file.
 bash "$ROOT/scripts/test-night-run.sh"
 step "drain: no train while bare main is red on the quick checks; one bus note per red sha"
 # Stub npm/gh/gcloud/heavy and HOME: never the real bus, slot or ~/.config/openwop.
 bash "$ROOT/scripts/test-drain-main-health.sh"
+step "heartbeat: gates the oldest smash hold on a free tick, never a manual hold, no retry of a red at the same main (ADR 1210 D3)"
+# Temp repos, temp OPENWOP_CFG_DIR, stub heavy/bus/smash-gate: never the real slot or ~/.config/openwop.
+bash "$ROOT/scripts/test-heartbeat-smash-gate.sh"
+step "heartbeat: a smash hold keeps deploys held until a green gate covers every smash-merged commit, then releases them"
+# Temp origin + clone, temp OPENWOP_CFG_DIR, stub bus/slot/curl: never the real bus or ~/.config/openwop.
+bash "$ROOT/scripts/test-heartbeat-smash-hold.sh"
+step "drain: a risky PR trains only with local/review success on its exact head; drain.pause stops new trains"
+# Real risk-rules.mjs on a throwaway origin/main; stub gh/npm/gcloud/heavy and HOME.
+bash "$ROOT/scripts/test-drain-review.sh"
 step "packs:prune: removes dangling links, reports stale registry chain packs (parks only with --park-stale), --check changes nothing"
 # Never run against ~/.openwop-packs: the test points OPENWOP_PACK_DIR at a temp dir.
 bash "$ROOT/scripts/test-prune-dangling-packs.sh"
@@ -584,7 +711,14 @@ run_selftests() {
   set -e
   echo "▶ deploy gates: preflight + verify actually refuse (ADR 0518 / ADR 0530)"
   bash "$ROOT/scripts/test-deploy-gates.sh"
+  bash "$ROOT/scripts/test-verify-deploy-shell.sh"
   node --test --test-concurrency=1 "$ROOT/scripts/test-owned-deploy.mjs"
+  echo
+  echo "▶ RLS live trigger: an RLS diff needs a pg-live run in the review lane (ADR 1235 B2)"
+  node --test "$ROOT/scripts/test-rls-live-trigger.mjs"
+  echo
+  echo "▶ pipeline watchdog: a stuck heavy slot is named, a healthy one is quiet (ADR 1253 D6)"
+  node --test "$ROOT/scripts/test-pipeline-watchdog.mjs"
   echo
   echo "▶ healthy deploys: the canary rolls back by name, the migration guard holds what it must (ADR 1169 F5/F6; all fakes)"
   node --test --test-concurrency=1 "$ROOT/scripts/test-healthy-deploys.mjs"
@@ -606,6 +740,11 @@ run_selftests() {
   node --test --test-concurrency=1 "$ROOT/scripts/test-tracegate-report.mjs"
   bash "$ROOT/scripts/test-tracegate-package-shadow.sh"
   bash "$ROOT/scripts/test-tracegate-daemon-portability.sh"
+  bash "$ROOT/scripts/test-tracegate-daemon-plist.sh"
+  bash "$ROOT/scripts/test-tracegate-daemon-linux.sh"
+  echo
+  echo "▶ the next train's composition: one rule for the drain and the speculative prover (ADR 1237 P4)"
+  bash "$ROOT/scripts/test-train-compose.sh"
   echo
   echo "▶ payload ratchet: a subset run never judges an admission stale (ADR 0702 × ADR 0880)"
   node --test "$ROOT/scripts/test-audit-event-payloads.mjs"
@@ -624,6 +763,7 @@ run_selftests() {
   node --test --test-concurrency=1 "$ROOT/scripts/test-remote-gate-supervisor.mjs"
   node --test --test-concurrency=1 "$ROOT/scripts/test-remote-gate-e2e.mjs"
   node --test "$ROOT/scripts/test-remote-gate-gcp.mjs" "$ROOT/scripts/test-remote-gate-budget-stop.mjs"
+  node --test --test-concurrency=1 "$ROOT/scripts/test-remote-gate-static.mjs"
   echo
   echo "▶ cost sentinel: a tagged warm revision, an idle burner or unlisted capacity is a FAIL (ADR 1234)"
   node --test "$ROOT/scripts/test-cost-sentinel.mjs"
@@ -633,6 +773,11 @@ run_selftests() {
   echo
   echo "▶ serial lane: load-sensitive files leave the parallel run, run on one worker, and a red one fails the gate"
   bash "$ROOT/scripts/test-serial-lane.sh"
+  echo "▶ keep-going statics: every static failure is reported in one run, and the gate stops before the suites (ADR 1252 D1)"
+  bash "$ROOT/scripts/test-ci-statics-keep-going.sh"
+  bash "$ROOT/scripts/test-ci-suites-keep-going.sh"
+  echo "▶ train version hook: sibling PRs that claim one pack version land under different ones (ADR 1252 D3)"
+  node --test "$ROOT/scripts/test-train-allocate-versions.mjs"
   echo "▶ quarantine: joins on N flakes in the window, leaves on M clean full-load runs, never makes a critical file non-blocking (ADR 1231)"
   node "$ROOT/scripts/lib/quarantine-selftest.mjs"
   echo
@@ -645,14 +790,35 @@ run_selftests() {
   echo "▶ merge-train: the train allocates pack versions; what lands is still the gated tree (ADR 1199)"
   bash "$ROOT/scripts/test-merge-train-allocate.sh"
   echo
+  echo "▶ merge-train: builds on and lands into origin/HEAD (Book AI's bookai/main), never a hardcoded origin/main"
+  bash "$ROOT/scripts/test-merge-train-base.sh"
+  echo
+  echo "▶ train-ready: the daemon records pre-gate verdicts, the selector reads them honestly (fake gh, offline)"
+  bash "$ROOT/scripts/test-train-ready.sh"
+  echo
   echo "▶ merge-train: a flaky red lands as GREEN-WITH-FLAKY, critical and wrong-value reds never do; adaptive batches, one-sided bisect, delta re-gate (ADR 1229)"
   bash "$ROOT/scripts/test-merge-train-flaky.sh"
+  echo
+  echo "▶ train blame: which PR a red train points at, advisory (ADR 1253 D3)"
+  node --test "$ROOT/scripts/test-train-blame.mjs"
+  echo "▶ release state: merged, live, cleaned — read-only (ADR 1253 D6)"
+  node --test "$ROOT/scripts/test-release-state.mjs"
   echo
   echo "▶ docs lane: a docs-only PR merges on a small exact gate; a train skips its re-gate only for docs no test can see (ADR 1228)"
   bash "$ROOT/scripts/test-docs-lane.sh"
   echo
+  echo "▶ white-label zip: the docs-lane tsv names only files the zip ships (KickTodo #192)"
+  bash "$ROOT/scripts/test-whitelabel-docs-lane-tsv.sh"
+  echo
   echo "▶ release bus: advisory, never blocks, never changes a train's exit (ADR 0991; fake gcloud, offline)"
   bash "$ROOT/scripts/test-release-bus.sh"
+  node --test "$ROOT/scripts/lib/release-bus-listen.test.mjs"  # D10 listener: addresses, fromSelf, cursor, rotation
+  echo
+  echo "▶ gcloud storage: no worker pool, and a timed-out call leaves no process behind (fake gcloud, offline)"
+  bash "$ROOT/scripts/test-gcloud-storage-orphans.sh"
+  echo
+  echo "▶ visual lane: re-baseline pushes plainly, edits one comment, labels; nightly drift is one bus note (fake gh, offline)"
+  bash "$ROOT/scripts/test-visual-lane.sh"
   echo
   echo "▶ batch branches: quick-checked merges, one gate at close, a red close bisects and reverts (ADR 0976)"
   bash "$ROOT/scripts/test-batch.sh"
@@ -660,8 +826,16 @@ run_selftests() {
   echo "▶ integrator: ready PRs by status, footprint sub-batches, fix requests, the off switch (ADR 1169 F2a/F3/F7)"
   bash "$ROOT/scripts/test-batch-auto.sh"
   echo
+  echo "▶ release-tooling sync: clean merge, a conflict holds its users, no broken reference, idempotent (fake gh, offline)"
+  bash "$ROOT/scripts/test-sync-release-tooling.sh"
+  echo
   echo "▶ review lane: a risky PR passes only with a sabotage witness per area, on its exact head (ADR 1169 F4; fake gh, offline)"
   node --test --test-concurrency=1 "$ROOT/scripts/test-review-lane.mjs"
+  echo
+  echo "▶ proofline kit lane: it sits before every vitest lane, a red or hung kit stops the gate, an empty one is red (ADR 1237 P5)"
+  bash "$ROOT/scripts/test-proofline-kit-lane.sh"
+  echo "▶ proofline A/B: report mode runs off the gate (daemon nightly), on/unknown stay in the gate and enforce (ADR 1237 P2)"
+  bash "$ROOT/scripts/test-proofline-ab-offgate.sh"
   echo
   echo "▶ /qualify-live runner: outcomes stay honest and keys rotate (loopback fake host, no key, no spend)"
   # build-whitelabel-zip.sh strips .claude/ (steward meta) but ships this script, so a white-label tree has no skill to test.
@@ -748,7 +922,20 @@ step "backend: typecheck (tsc --noEmit)"
 # asserting a check that was never run. Naming a gate is not running it.
 #
 # Placed BEFORE the build: a type error should cost seconds, not a full bundle.
-( cd "$ROOT/backend/typescript" && npm run typecheck )
+sc_in "$ROOT/backend/typescript" npm run typecheck
+
+step "proofline kit: start-up manifest + whole-app rules, before any vitest lane (ADR 1237)"
+# One boot of the app writes the host manifest (stores, routes, DSAR erasers and
+# exporters, org-delete hooks, features, pack pins, settings, host slots); the kit
+# then checks the whole-app rules over it in milliseconds: every store declared,
+# every eraser exported, org delete covers every org-keyed store, the schemaless
+# ceiling, purge-hook declarations. A red here stops the gate in seconds instead
+# of 15 minutes into backend vitest. The original tests still run in vitest until
+# the kit has agreed with them for two weeks of gates (ADR 1237 P5). Adopter
+# trees (no docs/steward/) run it in ADR 1217 D4 adopter mode. The lane bounds the
+# boot (OPENWOP_PROOFLINE_KIT_TIMEOUT_S, default 300: a hang is a red, not a stall)
+# and refuses a pass that emitted no manifest or checked nothing.
+if [ "$STEWARD_LANE" = 1 ]; then sc bash "$ROOT/scripts/proofline-kit-lane.sh"; else sc bash "$ROOT/scripts/proofline-kit-lane.sh" --adopter; fi
 
 step "distributions: catalog + manifest validity, and composition"
 # Until now the distribution gates were in NO gate at all. `ci:distribution`
@@ -765,15 +952,15 @@ step "distributions: catalog + manifest validity, and composition"
 # Both are pure node over a few files: ~1s, no build, so they run in the fast
 # lane and fail before anything expensive starts. `npm run ci:distribution`
 # additionally builds a slim distribution end-to-end; that stays opt-in on cost.
-( cd "$ROOT" && node scripts/gen-distribution.mjs --check )
-( cd "$ROOT" && node scripts/check-distribution-composition.mjs )
+sc_in "$ROOT" node scripts/gen-distribution.mjs --check
+sc_in "$ROOT" node scripts/check-distribution-composition.mjs
 # ADR 0630 layer 1: a `features/<id>` module imported outside the registry is
 # reachable no matter what a manifest excludes — the two checks above validate
 # the manifest and the registry FILTER; this one validates the module GRAPH the
 # filter is applied to. Static, ~1s, and it fails HERE rather than in an
 # adopter's terminal after they built a distribution that "excluded" a feature
 # whose public page still shipped in their entry chunk (#3627).
-( cd "$ROOT" && node scripts/check-feature-import-boundary.mjs )
+sc_in "$ROOT" node scripts/check-feature-import-boundary.mjs
 
 step "backend: build (esbuild bundle)"
 ( cd "$ROOT/backend/typescript" && npm run build )
@@ -793,12 +980,17 @@ step "e2e-routes wiring: ONE Vite, handed to Playwright (GATE-6)"
 # exactly how a guard that refused its own server reached main. Stub Playwright,
 # no browser.
 bash "$ROOT/scripts/test-e2e-routes-wiring.sh"
+# e2e-touched.sh must keep EVERY selected spec (its last line has no newline; a
+# one-spec selection used to fail under bash 3.2). Runs its real SPECS line; <1 s.
+bash "$ROOT/scripts/test-e2e-touched-specs.sh"
 # The /update-cli gap measure: non-vacuous, counts composed CLI paths, refuses a
 # missing CLI checkout (reads source only; ~1 s).
 bash "$ROOT/scripts/test-cli-route-coverage.sh"
 
 step "frontend: lint + build + unit-test types — background result (ADR 0863 D7)"
 bg_lane_join frontend-static
+# ADR 1252 D1 — the last static check has run: stop before the suites if any failed.
+statics_verdict
 
 # ── ADR 0976 — quick mode stops here ────────────────────────────────────────
 # Everything above is static: checks, typechecks, lint and builds. Nothing below
@@ -817,8 +1009,12 @@ if [ "$QUICK" = 1 ]; then
   else
     skip "quick: ADR status check (docs/steward/ absent — adopter bundle; the steward lane is stripped)"
   fi
+  # The browser specs this diff can affect, and only those (scripts/select-e2e-specs.mjs).
+  # Never the only gate: the full gate below runs every functional spec.
+  step "frontend: e2e — only the specs this diff's routes reach (quick; the full gate runs them all)"
+  bash "$ROOT/scripts/e2e-touched.sh"
   printf '\n\033[1;32m✓ quick checks green\033[0m in %ss — statics, typechecks, lint and builds.\n' "$(( $(date +%s) - CI_T0 ))"
-  printf '\033[33m  This is NOT the gate: no test suite ran (only the ADR-status steward test). A batch branch is gated once, at close (scripts/batch.sh close).\033[0m\n'
+  printf '\033[33m  This is NOT the gate: no unit suite ran (only the ADR-status steward test), and at most the touched e2e specs. A batch branch is gated once, at close (scripts/batch.sh close).\033[0m\n'
   exit 0
 fi
 
@@ -845,9 +1041,22 @@ tg_begin() { # tg_begin <lane> → TG_LANE TG_MODE TG_RUN TG_ARGS
   TG_MODE="$(node "$TG" mode --lane "$1" 2>/dev/null || echo off)"
   [ "$TG_MODE" = off ] && return 0
   TG_RUN="$(mktemp -d "${TMPDIR:-/tmp}/owp-tracegate-$1.XXXXXX")"
+  # ADR 0880: register the actual path before selection can fail or be interrupted.
+  # A retained path may be partial; it is never a claim of terminal execution.
+  [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ] || printf 'ci run artifact (tracegate-%s): %s\n' "$1" "$TG_RUN"
+  # ADR 1237, the remote prover: on a CONSUMER machine, take the other machines'
+  # proofs before the first selection, so a train sees verdicts proven elsewhere.
+  # Once per gate. Fail-open: a role of local does nothing, and gcloud trouble prints
+  # one line and imports nothing (tracegate-remote.mjs). It can only add footprints,
+  # each judged by every rule a local one meets.
+  if [ -z "${TG_REMOTE_IMPORTED:-}" ]; then
+    TG_REMOTE_IMPORTED=1
+    node "$TG" remote-import || printf '\033[33mtracegate: remote import failed — selecting on local verdicts only.\033[0m\n'
+  fi
   if ! node "$TG" select --lane "$1" --run "$TG_RUN" --mode "$TG_MODE"; then
     printf '\033[33mtracegate: selection failed — running the whole %s lane, recording nothing.\033[0m\n' "$1"
-    rm -rf "$TG_RUN"; TG_RUN=""; TG_MODE=off; return 0
+    if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then rm -rf "$TG_RUN"; fi
+    TG_RUN=""; TG_MODE=off; return 0
   fi
   if [ "$TG_MODE" = enforce ]; then
     while IFS= read -r f; do [ -n "$f" ] && TG_ARGS+=("$f"); done < "$TG_RUN/selected.txt"
@@ -868,6 +1077,7 @@ tg_end() { # tg_end [lane rc] — report now (cheap, prints in place); ingest in
   TG_RED_RUN=""
   if [ "${1:-0}" != 0 ]; then
     TG_RED_RUN="$(mktemp -d "${TMPDIR:-/tmp}/owp-tracegate-red-$TG_LANE.XXXXXX")"
+    [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ] || printf 'ci run artifact (tracegate-red-%s): %s\n' "$TG_LANE" "$TG_RED_RUN"
     for f in predict.json results.json misses.txt; do [ -f "$TG_RUN/$f" ] && cp "$TG_RUN/$f" "$TG_RED_RUN/"; done
   fi
   # Mapping and hashing thousands of footprints takes minutes (55 s for the
@@ -886,7 +1096,8 @@ tg_ingest() { # tg_ingest <lane> <run dir> — attribute footprints only to an u
   else
     echo "tracegate: the tree changed during this gate — no footprints recorded (H101)."
   fi
-  rm -rf "$2"
+  # Ingest/coverage/MISS policy is unchanged; only owned temporary cleanup is optional.
+  if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then rm -rf "$2"; fi
   return 0
 }
 tg_ingest_backend() { tg_ingest backend "$TG_INGEST_RUN_backend"; }
@@ -923,7 +1134,8 @@ tg_red_packet() { # tg_red_packet <lane> — after tg_recheck_reds, lane red
   local rc_file=()
   [ -f "$TG_RED_RUN/rechecks.tsv" ] && rc_file=(--rechecks "$TG_RED_RUN/rechecks.tsv")
   node "$TG" red write --lane "$1" --run "$TG_RED_RUN" ${rc_file[@]+"${rc_file[@]}"} || echo "tracegate: red packet failed (ignored)"
-  rm -rf "$TG_RED_RUN"; TG_RED_RUN=""
+  if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then rm -rf "$TG_RED_RUN"; fi
+  TG_RED_RUN=""
   return 0
 }
 # ADR 0971 — adaptive Vitest width. Before a lane, scripts/ci-width.mjs reads THIS
@@ -1099,6 +1311,9 @@ be_vitest_lanes() { # be_vitest_lanes [VAR=value…] — parallel lane, then the
     fi
     if [ -n "$TG_RUN" ]; then be_merge_serial_results results-nonblocking.json; else rm -rf "$nb_run"; fi
   fi
+  # ADR 1237 P2 — the warm A/B excludes EXACTLY what this parallel run excluded
+  # (the quarantine ledger is shared and may change before the warm pass).
+  if [ -n "${PROOFLINE_AB_DIR:-}" ]; then cp "$BE_EXCLUDE_FILE" "$PROOFLINE_AB_DIR/exclude.txt"; fi
   [ "$BE_EXCLUDE_FILE" = "$BE_SERIAL_LIST" ] || rm -f "$BE_EXCLUDE_FILE"
   [ "$rc" -ne 0 ] || rc="$src"
   [ "$rc" -ne 0 ] || rc="$nrc"
@@ -1114,6 +1329,12 @@ step "vendored runtime: CPython-WASI for the sandbox escape suite (WASI-GATE-1)"
 # missing, so a failed sync cannot turn back into a quiet skip.
 bash "$ROOT/scripts/sync-pythonwasm.sh"
 export OPENWOP_REQUIRE_WASI=1
+
+# ADR 1192 grade PQ-6 — the analytics engine (`@duckdb/node-api`, an optional
+# dependency) ships with the image, so the gate requires it too: without this, a
+# missing binding made the real-engine Parquet suites skip green. A platform with
+# no prebuilt binding opts out explicitly with OPENWOP_ANALYTICS_ENGINE_REQUIRED=0.
+export OPENWOP_ANALYTICS_ENGINE_REQUIRED="${OPENWOP_ANALYTICS_ENGINE_REQUIRED:-1}"
 
 step "backend: vitest (OPENWOP_SKIP_TESTCONTAINERS=1, as in CI)"
 # ADR 0702 — the event-payload recorder rides ALONG with this run. The samples
@@ -1134,11 +1355,101 @@ OPENWOP_PAYLOAD_AUDIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/owp-payload-audit.XXXXXX
 # daemon nightly that was meant to do this had never completed).
 tg_begin backend
 BE_TG_MODE="$TG_MODE"
+# ADR 1237 P2 — the warm pool, LANDED COLD (user decision B, 2026-12-09). Every gate
+# lane runs cold, as before P2: vitest.config.ts defaults to cold, and only
+# OPENWOP_VITEST_POOL=warm opts in. A FULL lane (Tracegate shadow, or off) records
+# each file's verdict so the warm A/B below can compare, and that A/B is in REPORT
+# mode: it logs P0s to <git-common-dir>/proofline/ab-diffs.tsv and never fails the
+# gate. It goes back to enforce (OPENWOP_PROOFLINE_AB=on) once a FULL warm lane is
+# clean; the leak classes are fixed one PR at a time until then.
+# #6690 review: COLD is forced, not just defaulted, in EVERY recording lane (FULL and
+# enforce; parallel, serial and non-blocking; and the red recheck, which inherits this
+# environment), so a caller's exported OPENWOP_VITEST_POOL=warm cannot make a gate
+# record warm footprints before warm recording is reviewed. Only the A/B's warm pass
+# (proofline-ab-lane.sh) opts in, and it records no footprints.
+export OPENWOP_VITEST_POOL=cold
+BE_POOL_ENV=(OPENWOP_VITEST_POOL=cold)
+# 2026-12-19 (ADR 1237 P2, OFF THE GATE): in REPORT mode (the default) the A/B
+# decides nothing — its exit is forced to 0 below — yet it ran a second full backend
+# suite inside every FULL gate (MEASURED: 3,039 s on 12-19 00:44Z). So in report mode
+# it no longer runs here: the Tracegate daemon's nightly runs it, cold then warm, at
+# origin/main, and logs to the same ab-diffs.tsv (scripts/tracegate-daemon.sh,
+# proofline_ab_nightly). Every OTHER value keeps the in-gate pass exactly as before:
+# `on` must still fail a gate on a P0, and an unknown value (a typo of `on`) is
+# treated as `on`, never as report. `off` takes the old path, which prints "skipped".
+# scripts/test-proofline-ab-offgate.sh extracts this block.
+# >>> proofline A/B setup
+PROOFLINE_AB_DIR=""
+if [ "$BE_TG_MODE" != enforce ] && [ "${OPENWOP_PROOFLINE_AB:-report}" = report ]; then
+  echo "proofline: FULL backend lane — the warm-pool A/B is in report mode and decides nothing, so it runs off the gate, in the Tracegate daemon's nightly (ADR 1237 P2; OPENWOP_PROOFLINE_AB=on runs and enforces it here)."
+elif [ "$BE_TG_MODE" != enforce ]; then
+  PROOFLINE_AB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/owp-proofline-ab.XXXXXX")"
+  BE_POOL_ENV=(OPENWOP_VITEST_POOL=cold OPENWOP_VITEST_VERDICTS="$PROOFLINE_AB_DIR/cold.jsonl")
+  echo "proofline: FULL backend lane — running cold (one process per file), recording verdicts for the warm A/B (ADR 1237 P2)."
+fi
+# <<< proofline A/B setup
+. "$ROOT/scripts/lib/proofline-ab-lane.sh" # proofline_ab_lane
+# The FULL lane's A/B (see below): the warm pass excludes what the cold PARALLEL
+# run excluded (the serial and quarantine lanes).
+proofline_ab_full_lane() { # [<cold rc>]
+  [ -n "$PROOFLINE_AB_DIR" ] || return 0
+  local rc=0 excl="$PROOFLINE_AB_DIR/exclude.txt" only=""
+  step "backend: warm-pool verdict A/B — the full lane again, warm (ADR 1237 P2)"
+  # The cold parallel run's own exclude list, copied by be_vitest_lanes: the warm
+  # pass excludes the identical set by construction.
+  if [ -f "$excl" ]; then
+    # On a cold red, warm-run only the cold-failed files: a warm green hiding a
+    # failure can only be one of them, and the gate is red whatever the A/B
+    # says, so a full warm suite (~15 min) before the recheck buys nothing.
+    if [ "${1:-0}" -ne 0 ]; then
+      only="$PROOFLINE_AB_DIR/cold-failed.txt"
+      node "$PROOFLINE_AB_MJS" --cold "$PROOFLINE_AB_DIR/cold.jsonl" --warm /dev/null --exclude-list "$excl" --list-cold-failed > "$only" || rc=$?
+    fi
+    [ "$rc" -ne 0 ] || proofline_ab_lane "$ROOT/backend/typescript" "$PROOFLINE_AB_DIR" "$excl" \
+      "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/proofline/ab-diffs.tsv" "$CI_HEAD_AT_START" ${only:+"$only"} || rc=$?
+  else
+    echo "proofline A/B: the cold run left no exclude list ($PROOFLINE_AB_DIR/exclude.txt) — the warm pass cannot match it"; rc=1
+  fi
+  [ "$rc" -ne 0 ] || rm -rf "$PROOFLINE_AB_DIR"
+  return "$rc"
+}
 be_rc=0
 # The parallel run, then the serial load-sensitive lane (see be_vitest_lanes).
-be_vitest_lanes OPENWOP_SKIP_TESTCONTAINERS=1 OPENWOP_PAYLOAD_AUDIT="$OPENWOP_PAYLOAD_AUDIT_DIR" || be_rc=$?
+be_vitest_lanes OPENWOP_SKIP_TESTCONTAINERS=1 OPENWOP_PAYLOAD_AUDIT="$OPENWOP_PAYLOAD_AUDIT_DIR" ${BE_POOL_ENV[@]+"${BE_POOL_ENV[@]}"} || be_rc=$?
 tg_end "$be_rc"
-[ "$be_rc" -eq 0 ] || { tg_recheck_reds backend backend/typescript OPENWOP_SKIP_TESTCONTAINERS=1; tg_red_packet backend; echo "backend vitest FAILED (exit $be_rc)"; exit "$be_rc"; }
+# ADR 1237 P2 — the warm-pool verdict A/B runs right after the cold FULL lane,
+# red or green: a file red cold and green warm is the warm pool hiding a
+# regression, and a cold red is exactly when that can happen. On a cold red the
+# gate exits with the cold result (the A/B's P0 is still printed and logged).
+# ADR 1252 D5 — a red backend suite used to end the gate here, so the frontend suite's
+# reds stayed hidden until the next run: in batch 3's sixth gate, 16 backend load
+# timeouts hid two real frontend reds. The frontend suite now runs anyway (whole, no
+# Tracegate selection or recording: this gate is red whatever it says) and its result is
+# printed beside the backend's. The exit code is still the backend's.
+# OPENWOP_CI_SUITES_KEEP_GOING=0 restores stop-at-backend.
+# >>> keep-going suites (ADR 1252 D5; scripts/test-ci-suites-keep-going.sh extracts this block)
+frontend_after_backend_red() {
+  [ "${OPENWOP_CI_SUITES_KEEP_GOING:-1}" = 0 ] && return 0
+  step "frontend: vitest, run anyway after the backend suite failed (ADR 1252 D5; OPENWOP_CI_SUITES_KEEP_GOING=0 skips it)"
+  local log rc=0
+  log="$(mktemp "${TMPDIR:-/tmp}/owp-ci-fe-after-be-red.XXXXXX")"
+  ( cd "$ROOT/frontend/react" && node node_modules/vitest/vitest.mjs run ) >"$log" 2>&1 || rc=$?
+  grep -E '^ FAIL |Test Files|Tests  ' "$log" | sort -u | head -40 || true
+  if [ "$rc" -eq 0 ]; then
+    echo "frontend vitest (after the backend red): PASSED. Only the backend failures above need fixing. Log: $log"
+  else
+    echo "frontend vitest (after the backend red): FAILED (exit $rc). Fix these too before the next gate. Log: $log"
+  fi
+}
+# <<< keep-going suites
+[ "$be_rc" -eq 0 ] || { ! declare -F proofline_ab_full_lane >/dev/null || proofline_ab_full_lane "$be_rc" || true; tg_recheck_reds backend backend/typescript OPENWOP_SKIP_TESTCONTAINERS=1; tg_red_packet backend; frontend_after_backend_red; echo "backend vitest FAILED (exit $be_rc)"; exit "$be_rc"; }
+ab_lane_rc=0; proofline_ab_full_lane || ab_lane_rc=$?
+# Report mode (the default): nothing the warm A/B says, not even its own errors,
+# fails the gate. It is measurement until warm is enforced again.
+if [ "$ab_lane_rc" -ne 0 ] && [ "${OPENWOP_PROOFLINE_AB:-report}" = report ]; then
+  echo "warm-pool verdict A/B exited $ab_lane_rc — report mode, the gate is not failed (ADR 1237 P2; OPENWOP_PROOFLINE_AB=on to enforce)"; ab_lane_rc=0
+fi
+[ "$ab_lane_rc" -eq 0 ] || { echo "warm-pool verdict A/B FAILED (exit $ab_lane_rc) — a P0 (ADR 1237 P2)"; exit "$ab_lane_rc"; }
 
 step "deploy gates + contention detector: background result (ADR 0863 D6)"
 bg_lane_join selftests
@@ -1415,6 +1726,35 @@ if [ "$e2e_run" = "1" ]; then
     exit 1
   fi
   step "frontend: e2e (Playwright — a11y/focus/smoke; boots the backend on :$E2E_PORT_BE)"
+  # >>> pinned visual lane (ADR 1210 D1; scripts/test-pinned-visual-lane.sh extracts this block)
+  # The visual specs compare against the -pinned baselines, rendered by the ONE pinned
+  # browser (frontend/react/e2e/pinned-browser.json), on every machine and in every fork.
+  # Find a running owci-pinned-* container or start the documented one
+  # (scripts/lib/pinned-lane.sh). When neither works, the visual specs are held out of
+  # the run and the gate fails ONCE, naming the cause, after the other e2e specs ran.
+  # Without this, a machine without the container failed every screenshot separately
+  # with "snapshot doesn't exist …-darwin.png" (decktalk: 17 of them for one cause).
+  # OPENWOP_CI_E2E_VISUAL=0 holds them out on purpose and prints SKIPPED.
+  e2e_visual_ws=""; e2e_visual_ignore=""; e2e_visual_blocked=""; e2e_visual_outcome="pinned"
+  e2e_visual_specs="$(node "$ROOT/scripts/check-pinned-baselines.mjs" --list-visual-specs | paste -s -d, -)"
+  if [ -z "$e2e_visual_specs" ]; then
+    e2e_visual_outcome="none"
+    skip "pinned visual lane: SKIPPED — no e2e spec asserts a screenshot"
+  elif [ "${OPENWOP_CI_E2E_VISUAL:-}" = "0" ]; then
+    e2e_visual_ignore="$e2e_visual_specs"; e2e_visual_outcome="skipped"
+    skip "pinned visual lane: SKIPPED — explicitly disabled via OPENWOP_CI_E2E_VISUAL=0; $e2e_visual_specs did NOT run"
+  else
+    # shellcheck source=lib/pinned-lane.sh
+    . "$ROOT/scripts/lib/pinned-lane.sh"
+    if pinned_lane_resolve "$ROOT"; then
+      e2e_visual_ws="$PINNED_LANE_WS"
+      echo "  pinned visual lane: $PINNED_LANE_HOW at $e2e_visual_ws ($e2e_visual_specs compare against -pinned)"
+    else
+      e2e_visual_ignore="$e2e_visual_specs"; e2e_visual_blocked="$PINNED_LANE_BLOCKED"; e2e_visual_outcome="NOT-RUNNING"
+      echo "  pinned visual lane not running: $e2e_visual_blocked; $e2e_visual_specs held out, the gate fails after the other e2e specs" >&2
+    fi
+  fi
+  # <<< pinned visual lane
   # The suite outgrew its backend-less design (#2344): modal/collab/feature-route
   # specs drive test/login through the Vite proxy. Boot the built backend with
   # the exact test-seam env documented in e2e/support/session.ts, gate on a real
@@ -1473,9 +1813,15 @@ if [ "$e2e_run" = "1" ]; then
          OPENWOP_DEV_PROXY_TARGET="http://localhost:$E2E_PORT_BE" \
          VITE_OPENWOP_BASE_URL="/api" \
          VITE_OPENWOP_SSE_BASE_URL="http://localhost:$E2E_PORT_BE" \
+         OPENWOP_E2E_PINNED_WS="$e2e_visual_ws" \
+         OPENWOP_E2E_IGNORE="$e2e_visual_ignore" \
          npm run test:e2e -- --output=test-results/required ) || e2e_rc=$?
   # The @serial/@advisory pass is ADVISORY — it runs, it is reported, it does NOT
   # fail the gate.
+  #
+  # ADR 1206 — the screenshot suites (@visual, including the `/builder` snapshot) run in
+  # NEITHER pass. They failed only on intended UI changes; they are re-recorded on the PR
+  # by scripts/visual-rebaseline.sh and checked for drift by scripts/visual-nightly.sh.
   #
   # @serial describes scheduling, not correctness. Collab remains advisory
   # under ADR 0509; its known undo defect still needs repair. @advisory includes
@@ -1501,10 +1847,12 @@ if [ "$e2e_run" = "1" ]; then
          OPENWOP_DEV_PROXY_TARGET="http://localhost:$E2E_PORT_BE" \
          VITE_OPENWOP_BASE_URL="/api" \
          VITE_OPENWOP_SSE_BASE_URL="http://localhost:$E2E_PORT_BE" \
+         OPENWOP_E2E_PINNED_WS="$e2e_visual_ws" \
+         OPENWOP_E2E_IGNORE="$e2e_visual_ignore" \
          npm run test:e2e:serial -- --output=test-results/advisory ) || e2e_serial_rc=$?
   fi
   if [ "$e2e_serial_rc" != "0" ]; then
-    printf '\n\033[33m⚠ advisory: the @serial/@advisory e2e pass (collab, builder-snapshot) FAILED — not failing THIS step.\033[0m\n'
+    printf '\n\033[33m⚠ advisory: the @serial/@advisory e2e pass (collab) FAILED — not failing THIS step.\033[0m\n'
     printf '  Deliberately non-fatal here. It is NOT a promise about the whole gate —\n'
     printf '  a failing collab can leave state behind; see ADR 0509 Phase 4. Check with:\n'
     printf '    npm run ci:e2e-report\n'
@@ -1534,6 +1882,12 @@ if [ "$e2e_run" = "1" ]; then
   done
   e2e_ledger_outcome="ran:pass;serial=$([ "$e2e_serial_rc" = "0" ] && echo pass || echo FAIL)"
   [ "$e2e_rc" = "0" ] || e2e_ledger_outcome="ran:fail"
+  e2e_ledger_outcome="$e2e_ledger_outcome;visual=$e2e_visual_outcome"
+  # ADR 1210 D1: ONE line for a pinned lane that is not running, never a pass.
+  if [ -n "$e2e_visual_blocked" ]; then
+    echo "error: pinned visual lane not running: $e2e_visual_blocked; $PINNED_LANE_START_HINT" >&2
+    [ "$e2e_rc" = "0" ] && { e2e_rc=1; e2e_ledger_outcome="ran:fail;visual=NOT-RUNNING"; }
+  fi
   [ "$e2e_rc" = "0" ] || { ledger_append "${OPENWOP_CI_E2E_LEDGER:-$ROOT/.openwop-ci-e2e-ledger}" "$e2e_ledger_outcome"; exit "$e2e_rc"; }
 else
   # LOUD skip — names the exact blocker and how to clear it, so "green" is never
@@ -1674,6 +2028,7 @@ step "frontend: date-bomb sweep (clock advanced ${OPENWOP_CLOCKSHIFT_DAYS:-365} 
 SWEEP_ARGS=()
 if [ "$FE_TG_MODE" = enforce ]; then SWEEP_ARGS=(${FE_TG_ARGS[@]+"${FE_TG_ARGS[@]}"}); fi
 SWEEP_JSON="$(mktemp "${TMPDIR:-/tmp}/owp-clockshift-sweep.XXXXXX")"
+[ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ] || printf 'ci run artifact (clockshift-sweep): %s\n' "$SWEEP_JSON"
 if [ "$FE_TG_MODE" = enforce ] && [ "${#SWEEP_ARGS[@]}" -eq 0 ]; then
   echo "date-bomb sweep: Tracegate selected no frontend file at this tree, so there is nothing to shift (the whole sweep runs with the next FULL frontend lane, ≤ 24 h)."
 elif [ "$FE_TG_MODE" = enforce ]; then
@@ -1692,7 +2047,8 @@ elif ! { cw_begin sweep; sweep_rc=0
   sweep_n="$(printf '%s' "$sweep_failed" | grep -c . || true)"
   if [ "$sweep_n" -eq 0 ] || [ "$sweep_n" -gt 5 ]; then
     echo "date-bomb sweep: ${sweep_n} failing file(s) identified — not confirmable in isolation; failing closed." >&2
-    rm -f "$SWEEP_JSON"; exit 1
+    if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then rm -f "$SWEEP_JSON"; fi
+    exit 1
   fi
   echo "date-bomb sweep: ${sweep_n} file(s) red in the parallel run — confirming each ALONE under the same clock shift:"
   while IFS= read -r f; do
@@ -1702,11 +2058,12 @@ elif ! { cw_begin sweep; sweep_rc=0
     else
       echo "  CONFIRMED date-bomb / deterministic failure: $f" >&2
       ( cd "$ROOT/frontend/react" && OPENWOP_CI_CLOCKSHIFT=1 node node_modules/vitest/vitest.mjs run "$f" ) || true
-      rm -f "$SWEEP_JSON"; exit 1
+      if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then rm -f "$SWEEP_JSON"; fi
+      exit 1
     fi
   done <<< "$sweep_failed"
 fi
-rm -f "$SWEEP_JSON"
+if [ "${OPENWOP_CI_KEEP_RUN_ARTIFACTS:-0}" != 1 ]; then rm -f "$SWEEP_JSON"; fi
 # The lane AND the whole sweep passed: only now may the next 24 h of gates enforce.
 if [ "$FE_TG_MODE" = shadow ]; then node "$TG" full-done --lane frontend || echo "tracegate: full-done failed (ignored)"; fi
 

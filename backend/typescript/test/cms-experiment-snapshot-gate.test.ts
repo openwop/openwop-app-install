@@ -35,7 +35,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { assignWeightedVariant } from '../src/host/variantAssignment.js';
+import { assignWeightedVariant, type AssignmentHash } from '../src/host/variantAssignment.js';
 import * as cmsService from '../src/features/cms/cmsService.js';
 import { assertFlatErrorEnvelope } from './helpers/errorEnvelope.js';
 
@@ -70,7 +70,7 @@ interface Variant { key: string; versionId: string | null; weight: number }
 interface Body {
   orgId: string; pageId: string; slug: string; status: string;
   items: ApprovalRow[]; versions: VersionRow[];
-  experimentId: string; salt: string; variants: Variant[];
+  experimentId: string; salt: string; assignmentHash?: AssignmentHash; variants: Variant[];
 }
 interface Res { status: number; body: Body }
 interface Client {
@@ -297,7 +297,7 @@ describe('CMSA-11 — the controls: what the rule must NOT refuse', () => {
     let vk = '';
     for (let i = 0; i < 500 && !vk; i++) {
       const k = `vis-${i}`;
-      if (assignWeightedVariant(k, start.body.experimentId, start.body.salt, start.body.variants) === 'candidate') vk = k;
+      if (assignWeightedVariant(k, start.body.experimentId, start.body.salt, start.body.variants, start.body.assignmentHash) === 'candidate') vk = k;
     }
     expect(vk, 'a visitor key must map to the candidate variant').toBeTruthy();
     const res = await fetch(`${BASE}/host/openwop-app/public/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(slug)}?vk=${vk}`);

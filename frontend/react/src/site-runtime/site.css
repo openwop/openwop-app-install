@@ -37,7 +37,10 @@ body[data-owp-site] {
 /* Type */
 [data-owp-site] h1, [data-owp-site] h2, [data-owp-site] h3 { margin: 0 0 var(--space-3); font-family: var(--serif); font-weight: var(--weight-display); line-height: var(--leading-tight); color: var(--ink); }
 [data-owp-site] h1 { font-size: clamp(calc(var(--text-display) * 1.4), 5.6vw, calc(var(--text-display) * 2.6)); max-width: 20ch; }
-[data-owp-site] h2 { font-size: calc(var(--text-display) * 1.15); max-width: 28ch; }
+/* ADR 1244 — a page with no hero promotes its first section heading to <h1>,
+   marked `data-owp-title`. It keeps the section-title look: the h2 rule, not the
+   hero's. (The selector outranks `[data-owp-site] h1` above.) */
+[data-owp-site] h2, [data-owp-site] h1[data-owp-title] { font-size: calc(var(--text-display) * 1.15); max-width: 28ch; }
 [data-owp-site] h3 { font-family: var(--sans); font-size: var(--text-subtitle); font-weight: var(--weight-head); }
 [data-owp-site] p { margin: 0 0 var(--space-3); color: var(--ink-2); max-width: 70ch; }
 [data-owp-site] small { font-size: var(--text-sm); color: var(--ink-3); }
@@ -48,7 +51,8 @@ body[data-owp-site] {
 /* Hero: the header section. Its CTA paragraph's links read as buttons. */
 [data-owp-site] [data-owp-section="hero"] { padding-block: calc(var(--space-6) * 2.5); }
 [data-owp-site] [data-owp-section="hero"] > p:first-child,
-[data-owp-site] [data-owp-section] > p:first-child:has(+ h2) { font-family: var(--mono); font-size: var(--text-eyebrow); font-weight: var(--weight-head); letter-spacing: 0.06em; text-transform: uppercase; color: var(--clay-text); }
+[data-owp-site] [data-owp-section] > p:first-child:has(+ h2),
+[data-owp-site] [data-owp-section] > p:first-child:has(+ h1[data-owp-title]) { font-family: var(--mono); font-size: var(--text-eyebrow); font-weight: var(--weight-head); letter-spacing: 0.06em; text-transform: uppercase; color: var(--clay-text); }
 [data-owp-site] [data-owp-section="hero"] p:has(> a) { display: flex; flex-wrap: wrap; gap: var(--space-3); margin-top: var(--space-5); }
 [data-owp-site] [data-owp-section="hero"] p > a,
 [data-owp-site] [data-owp-section="cta"] p > a { display: inline-block; padding: var(--space-3) var(--space-5); border-radius: var(--radius); background: var(--clay-strong); color: var(--color-on-scrim); font-weight: var(--weight-head); text-decoration: none; }
@@ -81,6 +85,22 @@ body[data-owp-site] {
 [data-owp-site] table { width: 100%; border-collapse: collapse; margin-top: var(--space-5); font-size: var(--text-sm); }
 [data-owp-site] th, [data-owp-site] td { padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--rule); text-align: start; }
 [data-owp-site] blockquote { margin: 0; padding-inline-start: var(--space-4); border-inline-start: 3px solid var(--clay); font-family: var(--serif); font-size: var(--text-lg); color: var(--ink); }
+
+/* ADR 0295 correction 2026-12-15 — the form the server renders on the page. */
+[data-owp-site] [data-owp-form] { display: grid; gap: var(--space-4); max-width: 34rem; margin: var(--space-5) 0 0; }
+[data-owp-site] [data-owp-form]:focus, [data-owp-site] [data-owp-form-notice]:focus { outline: none; }
+[data-owp-site] [data-owp-field][hidden], [data-owp-site] [data-owp-when-hint][hidden] { display: none; }
+[data-owp-site] [data-owp-field] label { font-weight: var(--weight-head); color: var(--ink); }
+[data-owp-site] [data-owp-field] :is(input:not([type="checkbox"]), select, textarea) { box-sizing: border-box; inline-size: 100%; margin-top: var(--space-2); padding-block: var(--space-3); padding-inline: var(--space-3) var(--select-arrow-room, var(--space-3)); border: 1px solid var(--ink-3); border-radius: var(--radius); background-color: var(--paper); color: var(--ink); font: inherit; }
+[data-owp-site] [data-owp-field] :is(input, select, textarea):focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; }
+[data-owp-site] [data-owp-field] [aria-invalid="true"] { border-color: var(--color-danger-text); }
+[data-owp-site] [data-owp-field] p { margin: var(--space-2) 0 0; }
+[data-owp-site] [data-owp-field] [data-owp-error] { color: var(--color-danger-text); }
+[data-owp-site] [data-owp-form-errors] { padding: var(--space-4); border: 1px solid var(--danger-rule); border-radius: var(--radius); background: var(--danger-wash); }
+[data-owp-site] [data-owp-form-errors] p { margin: 0; color: var(--ink); }
+[data-owp-site] [data-owp-form] button { padding: var(--space-3) var(--space-5); border: 0; border-radius: var(--radius); background: var(--clay-strong); color: var(--color-on-scrim); font: inherit; font-weight: var(--weight-head); cursor: pointer; }
+[data-owp-site] [data-owp-form] button:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; }
+[data-owp-site] [data-owp-form-notice] { margin: var(--space-5) 0 0; padding: var(--space-4); border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper-2); }
 
 /* ADR 1029 motion, keyed on the hook: the same guards as the SPA (screen only,
    scroll timelines only, nobody asked for less motion; the range ends at

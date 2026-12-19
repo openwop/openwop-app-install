@@ -13,7 +13,7 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest';
 import { listingIdFor, upsertListing, listListings, getListing, LISTING_TYPE, type ListingInput } from '../src/features/job-search/boards/listing.js';
-import { getSystemEntity } from '../src/features/entities/entitiesService.js';
+import { getSystemEntity } from '../src/host/contentKernel/entitiesService.js';
 import { __resetHostExtPersistence, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openSqliteStorage } from '../src/storage/sqlite/index.js';
 

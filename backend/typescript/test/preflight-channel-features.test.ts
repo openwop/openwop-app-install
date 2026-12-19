@@ -97,9 +97,9 @@ afterAll(async () => {
 describe('ISS-060 — the preflight names a channel whose feature is off', () => {
   it('a required feature off blocks the launch and names the channel', async () => {
     const id = await campaignWith([{ type: 'landing_page', enabled: true }, { type: 'email_sequence', enabled: true }]);
-    expect(channelItem(await preflight(id))).toEqual({ id: 'channel-features', status: 'ok', blocking: true });
+    expect(channelItem(await preflight(id))).toEqual({ id: 'channel-features', source: 'create',status: 'ok', blocking: true });
     const off = await withOff(['email'], () => preflight(id));
-    expect(channelItem(off)).toEqual({ id: 'channel-features', status: 'missing', blocking: true, missing: ['email_sequence:email'] });
+    expect(channelItem(off)).toEqual({ id: 'channel-features', source: 'create',status: 'missing', blocking: true, missing: ['email_sequence:email'] });
     expect(off.ready).toBe(false);
   });
 
@@ -113,26 +113,26 @@ describe('ISS-060 — the preflight names a channel whose feature is off', () =>
   it('a feature with no toggle is always on (CMS, ADR 0027), as at run admission', async () => {
     expect(getToggleDefault('cms')).toBeNull();
     const id = await campaignWith([{ type: 'landing_page', enabled: true }]);
-    expect(channelItem(await preflight(id))).toEqual({ id: 'channel-features', status: 'ok', blocking: true });
+    expect(channelItem(await preflight(id))).toEqual({ id: 'channel-features', source: 'create',status: 'ok', blocking: true });
   });
 
   it('an optional feature off (the channel would skip) is a warning, not a blocker', async () => {
     const id = await campaignWith([{ type: 'creative_briefs', enabled: true }]);
     const off = await withOff(['creative-briefs'], () => preflight(id));
-    expect(channelItem(off)).toEqual({ id: 'channel-features', status: 'warn', blocking: false, missing: ['creative_briefs:creative-briefs'] });
+    expect(channelItem(off)).toEqual({ id: 'channel-features', source: 'create',status: 'warn', blocking: false, missing: ['creative_briefs:creative-briefs'] });
     expect(off.ready).toBe(true);
   });
 
   it('a required miss lists the optional ones beside it', async () => {
     const id = await campaignWith([{ type: 'creative_briefs', enabled: true }, { type: 'social_posts', enabled: true }]);
     const off = await withOff(['creative-briefs', 'documents'], () => preflight(id));
-    expect(channelItem(off)).toEqual({ id: 'channel-features', status: 'missing', blocking: true, missing: ['social_posts:documents', 'creative_briefs:creative-briefs'] });
+    expect(channelItem(off)).toEqual({ id: 'channel-features', source: 'create',status: 'missing', blocking: true, missing: ['social_posts:documents', 'creative_briefs:creative-briefs'] });
   });
 
   it('a disabled channel is not asked about', async () => {
     const id = await campaignWith([{ type: 'social_posts', enabled: false }, { type: 'email_sequence', enabled: true }]);
     const off = await withOff(['documents'], () => preflight(id));
-    expect(channelItem(off)).toEqual({ id: 'channel-features', status: 'ok', blocking: true });
+    expect(channelItem(off)).toEqual({ id: 'channel-features', source: 'create',status: 'ok', blocking: true });
   });
 
   it("ad variants' Documents fallback is not asked (the ad-account item covers it)", async () => {

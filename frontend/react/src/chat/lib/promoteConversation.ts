@@ -1,3 +1,4 @@
+import { failedPresentation } from './failedConversationAttempt.js';
 /**
  * ADR 0768 P4 — "Continue in full chat": promote an EPHEMERAL embedded
  * conversation (persist:false, ADR 0073) to a real rail conversation, on the
@@ -67,7 +68,7 @@ export async function promoteConversation(session: PromotableSession, agentId?: 
   // full chat brings it in. Everything else — errors, run cards, interrupts —
   // is part of the transcript the user saw.
   for (const msg of session.messages) {
-    if (msg.isStreaming) continue;
+    if (msg.isStreaming || failedPresentation(msg)) continue;
     const enc = encodeMessageForStore(msg);
     try {
       await appendChatMessage(session.id, enc);

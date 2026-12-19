@@ -1,4 +1,4 @@
-> **Published white-label install bundle.** Auto-synced from `openwop/openwop-app` (source `26fdba57f`). Clone or download the release zip, then follow **[WHITE-LABEL.md](./frontend/react/WHITE-LABEL.md)** to deploy your own. Generated — PRs here are not merged; development happens upstream.
+> **Published white-label install bundle.** Auto-synced from `openwop/openwop-app` (source `99682a61f1`). Clone or download the release zip, then follow **[WHITE-LABEL.md](./frontend/react/WHITE-LABEL.md)** to deploy your own. Generated — PRs here are not merged; development happens upstream.
 
 # openwop-app — OpenWOP Application
 
@@ -195,7 +195,14 @@ Two log-only switches count rows of another tenant reaching a tenant's request
   `chat_sessions`, with `ENABLE` and **`FORCE ROW LEVEL SECURITY`**.
   `OPENWOP_PG_RLS_TABLES=a,b` narrows the list; `OPENWOP_PG_RLS_TABLES=` (set
   and empty) or `OPENWOP_PG_RLS=off` removes everything again at the next boot,
-  with no deploy. `enforce` is refused at boot (not built yet).
+  with no deploy.
+- `OPENWOP_PG_RLS=rehearse`, then `enforce` (Postgres only, opt-in per install):
+  rehearsal sends every statement on those tables with its tenant and counts
+  each call enforcement would refuse; **Settings → Data health** → *Tenant
+  isolation enforcement* says when each table is ready (hours, not weeks).
+  `enforce` then moves a table only past that gate. `OPENWOP_PG_RLS_ESCAPE=1`
+  turns enforcement back into rehearsal. See DEPLOY.md § "Tenant isolation
+  enforcement".
 
 > **Backups under `OPENWOP_PG_RLS=shadow`:** `FORCE` makes the policies apply to
 > the table owner, and a plain `pg_dump` then **fails** on those tables ("query
@@ -204,6 +211,12 @@ Two log-only switches count rows of another tenant reaching a tenant's request
 > now does). Under shadow it dumps every row. Whether Cloud SQL's managed
 > export is affected is not verified yet (ADR 1185 Q6): run a restore drill
 > after turning shadow on. See DEPLOY.md § "Tenant isolation shadow".
+>
+> **Backups under `OPENWOP_PG_RLS=enforce`:** `pg_dump --enable-row-security`
+> then **succeeds and dumps no rows** of an enforced table, because the dump
+> session carries no tenant. Run every dump with
+> `PGOPTIONS='-c app.tenant_bypass=on'` as well (`scripts/restore-drill.sh`
+> does), and check row counts.
 
 ## Enterprise SSO (SAML 2.0 — Okta / Azure AD / Ping)
 

@@ -62,7 +62,7 @@ const HOST_REVIEWED: Record<string, [number, string]> = {
   'host/collab/collabRoom.ts': [1, 'system:the room derive — the JOIN is the write gate (collabServer assertCollabWrite + the cookie-lane check, ADR 0886 D2)'],
   'features/app-builder/canvasRetention.ts': [1, 'system:retention sweep of abandoned transient canvases'],
   'features/projects/feature.ts': [1, 'system:the project-deletion cascade (ADR 0839 D2)'],
-  'host/demoAppBuilderSeed.ts': [1, 'system:demo seed reset of its own deterministic ids'],
+  'features/app-builder/demoAppBuilderSeed.ts': [1, 'system:demo seed reset of its own deterministic ids'],
 };
 /** ADR 1031 P2 — plus each feature package's rows (`ratchetTables.json`, `adr0886.reviewed`). */
 const REVIEWED: Record<string, [number, string]> = { ...HOST_REVIEWED, ...declaredPathTable<[number, string]>('adr0886.reviewed') };
@@ -88,7 +88,7 @@ const WRITE_PREDICATE_DEF = /export\s+async\s+function\s+(canvasWriteAllowed|get
 const PREDICATE_CALLS: Record<string, number> = {
   'host/canvasSurface.ts': 2, // getCanvasForWriter's own call + assertCanvasRunAccess('write')
   'features/canvasEditorRoutes.ts': 2, // loadCanvas(…, 'write') + the GET's view-only answer
-  'features/sharing/sharingService.ts': 1, // ADR 0887 D1: `canvasEntitlement`, shared by app_builder_canvas + slides_canvas (mint AND the per-read publisher re-check)
+  'features/sharing/shareResolverRegistry.ts': 1, // core-shrink S2 moved it here from sharingService.ts. ADR 0887 D1: `canvasEntitlement`, shared by app_builder_canvas + slides_canvas (mint AND the per-read publisher re-check)
   'host/collab/collabServer.ts': 2, // ticket/claim-seed (assertCollabWrite) + the cookie WS lane
   'routes/presentRemote.ts': 1, // authorizePresentRemote
   'routes/uiPlugins.ts': 1,

@@ -14,11 +14,15 @@
 #   held <json>            a live lock — refuse
 #   unparseable <json>     an object that is not a lock — refuse, never guess
 #   unreadable <error>     the read failed for another reason — refuse as UNMEASURED
+_CUT_LOCK_GS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gcloud-storage.mjs"
+# The read goes through gcloud-storage.mjs: no worker pool, and a hung read is
+# bounded (60 s) and killed with its whole process group. A timeout reads as
+# `unreadable`, which every caller refuses on.
 cut_lock_state() {
   local url="$1"; shift
   local err json rc state
   err=$(mktemp)
-  json=$(gcloud storage cat "$url" "$@" 2>"$err"); rc=$?
+  json=$(node "$_CUT_LOCK_GS" "${OPENWOP_CUT_LOCK_TIMEOUT_MS:-60000}" cat "$url" "$@" 2>"$err"); rc=$?
   if [ "$rc" -ne 0 ]; then
     if grep -qiE 'matched no objects|not found|404|No such object' "$err"; then
       echo "absent"

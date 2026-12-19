@@ -15,11 +15,23 @@
     "build:win": "electron-builder --win"
   },
   "devDependencies": {
-    "electron": "^45.5.0",
+    "electron": "^45.7.0",
     "electron-builder": "^26.18.0"
   },
   "overrides": {
-    "tar": "7.5.21"
+    "tar": "8.0.0",
+    "app-builder-lib": {
+      "semver": "7.8.6",
+      "@electron/get": {
+        "semver": "6.3.2",
+        "global-agent": {
+          "semver": "7.8.6"
+        }
+      },
+      "tiny-async-pool": {
+        "semver": "5.7.3"
+      }
+    }
   },
   "build": {
     "appId": "dev.openwop.desktop",

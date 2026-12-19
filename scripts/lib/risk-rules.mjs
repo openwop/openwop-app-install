@@ -12,8 +12,8 @@
  *
  * The batch rules are the original ones from batch.sh, byte for byte in their
  * output, so `batch.sh` behaves as it did. The review lane adds the security
- * areas (auth, erasure and tenant data, payments, egress, secrets and BYOK).
- * Area rules ignore tests and docs: a test touching auth code is not auth code.
+ * areas (auth, approvals, erasure and tenant data, payments, egress, secrets and
+ * BYOK) and the test recorder. Area rules ignore tests and docs: a test touching auth code is not auth code.
  *
  *   node scripts/lib/risk-rules.mjs reasons --lane batch|review [--wide N] < names
  *
@@ -56,6 +56,36 @@ export const RULES = [
     id: 'vendored-schemas', label: 'vendored wire schemas', lanes: ['batch', 'review'],
     pattern: /^(schemas|conformance-fixtures)\//, limit: 3,
     docs: ['CLAUDE.md'],
+  },
+  {
+    // ADR 1235 B2 (RLS-7) — the hand-kept lists of what ran under enforcement,
+    // and the two live files that pin them. Tests on purpose: an edit here can
+    // claim coverage that never ran, and the gate runs these files as SKIPPED.
+    id: 'rls-evidence', label: 'the RLS enforcement evidence', lanes: ['batch', 'review'],
+    pattern: /^backend\/typescript\/test\/(helpers\/rlsReplayCoverage\.ts|adr1185-enforce-(replay-)?postgres-live\.test\.ts)$/,
+    docs: ['1185', '1235'],
+  },
+  {
+    // ADR 0880 — these files decide what a gate may SKIP, and a footprint that
+    // misses an input turns a real failure into a reused pass. They live under
+    // test/, so they rated low risk and could pass with no review (#6839, 2026-12-16).
+    id: 'recorder', label: 'the test harness or the Tracegate recorder', lanes: ['review'],
+    pattern: /^(backend\/typescript\/(test\/setup\/|test\/support\/tracegate|src\/host\/tracegate|vitest[^/]*\.config\.ts$)|frontend\/react\/(src\/test\/(?!__tests__\/)|vitest[^/]*\.config\.ts$))/,
+    docs: ['0880', '1237'],
+  },
+  {
+    // ADR 0834 — who may approve a tool call, and whether an approval covers the
+    // call that runs. #6835 fixed a real hole here and rated low risk, because no
+    // file name matched the auth rule (2026-12-16). Covers the verdict (the firewall
+    // feature, autonomy policy), who may decide (the routes, voter binding) and the
+    // lane that runs the call.
+    id: 'approvals', label: 'the approval gate or the capability firewall', lanes: ['review'], source: true,
+    pattern: new RegExp(`^${SRC}/(`
+      + 'host/(approv(al|er)[A-Za-z]*|runApprovalGrant|laneFirewall|toolHooks|agentDispatch|agentToolPermissions|agentToolAllowlistService'
+      + '|conversationToolLoop|conversationToolScope|scopedToolTurn|interruptVoterBinding|interruptToken)\\.ts$'
+      + '|host/(conversationTools|autonomyPolicy)/|features/(capability-firewall|conversation-tools)/'
+      + '|routes/(interrupts|approvals|approvalDelegations|conversationTools)\\.ts$|executor/approvalGateTimeout\\.ts$)'),
+    docs: ['0834'],
   },
   {
     id: 'auth', label: 'authentication or access control', lanes: ['review'], source: true,

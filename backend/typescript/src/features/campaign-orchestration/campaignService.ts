@@ -19,12 +19,13 @@ import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 import { fireCampaignDeleted } from '../../host/campaignLifecycle.js';
+import type { BriefRecordCampaign } from '../../host/campaignRefs.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { createLogger } from '../../observability/logger.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 import { clearUsageForRef, getAsset, syncUsageRefs } from '../media/mediaService.js';
 import type { CampaignBrief } from '../campaign-brief/types.js';
-import type { CampaignChannel, CampaignGoal, CampaignStatus, CampaignVersion, ChannelOutcomeState, MarketingCampaign } from './types.js';
+import { isStoppedStatus, stopOf, type CampaignAdPause, type CampaignChannel, type CampaignGoal, type CampaignSchedule, type CampaignStatus, type CampaignVersion, type ChannelOutcome, type ChannelOutcomeState, type MarketingCampaign } from './types.js';
 
 /** ADR 0941 D2 — the brief → campaign index row (replaces the O(tenant) scan). */
 interface BriefIndexRow { tenantId: string; briefId: string; campaignId: string }
@@ -41,7 +42,7 @@ declareCollection('campaign-orchestration:campaignversion', { // ADR 1169 P2
   owner: 'campaign-orchestration', description: 'An immutable revision snapshot of a campaign with the acting user and time', tenantKey: 'id-prefix', pii: ['actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 revisions per campaign are kept; a campaign delete deletes them all' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
 });
 declareCollection('campaign-orchestration:campaign', { // ADR 1169 P2
-  owner: 'campaign-orchestration', description: 'A marketing campaign of an org: brief, name, objective, brand, personas, channels, kernel, budget, UTM schema, goal, product refs, autonomy binding, attention flags, channel state and the creating user, or a retired marker', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a delete replaces the row with a retired marker naming a successor id and fires the campaign delete hooks' },
+  owner: 'campaign-orchestration', description: 'A marketing campaign of an org: brief, name, objective, brand, personas, channels, kernel, budget, UTM schema, goal, product refs, autonomy binding, attention flags, channel state, ads not confirmed paused, the creating user and the owning user, or a retired marker', tenantKey: 'id-prefix', pii: ['createdBy', 'ownerUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a delete replaces the row with a retired marker naming a successor id and fires the campaign delete hooks' },
   rowKey: { kind: 'tenant-id', separator: '::' }, // ADR 1188 grade fix DEL-5: `${tenantId}::${id}`
 });
 const campaignVersions = new DurableCollection<CampaignVersion>('campaign-orchestration:campaignversion', (v) => v.versionId);
@@ -232,22 +233,25 @@ async function indexedCampaignId(tenantId: string, briefId: string): Promise<str
 }
 
 /** Only brief-based ignition/lookup follows retirement. By-id operations stay exact. */
-async function briefCampaignSlot(tenantId: string, briefId: string): Promise<{ id: string; campaign: MarketingCampaign | null; index: BriefIndexRow | null }> {
+async function briefCampaignSlot(tenantId: string, briefId: string): Promise<{ id: string; campaign: MarketingCampaign | null; index: BriefIndexRow | null; retired: RetiredCampaign | null }> {
   await indexedCampaignId(tenantId, briefId); // Includes legacy oldest-row backfill.
   const index = await briefIndex.get(`${tenantId}::${briefId}`);
   let id = index?.campaignId || briefCampaignId(tenantId, briefId);
   const seen = new Set<string>();
+  /** The last deleted campaign on the way: the one before whatever this returns. */
+  let retired: RetiredCampaign | null = null;
   for (let depth = 0; depth < 64; depth += 1) {
     if (seen.has(id)) break;
     seen.add(id);
     const row = await campaigns.get(tenantKey(tenantId, id));
-    if (!row) return { id, campaign: null, index };
+    if (!row) return { id, campaign: null, index, retired };
     if (row.tenantId !== tenantId || row.id !== id) break;
     if (activeCampaign(row)) {
       if (row.briefId !== briefId) break;
-      return { id, campaign: row, index };
+      return { id, campaign: row, index, retired };
     }
     if (typeof row.successorId !== 'string' || !/^cmp_[a-z2-7]{24}$/.test(row.successorId) || row.successorId === id) break;
+    retired = row;
     id = row.successorId;
   }
   throw new OpenwopError('conflict', 'The campaign identity chain needs repair.', 409, { reason: 'campaign_identity_conflict' });
@@ -256,6 +260,32 @@ async function briefCampaignSlot(tenantId: string, briefId: string): Promise<{ i
 export async function getCampaignByBrief(tenantId: string, briefId: string): Promise<MarketingCampaign | null> {
   if (!briefId || briefId === BACKFILL_MARKER) return null;
   return (await briefCampaignSlot(tenantId, briefId)).campaign;
+}
+
+/** Did this brief's campaign replace a deleted one? Read off the row itself, because a new
+ *  start moves the brief index past the retired marker. `ensureDraftCampaign` is the one
+ *  writer of `ignitedAt`, and it gives a brief's first campaign the derived id; a row from
+ *  before ADR 0941 has another id and no `ignitedAt`, and replaced nothing. */
+function replacedDeleted(c: MarketingCampaign, briefId: string): boolean {
+  return Boolean(c.ignitedAt) && c.id !== briefCampaignId(c.tenantId, briefId);
+}
+
+/** The campaign something made from a brief at `madeAt` belongs to, DELETED OR NOT, for a
+ *  record that names only the brief (email and ad rows from before the campaign link).
+ *  Null when the brief never had a campaign. A record not newer than a campaign that
+ *  replaced a deleted one belonged to a deleted one, however many there were, so a new
+ *  start of the brief does not release it. The same millisecond counts as older: holding a
+ *  new record is the safe mistake. A record older than the brief's FIRST campaign belongs
+ *  to that campaign. An index entry whose campaign row is gone without a marker still
+ *  names that campaign. */
+export async function campaignOfBriefRecord(tenantId: string, briefId: string, madeAt: string): Promise<BriefRecordCampaign | null> {
+  if (!briefId || briefId === BACKFILL_MARKER) return null;
+  const { campaign, retired, index } = await briefCampaignSlot(tenantId, briefId);
+  if (campaign && (madeAt > campaign.createdAt || !(retired || replacedDeleted(campaign, briefId)))) return { campaignId: campaign.id, orgId: campaign.orgId };
+  if (retired) return { campaignId: retired.id, orgId: retired.orgId, deleted: true };
+  // The marker is behind the index: name the brief's first campaign, the one id still derivable.
+  if (campaign) return { campaignId: briefCampaignId(tenantId, briefId), orgId: campaign.orgId, deleted: true };
+  return index?.campaignId ? { campaignId: index.campaignId, deleted: true } : null;
 }
 
 /** ADR 0941 D2 — a new brief starts at its deterministic id. Re-ignition after
@@ -353,11 +383,30 @@ export async function finalizeFromBrief(tenantId: string, brief: CampaignBrief, 
   return campaign;
 }
 
-export async function updateCampaignStatus(tenantId: string, campaignId: string, status: CampaignStatus, actor = 'system'): Promise<MarketingCampaign | null> {
-  const written = await mutateCampaign(tenantId, campaignId, (c) => ({ ...c, status, updatedAt: new Date().toISOString() }));
+/**
+ * Write the status row, nothing else. A person's change goes through
+ * `setCampaignStatus` (campaignPause.ts), which also pauses the campaign's ads.
+ * `unlessFrom` leaves a campaign in one of those statuses unchanged, decided
+ * inside the CAS: the caller reads the returned status. Only `active` ends a stop
+ * (`stopOf`), so any other status keeps it, with its list of ads, also decided here.
+ */
+export async function updateCampaignStatus(
+  tenantId: string, campaignId: string, status: CampaignStatus, actor = 'system',
+  opts: { adPause?: CampaignAdPause; unlessFrom?: readonly CampaignStatus[] } = {},
+): Promise<MarketingCampaign | null> {
+  const written = await mutateCampaign(tenantId, campaignId, (c) => {
+    if (opts.unlessFrom?.includes(stopOf(c) ?? c.status)) return null;
+    const next: MarketingCampaign = { ...c, status, updatedAt: new Date().toISOString() };
+    delete next.stoppedFrom;
+    const kept = status === 'active' || isStoppedStatus(status) ? null : stopOf(c);
+    if (kept) next.stoppedFrom = kept;
+    else delete next.adPause;
+    if (opts.adPause && stopOf(next)) next.adPause = opts.adPause;
+    return next;
+  });
   if (!written) return null;
   const { before: existing, after: next } = written;
-  if (status !== existing.status) recordCampaignAction('status-changed', next, actor, { from: existing.status });
+  if (next.status !== existing.status) recordCampaignAction('status-changed', next, actor, { from: existing.status });
   return next;
 }
 
@@ -387,6 +436,72 @@ export async function recordChannelOutcome(
 }
 
 /**
+ * AGT-03 — claim one channel for a retry. Compare-and-swap on the channel's
+ * recorded run: the entry moves to the new run (`drafting`) only while it still
+ * names the ended run the caller read. Two retries of one channel cannot both
+ * win, with no time window to expire. Returns false when the entry has moved
+ * (someone else retried, or a run recorded since), null when the campaign is gone.
+ */
+export async function claimChannelRetry(
+  tenantId: string, campaignId: string, channel: CampaignChannel, input: { endedRunId: string; newRunId: string },
+): Promise<boolean | null> {
+  let won = false;
+  const written = await mutateCampaign(tenantId, campaignId, (c) => {
+    won = c.channelState?.[channel]?.runId === input.endedRunId;
+    if (!won) return null;
+    const at = new Date().toISOString();
+    return { ...c, channelState: { ...(c.channelState ?? {}), [channel]: { runId: input.newRunId, state: 'drafting', at } }, updatedAt: at };
+  });
+  return written ? won : null;
+}
+
+/** AGT-03 — undo a claim whose run never started: put the ended run's entry
+ *  back, but only while the entry is still this claim's. */
+export async function releaseChannelRetry(
+  tenantId: string, campaignId: string, channel: CampaignChannel, input: { newRunId: string; prior: ChannelOutcome },
+): Promise<void> {
+  await mutateCampaign(tenantId, campaignId, (c) => {
+    if (c.channelState?.[channel]?.runId !== input.newRunId) return null;
+    return { ...c, channelState: { ...(c.channelState ?? {}), [channel]: input.prior }, updatedAt: new Date().toISOString() };
+  });
+}
+
+/**
+ * ADR 1246 D3 — claim one channel that has NOT started for a first run
+ * (Generate). Compare-and-swap on the channel's entry: it is written
+ * (`drafting`, the new run) only while there is none. Returns true when this
+ * claim won; `{ prior }` names the entry that was already there (another
+ * Generate, a finalize fan-out or a run that has reported); null when the
+ * campaign does not exist.
+ */
+export async function claimChannelStart(
+  tenantId: string, campaignId: string, channel: CampaignChannel, input: { newRunId: string },
+): Promise<true | { prior: ChannelOutcome } | null> {
+  let prior: ChannelOutcome | undefined;
+  const written = await mutateCampaign(tenantId, campaignId, (c) => {
+    prior = c.channelState?.[channel];
+    if (prior) return null;
+    const at = new Date().toISOString();
+    return { ...c, channelState: { ...(c.channelState ?? {}), [channel]: { runId: input.newRunId, state: 'drafting', at } }, updatedAt: at };
+  });
+  if (!written) return null;
+  return prior ? { prior } : true;
+}
+
+/** ADR 1246 D3 — undo a start claim whose run never started: remove the entry,
+ *  but only while it is still this claim's. */
+export async function releaseChannelStart(
+  tenantId: string, campaignId: string, channel: CampaignChannel, input: { newRunId: string },
+): Promise<void> {
+  await mutateCampaign(tenantId, campaignId, (c) => {
+    if (c.channelState?.[channel]?.runId !== input.newRunId) return null;
+    const rest = { ...(c.channelState ?? {}) };
+    delete rest[channel];
+    return { ...c, channelState: rest, updatedAt: new Date().toISOString() };
+  });
+}
+
+/**
  * ADR 0941 D2b — replace a campaign's goal. The version is the service's to
  * assign (previous + 1), never the caller's: a run names the version it was
  * started under, so a version must never repeat. A goal edit affects only runs
@@ -407,6 +522,40 @@ export async function setCampaignGoal(tenantId: string, campaignId: string, goal
   const next = written.after;
   recordCampaignAction('goal-changed', next, actor, { goalVersion: next.goal?.version ?? null });
   return next;
+}
+
+/** CMP-01 — set or clear a campaign's owner. Whether the person may be the owner
+ *  (a member of the campaign's client) is the route's check. Recorded only when
+ *  the owner actually changes. */
+export async function setCampaignOwner(tenantId: string, campaignId: string, ownerUserId: string | null, actor = 'system'): Promise<MarketingCampaign | null> {
+  const written = await mutateCampaign(tenantId, campaignId, (existing) => {
+    if ((existing.ownerUserId ?? null) === ownerUserId) return null;
+    const next: MarketingCampaign = { ...existing, updatedAt: new Date().toISOString() };
+    if (ownerUserId) next.ownerUserId = ownerUserId; else delete next.ownerUserId;
+    return next;
+  });
+  if (!written) return null;
+  const { before, after } = written;
+  // The audit entry says that it changed and whether one is set, not who: the
+  // audit log is kept, and a person's id in it would outlive their erasure.
+  if (after !== before) recordCampaignAction('owner-changed', after, actor, { hasOwner: after.ownerUserId !== undefined });
+  return after;
+}
+
+/** CMP-01 — replace a campaign's planned dates; null clears them. Shape validation is
+ *  the route's. Recorded only when the dates actually change. */
+export async function setCampaignSchedule(tenantId: string, campaignId: string, schedule: CampaignSchedule | null, actor = 'system'): Promise<MarketingCampaign | null> {
+  const written = await mutateCampaign(tenantId, campaignId, (existing) => {
+    // The same dates again write nothing: no new `updatedAt`, no history entry.
+    if ((existing.schedule?.startDate ?? null) === (schedule?.startDate ?? null) && (existing.schedule?.endDate ?? null) === (schedule?.endDate ?? null)) return null;
+    const next: MarketingCampaign = { ...existing, updatedAt: new Date().toISOString() };
+    if (schedule) next.schedule = { ...schedule }; else delete next.schedule;
+    return next;
+  });
+  if (!written) return null;
+  const { before, after } = written;
+  if (after !== before) recordCampaignAction('schedule-changed', after, actor, { startDate: after.schedule?.startDate ?? null, endDate: after.schedule?.endDate ?? null });
+  return after;
 }
 
 export async function renameCampaign(tenantId: string, campaignId: string, name: string, actor = 'system'): Promise<MarketingCampaign | null> {
@@ -514,10 +663,18 @@ export async function __putCampaignRow(c: MarketingCampaign): Promise<void> {
 export async function eraseCampaignAuthor(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
   let n = await tombstoneSubjectFields(campaignVersions, (v) => v.versionId, tenantId, forms, ['actor'], { list: 'key-prefix' });
   for (const c of await listCampaigns(tenantId)) {
-    if (c.tenantId !== tenantId || !forms.has(c.createdBy)) continue;
-    const result = await mutateCampaign(tenantId, c.id, (current) =>
-      forms.has(current.createdBy) ? { ...current, createdBy: tombstone } : null);
-    if (result && result.before.createdBy !== result.after.createdBy) n += 1;
+    const owned = c.ownerUserId !== undefined && forms.has(c.ownerUserId);
+    if (c.tenantId !== tenantId || (!forms.has(c.createdBy) && !owned)) continue;
+    // CMP-01 — an erased owner leaves the campaign with no owner (the field is
+    // removed, not tombstoned: "owned by nobody" is the true state).
+    const result = await mutateCampaign(tenantId, c.id, (current) => {
+      const wasOwner = current.ownerUserId !== undefined && forms.has(current.ownerUserId);
+      if (!forms.has(current.createdBy) && !wasOwner) return null;
+      const next: MarketingCampaign = { ...current, ...(forms.has(current.createdBy) ? { createdBy: tombstone } : {}) };
+      if (wasOwner) delete next.ownerUserId;
+      return next;
+    });
+    if (result && (result.before.createdBy !== result.after.createdBy || result.before.ownerUserId !== result.after.ownerUserId)) n += 1;
   }
   return n;
 }
@@ -528,6 +685,8 @@ export async function eraseCampaignAuthor(tenantId: string, forms: ReadonlySet<s
 export async function campaignActorRows(tenantId: string, forms: ReadonlySet<string>): Promise<{
   campaigns: Array<{ campaignId: string; orgId: string; name: string; createdAt: string }>;
   versions: Array<{ campaignId: string; version: number; at: string }>;
+  /** CMP-01 — the campaigns this person is the owner of. */
+  owned: Array<{ campaignId: string; orgId: string; name: string }>;
 }> {
   const created = (await listCampaigns(tenantId))
     .filter((c) => c.tenantId === tenantId && forms.has(c.createdBy))
@@ -536,7 +695,10 @@ export async function campaignActorRows(tenantId: string, forms: ReadonlySet<str
     .filter((v) => v.tenantId === tenantId && forms.has(v.actor))
     .sort((a, b) => a.campaignId.localeCompare(b.campaignId) || a.version - b.version)
     .map((v) => ({ campaignId: v.campaignId, version: v.version, at: v.at }));
-  return { campaigns: created, versions };
+  const owned = (await listCampaigns(tenantId))
+    .filter((c) => c.tenantId === tenantId && c.ownerUserId !== undefined && forms.has(c.ownerUserId))
+    .map((c) => ({ campaignId: c.id, orgId: c.orgId, name: c.name }));
+  return { campaigns: created, versions, owned };
 }
 
 /** Test-only: drop every campaign. */

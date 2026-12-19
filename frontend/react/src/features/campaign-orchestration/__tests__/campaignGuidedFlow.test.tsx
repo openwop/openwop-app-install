@@ -21,24 +21,36 @@ vi.mock('../CampaignLedgerSection.js', () => ({ CampaignLedgerSection: () => <di
 vi.mock('../autonomy/AutonomyPolicyPanel.js', () => ({ default: () => <div>policy-section</div> }));
 vi.mock('../autonomy/VetoWindowsSection.js', () => ({ default: () => null }));
 vi.mock('../CommandSection.js', () => ({ CommandSection: () => <div>command-section</div> }));
-import { render, screen, cleanup, fireEvent } from '@testing-library/react';
+vi.mock('../../campaign-autopilot/AutopilotSection.js', () => ({ AutopilotSection: () => null }));
+vi.mock('../../campaign-autopilot/GoLiveSection.js', () => ({
+  GoLiveSection: ({ onStarted }: { onStarted: () => void }) => <button type="button" onClick={onStarted}>start-launch</button>,
+}));
+import { render, screen, cleanup, fireEvent, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type { CampaignLinks, MarketingCampaign } from '../campaignStudioClient.js';
 import type { CampaignProgress, StepState } from '../progressClient.js';
 
-const h = vi.hoisted(() => ({ getCampaignProgress: vi.fn(), visible: new Set<string>() }));
+const h = vi.hoisted(() => ({ getCampaignProgress: vi.fn(), getCampaign: vi.fn(), visible: new Set<string>() }));
 vi.mock('../campaignStudioClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
-  getCampaign: vi.fn(async () => CAMPAIGN),
+  getCampaignOwner: vi.fn(async () => ({ owner: null, canAssign: false })),
+  getCampaign: h.getCampaign,
   getCampaignLinks: vi.fn(async () => LINKS),
   listOrgs: vi.fn(async () => [{ orgId: 'org-a', name: 'Acme' }]),
   listDispatches: vi.fn(async () => []),
+  getCampaignWorkspace: vi.fn(async () => ({ campaign: CAMPAIGN, brief: null, productionPlan: null })),
 }));
-vi.mock('../progressClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getCampaignProgress: h.getCampaignProgress }));
+// GEN-04 — the page also reads the brief's personas for the retry dialog; none here.
+vi.mock('../progressClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getCampaignProgress: h.getCampaignProgress, listCampaignPersonas: async () => [] }));
+// ADR 1246 P1b — the Measure step's results panel reads its own route; not under test here.
+vi.mock('../CampaignResultsPanel.js', () => ({ CampaignResultsPanel: () => <div>results-panel</div> }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
   useFeatureVisible: () => (id?: string) => !id || h.visible.has(id),
 }));
+
+// ADR 1246 P6 — the Brief step's editor (its own suite covers it); here, only whether it mounts.
+vi.mock('../../campaign-brief/BriefStepEditor.js', () => ({ BriefStepEditor: ({ briefId }: { briefId: string }) => <div>brief-step-editor {briefId}</div> }));
 
 import { CampaignDetailPage } from '../CampaignDetailPage.js';
 
@@ -73,9 +85,12 @@ function open(path = '/campaign-studio/campaigns/cmp_a'): void {
 const stepLinks = (): Array<string | null> => screen.getAllByRole('link').filter((a) => a.closest('.step-rail')).map((a) => a.textContent);
 
 beforeEach(() => {
+  h.getCampaign.mockReset();
+  h.getCampaign.mockImplementation(async () => CAMPAIGN);
   h.getCampaignProgress.mockReset();
   h.getCampaignProgress.mockResolvedValue(progress(['done', 'in-progress', 'not-started', 'not-started', 'not-started', 'not-started']));
   h.visible.clear();
+  h.visible.add('team-intent-ledger'); // core-shrink W2c — the ledger section follows its own toggle (default ON)
 });
 afterEach(cleanup);
 
@@ -92,6 +107,28 @@ describe('ADR 1154 D9 — the guided flow on the campaign page', () => {
     expect(await screen.findByText('policy-section')).toBeTruthy();
   });
 
+  it('the Brief step edits the brief in the shared editor while campaign-brief is on (ADR 1246 P6)', async () => {
+    h.visible.add('campaigns'); h.visible.add('campaigns.guided'); h.visible.add('campaign-brief');
+    open('/campaign-studio/campaigns/cmp_a/brief');
+    expect(await screen.findByText('brief-step-editor b1')).toBeTruthy();
+  });
+
+  it('campaign-brief off (or left out of the build): the Brief step mounts no editor (ADR 1246 P6)', async () => {
+    h.visible.add('campaigns'); h.visible.add('campaigns.guided');
+    open('/campaign-studio/campaigns/cmp_a/brief');
+    expect(await screen.findByRole('navigation', { name: 'Campaign steps' })).toBeTruthy();
+    expect(screen.queryByText(/brief-step-editor/)).toBeNull();
+  });
+
+  it('the team ledger off (or left out of the build): no ledger section (core-shrink W2c)', async () => {
+    h.visible.add('campaigns');
+    h.visible.delete('team-intent-ledger');
+    open('/campaign-studio/campaigns/cmp_a/review');
+    expect(await screen.findByRole('heading', { name: 'Spring push' })).toBeTruthy();
+    expect(await screen.findByText('command-section')).toBeTruthy();
+    expect(screen.queryByText('ledger-section')).toBeNull();
+  });
+
   it('needs both toggles: the guided toggle alone shows no rail', async () => {
     h.visible.add('campaigns.guided');
     open();
@@ -106,11 +143,27 @@ describe('ADR 1154 D9 — the guided flow on the campaign page', () => {
     expect(await screen.findByRole('navigation', { name: 'Campaign steps' })).toBeTruthy();
     expect(stepLinks()).toEqual(['1BriefDone', '2PlanIn progress', '3CreateNot started', '4ReviewNot started', '5LaunchNot started', '6MeasureNot started']);
     expect(h.getCampaignProgress).toHaveBeenCalledWith('cmp_a');
-    expect(screen.getByRole('link', { name: 'Set the goal' }).getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_a/plan');
-    // The overview: the campaign's facts, and no step's sections.
+    expect(screen.getByRole('link', { name: 'Set the goal' }).getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_a/plan#goal'); // bug 6: lands on the goal panel
+    // The overview: the campaign's facts, recent activity (ADR 1246 D6), and no step's sections.
     expect(screen.getByText('Grow trials')).toBeTruthy();
-    expect(screen.queryByText('ledger-section')).toBeNull();
+    expect(screen.getByText('ledger-section')).toBeTruthy();
     expect(screen.queryByText('command-section')).toBeNull();
+  });
+
+  // ADR 1246 D7 (P4). Sabotage: leaving the old back button on the guided flow, or
+  // pointing the breadcrumb at /campaigns, reds this case.
+  it('on: the way back is a breadcrumb to the Studio home; off: the old back button', async () => {
+    h.visible.add('campaigns'); h.visible.add('campaigns.guided');
+    open();
+    const crumb = await screen.findByRole('navigation', { name: 'Breadcrumb' });
+    expect(within(crumb).getByRole('link', { name: 'Campaign Studio' }).getAttribute('href')).toBe('/campaign-studio');
+    expect(crumb.textContent).toContain('Spring push');
+    expect(screen.queryByRole('button', { name: 'Campaigns' })).toBeNull();
+    cleanup();
+    h.visible.delete('campaigns.guided');
+    open();
+    expect(await screen.findByRole('button', { name: 'Campaigns' })).toBeTruthy();
+    expect(screen.queryByRole('navigation', { name: 'Breadcrumb' })).toBeNull();
   });
 
   it('a waiting decision sends Next to Review, wherever the campaign stands', async () => {
@@ -153,6 +206,64 @@ describe('ADR 1154 D9 — the guided flow on the campaign page', () => {
     } finally {
       CAMPAIGN.channels = before;
     }
+  });
+
+  it('the header follows the server status: a launch that set the campaign active never leaves "Draft" showing (local walk, 2026-12-05)', async () => {
+    h.visible.add('campaigns'); h.visible.add('campaigns.guided');
+    // The row read first says draft; the progress read (after a launch run) says
+    // active. The page re-reads the row instead of keeping the stale header.
+    h.getCampaign.mockImplementationOnce(async () => CAMPAIGN).mockImplementation(async () => ({ ...CAMPAIGN, status: 'active' }));
+    h.getCampaignProgress.mockResolvedValue(progress(['done', 'done', 'done', 'done', 'done', 'in-progress'], { status: 'active', current: 'measure', next: 'view-results' }));
+    open('/campaign-studio/campaigns/cmp_a/launch');
+    await waitFor(() => expect(h.getCampaign).toHaveBeenCalledTimes(2));
+    // The status menu (and the chip beside it) now hold the server's status.
+    await waitFor(() => expect((screen.getByLabelText('Status') as HTMLSelectElement).value).toBe('active'));
+  });
+
+  it('after a launch starts, the rail and the status catch up when the run finishes, with no reload (prod walk, 2026-12-10)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      h.visible.add('campaigns'); h.visible.add('campaigns.guided'); h.visible.add('campaign-autopilot');
+      const before = progress(['done', 'in-progress', 'done', 'done', 'not-started', 'not-started']);
+      const after = progress(['done', 'in-progress', 'done', 'done', 'done', 'in-progress'], { status: 'active' });
+      h.getCampaignProgress.mockResolvedValue(before);
+      h.getCampaign.mockImplementationOnce(async () => CAMPAIGN).mockImplementation(async () => ({ ...CAMPAIGN, status: 'active' }));
+      open('/campaign-studio/campaigns/cmp_a/launch');
+      fireEvent.click(await screen.findByRole('button', { name: 'start-launch' }));
+      // The run is still going at the click: the first re-reads see Launch not started.
+      await vi.advanceTimersByTimeAsync(3000);
+      h.getCampaignProgress.mockResolvedValue(after);
+      await vi.advanceTimersByTimeAsync(3000);
+      await waitFor(() => expect(stepLinks()).toContain('5LaunchDone'));
+      await waitFor(() => expect((screen.getByLabelText('Status') as HTMLSelectElement).value).toBe('active'));
+      // Settled: the re-reads stop.
+      const reads = h.getCampaignProgress.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(h.getCampaignProgress.mock.calls.length).toBe(reads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a launch that never settles stops re-reading after two minutes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      h.visible.add('campaigns'); h.visible.add('campaigns.guided'); h.visible.add('campaign-autopilot');
+      open('/campaign-studio/campaigns/cmp_a/launch');
+      fireEvent.click(await screen.findByRole('button', { name: 'start-launch' }));
+      await vi.advanceTimersByTimeAsync(3000 * 45);
+      // One read on open, one on the click, then 40 polls.
+      expect(h.getCampaignProgress).toHaveBeenCalledTimes(42);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a progress status equal to the row is not re-read', async () => {
+    h.visible.add('campaigns'); h.visible.add('campaigns.guided');
+    open();
+    await screen.findByRole('navigation', { name: 'Campaign steps' });
+    expect(h.getCampaign).toHaveBeenCalledTimes(1);
   });
 
   it('a failed progress read is a failure with a retry, never a rail', async () => {

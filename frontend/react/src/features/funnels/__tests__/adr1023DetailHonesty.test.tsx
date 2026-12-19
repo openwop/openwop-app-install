@@ -171,4 +171,71 @@ describe('ADR 1023 — the funnels list', () => {
     expect(screen.getByRole('button', { name: /^archive$/i })).toBeTruthy();
     expect(screen.getByTestId('architect-pocket')).toBeTruthy();
   });
+
+  // Campaign Studio FUN-07 — sabotage, each reds the first case: not passing the
+  // period to the read; showing the note for all time; making `loadStats` depend on
+  // the period (the page's load effect then re-reads the funnel too).
+  it('FUN-07: choosing a period reads the stats for it and says what it counts', async () => {
+    api.getFunnelStats.mockImplementation(async (_o, _f, days) => ({ ...EMPTY_STATS, ...(days ? { period: { days, since: '2026-12-12' } } : { period: { days: null, since: null } }) }));
+    view();
+    const picker = await screen.findByLabelText('Period');
+    await waitFor(() => expect(api.getFunnelStats).toHaveBeenLastCalledWith('o1', 'f1'));
+    expect(screen.queryByTestId('stats-period-note')).toBeNull();
+    fireEvent.change(picker, { target: { value: '7' } });
+    await waitFor(() => expect(api.getFunnelStats).toHaveBeenLastCalledWith('o1', 'f1', 7));
+    expect(api.getFunnel).toHaveBeenCalledTimes(1); // the period re-reads the stats, never the funnel
+    const note = await screen.findByTestId('stats-period-note');
+    expect(note.textContent).toMatch(/^Since .*2026.*: visitors who first reached each step in this period/);
+    expect(note.textContent).toContain('12'); // the 12th, whatever the reader's time zone
+    fireEvent.change(picker, { target: { value: '' } });
+    await waitFor(() => expect(api.getFunnelStats).toHaveBeenLastCalledWith('o1', 'f1'));
+    await waitFor(() => expect(screen.queryByTestId('stats-period-note')).toBeNull());
+  });
+
+  it('FUN-07: the picker offers all time and the three periods', async () => {
+    view();
+    const picker = await screen.findByLabelText('Period') as HTMLSelectElement;
+    expect([...picker.options].map((o) => o.textContent)).toEqual(['All time', 'Last 7 days', 'Last 30 days', 'Last 90 days']);
+    expect(picker.value).toBe('');
+  });
 });
+
+// Campaign Studio ANL-04 — the typical time to complete a step. Sabotages (each run,
+// each red): "too few" drawn as the shortest range reds 2; an older backend's
+// missing field drawn as a range reds 3; the range label dropped reds 1.
+describe('ANL-04 — typical time per step', () => {
+  const row = (typicalTime?: NonNullable<FunnelStats['steps'][number]['typicalTime']>): FunnelStats => ({
+    ...EMPTY_STATS,
+    steps: [{ stepId: 's1', kind: 'landing', name: 'Welcome', views: 9, completions: 6, revenue: 0, orders: 0, conversion: 0.667, ...(typicalTime ? { typicalTime } : {}) }],
+  });
+  const timeCell = async (): Promise<string> => {
+    const head = await screen.findByRole('columnheader', { name: /typical time/i });
+    const index = Array.from(head.parentElement!.children).indexOf(head);
+    const cell = screen.getByText('Welcome', { selector: 'td, td *' }).closest('tr')!.children[index]!;
+    return cell.textContent ?? '';
+  };
+
+  it('1. shows the range the median falls in, with how many completions it rests on', async () => {
+    api.getFunnelStats.mockResolvedValue(row({ timed: 6, bucket: 2, fromSeconds: 30, toSeconds: 60 }));
+    view();
+    expect(await timeCell()).toBe('30–60 s');
+    expect(screen.getByTitle('Based on 6 completions')).toBeTruthy();
+  });
+
+  it('2. under the minimum sample it says so, never a time', async () => {
+    api.getFunnelStats.mockResolvedValue(row({ timed: 3, bucket: null, fromSeconds: null, toSeconds: null }));
+    view();
+    expect(await timeCell()).toBe('Too few to tell');
+  });
+
+  it('3. not measured (an older backend, or nothing timed) is a dash, never a range', async () => {
+    api.getFunnelStats.mockResolvedValue(row());
+    view();
+    expect(await timeCell()).toBe('—');
+    cleanup();
+    api.getFunnelStats.mockResolvedValue(row({ timed: 0, bucket: null, fromSeconds: null, toSeconds: null }));
+    view();
+    expect(await timeCell()).toBe('—');
+  });
+});
+

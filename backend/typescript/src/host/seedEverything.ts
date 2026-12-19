@@ -15,7 +15,7 @@
  */
 
 import { seedExampleAgents, type SeedOptions, type SeedResult } from './exampleDataSeed.js';
-import { seedAdvisoryBoards } from './advisoryBoardSeed.js';
+import { featureSeedEverythingHooks } from './featureDemoContributions.js';
 import { seedZeroConfigWorkflows } from './seedWorkflows.js';
 import { HostExtValueSchemaError } from './hostExtSchema.js';
 import { listRoster } from './rosterService.js';
@@ -76,11 +76,15 @@ export async function seedEverything(
     if (err instanceof HostExtValueSchemaError) throw err;
     log.warn('workflow_seed_failed', { tenantId, error: String(err) });
   });
-  // Board of Advisors (ADR 0040) — best-effort + gated on the `advisory-board`
-  // toggle. A failure here (e.g. no org yet) must NOT break the core demo seed.
-  await seedAdvisoryBoards(tenantId, storage, opts).catch((err) =>
-    log.warn('advisory_seed_failed', { tenantId, error: String(err) }),
-  );
+  // ADR 1241 S4 — feature steps (today only the Board of Advisors, ADR 0040, which
+  // used to be called from here directly). Each hook is best-effort and logs its own
+  // failure; the catch below only guards a hook that breaks that contract, so a
+  // feature can never break the core demo seed.
+  for (const hook of featureSeedEverythingHooks()) {
+    await hook(tenantId, storage, opts).catch((err: unknown) =>
+      log.warn('feature_seed_failed', { tenantId, error: String(err) }),
+    );
+  }
   return {
     ...result,
     domains: await verifyDomains(tenantId, storage),

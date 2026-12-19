@@ -8,7 +8,7 @@
  * that would evict, we ask the pure selector who the victim is and warn in dev.
  */
 
-import { useCallback, useEffect, useReducer, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef } from 'react';
 import {
   tabDeckReducer,
   selectEvictionVictim,
@@ -16,6 +16,7 @@ import {
   emptyTabDeck,
   MAX_TABS_DEFAULT,
   type TabDeckState,
+  type DraftAgentIntent,
 } from './tabDeckModel.js';
 import { loadWorkspaceTabDeck, saveTabDeck } from './tabDeckPersistence.js';
 
@@ -35,7 +36,9 @@ export interface UseTabDeckResult {
   reorderTab: (fromSessionId: string, toIndex: number) => void;
   setPinned: (sessionId: string, pinned: boolean) => void;
   /** Re-key a tab in place when its session mints a new id (`/clear`). */
-  rekeyTab: (fromSessionId: string, toSessionId: string) => void;
+  rekeyTab: (fromSessionId: string, toSessionId: string, options?: { preserveDraftAgentIntent?: boolean }) => void;
+  /** A local committed selection receipt; absent clears only this optional field. */
+  setDraftAgentIntent: (sessionId: string, intent: DraftAgentIntent | undefined) => void;
   /** Cache a tab's last-known title so it persists + restores (ADR 0140 G4). */
   setTitle: (sessionId: string, title: string) => void;
   /** The CONVERSATION tab ids present at restore (from persistence), for the deck's
@@ -51,6 +54,8 @@ export function useTabDeck(
     maxTabs?: number;
     initial?: TabDeckState;
     persistSubject?: string | null;
+    /** Only the resolved uid@workspace deck opts into local agent intent. */
+    persistDraftAgentIntents?: boolean;
     /** ADR 0978 D4 — the pre-workspace uid-only subject, adopted when
      *  `persistSubject` has no descriptor yet. */
     legacySubject?: string | null;
@@ -64,6 +69,14 @@ export function useTabDeck(
 ): UseTabDeckResult {
   const maxTabs = opts.maxTabs ?? MAX_TABS_DEFAULT;
   const persistSubject = opts.persistSubject ?? null;
+  const persistDraftAgentIntents = opts.persistDraftAgentIntents === true;
+  const owner = useMemo(() => ({ persistSubject, persistDraftAgentIntents }), [persistSubject, persistDraftAgentIntents]);
+  const committedOwner = useRef<{ token: object; live: boolean } | null>(null);
+  useLayoutEffect(() => {
+    const lease = { token: owner, live: true };
+    committedOwner.current = lease;
+    return () => { lease.live = false; };
+  }, [owner]);
   const onEvictRef = useRef(opts.onEvict);
   onEvictRef.current = opts.onEvict;
   const onRefuseRef = useRef(opts.onRefuse);
@@ -76,7 +89,7 @@ export function useTabDeck(
     opts.initial ?? emptyTabDeck,
     (init) => {
       if (!persistSubject) return init;
-      const loaded = loadWorkspaceTabDeck(persistSubject, opts.legacySubject ?? null);
+      const loaded = loadWorkspaceTabDeck(persistSubject, opts.legacySubject ?? null, { includeDraftAgentIntent: persistDraftAgentIntents });
       adoptedLegacyRef.current = loaded.adoptedLegacy;
       return loaded.state ?? init;
     },
@@ -85,6 +98,9 @@ export function useTabDeck(
   // log without depending on `state` (which would re-create every callback per tick).
   const stateRef = useRef(state);
   stateRef.current = state;
+  // Persistence never observes speculative render state (including an abandoned close).
+  const persistStateRef = useRef(state);
+  useLayoutEffect(() => { persistStateRef.current = state; }, [state]);
   // The restored id set is captured once (first render holds the restored state).
   // CONVERSATION tabs only: the deck gates their mount on, and prunes them against,
   // the conversation list. A kind tab (ADR 0785 D5, e.g. `claude-code`) is never in
@@ -97,15 +113,15 @@ export function useTabDeck(
   // once; flush immediately on pagehide (reload/close) and on unmount (toggle off / nav).
   useEffect(() => {
     if (!persistSubject) return;
-    const id = setTimeout(() => saveTabDeck(stateRef.current, persistSubject), 400);
+    const id = setTimeout(() => saveTabDeck(persistStateRef.current, persistSubject, { includeDraftAgentIntent: persistDraftAgentIntents }), 400);
     return () => clearTimeout(id);
-  }, [state, persistSubject]);
+  }, [state, persistSubject, persistDraftAgentIntents]);
   useEffect(() => {
     if (!persistSubject) return;
-    const flush = (): void => saveTabDeck(stateRef.current, persistSubject);
+    const flush = (): void => saveTabDeck(persistStateRef.current, persistSubject, { includeDraftAgentIntent: persistDraftAgentIntents });
     window.addEventListener('pagehide', flush);
     return () => { window.removeEventListener('pagehide', flush); flush(); };
-  }, [persistSubject]);
+  }, [persistSubject, persistDraftAgentIntents]);
 
   const canOpen = useCallback((sessionId: string, protectedIds?: ReadonlySet<string>) =>
     canOpenTab(stateRef.current, sessionId, { maxTabs, ...(protectedIds ? { protectedIds } : {}) }), [maxTabs]);
@@ -138,8 +154,12 @@ export function useTabDeck(
   const focusTab = useCallback((sessionId: string) => dispatch({ type: 'focus', sessionId }), []);
   const reorderTab = useCallback((fromSessionId: string, toIndex: number) => dispatch({ type: 'reorder', fromSessionId, toIndex }), []);
   const setPinned = useCallback((sessionId: string, pinned: boolean) => dispatch({ type: 'setPinned', sessionId, pinned }), []);
-  const rekeyTab = useCallback((fromSessionId: string, toSessionId: string) => dispatch({ type: 'rekey', fromSessionId, toSessionId }), []);
+  const rekeyTab = useCallback((fromSessionId: string, toSessionId: string, options?: { preserveDraftAgentIntent?: boolean }) => dispatch({ type: 'rekey', fromSessionId, toSessionId, ...(options?.preserveDraftAgentIntent ? { preserveDraftAgentIntent: true } : {}) }), []);
+  const setDraftAgentIntent = useCallback((sessionId: string, intent: DraftAgentIntent | undefined) => {
+    if (!persistDraftAgentIntents || !persistSubject || committedOwner.current?.token !== owner || !committedOwner.current.live) return;
+    dispatch({ type: 'setDraftAgentIntent', sessionId, ...(intent ? { intent } : {}) });
+  }, [owner, persistDraftAgentIntents, persistSubject]);
   const setTitle = useCallback((sessionId: string, title: string) => dispatch({ type: 'setTitle', sessionId, title }), []);
 
-  return { tabs: state.tabs, activeSessionId: state.activeSessionId, openTab, canOpen, closeTab, focusTab, reorderTab, setPinned, rekeyTab, setTitle, restoredSessionIds: restoredIdsRef.current, adoptedLegacy: adoptedLegacyRef.current };
+  return { tabs: state.tabs, activeSessionId: state.activeSessionId, openTab, canOpen, closeTab, focusTab, reorderTab, setPinned, rekeyTab, setTitle, setDraftAgentIntent, restoredSessionIds: restoredIdsRef.current, adoptedLegacy: adoptedLegacyRef.current };
 }

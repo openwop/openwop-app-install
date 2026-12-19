@@ -52,6 +52,7 @@ import type { AnalyticsOutboxRow, AppendEventOptions, StoredAnalyticsOutboxRow, 
 import type { DbIsolationPosture } from './isolationPosture.js';
 import type { TableDef, TableFilter, TablePage, TableQuery, TableRecord, TableRow } from './typedTable.js';
 import type { ParentTenantTable } from './auditTenant.js';
+import type { RunChildTable } from './runChildren.js';
 
 /** One row of the append-only agent-attributed-run index (RFC 0086). */
 export interface AgentRunAttributionRow {
@@ -276,12 +277,62 @@ export interface KvWriteMeta {
   expiresAt?: string;
 }
 
+/** ADR 1223 D2 — the fence a `kvFenced` write is conditional on. */
+export interface KvFence {
+  key: string;
+  expected: string;
+}
+
+/** ADR 1223 D2 — the write a `kvFenced` call makes when the fence holds. */
+export type KvFencedOp =
+  | { kind: 'set'; key: string; value: string; meta?: KvWriteMeta }
+  | { kind: 'delete'; key: string }
+  | { kind: 'cas'; key: string; expected: string | null; next: string; meta?: KvWriteMeta; expectedVersion?: number }
+  | { kind: 'cad'; key: string; expected: string; expectedVersion?: number };
+
+/** ADR 1223 D2 — `fenced: true` means the fence row did not hold `expected`
+ *  (or was absent) and nothing was written. */
+export type KvFencedResult =
+  | { fenced: true }
+  | { fenced: false; result: boolean | { swapped: boolean; actual: string | null } };
+
 /** ADR 1180 P2 — `meta` as the `[ns, tenant_id, expires_at]` SQL parameters
  *  both adapters bind. An absent or EMPTY string binds NULL, which the write's
  *  COALESCE reads as "keep the stored value": an empty stamp is never written. */
 export function kvMetaParams(meta?: KvWriteMeta): [string | null, string | null, string | null] {
   const v = (x: string | undefined): string | null => (typeof x === 'string' && x.length > 0 ? x : null);
   return [v(meta?.ns), v(meta?.tenantId), v(meta?.expiresAt)];
+}
+
+/**
+ * ADR 0566 — what the notification retention sweep asks the store for.
+ *  - `age`: rows created before `cutoffIso`, oldest first, keyset-paged by
+ *    `(createdAt, notificationId)` so a row the sweep keeps (an open approval)
+ *    is not read again on the next page.
+ *  - `cap`: for each (tenant, stored recipient) group holding more than
+ *    `maxPerRecipient` rows, its `read` and `archived` rows in eviction order
+ *    (archived first, then read, each oldest first), the first
+ *    `overflow + lookahead` of them. `unread` rows count toward the group size
+ *    but are never returned: the cap never evicts an unread row. Rows with no
+ *    `recipient_user_id` (broadcast and role rows) form one group per tenant.
+ * Both skip every tenant in `excludeTenantIds` (legal holds).
+ */
+export type NotificationRetentionQuery =
+  | { mode: 'age'; cutoffIso: string; excludeTenantIds: readonly string[]; limit: number; after?: { createdAt: string; notificationId: string } }
+  | { mode: 'cap'; maxPerRecipient: number; lookahead: number; excludeTenantIds: readonly string[]; limit: number };
+
+/** ADR 0566 — one row the retention sweep may consider. `overflow` and `rank`
+ *  (1-based, in eviction order) are set in `cap` mode only. */
+export interface NotificationRetentionCandidate {
+  notificationId: string;
+  tenantId: string;
+  recipientUserId: string | null;
+  status: NotificationStatus;
+  createdAt: string;
+  interruptId?: string;
+  approvalId?: string;
+  overflow?: number;
+  rank?: number;
 }
 
 export interface Storage {
@@ -370,6 +421,18 @@ export interface Storage {
    *  promote gate (requires a 'completed' review run). Index-backed; never
    *  a tenant scan. */
   hasRunForWorkflow(workflowId: string, filter?: { status?: RunRecord['status'] }): Promise<boolean>;
+  /** ADR 1254 §4.1 — the "here now" read: how many of a workflow's NON-terminal
+   *  runs sit at each node, grouped by the definition revision they pinned
+   *  (`metadata.definitionRevision`), the node (`current_node_id`), the status,
+   *  and `readMeta` — the projection of exactly `readKeys` out of the run's
+   *  metadata (absent keys omitted), so the caller can apply the run-read
+   *  decision per GROUP without loading a run. One GROUP BY; capped at
+   *  {@link ACTIVE_RUN_GROUPS_CAP} groups (or a smaller `cap`), `truncated` when
+   *  more exist. */
+  countActiveRunsByNode(filter: { tenantId: string; workflowId: string; readKeys: readonly string[]; cap?: number }): Promise<{
+    groups: ReadonlyArray<{ revision: string | null; nodeId: string | null; status: string; readMeta: Record<string, unknown>; count: number }>;
+    truncated: boolean;
+  }>;
   /** ADR 0371 — the sweeper's feed: terminal runs whose removal_at has
    *  passed, oldest deadline first, index-backed. */
   listRunsPastRemoval(now: string, limit: number): Promise<readonly RunRecord[]>;
@@ -1264,7 +1327,7 @@ export interface Storage {
   /**
    * Prune TERMINAL runs (`succeeded|failed|canceled|cancelled|completed`) whose
    * `updated_at` is older than `cutoffIso`, WITH all their children (events,
-   * interrupts, invocation_log, envelope_correlations, annotations,
+   * interrupts, invocation_log, annotations,
    * agent_run_activity) in one transaction. WHOLE-run pruning only — thinning
    * events under a kept run would be replay-dishonest. Batched by `limit` runs
    * per call so a sweep tick stays bounded; call again to continue. Operator
@@ -1279,6 +1342,15 @@ export interface Storage {
    * (`listHeldTenantsFrom`); the pin and fork guards are unconditional.
    */
   pruneTerminalRuns(cutoffIso: string, limit: number, opts?: { heldTenantIds?: readonly string[] }): Promise<{ runs: number; childRows: number }>;
+  /**
+   * ADR 1222 D2 — the run-child orphan gauge's read. The next `limit` DISTINCT
+   * `run_id` values of `table` after `afterRunId` (`''` = from the start), in
+   * order, each with whether its `runs` row exists. A loose index scan: one
+   * probe of the table's `run_id`-leading index per distinct run, never a table
+   * scan. Fewer than `limit` rows means the walk reached the end. Read-only,
+   * every tenant (a host job); returns ids, never row content.
+   */
+  walkRunChildRuns(table: RunChildTable, afterRunId: string, limit: number): Promise<Array<{ runId: string; live: boolean }>>;
   /** Prune webhook deliveries in a TERMINAL status (`delivered`/`dead`) whose
    *  `updated_at` (epoch ms) is older than `cutoffMs`. Pending/retrying rows are
    *  never touched. Returns rows deleted. */
@@ -1299,7 +1371,7 @@ export interface Storage {
    * same doctrine as `reassignTenant`: every table with a `tenant_id` column,
    * plus explicit child cascades for the run-/session-/subscription-keyed
    * tables that carry no tenant column (events, interrupts, idempotency,
-   * invocation_log, envelope_correlations, chat_messages, webhook_deliveries).
+   * invocation_log, chat_messages, webhook_deliveries).
    * The named counts below are kept for callers/audit; everything else sums
    * into `otherRows`. `run_budget` (windowed rate counters keyed by opaque
    * bucket) is accepted residue — entries expire with their window.
@@ -1463,42 +1535,6 @@ export interface Storage {
     providerId: string,
     dateUtc: string,
   ): Promise<{ inputTokens: number; outputTokens: number }>;
-
-  // ── envelope-correlation cache (cross-process replay safety) ──
-  /**
-   * Read back a previously-accepted envelope outcome for a given
-   * (runId, correlationId). Returns null if no record exists. Backs
-   * the persisted-dedup-state seam for `host.aiEnvelope.correlationReplay`
-   * cross-process semantics: if a process dies between accepting the
-   * first emission and persisting downstream side-effects, a recovered
-   * process that re-emits the same correlationId reads back the
-   * original outcome from this surface instead of re-running the
-   * acceptor (which could now decide differently if e.g. capability
-   * flags changed). Outcome JSON carries the already-redacted payload
-   * — never the raw envelope — so SR-1 redaction-carry-forward holds
-   * across the persistence boundary.
-   */
-  getEnvelopeCorrelation(
-    runId: string,
-    correlationId: string,
-  ): Promise<{ outcome: unknown; envelopeType: string; recordedAt: string } | null>;
-  /**
-   * Persist (runId, correlationId) → outcome. Insert-or-replace.
-   *
-   * `recordedAt` MUST be an ISO-8601 UTC string (the `Z` form, e.g.
-   * `new Date().toISOString()`). The sqlite backend stores it as TEXT
-   * verbatim while the postgres backend stores it as TIMESTAMPTZ and
-   * round-trips through `Date.toISOString()` on read — both round-trip
-   * cleanly only for ISO-8601-Z input. Non-UTC-Z timestamps would
-   * silently diverge between backends.
-   */
-  putEnvelopeCorrelation(
-    runId: string,
-    correlationId: string,
-    outcome: unknown,
-    envelopeType: string,
-    recordedAt: string,
-  ): Promise<void>;
 
   // ── chat sessions (Phase 2C.1) ──
   /**
@@ -1712,6 +1748,20 @@ export interface Storage {
    * returns nothing.
    */
   listNotificationsForSubject(tenantId: string, subjectKey: string, limit?: number): Promise<readonly NotificationRecord[]>;
+  /**
+   * ADR 0566 — one page of retention candidates (see `NotificationRetentionQuery`).
+   * Host-wide by design: the retention sweep reads every tenant except the held
+   * ones it names. Read-only.
+   */
+  listNotificationRetentionCandidates(query: NotificationRetentionQuery): Promise<NotificationRetentionCandidate[]>;
+  /**
+   * ADR 0566 — delete the named rows, but only those that still match the
+   * guard at delete time: `createdBefore` (the age window) and/or `statuses`
+   * (the cap evicts only `read`/`archived`). A row that changed between the
+   * sweep's read and this delete (marked unread again, say) is kept. Returns
+   * the count removed; an empty id list deletes nothing.
+   */
+  deleteNotificationsForRetention(input: { notificationIds: readonly string[]; createdBefore?: string; statuses?: readonly NotificationStatus[] }): Promise<number>;
 
   // ── Web Push subscriptions (PR #174) ──
   /**
@@ -2116,6 +2166,21 @@ export interface Storage {
      *  version-guarded success the row's version is `expectedVersion + 1`. */
     expectedVersion?: number,
   ): Promise<{ swapped: boolean; actual: string | null }>;
+  /**
+   * ADR 1223 D1/D2 — one kv write made conditional on a FENCE row, in one
+   * database transaction: read `fence.key` (`FOR SHARE` on Postgres) and, only
+   * when its value equals `fence.expected`, run `op` with exactly the semantics
+   * of the unfenced method of the same kind (`kvSet`, `kvDelete`,
+   * `kvCompareAndSwap`, `kvCompareAndDelete`). Otherwise nothing is written and
+   * the answer is `{ fenced: true }`. A MISSING fence row is `fenced` (fail
+   * closed). The tenant operation lock passes its `<key>:generation` row, so a
+   * holder whose lock a newer holder took cannot write after the newer holder
+   * advanced the generation (`host/tenantOpLock.ts`). `result` is `true` for a
+   * set, the removal boolean for a delete or compare-and-delete, and the swap
+   * result for a compare-and-swap. OPTIONAL: a backend without it makes a
+   * fenced lock fall back to its point-in-time re-check.
+   */
+  kvFenced?(fence: KvFence, op: KvFencedOp): Promise<KvFencedResult>;
 
   // ── ADR 1203 — typed tables (the `tables` port) ──
   // Generic over the frozen declaration `defineTable` returns
@@ -2180,6 +2245,9 @@ export interface Storage {
   // ── lifecycle ──
   close(): Promise<void>;
 }
+
+/** ADR 1254 §4.1 — the group cap of `countActiveRunsByNode`. */
+export const ACTIVE_RUN_GROUPS_CAP = 5000;
 
 /** #4531 — the five columns `listRunSummaries` returns, plus the owner keys of
  *  `metadata` (`owner`, `anonPrincipal`, `principalKind`, `actingUserId`) that

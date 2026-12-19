@@ -10,7 +10,10 @@
  *
  * HOST-owned sidecars (feedback, reactions, read-state, exchange-idempotency)
  * are cleaned by DIRECT calls in the delete route — host-imports-host needs no
- * seam. This seam exists for the feature-owned two (intent-ledger, comments);
+ * seam. This seam exists for feature-owned sidecars (comments); the intent
+ * ledger was the other until core-shrink Wave 4 (ADR 1241 U13) made its store
+ * a host store (`host/intentLedger/store.ts`, cleaned directly in
+ * `conversationCascade.ts`);
  * evals ratings (feedback-derived) and publishing/forms conversationId meta are
  * TOLERATED ON READ (ADR 0288 disposition table).
  */

@@ -38,10 +38,14 @@ import { PageExperimentsPanel } from './PageExperimentsPanel.js';
 import { SectionFields, SectionsEditor, localeLabel } from './SectionsEditor.js';
 import { CmsCanvas } from './CmsCanvas.js';
 import { SectionPicker } from './SectionPicker.js';
+import { PageTemplatePicker } from './PageTemplatePicker.js';
+import type { PageTemplate } from './cmsClient.js';
 import { SectionAiBar } from './SectionAiBar.js';
 import { sectionLabel } from './sectionLabel.js';
 import { PublishChecklist } from './PublishChecklist.js';
 import { publishChecks } from './publishChecks.js';
+import { useFormSectionStates } from './useFormSectionStates.js';
+import { useSitePagesForChecks } from './useSitePagesForChecks.js';
 import { CmsLanguageSettings } from './CmsLanguageSettings.js';
 import { A11yIssuesPanel } from '../../a11y/A11yIssuesPanel.js';
 import { cmsPageToA11yModel, splitA11yRef } from './cmsA11y.js';
@@ -103,6 +107,7 @@ import {
 } from './cmsClient.js';
 import { getSiteConfig, putSiteConfig, invalidateFrontPage, type SiteConfig } from '../site/siteConfigClient.js';
 import { getSeo, putSeo, type PageSeo } from '../publishing/publishingClient.js';
+import { dropUnsavedCopy, keepUnsavedCopy, readUnsavedCopy, type UnsavedCopy } from './unsavedCopy.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
 
 /** The CMS localizer agent (vendor.openwop-app.cms.agents) — the ADR 0058/0073 chat
@@ -151,6 +156,8 @@ const CHECKED_ACTIONS: ReadonlySet<WorkflowAction> = new Set<WorkflowAction>(['p
 
 /** How long a draft waits after the last edit before it saves itself. */
 const AUTOSAVE_MS = 1500;
+/** PAG-01 — how long after the last change the browser's own copy is written. */
+const UNSAVED_COPY_MS = 1000;
 
 /** Page status → a §5.3 chip variant (color is never the sole signal — the
  *  status word rides alongside). */
@@ -229,6 +236,10 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   const navigate = useNavigate();
   // ADR 1100 D4 — only the Reviewer link reads this; the CMS itself is always on (header).
   const a11yAccess = useFeatureAccess('accessibility');
+  // PAG-12 — whether visits to public pages are counted. Unknown while the toggles
+  // load or after they failed to: the checklist then says nothing about it.
+  const analyticsAccess = useFeatureAccess('analytics');
+  const visitsMeasured = analyticsAccess.loading || analyticsAccess.resolutionFailed ? undefined : analyticsAccess.enabled;
   const { routeOrgId, routePageId } = useParams();
   const [orgId, setOrgId] = useState('');
   const [pages, setPages] = useState<Page[] | null>(null);
@@ -241,6 +252,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   const [settings, setSettings] = useState<LanguageSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [newTitle, setNewTitle] = useState('');
+  const [templatesOpen, setTemplatesOpen] = useState(false); // PAG-06: the library is read when this opens
   const [busy, setBusy] = useState(false);
   // Page-list filters (ADR 0206 B3) — server-side narrowing.
   const [q, setQ] = useState('');
@@ -611,6 +623,16 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     catch (e) { toast.error(apiErrMsg(e, t('createFailed'))); } finally { setBusy(false); }
   }, [orgId, newTitle, loadPages, openPage, t, apiErrMsg]);
 
+  // PAG-06 — a new DRAFT from a template, in one create (the server validates the
+  // template's sections like any others). The typed title wins over the template's name.
+  const createFromTemplate = useCallback(async (tpl: PageTemplate) => {
+    setBusy(true);
+    try {
+      const p = await createPage(orgId, newTitle.trim() || tpl.name, tpl.sections);
+      setNewTitle(''); setTemplatesOpen(false); loadPages(orgId); setSelected(p); setSavedPage(p); openPage(p.pageId); toast.success(t('templatesCreated', { name: tpl.name }));
+    } catch (e) { toast.error(apiErrMsg(e, t('createFailed'))); } finally { setBusy(false); }
+  }, [orgId, newTitle, loadPages, openPage, t, apiErrMsg]);
+
   // Clone (ADR 0206) — a new draft page seeded with the source's sections + tags
   // (create is title-only, so copy the content in a follow-up save), then open it.
   const clone = useCallback(async (src: Page) => {
@@ -979,7 +1001,65 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   // The sidebar/browser-back path stays uncovered by design (no data router →
   // no useBlocker; the hook's docblock owns that disclosure), and tab-close
   // keeps the beforeunload prompt above.
-  const confirmDiscard = useConfirmDiscardUnsaved(dirty);
+  const confirmDiscardAsk = useConfirmDiscardUnsaved(dirty);
+
+  // ── PAG-01 — unsaved changes are kept in this browser ──
+  // A copy of the editor's content is written while there are unsaved changes, and
+  // removed when they are saved or deliberately discarded. Reopening the page offers
+  // it; nothing reaches the page until Save. Not on the translator surface (its
+  // edits are overlays this copy does not hold).
+  const [recovery, setRecovery] = useState<UnsavedCopy | null>(null);
+  const recoveryFor = useRef<string | null>(null);
+  const hadUnsaved = useRef(false);
+  const selectedPageId = selected?.pageId ?? null;
+  useEffect(() => {
+    if (recoveryFor.current === selectedPageId) return;
+    recoveryFor.current = selectedPageId;
+    hadUnsaved.current = false;
+    if (!selectedPageId || !selected || translatorSurface) { setRecovery(null); return; }
+    const copy = readUnsavedCopy(orgId, selectedPageId, Date.now());
+    // A copy that says what the page already says is nothing to offer.
+    const differs = copy !== null && (copy.seo !== null || JSON.stringify(copy.content) !== JSON.stringify(editableContent(selected)));
+    if (copy && !differs) dropUnsavedCopy(orgId, selectedPageId);
+    setRecovery(differs ? copy : null);
+  }, [selectedPageId, selected, orgId, translatorSurface]);
+  useEffect(() => {
+    if (!selected || !savedPage || translatorSurface) return undefined;
+    if (!dirty) {
+      // Saved, or reloaded: the copy has done its job.
+      if (hadUnsaved.current) { hadUnsaved.current = false; dropUnsavedCopy(orgId, selected.pageId); }
+      return undefined;
+    }
+    hadUnsaved.current = true;
+    // An unanswered offer is older work: new edits do not overwrite it.
+    if (recovery) return undefined;
+    const handle = setTimeout(() => {
+      keepUnsavedCopy(orgId, selected.pageId, { baseVersion: savedPage.version, content: editableContent(selected), seo: seoDirty ? seo : null }, Date.now());
+    }, UNSAVED_COPY_MS);
+    return () => clearTimeout(handle);
+  }, [dirty, selected, savedPage, seo, seoDirty, orgId, translatorSurface, recovery]);
+  const restoreRecovery = useCallback(() => {
+    if (!recovery) return;
+    setSelected((cur) => {
+      if (!cur) return cur;
+      const next: Page = { ...cur, ...recovery.content };
+      for (const k of ['tags', 'kind', 'category', 'authorId'] as const) if (!(k in recovery.content)) delete next[k];
+      return next;
+    });
+    if (recovery.seo) setSeo(recovery.seo);
+    setRecovery(null);
+  }, [recovery]);
+  const discardRecovery = useCallback(() => {
+    if (selectedPageId) dropUnsavedCopy(orgId, selectedPageId);
+    setRecovery(null);
+  }, [orgId, selectedPageId]);
+  /** Leaving with unsaved changes, confirmed: the person chose to lose them, so the
+   *  browser's copy goes too. */
+  const confirmDiscard = useCallback(async (): Promise<boolean> => {
+    const ok = await confirmDiscardAsk();
+    if (ok && dirty && selectedPageId) { hadUnsaved.current = false; dropUnsavedCopy(orgId, selectedPageId); }
+    return ok;
+  }, [confirmDiscardAsk, dirty, orgId, selectedPageId]);
 
   // ── Page workspace: section selection and structure ──
   // Keep a valid selection: the first section when the page opens, the
@@ -1223,6 +1303,11 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   // Shared sections not read (still loading, or the read failed) while the page has
   // references: those were not checked, so the check is incomplete, not clean.
   const a11ySharedUnread = a11ySharedUnreadOf(sharedFailed, sharedLoaded, selected?.sections ?? []);
+  // PAG-12 — whether each form section's form is published; read only while the
+  // pre-publish checklist is open, from the resolved sections (a shared form too).
+  const formStates = useFormSectionStates(orgId, resolvedSections, pendingAction !== null && selected !== null);
+  // PAG-12 — the workspace's pages, unfiltered, for where each button leads.
+  const sitePages = useSitePagesForChecks(orgId, pendingAction !== null && selected !== null);
   const runA11yCheck = useCallback(() => {
     const issues = checkContentA11y(cmsPageToA11yModel(resolvedSections));
     setA11yIssues(issues);
@@ -1571,6 +1656,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
             <div className="action-bar u-mt-3">
               <input value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder={t('newPageTitlePlaceholder')} aria-label={t('newPageTitlePlaceholder')} className="u-w-auto" onKeyDown={(e) => { if (e.key === 'Enter') void create(); }} />
               <Button variant="primary" size="sm" disabled={busy || !newTitle.trim()} onClick={() => void create()}><PlusIcon size={14} /> {t('newPageAction')}</Button>
+              <Button variant="secondary" size="sm" disabled={busy} onClick={() => setTemplatesOpen(true)}>{t('templatesOpen')}</Button>
             </div>
             )}
           </>
@@ -1728,6 +1814,19 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                     until the user chooses. */}
                 {selected.scheduledPublishAt && canAdmin !== true && !translatorSurface ? (
                   <Notice variant="warning">{t('scheduledEditWarning', { at: formatDateTime(selected.scheduledPublishAt) })}</Notice>
+                ) : null}
+                {recovery ? (
+                  <Notice variant="warning" announce={t('unsavedCopyTitle')}>
+                    <div className="u-grid u-gap-1" data-testid="unsaved-copy">
+                      <strong>{t('unsavedCopyTitle')}</strong>
+                      <span>{t('unsavedCopyBody', { at: formatDateTime(new Date(recovery.at).toISOString()) })}</span>
+                      {recovery.baseVersion !== selected.version ? <span>{t('unsavedCopyOlder', { then: recovery.baseVersion, now: selected.version })}</span> : null}
+                      <div className="u-flex u-gap-2 u-items-center">
+                        <Button variant="secondary" size="sm" disabled={busy} onClick={restoreRecovery}>{t('unsavedCopyRestore')}</Button>
+                        <Button variant="secondary" size="sm" disabled={busy} onClick={discardRecovery}>{t('unsavedCopyDiscard')}</Button>
+                      </div>
+                    </div>
+                  </Notice>
                 ) : null}
                 {saveConflict ? (
                   <Notice variant="warning" announce={t('saveConflictTitle')}>
@@ -2165,6 +2264,8 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
       )}
       </OrgSelectionState>
 
+      {/* PAG-06 — start a page from a template; mounted (and read) only when opened. */}
+      {templatesOpen && orgId ? <PageTemplatePicker orgId={orgId} busy={busy} onUse={(tpl) => void createFromTemplate(tpl)} onClose={() => setTemplatesOpen(false)} /> : null}
       {/* Add a section at an insertion point on the Edit tab. */}
       {insertAt !== null ? (
         <SectionPicker
@@ -2179,7 +2280,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
         <PublishChecklist
           page={selected}
           action={pendingAction}
-          checks={publishChecks(selected, seo, { baseLocale, locales, resolvedSections, sharedUnread: a11ySharedUnread })}
+          checks={publishChecks(selected, seo, { baseLocale, locales, resolvedSections, sharedUnread: a11ySharedUnread, ...(visitsMeasured === undefined ? {} : { measured: visitsMeasured }), ...(formStates ? { formStates } : {}), ...(sitePages ? { sitePages } : {}) })}
           busy={busy}
           onConfirm={() => { const a = pendingAction; void runAction(a).then((ok) => { if (ok) setPendingAction(null); }); }}
           onFix={(c) => {

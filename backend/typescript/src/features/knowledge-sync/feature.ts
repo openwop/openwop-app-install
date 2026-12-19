@@ -26,16 +26,22 @@ import type { BackendFeature } from '../types.js';
 import { registerKnowledgeSyncRoutes } from './routes.js';
 import { onConnectionRevoked } from '../../host/connectionLifecycle.js';
 import { registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
+import { declarePurgeHook } from '../../host/dataCatalog.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
 import {
   pauseSourcesForRevokedConnection, purgeTenantSyncCursors, eraseKnowledgeSyncSubject, exportKnowledgeSyncSubject,
   ownsKnowledgeSyncJob, knowledgeSyncFireRefusal, knowledgeSyncJobReadable,
-  KNOWLEDGE_SYNC_JOB_KIND, KNOWLEDGE_SYNC_JOB_PREFIX,
+  KNOWLEDGE_SYNC_JOB_KIND, KNOWLEDGE_SYNC_JOB_PREFIX, backfillKnowledgeSyncJobs,
 } from './knowledgeSyncService.js';
+import { createLogger } from '../../observability/logger.js';
 import { registerScheduledJobFireGate } from '../../host/scheduledJobFireGates.js';
 import { registerScheduledJobReadGate } from '../../host/scheduledJobReadGates.js';
 import { buildKnowledgeSyncSurface } from './surface.js';
+
+// The boot backfill's failure line kept the entry module's component when it moved
+// here (core-shrink S7): log identity is an ops surface.
+const bootLog = createLogger('workflow-engine');
 
 export const knowledgeSyncFeature: BackendFeature = {
   id: 'knowledge-sync',
@@ -54,6 +60,7 @@ export const knowledgeSyncFeature: BackendFeature = {
     // Registered UNCONDITIONALLY — an erasure must never depend on a feature toggle
     // being on today (the priority-matrix precedent, ADR 0590).
     registerTenantPurgeHook('knowledge-sync', purgeTenantSyncCursors);
+    declarePurgeHook({ id: 'knowledge-sync', owner: 'knowledge-sync', covers: ['knowledge-sync:filestate'], description: "The per-file sync cursors of the tenant's sources" });
     // ADR 0605 R2 (`KSC-21`) — the DSAR eraser for `knowledge-sync:source`.
     // Tier 3's `createdBy` made this store actor-attributed with nothing erasing
     // it: a data-subject deletion left a row naming the erased person AND a
@@ -89,6 +96,19 @@ export const knowledgeSyncFeature: BackendFeature = {
   // MATCHES the toggle id, so the surface seam (`host/featureSurfaces.ts`) gates
   // every call on the tenant's `knowledge-sync` toggle (a disabled tenant gets
   // `host_capability_disabled`, which the node converts to a clean skip).
+  // ADR 0107 Phase 3b / WF-KB-3 / KSWF-1 — a SyncSource's cadence fires as a
+  // per-source scheduler job running the `knowledge-sync.run` workflow (the gmailSync
+  // twin), on the ONE host scheduler. The backfill migrates pre-existing sources
+  // (registering a job + owned workflow for any without a `jobId`) once at boot,
+  // after the chain packs are loaded. Best-effort: a backfill failure must not fail
+  // the boot. No daemon, so no handle. Moved from `src/index.ts` main() unchanged
+  // (core-shrink S7, ADR 1241); unconditional, as it was there.
+  onStart: () => {
+    void backfillKnowledgeSyncJobs().catch((err) =>
+      bootLog.warn('knowledge_sync_backfill_failed', { error: err instanceof Error ? err.message : String(err) }),
+    );
+    return null;
+  },
   surface: { id: 'knowledge-sync', build: buildKnowledgeSyncSurface },
   toggleDefault: {
     id: 'knowledge-sync',

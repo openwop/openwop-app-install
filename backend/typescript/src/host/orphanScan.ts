@@ -236,6 +236,29 @@ export interface OrphanScanReport {
    * Absent on a report stored before it existed.
    */
   verified?: string[];
+  /**
+   * ADR 1188 P2 / REF-2b (2026-12-03) — the CENSUS the switch-over bar reads:
+   * per reference trust key, when a pass last read that reference IN FULL (not
+   * sampled, no value skipped) and found no orphan (`clean` or `no-rows`).
+   * Accumulated across the rotating passes like `verified` (`mergeCleanAt`): a
+   * pass that reads the reference and finds anything else removes its entry, a
+   * pass that does not reach it leaves it. Needed because the stored report is
+   * ONE pass and drops its clean references (`compactOrphanReport`), so "clean"
+   * could not be told from "not reached" or "sampled". Absent on a report stored
+   * before it existed (every reference then reads as not yet read).
+   */
+  cleanAt?: Record<string, string>;
+  /**
+   * ADR 1235 A1 (EVB-1) — the `cleanAt` keys whose last full clean read found
+   * ROWS (status `clean`, not `no-rows`). An empty source cannot leave an
+   * orphan, so it is clean, but it is no evidence that a delete handles the
+   * reference: the REF-2b bar counts only a reference listed here as evidence,
+   * and a seam with none reads `ready-vacuous`. The list is POSITIVE so that a
+   * missing, capped or unreadable list fails closed (vacuous, never ready).
+   * Merged with `cleanAt` (`mergeCleanWithRows`), always a subset of its keys.
+   * Absent on a report stored before it existed.
+   */
+  cleanWithRows?: string[];
   /** Set when the time or read budget stopped the pass before every scannable
    *  reference was reached. Unreached references are absent from `references`
    *  and from the totals; the next pass starts at `coverage.nextAt`. */
@@ -633,6 +656,10 @@ export function compactOrphanReport(r: OrphanScanReport): OrphanScanReport {
  * suspect floor (20 ids) that read is `orphans`, not `suspect`, and a trust
  * earned earlier on an empty source stayed, so a mis-shaped value read clean
  * in the delete engine for ever. `unchecked` revokes too.
+ *
+ * DEL-12 — so does a pass that read rows and could check NO id (`readNoId`):
+ * trust granted on an empty source says nothing about rows written since, and
+ * rows that carry no value for the field show nothing about how it is stored.
  */
 export function mergeVerified(prior: OrphanScanReport | null, next: OrphanScanReport): string[] {
   // Review (PR #6455): only `v2|` keys carry over. An entry granted under the
@@ -643,10 +670,74 @@ export function mergeVerified(prior: OrphanScanReport | null, next: OrphanScanRe
   for (const r of next.references) {
     const k = referenceTrustKey(r.source, r.field, r.target, r.valuePrefix);
     const noneResolved = r.checked > 0 && r.found === 0;
-    if (r.status === 'suspect' || r.status === 'unresolvable' || r.status === 'unsupported' || r.status === 'unchecked' || noneResolved) out.delete(k);
+    if (r.status === 'suspect' || r.status === 'unresolvable' || r.status === 'unsupported' || r.status === 'unchecked' || noneResolved || readNoId(r)) out.delete(k);
   }
   for (const k of next.verified ?? []) out.add(k);
-  return [...out].sort().slice(0, VERIFIED_MAX);
+  return capLogged('verified', [...out].sort());
+}
+
+/** The stored lists are bounded at `VERIFIED_MAX`. An entry past the cap is
+ *  dropped (and must be earned again by a later pass), so the drop is logged
+ *  with how many went, never silent. Exported for the test. */
+export function capLogged<T>(list: 'verified' | 'cleanAt' | 'cleanWithRows', sorted: readonly T[], max: number = VERIFIED_MAX): T[] {
+  if (sorted.length > max) log.warn('orphan_scan_list_capped', { list, kept: max, dropped: sorted.length - max });
+  return sorted.slice(0, max);
+}
+
+/** DEL-12 — the pass read source rows and looked up no id at all: the field is
+ *  absent from every row, or no value was usable. Nothing was checked, so it is
+ *  neither trust nor a clean read. */
+export const readNoId = (r: Pick<OrphanReferenceResult, 'scanned' | 'checked'>): boolean => r.scanned > 0 && r.checked === 0;
+
+/** A `cleanAt` entry no pass has renewed for this long is dropped (a reference
+ *  removed from the catalog would otherwise stay for ever). */
+const CLEAN_AT_KEEP_MS = 30 * DAY_MS;
+
+/** Whether one pass's read of a reference is census evidence: every row of the
+ *  source was read (not `truncated`), no value was skipped, and no id was
+ *  missing. `cross-tenant`, `kept`, `orphans`, `suspect` and `unchecked` are not.
+ *  DEL-12 — nor is a read of rows that looked up no id (`readNoId`): only an
+ *  EMPTY source (`no-rows`) is clean without a lookup. */
+export function censusCleanRead(r: OrphanReferenceResult): boolean {
+  return (r.status === 'clean' || r.status === 'no-rows') && !r.truncated && r.skipped === 0 && r.orphans === 0 && !readNoId(r);
+}
+
+/**
+ * ADR 1188 P2 / REF-2b — the `cleanAt` map a new pass stores. `next` must be the
+ * pass's FULL report (before `compactOrphanReport` drops the clean references):
+ * every reference it read either renews its entry (`censusCleanRead`) or loses
+ * it; a reference the pass did not reach keeps the prior entry. Entries older
+ * than 30 days are dropped. Bounded like `verified`.
+ */
+export function mergeCleanAt(prior: OrphanScanReport | null, next: OrphanScanReport): Record<string, string> {
+  const at = Date.parse(next.generatedAt);
+  const out = new Map<string, string>();
+  for (const [k, v] of Object.entries(prior?.cleanAt ?? {})) {
+    if (typeof v === 'string' && k.startsWith('v2|') && at - Date.parse(v) <= CLEAN_AT_KEEP_MS) out.set(k, v);
+  }
+  for (const r of next.references) {
+    const k = referenceTrustKey(r.source, r.field, r.target, r.valuePrefix);
+    if (censusCleanRead(r)) out.set(k, next.generatedAt); else out.delete(k);
+  }
+  return Object.fromEntries(capLogged('cleanAt', [...out.entries()].sort(([a], [b]) => a.localeCompare(b))));
+}
+
+/**
+ * ADR 1235 A1 — the `cleanWithRows` list a new pass stores, beside
+ * `mergeCleanAt`'s map (`cleanAt`, already merged). A reference this pass read
+ * cleanly is listed when the read found rows and removed when it found none;
+ * any other read removes it (its `cleanAt` entry is gone too). A reference the
+ * pass did not reach keeps its prior entry while its `cleanAt` entry stands.
+ * Bounded; a non-array prior value is ignored (read as no evidence).
+ */
+export function mergeCleanWithRows(prior: OrphanScanReport | null, next: OrphanScanReport, cleanAt: Readonly<Record<string, string>>): string[] {
+  const priorList: unknown = prior?.cleanWithRows;
+  const out = new Set((Array.isArray(priorList) ? priorList : []).filter((k): k is string => typeof k === 'string' && Object.hasOwn(cleanAt, k)));
+  for (const r of next.references) {
+    const k = referenceTrustKey(r.source, r.field, r.target, r.valuePrefix);
+    if (censusCleanRead(r) && r.status === 'clean') out.add(k); else out.delete(k);
+  }
+  return capLogged('cleanWithRows', [...out].filter((k) => Object.hasOwn(cleanAt, k)).sort());
 }
 
 /** The last stored report, or null when the scan has not run on this install. */
@@ -713,7 +804,11 @@ export async function runOrphanScanOnce(storage: Storage, now: number = Date.now
     });
     // DEL-1 — merge, not replace, the positive-trust list (coverage rotates).
     const prior = await readLastOrphanReport(storage).catch(() => null);
-    await storage.kvSet(ORPHAN_SCAN_REPORT_KEY, JSON.stringify(compactOrphanReport({ ...report, verified: mergeVerified(prior, report) })));
+    // ADR 1188 P2 / REF-2b — and the census map, from the FULL report (the
+    // compact form drops the clean references it is made of).
+    // ADR 1235 A1 — and which of those clean reads found rows.
+    const cleanAt = mergeCleanAt(prior, report);
+    await storage.kvSet(ORPHAN_SCAN_REPORT_KEY, JSON.stringify(compactOrphanReport({ ...report, verified: mergeVerified(prior, report), cleanAt, cleanWithRows: mergeCleanWithRows(prior, report, cleanAt) })));
     await storage.kvSet(CURSOR_KEY, String(report.coverage?.nextAt ?? 0));
     await storage.kvSet(DAY_DONE_KEY, String(slot));
     return report;

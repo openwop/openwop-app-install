@@ -35,9 +35,10 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { campaignForRun } from './campaignRefs.js';
+import { campaignForRun, campaignOfBriefRecord, readCampaignRunTag } from './campaignRefs.js';
 import { runClientStamp } from './runClientOrg.js';
 import { canonicalJSON } from './jcs.js';
+import { stripSourceMarkersDeep } from './contentRules/sourceMarkers.js';
 import { createLogger } from '../observability/logger.js';
 import { stampConnectionUse } from './connectionInjection.js';
 import { brokeredPost, brokeredFetch, type BrokeredEgressDeps } from './brokeredEgress.js';
@@ -49,15 +50,17 @@ import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
 import { getGovernancePolicy } from './governanceService.js';
 import { compileApproverSpec } from './autonomyPolicy/compile.js';
-import { enforceCampaignAction, noticeAfterEffect, type EnforceVerdict } from './autonomyPolicy/enforce.js';
+import { blockedCode, campaignStopReason, enforceCampaignAction, noticeAfterEffect, type CampaignStopReason, type EnforceVerdict } from './autonomyPolicy/enforce.js';
 import { recordApprovalWaiter } from './autonomyPolicy/waiters.js';
 import { createCampaignSpendApproval, getApproval } from './approvalService.js';
 import { emitHostEvent } from './hostEventDispatcher.js';
+import { stampDeliveryRequest } from './adsDeliveryRequests.js';
 import {
   ADS_API_VERSIONS, LINKEDIN_VERSION, metaApiBase, googleApiBase, tiktokApiBase, linkedinApiBase,
   buildMetaConversionBody, buildTiktokConversionBody, adsReaderEnabled, buildTiktokReportUrl, buildLinkedinAnalyticsUrl,
   buildGoogleClickConversionBody, adsSenderEnabled, GOOGLE_CONVERSION_ACTION_RE,
   minorToGoogleMicros, minorToMetaBudget, metaCurrencyOffset, minorToMajorString, minorToMajorNumber, isoExponent,
+  adsDeliveryReaderEnabled, mapMetaEffectiveStatus, mapGooglePrimaryStatus, sanitizeDeliveryReasons, type DeliveryState,
   adsStatusWriterEnabled, buildMetaStatusBody, buildGoogleStatusBody, metaStatusLiteral, googleStatusLiteral, type DeliveryStatus,
   adsAigcFlagEnabled, TIKTOK_AIGC_FIELD, TIKTOK_AIGC_SELF_DISCLOSURE, adsCeilingWriterEnabled, buildMetaSpendCapBody,
   adsBudgetWriterEnabled, tiktokStatusLiteral, linkedinStatusLiteral, buildTiktokStatusBody, buildTiktokBudgetBody, buildLinkedinStatusPatch, buildLinkedinBudgetPatch, metaBudgetToMinor, googleMicrosToMinor,
@@ -419,8 +422,9 @@ type SpendGateVerdict =
   | { verdict: 'draft-only' }
   | { verdict: 'disabled' }
   | { verdict: 'requires-approval'; approvalId: string; approvalStatus: 'pending' | 'rejected'; autonomy?: true }
-  /** ADR 0942 — the campaign's autonomy policy (or a floor it applies) blocks this spend. */
-  | { verdict: 'autonomy-blocked'; reason: string };
+  /** ADR 0942 — the campaign's autonomy policy (or a floor it applies) blocks this spend,
+   *  or the campaign is stopped or gone (`code` says which). */
+  | { verdict: 'autonomy-blocked'; code: 'autonomy_blocked' | CampaignStopReason };
 
 // ── ADR 0354 P1 — the brand-compliance checker seam ─────────────────────────
 // The HOST must not import features; the brand feature registers this checker
@@ -541,6 +545,25 @@ async function capTargetOrg(deps: BrokeredEgressDeps, platform: AdPlatform, camp
   return deps.orgId ? { orgId: deps.orgId } : {};
 }
 
+/** ADR 0571 D4 (review fix, PR 7067) — the client org a delivery-request stamp
+ *  belongs to. The acting org (the run's client stamp, else the adapter's org —
+ *  the org the ownership check already passed) when a ledger row names it;
+ *  else the one org every ledger row for this campaign names (the chain lane
+ *  builds the adapter with `orgId: run.tenantId`); else, for an unledgered
+ *  campaign, the acting org. '' = ambiguous or unknown, and the stamp is
+ *  skipped rather than written under a guessed org. */
+async function deliveryRequestOrg(deps: BrokeredEgressDeps, platform: AdPlatform, campaignId: string): Promise<string> {
+  const acting = await adsActingOrg(deps).catch(() => ({ refused: 'forbidden_scope' as const }));
+  const actingOrg = 'orgId' in acting ? acting.orgId : undefined;
+  const orgs = new Set((await listTenantDispatchRecords(deps.tenantId).catch(() => []))
+    .filter((r) => r.platform === platform && r.platformCampaignId === campaignId && r.orgId !== undefined)
+    .map((r) => r.orgId as string));
+  if (actingOrg && orgs.has(actingOrg)) return actingOrg;
+  if (orgs.size === 1) return [...orgs][0]!;
+  if (orgs.size > 1) return '';
+  return actingOrg ?? '';
+}
+
 /** ADR 0357 P6 — is a strategy failure a TRANSPORT failure the circuit breaker
  *  should count? Matches the adapter's own error vocabulary: `request_failed`,
  *  `timeout`, and the `http_5xx` shape every strategy emits (`http_${status}` —
@@ -598,7 +621,7 @@ async function evaluateSpendGate(
   // The old budget is not known here, so `spendDeltaPct` is absent and every
   // preset's spend-increase escalation asks (fail toward review).
   const autonomy = await enforceCampaignAction(deps, { actionClass: kind, facts: { spendMinor: dailyBudgetMinor ?? 0 }, ceiling: kind === 'ads.launch' || thresholdMet ? 'approve' : 'none' });
-  if (autonomy.kind === 'blocked') return { verdict: 'autonomy-blocked', reason: autonomy.reason };
+  if (autonomy.kind === 'blocked') return { verdict: 'autonomy-blocked', code: blockedCode(autonomy) };
   if (autonomy.kind === 'proceed' && kind !== 'ads.launch') return { verdict: 'allow', notice: autonomy };
   if (autonomy.kind === 'unbound' && kind !== 'ads.launch' && !thresholdMet) return { verdict: 'allow' };
   const policyAsk = autonomy.kind === 'approve' ? autonomy : null;
@@ -684,7 +707,7 @@ async function evaluateSpendGate(
  *  under the same key. `catalogPushAdapter` is the only caller. */
 export type CatalogPublishGate =
   | { verdict: 'allow'; notice?: EnforceVerdict }
-  | { verdict: 'refused'; error: 'policy_unreadable' | 'policy_disabled' | 'policy_draft_only' | 'autonomy_blocked' | 'spend_approval_rejected' }
+  | { verdict: 'refused'; error: 'policy_unreadable' | 'policy_disabled' | 'policy_draft_only' | 'autonomy_blocked' | CampaignStopReason | 'spend_approval_rejected' }
   | { verdict: 'requires_approval'; approvalId: string; autonomy?: true };
 export async function gateCatalogPublish(
   deps: BrokeredEgressDeps,
@@ -697,7 +720,7 @@ export async function gateCatalogPublish(
   if (gate.verdict === 'disabled') return { verdict: 'refused', error: 'policy_disabled' };
   // A push has no preview to fall back to: draft-only means not now.
   if (gate.verdict === 'draft-only') return { verdict: 'refused', error: 'policy_draft_only' };
-  if (gate.verdict === 'autonomy-blocked') return { verdict: 'refused', error: 'autonomy_blocked' };
+  if (gate.verdict === 'autonomy-blocked') return { verdict: 'refused', error: gate.code };
   if (gate.approvalStatus === 'rejected') return { verdict: 'refused', error: 'spend_approval_rejected' };
   return { verdict: 'requires_approval', approvalId: gate.approvalId, ...(gate.autonomy ? { autonomy: true as const } : {}) };
 }
@@ -929,6 +952,7 @@ const metaStrategy: PlatformStrategy = async (deps, args, money) => {
     if (args.dryRun) { plan.push({ step: edge, body }); return { id: idFrom === 'image_hash' ? '<image_hash>' : `<${edge}-id>` }; }
     const r = await brokeredPost(deps, { provider: PLATFORM_PROVIDER[args.platform], url: `${base}/${acct}/${edge}`, body: JSON.stringify(body) });
     if (r.outcome === 'no_connection') return { error: 'no_connection' };
+    if (r.outcome === 'provider_unavailable') return { error: 'provider_unavailable' }; // ADR 1214 P2
     if (r.outcome === 'insecure_base') return { error: 'insecure_base' };
     if (r.outcome === 'request_failed') return { error: r.timedOut ? 'timeout' : 'request_failed' };
     provenance = r.provenance;
@@ -1046,6 +1070,7 @@ const googleStrategy: PlatformStrategy = async (deps, args, money) => {
     if (args.dryRun) { plan.push({ step: resource, body: { operations: [{ create }] } }); return { rn: `customers/${customerId}/${resource}/<id>` }; }
     const r = await brokeredPost(deps, { provider: PLATFORM_PROVIDER[args.platform], url: `${base}/customers/${customerId}/${resource}:mutate`, body: JSON.stringify({ operations: [{ create }] }), extraHeaders });
     if (r.outcome === 'no_connection') return { error: 'no_connection' };
+    if (r.outcome === 'provider_unavailable') return { error: 'provider_unavailable' }; // ADR 1214 P2
     if (r.outcome === 'insecure_base') return { error: 'insecure_base' };
     if (r.outcome === 'request_failed') return { error: r.timedOut ? 'timeout' : 'request_failed' };
     provenance = r.provenance;
@@ -1129,6 +1154,7 @@ const tiktokStrategy: PlatformStrategy = async (deps, args, money) => {
     if (args.dryRun) { plan.push({ step: edge, body: { advertiser_id: advertiserId, ...body } }); return { id: `<${idField}>` }; }
     const r = await brokeredPost(deps, { provider: PLATFORM_PROVIDER[args.platform], url: `${base}/${edge}`, body: JSON.stringify({ advertiser_id: advertiserId, ...body }), authScheme: 'raw', authHeaderName: 'access-token' });
     if (r.outcome === 'no_connection') return { error: 'no_connection' };
+    if (r.outcome === 'provider_unavailable') return { error: 'provider_unavailable' }; // ADR 1214 P2
     if (r.outcome === 'insecure_base') return { error: 'insecure_base' };
     if (r.outcome === 'request_failed') return { error: r.timedOut ? 'timeout' : 'request_failed' };
     provenance = r.provenance;
@@ -1231,6 +1257,7 @@ const linkedinStrategy: PlatformStrategy = async (deps, args, money) => {
     if (args.dryRun) { plan.push({ step: resource, body }); return { id: `<${resource}-id>` }; }
     const r = await brokeredPost(deps, { provider: PLATFORM_PROVIDER[args.platform], url: `${base}/rest/${resource}`, body: JSON.stringify(body), extraHeaders });
     if (r.outcome === 'no_connection') return { error: 'no_connection' };
+    if (r.outcome === 'provider_unavailable') return { error: 'provider_unavailable' }; // ADR 1214 P2
     if (r.outcome === 'insecure_base') return { error: 'insecure_base' };
     if (r.outcome === 'request_failed') return { error: r.timedOut ? 'timeout' : 'request_failed' };
     provenance = r.provenance;
@@ -1830,11 +1857,45 @@ export type SetDeliveryStatusResult =
   | { outcome: 'updated' | 'unchanged'; platform: AdPlatform; status: DeliveryStatus; ceiling?: string }
   | { outcome: 'preview'; platform: AdPlatform; status: DeliveryStatus; plan: AdPlanStep[] }
   | { outcome: 'requires_approval'; approvalId: string }
-  | { outcome: 'refused'; error: 'policy_unreadable' | 'policy_disabled' | 'autonomy_blocked' | 'circuit_open' | 'cap_exceeded' | 'cap_unenforceable'
+  | { outcome: 'refused'; error: 'policy_unreadable' | 'policy_disabled' | 'autonomy_blocked' | CampaignStopReason | 'circuit_open' | 'cap_exceeded' | 'cap_unenforceable'
       | 'launch_outcome_unknown' | 'launch_approval_missing' | 'launch_approval_changed' | 'launch_claim_unreadable' | AdsOwnershipRefusal; capId?: string }
+  /** The ad's campaign was stopped (or deleted) around a launch. After the platform
+   *  write, `error` is the stop when the ad was confirmed paused again, else
+   *  `ad_may_be_running` with the stop as `stopReason`. */
+  | { outcome: 'refused'; error: LaunchStop | 'ad_may_be_running'; stopReason?: LaunchStop }
   | { outcome: 'no_connection' }
   | { outcome: 'unsupported'; platform: AdPlatform; reason?: 'not_sandbox_verified' }
+  /** `mayBeRunning`: an activation the platform left undecided, or applied in part. */
+  | { outcome: 'failed'; error: string; mayBeRunning?: true };
+
+/** ADR 0571 D2 — one platform observation of an ad's or campaign's delivery. */
+export interface DeliveryStateObservation {
+  platformCampaignId: string;
+  /** Set when the platform reports per ad (Meta); campaign-level otherwise (Google). */
+  platformAdId?: string;
+  state: DeliveryState;
+  /** The platform's own literal, for support and audit. */
+  rawStatus: string;
+  /** Untrusted platform text (policy, issues), sanitized and truncated. */
+  reasons: string[];
+  observedAt: string;
+}
+export interface ReadDeliveryStatesArgs {
+  platform: AdPlatform;
+  adAccountId: string;
+  /** The platform campaigns to read (at most DELIVERY_READ_MAX_CAMPAIGNS). */
+  platformCampaignIds: readonly string[];
+}
+export type ReadDeliveryStatesResult =
+  | { outcome: 'ok'; platform: AdPlatform; observations: DeliveryStateObservation[]; truncated: boolean }
+  | { outcome: 'no_connection' }
+  | { outcome: 'unsupported'; platform: AdPlatform; reason?: 'not_sandbox_verified' }
+  | { outcome: 'rate_limited'; retryAfterS?: number }
   | { outcome: 'failed'; error: string };
+/** Campaigns per delivery read (one query per account). */
+export const DELIVERY_READ_MAX_CAMPAIGNS = 100;
+/** Pages per Meta ads read. */
+const DELIVERY_READ_MAX_PAGES = 10;
 
 export interface AdsAdapter {
   publishAd(args: PublishAdArgs): Promise<PublishAdResult>;
@@ -1870,6 +1931,12 @@ export interface AdsAdapter {
    *  are `unsupported` until sandbox-verified; `dryRun` returns the plan with no
    *  platform call. Never throws. */
   setDeliveryStatus(args: SetDeliveryStatusArgs): Promise<SetDeliveryStatusResult>;
+  /** ADR 0571 D2 — read what the platform says these campaigns (Meta: their
+   *  ads) are doing: delivery and review state on one closed enum. READ-ONLY;
+   *  behind its own sandbox gate (`adsDeliveryReaderEnabled`) and the
+   *  per-(tenant, platform) breaker. Optional: an adapter without it reports
+   *  no live state, never a guessed one. Never throws. */
+  readDeliveryStates?(args: ReadDeliveryStatesArgs): Promise<ReadDeliveryStatesResult>;
   /** ADR 0952 D3 — read a campaign's current daily budget (meta: the campaign's
    *  CBO `daily_budget`; google: its campaign budget). Behind the platform's
    *  verified READER; a campaign that budgets per ad set is a typed failure, never
@@ -1913,13 +1980,53 @@ function launchSpendKey(deps: BrokeredEgressDeps, a: SetDeliveryStatusArgs): str
   return `adslaunch:${createHash('sha256').update(JSON.stringify([deps.tenantId, a.platform, a.adAccountId, a.campaignId])).digest('hex')}`;
 }
 
-/** A launch refused BEFORE its status write made no launch attempt, so its claim
- *  returns to the approved mapping it was taken from. CAS on our own claim only:
- *  a mapping someone else changed since is left alone (it stays fenced). */
-async function releaseUnattemptedLaunch(claim: SpendApprovalMapRow, approved: SpendApprovalMapRow): Promise<void> {
+/** A launch that did not happen (refused before its status write, or by the platform with
+ *  nothing applied) has not used its approval, so its claim returns to the approved mapping
+ *  it was taken from. CAS on our own claim only: a mapping someone else changed since is
+ *  left alone (it stays fenced). */
+async function releaseUnusedLaunch(claim: SpendApprovalMapRow, approved: SpendApprovalMapRow): Promise<void> {
   try {
     if (!(await spendApprovals.compareAndSwap(claim, approved))) log.warn('ads launch claim not released; mapping changed, claim remains fenced');
   } catch { log.warn('ads launch claim release unreadable; claim remains fenced'); }
+}
+
+/** Why a launch must not stand: the ad's campaign is not one a person left running. */
+export type LaunchStop = CampaignStopReason | 'campaign_status_unreadable';
+
+/** The campaign owner's pause for an ad turned on after its campaign stopped
+ *  (`campaign-orchestration/campaignPause.ts`). Resolves true when the platform
+ *  confirmed the pause. */
+export type LateLaunchPauser = (
+  adapter: Pick<AdsAdapter, 'setDeliveryStatus'>,
+  ad: { tenantId: string; campaignId: string; platform: AdPlatform; adAccountId: string; platformCampaignId: string; name?: string; unanswered?: boolean },
+) => Promise<boolean>;
+let lateLaunchPauser: LateLaunchPauser | null = null;
+export function registerLateLaunchPauser(fn: LateLaunchPauser): void { lateLaunchPauser = fn; }
+
+/** The campaign an ad was dispatched for, deleted or not: its ledger row, else the row's
+ *  brief, else the launching run's tag. Null when none of them names one. */
+interface LaunchCampaign { campaignId: string; name?: string; deleted?: true }
+async function launchCampaignOf(deps: BrokeredEgressDeps, args: SetDeliveryStatusArgs): Promise<LaunchCampaign | null> {
+  const rows = (await listTenantDispatchRecords(deps.tenantId)).filter((r) => r.platform === args.platform && r.platformCampaignId === args.campaignId);
+  const row = rows.find((r) => r.campaignId !== undefined) ?? rows.find((r) => r.briefId !== undefined);
+  let campaignId = row?.campaignId;
+  let deleted: true | undefined;
+  if (!campaignId && row?.briefId) {
+    const ref = await campaignOfBriefRecord(deps.tenantId, row.briefId, row.createdAt);
+    campaignId = ref?.campaignId;
+    deleted = ref?.deleted;
+  }
+  if (!campaignId) {
+    const run = await deps.storage.getRun(deps.runId);
+    if (run && run.tenantId === deps.tenantId) campaignId = readCampaignRunTag(run.metadata as Record<string, unknown> | undefined)?.campaignId;
+  }
+  return campaignId ? { campaignId, ...(row?.campaignName ? { name: row.campaignName } : {}), ...(deleted ? { deleted } : {}) } : null;
+}
+
+/** Read the campaign's status NOW. Gone is a stop, and so is unreadable. */
+async function launchStopNow(tenantId: string, c: LaunchCampaign): Promise<LaunchStop | null> {
+  if (c.deleted) return 'campaign_deleted';
+  try { return await campaignStopReason(tenantId, c.campaignId); } catch { return 'campaign_status_unreadable'; }
 }
 
 type LaunchCeiling = { outcome: 'ok'; note: string } | { outcome: 'refused'; result: SetDeliveryStatusResult };
@@ -1957,9 +2064,98 @@ async function setLaunchCeiling(
 }
 
 type StatusRead = { outcome: 'ok'; status: DeliveryStatus | 'removed' } | { outcome: 'no_connection' } | { outcome: 'failed'; error: string };
-type StatusWrite = { outcome: 'ok'; provenance: Provenance } | { outcome: 'no_connection' } | { outcome: 'failed'; error: string };
+type StatusWrite = { outcome: 'ok'; provenance: Provenance } | { outcome: 'no_connection' } | WriteFailed;
+/** A status write that did not succeed. `notApplied`: we KNOW the platform did not take it
+ *  (it refused, or nothing was sent). Without that the outcome is undecided: no answer, one
+ *  nobody could read, or a 5xx, and the write may still have been applied. `partWay`: an
+ *  earlier leg of the same launch was applied (LinkedIn's group before its campaigns). */
+interface WriteFailed { outcome: 'failed'; error: string; notApplied?: true; partWay?: true }
+/** 408 and 499 say a wait was given up on, often by a proxy, so they decide nothing. A 429
+ *  is refused before it is processed, so it is a refusal like any other 4xx. */
+const isRefusalStatus = (status: number): boolean => status >= 400 && status < 500 && status !== 408 && status !== 499;
+/** The platform's answer to a failed write. `said`: a 2xx that carries its own refusal. */
+const writeFailed = (res: { status: number }, error: string | undefined, said = false): WriteFailed =>
+  ({ outcome: 'failed', error: error ?? `http_${res.status}`, ...(isRefusalStatus(res.status) || (said && res.status < 300) ? { notApplied: true as const } : {}) });
+/** An answer that is not JSON: its HTTP status still says whether it was a refusal. */
+const writeUnreadable = (res: { status: number }): WriteFailed => writeFailed(res, isRefusalStatus(res.status) ? undefined : 'bad_response');
 const legFail = (o: { outcome: string; timedOut?: boolean }): { outcome: 'failed'; error: string } =>
   ({ outcome: 'failed', error: o.outcome === 'request_failed' ? (o.timedOut ? 'timeout' : 'request_failed') : o.outcome });
+/** The same for a status write: anything but a lost request was never sent. */
+const writeNotSent = (o: { outcome: string; timedOut?: boolean }): WriteFailed => ({ ...legFail(o), ...(o.outcome === 'request_failed' ? {} : { notApplied: true as const }) });
+
+/** ADR 0571 D2 — Meta: the ads of these campaigns, with their effective status,
+ *  issues and review feedback. One filtered query per account, paged. */
+async function metaDeliveryStates(deps: BrokeredEgressDeps, args: ReadDeliveryStatesArgs): Promise<ReadDeliveryStatesResult> {
+  const acct = `act_${args.adAccountId.replace(/^act_/, '').replace(/[^0-9]/g, '')}`;
+  const params = new URLSearchParams({
+    fields: 'id,campaign_id,effective_status,issues_info,ad_review_feedback', limit: '500',
+    filtering: JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: args.platformCampaignIds }]),
+  });
+  const observations: DeliveryStateObservation[] = [];
+  let provenance: Provenance | undefined;
+  let after: string | undefined;
+  for (let pages = 0; ; pages++) {
+    if (pages >= DELIVERY_READ_MAX_PAGES) return { outcome: 'ok', platform: 'meta', observations, truncated: true };
+    if (after) params.set('after', after);
+    const r = await brokeredFetch(deps, { provider: PLATFORM_PROVIDER.meta, url: `${metaApiBase()}/${acct}/ads?${params.toString()}`, method: 'GET' });
+    if (r.outcome === 'no_connection') return { outcome: 'no_connection' };
+    if (r.outcome !== 'sent') return legFail(r);
+    if (r.res.status === 429) return { outcome: 'rate_limited', ...(retryAfterSeconds(r.res) !== undefined ? { retryAfterS: retryAfterSeconds(r.res) } : {}) };
+    let json: { data?: Array<Record<string, unknown>>; paging?: { cursors?: { after?: unknown }; next?: unknown }; error?: { message?: string; code?: number } };
+    try { json = (await r.res.json()) as typeof json; } catch { return { outcome: 'failed', error: 'bad_response' }; }
+    if (json.error && (json.error.code === 17 || json.error.code === 80000 || json.error.code === 80004)) return { outcome: 'rate_limited' };
+    if (!r.res.ok || json.error) return { outcome: 'failed', error: json.error?.message ?? `http_${r.res.status}` };
+    provenance = r.provenance;
+    const at = new Date().toISOString();
+    for (const ad of json.data ?? []) {
+      if (typeof ad.id !== 'string' || typeof ad.campaign_id !== 'string' || !args.platformCampaignIds.includes(ad.campaign_id)) continue;
+      const raw = typeof ad.effective_status === 'string' ? ad.effective_status : '';
+      const issues = Array.isArray(ad.issues_info) ? (ad.issues_info as Array<Record<string, unknown>>).map((i) => i?.error_summary ?? i?.error_message) : [];
+      // ad_review_feedback: { global: { <policy>: <text> }, placement_specific: … }
+      const feedback = ad.ad_review_feedback && typeof ad.ad_review_feedback === 'object'
+        ? Object.values(((ad.ad_review_feedback as { global?: Record<string, unknown> }).global) ?? {})
+        : [];
+      observations.push({
+        platformCampaignId: ad.campaign_id, platformAdId: ad.id, state: mapMetaEffectiveStatus(raw),
+        rawStatus: raw.slice(0, 60), reasons: sanitizeDeliveryReasons([...feedback, ...issues]), observedAt: at,
+      });
+    }
+    const next = json.paging?.cursors?.after;
+    if (typeof next !== 'string' || !next || !json.paging?.next) break;
+    after = next;
+  }
+  if (provenance) await stampConnectionUse(deps.storage, deps.runId, provenance).catch((e) => log.warn('ads delivery-state connectionUse stamp failed', { error: e instanceof Error ? e.message : String(e) }));
+  return { outcome: 'ok', platform: 'meta', observations, truncated: false };
+}
+
+/** ADR 0571 D2 — Google: each campaign's primary status and its reasons. */
+async function googleDeliveryStates(deps: BrokeredEgressDeps, args: ReadDeliveryStatesArgs): Promise<ReadDeliveryStatesResult> {
+  const devToken = resolveDeveloperToken(deps.tenantId);
+  if (!devToken) return { outcome: 'failed', error: 'no_developer_token' };
+  const customerId = args.adAccountId.replace(/[^0-9]/g, '');
+  // Ids are checked numeric by the caller: GAQL takes them as literals.
+  const query = `SELECT campaign.id, campaign.status, campaign.primary_status, campaign.primary_status_reasons FROM campaign WHERE campaign.id IN (${args.platformCampaignIds.join(', ')})`;
+  const r = await brokeredPost(deps, { provider: PLATFORM_PROVIDER.google, url: `${googleApiBase()}/customers/${customerId}/googleAds:search`, body: JSON.stringify({ query }), extraHeaders: { 'developer-token': devToken } });
+  if (r.outcome === 'no_connection') return { outcome: 'no_connection' };
+  if (r.outcome !== 'sent') return legFail(r);
+  if (r.res.status === 429) return { outcome: 'rate_limited', ...(retryAfterSeconds(r.res) !== undefined ? { retryAfterS: retryAfterSeconds(r.res) } : {}) };
+  let json: { results?: Array<{ campaign?: Record<string, unknown> }>; error?: { message?: string; status?: string } };
+  try { json = (await r.res.json()) as typeof json; } catch { return { outcome: 'failed', error: 'bad_response' }; }
+  if (json.error?.status === 'RESOURCE_EXHAUSTED') return { outcome: 'rate_limited' };
+  if (!r.res.ok || json.error) return { outcome: 'failed', error: json.error?.message ?? `http_${r.res.status}` };
+  const at = new Date().toISOString();
+  const observations: DeliveryStateObservation[] = [];
+  for (const g of json.results ?? []) {
+    const c = g.campaign ?? {};
+    const id = c.id !== undefined ? String(c.id) : '';
+    if (!id || !args.platformCampaignIds.includes(id)) continue;
+    const reasons = Array.isArray(c.primaryStatusReasons) ? (c.primaryStatusReasons as unknown[]) : [];
+    const raw = typeof c.primaryStatus === 'string' ? c.primaryStatus : '';
+    observations.push({ platformCampaignId: id, state: mapGooglePrimaryStatus(raw, reasons), rawStatus: raw.slice(0, 60), reasons: sanitizeDeliveryReasons(reasons), observedAt: at });
+  }
+  await stampConnectionUse(deps.storage, deps.runId, r.provenance).catch((e) => log.warn('ads delivery-state connectionUse stamp failed', { error: e instanceof Error ? e.message : String(e) }));
+  return { outcome: 'ok', platform: 'google', observations, truncated: false };
+}
 
 async function readMetaStatus(deps: BrokeredEgressDeps, a: SetDeliveryStatusArgs): Promise<StatusRead> {
   const owner = await readMetaCampaignOwner(deps, a.adAccountId, a.campaignId, true);
@@ -1972,10 +2168,10 @@ async function readMetaStatus(deps: BrokeredEgressDeps, a: SetDeliveryStatusArgs
 async function writeMetaStatus(deps: BrokeredEgressDeps, a: SetDeliveryStatusArgs): Promise<StatusWrite> {
   const r = await brokeredPost(deps, { provider: PLATFORM_PROVIDER.meta, url: `${metaApiBase()}/${encodeURIComponent(a.campaignId)}`, body: JSON.stringify(buildMetaStatusBody(a.status)) });
   if (r.outcome === 'no_connection') return { outcome: 'no_connection' };
-  if (r.outcome !== 'sent') return legFail(r);
+  if (r.outcome !== 'sent') return writeNotSent(r);
   let json: { success?: boolean; error?: { message?: string } };
-  try { json = (await r.res.json()) as typeof json; } catch { return { outcome: 'failed', error: 'bad_response' }; }
-  if (!r.res.ok || json.error || json.success !== true) return { outcome: 'failed', error: json.error?.message ?? `http_${r.res.status}` };
+  try { json = (await r.res.json()) as typeof json; } catch { return writeUnreadable(r.res); }
+  if (!r.res.ok || json.error || json.success !== true) return writeFailed(r.res, json.error?.message, !!json.error);
   return { outcome: 'ok', provenance: r.provenance };
 }
 async function readGoogleStatus(deps: BrokeredEgressDeps, a: SetDeliveryStatusArgs, devToken: string): Promise<StatusRead> {
@@ -1998,10 +2194,10 @@ async function writeGoogleStatus(deps: BrokeredEgressDeps, a: SetDeliveryStatusA
   const cid = a.adAccountId.replace(/[^0-9]/g, '');
   const r = await brokeredPost(deps, { provider: PLATFORM_PROVIDER.google, url: `${googleApiBase()}/customers/${cid}/campaigns:mutate`, body: JSON.stringify(buildGoogleStatusBody(cid, a.campaignId, a.status)), extraHeaders: { 'developer-token': devToken } });
   if (r.outcome === 'no_connection') return { outcome: 'no_connection' };
-  if (r.outcome !== 'sent') return legFail(r);
+  if (r.outcome !== 'sent') return writeNotSent(r);
   let json: { results?: Array<{ resourceName?: string }>; error?: { message?: string } };
-  try { json = (await r.res.json()) as typeof json; } catch { return { outcome: 'failed', error: 'bad_response' }; }
-  if (!r.res.ok || json.error || !json.results?.[0]?.resourceName) return { outcome: 'failed', error: json.error?.message ?? `http_${r.res.status}` };
+  try { json = (await r.res.json()) as typeof json; } catch { return writeUnreadable(r.res); }
+  if (!r.res.ok || json.error || !json.results?.[0]?.resourceName) return writeFailed(r.res, json.error?.message, !!json.error);
   return { outcome: 'ok', provenance: r.provenance };
 }
 
@@ -2029,10 +2225,11 @@ async function tiktokCampaignRow(deps: BrokeredEgressDeps, advertiserId: string,
 async function tiktokPost(deps: BrokeredEgressDeps, path: string, body: Record<string, unknown>): Promise<StatusWrite> {
   const r = await brokeredPost(deps, { provider: PLATFORM_PROVIDER.tiktok, url: `${tiktokApiBase()}/${path}`, body: JSON.stringify(body), authScheme: 'raw', authHeaderName: 'access-token' });
   if (r.outcome === 'no_connection') return { outcome: 'no_connection' };
-  if (r.outcome !== 'sent') return legFail(r);
+  if (r.outcome !== 'sent') return writeNotSent(r);
   let json: { code?: number; message?: string };
-  try { json = (await r.res.json()) as typeof json; } catch { return { outcome: 'failed', error: 'bad_response' }; }
-  if (!r.res.ok || json.code !== 0) return { outcome: 'failed', error: json.message ?? `code_${json.code ?? r.res.status}` };
+  try { json = (await r.res.json()) as typeof json; } catch { return writeUnreadable(r.res); }
+  // TikTok refuses inside a 200: its 40xxx codes are the caller's fault, 5xxxx are its own.
+  if (!r.res.ok || json.code !== 0) return writeFailed(r.res, json.message ?? `code_${json.code ?? r.res.status}`, json.code !== undefined && json.code >= 40_000 && json.code < 50_000);
   return { outcome: 'ok', provenance: r.provenance };
 }
 async function readTiktokStatus(deps: BrokeredEgressDeps, a: SetDeliveryStatusArgs): Promise<StatusRead> {
@@ -2061,11 +2258,11 @@ async function linkedinGet<T>(deps: BrokeredEgressDeps, url: string): Promise<{ 
 async function linkedinPatch(deps: BrokeredEgressDeps, url: string, body: Record<string, unknown>): Promise<StatusWrite> {
   const r = await brokeredPost(deps, { provider: PLATFORM_PROVIDER.linkedin, url, body: JSON.stringify(body), extraHeaders: { ...LI_HEADERS, 'X-RestLi-Method': 'PARTIAL_UPDATE' } });
   if (r.outcome === 'no_connection') return { outcome: 'no_connection' };
-  if (r.outcome !== 'sent') return legFail(r);
+  if (r.outcome !== 'sent') return writeNotSent(r);
   if (!r.res.ok) {
     let msg: string | undefined;
     try { msg = ((await r.res.json()) as { message?: string }).message; } catch { /* empty 2xx/4xx body */ }
-    return { outcome: 'failed', error: msg ?? `http_${r.res.status}` };
+    return writeFailed(r.res, msg);
   }
   return { outcome: 'ok', provenance: r.provenance };
 }
@@ -2092,12 +2289,14 @@ async function writeLinkedinStatus(deps: BrokeredEgressDeps, a: SetDeliveryStatu
   const g = await linkedinPatch(deps, `${linkedinApiBase()}/rest/adAccounts/${acct}/adCampaignGroups/${a.campaignId}`, buildLinkedinStatusPatch(a.status));
   if (g.outcome !== 'ok' || a.status === 'paused') return g;
   const cs = await linkedinGroupCampaigns(deps, a.adAccountId, a.campaignId);
-  if (cs.outcome !== 'ok') return cs;
+  // From here the GROUP is on, so a failure is part-way: a campaign under it may be spending.
+  if (cs.outcome !== 'ok') return { outcome: 'failed', error: cs.outcome === 'failed' ? cs.error : cs.outcome, notApplied: true, partWay: true }; // a read: no write is left open
   let last: StatusWrite = g;
   for (const c of cs.campaigns) {
     if (c.status === 'ACTIVE' || c.id === undefined) continue;
     last = await linkedinPatch(deps, `${linkedinApiBase()}/rest/adAccounts/${acct}/adCampaigns/${c.id}`, buildLinkedinStatusPatch('active'));
-    if (last.outcome !== 'ok') return last;
+    if (last.outcome === 'no_connection') return { outcome: 'failed', error: last.outcome, notApplied: true, partWay: true };
+    if (last.outcome === 'failed') return { ...last, partWay: true };
   }
   return last;
 }
@@ -2133,7 +2332,7 @@ async function tiktokBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs): P
   const v = platformBudget('tiktok', args.dailyBudgetMinor, c.currency);
   if (!v.ok || typeof v.value !== 'number') return { outcome: 'failed', error: v.ok ? 'bad_budget' : v.error };
   const w = await tiktokPost(deps, 'campaign/update/', buildTiktokBudgetBody(args.adAccountId, args.campaignId, v.value));
-  if (w.outcome !== 'ok') return w;
+  if (w.outcome !== 'ok') return w.outcome === 'failed' ? { outcome: 'failed', error: w.error } : w;
   await stampConnectionUse(deps.storage, deps.runId, w.provenance).catch((e) => log.warn('ads budget connectionUse stamp failed', { error: e instanceof Error ? e.message : String(e) }));
   return { outcome: 'updated', platform: 'tiktok', dailyBudgetMinor: args.dailyBudgetMinor, target: args.campaignId };
 }
@@ -2150,7 +2349,7 @@ async function linkedinBudget(deps: BrokeredEgressDeps, args: UpdateBudgetArgs):
   if (!v.ok || typeof v.value !== 'string') return { outcome: 'failed', error: v.ok ? 'bad_budget' : v.error };
   const target = String(cs.campaigns[0].id);
   const w = await linkedinPatch(deps, `${linkedinApiBase()}/rest/adAccounts/${liAcct(args.adAccountId)}/adCampaigns/${target}`, buildLinkedinBudgetPatch(v.value, c.currency));
-  if (w.outcome !== 'ok') return w;
+  if (w.outcome !== 'ok') return w.outcome === 'failed' ? { outcome: 'failed', error: w.error } : w;
   await stampConnectionUse(deps.storage, deps.runId, w.provenance).catch((e) => log.warn('ads budget connectionUse stamp failed', { error: e instanceof Error ? e.message : String(e) }));
   return { outcome: 'updated', platform: 'linkedin', dailyBudgetMinor: args.dailyBudgetMinor, target };
 }
@@ -2181,6 +2380,7 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
       });
       if (r.outcome === 'no_connection') return { outcome: 'no_connection' };
       if (r.outcome === 'insecure_base') return { outcome: 'failed', error: 'insecure_base' };
+      if (r.outcome === 'provider_unavailable') return { outcome: 'failed', error: 'provider_unavailable' }; // ADR 1214 P2
       if (r.outcome === 'request_failed') return { outcome: 'failed', error: r.timedOut ? 'timeout' : 'request_failed' };
       let json: { code?: number; message?: string; error?: { message?: string } } | undefined;
       try { json = (await r.res.json()) as typeof json; } catch { json = undefined; }
@@ -2333,7 +2533,7 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
         });
         if (gate.verdict === 'disabled') return { outcome: 'failed', error: 'policy_disabled' };
         if (gate.verdict === 'unreadable') return { outcome: 'failed', error: 'policy_unreadable' };
-        if (gate.verdict === 'autonomy-blocked') return { outcome: 'failed', error: 'autonomy_blocked' };
+        if (gate.verdict === 'autonomy-blocked') return { outcome: 'failed', error: gate.code };
         if (gate.verdict === 'allow') notice = gate.notice;
         if (gate.verdict === 'draft-only') effective = { ...effective, dryRun: true };
         else if (gate.verdict === 'requires-approval') {
@@ -2391,6 +2591,16 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
       // but a pause is still attempted.
       if (args.status === 'active' && circuitStatus(deps.tenantId, breakerKey) === 'open') return { outcome: 'refused', error: 'circuit_open' };
 
+      // ADR 0952 D1 — a launch belongs to a campaign someone left running. Asked before the
+      // first platform call (no approval is opened for a stopped one), and again below.
+      let launching: LaunchCampaign | null = null;
+      if (args.status === 'active') {
+        try { launching = await launchCampaignOf(deps, args); }
+        catch { return { outcome: 'refused', error: 'campaign_status_unreadable' }; }
+        const stopped = launching ? await launchStopNow(deps.tenantId, launching) : null;
+        if (stopped) return { outcome: 'refused', error: stopped };
+      }
+
       // Read first: a no-op (already in the target state) needs no gate and no write.
       const current = args.platform === 'meta' ? await readMetaStatus(deps, args)
         : args.platform === 'google' ? await readGoogleStatus(deps, args, devToken)
@@ -2402,7 +2612,11 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
         return { outcome: 'failed', error: current.error };
       }
       if (current.status === 'removed') return { outcome: 'failed', error: 'campaign_removed' };
-      if (current.status === args.status) return { outcome: 'unchanged', platform: args.platform, status: args.status };
+      if (current.status === args.status) {
+        // ADR 0571 D4 — already in the asked state: still the status this app asked for.
+        await stampDeliveryRequest(deps.tenantId, await deliveryRequestOrg(deps, args.platform, args.campaignId), args.platform, args.campaignId, { status: args.status, by: args.reason.kind, at: new Date().toISOString() });
+        return { outcome: 'unchanged', platform: args.platform, status: args.status };
+      }
 
       // `active` is a LAUNCH: the spend gate as `ads.launch` (approval by default;
       // unreadable / disabled refuse; draft-only previews). `paused` is never gated.
@@ -2429,7 +2643,7 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
         });
         if (gate.verdict === 'unreadable') return { outcome: 'refused', error: gate.error ?? 'policy_unreadable' };
         if (gate.verdict === 'disabled') return { outcome: 'refused', error: 'policy_disabled' };
-        if (gate.verdict === 'autonomy-blocked') return { outcome: 'refused', error: 'autonomy_blocked' };
+        if (gate.verdict === 'autonomy-blocked') return { outcome: 'refused', error: gate.code };
         if (gate.verdict === 'draft-only') return adapter.setDeliveryStatus({ ...args, dryRun: true });
         if (gate.verdict === 'requires-approval') {
           if (gate.approvalStatus === 'rejected') return { outcome: 'failed', error: 'launch_approval_rejected' };
@@ -2455,20 +2669,56 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
       if (args.status === 'active' && launchCeiling) {
         const ceiling = await setLaunchCeiling(deps, args, launchCeiling, breakerKey);
         if (ceiling.outcome !== 'ok') {
-          if (launchClaim && gateApproval) await releaseUnattemptedLaunch(launchClaim, gateApproval);
+          if (launchClaim && gateApproval) await releaseUnusedLaunch(launchClaim, gateApproval);
           return ceiling.result;
         }
         ceilingNote = ceiling.note;
       }
 
+      // ADR 0952 D1 — a person can pause the campaign at any moment after the gate read it.
+      // Last look before the write: no launch was attempted, so the claim goes back.
+      const stopBefore = launching ? await launchStopNow(deps.tenantId, launching) : null;
+      if (stopBefore) {
+        if (launchClaim && gateApproval) await releaseUnusedLaunch(launchClaim, gateApproval);
+        return { outcome: 'refused', error: stopBefore };
+      }
+      // …and again after it. The stop is stored before the campaign's ads are paused, so
+      // either that pass sees this ad running, or this read sees the stop. A failed write
+      // is checked too unless the platform took none of it: it may have been applied, and one left
+      // UNDECIDED may still be applied after the pause, so that ad is never called paused.
+      const undoLateLaunch = async (unanswered: boolean): Promise<SetDeliveryStatusResult | null> => {
+        const stop = launching ? await launchStopNow(deps.tenantId, launching) : null;
+        if (!launching || !stop) return null;
+        const paused = lateLaunchPauser
+          ? await lateLaunchPauser(adapter, {
+            tenantId: deps.tenantId, campaignId: launching.campaignId, platform: args.platform, adAccountId: args.adAccountId,
+            platformCampaignId: args.campaignId, ...(launching.name ? { name: launching.name } : {}), ...(unanswered ? { unanswered: true } : {}),
+          })
+          : false;
+        log.warn('ads launch landed on a stopped campaign', { tenantId: deps.tenantId, campaignId: launching.campaignId, platform: args.platform, stop, paused });
+        if (paused) return { outcome: 'refused', error: stop };
+        // The audit trail keeps it: a deleted campaign has no page left to list it on.
+        recordAdsAction(deps, 'launch-not-undone', {
+          platform: args.platform, adAccountId: args.adAccountId, platformCampaignId: args.campaignId, campaignId: launching.campaignId, stopReason: stop,
+        });
+        return { outcome: 'refused', error: 'ad_may_be_running', stopReason: stop };
+      };
+
       const w = args.platform === 'meta' ? await writeMetaStatus(deps, args)
         : args.platform === 'google' ? await writeGoogleStatus(deps, args, devToken)
         : args.platform === 'tiktok' ? await writeTiktokStatus(deps, args)
         : await writeLinkedinStatus(deps, args);
+      // Not applied, and no earlier leg was: the ad is as it was read above, so the approval
+      // is still unused and goes back. This cannot launch twice: no other launch passes the
+      // gate while the claim is held, it is handed back only after the platform's answer, and
+      // whoever launches next must win the claim again by CAS. Anything else stays claimed.
+      const launchFailed = w.outcome === 'no_connection' || (w.outcome === 'failed' && w.notApplied === true && !w.partWay);
+      if (launchFailed && launchClaim && gateApproval) await releaseUnusedLaunch(launchClaim, gateApproval);
       if (w.outcome === 'no_connection') return { outcome: 'no_connection' };
       if (w.outcome === 'failed') {
         if (isBreakerReportableFailure(w.error)) reportConnectionFailure(deps.tenantId, breakerKey);
-        return { outcome: 'failed', error: w.error };
+        if (launchFailed || args.status === 'paused') return { outcome: 'failed', error: w.error };
+        return (await undoLateLaunch(w.notApplied !== true)) ?? { outcome: 'failed', error: w.error, mayBeRunning: true };
       }
       reportConnectionSuccess(deps.tenantId, breakerKey);
       // The pre-write claim survives every ambiguous outcome. Only this exact
@@ -2485,11 +2735,33 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
         status: { meta: metaStatusLiteral, google: googleStatusLiteral, tiktok: tiktokStatusLiteral, linkedin: linkedinStatusLiteral }[args.platform](args.status),
         reason: args.reason.kind, ...(args.reason.ref ? { reasonRef: args.reason.ref } : {}),
       });
+      const undone = await undoLateLaunch(false);
+      if (undone) return undone;
+      // ADR 0571 D4 — the platform confirmed it: record what this app asked for.
+      // (An undone late launch returned above; its own pause stamped `paused`.)
+      await stampDeliveryRequest(deps.tenantId, await deliveryRequestOrg(deps, args.platform, args.campaignId), args.platform, args.campaignId, { status: args.status, by: args.reason.kind, at: new Date().toISOString() });
       return { outcome: 'updated', platform: args.platform, status: args.status, ...(ceilingNote ? { ceiling: ceilingNote } : {}) };
     },
     async getCampaignBudget(args) {
       if (!adsReaderEnabled(args.platform)) return { outcome: 'unsupported', platform: args.platform, reason: 'not_sandbox_verified' };
       return { meta: metaCampaignBudget, google: googleCampaignBudget, tiktok: tiktokCampaignBudget, linkedin: linkedinCampaignBudget }[args.platform](deps, args);
+    },
+    async readDeliveryStates(args) {
+      if (args.platform !== 'meta' && args.platform !== 'google') return { outcome: 'unsupported', platform: args.platform };
+      // ADR 0571 D2 — its own sandbox gate: never presented as working before a test-account run.
+      if (!adsDeliveryReaderEnabled(args.platform)) return { outcome: 'unsupported', platform: args.platform, reason: 'not_sandbox_verified' };
+      if (!/[0-9]/.test(args.adAccountId)) return { outcome: 'failed', error: 'invalid_ad_account' };
+      const ids = [...new Set(args.platformCampaignIds)];
+      if (ids.length === 0) return { outcome: 'ok', platform: args.platform, observations: [], truncated: false };
+      if (ids.length > DELIVERY_READ_MAX_CAMPAIGNS) return { outcome: 'failed', error: 'too_many_campaigns' };
+      // Google ids go into GAQL as literals and Meta's into a filter: numeric only.
+      if (ids.some((id) => !/^[0-9]{1,30}$/.test(id))) return { outcome: 'failed', error: 'invalid_ids' };
+      const breakerKey = `ads:${args.platform}`;
+      if (circuitStatus(deps.tenantId, breakerKey) === 'open') return { outcome: 'failed', error: 'circuit_open' };
+      const out = args.platform === 'meta' ? await metaDeliveryStates(deps, { ...args, platformCampaignIds: ids }) : await googleDeliveryStates(deps, { ...args, platformCampaignIds: ids });
+      if (out.outcome === 'ok') reportConnectionSuccess(deps.tenantId, breakerKey);
+      else if (out.outcome === 'rate_limited' || (out.outcome === 'failed' && isBreakerReportableFailure(out.error))) reportConnectionFailure(deps.tenantId, breakerKey);
+      return out;
     },
     async getAccountMetrics(args) {
       const reader = { meta: metaAccountMetrics, google: googleAccountMetrics, tiktok: tiktokAccountMetrics, linkedin: linkedinAccountMetrics }[args.platform];
@@ -2517,7 +2789,10 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
       if (args.platform === 'google') return googleMetrics(deps, args);
       return { outcome: 'unsupported', platform: args.platform };
     },
-    async publishAd(args) {
+    async publishAd(approved) {
+      // ADR 0355 — review-only [src_N] markers never reach a platform. The idempotency key
+      // below still hashes the ad as approved, so an ad already sent is found, not re-sent.
+      const args: PublishAdArgs = { ...approved, ...stripSourceMarkersDeep({ campaignName: approved.campaignName, copy: approved.copy }) };
       if (args.dailyBudgetMinor !== undefined && (!Number.isSafeInteger(args.dailyBudgetMinor) || args.dailyBudgetMinor < 0)) return { outcome: 'failed', error: 'invalid_budget' };
       const strategy = STRATEGIES[args.platform];
       if (!strategy) return { outcome: 'failed', error: 'unsupported_platform' };
@@ -2541,7 +2816,7 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
       // Fork-stable idempotency: a prior successful dispatch for this key short-circuits —
       // no second campaign on retry/sweeper/:fork. (Sequential/fork-safe; not CAS-guarded
       // against truly-simultaneous double-submit, which is bounded harmless by PAUSED.)
-      const idemKey = idemKeyFor(deps, args);
+      const idemKey = idemKeyFor(deps, approved);
       const prior = await dispatched.get(idemKey).catch(() => undefined);
       const priorIsOurs = !!prior && prior.tenantId === deps.tenantId;
 
@@ -2598,7 +2873,7 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
       });
       if (gate.verdict === 'disabled') return { outcome: 'failed', error: 'policy_disabled' };
       if (gate.verdict === 'unreadable') return { outcome: 'failed', error: 'policy_unreadable' };
-      if (gate.verdict === 'autonomy-blocked') return { outcome: 'failed', error: 'autonomy_blocked' };
+      if (gate.verdict === 'autonomy-blocked') return { outcome: 'failed', error: gate.code };
       if (gate.verdict === 'requires-approval') {
         if (gate.approvalStatus === 'rejected') return { outcome: 'failed', error: 'spend_approval_rejected' };
         return { outcome: 'requires_approval', approvalId: gate.approvalId, ...(gate.autonomy ? { autonomy: true as const } : {}) };

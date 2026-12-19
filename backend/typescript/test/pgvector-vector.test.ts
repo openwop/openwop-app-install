@@ -15,7 +15,7 @@
 import { describe, expect, it } from 'vitest';
 import type { VectorSurface } from '../src/host/inMemorySurfaces.js';
 import {
-  createPgVectorVector, toVectorLiteral, createTableSql, upsertSql, nearestSql, deleteSql, type SqlRunner,
+  createPgVectorVector, toVectorLiteral, createTableSql, upsertSql, nearestSql, nearestInDocumentsSql, deleteSql, type SqlRunner,
 } from '../src/host/vector/pgVectorVector.js';
 
 describe('pgvector SQL builders (pins the live SQL — the unrunnable path)', () => {
@@ -54,6 +54,23 @@ describe('pgvector SQL builders (pins the live SQL — the unrunnable path)', ()
       + 'WHERE embedder_id IS NULL AND tenant = $2 AND namespace = $3 AND ($5::text IS NULL OR st.stamped = 0) '
       + 'ORDER BY (embedding <=> $1::vector) + 0 LIMIT $4)) m ON true '
       // grade-code VEC-1 — the outer select is ordered too (a lateral's order is not the result's).
+      + 'ORDER BY m.score DESC NULLS LAST, m.id',
+    );
+  });
+  // ADR 1250 D3 — the folder and tag filter. The document predicate is INSIDE the scan,
+  // before LIMIT; tenant + namespace guard both scans; `+ 0` keeps the order exact.
+  it('nearest within named documents filters before the limit and never uses the index order', () => {
+    expect(nearestInDocumentsSql('host_vectors')).toBe(
+      'WITH st AS (SELECT count(*) FILTER (WHERE embedder_id IS NULL)::int AS legacy, '
+      + 'count(*) FILTER (WHERE embedder_id IS NOT NULL)::int AS stamped, '
+      + 'count(*) FILTER (WHERE embedder_id IS DISTINCT FROM $5::text)::int AS other, '
+      + 'count(*) FILTER (WHERE embedder_id = $5::text)::int AS mine '
+      + 'FROM host_vectors WHERE tenant = $2 AND namespace = $3) '
+      + 'SELECT st.legacy, st.stamped, st.other, st.mine, m.id, m.metadata, m.score FROM st LEFT JOIN LATERAL ('
+      + 'SELECT id, metadata, 1 - (embedding <=> $1::vector) AS score FROM host_vectors '
+      + "WHERE tenant = $2 AND namespace = $3 AND metadata->>'documentId' = ANY($6::text[]) "
+      + 'AND (embedder_id = $5::text OR (embedder_id IS NULL AND ($5::text IS NULL OR st.stamped = 0))) '
+      + 'ORDER BY (embedding <=> $1::vector) + 0 LIMIT $4) m ON true '
       + 'ORDER BY m.score DESC NULLS LAST, m.id',
     );
   });
@@ -126,5 +143,25 @@ describe('pgvector vector adapter (orchestration via fake runner)', () => {
     const { run } = makeFakeRunner();
     await vecFor('tenant-a', run).upsert({ namespace: 'n', items: [{ id: 'a', vector: [1, 0, 0] }] });
     expect((await vecFor('tenant-b', run).query({ namespace: 'n', vector: [1, 0, 0] }) as { matches: unknown[] }).matches).toEqual([]);
+  });
+
+  it('sends a document restriction as its own statement, even for a namespace large enough for the index', async () => {
+    const calls: Array<{ lane: 'plain' | 'ann'; sql: string; params: readonly unknown[] }> = [];
+    const answer = async (lane: 'plain' | 'ann', sql: string, params: readonly unknown[]) => {
+      calls.push({ lane, sql, params });
+      return { rows: [{ id: 'd1:0', metadata: { documentId: 'd1' }, score: 1, mine: 5000, other: 0 }] };
+    };
+    const v = createPgVectorVector({ tenantId: 't1' }, {
+      run: async (sql, params) => answer('plain', sql, params), runAnn: async (sql, params) => answer('ann', sql, params), dim: 3, annMinRows: 1,
+    });
+    const ask = { namespace: 'n', vector: [1, 0, 0], topK: 1, embedderId: 'local:m@3' };
+    await v.query(ask); // records the namespace's size
+    await v.query(ask);
+    expect(calls.at(-1)?.lane, 'control: the unrestricted query now takes the index lane').toBe('ann');
+    await v.query({ ...ask, documentIds: ['d1', 'd2'] });
+    expect(calls.at(-1)).toEqual({ lane: 'plain', sql: nearestInDocumentsSql('host_vectors'), params: ['[1,0,0]', 't1', 'n', 1, 'local:m@3', ['d1', 'd2']] });
+    await v.query({ ...ask, documentIds: [] });
+    expect(calls.at(-1)?.params.at(-1), 'an empty list is a restriction, not "no restriction"').toEqual([]);
+    await expect(v.query({ ...ask, documentIds: 'd1' })).rejects.toMatchObject({ code: 'vector_document_ids_invalid' });
   });
 });

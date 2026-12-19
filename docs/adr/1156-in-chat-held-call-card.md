@@ -57,6 +57,17 @@ person still gets the platform dialog.
 | D8 | **Both chats.** `MessageFeed` renders the card, so the full chat, the tab deck and the embedded chat all get it. A surface passes the conversation's session id and its submit; without them (an ephemeral embed with no persisted conversation) no card is shown, as before. The card is lazy-loaded with its client. It is keyboard-reachable, and a status change is announced in a polite live region. |
 | D9 | **A feature may draw its own card.** If a card is registered for `tool-approval.<toolName>` in the chat `CardRegistry`, it renders instead of the default, receiving the row, the lines and the outcome as its payload, and `approve` / `decline` as actions that go through D4. This is the seam the adopter asked for; it adds no store and no route. |
 
+> **Correction to D5 (2026-12-17): a turn whose reply fails still records the outcome.** The
+> settled events were written only with a stored reply. If every model failed, or the turn's
+> deadline passed, after an approved call had run, the card never said so, and the retried turn
+> knew nothing about it and could ask for the same action again. Such a turn now writes the same
+> events with `replyFailed: true`. The next turn's model is told which tools ran (ids only, per
+> ADR 0834 D6) until an agent reply is stored.
+>
+> **Not covered.** A retry sent while the action is still running past the deadline; a process
+> that dies, or a run log that cannot be written, between the action and the event; and calls
+> that needed no approval, which a failed turn still does not report.
+
 ### P2 — Accepted (2026-11-24), implemented
 
 > **The user's decision, 2026-11-24:** build P2. The three questions below are

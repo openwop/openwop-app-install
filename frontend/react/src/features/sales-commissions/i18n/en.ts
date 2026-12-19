@@ -130,4 +130,10 @@ export const messages = {
   inReviewChip: 'In review',
   reviewSupersededChip: 'Review closed: deals already approved',
   recomputeButton: 'Recompute',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  commissionsEmpty: 'No commission statements yet.',
+  commissionsDraft: 'Draft',
+  commissionsApproved: 'Approved',
+  commissionsPaid: 'Paid',
 } as const;

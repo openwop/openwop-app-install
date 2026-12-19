@@ -33,6 +33,7 @@ import { getVerdict } from '../../../host/creativeFidelity/index.js';
 import { featureAccessRefusal } from '../../../host/workflowFeatureGate.js';
 import type { CreativeRender } from '../../creative-briefs/render/renderService.js';
 import type { MarketingCampaign } from '../types.js';
+import { scoreSetDiversity } from './variantDiversity.js';
 import {
   FORMAT_FAMILIES, HOOK_TYPES, MEMBER_KINDS, VISUAL_TREATMENTS,
   type Concept, type VariantMember, type VariantMemberKind, type VariantMemberRef, type VariantSet, type VariantSetRow,
@@ -329,6 +330,7 @@ async function versionRows(tenantId: string, campaignId: string, setId: string):
  * that id is a 409, never an overwrite. */
 export async function createVariantSet(campaign: MarketingCampaign, content: VariantSetContent, actor: string, opts: { runId?: string; setId?: string } = {}): Promise<VariantSet> {
   if (opts.setId !== undefined && !ID_RE.test(opts.setId)) throw invalid(`setId must match ${ID_RE.source}.`, { field: 'setId' });
+  const createdAt = new Date().toISOString();
   const row: VariantSetRow = {
     setId: opts.setId ?? `vs_${randomUUID()}`,
     tenantId: campaign.tenantId, orgId: campaign.orgId, campaignId: campaign.id,
@@ -336,8 +338,10 @@ export async function createVariantSet(campaign: MarketingCampaign, content: Var
     hash: variantSetHash(content.concepts, content.members),
     status: 'draft',
     concepts: content.concepts, members: content.members,
+    // CRV-11 — scored at write, from this version's own content and timestamp.
+    diversity: scoreSetDiversity(content.concepts, content.members, createdAt),
     ...(opts.runId ? { createdByRunId: opts.runId } : {}),
-    createdAt: new Date().toISOString(), createdBy: actor,
+    createdAt, createdBy: actor,
   };
   if (!(await variantSets.putIfAbsent(row))) {
     const existing = (await versionRows(campaign.tenantId, campaign.id, row.setId)).find((r) => r.version === 1);
@@ -373,6 +377,7 @@ export async function reviseVariantSet(
   if (head.version >= MAX_VERSIONS_PER_SET) {
     throw new OpenwopError('conflict', `Variant set reached ${MAX_VERSIONS_PER_SET} versions. Start a new set for the next round.`, 409, { reason: 'variant_set_version_cap' });
   }
+  const revisedAt = new Date().toISOString();
   const next: VariantSetRow = {
     setId, tenantId: head.tenantId, orgId: head.orgId, campaignId: head.campaignId,
     version: head.version + 1,
@@ -380,9 +385,10 @@ export async function reviseVariantSet(
     status: 'draft',
     ...(head.productRefs ? { productRefs: head.productRefs } : {}),
     concepts: content.concepts, members: content.members,
+    diversity: scoreSetDiversity(content.concepts, content.members, revisedAt), // CRV-11
     revisedFrom: head.version,
     ...(opts.runId ? { createdByRunId: opts.runId } : {}),
-    createdAt: new Date().toISOString(), createdBy: actor,
+    createdAt: revisedAt, createdBy: actor,
   };
   if (!(await variantSets.putIfAbsent(next))) {
     // A re-executed revision (same base, same content) finds its own row.

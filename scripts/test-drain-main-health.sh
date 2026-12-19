@@ -37,6 +37,13 @@ G clone -q "$TMP/origin.git" "$TMP/repo" 2>/dev/null
   cat > scripts/merge-train.sh <<EOF
 #!/usr/bin/env bash
 echo "TRAIN \$*" >> "$TMP/train-called"
+# With $TMP/train-whole-red present it leaves its WHOLE batch open and prints the
+# failing files, as merge-train.sh does on a red main (ADR 1253 D6).
+if [ -e "$TMP/train-whole-red" ]; then
+  echo "merge-train: failing files: backend/typescript/test/x.test.ts"
+  echo "merge-train: RED, left open: \$(for a in "\$@"; do case "\$a" in [0-9]*) printf '#%s ' "\$a" ;; esac; done)"
+  exit 1
+fi
 if [ -e "$TMP/train-lands" ]; then
   date +%s%N > landed.txt
   git -c user.email=t@t -c user.name=t add landed.txt && git -c user.email=t@t -c user.name=t commit -qm landed && git push -q origin HEAD:main
@@ -64,7 +71,7 @@ exit 0
 EOF
 cat > "$TMP/bin/gh" <<'EOF'
 #!/usr/bin/env bash
-JSON='[{"number":3,"mergeable":"MERGEABLE","changedFiles":2,"baseRefName":"main","isDraft":false,"headRefOid":"aaa3"},{"number":5,"mergeable":"MERGEABLE","changedFiles":9,"baseRefName":"main","isDraft":false,"headRefOid":"aaa5"}]'
+JSON='[{"number":3,"mergeable":"MERGEABLE","changedFiles":2,"baseRefName":"main","isDraft":false,"headRefOid":"aaa3","files":[{"path":"backend/typescript/src/a.ts"}]},{"number":5,"mergeable":"MERGEABLE","changedFiles":9,"baseRefName":"main","isDraft":false,"headRefOid":"aaa5","files":[{"path":"backend/typescript/src/z.ts"}]}]'
 case "$*" in
   *"pr list"*)
     jqexpr=""; prev=""
@@ -236,6 +243,36 @@ rm -f "$TMP/unfit"
 drain
 [ "$(pfnotes)" = 2 ] && ok "fit again → one 'cleared' note" || bad "fit again → cleared note (got $(pfnotes))"
 [ "$(count "$TMP/train-called")" = $((trains+1)) ] && ok "fit again → the train launches" || bad "fit again → train launches"
+
+# 9. ADR 1253 D6 — a train that leaves its WHOLE batch open on a main the quick
+# checks call green: ONE note naming the failing files and the open PRs that change
+# what those tests load. #3 changes a.ts, which x.test.ts loaded; #5 does not.
+( cd "$TMP/repo" && echo fx > fx.txt && G add fx.txt && G commit -qm fx && G push -q origin main )
+SHAF="$(git -C "$TMP/repo" rev-parse HEAD)"
+node -e '
+  const fs=require("fs"),p=require("path"),c=require("crypto"),z=require("zlib");
+  const [led,file,base]=process.argv.slice(1); const mods=[file,"backend/typescript/src/a.ts"];
+  const blob=c.createHash("sha256").update(JSON.stringify(mods)).digest("hex");
+  fs.mkdirSync(p.join(led,"blobs"),{recursive:true}); fs.writeFileSync(p.join(led,"blobs",blob+".json.gz"),z.gzipSync(JSON.stringify(mods)));
+  const d=p.join(led,"fp","backend",c.createHash("sha256").update(file).digest("hex").slice(0,32)); fs.mkdirSync(d,{recursive:true});
+  fs.writeFileSync(p.join(d,base+".json.gz"),z.gzipSync(JSON.stringify({testFile:file,commit:base,recordedAt:new Date().toISOString(),loaded:blob})));
+' "$TMP/repo/.git/tracegate" backend/typescript/test/x.test.ts "$SHAF"
+touch "$TMP/train-whole-red"
+fixnotes() { grep -l '"re":"main-red-full demo"' "$TMP/bus"/* 2>/dev/null | wc -l | tr -d ' '; }
+drain
+[ "$(parked)" = 0 ] && ok "whole batch left open → nothing parked" || bad "whole batch left open → nothing parked ($(cat "$TMP/reports/drain-red.tsv"))"
+[ "$(fixnotes)" = 1 ] && ok "whole batch left open → one fix-candidates note" || bad "one fix-candidates note (got $(fixnotes)); out: $(grep -E 'failing files|fix|touch' "$TMP/out" | tail -3)"
+fn="$(grep -l '"re":"main-red-full demo"' "$TMP/bus"/* 2>/dev/null | head -1)"
+if [ -n "$fn" ] && grep -q 'x.test.ts' "$fn" && grep -q 'load or read: #3' "$fn" && ! grep -q '#5' "$fn" && grep -q "${SHAF:0:12}" "$fn"; then
+  ok "...it names main's sha, the failing file, and #3 (changes what it loaded), not #5"
+else bad "...the note's content: $(cat "$fn" 2>/dev/null)"; fi
+grep -qE '"text":"[^"]*\b(ready|void|hold|rebase)\b' "$fn" 2>/dev/null && bad "...its text has a word bus-actions.sh acts on" || ok "...and no word bus-actions.sh would act on"
+drain
+[ "$(fixnotes)" = 1 ] && ok "same main sha → no second fix-candidates note" || bad "same main sha → no second note (got $(fixnotes))"
+( cd "$TMP/repo" && echo fy > fy.txt && G add fy.txt && G commit -qm fy && G push -q origin main )
+OPENWOP_DRAIN_FIXERS=off drain
+[ "$(fixnotes)" = 1 ] && ok "OPENWOP_DRAIN_FIXERS=off → no note" || bad "OPENWOP_DRAIN_FIXERS=off → no note (got $(fixnotes))"
+rm -f "$TMP/train-whole-red"
 
 echo
 if [ "$fail" -eq 0 ]; then echo "drain main-health: ${pass}/${pass} passed"; else echo "drain main-health: ${pass} passed, ${fail} FAILED"; fi

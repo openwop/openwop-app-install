@@ -111,7 +111,7 @@ async function publicVariantRead(orgId: string, slug: string, exp: PageExperimen
   let vk = '';
   for (let i = 0; i < 800 && !vk; i++) {
     const k = `vis-${i}`;
-    if (assignWeightedVariant(k, exp.experimentId, exp.salt, exp.variants) === 'candidate') vk = k;
+    if (assignWeightedVariant(k, exp.experimentId, exp.salt, exp.variants, exp.assignmentHash) === 'candidate') vk = k;
   }
   expect(vk, 'a visitor key must bucket onto the candidate variant').toBeTruthy();
   const res = await fetch(

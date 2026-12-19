@@ -1,6 +1,6 @@
 # ADR 0991 — The cross-machine release bus
 
-Status: Accepted (P1 implemented 2026-10-26; P2, notes between sessions, implemented 2026-10-27; P3, the per-target deploy queue, implemented 2026-10-27)
+Status: Accepted (P1 implemented 2026-10-26; P2, notes between sessions, implemented 2026-10-27; P3, the per-target deploy queue, implemented 2026-10-27; P4, failure packets and D10 push delivery, implemented 2026-12-11)
 
 ## Context
 
@@ -80,6 +80,8 @@ never held. Writes drop entries more than a day past their lease.
   host's live gate or deploy lease. They never refuse.
 - The release-manager skill's `status.sh` prints `release-bus status` for the
   last two hours.
+
+  > **CORRECTED 2026-12-19 (ADR 1253 D6): `status.sh` is deleted** with the release-manager role. Run `node scripts/lib/release-bus.mjs status --minutes 120` directly. The `release-manager@<host>` note address still routes (`release-bus-listen.mjs`), but no session listens on it by default.
 
 **D7 — Tests never write to the real bucket.** `ci.sh` and every test that runs
 a hooked script export `OPENWOP_RELEASE_BUS=off`. The bus's own test turns it
@@ -177,6 +179,47 @@ Releases to different servers run at the same time; gates never wait.
   own backend, so older checkouts read it. `status` prints each target's
   production and its live leases.
 
+### D10 — Push delivery: a listener per machine, a waiter per session (2026-12-11)
+
+Sessions do not read the bus. Measured on the Air over 2 days: two sessions ran
+`notes` 113 and 70 times by hand (a model turn each, most finding nothing), 30–107
+scheduled wake-ups per session, and no process listening to the bus at all. A note
+to a session waited until someone asked the release manager to sweep (16:26Z on
+2026-12-11), which then relayed five notes by SendMessage in one minute.
+
+Claude Code already wakes an idle session in two ways that need no model loop:
+a background command that EXITS, and a SendMessage from another session on the same
+machine. D10 uses both:
+
+- **`listen`**, one process per machine, never a model. It mirrors new events into a
+  local spool (`~/.cache/openwop-release-bus/<bucket>/events.jsonl`) every
+  `OPENWOP_RELEASE_BUS_LISTEN_S` (12) seconds through the storage JSON API (0.2 s a
+  look, measured, against 1.9 s for `gcloud storage ls`, which starts Python). It
+  writes `presence/<host>.json` (overwritten, not an event) when its waiters change
+  and every 10 minutes. It runs at nice 10, is started on demand by `wait`, and stops
+  30 minutes after the last waiter leaves.
+- **`wait --for <names>`** blocks on `fs.watch` of the spool until a note for one of
+  its names lands, prints it and exits 0. That exit wakes the session; it acts and
+  waits again. A per-name cursor means a note that lands between two waits is
+  delivered by the next one. It stops by itself when its session dies (re-parented
+  to pid 1) or after `--max-hours`.
+- **`who`** prints each machine's presence: who is listening, and how fresh.
+- **Role address.** `release-manager@<host>` is the release manager on that machine
+  only; `release-manager` is every release manager. Plain names keep the old
+  any-host match. The release manager waits for `--for <its name>,release-manager`
+  and relays notes for other sessions by SendMessage, which wakes them.
+- **Fail-open, advisory, as D1–D9.** No credentials or no network means no notes
+  arrive; nothing waits on the listener. `OPENWOP_RELEASE_BUS=off` makes all three a
+  no-op; `OPENWOP_RELEASE_BUS_PRESENCE=off` writes nothing to the bucket. A note
+  relayed into a session is input from another machine: it asks, it never approves.
+
+Alternatives weighed for D10: Pub/Sub notifications on the bucket (true push, no
+listing; a GCP change awaiting the user's approval, and a drop-in replacement for the
+listener's poll later); Claude Code **channels** (push straight into every session,
+but a research preview that needs a launch flag per session); `Monitor` (its watches
+end at 30 minutes); `ScheduleWakeup` and cron loops (a model turn per look, what we
+have today).
+
 ## Alternatives weighed
 
 - **A GCS lock that a deploy or train waits on.** Rejected by AGENTS.md (#4762).
@@ -199,7 +242,10 @@ Releases to different servers run at the same time; gates never wait.
 | P1 | `scripts/lib/release-bus.mjs` (`publish`, `claim`, `release`, `set-production`, `status`, `warn-others`); `scripts/lib/release-bus.sh` (`release_bus`, `release_bus_hold`); hooks in `merge-train.sh`, `deploy.sh`, `publish-evidence.sh`; advisory reads in `preflight-deploy.sh`, `merge-train.sh` and the release-manager `status.sh`; skill § 0a rule 6 (and its `.agents` mirror) | `scripts/test-release-bus.sh` (gate-tooling lane, fake `gcloud`, offline), 49 checks: a 412 retries; an endless 412 gives up at the deadline with exit 0; events are create-only; no login, a hung gcloud and no gcloud are each `unavailable` with exit 0 and within the deadline; `off` calls nothing; stale vs live, other host vs ours; the hook keeps the caller's exit status and its previous EXIT trap under every bus mode; `merge-train.sh` exits the same, green and red, with the bus working, unauthenticated, hung or off, and releases its train lock and lease. Six sabotage witnesses, each red |
 | P2 | D8 notes: `note`, `notes`, and notes in `status`; skill § 0a rule 7; retires the stopgap `~/.openwop-bus/note.sh` (after the merge it forwards to this script) | `scripts/test-release-bus.sh`, 60 checks. New: a note is posted; `notes --for` reads notes to that session with or without `@host` and to `*`, never another's; `status` prints a note's sender, recipient and text; three secret shapes are NOT sent; a note without text is refused; an unreachable bus exits 0. Three new sabotage witnesses, each red |
 
+| P4 | D10 failure packets: `failure-put`, `failures`, `failure-show`, `failure-fetch`; `bus-report-issue.sh` uploads a packet and links it in its `pr-issue` note | `scripts/test-release-bus.sh`, 221 checks. New: a packet is named `<repo>/<UTC>-<host>-<kind>-<pr>`; it carries the failing line and the tail but not every line, with no escape or control characters; meta.json names the step and records the PRs; a Tracegate red packet is attached; packets are create-only; `failures` lists and `failure-fetch` writes every file; a path-shaped id is refused; an unreachable bus and a missing log exit 0. Twenty-seven credential shapes in the log (including `github_pat_`, `glpat-`, `npm_`, a Google `1//` refresh token, token-only userinfo and `Cookie:`/`Set-Cookie:` values), and one in an attachment, each WITHHOLD the whole packet (nothing uploaded), while token counts, placeholders, a `git@` remote and an integrity hash still upload; a token split by a Unicode format or C1 character (U+200B, U+00AD, U+0085) is caught by scan, refused by note() and withholds both the FAIL lines and the packet; a token on a FAIL line withholds the packet, and the note is still sent without it (also with packets off); every note refuses a `ya29.` token; a secret past the 1 MB cap still withholds it, and a clean capped log uploads marked truncated. `bus-report-issue.sh` posts the note with the packet id and the read command, says "withheld" (with no part of the secret) for a credential-shaped log, posts the note alone with `OPENWOP_FAILURE_PACKETS=off`, and is never failed by an unreachable bus. Sabotage witnesses, each red: the scan removed; the scan covering only log.txt; the note guard narrowed back with the withheld-detail drop removed; the escape-cleaned scan removed from note() and scan (an escape-split token is published whole — the third review's exact repro); the scan moved after the truncation (a token prefix across the cut is published); the round-3 ESCAPES restored (8 red — tokens split by charset-designate and single-byte escapes pass whole, the fourth review's exact repro); the Unicode-invisible strip removed from clean() (7 red — a soft-hyphen-split token publishes whole, the fifth review's exact repro). Live smoke against the real bucket 2026-12-10: put 3.5 s, then list and show; the smoke packet was removed |
+
 | P3 | D9 per-target deploy queue: `acquire`, `targets[]`, `waiting`/`running` states, per-target `productions`, `warn-others --targets`; `release_bus_targets` and `release_bus_acquire_hold` in `release-bus.sh`; `deploy.sh` (acquire before preflight, parent id, per-target production), `preflight-deploy.sh`, `publish-evidence.sh` (acquire before the cut lock), `update-env.sh` | `scripts/test-release-bus.sh`, 92 checks. New: different targets proceed at once; the same target queues, says on whom and which target, then proceeds; two simultaneous acquirers, exactly one runs (the fake `gcloud`'s conditional write is now atomic, as GCS's is); FIFO; a stale lease never blocks; the max wait proceeds with a WARN; the parent exemption is the exact id; `OPENWOP_DEPLOY_QUEUE=off`; a pre-targets lease blocks only the app's backend; an unavailable bus proceeds; a 412 storm keeps queueing; per-target production with the legacy key; WARN vs INFO by target; target derivation. Five sabotage witnesses, each red: no shared-target collision, waiters never block (FIFO), stale leases block, a prefix parent match, a 412 timeout read as unavailable. The last one was a real bug found by the test before the fix |
+| P4 | D10 push delivery: `scripts/lib/release-bus-listen.mjs` (`listen`, `wait`, `who`), role address in `notes --for`; the listener is loaded lazily so a lone copy of `release-bus.mjs` still runs | `scripts/lib/release-bus-listen.test.mjs` (node --test, offline): role and name addressing, own notes never wake, the look-back across midnight, `wait` blocks then prints and exits 0, a note landing between waits is not lost, `off` is a no-op. `scripts/test-release-bus.sh` still 119/119 (it was 115/119 with a static import, caught before commit). Live, read-only: the listener spooled the real bucket with presence off. Follow-up: a stale listener lock is taken over by rename (a live one is put back, and a listener that finds another live holder stops), and `wait` detects rotation by inode, so a new spool that has grown past the old offset no longer hides the old tail and the new head; each test is red without its fix |
 
 ### Correction — an interrupted train must report an interrupted result (2026-10-27)
 
@@ -218,6 +264,116 @@ bus checks passed; removing only those signal handlers made four checks fail, in
 the reproduced false GREEN on TERM. After integrating D9 from #5319, all 104
 bus checks passed with the interruption regressions retained. The full application
 gate remains required before this repair lands.
+
+### Amendment — D10, failure packets: the evidence travels, not just the verdict (2026-12-10)
+
+The user asked for failure logs to reach the bus automatically, "even when
+Claude Code is out of tokens". The reporters already ran with no agent: the
+drain loop, the heartbeat and the deploy queue are launchd shell jobs, and each
+calls `scripts/bus-report-issue.sh` on a red or a failed deploy. But the note
+carried at most three grep'd lines (it is capped at 2,000 characters) and a log
+path that opens only on the machine that wrote it. The other machine learned
+THAT something failed, and needed a live session here to learn WHY.
+
+**Decision.** `bus-report-issue.sh` first uploads a failure packet to
+`gs://<bus>/failures/<repo>/<UTC>-<host>-<kind>-<pr>/`, then posts its note with
+the packet id and the command that reads it. The packet holds:
+
+- `log.txt`: each failure line with 15 lines of context, plus the last 300 lines,
+  with ANSI stripped and a 1 MB cap;
+- `meta.json`: host, time, repo, kind, PRs, the source log's name and line count,
+  the failing step and the file list;
+- the Tracegate Red Reader packets from the last `OPENWOP_FAILURE_RED_MIN` (180)
+  minutes, at most three.
+
+Any agent or person reads packets without a model:
+`release-bus.mjs failures [--repo R]`, `failure-show <id>` or `failure-fetch <id>`.
+The fetch writes into `~/.config/openwop/failures/`.
+
+**Rules kept.** Each object is uploaded create-only within its own
+`OPENWOP_RELEASE_BUS_TIMEOUT_MS`. The upload fails open: an unreachable bus, a
+missing log or `OPENWOP_FAILURE_PACKETS=off` still sends the note, and the
+reporter exits as before. Packets are text only: no environment dump and no
+binary artifacts. `meta.json` also names the gate step (the `▶` header) the
+first failure sits under.
+
+**Withhold, never redact** (CORRECTED 2026-12-10, review-lane block on #6727 at
+`97296e4fc0`). The first version replaced each match of the note guard's secret
+shapes and uploaded the rest. That guard was built for a 2,000-character note, not
+a megabyte of gate log. It missed JWT, Bearer and Basic tokens, `ya29.`, `whsec_`,
+env assignments such as `PGPASSWORD=`, and DSNs with no user. It also truncated
+before redacting, so a secret cut at the boundary no longer matched.
+
+Now every file of the packet (log excerpt, attachments, `meta.json`) is built
+first and scanned exactly as it would be uploaded. The scan uses the note shapes
+plus the ones above and long base64 key-material lines. Any match uploads
+NOTHING: `failure-put` prints `WITHHELD`, and the note says the packet was
+withheld. The size cap cuts on whole lines, so the scan sees each line entire. A
+false positive costs a packet, never a secret.
+
+A second review (at `c42c525ace`) found the same leak in the NOTE. The note
+quotes up to three FAIL lines from the raw log and was guarded only by the
+narrow note shapes, so a token on a FAIL line reached the bus. Now:
+
+- every note uses the packet scan;
+- a withheld packet drops the quoted lines;
+- a note the guard refuses is resent without them, so the owner still hears of
+  the red.
+
+The env-secret shape now matches any case and separator (`password:`,
+`client_secret=`, `?access_token=`, a JSON `"token"`, `x-api-key:`, `DB_PASS=`,
+JSON-escaped quotes), but not counts, booleans or placeholders. Key material
+may be indented, and Slack webhook URLs are a shape. `failure-show` strips every
+terminal escape and control character, and `bus-report-issue.sh` bounds its
+local Tracegate calls (20 s each) and the upload (120 s).
+
+A third review (at `6602a963a7`) closed the two ways around that guard. One: a
+token SPLIT by a terminal escape (`ya29.` + `\e[K` + the rest) matches no shape
+in the raw bytes, yet every reader's terminal reassembles it on display — so
+`note()` scans the escape-cleaned text as well as the raw, publishes the cleaned
+text (no control characters on the bus at all), and the new local `scan`
+command checks both forms for shell callers. Two: `cut -c1-220` truncated the
+quoted lines BEFORE any scan, and a token halved by the cut matches nothing on
+either side, so its prefix was published. `bus-report-issue.sh` now scans the
+whole lines first and truncates only a clean result.
+
+A fourth review (at `67c415c745`) went under the CSI assumption: terminals
+speak more than CSI and OSC. A token split by a charset designate
+(`ya29.` + `\e(B` + the rest — `tput sgr0` emits `\e(B\e[m`) or by a
+single-byte Fs inside the token itself (`ya2\e79.`, `\e=`, `\e>`)
+survived the cleaning in the raw bytes and reassembled on every display.
+`ESCAPES` is now ECMA-48-shaped: the string controls (OSC, DCS, SOS, PM,
+APC) run to their terminator, then CSI, then the generic escape —
+ESC + intermediates (0x20-0x2F) + final byte (0x30-0x7E) — which covers
+every charset designate and Fs/Fp byte. Anything escape-shaped that still
+survives is a control character, and the control-character pass strips it.
+
+A fifth review (at `3b4f5ea4c6`) found the gaps outside the escape
+assumption entirely. The shape list missed `github_pat_` fine-grained
+PATs (one on a FAIL line uploaded whole in `log.txt`), `glpat-`, `npm_`,
+Google `1//` refresh tokens, token-only userinfo
+(`scheme://<token>@host` with no colon — the DSN shape required
+`user:pass`), and `Cookie:`/`Set-Cookie:` values; all are shapes now.
+And escapes are not the only invisible bytes: a token split by a Unicode
+format or C1 character (`ya29.` + U+200B or U+00AD + the rest) matched
+nothing in the raw bytes and reassembled on every display, so `clean()`
+strips the Cf range (soft hyphen, zero-width space and joiners, bidi
+marks and isolates, word joiner, BOM) and C1 controls before the scan —
+the cleaned text is what gets scanned and what gets published.
+
+**Retention.** Packets expire after 30 days. The rule was applied to the bucket on
+2026-12-10, with the user's go in the Pro-48 session and the Air's agreement on the bus.
+The bucket's lifecycle is now `events/` 90 days and `failures/` 30 days.
+
+**Not in this change.**
+- The heartbeat auto-fetching packets addressed to its sessions.
+- Emitting packets from `merge-train.sh` and `deploy.sh` themselves, so hand-run
+  trains upload too.
+- The packet path in the gate event as well as the note.
+- Deduplicating by (repo, tree, step) across a bisect.
+- Playwright artifacts.
+
+The Air suggested four of these on the bus, 2026-12-10.
 
 ## Open questions
 

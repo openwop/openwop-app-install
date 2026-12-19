@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://packs.openwop.dev/feature.kb.nodes/1.3.0/search.input.json",
+  "$id": "https://packs.openwop.dev/feature.kb.nodes/1.4.0/search.input.json",
   "title": "KbSearchInput",
   "description": "Read from the merged `{ ...ctx.config, ...ctx.inputs }` bag (inputs win) \u2014 a chain may supply either, so nothing is `required` here; the SURFACE refuses a missing or unusable key with a typed `validation_error` (a node failure, never success-with-empty).",
   "type": "object",
@@ -16,6 +16,47 @@
     "query": {
       "type": "string",
       "description": "The natural-language query."
+    },
+    "folder": {
+      "type": "string",
+      "description": "Search only documents in this folder (compared without case). Absent \u21d2 every folder. A blank value, or a folder no document is in, never widens the search: blank is a typed failure, unknown returns nothing."
+    },
+    "tags": {
+      "type": "object",
+      "description": "Search only documents with these tags. Every group named must match; inside one group any listed tag is enough. Absent \u21d2 no tag filter. An unknown tag returns nothing; an unknown group or an empty list is a typed failure.",
+      "properties": {
+        "product": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "industry": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "persona": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "type": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "campaign": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "topK": {
       "type": "number",

@@ -37,6 +37,7 @@ export { RunLogClosedError };
 let backend: Storage | null = null;
 
 const subscribers = new Set<(event: EventRecord) => void>();
+const keyedSubscribers = new Map<string, (event: EventRecord) => void>();
 
 export function setEventLogBackend(storage: Storage): void {
   backend = storage;
@@ -102,6 +103,22 @@ export function getEventLog() {
     subscribe(fn: (event: EventRecord) => void): () => void {
       subscribers.add(fn);
       return () => subscribers.delete(fn);
+    },
+    /**
+     * ADR 1237 P2 — a boot-time subscription, at most one per `key`: a repeat
+     * boot in the same process REPLACES the previous boot's subscriber instead of
+     * adding a second one bound to the previous boot's storage (which kept every
+     * earlier app alive and fanned each event out to every earlier storage).
+     */
+    subscribeAs(key: string, fn: (event: EventRecord) => void): () => void {
+      const prev = keyedSubscribers.get(key);
+      if (prev) subscribers.delete(prev);
+      keyedSubscribers.set(key, fn);
+      subscribers.add(fn);
+      return () => {
+        subscribers.delete(fn);
+        if (keyedSubscribers.get(key) === fn) keyedSubscribers.delete(key);
+      };
     },
   };
 }

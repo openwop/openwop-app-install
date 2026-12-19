@@ -50,10 +50,13 @@ export function ManualTestsPage(): JSX.Element {
   // so the page itself renders the not-enabled state unless `developer-tools`
   // resolves enabled — the same page-level pattern every toggled feature uses.
   const devTools = useFeatureAccess('developer-tools');
+  // Core-shrink Wave 1 (ADR 1241 P5): the runner has its own toggle since it left
+  // core. OFF, its routes 404, so the page shows the same not-enabled state.
+  const own = useFeatureAccess('manual-tests');
   const { t } = useTranslation('manual-tests');
   const suite = SUITES.find((s) => s.key === params.get('suite')) ?? null;
-  if (devTools.loading) return <div className="u-p-4"><Skeleton /></div>;
-  if (!devTools.enabled) {
+  if (devTools.loading || own.loading) return <div className="u-p-4"><Skeleton /></div>;
+  if (!devTools.enabled || !own.enabled) {
     return <StateCard icon={<ClipboardIcon size={20} />} title={t('notEnabledTitle')} body={t('notEnabledBody')} />;
   }
   if (!suite) return <SuiteList />;

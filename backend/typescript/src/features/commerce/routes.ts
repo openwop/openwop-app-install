@@ -18,20 +18,21 @@ import { getContact, ensureContact } from '../crm/contactsService.js';
 import { getOrg } from '../../host/accessControlService.js';
 import { resolveSecret } from '../../byok/secretResolver.js';
 import { verifyStripeSignature, STRIPE_KEY_REF } from '../billing/billingService.js';
-import { createStripeOrderCheckoutSession, createStripeCustomer, createStripeOffSessionPaymentIntent, toStripeMinorUnits } from '../billing/stripeApi.js';
+import { createStripeOrderCheckoutSession, createStripeCustomer, createStripeOffSessionPaymentIntent, toStripeMinorUnits } from '../../host/stripe/stripeApi.js';
 import { checkEntitlement } from '../../host/entitlementSeam.js';
 import { checkOwnerPublicAccess } from '../../host/publicLapse.js';
 import { createLogger } from '../../observability/logger.js';
 import {
   listProductsPage, getProducts, getProduct, createProduct, updateProduct, deleteProduct, isPubliclyListed,
   listOrdersPage, orderCount, getOrder, createOrder, markAsPaid, refundOrder, cancelOrder, updateFulfillment,
-  listCoupons, createCoupon, getCart, setCartItem, clearCart, checkoutCart,
+  listCoupons, createCoupon, setCouponActive, getCart, setCartItem, clearCart, checkoutCart,
   listStockMovements, commerceSummary, partialRefundOrder, listOrderRefunds, orderChargeTotal,
   ORDER_STATUSES, FULFILLMENT_STATUSES, type OrderStatus, type FulfillmentStatus, type Order,
   getSavedPaymentMethodForOrder, captureSavedPmFromPaidIntent, liveStripeKeyFor, MAX_LINE_QUANTITY, listChildOrders, extendReservationForSca,
   type ProductPageQuery,
 } from './commerceService.js';
 import { recordCommerceAction } from './telemetry.js';
+import { checkoutSourceOf } from './orderSource.js';
 import { listPriceLists, createPriceList, updatePriceList, deletePriceList, resolvePrice, resolveSellable } from './pricing.js';
 import { listQuotes, getQuote, createQuote, reviseQuote, sendQuote, declineQuote, acceptQuote, listQuoteRevisions, projectQuotePublic, QUOTE_STATUSES, type QuoteStatus, type QuoteLineInput } from './quotes.js';
 import { assertLiveLinkFor } from '../sharing/sharingService.js';
@@ -495,6 +496,21 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/coupons`, async (req, res, next) => {
     try { const ctx = await authz(req, 'workspace:write'); const b = (req.body ?? {}) as Record<string, unknown>; res.status(201).json(await createCoupon({ tenantId: ctx.tenantId, orgId: ctx.orgId, code: b.code, type: b.type, value: b.value, currency: b.currency, actor: ctx.user.userId })); } catch (err) { next(err); }
   });
+  // COM-01 — switch a coupon off or on. Closed body: `active` and nothing else, so a
+  // code, type or value can never be rewritten under orders that already used it.
+  app.patch(`${BASE}/coupons/:couponId`, async (req, res, next) => {
+    try {
+      const ctx = await authz(req, 'workspace:write');
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      const extra = Object.keys(b).filter((k) => k !== 'active');
+      if (typeof b.active !== 'boolean' || extra.length > 0) {
+        throw new OpenwopError('validation_error', 'Send `active` (true or false) and nothing else.', 400, { field: extra[0] ?? 'active' });
+      }
+      const coupon = await setCouponActive({ tenantId: ctx.tenantId, orgId: ctx.orgId, couponId: req.params.couponId, active: b.active, actor: ctx.user.userId });
+      if (!coupon) throw new OpenwopError('not_found', 'Coupon not found.', 404, {});
+      res.json(coupon);
+    } catch (err) { next(err); }
+  });
 
   // ── Product subscriptions (MERCH-E, ADR 0279) — subscribe-and-save. ──
   app.get(`${BASE}/subscriptions`, async (req, res, next) => {
@@ -586,7 +602,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
     try {
       const org = await publicStoreOrg(req.params.orgId);
       const tenantId = org.tenantId;
-      const b = (req.body ?? {}) as { lines?: unknown; email?: unknown; name?: unknown; couponCode?: unknown; shippingAddress?: unknown; bumps?: unknown; funnel?: unknown; savePaymentMethod?: unknown; ref?: unknown };
+      const b = (req.body ?? {}) as { lines?: unknown; email?: unknown; name?: unknown; couponCode?: unknown; shippingAddress?: unknown; bumps?: unknown; funnel?: unknown; savePaymentMethod?: unknown; ref?: unknown; visitorKey?: unknown; consentToken?: unknown; utm?: unknown; referrer?: unknown };
       const email = requireString(b.email, 'email').trim().toLowerCase();
       // A real (if lenient) email shape — the public route is a CRM-write vector, so
       // reject obvious garbage before it reaches createContact (grade-code I2).
@@ -659,6 +675,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       // ADR 0877 D1/D2 — decided BEFORE the order exists, so the order records the
       // lane it was opened on (M5) and the checkout below cannot pick a different one.
       const settlement = await resolveStorefrontSettlement(tenantId, req.params.orgId);
+      const source = await checkoutSourceOf(req, tenantId, b);
       const order = await createOrder({
         // grade-code B6: NO PII in the actor — it lands in audit rows + webhook fan-out.
         // The contact link (below) carries identity; the actor stays opaque.
@@ -671,6 +688,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
         ...(b.shippingAddress && typeof b.shippingAddress === 'object' ? { shippingAddress: b.shippingAddress as Record<string, unknown> } : {}),
         ...(rawFunnel ? { funnelRef: rawFunnel } : {}),
         ...(affiliateCode ? { affiliateCode } : {}),
+        ...(source ? { source } : {}),
         // ADR 0296 P2 — EXPLICIT consent only (unticked by default client-side),
         // meaningful only with a CRM contact to key the saved reference, and
         // only while the operator has one-click enabled.
@@ -923,7 +941,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       let claim: Awaited<ReturnType<typeof claimOfferDecision>> = null;
       if (funnelOffer) {
         const { funnel, stepId } = funnelOffer;
-        const current = await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId);
+        const current = await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId, parent.source?.utm);
         if (current?.stepId !== stepId) throw new OpenwopError('not_found', 'Order not found.', 404, {});
         claim = await claimOfferDecision(tenantId, orgId, parent.orderId, funnel.funnelId, stepId, 'charging');
         if (!claim) throw new OpenwopError('not_found', 'Order not found.', 404, {});
@@ -935,6 +953,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
           tenantId, orgId, createdBy: 'public:one-click', settlement: now,
           contactId: parent.contactId, buyerVerified: false, activeOnly: true,
           parentOrderId: parent.orderId,
+          ...(parent.source ? { source: parent.source } : {}), // the same visit, minutes later
           // provenance: the explicit upsell step when supplied, else the parent's stamp
           ...(rawFunnel ? { funnelRef: rawFunnel } : parent.funnelRef ? { funnelRef: parent.funnelRef } : {}),
           lines: [{ productId, quantity, origin: 'upsell' }],
@@ -1027,7 +1046,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       const { tenantId, orgId, parent, funnel, stepId } = await offerStepContext(req);
       const already = await getOfferDecision(tenantId, parent.orderId, funnel.funnelId, stepId);
       if (already?.decision === 'declined') { res.json({ declined: true, duplicate: true }); return; }
-      const current = await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId);
+      const current = await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId, parent.source?.utm);
       if (current?.stepId !== stepId) throw new OpenwopError('not_found', 'Order not found.', 404, {});
       if (!(await claimOfferDecision(tenantId, orgId, parent.orderId, funnel.funnelId, stepId, 'declined'))) {
         throw new OpenwopError('not_found', 'Order not found.', 404, {});
@@ -1058,7 +1077,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       }
       if (!offerParentValid(tenantId, orgId, parent, funnelId, b.ft)) throw new OpenwopError('not_found', 'Order not found.', 404, {});
       const funnel = await getFunnel(tenantId, orgId, funnelId);
-      const current = funnel ? await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId) : null;
+      const current = funnel ? await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId, parent.source?.utm) : null;
       const stepId = typeof ref.stepId === 'string' ? ref.stepId : '';
       res.json({ paid: true, open: Boolean(current && current.stepId === stepId) });
     } catch (err) { next(err); }

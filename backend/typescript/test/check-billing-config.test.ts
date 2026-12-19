@@ -28,8 +28,10 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const SCRIPT = join(ROOT, 'scripts', 'check-billing-config.mjs');
-const bundles = (JSON.parse(readFileSync(join(ROOT, 'distributions', 'bundles.json'), 'utf8')) as { bundles: Record<string, { features: string[] }> }).bundles;
-const unpriced = Object.keys(bundles).filter((b) => b !== 'crm' && b !== 'job-search');
+const bundles = (JSON.parse(readFileSync(join(ROOT, 'distributions', 'bundles.json'), 'utf8')) as { bundles: Record<string, { features: string[]; sellable?: false }> }).bundles;
+// ADR 1241 U7: a `sellable: false` grouping is not plan material (the script refuses a
+// `bundle:` reference to one), so the green ladder lists only the sellable bundles.
+const unpriced = Object.keys(bundles).filter((b) => b !== 'crm' && b !== 'job-search' && bundles[b]!.sellable !== false);
 
 /** A green ladder: free = every unpriced bundle by reference; pro adds crm by
  *  reference; job-search is priced and standalone; team/enterprise are '*'. */
@@ -92,6 +94,18 @@ describe('check-billing-config — ADR 0820 §5/§7', () => {
     expect(r.code).toBe(1);
     expect(r.out).toContain("references 'bundle:not-a-bundle', which is not a bundle");
     expect(r.out).toContain("STANDALONE_BUNDLES names 'nope'");
+  });
+  it('ADR 1241 U7: a price or a plan reference naming a `sellable: false` grouping is an ERROR', () => {
+    expect(bundles['chat-extras']?.sellable, 'the chat-extras grouping is non-sellable').toBe(false);
+    const plans = JSON.parse(baseEnv().OPENWOP_BILLING_PLAN_FEATURES) as Record<string, string[]>;
+    plans.pro.push('bundle:chat-extras');
+    const r = withEnv({
+      OPENWOP_BILLING_PLAN_FEATURES: JSON.stringify(plans),
+      OPENWOP_BILLING_BUNDLE_PRICES: JSON.stringify({ price_crm: 'crm', price_job: 'job-search', price_extras: 'chat-extras' }),
+    });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("price price_extras names 'chat-extras', which is not a bundle");
+    expect(r.out).toContain("references 'bundle:chat-extras', which is not a bundle");
   });
   it('malformed trial / grace / cadence values and keys naming nothing real are ERRORs', () => {
     const r = withEnv({

@@ -21,7 +21,7 @@ import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { seedDemoWalkthroughs } from '../src/host/demoWalkthroughsSeed.js';
+import { seedDemoWalkthroughs } from '../src/features/walkthroughs/demoSeed.js';
 import { CAMPAIGN_STUDIO_WALKTHROUGH_ID } from '../src/features/walkthroughs/walkthroughIds.js';
 import { bareRunId } from './support/bareRunId.js';
 import { putWalkthroughProgress } from '../src/features/walkthroughs/progressStore.js';

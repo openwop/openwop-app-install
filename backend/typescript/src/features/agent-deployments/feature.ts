@@ -3,32 +3,81 @@
  * (ADR 0001): the v2 routes, and the channel resolver registered into the host
  * seam the executor calls (`host/agentChannelPin.ts`). Both answer as
  * unadvertised until `OPENWOP_AGENT_DEPLOYMENT=on` (`capability.ts`).
+ *
+ * Core-shrink Wave 1 (ADR 1241, SYNTHESIS §5): the feature left core for the
+ * `governance` bundle. Two switches, two scopes:
+ *  - the env flag is the HOST's advertisement switch (discovery, through the S6
+ *    seam; the boot refuses the flag when this feature is not composed);
+ *  - the `agent-deployments` toggle (default ON, so the stock distribution is
+ *    unchanged) is the WORKSPACE switch. Off for a workspace, it behaves there as
+ *    a build without the feature: the routes 404, a channel-bound node fails
+ *    closed (`channel_not_advertised`), and an unpinned agent runs its head.
+ *    Recorded pins are still re-read on replay and fork (never re-resolved), and
+ *    the data hooks (retention pins, deleted-agent cleanup, draft minting) stay
+ *    on, so turning the toggle off never prunes a version a row names or leaves a
+ *    deleted agent's rows behind.
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerDiscoveryFacet } from '../../host/discoveryFacets.js';
 import { registerAgentChannelResolver } from '../../host/agentChannelPin.js';
 import { resolveAgentForTenant } from '../../host/agentVisibility.js';
 import { registerHostRunInterruptHandler } from '../../host/hostRunInterrupts.js';
 import { getAgentRegistry } from '../../executor/agentRegistry.js';
 import { setAgentPackInstalledHook, setArchivePinnedVersions } from '../../packs/agentPackArchive.js';
 import { registerAgentServingResolver } from '../../host/agentServing.js';
+import { resolveOne } from '../../host/featureToggles/service.js';
 import { DEPLOYMENT_MANAGEMENT_WORKFLOW_ID, abandonApprovalsOfDeletedAgent, allNamedVersions, deleteAgentDeployments, deploymentApprovalHandler, hasStoredRows, isReservedAgent, listDeployments, mintDraft, mintInstalledDrafts, resolveChannel, versionsNamedByRows } from './service.js';
 import { setUserAgentDeletedHook, setUserAgentPinnedRevisions, setUserAgentRevisedHook } from '../../host/userAgentRevisions.js';
 import { prefetchVersions } from './prefetch.js';
-import { agentDeploymentFacet } from './capability.js';
+import { advertisedDeploymentStates, agentDeploymentFacet } from './capability.js';
 import { registerAgentDeploymentPolicyRoutes } from './policyRoutes.js';
 import { clearPolicyOfDeletedAgent } from './policy.js';
-import { registerAgentDeploymentV2Routes } from './v2Routes.js';
+import { AGENT_DEPLOYMENTS_FEATURE, registerAgentDeploymentV2Routes } from './v2Routes.js';
+
+/**
+ * The workspace switch on the executor lanes (ADR 0820 §8.2 `resolveOne`: toggle +
+ * plan). `off` is a decision (toggle off, killed, or not in the plan); `fault` is a
+ * toggle-store or entitlement read that failed, which each lane fails closed.
+ */
+export async function deploymentsAccessFor(tenantId: string, resolve: typeof resolveOne = resolveOne): Promise<'on' | 'off' | 'fault'> {
+  let access;
+  try {
+    access = await resolve(AGENT_DEPLOYMENTS_FEATURE.toggleId, { tenantId });
+  } catch {
+    return 'fault';
+  }
+  if (access?.enabled === true) return 'on';
+  return access?.blockedBy === 'unresolved' ? 'fault' : 'off';
+}
 
 export const agentDeploymentsFeature: BackendFeature = {
   id: 'agent-deployments',
+  // Core-shrink Wave 1 (ADR 1241 / ADR 1106 D3): sold in `governance`; default ON.
+  toggleDefault: {
+    id: 'agent-deployments',
+    label: 'Agent deployments',
+    description:
+      'Versioned agent releases for a workspace: deployment records, stable and canary channels, rollback and a promotion policy. Turn OFF and agents run their installed version, channel-bound workflow steps fail instead of running, and the Deployments tab is hidden; records and policies are kept.',
+    category: 'Governance',
+    status: 'on',
+    bucketUnit: 'tenant',
+    salt: 'agent-deployments',
+  },
   registerRoutes: (deps) => {
+    // RFC 0254 §B — a malformed OPENWOP_AGENT_DEPLOYMENT_STATES refuses the boot here,
+    // not later inside discovery, where the throw would fail the whole document.
+    advertisedDeploymentStates();
+    // Core-shrink S6 (ADR 1241) — discovery advertises `agents.deployment` only from this registration.
+    registerDiscoveryFacet('agents.deployment', 'agent-deployments', agentDeploymentFacet);
     registerAgentDeploymentV2Routes(deps);
     registerAgentDeploymentPolicyRoutes(deps);
     // ADR 1005 D14 — a gated transition's run resolves through the ordinary interrupt route.
     registerHostRunInterruptHandler(DEPLOYMENT_MANAGEMENT_WORKFLOW_ID, deploymentApprovalHandler(deps.storage));
     registerAgentChannelResolver({
       async resolve(tenantId, agentId, channel, drawKey) {
+        // Off or unreadable: the node fails closed, as on a host without the feature.
+        if ((await deploymentsAccessFor(tenantId)) !== 'on') return { ok: false, reason: 'channel_not_advertised' };
         let baseline: string | undefined;
         if (!isReservedAgent(agentId)) {
           const a = await resolveAgentForTenant(agentId, tenantId);
@@ -55,6 +104,11 @@ export const agentDeploymentsFeature: BackendFeature = {
     // agent with rows runs what `stable` serves; with no rows, its head.
     registerAgentServingResolver(async (tenantId, agentId, drawKey) => {
       if (isReservedAgent(agentId) || !agentDeploymentFacet()) return undefined;
+      // Off: the head, as on a host without the feature. Unreadable: nothing runs,
+      // because running other code than the deployment chose is what ADR 1014 removes.
+      const access = await deploymentsAccessFor(tenantId);
+      if (access === 'fault') return null;
+      if (access === 'off') return undefined;
       if (!(await hasStoredRows(tenantId, agentId))) return undefined;
       const r = await resolveChannel(tenantId, agentId, 'stable', drawKey);
       return r.ok ? r.version : null;

@@ -20,7 +20,7 @@ import { StatusBadge } from '../../ui/StatusBadge.js';
 import { toast } from '../../ui/toast.js';
 import { PlugIcon } from '../../ui/icons/index.js';
 import { Notice } from '../../ui/Notice.js';
-import { formatDate } from '../../i18n/format.js';
+import { formatDate, formatTime } from '../../i18n/format.js';
 import { useScopeWriteAccess, writeErrorMessage } from '../../lib/writeAccess.js';
 import { classifyHttpError } from '../../client/classifyHttpError.js';
 import { getEffectiveAccess } from '../../client/accessClient.js';
@@ -248,12 +248,17 @@ export function ConnectionsManager({ returnPath = '/connections' }: { returnPath
     [refreshRows, failure, t],
   );
 
+  const providersById = useMemo(() => new Map((providers ?? []).map((p) => [p.id, p])), [providers]);
+  const providerLabel = useCallback((c: Connection) => providersById.get(c.provider)?.label ?? c.provider, [providersById]);
+
   const test = useCallback(
     async (c: Connection) => {
       setPending(c.connectionId);
       try {
-        const { ok } = await testConnection(c.connectionId);
+        const { ok, providerUnavailable } = await testConnection(c.connectionId);
         if (ok) toast.success(t('connectionHealthy', { name: c.displayName }));
+        // ADR 1214 P3 — the provider is down; reconnecting would not help.
+        else if (providerUnavailable) toast.error(t('connectionUnreachableToast', { name: c.displayName, provider: providerLabel(c) }));
         else toast.error(t('connectionNeedsReconnect', { name: c.displayName }));
         await refreshRows();
       } catch (err) {
@@ -262,7 +267,7 @@ export function ConnectionsManager({ returnPath = '/connections' }: { returnPath
         setPending(null);
       }
     },
-    [refreshRows, failure, t],
+    [refreshRows, failure, t, providerLabel],
   );
 
   /** May the caller manage this row? Their own always; a shared (org or
@@ -270,8 +275,6 @@ export function ConnectionsManager({ returnPath = '/connections' }: { returnPath
    *  rest, so the buttons are not offered. */
   const canManageRow = useCallback((c: Connection) => axisOf(c) === 'personal' || canManageOrg, [canManageOrg]);
 
-  const providersById = useMemo(() => new Map((providers ?? []).map((p) => [p.id, p])), [providers]);
-  const providerLabel = useCallback((c: Connection) => providersById.get(c.provider)?.label ?? c.provider, [providersById]);
 
   const visibleRows = useMemo(() => {
     const base = displayRows ?? [];
@@ -321,6 +324,8 @@ export function ConnectionsManager({ returnPath = '/connections' }: { returnPath
           <StatusBadge status={c.status} label={t(`status_${c.status}`, { defaultValue: c.status })} />
           {/* ADR 1204 P2 — a connection that cannot refresh says when it ends. */}
           {c.reconnectBy ? <span className="chip chip--warning">{t('connectionEndsOn', { date: formatDate(c.reconnectBy) })}</span> : null}
+          {/* ADR 1214 D4 / P3 — the provider is down, not the connection. */}
+          {c.unreachable ? <span className="chip chip--warning">{t('connectionUnreachable', { provider: providerLabel(c), time: formatTime(c.unreachable.lastFailureAt) })}</span> : null}
         </>
       ) },
       {
@@ -348,7 +353,7 @@ export function ConnectionsManager({ returnPath = '/connections' }: { returnPath
               {canWrite && c.status === 'active' ? (
                 <Button variant="quiet" aria-disabled={busyRow || undefined} onClick={() => { if (!busyRow) setSourceFor(c); }} aria-label={t('dataSourceLabel', { name: c.displayName })}>{t('dataSourceAction')}</Button>
               ) : null}
-              <Button variant="quiet" aria-disabled={busyRow || undefined} onClick={() => { if (!busyRow) void test(c); }} aria-label={t('testConnectionLabel', { name: c.displayName })}>{t('test')}</Button>
+              <Button variant="quiet" aria-disabled={busyRow || undefined} onClick={() => { if (!busyRow) void test(c); }} aria-label={t(c.unreachable ? 'retryNowLabel' : 'testConnectionLabel', { name: c.displayName })}>{t(c.unreachable ? 'retryNow' : 'test')}</Button>
               <Button variant="quiet" aria-disabled={busyRow || undefined} onClick={() => { if (!busyRow) void revoke(c); }} aria-label={t('revokeConnectionLabel', { name: c.displayName })}>{t('revoke')}</Button>
             </span>
           );

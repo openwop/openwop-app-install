@@ -15,6 +15,7 @@
  *     "test": "<test path relative to the lane dir>",
  *     "cwd": "<lane dir for the node lane, from repo root; default the root>",  // node lane only
  *     "expect_red": ["<substring of a case title that must fail>", …],  // optional
+ *     "rivals": ["<other test paths, relative to the lane dir>", …],     // optional, vitest lanes
  *     "env": { "NAME": "value" } }                                       // optional
  *
  * A probe that edits a pack (`packs/…`, `examples/…`) breaks that pack's
@@ -31,6 +32,13 @@
  *   "vacuous"    nothing went red (the claim cannot fail under this break)
  *   "other-red"  something went red, but not the expected case(s)
  *   "error"      the probe could not be applied or run
+ *
+ * With `rivals`, a probe that went red is run a second time against those files,
+ * the break still applied, and the line also carries `kill`:
+ *   "unique"     no rival went red: only the candidate catches this break
+ *   "shared"     a rival went red too; `covered_by` names the file and case
+ * A rival list that is too narrow reads as "unique". Give every test file that
+ * runs the sabotaged function (scripts/test-redundancy.mjs knows which).
  *
  * Safety: refuses to touch a src file that is already dirty, restores it in a
  * finally by writing back the bytes it read (then `git checkout` as a second try),
@@ -89,10 +97,33 @@ function runProbe(p) {
     if (red.length === 0 && suiteError.length === 0) verdict = 'vacuous';
     else if (!p.expect_red?.length) verdict = 'witnessed';
     else verdict = p.expect_red.every((s) => red.some((t) => t.includes(s))) ? 'witnessed' : 'other-red';
-    return { id: p.id, verdict, red, ...(suiteError.length ? { suiteError } : {}), total: r.numTotalTests };
+    const result = { id: p.id, verdict, red, ...(suiteError.length ? { suiteError } : {}), total: r.numTotalTests };
+    // The pruning question (grade-tests Step 3): with the SAME break still applied,
+    // does any rival test file go red too? `unique` keeps the file; `shared` names
+    // the tests that already cover the break, so the candidate is redundant.
+    if (verdict !== 'vacuous' && p.rivals?.length) Object.assign(result, runRivals(p, env));
+    return result;
   } finally {
     restore(p.src, srcAbs, text);
   }
+}
+
+function runRivals(p, env) {
+  const report = join(outDir, `probe-${p.id}.rivals.json`);
+  rmSync(report, { force: true });
+  const run = spawnSync('node', ['node_modules/vitest/vitest.mjs', 'run', ...p.rivals, '--reporter=json', `--outputFile=${report}`],
+    { cwd: join(ROOT, LANES[p.lane]), encoding: 'utf8', env, maxBuffer: 256 * 1024 * 1024 });
+  let r;
+  try { r = JSON.parse(readFileSync(report, 'utf8')); } catch {
+    return { kill: 'error', killError: `rivals run produced no report${run.error ? ` (${run.error.code ?? run.error.message})` : ''}` };
+  }
+  const rel = (name) => name.replace(`${join(ROOT, LANES[p.lane])}/`, '');
+  const coveredBy = r.testResults.flatMap((t) => {
+    const failed = t.assertionResults.filter((a) => a.status === 'failed').map((a) => `${rel(t.name)} › ${a.fullName}`);
+    if (failed.length) return failed;
+    return t.status === 'failed' ? [`${rel(t.name)} › (file failed to load or run)`] : [];
+  });
+  return coveredBy.length ? { kill: 'shared', covered_by: coveredBy.slice(0, 20), rivals: r.testResults.length } : { kill: 'unique', rivals: r.testResults.length };
 }
 
 function runNodeTest(p, dir) {

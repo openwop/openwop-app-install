@@ -189,3 +189,65 @@ folded into Phase 4.
 - **OQ-4:** Should the public-demo seed set `developer-tools` ON via the seed registry, or should
   `demoMode()` imply `developer-tools` as a fallback default? (Proposed: explicit seed — keep the
   two flags independent so the implication never leaks.)
+
+
+## Correction — recognized credential query values in recorder diagnostics (DTC-4 / local112, 2026-11-22)
+
+Gate B and recorderMode remain unchanged: developer-tools must permit installation;
+production defaults to liveness-only, and full capture requires the existing opt-in.
+This correction concerns the conditional full-capture diagnostic copy, not every
+production session, backend authorization, or client-report sharing-token safety.
+Campaign planning57/74/76 are shared collaboration/chat/run adjacency, not new routes.
+
+The recorder previously copied URL/path queries verbatim. The existing body-secret
+vocabulary plus explicit OAuth credential query spellings now determines which
+query VALUES are replaced with the existing `[redacted]` marker. Names are decoded
+once and compared case-insensitively; duplicates and encoded values cannot hide a
+recognized key. An undecodable name loses its diagnostic value conservatively.
+Benign query bytes/order remain as authored. This is not substring removal of short
+arbitrary values, a universal secret detector, or a claim about unknown names,
+path/fragment tokens, URL userinfo, nested encoded URLs or every possible encoding.
+
+The private recorder boundary sanitizes live entries/updates before list and
+subscription exposure and before the sessionStorage mirror. Existing body JSON
+scrubbing composes with recognized URL-query hygiene, including echoed URLs in
+request/response/SSE diagnostic text. When a request has a recognized credential
+query, its complete captured request/response/SSE body is a neutral existing
+credential-body marker and its error is a credential-error marker. This also avoids
+re-exposing that request's value as opaque `{message: secret}` or `Error(secret)`
+without substring matching. The original fetch rejection stays with its caller. The original native fetch input/init,
+response body and SSE stream bytes are unchanged, as are all capture/mirror caps.
+
+Existing sessionStorage rows were previously restored verbatim. Under full capture,
+the recorder now retires its old diagnostic key before restoring sanitized entries
+and scheduling a sanitized rewrite. Corrupt data is not restored. Storage read/
+remove/write failures remain best-effort and cannot prove physical erasure of an
+older copy; liveness/off never hydrate or purge it. Previously copied/exported data,
+other tabs, browser history and external consumers are not retroactively cleaned.
+Only known NetworkEntry fields are sanitized; the old loose mirror shape admission
+is not a new general validator, and arbitrary unknown extra properties/malformed
+field types are not a universal legacy-secret-erasure guarantee. No new store,
+toggle, wire schema, broad logger or generic redaction service is added.
+
+The ordinary DTC-4 regression retains its old privacy assertions and proves capture
+before them; prospective duplicate/encoded/malformed-name, benign Request/URL/string
+transport, original fetch rejection, JSON/SSE echo and legacy list/subscription/mirror
+controls exercise the actual recorder. Source proposal only: native original/fixed/
+one-variable-causal/restored tests, ABI/import/setup, full frontend gates and selected/
+served qualification remain UNRUN. No issue or production exposure is closed here.
+
+
+### Follow-up correction — malformed known legacy payload slots (R2, 2026-11-22)
+
+The first query-hygiene source proposal still spread malformed persisted objects
+or arrays in known requestBody/responseBody/SSE payload slots: loose id/url admission
+alone did not make those slots safe. The recorder boundary now explicitly omits
+non-string request/response/error payloads and a non-array SSE container. SSE rows
+require an existing finite numeric timestamp and string data, then project only
+at/data; malformed elements are omitted without inventing timestamps or events.
+Valid known fields still use the same query/credential-body rules and caller
+transport stays unchanged. This is a bounded diagnostic-payload correction, not a
+generic row validator, unknown-entry-property sanitizer or historical-copy purge.
+An ordinary serialized malformed-row fixture requires actual list/subscription/
+mirror membership before its privacy and valid-event retention assertions.
+All tests and original/fixed/one-guard/restored sensitivities remain UNRUN.

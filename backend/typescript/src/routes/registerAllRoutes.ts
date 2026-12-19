@@ -43,8 +43,11 @@ import { registerInterruptTokenSeam } from './interruptTokenSeam.js';
 import { registerDurabilitySeam } from './durabilitySeam.js';
 import { registerEffectTransportRetrySeam } from './effectTransportRetrySeam.js';
 import { registerPackRoutes } from './packs.js';
+import { registerPackRevocationRoutes } from './packRevocations.js';
 import { registerPackTestRoutes } from './packs-test.js';
 import { registerByokRoutes } from './byok.js';
+import { registerSpeechRoutes } from './speech.js';
+import { registerSpeechProviderRoutes } from './speechProviders.js';
 import { registerDispatchFanOutRoutes } from './dispatchFanOut.js';
 import { registerChainDeferredExpandSeamRoutes } from './chainDeferredExpandSeam.js';
 import { registerWorkflowChainExpandSeamRoutes } from './workflowChainExpandSeam.js';
@@ -53,6 +56,7 @@ import { registerPurposePropagationSeamRoutes } from './purposePropagationSeam.j
 import { registerCompatEndpointRoutes } from './compatEndpoints.js';
 import { registerChatSessionRoutes } from './chatSessions.js';
 import { registerChatToolSummaryRoutes } from './chatToolSummaries.js';
+import { registerConversationToolsRoutes, registerConversationToolsCascade } from './conversationTools.js';
 import { registerPromptRoutes } from './prompts.js';
 import { registerMigrateRoute } from './migrate.js';
 import { registerSubjectRekeyRoute } from './subjectRekey.js';
@@ -122,6 +126,9 @@ import { resolveNotifyDelivererFromEnv } from '../messaging/notifyDeliverer.js';
 import { initHostExtPersistence } from '../host/hostExtPersistence.js';
 import { installEmailApprovalDelivery } from '../host/emailApprovalDelivery.js';
 import { registerHostSubjectErasers } from '../host/hostSubjectErasers.js';
+import { startSystemIndexSweep } from '../host/contentKernel/systemIndexSweep.js';
+import { registerAssistantActionApproval } from '../host/actionQueue/approval.js';
+import { registerActionQueueEditRoute } from './actionQueueEdit.js';
 import { deliverA2aPush } from '../host/a2aPushDelivery.js';
 import { setA2aPushSink } from '../host/a2aTaskStore.js';
 import { registerFeatureToggleRoutes } from './featureToggles.js';
@@ -136,7 +143,7 @@ import { ensureMarketingContentPages } from '../host/marketingContentPages.js';
 import { ensureSystemSiteSeo } from '../host/systemSiteSeo.js';
 import { ensureSystemSiteDocs } from '../host/systemSiteDocs.js';
 import { ensureSystemSiteBlog } from '../host/systemSiteBlog.js';
-import { registerSharedRootShell } from '../features/publishing/routes.js';
+import { registerSharedRootShell } from '../host/siteShell.js';
 import { registerBackendFeatures } from '../features/index.js';
 import { registerWidgetRoutes } from './widgets.js';
 
@@ -194,11 +201,18 @@ const ROUTE_MODULES: RouteModule[] = [
   // RFC 0173 §D.2 G4 — one effect, two transport attempts, one identity.
   { name: 'effectTransportRetrySeam', register: ({ app, storage }) => registerEffectTransportRetrySeam(app, { storage }) },
   { name: 'packs', register: ({ app, storage }) => registerPackRoutes(app, { storage }) },
+  // ADR 0826 D5 / core-shrink S10 (ADR 1241) — the pack revocation kill switch.
+  // Superadmin-only and never toggle-gated, so it is core, not marketplace's.
+  { name: 'packRevocations', register: ({ app, storage }) => registerPackRevocationRoutes(app, { storage }) },
   // RFC 0025 — isolated test-mode mirror namespace. Gated on
   // OPENWOP_PACKS_TEST_NAMESPACE_ENABLED=true; routes are not mounted when the
   // env-gate is unset, so production deploys default to "off".
   { name: 'packs-test', register: ({ app }) => registerPackTestRoutes(app) },
   { name: 'byok', register: ({ app }) => registerByokRoutes(app) },
+  // ADR 1212 A2 — the speech voice lookup (a BYOK preflight, outside runs).
+  { name: 'speech', register: ({ app, hostSuite }) => registerSpeechRoutes(app, { hostSuite }) },
+  // ADR 1212 A3 — the speech-provider descriptors (Keys page, agent voice panel).
+  { name: 'speech-providers', register: ({ app }) => registerSpeechProviderRoutes(app) },
   // RFC 0117 — front-end plugin packs. The ui-plugin/1 RPC witness seam; mounted
   // when the host presents uiPlugins (discovery.ts advertises it from the same gate).
   // ADR 0168 — left UNMOUNTED in OPENWOP_PROFILE=headless so advertise and serve stay
@@ -331,6 +345,31 @@ const ROUTE_MODULES: RouteModule[] = [
     // durable collections have their storage ref.
     name: 'hostExt:subjectErasers',
     register: () => registerHostSubjectErasers(),
+  },
+  {
+    // ADR 1155 P3a — the ONE upkeep sweep for every declared index (kanban, commerce,
+    // media). Core-shrink W2c (ADR 1241): the host starts it, not the entities feature,
+    // because a build may leave the entities product out while those indexes stay.
+    // Idempotent (a second start is a no-op); after persistence like the erasers.
+    name: 'hostExt:systemIndexSweep',
+    register: () => { startSystemIndexSweep(); },
+  },
+  {
+    // Core-shrink S10 (ADR 1241 P5) — the pending-action queue's approval wiring
+    // (eligibility gate, decision handler, org resolver, card projector, roster
+    // cleanup, and the runStarter deps execution dispatches with). It used to be
+    // registered from the assistant feature's boot; it is host substrate now, so
+    // the service desk's replies are decidable in a build without the assistant.
+    name: 'actionQueue:approval',
+    register: ({ storage, hostSuite }) => registerAssistantActionApproval({ storage, hostSuite }),
+  },
+  {
+    // Core-shrink follow-up (ADR 1241, review on #6881) — the draft edit
+    // (`PATCH /host/openwop-app/assistant/pending-actions/:id`, unchanged path) is
+    // queue substrate, so it serves whatever the assistant toggle says: the
+    // service desk's replies are edited there too.
+    name: 'actionQueue:edit',
+    register: ({ app }) => registerActionQueueEditRoute(app),
   },
   {
     // ADR 0035 / RFC 0100 — wire the durable A2A Task push sink. A registered
@@ -473,6 +512,14 @@ const ROUTE_MODULES: RouteModule[] = [
       });
     },
   },
+  // ADR 0132 / ADR 0834 — the chat's per-conversation capability scope and held-call
+  // approve/revoke routes, plus the conversation-deleted cascade over the approval
+  // ledger. Core-shrink Wave 4 U12 (ADR 1241): folded into host from the always-on
+  // `conversation-tools` feature package. A relabel, not a cut: same paths, same
+  // responses, every build. LAST in this list, so it still registers after every
+  // other host route module, as it did as a feature (its prefix is its own, so the
+  // feature packages that now register after it cannot shadow it).
+  { name: 'conversationTools', register: (deps) => { registerConversationToolsRoutes(deps); registerConversationToolsCascade(); } },
 ];
 
 /** Mount every registered domain, in declaration order, then compose the

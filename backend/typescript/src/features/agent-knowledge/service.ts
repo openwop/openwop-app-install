@@ -266,7 +266,7 @@ export async function createBoundCollection(
  *     (`ensureKickbotKnowledge`, never subject-bound) into the agent's set;
  *   - `host/demoAgentDepthSeed.ts` — via `createBoundCollection` (a freshly minted,
  *     unbound org collection; `PREAUTHORIZED_CALLER` by name);
- *   - `host/exampleDataSeed.ts` / `host/advisoryBoardSeed.ts` / the portability
+ *   - `host/exampleDataSeed.ts` / `features/advisory-board/advisoryBoardSeed.ts` / the portability
  *     import — write `knowledge` WITHOUT `collectionIds` (`upsertAgentProfile` now
  *     preserves the curator's array on such a write).
  *

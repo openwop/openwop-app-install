@@ -187,6 +187,17 @@ function heldLegacyOpensUnderCurrentKey(record: EncryptedRecord, ring: LocalKeyr
   }
 }
 
+/** True when some key in `ring` opens the v1 `record`. The plaintext is discarded at once. */
+function legacyOpensUnder(record: EncryptedRecord, ring: LocalKeyring, binding: LocalKeyBinding): boolean {
+  try {
+    decrypt(record, ring, binding);
+    return true;
+  } catch (err) {
+    if (err instanceof LocalKeyDecryptError) return false;
+    throw err;
+  }
+}
+
 /** True when a v1 record is under the hold (ADR 1190 review, fix 4). */
 const heldLegacy = (record: EncryptedRecord): boolean => record.v === 1 && isSecretEnvelopeMigrationHeld();
 
@@ -369,12 +380,21 @@ export async function countRowsNotUnderCurrentKey(storage: Storage, ring: LocalK
   return n;
 }
 
+/** {@link countRowsByKeyId}'s bucket for a v1 row no configured key opens (grade KEY-2). */
+export const LEGACY_V1_UNOPENED = 'legacy-v1-unopened';
+
 /**
  * grade-code KEY-2 — rows per key id, across every local-ciphertext store. Keyed
  * by the id a v2 record names, `legacy-v1` for a record with no id, and
- * `unreadable` for a row that is not a parseable record. Ids and counts only.
+ * `unreadable` for a row that is not a parseable record (ENV-N7: including one a
+ * store's `read` reports as absent but `inspect` finds malformed). Ids and counts only.
+ *
+ * With `ring`, a v1 record (which names no key) is trial-opened against it, and
+ * one that no configured key opens counts under {@link LEGACY_V1_UNOPENED}
+ * instead of `legacy-v1`: it is as lost as a v2 row under a removed key, and
+ * counting it as present hid it (grade KEY-2). The plaintext is discarded at once.
  */
-export async function countRowsByKeyId(storage: Storage): Promise<Record<string, number>> {
+export async function countRowsByKeyId(storage: Storage, ring?: LocalKeyring): Promise<Record<string, number>> {
   const out: Record<string, number> = {};
   const bump = (k: string): void => { out[k] = (out[k] ?? 0) + 1; };
   for (const store of localCiphertextStores()) {
@@ -386,8 +406,16 @@ export async function countRowsByKeyId(storage: Storage): Promise<Record<string,
         if (err instanceof LocalKeyDecryptError) { bump('unreadable'); continue; }
         throw err;
       }
-      if (read === null) continue;
-      bump(recordKeyId(read.record) ?? 'legacy-v1');
+      if (read === null) {
+        // grade ENV-N7 — `read` returns null for a damaged row as well as a
+        // missing one (KEY-3). A damaged row holds nothing any key opens, so it
+        // counts as `unreadable` instead of vanishing from every count.
+        if ((await store.inspect(storage, key)).state === 'malformed') bump('unreadable');
+        continue;
+      }
+      const kid = recordKeyId(read.record);
+      if (kid !== null) { bump(kid); continue; }
+      bump(ring !== undefined && !legacyOpensUnder(read.record, ring, store.binding(key)) ? LEGACY_V1_UNOPENED : 'legacy-v1');
     }
   }
   return out;
@@ -403,7 +431,7 @@ export async function countRowsByKeyId(storage: Storage): Promise<Record<string,
  */
 export async function warnRowsUnderMissingKeys(storage: Storage, ring: LocalKeyring = getLocalKeyring()): Promise<Record<string, number>> {
   try {
-    const counts = await countRowsByKeyId(storage);
+    const counts = await countRowsByKeyId(storage, ring);
     const missing: Record<string, number> = {};
     for (const [kid, n] of Object.entries(counts)) {
       if (kid === 'legacy-v1' || kid === 'unreadable') continue;

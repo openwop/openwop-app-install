@@ -18,13 +18,15 @@
 
 import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
-import { isAllowed, isErasureTombstoned } from './consentService.js';
+import { CONSENT_CATEGORIES, isAllowed, isErasureTombstoned, type ConsentCategory } from './consentService.js';
 import { verifyPublicSubjectToken } from './publicSubjectToken.js';
-import { visitorRegionOf, type VisitorRegion } from './visitorRegion.js';
+import { visitorRegionOf } from './visitorRegion.js';
+import { registerConsentPort, type VisitorConsentContext } from '../../host/consentSeam.js';
 
-/** The request header a GET lane reads the token from (a query parameter would
- *  land the bearer in request logs). Listed in `middleware/cors.ts`. */
-export const CONSENT_TOKEN_HEADER = 'X-OpenWOP-Consent-Token';
+// Core-shrink S10 (ADR 1241): the token header, its reader and the context type moved,
+// unchanged, to `host/consentSeam.ts`, so core code (publishing) reads them without
+// importing this feature. Re-exported here for this feature's own callers.
+export { CONSENT_TOKEN_HEADER, consentTokenHeaderOf, type VisitorConsentContext } from '../../host/consentSeam.js';
 
 /** Resolve the consent subject a request carries. Throws the typed 400 for a
  *  supplied-but-invalid token; returns `undefined` when none was supplied. */
@@ -44,16 +46,6 @@ export function resolveConsentTokenSubject(tenantId: string, consentToken: unkno
   return verifyPublicSubjectToken(tenantId, consentToken.trim()) ?? invalid();
 }
 
-/** The token a GET request carries in `CONSENT_TOKEN_HEADER`, or `undefined`. */
-export function consentTokenHeaderOf(req: Request): string | undefined {
-  const raw = req.headers[CONSENT_TOKEN_HEADER.toLowerCase()];
-  return Array.isArray(raw) ? raw[0] : raw;
-}
-
-/** What a visitor decision needs from its request, resolved ONCE (the token is
- *  validated before any store read, so its 400 is never masked as an outage). */
-export interface VisitorConsentContext { tokenSubject: string | undefined; region: VisitorRegion | null }
-
 export function visitorConsentContextOf(req: Request, tenantId: string, consentToken: unknown): VisitorConsentContext {
   return { tokenSubject: resolveConsentTokenSubject(tenantId, consentToken), region: visitorRegionOf(req) };
 }
@@ -72,3 +64,23 @@ export async function visitorAnalyticsAllowed(tenantId: string, sessionKey: stri
 // subject's live strict grant generation (`getStrictGrantGeneration`). A second
 // predicate here once said yes to a legacy grant the real gate refuses.
 
+const isConsentCategory = (p: string): p is ConsentCategory => (CONSENT_CATEGORIES as readonly string[]).includes(p);
+
+// Core-shrink S10 (ADR 1241, Q15) — this feature answers the host consent seam, so with
+// consent in the build every core answer is this feature's, exactly as when core imported
+// it directly.
+//
+// > CORRECTED 2026-12-17 (core-shrink W2d1): this used to run when THIS module loaded.
+// > But the module is imported by more than the feature: analytics' consent gate
+// > re-exports it, and forms and commerce import that gate, so a build that excluded
+// > consent still loaded it (forms is compiled into every build) and registered the
+// > port. The seam then answered with the feature's "toggle unregistered ⇒ permissive"
+// > instead of Q15's deny. Now only `feature.ts` calls this, and the generated registry
+// > of a distribution without consent never imports `feature.ts`.
+export function registerVisitorConsentPort(): void {
+  registerConsentPort({
+    isAllowed: (tenantId, subjectKey, purpose) => (isConsentCategory(purpose) ? isAllowed(tenantId, subjectKey, purpose) : Promise.resolve(false)),
+    visitorConsentContextOf,
+    visitorAnalyticsAllowed,
+  });
+}

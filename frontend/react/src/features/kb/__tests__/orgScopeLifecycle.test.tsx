@@ -237,11 +237,11 @@ describe('KB organization and resource ownership', () => {
 
   it('does not let an old quality report alter the current collection retrieval controls', async () => {
     const pending = deferred<Awaited<ReturnType<Kb['getQuality']>>>();
-    api.getQuality.mockImplementation((org) => org === 'a' ? pending.promise : Promise.resolve([{ collectionId: 'cb', enrichment: 'off', embedder: { mode: 'local', funding: 'none', provider: 'local', model: 'hash', available: true, pinned: false }, retrievalMode: 'dense', indexState: 'current' }]));
+    api.getQuality.mockImplementation((org) => org === 'a' ? pending.promise : Promise.resolve([{ collectionId: 'cb', enrichment: 'off', embedder: { mode: 'local', funding: 'none', provider: 'local', model: 'hash', available: true, pinned: false, kind: 'keyword' as const }, retrievalMode: 'dense', indexState: 'current' }]));
     view(); await screen.findByText('A private document'); await waitFor(() => expect(api.getQuality).toHaveBeenCalledWith('a'));
     await chooseOrg('b'); await openB(); await screen.findByText('No documents');
     await waitFor(() => expect(screen.getByRole('combobox', { name: 'Retrieval' })).toHaveValue('dense'));
-    await act(async () => pending.resolve([{ collectionId: 'ca', enrichment: 'off', embedder: { mode: 'local', funding: 'none', provider: 'local', model: 'hash', available: true, pinned: false }, retrievalMode: 'dense', indexState: 'current' }]));
+    await act(async () => pending.resolve([{ collectionId: 'ca', enrichment: 'off', embedder: { mode: 'local', funding: 'none', provider: 'local', model: 'hash', available: true, pinned: false, kind: 'keyword' as const }, retrievalMode: 'dense', indexState: 'current' }]));
     expect(screen.getByRole('combobox', { name: 'Retrieval' })).toHaveValue('dense');
   });
 
@@ -330,3 +330,10 @@ describe('KB organization and resource ownership', () => {
   });
 
 });
+
+// KNO-12 — the page also asks which campaign briefs cite each document; a unit test must
+// not reach that read live. (`vi.mock` is hoisted, so its place in the file does not matter.)
+vi.mock('../../campaign-brief/campaignBriefClient.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../campaign-brief/campaignBriefClient.js')>()),
+  listBriefs: async () => [],
+}));

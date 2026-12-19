@@ -34,7 +34,9 @@ export interface ExtractionDeps {
   signal?: AbortSignal;
 }
 
-export type SkipReason = 'no-consent' | 'empty' | 'not-personal' | 'client-bound' | 'not-a-chat' | 'no-person';
+/** `feature-off` (core-shrink W2): this feature's or Personal Memory's toggle is off for
+ *  the person's workspace, so the lane does not run whatever the grant says. */
+export type SkipReason = 'no-consent' | 'empty' | 'not-personal' | 'client-bound' | 'not-a-chat' | 'no-person' | 'feature-off';
 
 export type ExtractionOutcome =
   | { status: 'skipped'; reason: SkipReason }

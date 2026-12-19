@@ -69,13 +69,16 @@ beforeEach(async () => {
 });
 
 describe('ADR 0789 §Correction — the retract never gates boot', () => {
+  // Runs every real app migration from v21: 12–16 s alone on a quiet machine (MEASURED
+  // 2026-12-18), so the 15 s default timed it out in three gates that day. Its assertions
+  // are unchanged; only the clock is.
   it('1. boot migrations (real APP_MIGRATIONS from v21) retract NOTHING', async () => {
     await plantInternalSeed(['org:boot-a', 'org:boot-b']);
     await storage.setAppMeta(APP_MIGRATION_KEY, '21');
     await runAppMigrations(storage, APP_MIGRATIONS);
     expect(await getOwned('org:boot-a', internalId), 'v22 still retracts inside boot').not.toBeNull();
     expect(await getOwned('org:boot-b', internalId)).not.toBeNull();
-  });
+  }, 60_000);
 
   // Ceiling: `startBackgroundAppJobs` returns its promise without awaiting the
   // job, so "the caller got control back" holds structurally. What

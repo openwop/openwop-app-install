@@ -74,6 +74,8 @@ export const ADS_METHOD_FEATURE: Record<keyof AdsAdapter, string> = {
   getCampaignBudget: 'campaign-connectors',
   syncAudience: 'campaign-connectors',
   sendConversion: 'campaign-connectors',
+  // ADR 0571 D2 — optional; the sync reads it host-side, never through ctx.ads today.
+  readDeliveryStates: 'campaign-connectors',
 };
 
 /** Wrap the executor's `ctx.ads` so each method checks its owning feature first. */
@@ -96,6 +98,7 @@ export function gateAdsAdapter(adapter: AdsAdapter, scope: CapabilityGateScope):
     getCampaignBudget: call('getCampaignBudget'),
     syncAudience: call('syncAudience'),
     sendConversion: call('sendConversion'),
+    ...(adapter.readDeliveryStates ? { readDeliveryStates: call('readDeliveryStates') } : {}),
   };
 }
 

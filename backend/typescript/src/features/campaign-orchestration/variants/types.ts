@@ -56,10 +56,22 @@ export interface VariantMember {
   fidelityVerdictId?: string;
 }
 
-/** D2 — filled by `score-diversity` (P2). Absent until scored. */
+/** D2 — the set's diversity. CRV-11: scored when a version is saved
+ *  (`variantDiversity.ts`), so it is present on every version written since;
+ *  absent only on a version stored before that.
+ *
+ *  A cluster is two or more members that compete in one ad set and are close
+ *  both in concept and in execution: "likely to be treated as one ad".
+ *  `distance` is the largest concept distance inside the cluster (0 = one
+ *  concept). `copyMeasure` / `imageMeasure` say what was actually compared:
+ *  `not_measured` means members of one concept were counted as alike WITHOUT
+ *  comparing them, and a reader must be told so. */
 export interface DiversityReport {
   conceptDistance: { mean: number; min: number; axisCoverage: Record<string, number> };
-  clusters: Array<{ memberIds: string[]; distance: number }>;
+  clusters: Array<{ memberIds: string[]; distance: number; adSet?: string }>;
+  copyMeasure?: 'embedding' | 'jaccard' | 'not_measured';
+  imageMeasure?: 'perceptual_hash' | 'not_measured';
+  rulesetVersion?: string;
   embeddingModel?: string;
   scoredAt: string;
 }

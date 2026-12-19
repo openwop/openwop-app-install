@@ -15,7 +15,7 @@ import { ChevronLeftIcon, ChevronRightIcon, MoreHorizontalIcon, SearchIcon, Sett
 import { LanguageSwitcher } from '../i18n/LanguageSwitcher.js';
 import { ThemeToggle } from '../ui/ThemeToggle.js';
 import { A11yPrefsButton } from './A11yPrefsButton.js';
-import { navItemIsActive, GROUP_LABEL_KEYS } from './features.js';
+import { navItemIsActive } from './features.js';
 import { IconButton } from '../ui/IconButton.js';
 import { useFocusTrap } from '../ui/useFocusTrap.js';
 import { isAdminPath } from './features.js';
@@ -25,7 +25,7 @@ import { useResolvedNav } from './navConfig/NavConfigProvider.js';
 import { readExpandedHeaders, toggleExpandedHeader } from './navConfig/navCollapseCookie.js';
 import { AgentsNavItem } from './PinnedAgentsNav.js';
 import { NavRailItemContent, NavRailSection } from './NavRailPrimitives.js';
-import { navHint, navLabel } from './navText.js';
+import { navGroupTitle, navHint, navLabel } from './navText.js';
 
 // The switcher and the workspace client load in their own chunk; its static link
 // shows meanwhile, the same affordance the switcher shows before workspaces load.
@@ -212,7 +212,7 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
 
         <nav className="app-sidebar-nav" aria-label={t('sections')}>
           {navGroups.map((group) => {
-            const title = group.custom ? group.label : tn(GROUP_LABEL_KEYS[group.id] ?? '', { defaultValue: group.label });
+            const title = navGroupTitle(group, tn);
             // Header-less groups (the pinned Chat/Inbox/Agents cluster) render
             // flush and always-expanded — no toggle, never collapsed.
             const sectionCollapsed = group.headerless ? false : (!collapsed && !expandedSections.has(group.id));

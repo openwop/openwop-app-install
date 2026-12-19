@@ -211,6 +211,16 @@ gates it measures, or the gate must keep the footprints its selection used.
 >      can run inside a synchronous call, so exactly its own work is dropped. `createApp` keeps
 >      two plain marks: no await, timer or import. MEASURED: digest present and identical
 >      across two runs in 67/67 booting files.
+>
+>      **CORRECTED 2026-12-16.** The lockfile moved to vitest 4.1.12 on 2026-10-24
+>      (e7193a86d9) and the pin did not, so 21 of the digest's 22 parts were errors. That
+>      was silent: a digest with error parts still counts as a digest (`no_digest` and
+>      `errors` stayed 0), so two boots compared equal on the route table alone. **The
+>      boot-shadow rows recorded in that time are not evidence for P2**: their `would_skip`
+>      could only be too high (880 rows on this machine's ledger, 4 would-skips). The lookup
+>      is now in `test/setup/evaluatedModule.ts`, checked against vitest 4.1.12 and vite
+>      8.2.4 (vite owns the module map and was never pinned), and
+>      `test/tracegate-module-lookup.test.ts` fails on any other version.
 > - **Ingest.** It stores `fp.boot = { n, digest, only }`, an additive field. `FP_VERSION` is
 >   unchanged and `decide()` never reads it. For each booting file that ran, ingest judges it
 >   against the footprints that existed BEFORE the run, and before a red drops them, with
@@ -240,6 +250,27 @@ gates it measures, or the gate must keep the footprints its selection used.
 > > loads the digest module. **Consequence for the exit:** shadow rows come only from daemon
 > > runs (the nightly full lane and PR-head pre-gates), so a week holds fewer rows than gates
 > > would have produced, and "a week" is judged by rows, not by days.
+>
+> > > **CORRECTED 2026-12-09 (ADR 1237 P1, user decision 2026-12-08) — gates record the
+> > > start-up phases again, by default.** The user reversed the daemon-only choice above:
+> > > once ADR 1237 P2's warm-worker pool has landed, every gate pays the measured ~+12.5%
+> > > so that P1 can split footprints at the end of start-up on every gate, not only on
+> > > daemon runs. The backend setup file (`test/setup/tracegateRecorder.ts`) now passes
+> > > `boot: true` unless `OPENWOP_TRACEGATE_BOOT=0`, which turns the split off; the
+> > > frontend keeps the env default (off unless `=1`). This PR trains after P2 (#6690) for
+> > > that reason. The 2026-10-24 measurement and its reasoning stand as the record of why
+> > > the cost was first refused.
+> > >
+> > > > **CORRECTED 2026-12-11 (#6717 review, ADR 1237 P1 correction of the same date).**
+> > > > The note above no longer describes the code. The backend setup now passes
+> > > > `boot: phasesByDefault(process.env)` (`scripts/lib/tracegate-recorder.mjs`), not
+> > > > `boot: true`. Phases are recorded only in a warm worker
+> > > > (`OPENWOP_TRACEGATE_WARM=1`, set by P2's warm project) or when
+> > > > `OPENWOP_TRACEGATE_BOOT=1`; `=0` turns them off. So a cold gate records NO phases
+> > > > by default, and merging #6717 before warm is on in gates adds none of the ~+12.5%.
+> > > > The user's condition ("once P2's warm pool has landed") is now enforced in code, not
+> > > > only by train order. Self-test rows `phasesByDefault: …` in
+> > > > `scripts/test-tracegate.mjs` pin it.
 
 > **CORRECTION 2026-10-27 (user go: "proceed" on fixing the boot coupling) — the first
 > week of shadow data could not have shown a saving, because two rules made "boot-only"

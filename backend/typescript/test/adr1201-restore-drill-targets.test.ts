@@ -15,9 +15,18 @@
  * typo runs instead of refusing (3); the report stops recording the tier, its
  * targets and each target's verdict (4); a drill with no tier starts judging
  * time (5); point-in-time recovery's RPO is reported as passed (6).
+ *
+ * ADR 1218 D6 / P1 (cases 11–15): red when the report loses `appVersion`,
+ * `postgresMajor` or `databaseBytes`; when `--record` files a report that holds
+ * a DSN, a host, a password or a project id (sabotage-witnessed: write the
+ * scratch DSN into the report); when the recorded table stops listing a drill;
+ * when the shipped result directories hold anything but a generated README; or
+ * when `--report-to` posts anything but the closed-world drill body.
  */
-import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +35,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const DRILL = join(ROOT, 'scripts', 'restore-drill.sh');
 const SCRATCH = 'postgres://u@127.0.0.1:5432/openwop_restore_drill';
+// A DSN with every detail a published report must never carry.
+const SECRET_PW = 's3cret-drill-pw';
+const SECRET_HOST = 'db.drill-host.example';
+const SECRET_PROJECT = 'acme-proj-4711';
+const SECRET_SCRATCH = `postgres://drill_owner:${SECRET_PW}@${SECRET_HOST}:5432/openwop_restore_drill?host=/cloudsql/${SECRET_PROJECT}:us-central1:pg`;
 
 let bin = '';
 let work = '';
@@ -57,9 +71,13 @@ exit 0`);
   // psql answers the drill's four kinds of query.
   fake('psql', `sql="\${@: -1}"
 case "$sql" in
+  *tenant_bypass*) case "$1" in *openwop_restore_drill*) echo "\${FAKE_SCRATCH_MARKER-on}" ;; *) echo "\${FAKE_SOURCE_MARKER-on}" ;; esac ;;
   *__schema_version*) echo 52 ;;
   *"count(*) FROM pg_tables"*) echo 2 ;;
-  *"FROM events"*) echo 0 ;;
+  *"FROM events"*) case "$1" in *openwop_restore_drill*) echo "\${FAKE_EVENTS_BROKEN:-0}" ;; *) echo "\${FAKE_SOURCE_EVENTS_BROKEN:-0}" ;; esac ;;
+  *"__app_meta"*) echo "\${FAKE_APP_VERSION:-0.31.0}" ;;
+  *server_version_num*) echo 160004 ;;
+  *pg_database_size*) echo 52428800 ;;
   *) : ;;
 esac`);
 });
@@ -68,20 +86,26 @@ afterAll(() => { if (work) rmSync(work, { recursive: true, force: true }); });
 
 interface DrillResult { status: number | null; out: string; report: Record<string, unknown> | null }
 
-function drill(args: string[], opts: { step?: number; archiveAt?: string; env?: Record<string, string> } = {}): DrillResult {
-  const dump = join(work, 'newest.dump');
-  writeFileSync(dump, 'fake');
-  const report = join(work, `report-${Math.random().toString(36).slice(2)}.json`);
-  const dateFile = join(work, `date-${Math.random().toString(36).slice(2)}`);
-  const env: Record<string, string> = {
+interface DrillOpts { step?: number; archiveAt?: string; env?: Record<string, string>; scratch?: string; noReport?: boolean }
+
+function drillEnv(opts: DrillOpts): Record<string, string> {
+  return {
     PATH: `${bin}:${process.env.PATH ?? ''}`,
-    FAKE_DATE_FILE: dateFile,
+    FAKE_DATE_FILE: join(work, `date-${Math.random().toString(36).slice(2)}`),
     FAKE_DATE_STEP: String(opts.step ?? 1),
     FAKE_ARCHIVE_AT: opts.archiveAt ?? new Date().toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC'),
     HOME: process.env.HOME ?? work,
     ...(opts.env ?? {}),
   };
-  const r = spawnSync('bash', [DRILL, '--dump', dump, '--scratch', SCRATCH, '--report', report, ...args], { env, encoding: 'utf8' });
+}
+
+function drill(args: string[], opts: DrillOpts = {}): DrillResult {
+  const dump = join(work, 'newest.dump');
+  writeFileSync(dump, 'fake');
+  const report = join(work, `report-${Math.random().toString(36).slice(2)}.json`);
+  const env = drillEnv(opts);
+  const reportArgs = opts.noReport ? [] : ['--report', report];
+  const r = spawnSync('bash', [DRILL, '--dump', dump, '--scratch', opts.scratch ?? SCRATCH, ...reportArgs, ...args], { env, encoding: 'utf8' });
   let parsed: Record<string, unknown> | null = null;
   try { parsed = JSON.parse(readFileSync(report, 'utf8')) as Record<string, unknown>; } catch { parsed = null; }
   return { status: r.status, out: `${r.stdout}${r.stderr}`, report: parsed };
@@ -205,5 +229,150 @@ describe('ADR 1201 D2b — grade fixes: backup zone, --newest-backup without a t
     const all = drill(['--tier', 'small-team', '--newest-backup'], { step: 1, archiveAt: utcAgo(1) });
     expect(all.report).toMatchObject({ verdict: 'PASS', targetsMet: 'all' });
     expect(all.out).toMatch(/restore-drill: PASS\n/);
+  });
+});
+
+const REPO_RECORD = (sub: string) => join(ROOT, sub);
+const TABLE_MARKER = '<!-- drill-table: generated by scripts/restore-drill.sh --record; do not edit below this line -->';
+
+describe('ADR 1218 D6 — the report is comparable, recordable and never names the database', () => {
+  it('11. the report carries appVersion, postgresMajor and databaseBytes', () => {
+    const r = drill(['--tier', 'small-team', '--newest-backup'], { archiveAt: utcAgo(1) });
+    expect(r.status, r.out).toBe(0);
+    expect(r.report).toMatchObject({ appVersion: '0.31.0', postgresMajor: 16, databaseBytes: 52428800 });
+  });
+
+  it('12. --record files the report by date and tier, and the filed copy holds no DSN, host, password or project id', () => {
+    const dir = join(work, 'recorded');
+    mkdirSync(dir, { recursive: true });
+    const r = drill(['--tier', 'small-team', '--newest-backup', '--record', dir], { archiveAt: utcAgo(1), scratch: SECRET_SCRATCH, noReport: true });
+    expect(r.status, r.out).toBe(0);
+    const day = new Date().toISOString().slice(0, 10);
+    const files = readdirSync(dir).filter((f) => f.endsWith('.json'));
+    expect(files).toEqual([`${day}-small-team.json`]);
+    const text = readFileSync(join(dir, files[0]!), 'utf8');
+    expect(JSON.parse(text)).toMatchObject({ verdict: 'PASS', tier: 'small-team', targetsMet: 'all', databaseBytes: 52428800 });
+    for (const secret of [SECRET_SCRATCH, '://', SECRET_PW, SECRET_HOST, SECRET_PROJECT, 'drill_owner', 'cloudsql']) {
+      expect(text, `the recorded report contains "${secret}"`).not.toContain(secret);
+    }
+    // The script's log never prints the password either.
+    expect(r.out).not.toContain(SECRET_PW);
+    // A second drill the same day does not overwrite the first.
+    expect(drill(['--tier', 'small-team', '--record', dir], { scratch: SECRET_SCRATCH, noReport: true }).status).toBe(0);
+    expect(readdirSync(dir).filter((f) => f.endsWith('.json')).sort()).toEqual([`${day}-small-team-2.json`, `${day}-small-team.json`]);
+    const readme = readFileSync(join(dir, 'README.md'), 'utf8');
+    expect(readme).toContain(TABLE_MARKER);
+    expect(readme).toContain(`[${day}-small-team.json](${day}-small-team.json)`);
+    expect(readme).toMatch(/\| small-team \| PASS \| all \| \d+ \| 50\.0 MB \| 16 \| 0\.31\.0 \| 52 \|/);
+    expect(readme).not.toContain(SECRET_HOST);
+  });
+
+  it('13. the shipped result directories hold only a README whose table is what --record generates', async () => {
+    const { regenerateReadme } = await import('../../../scripts/lib/recovery-report.mjs');
+    for (const sub of ['docs/qualification/restore-drills', 'deploy/drills']) {
+      const shipped = readFileSync(REPO_RECORD(`${sub}/README.md`), 'utf8');
+      const copy = join(work, `shipped-${sub.replace(/\//g, '-')}`);
+      mkdirSync(copy, { recursive: true });
+      // ADR 1218 D6: this project's own results are filed beside the README (the first L2 drill, 2026-12-17), so the
+      // table is regenerated from the README and every filed result, as --record regenerates it.
+      for (const f of readdirSync(REPO_RECORD(sub))) copyFileSync(REPO_RECORD(`${sub}/${f}`), join(copy, f));
+      expect(regenerateReadme(copy), sub).toBe(shipped);
+    }
+    // Upstream never ships an operator's result: a sync must not conflict (ADR 1218 D6).
+    expect(readdirSync(REPO_RECORD('deploy/drills'))).toEqual(['README.md']);
+    expect(readdirSync(REPO_RECORD('docs/qualification/key-rotation-drills'))).toContain('README.md');
+  });
+
+  it('14. --report-to without a tier refuses (exit 2): the report must name the tier it was judged against', () => {
+    const r = drill(['--report-to', 'http://127.0.0.1:9']);
+    expect(r.status, r.out).toBe(2);
+    expect(r.out).toContain('--report-to needs --tier');
+  });
+
+  it('15. --report-to posts exactly the closed-world drill body, with the token from OPENWOP_TOKEN', async () => {
+    const seen: Array<{ auth: string | undefined; body: string }> = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c: Buffer) => { body += c.toString(); });
+      req.on('end', () => { seen.push({ auth: req.headers.authorization, body }); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); });
+    });
+    await new Promise<void>((res) => server.listen(0, '127.0.0.1', () => res()));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const dump = join(work, 'newest.dump');
+    writeFileSync(dump, 'fake');
+    const out = await new Promise<{ status: number | null; out: string }>((resolve) => {
+      const p = spawn('bash', [DRILL, '--dump', dump, '--scratch', SCRATCH, '--tier', 'small-team', '--newest-backup', '--report-to', base], {
+        env: drillEnv({ archiveAt: utcAgo(1), env: { OPENWOP_TOKEN: 'tok-drill-report' } }),
+      });
+      let text = '';
+      p.stdout.on('data', (c: Buffer) => { text += c.toString(); });
+      p.stderr.on('data', (c: Buffer) => { text += c.toString(); });
+      p.on('close', (status) => resolve({ status, out: text }));
+    });
+    await new Promise<void>((res) => server.close(() => res()));
+    expect(out.status, out.out).toBe(0);
+    expect(out.out).toContain('reported to Data Health');
+    expect(out.out).not.toContain('tok-drill-report');
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.auth).toBe('Bearer tok-drill-report');
+    const body = JSON.parse(seen[0]!.body) as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(['at', 'kind', 'targetsMet', 'tier', 'verdict']);
+    expect(body).toMatchObject({ kind: 'drill', tier: 'small-team', verdict: 'PASS', targetsMet: 'all' });
+  });
+
+  it('16. the record-time scan refuses a report holding a DSN, a URL or a connection detail, and passes a clean one', () => {
+    // The guard behind --record (ADR 1218 D6). Case 12 shows a clean drill files a
+    // clean report; this case shows the guard itself refuses, so a later change that
+    // leaks a DSN into the report fails the drill rather than filing it.
+    const helper = join(ROOT, 'scripts', 'lib', 'recovery-report.mjs');
+    const scanFile = (text: string, needles: string[]) => {
+      const f = join(work, `scan-${Math.random().toString(36).slice(2)}.json`);
+      writeFileSync(f, text);
+      return spawnSync('node', [helper, 'scan', f, ...needles], { encoding: 'utf8' });
+    };
+    const clean = JSON.stringify({ verdict: 'PASS', tier: 'small-team', targetsMet: 'all' });
+    expect(scanFile(clean, [SECRET_SCRATCH, SECRET_HOST]).status).toBe(0);
+    const withDsn = scanFile(JSON.stringify({ verdict: 'PASS', source: SECRET_SCRATCH }), []);
+    expect(withDsn.status).toBe(1);
+    expect(withDsn.stderr).not.toContain(SECRET_PW);
+    expect(scanFile(JSON.stringify({ verdict: 'PASS', host: SECRET_HOST }), [SECRET_HOST]).status).toBe(1);
+  });
+
+  it('17. a refused --record leaves no filed copy, and the report on disk says FAIL, not PASS', () => {
+    const dir = join(work, 'recorded-refused');
+    mkdirSync(dir, { recursive: true });
+    const r = drill(['--tier', 'small-team', '--newest-backup', '--record', dir], { archiveAt: utcAgo(1), env: { FAKE_APP_VERSION: 'http://leak.example/x' } });
+    expect(r.status, r.out).toBe(1);
+    expect(r.out).toContain('not recorded');
+    expect(readdirSync(dir).filter((f) => f.endsWith('.json'))).toEqual([]);
+    expect(r.report).toMatchObject({ verdict: 'FAIL' });
+  });
+
+  it('18. event-sequence breakage the source already has is a warning; breakage the restore added fails; without --source it fails', () => {
+    const SRC = 'postgres://u@127.0.0.1:5432/openwop_live';
+    const same = drill(['--source', SRC], { env: { FAKE_EVENTS_BROKEN: '205', FAKE_SOURCE_EVENTS_BROKEN: '205' } });
+    expect(same.status).toBe(0);
+    expect(same.out).toContain('the source has the same 205: the restore preserved them');
+    expect(same.report?.verdict).toBe('PASS');
+    const added = drill(['--source', SRC], { env: { FAKE_EVENTS_BROKEN: '206', FAKE_SOURCE_EVENTS_BROKEN: '205' } });
+    expect(added.status).toBe(1);
+    expect(added.out).toContain('206 run(s) have a gap or duplicate in their event sequence (the source has 205)');
+    const alone = drill([], { env: { FAKE_EVENTS_BROKEN: '205' } });
+    expect(alone.status).toBe(1);
+    expect(alone.out).toContain('205 run(s) have a gap or duplicate in their event sequence');
+  });
+
+  it('the drill prints the RLS marker of each session and refuses without it (ADR 1218 P8)', () => {
+    const ok = drill(['--source', 'postgres://u@127.0.0.1:5432/openwop']);
+    expect(ok.out).toContain('source session: app.tenant_bypass=on');
+    expect(ok.out).toContain('restored session: app.tenant_bypass=on');
+
+    const noSource = drill(['--source', 'postgres://u@127.0.0.1:5432/openwop'], { env: { FAKE_SOURCE_MARKER: '' } });
+    expect(noSource.status).toBe(2);
+    expect(noSource.out).toContain('refusing: the source session does not read app.tenant_bypass=on');
+
+    const noScratch = drill([], { env: { FAKE_SCRATCH_MARKER: '' } });
+    expect(noScratch.status).toBe(1);
+    expect(noScratch.out).toContain('FAIL: the restored session does not read app.tenant_bypass=on');
   });
 });

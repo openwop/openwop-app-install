@@ -10,6 +10,8 @@
  *  - participant-facing run purposes (ADR 0710 §C, `notifications/runNoticeAudience.ts`)
  *  - plan-limit keys with an enforcement site (ADR 0821, `host/planLimitsSeam.ts`)
  *  - expected subject erasers (`host/subjectEraserManifest.ts`)
+ *  - app-migration bodies by slot name (ADR 1241 S4, `host/appMigrations.ts` keeps
+ *    the numbered slots)
  *
  * Round 3 (ADR 1031 addendum "round 3") adds three tables that WIDEN a security
  * surface, so they are census-tracked like `BackendFeature.security`
@@ -26,6 +28,7 @@
 import type { BackendFeature } from '../features/types.js';
 import type { RunRecord } from '../types.js';
 import type { BundleScope } from './inMemorySurfaces.js';
+import type { Storage } from '../storage/storage.js';
 
 /** ADR 1151 correction (2026-12-02) — what a replay admission sees. `scope` is the
  *  run's own surface-bundle scope, the one the node's live surface calls would get. */
@@ -73,7 +76,17 @@ export interface FeatureHostContributions {
    *  must not replay a qualification). A refusal, a throw or a malformed answer
    *  fails the node CLOSED with a typed error; it never serves, never runs live. */
   replayAdmissions?: Readonly<Record<string, ReplayAdmission>>;
+  /** ADR 1241 S4 — the BODY of an app-tier migration (`host/appMigrations.ts`)
+   *  that touches only this feature's data, keyed by the migration's `name`. The
+   *  host keeps the numbered slot (version, name, owners), so the sequence, the
+   *  counter and the derived latest version never depend on what is composed; a
+   *  slot whose owner is not composed is a logged no-op. Same contract as the slot:
+   *  idempotent and tolerant of a concurrent second run. */
+  appMigrations?: Readonly<Record<string, AppMigrationRun>>;
 }
+
+/** ADR 1241 S4 — one feature's half of an app migration (see `appMigrations`). */
+export type AppMigrationRun = (storage: Storage) => Promise<void>;
 
 const purposes = new Map<string, string>();
 const planLimitKeys = new Map<string, string>();
@@ -86,6 +99,13 @@ const projected = new Map<string, string>();
 const projectedSchemaCarrying = new Set<string>();
 const replayAdmissionOwners = new Map<string, string>();
 const replayAdmissionFns = new Map<string, ReplayAdmission>();
+/** migration name → (feature id → body). Several owners may share one slot. */
+let appMigrationBodies = new Map<string, Map<string, AppMigrationRun>>();
+/** ADR 1241 S4 review — which features are COMPOSED, and whether the composed list had an
+ *  import-cycle hole, so an owned migration slot can tell "owner excluded" (record it,
+ *  replay it when the owner comes back) from "owner composed, body missing" (fail closed). */
+let composedIds = new Set<string>();
+let composedHoles = 0;
 let recorded = false;
 
 /** Round 3 — the shapes a declaration must have. Checked at record time. */
@@ -93,6 +113,21 @@ const KB_NAMESPACE = /^_[a-z][a-z0-9-]{1,62}$/;
 const KB_MANAGED_SOURCE = /^[a-z][a-z0-9-]{1,62}$/;
 const TOGGLE_ID = /^[a-z][a-z0-9-]{1,62}$/;
 const NODE_TYPE_ID = /^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/;
+const APP_MIGRATION_NAME = /^[a-z][a-z0-9-]{1,80}$/;
+
+function collectAppMigrations(features: ReadonlyArray<Pick<BackendFeature, 'id' | 'hostContributions'> | undefined>): Map<string, Map<string, AppMigrationRun>> {
+  const out = new Map<string, Map<string, AppMigrationRun>>();
+  for (const f of features) {
+    for (const [name, fn] of Object.entries(f?.hostContributions?.appMigrations ?? {})) {
+      if (!APP_MIGRATION_NAME.test(name)) throw new Error(`app migration '${name}' declared by '${f!.id}' does not match ${APP_MIGRATION_NAME} (ADR 1241 S4)`);
+      if (typeof fn !== 'function') throw new Error(`app migration '${name}' declared by '${f!.id}' is not a function (ADR 1241 S4)`);
+      const owners = out.get(name) ?? new Map<string, AppMigrationRun>();
+      owners.set(f!.id, fn);
+      out.set(name, owners);
+    }
+  }
+  return out;
+}
 
 /** what → the host's own values, handed over by the host module at load. */
 const reserved = new Map<string, Set<string>>();
@@ -156,6 +191,9 @@ export function recordFeatureHostContributions(features: ReadonlyArray<Pick<Back
       replayAdmissionFns.set(typeId, fn);
     }
   }
+  appMigrationBodies = collectAppMigrations(features);
+  composedIds = new Set(features.flatMap((f) => (f ? [f.id] : [])));
+  composedHoles = features.filter((f) => f === undefined).length;
 }
 
 /** Has the registry recorded the composed declarations yet? */
@@ -170,6 +208,25 @@ export const featureSideEffectingNodeTypes = (): string[] => [...sideEffectingTy
 /** ADR 1151 correction — the replay admission a feature registered for this exact
  *  typeId, if any (the executor calls it before serving a recorded terminal). */
 export const featureReplayAdmission = (typeId: string): ReplayAdmission | undefined => replayAdmissionFns.get(typeId);
+/** ADR 1241 S4 — the body `featureId` contributed for the app migration `name`, if
+ *  that feature is composed and declared one. */
+export const featureAppMigration = (name: string, featureId: string): AppMigrationRun | undefined =>
+  appMigrationBodies.get(name)?.get(featureId);
+/** ADR 1241 S4 — every contributed `{ name, featureId }`, for the slot-coverage test. */
+export const featureAppMigrationOwners = (): Array<{ name: string; featureId: string }> =>
+  [...appMigrationBodies].flatMap(([name, owners]) => [...owners.keys()].map((featureId) => ({ name, featureId })));
+/** Test seam (ADR 1241 S4): recompose the app-migration bodies from a feature subset,
+ *  as a slim distribution would. The other tables are untouched. */
+export function __recomposeFeatureAppMigrationsForTests(features: ReadonlyArray<Pick<BackendFeature, 'id' | 'hostContributions'> | undefined>): void {
+  appMigrationBodies = collectAppMigrations(features);
+  composedIds = new Set(features.flatMap((f) => (f ? [f.id] : [])));
+  composedHoles = features.filter((f) => f === undefined).length;
+}
+/** ADR 1241 S4 review — is `featureId` in the composed registry? */
+export const featureComposed = (featureId: string): boolean => composedIds.has(featureId);
+/** ADR 1241 S4 review — import-cycle holes in the composed list (an undefined entry has no id,
+ *  so "absent" cannot be told from "broken" while there is one). */
+export const featureCompositionHoles = (): number => composedHoles;
 /** typeId → declaring feature, for tests and the census. */
 export const featureReplayAdmissionOwners = (): Array<{ typeId: string; featureId: string }> =>
   [...replayAdmissionOwners].map(([typeId, featureId]) => ({ typeId, featureId }));

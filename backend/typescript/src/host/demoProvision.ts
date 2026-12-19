@@ -59,10 +59,9 @@ export const DEMO_FEATURE_TOGGLE_IDS: readonly string[] = [
   'priority-matrix',
   'advisory-board',
   'csm',
-  // Guided walkthroughs — the two sample walkthroughs are seeded demo data
-  // (ADR 0435, the `demo-walkthroughs` step), so the toggle must be on for the
-  // demo tenant to see them at all.
-  'walkthroughs',
+  // Guided walkthroughs (`walkthroughs`) left this list in core-shrink Wave 4 (U14):
+  // the feature declares it on `demo.enableToggles`, with its `demo-walkthroughs`
+  // seeder, so the demo tenant still gets it on wherever the feature ships.
   // Sales channel + production (demo-dealers / -sales-commissions / -sales-maps / -production)
   'dealers',
   'sales-commissions',

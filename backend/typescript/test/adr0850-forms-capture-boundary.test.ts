@@ -263,6 +263,19 @@ describe('ADR 0850 D3 — an operator releases a held submission', () => {
     expect((await getConsent(ws, contactId))?.categories['marketing.email']).toBe(false);
   });
 
+  it('a release records the consent a visitor did give, though the form stopped asking for it since', async () => {
+    const form = await publishedForm(ws, { fields: FIELDS, createToContact: true, emailOptInField: 'news' });
+    const held = await recordSubmission(form, validateValues(form, { name: 'Yes', email: 'yes@x.test', agree: true, news: true }), {}, undefined, 'honeypot');
+    expect(held.optIn).toEqual({ field: 'news', label: 'Email me news', required: false });
+    expect((await updateForm(ws, ws, form.formId, { emailOptInField: null }))?.emailOptInField).toBeUndefined();
+    const r = await call('POST', RELEASE(form.formId, held.submissionId), editorCookie);
+    expect(r.body?.released).toBe(true);
+    const row = await getSubmission(ws, ws, form.formId, held.submissionId);
+    const consent = await getConsent(ws, row!.contactId!);
+    expect(consent?.categories['marketing.email']).toBe(true);
+    expect(consent?.source).toBe(`form-optin:${form.formId}:${held.submissionId}`);
+  });
+
   it('a release reads the opt-in the visitor saw, not a later re-designation', async () => {
     const form = await publishedForm(ws, { fields: [...FIELDS, { key: 'other', label: 'Something else', type: 'checkbox', required: false }], createToContact: true });
     // No opt-in when captured: the tick on `other` meant nothing about email.

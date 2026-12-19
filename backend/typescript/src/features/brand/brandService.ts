@@ -42,6 +42,7 @@ import {
 import { purgeBrandFonts } from './brandFonts.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { ERASED, freeTextMentionForms, mentionsSubject } from '../../host/subjectErasureRedaction.js';
+import { subjectEraserRowGuard } from '../../host/subjectErasure.js';
 
 const brands = new DurableCollection<Brand>('brand:brand', (b) => `${b.tenantId}::${b.id}`);
 declareCollection('brand:brand', { // ADR 1169 P2
@@ -676,7 +677,7 @@ declareCollection('brand:audit', { // ADR 1169 P2
 const AUDIT_CAP = 500;
 // ADR 0891 (grade BR2CD-2): `name` and `identity` too — the app brand's super-admin
 // edits are identity edits, and without them D9's attributed actor was never written.
-const AUDIT_FIELDS = ['name', 'keyPhrases', 'channelVoiceRules', 'governance', 'positioning', 'voiceProfile', 'identity', 'creativeLocks'] as const; // ADR 0946 D4 — lock changes are guardrail changes
+const AUDIT_FIELDS = ['name', 'keyPhrases', 'channelVoiceRules', 'governance', 'positioning', 'voiceProfile', 'identity', 'creativeLocks', 'parentBrandId'] as const; // BRD-12: a parent change alters the inherited bans // ADR 0946 D4 — lock changes are guardrail changes
 
 /** Record a guardrail-relevant diff (no-op when nothing relevant changed). */
 export async function recordBrandAudit(tenantId: string, brandId: string, actor: string, before: Partial<Brand> | null, after: Partial<Brand>): Promise<void> {
@@ -831,17 +832,21 @@ function scrubEditors(value: unknown, forms: ReadonlySet<string>): unknown {
  * diff. Returns the rows touched. Called by `erasure.ts`, which owns the rules.
  */
 export async function eraseBrandStoreSubject(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
+  // ADR 1237 P5 — one malformed row is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseBrandStoreSubject');
   let touched = 0;
   for (const b of await brands.listByPrefix(`${tenantId}::`)) {
-    if (b.tenantId !== tenantId) continue;
-    const editors = b.governance.allowedEditors.filter((id) => !forms.has(id));
-    const creator = forms.has(b.createdBy);
-    if (!creator && editors.length === b.governance.allowedEditors.length) continue;
-    // `updatedAt` MOVES (grade BR2CD-1): it is the editor's CAS token, and a Brand
-    // page opened before the erasure would otherwise save the erased editor straight
-    // back. A stale save now gets the existing 409 and reloads.
-    await brands.put({ ...b, ...(creator ? { createdBy: tombstone } : {}), governance: { ...b.governance, allowedEditors: editors }, updatedAt: nextUpdatedAt(b.updatedAt) });
-    touched += 1;
+    await guard.row(async () => {
+      if (b.tenantId !== tenantId) return;
+      const editors = b.governance.allowedEditors.filter((id) => !forms.has(id));
+      const creator = forms.has(b.createdBy);
+      if (!creator && editors.length === b.governance.allowedEditors.length) return;
+      // `updatedAt` MOVES (grade BR2CD-1): it is the editor's CAS token, and a Brand
+      // page opened before the erasure would otherwise save the erased editor straight
+      // back. A stale save now gets the existing 409 and reloads.
+      await brands.put({ ...b, ...(creator ? { createdBy: tombstone } : {}), governance: { ...b.governance, allowedEditors: editors }, updatedAt: nextUpdatedAt(b.updatedAt) });
+      touched += 1;
+    }, b.id);
   }
   // ADR 1169/1170 CAT-9 — a non-governance diff value (name, key phrases, voice,
   // positioning, identity, …) is a copy of brand text, and the person can appear
@@ -851,15 +856,18 @@ export async function eraseBrandStoreSubject(tenantId: string, forms: ReadonlySe
   const mention = freeTextMentionForms(forms);
   const scrubValue = (v: unknown): unknown => (mentionsSubject(v, mention) ? ERASED : v);
   for (const row of await brandAudit.listByPrefix(`${tenantId}:`)) {
-    if (row.tenantId !== tenantId) continue;
-    const changes = row.changes.map((c) => (c.field === 'governance'
-      ? { ...c, from: scrubValue(scrubEditors(c.from, forms)), to: scrubValue(scrubEditors(c.to, forms)) }
-      : { ...c, from: scrubValue(c.from), to: scrubValue(c.to) }));
-    const actor = forms.has(row.actor) ? tombstone : row.actor;
-    if (actor === row.actor && JSON.stringify(changes) === JSON.stringify(row.changes)) continue;
-    await brandAudit.put({ ...row, actor, changes });
-    touched += 1;
+    await guard.row(async () => {
+      if (row.tenantId !== tenantId) return;
+      const changes = row.changes.map((c) => (c.field === 'governance'
+        ? { ...c, from: scrubValue(scrubEditors(c.from, forms)), to: scrubValue(scrubEditors(c.to, forms)) }
+        : { ...c, from: scrubValue(c.from), to: scrubValue(c.to) }));
+      const actor = forms.has(row.actor) ? tombstone : row.actor;
+      if (actor === row.actor && JSON.stringify(changes) === JSON.stringify(row.changes)) return;
+      await brandAudit.put({ ...row, actor, changes });
+      touched += 1;
+    }, row.auditId);
   }
+  guard.done();
   return touched;
 }
 

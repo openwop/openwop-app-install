@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/ports.ts
++++ b/backend/typescript/src/storage/ports.ts
+@@ -31,7 +31,7 @@
+     'insertRun', 'getRun', 'getRunsByIds', 'updateRun', 'mergeRunMetadata',
+     'listRuns', 'listRunSummaries', 'listRunsByParent', 'listTenantActivity',
+     'hasRunForWorkflow', 'countActiveRunsByNode', 'listRunsPastRemoval', 'listRunIdsWithLiveDependents',
+-    'clearRunRemoval', 'deleteRun', 'countAdmissionHolding',
++    'clearRunRemoval', 'deleteRun', 'countAdmissionHolding', 'archiveRunUncovered',
+   ],
+   /** Run dispatch lease and the durable dispatch outbox (ADR 0551). */
+   dispatch: [

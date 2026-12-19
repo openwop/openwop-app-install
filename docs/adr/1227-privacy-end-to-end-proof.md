@@ -1,6 +1,6 @@
 # ADR 1227 — Privacy, proven end to end: a whole-app export–erase–export test driven by the data catalog, a business-export coverage ratchet, and a browser sign-out test
 
-Status: Proposed
+Status: Accepted (2026-12-10). P1, P4 implemented; the rest open
 
 Date: 2026-12-03
 
@@ -91,6 +91,32 @@ Vector, blob and agent-memory stores are outside the feature store and SQL. P1 c
 where an existing eraser test already reaches them (`personal-memory-vector-erasure`,
 `kb-vector-tenant-teardown`); extending the scan to them is P2.
 
+> **NOTE 2026-12-10 (P1, decisions where this section is silent):**
+> - **Evidence.** A namespace whose PII fields are all identifiers of the subject
+>   (`subjectRef`, `ownerUserId`) has no field that can hold a canary text. Such a seed
+>   returns `subject` evidence instead: the row must hold the user-id marker AND a random
+>   *probe* (not a marker) in a non-PII field, and the export must contain the probe. A
+>   canary is never placed in a non-PII field, where it would survive a correct erasure.
+> - **What "the whole store" is.** The test boots on a SQLite *file*, and the scan reads
+>   every row of every table of every SQLite database under the data directory (the main
+>   store with the feature store, and any per-tenant `host.db.sql` file) plus every other
+>   file there as text (`test/privacy-seeds/scan.ts`). A feature-store row without an
+>   `ns` column (a `hostextidx:` tenant-index marker) is placed in the longest declared
+>   namespace its key starts with.
+> - **Placing a hit in a workspace.** By its `tenant_id` column, else by which workspace's
+>   tenant id or canary it names (the second workspace's canaries carry `-o`). A hit that
+>   cannot be placed counts as the erased workspace's: residue is never explained away.
+> - **Step 7b, host-global records.** Pack revocations, pack tombstones and the site
+>   config belong to no workspace and are erased and exported only from a tenant listed
+>   in `OPENWOP_SUPERADMIN_TENANTS` (`host/operatorAttributionErasure.ts`). They run in a
+>   separate case from a third, superadmin workspace, after the main scan.
+> - **A reviewed export exemption.** `runner-dispatch-result` is erased and never exported
+>   (ADR 1170 P2 exemption of `eraseSubjectRunnerDispatches`). Its evidence carries
+>   `exportExemptBy`, and step 3 accepts it only while the live coverage report lists
+>   that eraser as exempt.
+> - **KMS.** The harness configures the local AES test KMS client in `beforeAll`, because
+>   storing a BYOK or connection secret in a signed-in workspace needs one.
+
 ### D2 — What "empty after erase" excludes
 
 Each entry is a named constant in the test with its reason. The list is fixed by review, not a
@@ -109,6 +135,28 @@ ratchet.
 Any other store that keeps a hash or an aggregate after erasure (the consent ledger is a likely
 one; not verified) passes the scan as long as no raw marker is in it. A store that must keep a raw
 identifier needs an entry here with its legal basis, in the PR that adds it.
+
+> **NOTE 2026-12-10 (P1, the measured list).** What P1 found and the test names, each a
+> constant in `test/adr1227-privacy-end-to-end.test.ts` with its reason:
+>
+> | Constant | Store | What may remain | Why |
+> |---|---|---|---|
+> | `D2_AUDIT_LOG_TABLE` | `audit_log` | the opaque user id only | as above; P1 found no email or tag there (step 5 fails on one) |
+> | `D2_OPAQUE_ID_NAMESPACES` | `users:user` | the account row under the opaque id (id, principal, status) | `userEraser` scrubs email and display name; the consent DSAR erases data in a workspace, deleting the sign-in is the users erase door (ADR 0833 D3) |
+> | `D2_OPAQUE_ID_NAMESPACES` | `access-members` | the membership row under the opaque subject key and role | redacted in place "for org integrity" (ADR 0464) |
+> | `D2_EMAIL_KEPT_NAMESPACES` | `crm:suppression` | the subject's email (the row key) only: never the user id (`actor` is redacted), never the note | keeping the suppression record is what honours the unsubscribe (`features/crm/erasure.ts:25-32`); GDPR Art. 17(3), Art. 21(3). Follow-up below |
+> | `D2_OPEN_VETO_WINDOWS` | `autonomy:veto`, status `open` | the opaque user id in the frozen `notify.subjectRefs` | an open window's notify spec is who may veto it (`mayVeto`, campaign-orchestration routes); stripping the only named vetoer would let the step proceed at its deadline unstoppable. After the window closes the id is kept until a repeat erasure request, the campaign's deletion, or tenant teardown; no automatic pass scrubs it (review ruling 2026-12-10; follow-up below) |
+> | `D2_SECOND_EXPORT_ALLOWED` | `exportAutonomyPolicySubject.autonomyVetoWindowsNamed` | the open windows above, as id, campaign and status | the same reason |
+> | `D2_SECOND_EXPORT_ALLOWED` | `exportSubjectDsarRequests.dataSubjectRequests` | the request log | this section's own entry |
+> | `D2_SECOND_EXPORT_ALLOWED` | `exportConsentSubject.consentErasure` | the erasure tombstone (`erasedAt`, hash-keyed) | stops a re-grant without a new opt-in (ADR 0657 D7, ADR 0849 D3) |
+> | `D2_SECOND_EXPORT_ALLOWED` | `exportAmbientWorkGraphSubject.workGraphPause` | an `erased` suppression row, hashed principal | written first so the next sweep does not mine the person's runs again (ADR 0930 D5/A1) |
+> | `D2_SECOND_EXPORT_ALLOWED` | `userExporter.account`, `exportSubjectAccessControl.orgMemberships` | the two kept rows above | their personal fields are gone; the step asserts no email and no tag in the second export |
+>
+> The consent ledger (open question 2) held no raw marker after erasure.
+>
+> **FOLLOW-UP 2026-12-10 (review ruling):** store the `crm:suppression` address hashed,
+> so the record still blocks the address without keeping it in clear. Not done in P1: it
+> changes the row keys every egress lookup uses, which is a migration, not a test change.
 
 ### D3 — A new PII collection cannot be silently missing: the seed ratchet
 
@@ -130,6 +178,17 @@ in the plan's exit test is true when SEED_DEBT is empty.
 A fourth check closes the catalog side: a namespace declared with `pii: []` whose raw rows hold a
 marker after the seeds ran is reported as **under-declared**. That is how a PII field missing from
 a declaration is found.
+
+> **NOTE 2026-12-10 (P1 landed).** On the booted catalog: 362 PII namespaces. **SEEDED 109**
+> (by 75 seeds, 3 of them run from the superadmin workspace), **SEED_DEBT 245** (the
+> ceiling, `SEED_DEBT_CEILING`), **SEED_EXEMPT 8**: four stores that hold only hashes
+> (`experiments:first-exposure`, `crm:sender-health-seen`, `crm:lead-rr`,
+> `crm:lead-sla-rung`), base64 file bytes deleted with their seeded metadata row
+> (`collab:attachment-bytes`), two legacy stores nothing writes (`crm:company`,
+> `crm:deal`), and a burned break-glass token with no subject key
+> (`security:breakglass-burn`). The under-declared check found one field: `autonomy:veto`
+> kept the subject in `notify.subjectRefs`, which its declaration did not list; fixed (see
+> the implementation record).
 
 ### D4 — PRV-1 and PRV-2: what stands
 
@@ -163,6 +222,14 @@ A new owner in none of them fails the test. Within an EXPORTED owner, completene
 same way as D1: one business row with a canary per non-scratch namespace, exported through the real
 door (`GET …/export/features/:featureId`, walking its pages), and every canary must come back.
 Namespaces an exporter leaves out go on a per-owner shrink-only list.
+
+> **NOTE 2026-12-10 (P4 landed, measured on the booted app):** 92 owners hold business
+> rows. **EXPORTED 16**: 17 exporter ids, of which `twin-recall` is aliased to `host`.
+> The catalog has no `twin` owner; `twin-recall` exports the host-owned `twin-grant`,
+> and `host` is outside D5. **NO_BUSINESS_ROWS 19**, each with its reason in the test:
+> settings, caches, operational state, and credentials, which an export must never hand
+> out (`connections`, `developer-keys`). **EXPORT_DEBT 57** (the ceiling). The alias map
+> must name a registered exporter, and every exporter id must resolve to a catalog owner.
 
 The door and its authority do not change: `host:billing:manage`, read-only, tenant-scoped, served
 when the feature is enabled or refused only by the plan. No "export everything" route is added; a
@@ -249,6 +316,79 @@ Counts only: no subject key, tenant id or email. Strings in en, es, fr and pt-BR
 
 Nothing here needs cloud spend or production data. The 20-day alert is exercised with seeded
 dates (ADR 1178's tests do this already), not by waiting.
+
+## Implementation record
+
+> **ADDED 2026-12-10.** P1 and P4 landed in one PR (branch `feat/adr1227-privacy-proof`),
+> with the defects P1's seeds found fixed in the same PR, as P2 prescribes.
+
+| Phase | What landed | Test | Sabotage (each run once, 2026-12-10) |
+|---|---|---|---|
+| P1 | The harness (`test/adr1227-privacy-end-to-end.test.ts`), the seed kit, canaries and probes, the whole-data-directory scan (`test/privacy-seeds/`), 75 seeds over 109 namespaces, the three sets, the under-declared check, the measured D2 list, a superadmin case for host-global stores (7b) | 11 cases, green | Unregister `eraseSubjectFeedback` ⇒ steps 4 and **5** red (the feedback row keeps its canary). Unregister `exportSubjectFeedback` ⇒ step 3 red (`chat:message-feedback`). A seed that writes nothing ⇒ step 2 red. A new PII namespace with no seed ⇒ step 9 red (`prv5-sabotage:row`) |
+| P4 | The D5 owner ratchet (`test/adr1227-business-export-coverage.test.ts`): EXPORTED from `exportableFeatureIds()`, `EXPORTER_ALIASES`, EXPORT_DEBT (57, shrink-only), NO_BUSINESS_ROWS (19) | 4 cases, green | Remove CRM's `registerFeatureDataExporter` ⇒ red (`crm` in none). Add an owner to the catalog ⇒ red (`prv7-sabotage`) |
+
+**The first eraser sabotage found a harness hole.** Step 4 asserted before it took the
+post-erasure scan, so a failed erasure left step 5 reading an empty scan, and step 5
+passed. The scan now runs before step 4's assertions, and steps 5, 7 and 8 refuse an
+unset scan. Re-run after the fix: step 5 red, as the table says.
+
+**Defects the seeds found, fixed here** (each with its witness: revert the fix ⇒ red):
+
+| Defect | Where | Fix | Witness |
+|---|---|---|---|
+| The subject's Gmail syncs were erased by user id but never exported: `exportCrmSubject` returned `{}` for a user-id key | `features/crm/erasure.ts` (`exportCrmSubject`; the eraser's leg 5) | A user-id lane read before the contact lookup: `gmailSyncs` | step 3 red, `crm:gmailsync` |
+| Signature records (`typedName`, signing metadata) were erased but never exported | `features/crm/erasure.ts` (`exportCrmSubject`) | `signatureRecords` section for the person's signer entries | step 3 red, `crm:signature-record` |
+| The per-org content-language settings were re-attributed but never exported | `features/cms/cmsService.ts` (`exportCmsSubject`), `host/contentLocales.ts` | `cmsLanguageSettings` section, read by `contentLanguageSettingsUpdatedBy` | step 3 red, `cms:langsettings` |
+| A collaborator's portal conversation and attachments (name, text) were erased by the collaborator erase hooks but never exported. `externalCollaborators.ts` excluded them as "those features' own", an ownership reason, not a privacy one | `host/externalCollaborators.ts`, `host/collaboratorTurnMemory.ts`, `host/collabAttachments.ts` | `CollaboratorExportHook`, the export mirror of the erase hook. The collaborator's own messages (not the agent's replies), and each file's metadata and read text (not the bytes) | step 3 red, `collab:turn:memory`, `collab:attachment`, `collab:attachment-text` |
+| A veto window kept the subject's id in its frozen `notify.subjectRefs`, a field the declaration did not list; and the export did not show the person the windows that name them | `host/autonomyPolicy/veto.ts` (`eraseVetoSubjects`, `vetoWindowsNaming`, the `autonomy:veto` declaration), `host/autonomyPolicy/erasure.ts` | On a CLOSED window the subject is dropped from `subjectRefs` and other recipients are kept; an OPEN window is left as it is (see the correction below); `notify` is declared PII; a new `autonomyVetoWindowsNamed` export section returns each window naming the person (id, campaign, status; never the other recipients) | step 5 red, `autonomy:veto` `[userId]`; step 3 for the open-window seed, whose probe is the window id only that section returns |
+
+> **CORRECTED 2026-12-10 (review of #6753, blocker).** The first veto fix stripped the
+> subject from `notify.subjectRefs` on every window, open ones included. `mayVeto`
+> (`features/campaign-orchestration/routes.ts`) reads who may veto from that list, so an
+> open window naming only the subject would have had no eligible vetoer and proceeded at
+> its deadline. Now only closed windows are scrubbed; an open one keeps its spec, and after
+> it closes the id is kept until a repeat erasure request, the campaign's deletion, or tenant teardown; no automatic pass scrubs it (`D2_OPEN_VETO_WINDOWS`; second review, 2026-12-10, found the
+> earlier wording promised a pass that does not exist). Tracking erased subjects so
+> the close itself scrubs them was weighed and not done: the erasure tombstone lives in
+> the consent feature, which a host module may not import (ADR 0001). A new seed opens a
+> window naming only the subject, so the open path is exercised.
+> `test/adr1227-veto-eligibility-erasure.test.ts` pins the property: after erasure, an open
+> window naming only the subject still names them in `notify.subjectRefs` and is still
+> `open` (so `mayVeto` still has its vetoer); a closed one drops the subject and keeps its
+> other recipients. Sabotage: removing the `r.status !== 'open'` guard reds its first case.
+
+> **FOLLOW-UP (2026-12-10): scrub a veto window when it closes.** When `eraseVetoSubjects`
+> skips an open window, write a host-owned pending-scrub row (the vetoId and hashes of the
+> subject's key forms); `closeVetoWindow` and `castVeto` apply it. It needs no consent-module
+> import (ADR 0001). Until then the residue is the opaque user id only; email and the run tag
+> are still forbidden by step 5.
+
+**Ratchets, tightened in review (2026-12-10):** SEED_DEBT and EXPORT_DEBT are asserted
+EQUAL to their ceilings (not `<=`), so seeding or exporting one must lower the ceiling in
+the same change. SEED_EXEMPT (8) and NO_BUSINESS_ROWS (19) are pinned by their exact set
+of names, so an added entry fails until the pinned list is changed in review.
+
+**List sizes when P1 and P4 landed:** SEED_DEBT **245** (ceiling), SEED_EXEMPT **8**,
+SEEDED **109** of 362 PII namespaces; EXPORT_DEBT **57** (ceiling), NO_BUSINESS_ROWS **19**,
+EXPORTED **16** of 92 owners with business rows.
+
+**Known limits of the harness, recorded in review (2026-12-10), not fixed here:**
+- The subject signs in with no display name (the test-login seam is called without one),
+  so no store that copies a display name AT SIGN-IN carries one, and those copies are not
+  exercised. The display-name scrubs are exercised only where a seed writes a canary into
+  the field afterwards (`users:user` and `access-members`).
+- The subject's OIDC principal (`oidc:test-<hash>`) is not one of the three markers, so a
+  store that keeps the principal after erasure is not found by the scan.
+- The scan matches markers as plain text; an email stored URL-encoded (`%40`) or otherwise
+  escaped is not found.
+- Step 3 ties a namespace to the export by a substring match on the canary or probe, so a
+  probe that also appears in another section (or another namespace's row) can satisfy it.
+  Probes are random and per-namespace, which makes a false match unlikely, not impossible.
+
+**Still open:** P2 (seeds for the 245, and vector, blob and agent-memory stores in the
+scan), P3 (the Postgres twin), P5 (completeness canaries in exported owners, shrinking
+EXPORT_DEBT), P6 (the Playwright spec), P7 (the Data Health check), and the
+`crm:suppression` hashed-address follow-up (D2 note).
 
 ## A+ exit test
 
@@ -341,3 +481,8 @@ Assumptions made instead of asking:
    on 2026-11-27. The booted count was not re-measured (no test may run during the gate).
 5. The size of SEED_DEBT and EXPORT_DEBT after the first batches is written into this ADR by P1
    and P4.
+
+> **ANSWERED 2026-12-10 (P1, P4):** 1 — `audit_log` held no email and no run tag after
+> erasure (step 5 fails on either). 2 — the consent ledger held no raw marker. 5 —
+> SEED_DEBT 245, EXPORT_DEBT 57 (implementation record).
+

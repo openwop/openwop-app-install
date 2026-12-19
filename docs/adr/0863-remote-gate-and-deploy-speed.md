@@ -1659,3 +1659,59 @@ drill, and both sign-offs remain, after the VM is re-provisioned from `main`.
 > 21c895056, the commit that added the `-pinned` set; on `main` it reports exactly the four
 > stale pairs. The four were then regenerated in the same PR. Condition (b), the fallback
 > drill, waits for this to merge.
+
+### D9 static host: the worker on the user's Windows PC (WSL2) — 2026-12-08
+
+**User decision (2026-12-08):** the user's Windows PC becomes a build machine. It
+runs WSL2 Ubuntu 24.04 with systemd, and serves as a remote gate worker (and a
+Proofline prover). The GCE VM path stays as it is. A Mac picks one host through its
+`runner.json`.
+
+**What changed (branch `feat/remote-gate-static-host`):**
+
+| Piece | Change |
+|---|---|
+| `scripts/remote-gate-vm-startup.sh` | The provisioning steps become `owci_*` functions, followed by a guarded GCE main. The file stays one self-contained metadata value. `scripts/test-remote-gate-vm-startup-trace.sh` runs it at a base ref and in the tree, under stubs in a container. It compares the commands, their order and every file written. Against `origin/main`, the result is identical. |
+| `scripts/remote-gate-wsl-provision.sh` | Sources those functions (`OPENWOP_CI_PROVISION_LIB=1`). Inputs come from a local config file instead of metadata. It refuses to run unless systemd is PID 1, and prints the `/etc/wsl.conf` fix. It is idempotent (a stamp of version, payload sha, image and runner). It sets no idle poweroff and no guest attribute; the host key is printed for an out-of-band pin. sshd runs as a plain service so `SSH_PORT` holds, and `from=` is the configured `CLIENT_FROM`, not the IAP range. |
+| `scripts/lib/remote-gate-static.mjs` | Selected by `OPENWOP_REMOTE_GATE_HOST=user@host[:port]` or by `runner.json` `staticHost`. Selection makes no `gcloud` call: no describe, start, IAP relay or disabled-flag/budget read. Reach is a TCP probe, then an SSH control probe. Both share one deadline of at most 30 s, after which any probe ssh is killed and the outcome is `fallback`. A host key other than the pinned one is refused at once. The SSH plan's rules (no root account, a literal host) are checked before any connection. |
+| `scripts/remote-gate.mjs` | Dispatches static or GCE. With no static host, the GCE call and its outcome are unchanged (no new field). |
+| `scripts/lib/remote-gate-controller.mjs` | `sshConnector` connections gain `kill()`, used only by the static deadline. |
+| `scripts/lib/remote-gate-train.sh` | `gate ran on: remote <runnerId>` for a static host; the GCE label is unchanged. |
+| `docs/remote-gate-windows-setup.md` | The user's Windows-side steps: WSL, systemd, `.wslconfig`, staying awake, Tailscale or LAN SSH, and the Defender exclusion. |
+
+**The policy pin moves.** `lib/remote-gate-static.mjs` joins the payload, and
+`remote-gate.mjs` and the controller changed. A payload built from this branch
+therefore has a new sha256. The GCE VM keeps serving the Macs that pin its current
+payload. It needs re-provisioning (metadata update and restart) only when a Mac
+re-pins to a commit at or after this change.
+
+**Not changed:** the worker, the runner, acceptance, and the mid-gate unreachable
+rule (10 failed polls in a row). The 30 s bound covers reaching the host before a
+job is sent. Once a job runs, a PC that drops off is handled like a stopped VM.
+
+**Tests and witnesses.** Each witness is a sabotage that turned the named test red.
+- `test-remote-gate-static.mjs` (in `ci.sh`), seven tests:
+  - skip-gcloud (dispatch forced to GCE);
+  - GCE unchanged (static forced on);
+  - the SSH-stage bound (deadline removed);
+  - kill on deadline (kill removed);
+  - the TCP-stage fallback (TCP failure ignored);
+  - host-key mismatch (check removed), against a real unprivileged sshd with a
+    wrong pin and a right one;
+  - config refused up front (plan check removed).
+- `test-remote-gate-wsl-provision.sh` (Docker, outside `ci.sh`), 24 checks:
+  - the systemd PID 1 refusal;
+  - the idempotent stamp;
+  - `CLIENT_FROM` in `authorized_keys`;
+  - the operator's payload copied, not consumed;
+  - library mode running no GCE main.
+
+  Each of these behaviours was witnessed. One gap: the `PAYLOAD_COMMIT` path, which
+  builds the payload on the host, runs only on a real host.
+- The trace test was witnessed by changing one mode in a shared step.
+
+**Remaining:**
+- the user's Windows setup;
+- a first provision;
+- a shadow gate on the PC, like the VM's shadow runs;
+- the release manager's sign-off before any train uses it.

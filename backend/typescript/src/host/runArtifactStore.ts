@@ -35,7 +35,9 @@ import { createLogger } from '../observability/logger.js';
 import { stripSecretsFromPersisted } from '../byok/ephemeralRunSecrets.js';
 import { put as putMediaBytes } from '../features/media/mediaStorage.js';
 import { createAsset, assertOrgCapacity, deleteAsset } from '../features/media/mediaService.js';
-import { getDocumentByIdForTenant } from '../features/documents/documentsService.js';
+// Core-shrink S5 (ADR 1241) — documents registers its source; unregistered, a
+// `{documentId}` output finds no document and is stored inline (never dropped).
+import { getArtifactDocument } from './documentArtifactSource.js';
 import { isRegisteredArtifactType, validateArtifact } from './artifactTypes.js';
 import { assetServeUrl } from './assetServePath.js';
 
@@ -485,7 +487,7 @@ export async function persistRunArtifact(input: PersistRunArtifactInput): Promis
     // 1) DOCUMENT reference → link the existing document: artifact (no dup, no blob).
     const docId = detectDocumentRef(value);
     if (docId) {
-      const doc = await getDocumentByIdForTenant(input.tenantId, docId);
+      const doc = await getArtifactDocument(input.tenantId, docId);
       if (doc) {
         const linkedArtifactId = `${ARTIFACT_PREFIX.document}${docId}`;
         const linkedRevisionId = doc.currentVersionId ?? '';

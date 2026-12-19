@@ -1,136 +1,60 @@
 /**
- * ADR 0853 D2 — "Record as decision" on a message in a project's chat or a
- * channel bound to a project.
+ * ADR 0853 D2 — "Record as decision" on a message: the chat's SEAM (core-shrink W2c,
+ * ADR 1241).
  *
- * The hook resolves the conversation's project (a project chat's owner subject,
- * or a channel's bound project) and, when that project HAS a ledger and the
- * ledger toggle is on, returns `onRecord` for the message actions plus the
- * dialog to render. Nothing is written until the person presses Record: the
- * dialog is prefilled from the message (title from its first line), and the
- * ledger OWNER may also tick "Accept it now" — anyone else's record is a
- * proposal the owner decides on.
+ * The chat owns the message action and the dialog slot; a feature owns where a
+ * decision goes. Features declare `chatDecisionRecorders` in their lazy extensions
+ * (`features/featureExtensions.ts`); the team intent ledger is today's only one. The
+ * hook takes the first recorder whose feature is visible (toggle on) and not
+ * plan-locked, asks it where a message from this conversation would be recorded, and
+ * offers `onRecord` plus the recorder's dialog only when it answers. No recorder, no
+ * answer or a failed lookup ⇒ no action: the message menu stays as it was. The chat
+ * never imports a recorder, so a distribution that excludes the ledger ships none of
+ * it and the action is simply absent.
  */
-import { useCallback, useEffect, useState } from 'react';
-import { useTranslation } from 'react-i18next';
-import { Button } from '../../ui/Button.js';
-import { Modal } from '../../ui/Modal.js';
-import { Notice } from '../../ui/Notice.js';
-import { toast } from '../../ui/toast.js';
-import { useBackendSession } from '../../auth/backendSession.js';
-import { getChannel } from '../../client/channelsClient.js';
-import { getTeamLedger, recordDecision, type RecordDecisionInput } from '../../features/projects/teamLedgerClient.js';
+import { Suspense, useCallback, useEffect, useState } from 'react';
+import { featureChatDecisionRecorders } from '../../features/featureExtensions.js';
+import type { FeatureChatDecisionRecorder } from '../../features/registry.js';
+import { useFeatureLocked, useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 import { messageText, type ChatMessage } from '../types.js';
 
-const TITLE_MAX = 160;
+export type OwnedDecisionRecorder = FeatureChatDecisionRecorder & { featureId: string };
 
-export function titleFrom(text: string): string {
-  const first = text.split('\n').map((l) => l.trim()).find((l) => l.length > 0) ?? '';
-  return first.length > 80 ? `${first.slice(0, 79)}…` : first;
-}
+const RECORDERS: OwnedDecisionRecorder[] = featureChatDecisionRecorders();
 
-export function useRecordDecision({ sessionId, projectIdHint, isChannel }: { sessionId: string; projectIdHint: string | null; isChannel: boolean }): {
+export function useRecordDecision(
+  { sessionId, projectIdHint, isChannel }: { sessionId: string; projectIdHint: string | null; isChannel: boolean },
+  recorders: readonly OwnedDecisionRecorder[] = RECORDERS,
+): {
   onRecord: ((m: ChatMessage) => void) | undefined;
   dialog: JSX.Element | null;
 } {
-  const me = useBackendSession().user?.userId;
-  const [target, setTarget] = useState<{ projectId: string; ownerSubject: string } | null>(null);
+  const visible = useFeatureVisible();
+  const locked = useFeatureLocked();
+  const recorder = recorders.find((r) => visible(r.featureId) && !locked(r.featureId)) ?? null;
+  const [target, setTarget] = useState<{ recorder: OwnedDecisionRecorder; value: unknown } | null>(null);
   const [open, setOpen] = useState<ChatMessage | null>(null);
 
   useEffect(() => {
     setTarget(null);
+    if (!recorder) return;
     let live = true;
-    void (async () => {
-      try {
-        const projectId = projectIdHint ?? (isChannel ? (await getChannel(sessionId)).channel?.boundProjectId ?? null : null);
-        if (!projectId) return;
-        const { ledger } = await getTeamLedger(projectId);
-        if (live && ledger) setTarget({ projectId, ownerSubject: ledger.ownerSubject });
-      } catch { /* no action offered: the message menu stays as it was */ }
-    })();
+    recorder.resolveTarget({ sessionId, projectIdHint, isChannel }).then(
+      (value) => { if (live && value !== null && value !== undefined) setTarget({ recorder, value }); },
+      () => { /* no action offered: the message menu stays as it was */ },
+    );
     return () => { live = false; };
-  }, [sessionId, projectIdHint, isChannel]);
+  }, [recorder, sessionId, projectIdHint, isChannel]);
 
   const onRecord = useCallback((m: ChatMessage) => setOpen(m), []);
-  if (!target) return { onRecord: undefined, dialog: null };
+  if (!target || target.recorder !== recorder) return { onRecord: undefined, dialog: null };
+  const { Dialog } = target.recorder;
   return {
     onRecord,
     dialog: open ? (
-      <RecordDecisionDialog
-        projectId={target.projectId}
-        isOwner={!!me && me === target.ownerSubject}
-        prefill={{ title: titleFrom(messageText(open)), text: messageText(open) }}
-        source={{ kind: 'message', ref: open.id, link: `/chat?conversation=${encodeURIComponent(sessionId)}` }}
-        onClose={() => setOpen(null)}
-      />
+      <Suspense fallback={null}>
+        <Dialog target={target.value} message={{ id: open.id, text: messageText(open) }} sessionId={sessionId} onClose={() => setOpen(null)} />
+      </Suspense>
     ) : null,
   };
-}
-
-/** The one record dialog: from a message (above) or from a suggestion (the Ledger tab). */
-export function RecordDecisionDialog({ projectId, isOwner, prefill, source, suggestionId, onClose, onDone }: {
-  projectId: string; isOwner: boolean;
-  prefill: { title: string; text: string };
-  source?: NonNullable<RecordDecisionInput['source']>;
-  suggestionId?: string;
-  onClose: () => void;
-  onDone?: () => void;
-}): JSX.Element {
-  const { t } = useTranslation('chat');
-  const [title, setTitle] = useState(prefill.title);
-  const [decision, setDecision] = useState(prefill.text);
-  const [rationale, setRationale] = useState('');
-  const [accept, setAccept] = useState(isOwner);
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const canSend = title.trim().length > 0 && decision.trim().length > 0 && !busy;
-
-  const submit = async (): Promise<void> => {
-    setBusy(true); setFailed(false);
-    try {
-      const r = await recordDecision(projectId, {
-        title: title.trim(), decision: decision.trim(), ...(rationale.trim() ? { rationale: rationale.trim() } : {}),
-        ...(source ? { source } : {}),
-        ...(suggestionId ? { suggestionId } : {}),
-        ...(isOwner && accept ? { accept: true } : {}),
-      });
-      toast.success(r.accepted ? t('decisionRecordedAccepted') : t('decisionRecordedProposed'));
-      onDone?.();
-      onClose();
-    } catch {
-      setFailed(true);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Modal onClose={onClose} label={t('recordDecisionTitle')} showClose>
-      <h2 className="u-mt-0 u-fs-16">{t('recordDecisionTitle')}</h2>
-      <p className="muted u-fs-12">{isOwner ? t('recordDecisionLedeOwner') : t('recordDecisionLede')}</p>
-      {failed ? <Notice variant="error" announce={t('recordDecisionFailed')}>{t('recordDecisionFailed')}</Notice> : null}
-      <form onSubmit={(e) => { e.preventDefault(); if (canSend) void submit(); }}>
-        <label className="field">
-          <span className="field-label">{t('recordDecisionTitleLabel')}</span>
-          <input value={title} maxLength={TITLE_MAX} onChange={(e) => setTitle(e.target.value)} disabled={busy} />
-        </label>
-        <label className="field">
-          <span className="field-label">{t('recordDecisionTextLabel')}</span>
-          <textarea value={decision} rows={4} maxLength={4000} onChange={(e) => setDecision(e.target.value)} disabled={busy} />
-        </label>
-        <label className="field">
-          <span className="field-label">{t('recordDecisionRationaleLabel')}</span>
-          <textarea value={rationale} rows={2} maxLength={4000} onChange={(e) => setRationale(e.target.value)} disabled={busy} />
-        </label>
-        {isOwner ? (
-          <label className="u-flex u-items-center u-gap-1 u-fs-13 u-mb-2">
-            <input type="checkbox" checked={accept} onChange={(e) => setAccept(e.target.checked)} disabled={busy} /> {t('recordDecisionAcceptNow')}
-          </label>
-        ) : null}
-        <div className="u-flex u-justify-end u-gap-2">
-          <Button variant="secondary" size="sm" onClick={onClose} disabled={busy}>{t('common:cancel')}</Button>
-          <Button type="submit" variant="accent-solid" size="sm" disabled={!canSend}>{t('recordDecisionSubmit')}</Button>
-        </div>
-      </form>
-    </Modal>
-  );
 }

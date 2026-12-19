@@ -2,7 +2,7 @@
  * ADR 0488 D1 — the tutorials kernel lane, against the REAL entities kernel.
  *
  * WHY THIS FILE EXISTS. `tutorials-service.test.ts` mocks the entire kernel
- * (`vi.mock('../src/features/entities/entitiesService.js')`), which is right for
+ * (`vi.mock('../src/host/contentKernel/entitiesService.js')`), which is right for
  * testing the degraded-mode floor but means it cannot see whether the kernel
  * would ACCEPT what we send it. It could not: `tutorials.lesson` declared three
  * field types outside the kernel's closed vocabulary and passed no
@@ -30,7 +30,7 @@ import { openStorage } from '../src/storage/index.js';
 import { seedTutorials, listTutorials, getTutorial, countTutorialRows, clearTutorialRows, tutorialIntegrityGauge } from '../src/features/tutorials/tutorialsService.js';
 import { SEED_TUTORIALS } from '../src/features/tutorials/seedTutorials.js';
 import { TUTORIAL_DOC_KIND, TUTORIAL_FIELDS, TUTORIAL_TYPE } from '../src/features/tutorials/tutorialType.js';
-import { getSystemEntity } from '../src/features/entities/entitiesService.js';
+import { getSystemEntity } from '../src/host/contentKernel/entitiesService.js';
 import { FIELD_TYPES, getFieldKindValidator } from '../src/host/customFields/index.js';
 
 const TENANT = `t-tut-mint-${process.pid}`;

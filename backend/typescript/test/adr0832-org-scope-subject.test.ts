@@ -142,6 +142,7 @@ describe('never a grant', () => {
     // A new reader must be a narrowing floor. Adding a file here is a review of
     // that claim; a reader that GRANTS on the value is the defect ADR 0832 D3 rules out.
     const READERS = new Set([
+      'features/campaign-autopilot/scheduledLaunch.ts', // ADR 1246 P2: the member who scheduled a launch is read back to SHOW who did, and at fire time to RE-CHECK (assertRunOrgScope, cause) that they can still launch; never a grant
       'host/accessControlService.ts', // runOrgScopeSubject — the floors' subject
       'host/workflowClientAccess.ts', // ADR 1132 D5: NARROWS only — a run lane's causing member is read as a `cause` (membership only) to filter another client's definitions; never a grant
       'host/featureSurfaces.ts', // the seam floor (via runOrgScopeSubject) and its resolveOne note

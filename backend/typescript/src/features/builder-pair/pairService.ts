@@ -24,7 +24,7 @@ import { readAuthoredWorkflow, validateAuthoredWorkflow } from '../workflow-auth
 import { applyEditOps, normalizeEditOps, type OpError } from './editOps.js';
 import { getChain, expandChain } from '../../host/workflowChainPackLoader.js';
 import { getConversationMeta, setConversationCapabilityScope } from '../../host/conversationStore.js';
-import { intersectScopes } from '../conversation-tools/scopeResolver.js';
+import { intersectScopes } from '../../host/conversationTools/scopeResolver.js';
 import { PAIR_TOOL_SCOPE } from './pairToolScope.js';
 import { createLogger } from '../../observability/logger.js';
 import { workflowClientReaderForScope } from '../../host/workflowClientAccess.js';

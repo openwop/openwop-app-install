@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/accessControlService.ts
++++ b/backend/typescript/src/host/accessControlService.ts
+@@ -900,7 +900,7 @@
+     if (m.subject) await notifyIfLastMembershipGone(m.tenantId, m.subject);
+   }
+   for (const g of orgGroups) await groups.delete(g.groupId);
+-  for (const r of orgRoles) await customRoles.delete(r.roleId);
++  void orgRoles; // sabotage: custom roles no longer deleted
+   await orgs.delete(orgId);
+   // ADR 1161 — the features' own per-org rows go AFTER the org row: a hook that
+   // fails leaves unreachable rows (retried by the sweep), never a live org with

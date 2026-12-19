@@ -135,6 +135,18 @@ export async function updateContentLanguageSettings(
   return next;
 }
 
+/** ADR 1227 P2 (found by the PRV-5 harness) — the read half of
+ *  `eraseContentLanguageSettingsSubject`: the per-org language settings this
+ *  person last changed (the `updatedBy` the eraser re-attributes), for the
+ *  subject access export. Read only. Reads the tenant's slice (ids are
+ *  `${tenantId}:${orgId}`), never the whole collection (ADR 1180). */
+export async function contentLanguageSettingsUpdatedBy(
+  tenantId: string,
+  subjectForms: ReadonlySet<string>,
+): Promise<ContentLanguageSettings[]> {
+  return (await langSettings.listForTenant(tenantId)).filter((s) => s.tenantId === tenantId && typeof s.updatedBy === 'string' && subjectForms.has(s.updatedBy));
+}
+
 /** ADR 0592 §8 — anonymize the operator attribution (`updatedBy`) on this
  *  tenant's language-settings rows for an erased subject (any key FORM).
  *  Config itself is kept — it is org configuration, not subject data; the

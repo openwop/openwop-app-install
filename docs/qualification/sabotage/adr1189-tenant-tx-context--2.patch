@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/postgres/index.ts
++++ b/backend/typescript/src/storage/postgres/index.ts
+@@ -4667,7 +4667,7 @@
+       try {
+         // TXC-4 — through beginTenantTx like every other adapter transaction,
+         // so the scan carries the caller's scope (a named host job).
+-        await beginTenantTx(client, 'kvScanContaining');
++        await client.query('BEGIN');
+         if (timeoutMs !== undefined && Number.isFinite(timeoutMs)) {
+           // SET takes no bind parameter; the value is a clamped integer.
+           await client.query(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(timeoutMs))}`);

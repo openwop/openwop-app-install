@@ -97,7 +97,7 @@ describe('ADR 0631 — a manifest root serves the SPA shell to a browser and the
     //
     // DOUBLE GUARD (named, round 3): on the SHELL branch `Vary: Accept` is set twice —
     // by the negotiator (`protocolVersion.ts` `if (sharedName) res.vary('Accept')`)
-    // and again by the shell route itself (`features/publishing/routes.ts`, the
+    // and again by the shell route itself (`host/siteShell.ts`, the
     // v2-root shell handler). Removing either alone leaves the shell half green
     // (probe 8fw4g4-osf-vary-accept-r2, vacuous). The API branch at a shared name
     // gets `Accept` ONLY from the negotiator (the shell route calls next() for a

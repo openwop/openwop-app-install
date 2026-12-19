@@ -34,10 +34,12 @@ import { getProject } from '../projects/projectsService.js';
 import { getLedger } from './ledgerStore.js';
 import { createSuggestion } from './suggestions.js';
 import { runUnderWorkerContract } from '../../storage/eventEraAdapter.js';
+import { teamLedgerEnabled } from './toggle.js';
 
 const log = createLogger('feature.team-intent-ledger.suggester');
 
-/** The feature id model calls and suggestions are attributed to (no toggle: always on since 2026-10-07). */
+/** The feature id model calls and suggestions are attributed to (not a toggle; the ledger's own
+ *  `team-intent-ledger` toggle, back since core-shrink W2c, gates the enqueue). */
 export const DECISION_CAPTURE_FEATURE_ID = 'decision-capture';
 export const SUGGESTER_LIMITS = { minChars: 20, maxChars: 2000, perTick: 10 } as const;
 export const dailyBudget = (): number => {
@@ -90,6 +92,7 @@ export async function enqueueForSuggester(m: HumanChatMessage): Promise<boolean>
   if (!projectId) return false;
   const project = await getProject(m.tenantId, projectId);
   if (!project || !(await getLedger(m.tenantId, project.id))) return false;
+  if (!(await teamLedgerEnabled(m.tenantId))) return false; // core-shrink W2c — no model call while off
   const key = `${m.tenantId}:${m.messageRef}`;
   if (await done.get(key)) return false;
   return queue.putIfAbsent({ key, tenantId: m.tenantId, projectId: project.id, conversationId: m.conversationId, messageRef: m.messageRef, text: text.slice(0, SUGGESTER_LIMITS.maxChars), createdAt: new Date().toISOString(), ...(m.authorUserId ? { authorUserId: m.authorUserId } : {}) });
@@ -163,11 +166,25 @@ export async function classifyMessage(tenantId: string, text: string): Promise<V
 async function takeBudget(tenantId: string): Promise<boolean> {
   const day = today();
   const key = `${tenantId}:${day}`;
-  const cur = await counts.get(key);
-  if ((cur?.count ?? 0) >= dailyBudget()) return false;
-  await counts.put({ key, tenantId, day, count: (cur?.count ?? 0) + 1 });
-  return true;
+  // ADR 0695 sweep (2026-12-19) — was get-then-put: concurrent takers all read N
+  // under the cap and all wrote N+1, so the daily model budget could be overrun
+  // by the burst width. Bounded CAS loop, re-read each attempt. Exhaustion
+  // FAILS CLOSED (no budget taken, no model call), the safe side of a cap.
+  for (let attempt = 0; attempt < BUDGET_CAS_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await new Promise((res) => setTimeout(res, Math.random() * 25));
+    const cur = (await counts.get(key)) ?? null;
+    if ((cur?.count ?? 0) >= dailyBudget()) return false;
+    if (await counts.compareAndSwap(cur, { key, tenantId, day, count: (cur?.count ?? 0) + 1 })) return true;
+  }
+  log.warn('decision_budget_contention', { attempts: BUDGET_CAS_ATTEMPTS });
+  return false;
 }
+
+/** ADR 0695 sweep — the bound `usageRollup.ts` / `workflowBudgets.ts` use. */
+const BUDGET_CAS_ATTEMPTS = 8;
+
+/** Test seam (ADR 0695 sweep witness) — the budget take, without a queued message. */
+export const takeDecisionBudgetForTest = takeBudget;
 
 /** Half 2 — one worker tick: classify up to `perTick` queued messages. Returns how many were classified. */
 export async function processSuggesterQueue(classify: typeof classifyMessage = classifyMessage): Promise<number> {

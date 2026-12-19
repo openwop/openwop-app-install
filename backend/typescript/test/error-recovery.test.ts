@@ -7,7 +7,8 @@
  * Red when (sabotage-witnessed, wave 70): the daily-cap arm stops sizing
  * `retryAfterMs` to the next UTC midnight; `msUntilNextUtcMidnight` targets the
  * wrong day; `sign_in_required` loses its `sign_in` action; the 402 arm or the
- * `model_not_allowed` policy reason falls through.
+ * `model_not_allowed` policy reason falls through; a provider 429 promises a wait
+ * nobody measured.
  */
 
 import { describe, expect, it, vi } from 'vitest';
@@ -86,11 +87,19 @@ describe('classifyDispatchError — AiProviderError codes', () => {
     expect(r.userMessage).toMatch(/temporarily unavailable/i);
   });
 
-  it('provider_rate_limited → rate_limit / wait + retryAfterMs', () => {
-    const r = classifyDispatchError(new AiProviderError('provider_rate_limited', '429'));
+  // Both 429 shapes. The provider may have asked for an hour (ADR 1238 D7 returns
+  // such a 429 at once), and that figure does not reach the classifier, so it must
+  // not promise "a few seconds" or hand an automated caller a 2 s backoff.
+  it.each([
+    ['provider_rate_limited', new AiProviderError('provider_rate_limited', '429')],
+    ['a raw google_429', new Error('google_429: quota')],
+  ])('%s → rate_limit / wait, with no invented duration', (_name, err) => {
+    const r = classifyDispatchError(err);
     expect(r.category).toBe('rate_limit');
     expect(r.action).toBe('wait');
-    expect(r.retryAfterMs).toBeGreaterThan(0);
+    expect(r).not.toHaveProperty('retryAfterMs');
+    expect(r.userMessage).toMatch(/rate-limiting.*Wait a while/);
+    expect(r.userMessage).not.toMatch(/second/i);
   });
 
   it('provider_timed_out → timeout / retry', () => {

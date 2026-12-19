@@ -30,7 +30,7 @@ import { initHostExtPersistence, __resetHostExtPersistence } from '../src/host/h
 import { approvalsForTurn } from '../src/host/conversationToolLoop.js';
 import {
   claimApprovedToolApprovals, listToolApprovals, recordToolApprovalRequested, resolveToolApproval, returnUnspentToolApprovals,
-} from '../src/features/conversation-tools/approvalLedger.js';
+} from '../src/host/conversationTools/approvalLedger.js';
 
 const TOOL = 'openwop:feature.code-exec.nodes.run';
 

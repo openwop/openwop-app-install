@@ -10,16 +10,32 @@
  *  - the app version is in LOCKSTEP across `/VERSION`, both `package.json`s,
  *    both lockfiles' root version, and `src/version.ts` `APP_VERSION`
  *    (ADR 0052 §D4 — one SSoT, propagated);
- *  - `releases.json` validates (`scripts/upgrade-plan.mjs`, ADR 0052 §D2a).
+ *  - `releases.json` validates (`scripts/upgrade-plan.mjs`, ADR 0052 §D2a), and
+ *    `releases.next.json` is valid and not stale (ADR 1215 D3);
+ *  - the two ladders are in step: LATEST(sqlite) − LATEST(postgres) == 2
+ *    (ADR 1215 D9). A schema change adds a step to both; a backend that needs
+ *    nothing adds a commented no-op.
+ *
+ *  - the cut carried the fragment: the release entry above the fragment's
+ *    `after`, as it was BEFORE this change, holds every id and action that
+ *    fragment held (ADR 1215 D3). "Before" is `--before-fragment <file>`, else
+ *    `releases.next.json` at `OPENWOP_RELEASE_BASE_REF` (default origin/main);
+ *    with neither readable (no git, as in the white-label bundle) it is skipped
+ *    and says so.
+ *
+ *   node scripts/check-migration-integrity.mjs [--root <repo dir>] [--before-fragment <file>]
+ *   (`--root` is for the gate's own test, which runs it on a sabotaged copy.)
  *
  * No deps; parses the sources textually (cheap + CI-safe).
  */
 import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateReleases } from './upgrade-plan.mjs';
+import { validateReleases, validateNextFragment, fragmentMergeProblems, ladderProblem } from './upgrade-plan.mjs';
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const rootArg = process.argv.indexOf('--root');
+const ROOT = rootArg !== -1 && process.argv[rootArg + 1] ? process.argv[rootArg + 1] : join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
 const fail = [];
 
@@ -57,7 +73,12 @@ function checkSchema(label, file) {
 }
 
 const sqliteLatest = checkSchema('sqlite', 'backend/typescript/src/storage/sqlite/schema.ts');
-checkSchema('postgres', 'backend/typescript/src/storage/postgres/schema.ts');
+const postgresLatest = checkSchema('postgres', 'backend/typescript/src/storage/postgres/schema.ts');
+// ADR 1215 D9 — the two ladders move in step.
+{
+  const ladder = ladderProblem(sqliteLatest, postgresLatest);
+  if (ladder) fail.push(ladder);
+}
 
 // App migrations contiguous 1..N (or empty).
 const appSrc = read('backend/typescript/src/host/appMigrations.ts');
@@ -84,10 +105,31 @@ for (const [name, v] of [['package.json (backend)', be], ['package.json (fronten
 
 // Release manifest (ADR 0052 §D2a): the stop/rolling-safety data an upgrade
 // tool plans from must be complete and self-consistent before a release ships.
-for (const e of validateReleases(JSON.parse(read('releases.json')))) fail.push(`releases.json: ${e}`);
+const manifest = JSON.parse(read('releases.json'));
+for (const e of validateReleases(manifest)) fail.push(`releases.json: ${e}`);
+// ADR 1215 D3 — the unreleased release's fields; stale after a cut that did not merge them.
+for (const e of validateNextFragment(manifest, JSON.parse(read('releases.next.json')))) fail.push(e);
+// A cut copies the fragment into the new entry and resets it in the same commit,
+// so the check above never sees the old fragment. Read it from before the change.
+const beforeArg = process.argv.indexOf('--before-fragment');
+let beforeFragment = null;
+let beforeFrom = '';
+if (beforeArg !== -1 && process.argv[beforeArg + 1]) {
+  beforeFrom = process.argv[beforeArg + 1];
+  beforeFragment = JSON.parse(readFileSync(beforeFrom, 'utf8'));
+} else {
+  const ref = process.env.OPENWOP_RELEASE_BASE_REF || 'origin/main';
+  try {
+    beforeFragment = JSON.parse(execFileSync('git', ['-C', ROOT, 'show', `${ref}:releases.next.json`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+    beforeFrom = `${ref}:releases.next.json`;
+  } catch {
+    console.log('  note: no earlier releases.next.json readable (no git, no base ref, or the base has none yet); the cut-carried-the-fragment check is skipped');
+  }
+}
+if (beforeFragment) for (const e of fragmentMergeProblems(manifest, beforeFragment)) fail.push(`${e} (before = ${beforeFrom})`);
 
 if (fail.length) {
   console.error('✗ migration-integrity: FAILED\n  - ' + fail.join('\n  - '));
   process.exit(1);
 }
-console.log(`✓ migration-integrity: schema contiguous (sqlite LATEST=${sqliteLatest}), app-migrations contiguous (${appVers.length}), version lockstep @ ${versionFile}`);
+console.log(`✓ migration-integrity: schema contiguous (sqlite LATEST=${sqliteLatest}, postgres LATEST=${postgresLatest}, in step), app-migrations contiguous (${appVers.length}), version lockstep @ ${versionFile}`);

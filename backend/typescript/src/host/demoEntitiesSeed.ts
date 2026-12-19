@@ -6,8 +6,8 @@
  * real rows out of the box.
  *
  * Mechanics (app-seeding-strategy.md §2):
- * - Real services only — types/terms/entities go through the entities feature
- *   services (closed-world validation, deterministic ADR 0162 ids), never raw
+ * - Real services only — types/terms/entities go through the content-kernel
+ *   services (`host/contentKernel/`, core-shrink W2c) (closed-world validation, deterministic ADR 0162 ids), never raw
  *   storage writes.
  * - Toggle-gated, skips honestly (the CDP-seed rule): the `entities` toggle is
  *   default OFF; the seeder NEVER flips a toggle.
@@ -28,7 +28,7 @@ import {
   isTermInUse,
   listEntities,
   updateEntityType,
-} from '../features/entities/entitiesService.js';
+} from './contentKernel/entitiesService.js';
 import {
   createTaxonomy,
   createTerm,
@@ -36,7 +36,7 @@ import {
   deleteTerm,
   listTaxonomies,
   listTerms,
-} from '../features/entities/taxonomyService.js';
+} from './contentKernel/taxonomyService.js';
 
 const log = createLogger('seed.demoEntities');
 

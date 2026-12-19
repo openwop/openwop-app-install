@@ -5,7 +5,7 @@ import type { ProviderConfig, ProviderModel } from './lib/providers.js';
 import { ShieldIcon } from '../ui/icons/index.js';
 import { byokErrorMessage, useByokWriteAccess } from './lib/byokWriteAccess.js';
 import { storeKey } from './lib/byokClient.js';
-import { Field } from '../ui/Field.js';
+import { Field, SelectField } from '../ui/Field.js';
 
 // ── Step 3: key entry ──────────────────────────────────────────────────
 
@@ -16,6 +16,7 @@ export function KeyEntry({
   onStored,
   targetRef,
   existingRef,
+  existingRefs = [],
 }: {
   provider: ProviderConfig;
   model: ProviderModel;
@@ -35,6 +36,13 @@ export function KeyEntry({
    * already gave us — the single most common reason the wizard appeared at all.
    */
   existingRef?: string | null;
+  /**
+   * Every saved ref the member may choose for this provider (ADR 0517 correction,
+   * 2026-12-16). With two or more, the step shows a picker pre-set to
+   * `existingRef`; "Use my saved key" binds the chosen ref and "Replace key"
+   * overwrites it. Ref NAMES only, never values.
+   */
+  existingRefs?: readonly string[];
 }): JSX.Element {
   const { t } = useTranslation('byok');
   const canManage = useByokWriteAccess();
@@ -43,13 +51,22 @@ export function KeyEntry({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [adopting, setAdopting] = useState(false);
+  // The saved ref this step acts on. Starts at `existingRef`; with several saved
+  // keys the member can pick another, and both adopt and replace follow it.
+  // A choice that is no longer among the saved refs (the list refreshed while the
+  // step was open) falls back to the current `existingRef`, never a stale ref.
+  const [chosenRef, setChosenRef] = useState<string | null>(existingRef ?? null);
+  const savedRef = existingRef
+    ? (chosenRef !== null && (existingRefs.length > 0 ? existingRefs : [existingRef]).includes(chosenRef) ? chosenRef : existingRef)
+    : null;
+  const multiple = existingRef ? existingRefs.length > 1 : false;
 
   async function adopt(): Promise<void> {
-    if (!existingRef) return;
+    if (!savedRef) return;
     setAdopting(true);
     setError(null);
     try {
-      await onStored(existingRef);
+      await onStored(savedRef);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -71,10 +88,12 @@ export function KeyEntry({
     try {
       // Deterministic (ADR 0517 fix B): storing again REPLACES this workspace's key
       // for the provider instead of accumulating a new secret row per attempt.
-      await storeKey(targetRef, key);
+      // With a saved key chosen, the replacement overwrites THAT ref.
+      const ref = savedRef ?? targetRef;
+      await storeKey(ref, key);
       // Clear the input field immediately — never leave plaintext in React state.
       setKey('');
-      await onStored(targetRef);
+      await onStored(ref);
     } catch (err) {
       // ADR 0779 D7 — a 403 (a member of a shared workspace) reads as the
       // localized permission message, not `POST … → 403: Missing required scope`.
@@ -98,15 +117,28 @@ export function KeyEntry({
       {existingRef && (
         <div className="surface-card u-mt-2 u-p-2">
           <p className="u-m-0 u-fs-12">
-            <strong>{t('savedKeyFound', { provider: provider.label })}</strong>
+            <strong>{multiple
+              ? t('savedKeysFound', { provider: provider.label, total: existingRefs.length })
+              : t('savedKeyFound', { provider: provider.label })}</strong>
           </p>
           <p className="muted u-mt-1 u-fs-12">{t('savedKeyExplain')}</p>
+          {multiple && (
+            <SelectField
+              label={t('savedKeyChoose')}
+              help={t('savedKeyChooseHelp')}
+              value={savedRef ?? ''}
+              onChange={(e) => setChosenRef(e.target.value)}
+              disabled={!canManage || adopting || submitting}
+            >
+              {existingRefs.map((r) => <option key={r} value={r}>{r}</option>)}
+            </SelectField>
+          )}
           <div className="button-row">
             <Button variant="primary" onClick={() => { void adopt(); }} disabled={!canManage || adopting || submitting}>
               {adopting ? t('savedKeyUsing') : t('savedKeyUse')}
             </Button>
           </div>
-          <p className="muted u-mt-2 u-fs-12">{t('savedKeyReplaceHint')}</p>
+          <p className="muted u-mt-2 u-fs-12">{multiple ? t('savedKeyReplaceChosenHint') : t('savedKeyReplaceHint')}</p>
         </div>
       )}
 

@@ -1,6 +1,20 @@
 # ADR 1157 — subject access export registry
 
-Status: Proposed (2026-11-23)
+Status: Superseded by ADR 1170 (decided 2026-12-19)
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** superseded by ADR 1170 (subject access export), which shipped the registry this ADR proposed in a different shape. The design differences, for the record:
+>
+> - **Delivery:** 1170 streams JSON synchronously, with one request a minute per person. This ADR had an async `DurableQueue` job, a 7-day bundle and 3 requests per 24 h.
+> - **Workspaces:** 1170's self-serve door covers the personal workspace plus every shared one (up to 25). This ADR had the current workspace only.
+> - **Pairing:** 1170 uses `mirrors` and an uncovered-eraser ceiling now at 0 with four named exemptions (ADR 1227). This ADR had `pairs` / `stores` and a JSON missing-baseline.
+> - **Admin door:** 1170's is a GET gated by `host:members:manage`. This ADR had a consent-route POST with `requireRegimeAdmin`.
+> - **Audit:** 1170 records a governance access decision with a pseudonymous hash. This ADR had audit-chain events.
+> - **Not adopted:** this ADR's P1 comments workspace exporter on the ADR 0820 seam.
+>
+> Follow-up: build ADR 1170 P3 (zip to object storage behind a signed, expiring link) and P4 (the DSAR request log with a deadline alert). Alongside them, ship this ADR's P1: the comments workspace exporter (`registerFeatureDataExporter` in `features/comments`), which closes issue #6184.
+>
+> Prior Status line, kept for the record: Proposed (2026-11-23)
+
 Relates: ADR 0464 (subject-erasure completeness, the registry this mirrors),
 ADR 0820 §7 (the workspace feature-data export), ADR 0947 D2 (comment
 visibility), ADR 0881 D10 (comments' person-shaped fields), ADR 1031 P2 (feature

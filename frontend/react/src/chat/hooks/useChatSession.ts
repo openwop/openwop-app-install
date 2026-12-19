@@ -118,11 +118,13 @@ export interface UseChatSessionResult {
   activeAgents: UseActiveAgentsResult;
 }
 
+export type { UseChatSessionOpts, OwnedDraftSession, DraftHistoryLoadOutcome } from './chatSession/core.js';
+
 export function useChatSession(opts: UseChatSessionOpts = {}): UseChatSessionResult {
   // Shared state/refs + the localStorage persist effect (ADR 0327 P2 core).
   const core = useChatSessionCore(opts);
   // Write-through + session lifecycle (reset / backend load / pagination / feedback).
-  const { ensureSessionInBackend, persistMessage, persistOrUpdateMessage, reset, loadSessionFromBackend, loadEarlierMessages, setFeedback } = useSessionPersistence(core);
+  const { ensureSessionInBackend, persistFailedAttempt, persistMessage, persistOrUpdateMessage, reset, loadSessionFromBackend, loadEarlierMessages, setFeedback } = useSessionPersistence(core);
   // Voice transcript upsert + the light newest-page merge refresh.
   const { upsertTranscriptTurn, refreshNewestMessages } = useTranscriptSync(core, { persistMessage });
   // Interrupt-card resolution.
@@ -130,12 +132,15 @@ export function useChatSession(opts: UseChatSessionOpts = {}): UseChatSessionRes
   // @mention workflow runs (self-healing SSE, reopen rehydration, mount reconcile).
   const { runWorkflowMention, cancelWorkflowRun } = useWorkflowRunMentions(core, { persistMessage, persistOrUpdateMessage });
   // The RFC 0005 conversation exchange lifecycle (send/cancel/emitSystem/regenerate).
-  const { send, cancel, emitSystem, regenerate } = useTurnTransport(core, { persistMessage, ensureSessionInBackend });
+  const { send, cancel, emitSystem, regenerate } = useTurnTransport(core, { persistMessage, ensureSessionInBackend, persistFailedAttempt });
 
   // The useActiveAgents call is unconditional, so rule-of-hooks holds.
   // Placement here (vs at the top of the function) keeps the active-agents
   // API logically grouped with the chat-session result it's exposed on.
-  const activeAgents = useActiveAgents(core.session, core.setSession);
+  const activeAgents = useActiveAgents(core.session, core.setSession, core.draftAgentSession ? {
+    ...core.draftAgentSession,
+    admitted: core.draftAgentSession.admitted && !core.isSending && core.session.messages.length === 0 && !core.session.conversationRunId,
+  } : undefined);
 
   return {
     session: core.session,

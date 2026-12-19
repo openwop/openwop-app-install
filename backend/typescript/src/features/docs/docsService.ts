@@ -70,6 +70,17 @@ export async function publishedDocsOrNull(orgId: string): Promise<DocsNavItem[] 
   return resolved.pages.map((p) => ({ slug: p.slug, title: p.title, order: orderKeyOf(p), updatedAt: p.updatedAt }));
 }
 
+/** Issue 6236 — would `llmsTxt` answer 200 for this org with this preamble?
+ *  The SAME rule `llmsTxt` applies (published docs resolve, or a preamble
+ *  exists), so robots.txt advertises the door exactly when it opens. */
+export async function llmsTxtWouldAnswer(
+  orgId: string,
+  preamble?: { title: string; summary: string; body: string } | null,
+): Promise<boolean> {
+  if (preamble) return true;
+  return (await orderedPublishedDocs(orgId)) !== null;
+}
+
 /**
  * ADR 0392 Phase 4 — the `llms.txt` artifact: a plain-text index of the
  * published docs (which the marketing sitemap deliberately excludes). Lives in
@@ -92,7 +103,15 @@ export async function llmsTxt(
   preamble?: { title: string; summary: string; body: string } | null,
 ): Promise<string> {
   const resolved = await orderedPublishedDocs(orgId);
-  if (!resolved) throw new OpenwopError('not_found', 'No documentation site here.', 404, { orgId });
+  if (!resolved) {
+    // ADR 0824 D5 — the preamble says what the SITE is, which does not need a
+    // docs collection. A marketing site with a profile and no docs 404'd here
+    // (MEASURED on myndhyve.ai 2026-12-01: "No documentation site here." while
+    // its profile carried an llms head). It now serves the head alone; with no
+    // preamble there is still nothing to say, so that stays an honest 404.
+    if (preamble) return [`# ${preamble.title}`, '', `> ${preamble.summary}`, '', preamble.body].join('\n') + '\n';
+    throw new OpenwopError('not_found', 'No documentation site here.', 404, { orgId });
+  }
   const abs = (slug: string): string => `${baseUrl.replace(/\/+$/, '')}/docs/${encodeURIComponent(slug)}`;
   const lines = preamble
     ? [`# ${preamble.title}`, '', `> ${preamble.summary}`, '', preamble.body, '', '## Docs']

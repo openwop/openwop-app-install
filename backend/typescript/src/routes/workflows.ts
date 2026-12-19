@@ -32,7 +32,7 @@ import { lifecycleOf, withLifecycle } from '../host/workflowLifecycle.js';
 import { registerWorkflowComposeTool, registerWorkflowProposeTool, registerComposedWorkflowDecisionHandler } from '../host/workflowComposeTool.js';
 import { registerRunDiagnoseTool } from '../host/runDiagnoseTool.js';
 import { getRegisteredWorkflowAsync, registerWorkflowDurable, readRegisteredWorkflowFresh, registerWorkflowIfUnchanged } from '../host/workflowsRegistry.js';
-import { recordRevision, listRevisions, getRevision, revisionVisibleTo } from '../host/workflowRevisions.js';
+import { recordRevision, listRevisions, getRevision, revisionVisibleTo, markRevisionPublished, publishedVersionNumbers } from '../host/workflowRevisions.js';
 import { listEvalSets, listEvalResults } from '../host/workflowEvalSets.js';
 import { revisionHashOf } from '../host/definitionHash.js';
 import { loadOwnedRun } from '../host/runAccess.js';
@@ -50,7 +50,7 @@ import { instantiateOwnedChain } from '../host/chainInstantiation.js';
 import { getTenantInstalledChain, installedChainResolution, listTenantInstalledChains } from '../host/tenantInstalledPacks.js';
 import { preserveDroppedFields, parseFieldContract, FIELD_CONTRACT_HEADER } from '../host/preserveDroppedFields.js';
 import { getProvider } from '../features/connections/providerRegistry.js';
-import { RETIRED_CHAIN_ALIASES } from '../features/walkthroughs/walkthroughIds.js';
+import { RETIRED_CHAIN_ALIASES } from '../host/retiredChainAliases.js';
 import { getToggleDefault } from '../host/featureToggles/registry.js';
 import { buildNodeCatalog, requiredConfigKeysFor } from '../host/nodeCatalogBuilder.js';
 import { assertInstallable, installFromConfiguredRegistry } from '../packs/installLane.js';
@@ -63,6 +63,7 @@ import { getChainBackedWorkflow } from '../host/chainBackedWorkflows.js';
 import { resolveCallerDisplayName } from '../host/chatContext.js';
 import { assessWorkflowAvailability } from '../host/workflowDemoAvailability.js';
 import { assertWorkflowClientAccess, filterClientReadableWorkflows, resolveInstantiateClient, workflowClientReader } from '../host/workflowClientAccess.js';
+import { runClientReader, RUN_READ_METADATA_KEYS } from '../host/runClientAccess.js';
 import { getNodeRegistry } from '../executor/nodeRegistry.js';
 
 const log = createLogger('routes.workflows');
@@ -762,6 +763,10 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
           // revision (lifecycle-stripped hash) as the published one.
           ...(verb === 'promote' ? { publishedRevision: revisionHashOf(patched) } : {}),
         });
+        // ADR 1254 §3.0 — the pin is stamped; mark the revision row "ever
+        // published" so the keep-N prune never deletes it under a run that is
+        // still waiting on it (write-once: a re-promote keeps the first value).
+        if (verb === 'promote') await markRevisionPublished(tenantId, id, revisionHashOf(patched));
         res.json({ workflowId: id, lifecycle: lc, ...(verb === 'promote' ? { publishedRevision: revisionHashOf(patched) } : {}) });
       } catch (err) { next(err); }
     })();
@@ -960,6 +965,8 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
       for (const r of rows) {
         if (r.createdBy && !authorNames.has(r.createdBy)) authorNames.set(r.createdBy, await resolveCallerDisplayName(tenantId, r.createdBy));
       }
+      // ADR 1254 P1 — the version number: the 1-based order of `publishedAt`.
+      const versions = publishedVersionNumbers(await listRevisions(id), tenantId);
       res.json({
         items: rows.map((r) => ({
           revisionHash: r.revisionHash,
@@ -970,8 +977,61 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
           ...(r.createdBy !== undefined ? { createdBy: r.createdBy } : {}),
           ...(r.createdBy && authorNames.get(r.createdBy) ? { createdByName: authorNames.get(r.createdBy) } : {}),
           published: owned.publishedRevision === r.revisionHash,
+          ...(r.publishedAt ? { publishedAt: r.publishedAt } : {}),
+          ...(versions.has(r.revisionHash) ? { version: versions.get(r.revisionHash) } : {}),
           isHead: headHash === r.revisionHash,
         })),
+      });
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1254 §4.2 — "here now": how many of this workflow's in-flight runs sit at
+  // each node, per revision they pinned. Builder-wide (any owned workflow; not
+  // gated by campaign-journeys). Same prologue as /revisions (client gate, id
+  // pattern, owned-or-404). ONE grouped read; each group carries the projection of
+  // exactly the keys the run-read decision reads (RUN_READ_METADATA_KEYS), and the
+  // SAME decision (`runClientReader`) drops the groups this caller may not read —
+  // a client-A member never counts client B's contacts.
+  app.get('/host/openwop-app/workflows/:workflowId/population', async (req, res, next) => {
+    try {
+      await assertWorkflowClientAccess(req, req.params.workflowId); // ADR 1132
+      const id = req.params.workflowId ?? '';
+      if (!WORKFLOW_ID_PATTERN.test(id)) throw new OpenwopError('validation_error', 'Invalid workflowId.', 400, { workflowId: id });
+      const tenantId = tenantOf(req);
+      const owned = await getOwned(tenantId, id);
+      if (!owned) throw new OpenwopError('not_found', 'workflow not found', 404, { workflowId: id });
+      const { groups, truncated } = await deps.storage.countActiveRunsByNode({ tenantId, workflowId: id, readKeys: RUN_READ_METADATA_KEYS });
+      const mayRead = await runClientReader(req, tenantId);
+      // `version` = the 1-based order of `publishedAt` among this workflow's
+      // revision rows (ADR 1254 §3.0); absent for a never-published revision.
+      const versions = publishedVersionNumbers(await listRevisions(id), tenantId);
+      const byRevision = new Map<string, { total: number; byNode: Record<string, { waiting: number; running: number }> }>();
+      for (const g of groups) {
+        if (!(await mayRead({ metadata: g.readMeta }))) continue;
+        const rev = g.revision ?? '';
+        const slot = byRevision.get(rev) ?? { total: 0, byNode: {} };
+        slot.total += g.count;
+        if (g.nodeId) {
+          const cell = slot.byNode[g.nodeId] ?? { waiting: 0, running: 0 };
+          if (g.status === 'running' || g.status === 'pending') cell.running += g.count;
+          else cell.waiting += g.count;
+          slot.byNode[g.nodeId] = cell;
+        }
+        byRevision.set(rev, slot);
+      }
+      res.json({
+        workflowId: id,
+        asOf: new Date().toISOString(),
+        truncated,
+        byRevision: [...byRevision.entries()]
+          .map(([revision, v]) => ({
+            revision: revision || null,
+            ...(revision && versions.has(revision) ? { version: versions.get(revision) } : {}),
+            published: Boolean(revision) && owned.publishedRevision === revision,
+            total: v.total,
+            byNode: v.byNode,
+          }))
+          .sort((a, b) => b.total - a.total),
       });
     } catch (err) { next(err); }
   });

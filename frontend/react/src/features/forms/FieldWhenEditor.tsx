@@ -54,6 +54,8 @@ export function whenProblem(fields: ReadonlyArray<Pick<FormField, 'key' | 'type'
   const ci = fields.findIndex((f) => effectiveKey({ key: f.key, label: f.label ?? '' }) === controllerKeyOf(when));
   if (ci < 0 || ci >= i) return 'controller';
   const c = fields[ci]!;
+  // ADR 0558 — a page break collects no answer, so it can control nothing (the server refuses it).
+  if (c.type === 'pageBreak') return 'controller';
   if (!takesValue(when.type)) return null;
   if (c.type === 'checkbox') {
     // A checkbox submits a boolean: only a boolean comparison can ever match.
@@ -74,7 +76,8 @@ export function FieldWhenEditor({ fields, index, onChange }: {
   const field = fields[index];
   // The EFFECTIVE key (FRM2UX-4): a field left on "key (auto)" is still a
   // controller, under the key it will be saved with.
-  const controllers = fields.slice(0, index).filter((f) => effectiveKey(f));
+  // ADR 0558 — never a page break: it collects no answer to compare against.
+  const controllers = fields.slice(0, index).filter((f) => effectiveKey(f) && f.type !== 'pageBreak');
   // A stored condition always keeps its control, even with nothing earlier to
   // point at (moved to the top, controller deleted) — otherwise the save
   // blocker names a problem the page offers no way to clear (FRM2UX-1, the
@@ -86,6 +89,8 @@ export function FieldWhenEditor({ fields, index, onChange }: {
   const controller = controllers.find((f) => effectiveKey(f) === controllerKey);
   const ops = controller ? opsFor(controller.type) : [];
   const problem = whenProblem(fields, index);
+  // ADR 0558 — on a page break the condition shows or skips the whole step.
+  const isStep = field.type === 'pageBreak';
 
   const pickController = (key: string): void => {
     if (!key) { onChange(undefined); return; }
@@ -104,12 +109,12 @@ export function FieldWhenEditor({ fields, index, onChange }: {
 
   return (
     <div className="u-flex u-gap-1 u-items-center u-wrap">
-      <label className="u-label-sm u-flex u-gap-1 u-items-center u-wrap u-min-w-0">{t('whenEditorLabel')}
+      <label className="u-label-sm u-flex u-gap-1 u-items-center u-wrap u-min-w-0">{t(isStep ? 'whenEditorLabelStep' : 'whenEditorLabel')}
         <select
           value={when ? controllerKey : ''}
           onChange={(e) => pickController(e.target.value)}
           // WCAG 2.5.3 — the name STARTS with the visible "Show this field".
-          aria-label={t('whenControllerAria', { label })}
+          aria-label={t(isStep ? 'whenControllerAriaStep' : 'whenControllerAria', { label })}
           aria-invalid={problem === 'controller' || undefined}
           className="u-w-auto u-min-w-0"
         >

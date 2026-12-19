@@ -34,8 +34,8 @@
  * return no longer compiles.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type * as Entities from '../src/features/entities/entitiesService.js';
-import type { EntityRecord, EntityTypeRecord } from '../src/features/entities/entitiesService.js';
+import type * as Entities from '../src/host/contentKernel/entitiesService.js';
+import type { EntityRecord, EntityTypeRecord } from '../src/host/contentKernel/entitiesService.js';
 
 const kernel = vi.hoisted(() => ({
   listSystemEntities: vi.fn<typeof Entities.listSystemEntities>(),
@@ -46,7 +46,7 @@ const kernel = vi.hoisted(() => ({
   deleteSystemEntity: vi.fn<typeof Entities.deleteSystemEntity>(),
 }));
 
-vi.mock('../src/features/entities/entitiesService.js', () => kernel);
+vi.mock('../src/host/contentKernel/entitiesService.js', () => kernel);
 
 const { listTutorials, getTutorial, seedTutorials, countTutorialRows, clearTutorialRows, tutorialIntegrityGauge } =
   await import('../src/features/tutorials/tutorialsService.js');

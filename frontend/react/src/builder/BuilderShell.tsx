@@ -22,7 +22,9 @@ import { Button } from '../ui/Button.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { NodePalette } from './palette/NodePalette.js';
+import { NodePalette, JOURNEY_FIRST_CATEGORY_ORDER } from './palette/NodePalette.js';
+import { JourneyDurationSlot, JourneyVersionSlot } from './journey/JourneySlots.js';
+import { useJourneyMode } from './journey/useJourneyMode.js';
 import { BuilderCanvas } from './canvas/BuilderCanvas.js';
 import { Inspector } from './inspector/Inspector.js';
 import { PairRail } from './pair/PairRail.js';
@@ -83,6 +85,8 @@ import { definitionMetadataFor, stripBuilderOwnedKeys } from './persistence/defi
 import { DebugSessionBanner } from './DebugSessionBanner.js';
 import { loadDebugSessionFromServer, prefillDebugSessionFromRun } from './debugSession.js';
 import { fetchFleetStats, fetchWorkflowEstimate, type WorkflowCostEstimate } from '../workflows/fleetInsightsClient.js';
+import { inFlightByRevision } from './journey/journeyVersions.js';
+import { usePopulationOverlay } from './usePopulationOverlay.js';
 import { formatCurrency } from '../i18n/format.js';
 import { RunDrawer } from './RunDrawer.js';
 import type { ShortcutDef } from '../canvas/shortcuts.js';
@@ -401,6 +405,10 @@ export function BuilderShell({ onNewWorkflow }: Props) {
   const [estimateFailed, setEstimateFailed] = useState(false);
   const failureHeat = useBuilderStore((s) => s.failureHeat);
   const failureHeatMode = useBuilderStore((s) => s.failureHeatMode);
+  const journeyMode = useJourneyMode(); // ADR 1254 §3.4
+  // ADR 1254 P1 — the "here now" overlay (builder-wide), the journey default,
+  // its 30 s poll and the in-flight line before a journey publish.
+  const { population, populationOn, onTogglePopulation, confirmJourneyPublish } = usePopulationOverlay(workflowId, journeyMode);
   useEffect(() => {
     if (!workflowId) return;
     let live = true;
@@ -601,6 +609,7 @@ export function BuilderShell({ onNewWorkflow }: Props) {
   }
 
   async function onPublishChanges(): Promise<void> {
+    if (!(await confirmJourneyPublish())) return;
     try {
       await promoteWorkflow(workflowId); // non-transient promote = re-publish head
       setPublishPending(false);
@@ -618,6 +627,7 @@ export function BuilderShell({ onNewWorkflow }: Props) {
   }
 
   async function onSaveDraft(): Promise<void> {
+    if (!(await confirmJourneyPublish())) return;
     try {
       await promoteWorkflow(workflowId);
       useBuilderStore.getState().clearTransient();
@@ -1022,6 +1032,8 @@ export function BuilderShell({ onNewWorkflow }: Props) {
           onToggleHeatmap={() => { void onToggleHeatmap(); }}
           costHeatmapOn={failureHeat !== null && failureHeatMode === 'cost'}
           onToggleCostHeatmap={() => { void onToggleCostHeatmap(); }}
+          populationOn={populationOn}
+          onTogglePopulation={() => { void onTogglePopulation(); }}
           collab={collabAvailable ? {
             status: collabChipStatus,
             peerCount: collabPeerCount,
@@ -1036,6 +1048,8 @@ export function BuilderShell({ onNewWorkflow }: Props) {
             and without atomic some AT reads only the CHANGED portion — i.e.
             just the marker. Matches GlobalLiveRegion. */}
         <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">{collabAnnounce}</div>
+        {/* ADR 1254 P1 — journey mode: who is on which version (lazy). */}
+        <JourneyVersionSlot population={population} onOpenHistory={() => setHistoryOpen(true)} />
         {/* grade-ux U-8 — a role=alert region that MOUNTS with its text inside is
             not reliably announced (DESIGN §4.6 rule 8); `announce` speaks it
             assertively, the branch for a failed user action. */}
@@ -1070,6 +1084,7 @@ export function BuilderShell({ onNewWorkflow }: Props) {
             workflowId={workflowId}
             open={historyOpen}
             onClose={() => setHistoryOpen(false)}
+            {...(population ? { inFlight: inFlightByRevision(population) } : {})}
             onRestored={(outcome) => {
               // Reload the restored head into the canvas (the BuilderTab load path).
               // ADR 0770 D5 (grade-code WBCD-4) — adopt the restored head's revision
@@ -1139,7 +1154,8 @@ export function BuilderShell({ onNewWorkflow }: Props) {
       </>
     ),
     railL: {
-      content: <NodePalette />,
+      // ADR 1254 §3.4 — journey mode lists the journey nodes first.
+      content: <NodePalette {...(journeyMode ? { categoryOrder: JOURNEY_FIRST_CATEGORY_ORDER } : {})} />,
       className: 'builder-rail',
       label: t('paletteRail'),
       expandLabel: t('expandPalette'),
@@ -1171,7 +1187,9 @@ export function BuilderShell({ onNewWorkflow }: Props) {
     // §7.2.5 / CV-17 — the run/inspect drawer (payloads live here).
     tail: <RunDrawer />,
     // ADR 0773 G-01a — "suggestion: n pending · J/K to review" in the status edge.
-    ...(pairEnabled ? { statusExtra: <PairStatus /> } : {}),
+    // ADR 1254 §3.4 — journey mode adds the longest-path wait (renders nothing,
+    // and loads nothing, outside journey mode).
+    statusExtra: <>{pairEnabled ? <PairStatus /> : null}<JourneyDurationSlot /></>,
     typeShortcuts,
     typeT: t,
     commandsGroupLabel: t('commandsGroup'),

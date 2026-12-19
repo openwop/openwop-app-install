@@ -64,9 +64,16 @@ async function ok<T>(res: Response, op: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+/** Shared final request preparation for NEW sessions; never guards ongoing calls. */
+function startOptions(input: object, checkStart?: () => void): RequestInit {
+  checkStart?.();
+  const options = fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) });
+  checkStart?.(); // Header preparation may synchronously retire the mounted owner.
+  return options;
+}
 /** Open a voice session (optionally scoped to an agent + conversation). */
-export async function openVoiceSession(input: { agentId?: string; conversationId?: string; mimeType?: string }): Promise<{ session: VoiceSession; transport: VoiceTransport }> {
-  const res = await fetch(base, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
+export async function openVoiceSession(input: { agentId?: string; conversationId?: string; mimeType?: string }, checkStart?: () => void): Promise<{ session: VoiceSession; transport: VoiceTransport }> {
+  const res = await fetch(base, startOptions(input, checkStart));
   return ok(res, 'openVoiceSession');
 }
 
@@ -125,8 +132,8 @@ export interface RealtimeConfig { provider: RealtimeProviderId | 'off'; credenti
 
 /** Open a realtime session: mint a token + get the browser session config, or `null` when no
  *  realtime provider is configured (→ caller falls back to the walkie-talkie). */
-export async function openRealtimeSession(input: { agentId?: string; conversationId?: string }): Promise<RealtimeSessionConfig | null> {
-  const res = await fetch(`${rtBase}/session`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
+export async function openRealtimeSession(input: { agentId?: string; conversationId?: string }, checkStart?: () => void): Promise<RealtimeSessionConfig | null> {
+  const res = await fetch(`${rtBase}/session`, startOptions(input, checkStart));
   // Through `ok()` so the mint failure the host actually reports — `credential_required`
   // / `credential_unavailable` ("the realtime voice provider key could not be resolved",
   // i.e. the tenant's config points at a deleted BYOK ref) — reaches `useRealtimeVoice`'s
@@ -140,8 +147,8 @@ export async function openRealtimeSession(input: { agentId?: string; conversatio
  *  mediates the SDP to OpenAI, owns the session (call_id), and runs the server-side sideband
  *  (tools + transcripts). Returns the answer SDP — the browser keeps only the audio, holds no
  *  session id, relays no tools, and never receives an OpenAI token. */
-export async function connectOpenAiRealtime(input: { sdp: string; agentId?: string; conversationId?: string }): Promise<{ sessionId: string; sdp: string; degraded?: string[] }> {
-  const res = await fetch(`${rtBase}/openai/connect`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
+export async function connectOpenAiRealtime(input: { sdp: string; agentId?: string; conversationId?: string }, checkStart?: () => void): Promise<{ sessionId: string; sdp: string; degraded?: string[] }> {
+  const res = await fetch(`${rtBase}/openai/connect`, startOptions(input, checkStart));
   // Same reason as openRealtimeSession — this is the OpenAI twin and raises the
   // identical credential_required / credential_unavailable 400s.
   return ok<{ sessionId: string; sdp: string; degraded?: string[] }>(res, 'connectOpenAiRealtime');

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { validateFilm, type FilmSpec } from '../../../../../contracts/films.js';
+import type { FilmSpec } from '../../../../../contracts/films.js';
+import { filmReadIssues } from './filmValidation.js';
 import { authedHeaders, config, fetchOpts, onAuthChange } from '../../client/config.js';
 import { listOrgs, asJson } from '../../canvas/canvasClient.js';
 import { resolveCanvasOrg } from '../../canvas/resolveCanvasOrg.js';
@@ -35,7 +36,7 @@ export function FilmPresentPage(): JSX.Element {
       try {
         const response = await fetch(`${config.baseUrl}/host/openwop-app/films/orgs/${encodeURIComponent(orgId)}/canvases/${encodeURIComponent(canvasId)}/presenter`, fetchOpts({ headers: authedHeaders() }));
         const data = await asJson<LoadedFilm>(response, 'film');
-        if (validateFilm(data.film).length) throw new Error('Invalid film');
+        if (filmReadIssues(data.film).length) throw new Error('Invalid film');
         const urls = Object.fromEntries(Object.entries(data.assetUrls).map(([id, url]) => [id, url.startsWith('http') ? url : `${config.baseUrl}${url}`]));
         if (live) setLoaded({ sourceKey, data: { ...data, assetUrls: urls } });
       } catch { if (live) setError(true); }
@@ -47,6 +48,6 @@ export function FilmPresentPage(): JSX.Element {
     {resolved && resolved.kind !== 'ok' ? <CanvasOrgGate resolution={resolved} onPick={id => setParams(previous => { const next = new URLSearchParams(previous); next.set('org', id); return next; })} />
       : error ? <div><p role="alert">{t('loadError')}</p><Button onClick={() => setAttempt(v => v + 1)}>{t('retry')}</Button></div>
       : !current ? <p role="status">{t('loading')}</p>
-      : <FilmPresenter onUnsavedChange={setDirty} key={`${current.canvasId}:${current.version}`} film={current.film} source={`canvas:${current.canvasId}:${current.version}`} assetUrls={current.assetUrls} performanceEndpoint={`${config.baseUrl}/host/openwop-app/films/orgs/${encodeURIComponent(orgId)}/canvases/${encodeURIComponent(current.canvasId)}/performances?revision=${current.version}`} />}
+      : <FilmPresenter onUnsavedChange={setDirty} key={`${current.canvasId}:${current.version}`} film={current.film} source={`canvas:${current.canvasId}:${current.version}`} assetUrls={current.assetUrls} performanceEndpoint={`${config.baseUrl}/host/openwop-app/films/orgs/${encodeURIComponent(orgId)}/canvases/${encodeURIComponent(current.canvasId)}/performances?revision=${current.version}`} playbackHref={id => `/films/${encodeURIComponent(current.canvasId)}/playback/${encodeURIComponent(id)}?org=${encodeURIComponent(orgId)}&revision=${current.version}`} />}
   </OrgSelectionState>;
 }

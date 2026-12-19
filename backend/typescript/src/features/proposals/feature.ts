@@ -10,6 +10,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerDiscoveryFacet } from '../../host/discoveryFacets.js';
+import { proposalsFacet } from './capability.js';
 import { registerProposalsAgentTools } from './agentTools.js';
 import { registerProposalsRoutes } from './routes.js';
 import { registerProposalsV2Routes } from './v2Routes.js';
@@ -21,6 +23,8 @@ import './erasure.js'; // PROPC-ERASURE-DSAR — side-effect: registers the prop
 export const proposalsFeature: BackendFeature = {
   id: 'proposals',
   registerRoutes: (deps) => {
+    // Core-shrink S6 (ADR 1241) — discovery advertises `agents.proposals` only from this registration.
+    registerDiscoveryFacet('agents.proposals', 'proposals', proposalsFacet);
     // ADR 0972 D9 — the installer (and with it `agents.proposals`, `clientDrafts`
     // and `readback`) exists only once the pinned suite's schemas carry RFC 0249.
     if (rfc0249WireAvailable()) registerProposalInstaller('prompt-template', promptTemplateInstaller);

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type { BundleScope, SqlSurface } from '../inMemorySurfaces.js';
 import { registerSurfaceAdapter, resolveBackendId } from '../surfaceBackends.js';
 import { registerTenantPurgeHook } from '../hostExtPersistence.js';
+import { declarePurgeHook } from '../dataCatalog.js';
 import { poolMaxFromEnv } from '../vector/pgVectorVector.js';
 import { createPgSqlRuntime } from './pgSqlRuntime.js';
 import { beginTenantTx } from '../../storage/tenantTxContext.js';
@@ -110,6 +111,9 @@ export function registerPgSqlAdapter(): void {
     // Existing teardown seam covers account deletion and anonymous retention.
     // Missing provisioning credentials remain a reported purge failure, not a skip.
     registerTenantPurgeHook('postgres-sql', async (tenant) => (await getRuntime()).purgeTenant(tenant));
+    // Declared only when this adapter is selected, so it is absent from the
+    // committed docs/data-catalog.json and the catalog parity test cannot see it.
+    declarePurgeHook({ id: 'postgres-sql', owner: 'host', covers: ['external:postgres-tenant-schema'], description: "The tenant's SQL surface: its Postgres schema (dropped with CASCADE) and large objects, with its role locked" });
   }
   if (selected) bootCheck = async () => (await getRuntime()).verify();
 }

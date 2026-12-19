@@ -117,6 +117,7 @@ describe('layer 2 — callTranscriber sends the resolved model', () => {
 describe('layer 3 — model-id literals in src/ exist in the catalog', () => {
   /** Ids that are deliberately not chat-catalog models, each with its reason. */
   const NOT_IN_CHAT_CATALOG: Record<string, string> = {
+    'gemini.google.com': 'a referrer HOST the analytics answer-engine channel matches (ANL-15), not a model',
     'gemini-2.5-flash-preview-tts': 'speech model (dispatchSpeech), not a chat-catalog model',
     'gpt-4o-mini-tts': 'speech model (dispatchSpeech), not a chat-catalog model',
     'gemini-3.1-flash-live-preview': 'Gemini Live realtime model, configured per admin',

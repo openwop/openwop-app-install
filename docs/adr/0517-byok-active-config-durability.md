@@ -227,3 +227,71 @@ Focused regressions exercise the actual Wizard and KeyEntry saved-key action,
 helper candidate selection, member refusal, and real local HTTP binding/readback
 with a same-ref foreign-tenant refusal. Build/full integration gate and deployed
 acceptance remain required through the normal release train.
+
+### Correction — 2026-11-10, landed 2026-12-01: an unsupported saved binding is not a missing key
+
+*Codex's correction (4acb6138e4, with tests 610986676d, a42ba142cf, 54842941d5 and fixtures
+d6a0ef5e79), rescued and re-implemented on main.* A saved binding whose provider this build's
+catalog does not know (a newer server, or a removed provider) used to be either rendered as
+ready, or, with no server vouch, dropped to `needs-key`, where the first-run wizard's save
+replaced the user's newer choice. It is now a distinct status, `unsupported-config`:
+
+- the hook never heals it (no PUT), never caches it, and remembers it across a later
+  background refresh that has no server pointer;
+- the full chat shows an explanation instead of the wizard; choosing a different provider is
+  an explicit action, and that `setConfig` replaces the binding;
+- the embedded chat shows the same explanation and routes to the chat to manage it.
+
+Only `ChatTab` and `EmbeddedChatPanel` consume the hook, and neither renders a conversation in
+this state, so no chat dispatch path (voice, boardroom, convene, clarifications) can receive the
+unsupported binding. Codex's per-dispatch gating was built on the "auth scope snapshot" API,
+which was dropped in the rescue, and is not carried. Witnesses: `byokUnsupportedConfig.test.ts`
+(4 cases; all red without the guard) and `ChatTab.byokStates.test.tsx`.
+
+### Correction — 2026-12-16: choosing among several saved keys
+
+*Reported on a white-label build.* A workspace held two Anthropic keys,
+`anthropic:casavoga` (no credit) and `anthropic:casa-voga-api-key` (funded, added
+from the Keys page). The wizard's key step offered one "Use my saved key" button
+bound to `preferredRefForProvider(...)`, which is `refsForProvider(...)[0]`. That
+was the unfunded key by reverse lexical order. Nothing else in the app bound the
+chat to another stored ref, so every chat turn was refused by the provider. Fix A
+above ("adopt an existing key") was right for one key. With several keys it
+silently chose for the member.
+
+- **Wizard key step.** When the picked provider has two or more saved refs
+  (`savedRefChoices`: `refsForProvider`, plus the bound ref when it names the
+  provider), the step shows a select of ref names, never values. It is pre-set to
+  the bound ref when that ref belongs to the provider, and otherwise to the
+  preference above (`initialSavedRef`). "Use my saved key" binds the chosen ref.
+  "Replace key" stores into the chosen ref, so fix B's rule against duplicate rows
+  holds. With one ref the step is unchanged. One deliberate widening: a bound
+  hyphen-labelled ref (`anthropic-old`, named by the same whole-catalog rule the
+  Keys page groups by) is offered even though automatic adoption above never
+  picks one, because the member chose it. If it is the only match, the step now
+  offers it, and "Replace key" overwrites it rather than minting `byok:<provider>`.
+  If the saved list refreshes while the step is open and drops the chosen ref,
+  the step falls back to the current preference and never acts on the stale ref.
+- **Keys page.** Each provider row gets a "Use for chat" action and a "Chat key"
+  indicator. The action PUTs the same server-owned binding
+  (`/host/openwop-app/byok/active-config`), keeps the bound model when the
+  provider is unchanged, and otherwise uses the provider's recommended model. It
+  is offered only with `useByokWriteAccess()`; members see the indicator only.
+  While the binding cannot be read, neither the action nor the indicator is
+  shown. "Unknown" is not "none", and binding then could reset the live key's
+  model. The action's accessible name begins with its visible text
+  ("Use for chat: <ref>", WCAG 2.5.3).
+- **Scope, stated honestly.** The binding is per workspace (`host:chatByokConfig`
+  is keyed by `tenantId`; route writes are `requireByokManage`). There is no
+  per-member chat key, so the UI says "this workspace's chat".
+  `setChatByokConfig` already accepts any stored ref that resolves in the
+  caller's scope, so no backend, wire or replay change was made.
+
+Witnesses: `frontend/react/src/byok/__tests__/BYOKPickSavedKey.test.tsx` covers
+the picker shown for two refs, the bound ref pre-selected, the second ref
+binding, a replacement stored under the chosen ref, one ref unchanged, and the
+Keys-page action binding and moving the indicator with members refused. It also
+covers the stale-choice fallback, the recommended model sent when the chat uses
+another provider, and no action while the binding is unread (the last four were
+added after the independent review). The
+existing `KeyEntry.reuse` and `BYOKWizard.savedLabels` cases are unchanged.

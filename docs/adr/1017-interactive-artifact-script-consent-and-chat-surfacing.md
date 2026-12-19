@@ -1,6 +1,8 @@
 # ADR 1017 — interactive artifact script consent and chat surfacing
 
-Status: implemented on `feat/fl2-67-interactive-artifacts` (#5428, pending merge). Accepted after an adversarial /architect pass 2026-10-31 (3 Blockers + 7 Majors folded into D1–D5); the closing code and UX grades' Blockers are folded in below.
+Status: implemented (#5428, merged as `caabea6cfa`). Accepted after an adversarial /architect pass 2026-10-31 (3 Blockers + 7 Majors folded into D1–D5); the closing code and UX grades' Blockers are folded in below.
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** header corrected. It read "implemented on `feat/fl2-67-interactive-artifacts` (#5428, pending merge)"; #5428 merged as `caabea6cfa`. ADR 0128's decision note cites this ADR for its script-consent posture.
 
 Feature loop round 2, row 67 — Interactive artifacts (`interactive-artifacts`,
 ADR 0128 / 0069 / 0055 / 0708 / 0996). Graded on `origin/main` `a44770019`. Gap ids

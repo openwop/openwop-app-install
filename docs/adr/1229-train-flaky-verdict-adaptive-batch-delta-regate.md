@@ -135,6 +135,42 @@ its failure's stack matches the review lane's risk rules for those areas
 > > a diff check without a base ref also gets `unknown`. Witnesses: main changes a loaded
 > > module before the train is built; a footprint at a commit the train lacks; one recorded
 > > over 72 h ago. None of them lands FLAKY.
+>
+> > **CORRECTED A FIFTH TIME 2026-12-11 (measured on `batch/core-shrink-w0`, tree
+> > `6ebb20f0bdd9`): "it loads a critical-area file" fired on files that hold no
+> > behaviour.** Two consecutive close gates stopped as `critical` on frontend reds whose
+> > failing files all passed alone. Most reasons read `it loads
+> > frontend/react/src/auth/i18n/en.ts`: almost every frontend test loads the auth (and
+> > byok) translation catalogs through i18next, and `risk-rules.mjs` puts all of
+> > `frontend/react/src/auth/` in the auth area. One more read `its path matches the
+> > payments words` for `bundleBudgetHashNoise.test.ts`: the bare `bundle` word (meant for
+> > ADR 0419 paid feature bundles) matched a JS build-bundle budget test. The rule is
+> > **narrowed, not weakened**: a critical red is still never retried, and a wrong-value
+> > assertion is still never retried.
+> >
+> > - A loaded or imported module is **inert** and cannot make a test critical when it is a
+> >   translation catalog (a locale-tag file directly under `i18n/` or `locales/`, or under
+> >   `i18n/<tag>/`, `.ts` or `.json`; `i18n/index.ts` and other code there are not
+> >   catalogs), a `.d.ts`, or a module whose text in the train checkout is only types,
+> >   interfaces, type-only imports/exports and `export const NAME = <one literal>`. A
+> >   module the checkout cannot read is not inert.
+> > - The payments word `bundle` no longer matches `bundled`, `bundler`, `bundle-budget`,
+> >   `-size`, `-hash`, `-split`, `-stats`, or a `certification-bundle`. Paid-bundle test
+> >   paths (`bundle-gating-invariant`, `BundleShopPage`, `adr0892-bundle-purchase-…`) still
+> >   match.
+> > - Real code in the same directories still makes a test critical:
+> >   `auth/backendSession.ts`, `auth/finalizeSession.ts`, `auth/session.ts`,
+> >   `byok/lib/byokClient.ts`, `features/billing/stripeApi.ts`. Of the 362 critical-area
+> >   source files at `0fb4bee350`, exactly the 8 auth and byok catalogs become inert.
+> >
+> > What this does NOT clear: a frontend test that transitively loads real auth code (most
+> > often `auth/backendSession.ts` through the API client, or `auth/finalizeSession.ts` via
+> > the feature definitions, as `collabTypes.test.ts` does) is still critical, and so are
+> > path-word hits like `TabSession.…` (`session`). Whether a TRANSITIVE load of the
+> > session store should count is a separate decision, not taken here. A frontend red that
+> > is no longer critical takes the `unknown` path (one identical re-gate), since only
+> > backend files can move to the serial lane. Witness: `scripts/test-merge-train-flaky.sh`;
+> > reverting the narrowing reddens the new not-critical cases.
 
 The red as a whole is then:
 

@@ -37,6 +37,19 @@ Ship a `campaign-studio` feature with:
 
 ### Non-goals
 
+**Correction (2026-11-20, ORCH-STALE-READY-1; private source repair,
+native and deployed qualification pending).** Finalize readiness means a
+present kernel whose existing `kernelStale` flag is not set. A retained stale
+kernel is review/history data, not a ready finalization source. The minimal
+frontend brief reference carries that existing field, and the picker uses the
+same readiness rule for automatic selection, disabled options, selected row,
+button and form/submit guards. Stale options explain that a fresh kernel must
+be generated and approved. Copy refers to current-kernel readiness rather
+than imposing a confirmed-status policy: a fresh validated brief stays eligible.
+An absent legacy stale flag keeps the writer's nonstale semantics. The existing
+server stale refusal remains authoritative for changes after the picker read;
+this UI snapshot adds no universal approval/history check or new endpoint.
+
 - Parallel fan-out runtime (→ RFC 0118 + its host arm).
 - Connectors / performance / budget (→ ADR 0159/0160).
 - Pushing channel drafts into page-builder/email as live entities (follow-on).

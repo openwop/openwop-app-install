@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { renderHook, act } from '@testing-library/react';
+import { StrictMode, useEffect, useRef } from 'react';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { renderHook, act, waitFor } from '@testing-library/react';
 import { WopError, type RunEventDoc } from '@openwop/openwop';
 import type { BYOKActiveConfig } from '../../../byok/lib/useBYOKConfig.js';
 
@@ -30,7 +31,7 @@ vi.mock('../../../client/streamsClient.js', () => ({
     subscribeCount += 1;
     // Distinct object per call so the hook's identity guard (only the live
     // registration self-heals) can tell re-subscriptions apart.
-    const sub = { close: closeSpy };
+    const sub = { close: vi.fn(() => closeSpy()) };
     captured = {
       runId, onEvent: opts.onEvent, sub,
       ...(opts.onTimeout ? { onTimeout: opts.onTimeout } : {}),
@@ -113,16 +114,38 @@ vi.mock('../../conversationTransport.js', async (importOriginal) => {
 });
 
 import { useChatSession } from '../useChatSession.js';
+import { fireAuthChanged } from '../../../client/config.js';
 import { createRun, cancelRun, pollEvents } from '../../../client/runsClient.js';
 import { getWorkflowRunInputs } from '../../../workflows/workflowsClient.js';
 import { stageSlashInputs, takeStagedSlashInputs } from '../../lib/slashInputs.js';
 import { getActiveConfig } from '../../../byok/lib/byokClient.js';
 import { listOpenInterrupts, resolveByRun } from '../../../client/interruptsClient.js';
-import { createChatSession, appendChatMessage, listChatSessionMessagesPage, updateChatMessage, getSessionFeedback } from '../../../client/chatSessionsClient.js';
+import { createChatSession, appendChatMessage, listChatSessionMessagesPage, updateChatMessage, getSessionFeedback, setConversationRun } from '../../../client/chatSessionsClient.js';
+// appendChatMessage's options are { signal, check } (ADR 0327) or a bare check (ADR 1149): read the signal only from the object form.
+const appendSignal = (o: Parameters<typeof appendChatMessage>[2]): AbortSignal | undefined => (typeof o === 'object' ? o.signal : undefined);
 
 const CONFIG: BYOKActiveConfig = { provider: 'demo', model: 'demo-model', credentialRef: 'managed:demo' };
 
 let seq = 0;
+/** ADR 1149 — chat client calls carry an optional trailing work-retirement check;
+ *  assert the leading arguments exactly, then pin that trailing slot's shape on every
+ *  matching call: absent, a bare check function, or (appendChatMessage, ADR 0327)
+ *  `{ signal?, check? }` with check a function and signal an AbortSignal when present. */
+function expectCalledWithPrefix(fn: { mock: { calls: unknown[][] } }, ...args: unknown[]) {
+  expect(fn.mock.calls.map(call => call.slice(0, args.length))).toContainEqual(args);
+  const leads = (call: unknown[]) => { try { expect(call.slice(0, args.length)).toEqual(args); return true; } catch { return false; } };
+  for (const call of fn.mock.calls.filter(leads)) {
+    const rest = call.slice(args.length);
+    expect(rest.length, 'at most one trailing slot after the leading arguments').toBeLessThanOrEqual(1);
+    const slot = rest[0];
+    if (slot === undefined || typeof slot === 'function') continue;
+    expect(slot, 'trailing slot is a check function, absent, or an options object').toBeTypeOf('object');
+    const { check, signal } = slot as { check?: unknown; signal?: unknown };
+    expect(check === undefined || typeof check === 'function', 'options.check is a function when present').toBe(true);
+    expect(signal === undefined || signal instanceof AbortSignal, 'options.signal is an AbortSignal when present').toBe(true);
+  }
+}
+
 function evt(type: string, payload: unknown): RunEventDoc {
   seq += 1;
   return { eventId: `e${seq}`, runId: 'run-1', type, payload, timestamp: '2026-01-01T00:00:00Z', sequence: seq, schemaVersion: 3 };
@@ -178,7 +201,9 @@ beforeEach(() => {
   fetchTurnsMock.mockReset();
   fetchTurnsMock.mockResolvedValue({ turns: [], lastSeq: 0 });
   vi.mocked(createChatSession).mockClear();
-  vi.mocked(appendChatMessage).mockClear();
+  vi.mocked(appendChatMessage).mockReset();
+  vi.mocked(setConversationRun).mockReset();
+  vi.mocked(setConversationRun).mockResolvedValue(undefined);
 });
 
 describe('useChatSession conversation send lifecycle (integration)', () => {
@@ -328,6 +353,84 @@ describe('useChatSession conversation send lifecycle (integration)', () => {
     expect(err?.meta?.error?.code).toBe('internal_error');
     expect(err?.meta?.error?.message).toContain('Provider 5xx');
     expect(result.current.isSending).toBe(false);
+  });
+
+  // ADR 1238 D4 — prod 2026-12-09: a turn whose stream stayed open but never
+  // delivered a terminal event. At the settle timeout the hook now reads the
+  // run's events once and shows the typed failure it finds (here the server's
+  // deadline), with its reason, instead of a generic timeout.
+  it('ADR 1238: at the settle timeout the run events are read once and the typed deadline failure is shown', async () => {
+    vi.useFakeTimers();
+    try {
+      sendConversationTurnMock.mockResolvedValueOnce({
+        turns: [{ messageId: 'c:1:user', role: 'user', turnIndex: 1, from: 'user', content: 'hi', ts: 0 }],
+        lastSeq: 1,
+      });
+      vi.mocked(pollEvents).mockResolvedValue({
+        events: [{
+          eventId: 'e-deadline', runId: 'conv-run-1', type: 'openwop-app.ai.message-error',
+          payload: { conversationId: 'c', turnIndex: 1, code: 'internal_error', message: 'The reply did not finish within 170 s.', reason: 'turn_deadline_exceeded' },
+          timestamp: '2026-01-01T00:00:00Z', sequence: 7, schemaVersion: 3,
+        }],
+        runId: 'conv-run-1', lastSequence: 7, status: 'waiting-input', isTerminal: false,
+      });
+      const { result } = renderHook(() => useChatSession());
+      await act(async () => {
+        const sending = result.current.send('hi', CONFIG);
+        await vi.waitFor(() => expect(captured?.runId).toBe('conv-run-1'));
+        expect(vi.mocked(pollEvents)).not.toHaveBeenCalled(); // stream alive: no fallback poll yet
+        await vi.advanceTimersByTimeAsync(180_000);
+        await sending;
+      });
+      expect(vi.mocked(pollEvents)).toHaveBeenCalledWith('conv-run-1', 0);
+      const err = result.current.session.messages.find((m) => m.meta?.error);
+      expect(err?.meta?.error).toMatchObject({ code: 'internal_error', reason: 'turn_deadline_exceeded' });
+      expect(result.current.isSending).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('ADR 1238: a timeout with no event on the log is a TYPED reply_timed_out error', async () => {
+    vi.useFakeTimers();
+    try {
+      sendConversationTurnMock.mockResolvedValueOnce({
+        turns: [{ messageId: 'c:1:user', role: 'user', turnIndex: 1, from: 'user', content: 'hi', ts: 0 }],
+        lastSeq: 1,
+      });
+      fetchTurnsMock.mockResolvedValueOnce({ turns: [], lastSeq: 0 });
+      const { result } = renderHook(() => useChatSession());
+      await act(async () => {
+        const sending = result.current.send('hi', CONFIG);
+        await vi.waitFor(() => expect(captured?.runId).toBe('conv-run-1'));
+        await vi.advanceTimersByTimeAsync(180_000);
+        await sending;
+      });
+      const err = result.current.session.messages.find((m) => m.meta?.error);
+      expect(err?.meta?.error?.code).toBe('reply_timed_out');
+      expect(result.current.isSending).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  // ADR 1238 D5 — Stop used to do nothing during a chat turn (the hook returned
+  // early: no workflow run id), so "Thinking…" could only be waited out.
+  it('ADR 1238: Stop during an async chat turn ends the wait and marks the reply stopped', async () => {
+    sendConversationTurnMock.mockResolvedValueOnce({
+      turns: [{ messageId: 'c:1:user', role: 'user', turnIndex: 1, from: 'user', content: 'hi', ts: 0 }],
+      lastSeq: 1,
+    });
+    const { result } = renderHook(() => useChatSession());
+    await act(async () => {
+      const sending = result.current.send('hi', CONFIG);
+      await vi.waitFor(() => expect(captured?.runId).toBe('conv-run-1'));
+      await vi.waitFor(() => expect(sendConversationTurnMock).toHaveBeenCalledTimes(1));
+      await result.current.cancel();
+      await sending;
+    });
+    const stoppedMsg = result.current.session.messages.find((m) => m.role === 'assistant');
+    expect(stoppedMsg?.meta?.error?.code).toBe('cancelled');
+    expect(stoppedMsg?.isStreaming).toBe(false);
+    expect(result.current.isSending).toBe(false);
+    // Stop ends the CLIENT wait; it never cancels the long-lived conversation run.
+    expect(vi.mocked(cancelRun)).not.toHaveBeenCalled();
   });
 
   it('persists conversation turns to the durable store so a later open restores them (blank-history regression)', async () => {
@@ -632,7 +735,8 @@ describe('useChatSession conversation send lifecycle (integration)', () => {
     // Red without the per-run consumed-error floor in useTurnTransport.
     sendConversationTurnMock.mockResolvedValueOnce({ turns: [], lastSeq: 0 });
     const { result } = renderHook(() => useChatSession());
-    const firstError = evt('openwop-app.ai.message-error', { conversationId: 'c', turnIndex: 1, code: 'internal_error', message: 'budget-analyst failed' });
+    // Real conversation identity (run `conv-run-1`, gate node `gate`), as the server emits it.
+    const firstError = { eventId: 'iss021-first-error', runId: 'conv-run-1', nodeId: 'gate', type: 'openwop-app.ai.message-error', sequence: 1, timestamp: '2026-01-01T00:00:00Z', schemaVersion: 3, payload: { conversationId: 'conv-run-1:gate:0', turnIndex: 1, code: 'internal_error', message: 'budget-analyst failed' } } as RunEventDoc;
     await act(async () => {
       const p = result.current.send('@budget-analyst question', CONFIG);
       for (let i = 0; i < 30 && !captured; i += 1) await Promise.resolve();
@@ -644,7 +748,11 @@ describe('useChatSession conversation send lifecycle (integration)', () => {
     captured = null;
     sendConversationTurnMock.mockResolvedValueOnce({ turns: [], lastSeq: 0 });
     fetchTurnsMock.mockResolvedValueOnce({
-      turns: [{ messageId: 'c:4:agent', role: 'agent', turnIndex: 4, from: 'decision-steward', content: 'steward reply', ts: 0 }],
+      // The server records the second question as a user turn before the agent's reply.
+      turns: [
+        { messageId: 'conv-run-1:gate:0:3:user', role: 'user', turnIndex: 3, from: 'user', content: '@decision-steward question', ts: 0 },
+        { messageId: 'conv-run-1:gate:0:4:agent', role: 'agent', turnIndex: 4, from: 'decision-steward', content: 'steward reply', ts: 0 },
+      ],
       lastSeq: 4,
     });
     await act(async () => {
@@ -736,7 +844,7 @@ describe('useChatSession conversation send lifecycle (integration)', () => {
       await captured!.onEvent({ ...evt('conversation.exchanged', { turn: { role: 'agent' } }), sequence: 9 });
       await pending!;
     });
-    expect(fetchTurnsMock).toHaveBeenCalledWith('conv-run-1', 2);
+    expect(fetchTurnsMock).toHaveBeenCalledWith('conv-run-1', 2, expect.objectContaining({ isCurrent: expect.any(Function), own: expect.any(Function) }));
     expect(result.current.session.messages.some(m => m.role === 'user' && m.content === 'Finish the journey proposal without running it'), 'a newer empty tail must not erase the submitted user').toBe(true);
     expect(result.current.session.messages.some(m => m.content === 'ok')).toBe(true);
     expect(result.current.session.messages.some(m => m.meta?.error?.message)).toBe(true);
@@ -1278,5 +1386,1288 @@ describe('useChatSession ephemeral mode (ADR 0073 — the builder embed)', () =>
     expect(openConversationSessionMock).toHaveBeenCalledOnce();
     // No write to the shared main-chat session key → can't clobber the user's chat.
     expect(localStorage.getItem('openwop-app.chat.session')).toBeNull();
+  });
+});
+
+
+// Failure retention uses the real mounted session/persistence/codec owners. Only
+// the existing low-level HTTP/SSE boundary is controlled, never the owner itself.
+describe('private failed-attempt optional save lifecycle', () => {
+  afterEach(() => vi.useRealTimers());
+  const savedId = 'fa_' + 'a'.repeat(56);
+  function failNextAsyncTurn() {
+    sendConversationTurnMock.mockImplementationOnce(async () => {
+      if (!captured) throw new Error('real transport did not subscribe');
+      await captured.onEvent({ eventId: 'failure-1', runId: 'conv-run-1', nodeId: 'gate', type: 'openwop-app.ai.message-error', sequence: 1, timestamp: '2026-11-09T00:00:00.000Z', schemaVersion: 3, payload: { conversationId: 'conv-run-1:gate:0', turnIndex: 1, code: 'internal_error', message: 'safe classified failure' } });
+      return { turns: [], lastSeq: 0 };
+    });
+  }
+  it('adopts only the normalized row and restores it through the actual reload codec', async () => {
+    failNextAsyncTurn();
+    vi.mocked(appendChatMessage).mockImplementation(async (sessionId, message) => ({ sessionId, messageId: savedId, role: 'user', content: message.content, meta: message.meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }));
+    const first = renderHook(() => useChatSession({ persist: true }));
+    await act(async () => { await first.result.current.send('Private synthetic failed text', CONFIG); });
+    const stored = first.result.current.session.messages.find(m => m.id === savedId);
+    expect(stored?.content).toBe('Private synthetic failed text');
+    expect(stored?.meta?.failedAttempt?.eventId).toBe('failure-1');
+    expect(first.result.current.session.messages).toHaveLength(1);
+    expect(first.result.current.isSending).toBe(false);
+    const sid = first.result.current.session.id;
+    const posted = vi.mocked(appendChatMessage).mock.calls[0]?.[1];
+    if (!posted) throw new Error('no failed presentation POST');
+    const opensBeforeReopen = openConversationSessionMock.mock.calls.length;
+    const sendsBeforeReopen = sendConversationTurnMock.mock.calls.length;
+    const appendsBeforeReopen = vi.mocked(appendChatMessage).mock.calls.length;
+    const readsBeforeReopen = vi.mocked(listChatSessionMessagesPage).mock.calls.length;
+    first.unmount();
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValue({ messages: [{ sessionId: sid, messageId: savedId, role: 'user', content: posted.content, meta: posted.meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: null });
+    const reopened = renderHook(() => useChatSession({ persist: true, sessionId: sid }));
+    // RTL waits outside act so the asynchronous mount hydration can commit.
+    await waitFor(() => {
+      expect(reopened.result.current.isHydrating).toBe(false);
+      expect(reopened.result.current.session.messages.find(m => m.id === savedId)?.meta?.error?.code).toBe('internal_error');
+    });
+    expect(reopened.result.current.session.messages.find(m => m.id === savedId)?.meta?.error?.code).toBe('internal_error');
+    expect(vi.mocked(listChatSessionMessagesPage).mock.calls.slice(readsBeforeReopen)).toEqual([[sid, { limit: 50 }]]);
+    expect(reopened.result.current.session.id).toBe(sid);
+    expect(reopened.result.current.session.messages).toHaveLength(1);
+    expect(reopened.result.current.session.messages[0]).toMatchObject({
+      id: savedId, role: 'user', content: 'Private synthetic failed text', createdAt: '2026-11-09T00:00:00.000Z',
+      meta: { kind: 'failed-conversation-attempt', failedAttempt: { v: 1, runId: 'conv-run-1', nodeId: 'gate', eventId: 'failure-1', sequence: 1, startSeq: 0, turnIndex: 1, code: 'internal_error' } },
+    });
+    expect(openConversationSessionMock).toHaveBeenCalledTimes(opensBeforeReopen);
+    expect(sendConversationTurnMock).toHaveBeenCalledTimes(sendsBeforeReopen);
+    expect(appendChatMessage).toHaveBeenCalledTimes(appendsBeforeReopen);
+    reopened.unmount();
+  });
+  it('retains a detached agent failure as one normalized row across actual reload without promoting it into the next turn', async () => {
+    const mainSlot = JSON.stringify({ id: 'untouched-main-chat', messages: [] });
+    localStorage.setItem('openwop-app.chat.session', mainSlot);
+    const participants = ['agent:host:guide'];
+    failNextAsyncTurn();
+    vi.mocked(appendChatMessage).mockImplementationOnce(async (sessionId, message) => ({ sessionId, messageId: savedId, role: 'user', content: message.content, meta: message.meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }));
+    const first = renderHook(() => useChatSession({ persist: true, detached: true, participants }));
+    const sid = first.result.current.session.id;
+    expect(sid).not.toBe('untouched-main-chat');
+    await act(async () => { await first.result.current.send('Detached captured failure words', CONFIG); });
+    expectCalledWithPrefix(vi.mocked(createChatSession), expect.objectContaining({ sessionId: sid, participants }));
+    expectCalledWithPrefix(vi.mocked(setConversationRun), sid, 'conv-run-1');
+    expect(appendChatMessage).toHaveBeenCalledTimes(1);
+    expect(first.result.current.session.messages).toHaveLength(1);
+    expect(first.result.current.session.messages[0]).toMatchObject({ id: savedId, content: 'Detached captured failure words', meta: { error: { code: 'internal_error' }, failedAttempt: { eventId: 'failure-1' } } });
+    const posted = vi.mocked(appendChatMessage).mock.calls[0]?.[1];
+    if (!posted) throw new Error('missing detached failed presentation');
+    expect(JSON.parse(posted.meta ?? '{}').kind).toBe('failed-conversation-attempt');
+    const before = { opens: openConversationSessionMock.mock.calls.length, sends: sendConversationTurnMock.mock.calls.length, appends: vi.mocked(appendChatMessage).mock.calls.length, reads: vi.mocked(listChatSessionMessagesPage).mock.calls.length };
+    first.unmount();
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ sessionId: sid, messageId: savedId, role: 'user', content: posted.content, meta: posted.meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: null, conversationRunId: 'conv-run-1' });
+    const reopened = renderHook(() => useChatSession({ persist: true, detached: true, participants, sessionId: sid }));
+    await waitFor(() => {
+      expect(reopened.result.current.isHydrating).toBe(false);
+      expect(reopened.result.current.session.messages[0]?.meta?.error?.code).toBe('internal_error');
+    });
+    expect(reopened.result.current.session.id).toBe(sid);
+    expect(reopened.result.current.session.messages).toHaveLength(1);
+    expect(reopened.result.current.session.messages[0]).toMatchObject({ id: savedId, role: 'user', content: 'Detached captured failure words', meta: { kind: 'failed-conversation-attempt', failedAttempt: { v: 1, runId: 'conv-run-1', nodeId: 'gate', eventId: 'failure-1', sequence: 1, startSeq: 0, turnIndex: 1, code: 'internal_error' } } });
+    expect(vi.mocked(listChatSessionMessagesPage).mock.calls.slice(before.reads)).toEqual([[sid, { limit: 50 }]]);
+    expect(openConversationSessionMock).toHaveBeenCalledTimes(before.opens);
+    expect(sendConversationTurnMock).toHaveBeenCalledTimes(before.sends);
+    expect(appendChatMessage).toHaveBeenCalledTimes(before.appends);
+    await act(async () => { await reopened.result.current.send('A distinct current question', CONFIG); });
+    expect(sendConversationTurnMock).toHaveBeenCalledTimes(before.sends + 1);
+    expect(sendConversationTurnMock.mock.lastCall?.[2]).toEqual(expect.objectContaining({ content: 'A distinct current question' }));
+    expect(JSON.stringify(sendConversationTurnMock.mock.lastCall?.[2])).not.toContain('Detached captured failure words');
+    expect(sendConversationTurnMock.mock.lastCall?.[3]).toBe(0);
+    expect(reopened.result.current.session.messages.filter(message => message.id === savedId)).toHaveLength(1);
+    expect(localStorage.getItem('openwop-app.chat.session')).toBe(mainSlot);
+    reopened.unmount();
+  });
+
+  it.each(['auth', 'load'] as const)('retires a detached agent held failure save on %s without releasing a current session operation', async retirement => {
+    const mainSlot = JSON.stringify({ id: 'untouched-main-chat', messages: [] });
+    localStorage.setItem('openwop-app.chat.session', mainSlot);
+    const participants = ['agent:host:guide'];
+    failNextAsyncTurn();
+    let resolveOld: (row: Awaited<ReturnType<typeof appendChatMessage>>) => void = () => undefined;
+    vi.mocked(appendChatMessage).mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
+    const mounted = renderHook(() => useChatSession({ persist: true, detached: true, participants }));
+    const oldSID = mounted.result.current.session.id;
+    let oldSending = Promise.resolve();
+    act(() => { oldSending = mounted.result.current.send('Detached obsolete failure words', CONFIG); });
+    await waitFor(() => expect(appendChatMessage).toHaveBeenCalledTimes(1));
+    const oldCall = vi.mocked(appendChatMessage).mock.calls[0];
+    if (!oldCall) throw new Error('missing detached held append');
+    expect(oldCall[0]).toBe(oldSID);
+    expect(appendSignal(oldCall[2])?.aborted).toBe(false);
+    if (retirement === 'auth') {
+      act(() => { fireAuthChanged(); });
+      expect(appendSignal(oldCall[2])?.aborted).toBe(true);
+    }
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [], nextCursor: 'current-detached-older' });
+    await act(async () => { await mounted.result.current.loadSessionFromBackend('current-detached-session'); });
+    let resolveCurrent: (result: Awaited<ReturnType<Transport['sendConversationTurn']>>) => void = () => undefined;
+    sendConversationTurnMock.mockImplementationOnce(() => new Promise(resolve => { resolveCurrent = resolve; }));
+    let currentSending = Promise.resolve();
+    act(() => { currentSending = mounted.result.current.send('Current detached manual question', CONFIG); });
+    await waitFor(() => expect(sendConversationTurnMock).toHaveBeenCalledTimes(2));
+    expect(mounted.result.current.isSending).toBe(true);
+    await act(async () => {
+      resolveOld({ sessionId: oldSID, messageId: savedId, role: 'user', content: oldCall[1].content, meta: oldCall[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' });
+      await oldSending;
+    });
+    expect(appendSignal(oldCall[2])?.aborted).toBe(true);
+    expect(mounted.result.current.session.id).toBe('current-detached-session');
+    expect(mounted.result.current.isSending).toBe(true);
+    expect(mounted.result.current.hasOlderMessages).toBe(true);
+    expect(mounted.result.current.isLoadingEarlier).toBe(false);
+    expect(mounted.result.current.session.messages.some(message => message.id === savedId || message.content === 'Detached obsolete failure words')).toBe(false);
+    expect(appendChatMessage).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveCurrent({ turns: [{ messageId: 'current:1:user', role: 'user', turnIndex: 1, from: 'user', content: 'Current detached manual question', ts: 0 }, { messageId: 'current:2:agent', role: 'agent', turnIndex: 2, from: 'assistant', content: 'Current detached answer', ts: 0 }], lastSeq: 2 });
+      await currentSending;
+    });
+    expect(mounted.result.current.isSending).toBe(false);
+    expect(mounted.result.current.session.messages.some(message => message.content === 'Current detached answer')).toBe(true);
+    expect(mounted.result.current.hasOlderMessages).toBe(true);
+    await act(async () => { await mounted.result.current.loadEarlierMessages(); });
+    expect(vi.mocked(listChatSessionMessagesPage).mock.lastCall).toEqual(['current-detached-session', { limit: 50, before: 'current-detached-older' }]);
+    expect(localStorage.getItem('openwop-app.chat.session')).toBe(mainSlot);
+    mounted.unmount();
+  });
+
+  it('releases sending and stream cleanup when continuity never acknowledges, without a failure POST', async () => {
+    vi.useFakeTimers(); failNextAsyncTurn();
+    vi.mocked(setConversationRun).mockImplementationOnce(() => new Promise(() => undefined));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    let sending = Promise.resolve();
+    await act(async () => { sending = mounted.result.current.send('Recoverable bind-timeout text', CONFIG); await vi.waitFor(() => expect(setConversationRun).toHaveBeenCalledTimes(1)); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); await sending; });
+    expect(mounted.result.current.isSending).toBe(false);
+    expect(appendChatMessage).not.toHaveBeenCalled();
+    expect(mounted.result.current.session.messages.some(m => m.content === 'Recoverable bind-timeout text' && m.meta?.kind === 'failed-attempt-unsaved')).toBe(true);
+    expect(closeSpy).toHaveBeenCalled(); mounted.unmount();
+  });
+  it('aborts an unacknowledged append at its deadline and does not adopt a late save', async () => {
+    vi.useFakeTimers(); failNextAsyncTurn();
+    let resolveAppend: (row: Awaited<ReturnType<typeof appendChatMessage>>) => void = () => undefined;
+    vi.mocked(appendChatMessage).mockImplementationOnce(() => new Promise(resolve => { resolveAppend = resolve; }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    let sending = Promise.resolve();
+    await act(async () => { sending = mounted.result.current.send('Recoverable append-timeout text', CONFIG); await vi.waitFor(() => expect(appendChatMessage).toHaveBeenCalledTimes(1)); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); await sending; });
+    expect(mounted.result.current.isSending).toBe(false);
+    expect(appendSignal(vi.mocked(appendChatMessage).mock.calls[0]?.[2])?.aborted).toBe(true);
+    const call = vi.mocked(appendChatMessage).mock.calls[0];
+    if (!call) throw new Error('no optional append');
+    await act(async () => { resolveAppend({ sessionId: call[0], messageId: savedId, role: 'user', content: call[1].content, meta: call[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }); await Promise.resolve(); });
+    expect(mounted.result.current.session.messages.some(m => m.id === savedId)).toBe(false);
+    expect(mounted.result.current.session.messages.some(m => m.content === 'Recoverable append-timeout text')).toBe(true);
+    mounted.unmount();
+  });
+  it('retains an unconfirmed captured prompt through the next successful canonical merge', async () => {
+    failNextAsyncTurn(); vi.mocked(appendChatMessage).mockRejectedValueOnce(new Error('acknowledgement unavailable'));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    await act(async () => { await mounted.result.current.send('Copyable unsuccessful prompt', CONFIG); });
+    await act(async () => { await mounted.result.current.send('next canonical question', CONFIG); });
+    expect(mounted.result.current.session.messages.some(m => m.content === 'Copyable unsuccessful prompt')).toBe(true);
+    expect(mounted.result.current.session.messages.some(m => m.content === 'ok')).toBe(true);
+    expect(mounted.result.current.isSending).toBe(false); mounted.unmount();
+  });
+  it('aborts an owned pending save on auth change and refuses its eventual acknowledgement', async () => {
+    failNextAsyncTurn();
+    let resolveAppend: (row: Awaited<ReturnType<typeof appendChatMessage>>) => void = () => undefined;
+    vi.mocked(appendChatMessage).mockImplementationOnce(() => new Promise(resolve => { resolveAppend = resolve; }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    let sending = Promise.resolve();
+    await act(async () => {
+      sending = mounted.result.current.send('Old-owner captured prompt', CONFIG);
+      await vi.waitFor(() => expect(appendChatMessage).toHaveBeenCalledTimes(1));
+    });
+    const call = vi.mocked(appendChatMessage).mock.calls[0];
+    if (!call) throw new Error('no owned append');
+    await act(async () => { fireAuthChanged(); await sending; });
+    expect(appendSignal(call[2])?.aborted).toBe(true);
+    await act(async () => { resolveAppend({ sessionId: call[0], messageId: savedId, role: 'user', content: call[1].content, meta: call[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }); await Promise.resolve(); });
+    expect(mounted.result.current.session.messages.some(m => m.id === savedId)).toBe(false);
+    expect(mounted.result.current.isSending).toBe(false); mounted.unmount();
+  });
+  it('never starts the optional failure POST after an owner change while binding', async () => {
+    failNextAsyncTurn();
+    let resolveBind: () => void = () => undefined;
+    vi.mocked(setConversationRun).mockImplementationOnce(() => new Promise(resolve => { resolveBind = resolve; }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    let sending = Promise.resolve();
+    await act(async () => {
+      sending = mounted.result.current.send('Old-owner bind prompt', CONFIG);
+      await vi.waitFor(() => expect(setConversationRun).toHaveBeenCalledTimes(1));
+    });
+    await act(async () => { fireAuthChanged(); resolveBind(); await sending; });
+    expect(appendChatMessage).not.toHaveBeenCalled();
+    expect(mounted.result.current.isSending).toBe(false); mounted.unmount();
+  });
+
+  it('preserves a queued deletion when a pending canonical exchange merges in the same React batch', async () => {
+    failNextAsyncTurn();
+    vi.mocked(appendChatMessage).mockImplementationOnce(async (sessionId, message) => ({ sessionId, messageId: savedId, role: 'user', content: message.content, meta: message.meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    await act(async () => { await mounted.result.current.send('Text that is subsequently deleted', CONFIG); });
+    const sid = mounted.result.current.session.id;
+    const saved = mounted.result.current.session.messages.find(m => m.id === savedId);
+    expect(saved?.meta?.failedAttempt?.eventId).toBe('failure-1');
+    let resolveExchange: (result: Awaited<ReturnType<Transport['sendConversationTurn']>>) => void = () => undefined;
+    sendConversationTurnMock.mockImplementationOnce(() => new Promise(resolve => { resolveExchange = resolve; }));
+    let sending = Promise.resolve();
+    await act(async () => {
+      sending = mounted.result.current.send('Later successful question', CONFIG);
+      await vi.waitFor(() => expect(sendConversationTurnMock).toHaveBeenCalledTimes(2));
+    });
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ sessionId: sid, messageId: savedId, role: 'user', content: '{"deleted":true}', meta: JSON.stringify({ kind: 'failed-conversation-attempt', failedAttempt: saved?.meta?.failedAttempt, deletedAt: '2026-11-09T00:01:00.000Z' }), createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: null });
+    await act(async () => {
+      await mounted.result.current.refreshNewestMessages(sid, [savedId]);
+      resolveExchange({ turns: [{ messageId: 'success:1:user', role: 'user', turnIndex: 1, from: 'user', content: 'Later successful question', ts: 0 }, { messageId: 'success:2:agent', role: 'agent', turnIndex: 2, from: 'assistant', content: 'Later successful reply', ts: 0 }], lastSeq: 3 });
+      await sending;
+    });
+    const deleted = mounted.result.current.session.messages.filter(m => m.id === savedId);
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0]?.meta?.deletedAt).toBe('2026-11-09T00:01:00.000Z');
+    expect(deleted[0]?.content).toBe('');
+    expect(mounted.result.current.session.messages.some(m => m.content === 'Text that is subsequently deleted')).toBe(false);
+    expect(mounted.result.current.session.messages.some(m => m.content === 'Later successful reply')).toBe(true);
+    mounted.unmount();
+  });
+
+  it('never opts an ephemeral failed turn into session or failure-row persistence', async () => {
+    failNextAsyncTurn();
+    const mounted = renderHook(() => useChatSession({ persist: false }));
+    await act(async () => { await mounted.result.current.send('Ephemeral captured text', CONFIG); });
+    expect(createChatSession).not.toHaveBeenCalled();
+    expect(setConversationRun).not.toHaveBeenCalled();
+    expect(appendChatMessage).not.toHaveBeenCalled();
+    expect(mounted.result.current.session.messages.some(m => m.content === 'Ephemeral captured text')).toBe(true);
+    expect(mounted.result.current.isSending).toBe(false); mounted.unmount();
+  });
+  it('does not manufacture durable evidence for a synchronous exchange error', async () => {
+    sendConversationTurnMock.mockRejectedValueOnce(Object.assign(new Error('request failed before an event was observed'), { code: 'internal_error' }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    await act(async () => { await mounted.result.current.send('No-event captured text', CONFIG); });
+    expect(appendChatMessage).not.toHaveBeenCalled();
+    expect(mounted.result.current.session.messages.some(m => m.content === 'No-event captured text' && m.meta?.kind === 'failed-attempt-unsaved')).toBe(true);
+    expect(mounted.result.current.isSending).toBe(false); mounted.unmount();
+  });
+
+  it('does not let an old deferred save release the busy state of a new session send', async () => {
+    failNextAsyncTurn();
+    let resolveAppend: (row: Awaited<ReturnType<typeof appendChatMessage>>) => void = () => undefined;
+    vi.mocked(appendChatMessage).mockImplementationOnce(() => new Promise(resolve => { resolveAppend = resolve; }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    let oldSending = Promise.resolve();
+    await act(async () => {
+      oldSending = mounted.result.current.send('Old-session failed prompt', CONFIG);
+      await vi.waitFor(() => expect(appendChatMessage).toHaveBeenCalledTimes(1));
+    });
+    const oldCall = vi.mocked(appendChatMessage).mock.calls[0];
+    if (!oldCall) throw new Error('missing old pending append');
+    await act(async () => { await mounted.result.current.loadSessionFromBackend('new-owned-session'); });
+    let resolveNew: (result: Awaited<ReturnType<Transport['sendConversationTurn']>>) => void = () => undefined;
+    sendConversationTurnMock.mockImplementationOnce(() => new Promise(resolve => { resolveNew = resolve; }));
+    let newSending = Promise.resolve();
+    await act(async () => {
+      newSending = mounted.result.current.send('New-session pending question', CONFIG);
+      await vi.waitFor(() => expect(sendConversationTurnMock).toHaveBeenCalledTimes(2));
+    });
+    expect(mounted.result.current.isSending).toBe(true);
+    await act(async () => {
+      resolveAppend({ sessionId: oldCall[0], messageId: savedId, role: 'user', content: oldCall[1].content, meta: oldCall[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' });
+      await oldSending;
+    });
+    expect(mounted.result.current.session.id).toBe('new-owned-session');
+    expect(mounted.result.current.isSending).toBe(true);
+    expect(mounted.result.current.session.messages.some(m => m.id === savedId)).toBe(false);
+    await act(async () => {
+      resolveNew({ turns: [{ messageId: 'new:1:user', role: 'user', turnIndex: 1, from: 'user', content: 'New-session pending question', ts: 0 }, { messageId: 'new:2:agent', role: 'agent', turnIndex: 2, from: 'assistant', content: 'New-session answer', ts: 0 }], lastSeq: 2 });
+      await newSending;
+    });
+    expect(mounted.result.current.isSending).toBe(false);
+    expect(mounted.result.current.session.messages.some(m => m.content === 'New-session answer')).toBe(true);
+    mounted.unmount();
+  });
+
+  it('retries the normalized user presentation with its own captured text exactly once', async () => {
+    failNextAsyncTurn();
+    vi.mocked(appendChatMessage).mockImplementationOnce(async (sessionId, message) => ({ sessionId, messageId: savedId, role: 'user', content: message.content, meta: message.meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    await act(async () => { await mounted.result.current.send('Exact captured retry words', CONFIG); });
+    await act(async () => { await mounted.result.current.regenerate(savedId, CONFIG); });
+    expect(sendConversationTurnMock).toHaveBeenCalledTimes(2);
+    expect(sendConversationTurnMock.mock.calls[1]?.[2].content).toBe('Exact captured retry words');
+    expect(mounted.result.current.isSending).toBe(false); mounted.unmount();
+  });
+  it('does not dispatch a retry for a deleted normalized presentation', async () => {
+    failNextAsyncTurn();
+    vi.mocked(appendChatMessage).mockImplementationOnce(async (sessionId, message) => ({ sessionId, messageId: savedId, role: 'user', content: message.content, meta: message.meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    await act(async () => { await mounted.result.current.send('Deleted retry words', CONFIG); });
+    const sid = mounted.result.current.session.id;
+    const saved = mounted.result.current.session.messages.find(m => m.id === savedId);
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ sessionId: sid, messageId: savedId, role: 'user', content: '{"deleted":true}', meta: JSON.stringify({ kind: 'failed-conversation-attempt', failedAttempt: saved?.meta?.failedAttempt, deletedAt: '2026-11-09T00:01:00.000Z' }), createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: null });
+    await act(async () => { await mounted.result.current.refreshNewestMessages(sid, [savedId]); });
+    await act(async () => { await mounted.result.current.regenerate(savedId, CONFIG); });
+    expect(sendConversationTurnMock).toHaveBeenCalledTimes(1);
+    expect(mounted.result.current.session.messages.find(m => m.id === savedId)?.content).toBe(''); mounted.unmount();
+  });
+
+  it('retires the same-session conversation send on auth rotation without keeping a permanent thinking target', async () => {
+    let resolveExchange: (result: Awaited<ReturnType<Transport['sendConversationTurn']>>) => void = () => undefined;
+    sendConversationTurnMock.mockImplementationOnce(() => new Promise(resolve => { resolveExchange = resolve; }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    const sid = mounted.result.current.session.id;
+    let sending = Promise.resolve();
+    await act(async () => {
+      sending = mounted.result.current.send('Same-session pre-rotation prompt', CONFIG);
+      await vi.waitFor(() => expect(sendConversationTurnMock).toHaveBeenCalledTimes(1));
+    });
+    expect(mounted.result.current.isSending).toBe(true);
+    expect(mounted.result.current.session.messages.some(m => m.isStreaming)).toBe(true);
+    await act(async () => { fireAuthChanged(); });
+    expect(mounted.result.current.session.id).toBe(sid);
+    expect(mounted.result.current.isSending).toBe(false);
+    expect(mounted.result.current.session.messages.some(m => m.isStreaming)).toBe(false);
+    expect(closeSpy).toHaveBeenCalled();
+    await act(async () => {
+      resolveExchange({ turns: [{ messageId: 'obsolete:1:user', role: 'user', turnIndex: 1, from: 'user', content: 'Same-session pre-rotation prompt', ts: 0 }, { messageId: 'obsolete:2:agent', role: 'agent', turnIndex: 2, from: 'assistant', content: 'Obsolete response must not be adopted', ts: 0 }], lastSeq: 2 });
+      await sending;
+    });
+    expect(mounted.result.current.isSending).toBe(false);
+    expect(mounted.result.current.session.messages.some(m => m.content === 'Obsolete response must not be adopted')).toBe(false);
+    expect(sendConversationTurnMock).toHaveBeenCalledTimes(1);
+    expect(appendChatMessage).not.toHaveBeenCalled(); mounted.unmount();
+  });
+
+  it('does not flush a pre-invalidation buffered token tail into the next conversation target', async () => {
+    vi.useFakeTimers();
+    let resolveOld: (result: Awaited<ReturnType<Transport['sendConversationTurn']>>) => void = () => undefined;
+    let resolveNew: (result: Awaited<ReturnType<Transport['sendConversationTurn']>>) => void = () => undefined;
+    sendConversationTurnMock.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    let oldSending = Promise.resolve();
+    await act(async () => {
+      oldSending = mounted.result.current.send('Old buffered request', CONFIG);
+      await vi.waitFor(() => expect(sendConversationTurnMock).toHaveBeenCalledTimes(1));
+    });
+    if (!captured) throw new Error('no old actual transport subscription');
+    await act(async () => {
+      await captured!.onEvent({ eventId: 'old-buffer', runId: 'conv-run-1', nodeId: 'gate', type: 'output.chunk', sequence: 1, timestamp: '2026-11-09T00:00:00.000Z', schemaVersion: 3, payload: { chunk: 'Obsolete buffered tail' } });
+      fireAuthChanged();
+    });
+    sendConversationTurnMock.mockImplementationOnce(() => new Promise(resolve => { resolveNew = resolve; }));
+    let newSending = Promise.resolve();
+    await act(async () => {
+      newSending = mounted.result.current.send('New target question', CONFIG);
+      await vi.waitFor(() => expect(sendConversationTurnMock).toHaveBeenCalledTimes(2));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(mounted.result.current.isSending).toBe(true);
+    expect(mounted.result.current.session.messages.some(m => m.isStreaming && typeof m.content === 'string' && m.content.includes('Obsolete buffered tail'))).toBe(false);
+    await act(async () => { resolveOld({ turns: [], lastSeq: 0 }); await oldSending; });
+    expect(mounted.result.current.isSending).toBe(true);
+    await act(async () => {
+      resolveNew({ turns: [{ messageId: 'next:1:user', role: 'user', turnIndex: 1, from: 'user', content: 'New target question', ts: 0 }, { messageId: 'next:2:agent', role: 'agent', turnIndex: 2, from: 'assistant', content: 'New target reply', ts: 0 }], lastSeq: 2 });
+      await newSending;
+    });
+    expect(mounted.result.current.session.messages.some(m => m.content === 'New target reply')).toBe(true);
+    expect(mounted.result.current.session.messages.some(m => typeof m.content === 'string' && m.content.includes('Obsolete buffered tail'))).toBe(false);
+    mounted.unmount();
+  });
+
+  it('retires only the old conversation stream while leaving a newer workflow subscription and card usable', async () => {
+    failNextAsyncTurn();
+    let resolveAppend: (row: Awaited<ReturnType<typeof appendChatMessage>>) => void = () => undefined;
+    vi.mocked(appendChatMessage).mockImplementationOnce(() => new Promise(resolve => { resolveAppend = resolve; }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    let oldSending = Promise.resolve();
+    await act(async () => {
+      oldSending = mounted.result.current.send('Old conversation save', CONFIG);
+      await vi.waitFor(() => expect(appendChatMessage).toHaveBeenCalledTimes(1));
+    });
+    const oldSubscription = captured;
+    const oldCall = vi.mocked(appendChatMessage).mock.calls[0];
+    if (!oldSubscription || !oldCall) throw new Error('missing old owned operation');
+    await act(async () => { await mounted.result.current.runWorkflowMention(MENTION, 'independent workflow input'); });
+    const workflowSubscription = captured;
+    if (!workflowSubscription || workflowSubscription === oldSubscription) throw new Error('no new workflow subscription');
+    expect(workflowSubscription.runId).toBe('run-1');
+    await act(async () => { fireAuthChanged(); await oldSending; });
+    expect(oldSubscription.sub.close).toHaveBeenCalled();
+    expect(workflowSubscription.sub.close).not.toHaveBeenCalled();
+    await act(async () => {
+      resolveAppend({ sessionId: oldCall[0], messageId: savedId, role: 'user', content: oldCall[1].content, meta: oldCall[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' });
+      await workflowSubscription.onEvent(evt('run.completed', {}));
+    });
+    expect(mounted.result.current.session.messages.find(m => m.workflowRun?.runId === 'run-1')?.workflowRun?.status).toBe('completed');
+    expect(workflowSubscription.sub.close).toHaveBeenCalled();
+    expect(mounted.result.current.session.messages.some(m => m.id === savedId)).toBe(false); mounted.unmount();
+  });
+
+  it('cancels a held A frame on load-B/send-B and does not let old cleanup cancel the newer B frame', async () => {
+    const originalRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const originalCancel = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    const frames = new Map<number, FrameRequestCallback>(); let nextFrame = 0;
+    Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, writable: true, value: (callback: FrameRequestCallback) => { frames.set(++nextFrame, callback); return nextFrame; } });
+    Object.defineProperty(globalThis, 'cancelAnimationFrame', { configurable: true, writable: true, value: (frame: number) => { frames.delete(frame); } });
+    let resolveA: (result: Awaited<ReturnType<Transport['sendConversationTurn']>>) => void = () => undefined;
+    let resolveB: (result: Awaited<ReturnType<Transport['sendConversationTurn']>>) => void = () => undefined;
+    sendConversationTurnMock.mockImplementationOnce(() => new Promise(resolve => { resolveA = resolve; }));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    try {
+      let sendingA = Promise.resolve();
+      await act(async () => { sendingA = mounted.result.current.send('Session A request', CONFIG); await vi.waitFor(() => expect(sendConversationTurnMock).toHaveBeenCalledTimes(1)); });
+      const subscriptionA = captured; if (!subscriptionA) throw new Error('missing A subscription');
+      await act(async () => { await subscriptionA.onEvent({ eventId: 'a-chunk', runId: 'conv-run-1', nodeId: 'gate', type: 'output.chunk', sequence: 1, timestamp: '2026-11-09T00:00:00.000Z', schemaVersion: 3, payload: { chunk: 'Old A buffered tail' } }); });
+      expect(frames.size).toBe(1); // Prove the real batcher has not flushed A.
+      await act(async () => { await mounted.result.current.loadSessionFromBackend('session-b'); });
+      sendConversationTurnMock.mockImplementationOnce(() => new Promise(resolve => { resolveB = resolve; }));
+      let sendingB = Promise.resolve();
+      await act(async () => { sendingB = mounted.result.current.send('Session B request', CONFIG); await vi.waitFor(() => expect(sendConversationTurnMock).toHaveBeenCalledTimes(2)); });
+      expect(frames.size).toBe(0);
+      const subscriptionB = captured; if (!subscriptionB || subscriptionB === subscriptionA) throw new Error('missing B subscription');
+      await act(async () => { await subscriptionB.onEvent({ eventId: 'b-chunk', runId: 'conv-run-1', nodeId: 'gate', type: 'output.chunk', sequence: 1, timestamp: '2026-11-09T00:00:01.000Z', schemaVersion: 3, payload: { chunk: 'Current B tail' } }); });
+      expect(frames.size).toBe(1);
+      await act(async () => { resolveA({ turns: [], lastSeq: 0 }); await sendingA; });
+      expect(frames.size).toBe(1); expect(mounted.result.current.isSending).toBe(true);
+      await act(async () => { for (const [id, callback] of [...frames]) { frames.delete(id); callback(0); } });
+      expect(mounted.result.current.session.messages.some(m => m.isStreaming && m.content === 'Current B tail')).toBe(true);
+      expect(mounted.result.current.session.messages.some(m => typeof m.content === 'string' && m.content.includes('Old A buffered tail'))).toBe(false);
+      await act(async () => { resolveB({ turns: [{ messageId: 'b:1:user', role: 'user', turnIndex: 1, from: 'user', content: 'Session B request', ts: 0 }, { messageId: 'b:2:agent', role: 'agent', turnIndex: 2, from: 'assistant', content: 'B canonical answer', ts: 0 }], lastSeq: 2 }); await sendingB; });
+      expect(mounted.result.current.isSending).toBe(false);
+    } finally {
+      mounted.unmount();
+      if (originalRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', originalRaf); else Reflect.deleteProperty(globalThis, 'requestAnimationFrame');
+      if (originalCancel) Object.defineProperty(globalThis, 'cancelAnimationFrame', originalCancel); else Reflect.deleteProperty(globalThis, 'cancelAnimationFrame');
+    }
+  });
+
+  it('reconciles timeout then committed GET once and stays deduplicated through later canonical success', async () => {
+    vi.useFakeTimers(); failNextAsyncTurn();
+    let acknowledgeLate: (row: Awaited<ReturnType<typeof appendChatMessage>>) => void = () => undefined;
+    vi.mocked(appendChatMessage).mockImplementationOnce(() => new Promise(resolve => { acknowledgeLate = resolve; }));
+    const mounted = renderHook(() => useChatSession({ persist: true })); let sending = Promise.resolve();
+    await act(async () => { sending = mounted.result.current.send('Late committed exact text', CONFIG); await vi.waitFor(() => expect(appendChatMessage).toHaveBeenCalledTimes(1)); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); await sending; });
+    expect(mounted.result.current.session.messages).toHaveLength(2);
+    const call = vi.mocked(appendChatMessage).mock.calls[0]; if (!call) throw new Error('no timed-out append');
+    const row = { sessionId: call[0], messageId: savedId, role: 'user' as const, content: call[1].content, meta: call[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' };
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValue({ messages: [row], nextCursor: null });
+    await act(async () => { await mounted.result.current.refreshNewestMessages(call[0]); });
+    expect(mounted.result.current.session.messages.map(m => m.id)).toEqual([savedId]);
+    expect(mounted.result.current.session.messages[0]?.content).toBe('Late committed exact text');
+    await act(async () => { acknowledgeLate({ ...row, content: JSON.stringify({ role: 'user', content: 'Late response must not replace read text', createdAt: '2026-11-09T00:00:00.000Z' }) }); await Promise.resolve(); });
+    expect(mounted.result.current.session.messages[0]?.content).toBe('Late committed exact text');
+    await act(async () => { await mounted.result.current.refreshNewestMessages(call[0]); });
+    expect(mounted.result.current.session.messages.map(m => m.id)).toEqual([savedId]);
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ ...row, content: '{"deleted":true}', meta: JSON.stringify({ ...JSON.parse(row.meta ?? '{}'), deletedAt: '2026-11-09T00:01:00.000Z' }) }], nextCursor: null });
+    await act(async () => { await mounted.result.current.refreshNewestMessages(call[0]); });
+    await act(async () => { await mounted.result.current.send('Next canonical request', CONFIG); });
+    expect(mounted.result.current.session.messages.filter(m => m.id === savedId)).toHaveLength(1);
+    expect(mounted.result.current.session.messages.find(m => m.id === savedId)?.content).toBe('');
+    expect(mounted.result.current.session.messages.find(m => m.id === savedId)?.meta?.deletedAt).toBe('2026-11-09T00:01:00.000Z');
+    expect(mounted.result.current.session.messages.some(m => m.meta?.kind === 'failed-attempt-unsaved')).toBe(false);
+    expect(mounted.result.current.session.messages.some(m => m.content === 'ok')).toBe(true); mounted.unmount();
+  });
+  it('uses a fresh GET after a lost append response without adopting that POST as acknowledged', async () => {
+    failNextAsyncTurn(); vi.mocked(appendChatMessage).mockRejectedValueOnce(new Error('response lost after possible commit'));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    await act(async () => { await mounted.result.current.send('Lost response exact text', CONFIG); });
+    expect(mounted.result.current.session.messages).toHaveLength(2);
+    const call = vi.mocked(appendChatMessage).mock.calls[0]; if (!call) throw new Error('no attempted append');
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ sessionId: call[0], messageId: savedId, role: 'user', content: call[1].content, meta: call[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: null });
+    await act(async () => { await mounted.result.current.refreshNewestMessages(call[0]); });
+    expect(mounted.result.current.session.messages.map(m => m.id)).toEqual([savedId]);
+    expect(appendChatMessage).toHaveBeenCalledTimes(1); mounted.unmount();
+  });
+  it.each(['Other browser captured text', '<<redacted:synthetic>>'])('leaves conflicting or redacted late-read text unconfirmed: %s', async normalizedText => {
+      failNextAsyncTurn(); vi.mocked(appendChatMessage).mockRejectedValueOnce(new Error('unknown acknowledgement'));
+      const mounted = renderHook(() => useChatSession({ persist: true }));
+      await act(async () => { await mounted.result.current.send('Original local captured text', CONFIG); });
+      const call = vi.mocked(appendChatMessage).mock.calls[0]; if (!call) throw new Error('no attempted append');
+      vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ sessionId: call[0], messageId: savedId, role: 'user', content: JSON.stringify({ role: 'user', content: normalizedText, createdAt: '2026-11-09T00:00:00.000Z' }), meta: call[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: null });
+      await act(async () => { await mounted.result.current.refreshNewestMessages(call[0]); });
+      expect(mounted.result.current.session.messages.some(m => m.content === 'Original local captured text' && m.meta?.kind === 'failed-attempt-unsaved')).toBe(true);
+      expect(mounted.result.current.session.messages.find(m => m.id === savedId)?.content).toBe(normalizedText);
+      expect(mounted.result.current.session.messages).toHaveLength(3); mounted.unmount();
+  });
+  it('keeps a first-read tombstone blank while leaving unproven local correspondence explicitly unconfirmed', async () => {
+    failNextAsyncTurn(); vi.mocked(appendChatMessage).mockRejectedValueOnce(new Error('unknown acknowledgement'));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    await act(async () => { await mounted.result.current.send('Ambiguous local words', CONFIG); });
+    const call = vi.mocked(appendChatMessage).mock.calls[0]; if (!call) throw new Error('no attempted append');
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ sessionId: call[0], messageId: savedId, role: 'user', content: '{"deleted":true}', meta: JSON.stringify({ ...JSON.parse(call[1].meta ?? '{}'), deletedAt: '2026-11-09T00:01:00.000Z' }), createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: null });
+    await act(async () => { await mounted.result.current.refreshNewestMessages(call[0]); });
+    expect(mounted.result.current.session.messages.find(m => m.id === savedId)?.content).toBe('');
+    expect(mounted.result.current.session.messages.find(m => m.id === savedId)?.meta?.error).toBeUndefined();
+    expect(mounted.result.current.session.messages.some(m => m.content === 'Ambiguous local words' && m.meta?.kind === 'failed-attempt-unsaved')).toBe(true); mounted.unmount();
+  });
+  it('discards an auth-obsolete exact read rather than consuming the current local recovery pair', async () => {
+    failNextAsyncTurn(); vi.mocked(appendChatMessage).mockRejectedValueOnce(new Error('unknown acknowledgement'));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    await act(async () => { await mounted.result.current.send('Auth-owned recovery words', CONFIG); });
+    const call = vi.mocked(appendChatMessage).mock.calls[0]; if (!call) throw new Error('no attempted append');
+    let resolveRead: (page: Awaited<ReturnType<typeof listChatSessionMessagesPage>>) => void = () => undefined;
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => new Promise(resolve => { resolveRead = resolve; }));
+    let reading = Promise.resolve();
+    await act(async () => { reading = mounted.result.current.refreshNewestMessages(call[0]); });
+    await act(async () => { fireAuthChanged(); resolveRead({ messages: [{ sessionId: call[0], messageId: savedId, role: 'user', content: call[1].content, meta: call[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: null }); await reading; });
+    expect(mounted.result.current.session.messages.some(m => m.id === savedId)).toBe(false);
+    expect(mounted.result.current.session.messages.some(m => m.content === 'Auth-owned recovery words')).toBe(true); mounted.unmount();
+  });
+  it('rejects a same-SID ABA refresh after intervening session loads', async () => {
+    const mounted = renderHook(() => useChatSession({ persist: true })); const sid = mounted.result.current.session.id;
+    let resolveOld: (page: Awaited<ReturnType<typeof listChatSessionMessagesPage>>) => void = () => undefined;
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
+    let reading = Promise.resolve(); await act(async () => { reading = mounted.result.current.refreshNewestMessages(sid); });
+    await act(async () => { await mounted.result.current.loadSessionFromBackend('other-session'); await mounted.result.current.loadSessionFromBackend(sid); });
+    await act(async () => { resolveOld({ messages: [{ sessionId: sid, messageId: 'stale-read', role: 'user', content: 'obsolete A read', meta: null, createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: null }); await reading; });
+    expect(mounted.result.current.session.id).toBe(sid);
+    expect(mounted.result.current.session.messages.some(m => m.id === 'stale-read')).toBe(false); mounted.unmount();
+  });
+  it('does not let an old older-page completion replace a new loader cursor or loading state', async () => {
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [], nextCursor: 'cursor-a' });
+    await act(async () => { await mounted.result.current.loadSessionFromBackend('session-a'); });
+    let resolveA: (page: Awaited<ReturnType<typeof listChatSessionMessagesPage>>) => void = () => undefined;
+    let resolveB: (page: Awaited<ReturnType<typeof listChatSessionMessagesPage>>) => void = () => undefined;
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => new Promise(resolve => { resolveA = resolve; }));
+    let readingA = Promise.resolve(); await act(async () => { readingA = mounted.result.current.loadEarlierMessages(); });
+    expect(mounted.result.current.isLoadingEarlier).toBe(true);
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [], nextCursor: 'cursor-b' });
+    await act(async () => { await mounted.result.current.loadSessionFromBackend('session-b'); });
+    expect(mounted.result.current.isLoadingEarlier).toBe(false);
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => new Promise(resolve => { resolveB = resolve; }));
+    let readingB = Promise.resolve(); await act(async () => { readingB = mounted.result.current.loadEarlierMessages(); });
+    expect(vi.mocked(listChatSessionMessagesPage).mock.lastCall?.[1].before).toBe('cursor-b');
+    await act(async () => { resolveA({ messages: [{ sessionId: 'session-a', messageId: 'stale-a', role: 'user', content: 'stale page', meta: null, createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: 'bad-stale-cursor' }); await readingA; });
+    expect(mounted.result.current.isLoadingEarlier).toBe(true); expect(mounted.result.current.hasOlderMessages).toBe(true);
+    expect(mounted.result.current.session.messages.some(m => m.id === 'stale-a')).toBe(false);
+    await act(async () => { resolveB({ messages: [], nextCursor: null }); await readingB; });
+    expect(mounted.result.current.isLoadingEarlier).toBe(false); expect(mounted.result.current.hasOlderMessages).toBe(false); mounted.unmount();
+  });
+
+  it('reconciles an exact older-page proof at the local pair anchor without changing ordinary row order', async () => {
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ sessionId: 'private-older', messageId: 'ordinary-before', role: 'user', content: 'Ordinary retained words', meta: null, createdAt: '2026-11-08T00:00:00.000Z' }], nextCursor: 'older-proof' });
+    await act(async () => { await mounted.result.current.loadSessionFromBackend('private-older'); });
+    failNextAsyncTurn(); vi.mocked(appendChatMessage).mockRejectedValueOnce(new Error('unknown acknowledgement'));
+    await act(async () => { await mounted.result.current.send('Older-page exact text', CONFIG); });
+    const call = vi.mocked(appendChatMessage).mock.calls[0]; if (!call) throw new Error('missing attempted failed append');
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ sessionId: call[0], messageId: savedId, role: 'user', content: call[1].content, meta: call[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: null });
+    await act(async () => { await mounted.result.current.loadEarlierMessages(); });
+    expect(mounted.result.current.session.messages.map(m => m.id)).toEqual(['ordinary-before', savedId]);
+    expect(mounted.result.current.hasOlderMessages).toBe(false); expect(mounted.result.current.isLoadingEarlier).toBe(false); mounted.unmount();
+  });
+  it('retires an auth-obsolete older read without applying its late error or clearing a newer loader', async () => {
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [], nextCursor: 'same-cursor' });
+    await act(async () => { await mounted.result.current.loadSessionFromBackend('same-session'); });
+    let rejectOld: (reason: Error) => void = () => undefined;
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject; }));
+    let readingOld = Promise.resolve(); await act(async () => { readingOld = mounted.result.current.loadEarlierMessages(); });
+    expect(mounted.result.current.isLoadingEarlier).toBe(true);
+    await act(async () => { fireAuthChanged(); });
+    expect(mounted.result.current.isLoadingEarlier).toBe(false);
+    let resolveNew: (page: Awaited<ReturnType<typeof listChatSessionMessagesPage>>) => void = () => undefined;
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => new Promise(resolve => { resolveNew = resolve; }));
+    let readingNew = Promise.resolve(); await act(async () => { readingNew = mounted.result.current.loadEarlierMessages(); });
+    await act(async () => { rejectOld(new Error('obsolete error must not surface')); await readingOld; });
+    expect(mounted.result.current.error).toBeNull(); expect(mounted.result.current.isLoadingEarlier).toBe(true);
+    await act(async () => { resolveNew({ messages: [], nextCursor: null }); await readingNew; });
+    expect(mounted.result.current.isLoadingEarlier).toBe(false); mounted.unmount();
+  });
+  it('does not consume a pair from a normalized row claiming another session in the read response', async () => {
+    failNextAsyncTurn(); vi.mocked(appendChatMessage).mockRejectedValueOnce(new Error('unknown acknowledgement'));
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    await act(async () => { await mounted.result.current.send('Own-session captured text', CONFIG); });
+    const call = vi.mocked(appendChatMessage).mock.calls[0]; if (!call) throw new Error('missing attempted failed append');
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ sessionId: 'other-session', messageId: savedId, role: 'user', content: call[1].content, meta: call[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' }], nextCursor: null });
+    await act(async () => { await mounted.result.current.refreshNewestMessages(call[0]); });
+    expect(mounted.result.current.session.messages.some(m => m.id === savedId)).toBe(false);
+    expect(mounted.result.current.session.messages.some(m => m.content === 'Own-session captured text' && m.meta?.kind === 'failed-attempt-unsaved')).toBe(true); mounted.unmount();
+  });
+
+  it.each(['A-first', 'B-first'])('keeps two independently current older lifecycle refreshes in %s completion order', async completionOrder => {
+    const sid = 'concurrent-lifecycle';
+    const row = (messageId: string, content: string, meta: string | null = null) => ({ sessionId: sid, messageId, role: 'user' as const, content, meta, createdAt: '2026-11-09T00:00:00.000Z' });
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [row('old-a', 'A before edit'), row('old-b', 'B before edit')], nextCursor: 'initial-older' });
+    await act(async () => { await mounted.result.current.loadSessionFromBackend(sid); });
+    const subscriptionsBefore = subscribeCount;
+    const closesBefore = closeSpy.mock.calls.length;
+    let resolveA: (page: Awaited<ReturnType<typeof listChatSessionMessagesPage>>) => void = () => undefined;
+    let resolveB: (page: Awaited<ReturnType<typeof listChatSessionMessagesPage>>) => void = () => undefined;
+    let newestReads = 0;
+    vi.mocked(listChatSessionMessagesPage).mockImplementation((_sessionId, options) => {
+      if (!options.before) {
+        newestReads++;
+        return Promise.resolve({ messages: [row('newest', 'Unrelated newest row')], nextCursor: newestReads === 1 ? 'cursor-a' : 'cursor-b' });
+      }
+      if (options.before === 'cursor-a') return new Promise(resolve => { resolveA = resolve; });
+      if (options.before === 'cursor-b') return new Promise(resolve => { resolveB = resolve; });
+      return Promise.reject(new Error('Unexpected lifecycle cursor'));
+    });
+    let refreshA = Promise.resolve(), refreshB = Promise.resolve();
+    await act(async () => {
+      refreshA = mounted.result.current.refreshNewestMessages(sid, ['old-a']);
+      await vi.waitFor(() => expect(listChatSessionMessagesPage).toHaveBeenCalledWith(sid, expect.objectContaining({ before: 'cursor-a' })));
+      refreshB = mounted.result.current.refreshNewestMessages(sid, ['old-b']);
+      await vi.waitFor(() => expect(listChatSessionMessagesPage).toHaveBeenCalledWith(sid, expect.objectContaining({ before: 'cursor-b' })));
+    });
+    const finishA = async () => { resolveA({ messages: [row('old-a', 'A after edit', JSON.stringify({ editedAt: '2026-11-09T00:01:00.000Z' }))], nextCursor: null }); await refreshA; };
+    const finishB = async () => { resolveB({ messages: [row('old-b', 'B after edit', JSON.stringify({ editedAt: '2026-11-09T00:02:00.000Z' }))], nextCursor: null }); await refreshB; };
+    await act(async () => { if (completionOrder === 'A-first') { await finishA(); await finishB(); } else { await finishB(); await finishA(); } });
+    expect(mounted.result.current.session.messages.find(m => m.id === 'old-a')?.content).toBe('A after edit');
+    expect(mounted.result.current.session.messages.find(m => m.id === 'old-b')?.content).toBe('B after edit');
+    expect(mounted.result.current.session.messages.find(m => m.id === 'old-a')?.meta?.editedAt).toBe('2026-11-09T00:01:00.000Z');
+    expect(mounted.result.current.session.messages.find(m => m.id === 'old-b')?.meta?.editedAt).toBe('2026-11-09T00:02:00.000Z');
+    expect(mounted.result.current.session.messages.filter(m => m.id === 'newest')).toHaveLength(1);
+    expect(mounted.result.current.hasOlderMessages).toBe(true); expect(mounted.result.current.isLoadingEarlier).toBe(false);
+    expect(subscribeCount).toBe(subscriptionsBefore); expect(closeSpy.mock.calls.length).toBe(closesBefore); mounted.unmount();
+  });
+
+  it.each([false, true])('keeps deleted failed state blank after a delayed live refresh with local pair %s', withPair => {
+    // The pending GET starts while the live row exists, then returns after a newer deletion.
+    return (async () => {
+      failNextAsyncTurn(); vi.mocked(appendChatMessage).mockRejectedValueOnce(new Error('unknown acknowledgement'));
+      const mounted = renderHook(() => useChatSession({ persist: true }));
+      await act(async () => { await mounted.result.current.send('Deleted captured text', CONFIG); });
+      const call = vi.mocked(appendChatMessage).mock.calls[0]; if (!call) throw new Error('missing failed append');
+      const live = { sessionId: call[0], messageId: savedId, role: 'user' as const, content: call[1].content, meta: call[1].meta ?? null, createdAt: '2026-11-09T00:00:00.000Z' };
+      if (!withPair) {
+        vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [live], nextCursor: null });
+        await act(async () => { await mounted.result.current.refreshNewestMessages(call[0]); });
+        expect(mounted.result.current.session.messages.map(m => m.id)).toEqual([savedId]);
+      }
+      let finishLive: (page: Awaited<ReturnType<typeof listChatSessionMessagesPage>>) => void = () => undefined;
+      vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => new Promise(resolve => { finishLive = resolve; }));
+      let delayed = Promise.resolve(); await act(async () => { delayed = mounted.result.current.refreshNewestMessages(call[0]); });
+      vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ ...live, content: '{"deleted":true}', meta: JSON.stringify({ ...JSON.parse(live.meta ?? '{}'), deletedAt: '2026-11-09T00:01:00.000Z' }) }], nextCursor: null });
+      await act(async () => { await mounted.result.current.refreshNewestMessages(call[0]); });
+      expect(mounted.result.current.session.messages.find(m => m.id === savedId)?.content).toBe('');
+      if (withPair) expect(mounted.result.current.session.messages.filter(m => m.meta?.kind === 'failed-attempt-unsaved')).toHaveLength(2);
+      await act(async () => { finishLive({ messages: [live], nextCursor: null }); await delayed; });
+      const deleted = mounted.result.current.session.messages.find(m => m.id === savedId);
+      expect(mounted.result.current.session.messages.map(m => m.id)).toEqual([savedId]);
+      expect(deleted?.content).toBe(''); expect(deleted?.meta?.kind).toBe('failed-attempt-tombstone');
+      expect(deleted?.meta?.deletedAt).toBe('2026-11-09T00:01:00.000Z');
+      expect(deleted?.meta?.error).toBeUndefined(); expect(deleted?.meta?.failedAttempt).toBeUndefined(); expect(deleted?.meta?.failedAttemptHistory).toBeUndefined(); expect(deleted?.meta?.failedAttemptDraft).toBeUndefined();
+      expect(deleted?.meta?.failedAttemptOrder).toEqual({ runId: 'conv-run-1', turnIndex: 1, sequence: 1 });
+      await act(async () => { await mounted.result.current.send('Later canonical request', CONFIG); });
+      expect(mounted.result.current.session.messages.find(m => m.id === savedId)?.content).toBe('');
+      expect(mounted.result.current.session.messages.filter(m => m.id === savedId)).toHaveLength(1); mounted.unmount();
+    })();
+  });
+
+  it('keeps a current failed tombstone blank when older pagination returns its former live row', async () => {
+    const sid = 'deleted-pagination';
+    const live = { sessionId: sid, messageId: savedId, role: 'user' as const, content: JSON.stringify({ role: 'user', content: 'Deleted older text', createdAt: '2026-11-09T00:00:00.000Z' }), meta: JSON.stringify({ kind: 'failed-conversation-attempt', failedAttempt: { v: 1, runId: 'conv-run-1', nodeId: 'gate', eventId: 'failure-1', sequence: 1, startSeq: 0, turnIndex: 1, code: 'internal_error' } }), createdAt: '2026-11-09T00:00:00.000Z' };
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [live], nextCursor: 'older-live' });
+    await act(async () => { await mounted.result.current.loadSessionFromBackend(sid); });
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [{ ...live, content: '{"deleted":true}', meta: JSON.stringify({ ...JSON.parse(live.meta), deletedAt: '2026-11-09T00:01:00.000Z' }) }], nextCursor: null });
+    await act(async () => { await mounted.result.current.refreshNewestMessages(sid); });
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [live], nextCursor: null });
+    await act(async () => { await mounted.result.current.loadEarlierMessages(); });
+    expect(mounted.result.current.session.messages.map(m => m.id)).toEqual([savedId]);
+    const deleted = mounted.result.current.session.messages[0];
+    expect(deleted?.content).toBe(''); expect(deleted?.meta?.error).toBeUndefined(); expect(deleted?.meta?.failedAttempt).toBeUndefined();
+    expect(deleted?.meta?.kind).toBe('failed-attempt-tombstone'); expect(deleted?.meta?.deletedAt).toBe('2026-11-09T00:01:00.000Z');
+    expect(mounted.result.current.hasOlderMessages).toBe(false); expect(mounted.result.current.isLoadingEarlier).toBe(false); mounted.unmount();
+  });
+
+});
+
+// These are real-hook lifecycle controls. The deferred values sit only at the
+// existing client/transport seams; no hook owner/ref/cleanup is patched by a test.
+describe('same-props and real replay ownership of the mounted chat session', () => {
+  type Page = Awaited<ReturnType<typeof listChatSessionMessagesPage>>;
+  type SavedRow = Awaited<ReturnType<typeof appendChatMessage>>;
+  type Exchange = Awaited<ReturnType<Transport['sendConversationTurn']>>;
+  const normalizedId = 'fa_' + 'b'.repeat(56);
+  const at = '2026-11-09T00:00:00.000Z';
+  function held<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+    return { promise, resolve, reject };
+  }
+  function plainRow(sid: string, id: string, text: string): Page['messages'][number] {
+    return { sessionId: sid, messageId: id, role: 'user', content: JSON.stringify({ role: 'user', content: text, createdAt: at }), meta: null, createdAt: at };
+  }
+  function acknowledged(call: Parameters<typeof appendChatMessage>): SavedRow {
+    return { sessionId: call[0], messageId: normalizedId, role: 'user', content: call[1].content, meta: call[1].meta ?? null, createdAt: at };
+  }
+  function answer(text: string, reply: string, prefix: string): Exchange {
+    return { turns: [
+      { messageId: prefix + ':user', role: 'user', turnIndex: 1, from: 'user', content: text, ts: 0 },
+      { messageId: prefix + ':agent', role: 'agent', turnIndex: 2, from: 'assistant', content: reply, ts: 0 },
+    ], lastSeq: 2 };
+  }
+  function expectManualTurnWrites(sid: string, prefix: string, text: string, reply: string) {
+    expectCalledWithPrefix(vi.mocked(appendChatMessage), sid, expect.objectContaining({
+      messageId: prefix + '_user', role: 'user', content: expect.stringContaining(JSON.stringify(text)),
+    }));
+    expectCalledWithPrefix(vi.mocked(appendChatMessage), sid, expect.objectContaining({
+      messageId: prefix + '_agent', role: 'assistant', content: expect.stringContaining(JSON.stringify(reply)),
+    }));
+  }
+  function failNextOwnedTurn() {
+    sendConversationTurnMock.mockImplementationOnce(async () => {
+      if (!captured) throw new Error('no real run subscription for failed-turn fixture');
+      await captured.onEvent({ eventId: 'lifecycle-failure', runId: 'conv-run-1', nodeId: 'gate', type: 'openwop-app.ai.message-error', sequence: 1, timestamp: at, schemaVersion: 3, payload: { conversationId: 'conv-run-1:gate:0', turnIndex: 1, code: 'internal_error', message: 'safe lifecycle failure' } });
+      return { turns: [], lastSeq: 0 };
+    });
+  }
+
+  it('G1 admits a held same-props refresh once at its recovery anchor without stealing the older cursor or a newer answer', async () => {
+    const sid = 'same-props-read';
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [], nextCursor: 'initial-older' });
+    const mounted = renderHook(({ participants }) => useChatSession({ persist: true, sessionId: sid, participants }), { initialProps: { participants: ['agent:host:guide'] } });
+    await waitFor(() => expect(mounted.result.current.isHydrating).toBe(false));
+    failNextOwnedTurn();
+    vi.mocked(appendChatMessage).mockRejectedValueOnce(new Error('optional acknowledgement unknown'));
+    await act(async () => { await mounted.result.current.send('Same-props captured failure', CONFIG); });
+    const call = vi.mocked(appendChatMessage).mock.calls[0];
+    if (!call) throw new Error('no actual optional failed-row append');
+    const reading = held<Page>();
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => reading.promise);
+    let refreshed = Promise.resolve();
+    act(() => { refreshed = mounted.result.current.refreshNewestMessages(sid); });
+    await waitFor(() => expect(listChatSessionMessagesPage).toHaveBeenCalledTimes(2));
+    mounted.rerender({ participants: ['agent:host:guide'] });
+    sendConversationTurnMock.mockResolvedValueOnce(answer('A distinct current request', 'A newer current answer', 'g1-current'));
+    await act(async () => { await mounted.result.current.send('A distinct current request', CONFIG); });
+    await act(async () => { reading.resolve({ messages: [acknowledged(call)], nextCursor: 'refresh-must-not-own-cursor' }); await refreshed; });
+    expect(mounted.result.current.session.messages.filter(message => message.id === normalizedId)).toHaveLength(1);
+    expect(mounted.result.current.session.messages.map(message => message.content)).toEqual(['Same-props captured failure', 'A distinct current request', 'A newer current answer']);
+    expect(mounted.result.current.session.messages.some(message => message.meta?.kind === 'failed-attempt-unsaved')).toBe(false);
+    expect(mounted.result.current.hasOlderMessages).toBe(true);
+    expect(mounted.result.current.isSending).toBe(false);
+    expect(appendChatMessage).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(appendChatMessage).mock.calls.filter(args => args[1].messageId === call[1].messageId)).toHaveLength(1);
+    expectManualTurnWrites(sid, 'g1-current', 'A distinct current request', 'A newer current answer');
+    expect(updateChatMessage).not.toHaveBeenCalled();
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [], nextCursor: null });
+    await act(async () => { await mounted.result.current.loadEarlierMessages(); });
+    expect(vi.mocked(listChatSessionMessagesPage).mock.lastCall).toEqual([sid, { limit: 50, before: 'initial-older' }]);
+    expect(mounted.result.current.isLoadingEarlier).toBe(false);
+    mounted.unmount();
+  });
+
+  it('G2 keeps a real held failed-save acknowledgement current across an equal-props rerender and permits a distinct manual answer', async () => {
+    const pending = held<SavedRow>();
+    failNextOwnedTurn();
+    vi.mocked(appendChatMessage).mockImplementationOnce(() => pending.promise);
+    const mounted = renderHook(({ participants }) => useChatSession({ persist: true, detached: true, participants }), { initialProps: { participants: ['agent:host:guide'] } });
+    const sid = mounted.result.current.session.id;
+    let sending = Promise.resolve();
+    act(() => { sending = mounted.result.current.send('Same-props pending save', CONFIG); });
+    await waitFor(() => expect(appendChatMessage).toHaveBeenCalledTimes(1));
+    const call = vi.mocked(appendChatMessage).mock.calls[0];
+    if (!call) throw new Error('missing held real append');
+    expect(appendSignal(call[2])?.aborted).toBe(false);
+    mounted.rerender({ participants: ['agent:host:guide'] });
+    expect(appendSignal(call[2])?.aborted).toBe(false);
+    await act(async () => { pending.resolve(acknowledged(call)); await sending; });
+    expect(mounted.result.current.session.id).toBe(sid);
+    expect(mounted.result.current.session.messages).toHaveLength(1);
+    expect(mounted.result.current.session.messages[0]).toMatchObject({ id: normalizedId, content: 'Same-props pending save', meta: { error: { code: 'internal_error' } } });
+    expect(mounted.result.current.isSending).toBe(false);
+    sendConversationTurnMock.mockResolvedValueOnce(answer('New manual request', 'New manual answer', 'g2-current'));
+    await act(async () => { await mounted.result.current.send('New manual request', CONFIG); });
+    expect(mounted.result.current.session.messages.filter(message => message.id === normalizedId)).toHaveLength(1);
+    expect(mounted.result.current.session.messages.some(message => message.content === 'New manual answer')).toBe(true);
+    expect(JSON.stringify(sendConversationTurnMock.mock.lastCall?.[2])).not.toContain('Same-props pending save');
+    expect(sendConversationTurnMock).toHaveBeenCalledTimes(2);
+    expect(appendChatMessage).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(appendChatMessage).mock.calls.filter(args => args[1].messageId === call[1].messageId)).toHaveLength(1);
+    expectManualTurnWrites(sid, 'g2-current', 'New manual request', 'New manual answer');
+    expect(updateChatMessage).not.toHaveBeenCalled();
+    expect(mounted.result.current.isSending).toBe(false);
+    mounted.unmount();
+  });
+
+  it('G3 retires a held save on a public same-SID load before any newer send can mask the load-generation fence', async () => {
+    const sid = 'same-sid-save-owner';
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [], nextCursor: null });
+    const mounted = renderHook(() => useChatSession({ persist: true, sessionId: sid }));
+    await waitFor(() => expect(mounted.result.current.isHydrating).toBe(false));
+    failNextOwnedTurn();
+    const pending = held<SavedRow>();
+    vi.mocked(appendChatMessage).mockImplementationOnce(() => pending.promise);
+    let sending = Promise.resolve();
+    act(() => { sending = mounted.result.current.send('Before same-SID reload', CONFIG); });
+    await waitFor(() => expect(appendChatMessage).toHaveBeenCalledTimes(1));
+    const call = vi.mocked(appendChatMessage).mock.calls[0];
+    if (!call) throw new Error('missing same-SID held append');
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [plainRow(sid, 'current-loaded', 'Current loaded row')], nextCursor: 'same-sid-older', conversationRunId: 'conv-run-1' });
+    await act(async () => { await mounted.result.current.loadSessionFromBackend(sid); });
+    expect(sendConversationTurnMock).toHaveBeenCalledTimes(1);
+    await act(async () => { pending.resolve(acknowledged(call)); await sending; });
+    expect(mounted.result.current.session.id).toBe(sid);
+    expect(mounted.result.current.session.conversationRunId).toBe('conv-run-1');
+    expect(mounted.result.current.session.messages.map(message => message.content)).toEqual(['Current loaded row']);
+    expect(mounted.result.current.session.messages.some(message => message.id === normalizedId)).toBe(false);
+    expect(mounted.result.current.hasOlderMessages).toBe(true);
+    expect(mounted.result.current.isSending).toBe(false);
+    sendConversationTurnMock.mockResolvedValueOnce(answer('After same-SID reload', 'Fresh same-SID answer', 'g3-current'));
+    await act(async () => { await mounted.result.current.send('After same-SID reload', CONFIG); });
+    expect(mounted.result.current.session.messages.some(message => message.content === 'Fresh same-SID answer')).toBe(true);
+    expect(appendChatMessage).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(appendChatMessage).mock.calls.filter(args => args[1].messageId === call[1].messageId)).toHaveLength(1);
+    expectManualTurnWrites(sid, 'g3-current', 'After same-SID reload', 'Fresh same-SID answer');
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [], nextCursor: null });
+    await act(async () => { await mounted.result.current.loadEarlierMessages(); });
+    expect(vi.mocked(listChatSessionMessagesPage).mock.lastCall).toEqual([sid, { limit: 50, before: 'same-sid-older' }]);
+    mounted.unmount();
+  });
+
+  it('G4 refuses the first parent-effect read after real StrictMode cleanup and admits a fresh read after re-setup', async () => {
+    const retired = held<Page>();
+    const current = held<Page>();
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => retired.promise).mockImplementationOnce(() => current.promise);
+    let setups = 0;
+    let cleanups = 0;
+    let firstRead = Promise.resolve();
+    const mounted = renderHook(() => {
+      const chat = useChatSession({ persist: false });
+      const { refreshNewestMessages, session: { id: sessionId } } = chat;
+      const started = useRef(false);
+      useEffect(() => {
+        setups += 1;
+        if (!started.current) {
+          started.current = true;
+          firstRead = refreshNewestMessages(sessionId);
+        }
+        return () => { cleanups += 1; };
+      }, [refreshNewestMessages, sessionId]);
+      return chat;
+    }, { wrapper: ({ children }) => <StrictMode>{children}</StrictMode> });
+    await waitFor(() => expect(listChatSessionMessagesPage).toHaveBeenCalledTimes(1));
+    expect(setups).toBe(2);
+    expect(cleanups).toBe(1);
+    const first = firstRead;
+    const sid = mounted.result.current.session.id;
+    let secondRead = Promise.resolve();
+    act(() => { secondRead = mounted.result.current.refreshNewestMessages(sid); });
+    await waitFor(() => expect(listChatSessionMessagesPage).toHaveBeenCalledTimes(2));
+    await act(async () => { retired.resolve({ messages: [plainRow(sid, 'replayed-obsolete', 'Retired replay row')], nextCursor: null }); await first; });
+    expect(mounted.result.current.session.messages.some(message => message.content === 'Retired replay row')).toBe(false);
+    await act(async () => { current.resolve({ messages: [plainRow(sid, 'replayed-current', 'Current replay row')], nextCursor: null }); await secondRead; });
+    expect(mounted.result.current.session.messages.map(message => message.content)).toEqual(['Current replay row']);
+    expect(mounted.result.current.session.id).toBe(sid);
+    expect(createChatSession).not.toHaveBeenCalled();
+    expect(appendChatMessage).not.toHaveBeenCalled();
+    expect(sendConversationTurnMock).not.toHaveBeenCalled();
+    mounted.unmount();
+    expect(cleanups).toBe(2);
+  });
+
+  it('G5 completes one StrictMode backend hydration and leaves manual send, refresh and the real older cursor usable', async () => {
+    const sid = 'strict-initial-hydration';
+    const hydration = held<Page>();
+    // ADR 1149: StrictMode's setup/cleanup retires the first mount read and the remount
+    // restarts it, so two reads of the same held page are issued and only one applies.
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => hydration.promise).mockImplementationOnce(() => hydration.promise);
+    const mounted = renderHook(() => useChatSession({ persist: true, sessionId: sid }), { wrapper: ({ children }) => <StrictMode>{children}</StrictMode> });
+    await waitFor(() => expect(listChatSessionMessagesPage).toHaveBeenCalledTimes(2));
+    expect(mounted.result.current.isHydrating).toBe(true);
+    await act(async () => { hydration.resolve({ messages: [plainRow(sid, 'strict-baseline', 'Strict baseline')], nextCursor: 'strict-older', conversationRunId: 'conv-run-1' }); });
+    await waitFor(() => expect(mounted.result.current.isHydrating).toBe(false));
+    expect(mounted.result.current.session.messages.map(message => message.content)).toEqual(['Strict baseline']);
+    expect(listChatSessionMessagesPage).toHaveBeenCalledTimes(2);
+    expect(appendChatMessage).not.toHaveBeenCalled();
+    sendConversationTurnMock.mockResolvedValueOnce(answer('Strict current request', 'Strict current answer', 'g5-current'));
+    await act(async () => { await mounted.result.current.send('Strict current request', CONFIG); });
+    expect(mounted.result.current.isSending).toBe(false);
+    expect(mounted.result.current.session.messages.some(message => message.content === 'Strict current answer')).toBe(true);
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [plainRow(sid, 'strict-refreshed', 'Strict refreshed row')], nextCursor: 'refresh-not-pagination' });
+    await act(async () => { await mounted.result.current.refreshNewestMessages(sid); });
+    expect(mounted.result.current.session.messages.some(message => message.content === 'Strict refreshed row')).toBe(true);
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [plainRow(sid, 'strict-old', 'Strict older row')], nextCursor: null });
+    await act(async () => { await mounted.result.current.loadEarlierMessages(); });
+    expect(vi.mocked(listChatSessionMessagesPage).mock.lastCall).toEqual([sid, { limit: 50, before: 'strict-older' }]);
+    expect(mounted.result.current.session.messages[0]?.content).toBe('Strict older row');
+    expect(mounted.result.current.hasOlderMessages).toBe(false);
+    expect(mounted.result.current.isLoadingEarlier).toBe(false);
+    expect(appendChatMessage).toHaveBeenCalledTimes(2);
+    expectManualTurnWrites(sid, 'g5-current', 'Strict current request', 'Strict current answer');
+    mounted.unmount();
+  });
+
+  it('G6 aborts a real unmounted held save and never lets its ACK retire a fresh same-props StrictMode operation', async () => {
+    const sid = 'unmount-remount-same-props';
+    const options = { persist: true, sessionId: sid, participants: ['agent:host:guide'] };
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [], nextCursor: null });
+    const first = renderHook(() => useChatSession(options));
+    await waitFor(() => expect(first.result.current.isHydrating).toBe(false));
+    failNextOwnedTurn();
+    const pending = held<SavedRow>();
+    vi.mocked(appendChatMessage).mockImplementationOnce(() => pending.promise);
+    let oldSend = Promise.resolve();
+    act(() => { oldSend = first.result.current.send('Unmounted failure text', CONFIG); });
+    await waitFor(() => expect(appendChatMessage).toHaveBeenCalledTimes(1));
+    const call = vi.mocked(appendChatMessage).mock.calls[0];
+    if (!call) throw new Error('missing real append before unmount');
+    first.unmount();
+    expect(appendSignal(call[2])?.aborted).toBe(true);
+    // ADR 1149: the StrictMode remount retires and restarts the mount read; both get the fresh baseline.
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [plainRow(sid, 'fresh-baseline', 'Fresh mount baseline')], nextCursor: 'fresh-mount-older', conversationRunId: 'conv-run-1' });
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [plainRow(sid, 'fresh-baseline', 'Fresh mount baseline')], nextCursor: 'fresh-mount-older', conversationRunId: 'conv-run-1' });
+    const second = renderHook(() => useChatSession(options), { wrapper: ({ children }) => <StrictMode>{children}</StrictMode> });
+    await waitFor(() => expect(second.result.current.isHydrating).toBe(false));
+    const current = held<Exchange>();
+    sendConversationTurnMock.mockImplementationOnce(() => current.promise);
+    let currentSend = Promise.resolve();
+    act(() => { currentSend = second.result.current.send('Fresh mount question', CONFIG); });
+    await waitFor(() => expect(sendConversationTurnMock).toHaveBeenCalledTimes(2));
+    expect(second.result.current.isSending).toBe(true);
+    await act(async () => { pending.resolve(acknowledged(call)); await oldSend; });
+    expect(second.result.current.isSending).toBe(true);
+    expect(second.result.current.session.messages.some(message => message.id === normalizedId || message.content === 'Unmounted failure text')).toBe(false);
+    expect(second.result.current.hasOlderMessages).toBe(true);
+    await act(async () => { current.resolve(answer('Fresh mount question', 'Fresh mount answer', 'g6-current')); await currentSend; });
+    expect(second.result.current.isSending).toBe(false);
+    expect(second.result.current.session.messages.some(message => message.content === 'Fresh mount answer')).toBe(true);
+    expect(appendChatMessage).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(appendChatMessage).mock.calls.filter(args => args[1].messageId === call[1].messageId)).toHaveLength(1);
+    expectManualTurnWrites(sid, 'g6-current', 'Fresh mount question', 'Fresh mount answer');
+    expect(updateChatMessage).not.toHaveBeenCalled();
+    second.unmount();
+  });
+
+  it('C1 ignores an obsolete same-SID 404 after a newer load and current answer instead of re-keying or creating a session', async () => {
+    const sid = 'obsolete-404-same-sid';
+    const changed = vi.fn();
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [], nextCursor: null });
+    const mounted = renderHook(() => useChatSession({ persist: true, sessionId: sid, onSessionIdChange: changed }));
+    await waitFor(() => expect(mounted.result.current.isHydrating).toBe(false));
+    const obsolete = held<Page>();
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => obsolete.promise);
+    let oldLoad = Promise.resolve();
+    act(() => { oldLoad = mounted.result.current.loadSessionFromBackend(sid); });
+    await waitFor(() => expect(listChatSessionMessagesPage).toHaveBeenCalledTimes(2));
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [plainRow(sid, 'current-load', 'Newer loaded row')], nextCursor: 'current-404-older', conversationRunId: 'conv-run-1' });
+    await act(async () => { await mounted.result.current.loadSessionFromBackend(sid); });
+    sendConversationTurnMock.mockResolvedValueOnce(answer('Current after overlapping loads', 'Current preserved answer', 'c1-current'));
+    await act(async () => { await mounted.result.current.send('Current after overlapping loads', CONFIG); });
+    expect(appendChatMessage).toHaveBeenCalledTimes(2);
+    const currentSession = JSON.stringify(mounted.result.current.session);
+    const creates = vi.mocked(createChatSession).mock.calls.length;
+    await act(async () => { obsolete.reject(new Error('not_found: chat_session "obsolete-404-same-sid" not found.')); await oldLoad; });
+    expect(mounted.result.current.session.id).toBe(sid);
+    expect(JSON.stringify(mounted.result.current.session)).toBe(currentSession);
+    expect(mounted.result.current.session.messages.some(message => message.content === 'Current preserved answer')).toBe(true);
+    expect(mounted.result.current.error).toBeNull();
+    expect(mounted.result.current.isSending).toBe(false);
+    expect(mounted.result.current.hasOlderMessages).toBe(true);
+    expect(changed).not.toHaveBeenCalled();
+    expect(createChatSession).toHaveBeenCalledTimes(creates);
+    expect(appendChatMessage).toHaveBeenCalledTimes(2);
+    expectManualTurnWrites(sid, 'c1-current', 'Current after overlapping loads', 'Current preserved answer');
+    expect(updateChatMessage).not.toHaveBeenCalled();
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [], nextCursor: null });
+    await act(async () => { await mounted.result.current.loadEarlierMessages(); });
+    expect(vi.mocked(listChatSessionMessagesPage).mock.lastCall).toEqual([sid, { limit: 50, before: 'current-404-older' }]);
+    mounted.unmount();
+  });
+
+  it('C1 control preserves ordinary current 404 recovery with one fresh session and one re-key callback', async () => {
+    const sid = 'current-404-control';
+    const changed = vi.fn();
+    vi.mocked(listChatSessionMessagesPage).mockRejectedValueOnce(new Error('not_found: chat_session "current-404-control" not found.'));
+    const mounted = renderHook(() => useChatSession({ persist: true, sessionId: sid, onSessionIdChange: changed }));
+    await waitFor(() => { expect(mounted.result.current.isHydrating).toBe(false); expect(changed).toHaveBeenCalledTimes(1); });
+    const fresh = mounted.result.current.session.id;
+    expect(fresh).not.toBe(sid);
+    expect(changed).toHaveBeenCalledWith(fresh, 'not_found'); // ADR 1149: the re-key names its reason
+    expect(createChatSession).toHaveBeenCalledTimes(1);
+    expectCalledWithPrefix(vi.mocked(createChatSession), expect.objectContaining({ sessionId: fresh }));
+    expect(listChatSessionMessagesPage).toHaveBeenCalledTimes(1);
+    expect(mounted.result.current.session.messages).toEqual([]);
+    expect(mounted.result.current.hasOlderMessages).toBe(false);
+    expect(mounted.result.current.error).toBeNull();
+    expect(mounted.result.current.isSending).toBe(false);
+    expect(openConversationSessionMock).not.toHaveBeenCalled();
+    expect(sendConversationTurnMock).not.toHaveBeenCalled();
+    expect(appendChatMessage).not.toHaveBeenCalled();
+    mounted.unmount();
+  });
+
+  it.each(['auth', 'load'])('C2 retires the original public send intent queued behind mount hydration on %s and permits only a fresh manual request', async retirement => {
+    const sid = 'queued-intent-' + retirement;
+    const hydration = held<Page>();
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => hydration.promise);
+    const mounted = renderHook(() => useChatSession({ persist: true, sessionId: sid }));
+    await waitFor(() => expect(listChatSessionMessagesPage).toHaveBeenCalledTimes(1));
+    let queued = Promise.resolve();
+    act(() => { queued = mounted.result.current.send('Retired queued user intent', CONFIG); });
+    expect(openConversationSessionMock).not.toHaveBeenCalled();
+    expect(sendConversationTurnMock).not.toHaveBeenCalled();
+    if (retirement === 'auth') {
+      act(() => { fireAuthChanged(); });
+    } else {
+      vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce({ messages: [plainRow(sid, 'newer-mount-view', 'Newer current view')], nextCursor: 'queued-current-older', conversationRunId: 'conv-run-1' });
+      await act(async () => { await mounted.result.current.loadSessionFromBackend(sid); });
+    }
+    await act(async () => { hydration.resolve({ messages: [], nextCursor: null, conversationRunId: 'conv-run-1' }); await queued; });
+    await waitFor(() => expect(mounted.result.current.isHydrating).toBe(false));
+    expect(sendConversationTurnMock).not.toHaveBeenCalled();
+    expect(openConversationSessionMock).not.toHaveBeenCalled();
+    expect(appendChatMessage).not.toHaveBeenCalled();
+    expect(mounted.result.current.session.messages.some(message => message.content === 'Retired queued user intent')).toBe(false);
+    expect(mounted.result.current.isSending).toBe(false);
+    sendConversationTurnMock.mockResolvedValueOnce(answer('Fresh explicit user intent', 'Fresh explicit answer', 'c2-' + retirement));
+    await act(async () => { await mounted.result.current.send('Fresh explicit user intent', CONFIG); });
+    expect(sendConversationTurnMock).toHaveBeenCalledTimes(1);
+    expect(sendConversationTurnMock.mock.lastCall?.[2]).toEqual(expect.objectContaining({ content: 'Fresh explicit user intent' }));
+    expect(JSON.stringify(sendConversationTurnMock.mock.lastCall?.[2])).not.toContain('Retired queued user intent');
+    expect(mounted.result.current.session.messages.some(message => message.content === 'Fresh explicit answer')).toBe(true);
+    expect(mounted.result.current.isSending).toBe(false);
+    expect(appendChatMessage).toHaveBeenCalledTimes(2);
+    expectManualTurnWrites(sid, 'c2-' + retirement, 'Fresh explicit user intent', 'Fresh explicit answer');
+    mounted.unmount();
+  });
+});
+
+// Public-entry ownership boundaries. All held values are real low-level client
+// requests; the test never patches a hook ref, cleanup or ownership generation.
+describe('public chat load feedback and hydration waiter boundaries', () => {
+  type Page = Awaited<ReturnType<typeof listChatSessionMessagesPage>>;
+  type Ratings = Awaited<ReturnType<typeof getSessionFeedback>>;
+  type Exchange = Awaited<ReturnType<Transport['sendConversationTurn']>>;
+  const at = '2026-11-09T00:00:00.000Z';
+  function held<T>() {
+    let resolve!: (value: T) => void; let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+    return { promise, resolve, reject };
+  }
+  function page(sid: string, id: string, text: string, role: 'user' | 'assistant' = 'user'): Page {
+    return { messages: [{ sessionId: sid, messageId: id, role, content: JSON.stringify({ role, content: text, createdAt: at }), meta: null, createdAt: at }], nextCursor: 'owned-older', conversationRunId: 'conv-run-1' };
+  }
+  function answer(text: string, reply: string, prefix: string, offset = 0): Exchange {
+    return { turns: [
+      { messageId: prefix + ':user', role: 'user', turnIndex: offset + 1, from: 'user', content: text, ts: 0 },
+      { messageId: prefix + ':agent', role: 'agent', turnIndex: offset + 2, from: 'assistant', content: reply, ts: 0 },
+    ], lastSeq: offset + 2 };
+  }
+  function ownedCache(): readonly (readonly [string, string | null])[] {
+    return Object.keys(localStorage).sort().map(key => [key, localStorage.getItem(key)] as const);
+  }
+
+  it.each([
+    ['auth', 'success'], ['auth', 'error'], ['auth', 'not-found'],
+    ['reset', 'success'], ['reset', 'error'], ['reset', 'not-found'],
+    ['unmount', 'success'], ['unmount', 'not-found'],
+  ] as const)('L1 refuses a late public load after %s on %s without cache callback or backend effects and preserves a current manual send', async (transition, completion) => {
+    const sid = 'public-load-' + transition + '-' + completion;
+    const lateSid = sid + '-retired'; const changed = vi.fn();
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce(page(sid, 'baseline-row', 'Current baseline'));
+    const mounted = renderHook(() => useChatSession({ persist: true, sessionId: sid, onSessionIdChange: changed }));
+    let current = mounted; let oldLoad = Promise.resolve(); const delayed = held<Page>(); let entered = false;
+    try {
+      await waitFor(() => expect(mounted.result.current.isHydrating).toBe(false));
+      vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => { entered = true; return delayed.promise; });
+      act(() => { oldLoad = mounted.result.current.loadSessionFromBackend(lateSid); });
+      await waitFor(() => expect(entered).toBe(true));
+      expect(listChatSessionMessagesPage).toHaveBeenLastCalledWith(lateSid, { limit: 50 });
+      if (transition === 'auth') act(() => { fireAuthChanged(); });
+      else if (transition === 'reset') act(() => { mounted.result.current.reset(); });
+      else {
+        mounted.unmount();
+        // A real fresh instance plus public cache/backend/callback observations
+        // make this meaningful even though the old React result is now frozen.
+        vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce(page(sid, 'fresh-instance-row', 'Fresh mounted baseline'));
+        current = renderHook(() => useChatSession({ persist: true, detached: true, sessionId: sid }));
+        await waitFor(() => expect(current.result.current.isHydrating).toBe(false));
+      }
+      const state = JSON.stringify(current.result.current.session);
+      const cache = ownedCache(); const callbacks = changed.mock.calls.length;
+      const creates = vi.mocked(createChatSession).mock.calls.length;
+      const ratings = vi.mocked(getSessionFeedback).mock.calls.length;
+      if (completion === 'success') {
+        await act(async () => { delayed.resolve(page(lateSid, 'obsolete-row', 'Retired private load')); await oldLoad; });
+      } else {
+        await act(async () => { delayed.reject(new Error(completion === 'not-found' ? 'not_found: chat_session "retired-public-load" not found.' : 'retired-public-load-error')); await oldLoad; });
+      }
+      expect(JSON.stringify(current.result.current.session)).toBe(state);
+      expect(current.result.current.error).toBeNull();
+      expect(current.result.current.isSending).toBe(false);
+      expect(ownedCache()).toEqual(cache);
+      expect(changed).toHaveBeenCalledTimes(callbacks);
+      expect(createChatSession).toHaveBeenCalledTimes(creates);
+      expect(getSessionFeedback).toHaveBeenCalledTimes(ratings);
+      expect(appendChatMessage).not.toHaveBeenCalled();
+      expect(updateChatMessage).not.toHaveBeenCalled();
+      sendConversationTurnMock.mockResolvedValueOnce(answer('Fresh explicit request', 'Fresh explicit reply', 'public-' + transition + '-' + completion));
+      await act(async () => { await current.result.current.send('Fresh explicit request', CONFIG); });
+      expect(sendConversationTurnMock).toHaveBeenCalledTimes(1);
+      expect(sendConversationTurnMock.mock.lastCall?.[2]).toEqual(expect.objectContaining({ content: 'Fresh explicit request' }));
+      expect(current.result.current.session.messages.some(message => message.content === 'Fresh explicit reply')).toBe(true);
+      expect(current.result.current.isSending).toBe(false);
+      expect(appendChatMessage).toHaveBeenCalledTimes(2);
+    } finally {
+      await act(async () => { delayed.resolve(page(lateSid, 'cleanup-row', 'Owned cleanup only')); await oldLoad; });
+      current.unmount();
+    }
+  });
+
+  it('L1 cache control refuses an unmounted public load success from overwriting the owned singleton cache', async () => {
+    const sid = 'unmounted-singleton-current'; const retiredSid = 'unmounted-singleton-retired';
+    const mounted = renderHook(() => useChatSession({ persist: true }));
+    const delayed = held<Page>(); let entered = false; let loading = Promise.resolve(); let unmounted = false;
+    try {
+      vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce(page(sid, 'singleton-current', 'Owned singleton current row'));
+      await act(async () => { await mounted.result.current.loadSessionFromBackend(sid); });
+      vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => { entered = true; return delayed.promise; });
+      act(() => { loading = mounted.result.current.loadSessionFromBackend(retiredSid); });
+      await waitFor(() => expect(entered).toBe(true));
+      mounted.unmount(); unmounted = true;
+      const cache = ownedCache(); const creates = vi.mocked(createChatSession).mock.calls.length;
+      const ratings = vi.mocked(getSessionFeedback).mock.calls.length;
+      expect(cache.some(([, value]) => value?.includes('Owned singleton current row'))).toBe(true);
+      await act(async () => { delayed.resolve(page(retiredSid, 'retired-singleton-row', 'Retired singleton private row')); await loading; });
+      expect(ownedCache()).toEqual(cache);
+      expect(createChatSession).toHaveBeenCalledTimes(creates);
+      expect(getSessionFeedback).toHaveBeenCalledTimes(ratings);
+      expect(appendChatMessage).not.toHaveBeenCalled();
+      expect(updateChatMessage).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => { delayed.resolve(page(retiredSid, 'singleton-cleanup', 'Owned singleton cleanup')); await loading; });
+      if (!unmounted) mounted.unmount();
+    }
+  });
+
+  it.each(['auth', 'newer-load', 'reset-and-return'] as const)('L2 refuses delayed same-SID feedback after %s while a fresh current rating remains usable', async transition => {
+    const sid = 'feedback-same-sid-' + transition; const messageId = 'shared-feedback-row';
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce(page(sid, messageId, 'Initial reply', 'assistant'));
+    const mounted = renderHook(() => useChatSession({ persist: true, detached: true, sessionId: sid }));
+    const delayed = held<Ratings>(); let entered = false;
+    try {
+      await waitFor(() => expect(mounted.result.current.isHydrating).toBe(false));
+      vi.mocked(getSessionFeedback).mockImplementationOnce(() => { entered = true; return delayed.promise; });
+      vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce(page(sid, messageId, 'Before retirement', 'assistant'));
+      await act(async () => { await mounted.result.current.loadSessionFromBackend(sid); });
+      await waitFor(() => expect(entered).toBe(true));
+      if (transition === 'auth') {
+        act(() => { fireAuthChanged(); });
+        // No newer load may mask the auth fence by changing loadEpoch.
+        const authState = JSON.stringify(mounted.result.current.session);
+        const authCache = ownedCache();
+        expect(mounted.result.current.session.messages.find(message => message.id === messageId)?.feedback).toBeUndefined();
+        await act(async () => { delayed.resolve({ [messageId]: 'up' }); await delayed.promise; });
+        expect(JSON.stringify(mounted.result.current.session)).toBe(authState);
+        expect(mounted.result.current.session.messages.find(message => message.id === messageId)?.feedback).toBeUndefined();
+        expect(ownedCache()).toEqual(authCache);
+        expect(mounted.result.current.error).toBeNull();
+        expect(appendChatMessage).not.toHaveBeenCalled();
+        expect(updateChatMessage).not.toHaveBeenCalled();
+      }
+      if (transition === 'reset-and-return') act(() => { mounted.result.current.reset(); });
+      vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce(page(sid, messageId, 'Current reply with current rating', 'assistant'));
+      vi.mocked(getSessionFeedback).mockResolvedValueOnce({ [messageId]: 'down' });
+      await act(async () => { await mounted.result.current.loadSessionFromBackend(sid); });
+      await waitFor(() => expect(mounted.result.current.session.messages.find(message => message.id === messageId)?.feedback).toBe('negative'));
+      const current = JSON.stringify(mounted.result.current.session); const cache = ownedCache();
+      await act(async () => { delayed.resolve({ [messageId]: 'up' }); await delayed.promise; });
+      expect(JSON.stringify(mounted.result.current.session)).toBe(current);
+      expect(mounted.result.current.session.messages.find(message => message.id === messageId)?.feedback).toBe('negative');
+      expect(ownedCache()).toEqual(cache);
+      expect(mounted.result.current.error).toBeNull();
+      expect(appendChatMessage).not.toHaveBeenCalled();
+      expect(updateChatMessage).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => { delayed.resolve({}); await delayed.promise; });
+      mounted.unmount();
+    }
+  });
+
+  it('L2 control adopts genuine current delayed feedback without losing the current message or older cursor', async () => {
+    const sid = 'feedback-current-control'; const messageId = 'current-feedback-row';
+    const delayed = held<Ratings>(); let entered = false;
+    vi.mocked(getSessionFeedback).mockImplementationOnce(() => { entered = true; return delayed.promise; });
+    vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce(page(sid, messageId, 'Current assistant reply', 'assistant'));
+    const mounted = renderHook(() => useChatSession({ persist: true, detached: true, sessionId: sid }));
+    try {
+      await waitFor(() => expect(entered).toBe(true));
+      expect(mounted.result.current.session.messages.find(message => message.id === messageId)?.feedback).toBeUndefined();
+      await act(async () => { delayed.resolve({ [messageId]: 'down' }); await delayed.promise; });
+      await waitFor(() => expect(mounted.result.current.session.messages.find(message => message.id === messageId)?.feedback).toBe('negative'));
+      expect(mounted.result.current.session.messages.find(message => message.id === messageId)?.content).toBe('Current assistant reply');
+      expect(mounted.result.current.session.id).toBe(sid);
+      expect(mounted.result.current.hasOlderMessages).toBe(true);
+      expect(appendChatMessage).not.toHaveBeenCalled();
+      expect(updateChatMessage).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => { delayed.resolve({}); await delayed.promise; });
+      mounted.unmount();
+    }
+  });
+
+  it('L3 permits a fresh manual send after a newer public load completes while original mount hydration remains held', async () => {
+    const sid = 'newer-load-manual-progress'; const hydration = held<Page>(); let entered = false; let originalSettled = false;
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => { entered = true; return hydration.promise.then(value => { originalSettled = true; return value; }); });
+    const mounted = renderHook(() => useChatSession({ persist: true, detached: true, sessionId: sid }));
+    let sending = Promise.resolve();
+    try {
+      await waitFor(() => expect(entered).toBe(true));
+      vi.mocked(listChatSessionMessagesPage).mockResolvedValueOnce(page(sid, 'new-view', 'Newly loaded current view'));
+      await act(async () => { await mounted.result.current.loadSessionFromBackend(sid); });
+      expect(mounted.result.current.session.messages.map(message => message.content)).toEqual(['Newly loaded current view']);
+      sendConversationTurnMock.mockResolvedValueOnce(answer('Current after newer load', 'Current answer without original hydration', 'newer-progress'));
+      act(() => { sending = mounted.result.current.send('Current after newer load', CONFIG); });
+      await waitFor(() => expect(sendConversationTurnMock).toHaveBeenCalledTimes(1));
+      expect(originalSettled).toBe(false);
+      await act(async () => { await sending; });
+      expect(mounted.result.current.session.messages.some(message => message.content === 'Current answer without original hydration')).toBe(true);
+      expect(mounted.result.current.isSending).toBe(false);
+      expect(mounted.result.current.isHydrating).toBe(false);
+      expect(appendChatMessage).toHaveBeenCalledTimes(2);
+    } finally {
+      await act(async () => { hydration.resolve(page(sid, 'original-late', 'Original retired hydration')); await hydration.promise; await sending; });
+      mounted.unmount();
+    }
+  });
+
+  it('L4 admits only the first simultaneous hydration waiter and permits a distinct fresh manual second intent', async () => {
+    const sid = 'simultaneous-hydration-intents'; const hydration = held<Page>(); const firstReply = held<Exchange>();
+    let readEntered = false; let exchangeEntered = false; let secondSettled = false;
+    vi.mocked(listChatSessionMessagesPage).mockImplementationOnce(() => { readEntered = true; return hydration.promise; });
+    sendConversationTurnMock.mockImplementationOnce(() => { exchangeEntered = true; return firstReply.promise; });
+    const mounted = renderHook(() => useChatSession({ persist: true, detached: true, sessionId: sid }));
+    let first = Promise.resolve(); let second = Promise.resolve();
+    try {
+      await waitFor(() => expect(readEntered).toBe(true));
+      act(() => {
+        first = mounted.result.current.send('First admitted intent', CONFIG);
+        second = mounted.result.current.send('Second simultaneous intent', CONFIG).then(() => { secondSettled = true; });
+      });
+      expect(sendConversationTurnMock).not.toHaveBeenCalled();
+      await act(async () => { hydration.resolve(page(sid, 'queued-baseline', 'Current queue baseline')); await hydration.promise; });
+      await waitFor(() => { expect(exchangeEntered).toBe(true); expect(secondSettled).toBe(true); });
+      expect(sendConversationTurnMock).toHaveBeenCalledTimes(1);
+      expect(sendConversationTurnMock.mock.calls[0]?.[2]).toEqual(expect.objectContaining({ content: 'First admitted intent' }));
+      expect(mounted.result.current.isSending).toBe(true);
+      expect(mounted.result.current.session.messages.some(message => message.content === 'Second simultaneous intent')).toBe(false);
+      await act(async () => { firstReply.resolve(answer('First admitted intent', 'First admitted answer', 'queue-first')); await first; await second; });
+      expect(mounted.result.current.isSending).toBe(false);
+      sendConversationTurnMock.mockResolvedValueOnce(answer('Fresh second intent', 'Fresh second answer', 'queue-second', 2));
+      await act(async () => { await mounted.result.current.send('Fresh second intent', CONFIG); });
+      expect(sendConversationTurnMock).toHaveBeenCalledTimes(2);
+      expect(sendConversationTurnMock.mock.calls[1]?.[2]).toEqual(expect.objectContaining({ content: 'Fresh second intent' }));
+      expect(mounted.result.current.session.messages.some(message => message.content === 'First admitted answer')).toBe(true);
+      expect(mounted.result.current.session.messages.some(message => message.content === 'Fresh second answer')).toBe(true);
+      expect(mounted.result.current.isSending).toBe(false);
+      expect(appendChatMessage).toHaveBeenCalledTimes(4);
+    } finally {
+      await act(async () => { hydration.resolve(page(sid, 'queue-cleanup', 'Owned queue cleanup')); firstReply.resolve(answer('First admitted intent', 'First admitted answer', 'queue-first')); await first; await second; });
+      mounted.unmount();
+    }
   });
 });

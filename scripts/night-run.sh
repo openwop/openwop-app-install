@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
-# ADR 1166 P4 — the nightly release window, as a SCRIPT.
+# ADR 1166 P4 — one release pass (gate, merge, deploy with approval), as a SCRIPT.
 #
-# Why this exists: on 2026-11-28 the window (23:00–06:00 ET) did nothing. Not
-# because anything failed — because "the window" was a convention that needed a
-# session awake at 11pm. A plan with no mechanism runs only when someone happens
-# to be there. This is the mechanism: it gates, merges and (with approval)
-# deploys, then writes a report, whether or not an agent is running.
+# The file keeps its historical name because launchd (dev.openwop.night) points at
+# it. There is NO night window any more: the release window was retired by user
+# decision (2026-11-30, restated 2026-12-02: "we are in a 24/7 deploy cycle").
+# Trains, merges and deploys run whenever the heavy slot is free; this script runs
+# a pass whenever it is invoked. OPENWOP_RELEASE_SCHEDULE, OPENWOP_NIGHT_START and
+# OPENWOP_NIGHT_END are IGNORED (kept harmless so old release.env files still work).
+#
+# Why a script at all: on 2026-11-28 the release pass did nothing, because it was a
+# convention that needed a session awake. This is the mechanism: it gates, merges
+# and (with approval) deploys, then writes a report, whether or not an agent is
+# running. The continuous drain (drain-backlog.sh --loop) normally owns the trains;
+# this pass stands down while it is alive.
 #
 # Usage:
-#   scripts/night-run.sh                 # only inside the window; deploys need approval
-#   scripts/night-run.sh --now           # run outside the window (a make-up run)
+#   scripts/night-run.sh                 # one pass; deploys need approval
+#   scripts/night-run.sh --now           # accepted for old callers; same as no flag
 #   scripts/night-run.sh --dry-run       # show what it WOULD do; runs no gate
 #   scripts/night-run.sh --repo openwop-app --max-prs 8
 #   scripts/night-run.sh --no-merge      # gate only, leave merging to a human
 #
 # Repos come from ~/.config/openwop/night-repos (one `name=/abs/path` per line).
-# A deploy happens ONLY when ~/.config/openwop/approvals/<repo> exists and names
-# "nightly" or a commit — the user writes that file, never an agent (ADR 1166:
-# holding a machine or a role is not an approval). Without it the night gates and
-# merges, and the report says what needs a deploy.
+# A deploy happens ONLY when ~/.config/openwop/approvals/<repo> exists — the user
+# writes that file, never an agent (ADR 1166: holding a machine or a role is not
+# an approval). Without it the pass gates and merges, and the report says what
+# needs a deploy.
 #
-# Exit: 0 window completed, 1 a red that needs a human, 2 usage.
+# Exit: 0 pass completed, 1 a red that needs a human, 2 usage.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,54 +35,26 @@ CONFIG="${OPENWOP_NIGHT_CONFIG:-$HOME/.config/openwop/night-repos}"
 APPROVALS="${OPENWOP_NIGHT_APPROVALS:-$HOME/.config/openwop/approvals}"
 REPORTS="${OPENWOP_NIGHT_REPORTS:-$HOME/.config/openwop/night-reports}"
 RELEASE_ENV="${OPENWOP_RELEASE_ENV:-$HOME/.config/openwop/release.env}"
-WINDOW_START="${OPENWOP_NIGHT_START:-23:00}"
-WINDOW_END="${OPENWOP_NIGHT_END:-06:00}"
 MAX_PRS="${OPENWOP_NIGHT_MAX_PRS:-8}"
 # The machine-wide slot; overridable so a test (or a host without it) can pass
 # a passthrough instead of queueing on the real one.
 HEAVY="${OPENWOP_HEAVY:-$ROOT/scripts/heavy.sh}"
 
-NOW=0; DRY=0; DO_MERGE=1; ONLY_REPO=""
+DRY=0; DO_MERGE=1; ONLY_REPO=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --now) NOW=1; shift ;;
+    --now) shift ;;   # no window to override any more; accepted for old callers
     --dry-run) DRY=1; shift ;;
     --no-merge) DO_MERGE=0; shift ;;
     --repo) ONLY_REPO="${2:?--repo needs a name}"; shift 2 ;;
     --max-prs) MAX_PRS="${2:?--max-prs needs a number}"; shift 2 ;;
-    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "night-run: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 log()  { printf '%s %s\n' "$(date -u '+%H:%M:%SZ')" "$*"; }
 die()  { echo "night-run: $*" >&2; exit 2; }
-
-# ── the window ───────────────────────────────────────────────────────────────
-# America/New_York, because the window is the user's evening, not UTC. DST is
-# handled by asking `date` for local time rather than doing arithmetic.
-in_window() {
-  local now start end
-  now=$(TZ=America/New_York date +%H%M)
-  start=$(printf '%s' "$WINDOW_START" | tr -d ':')
-  end=$(printf '%s' "$WINDOW_END" | tr -d ':')
-  if [ "$start" -le "$end" ]; then
-    [ "$now" -ge "$start" ] && [ "$now" -lt "$end" ]
-  else   # window crosses midnight, which it does: 23:00 → 06:00
-    [ "$now" -ge "$start" ] || [ "$now" -lt "$end" ]
-  fi
-}
-
-# OPENWOP_RELEASE_SCHEDULE (release.env): "night" keeps trains, merges and
-# unattended deploys inside the window; "always" runs them whenever the heavy
-# slot is free (user decision 2026-11-30, ADR 1166 correction).
-[ -r "$RELEASE_ENV" ] && RELEASE_SCHEDULE="$(sed -n 's/^export OPENWOP_RELEASE_SCHEDULE=//p; s/^OPENWOP_RELEASE_SCHEDULE=//p' "$RELEASE_ENV" | tail -1 | tr -d "\"'")"
-RELEASE_SCHEDULE="${OPENWOP_RELEASE_SCHEDULE:-${RELEASE_SCHEDULE:-night}}"
-[ "$RELEASE_SCHEDULE" = always ] && NOW=1
-if [ "$NOW" -eq 0 ] && ! in_window; then
-  log "outside the window (${WINDOW_START}–${WINDOW_END} America/New_York); use --now for a make-up run"
-  exit 0
-fi
 
 # ── credentials ──────────────────────────────────────────────────────────────
 # The user's `gcloud auth login` expires; the service-account key does not. The
@@ -104,7 +83,7 @@ export PATH
 
 mkdir -p "$REPORTS"
 REPORT="$REPORTS/$(TZ=America/New_York date +%Y-%m-%d).md"
-[ -f "$REPORT" ] || printf '# Night report — %s\n\n' "$(TZ=America/New_York date +%Y-%m-%d)" > "$REPORT"
+[ -f "$REPORT" ] || printf '# Release report — %s\n\n' "$(TZ=America/New_York date +%Y-%m-%d)" > "$REPORT"
 
 rc=0
 run_repo() {
@@ -114,7 +93,7 @@ run_repo() {
 
   log "── $name ($dir)"
   # -e, not -d: a git WORKTREE has `.git` as a file (decktalk deploys from one,
-  # and was skipped every night as "not a git checkout").
+  # and was skipped on every pass as "not a git checkout").
   [ -e "$dir/.git" ] || { log "  SKIP: not a git checkout"; return 0; }
   if [ ! -x "$dir/scripts/merge-train.sh" ]; then log "  SKIP: no scripts/merge-train.sh"; return 0; fi
 

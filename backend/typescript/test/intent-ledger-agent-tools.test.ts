@@ -25,7 +25,7 @@ import { createApp } from '../src/index.js';
 import { createAgentToolProvider, builtinAgentToolIds } from '../src/host/agentToolProvider.js';
 import { INTENT_LEDGER_GET_TOOL_ID, INTENT_LEDGER_DRAFT_TOOL_ID } from '../src/features/intent-ledger/agentTools.js';
 import { ensureConversationMeta } from '../src/host/conversationStore.js';
-import { getLedger, saveLedger } from '../src/features/intent-ledger/ledgerStore.js';
+import { getLedger, saveLedger } from '../src/host/intentLedger/store.js';
 
 // ADR 0896 D2 — the draft tool now holds the route's EDIT predicate, which needs
 // `workspace:write`. A `user:` personal tenant with the run's `personalTenant` stamped

@@ -63,6 +63,7 @@ describe('ADR 0949 P0 — legacy CMS result honesty', () => {
 
   it('a healthy result still carries the stop-early note', async () => {
     h.results.mockResolvedValue(base({
+      status: 'stopped',
       variants: [{ ...CONTROL, sessions: 200, conversions: 20 }, { ...VARIANT_B, sessions: 200, conversions: 80, zScore: 6.9, significant: true }],
       health: { srm: { chiSquare: 0, pValue: 1, mismatch: false, alpha: 0.001 }, stopEarly: 'fixed_horizon_do_not_stop_early' },
     }));
@@ -72,5 +73,24 @@ describe('ADR 0949 P0 — legacy CMS result honesty', () => {
     // The positive control for both absences above.
     expect(screen.getByText(t('cms:expSignificantChip'))).toBeTruthy();
     expect(screen.getByText(/z 6\.9/)).toBeTruthy();
+    expect(screen.queryByText(t('cms:expVerdictWhenStopped'))).toBeNull();
+  });
+
+  // EXP-07 — the same healthy result while the test is still RUNNING shows no verdict
+  // and no z-score: only that the verdict comes when the test is stopped. The counts stay.
+  // Sabotage (run, red): the chips or the z-score shown while running; the
+  // "when stopped" chip shown on a stopped test.
+  it('a running test shows no verdict and no z-score, only that the verdict comes at the end', async () => {
+    h.results.mockResolvedValue(base({
+      status: 'running',
+      variants: [{ ...CONTROL, sessions: 200, conversions: 20 }, { ...VARIANT_B, sessions: 200, conversions: 80, zScore: 6.9, significant: true }],
+      health: { srm: { chiSquare: 0, pValue: 1, mismatch: false, alpha: 0.001 }, stopEarly: 'fixed_horizon_do_not_stop_early' },
+    }));
+    await openResults();
+    expect(await screen.findByText(t('cms:expVerdictWhenStopped'))).toBeTruthy();
+    expect(screen.queryByText(t('cms:expSignificantChip'))).toBeNull();
+    expect(screen.queryByText(t('cms:expNotSignificantChip'))).toBeNull();
+    expect(screen.queryByText(/z 6\.9/)).toBeNull();
+    expect(screen.getByText(t('cms:expStopEarlyNote'))).toBeTruthy();
   });
 });

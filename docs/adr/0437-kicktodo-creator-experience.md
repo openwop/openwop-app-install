@@ -2,12 +2,16 @@
 
 | | |
 |---|---|
-| **Status** | **partially implemented** — 2026-07-19 · UX-2.0/2.1/2.2/2.6(read+kill)/2.7 shipped (#2196/#2208/#2209) + read-side of 2.3. Every FE-buildable creator phase built; UX-2.4/2.6-submit blocked on the plan client contract, 2.3-recording (agent-driven), 2.5 (media/sim wave). See §12. |
+| **Status** | Superseded by ADR 1031 (decided 2026-12-19) |
 | **Feature** | Frontend experience (UX/UI design law) over the EXISTING `kicktodo-creator` feature-package — NOT a new backend feature-package |
 | **RFC verdict** | **Host work, no RFC.** No wire shape, capability, event, or normative claim. Any new host-private READ endpoint rides `/v1/host/openwop-app/*` (non-normative). |
 | **Requirements source** | `docs/kicktodo-ux-ui-recommendation.md` §6 (Creator experience), §4.1/§4.3 (IA + creator nav), §13 (role/permission presentation), §15 (route map), §16 (phased delivery, UX-2), §8/§9/§10 (shared component/visual/a11y foundations) |
 | **Composes** | ADR 0415 (`kicktodo-creator` Challenge Factory — the backend this surfaces), ADR 0427 (chain-pack registry signature verification — signed release provenance), ADR 0433 (agent-dispatch provenance — specialist attribution) |
 | **Sibling ADRs (shared frame)** | ADR 0436 (participant experience), ADR 0438 (admin & trust experience) — all three name the SAME shared design foundations (SSoT: the recommendation doc §8/§9/§10 + `DESIGN.md`), each applied in its own register |
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** superseded by ADR 1031. The creator-experience code moved to the KickTodo repo (ADR 1031 P3), and ADR 0458 had already retired the bespoke authoring screens. Nothing remains to build here.
+>
+> Prior Status line, kept for the record: **partially implemented** — 2026-07-19 · UX-2.0/2.1/2.2/2.6(read+kill)/2.7 shipped (#2196/#2208/#2209) + read-side of 2.3. Every FE-buildable creator phase built; UX-2.4/2.6-submit blocked on the plan client contract, 2.3-recording (agent-driven), 2.5 (media/sim wave). See §12.
 
 > **Correction (ADR 0458, 2026-07-20/21):** the bespoke Studio AUTHORING surfaces
 > this ADR planned (intake form, plan editors, submit/approve gate buttons) were

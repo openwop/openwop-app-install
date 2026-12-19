@@ -1,27 +1,37 @@
 /**
  * ADR 1169 — the data catalog: every store the app keeps, joined with what its
- * owner declared about it.
+ * owner declared about it. This is the half that SHIPS in the white-label bundle.
  *
  * WHY THIS EXISTS. The app always knew WHICH `DurableCollection` namespaces
  * exist (they self-register), but not what each holds — owner, tenant keying,
- * personal data, retention, references. Those facts were spread across
- * side-effect registrations. This file pins the catalog that joins them:
+ * personal data, retention, references. This file pins what must hold in ANY
+ * tree that runs this app, upstream's or an operator's:
  *
- *  - the committed `docs/data-catalog.json` equals what a booted app builds, so
- *    a new store, a removed one, or a changed declaration cannot land without
- *    the catalog changing in the same PR (regenerate with
- *    `OPENWOP_UPDATE_DATA_CATALOG=1`);
- *  - the number of UNDECLARED namespaces only goes down (the ceiling below);
+ *  - the catalog builds and is sorted;
+ *  - every namespace in the committed `docs/data-catalog.json` that the app
+ *    still registers has an EQUAL entry, so an upstream declaration that changed
+ *    shape is caught in an adopter's tree too;
+ *  - a namespace the committed catalog does not have (an operator's own
+ *    collection) PASSES and is printed as undeclared (ADR 1182 "White-label",
+ *    ADR 1217 D3–D4);
  *  - declarations are validated, and two different declarations for one
  *    namespace refuse to load.
  *
- * Red when: a store is added or removed without regenerating the catalog (1);
- * the undeclared count rises (2), or the count without a row schema rises (2b); a contradictory or malformed declaration is
+ * The strict ratchet (committed catalog equals built, undeclared ceiling 0,
+ * schemaless ceiling, declared-but-never-registered) is upstream-only and lives
+ * in `test/steward/adr1182-data-catalog-ratchet.test.ts`, which the bundle
+ * strips. Before ADR 1217 P1 it lived here, and one operator collection reddened
+ * the operator's own `npm test`.
+ *
+ * Red when: the catalog is unsorted (1); an upstream namespace's entry differs
+ * from the committed one (1b); an operator's undeclared collection is not
+ * reported, or is rejected (1c); a contradictory or malformed declaration is
  * accepted (3, 4); `defineCollection` builds an index the declaration does not
  * claim, or claims one it does not build (5).
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import {
@@ -29,70 +39,105 @@ import {
   declareCollection,
   defineCollection,
   collectionDeclaration,
+  PURGE_HOOK_EXTERNAL_STORES,
   type CollectionDeclaration,
   type DataCatalog,
+  type DataCatalogEntry,
 } from '../src/host/dataCatalog.js';
+import { DurableCollection, registeredTenantPurgeHookIds } from '../src/host/hostExtPersistence.js';
 
 const CATALOG_PATH = join(import.meta.dirname, '..', '..', '..', 'docs', 'data-catalog.json');
 
-/** MEASURED 2026-11-27: the namespaces a booted app registers that nobody has
- *  declared yet. Lower it when you declare one; NEVER raise it. A new store is
- *  added with `defineCollection`, which declares it. */
-const UNDECLARED_CEILING = 0;
-
-/** ADR 1182 P5 (plan DOC-7) — MEASURED 2026-11-30: the namespaces a booted app
- *  registers whose declaration has no `schema`. Lower it when you declare one;
- *  NEVER raise it. A new store should declare its row schema. */
-const SCHEMALESS_CEILING = 607;
+/** An operator's own collection, declared nowhere — what an adopter feature
+ *  under `src/adopter/features/` adds. Not in the committed catalog. */
+const OPERATOR_NS = 'adopter-fixture:widget';
 
 const sample = (over: Partial<CollectionDeclaration> = {}): CollectionDeclaration => ({
   owner: 'test', description: 'a test store', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed',
   retention: { kind: 'operational', days: 30 }, ...over,
 });
 
-let catalog: DataCatalog;
+/**
+ * The shipped check (ADR 1217 D4). Upstream namespaces the app still registers
+ * must equal the committed entry; namespaces the committed catalog lacks are the
+ * operator's and are returned, not failed. An upstream namespace the app no
+ * longer registers is skipped here (an operator may drop an upstream feature);
+ * the steward ratchet catches it upstream.
+ */
+function compareWithUpstream(built: DataCatalog, committed: DataCatalog): {
+  shared: string[];
+  changed: Array<{ namespace: string; built: DataCatalogEntry; committed: DataCatalogEntry }>;
+  operatorOwn: DataCatalogEntry[];
+} {
+  const upstream = new Map(committed.entries.map((e) => [e.namespace, e]));
+  const shared: string[] = [];
+  const changed: Array<{ namespace: string; built: DataCatalogEntry; committed: DataCatalogEntry }> = [];
+  const operatorOwn: DataCatalogEntry[] = [];
+  for (const entry of built.entries) {
+    if (entry.registered === false) continue;
+    const want = upstream.get(entry.namespace);
+    if (!want) { operatorOwn.push(entry); continue; }
+    shared.push(entry.namespace);
+    // Through JSON, as the committed file was written: an `undefined` field is absent there.
+    if (!isDeepStrictEqual(JSON.parse(JSON.stringify(entry)), want)) changed.push({ namespace: entry.namespace, built: entry, committed: want });
+  }
+  return { shared, changed, operatorOwn };
+}
 
-describe('ADR 1169 — the data catalog of a booted app', () => {
+let catalog: DataCatalog;
+let committed: DataCatalog;
+
+describe('ADR 1169 — the data catalog of a booted app (shipped, ADR 1217 D4)', () => {
   beforeAll(async () => {
     process.env.OPENWOP_STORAGE_DSN = 'memory://';
     await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+    // The adopter case, in this tree: one operator collection nobody declared.
+    new DurableCollection<{ id: string }>(OPERATOR_NS, (r) => r.id);
     catalog = buildDataCatalog();
-    if (process.env.OPENWOP_UPDATE_DATA_CATALOG === '1') writeFileSync(CATALOG_PATH, `${JSON.stringify(catalog, null, 2)}\n`);
+    committed = JSON.parse(readFileSync(CATALOG_PATH, 'utf8')) as DataCatalog;
   }, 300_000);
 
-  it('1. the committed catalog is what the app builds (regenerate with OPENWOP_UPDATE_DATA_CATALOG=1)', () => {
-    const committed = JSON.parse(readFileSync(CATALOG_PATH, 'utf8')) as DataCatalog;
-    // Compare namespaces first: it gives the readable diff when a store is added.
-    const want = new Set(committed.entries.map((e) => e.namespace));
-    const have = new Set(catalog.entries.map((e) => e.namespace));
-    expect([...have].filter((n) => !want.has(n)), 'stores the app has that the committed catalog does not').toEqual([]);
-    expect([...want].filter((n) => !have.has(n)), 'stores in the committed catalog that the app no longer has').toEqual([]);
-    expect(catalog).toEqual(committed);
-  });
-
-  it('2. it is a real population, and the undeclared count only goes down', () => {
-    expect(catalog.summary.namespaces).toBeGreaterThanOrEqual(400);
-    expect(catalog.summary.undeclared).toBeLessThanOrEqual(UNDECLARED_CEILING);
-    // The first declared stores are present and joined to their facts.
-    for (const ns of ['workflow:ownership', 'feature-toggle', 'media:bytes']) {
-      expect(catalog.entries.find((e) => e.namespace === ns), ns).toMatchObject({ declared: true });
-    }
-    expect(catalog.entries.find((e) => e.namespace === 'workflow:ownership')).toMatchObject({ indexed: true, declaration: { tenantKey: 'indexed' } });
-    // grade-code CAT-1 — every declaration names a store that exists: a mistyped
-    // `declareCollection` namespace shows up here instead of passing silently.
-    expect(catalog.entries.filter((e) => e.registered === false).map((e) => e.namespace), 'declared but never registered').toEqual([]);
-    // Sorted, so the committed file diffs cleanly.
+  it('1. the catalog builds, and is sorted so the committed file diffs cleanly', () => {
+    expect(catalog.version).toBe(1);
+    expect(catalog.summary.namespaces).toBe(catalog.entries.length);
     const names = catalog.entries.map((e) => e.namespace);
     expect(names).toEqual([...names].sort());
   });
 
-  it('2b. the number of namespaces with no declared row schema only goes down (ADR 1182 P5)', () => {
-    const schemaless = catalog.entries.filter((e) => !e.declaration?.schema).length;
-    expect(schemaless).toBeLessThanOrEqual(SCHEMALESS_CEILING);
-    // The reference consumers keep theirs.
-    for (const ns of ['workflow:ownership', 'workflow:revision']) {
-      expect(catalog.entries.find((e) => e.namespace === ns)?.declaration?.schema, ns).toMatchObject({ type: 'object' });
+  it('2c. every registered tenant purge hook declares what it deletes, and each cover is declared (grade ENV-N4)', () => {
+    const hooks = new Map((catalog.purgeHooks ?? []).map((h) => [h.id, h]));
+    const declared = new Set(catalog.entries.filter((e) => e.declaration).map((e) => e.namespace));
+    const ids = registeredTenantPurgeHookIds();
+    expect(ids).toContain('priority-matrix');
+    // A hook whose id is itself a declared namespace (hostEventLog, evalCounter) is declared by it.
+    expect(ids.filter((id) => !hooks.has(id) && !declared.has(id)), 'purge hooks with no declarePurgeHook').toEqual([]);
+    for (const h of hooks.values()) {
+      expect(h.covers.filter((c) => !PURGE_HOOK_EXTERNAL_STORES.has(c) && !declared.has(c)), `${h.id} covers an undeclared store`).toEqual([]);
     }
+  });
+
+  it('1b. every upstream namespace the app still registers has an entry equal to the committed one', () => {
+    const { shared, changed } = compareWithUpstream(catalog, committed);
+    // Not vacuous: the core host stores are always registered.
+    expect(shared.length).toBeGreaterThan(0);
+    expect(shared).toContain('workflow:ownership');
+    expect(changed.map((c) => c.namespace), 'upstream namespaces whose catalog entry changed').toEqual([]);
+  });
+
+  it('1c. an operator collection the upstream catalog lacks passes, and is reported as undeclared', () => {
+    const { operatorOwn } = compareWithUpstream(catalog, committed);
+    if (operatorOwn.length > 0) {
+      process.stdout.write(`your collections, not in the upstream catalog (${operatorOwn.length}): ${operatorOwn.map((e) => `${e.namespace}${e.declared ? '' : ' (undeclared)'}`).join(', ')}\n`);
+    }
+    expect(operatorOwn.find((e) => e.namespace === OPERATOR_NS)).toEqual({ namespace: OPERATOR_NS, declared: false, owner: 'adopter-fixture', indexed: false });
+    expect(catalog.summary.undeclared).toBeGreaterThanOrEqual(1);
+  });
+
+  it('1d. the shipped check still catches an upstream entry that changed shape', () => {
+    const entry = committed.entries.find((e) => e.namespace === 'workflow:ownership');
+    expect(entry).toBeDefined();
+    const drifted: DataCatalog = { ...catalog, entries: catalog.entries.map((e) => (e.namespace === 'workflow:ownership' ? { ...e, indexed: !e.indexed } : e)) };
+    expect(compareWithUpstream(drifted, committed).changed.map((c) => c.namespace)).toEqual(['workflow:ownership']);
   });
 });
 

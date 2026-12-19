@@ -21,14 +21,17 @@ import { Skeleton } from '../../../ui/Skeleton.js';
 import { CheckIcon } from '../../../ui/icons/index.js';
 import { CheckboxField, SelectField, TextField, TextareaField } from '../../../ui/Field.js';
 import type { FieldError } from '../../../runs/inputSchemaForm.js';
-import { validatePublicField, validatePublicValues, visibleFields, type PublicFormField } from './deriveFields.js';
+import { formSteps, validatePublicField, validatePublicValues, visibleFields, type PublicFormField } from './deriveFields.js';
 import { useFormEmbed } from './embedContext.js';
+import { utmParams, visitSource, visitorSignal } from '../../site/visitorSignal.js';
 
 interface RenderSchema {
   formId: string;
   title: string;
   fields: PublicFormField[];
   honeypotField: string;
+  /** FRM-06 — the server's signed hand-out time, sent back untouched on submit. */
+  timingToken?: string;
   submitMessage?: string;
 }
 
@@ -148,6 +151,12 @@ function fetchPublicForm(formId: string): Promise<RenderSchema> {
   return p;
 }
 
+/** FRM-03 — the only link a submit reply may put on the page: a full https address. */
+function endingLinkOk(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  try { const u = new URL(raw); return u.protocol === 'https:' && !u.username && !u.password; } catch { return false; }
+}
+
 export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavailable, hideTitle, titleAs, card = false, submitLabel }: PublicFormRendererProps): JSX.Element | null {
   const { t } = useTranslation('forms');
   // ADR 0339 §D2 — an embedding surface (funnel viewer) can supply context +
@@ -163,6 +172,9 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
   const [errors, setErrors] = useState<FieldError[]>([]);
   const [state, setState] = useState<'idle' | 'submitting' | 'done' | 'failed'>('idle');
   const [submitFailure, setSubmitFailure] = useState<'transient' | 'capacity' | 'rejected' | 'tooLarge'>('transient');
+  // FRM-03 — the ending the server chose for this visitor's answers. The form's
+  // other endings are never sent to the browser.
+  const [ending, setEnding] = useState<{ message?: string; linkUrl?: string }>({});
   // FRMB-IDEM — one at-most-once key per fill session: a network retry or
   // double-click replays the same submission server-side (no duplicate lead).
   // Guarded: this is a PUBLIC surface that can render inside http:// embeds,
@@ -184,6 +196,14 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
   // the first cut and was WRONG: it needs `CSS.escape`, which is absent in
   // jsdom and in older embedded webviews — exactly where a public form runs.)
   const controlRefs = useRef<Record<string, HTMLElement | null>>({});
+  // ADR 0558 — the step the visitor is on, as an index into the VISIBLE steps
+  // (`formSteps`). Earlier steps never move when an answer changes (a condition
+  // only names an EARLIER field), so an index is stable; it is clamped anyway.
+  // Mirrored in a ref so the draft written from a change handler carries it.
+  const [stepIx, setStepIxState] = useState(0);
+  const stepRef = useRef(0);
+  const setStepIx = (n: number): void => { stepRef.current = n; setStepIxState(n); };
+  const stepHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   // R2 F-G5 — save-and-resume, the Tally model: unsent answers persist in THIS
   // BROWSER only (localStorage; they never leave the device, so no server-side
@@ -215,7 +235,7 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
   const draftKey = `${DRAFT_PREFIX}${formId}:${visit}`;
   useEffect(() => {
     let active = true;
-    setSchema(null); setValues({}); setErrors([]); setTouched({}); setState('idle'); setResumed(false);
+    setSchema(null); setValues({}); setErrors([]); setTouched({}); setState('idle'); setResumed(false); setStepIx(0);
     // FORM-UX-3 — BEFORE any read: drop other VISITS' drafts (incl. the legacy
     // unscoped keys) and anything past the TTL. Scoped by visit, never by form
     // — see `pruneStaleDrafts` (FORM-DRAFT-1).
@@ -234,7 +254,7 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
             // pre-ADR-0584 draft (or a tampered one) and is refused, not read:
             // the whole point is that an un-ageable draft is exactly the one
             // that outlives its visitor.
-            const env = JSON.parse(raw) as { savedAt?: number; values?: Record<string, unknown> };
+            const env = JSON.parse(raw) as { savedAt?: number; values?: Record<string, unknown>; step?: unknown };
             if (typeof env?.savedAt !== 'number' || Date.now() - env.savedAt > DRAFT_TTL_MS || !env.values) {
               localStorage.removeItem(draftKey);
               return;
@@ -251,7 +271,11 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
               if (!ft) return false;
               return ft === 'checkbox' ? typeof v === 'boolean' : typeof v === 'string';
             });
-            if (entries.length > 0) { setValues(Object.fromEntries(entries) as Record<string, string | boolean>); setResumed(true); }
+            if (entries.length > 0) {
+              setValues(Object.fromEntries(entries) as Record<string, string | boolean>); setResumed(true);
+              // ADR 0558 — resume on the step the visitor left (clamped at render).
+              if (typeof env.step === 'number' && Number.isInteger(env.step) && env.step > 0) setStepIx(env.step);
+            }
           }
         } catch { /* private mode / quota — resume is best-effort by design */ }
       })
@@ -299,7 +323,28 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
   // ADR 0808 — the fields the visitor can see right now. Everything below —
   // validation, the summary, the submit payload and the render — reads this,
   // never `schema.fields`, so a hidden field is never judged, sent or drawn.
+  // ADR 0558 — nor is a field of a step the answers skip, nor a page break.
   const shown = visibleFields(schema.fields, values);
+  // ADR 0558 — the visible steps; a form with no page break is one step, and
+  // renders exactly as before (no progress, no Back, no Next).
+  const steps = formSteps(schema.fields, values);
+  const multiStep = steps.length > 1;
+  const at = Math.min(stepIx, Math.max(0, steps.length - 1));
+  const isLastStep = at >= steps.length - 1;
+  const stepFields = steps[at]?.fields ?? [];
+  const stepLabel = steps[at]?.brk?.label ?? '';
+  const saveDraft = (nextValues: Record<string, string | boolean>, step: number): void => {
+    try { localStorage.setItem(draftKey, JSON.stringify({ savedAt: Date.now(), values: nextValues, step })); } catch { /* best-effort */ }
+  };
+  /** ADR 0558 — move to a step: its errors start clean, the draft remembers it,
+   *  and focus lands on the step heading so a screen reader announces "Step N
+   *  of M: <name>" (the progress is inside the heading's name). */
+  const goToStep = (n: number): void => {
+    setStepIx(n);
+    setErrors([]);
+    saveDraft(values, n);
+    requestAnimationFrame(() => stepHeadingRef.current?.focus());
+  };
 
   const errFor = (key: string): string | undefined => {
     const e = errors.find((x) => x.name === key);
@@ -321,7 +366,7 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
       if (touched[key]) revalidate(key, nextValues);
       // FORM-UX-3 — stamped, so the draft can be AGED. An unstamped bag cannot
       // expire, and a draft that cannot expire is the shared-device defect.
-      try { localStorage.setItem(draftKey, JSON.stringify({ savedAt: Date.now(), values: nextValues })); } catch { /* best-effort */ }
+      saveDraft(nextValues, stepRef.current);
       return nextValues;
     });
   };
@@ -334,17 +379,36 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
 
   /** F-G3 — the error summary's ordered problem list, in FIELD order (not the
    *  order the engine happened to emit), each linking to its control. */
-  const summary = shown
+  const summary = stepFields
     .filter((f) => errors.some((e) => e.name === f.key))
     .map((f) => ({ key: f.key, label: f.label, message: errFor(f.key) ?? '' }));
 
   const submit = async (ev: React.FormEvent): Promise<void> => {
     ev.preventDefault();
+    // ADR 0558 — before the last step the button is Next: judge THIS step's
+    // fields only (the same engine submit uses, filtered), and move on when they
+    // pass. Enter in a field submits the form, so it advances the same way.
+    if (!isLastStep) {
+      const stepErrors = validatePublicValues(stepFields, values);
+      setErrors(stepErrors);
+      setTouched((prev) => ({ ...prev, ...Object.fromEntries(stepFields.map((f) => [f.key, true as const])) }));
+      if (stepErrors.length > 0) {
+        const formEl = ev.currentTarget as HTMLFormElement;
+        requestAnimationFrame(() => { formEl.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(); });
+        return;
+      }
+      goToStep(at + 1);
+      return;
+    }
     const found = validatePublicValues(shown, values);
     setErrors(found);
     // Everything has now been judged, so every field is "touched" — typing a
     // fix clears its error immediately instead of waiting for another submit.
     setTouched(Object.fromEntries(shown.map((f) => [f.key, true as const])));
+    // ADR 0558 — a problem on an earlier step (a resumed draft can carry one)
+    // takes the visitor back to the first step that holds it.
+    const firstBad = found.length > 0 ? steps.findIndex((st) => st.fields.some((f) => found.some((e) => e.name === f.key))) : -1;
+    if (firstBad >= 0 && firstBad !== at) setStepIx(firstBad);
     if (found.length > 0) {
       // RUX-1 — move focus to the first invalid control so keyboard/SR users
       // land on the problem, not on the submit button. ui/Field stamps
@@ -360,6 +424,9 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
     try {
       const kept = Object.fromEntries(shown.filter((f) => f.key in values).map((f) => [f.key, values[f.key]]));
       const body: Record<string, unknown> = { values: { ...kept, [schema.honeypotField]: honeypot }, clientKey };
+      // FRM-06 — how long the form was open is the second spam signal. Nothing
+      // is asked of the visitor and nothing is rendered for it.
+      if (schema.timingToken) body.timing = schema.timingToken;
       const mergedContext = { ...(embed?.context ?? {}), ...(context ?? {}) };
       if (Object.keys(mergedContext).length > 0) body.context = mergedContext;
       if (embed?.consentToken) body.consentToken = embed.consentToken; // ADR 0860 D3
@@ -367,10 +434,23 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
       // ADR 0226 and no first-party surface ever sent them: the marketing
       // attribution this feature exists to capture was dark end-to-end. Page
       // metadata only (where the visitor came from) — never form content;
-      // the server bounds both. sessionKey (the identity-link lane) stays
-      // deliberately unsent pending its consent wiring.
-      if (typeof document !== 'undefined' && document.referrer) body.referrer = document.referrer;
-      if (typeof window !== 'undefined') {
+      // the server bounds both.
+      //
+      // On a page that names its site, the visit itself is known: the tags and
+      // referrer it ARRIVED with, and, only while this visitor allows analytics, the
+      // visitor key that lets the submission count as their conversion. The server
+      // decides consent again. The standalone `/f/:formId` page names no site.
+      if (embed?.orgId) {
+        const signal = visitorSignal(embed.orgId);
+        if (signal) {
+          body.sessionKey = signal.visitorKey;
+          if (signal.consentToken) body.consentToken = signal.consentToken;
+        }
+        const from = visitSource(embed.orgId);
+        if (from.referrer) body.referrer = from.referrer;
+        if (from.utm) body.utm = utmParams(from.utm);
+      } else if (typeof window !== 'undefined') {
+        if (document.referrer) body.referrer = document.referrer;
         const utm: Record<string, string> = {};
         for (const [k, v] of new URLSearchParams(window.location.search)) {
           if (k.startsWith('utm_') && v) utm[k] = v;
@@ -383,7 +463,7 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
         body: JSON.stringify(body),
       }));
       if (!r.ok) throw Object.assign(new Error(String(r.status)), { status: r.status });
-      const res = (await r.json()) as { submissionId?: string };
+      const res = (await r.json()) as { submissionId?: string; message?: unknown; linkUrl?: unknown };
       // FORM-UX-1 (ADR 0584) — THE INVARIANT: a submission id is the only proof
       // the server stored anything, so nothing downstream of "we received this"
       // may happen without one. A 2xx carrying no id gets the REJECTED failure
@@ -405,6 +485,7 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
         setState('failed');
         return;
       }
+      setEnding({ ...(typeof res.message === 'string' && res.message ? { message: res.message } : {}), ...(endingLinkOk(res.linkUrl) ? { linkUrl: res.linkUrl } : {}) });
       setState('done');
       try { localStorage.removeItem(draftKey); } catch { /* best-effort */ }
       onSubmitted?.(submissionId); embed?.onSubmitted?.(submissionId);
@@ -450,15 +531,17 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
       {/* ADR 1064 — the card's tick: decoration (the Notice carries the words).
           It pops in by scale only, so with reduced motion it is simply there. */}
       {card ? <span className="form-card-done__tick" aria-hidden="true"><CheckIcon size={28} /></span> : null}
-      <Notice variant="success" announce={schema.submitMessage || t('fillSuccessDefault')}>{schema.submitMessage || t('fillSuccessDefault')}</Notice>
+      <Notice variant="success" announce={ending.message || schema.submitMessage || t('fillSuccessDefault')}>{ending.message || schema.submitMessage || t('fillSuccessDefault')}</Notice>
+      {/* FRM-03 — a link the visitor may follow. The form never navigates by itself. */}
+      {ending.linkUrl ? <a className="fp-btn fp-btn--primary u-w-auto" href={ending.linkUrl} rel="noopener" data-testid="form-ending-link">{t('fillEndingContinue')}</a> : null}
       <button
         type="button" className="fp-btn fp-btn--ghost u-w-auto"
         onClick={() => {
           // R2R R4/R5 — reset EVERYTHING the last fill set (incl. the resumed
           // notice, or a blank form claims restored answers) and land focus on
           // the first control instead of <body> (the kiosk flow this serves).
-          setValues({}); setErrors([]); setTouched({}); setHoneypot(''); setResumed(false); setSubmitFailure('transient'); setClientKey(mintClientKey()); setState('idle');
-          const first = schema.fields[0]?.key;
+          setValues({}); setErrors([]); setTouched({}); setHoneypot(''); setResumed(false); setSubmitFailure('transient'); setClientKey(mintClientKey()); setState('idle'); setStepIx(0);
+          const first = visibleFields(schema.fields, {})[0]?.key; // ADR 0558 — never a page break
           if (first) requestAnimationFrame(() => controlRefs.current[first]?.focus());
         }}
       >{t('fillSubmitAnother')}</button>
@@ -476,9 +559,26 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
       {resumed ? (
         <p className="u-label-sm muted u-m-0 u-flex u-gap-2 u-items-center">
           {t('fillResumedNotice')}
-          <button type="button" className="fp-btn fp-btn--ghost" onClick={() => { setValues({}); setErrors([]); setTouched({}); setResumed(false); try { localStorage.removeItem(draftKey); } catch { /* best-effort */ } }}>{t('fillStartOver')}</button>
+          <button type="button" className="fp-btn fp-btn--ghost" onClick={() => { setValues({}); setErrors([]); setTouched({}); setResumed(false); setStepIx(0); try { localStorage.removeItem(draftKey); } catch { /* best-effort */ } }}>{t('fillStartOver')}</button>
         </p>
       ) : null}
+      {/* ADR 0558 — step progress. The heading holds the whole announcement
+          ("Step 2 of 3: Company details", the progress in a visually-hidden
+          prefix) and takes focus on every step change; the visible counter and
+          bar beside it are hidden from assistive tech so it is not read twice. */}
+      {multiStep ? (() => {
+        const progress = t('fillStepProgress', { current: at + 1, total: steps.length });
+        const StepHeading = titleAs === 'h1' && !hideTitle ? 'h2' : 'h3';
+        return (
+          <div className="form-steps">
+            {stepLabel ? <p className="u-label-sm muted u-m-0" aria-hidden="true">{progress}</p> : null}
+            <progress className="form-steps__bar" value={at + 1} max={steps.length} aria-hidden="true" />
+            <StepHeading ref={stepHeadingRef} tabIndex={-1} className="u-fs-14 u-m-0 form-steps__title">
+              {stepLabel ? <><span className="visually-hidden">{t('fillStepHeadingPrefix', { progress })} </span>{stepLabel}</> : progress}
+            </StepHeading>
+          </div>
+        );
+      })() : null}
       {summary.length > 0 ? (
         <div className="form-error-summary" role="alert" aria-labelledby={summaryId}>
           <p className="form-error-summary__title" id={summaryId}>{t('fillErrorSummaryTitle', { count: summary.length })}</p>
@@ -496,7 +596,7 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
           </ul>
         </div>
       ) : null}
-      {shown.map((f) => {
+      {stepFields.map((f) => {
         const err = errFor(f.key);
         // F-G1 — authored help text, wired by ui/Field through aria-describedby.
         const common = {
@@ -530,7 +630,7 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
             key={f.key}
             ref={ref}
             {...common}
-            type={f.type === 'email' ? 'email' : f.type === 'number' ? 'number' : 'text'}
+            type={f.type === 'email' ? 'email' : f.type === 'number' ? 'number' : f.type === 'tel' ? 'tel' : f.type === 'date' ? 'date' : 'text'}
             // F9 — native constraint attrs on number fields: the browser's own
             // spinner/scrubbing respects them, and they document the bounds to
             // AT before our validation copy fires. The authored values are the
@@ -570,9 +670,14 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
           {t(submitFailure === 'capacity' ? 'fillErrorCapacity' : submitFailure === 'tooLarge' ? 'fillErrorTooLarge' : submitFailure === 'rejected' ? 'fillErrorRejected' : 'fillErrorGeneric')}
         </Notice>
       ) : null}
-      <div>
+      <div className="u-flex u-gap-2 u-items-center u-wrap">
+        {/* ADR 0558 — Back keeps every answer (they live in one `values` map)
+            and never validates: going back to fix something must always work. */}
+        {multiStep && at > 0 ? (
+          <button type="button" className="fp-btn fp-btn--ghost" onClick={() => goToStep(at - 1)} disabled={state === 'submitting'}>{t('fillBack')}</button>
+        ) : null}
         <button type="submit" className="fp-btn fp-btn--primary" disabled={state === 'submitting'}>
-          {state === 'submitting' ? t('fillSubmitting') : (submitLabel || t('fillSubmit'))}
+          {!isLastStep ? t('fillNext') : state === 'submitting' ? t('fillSubmitting') : (submitLabel || t('fillSubmit'))}
         </button>
       </div>
     </form>

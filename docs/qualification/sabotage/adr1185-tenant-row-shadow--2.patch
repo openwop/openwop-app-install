@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/tenantRowShadow.ts
++++ b/backend/typescript/src/storage/tenantRowShadow.ts
+@@ -215,7 +215,7 @@
+ 
+ /** Whether a scope is one the shadow judges: a tenant, and no host-job bypass. */
+ export function shadowJudges(scope: DbTxScope): scope is DbTxScope & { tenantId: string } {
+-  return scope.tenantId !== undefined && scope.hostJob === undefined;
++  return scope.tenantId !== undefined;
+ }
+ 
+ /**

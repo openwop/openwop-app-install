@@ -29,9 +29,9 @@ import { createMember, createOrg, createWorkspace } from '../src/host/accessCont
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { createBrief, getBrief } from '../src/features/campaign-brief/briefService.js';
 import type { CampaignBrief } from '../src/features/campaign-brief/types.js';
-import { ensureDraftCampaign, getCampaign, recordChannelOutcome } from '../src/features/campaign-orchestration/campaignService.js';
+import { ensureDraftCampaign, getCampaign, mutateCampaign, recordChannelOutcome, updateCampaignStatus } from '../src/features/campaign-orchestration/campaignService.js';
 import { stampCampaignRun } from '../src/features/campaign-orchestration/campaignRunTag.js';
-import { CAMPAIGN_STEPS, CHANNEL_OUTCOMES_RECORDED_SINCE, foldProgress, type CampaignProgress } from '../src/features/campaign-orchestration/progress.js';
+import { CAMPAIGN_STEPS, CHANNEL_OUTCOMES_RECORDED_SINCE, REASON_CODES, foldProgress, type CampaignProgress } from '../src/features/campaign-orchestration/progress.js';
 import { runStatusTool } from '../src/features/campaign-orchestration/agentTools.js';
 import type { MarketingCampaign } from '../src/features/campaign-orchestration/types.js';
 import { insertRunWithStartContext } from '../src/host/runInsert.js';
@@ -180,6 +180,21 @@ describe('ADR 1154 D1 — the fold', () => {
     expect(stateOf(foldProgress({ campaign: { ...c, status: 'completed' }, brief: done, waiting: 0 }), 'measure')).toBe('done');
   });
 
+  it('a live status alone is not a review: Review reads done only once every draft was decided (local walk, 2026-12-05)', async () => {
+    const { campaign, brief } = await campaignIn(orgA);
+    const done = finished(brief);
+    const c: MarketingCampaign = { ...campaign, goal: GOAL, productionPlanId: 'plan-1' };
+    // Active with no draft decided (set active by hand, or launched before the
+    // launch gate read the brief): nothing was reviewed, so Review has not started.
+    expect(stateOf(foldProgress({ campaign: { ...c, status: 'active' }, brief: done, waiting: 0 }), 'review')).toBe('not-started');
+    // One draft decided and another still drafting: the review is under way.
+    const two: MarketingCampaign = { ...c, status: 'active', channels: ['email_sequence', 'landing_page'],
+      channelState: { email_sequence: { runId: 'r-1', state: 'rejected', at: '2026-11-21T00:00:00.000Z' }, landing_page: { runId: 'r-2', state: 'drafting', at: '2026-11-21T00:00:00.000Z' } } };
+    expect(stateOf(foldProgress({ campaign: two, brief: done, waiting: 0 }), 'review')).toBe('in-progress');
+    // Drafts this read cannot see (finalized before D4) stay unknown, never done.
+    expect(stateOf(foldProgress({ campaign: { ...c, status: 'active', finalizedAt: '2026-11-01T00:00:00.000Z' }, brief: done, waiting: 0 }), 'review')).toBe('unknown');
+  });
+
   it('a waiting decision is the next action, and Review needs you', async () => {
     const { campaign, brief } = await campaignIn(orgA);
     const c: MarketingCampaign = { ...campaign, goal: GOAL, productionPlanId: 'plan-1', channelState: { email_sequence: { runId: 'r-1', state: 'awaiting-review', at: '2026-11-21T00:00:00.000Z' } } };
@@ -204,6 +219,36 @@ describe('ADR 1154 D1 — the fold', () => {
     const { campaign, brief } = await campaignIn(orgA);
     const c: MarketingCampaign = { ...campaign, goal: GOAL, productionPlanId: 'plan-1', channelState: { email_sequence: { runId: 'r-1', state: 'rejected', at: '2026-11-21T00:00:00.000Z' } } };
     expect(foldProgress({ campaign: c, brief: finished(brief), waiting: 0 })).toMatchObject({ current: 'create', next: 'redo-rejected' });
+  });
+
+  it('a pre-0941 row with neither stamp has unknown creation and review progress', async () => {
+    const { campaign, brief } = await campaignIn(orgA);
+    // This fold consumes a historical record shape; it does not recreate an old writer.
+    const legacy: MarketingCampaign = { ...campaign };
+    delete legacy.ignitedAt;
+    delete legacy.finalizedAt;
+    delete legacy.channelState;
+    expect(legacy).not.toHaveProperty('ignitedAt');
+    expect(legacy).not.toHaveProperty('finalizedAt');
+    expect(legacy).not.toHaveProperty('channelState');
+    expect(legacy.channels).toEqual(['email_sequence']);
+
+    const p = foldProgress({ campaign: legacy, brief, waiting: 0 });
+    expect(stateOf(p, 'create')).toBe('unknown');
+    expect(stateOf(p, 'review')).toBe('unknown');
+  });
+
+  it('an actual ignition draft without outcomes remains not started', async () => {
+    const { campaign, brief } = await campaignIn(orgA);
+    expect(await getCampaign(TENANT, campaign.id)).toEqual(campaign);
+    expect(campaign.ignitedAt?.length).toBeGreaterThan(0);
+    expect(campaign.finalizedAt).toBeUndefined();
+    expect(campaign.channelState).toBeUndefined();
+    expect(campaign.channels).toEqual(['email_sequence']);
+
+    const p = foldProgress({ campaign, brief, waiting: 0 });
+    expect(stateOf(p, 'create')).toBe('not-started');
+    expect(stateOf(p, 'review')).toBe('not-started');
   });
 
   it('what could not be read is unknown: never done, never not started', async () => {
@@ -247,6 +292,58 @@ describe('ADR 1154 D1 — the fold', () => {
   });
 });
 
+describe('ADR 1246 D6 — a reason code on every step that is not done', () => {
+  const reasonOf = (p: CampaignProgress, step: string): string | undefined => p.steps.find((s) => s.step === step)?.reason;
+  /** Every not-done step carries exactly one known code; a done step carries none. */
+  const wellFormed = (p: CampaignProgress): void => {
+    for (const s of p.steps) {
+      if (s.state === 'done') expect(s.reason, s.step).toBeUndefined();
+      else expect(REASON_CODES as readonly string[], `${s.step} ${s.state}`).toContain(s.reason);
+    }
+  };
+
+  it('names why each step stands where it does, along the whole path', async () => {
+    const { campaign, brief } = await campaignIn(orgA);
+    const done = finished(brief);
+    const cases: Array<[CampaignProgress, Record<string, string | undefined>]> = [
+      [foldProgress({ campaign, brief: null, waiting: 0 }), { brief: 'brief_missing', plan: 'plan_goal_missing', create: 'create_not_started', review: 'review_drafts_pending', launch: 'launch_earlier_steps', measure: 'measure_not_live' }],
+      [foldProgress({ campaign, brief: 'unknown', waiting: 'unknown' }), { brief: 'brief_unreadable', review: 'review_unreadable' }],
+      [foldProgress({ campaign, brief, waiting: 0 }), { brief: 'brief_message_missing' }],
+      [foldProgress({ campaign, brief: { ...brief, productName: '' }, waiting: 0 }), { brief: 'brief_incomplete' }],
+      [foldProgress({ campaign, brief: { ...done, kernelReview: { runId: 'r-k' } } as unknown as CampaignBrief, waiting: 0 }), { brief: 'brief_message_waiting' }],
+      [foldProgress({ campaign, brief: { ...done, status: 'draft' }, waiting: 0 }), { brief: 'brief_not_confirmed' }],
+      [foldProgress({ campaign: { ...campaign, goal: GOAL }, brief: done, waiting: 0 }), { brief: undefined, plan: 'plan_plan_missing' }],
+      [foldProgress({ campaign: { ...campaign, goal: GOAL, productionPlanId: 'p', channels: [] }, brief: done, waiting: 0 }), { create: 'create_no_channels' }],
+      [foldProgress({ campaign: { ...campaign, goal: GOAL, productionPlanId: 'p', channelState: { email_sequence: { runId: 'r', state: 'awaiting-review', at: '2026-12-10T00:00:00.000Z' } } }, brief: done, waiting: 1 }),
+        { create: 'create_waiting_review', review: 'review_waiting' }],
+      [foldProgress({ campaign: { ...campaign, goal: GOAL, productionPlanId: 'p', channelState: { email_sequence: { runId: 'r', state: 'rejected', at: '2026-12-10T00:00:00.000Z' } } }, brief: done, waiting: 0 }),
+        { create: 'create_rejected', review: 'review_drafts_pending' }],
+      [foldProgress({ campaign: { ...campaign, goal: GOAL, productionPlanId: 'p', channelState: { email_sequence: { runId: 'r', state: 'drafting', at: '2026-12-10T00:00:00.000Z' } } }, brief: done, waiting: 0 }),
+        { create: 'create_drafting' }],
+      [foldProgress({ campaign: { ...campaign, goal: GOAL, productionPlanId: 'p', finalizedAt: '2026-10-01T00:00:00.000Z' }, brief: done, waiting: 0 }), { create: 'create_unreadable' }],
+    ];
+    const approved = { ...campaign, goal: GOAL, productionPlanId: 'p', channelState: { email_sequence: { runId: 'r', state: 'approved' as const, at: '2026-12-10T00:00:00.000Z' } } };
+    cases.push(
+      [foldProgress({ campaign: approved, brief: done, waiting: 0 }), { create: undefined, review: undefined, launch: 'launch_ready', measure: 'measure_not_live' }],
+      [foldProgress({ campaign: { ...approved, status: 'active' }, brief: done, waiting: 0 }), { launch: undefined, measure: 'measure_live' }],
+      [foldProgress({ campaign: { ...approved, status: 'paused' }, brief: done, waiting: 0 }), { measure: 'measure_paused' }],
+      [foldProgress({ campaign: { ...approved, status: 'completed' }, brief: done, waiting: 0 }), { measure: undefined }],
+    );
+    for (const [p, want] of cases) {
+      wellFormed(p);
+      for (const [step, code] of Object.entries(want)) expect(reasonOf(p, step), `${step} in ${JSON.stringify(want)}`).toBe(code);
+    }
+  });
+
+  it('the route returns the codes the fold gives', async () => {
+    const { campaign } = await campaignIn(orgA);
+    const p = (await get<{ progress: CampaignProgress }>(`${ORCH}/campaigns/${campaign.id}/progress`)).body.progress;
+    wellFormed(p);
+    expect(reasonOf(p, 'brief')).toBe('brief_message_missing');
+    expect(reasonOf(p, 'launch')).toBe('launch_earlier_steps');
+  });
+});
+
 describe('ADR 1154 D1 — GET …/campaigns/:id/progress', () => {
   interface Body { progress: CampaignProgress & { detail: Record<string, { status: string; value?: Record<string, unknown> }> } }
 
@@ -258,6 +355,12 @@ describe('ADR 1154 D1 — GET …/campaigns/:id/progress', () => {
     const { detail, ...fold } = r.body.progress;
     expect(fold).toEqual(foldProgress({ campaign, brief, waiting: 0 }));
     expect(detail.preflight).toMatchObject({ status: 'ok', value: { campaignId: campaign.id } });
+    // Campaign Studio CMP-08 — the launch estimate rides the same read: one row per
+    // channel of the campaign, in order, and a total that is a number or null (never absent).
+    expect(detail.estimate.status).toBe('ok');
+    const est = (detail.estimate as unknown as { value: { channels: Array<{ channel: string }>; floorUsd: number | null } }).value;
+    expect(est.channels.map((c) => c.channel)).toEqual(campaign.channels);
+    expect(est.floorUsd === null || typeof est.floorUsd === 'number').toBe(true);
     expect(detail.runs).toEqual({ status: 'ok', value: { count: 0 } });
     expect(detail.reviewWindows).toEqual({ status: 'ok', value: { count: 0 } });
     expect(detail.plans).toEqual({ status: 'ok', value: { count: 0 } });
@@ -323,7 +426,7 @@ describe('ADR 1154 D1 — GET …/campaigns/:id/progress', () => {
 describe('ADR 1154 — GET …/home', () => {
   interface Home {
     home: {
-      campaigns: Array<{ id: string; orgId: string; current: string; next: string; waiting: number | null; steps: Array<{ step: string; state: string }> }>;
+      campaigns: Array<{ id: string; orgId: string; current: string; next: string; waiting: number | null; steps: Array<{ step: string; state: string; reason?: string }> }>;
       briefsWithoutCampaign: Array<{ briefId: string; orgId: string }>;
       sections: Record<string, string>;
     };
@@ -338,7 +441,9 @@ describe('ADR 1154 — GET …/home', () => {
     const row = r.body.home.campaigns.find((c) => c.id === a.campaign.id);
     const one = (await get<{ progress: CampaignProgress }>(`${ORCH}/campaigns/${a.campaign.id}/progress`)).body.progress;
     expect(row).toMatchObject({ orgId: orgA, current: one.current, next: one.next, waiting: 1 });
-    expect(row?.steps).toEqual(one.steps.map((s) => ({ step: s.step, state: s.state })));
+    // ADR 1246 D6 — the reason codes too: the home's needs-you and the overview read the same code.
+    expect(row?.steps).toEqual(one.steps.map((s) => ({ step: s.step, state: s.state, ...(s.reason ? { reason: s.reason } : {}) })));
+    expect(row?.steps.find((s) => s.step === 'review')).toMatchObject({ state: 'needs-you', reason: 'review_waiting' });
   });
 
   it('lists a brief that has no campaign yet, and stops once it has one', async () => {
@@ -357,6 +462,41 @@ describe('ADR 1154 — GET …/home', () => {
     expect(home.campaigns.length).toBeGreaterThan(0);
     expect(home.campaigns.every((c) => c.orgId === orgB)).toBe(true);
     expect(home.briefsWithoutCampaign.every((b) => b.orgId === orgB)).toBe(true);
+  });
+
+  // ADR 1246 D7 (P4). Sabotage: dropping the archived skip from `all` reds the
+  // first expectation; counting after the filter reds the counts; serving the
+  // lone brief on `live` reds the last.
+  it('?view= filters the list; counts are over every readable campaign, archived only when asked', async () => {
+    const orgC = (await createOrg({ tenantId: TENANT, createdBy: 'seed', name: 'Client C' })).orgId;
+    await createMember({ tenantId: TENANT, orgId: orgC, subject: adminUser, displayName: 'Admin', roles: ['editor'] });
+    const draft = (await campaignIn(orgC)).campaign;
+    const live = (await campaignIn(orgC)).campaign;
+    const archived = (await campaignIn(orgC)).campaign;
+    await updateCampaignStatus(TENANT, live.id, 'active', adminUser);
+    await updateCampaignStatus(TENANT, archived.id, 'archived', adminUser);
+    await mutateCampaign(TENANT, draft.id, (c) => ({ ...c, goal: { outcome: { metric: 'purchases', target: 10 }, version: 1 } }));
+    const lone = await briefIn(orgC);
+    type View = Omit<Home['home'], 'campaigns'> & { view: string; counts: Record<string, number>; campaigns: Array<{ id: string; goalSet: boolean }> };
+    const at = async (view?: string): Promise<View> =>
+      (await get<{ home: View }>(`${ORCH}/home?orgId=${orgC}${view ? `&view=${view}` : ''}`)).body.home;
+    const ids = (h: View): string[] => h.campaigns.map((c) => c.id).sort();
+
+    const all = await at();
+    expect(all.view).toBe('all');
+    expect(ids(all)).toEqual([draft.id, live.id].sort());
+    expect(all.counts).toEqual({ all: 2, 'in-progress': 1, live: 1, archived: 1 });
+    expect(all.campaigns.find((c) => c.id === draft.id)?.goalSet).toBe(true);
+    expect(all.campaigns.find((c) => c.id === live.id)?.goalSet).toBe(false);
+    expect(all.briefsWithoutCampaign.map((b) => b.briefId)).toEqual([lone.id]);
+
+    expect(ids(await at('in-progress'))).toEqual([draft.id]);
+    const liveView = await at('live');
+    expect(ids(liveView)).toEqual([live.id]);
+    expect(liveView.counts).toEqual(all.counts);
+    expect(liveView.briefsWithoutCampaign).toEqual([]);
+    expect(ids(await at('archived'))).toEqual([archived.id]);
+    expect((await get(`${ORCH}/home?view=everything`)).status).toBe(400);
   });
 });
 

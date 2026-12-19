@@ -109,6 +109,30 @@ function columns(db: Database.Database, table: string): string[] {
     .sort();
 }
 
+/**
+ * ADR 1222 D1 — `dispatch_outbox` is a cascade child: `deleteRun` removes a
+ * run's intent with it, so the Storage API can no longer leave an intent whose
+ * run is gone. Such a row still exists as pre-1222 residue (and the table has no
+ * foreign key, D3), and two cases below need one: the colliding intent of the
+ * atomicity case and the sweeper's run-missing discharge. They use a file
+ * database and seed that row raw, past the adapter.
+ */
+async function fileStorageWithResidueIntents(...runIds: string[]): Promise<Storage> {
+  const file = join(mkdtempSync(join(tmpdir(), 'openwop-outbox-residue-')), 'outbox.db');
+  const fs = await openStorage(`sqlite://${file}`);
+  const raw = new Database(file);
+  try {
+    const ins = raw.prepare(
+      `INSERT INTO dispatch_outbox (run_id, tenant_id, workflow_id, status, attempts, next_attempt_at, created_at, updated_at)
+       VALUES (?, 't1', 'wf-1', 'pending', 0, ?, ?, ?)`,
+    );
+    for (const runId of runIds) ins.run(runId, NOW, nowIso, nowIso);
+  } finally {
+    raw.close();
+  }
+  return fs;
+}
+
 /** Let queued `setImmediate` work (the dispatch handoff) drain. Used only where
  *  the claim is that NOTHING further ran (a second delivery, a held lease, a
  *  run that never leaves pending): absence has no condition to wait for, so a
@@ -193,23 +217,46 @@ describe('ADR 0551 P1 — dispatch outbox: the intent is written with the run', 
 
   it('rolls the run insert back when the intent cannot be written (one atomic operation)', async () => {
     // Arrange the one state where the intent write fails: an intent whose run
-    // row is gone. `deleteRun` removes the run and its event/interrupt rows,
-    // deliberately not the outbox row (a run-less intent is self-healing — see
-    // the "discharges an intent whose run no longer exists" test below).
-    await insertRunWithStartContext(storage, makeRun({ runId: 'atomic' }), { admission: { plan: 'exempt:test-fixture' }, enqueueDispatch: true });
-    expect(await storage.deleteRun('atomic')).toBe(true);
-    expect(await storage.getDispatchOutbox('atomic')).not.toBeNull();
+    // row is gone. Before ADR 1222 `deleteRun` left the outbox row behind and
+    // this case arranged it that way; since ADR 1222 D1 it does not (see the
+    // next case), so the run-less intent is pre-1222 residue, seeded raw.
+    const fs = await fileStorageWithResidueIntents('atomic');
+    setEventLogBackend(fs);
+    setSuspendBackend(fs);
+    try {
+      expect(await fs.getRun('atomic')).toBeNull();
+      expect(await fs.getDispatchOutbox('atomic')).not.toBeNull();
 
-    // Re-inserting the run now collides on the outbox primary key.
-    await expect(
-      insertRunWithStartContext(storage, makeRun({ runId: 'atomic' }), { admission: { plan: 'exempt:test-fixture' }, enqueueDispatch: true }),
-    ).rejects.toThrow();
+      // Inserting the run now collides on the outbox primary key.
+      await expect(
+        insertRunWithStartContext(fs, makeRun({ runId: 'atomic' }), { admission: { plan: 'exempt:test-fixture' }, enqueueDispatch: true }),
+      ).rejects.toThrow();
 
-    // THE ASSERTION: the run row must not survive a failed intent write. If
-    // these were two statements instead of one transaction, the run would be
-    // sitting here accepted with an intent that was never recorded — exactly
-    // the state the outbox exists to make impossible.
-    expect(await storage.getRun('atomic')).toBeNull();
+      // THE ASSERTION: the run row must not survive a failed intent write. If
+      // these were two statements instead of one transaction, the run would be
+      // sitting here accepted with an intent that was never recorded — exactly
+      // the state the outbox exists to make impossible.
+      expect(await fs.getRun('atomic')).toBeNull();
+    } finally {
+      await fs.close();
+    }
+  });
+
+  it('deleteRun removes the run\'s intent with it (ADR 1222 D1: dispatch_outbox is a cascade child)', async () => {
+    // A `dead` intent is never claimed again, so before ADR 1222 one whose run
+    // was deleted outlived it forever. The intent now dies with its run, in the
+    // same transaction, whatever its state.
+    await insertRunWithStartContext(storage, makeRun({ runId: 'deleted' }), { admission: { plan: 'exempt:test-fixture' }, enqueueDispatch: true });
+    await insertRunWithStartContext(storage, makeRun({ runId: 'deleted-dead' }), { admission: { plan: 'exempt:test-fixture' }, enqueueDispatch: true });
+    await storage.rescheduleDispatchOutbox('deleted-dead', NOW, true, 'gave up');
+    expect(await storage.getDispatchOutbox('deleted')).toMatchObject({ status: 'pending' });
+    expect(await storage.getDispatchOutbox('deleted-dead')).toMatchObject({ status: 'dead' });
+
+    expect(await storage.deleteRun('deleted')).toBe(true);
+    expect(await storage.deleteRun('deleted-dead')).toBe(true);
+
+    expect(await storage.getDispatchOutbox('deleted')).toBeNull();
+    expect(await storage.getDispatchOutbox('deleted-dead')).toBeNull();
   });
 });
 
@@ -385,12 +432,20 @@ describe('ADR 0551 P1 — dispatch outbox worker', () => {
   });
 
   it('discharges an intent whose run no longer exists', async () => {
-    await insertRunWithStartContext(storage, makeRun({ runId: 'gone' }), { admission: { plan: 'exempt:test-fixture' }, enqueueDispatch: true });
-    const due = (await storage.getDispatchOutbox('gone'))!.nextAttemptAt;
-    await storage.deleteRun('gone');
+    // ADR 1222 D1: `deleteRun` now removes the intent itself, so this arranged
+    // the state by deleting the run until then and would now pass without the
+    // sweeper doing anything. The run-less intent is pre-1222 residue, seeded
+    // raw, and asserted present before the sweep.
+    const fs = await fileStorageWithResidueIntents('gone');
+    try {
+      expect(await fs.getRun('gone')).toBeNull();
+      expect(await fs.getDispatchOutbox('gone')).not.toBeNull();
 
-    expect(await sweepDispatchOutbox({ storage, hostSuite: stubHostSuite(storage) }, 'w1', due)).toBe(0);
-    expect(await storage.getDispatchOutbox('gone')).toBeNull();
+      expect(await sweepDispatchOutbox({ storage: fs, hostSuite: stubHostSuite(fs) }, 'w1', NOW)).toBe(0);
+      expect(await fs.getDispatchOutbox('gone')).toBeNull();
+    } finally {
+      await fs.close();
+    }
   });
 
   it('retries, then marks dead, an intent whose workflow cannot be resolved', async () => {
@@ -480,6 +535,8 @@ describe('ADR 0551 P1 — forward migration onto a real pre-outbox database', ()
     // ADR 1185 ISO-9: 60 (nullable `tenant_id` on four tables; PR #6492).
     // ADR 1200 SEC-7 finding: bumped to 61 (`messaging_routing_rules.workflow_id`
     // becomes nullable, so agent-only routing rules can be stored).
-    expect(LATEST_SCHEMA_VERSION).toBe(61);
+    // ADR 1008 P1: 62 (`envelope_correlations` dropped). P2: 63 (the lockstep
+    // no-op for postgres mig 61).
+    expect(LATEST_SCHEMA_VERSION).toBe(63);
   });
 });

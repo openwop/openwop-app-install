@@ -83,6 +83,10 @@ const guarded = (fn) => async (ctx) => {
   try { return await fn(ctx); } catch (err) { const t = typedFailure(err); if (t) return t; throw err; }
 };
 
+/** EXP-09 — stop every running Decide experiment of one client whose traffic
+ *  split is broken. Outputs say what was checked, stopped and left alone. */
+export const splitWatch = op('split-watch', 'splitWatch', ['orgId']);
+
 export const applyRamp = guarded(async (ctx) => {
   const s = ensureExperiments(ctx); const i = merged(ctx);
   need(i, ['orgId', 'experimentId', 'stage'], 'apply-ramp');
@@ -122,6 +126,7 @@ export const nodes = {
   'feature.experiments.nodes.update-draft': updateDraft,
   'feature.experiments.nodes.lock-plan': lockPlan,
   'feature.experiments.nodes.stop': stop,
+  'feature.experiments.nodes.split-watch': splitWatch,
   'feature.experiments.nodes.split': split,
   'feature.experiments.nodes.optimize-epoch': optimizeEpoch,
   'feature.experiments.nodes.check-gates': checkGates,

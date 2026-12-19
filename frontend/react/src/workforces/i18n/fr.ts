@@ -106,6 +106,8 @@ export const messages = {
   telemetryRunsLabel: 'Exécutions · {{count}} en attente d’approbation',
   telemetryCycleLabel: 'Temps de cycle P50',
   telemetryCostLabel: 'Coût / traité',
+  telemetryCostOlderForks_one: "{{count}} ancienne exécution bifurquée exclue (son coût incluait celui de l’exécution d’origine)",
+  telemetryCostOlderForks_other: "{{count}} anciennes exécutions bifurquées exclues (leur coût incluait celui de l’exécution d’origine)",
   telemetryEscalationLabel: 'Taux d’escalade',
   telemetryOverrideLabel: 'Taux d’intervention · interventions humaines',
   telemetryFalsePositiveLabel: 'Faux positif',

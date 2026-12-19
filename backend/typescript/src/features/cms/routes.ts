@@ -10,6 +10,7 @@
  * @see docs/adr/0009-cms-page-builder.md
  */
 
+import { listPageTemplates, PAGE_TEMPLATE_GOALS, PAGE_TEMPLATE_INDUSTRIES, type PageTemplateGoal, type PageTemplateIndustry } from './pageTemplates.js';
 import type { Request, Response, NextFunction } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
@@ -124,6 +125,27 @@ export function registerCmsRoutes(deps: RouteDeps): void {
 
   // ── Reads ──
   // `?q=&tag=&status=` only NARROW the tenant+org-scoped set (ADR 0206 B3).
+  // Campaign Studio PAG-06 — ready page templates, filtered by goal and industry.
+  // Static content, the same for every org; scoped like the page list because it is
+  // part of the editor. An unknown filter value is refused, never read as "all".
+  app.get(`${BASE}/page-templates`, async (req, res, next) => {
+    try {
+      await requireCmsScope(req, 'workspace:read');
+      const goal = optionalString(req.query.goal);
+      if (goal !== undefined && !(PAGE_TEMPLATE_GOALS as readonly string[]).includes(goal)) {
+        throw new OpenwopError('validation_error', `goal must be one of: ${PAGE_TEMPLATE_GOALS.join(', ')}`, 400, { field: 'goal' });
+      }
+      const industry = optionalString(req.query.industry);
+      if (industry !== undefined && !(PAGE_TEMPLATE_INDUSTRIES as readonly string[]).includes(industry)) {
+        throw new OpenwopError('validation_error', `industry must be one of: ${PAGE_TEMPLATE_INDUSTRIES.join(', ')}`, 400, { field: 'industry' });
+      }
+      res.json({
+        goals: PAGE_TEMPLATE_GOALS, industries: PAGE_TEMPLATE_INDUSTRIES,
+        templates: listPageTemplates({ ...(goal ? { goal: goal as PageTemplateGoal } : {}), ...(industry ? { industry: industry as PageTemplateIndustry } : {}) }),
+      });
+    } catch (err) { next(err); }
+  });
+
   app.get(`${BASE}/pages`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await requireCmsScope(req,'workspace:read');

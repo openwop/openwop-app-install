@@ -32,7 +32,7 @@ import { createApp } from '../src/index.js';
  * negotiator stamps the version on the shell; or the negotiator stops adding
  * `Vary: Accept` on a shared name (witnessed on the JSON operation, where the
  * negotiator is the only setter). DOUBLE GUARD on the SHELL: the publishing shell
- * route (`features/publishing/routes.ts`, `res.vary('Accept')`) also sets it, so the
+ * route (`host/siteShell.ts`, `res.vary('Accept')`) also sets it, so the
  * browser case's Vary is red only when both are removed.
  *
  * Vary is compared as a TOKEN list: `Accept-Encoding` (added by the gzip layer)

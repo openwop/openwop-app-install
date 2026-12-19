@@ -33,7 +33,6 @@ import {
   __resetAssistantStore,
   getCommitment,
   getMeeting,
-  getPendingAction,
   listCommitments,
   listDecisions,
   listStakeholders,
@@ -44,11 +43,13 @@ import {
   projectCommitmentToBoard,
   type SourceRef,
 } from '../src/features/assistant/assistantService.js';
+import { getPendingAction } from '../src/host/actionQueue/store.js';
 import { createBoard, deleteCard, getCard, __resetKanbanStore } from '../src/host/kanbanService.js';
-import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/features/assistant/actionApproval.js';
+import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/host/actionQueue/approval.js';
 import { eraseAssistantSubject, exportAssistantSubject, ERASED_VALUE } from '../src/features/assistant/erasure.js';
 import { getApproval } from '../src/host/approvalService.js';
 import { eraseSubject } from '../src/host/subjectErasure.js';
+import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 
 const TENANT = 'default';
 const OTHER = 'other-tenant';
@@ -435,6 +436,22 @@ describe('COS-1 — the eraser contract', () => {
     expect((await listCommitments(TENANT))[0]!.description).toBe(ERASED_VALUE);
   });
 
+  it('ADR 1237 P5: a failed leg-1 row holds leg 2, so a retry can still find the subject\'s commitments', async () => {
+    const mine = await commit(TENANT, { owner: { kind: 'email', address: SUBJECT_EMAIL }, description: 'Send the deck', source: src('p5-hold'), confidence: 0.9 });
+    const pending = await enqueueActionWithApproval(TENANT, { kind: 'email.send', payload: { to: ['sam@example.com'], subject: 'x' }, draft: 'x' });
+    // Corrupt the action in storage: `recipientDiff.before` is not iterable, so the
+    // leg-1 matcher throws on it.
+    const raw = await getPendingAction(TENANT, pending.actionId);
+    await hostExtStorage().kvSet(`hostext:assistant:pending-action:${pending.actionId}`, JSON.stringify({ ...raw, recipientDiff: { before: 42, after: [] } }));
+
+    await expect(eraseAssistantSubject(TENANT, SUBJECT_EMAIL)).rejects.toThrow(/could not be erased/);
+
+    // Leg 2 erases the `owner` that links an action to the subject. It must not run
+    // after a leg-1 failure, or a retry could never reach that action again.
+    const after = await getCommitment(TENANT, mine.commitmentId);
+    expect(after?.owner).toEqual({ kind: 'email', address: SUBJECT_EMAIL });
+  });
+
   it('never crosses a tenant boundary', async () => {
     await commit(TENANT, { owner: { kind: 'email', address: SUBJECT_EMAIL }, description: 'Ours', source: src('f'), confidence: 0.5 });
     await commit(OTHER, { owner: { kind: 'email', address: SUBJECT_EMAIL }, description: 'Theirs', source: src('g'), confidence: 0.5 });
@@ -468,13 +485,19 @@ describe('COS-1 — the eraser contract', () => {
     // `erasure.ts` re-declares the five namespaces (the crm/erasure.ts precedent).
     // A drift in the key or tenant function there would silently erase nothing —
     // the collection would simply address different rows.
+    // Core-shrink S10 (ADR 1241 P5): the fifth store, `assistant:pending-action`, moved
+    // to the host action queue with its eraser, which reads it through the store's
+    // own functions (no second declaration to drift). The four graph stores keep
+    // the two-declaration shape.
     const root = join(__dirname, '..', 'src', 'features', 'assistant');
     const decls = (file: string): string[] =>
       [...readFileSync(join(root, file), 'utf8').matchAll(/new DurableCollection<\w+>\('(assistant:[^']+)',\s*(.*?)\);/g)]
         .map((m) => `${m[1]}|${m[2]!.replace(/\s+/g, ' ').trim()}`)
         .sort();
     const service = decls('assistantService.ts').filter((d) => !d.startsWith('assistant:commitment:by-'));
-    expect(service.length, 'five entity stores (assistant:project retired, ADR 0820 §8 item 4) — a zero here would make this vacuous').toBe(5);
+    expect(service.length, 'four graph stores (assistant:project retired, ADR 0820 §8 item 4; the queue moved to host) — a zero here would make this vacuous').toBe(4);
     expect(decls('erasure.ts')).toEqual(service);
+    const hostQueue = readFileSync(join(__dirname, '..', 'src', 'host', 'actionQueue', 'erasure.ts'), 'utf8');
+    expect(hostQueue, 'the host queue eraser reads through the store, not a second handle').not.toMatch(/new DurableCollection/);
   });
 });

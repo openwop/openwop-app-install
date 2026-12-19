@@ -27,6 +27,11 @@ export const ALLOWED_UPLOAD_MIME: ReadonlySet<string> = new Set<string>([
   'text/markdown',
   'application/json',
   'text/csv',
+  // ADR 1195 P2 — Word and Excel chat attachments, read by tools as text. Zip
+  // containers a browser never executes; the serve route downloads them
+  // (`assetServeHeaders`: not in its inline set).
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   // Audio/video transcription sources (ADR 0085) — inert when reflected.
   'audio/mpeg',
   'audio/mp4',
@@ -50,7 +55,7 @@ export function allowedUploadMimeList(): string {
 /**
  * Declared type → its magic-byte signature (ADR 0511 brand assets, ADR 0818 the
  * media library). Only the types whose bytes a browser would otherwise trust are
- * here: raster images and PDF. A declared `image/png` carrying HTML is a
+ * here: raster images and PDF, plus the zip header of DOCX and XLSX. A declared `image/png` carrying HTML is a
  * polyglot the library used to store and serve under the image's type; the
  * serve route's `nosniff` stops a browser re-reading it, and this stops the
  * library holding it at all. Text, JSON, audio and video have no single
@@ -65,7 +70,14 @@ export const MIME_SIGNATURES: Readonly<Record<string, (b: Buffer) => boolean>> =
   'image/vnd.microsoft.icon': (b) => b.length > 4 && b[0] === 0x00 && b[1] === 0x00 && b[2] === 0x01 && b[3] === 0x00,
   // The header may follow up to 1 KiB of leading bytes (readers accept that).
   'application/pdf': (b) => b.subarray(0, 1024).toString('latin1').includes('%PDF-'),
+  // ADR 1195 P2 — DOCX and XLSX are zip archives (local file header `PK\x03\x04`).
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': isZip,
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': isZip,
 };
+
+function isZip(b: Buffer): boolean {
+  return b.length > 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04;
+}
 
 /** True unless `contentType` has a known signature that `bytes` lacks. */
 export function bytesMatchDeclaredType(contentType: string, bytes: Buffer): boolean {

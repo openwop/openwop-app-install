@@ -71,7 +71,7 @@ describe('ADR 0944 D3 — memory scopes come from the ONE resolver', () => {
   it('rule 1: `agentMemoryScope(` has a fixed, non-dispatch caller set', () => {
     const callers = ALL.filter((f) => /\bagentMemoryScope\(/.test(f.src)).map((f) => f.rel).sort();
     expect(callers).toEqual([
-      'host/advisoryBoardSeed.ts', // seeds an advisor's own principles (no dispatch)
+      'features/advisory-board/advisoryBoardSeed.ts', // seeds an advisor's own principles (no dispatch)
       'host/agentMemoryAdapter.ts', // the resolver itself
       'host/rosterCascade.ts', // purges a removed agent's own namespace
     ]);

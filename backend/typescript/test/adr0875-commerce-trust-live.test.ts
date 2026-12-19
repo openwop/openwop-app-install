@@ -138,9 +138,9 @@ function successUrlFor(orderId: string): URL {
 }
 
 /** A guest buys `productId`, Stripe settles it the way the webhook would. */
-async function paidGuestOrder(orgId: string, tenantId: string, productId: string, email: string, save: boolean): Promise<{ orderId: string; oc: string | null }> {
+async function paidGuestOrder(orgId: string, tenantId: string, productId: string, email: string, save: boolean, extra: Record<string, unknown> = {}): Promise<{ orderId: string; oc: string | null }> {
   const guest = client();
-  const co = await guest.post(pub(orgId, '/checkout'), { email, lines: [{ productId, quantity: 1 }], savePaymentMethod: save });
+  const co = await guest.post(pub(orgId, '/checkout'), { email, lines: [{ productId, quantity: 1 }], savePaymentMethod: save, ...extra });
   expect(co.status, JSON.stringify(co.body)).toBe(201);
   const orderId: string = co.body.orderId;
   const order = await getOrder(tenantId, orgId, orderId);
@@ -185,6 +185,18 @@ describe('ADR 0875 D2 — one-click needs a capability bound to the order it sav
     }
     const ok = await anon.post(pub(orgId, `/orders/${encodeURIComponent(orderId)}/one-click`), { productId: up.body.productId, oc });
     expect(ok.status, JSON.stringify(ok.body)).toBe(201);
+  });
+
+  it('the one-click child keeps the visit its parent was bought in', async () => {
+    const { owner, orgId, tenantId } = await shop();
+    const main = await owner.post(c(orgId, '/products'), { type: 'digital', name: 'Course', price: 100, currency: 'USD' });
+    const up = await owner.post(c(orgId, '/products'), { type: 'digital', name: 'Coaching', price: 50, currency: 'USD' });
+    const { orderId, oc } = await paidGuestOrder(orgId, tenantId, main.body.productId, `visit-${n++}@x.test`, true, { visitorKey: 'vk-visit-1', utm: { campaign: 'aug' } });
+    const r = await client().post(pub(orgId, `/orders/${encodeURIComponent(orderId)}/one-click`), { productId: up.body.productId, oc });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    expect((await getOrder(tenantId, orgId, r.body.orderId))?.source).toEqual({ visitorKey: 'vk-visit-1', utm: { campaign: 'aug' } });
+    // Nothing about the visit reaches Stripe.
+    expect(calls.some((x) => x.form.toString().includes('vk-visit-1'))).toBe(false);
   });
 
   it('an attacker who checks out with the victim\'s email cannot charge the victim\'s saved card (architect B1)', async () => {

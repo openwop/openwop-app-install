@@ -42,7 +42,7 @@ import type { AiToolCallRequest, AiToolCallResult } from '../src/executor/types.
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getUser } from '../src/features/users/usersService.js';
-import { revokeGrant, type CollaboratorGrant } from '../src/host/externalCollaborators.js';
+import { __boundIndexHasForTests, eraseExternalCollaboratorSubject, revokeGrant, type CollaboratorGrant } from '../src/host/externalCollaborators.js';
 import { __resetCollabTurnCapsForTests, __setCollabTurnModelForTests } from '../src/host/collaboratorTurn.js';
 import { __resetCollaboratorTurnMemoryForTests } from '../src/host/collaboratorTurnMemory.js';
 import { __hasAttachmentTextForTests, __resetCollabAttachmentsForTests, readAttachmentText } from '../src/host/collabAttachments.js';
@@ -132,7 +132,7 @@ async function collaborator(f: { tenantId: string; orgId: string; projectId: str
   expect(g.status, g.raw).toBe(201);
   const grant = g.body.grant;
   const scope: ClientToolScope = { tenantId: f.tenantId, orgId: f.orgId, resourceKind: 'project', resourceId: f.projectId, grantId: grant.grantId, collaboratorId: inv.body.collaborator.collaboratorId };
-  return { person, grantId: grant.grantId, scope };
+  return { person, grantId: grant.grantId, scope, email, userId: v.body.user.userId, collaboratorId: inv.body.collaborator.collaboratorId };
 }
 
 const b64 = (b: Buffer | string): string => Buffer.from(b).toString('base64');
@@ -248,5 +248,23 @@ describe('ADR 1197 P3 — the cached text goes with the file (D7)', () => {
     expect(await __hasAttachmentTextForTests(c.grantId, id)).toBe(true);
     expect((await c.person.del(TURNS(c.grantId))).status).toBe(204);
     expect(await __hasAttachmentTextForTests(c.grantId, id)).toBe(false);
+  });
+
+  // ADR 1237 P5 (Proofline probe triage) — `collab:attachment-text` and `extcollab:bound`
+  // hold no subject key an eraser selects on. Both are reached through the collaborator
+  // record: its eraser runs the attachment erase hook (file, bytes, text) and drops the
+  // bound-user index row. This proves the DSAR path, not only the user's own clear.
+  it('the collaborator\'s erasure deletes the cached text and their bound-user index row', async () => {
+    const f = await firm();
+    const c = await collaborator(f, 'Oak Builders');
+    const id = await upload(c, 'schedule.csv', 'text/csv', csv());
+    await readAttachmentText(c.scope, id);
+    expect(await __hasAttachmentTextForTests(c.grantId, id), 'non-vacuity: text cached').toBe(true);
+    expect(await __boundIndexHasForTests(c.userId, c.collaboratorId), 'non-vacuity: bound index row').toBe(true);
+
+    await eraseExternalCollaboratorSubject(f.tenantId, `email:${c.email}`);
+
+    expect(await __hasAttachmentTextForTests(c.grantId, id), 'collab:attachment-text outlived the erasure').toBe(false);
+    expect(await __boundIndexHasForTests(c.userId, c.collaboratorId), 'extcollab:bound outlived the erasure').toBe(false);
   });
 });

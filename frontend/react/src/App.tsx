@@ -29,33 +29,20 @@ const FrontPage = lazy(() => import('./features/site/FrontPage.js').then((m) => 
 // ADR 0122 Phase 6 — the public read-only viewer for a `/shared/:token` link.
 const SharedSharePage = lazy(() => import('./features/sharing/SharedSharePage.js').then((m) => ({ default: m.SharedSharePage })));
 const PresentRemotePage = lazy(() => import('./canvas/PresentRemotePage.js').then((mod) => ({ default: mod.PresentRemotePage })));
-const StorefrontPage = lazy(() => import('./features/commerce/StorefrontPage.js').then((mm) => ({ default: mm.StorefrontPage })));
-// ADR 0392 — the public docs tier (nav tree + doc body), bare-PublicShell posture.
-const DocsPublicPage = lazy(() => import('./features/docs/DocsPublicPage.js').then((m) => ({ default: m.DocsPublicPage })));
-// ADR 0331 — the hosted public form fill page at `/f/:formId`.
-const PublicFormPage = lazy(() => import('./features/forms/PublicFormPage.js').then((mm) => ({ default: mm.PublicFormPage })));
-// ADR 0339 — the visitor-facing funnel viewer at `/fn/:orgId/:slug`.
-const FunnelViewerPage = lazy(() => import('./features/funnels/viewer/FunnelViewerPage.js').then((mm) => ({ default: mm.FunnelViewerPage })));
-// ADR 0402 — the public CRM booking page (`/book/:slug`) + manage (`/book/manage/:token`).
-const PublicBookingPage = lazy(() => import('./features/crm/PublicBookingPage.js').then((mm) => ({ default: mm.PublicBookingPage })));
-const PublicBookingManagePage = lazy(() => import('./features/crm/PublicBookingManagePage.js').then((mm) => ({ default: mm.PublicBookingManagePage })));
-const PublicSignPage = lazy(() => import('./features/crm/PublicSignPage.js').then((mm) => ({ default: mm.PublicSignPage })));
-// R2 IN-SP-5 (UX_UPGRADE-invitations) — the invite-accept page joins the
-// public-route branch: under white-label appGate modes (sign-in/password) the
-// signed-out preview could never render — a password wall instead of the
-// invitation. Same bare-PublicShell posture as every other token page.
-const InviteAcceptPublicPage = lazy(() => import('./orgs/InviteAcceptPage.js').then((mm) => ({ default: mm.InviteAcceptPage })));
+// Core-shrink S8 (ADR 0630 P1d/P1e) — the public pages of commerce (`/store`), docs
+// (`/docs`), forms (`/f`), funnels (`/fn`), crm (`/book`, `/sign`), podcasts (`/pod`)
+// and job-search (`/verify`) are declared on their features' `publicRoutes` and
+// resolved below through the registry, so a distribution that excludes a feature
+// excludes its public page too.
+// R2 IN-SP-5 (UX_UPGRADE-invitations) — the invite-accept page is public so a
+// signed-out invitee sees the invitation, not an appGate password wall. Core-shrink
+// Wave 1 (ADR 1241): it is declared on the `orgs` feature's `publicRoutes` now.
 // ADR 0391 — the public blog archive (`/blog/*`) + post view, and the `/pricing`
 // marketing page, all in the bare PublicShell above the auth gate.
 const BlogPage = lazy(() => import('./features/site/BlogPage.js').then((mm) => ({ default: mm.BlogPage })));
 const BlogPostPage = lazy(() => import('./features/site/BlogPostPage.js').then((mm) => ({ default: mm.BlogPostPage })));
 const PricingPage = lazy(() => import('./features/site/PricingPage.js').then((mm) => ({ default: mm.PricingPage })));
 const PrivacyPage = lazy(() => import('./PrivacyPage.js').then((mm) => ({ default: mm.PrivacyPage })));
-// ADR 0390 — the public podcast pages (`/pod/:orgId[/:showSlug[/:episodeSlug]]`)
-// in the bare PublicShell above the auth gate (published-only, org→tenant server-side).
-const PublicPodcastPage = lazy(() => import('./features/podcasts/PublicPodcastPage.js').then((mm) => ({ default: mm.PublicPodcastPage })));
-// ADR 0544 P3 — the public attestation verification page at `/verify/:token`.
-const AttestationVerifyPage = lazy(() => import('./features/job-search/AttestationVerifyPage.js').then((mm) => ({ default: mm.AttestationVerifyPage })));
 
 /** Always-mounted, near-zero-cost trigger that mounts the (lazy) command
  *  palette on first ⌘K / `openwop:cmdk`, forwarding the activation via
@@ -94,23 +81,15 @@ import { useSignedOutPageRedirect } from './chrome/useSignedOutPageRedirect.js';
 const PublicShell = lazy(() => import('./chrome/PublicShell.js').then((m) => ({ default: m.PublicShell })));
 import { matchSharedToken } from './features/sharing/shareRoute.js';
 import { matchPresentRemoteToken } from './canvas/presentRemoteRoute.js';
-import { matchFormFillId } from './features/forms/fillRoute.js';
-import { matchFunnelView } from './features/funnels/viewer/viewRoute.js';
-import { matchBookSlug, matchBookManage } from './features/crm/bookRoute.js';
-import { matchSignToken } from './features/crm/signRoute.js';
 import { matchPublicPageSlug } from './features/site/publicPageRoute.js';
 import { PublicPageLoading } from './features/site/PublicPageLoading.js';
 import { matchBlogRoute } from './features/site/blogRoute.js';
 import { matchPricingRoute } from './features/site/pricingRoute.js';
 import { matchPrivacyRoute, privacyRedirect } from './features/site/privacyRoute.js';
 import { PRIVACY_HREF } from './brand/privacyHref.js';
-import { FRONTEND_FEATURES, lastKnownEntitlementFeatureIds } from './features/registry.js';
+import { FRONTEND_FEATURES, featureGlobalOverlays, findFeaturePublicRoute, lastKnownEntitlementFeatureIds } from './features/registry.js';
 import { resolvePublicChrome } from './chrome/publicChrome.js';
 import { config } from './client/config.js';
-import { canonicalDocsPath, matchDocsIndex, matchDocsSlug } from './features/docs/docsRoute.js';
-import { matchStoreOrgId } from './features/commerce/storeRoute.js';
-import { matchPodcastView } from './features/podcasts/podcastRoute.js';
-import { matchVerifyToken } from './features/job-search/verifyRoute.js';
 import { AutoSeedExampleData } from './chrome/AutoSeedExampleData.js';
 import { FEATURES, chromeFor, isAdminPath, prefetchChatTab } from './chrome/features.js';
 import type { FeatureRoute } from './chrome/featureTypes.js';
@@ -132,7 +111,6 @@ const entitlementKeyOf = (f: FeatureRoute): string | undefined => f.ownerFeature
 const LAST_KNOWN_ENTITLEMENT = lastKnownEntitlementFeatureIds();
 import { Toaster } from './ui/toast.js';
 const WalkthroughOverlayHost = lazy(() => import('./walkthroughs/WalkthroughOverlayHost.js').then((m) => ({ default: m.WalkthroughOverlayHost })));
-const TutorialHint = lazy(() => import('./features/tutorials/TutorialHint.js').then((m) => ({ default: m.TutorialHint })));
 // ADR 0378 P4 — boot-eager triggers for the core-page walkthrough packs (each
 // pack stays a lazy chunk; the pages are lazy routes so registration can't
 // wait for a visit).
@@ -157,6 +135,9 @@ import { resolveFrontPage, type FrontPagePointer } from './features/site/siteCon
 
 /** Issue 6288 — every feature's `publicChrome` declarations, in registry order (first match wins). */
 const PUBLIC_CHROME = FRONTEND_FEATURES.flatMap((f) => f.publicChrome ?? []);
+
+/** Core-shrink S8 — feature-declared overlays for the signed-in shell (registry order). */
+const GLOBAL_OVERLAYS = featureGlobalOverlays();
 
 /** Route chunks load inside the app's already-mounted main landmark. The
  * fallback is named and status-bearing without introducing a nested main. */
@@ -287,12 +268,6 @@ export function App() {
   // (e.g. the seeded `/p/features`), rendered in the bare PublicShell for anyone
   // (anonymous or signed-in), reusing FrontPage pointed at the system-site org.
   const publicPageSlug = matchPublicPageSlug(location.pathname);
-  // ADR 0392 — the public docs tier at `/docs` (index) and `/docs/:slug`, same
-  // bare-PublicShell posture as `/p/:slug` (published-only enforced server-side).
-  const docsSlug = matchDocsSlug(location.pathname);
-  const docsIndex = matchDocsIndex(location.pathname);
-  // ADR 1057 D1 (grade-ux N1) — one spelling per doc, the same rule the crawler door 301s by.
-  const docsCanonical = canonicalDocsPath(location.pathname);
 
   // ADR 0122 Phase 6 — a public, anonymous-reachable read-only share viewer at
   // `/shared/:token`, rendered in the bare PublicShell like `/p/:slug`.
@@ -300,21 +275,6 @@ export function App() {
   // ADR 0328 P4 — the public phone-remote controller at `/present-remote/:token`,
   // same bare-PublicShell posture (the capability token IS the credential).
   const presentRemoteToken = matchPresentRemoteToken(location.pathname);
-  // Ecommerce gap plan §5C C2 — the public storefront at `/store/:orgId`, same
-  // bare-PublicShell posture (anonymous OR signed-in visitors shop the same page).
-  const storeOrgId = matchStoreOrgId(location.pathname);
-  // ADR 0331 §D3 — the hosted public fill page at `/f/:formId`, same bare-
-  // PublicShell posture (published-only + toggle-on enforced server-side).
-  const fillFormId = matchFormFillId(location.pathname);
-  // ADR 0339 — the funnel viewer, same bare-PublicShell posture.
-  const funnelView = matchFunnelView(location.pathname);
-  // ADR 0402 — match `manage` BEFORE `slug` (the slug regex excludes `manage`).
-  const bookManage = matchBookManage(location.pathname);
-  const bookSlug = matchBookSlug(location.pathname);
-  const signToken = matchSignToken(location.pathname);
-  // Trailing-slash tolerant (review F7): the manifest route was REMOVED (this
-  // branch is the one registration), so a near-miss must not 404 into AppGate.
-  const inviteAccept = location.pathname.replace(/\/+$/, '') === '/invitations/accept';
   // ADR 0391 — the public blog archive (`/blog/*`) + the `/pricing` marketing
   // page, same bare-PublicShell posture (published-only, org→tenant server-side).
   const blogRoute = matchBlogRoute(location.pathname);
@@ -323,18 +283,16 @@ export function App() {
   const privacyRoute = matchPrivacyRoute(location.pathname);
   // A brand with its own adopted policy redirects `/privacy` to it rather than serving the generic page too.
   const privacyTarget = privacyRedirect(location.pathname, PRIVACY_HREF);
-  // ADR 0390 — the public podcast show/episode pages, same bare-PublicShell posture.
-  const podcastView = matchPodcastView(location.pathname);
-  // ADR 0544 P3 — `/verify/:token`, a SIBLING public path (never under
-  // `/job-search`). The bearer token IS the credential and the page is
-  // noindex; the backend refuses unknown/revoked/malformed identically.
-  const verifyToken = matchVerifyToken(location.pathname);
   // ADR 0630 — feature-declared public pages (`FrontendFeature.publicRoutes`) in the same bare-PublicShell posture; App.tsx imports only the registry, so a distribution that excludes a feature excludes its public page.
-  const featurePublic = FRONTEND_FEATURES.flatMap((f) => f.publicRoutes ?? []).find((r) => r.match(location.pathname));
+  // Core-shrink S8: the store, form-fill, funnel viewer, booking, signing, podcast,
+  // attestation-verify and docs pages moved here from hand-wired branches. Their
+  // paths are disjoint from every host branch below, so where this sits in the
+  // cascade changes nothing (`chrome/__tests__/featurePublicRoutes.test.tsx`).
+  const featurePublic = findFeaturePublicRoute(location.pathname);
   // Issue 6288 — a feature-declared public chrome for this path, resolved here for the same
   // reason: PublicShell never imports a feature. Re-read on every location change.
   const publicChrome = resolvePublicChrome(PUBLIC_CHROME, location.pathname);
-  const showPublic = featurePublic !== undefined || verifyToken !== null || showFrontPage || publicPageSlug !== null || sharedToken !== null || storeOrgId !== null || presentRemoteToken !== null || fillFormId !== null || funnelView !== null || bookManage !== null || bookSlug !== null || signToken !== null || inviteAccept || blogRoute !== null || pricingRoute || privacyRoute || podcastView !== null || docsSlug !== null || docsIndex;
+  const showPublic = featurePublic !== undefined || showFrontPage || publicPageSlug !== null || sharedToken !== null || presentRemoteToken !== null || blogRoute !== null || pricingRoute || privacyRoute;
 
   // ── ADR 0641 — the `site` tier ────────────────────────────────────────────
   // The third branch. `site` routes render in <SiteShell> (bare product chrome
@@ -490,44 +448,22 @@ export function App() {
     return (
       <Suspense fallback={<RouteLoading />}>
       <PublicShell chrome={publicChrome}>
-        {verifyToken
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><AttestationVerifyPage token={verifyToken} /></Suspense>
-          : podcastView
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><PublicPodcastPage view={podcastView} /></Suspense>
-          : pricingRoute
+        {pricingRoute
           ? <Suspense fallback={<PublicPageLoading />}><PricingPage /></Suspense>
           : privacyTarget
           ? <Navigate replace to={privacyTarget} />
           : privacyRoute
           ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><PrivacyPage /></Suspense>
           : featurePublic
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}>{featurePublic.render()}</Suspense>
+          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}>{featurePublic.render({ pathname: location.pathname, search: location.search, hash: location.hash })}</Suspense>
           : blogRoute
           ? (blogRoute.kind === 'post'
               ? <Suspense fallback={<PublicPageLoading />}><BlogPostPage orgId={config.siteOrgId} slug={blogRoute.slug} /></Suspense>
               : <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><BlogPage orgId={config.siteOrgId} route={blogRoute} /></Suspense>)
-          : storeOrgId
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><StorefrontPage orgId={storeOrgId} /></Suspense>
-          : fillFormId
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><PublicFormPage formId={fillFormId} /></Suspense>
-          : funnelView
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><FunnelViewerPage key={`${funnelView.orgId}/${funnelView.slug}`} orgId={funnelView.orgId} slug={funnelView.slug} /></Suspense>
-          : bookManage
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><PublicBookingManagePage token={bookManage.token} /></Suspense>
-          : bookSlug
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><PublicBookingPage slug={bookSlug.slug} /></Suspense>
-          : signToken
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><PublicSignPage token={signToken.token} /></Suspense>
-          : inviteAccept
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><InviteAcceptPublicPage /></Suspense>
           : presentRemoteToken
           ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><PresentRemotePage token={presentRemoteToken} /></Suspense>
           : sharedToken
           ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><SharedSharePage token={sharedToken} /></Suspense>
-          : docsCanonical !== null
-          ? <Navigate replace to={`${docsCanonical}${location.search}${location.hash}`} />
-          : docsSlug !== null || docsIndex
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><DocsPublicPage orgId={SYSTEM_SITE_ORG} slug={docsSlug} /></Suspense>
           : publicPageSlug
           ? <Suspense fallback={<PublicPageLoading />}><FrontPage orgId={SYSTEM_SITE_ORG} slug={publicPageSlug} surface="slug" /></Suspense>
           : rootSplashPending({ authLoading: loading, frontPageLoading: fpLoading, frontPageEnabled: pointer?.enabled ?? false })
@@ -628,8 +564,8 @@ export function App() {
       <ConfirmRoot />
       <ReauthRoot />
       <Suspense fallback={null}><WalkthroughOverlayHost /></Suspense>
-      {/* ADR 0488 D7 — the contextual "Teach me this" affordance. */}
-      <Suspense fallback={null}><TutorialHint /></Suspense>
+      {/* Core-shrink S8 — feature overlays (e.g. ADR 0488 D7's tutorial hint). */}
+      {GLOBAL_OVERLAYS.map((o) => <Suspense key={o.id} fallback={null}>{o.render()}</Suspense>)}
     </div>
     </NavConfigProvider>
     </FeatureAccessProvider>

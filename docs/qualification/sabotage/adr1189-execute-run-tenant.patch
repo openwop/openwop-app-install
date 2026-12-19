@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/executor/executor.ts
++++ b/backend/typescript/src/executor/executor.ts
+@@ -1915,7 +1915,7 @@
+       }
+       throw err;
+     }
+-  }, { tenantId: run.tenantId });
++  });
+ }
+ 
+ /** How long a RESUME waits for the execution it succeeds to return (ADR 0740). */

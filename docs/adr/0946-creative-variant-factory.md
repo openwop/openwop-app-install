@@ -473,6 +473,20 @@ unifies them. This ADR adds no page model.
 | P2 (2026-10-20) | `host/contentRules/findings.ts` (the 0933 frame) and `host/contentRules/creative/` (`checkCreative`; `channel-policy`, `accessibility`, `diversity`, `fidelity`, `brand-lock`; 33 rule ids). Pure, with no route, node or store write. Stacked on P1 (#5091) for `channelSpecs.ts`. | `test/adr0946-creative-rules.test.ts`: one clean negative fixture for every rule, one positive fixture per rule id, and a source scan that fails when a rule id has no fixture. |
 | P3 (2026-10-20) | `Brand.creativeLocks` + `sanitizeCreativeLocks` (features/brand), the governance-change bar and the audit field for lock changes; `creative-briefs/render/brandLocks.ts` `applyBrandLocks` wired into `renderForBrief` (clamp, refuse, `lockFacts` on the render). | `test/adr0946-brand-locks.test.ts` (8). Witnesses: an over-scaled logo nudge is clamped, and a non-brand colour is refused (unit and route). Sabotage: removing the `maxScale` clamp, the background-colour check or the PATCH gate each reddens its case. |
 
+> **ADDED 2026-12-18 (Campaign Studio CRV-11): diversity is scored when a set
+> is saved.** The plan above scores a set in a `score-diversity` chain node.
+> That node was never built, so no stored version had a report and the Variants
+> section always read "not scored yet". `createVariantSet` and
+> `reviseVariantSet` now score each version as it is written
+> (`variants/variantDiversity.ts`, using the D2 scorer unchanged). The report
+> is a function of the version's content and its `createdAt`, and is not part
+> of the hash. It names each too-alike group and says what was compared:
+> wording by shared words, images not at all (no hashes are supplied yet, so
+> two images of one concept in one channel count as alike without being
+> compared). A too-alike group warns; it does not block a save or an approval.
+> A `score-diversity` node that adds embeddings or image hashes would write a
+> new version's report the same way. Versions stored before this have none.
+
 ## Alternatives weighed
 
 - **Keep variants as loose media ids on the campaign.** Rejected: no version, so
@@ -551,3 +565,15 @@ updates still go through `brands.compareAndSwap`. The bumped packs
 (`feature.campaign-channels.nodes` 1.16.0, `vendor.myndhyve.ads-*` 1.1.0) are
 not production-pinned, so they ship vendored; no new pin is needed.
 P4/P6 remain open.
+
+> **ADDED 2026-12-18 (Campaign Studio SOC-01): a post row may carry `linkLength`.**
+> X counts every link as 23 characters whatever its real length, so a plain
+> character count passed posts with short links that X would refuse, and failed
+> posts with long links that X would accept. `x.post` now carries
+> `linkLength: 23` (same official source as its 280 cap; the reader refuses the
+> field without an official URL). The generator emits `SOCIAL_LINK_LENGTH`, and
+> the channel pack counts, reports and fits posts with it. Table version
+> `2026-10-20.3`. Not covered: bare domains without `http(s)://`, and X's
+> double-weight characters (emoji, CJK). Test:
+> `backend/typescript/test/campaign-limits-hashtags-cta.test.ts`.
+

@@ -345,6 +345,8 @@ export interface SubjectNote {
    *  to `ERASED_USER_REF` on that person's DSAR; the shared note stays. */
   authoredBy?: string;
   createdAt: string;
+  /** AGT-15 — when the note was last edited in place. Absent when it never was. */
+  updatedAt?: string;
 }
 
 /**
@@ -378,6 +380,8 @@ interface DurableNote {
    *  client's memory and refuses rather than orphaning it. */
   orgId?: string;
   createdAt: string;
+  /** AGT-15 — set when a person edits the note in place. */
+  updatedAt?: string;
 }
 
 /** ADR 0944 D8 (Q2, recommended default) — untrusted turn summaries in a client's
@@ -401,6 +405,7 @@ function projectNote(r: DurableNote): SubjectNote {
     source: r.source ?? (legacy ? 'auto-extract' : 'user'),
     ...(r.authoredBy ? { authoredBy: r.authoredBy } : {}),
     createdAt: r.createdAt,
+    ...(r.updatedAt ? { updatedAt: r.updatedAt } : {}),
   };
 }
 const noteKey = (tenantId: string, scope: string, id: string): string => `${tenantId}:${scope}:${id}`;
@@ -779,3 +784,68 @@ export async function removeSubjectNote(tenantId: string, subject: MemorySubject
   }
   return { removed: true, recallCleared };
 }
+
+/** AGT-15 — the outcome of an in-place edit. `recallUpdated:false` = the durable
+ *  note holds the new text, but the OLD text could not be cleared from the recall
+ *  index and may still be recalled until it catches up (the `recallCleared` rule). */
+export interface UpdateNoteOutcome { note: SubjectNote; recallUpdated: boolean }
+
+/**
+ * Edit a curated note in place (Campaign Studio AGT-15). Same id, same creation
+ * time, same subject; the durable row is the source of truth and changes by CAS.
+ *
+ * - Returns `null` when the subject has no such note (a foreign-subject id or a
+ *   turn-summary id is a no-op, as in `removeSubjectNote`).
+ * - `expectedContent`, when given, is the text the editor was looking at: a note
+ *   someone else changed meanwhile is a 409, never a silent overwrite.
+ * - Trust and source never change: an edit cannot turn a model-inferred
+ *   (untrusted) note into a trusted one. Only a note a person wrote is editable.
+ * - `editedBy` becomes the note's author: the text is now theirs.
+ */
+export async function updateSubjectNote(
+  tenantId: string,
+  subject: MemorySubject,
+  noteId: string,
+  content: unknown,
+  opts: { editedBy?: string; expectedContent?: string } = {},
+): Promise<UpdateNoteOutcome | null> {
+  const text = typeof content === 'string' ? content.trim() : '';
+  if (text.length === 0) {
+    throw new OpenwopError('validation_error', 'Field `content` is required and MUST be a non-empty string.', 400, { field: 'content' });
+  }
+  if (text.length > MAX_NOTE_LEN) {
+    throw new OpenwopError('validation_error', `A note MUST be ${MAX_NOTE_LEN} characters or fewer.`, 400, { field: 'content' });
+  }
+  const scope = subjectMemoryScope(subject);
+  const existing = await notesStore.get(noteKey(tenantId, scope, noteId));
+  if (!existing || existing.tenantId !== tenantId || existing.scope !== scope) return null;
+  const view = projectNote(existing);
+  if (view.source !== 'user' || view.contentTrust !== 'trusted') {
+    throw new OpenwopError('conflict', 'Only a note a person wrote can be edited. Remove this one and write a new note.', 409, { reason: 'note_not_editable' });
+  }
+  if (opts.expectedContent !== undefined && opts.expectedContent !== existing.content) {
+    throw new OpenwopError('conflict', 'This note was changed by someone else. Reload and try again.', 409, { reason: 'note_changed' });
+  }
+  const next = scrubSecretShaped(text);
+  if (next === existing.content) return { note: view, recallUpdated: true };
+  const row: DurableNote = { ...existing, content: next, ...(opts.editedBy ? { authoredBy: opts.editedBy } : {}), updatedAt: new Date().toISOString() };
+  if (!(await notesStore.compareAndSwap(existing, row))) {
+    throw new OpenwopError('conflict', 'This note was changed by someone else. Reload and try again.', 409, { reason: 'note_changed' });
+  }
+  // Recall: the OLD text is cleared first, so a failed re-index leaves the note
+  // out of vector recall (as a failed add does) and never reciting what it used to say.
+  await removeMemoryEntry(tenantId, scope, noteId);
+  const vector = buildHostSurfaceBundle({ tenantId }).db.vector;
+  let recallUpdated = true;
+  try {
+    await vector.delete({ namespace: scope, ids: [noteId] });
+  } catch (err) {
+    recallUpdated = false;
+    log.error('subject_memory_note_recall_update_failed', {
+      tenantId, scope, noteId, error: err instanceof Error ? err.message : String(err),
+    });
+  }
+  await persistAndIndex(tenantId, vector, scope, { content: row.content, tags: [NOTE_TAG, subject.id], id: row.id, createdAt: row.createdAt });
+  return { note: projectNote(row), recallUpdated };
+}
+

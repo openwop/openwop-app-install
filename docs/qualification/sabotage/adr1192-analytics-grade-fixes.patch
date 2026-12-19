@@ -1,0 +1,19 @@
+--- a/backend/typescript/src/host/analytics/analyticsExporter.ts
++++ b/backend/typescript/src/host/analytics/analyticsExporter.ts
+@@ -724,13 +724,13 @@
+     log.warn('analytics_purge_skipped_hold', { note: 'tenant under legal hold; its analytics files and outbox rows were kept' });
+     return 0;
+   }
++  const stores = store ? [store] : await purgeStores(storage, opts.env ?? process.env);
++  let n = 0;
++  for (const s of stores) n += await deleteAnalyticsPrefix(s, tenantPrefix(tenantId));
+   if (opts.outbox !== false && storage?.deleteAnalyticsOutboxForTenant) {
+     const { deleted } = await storage.deleteAnalyticsOutboxForTenant(tenantId);
+     if (deleted > 0) log.info('analytics_outbox_rows_purged', { rows: deleted });
+   }
+-  const stores = store ? [store] : await purgeStores(storage, opts.env ?? process.env);
+-  let n = 0;
+-  for (const s of stores) n += await deleteAnalyticsPrefix(s, tenantPrefix(tenantId));
+   forgetAnalyticsQueryCache(tenantId);
+   if (n > 0) log.info('analytics_files_purged', { files: n, stores: stores.length });
+   return n;

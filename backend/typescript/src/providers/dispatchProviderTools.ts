@@ -12,6 +12,7 @@ import { toGeminiFunctionDeclaration } from './geminiSchema.js';
 import type { ContentPart } from './dispatch.js';
 import type { ToolDef, ToolsRoundRequest, ToolsRoundResult } from './dispatchAnthropicTools.js';
 import { createLogger } from '../observability/logger.js';
+import { googleHostToolCallId, type GoogleNativeContent } from './googleToolRoundSession.js';
 import { ThinkBlockSplitter } from './thinkBlockSplitter.js';
 
 const log = createLogger('providers.tools');
@@ -249,10 +250,16 @@ export function dispatchMiniMaxToolsRound(req: ToolsRoundRequest): Promise<Tools
 
 interface GeminiPart {
   text?: string;
+  thought?: boolean;
   functionCall?: { name: string; args?: Record<string, unknown> };
 }
 
-export async function dispatchGoogleToolsRound(req: ToolsRoundRequest): Promise<ToolsRoundResult> {
+/** Second argument is host-private; it never enters the public tools request/result. */
+export interface GoogleNativeRoundContext {
+  contents: readonly GoogleNativeContent[];
+  capture(content: unknown): void;
+}
+export async function dispatchGoogleToolsRound(req: ToolsRoundRequest, native?: GoogleNativeRoundContext): Promise<ToolsRoundResult> {
   // Gemini takes the system turn as a separate `systemInstruction`; user/assistant
   // map to user/model `contents`.
   const system = req.messages.filter((m) => m.role === 'system').map((m) => contentToText(m.content)).join('\n');
@@ -260,13 +267,16 @@ export async function dispatchGoogleToolsRound(req: ToolsRoundRequest): Promise<
     .filter((m) => m.role !== 'system')
     .map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: contentToText(m.content) }] }));
 
+  if (native && new Set(req.tools.map((t) => sanitizeToolName(t.name))).size !== req.tools.length) {
+    throw new Error('google_native_continuation_invalid');
+  }
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(req.model)}:generateContent`;
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': req.apiKey },
     body: JSON.stringify({
       ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
-      contents,
+      contents: native?.contents ?? contents,
       tools: [
         // Omit an empty functionDeclarations block (Gemini rejects it) — e.g. a
         // grounding-only round with no host tools.
@@ -289,30 +299,53 @@ export async function dispatchGoogleToolsRound(req: ToolsRoundRequest): Promise<
     ...(req.signal ? { signal: req.signal } : {}),
   });
   if (!res.ok) {
+    if (native) {
+      // A provider may echo a rejected signed request. Never put opaque native
+      // contents into public errors, logs or invocation failure envelopes.
+      try { await res.body?.cancel(); } catch { /* preserve original status */ }
+      throw new Error(`google_${res.status}: native request failed`);
+    }
     const body = await res.text();
     throw new Error(`google_${res.status}: ${body.slice(0, 300)}`);
   }
   const data = (await res.json()) as {
     candidates?: Array<{
-      content?: { parts?: GeminiPart[] };
+      content?: { role?: string; parts?: GeminiPart[] };
       finishReason?: string;
       // Native Google Search grounding sources (ADR 0101 Phase 2).
       groundingMetadata?: { groundingChunks?: Array<{ web?: { uri?: string; title?: string } }> };
     }>;
     usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
   };
+  const refused = ['safety', 'content_filter', 'refusal'].includes((data.candidates?.[0]?.finishReason ?? '').toLowerCase());
+  // Validate and stage bounded native parts BEFORE text joining / call projection.
+  if (!refused) native?.capture(data.candidates?.[0]?.content);
   const parts = data.candidates?.[0]?.content?.parts ?? [];
-  const text = parts.filter((p) => typeof p.text === 'string').map((p) => p.text).join('');
-  // Gemini function calls carry no provider call-id; synthesize a stable one
-  // from the name + ordinal so the loop can pair the result.
+  const text = parts.filter((p) => typeof p.text === 'string' && (!native || p.thought !== true)).map((p) => p.text).join('');
+  // Keep existing public synthetic IDs stable. The optional native owner retains
+  // real Gemini functionCall IDs/signatures privately for the next GenerateContent round.
   let n = 0;
   const names = toolNameMap(req.tools); // sanitized → original
   const toolUses = parts
     .filter((p): p is GeminiPart & { functionCall: { name: string; args?: Record<string, unknown> } } => Boolean(p.functionCall))
-    .map((p) => ({ id: `gemini-${p.functionCall.name}-${n++}`, name: names.get(p.functionCall.name) ?? p.functionCall.name, input: p.functionCall.args ?? {} }));
+    .map((p) => ({ id: googleHostToolCallId(p.functionCall.name, n++), name: names.get(p.functionCall.name) ?? p.functionCall.name, input: p.functionCall.args ?? {} }));
   const citations = (data.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [])
     .filter((c): c is { web: { uri: string; title?: string } } => typeof c.web?.uri === 'string')
     .map((c) => ({ url: c.web.uri, ...(c.web.title ? { title: c.web.title } : {}) }));
+  // ADR 1238 D2 — the same COUNTS-only round outcome the OpenAI-compatible path
+  // logs (`tools_round_outcome` above). The native Google lane logged nothing, so
+  // a prod turn that hung or stopped on this lane left no trace at all (2026-12-09).
+  log.info('tools_round_outcome', {
+    provider: 'google',
+    native: Boolean(native),
+    finishReason: data.candidates?.[0]?.finishReason ?? null,
+    maxTokens: req.maxTokens ?? 4096,
+    outputTokens: data.usageMetadata?.candidatesTokenCount ?? null,
+    structuredToolCalls: toolUses.length,
+    visibleChars: text.length,
+    citations: citations.length,
+    refused,
+  });
   return {
     text,
     toolUses,

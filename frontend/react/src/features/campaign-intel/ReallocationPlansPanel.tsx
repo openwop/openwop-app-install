@@ -13,6 +13,7 @@ import { Notice } from '../../ui/Notice.js';
 import { formatDate, formatNumber } from '../../i18n/format.js';
 import { applyReallocationPlan, listReallocations, type ApplyReallocationOutcome, type ReallocationPlanDto, type ReallocationStatus } from './campaignIntelClient.js';
 import { TableScroll } from '../../ui/DataTable.js';
+import { useReviewStatusStore } from '../../chat/reviews/reviewStatusStore.js';
 
 const STATUS_CHIP: Record<ReallocationStatus, string> = {
   proposed: 'chip chip--warning', approved: 'chip chip--warning', applying: 'chip chip--muted',
@@ -42,12 +43,30 @@ export function ReallocationPlansPanel({ orgId, refreshKey = 0, campaignId }: { 
   const [plans, setPlans] = useState<ReallocationPlanDto[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const [result, setResult] = useState<{ planId: string; outcome: ApplyReallocationOutcome | 'error'; message?: string } | null>(null);
+  const [result, setResult] = useState<{ planId: string; outcome: ApplyReallocationOutcome | 'decided_approved' | 'decided_rejected' | 'error'; message?: string } | null>(null);
 
   const load = useCallback(async () => {
     try { setPlans(await listReallocations(orgId, campaignId)); setLoadFailed(false); } catch { setPlans(null); setLoadFailed(true); }
   }, [orgId, campaignId]);
   useEffect(() => { void load(); }, [load, refreshKey]);
+
+  // ADR 1246 P1b — approve or set aside ("Not now") a proposed plan in place. It
+  // decides the plan's OWN Inbox approval through the shared review store, the one
+  // way to decide (no second approval path): a rejection withdraws the plan
+  // (ADR 1022 CP71WF-23), and who may decide is the approval's binding, checked
+  // by the server.
+  const decide = async (plan: ReallocationPlanDto, action: 'approve' | 'reject'): Promise<void> => {
+    if (!plan.approvalId) return;
+    setBusy(plan.planId);
+    setResult(null);
+    try {
+      await useReviewStatusStore.getState().decide(`approval:${plan.approvalId}`, action);
+      setResult({ planId: plan.planId, outcome: action === 'approve' ? 'decided_approved' : 'decided_rejected' });
+      await load();
+    } catch (e) {
+      setResult({ planId: plan.planId, outcome: 'error', message: e instanceof Error ? e.message : '' });
+    } finally { setBusy(null); }
+  };
 
   const apply = async (planId: string): Promise<void> => {
     setBusy(planId);
@@ -80,7 +99,12 @@ export function ReallocationPlansPanel({ orgId, refreshKey = 0, campaignId }: { 
                 <span className="u-fs-13 muted">{t('reallocMeta', { count: p.ops.length, date: formatDate(p.createdAt) })}</span>
                 {open ? (
                   <span className="u-ml-auto u-flex u-gap-2 u-items-center">
-                    <Link to="/inbox" className="u-fs-13">{t('reallocReviewInInbox')}</Link>
+                    {p.status === 'proposed' && p.approvalId ? (
+                      <>
+                        <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => { void decide(p, 'approve'); }}>{t('reallocApprove')}</Button>
+                        <Button size="sm" variant="quiet" disabled={busy !== null} onClick={() => { void decide(p, 'reject'); }}>{t('reallocNotNow')}</Button>
+                      </>
+                    ) : <Link to="/inbox" className="u-fs-13">{t('reallocReviewInInbox')}</Link>}
                     <Button size="sm" variant="primary" disabled={busy !== null} onClick={() => { void apply(p.planId); }}>
                       {busy === p.planId ? t('reallocApplying') : t('reallocApply')}
                     </Button>
@@ -111,7 +135,7 @@ export function ReallocationPlansPanel({ orgId, refreshKey = 0, campaignId }: { 
                 const text = result.outcome === 'error' ? (result.message || t('reallocApplyFailed')) : t(`reallocResult_${result.outcome}`);
                 // Mounted with its text already inside, so it speaks through the global live region.
                 return (
-                  <Notice announce={text} variant={result.outcome === 'applied' ? 'success' : result.outcome === 'error' || result.outcome === 'partial' ? 'error' : 'info'}>
+                  <Notice announce={text} variant={result.outcome === 'applied' || result.outcome === 'decided_approved' ? 'success' : result.outcome === 'error' || result.outcome === 'partial' ? 'error' : 'info'}>
                     {text}
                   </Notice>
                 );

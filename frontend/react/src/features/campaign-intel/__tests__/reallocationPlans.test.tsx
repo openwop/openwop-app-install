@@ -17,6 +17,9 @@ vi.mock('../campaignIntelClient.js', async (orig) => ({
   applyReallocationPlan: (orgId: string, planId: string) => applyReallocationPlan(orgId, planId),
 }));
 
+const decide = vi.fn();
+vi.mock('../../../chat/reviews/reviewStatusStore.js', () => ({ useReviewStatusStore: { getState: () => ({ decide }) } }));
+
 import { ReallocationPlansPanel } from '../ReallocationPlansPanel.js';
 
 const PLAN: ReallocationPlanDto = {
@@ -34,7 +37,7 @@ const view = async (): Promise<void> => {
   await act(async () => {});
 };
 
-beforeEach(() => { listReallocations.mockReset(); applyReallocationPlan.mockReset(); });
+beforeEach(() => { listReallocations.mockReset(); applyReallocationPlan.mockReset(); decide.mockReset(); });
 afterEach(() => cleanup());
 
 describe('ReallocationPlansPanel (ADR 0952 D3)', () => {
@@ -58,7 +61,37 @@ describe('ReallocationPlansPanel (ADR 0952 D3)', () => {
     expect(screen.getByText('-20%')).toBeTruthy();
     expect(screen.getByText('+50%')).toBeTruthy();
     expect(screen.getByText(/Left out: 12: its current budget could not be read \(budget_unreadable:http_500\)/)).toBeTruthy();
+    // ADR 1246 P1b — a proposed plan with its approval is decided in place.
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Not now' })).toBeTruthy();
+  });
+
+  it('an approved plan (no decision left) still links to the Inbox', async () => {
+    listReallocations.mockResolvedValue([{ ...PLAN, status: 'approved' }]);
+    await view();
     expect(screen.getByRole('link', { name: 'Review in Inbox' }).getAttribute('href')).toBe('/inbox');
+    expect(screen.queryByRole('button', { name: 'Not now' })).toBeNull();
+  });
+
+  it('ADR 1246 P1b — Approve and Not now decide the plan\'s own approval through the shared store, then read again', async () => {
+    listReallocations.mockResolvedValue([PLAN]);
+    decide.mockResolvedValue('recorded');
+    await view();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Not now' })); });
+    expect(decide).toHaveBeenCalledWith('approval:appr:1', 'reject');
+    expect(listReallocations).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('Set aside. Budgets stay as they are.')).toBeTruthy();
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Approve' })); });
+    expect(decide).toHaveBeenCalledWith('approval:appr:1', 'approve');
+  });
+
+  it('ADR 1246 P1b — a refused decision is said, not swallowed', async () => {
+    listReallocations.mockResolvedValue([PLAN]);
+    decide.mockRejectedValue(new Error('You are not an approver for this plan.'));
+    await view();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Approve' })); });
+    expect(screen.getByText('You are not an approver for this plan.')).toBeTruthy();
   });
 
   it('apply: says when approval is still needed, and when the plan was only partly applied', async () => {

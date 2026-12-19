@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/storageScopeMap.ts
++++ b/backend/typescript/src/storage/storageScopeMap.ts
+@@ -77,7 +77,7 @@
+   listRunSummaries: { scope: tenantArg('listRunSummaries', (filter) => filter.tenantId), tables: ['runs'], why: 'Filtered by tenant.' },
+   countActiveRunsByNode: { scope: tenantArg('countActiveRunsByNode', (filter) => filter.tenantId), tables: ['runs'], why: 'ADR 1254 — one workflow\'s non-terminal runs of ONE tenant, counted per node; the SQL filters on tenant_id.' },
+   listRunsByParent: { scope: AMBIENT, tables: ['runs'], why: 'By parent run id; children share the parent\'s tenant.' },
+-  hasRunForWorkflow: { scope: host('workflow-in-use-check'), tables: ['runs'], why: 'Host-wide by design: a workflow definition is stored once per id with no tenant in its key (wfreg:<id>), so the delete guard and the retention GC must see every tenant\'s runs of that shared id, or one tenant\'s delete would remove the definition another tenant\'s run history (replay, :fork) depends on. It reveals only that a definition the caller already owns is in use (#6611).' },
++  hasRunForWorkflow: { scope: host('workflow-in-use-any'), tables: ['runs'], why: 'Host-wide by design: a workflow definition is stored once per id with no tenant in its key (wfreg:<id>), so the delete guard and the retention GC must see every tenant\'s runs of that shared id, or one tenant\'s delete would remove the definition another tenant\'s run history (replay, :fork) depends on. It reveals only that a definition the caller already owns is in use (#6611).' },
+   listRunsPastRemoval: { scope: host('run-removal-sweep'), tables: ['runs'], why: 'The removal sweeper reads every tenant\'s expired runs.' },
+   clearRunRemoval: { scope: AMBIENT, tables: ['runs'], why: 'By run id, as getRun.' },
+   listRunIdsWithLiveDependents: { scope: host('run-removal-sweep'), tables: ['runs'], why: 'The removal sweeper checks dependents across tenants.' },

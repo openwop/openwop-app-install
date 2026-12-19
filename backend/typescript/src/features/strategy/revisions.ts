@@ -72,26 +72,39 @@ export async function getStrategyRevision(tenantId: string, strategyId: string, 
  * the newest existing revision (dedupe). Prunes beyond the cap (oldest first).
  */
 export async function appendStrategyRevision(strategy: Strategy, actor: string): Promise<StrategyRevision | null> {
-  const existing = await listStrategyRevisions(strategy.tenantId, strategy.id);
   const hash = contentHash(strategy);
-  const last = existing[existing.length - 1];
-  if (last && last.contentHash === hash) return null;
-  const n = (last?.n ?? 0) + 1;
-  const rev: StrategyRevision = {
-    revisionId: `${strategy.tenantId}::${strategy.id}::${n}`,
-    tenantId: strategy.tenantId,
-    strategyId: strategy.id,
-    n,
-    snapshot: structuredClone(strategy),
-    contentHash: hash,
-    actor,
-    createdAt: new Date().toISOString(),
-  };
-  await revisions.put(rev);
-  const over = existing.length + 1 - STRATEGY_REVISION_CAP;
-  for (let i = 0; i < over; i++) await revisions.delete(existing[i]!.revisionId);
-  return rev;
+  // ADR 0695 sweep (2026-12-19) — `n` is part of the row KEY, and this was a
+  // read-max-then-put: two concurrent saves both computed n+1 and the second put
+  // OVERWROTE the first revision. Insert-if-absent (`compareAndSwap(null, …)`),
+  // re-reading the list each attempt, the shape `cdp/eventSchemaService.ts` and
+  // `documentsService.ts` use for their version rows.
+  for (let attempt = 0; attempt < REVISION_CAS_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await new Promise((res) => setTimeout(res, Math.random() * 25));
+    const existing = await listStrategyRevisions(strategy.tenantId, strategy.id);
+    const last = existing[existing.length - 1];
+    if (last && last.contentHash === hash) return null;
+    const n = (last?.n ?? 0) + 1;
+    const rev: StrategyRevision = {
+      revisionId: `${strategy.tenantId}::${strategy.id}::${n}`,
+      tenantId: strategy.tenantId,
+      strategyId: strategy.id,
+      n,
+      snapshot: structuredClone(strategy),
+      contentHash: hash,
+      actor,
+      createdAt: new Date().toISOString(),
+    };
+    if (!(await revisions.compareAndSwap(null, rev))) continue;
+    const over = existing.length + 1 - STRATEGY_REVISION_CAP;
+    for (let i = 0; i < over; i++) await revisions.delete(existing[i]!.revisionId);
+    return rev;
+  }
+  // Never report an unwritten revision as appended.
+  throw new Error(`strategy revision contention: ${strategy.id} lost ${REVISION_CAS_ATTEMPTS} insert attempts`);
 }
+
+/** ADR 0695 sweep — the bound `usageRollup.ts` / `workflowBudgets.ts` use. */
+const REVISION_CAS_ATTEMPTS = 8;
 
 /** Hard-delete cascade (called from `hardDeleteStrategy`). */
 export async function deleteStrategyRevisions(tenantId: string, strategyId: string): Promise<void> {

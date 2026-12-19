@@ -23,6 +23,13 @@ import { fileURLToPath } from 'node:url';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { buildV2Advertisement } from '../src/routes/discovery.js';
+import { registerDiscoveryFacet } from '../src/host/discoveryFacets.js';
+import { dataResidencyFacet } from '../src/features/cdp/dataResidency.js';
+
+// Core-shrink S6 (ADR 1241) — `dataResidency` is advertised only when the cdp
+// feature registered it (its `registerRoutes` does at boot); this file builds the
+// advertisement directly, so it registers the same reader.
+registerDiscoveryFacet('dataResidency', 'cdp', dataResidencyFacet);
 import { setCapabilityOverlay, subWorkflowInputMappingHonoured } from '../src/host/capabilityOverlay.js';
 import { validateWorkflowDefinition } from '../src/host/workflowDefinitionValidation.js';
 import type { AppConfig } from '../src/index.js';

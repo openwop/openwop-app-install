@@ -28,9 +28,8 @@ const FEATURES = join(SRC, 'features');
 
 /** file (relative to src/) → [max unstamped calls, reason]. */
 const HOST_UNSTAMPED_ALLOWED: Record<string, [number, string]> = {
-  'features/assistant/loops.ts': [1, 'assistant is core (no toggle); its loops are gated by their own actor/connection checks'],
+  'features/assistant/loops.ts': [1, 'the loop workflows carry the `assistant` featureId (registerChainBackedWorkflow), so the run-start gate refuses a fire while the toggle is off; stamping the job row too would make a member-removed loop unrecoverable from the panel (only the feature could re-own it)'],
   'features/kb/kbService.ts': [1, 'kb is core; the reindex driver deliberately carries NO featureId (see its docblock)'],
-  'features/goals/goalsService.ts': [1, 'goals is core (no toggle)'],
   'features/projects/projectScheduleService.ts': [1, 'projects is core (no toggle)'],
   'features/portability/portabilityService.ts': [1, 'an import restores a user schedule verbatim and DISABLED; user schedules carry no featureId'],
 };

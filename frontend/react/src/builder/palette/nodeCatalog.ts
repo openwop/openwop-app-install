@@ -109,6 +109,10 @@ export interface NodeCatalogEntry {
    *  server catalog). Absent for static-only entries the host has not reported.
    *  ADR 0766 — the chain-pack export pins every reference to it. */
   version?: string;
+  /** ADR 1254 §3.1 — the one-line card summary template from the pack's
+   *  `x-summary`, rendered by `canvas/nodes/nodeSummary.ts` against the node's
+   *  own config/inputs. Absent = no summary line. */
+  summary?: string;
   /** Host surfaces the node's runtime needs (e.g. `host.kvStorage`).
    *  Absent or empty for pure data/control/flow nodes. */
   requiresHostSurfaces?: readonly string[];

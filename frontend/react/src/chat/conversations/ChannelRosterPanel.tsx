@@ -30,12 +30,12 @@ export function ChannelRosterPanel({
   onLeave: () => void;
   variant?: 'rail' | 'strip';
 }): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatChannels']);
   if (variant === 'strip') {
     const shown = roster.slice(0, 6);
     const overflow = roster.length - shown.length;
     return (
-      <section aria-label={t('channelRosterHeading')} className="convlineup-strip u-border-b">
+      <section aria-label={t('chatChannels:channelRosterHeading')} className="convlineup-strip u-border-b">
         <ul className="convlineup-strip__list">
           {shown.map((r) => (
             <li key={r.subjectRef}>
@@ -53,8 +53,8 @@ export function ChannelRosterPanel({
     );
   }
   return (
-    <section aria-label={t('channelRosterHeading')} className="u-border-b">
-      <h3 className="muted sesshist-group-head">{t('channelRosterHeading')}</h3>
+    <section aria-label={t('chatChannels:channelRosterHeading')} className="u-border-b">
+      <h3 className="muted sesshist-group-head">{t('chatChannels:channelRosterHeading')}</h3>
       <ul className="u-list-none u-m-0 u-p-1-5 u-flex u-flex-col u-gap-1">
         {roster.map((r) => {
           const isSelf = viewerSubjectRef !== null && r.subjectRef === viewerSubjectRef;
@@ -65,10 +65,10 @@ export function ChannelRosterPanel({
                   <span className="convrail-participant-text">
                     <span className="convrail-participant-name u-truncate">
                       {r.displayName}
-                      {isSelf && <span className="chip chip--muted chanroster-you">{t('rosterYou')}</span>}
+                      {isSelf && <span className="chip chip--muted chanroster-you">{t('chatChannels:rosterYou')}</span>}
                     </span>
                     <span className="convrail-participant-tagline u-truncate">
-                      {r.kind === 'agent' && r.mentionSlug ? `@${r.mentionSlug}` : r.role === 'owner' ? t('roleOwner') : t('roleMember')}
+                      {r.kind === 'agent' && r.mentionSlug ? `@${r.mentionSlug}` : r.role === 'owner' ? t('chatChannels:roleOwner') : t('chatChannels:roleMember')}
                     </span>
                   </span>
               </div>
@@ -79,7 +79,7 @@ export function ChannelRosterPanel({
       <div className="u-pad-2-4 u-flex u-gap-2">
         {viewerCanManage ? (
           <Button variant="quiet" size="sm" className="u-iflex u-items-center u-gap-1" onClick={onManage}>
-            <SettingsIcon size={13} /> {t('manageMembersCta')}
+            <SettingsIcon size={13} /> {t('chatChannels:manageMembersCta')}
           </Button>
         ) : (
           <Button variant="quiet" size="sm" className="u-iflex u-items-center u-gap-1" onClick={onLeave}>

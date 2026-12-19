@@ -76,6 +76,11 @@ export function agentMemoryScope(agentId: string): string {
  */
 export interface AgentMemoryScopeContext {
   userId?: string | undefined;
+  /** Core-shrink W2 (user decision 2026-12-17, "off means off"): set to `'off'` by the
+   *  async resolvers (`agentKnowledgeComposition.ts`) when the `profile-memory` toggle is
+   *  off for this person here, or the feature is not in the build. A `per-user` agent
+   *  then neither recalls from nor writes to the person's `user:<id>` scope. */
+  personalMemory?: 'off' | undefined;
   client?: { orgId: string } | { refused: ClientMemoryRefusal } | undefined;
 }
 
@@ -144,6 +149,8 @@ export function resolveAgentMemory(
     return { scope: memorySentinelScope(agentMemoryScope(profile.profileId), 'no-org'), writable: false, unavailable: 'client-memory' };
   }
   if (profile.memoryScope === 'per-user') {
+    // Core-shrink W2 — Personal Memory OFF means OFF: no recall, no write. The notes stay.
+    if (ctx?.userId && ctx.personalMemory === 'off') return { scope: memorySentinelScope(agentMemoryScope(profile.profileId), 'personal-off'), writable: false };
     if (ctx?.userId) return { scope: subjectMemoryScope(personSubject(ctx.userId)), writable: true };
     // Fail-closed: agent-unique, deterministic, and NEVER written to (no writer
     // forms this scope) — so recall is empty rather than leaking the shared scope.

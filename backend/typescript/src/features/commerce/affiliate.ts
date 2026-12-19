@@ -37,7 +37,7 @@ import {
 } from '../../host/obligationLedger.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
-import { toStripeMinorUnits, fromStripeMinorUnits } from '../billing/stripeApi.js';
+import { toStripeMinorUnits, fromStripeMinorUnits } from '../../host/stripe/stripeApi.js';
 import { recordCommerceAction } from './telemetry.js';
 import { createLogger } from '../../observability/logger.js';
 import { declarePiiFields } from '../../host/dataClassification.js';

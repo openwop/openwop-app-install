@@ -9,7 +9,7 @@
  */
 import { changeSetsCreatedBy, eraseChangeSetCreators } from './changeSetService.js';
 import { eraseJobActors, jobActorRows } from './execution.js';
-import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectEraser, subjectEraserRowGuard, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
 import { clientsCreatedBy, eraseClientCreators } from './clientService.js';
@@ -33,18 +33,22 @@ const log = createLogger('campaign-ops.erasure');
 export async function eraseCampaignOpsSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
   if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 }; // never an unscoped sweep
   const forms = subjectKeyForms(subjectKey).forms;
-  const rowsTouched = (await eraseClientCreators(tenantId, forms, ERASED_USER_REF))
-    + (await eraseAssetCreators(tenantId, forms, ERASED_USER_REF))
-    + (await eraseApproverCreators(tenantId, forms, ERASED_USER_REF))
-    + (await eraseClientDecisionWriters(tenantId, forms, ERASED_USER_REF))
-    + (await eraseAgentBindingEditors(tenantId, forms, ERASED_USER_REF))
-    + (await eraseReportActors(tenantId, forms, ERASED_USER_REF))
-    + (await eraseReportLinkSenders(tenantId, forms, ERASED_USER_REF)) // ADR 0957 P2 — who sent a report link
-    + (await eraseClientNoteProposalDeciders(tenantId, forms, ERASED_USER_REF))
-    + (await eraseClientContextSourceEditors(tenantId, forms, ERASED_USER_REF))
-    + (await eraseRequestActors(tenantId, forms, ERASED_USER_REF)) // CHAN-F19 #3 — change requests
-    + (await eraseChangeSetCreators(tenantId, forms, ERASED_USER_REF)) // Data A+ — change set authors
-    + (await eraseJobActors(tenantId, forms, ERASED_USER_REF)); // Data A+ — job actors and step resolvers
+  // ADR 1237 P5 — each store is a step: one that fails is recorded, and the next still runs.
+  const guard = subjectEraserRowGuard('eraseCampaignOpsSubject');
+  let rowsTouched = 0;
+  rowsTouched += (await guard.row(() => eraseClientCreators(tenantId, forms, ERASED_USER_REF), 'eraseClientCreators')) ?? 0;
+  rowsTouched += (await guard.row(() => eraseAssetCreators(tenantId, forms, ERASED_USER_REF), 'eraseAssetCreators')) ?? 0;
+  rowsTouched += (await guard.row(() => eraseApproverCreators(tenantId, forms, ERASED_USER_REF), 'eraseApproverCreators')) ?? 0;
+  rowsTouched += (await guard.row(() => eraseClientDecisionWriters(tenantId, forms, ERASED_USER_REF), 'eraseClientDecisionWriters')) ?? 0;
+  rowsTouched += (await guard.row(() => eraseAgentBindingEditors(tenantId, forms, ERASED_USER_REF), 'eraseAgentBindingEditors')) ?? 0;
+  rowsTouched += (await guard.row(() => eraseReportActors(tenantId, forms, ERASED_USER_REF), 'eraseReportActors')) ?? 0;
+  rowsTouched += (await guard.row(() => eraseReportLinkSenders(tenantId, forms, ERASED_USER_REF), 'eraseReportLinkSenders')) ?? 0; // ADR 0957 P2 — who sent a report link
+  rowsTouched += (await guard.row(() => eraseClientNoteProposalDeciders(tenantId, forms, ERASED_USER_REF), 'eraseClientNoteProposalDeciders')) ?? 0;
+  rowsTouched += (await guard.row(() => eraseClientContextSourceEditors(tenantId, forms, ERASED_USER_REF), 'eraseClientContextSourceEditors')) ?? 0;
+  rowsTouched += (await guard.row(() => eraseRequestActors(tenantId, forms, ERASED_USER_REF), 'eraseRequestActors')) ?? 0; // CHAN-F19 #3 — change requests
+  rowsTouched += (await guard.row(() => eraseChangeSetCreators(tenantId, forms, ERASED_USER_REF), 'eraseChangeSetCreators')) ?? 0; // Data A+ — change set authors
+  rowsTouched += (await guard.row(() => eraseJobActors(tenantId, forms, ERASED_USER_REF), 'eraseJobActors')) ?? 0; // Data A+ — job actors and step resolvers
+  guard.done();
   return { rowsTouched };
 }
 

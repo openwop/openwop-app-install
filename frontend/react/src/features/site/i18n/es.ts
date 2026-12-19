@@ -231,8 +231,8 @@ export const messages = {
 
   // The public visitor consent banner.
   consentTitle: "Analítica en este sitio",
-  consentBody: "Con tu permiso, contamos las visitas, la velocidad de las páginas y qué versiones de página ves, para mejorar este sitio. No se cuenta nada hasta que elijas. Puedes cambiarlo cuando quieras en «Opciones de privacidad», al final de la página.",
-  consentBodyChange: "Contamos las visitas, la velocidad de las páginas y qué versiones de página ves, para mejorar este sitio, salvo que lo desactives. Puedes cambiarlo cuando quieras.",
+  consentBody: "Con tu permiso, contamos las visitas, la velocidad de las páginas y qué versiones de página ves y, en algunas páginas, dónde se hace clic y hasta dónde se desplaza, para mejorar este sitio. No se cuenta nada hasta que elijas. Puedes cambiarlo cuando quieras en «Opciones de privacidad», al final de la página.",
+  consentBodyChange: "Contamos las visitas, la velocidad de las páginas y qué versiones de página ves y, en algunas páginas, dónde se hace clic y hasta dónde se desplaza, para mejorar este sitio, salvo que lo desactives. Puedes cambiarlo cuando quieras.",
   consentStateOn: "La analítica está activada para ti.",
   consentStateOff: "La analítica está desactivada para ti.",
   consentFailed: "No se pudo guardar tu elección. Inténtalo de nuevo.",
@@ -245,7 +245,7 @@ export const messages = {
   consentStateUnset: "Aún no has elegido, así que la analítica está desactivada para ti.",
   consentSavedOn: "Analítica activada.",
   consentSavedOff: "Analítica desactivada.",
-  consentBodyOptOut: "Contamos las páginas vistas, la velocidad de carga y qué versiones de página ves, para mejorar este sitio, salvo que lo desactives. La grabación de sesiones sigue desactivada salvo que la marques.",
+  consentBodyOptOut: "Contamos las páginas vistas, la velocidad de carga y qué versiones de página ves y, en algunas páginas, dónde se hace clic y hasta dónde se desplaza, para mejorar este sitio, salvo que lo desactives. La grabación de sesiones sigue desactivada salvo que la marques.",
   consentReplayLabel: "Permitir también la grabación de sesiones.",
   consentReplayHint: "Graba cómo te mueves por las páginas para encontrar lo que cuesta usar. Todo el texto y lo que escribes en formularios se oculta antes de salir de tu navegador, y nunca se graban campos de pago, contraseña ni salud.",
   consentReplayStateOn: "La grabación de sesiones está activada para ti.",

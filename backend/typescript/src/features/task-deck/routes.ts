@@ -24,7 +24,7 @@ import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import type { Storage } from '../../storage/storage.js';
 import type { RunRecord } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
-import { tenantOf } from '../featureRoute.js';
+import { requireFeatureEnabled, tenantOf } from '../featureRoute.js';
 import { requireProtocolScope } from '../../host/protocolAuthorization.js';
 import { isOwnPersonalWorkspace, isPersonalTenantId } from '../../host/requestSubject.js';
 import { isRunOwnedBy } from '../../host/runOwner.js';
@@ -39,6 +39,11 @@ export const TASK_DECK_SCAN_CAP = 1000;
 const MAX_DELEGATION_DEPTH = 8;
 const BLOCKED_STATUSES = new Set(['paused', 'waiting-approval', 'waiting-input', 'waiting-external']);
 const log = createLogger('feature.task-deck');
+
+/** Core-shrink W1c (ADR 1241) — the run-deck toggle id (= the feature id), default ON.
+ *  `feature.ts` spells it literally for gen-distribution. */
+export const TASK_DECK_TOGGLE = 'task-deck';
+export const TASK_DECK_LABEL = 'Run deck';
 
 /** Lookups run at most this many at a time — the pool is small (TD2CD-3). */
 const LOOKUP_CONCURRENCY = 8;
@@ -172,6 +177,9 @@ export function registerTaskDeckRoutes(deps: RouteDeps): void {
 
   app.get('/host/openwop-app/tasks', async (req, res, next) => {
     try {
+      // Core-shrink W1c (ADR 1106 D3.5) — toggle + plan first (404 when off, 403 when
+      // the plan excludes it), then the run read.
+      await requireFeatureEnabled(req, TASK_DECK_TOGGLE, TASK_DECK_LABEL);
       await requireProtocolScope(req, 'runs:read'); // ADR 0902 D1 — a run read
       const tenantId = tenantOf(req);
       const viewer = deckViewerOfRequest(req);

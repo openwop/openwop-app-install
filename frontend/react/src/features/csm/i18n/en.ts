@@ -187,4 +187,10 @@ export const messages = {
   playRunwayHowRuns: 'Starts when you run it, or from a schedule you add in the builder.',
   readOnlyNote: 'You can view accounts here. Adding or changing them needs edit access to this workspace.',
   playSetUpLabel: 'Set up {{play}} in the builder',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'This tile could not load.',
+  csmUnmeasured_one: '{{count}} account not scored',
+  csmUnmeasured_other: '{{count}} accounts not scored',
+  csmEmpty: 'No accounts yet.',
+  csmBandUnmeasured: 'Not scored',
 } as const;

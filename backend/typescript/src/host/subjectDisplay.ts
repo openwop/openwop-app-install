@@ -13,11 +13,18 @@
  * membership-governed and tenant-scoped (the architect finding 3/4 boundary).
  *
  * `agent:*` resolves from the participant's add-time `displayLabel` when the
- * caller has it (zero reads), else the optional agent-label resolver, else a
- * humanized id tail — never the raw ref.
+ * caller has it (zero reads), else the agent-label resolver, else a humanized id
+ * tail — never the raw ref.
+ *
+ * Core-shrink Wave 3 (ADR 1241 S10): the agent-label resolver is HOST code now.
+ * The `channels` feature used to register it at boot, so a build without channels
+ * lost agent labels on every non-channel surface too (the blog byline, handoff
+ * cards, channel-activity notifications). The registry lookup is substrate, so it
+ * is the default here; `setAgentLabelResolver` stays as the override seam.
  */
 
 import type { SubjectRef } from './conversationStore.js';
+import { getAgentRegistry } from '../executor/agentRegistry.js';
 
 export interface SubjectDisplay {
   kind: 'user' | 'agent' | 'other';
@@ -41,7 +48,25 @@ type OperatorDisplayResolver = (userIds: readonly string[]) => Promise<Map<strin
 
 let userResolver: UserDisplayResolver | null = null;
 let operatorResolver: OperatorDisplayResolver | null = null;
-let agentResolver: AgentLabelResolver | null = null;
+
+/** The default agent-label lookup (moved here from `features/channels/feature.ts`).
+ *  ADR 0192 D2 — legacy agent members (no add-time `displayLabel`) resolve their
+ *  display through the registry. ADR 0379 P1 audit disposition: no tenant gate is
+ *  needed — the ids come from the caller's own tenant-owned rows, the registry key
+ *  is (tenant, agentId), and only label/persona is read. A failed lookup is left
+ *  out, so the caller falls back to the humanized id tail. */
+export async function registryAgentLabels(tenantId: string, agentIds: readonly string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  await Promise.all(agentIds.map(async (id) => {
+    try {
+      const resolved = await getAgentRegistry().resolve(id, tenantId);
+      if (resolved) out.set(id, resolved.label ?? resolved.persona);
+    } catch { /* fall back at the seam */ }
+  }));
+  return out;
+}
+
+let agentResolver: AgentLabelResolver | null = registryAgentLabels;
 
 /** The users feature registers this at init (ADR 0192 D2). */
 export function setUserDisplayResolver(fn: UserDisplayResolver): void {
@@ -63,8 +88,8 @@ export async function resolveOperatorDisplayNames(userIds: readonly string[]): P
   return operatorResolver(userIds).catch(() => new Map<string, string>());
 }
 
-/** Optional — a registry-backed agent-label lookup for agent members whose
- *  participant record predates `displayLabel` stamping. */
+/** Override the agent-label lookup for agent members whose participant record
+ *  predates `displayLabel` stamping. The default is `registryAgentLabels`. */
 export function setAgentLabelResolver(fn: AgentLabelResolver): void {
   agentResolver = fn;
 }

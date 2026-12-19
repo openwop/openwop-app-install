@@ -9,6 +9,12 @@
  * silent (no marker); only a real create failure records
  * `contact_create_failed`, and unmappable values record `no_contact_fields`.
  *
+ * CORRECTED 2026-12-15 (ADR 0330): a create failure was recorded and never tried
+ * again, so the lead never reached CRM. It is retried now (`forms/sinkRetry.ts`), and
+ * this sink may therefore run more than once for one submission. The contact id and
+ * the note id are derived from the submission, so a second run finds what the first
+ * one made. `no_contact_fields`, `suppressed` and `erased` are final.
+ *
  * ADR 0627 D6 — a submission from an address that already has a contact is
  * ATTACHED to that contact (the duplicate 409 names it; followed to the live
  * survivor). The attach writes NO contact fields: the submission's name/company
@@ -22,7 +28,7 @@ import type { FormDef, Submission } from '../forms/formsService.js';
 import { createHash } from 'node:crypto';
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError } from '../../types.js';
-import { createContact, duplicateEmailContactIdOf, getContact, resolveContactSurvivor, subjectErasureState } from './contactsService.js';
+import { createContact, deleteContact, duplicateEmailContactIdOf, getContact, resolveContactSurvivor, subjectErasureState } from './contactsService.js';
 import { createActivity } from './crmEntitiesService.js';
 import { suppressionBlocksSend } from './suppressionService.js';
 
@@ -37,6 +43,44 @@ function deriveContact(form: FormDef, values: Submission['values']): { name: str
   return { name, ...(email ? { email } : {}), ...(company ? { company } : {}) };
 }
 
+const SOURCE_PART_MAX = 45;
+/** Letters, digits and the punctuation a source name uses. Everything else an
+ *  anonymous visitor put in a tag is dropped, never stored on a contact. */
+const cleanSourcePart = (v: string | undefined): string =>
+  (v ?? '').replace(/[^\p{L}\p{N} ._+-]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, SOURCE_PART_MAX).trim();
+
+/** The referring site's host, without `www.`. Never the path or query: a referrer
+ *  URL can carry someone's token or search terms. */
+function referrerHost(referrer: string | undefined): string {
+  if (!referrer) return '';
+  try {
+    const u = new URL(referrer);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? cleanSourcePart(u.hostname.replace(/^www\./i, '')) : '';
+  } catch { return ''; }
+}
+
+/**
+ * Campaign Studio FRM-05 / CRM-01 — where a form's NEW contact came from, written to
+ * the contact's `leadSource` so the lead is not sourceless in CRM. First of:
+ *   1. the visit's tags: `utm_source`, with ` / utm_medium` when present;
+ *   2. the referring site's host;
+ *   3. the form itself: `Form: <title>`.
+ * Always a value, so a contact made by a form always says so. Pure. Only ever applied
+ * to a contact this sink CREATES: an existing contact keeps its own source (ADR 0627
+ * D6 — an anonymous form is not an authority over a record the org already keeps).
+ */
+export function leadSourceOf(form: Pick<FormDef, 'title'>, meta: Submission['meta'] | undefined): string {
+  const source = cleanSourcePart(meta?.utm?.utm_source);
+  if (source) {
+    const medium = cleanSourcePart(meta?.utm?.utm_medium);
+    return medium ? `${source} / ${medium}` : source;
+  }
+  const host = referrerHost(meta?.referrer);
+  if (host) return host;
+  const title = cleanSourcePart(form.title);
+  return title ? `Form: ${title}` : 'Form';
+}
+
 /**
  * ADR 0860 D7 — the existing contact still learns that the form was submitted: one
  * timeline note, with the form's TITLE only (an anonymous form is not an authority
@@ -47,8 +91,8 @@ function deriveContact(form: FormDef, values: Submission['values']): { name: str
  * note per form, per contact, per day, and a re-run of the sinks is idempotent.
  * Best-effort: a failure (the cap included) is logged and never fails the capture.
  */
-async function noteSubmissionOnExistingContact(form: FormDef, contactId: string): Promise<void> {
-  const day = new Date().toISOString().slice(0, 10);
+async function noteSubmissionOnExistingContact(form: FormDef, contactId: string, submittedAt: string): Promise<void> {
+  const day = submittedAt.slice(0, 10); // the submission's day, so a retry the next day is the same note
   const key = createHash('sha256').update(`${form.formId}\n${contactId}\n${day}`).digest('hex').slice(0, 40);
   try {
     await createActivity({
@@ -68,10 +112,18 @@ async function noteSubmissionOnExistingContact(form: FormDef, contactId: string)
   }
 }
 
+/** One submission makes at most one contact, however often this sink runs.
+ *  32 hex characters, not 40: `scrubSecretShaped` redacts any 40+ character token,
+ *  and a redacted id can never link the visitor's session to the contact. */
+function contactIdOf(submission: Submission): string {
+  return `crm:form-${createHash('sha256').update(submission.submissionId).digest('hex').slice(0, 32)}`;
+}
+
 /** Register the `crm-contact` sink. Called once from crm's boot path. */
 export function registerCrmFormsSink(): void {
   registerSubmissionSink({
     id: 'crm-contact',
+    retry: { errors: ['contact_create_failed', 'suppression_unreadable'], wants: (form) => form.createToContact },
     async onSubmission(form, submission) {
       if (!form.createToContact) return undefined;
       // ADR 0819 §1 opt-out — a PUBLIC lane (tenant from the resource): ADR 0419 never paywalls a shopper/visitor on the operator's plan.
@@ -113,17 +165,19 @@ export function registerCrmFormsSink(): void {
       }
       try {
         // ADR 0627 D2 — `contact.created` fires inside `createContact` (this lane emitted nothing before).
-        const contact = await createContact({ tenantId: submission.tenantId, name: mapped.name, ...(mapped.email ? { email: mapped.email } : {}), ...(mapped.company ? { company: mapped.company } : {}), actor: `system:forms:${form.formId}` });
-        return { contactId: contact.contactId, contactCreated: true }; // ADR 0860 D7 — the ONLY branch that may link a session
+        const actor = `system:forms:${form.formId}`;
+        const contact = await createContact({ contactId: contactIdOf(submission), tenantId: submission.tenantId, name: mapped.name, ...(mapped.email ? { email: mapped.email } : {}), ...(mapped.company ? { company: mapped.company } : {}), leadSource: leadSourceOf(form, submission.meta), actor });
+        return { contactId: contact.contactId, contactCreated: true, undo: async () => { await deleteContact(contact.contactId, { actor }); } }; // ADR 0860 D7 — the ONLY branch that may link a session
       } catch (err) {
         // ADR 0627 D6 — a repeat submission from an address that already has a
         // contact is the EXISTING contact, not a failure (the claim 409 names it).
         const existingId = duplicateEmailContactIdOf(err);
         const existing = existingId ? await resolveContactSurvivor(submission.tenantId, existingId) : null;
         if (existing) {
-          await noteSubmissionOnExistingContact(form, existing.contactId);
+          await noteSubmissionOnExistingContact(form, existing.contactId, submission.createdAt);
           return { contactId: existing.contactId }; // ADR 0860 D7 — NOT `contactCreated`: no session link
         }
+        log.warn('form_contact_create_failed', { tenantId: form.tenantId, formId: form.formId, submissionId: submission.submissionId, error: err instanceof OpenwopError ? err.code : err instanceof Error ? err.name : 'unknown' });
         return { error: 'contact_create_failed' };
       }
     },

@@ -4,7 +4,8 @@
  *
  * A PR that quick checks cannot vouch for (a rule in scripts/lib/risk-rules.mjs:
  * dependencies, the gate's own scripts, migrations, vendored schemas, wide diffs,
- * auth, erasure and tenant data, payments, egress, secrets and BYOK) goes
+ * auth, erasure and tenant data, payments, egress, secrets and BYOK, the test
+ * recorder, the approval gate) goes
  * through the review agent (.claude/agents/review-lane.md) before the integrator
  * takes it. This script is the deterministic half: it classifies, collects the
  * evidence, and is the ONLY way a `local/review` status gets posted, so the rule
@@ -46,10 +47,19 @@
  * Statuses: gh api repos/{owner}/{repo}/statuses/{sha}, context `local/review`.
  * Descriptions start with `gate:` (this fallback) or `review:` (the agent).
  * Decisions append to <git-common-dir>/review-lane/decisions.jsonl for the
- * morning report (ADR 1169 F7). No network except through `gh` and the bus.
+ * morning report (ADR 1169 F7). No network except through `gh`, the bus, and
+ * `git fetch origin` for the large-diff fallback.
+ *
+ * LARGE DIFFS: `gh pr diff` answers HTTP 406 past 300 files. Then the packet is
+ * built from a local diff: the PR head and base are fetched from origin into
+ * refs/review-lane/pr-<n>/*, the fetched head must equal `headRefOid` (else a
+ * refusal), and the diff is base...head (merge-base, as GitHub computes it).
+ * `diffSource` in the packet says which source each half came from. `gh pr view
+ * --json files` stops at 100 files, so it only supplies +/- counts, never names.
  *
  * Env: OPENWOP_REVIEW_LANE_GH (gh binary), OPENWOP_REVIEW_LANE_REPO (owner/repo),
- * OPENWOP_REVIEW_LANE_DIR (packets + log), OPENWOP_REVIEW_LANE_BUS (bus script).
+ * OPENWOP_REVIEW_LANE_DIR (packets + log), OPENWOP_REVIEW_LANE_BUS (bus script),
+ * OPENWOP_REVIEW_LANE_GIT_DIR (the checkout the fallback fetches into; default this repo).
  */
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, writeFileSync, realpathSync } from 'node:fs';
@@ -57,13 +67,17 @@ import { dirname, join, resolve } from 'node:path';
 import { hostname } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { AREA_IDS, WIDE_FILES_DEFAULT, classify, reasonLines, ruleById } from './lib/risk-rules.mjs';
+import { RLS_LIVE_FILES, rlsSurfacePaths } from './lib/rls-live-trigger.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const GH = process.env.OPENWOP_REVIEW_LANE_GH || 'gh';
 const BUS = process.env.OPENWOP_REVIEW_LANE_BUS || join(ROOT, 'scripts/lib/release-bus.mjs');
+const GIT_DIR = process.env.OPENWOP_REVIEW_LANE_GIT_DIR || ROOT; // where the local-diff fallback fetches
 const WIDE = Number(process.env.OPENWOP_BATCH_WIDE_FILES) || WIDE_FILES_DEFAULT;
 export const REVIEW_CONTEXT = 'local/review';
 export const WITNESS_CONTEXT = 'local/witness';
+/** ADR 1235 B2 — the two ADR 1185 live files passed on this head (`--pg-live`). */
+export const PG_LIVE_CONTEXT = 'local/pg-live';
 const MAX_DESC = 140; // GitHub's limit on a status description
 const MAX_INLINE_DIFF = 1_000_000;
 
@@ -71,13 +85,64 @@ class Refusal extends Error {}
 
 // ── pure parts (exported for the test) ───────────────────────────────────────
 
+const C_ESC = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+
+/**
+ * Undo git's C-style path quoting (`"…\303\251…"`, `\t`, `\"`, `\\`). Octal
+ * escapes are UTF-8 bytes, so the result is decoded as UTF-8. A path that is not
+ * wrapped in double quotes is returned as it is.
+ */
+export function unquoteGitPath(s) {
+  s = String(s);
+  if (s.length < 2 || s[0] !== '"' || s.at(-1) !== '"') return s;
+  const bytes = [];
+  const body = s.slice(1, -1);
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch !== '\\') { bytes.push(...Buffer.from(ch, 'utf8')); continue; }
+    const nx = body[i + 1];
+    if (/[0-7]/.test(nx ?? '')) { const oct = /^[0-7]{1,3}/.exec(body.slice(i + 1))[0]; bytes.push(parseInt(oct, 8)); i += oct.length; continue; }
+    bytes.push(C_ESC[nx] ?? nx.charCodeAt(0)); i += 1;
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+/** One path token from a `diff --git` header: a quoted string or a bare a/… b/… pair. */
+function quotedToken(s) {
+  let i = 1;
+  while (i < s.length && s[i] !== '"') i += s[i] === '\\' ? 2 : 1;
+  return [s.slice(0, i + 1), s.slice(i + 1).replace(/^ /, '')];
+}
+
+/** Old and new path from the rest of a `diff --git ` line; either side may be quoted. */
+export function parseGitHeader(rest) {
+  let a;
+  let b;
+  if (rest.startsWith('"')) {
+    const [q, tail] = quotedToken(rest);
+    a = unquoteGitPath(q);
+    b = tail.startsWith('"') ? unquoteGitPath(quotedToken(tail)[0]) : tail;
+  } else if (rest.endsWith('"')) {
+    const at = rest.lastIndexOf(' "b/');
+    if (at < 0) return null;
+    a = rest.slice(0, at);
+    b = unquoteGitPath(rest.slice(at + 1));
+  } else {
+    const m = /^(a\/.+?) (b\/.+)$/.exec(rest);
+    if (!m) return null;
+    [, a, b] = m;
+  }
+  if (!a.startsWith('a/') || !b.startsWith('b/')) return null;
+  return { oldPath: a.slice(2), path: b.slice(2) };
+}
+
 /** Split a unified diff into files with their added and removed lines. */
 export function parseDiff(patch) {
   const files = [];
   let cur = null;
   for (const line of String(patch).split('\n')) {
-    const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-    if (m) { cur = { path: m[2], oldPath: m[1], deleted: false, created: false, plus: [], minus: [] }; files.push(cur); continue; }
+    const h = line.startsWith('diff --git ') ? parseGitHeader(line.slice(11)) : null;
+    if (h) { cur = { path: h.path, oldPath: h.oldPath, deleted: false, created: false, plus: [], minus: [] }; files.push(cur); continue; }
     if (!cur) continue;
     if (line.startsWith('deleted file mode')) { cur.deleted = true; cur.path = cur.oldPath; continue; }
     if (line.startsWith('new file mode')) { cur.created = true; continue; }
@@ -130,6 +195,9 @@ export function readWitness(combined) {
   return { state: s.state, description: s.description ?? '', areas: m ? m[1].split(',').filter(Boolean) : [] };
 }
 
+/** Read `local/pg-live` from a combined-status response. */
+export const readPgLive = (combined) => (combined?.statuses ?? []).find((x) => x.context === PG_LIVE_CONTEXT) ?? null;
+
 export const readReview = (combined) => (combined?.statuses ?? []).find((x) => x.context === REVIEW_CONTEXT) ?? null;
 
 export const clip = (s, n = MAX_DESC) => (s.length <= n ? s : `${s.slice(0, n - 1)}…`);
@@ -153,7 +221,7 @@ function resolveDoc(ref) {
  * Everything the reviewer needs, and the gate's own verdict. Deterministic: the
  * same PR, statuses and tree give the same packet.
  */
-export function buildPacket({ repo, pr, view, names, patch, combined }) {
+export function buildPacket({ repo, pr, view, names, patch, combined, diffSource = null }) {
   const risk = classify(names, { lane: 'review', wide: WIDE });
   const diffFiles = patch == null ? [] : parseDiff(patch);
   const additions = Object.fromEntries((view.files ?? []).map((f) => [f.path, [f.additions, f.deletions]]));
@@ -174,6 +242,12 @@ export function buildPacket({ repo, pr, view, names, patch, combined }) {
   const unexplained = loosening.flagged.length > 0 && explanations.length === 0;
   if (unexplained) why.push(`loosens ${loosening.flagged.length} test file(s) with no Test-loosening: explanation`);
   if (missing.length) why.push(`no sabotage witness for: ${missing.join(',')}`);
+  // ADR 1235 B2 (overturn: no Postgres on the release machine) — an RLS diff
+  // needs the two live files to have passed on this exact head.
+  const rlsFiles = rlsSurfacePaths(names);
+  const pgLive = readPgLive(combined);
+  const pgLiveMissing = rlsFiles.length > 0 && pgLive?.state !== 'success';
+  if (pgLiveMissing) why.push(`touches the RLS surface (${rlsFiles.length} file(s)) with no ${PG_LIVE_CONTEXT} run on this head: run scripts/review-lane.mjs <pr> --pg-live`);
   if (patch == null && risky) why.push('the diff could not be read, so nobody can review it');
   if (why.length) gate = 'failure';
   else if (risky || loosening.flagged.length) {
@@ -194,11 +268,15 @@ export function buildPacket({ repo, pr, view, names, patch, combined }) {
     risky, areas: required, wide: risk.wide, reasons: reasonLines(risk),
     riskyFiles: [...new Set(risk.reasons.map((r) => r.file))], ruleFilesTouched,
     witness: { context: WITNESS_CONTEXT, status: witness, required, covered, missing },
+    pgLive: { context: PG_LIVE_CONTEXT, required: rlsFiles.length > 0, files: rlsFiles, status: pgLive, missing: pgLiveMissing },
     testLoosening: { flagged: loosening.flagged, netAssertions: loosening.netAssertions, explanations, unexplained },
     adrsCited: adrs, rulesToRead,
     existingReview: readReview(combined),
     gate: { state: gate, why },
     diff: inline ? patch : null, diffTruncated: patch != null && !inline, diffUnavailable: patch == null,
+    // Where the names and the patch came from: 'gh', or 'local' (the git fallback
+    // for a diff GitHub refused). `local` records why, the base and the merge base.
+    diffSource: diffSource ?? { names: 'gh', patch: patch == null ? null : 'gh', local: null },
   };
 }
 
@@ -222,15 +300,63 @@ function laneDir() {
   return join(r.status === 0 ? r.stdout.trim() : join(ROOT, '.git'), 'review-lane');
 }
 
+/** gh's --name-only list; a C-quoted name (non-ASCII, tab, quote) is unquoted so the anchored rules still see it. */
+const splitNames = (out) => out.split('\n').map((s) => s.trim()).filter(Boolean).map(unquoteGitPath);
+
+/**
+ * The local fallback for a diff GitHub will not serve (HTTP 406 past 300 files).
+ * Fetches the PR head and its base from origin into private refs, refuses unless
+ * the fetched head IS `view.headRefOid`, and diffs base...head (three dots: from
+ * the merge base, as GitHub does). Returns { names, patch, ... } or { error } when
+ * git cannot produce it; a head mismatch is a Refusal, never a soft failure.
+ */
+export function localDiff(pr, view, gitDir = GIT_DIR) {
+  const g = (...a) => run('git', ['-C', gitDir, ...a]);
+  const base = String(view.baseRefName ?? '');
+  const head = String(view.headRefOid ?? '');
+  if (!/^[0-9a-f]{40}$/.test(head)) return { error: `bad headRefOid ${head}` };
+  if (!base || g('check-ref-format', '--branch', base).status !== 0) return { error: `bad base ref ${base}` };
+  const headRef = `refs/review-lane/pr-${pr}/head`;
+  const baseRef = `refs/review-lane/pr-${pr}/base`;
+  const f = g('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', `+refs/pull/${pr}/head:${headRef}`, `+refs/heads/${base}:${baseRef}`);
+  if (f.status !== 0) return { error: `git fetch origin failed: ${String(f.stderr || f.error?.message || '').trim().split('\n')[0]}` };
+  const fetched = g('rev-parse', '--verify', `${headRef}^{commit}`).stdout.trim();
+  if (fetched !== head) throw new Refusal(`#${pr}'s fetched head ${fetched.slice(0, 12) || '(none)'} is not its headRefOid ${head.slice(0, 12)}: the head moved or origin is not the PR's repo; build the packet again`);
+  const mb = g('merge-base', baseRef, headRef);
+  if (mb.status !== 0) return { error: `no merge base between ${base} and ${head.slice(0, 12)}` };
+  // Names: -z, so a path is never C-quoted (a quoted name matches no ^-anchored
+  // rule and a risky file would read as low risk). --no-renames, so a file moved
+  // OUT of a risky path still lists its old path. The patch uses the same rename
+  // rule; quotePath=false keeps non-ASCII headers bare (parseDiff unquotes the rest).
+  const n = g('diff', '--no-ext-diff', '--no-color', '--no-renames', '--name-only', '-z', `${baseRef}...${headRef}`);
+  const p = g('-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--no-renames', `${baseRef}...${headRef}`);
+  if (n.status !== 0 || p.status !== 0) return { error: `git diff failed: ${String(n.stderr || p.stderr || '').trim().split('\n')[0]}` };
+  return { names: n.stdout.split('\0').filter(Boolean), patch: p.stdout, base, mergeBase: mb.stdout.trim(), headSha: fetched };
+}
+
 function collect(repo, pr) {
   const view = JSON.parse(gh(['pr', 'view', String(pr), '--repo', repo, '--json', 'number,title,body,state,isDraft,headRefOid,baseRefName,headRefName,files,commits,author']));
   if (view.state !== 'OPEN') throw new Refusal(`#${pr} is ${view.state}, not OPEN`);
   if (view.isDraft) throw new Refusal(`#${pr} is a draft`);
-  const names = gh(['pr', 'diff', String(pr), '--repo', repo, '--name-only']).split('\n').map((s) => s.trim()).filter(Boolean);
+  // `gh pr diff` fails with HTTP 406 past 300 files; fall back to a local diff of
+  // the exact head. (`view.files` is capped at 100, so it is never the name list.)
+  let names = null;
   let patch = null;
-  try { patch = gh(['pr', 'diff', String(pr), '--repo', repo]); } catch { patch = null; }
+  let ghError = null;
+  try { names = splitNames(gh(['pr', 'diff', String(pr), '--repo', repo, '--name-only'])); } catch (e) { ghError = e.message; }
+  try { patch = gh(['pr', 'diff', String(pr), '--repo', repo]); } catch (e) { ghError ??= e.message; patch = null; }
+  const source = { names: names == null ? null : 'gh', patch: patch == null ? null : 'gh', local: null };
+  if (names == null || patch == null) {
+    const local = localDiff(pr, view);
+    source.local = { reason: ghError, ...(local.error ? { error: local.error } : { base: local.base, mergeBase: local.mergeBase, headSha: local.headSha }) };
+    if (!local.error) {
+      if (names == null) { names = local.names; source.names = 'local'; }
+      if (patch == null) { patch = local.patch; source.patch = 'local'; }
+    }
+    if (names == null) throw new Refusal(`#${pr}'s changed files could not be read: ${ghError}; local fallback: ${local.error}`);
+  }
   const combined = JSON.parse(gh(['api', `repos/${repo}/commits/${view.headRefOid}/status`]));
-  return buildPacket({ repo, pr, view, names, patch, combined });
+  return buildPacket({ repo, pr, view, names, patch, combined, diffSource: source });
 }
 
 function postStatus(repo, sha, context, state, description) {
@@ -310,6 +436,7 @@ function cmdPost(o) {
   if (p.headSha !== o.sha) throw new Refusal(`#${p.pr}'s head moved to ${p.headSha.slice(0, 12)} after you reviewed ${o.sha.slice(0, 12)}: build a new packet and review again`);
   if (o.post === 'success') {
     if (p.testLoosening.unexplained) throw new Refusal(`#${p.pr} loosens tests with no Test-loosening: explanation (${p.testLoosening.flagged.map((t) => t.file).join(', ')}); the lane may only block it`);
+    if (p.pgLive.missing) throw new Refusal(`#${p.pr} touches the RLS surface with no ${PG_LIVE_CONTEXT} run on ${p.headSha.slice(0, 12)}; the lane may only block it`);
     if (p.witness.missing.length) throw new Refusal(`#${p.pr} has no sabotage witness for ${p.witness.missing.join(',')} on ${p.headSha.slice(0, 12)}; the lane may only block it`);
     if (p.diffUnavailable) throw new Refusal(`#${p.pr}'s diff could not be read; the lane may only block it`);
   }
@@ -352,6 +479,27 @@ function cmdWitness(o) {
   return 0;
 }
 
+/**
+ * ADR 1235 B2 — run the two ADR 1185 live files on the exact committed head of
+ * the PR (a real Postgres: OPENWOP_PG_TEST_DSN), each alone through the ADR
+ * 1200 lane, and post `local/pg-live` only when both pass.
+ */
+function cmdPgLive(o) {
+  if (!process.env.OPENWOP_PG_TEST_DSN) throw new Refusal('OPENWOP_PG_TEST_DSN is required (a superuser DSN on a local or scratch Postgres)');
+  const repo = repoName();
+  const view = JSON.parse(gh(['pr', 'view', String(o.pr), '--repo', repo, '--json', 'headRefOid,state']));
+  const cwd = run('git', ['rev-parse', '--show-toplevel']).stdout.trim();
+  const g = (...a) => run('git', ['-C', cwd, ...a]);
+  const head = g('rev-parse', 'HEAD').stdout.trim();
+  if (head !== view.headRefOid) throw new Refusal(`this checkout is at ${head.slice(0, 12)}, #${o.pr}'s head is ${String(view.headRefOid).slice(0, 12)}: run it on the exact head`);
+  if (g('status', '--porcelain', '--untracked-files=no').stdout.trim()) throw new Refusal('the checkout has uncommitted changes: the live files run on the committed head only');
+  const r = run('bash', [join(cwd, 'scripts/pg-live-lane.sh'), ...RLS_LIVE_FILES], { cwd: join(cwd, 'backend/typescript'), stdio: ['ignore', 'inherit', 'inherit'] });
+  if (r.status !== 0) throw new Refusal('the RLS live files did not pass on this head; nothing posted');
+  postStatus(repo, head, PG_LIVE_CONTEXT, 'success', clip(`pg-live: ${RLS_LIVE_FILES.map((f) => f.replace(/^test\//, '')).join(', ')} passed`));
+  logDecision({ pr: Number(o.pr), sha: head, by: 'pg-live', state: 'success', reason: 'ADR 1185 live files passed' });
+  return 0;
+}
+
 function parseArgs(argv) {
   const o = {};
   const value = ['--out', '--post', '--sha', '--reason', '--to', '--areas', '--cmd', '--sabotage', '--test'];
@@ -363,6 +511,7 @@ function parseArgs(argv) {
     else if (a === '--json') o.json = true;
     else if (a === '--gate-only') o.gateOnly = true;
     else if (a === '--witness') o.witness = true;
+    else if (a === '--pg-live') o.pgLive = true;
     else if (/^\d+$/.test(a) && o.pr == null) o.pr = Number(a);
     else throw new Refusal(`unexpected argument: ${a}`);
   }
@@ -376,6 +525,7 @@ export function main(argv) {
     if (o.gateOnly) return cmdGateOnly(o);
     if (o.post) return cmdPost(o);
     if (o.witness) return cmdWitness(o);
+    if (o.pgLive) return cmdPgLive(o);
     return cmdPacket(o);
   } catch (e) {
     if (e instanceof Refusal) { console.error(`review-lane: ${e.message}`); return 1; }

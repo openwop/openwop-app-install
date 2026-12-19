@@ -8,7 +8,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { initHostExtPersistence, DurableCollection } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
 import { createProduct, getProduct, migrateProductsToKernel, type Product } from '../src/features/commerce/commerceService.js';
-import { getSystemEntity, createEntity, queryEntities } from '../src/features/entities/entitiesService.js';
+import { getSystemEntity, createEntity, queryEntities } from '../src/host/contentKernel/entitiesService.js';
 
 const T = 'tenant-product-kernel';
 const ORG = 'org-shop';

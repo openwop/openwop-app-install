@@ -386,4 +386,7 @@ export const messages = {
   orgsLoadFailed: "No se pudieron cargar los espacios de trabajo, así que ahora no se puede crear una lista.",
   orgsUnavailable: "Espacios no disponibles",
   noWorkspaces: "Sin espacios de trabajo",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'No se pudo cargar este mosaico.',
+  prioritiesEmpty: 'Aún no hay ideas priorizadas.',
 } as const;

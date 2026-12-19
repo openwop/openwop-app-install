@@ -43,7 +43,7 @@ export interface FieldError {
   // not by validateInputs itself — same i18n home (`runs:` ns, x4 locales).
   // 'errMin'/'errMax'/'errStep' are emitted by the public-forms constraint
   // mirror (deriveFields F9), not by validateInputs itself — same i18n home.
-  key: 'errRequired' | 'errNumber' | 'errInteger' | 'errEnum' | 'errEmail' | 'errUri' | 'errJson' | 'errTooLong' | 'errMin' | 'errMax' | 'errStep';
+  key: 'errRequired' | 'errNumber' | 'errInteger' | 'errEnum' | 'errEmail' | 'errUri' | 'errJson' | 'errTooLong' | 'errMin' | 'errMax' | 'errStep' | 'errPhone' | 'errDate';
   /** Optional interpolation values for the i18n message (e.g. the bound). */
   values?: Record<string, string | number>;
 }

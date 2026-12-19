@@ -31,7 +31,7 @@ const SRC = join(process.cwd(), 'src');
 const SWEPT = [
   'features/twin/AgentTwinPanel.tsx',
   'features/twin/ProfileTwinGrantsTab.tsx',
-  'walkthroughs/WalkthroughsPage.tsx',
+  'features/walkthroughs/WalkthroughsPage.tsx',
   'features/projects/ProjectsPage.tsx',
   'features/projects/ProjectMembersTab.tsx',
   'features/priority-matrix/PriorityMatrixPage.tsx',
@@ -59,7 +59,7 @@ const CLAIM_BEARING: Record<string, string[]> = {
   'features/projects/ProjectMembersTab.tsx': ['membersFailed'],
   'features/priority-matrix/PriorityMatrixPage.tsx': ['listsFailed'],
   'features/priority-matrix/PriorityListPage.tsx': ['listsFailed', 'ideasFailed'],
-  'walkthroughs/WalkthroughsPage.tsx': ['mineFailed'],
+  'features/walkthroughs/WalkthroughsPage.tsx': ['mineFailed'],
   'canvas/HistoryModal.tsx': ['rowsFailed'],
 };
 

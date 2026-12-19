@@ -37,10 +37,24 @@ export interface WorkflowCostEstimate {
 
 /** An "AI node" for the static floor: a chat-class typeId, or a node whose
  *  config names a model/provider (the run-create managed-defaulting shape). */
-function isAiNode(node: { typeId: string; config?: Record<string, unknown> }): boolean {
+function isAiNode(node: { typeId: string; config?: Record<string, unknown>; inputs?: Record<string, unknown> }): boolean {
   if (MANAGED_DEFAULTING_TYPE_IDS.has(node.typeId)) return true;
   const cfg = node.config ?? {};
-  return typeof cfg.model === 'string' || typeof cfg.provider === 'string' || typeof cfg.providerId === 'string';
+  if (typeof cfg.model === 'string' || typeof cfg.provider === 'string' || typeof cfg.providerId === 'string') return true;
+  // Campaign Studio CMP-08 — a pack node that takes its provider and model as
+  // INPUTS (bound to a run parameter, as every campaign channel chain does) is an
+  // AI step too. Counting only `config` reported those workflows as having no AI
+  // step at all, so their floor read as "no AI cost". Any binding counts: the
+  // value is not known until the run, but the step is.
+  const inputs = node.inputs ?? {};
+  return 'model' in inputs || 'provider' in inputs || 'providerId' in inputs;
+}
+
+/** How many AI steps a definition holds (the count the static floor multiplies).
+ *  Exported so a caller can tell "no AI steps" (a floor of 0) from "AI steps but
+ *  no priced model" (no floor at all), which `staticCostFloor` returns as one null. */
+export function aiNodeCount(definition: WorkflowDefinition): number {
+  return definition.nodes.filter(isAiNode).length;
 }
 
 /** The first priced (provider, defaultModel) pair from the catalog SSoT. */

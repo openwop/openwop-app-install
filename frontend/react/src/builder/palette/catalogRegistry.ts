@@ -41,6 +41,8 @@ interface ServerCatalogNode {
   outputSchema?: unknown;
   /** ADR 0782 — `single`: one input port whatever `required` says. */
   ports?: 'single';
+  /** ADR 1254 §3.1 — the card summary template (`x-summary`), localized by the server. */
+  summary?: string;
   /** Host surfaces this node needs (e.g. `host.kvStorage`). */
   requiresHostSurfaces?: readonly string[];
   /** Subset of requiresHostSurfaces this host does NOT advertise. */
@@ -335,6 +337,7 @@ function toCatalogEntry(node: ServerCatalogNode): NodeCatalogEntry {
     configFields: configFieldsFromSchema(node.configSchema),
     ...(node.packName ? { packName: node.packName } : {}),
     ...(node.version ? { version: node.version } : {}),
+    ...(typeof node.summary === 'string' && node.summary ? { summary: node.summary } : {}),
     ...(node.requiresHostSurfaces && node.requiresHostSurfaces.length > 0
       ? { requiresHostSurfaces: node.requiresHostSurfaces }
       : {}),

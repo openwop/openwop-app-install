@@ -50,6 +50,9 @@ interface BuilderToolbarProps {
   /** ADR 0482 §6 — cost-heatmap mode (latest terminal run's costByNode). */
   costHeatmapOn: boolean;
   onToggleCostHeatmap(): void;
+  /** ADR 1254 P1 — the "Here now" overlay (in-flight runs at each node). */
+  populationOn: boolean;
+  onTogglePopulation(): void;
   /** ADR 0474 correction (grade-ux #1) — non-null when this workflow is
    *  PUBLISHED and its head has moved past the published pin: production
    *  keeps running the old revision until this re-publish. */
@@ -65,7 +68,7 @@ export function BuilderToolbar({
   name, workflowId, canUndo, canRedo, running,  draft, onSaveDraft,
   undo, redo, onExport, onOpenHistory, onExportChainPack, onPublishToRegistry, onImportFile,
   onNewWorkflow, onValidate, onRun, onRunOptions, runEstimate, heatmapOn, onToggleHeatmap, onOpenEvals,
-  costHeatmapOn, onToggleCostHeatmap,
+  costHeatmapOn, onToggleCostHeatmap, populationOn, onTogglePopulation,
   publish, onPublishChanges, collab, onToggleCollab,
 }: BuilderToolbarProps) {
   const { t } = useTranslation('builder');
@@ -84,6 +87,8 @@ export function BuilderToolbar({
     { id: 'heatmap', label: heatmapOn ? t('heatmapMenuOff') : t('heatmapMenuOn'), title: t('heatmapMenuTitle'), onSelect: onToggleHeatmap },
     // ADR 0482 §6 — the canvas cost view (latest terminal run's per-node USD).
     { id: 'cost-heatmap', label: costHeatmapOn ? t('costHeatmapMenuOff') : t('costHeatmapMenuOn'), title: t('costHeatmapMenuTitle'), onSelect: onToggleCostHeatmap },
+    // ADR 1254 P1 — the "here now" view (in-flight runs at each node).
+    { id: 'population', label: populationOn ? t('populationMenuOff') : t('populationMenuOn'), title: t('populationMenuTitle'), onSelect: onTogglePopulation },
     { id: 'sep-history', separator: true },
     { id: 'export', label: t('export'), title: t('exportTitle'), onSelect: onExport },
     { id: 'export-chain', label: t('exportChainPack'), title: t('exportChainPackTitle'), onSelect: onExportChainPack },
@@ -251,6 +256,12 @@ export function BuilderToolbar({
       {costHeatmapOn ? (
         <InfoTip label={t('costHeatChipTipAria')} text={t('costHeatChipTitle')}>
           <span className="chip chip--muted u-fs-10">{t('costHeatChip')}</span>
+        </InfoTip>
+      ) : null}
+      {/* ADR 1254 P1 — what "here now" counts: runs in flight now, refreshed. */}
+      {populationOn ? (
+        <InfoTip label={t('populationChipTipAria')} text={t('populationChipTitle')}>
+          <span className="chip chip--muted u-fs-10">{t('populationChip')}</span>
         </InfoTip>
       ) : null}
       <Button variant="accent-solid" size="sm" onClick={onRun} disabled={running}>

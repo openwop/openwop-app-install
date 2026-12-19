@@ -51,7 +51,6 @@
     "env:environment",
     "env:snapshot",
     "forms:submission",
-    "marketplace:pack-disable",
     "marketplace:review",
     "media:asset",
     "media:collection",

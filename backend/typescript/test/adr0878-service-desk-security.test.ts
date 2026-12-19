@@ -202,7 +202,7 @@ describe('ADR 0878 — service desk security floor', () => {
     const { tenantId, owner, alice, aliceId, orgB } = await twoOrgTenant();
     const { ticket } = await createTicket({ tenantId, orgId: orgB, subject: 'Refund for order 991', channel: 'manual', externalKey: 's6', createdBy: 'system',
       firstMessage: { messageId: 'in-1', body: 'please refund', author: 'contact:c1' } });
-    const { enqueueActionWithApproval } = await import('../src/features/assistant/actionApproval.js');
+    const { enqueueActionWithApproval } = await import('../src/host/actionQueue/approval.js');
     const action = await enqueueActionWithApproval(tenantId, {
       kind: 'servicedesk.reply', payload: { ticketId: ticket.ticketId, orgId: orgB, channel: 'manual' },
       draft: 'Your refund is approved.', riskLevel: 'medium', reason: 'Support reply', derivedFromUntrusted: true,
@@ -255,7 +255,7 @@ describe('ADR 0878 — grade-code follow-ups (each proved or reasoned red before
   it('SD2CD-3: a support-reply approval from BEFORE rows carried an org is still that org\'s', async () => {
     const { tenantId, aliceId, orgB } = await twoOrgTenant();
     const { ticket } = await createTicket({ tenantId, orgId: orgB, subject: 'Legacy', channel: 'manual', externalKey: 'legacy', createdBy: 'system' });
-    const { enqueuePendingAction } = await import('../src/features/assistant/assistantService.js');
+    const { enqueuePendingAction } = await import('../src/host/actionQueue/store.js');
     const { createAssistantActionApproval } = await import('../src/host/approvalService.js');
     const { mayViewApproval } = await import('../src/host/approvalAudience.js');
     // The pre-ADR-0878 shape: no `orgId` on the action, none on the approval.
@@ -268,7 +268,7 @@ describe('ADR 0878 — grade-code follow-ups (each proved or reasoned red before
   it('SD2CD-12: a support reply\'s ticket cannot be re-pointed by an edit (422, not a silent 200)', async () => {
     const { tenantId, owner, orgA } = await twoOrgTenant();
     const { ticket } = await createTicket({ tenantId, orgId: orgA, subject: 'Edit me', channel: 'manual', externalKey: 'edit', createdBy: 'system' });
-    const { enqueueActionWithApproval, contentHashOf } = await import('../src/features/assistant/actionApproval.js');
+    const { enqueueActionWithApproval, contentHashOf } = await import('../src/host/actionQueue/approval.js');
     const action = await enqueueActionWithApproval(tenantId, { kind: 'servicedesk.reply', payload: { ticketId: ticket.ticketId }, draft: 'hi' });
     const r = await owner.call('PATCH', `/host/openwop-app/assistant/pending-actions/${encodeURIComponent(action.actionId)}`, { payload: { ticketId: 'tkt-other' }, expectedContentHash: contentHashOf(action) });
     expect(r.status, JSON.stringify(r.body)).toBe(422);

@@ -16,7 +16,7 @@
  * is used, and a template that is not in the resolved workspace renders the
  * designed not-found state instead of an empty editor bound to a dead id.
  */
-import { useCallback, useEffect, useState, type JSX } from 'react';
+import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { PageHeader } from '../../ui/PageHeader.js';
@@ -63,6 +63,9 @@ export function EmailTemplateDetailPage(): JSX.Element {
   /** ADR 0905 D1 — a save was refused because someone saved a newer version since
    *  this editor loaded. The edits stay on screen; the user reloads deliberately. */
   const [conflict, setConflict] = useState(false);
+  const draftSmsCount = useMemo(() => draft?.format === 'sms' ? smsSegments(draft.body) : null, [draft]);
+  const smsSaveBlocked = draftSmsCount !== null
+    && (draftSmsCount.kind === 'unavailable' || draftSmsCount.segments > 10);
 
   // Every edit goes through this, so `dirty` cannot drift from the edits it
   // guards — a per-control `setDirty(true)` would be one missed call away from
@@ -98,6 +101,10 @@ export function EmailTemplateDetailPage(): JSX.Element {
 
   const save = useCallback(async () => {
     if (!draft) return;
+    if (draft.format === 'sms') {
+      const count = smsSegments(draft.body);
+      if (count.kind !== 'counted' || count.segments > 10) return;
+    }
     setBusy(true);
     try {
       const saved = await updateTemplate(orgId, draft.templateId, {
@@ -199,7 +206,7 @@ export function EmailTemplateDetailPage(): JSX.Element {
             {backLink}
             <Button variant="danger" onClick={() => void remove()}><TrashIcon size={14} /> {t('common:delete')}</Button>
             {/* §4.5 rule 4 — THE action on this page. */}
-            <Button variant="accent-solid" disabled={busy} onClick={() => void save()}><SaveIcon size={14} /> {t('common:save')}</Button>
+            <Button variant="accent-solid" disabled={busy || smsSaveBlocked} onClick={() => void save()}><SaveIcon size={14} /> {t('common:save')}</Button>
           </>
         }
       />
@@ -239,7 +246,9 @@ export function EmailTemplateDetailPage(): JSX.Element {
         <label className="u-label-sm">{t('editorBodyLabel')}
           <textarea value={draft.body} rows={draft.format === 'sms' ? 4 : 12} onChange={(e) => edit({ body: e.target.value })} aria-describedby={draft.format === 'sms' ? 'email-sms-hint' : undefined} />
         </label>
-        {draft.format === 'sms' ? <p id="email-sms-hint" className="muted u-fs-13 u-m-0">{t('smsHint', { count: smsSegments(draft.body) })}</p> : null}
+        {draftSmsCount ? <p id="email-sms-hint" className="muted u-fs-13 u-m-0">{draftSmsCount.kind === 'unavailable'
+          ? t('smsCountUnavailable')
+          : draftSmsCount.segments > 10 ? t('smsCountTooLong', { count: draftSmsCount.segments }) : t('smsHint', { count: draftSmsCount.segments })}</p> : null}
         {/* ADR 0256 — the preview is rendered by the SAME server-side renderer
             that builds the sent HTML part, so what is shown is what sends. */}
         {draft.format === 'markdown' ? (

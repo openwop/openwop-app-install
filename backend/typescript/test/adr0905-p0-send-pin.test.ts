@@ -18,7 +18,7 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import {
   __resetEmailStore, createTemplate, createCampaign, sendCampaign, updateTemplate, deleteTemplate, getCampaign,
-  setSenderAddress, templateContentHash, type EmailMessage, type Campaign,
+  setSenderAddress, setEmailSender, templateContentHash, type EmailMessage, type Campaign,
 } from '../src/features/email/emailService.js';
 import { createContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
 import { __resetConsentStore } from '../src/features/consent/consentService.js';
@@ -47,7 +47,7 @@ afterAll(async () => { await new Promise<void>((res) => server.close(() => res()
 beforeEach(async () => {
   await __resetEmailStore(); await __resetCrmStore(); await __resetConsentStore();
   delivered = [];
-  await setSenderAddress(T, 'o1', 'sender@acme.test', 'u1');
+  await setEmailSender(T, 'o1', { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
 });
 
 async function threeContactCampaign(): Promise<{ campaignId: string; templateId: string }> {

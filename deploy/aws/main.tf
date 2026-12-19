@@ -319,7 +319,7 @@ resource "aws_iam_role_policy" "execution_secrets" {
     Statement = [{
       Effect   = "Allow"
       Action   = ["secretsmanager:GetSecretValue"]
-      Resource = [aws_secretsmanager_secret.session.arn, aws_secretsmanager_secret.storage_dsn.arn]
+      Resource = concat([aws_secretsmanager_secret.session.arn, aws_secretsmanager_secret.storage_dsn.arn], aws_secretsmanager_secret.alerts_token[*].arn)
     }]
   })
 }
@@ -368,7 +368,7 @@ resource "aws_ecs_task_definition" "app" {
     image     = var.image
     essential = true
     portMappings = [{ containerPort = 8080, protocol = "tcp" }]
-    environment = [
+    environment = concat([
       { name = "NODE_ENV", value = "production" },
       { name = "PORT", value = "8080" },
       { name = "OPENWOP_DEPLOY_POSTURE", value = var.deploy_posture },
@@ -380,11 +380,16 @@ resource "aws_ecs_task_definition" "app" {
       { name = "OPENWOP_SURFACE_BACKEND", value = "durable" },
       { name = "OPENWOP_BYOK_KMS_KEY", value = "aws-kms:${aws_kms_key.byok.arn}" },
       { name = "OPENWOP_CORS_ORIGINS", value = var.cors_origins },
-    ]
-    secrets = [
+      ],
+      # ADR 1242 — declared only when alerts.tf creates the delivery.
+      var.enable_alerts ? [{ name = "OPENWOP_ALERT_DELIVERY", value = "cloudwatch" }] : [],
+    )
+    secrets = concat([
       { name = "OPENWOP_SESSION_SECRET", valueFrom = aws_secretsmanager_secret.session.arn },
       { name = "OPENWOP_STORAGE_DSN", valueFrom = aws_secretsmanager_secret.storage_dsn.arn },
-    ]
+      ],
+      [for s in aws_secretsmanager_secret.alerts_token : { name = "OPENWOP_ALERTS_TOKEN", valueFrom = s.arn }],
+    )
     logConfiguration = {
       logDriver = "awslogs"
       options = {

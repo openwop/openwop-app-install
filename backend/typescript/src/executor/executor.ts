@@ -499,10 +499,15 @@ const NON_RETRYABLE_NODE_ERRORS: ReadonlySet<string> = new Set([
   'envelope_refusal', 'validation_error', 'capability_unsupported', 'workflow_invalid', 'recursion_limit_exceeded',
   // ADR 1058 / RFC 0258 §D — a spent loopback cap is a typed terminal, never retried.
   LOOPBACK_LIMIT_ERROR_CODE,
+  // ADR 0942 — a stopped campaign stays stopped until a person resumes it (and a deleted one
+  // for good); the run ends here, and a person starts a new one.
+  'campaign_paused', 'campaign_archived', 'campaign_deleted',
   // ADR 0655 D2 — egress REFUSALS are semantic: a `config.retry` node makes exactly one
   // attempt. Timeouts / request failures / in-flight stay retryable by omission.
   'email_recipient_suppressed', 'email_recipient_erased', 'email_recipient_no_consent',
-  'email_provider_unsupported', 'email_egress_guard_missing',
+  'email_provider_unsupported', 'email_egress_guard_missing', 'email_unsubscribe_base_missing',
+  'email_postal_address_missing', // ADR 1249 — a setting only an admin can fill in
+  'email_recipient_invalid',
   'interrupt_form_invalid',
 ]);
 const RETRY_BACKOFF_BASE_MS = 250;
@@ -790,6 +795,8 @@ async function runOneNodeBody(input: {
         // ADR 0903 — what a node that names no provider/model falls back to.
         runAiDefault: runAiDefaultFor(run.configurable as Record<string, unknown> | undefined, run.metadata as Record<string, unknown> | undefined),
         policyResolver,
+        // ADR 1212 H1 — a run step: paid media effects are claimed + recorded.
+        durableEffects: true,
         // RFC 0026 — let the host emit `provider.usage` into the run
         // event log right after each upstream LLM dispatch. Keeps the
         // event correlated with the same nodeId / runId that brackets
@@ -1108,6 +1115,7 @@ async function runOneNodeBody(input: {
       ...(actingUserId ? { actingUserId } : {}),
       orgId: run.tenantId,
       lane: 'chain', // ADR 0895 — sender, purpose and meter are bound on this lane
+      ...(nodeSignal ? { signal: nodeSignal } : {}), // a send to several people stops between them
     }),
     messaging: makeMessagingAdapter({
       storage,
@@ -1435,7 +1443,10 @@ async function runOneNodeBody(input: {
       // field. Scoped to that one code, so no other failure event changes shape.
       const details = err instanceof AiProviderError && err.code === 'validation_error' && Object.keys(err.details).length > 0
         ? { details: err.details }
-        : {};
+        // ADR 1214 — `upstream_unavailable` carries the registry's required `details.service`.
+        : err instanceof CredentialGateError && err.details
+          ? { details: err.details }
+          : {};
       outcome = { status: 'failure', error: { code, message, ...details } };
     }
   } finally {

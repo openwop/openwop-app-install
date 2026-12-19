@@ -1,9 +1,10 @@
 /**
  * CRM bookings (ADR 0402 §a) — one atomic slot claim on a booking link. The
  * primary id IS the slot tuple `${bookingLinkId}:${slotStartUtcMs}`, so an
- * insert-if-absent compare-and-swap on that key is the double-book gate itself
- * (no separate lock): the second visitor to claim a slot loses the CAS and gets
- * `slot_taken`. A client `Idempotency-Key` stored on the row makes a genuine
+ * insert-if-absent compare-and-swap on that key gates the exact slot: the second
+ * visitor to claim it loses the CAS and gets `slot_taken`. Overlaps the key cannot
+ * see (another duration, the buffers, another link of the same host) are gated by
+ * `bookingService.claimSlot`, under the host's calendar lock. A client `Idempotency-Key` stored on the row makes a genuine
  * retry return the SAME booking rather than a false `slot_taken`.
  *
  * @see docs/adr/0402-crm-booking-and-esign.md
@@ -11,6 +12,7 @@
 
 import { declareCollection } from '../../../host/dataCatalog.js';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { ERASED_BOOKING_ACTOR } from './bookingLinks.js';
 import { nowIso } from './shared.js';
 
 export type BookingStatus = 'confirmed' | 'cancelled';
@@ -36,6 +38,12 @@ export interface Booking {
   createdAt: string;
   updatedAt: string;
   cancelledAt?: string;
+  /** Set while a claim is written but not yet checked against bookings that landed at the
+   *  same moment. Nobody has been told it is confirmed; `adoptClaim` clears it. */
+  unchecked?: true;
+  /** The booking this one was moved to. Set only by a move, with the cancellation, so a
+   *  move that did not see its own release can tell where the visitor ended up. */
+  movedTo?: string;
   /** ADR 0837 D4 — the visitor's optional cancellation reason. It lives HERE (an
    *  erasure-scrubbed PII field), not in the timeline note it used to ride, which
    *  erasure keeps by design. */
@@ -126,9 +134,33 @@ export async function claimBooking(row: Booking): Promise<ClaimResult> {
   return { outcome: 'slot_taken' };
 }
 
-/** Persist a mutation to an existing booking (contact/activity linkage, cancel). */
-export async function putBooking(next: Booking): Promise<void> {
-  await bookings.put({ ...next, updatedAt: nowIso() });
+/** Change an existing booking (contact/activity linkage, cancel) only if it is still
+ *  the row that was read. The row id is the slot, so a cancelled slot another visitor
+ *  has since claimed sits under the SAME id: a blind put would overwrite them. */
+export async function swapBooking(expected: Booking, next: Booking): Promise<boolean> {
+  return bookings.compareAndSwap(expected, { ...next, updatedAt: nowIso() });
+}
+
+/** Take back a claim this caller has just written (nothing has been sent yet). False when
+ *  the row changed since: another request now relies on it (`adoptClaim`), so it stays. */
+export async function withdrawClaim(row: Booking): Promise<boolean> {
+  return bookings.compareAndDelete(row);
+}
+
+/** Accept a claim that was checked after it was written: its own attempt does this, or a
+ *  retry of the same request that found it. The row always changes, so any other attempt
+ *  can no longer withdraw it. Null when it is gone or changed. */
+export async function adoptClaim(row: Booking): Promise<Booking | null> {
+  const { unchecked: _unchecked, ...checked } = row;
+  const next: Booking = { ...checked, updatedAt: new Date(Math.max(Date.now(), Date.parse(row.updatedAt) + 1)).toISOString() };
+  return (await bookings.compareAndSwap(row, next)) ? next : null;
+}
+
+/** Whether two reads of one slot are the same visitor's booking. The row id is the slot,
+ *  so a freed slot that someone else has claimed carries the same id. */
+export function isSameClaim(a: Booking, b: Booking): boolean {
+  return a.bookingId === b.bookingId && a.createdAt === b.createdAt && a.idempotencyKey === b.idempotencyKey
+    && (a.inviteeEmail === b.inviteeEmail || a.inviteeEmail === ERASED_BOOKING_ACTOR || b.inviteeEmail === ERASED_BOOKING_ACTOR);
 }
 
 /** Delete every booking row of a RESOLVED link (the delete-link cascade),

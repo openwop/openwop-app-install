@@ -136,6 +136,8 @@ describe('ADR 0439 — feature dependency graph integrity', () => {
     //   (CORRECTED 2026-11-07: kicktodo-core left with ADR 1031; the same reasoning
     //   holds for the 4 always-on declared deps measured on 5161aec5e.)
     //
+    // (CORRECTED 2026-12-11, core-shrink Wave 1: `goals` left core for the `agents`
+    // bundle; a dependent's `dependsOn` now makes the closure pull it in.)
     // That reasoning holds: `goals` is core, so it is in every distribution and the
     // composer closure cost is exactly zero, while the declaration documents a real
     // runtime relationship. So this is a STYLE choice the project has already made,
@@ -476,6 +478,20 @@ describe('ADR 0439 — feature dependency graph integrity', () => {
     //    so it works with the entities feature off. UNDECLARED for the standing reason:
     //    `dependsOn` is a disable-LOCK. Off-leg: media-org-indexed-reads.test.ts runs
     //    the gate and the paged lists with entities at its default toggle.
-    ).toBeLessThanOrEqual(122);
+    //    (Core-shrink S10, ADR 1241: the index moved to `host/contentKernel/`, so this
+    //    edge no longer exists and the measured count drops by one; the bound stands.)
+    // 122 → 126 (ADR 1241 S4, 2026-12-17): the example-data seeders moved from `host/`
+    // into the feature that owns each one, so what a seed reads now counts as that
+    // feature's edge. 13 edges appeared and no product code gained an import: the same
+    // reads were invisible here while the seeds sat in `host/`. They are:
+    // campaign-orchestration → campaign-connectors; cdp →
+    // campaign-journeys, destination-sync; commerce → discovery, promotions,
+    // recommendations; email → campaign-brief, campaign-orchestration, commerce,
+    // documents, entities; strategy → advisory-board, csm. (docs/FEATURE-DEPENDENCIES.md
+    // shows two more, campaign-orchestration → creative-briefs and sales-commissions →
+    // crm: nested files already had those, which this test counted and the map does not.)
+    // UNDECLARED for the standing reason: `dependsOn` is a disable-LOCK, and a seed
+    // runs only on an explicit example-data load.
+    ).toBeLessThanOrEqual(126);
   });
 });

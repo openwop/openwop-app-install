@@ -64,7 +64,7 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import type { Storage } from '../storage/storage.js';
 import { createLogger } from '../observability/logger.js';
-import { buildDataCatalog, type CollectionDeclaration, type TenantKeying } from './dataCatalog.js';
+import { buildDataCatalog, declaredPurgeHooks, PURGE_HOOK_EXTERNAL_STORES, type CollectionDeclaration, type PurgeHookDeclaration, type TenantKeying } from './dataCatalog.js';
 import { readSource, tenantOfRow, type CatalogEntryLike } from './orphanScan.js';
 import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
 
@@ -314,6 +314,8 @@ export interface CompareTeardownOptions {
   /** Review H3: keys one store probe may scan. */
   scanCap?: number;
   clock?: () => number;
+  /** ENV-N4 — declared purge hooks; defaults to the live registry. */
+  purgeHooks?: ReadonlyMap<string, PurgeHookDeclaration>;
 }
 
 /** `purgeTenantHostExt` reports a tenant purge hook's deletions under this
@@ -322,7 +324,7 @@ export interface CompareTeardownOptions {
 const PURGE_HOOK_PREFIX = 'purge-hook:';
 
 /** Stores the hand list touched that the catalog does not declare. Pure. */
-export function undeclaredTouched(entries: readonly CatalogEntryLike[], touched: TeardownTouched | undefined): string[] {
+export function undeclaredTouched(entries: readonly CatalogEntryLike[], touched: TeardownTouched | undefined, hooks: ReadonlyMap<string, PurgeHookDeclaration> = new Map()): string[] {
   if (!touched) return [];
   const names = new Set(entries.map((e) => e.namespace));
   const declared = new Set(entries.filter((e) => e.declaration).map((e) => e.namespace));
@@ -335,7 +337,14 @@ export function undeclaredTouched(entries: readonly CatalogEntryLike[], touched:
     // A tenant purge hook (`purge-hook:<id>`) names no collection: undeclared
     // unless its id is itself a declared namespace.
     const named = ns.startsWith(PURGE_HOOK_PREFIX) ? ns.slice(PURGE_HOOK_PREFIX.length) : ns;
-    if (!declared.has(named)) out.add(ns);
+    if (declared.has(named)) continue;
+    // ENV-N4 — a hook that declared what it deletes is declared when each item
+    // it covers is: an external store or SQL table only when it is on the closed
+    // PURGE_HOOK_EXTERNAL_STORES list (naming one is not enough), a namespace
+    // only when the catalog declares it.
+    const hook = ns.startsWith(PURGE_HOOK_PREFIX) ? hooks.get(named) : undefined;
+    if (hook && hook.covers.every((c) => PURGE_HOOK_EXTERNAL_STORES.has(c) || declared.has(c))) continue;
+    out.add(ns);
   }
   if ((touched.ghostRows ?? 0) > 0) out.add('hostext:<ghost>');
   return [...out].sort();
@@ -503,7 +512,7 @@ export async function compareTenantTeardown(storage: Storage, tenantId: string, 
     planned: plan.steps.length,
     stores: all.filter((x) => x.status !== 'clean' && x.status !== 'external'),
     leftover: all.filter((x) => x.status === 'leftover').map((x) => x.store),
-    undeclared: undeclaredTouched(entries, opts.touched),
+    undeclared: undeclaredTouched(entries, opts.touched, opts.purgeHooks ?? declaredPurgeHooks()),
     unprobed: unprobedStores(plan, all, opts.touched),
     totals: {
       probed: all.length - count('external') - count('not-reached'),

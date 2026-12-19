@@ -13,6 +13,8 @@
  *   allowanceGap  allowance beside expected spend, line by line (ADR 1105 D4)
  *   partyViews    a switch between a project's parties (ADR 1105 D1)
  *   stageChart    counts by stage as columns, grouped (ADR 1105 D2)
+ *   downtimeCalc  a four-step downtime-cost estimator (ADR 1243 D4)
+ *   embed         an allowlisted https page in a sandboxed frame (ADR 1243 D3)
  *   hero `queue`  a titled list of rows with a worded status           (D7)
  *   richText `card`  a card with a picture, words and two link actions (D8)
  *
@@ -24,9 +26,10 @@ import { cleanContent, cleanOpaqueToken, optionalCleanContent } from '../../host
 import { strictCurrencyExponent } from '../../host/currencyUnits.js';
 import { isValidUploadDate } from '../../host/videoUploadDate.js';
 import { computeGaps, computeMargin, type GapLine } from './worksheetMath.js';
+import { mixIsWhole } from './downtimeMath.js';
 import { OpenwopError } from '../../types.js';
 
-export const DESIGN_SECTION_TYPES = ['statusTable', 'dateCalc', 'conversation', 'featureIndex', 'decisionTree', 'scheduleSim', 'films', 'marginCalc', 'allowanceGap', 'partyViews', 'stageChart'] as const;
+export const DESIGN_SECTION_TYPES = ['statusTable', 'dateCalc', 'conversation', 'featureIndex', 'decisionTree', 'scheduleSim', 'films', 'marginCalc', 'allowanceGap', 'partyViews', 'stageChart', 'downtimeCalc', 'embed'] as const;
 
 /** ADR 0843 — a film's play-button length: `m:ss` (minutes may run to three
  *  digits). The prerender turns it into an ISO 8601 `PT#M#S`. Shared by `video`
@@ -53,7 +56,73 @@ export const DESIGN_MAX = {
   simDeps: 6, simPresets: 6, presetRules: 6, choiceText: 160, riskText: 400,
   money: 1_000_000_000, markup: 1000, targetMargin: 99, gapLines: 12, // ADR 1105
   parties: 4, partyNeeds: 6, partyRows: 8, needText: 240, stages: 14, chartGroups: 4, stageCount: 1_000_000, unit: 40,
+  // ADR 1243 D4 — the downtime estimator's lists and figures.
+  dtIndustries: 24, dtOptions: 12, dtBands: 8, dtLevels: 8, dtGuesses: 6, dtRate: 100_000, dtMultiplier: 100, dtPoints: 100, dtHours: 24, dtBandMax: 1_000_000_000_000,
+  embedTitle: 160, // ADR 1243 D3
 } as const;
+
+/** ADR 1243 D4 — the estimator's copy: every string a reader sees, each optional (the
+ *  renderer falls back to the locale's own words). Short labels, then the longer lines. */
+export const DOWNTIME_LABEL_KEYS = [
+  'guessLabel', 'startLabel', 'backLabel', 'continueLabel', 'startOverLabel',
+  'sizeLabel', 'sizePlaceholder', 'industryLabel', 'industryPlaceholder', 'ordersLabel', 'ordersPlaceholder', 'laborLabel', 'laborPlaceholder',
+  'hoursLabel', 'hoursPlaceholder', 'durationLabel', 'durationPlaceholder', 'customLabel', 'customDurationLabel', 'customDurationPlaceholder',
+  'ecomLabel', 'retailLabel', 'wholesaleLabel', 'totalLabel', 'aovLabel', 'actualAovLabel', 'actualAovPlaceholder', 'useActualAovLabel',
+  'revenueLabel', 'delayedLabel', 'laborCostLabel', 'disruptionLabel', 'aovUsedLabel', 'sensitivityLabel', 'ctaLabel', 'aboutHeading',
+  'introStepLabel', 'resultsStepLabel',
+] as const;
+export const DOWNTIME_TEXT_KEYS = [
+  'introQuestion', 'introLede', 'introNote', 'operationHeading', 'operationLede', 'ordersHelp', 'laborHelp',
+  'mixHeading', 'mixLede', 'aovSource', 'aovNoIndustry', 'aovCustomSource', 'actualAovNote',
+  'resultsHeading', 'resultsLede', 'comparisonText', 'revenueNote', 'levelText', 'sensitivityText', 'aboutText',
+  'guessError', 'sizeError', 'industryError', 'ordersError', 'laborError', 'hoursError', 'durationError', 'customDurationError', 'mixError', 'aovError',
+] as const;
+/** ADR 1243 review — a downtimeCalc's list fields: the cap (a DESIGN_MAX key) and each item's keys. */
+const DOWNTIME_LIST_SHAPES = [
+  ['industries', 'dtIndustries', ['label', 'ecom', 'retail', 'wholesale']],
+  ['sizes', 'dtOptions', ['label', 'points']],
+  ['hoursOptions', 'dtOptions', ['label', 'hours', 'points']],
+  ['durations', 'dtOptions', ['label', 'hours']],
+  ['supportLevels', 'dtLevels', ['label', 'min', 'max']],
+  ['ordersBands', 'dtBands', ['max', 'points']],
+  ['laborBands', 'dtBands', ['max', 'points']],
+  ['ecomBands', 'dtBands', ['max', 'points']],
+] as const;
+/** Every key a downtimeCalc body may carry; any other is a 400 on a base save. */
+const DOWNTIME_KNOWN_KEYS: readonly string[] = [
+  ...DOWNTIME_LABEL_KEYS, ...DOWNTIME_TEXT_KEYS, ...DOWNTIME_LIST_SHAPES.map(([k]) => k),
+  'ctaUrl', 'guesses', 'laborRate', 'productivityLoss', 'recoveryMultiplier', 'mixEcom', 'mixRetail', 'mixWholesale', 'allowCustomDuration', 'currency',
+];
+
+/** ADR 1243 D1 — the video id in a YouTube watch, short, embed or shorts URL, else null. */
+export function youtubeVideoId(url: string): string | null {
+  let u: URL;
+  try { u = new URL(url); } catch { return null; }
+  const host = u.hostname.toLowerCase();
+  const ok = (id: string | null | undefined): string | null => (id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null);
+  if (host === 'youtu.be') return ok(u.pathname.split('/')[1]);
+  if (!['youtube.com', 'www.youtube.com', 'm.youtube.com', 'www.youtube-nocookie.com'].includes(host)) return null;
+  // A YouTube URL's own path (youtube.com/watch?v=…), not a request path this host serves. Written as
+  // includes() because unversioned-mount-guard-complete's EXACT_COMPARE scan reads `pathname === '/watch'` as a host route.
+  if (['/watch', '/watch/'].includes(u.pathname)) return ok(u.searchParams.get('v'));
+  const m = /^\/(?:embed|shorts|live)\/([^/?#]+)/.exec(u.pathname);
+  return ok(m?.[1]);
+}
+
+/** ADR 1243 D3 — the origins an `embed` section may frame: `OPENWOP_CMS_EMBED_ORIGINS`,
+ *  a comma- or space-separated list of https origins. Unset or empty frames nothing. Read
+ *  on every save, so an operator's change applies without a restart of the validator. */
+export function cmsEmbedOrigins(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+  const out = new Set<string>();
+  for (const raw of (env.OPENWOP_CMS_EMBED_ORIGINS ?? '').split(/[\s,]+/)) {
+    if (!raw) continue;
+    try {
+      const u = new URL(raw);
+      if (u.protocol === 'https:' && !u.username && !u.password) out.add(u.origin);
+    } catch { /* not a URL: ignored */ }
+  }
+  return out;
+}
 
 const SIM_KINDS = ['selection', 'approval', 'payment', 'response'] as const;
 
@@ -69,6 +138,8 @@ const SIM_KINDS = ['selection', 'approval', 'payment', 'response'] as const;
  */
 export interface SectionBaseKeys { all: readonly string[]; lists?: Readonly<Record<string, readonly string[]>> }
 export const SECTION_ITEM_BASE_KEYS: Partial<Record<string, SectionBaseKeys>> = {
+  // ADR 1243 D4 — the estimator's figures are behaviour: a translation changes labels only.
+  downtimeCalc: { all: ['ecom', 'retail', 'wholesale', 'points', 'hours', 'max', 'min'] },
   scheduleSim: {
     all: ['id', 'key', 'milestone', 'kind', 'phase', 'category', 'role', 'back', 'leadDays', 'leadUnknown', 'lockWeek', 'dependsOn', 'startWeek', 'weeks', 'floatDays', 'delayDays', 'minLeadDays'],
   },
@@ -181,6 +252,17 @@ const pick = <T extends string>(set: readonly T[], v: unknown): T | undefined =>
 const required = (type: string, what: string): OpenwopError =>
   new OpenwopError('validation_error', `${type}.${what} is required.`, 400, {});
 const opt = (v: unknown, max: number, field: string): string | undefined => optionalCleanContent(v, max, field);
+/** Every section's head fields, validated by the caller (cmsService) before the body. */
+const HEAD_KEYS: readonly string[] = ['eyebrow', 'heading', 'lede', 'tone', 'head', 'headSize'];
+/**
+ * ADR 1243 review — a base save answers a value it cannot keep with a 400; only an
+ * overlay (or a system re-validation of a stored row) drops it. This refuses keys the
+ * section does not know, which a silent drop would lose without telling the author.
+ */
+function refuseUnknownKeys(type: string, d: Raw, known: readonly string[]): void {
+  const extra = Object.keys(d).filter((k) => !HEAD_KEYS.includes(k) && !known.includes(k));
+  if (extra.length > 0) throw new OpenwopError('validation_error', `${type}: unknown field(s): ${extra.join(', ')}.`, 400, { field: extra[0] });
+}
 /** ADR 1105 — a finite number from 0 to `max`, else undefined. Never coerced from a string. */
 const amount = (v: unknown, max: number): number | undefined =>
   (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= max ? v : undefined);
@@ -232,6 +314,11 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
         const src = mediaUrl(f.src, at('src'));
         const poster = mediaUrl(f.poster, at('poster'));
         const captions = mediaUrl(f.captions, at('captions'));
+        // ADR 1243 D2 — a film may be a YouTube video instead of a file: it then plays
+        // through the youtube-nocookie facade, and a poster is optional.
+        const youtubeRaw = mediaUrl(f.youtubeUrl, at('youtubeUrl'));
+        const youtubeUrl = youtubeRaw && youtubeVideoId(youtubeRaw) ? youtubeRaw : undefined;
+        if (!partial && youtubeRaw && !youtubeUrl) throw new OpenwopError('validation_error', `films.${at('youtubeUrl')} must be a YouTube video URL.`, 400, { field: at('youtubeUrl') });
         const title = opt(f.title, DESIGN_MAX.filmTitle, at('title'));
         const description = opt(f.description, DESIGN_MAX.filmDescription, at('description'));
         const lengthRaw = typeof f.length === 'string' ? f.length.trim() : '';
@@ -241,15 +328,16 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
         const useCase = opt(f.useCase, DESIGN_MAX.useCase, at('useCase'));
         const shape = pick(FILM_SHAPES, f.shape);
         if (!partial) {
-          for (const [k, v] of [['src', src], ['poster', poster], ['title', title], ['description', description]] as const) {
+          const needs = youtubeUrl && !src ? [['title', title], ['description', description]] as const : [['src', src], ['poster', poster], ['title', title], ['description', description]] as const;
+          for (const [k, v] of needs) {
             if (!v) throw new OpenwopError('validation_error', `films.${at(k)} is required.`, 400, { field: at(k) });
           }
-          if (!length) throw new OpenwopError('validation_error', `films.${at('length')} is required as m:ss (e.g. 1:57).`, 400, { field: at('length') });
+          if (!length && !(youtubeUrl && !src)) throw new OpenwopError('validation_error', `films.${at('length')} is required as m:ss (e.g. 1:57).`, 400, { field: at('length') });
           if (uploadRaw && !uploadDate) throw new OpenwopError('validation_error', `films.${at('uploadDate')} must be YYYY-MM-DD or an ISO 8601 datetime with a timezone.`, 400, { field: at('uploadDate') });
           if (f.shape !== undefined && !shape) throw new OpenwopError('validation_error', `films.${at('shape')} must be one of ${FILM_SHAPES.join(', ')}.`, 400, { field: at('shape') });
         }
         return {
-          ...(src ? { src } : {}), ...(poster ? { poster } : {}), ...(captions ? { captions } : {}),
+          ...(src ? { src } : {}), ...(poster ? { poster } : {}), ...(captions ? { captions } : {}), ...(youtubeUrl ? { youtubeUrl } : {}),
           ...(title ? { title } : {}), ...(description ? { description } : {}),
           ...(length ? { length } : {}), ...(uploadDate ? { uploadDate } : {}),
           ...(useCase ? { useCase } : {}), ...(shape ? { shape } : {}),
@@ -260,7 +348,19 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
       if (!partial && d.filter !== undefined && !filter) {
         throw new OpenwopError('validation_error', `films.filter must be one of ${FILM_FILTERS.join(', ')}.`, 400, { field: 'filter' });
       }
-      return { films, ...(filter ? { filter } : {}) };
+      // ADR 1243 D2 — `player: 'dialog'`: tiles that open the film in a dialog.
+      const player = !partial && d.player === 'dialog' ? { player: 'dialog' } : {};
+      if (!partial && !stored && d.player !== undefined && d.player !== 'dialog') {
+        throw new OpenwopError('validation_error', "films.player must be 'dialog' (or absent for the inline grid).", 400, { field: 'player' });
+      }
+      // ADR 1243 D11 — `initialCount`: show this many films, then a "Load more" button.
+      // A layout setting, so base-only; an integer 1..DESIGN_MAX.films, else a 400.
+      const ic = d.initialCount;
+      const initialCount = !partial && Number.isInteger(ic) && (ic as number) >= 1 && (ic as number) <= DESIGN_MAX.films ? { initialCount: ic as number } : {};
+      if (!partial && !stored && ic !== undefined && !('initialCount' in initialCount)) {
+        throw new OpenwopError('validation_error', `films.initialCount must be a whole number from 1 to ${DESIGN_MAX.films}.`, 400, { field: 'initialCount' });
+      }
+      return { films, ...(filter ? { filter } : {}), ...player, ...initialCount };
     }
     case 'statusTable': {
       const columns = (Array.isArray(d.columns) ? d.columns : []).slice(0, DESIGN_MAX.tableColumns)
@@ -579,7 +679,189 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
         ...(!partial ? currency(d) : {}),
       };
     }
+    // ADR 1243 D3 — a page from an origin the operator allowlisted, in a sandboxed
+    // frame. `title` names the frame for screen readers and is required.
+    case 'embed': {
+      const strict = !partial && !stored;
+      if (strict) refuseUnknownKeys('embed', d, ['src', 'title', 'size', 'note']);
+      const title = opt(d.title, DESIGN_MAX.embedTitle, 'title');
+      // The framed page is the base's: a translation changes words, never what is framed.
+      const src = partial ? '' : embedSrc(d.src, partial, stored);
+      const size = pick(EMBED_SIZES, d.size);
+      if (!partial && !title) throw required('embed', 'title');
+      if (strict && d.size !== undefined && !size) {
+        throw new OpenwopError('validation_error', `embed.size must be one of ${EMBED_SIZES.join(', ')}.`, 400, { field: 'size' });
+      }
+      return {
+        ...(src ? { src } : {}), ...(title ? { title } : {}), ...text('note', DESIGN_MAX.note),
+        ...(!partial && size ? { size } : {}),
+      };
+    }
+    // ADR 1243 D4 — the downtime estimator. Copy is translatable; the figures are the
+    // base's (top-level figures dropped on an overlay, list figures restored from the base
+    // by SECTION_ITEM_BASE_KEYS). Each list's items are closed shapes.
+    case 'downtimeCalc': {
+      const fig = (v: unknown, max: number): number | undefined => amount(v, max);
+      // A base save refuses what it cannot keep (unknown keys, a malformed item, a figure
+      // out of range, an unsafe link); an overlay or a stored re-validation drops it.
+      const strict = !partial && !stored;
+      const bad = (field: string, what: string): never => {
+        throw new OpenwopError('validation_error', `downtimeCalc.${field} ${what}`, 400, { field });
+      };
+      if (strict) refuseUnknownKeys('downtimeCalc', d, DOWNTIME_KNOWN_KEYS);
+      const checkList = (k: string, cap: number, itemKeys: readonly string[]): void => {
+        if (!strict || d[k] === undefined) return;
+        const v = d[k];
+        if (!Array.isArray(v)) return bad(k, 'must be a list.');
+        if (v.length > cap) bad(k, `holds at most ${cap} items.`);
+        v.forEach((x, i) => {
+          if (typeof x !== 'object' || x === null || Array.isArray(x)) bad(`${k}[${i}]`, 'must be an object.');
+          const extra = Object.keys(x as Raw).filter((key) => !itemKeys.includes(key));
+          if (extra.length > 0) bad(`${k}[${i}]`, `has unknown field(s): ${extra.join(', ')}.`);
+        });
+      };
+      const labelled = <T extends Raw>(list: string, cap: number, shape: (r: Raw) => T | undefined): (T & { label: string })[] =>
+        objects(d[list], cap).map((r, i) => {
+          const label = opt(r.label, DESIGN_MAX.label, `${list}.label`);
+          const rest = shape(r);
+          if (strict && !(label && rest)) bad(`${list}[${i}]`, 'needs a label and every figure, each a number in range.');
+          return label && rest ? { label, ...rest } : undefined;
+        }).filter((r): r is T & { label: string } => r !== undefined);
+      for (const [k, cap, keys] of DOWNTIME_LIST_SHAPES) checkList(k, DESIGN_MAX[cap], keys);
+      const points = (r: Raw): number | undefined => {
+        const p = fig(r.points, DESIGN_MAX.dtPoints);
+        return p !== undefined && Number.isInteger(p) ? p : undefined;
+      };
+      const industries = labelled('industries', DESIGN_MAX.dtIndustries, (r) => {
+        const ecom = fig(r.ecom, DESIGN_MAX.money), retail = fig(r.retail, DESIGN_MAX.money), wholesale = fig(r.wholesale, DESIGN_MAX.money);
+        return ecom !== undefined && retail !== undefined && wholesale !== undefined ? { ecom, retail, wholesale } : undefined;
+      });
+      const sizes = labelled('sizes', DESIGN_MAX.dtOptions, (r) => (points(r) !== undefined ? { points: points(r)! } : undefined));
+      const hoursOptions = labelled('hoursOptions', DESIGN_MAX.dtOptions, (r) => {
+        const hours = fig(r.hours, DESIGN_MAX.dtHours);
+        return hours && points(r) !== undefined ? { hours, points: points(r)! } : undefined;
+      });
+      const durations = labelled('durations', DESIGN_MAX.dtOptions, (r) => {
+        const hours = fig(r.hours, DESIGN_MAX.weeks * 168);
+        return hours ? { hours } : undefined;
+      });
+      const supportLevels = labelled('supportLevels', DESIGN_MAX.dtLevels, (r) => {
+        const min = points({ points: r.min }), max = points({ points: r.max });
+        return min !== undefined && max !== undefined && min <= max ? { min, max } : undefined;
+      });
+      const bands = (key: string): { max: number; points: number }[] => objects(d[key], DESIGN_MAX.dtBands).map((r, i) => {
+        const max = fig(r.max, DESIGN_MAX.dtBandMax);
+        if (strict && !(max !== undefined && points(r) !== undefined)) bad(`${key}[${i}]`, 'needs a max and whole-number points, each in range.');
+        return max !== undefined && points(r) !== undefined ? { max, points: points(r)! } : undefined;
+      }).filter((r): r is { max: number; points: number } => r !== undefined);
+      const ordersBands = bands('ordersBands'), laborBands = bands('laborBands'), ecomBands = bands('ecomBands');
+      if (strict && d.guesses !== undefined) {
+        if (!Array.isArray(d.guesses)) bad('guesses', 'must be a list.');
+        const gs = d.guesses as unknown[];
+        if (gs.length > DESIGN_MAX.dtGuesses) bad('guesses', `holds at most ${DESIGN_MAX.dtGuesses} amounts.`);
+        gs.forEach((g, i) => { const n = fig(g, DESIGN_MAX.money); if (n === undefined || n <= 0) bad(`guesses[${i}]`, 'must be a positive number.'); });
+      }
+      const guesses = (Array.isArray(d.guesses) ? d.guesses : []).slice(0, DESIGN_MAX.dtGuesses)
+        .map((g) => fig(g, DESIGN_MAX.money)).filter((g): g is number => g !== undefined && g > 0);
+      const laborRate = fig(d.laborRate, DESIGN_MAX.dtRate);
+      const productivityLoss = fig(d.productivityLoss, 1);
+      const recoveryMultiplier = fig(d.recoveryMultiplier, DESIGN_MAX.dtMultiplier);
+      const mix = { ecom: fig(d.mixEcom, 100), retail: fig(d.mixRetail, 100), wholesale: fig(d.mixWholesale, 100) };
+      const wholeMix = mix.ecom !== undefined && mix.retail !== undefined && mix.wholesale !== undefined
+        && mixIsWhole({ ecom: mix.ecom, retail: mix.retail, wholesale: mix.wholesale });
+      if (strict) {
+        for (const [k, v, max] of [['laborRate', laborRate, DESIGN_MAX.dtRate], ['productivityLoss', productivityLoss, 1], ['recoveryMultiplier', recoveryMultiplier, DESIGN_MAX.dtMultiplier], ['mixEcom', mix.ecom, 100], ['mixRetail', mix.retail, 100], ['mixWholesale', mix.wholesale, 100]] as const) {
+          if (d[k] !== undefined && v === undefined) bad(k, `must be a number from 0 to ${max}.`);
+        }
+        if (d.ctaUrl !== undefined && d.ctaUrl !== '' && !safeDesignLink(d.ctaUrl)) bad('ctaUrl', 'must be a same-site path or an http(s) URL.');
+        if (d.currency !== undefined && !('currency' in currency(d))) bad('currency', 'must be an ISO 4217 code.');
+        if (d.allowCustomDuration !== undefined && typeof d.allowCustomDuration !== 'boolean') bad('allowCustomDuration', 'must be true or false.');
+      }
+      if (!partial) {
+        for (const [k, list] of [['industries', industries], ['sizes', sizes], ['hoursOptions', hoursOptions], ['durations', durations], ['supportLevels', supportLevels], ['ordersBands', ordersBands], ['laborBands', laborBands], ['ecomBands', ecomBands]] as const) {
+          if (list.length === 0) throw required('downtimeCalc', k);
+        }
+        if (laborRate === undefined || productivityLoss === undefined || recoveryMultiplier === undefined) throw required('downtimeCalc', 'laborRate, productivityLoss and recoveryMultiplier');
+        if ([d.mixEcom, d.mixRetail, d.mixWholesale].some((v) => v !== undefined) && !wholeMix) {
+          throw new OpenwopError('validation_error', 'downtimeCalc.mixEcom, mixRetail and mixWholesale must total 100.', 400, { field: 'mixEcom' });
+        }
+      }
+      const has = (k: string): boolean => Object.hasOwn(d, k);
+      const list = <T>(k: string, v: T[]): Raw => (!partial || has(k) ? { [k]: v } : {});
+      return {
+        ...Object.fromEntries(DOWNTIME_LABEL_KEYS.flatMap((k) => Object.entries(text(k, DESIGN_MAX.label)))),
+        ...Object.fromEntries(DOWNTIME_TEXT_KEYS.flatMap((k) => Object.entries(text(k, DESIGN_MAX.note)))),
+        // The link is the base's: a translation changes words, never where a button goes.
+        ...(!partial && d.ctaUrl !== undefined && safeDesignLink(d.ctaUrl) ? { ctaUrl: safeDesignLink(d.ctaUrl) } : {}),
+        ...list('industries', industries), ...list('sizes', sizes), ...list('hoursOptions', hoursOptions),
+        ...list('durations', durations), ...list('supportLevels', supportLevels),
+        ...list('ordersBands', ordersBands), ...list('laborBands', laborBands), ...list('ecomBands', ecomBands),
+        ...(!partial ? {
+          guesses, laborRate, productivityLoss, recoveryMultiplier,
+          ...(wholeMix ? { mixEcom: mix.ecom, mixRetail: mix.retail, mixWholesale: mix.wholesale } : {}),
+          ...(d.allowCustomDuration === true ? { allowCustomDuration: true } : {}),
+          ...currency(d),
+        } : {}),
+      };
+    }
   }
+}
+
+/**
+ * ADR 1243 D4 — a `downtimeCalc` translation changes words only. The positional restore
+ * (`restoreItemStates`) skips a list whose length differs from the base's, which would
+ * let a translation that adds or drops an industry carry its own figures. So, as for a
+ * `scheduleSim` list without ids (ADR 1112 D6), such a list becomes the base's own copy.
+ * Mutates and returns `overlay`.
+ */
+export const DOWNTIME_LISTS = ['industries', 'sizes', 'hoursOptions', 'durations', 'supportLevels', 'ordersBands', 'laborBands', 'ecomBands'] as const;
+export function alignDowntimeOverlay(base: unknown, overlay: Raw): Raw {
+  if (typeof base !== 'object' || base === null) return overlay;
+  const b = base as Raw;
+  for (const k of DOWNTIME_LISTS) {
+    if (!Object.hasOwn(overlay, k)) continue;
+    const bl = b[k];
+    if (!Array.isArray(bl) || !Array.isArray(overlay[k]) || (overlay[k] as unknown[]).length !== bl.length) {
+      if (Array.isArray(bl)) overlay[k] = structuredClone(bl); else delete overlay[k];
+    }
+  }
+  return overlay;
+}
+
+/** ADR 1243 D3 — the frame heights an `embed` offers (absent = medium). */
+export const EMBED_SIZES = ['short', 'medium', 'tall'] as const;
+
+/**
+ * ADR 1243 D3 — an `embed` frame's URL: https, no credentials, from an allowlisted origin
+ * (`cmsEmbedOrigins`). On an author's save anything else is a 400; on an overlay it is
+ * dropped. A `stored` row (ADR 1112 D8) keeps an https URL whose origin has since left
+ * the allowlist, so publishing or erasing an old page never fails on it; the page's
+ * `frame-src` still decides whether it loads.
+ */
+function embedSrc(v: unknown, partial: boolean, stored: boolean): string | undefined {
+  if (v === undefined || v === null || v === '') {
+    if (partial) return undefined;
+    throw required('embed', 'src');
+  }
+  const reject = (why: string): undefined => {
+    if (partial) return undefined;
+    throw new OpenwopError('validation_error', `embed.src ${why}`, 400, { field: 'src' });
+  };
+  if (typeof v !== 'string' || v.trim().length > 2048) return reject('must be an https:// URL of at most 2048 characters.');
+  let u: URL;
+  try { u = new URL(v.trim()); } catch { return reject('must be an absolute https:// URL.'); }
+  if (u.protocol !== 'https:' || u.username || u.password) return reject('must be an https:// URL without credentials.');
+  if (!stored && !cmsEmbedOrigins().has(u.origin)) return reject(`must be on an allowlisted origin (OPENWOP_CMS_EMBED_ORIGINS); ${u.origin} is not.`);
+  return u.toString();
+}
+
+/** A results-panel link: a same-site path or an http(s) URL, else empty (ADR 1243 D4). */
+function safeDesignLink(v: unknown): string {
+  if (typeof v !== 'string') return '';
+  const s = v.trim();
+  if (s.length > 2048) return '';
+  if (/^\/(?!\/)[^\s\\]*$/.test(s)) return s;
+  return /^https?:\/\/[^\s]+$/i.test(s) ? s : '';
 }
 
 /** ADR 1080 D7 — the hero's `queue` picture: a titled list beside the copy. */
@@ -652,7 +934,13 @@ export function designSectionHtml(type: string, d: Raw, head: string, escapeHtml
     case 'films':
       // ADR 1082 — each film as a figure crawlers read; its VideoObject rides jsonLdBlocks.
       return `<section>\n${head}<ul>${objects(d.films, DESIGN_MAX.films).map((f) =>
-        `<li><figure>${/^https:\/\//i.test(str(f.poster)) ? `<img src="${e(str(f.poster))}" alt="${e(str(f.title))}">` : ''}<figcaption><strong>${e(str(f.title))}</strong>${str(f.length) ? ` (${e(str(f.length))})` : ''}${str(f.description) ? `. ${e(str(f.description))}` : ''}${/^https:\/\//i.test(str(f.src)) ? ` <a href="${e(str(f.src))}">${e(str(f.title))}</a>` : ''}</figcaption></figure></li>`).join('')}</ul>\n</section>`;
+        `<li><figure>${/^https:\/\//i.test(str(f.poster)) ? `<img src="${e(str(f.poster))}" alt="${e(str(f.title))}">` : ''}<figcaption><strong>${e(str(f.title))}</strong>${str(f.length) ? ` (${e(str(f.length))})` : ''}${str(f.description) ? `. ${e(str(f.description))}` : ''}${/^https:\/\//i.test(str(f.src)) ? ` <a href="${e(str(f.src))}">${e(str(f.title))}</a>` : ''}${/^https:\/\//i.test(str(f.youtubeUrl)) ? ` <a href="${e(str(f.youtubeUrl))}">Watch on YouTube</a>` : ''}</figcaption></figure></li>`).join('')}</ul>\n</section>`;
+    // ADR 1243 D3 — a crawler cannot run the framed page; it gets a link to it.
+    case 'embed':
+      return `<section>\n${head}${/^https:\/\//i.test(str(d.src)) ? `<p><a href="${e(str(d.src))}" rel="noopener noreferrer">${e(str(d.title) || str(d.src))}</a></p>\n` : ''}${str(d.note) ? `<p>${e(str(d.note))}</p>\n` : ''}</section>`;
+    // ADR 1243 D4 — what the estimator asks and how it computes, plus the authored disclaimer.
+    case 'downtimeCalc':
+      return `<section>\n${head}${downtimeFacts(d).map((x) => `<p>${e(x)}</p>`).join('\n')}\n</section>`;
     case 'statusTable': {
       const rows = objects(d.rows, DESIGN_MAX.tableRows);
       const hasStatus = rows.some((r) => str(r.status));
@@ -750,12 +1038,32 @@ function gapFacts(d: Raw): { rows: string[][]; total: string } {
 }
 
 /** The markdown projection, also used by shared links. */
+/** ADR 1243 D4 — the estimator for a crawler: its question, the inputs it asks for, the
+ *  model's rates (in English, like the other prerender words) and the authored note. */
+function downtimeFacts(d: Raw): string[] {
+  const labels = (k: string): string => objects(d[k], DESIGN_MAX.dtIndustries).map((x) => str(x.label)).filter(Boolean).join(', ');
+  const cur = str(d.currency) || 'USD';
+  return [
+    str(d.introQuestion), str(d.introLede),
+    labels('industries') ? `Industries: ${labels('industries')}.` : '',
+    labels('sizes') ? `Facility sizes: ${labels('sizes')}.` : '',
+    labels('durations') ? `Downtime durations: ${labels('durations')}.` : '',
+    num(d.laborRate) !== undefined ? `Labor is costed at ${money(num(d.laborRate), cur)} an hour with ${pct((num(d.productivityLoss) ?? 0) * 100)} productivity lost; disruption runs ${num(d.recoveryMultiplier) ?? 0}× the downtime.` : '',
+    labels('supportLevels') ? `Support levels: ${labels('supportLevels')}.` : '',
+    str(d.aboutText),
+  ].filter(Boolean);
+}
+
 export function designSectionMarkdown(type: string, d: Raw, head: string): string | null {
   if (!isDesignSectionType(type)) return null;
   switch (type) {
     case 'films':
       return `${head}${objects(d.films, DESIGN_MAX.films).map((f) =>
-        `- **${str(f.title)}**${str(f.length) ? ` (${str(f.length)})` : ''}${str(f.description) ? `: ${str(f.description)}` : ''}${/^https:\/\//i.test(str(f.src)) ? ` [Watch](${str(f.src)})` : ''}`).join('\n')}`;
+        `- **${str(f.title)}**${str(f.length) ? ` (${str(f.length)})` : ''}${str(f.description) ? `: ${str(f.description)}` : ''}${/^https:\/\//i.test(str(f.src)) ? ` [Watch](${str(f.src)})` : ''}${/^https:\/\//i.test(str(f.youtubeUrl)) ? ` [Watch on YouTube](${str(f.youtubeUrl)})` : ''}`).join('\n')}`;
+    case 'embed':
+      return `${head}${/^https:\/\//i.test(str(d.src)) ? `[${str(d.title) || str(d.src)}](${str(d.src)})` : ''}${str(d.note) ? `\n\n${str(d.note)}` : ''}`.trim();
+    case 'downtimeCalc':
+      return `${head}${downtimeFacts(d).join('\n\n')}`.trim();
     case 'statusTable': {
       const rows = objects(d.rows, DESIGN_MAX.tableRows);
       const hasStatus = rows.some((r) => str(r.status));

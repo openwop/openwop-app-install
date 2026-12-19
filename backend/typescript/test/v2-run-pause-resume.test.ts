@@ -63,7 +63,7 @@ async function create(workflowId: string, inputs: Record<string, unknown> = {}):
 async function snapshot(id: string): Promise<Snapshot> { return (await req('GET', `/runs/${enc(id)}`)).json ?? {}; }
 async function waitFor(id: string, pred: (s: Snapshot) => boolean, ms = 6000): Promise<Snapshot> {
   const until = Date.now() + ms; let s = await snapshot(id);
-  while (!pred(s) && Date.now() < until) { await new Promise((r) => setTimeout(r, 60)); s = await snapshot(id); }
+  while (!pred(s) && Date.now() < until) { await new Promise((r) => setTimeout(r, 15)); s = await snapshot(id); }
   return s;
 }
 async function events(id: string): Promise<RunEvent[]> {
@@ -130,7 +130,7 @@ describe('pause', () => {
   });
   it('drain-current-node (default): the running node FINISHES first, then the run pauses; run.paused follows node.completed', async () => {
     // 400 ms is long enough for the pause to land while the node runs (the running
-    // wait resolves within one 60 ms poll) and short enough to keep the case under 1.5 s.
+    // wait resolves within one 15 ms poll) and short enough to keep the case under 1.5 s.
     const id = await create('conformance-cancellable', { delayMs: 400 });
     await waitFor(id, (s) => s.status === 'running', 3000);
     const t0 = Date.now();

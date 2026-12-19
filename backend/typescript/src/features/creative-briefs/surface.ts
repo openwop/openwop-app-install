@@ -46,7 +46,7 @@ export function buildCreativeBriefsSurface(scope: BundleScope): FeatureSurface {
       // ADR 1039 D5 (CB82WF-5) — the surface's one attribution rule, never a
       // caller-supplied `args.actor` (any workflow could write any member's id).
       const brief = await createBrief(tenantId, orgId, scope.actingUserId ?? scope.runId ?? 'workflow', {
-        title: args.title, assetType: args.assetType, sceneDescription: args.sceneDescription,
+        title: args.title, assetType: args.assetType, sceneDescription: args.sceneDescription, subject: args.subject,
         composition: args.composition, cameraAngle: args.cameraAngle, lighting: args.lighting,
         brandPalette: args.brandPalette, messagingIntent: args.messagingIntent,
         platformSpec: args.platformSpec, directions: args.directions, moodBoard: args.moodBoard,

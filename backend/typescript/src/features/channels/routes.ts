@@ -4,7 +4,7 @@
  */
 import type { Request } from 'express';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
-import { tenantOf, callerHoldsTenantScope } from '../featureRoute.js';
+import { tenantOf, callerHoldsTenantScope, requireFeatureEnabled } from '../featureRoute.js';
 import { OpenwopError } from '../../types.js';
 import { encodeMessageCursor, decodeMessageCursor, MAX_MESSAGE_PAGE } from '../../host/messageCursor.js';
 import { addChannelAgent, addChannelMember, archiveChannel, assertChannelAccess, canAccessChannel, channelPostRefusal, channelRoster, createChannel, getChannel, isChannelManager, isChannelOwner, joinChannel, leaveChannel, listChannelsForViewer, listChannelMessages, postChannelMessage, removeChannelAgent, removeChannelMember, renameChannel, setChannelDescription, setChannelAgentPolicy, setChannelPostingPolicy, setChannelProject, resolveChannelCatchup } from './channelService.js';
@@ -26,6 +26,10 @@ import { createLogger } from '../../observability/logger.js';
 const log = createLogger('features.channels');
 
 const BASE = '/host/openwop-app/channels';
+
+/** The `channels` toggle id (core-shrink W3, ADR 1241) and its label. */
+export const CHANNELS_TOGGLE = 'channels';
+export const CHANNELS_LABEL = 'Channels';
 
 /** Resolve the ONE caller identity used consistently for the owner stamp, management
  *  authz, and access. `req.userId` is set only on the cookie/OIDC paths, so an API-key
@@ -88,9 +92,10 @@ export function registerChannelRoutes(deps: RouteDeps): void {
       note: 'In-memory channel presence requires single-instance or sticky-session routing; on a scaled-out (multi-instance) deployment presence will fragment across instances.',
     });
   }
-  // Channels is always-on (toggle removed); per-channel membership is enforced in
-  // the service, so the route-level gate is a no-op kept for call-site symmetry.
-  const gate = (_req: Request): Promise<void> => Promise.resolve();
+  // Core-shrink W3 (ADR 1241, ADR 1106 D3.5) — the toggle and plan, FIRST on every
+  // route (404 when off, 403 when the plan does not include it). Per-channel
+  // membership is still enforced in the service after it.
+  const gate = async (req: Request): Promise<void> => { await requireFeatureEnabled(req, CHANNELS_TOGGLE, CHANNELS_LABEL); };
   const presenceGate = (req: Request): Promise<unknown> => {
     if (!channelPresenceEnabled()) throw new OpenwopError('not_found', 'Channel presence is not enabled.', 404, {});
     return gate(req);

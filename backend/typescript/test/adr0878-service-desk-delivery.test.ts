@@ -160,10 +160,10 @@ describe('ADR 0878 D3 — reply delivery', () => {
   it('an approved agent draft is delivered by the executor (once)', async () => {
     const { tenantId, orgId } = await ownerWithOrg();
     const { ticket } = await createTicket({ tenantId, orgId, subject: 'Widget: where is it', channel: 'widget', externalKey: `widget:v-${n++}`, replyChannel: { kind: 'widget' }, createdBy: 'system' });
-    const { enqueueActionWithApproval } = await import('../src/features/assistant/actionApproval.js');
+    const { enqueueActionWithApproval } = await import('../src/host/actionQueue/approval.js');
     const action = await enqueueActionWithApproval(tenantId, { kind: 'servicedesk.reply', payload: { ticketId: ticket.ticketId }, draft: 'It ships tomorrow.', riskLevel: 'medium' });
     expect(action.orgId).toBe(orgId); // stamped from the TICKET
-    const { executeApprovedAction } = await import('../src/features/assistant/actionExecution.js');
+    const { executeApprovedAction } = await import('../src/host/actionQueue/execution.js');
     await executeApprovedAction(runDeps, tenantId, action, 'approver-1');
     await executeApprovedAction(runDeps, tenantId, action, 'approver-1');
     const d = await listDeliveries(tenantId, ticket.ticketId);
@@ -171,7 +171,7 @@ describe('ADR 0878 D3 — reply delivery', () => {
     // grade-code SD2CD-1 — the widget sub-toggle is off here, so the visitor cannot
     // see it: the action is `failed`, not `sent` (it used to read `sent` regardless).
     expect(d[`reply:${action.actionId}`]!.state).toBe('not_sent');
-    const { getPendingAction } = await import('../src/features/assistant/assistantService.js');
+    const { getPendingAction } = await import('../src/host/actionQueue/store.js');
     expect((await getPendingAction(tenantId, action.actionId))!.status).toBe('failed');
   });
 
@@ -180,11 +180,11 @@ describe('ADR 0878 D3 — reply delivery', () => {
     const { ticket } = await createTicket({ tenantId, orgId, subject: 'Widget: ok', channel: 'widget', externalKey: `widget:v-${n++}`, replyChannel: { kind: 'widget' }, createdBy: 'system' });
     await setToggle('service-desk.widget', 'on');
     try {
-      const { enqueueActionWithApproval } = await import('../src/features/assistant/actionApproval.js');
+      const { enqueueActionWithApproval } = await import('../src/host/actionQueue/approval.js');
       const action = await enqueueActionWithApproval(tenantId, { kind: 'servicedesk.reply', payload: { ticketId: ticket.ticketId }, draft: 'Done.' });
-      const { executeApprovedAction } = await import('../src/features/assistant/actionExecution.js');
+      const { executeApprovedAction } = await import('../src/host/actionQueue/execution.js');
       await executeApprovedAction(runDeps, tenantId, action, 'approver-1');
-      const { getPendingAction } = await import('../src/features/assistant/assistantService.js');
+      const { getPendingAction } = await import('../src/host/actionQueue/store.js');
       expect((await getPendingAction(tenantId, action.actionId))!.status).toBe('sent');
     } finally { await setToggle('service-desk.widget', 'off'); }
   });

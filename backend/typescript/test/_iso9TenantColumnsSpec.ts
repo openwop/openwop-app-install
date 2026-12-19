@@ -23,6 +23,22 @@ export interface Iso9Lane {
   storage: () => Storage;
   /** A raw read or write; `?` placeholders. */
   query: (sql: string, params?: readonly unknown[]) => Promise<Array<Record<string, unknown>>>;
+  /**
+   * ADR 1222 D3/D4 — what an escape-ledger append for a run that does not exist
+   * does on this lane. `refused`: the adapter refuses it (`run_not_found`) and
+   * writes nothing (SQLite under the default `cold`, checked in the write
+   * transaction). `either`: refused once the boot reconciler's `NOT VALID` key
+   * has committed, written with a NULL tenant before (real Postgres, where the
+   * reconciler is not awaited by boot). The NULL-stamp half is pinned
+   * deterministically with the check off in the SQLite file.
+   */
+  orphanRunChild: 'refused' | 'either';
+  /**
+   * Insert a pre-existing orphan escape row (written before the key existed),
+   * or return false when this lane's schema refuses it now (a Postgres `NOT
+   * VALID` key enforces new rows). Raw SQL, not the adapter.
+   */
+  insertLegacyOrphanEscape: (row: { runId: string; createdAt: string }) => Promise<boolean>;
 }
 
 const T0 = '2026-11-30T12:00:00.000Z';
@@ -78,10 +94,19 @@ export function defineIso9Spec(lane: Iso9Lane): void {
     // A second consume keeps the stamp; a stamped row is never overwritten.
     await checkAutonomousRunBudget(s(), 'tenant-a', NOW, CFG);
     expect((await budgetTenant('tenant-a:')).map((r) => r.tenant_id)).toEqual(['tenant-a']);
-    // No parent row: NULL.
-    await s().appendEffectEscape({ runId: 'run-gone', nodeId: 'n', invocationId: 'i', effectKind: 'http', createdAt: T0 });
+    // No parent row: NULL, never a guess. For the escape ledger, ADR 1222 D3/D4
+    // refuses the write outright on a keyed lane (a stronger outcome than a
+    // NULL stamp: no orphan at all); the lane says which outcome it guarantees.
+    let orphan: 'written' | 'refused' = 'written';
+    try {
+      await s().appendEffectEscape({ runId: 'run-gone', nodeId: 'n', invocationId: 'i', effectKind: 'http', createdAt: T0 });
+    } catch (err) {
+      if ((err as { code?: unknown }).code !== 'run_not_found') throw err;
+      orphan = 'refused';
+    }
+    if (lane.orphanRunChild === 'refused') expect(orphan).toBe('refused');
+    expect(await tenants('effect_escape_ledger', 'run_id', 'run-gone')).toEqual(orphan === 'refused' ? [] : [null]);
     await s().enqueueRelayOutbound({ egressId: 'eg-gone', relayId: 'relay-gone', channel: 'signal', conversationId: 'c', text: 'x', enqueuedAt: T0 });
-    expect(await tenants('effect_escape_ledger', 'run_id', 'run-gone')).toEqual([null]);
     expect(await tenants('relay_outbound', 'relay_id', 'relay-gone')).toEqual([null]);
   });
 
@@ -90,7 +115,10 @@ export function defineIso9Spec(lane: Iso9Lane): void {
     await seedTenant('anon:s1', 'b');
     // Rows written before the column existed.
     for (const t of PARENT_TENANT_TABLES) await lane.query(`UPDATE ${t} SET tenant_id = NULL`);
-    await s().appendEffectEscape({ runId: 'run-gone', nodeId: 'n', invocationId: 'i', effectKind: 'http', createdAt: T0 });
+    // A pre-column orphan: written before ADR 1222's check existed, so it goes
+    // in raw (the adapter now refuses it). A lane whose key refuses even a raw
+    // row cannot hold one, and skips only the orphan's own assertion below.
+    const hasLegacyOrphan = await lane.insertLegacyOrphanEscape({ runId: 'run-gone', createdAt: T0 });
 
     // 2 escapes, 4 messages, 2 egress, 2 autonomous buckets (deep ones are not derivable).
     expect(await s().countRowsMissingTenant()).toMatchObject({ chat_messages: 4, relay_outbound: 2, effect_escape_ledger: 2, run_budget: 2 });
@@ -103,7 +131,7 @@ export function defineIso9Spec(lane: Iso9Lane): void {
     expect(await isBackfillDone(s(), parentTenantBackfill.id)).toBe(true);
 
     expect(await tenants('effect_escape_ledger', 'run_id', 'run-a')).toEqual(['tenant-a']);
-    expect(await tenants('effect_escape_ledger', 'run_id', 'run-gone')).toEqual([null]);
+    if (hasLegacyOrphan) expect(await tenants('effect_escape_ledger', 'run_id', 'run-gone')).toEqual([null]);
     expect(await tenants('chat_messages', 'session_id', 'sess-b')).toEqual(['anon:s1', 'anon:s1']);
     expect(await tenants('relay_outbound', 'relay_id', 'relay-b')).toEqual(['anon:s1']);
     expect((await budgetTenant('anon:s1:')).map((r) => r.tenant_id)).toEqual(['anon:s1']);

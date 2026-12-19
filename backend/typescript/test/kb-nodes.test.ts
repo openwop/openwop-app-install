@@ -76,6 +76,25 @@ describe('feature.kb.nodes', () => {
     expect(out.outputs.citations[0]!.title).toBe('Kittens');
   });
 
+  it('search and rag pass the folder and tags on, and a blank filter fails instead of widening (ADR 1250)', async () => {
+    const tenantId = 'kb-filter-tenant';
+    const orgId = 'org-1';
+    const col = await createCollection(tenantId, orgId, 'actor', { name: 'Docs' });
+    await ingestDocument(tenantId, orgId, 'actor', col.collectionId, { title: 'Cats', text: 'Cats groom themselves and purr.', folder: 'Pets', tags: { type: ['guide'] } });
+    await ingestDocument(tenantId, orgId, 'actor', col.collectionId, { title: 'Big cats', text: 'Cats groom in a pride: lions and other big cats groom.' });
+    const base = { orgId, collectionId: col.collectionId, query: 'cats groom' };
+
+    const all = await pack.search(ctxFor(tenantId, base));
+    expect(all.outputs.results).toHaveLength(2);
+    const some = await pack.search(ctxFor(tenantId, { ...base, tags: { type: ['Guide'] } }));
+    expect(some.outputs.results.map((r: { title: string }) => r.title)).toEqual(['Cats']);
+    const answer = await pack.rag(ctxFor(tenantId, { ...base, folder: 'pets' }));
+    expect(answer.outputs.citations.map((c: { title: string }) => c.title)).toEqual(['Cats']);
+    expect((await pack.search(ctxFor(tenantId, { ...base, folder: 'Nowhere' }))).outputs.results).toEqual([]);
+    await expect(pack.search(ctxFor(tenantId, { ...base, tags: { type: [] } }))).rejects.toMatchObject({ httpStatus: 400 });
+    await expect(pack.rag(ctxFor(tenantId, { ...base, folder: ' ' }))).rejects.toMatchObject({ httpStatus: 400 });
+  });
+
   it('throws host_capability_missing when ctx.features.kb is absent', async () => {
     await expect(pack.search({ inputs: { query: 'x' }, features: {} }))
       .rejects.toMatchObject({ code: 'host_capability_missing', capability: 'host.sample.kb' });

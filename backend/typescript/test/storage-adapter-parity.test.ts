@@ -957,10 +957,12 @@ describe('Storage parity: PG_MEM_INCOMPAT skip-set integrity guard', () => {
 /** Contract cases pg-mem cannot run; each one's pg-mem half reports SKIPPED. The
  *  real-Postgres leg runs every one of them. Keys are case titles. */
 const CONTRACT_PG_MEM_INCOMPAT: ReadonlyMap<string, string> = new Map([
+  ['retention candidates by cap: archived then read past the overflow, never unread (ADR 0566)', 'pg-mem cannot parse `IS NOT DISTINCT FROM` (the NULL-recipient group join); the real-Postgres lane runs it'],
   ['managed usage: sum over alsoLike buckets, bucket listing, erasure with alsoLike', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
   ['managed usage: an escaped LIKE wildcard in alsoLike matches only literally', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
   ['getRunsByIds returns the found runs only; empty in, empty out', 'pg-mem silently matches nothing for `= ANY($1)`'],
   ['mergeRunMetadata merges top-level keys, null deletes, ifAbsentKey refuses an overwrite', 'pg-mem has no jsonb `?` operator'],
+  ['countActiveRunsByNode counts non-terminal runs per revision, node and read projection, per tenant', 'pg-mem has no jsonb `?` operator or jsonb_object_agg over unnest (ADR 1254; the real-Postgres lane runs it)'],
   ['listTenantActivity: run-anchored, scheduler runs are not human activity', 'pg-mem has no `timestamptz AT TIME ZONE text`'],
   ['removal stamps: past-removal feed, live dependents, clearRunRemoval', 'pg-mem silently matches nothing for `= ANY($1)` / the removal_at range read'],
   ['countAdmissionHolding counts admitted pending/running runs only', 'pg-mem has no hashtext() (the per-key advisory lock)'],
@@ -970,6 +972,7 @@ const CONTRACT_PG_MEM_INCOMPAT: ReadonlyMap<string, string> = new Map([
   ['HTTP ledger: claim → in-flight → complete → replay; mismatch; release; tenant-keyed', 'pg-mem has no hashtext() (the per-key advisory lock)'],
   ['HTTP ledger prune and fire-once prune remove only rows older than the cutoff', 'pg-mem has no hashtext() (the per-key advisory lock)'],
   ['invocation log: put → get by attempt, latest, cache key, run effects', 'pg-mem does not see the migrated unique index the ON CONFLICT names'],
+  ['run effects: one keyed row per native call, the locator excluded', 'pg-mem does not see the migrated unique index the ON CONFLICT names'],
   ['invocation claim: one winner, takeover only when stale and unresolved, release', 'pg-mem `INSERT … ON CONFLICT DO UPDATE … WHERE` admits a held claim'],
   ['workspace files: CAS put, owner-scoped get/list/delete', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
   ['chat messages: append, page, count, get, edit, search, tenant-scoped delete', 'pg-mem has no hashtext() (the per-key advisory lock)'],
@@ -978,6 +981,7 @@ const CONTRACT_PG_MEM_INCOMPAT: ReadonlyMap<string, string> = new Map([
   ['kvList / kvListPage / kvCount: prefix-bounded, byte-ordered, cursor resumes exactly', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
   ['kvListContaining / kvScanContaining: literal needle, limit, scan cap, tenant + exclude', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
   ['kvCompareAndSwap / kvCompareAndDelete: text and version guards', 'pg-mem `INSERT … ON CONFLICT DO NOTHING` inserts over an existing key'],
+  ['kvFenced: a matching fence inserts if absent, once', 'pg-mem `INSERT … ON CONFLICT DO NOTHING` inserts over an existing key (same as the unfenced CAS case)'],
   ['kvCountOlderThan counts by last write time under the prefix', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
   ['kvNamespaceStats groups by the longest registered prefix', 'pg-mem cannot parse the grouped `unnest(ARRAY[…])` statement'],
   ['stamp backfill: unstamped page, stamp batch, count drops to zero', 'pg-mem cannot parse the keyset page (`ORDER BY k USING ~<~`)'],
@@ -998,6 +1002,7 @@ const CONTRACT_PG_MEM_INCOMPAT: ReadonlyMap<string, string> = new Map([
   ['listAudit reads back by resource, action prefix and tenant', 'pg-mem has no jsonb_typeof()'],
   ['deleteAllTenantData removes the tenant across tables, other tenants untouched', 'pg-mem has no hashtext() (the per-key advisory lock)'],
   ['pruneTerminalRuns retires old terminal runs with their children; holds and live runs stay', 'pg-mem silently matches nothing for `DELETE … WHERE x = ANY($1)`'],
+  ['walkRunChildRuns walks distinct run ids in order from a cursor, each with whether its run exists (ADR 1222 D2)', 'pg-mem has no WITH RECURSIVE (the loose index scan); real Postgres runs it in adr1222-run-child-fk-postgres-live'],
   ['publish reaches a subscriber of the channel only; unsubscribe stops it', 'pg-mem has no LISTEN/NOTIFY'],
 ]);
 

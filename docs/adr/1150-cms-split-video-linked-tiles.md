@@ -24,6 +24,14 @@ stop it.
 | D3 | A `video` hero visual: a full-width, muted, looping background film above the copy, with an optional poster. `videoSrc` and `posterSrc` must be paths on the site's own origin (`/media/reel.mp4`); every other origin, https included, is a 400 naming `hero.videoSrc` / `hero.posterSrc`, and the renderer refuses an off-origin src again. A film autoplays on every visit, so a URL from page content would send each visitor to a host the operator never chose. Media-library tokens are deferred: `/assets/:token` serves no Range, which iOS Safari needs to play video (the podcasts precedent). Kept only when `visual` is `video`; always the band placement. The film is decorative (`aria-hidden`) and muted, so it carries a visible Pause / Play button (WCAG 2.2.2). It does not start on its own under reduced motion (the OS setting or the in-app override); the poster shows until the visitor presses Play. A refused autoplay leaves the button on Play. The editor gets the option and both path fields. |
 | D4 | Default styles ship upstream in `features/cms/designSections.css`, tokens only, so every deployment gets a working layout; a brand stylesheet may still restyle them. |
 
+> **CORRECTED 2026-12-14 (ADR 1243 D9): "always the band placement" is now the default, not
+> a rule.** A site that sets its copy over a full-bleed film or photo (every hero on the
+> TGW port) had no way to do it. A hero may opt in to `placement: 'cover'`, for
+> `visual: 'video'` and `visual: 'image'`: the media fills the section and the copy sits on
+> it, over a scrim that keeps the inverse ink at AA contrast. The film stays muted,
+> decorative and pausable, and shows its poster under reduced motion. Without `cover`, a
+> video hero is still the band, exactly as above.
+
 ## Alternatives
 
 - **Adopter-only styles (the original patch).** Rejected: an upstream layout

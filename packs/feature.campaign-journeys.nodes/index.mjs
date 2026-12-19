@@ -1,9 +1,9 @@
 /**
  * feature.campaign-journeys.nodes (ADR 0222) — the two guard verbs journey
  * chains compose over ctx.features['campaign-journeys']. Contact resolution
- * order: explicit input, else the triggering event's payload (ADR 0208 —
- * `ctx.triggerData.payload.contactId`), so an event-bound chain needs no
- * input plumbing. Pure-JS, Node-20 stdlib only.
+ * order: explicit input, else the triggering event's payload (ADR 0208), so an
+ * event-bound chain needs no input plumbing: see `contactIdOf`. Pure-JS,
+ * Node-20 stdlib only.
  */
 
 import { createHash } from 'node:crypto';
@@ -50,10 +50,19 @@ function stopsCleanlyOn(i, reason) {
   return i.stopOnSuppressed === true && reason === 'suppressed';
 }
 
+/** The contact this run is about: the input, else the trigger payload's `contactId`
+ *  (webinar and segment events), else the `entityId` of a `host.crm.contact.*` event,
+ *  which is how the CRM names its contact (`crm/emit.ts`). An `entityId` is read as a
+ *  contact ONLY there: a deal, company or booking event's id is not a person. `imported`
+ *  and `exported` describe a batch, so their `entityId` is a label, not an id. */
 function contactIdOf(ctx) {
   const i = ctx.inputs ?? {};
-  return str(i.contactId)
-    || str(ctx.triggerData && ctx.triggerData.payload && ctx.triggerData.payload.contactId);
+  const trigger = ctx.triggerData ?? {};
+  const payload = trigger.payload ?? {};
+  const named = str(i.contactId) || str(payload.contactId);
+  if (named) return named;
+  const aboutOneContact = /^host\.crm\.contact\.(?!imported$|exported$)/.test(str(trigger.eventName)) && payload.entityType === 'contact';
+  return aboutOneContact ? str(payload.entityId) : '';
 }
 
 /** Idempotent enrollment guard: enrolled:false ⇒ FAIL the run with
@@ -231,12 +240,45 @@ export async function sendTime(ctx) {
 }
 
 /** GSM-7 basic set (approximate, the common characters) — anything else is UCS-2. */
-const GSM7 = /^[A-Za-z0-9 \r\n@£$¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ!"#¤%&'()*+,\-./:;<=>?¡ÄÖÑÜ§¿äöñüà^{}\\\[~\]|€]*$/;
+const GSM7 = /^[A-Za-z0-9 \r\n@£$¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ!"#¤%&'()*+,\-./:;<=>?¡ÄÖÑÜ§¿äöñüà^{}\\[~\]|€\f]*$/;
+const GSM7_EXTENSION = '\f^{}\\[~]|€';
+
+/** ADR 0955 correction — nominal unchanged-body GSM-7/UTF-16 packing.
+ * Native grapheme atoms (ESC/surrogate/combining/ZWJ intact), 160/153 or 70/67.
+ * Missing segmentation or an oversized multipart atom is unavailable, not a count.
+ * This is not provider billing: sender UDH and Smart Encoding can differ.
+ */
+/** @returns {{kind: 'counted', segments: number} | {kind: 'unavailable', reason: 'segmenter_unavailable' | 'grapheme_too_large'}} */
 export function smsSegments(text) {
+  if (text.length === 0) return { kind: 'counted', segments: 0 };
+  // No scalar-only fallback: native grapheme support is part of this nominal profile.
+  if (typeof Intl === 'undefined' || typeof Intl.Segmenter !== 'function') {
+    return { kind: 'unavailable', reason: 'segmenter_unavailable' };
+  }
   const gsm = GSM7.test(text);
-  const len = [...text].length;
-  if (gsm) return len <= 160 ? 1 : Math.ceil(len / 153);
-  return len <= 70 ? 1 : Math.ceil(len / 67);
+  const atoms = [];
+  for (const { segment } of new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(text)) {
+    // CRLF is two actual encoded units, even though it is one grapheme boundary.
+    if (segment === '\r\n') atoms.push('\r', '\n');
+    else atoms.push(segment);
+  }
+  const widths = atoms.map((atom) => gsm
+    ? [...atom].reduce((sum, character) => sum + (GSM7_EXTENSION.includes(character) ? 2 : 1), 0)
+    : atom.length);
+  const units = widths.reduce((sum, width) => sum + width, 0);
+  if (units <= (gsm ? 160 : 70)) return { kind: 'counted', segments: 1 };
+  const capacity = gsm ? 153 : 67;
+  let segments = 1;
+  let occupied = 0;
+  for (const width of widths) {
+    if (width > capacity) return { kind: 'unavailable', reason: 'grapheme_too_large' };
+    if (occupied + width > capacity) {
+      segments += 1;
+      occupied = 0;
+    }
+    occupied += width;
+  }
+  return { kind: 'counted', segments };
 }
 const MAX_SEGMENTS = 10;
 
@@ -274,8 +316,14 @@ export async function sendSms(ctx) {
   if (purpose === 'marketing' && !/\bSTOP\b/.test(text)) {
     return { status: 'failed', error: { code: 'sms_body_invalid', message: 'A marketing text must tell the person how to opt out, with the word STOP (e.g. "Reply STOP to opt out").' } };
   }
-  if (smsSegments(text) > MAX_SEGMENTS) {
-    return { status: 'failed', error: { code: 'sms_body_invalid', message: `The text is ${smsSegments(text)} segments; the limit is ${MAX_SEGMENTS}.` } };
+  const count = smsSegments(text);
+  if (count.kind === 'unavailable') {
+    return { status: 'failed', error: { code: 'sms_body_invalid', message: count.reason === 'segmenter_unavailable'
+      ? 'SMS segment counting is unavailable in this runtime.'
+      : 'This text contains a grapheme that cannot fit in one multipart SMS segment.' } };
+  }
+  if (count.segments > MAX_SEGMENTS) {
+    return { status: 'failed', error: { code: 'sms_body_invalid', message: `The text is ${count.segments} segments; the limit is ${MAX_SEGMENTS}.` } };
   }
   const c = await cj.smsSendContext({ contactId, orgId: str(i.orgId) || undefined, purpose, topicId: str(i.topicId) || undefined });
   if (!c.ok) {
@@ -395,6 +443,64 @@ export async function segmentWinbackPlan(ctx) {
   return { status: 'success', outputs: { decisions, agentId, dispatched: contactIds.length } };
 }
 
+const WAIT_MIN_SECONDS = 60;
+const WAIT_MAX_SECONDS = 31536000; // 365 days
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/** ADR 1254 D2 — the journey wait: a durable timer of up to 365 days, where the
+ *  spec-owned `core.flow.wait` caps at one day. `duration` waits `seconds`
+ *  (60 s … 365 days); `until` waits for `timestamp` (config, or the
+ *  `inputs.until` an edge delivers, for a personalised delay). The deadline is
+ *  frozen in the `timer` interrupt (`createdAt + seconds`), so a fork taken while
+ *  waiting inherits it, and the FIXED resume key means a re-entry returns the
+ *  persisted resolution instead of recomputing a deadline (J955WF-8). A past
+ *  `until` succeeds at once with `{ waited: false, reason: 'in_past' }` so the
+ *  chain can branch. Without `ctx.suspend`: typed `host_capability_missing`. */
+export async function wait(ctx) {
+  const cfg = ctx.config ?? {};
+  const i = ctx.inputs ?? {};
+  const mode = cfg.mode === 'until' || (cfg.mode === undefined && i.until !== undefined) ? 'until' : cfg.mode === undefined ? 'duration' : cfg.mode;
+  if (mode !== 'duration' && mode !== 'until') {
+    return { status: 'failed', error: { code: 'validation_error', message: `Unknown wait mode '${String(mode)}': use 'duration' or 'until'.` } };
+  }
+  if (mode === 'duration') {
+    const seconds = cfg.seconds;
+    if (!Number.isInteger(seconds) || seconds < WAIT_MIN_SECONDS || seconds > WAIT_MAX_SECONDS) {
+      return { status: 'failed', error: { code: 'validation_error', message: `seconds must be a whole number from ${WAIT_MIN_SECONDS} to ${WAIT_MAX_SECONDS} (365 days).` } };
+    }
+    if (typeof ctx.suspend !== 'function') {
+      return { status: 'failed', error: { code: 'host_capability_missing', message: 'host does not support suspend (needed for the journey wait).' } };
+    }
+    await ctx.suspend({ kind: 'duration', seconds, resumeKey: 'journey-wait' });
+    return { status: 'success', outputs: { waited: true, mode, seconds } };
+  }
+  const until = i.until !== undefined ? i.until : cfg.timestamp;
+  if (typeof until !== 'string' || !ISO_TIMESTAMP.test(until) || !Number.isFinite(Date.parse(until))) {
+    return { status: 'failed', error: { code: 'validation_error', message: 'until needs an ISO date-time (config.timestamp, or inputs.until from an edge).' } };
+  }
+  if (Date.parse(until) - Date.now() > WAIT_MAX_SECONDS * 1000) {
+    return { status: 'failed', error: { code: 'validation_error', message: 'until is more than 365 days away.' } };
+  }
+  if (typeof ctx.suspend !== 'function') {
+    return { status: 'failed', error: { code: 'host_capability_missing', message: 'host does not support suspend (needed for the journey wait).' } };
+  }
+  if (Date.parse(until) <= Date.now()) {
+    // A past deadline is ALSO what a re-entry after a real wait sees, so "past" alone
+    // cannot mean "never waited". Ask the suspend seam: on re-entry the fixed key
+    // returns the persisted resolution (we waited); on a first entry it throws the
+    // park signal, which we decline, because there is nothing to wait for.
+    try {
+      await ctx.suspend({ kind: 'until', timestamp: until, resumeKey: 'journey-wait' });
+      return { status: 'success', outputs: { waited: true, mode, until } };
+    } catch (err) {
+      if (err && err.name === 'SuspendSignal') return { status: 'success', outputs: { waited: false, reason: 'in_past', mode, until } };
+      throw err;
+    }
+  }
+  await ctx.suspend({ kind: 'until', timestamp: until, resumeKey: 'journey-wait' });
+  return { status: 'success', outputs: { waited: true, mode, until } };
+}
+
 export const nodes = {
   'feature.campaign-journeys.nodes.enroll': enroll,
   'feature.campaign-journeys.nodes.eligibility': eligibility,
@@ -407,6 +513,7 @@ export const nodes = {
   'feature.campaign-journeys.nodes.segment-members': segmentMembers,
   'feature.campaign-journeys.nodes.segment-winback-plan': segmentWinbackPlan,
   'feature.campaign-journeys.nodes.split': split,
+  'feature.campaign-journeys.nodes.wait': wait,
 };
 
 export default nodes;

@@ -25,6 +25,8 @@ import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { builtinAgentTool } from '../src/host/agentToolProvider.js';
 import { registerConversationSearchAgentTools, CONVERSATIONS_SEARCH_TOOL_ID } from '../src/features/conversation-search/agentTools.js';
+import { conversationSearchFeature } from '../src/features/conversation-search/feature.js';
+import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 
 const T = 't-search-projection';
 
@@ -39,6 +41,9 @@ beforeAll(async () => {
   initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-convsearch-proj-')) });
   storage = await openStorage('memory://');
   initHostExtPersistence(storage);
+  // Core-shrink W2 (ADR 1241): the tool now resolves its own default-ON toggle, so this
+  // createApp-free harness registers it the way boot does.
+  registerToggleDefault(conversationSearchFeature.toggleDefault!);
   registerConversationSearchAgentTools(storage);
   const now = new Date().toISOString();
   // Unowned (no conversation meta) ⇒ tenant-visible under the ADR 0043 predicate.

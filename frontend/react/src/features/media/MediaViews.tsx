@@ -11,7 +11,7 @@
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { IconButton } from '../../ui/IconButton.js';
-import { ImageIcon, LinkIcon, TrashIcon, PencilIcon, ShieldIcon } from '../../ui/icons/index.js';
+import { ImageIcon, LinkIcon, ListIcon, TrashIcon, PencilIcon, ShieldIcon, BotIcon } from '../../ui/icons/index.js';
 import { formatBytes, formatNumber } from '../../i18n/format.js';
 import { absoluteServeUrl, type MediaAsset } from './mediaClient.js';
 
@@ -84,6 +84,7 @@ function AssetChips({ a, t }: { a: MediaAsset; t: TFunction }): JSX.Element {
   return (
     <>
       <span className="chip chip--muted">{assetFormat(a)}</span>
+      {a.lineage?.generatedBy === 'ai' || a.lineage?.grounding ? <span className="chip chip--muted" data-testid="ai-made-chip">{t('aiMadeChip')}</span> : null}
       <FidelityChip a={a} t={t} />
       <AltStatusChip a={a} t={t} />
       {a.tags.map((tag) => (
@@ -98,17 +99,23 @@ export function MediaAssetCard({
   onDelete,
   onShowUsage,
   onEditAltText,
+  onEditDetails,
   onShowProvenance,
+  onMarkAi,
   deleting = false,
 }: {
   asset: MediaAsset;
   /** ADR 0945 P5 — open the provenance drawer (generated assets only). */
   onShowProvenance?: () => void;
+  /** MED-07 — record that this asset is AI-made (offered only while it is not). */
+  onMarkAi?: () => void;
   onDelete: () => void;
   /** Open the "used by" list (ADR 0206 B4 usage refs). */
   onShowUsage?: () => void;
   /** ADR 0363 P1 — open the alt-text editor (image assets only). */
   onEditAltText?: () => void;
+  /** MED-01 — open the tags and marketing details editor (any asset). */
+  onEditDetails?: () => void;
   /** ADR 0818 §5 — the delete is reading usage before it asks: the trigger is busy. */
   deleting?: boolean;
 }): JSX.Element {
@@ -125,8 +132,10 @@ export function MediaAssetCard({
       <div className="action-bar u-justify-between">
         <AssetUsage a={a} t={t} />
         <span className="u-flex u-gap-1">
+          {onEditDetails ? <IconButton label={t('detailsEditLabel')} icon={<ListIcon />} className="btn-ghost" onClick={onEditDetails} /> : null}
           {onEditAltText && isImage(a) ? <IconButton label={t('altEditLabel')} icon={<PencilIcon />} className="btn-ghost" onClick={onEditAltText} /> : null}
           {onShowProvenance && a.lineage?.grounding ? <IconButton label={t('provenanceLabel')} icon={<ShieldIcon />} className="btn-ghost" onClick={onShowProvenance} /> : null}
+          {onMarkAi && a.lineage?.generatedBy !== 'ai' && !a.lineage?.grounding ? <IconButton label={t('markAiLabel')} icon={<BotIcon />} className="btn-ghost" onClick={onMarkAi} /> : null}
           {onShowUsage ? <IconButton label={t('usedByLabel')} icon={<LinkIcon />} className="btn-ghost" onClick={onShowUsage} /> : null}
           <IconButton label={t('deleteAssetLabel')} icon={<TrashIcon />} className="btn-ghost" onClick={onDelete} disabled={deleting} aria-busy={deleting || undefined} />
         </span>
@@ -140,17 +149,23 @@ export function MediaAssetRow({
   onDelete,
   onShowUsage,
   onEditAltText,
+  onEditDetails,
   onShowProvenance,
+  onMarkAi,
   deleting = false,
 }: {
   asset: MediaAsset;
   /** ADR 0945 P5 — open the provenance drawer (generated assets only). */
   onShowProvenance?: () => void;
+  /** MED-07 — record that this asset is AI-made (offered only while it is not). */
+  onMarkAi?: () => void;
   onDelete: () => void;
   /** Open the "used by" list (ADR 0206 B4 usage refs). */
   onShowUsage?: () => void;
   /** ADR 0363 P1 — open the alt-text editor (image assets only). */
   onEditAltText?: () => void;
+  /** MED-01 — open the tags and marketing details editor (any asset). */
+  onEditDetails?: () => void;
   /** ADR 0818 §5 — the delete is reading usage before it asks: the trigger is busy. */
   deleting?: boolean;
 }): JSX.Element {
@@ -171,8 +186,10 @@ export function MediaAssetRow({
         <AssetUsage a={a} t={t} />
       </div>
       <div className="list-row-actions action-bar">
+        {onEditDetails ? <IconButton label={t('detailsEditLabel')} icon={<ListIcon />} className="btn-ghost" onClick={onEditDetails} /> : null}
         {onEditAltText && isImage(a) ? <IconButton label={t('altEditLabel')} icon={<PencilIcon />} className="btn-ghost" onClick={onEditAltText} /> : null}
         {onShowProvenance && a.lineage?.grounding ? <IconButton label={t('provenanceLabel')} icon={<ShieldIcon />} className="btn-ghost" onClick={onShowProvenance} /> : null}
+          {onMarkAi && a.lineage?.generatedBy !== 'ai' && !a.lineage?.grounding ? <IconButton label={t('markAiLabel')} icon={<BotIcon />} className="btn-ghost" onClick={onMarkAi} /> : null}
         {onShowUsage ? <IconButton label={t('usedByLabel')} icon={<LinkIcon />} className="btn-ghost" onClick={onShowUsage} /> : null}
         <IconButton label={t('deleteAssetLabel')} icon={<TrashIcon />} className="btn-ghost" onClick={onDelete} disabled={deleting} aria-busy={deleting || undefined} />
       </div>

@@ -1,8 +1,8 @@
 {
   "name": "core.openwop.workflows.experiments",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "kind": "workflow-chain",
-  "description": "ADR 0949 P4 — the Optimize loop. One node reallocates a running Optimize experiment by Thompson sampling, every arm kept at or above its floor. Schedule it with the existing scheduler at the experiment's epoch cadence: a run that comes too early returns `too_soon` and changes nothing, and a replay or a :fork finds its epoch already appended (the epoch number comes from the run's frozen start instant), so it never re-allocates. It only reallocates an experiment a human launched; it never launches, stops or promotes. Resolves on hosts that ship the experiments feature + node pack (the OpenWOP reference app). ADR 0950 adds `experiments.promote` (internal): the governed, staged promotion of a Decide winner, started from the experiment.",
+  "description": "ADR 0949 P4 — the Optimize loop. One node reallocates a running Optimize experiment by Thompson sampling, every arm kept at or above its floor. Schedule it with the existing scheduler at the experiment's epoch cadence: a run that comes too early returns `too_soon` and changes nothing, and a replay or a :fork finds its epoch already appended (the epoch number comes from the run's frozen start instant), so it never re-allocates. It only reallocates an experiment a human launched; it never launches, stops or promotes. Resolves on hosts that ship the experiments feature + node pack (the OpenWOP reference app). ADR 0950 adds `experiments.promote` (internal): the governed, staged promotion of a Decide winner, started from the experiment. Campaign Studio EXP-09 adds `experiments.split-watch`: stops a client's running Decide experiments whose traffic split is broken.",
   "author": "openwop",
   "license": "Apache-2.0",
   "engines": {
@@ -53,6 +53,45 @@
             "inputs": {
               "orgId": "{{params.orgId}}",
               "experimentId": "{{params.experimentId}}"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "chainId": "experiments.split-watch",
+      "version": "1.0.0",
+      "label": "Stop Experiments With a Broken Split",
+      "description": "Check every running Decide experiment of one client and stop any whose traffic split no longer matches its plan (a redirect, a cache or a bot filter is sending visitors unevenly, so its numbers cannot be trusted). A stopped experiment serves the page or step's own content again and records what the check saw. Schedule it with the existing scheduler, for example hourly; a run that finds nothing wrong changes nothing.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "orgId"
+        ],
+        "properties": {
+          "orgId": {
+            "type": "string",
+            "description": "The client organization whose running experiments are checked."
+          }
+        }
+      },
+      "capabilities": [
+        "side-effectful"
+      ],
+      "dag": {
+        "nodes": [
+          {
+            "id": "watch",
+            "typeId": "feature.experiments.nodes.split-watch@1.0.0",
+            "name": "Stop experiments with a broken split",
+            "position": {
+              "x": 0,
+              "y": 0
+            },
+            "config": {},
+            "inputs": {
+              "orgId": "{{params.orgId}}"
             }
           }
         ]

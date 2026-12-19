@@ -186,10 +186,10 @@ const LANES: Record<string, { rule: 'public' | 'outward' | 'operator'; why?: str
   'features/commerce/productMedia.ts': { rule: 'operator', why: 'admin media' },
   'features/commerce/dataExport.ts': { rule: 'operator', why: 'operator export' },
   'features/commerce/ucp/referenceUcpMerchant.ts': { rule: 'operator', why: 'reference merchant seed and its own fixture catalog' },
-  'host/commerceShowcaseSeed.ts': { rule: 'operator', why: 'demo seed' },
-  'host/demoCommerceDepthSeed.ts': { rule: 'operator', why: 'demo seed' },
-  'host/demoContentMarketingSeed.ts': { rule: 'operator', why: 'demo seed' },
-  'host/demoMerchandisingSeed.ts': { rule: 'operator', why: 'demo seed' },
+  'features/commerce/commerceShowcaseSeed.ts': { rule: 'operator', why: 'demo seed' },
+  'features/commerce/demoCommerceDepthSeed.ts': { rule: 'operator', why: 'demo seed' },
+  'features/email/demoContentMarketingSeed.ts': { rule: 'operator', why: 'demo seed' },
+  'features/commerce/demoMerchandisingSeed.ts': { rule: 'operator', why: 'demo seed' },
   'features/promotions/promotionsService.ts': { rule: 'operator', why: 'promotion targeting by id; pricing applies only to lines an order lane already admitted' },
 };
 const SRC = fileURLToPath(new URL('../src/', import.meta.url));

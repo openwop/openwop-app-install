@@ -220,4 +220,88 @@ describe('validate reports on the document you are looking at', () => {
     expect(payload.messaging?.primaryValueProp).toBe('The fastest widget');
     expect(updateBrief.mock.invocationCallOrder[0]!).toBeLessThan(validateBriefById.mock.invocationCallOrder[0]!);
   });
+
+  // CMP-02 — claims with no source. Sabotage (each run, each red): warnings not
+  // rendered under a valid result; the jump link left out for a known field;
+  // the warnings block rendered when there are none.
+  it('CMP-02: a valid brief still shows its unchecked-claim warnings, each with a jump to its section', async () => {
+    validateBriefById.mockResolvedValue({
+      valid: true, issues: [], enabledChannels: ['email_sequence'],
+      warnings: [
+        { field: 'messaging.proofPoints', message: '2 proof points have no knowledge collection to be checked against, so generated copy can repeat them unverified.' },
+        { field: 'somethingNew', message: 'A finding this page cannot place.' },
+      ],
+    } satisfies ValidationResult);
+    const summary = await openAndValidate();
+    // Still ready: a warning does not turn the result into a failure.
+    expect(within(summary).getByText(/Ready to generate/)).toBeTruthy();
+    const block = within(summary).getByTestId('brief-validation-warnings');
+    expect(within(block).getByText('Worth checking before you generate:')).toBeTruthy();
+    const rows = within(block).getAllByRole('listitem');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toBe('Messaging: 2 proof points have no knowledge collection to be checked against, so generated copy can repeat them unverified.');
+    expect(within(rows[0]!).getByRole('button', { name: 'Messaging' })).toBeTruthy();
+    // A field the page cannot place shows its name and message, with no jump.
+    expect(rows[1]!.textContent).toBe('somethingNew: A finding this page cannot place.');
+    expect(within(rows[1]!).queryByRole('button')).toBeNull();
+  });
+
+  it('CMP-02: an invalid brief lists its issues and its warnings apart; no warnings means no block', async () => {
+    validateBriefById.mockResolvedValue({
+      valid: false, enabledChannels: [],
+      issues: [{ field: 'kbCollectionId', message: 'Strict evidence mode needs a knowledge collection: without one no claim can be checked against a source.' }],
+      warnings: [{ field: 'messaging.proofPoints', message: '1 proof point has no knowledge collection to be checked against, so generated copy can repeat it unverified.' }],
+    } satisfies ValidationResult);
+    const summary = await openAndValidate();
+    const block = within(summary).getByTestId('brief-validation-warnings');
+    expect(within(block).getAllByRole('listitem')).toHaveLength(1);
+    // The blocking issue is outside the warnings block, and jumps to where the collection is chosen.
+    const all = within(summary).getAllByRole('listitem');
+    expect(all).toHaveLength(2);
+    expect(all[0]!.textContent).toContain('Product: Strict evidence mode needs a knowledge collection');
+    expect(block.contains(all[0]!)).toBe(false);
+    cleanup();
+
+    validateBriefById.mockResolvedValue(INVALID);
+    const plain = await openAndValidate();
+    expect(within(plain).queryByTestId('brief-validation-warnings')).toBeNull();
+  });
+
+  // CMP-02 — the brief's own buying stage. Sabotage (each run, each red): the stage
+  // left out of the save; '' sent for "each persona's own" in place of null; the
+  // field not counted as an edit (the action stays "Validate" and nothing is saved).
+  it('CMP-02: choosing a buying stage for the campaign is an edit, and is saved with the brief', async () => {
+    render(<MemoryRouter><CampaignBriefPage /></MemoryRouter>);
+    await act(async () => {});
+    fireEvent.click(await screen.findByRole('button', { name: /spring launch/i }));
+    await screen.findByRole('button', { name: /^validate$/i });
+
+    const stage = screen.getByLabelText('Buying stage for this campaign');
+    if (!(stage instanceof HTMLSelectElement)) throw new Error('the buying stage field is not a select');
+    // A brief with no stage of its own starts on "each persona's own".
+    expect(stage.value).toBe('');
+    expect(screen.getByRole('option', { name: "Use each persona's own stage" })).toBeTruthy();
+    expect(screen.getByText(/It overrides the stage set on each persona, for this campaign only\./)).toBeTruthy();
+
+    fireEvent.change(stage, { target: { value: 'solution_aware' } });
+    fireEvent.click(await screen.findByRole('button', { name: /save & validate/i }));
+    await waitFor(() => expect(updateBrief).toHaveBeenCalledTimes(1));
+    expect(updateBrief.mock.calls[0]![1].buyerStage).toBe('solution_aware');
+  });
+
+  it('CMP-02: a brief that has a stage shows it, and going back to each persona\'s own sends null', async () => {
+    listBriefs.mockResolvedValue([{ ...BRIEF, buyerStage: 'product_aware' }]);
+    render(<MemoryRouter><CampaignBriefPage /></MemoryRouter>);
+    await act(async () => {});
+    fireEvent.click(await screen.findByRole('button', { name: /spring launch/i }));
+    await screen.findByRole('button', { name: /^validate$/i });
+
+    const stage = screen.getByLabelText('Buying stage for this campaign');
+    if (!(stage instanceof HTMLSelectElement)) throw new Error('the buying stage field is not a select');
+    expect(stage.value).toBe('product_aware');
+    fireEvent.change(stage, { target: { value: '' } });
+    fireEvent.click(await screen.findByRole('button', { name: /save & validate/i }));
+    await waitFor(() => expect(updateBrief).toHaveBeenCalledTimes(1));
+    expect(updateBrief.mock.calls[0]![1].buyerStage).toBeNull();
+  });
 });

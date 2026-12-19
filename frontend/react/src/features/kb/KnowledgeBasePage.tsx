@@ -102,13 +102,12 @@ import { InfoTip } from '../../ui/InfoTip.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
 import { useOrgSelection } from '../../ui/useOrgSelection.js';
 import { OrgSelectionState } from '../../ui/OrgSelectionState.js';
-import { ArrowLeftIcon, BoxesIcon, DatabaseIcon, FileTextIcon, LockIcon, PaperclipIcon, PlusIcon, RotateCwIcon, SearchIcon, TrashIcon } from '../../ui/icons/index.js';
-import { fileToBase64, inferContentType, KB_UPLOAD_ACCEPT, withinUploadCap, MAX_UPLOAD_MB } from '../../client/fileToBase64.js';
+import { ArrowLeftIcon, BoxesIcon, DatabaseIcon, FileTextIcon, LockIcon, PlusIcon, RotateCwIcon, SearchIcon, TrashIcon } from '../../ui/icons/index.js';
+import { KbUploadQueue } from './KbUploadQueue.js';
 import {
   createCollection,
   deleteCollection,
-  deleteDocument,
-  ingestFile,
+  deleteDocument, refreshDocument,
   ingestText,
   ingestUrl,
   ingestMediaCollection,
@@ -122,6 +121,8 @@ import {
   getDocument,
   listOrgs,
   search,
+  updateDocumentLabels, bulkUpdateDocumentLabels,
+  type BulkLabelChange, type BulkLabelResult,
   type KbCollection,
   type KbDocument,
   type KbDocumentDetail,
@@ -138,7 +139,16 @@ import { kbActionError, focusFirst } from './kbUiHelpers.js';
 import { useKbOrgAccess } from './useKbOrgAccess.js';
 // ADR 0398 P2 — read the tenant's media collections for the "add source" picker (kb→media read).
 import { listCollections as listMediaCollections, type MediaCollection } from '../media/mediaClient.js';
-import { DocumentCard, DocumentRow } from './KbViews.js';
+import { DocumentCard, DocumentRow, type LabelControls } from './KbViews.js';
+import { DocumentFacets, FolderField, LabelChips, TagFields } from './DocumentLabelFields.js';
+import { BulkLabelsDialog, EditLabelsDialog } from './DocumentLabelDialogs.js';
+import { CoverageCheck } from './CoverageCheck.js';
+import { DocumentUsedIn, citingCount, useBriefUse } from './DocumentUsedIn.js';
+import { DateChips, DatesAttention } from './DocumentDates.js';
+import {
+  LABEL_LIMITS, NO_FACETS, draftHasProblem, draftOf, filterFrom, labelsFrom, matchesFilter, optionsIn,
+  type DocumentLabels, type FacetChoice, type LabelChange,
+} from './documentLabels.js';
 
 // Bound the default-open DOM cost of a large doc (grade-code DL-P-1): render a
 // preview and reveal the rest on demand. Ingest caps text at 400k chars, so the
@@ -149,6 +159,23 @@ function truncateAtBoundary(text: string, n: number): string {
   const slice = text.slice(0, n);
   const lastWs = Math.max(slice.lastIndexOf('\n'), slice.lastIndexOf(' '));
   return `${slice.slice(0, lastWs > n * 0.8 ? lastWs : n)}…`;
+}
+
+/** KNO-05 — a search passage's place in its document (headings, page) and a
+ *  button that opens the document. Draws nothing it was not told: no headings
+ *  and no page means no line, never "Page 0". */
+export function HitSource({ hit, canOpen, onOpen }: { hit: SearchHit; canOpen: boolean; onOpen: () => void }) {
+  const { t } = useTranslation('kb');
+  const headings = (hit.headingPath ?? []).map((h) => h.trim()).filter(Boolean);
+  const page = typeof hit.pageNumber === 'number' && hit.pageNumber >= 1 ? Math.floor(hit.pageNumber) : null;
+  if (headings.length === 0 && page === null && !canOpen) return null;
+  return (
+    <div className="u-flex u-gap-2 u-items-center u-flex-wrap u-fs-12 muted" data-testid="kb-hit-source">
+      {headings.length > 0 ? <span>{t('hitSection', { path: headings.join(' › ') })}</span> : null}
+      {page !== null ? <span>{t('hitPage', { page })}</span> : null}
+      {canOpen ? <button type="button" className="inline-link u-fs-12" onClick={onOpen} aria-label={t('hitOpenAria', { title: hit.title })}>{t('hitOpen')}</button> : null}
+    </div>
+  );
 }
 
 /** The document reader body — plain-text child (React-escaped; no innerHTML), with
@@ -371,11 +398,34 @@ export function KnowledgeBasePage(): JSX.Element {
   // Collections-rail name filter (rule 13, rail variant — the Forms precedent).
   const [collQuery, setCollQuery] = useState('');
 
+  /**
+   * ADR 1250 — the folder and tag filter, the ticked documents and the open dialog. Each is
+   * stored WITH the selection it was made in and read only for that one, so switching
+   * collection or organization cannot carry a filter, a tick or a half-finished edit across,
+   * and needs no reset effect that could run a frame late.
+   */
+  const [facetRead, setFacetRead] = useState<{ intent: typeof selectionIntent; choice: FacetChoice } | null>(null);
+  const facets = facetRead?.intent === selectionIntent ? facetRead.choice : NO_FACETS;
+  const docFilter = useMemo(() => filterFrom(facets), [facets]);
+  const labelOptions = useMemo(() => optionsIn(docs ?? []), [docs]);
+  const [tickedRead, setTickedRead] = useState<{ intent: typeof selectionIntent; ids: ReadonlySet<string> } | null>(null);
+  type LabelDialog = { kind: 'one'; document: KbDocument } | { kind: 'many'; documents: KbDocument[] };
+  const [dialogRead, setDialogRead] = useState<{ intent: typeof selectionIntent; dialog: LabelDialog } | null>(null);
+  const labelDialog = dialogRead?.intent === selectionIntent ? dialogRead.dialog : null;
+  const openLabelDialog = (dialog: LabelDialog | null): void => setDialogRead(dialog ? { intent: selectionIntent, dialog } : null);
+  /** The folder and tags for documents added next. */
+  const [newLabels, setNewLabels] = useState(() => draftOf());
+
   const visibleDocs = useMemo(() => {
     const q = docQuery.trim().toLowerCase();
-    if (!q) return docs ?? [];
-    return (docs ?? []).filter((d) => d.title.toLowerCase().includes(q));
-  }, [docs, docQuery]);
+    return (docs ?? []).filter((d) => (!q || d.title.toLowerCase().includes(q)) && matchesFilter(d, docFilter));
+  }, [docs, docQuery, docFilter]);
+  /** Only ticked documents that are on screen: a bulk edit never reaches one the filter hides. */
+  const tickedDocs = useMemo(() => {
+    const ids = tickedRead?.intent === selectionIntent ? tickedRead.ids : null;
+    return ids ? visibleDocs.filter((d) => ids.has(d.documentId)) : [];
+  }, [tickedRead, selectionIntent, visibleDocs]);
+  const setTicked = (ids: ReadonlySet<string>): void => setTickedRead({ intent: selectionIntent, ids });
 
   const visibleCollections = useMemo(() => {
     const q = collQuery.trim().toLowerCase();
@@ -432,6 +482,8 @@ export function KnowledgeBasePage(): JSX.Element {
   // Deep-link spine (ADR 0336): the open document rides ?doc= — a reader in the
   // panel renders the doc's already-loaded text (validity: an unknown id reads closed).
   const selectedDocId = searchParams.get('doc') ?? '';
+  // KNO-12 — the org's briefs, read once, say which documents a kernel was grounded in.
+  const briefUse = useBriefUse(orgId);
   const selectedDoc = useMemo(() => docs?.find((d) => d.documentId === selectedDocId) ?? null, [docs, selectedDocId]);
   const selectDoc = useCallback((id: string) => {
     setSearchParams((p) => { const n = new URLSearchParams(p); if (id) n.set('doc', id); else n.delete('doc'); return n; }, { replace: true });
@@ -600,14 +652,27 @@ export function KnowledgeBasePage(): JSX.Element {
     return () => { live = false; };
   }, [orgId, orgOwner, scopeReady]);
 
+  /** The labels for a new document: empty when nothing was entered, and `null` (after saying
+   *  so) when what was entered breaks a limit. */
+  const takeNewLabels = useCallback((): { labels?: DocumentLabels } | null => {
+    if (draftHasProblem(newLabels)) { toast.error(t('labelsFixFirst')); return null; }
+    const labels = labelsFrom(newLabels);
+    return labels ? { labels } : {};
+  }, [newLabels, t]);
+
   const ingestFromMediaCollection = useCallback(async () => {
     const isCurrent = captureCollectionAction();
     if (!isCurrent) return;
     if (!selected || !mediaCollectionId) return;
+    const given = takeNewLabels();
+    if (!given) return;
     setImportingMedia(true);
     try {
-      const r = await ingestMediaCollection(orgId, selected.collectionId, mediaCollectionId);
+      const r = given.labels
+        ? await ingestMediaCollection(orgId, selected.collectionId, mediaCollectionId, given.labels)
+        : await ingestMediaCollection(orgId, selected.collectionId, mediaCollectionId);
       if (!isCurrent()) return;
+      setNewLabels(draftOf());
       setMediaCollectionId('');
       reloadDocs();
       void loadCollections(orgId);
@@ -618,24 +683,27 @@ export function KnowledgeBasePage(): JSX.Element {
       }
     } catch (e) { if (isCurrent()) toast.error(kbActionError(e, 'ingestFailed')); }
     finally { if (isCurrent()) setImportingMedia(false); }
-  }, [captureCollectionAction, orgId, selected, mediaCollectionId, reloadDocs, loadCollections, t]);
+  }, [captureCollectionAction, orgId, selected, mediaCollectionId, takeNewLabels, reloadDocs, loadCollections, t]);
 
   // ADR 0351 P4 — ingest a web page by URL (fenced untrusted server-side).
   const ingestFromUrl = useCallback(async () => {
     const isCurrent = captureCollectionAction();
     if (!isCurrent) return;
     if (!selected || !docUrl.trim()) return;
+    const given = takeNewLabels();
+    if (!given) return;
     setAddingUrl(true);
     try {
-      await ingestUrl(orgId, selected.collectionId, docUrl.trim());
+      if (given.labels) await ingestUrl(orgId, selected.collectionId, docUrl.trim(), undefined, given.labels);
+      else await ingestUrl(orgId, selected.collectionId, docUrl.trim());
       if (!isCurrent()) return;
-      setDocUrl('');
+      setDocUrl(''); setNewLabels(draftOf());
       reloadDocs();
       void loadCollections(orgId);
       toast.success(t('documentAdded'));
     } catch (e) { if (isCurrent()) toast.error(kbActionError(e, 'ingestFailed')); }
     finally { if (isCurrent()) setAddingUrl(false); }
-  }, [captureCollectionAction, orgId, selected, docUrl, reloadDocs, loadCollections, t]);
+  }, [captureCollectionAction, orgId, selected, docUrl, takeNewLabels, reloadDocs, loadCollections, t]);
 
   /**
    * KBX-10 — the three retrieval selects derived `value` straight from
@@ -651,7 +719,7 @@ export function KnowledgeBasePage(): JSX.Element {
   useEffect(() => {
     setCfgPending({}); setCreating(false); setIngesting(false); setUploading(false);
     setAddingUrl(false); setImportingMedia(false); setMediaCollectionId('');
-    setDocTitle(''); setDocText(''); setDocUrl(''); setNewName('');
+    setDocTitle(''); setDocText(''); setDocUrl(''); setNewName(''); setNewLabels(draftOf());
   }, [selectionIntent]);
 
   const changeCfg = useCallback(async (
@@ -697,36 +765,25 @@ export function KnowledgeBasePage(): JSX.Element {
     const isCurrent = captureCollectionAction();
     if (!isCurrent) return;
     if (!selected || !docText.trim()) return;
+    const given = takeNewLabels();
+    if (!given) return;
     setIngesting(true);
     try {
-      await ingestText(orgId, selected.collectionId, docTitle.trim() || t('untitled'), docText.trim());
+      const title = docTitle.trim() || t('untitled');
+      if (given.labels) await ingestText(orgId, selected.collectionId, title, docText.trim(), given.labels);
+      else await ingestText(orgId, selected.collectionId, title, docText.trim());
       if (!isCurrent()) return;
-      setDocTitle(''); setDocText('');
+      setDocTitle(''); setDocText(''); setNewLabels(draftOf());
       reloadDocs();
       void loadCollections(orgId);
       toast.success(t('documentAdded')); // KBX-11 — this path used to say nothing at all
     } catch (e) { if (isCurrent()) toast.error(kbActionError(e, 'ingestFailed')); }
     finally { if (isCurrent()) setIngesting(false); }
-  }, [captureCollectionAction, orgId, selected, docTitle, docText, reloadDocs, loadCollections, t]);
+  }, [captureCollectionAction, orgId, selected, docTitle, docText, takeNewLabels, reloadDocs, loadCollections, t]);
 
-  // Upload a file (text/PDF/DOCX) — extracted to text server-side.
-  const uploadFile = useCallback(async (file: File | undefined) => {
-    const isCurrent = captureCollectionAction();
-    if (!isCurrent) return;
-    if (!selected || !file) return;
-    if (!withinUploadCap(file)) { toast.error(t('fileTooLarge', { max: MAX_UPLOAD_MB })); return; }
-    setUploading(true);
-    try {
-      const contentBase64 = await fileToBase64(file);
-      if (!isCurrent()) return;
-      await ingestFile(orgId, selected.collectionId, { title: file.name, contentBase64, contentType: inferContentType(file) });
-      if (!isCurrent()) return;
-      reloadDocs();
-      void loadCollections(orgId);
-      toast.success(t('documentAdded'));
-    } catch (e) { if (isCurrent()) toast.error(kbActionError(e, 'ingestFailed')); }
-    finally { if (isCurrent()) setUploading(false); }
-  }, [captureCollectionAction, orgId, selected, reloadDocs, loadCollections, t]);
+  // KNO-01 — file upload lives in `KbUploadQueue` (many files, each with its own
+  // outcome). It tells this page when a run added something.
+  const onFilesAdded = useCallback(() => { setNewLabels(draftOf()); reloadDocs(); void loadCollections(orgId); }, [reloadDocs, loadCollections, orgId]);
 
   const removeDoc = useCallback(async (documentId: string) => {
     const isCurrent = captureCollectionAction();
@@ -745,6 +802,24 @@ export function KnowledgeBasePage(): JSX.Element {
     }
     catch (e) { if (isCurrent()) toast.error(kbActionError(e, 'deleteFailed')); }
   }, [captureCollectionAction, orgId, selected, selectedDocId, selectDoc, reloadDocs, loadCollections, setPendingFocus, t]);
+
+  /** KNO-02 — read a web-page document's address again. Says whether the page had
+   *  changed; a failure (the page is gone, a reindex is running) is named, and the
+   *  stored document is left as it was. */
+  const [refreshingDoc, setRefreshingDoc] = useState('');
+  const refreshDoc = useCallback(async (documentId: string) => {
+    const isCurrent = captureCollectionAction();
+    if (!isCurrent || !selected || refreshingDoc) return;
+    setRefreshingDoc(documentId);
+    try {
+      const r = await refreshDocument(orgId, selected.collectionId, documentId);
+      if (!isCurrent()) return;
+      reloadDocs();
+      toast.success(t(r.changed ? 'refreshChanged' : 'refreshUnchanged'));
+    }
+    catch (e) { if (isCurrent()) toast.error(kbActionError(e, 'refreshFailed')); }
+    finally { setRefreshingDoc(''); }
+  }, [captureCollectionAction, orgId, selected, refreshingDoc, reloadDocs, t]);
 
   /**
    * KB-UX-1 — a failed search used to toast and RETURN, leaving `hits`
@@ -772,15 +847,91 @@ export function KnowledgeBasePage(): JSX.Element {
     // render instead of a blank region (KBX-8).
     setSearchState({ kind: 'searching', query: asked });
     try {
-      const results = await search(orgId, selected.collectionId, asked);
+      // ADR 1250 — the server narrows BEFORE it ranks, so these are the best passages inside the
+      // filter, not the best overall with some taken away.
+      const results = docFilter
+        ? await search(orgId, selected.collectionId, asked, undefined, docFilter)
+        : await search(orgId, selected.collectionId, asked);
       if (!isCurrent()) return;
       setSearchState({ kind: 'results', hits: results, query: asked });
-      announce(results.length === 0 ? t('noMatches') : t('searchResultsAnnounce', { count: results.length }));
+      announce(results.length === 0 ? t(docFilter ? 'noMatchesFiltered' : 'noMatches') : t('searchResultsAnnounce', { count: results.length }));
     } catch (e) {
       if (!isCurrent()) return;
       setSearchState({ kind: 'failed', message: e instanceof Error ? e.message : t('searchFailed'), query: asked });
     }
-  }, [captureCollectionAction, orgId, selected, query, setSearchState, t]);
+  }, [captureCollectionAction, orgId, selected, query, docFilter, setSearchState, t]);
+
+  /** Both as of NOW, for a save that settles after the list it started from was replaced. */
+  const latestDocuments = useRef(documentRead);
+  latestDocuments.current = documentRead;
+  const latestReloadDocs = useRef(reloadDocs);
+  latestReloadDocs.current = reloadDocs;
+
+  /** Drops the answer on screen and any search in flight: both were for other labels or
+   *  another filter. */
+  const dropSearch = useCallback(() => { searchSequence.current++; setSearchState({ kind: 'idle' }); }, [setSearchState]);
+  const changeFacets = (choice: FacetChoice): void => {
+    setFacetRead({ intent: selectionIntent, choice });
+    dropSearch();
+  };
+  const clearDocFilters = (): void => { setDocQuery(''); if (docFilter) changeFacets(NO_FACETS); };
+
+  /** Puts saved labels into the list in place, so the page does not blank and reload for a
+   *  tag. A list read already in flight may predate the save, so it is read again. */
+  const applySaved = (saved: readonly KbDocument[]): void => {
+    const read = latestDocuments.current;
+    if (!read?.data || read.owner !== currentDocuments.current) latestReloadDocs.current();
+    else {
+      const byId = new Map(saved.map((d) => [d.documentId, d]));
+      setDocumentRead({ ...read, data: read.data.map((d) => byId.get(d.documentId) ?? d) });
+    }
+    if (docFilter) dropSearch();
+  };
+
+  const saveOneDocument = async (doc: KbDocument, change: LabelChange): Promise<void> => {
+    // The org guard, with the collection from the URL: while the collection list re-reads,
+    // `selected` is briefly null, and a save pressed then must still be sent.
+    const isCurrent = captureOrgAction();
+    if (!isCurrent || !selectedId) throw new Error('the collection is not open');
+    const saved = await updateDocumentLabels(orgId, selectedId, doc.documentId, change);
+    if (!isCurrent()) return;
+    applySaved([saved]);
+    openLabelDialog(null);
+    // The edit can move the document out of the filter, and its Edit button with it.
+    if (!matchesFilter(saved, docFilter)) setPendingFocus('documents');
+    toast.success(t('labelsSaved'));
+  };
+
+  const saveManyDocuments = async (documentIds: string[], change: BulkLabelChange): Promise<BulkLabelResult> => {
+    const isCurrent = captureOrgAction();
+    if (!isCurrent || !selectedId) throw new Error('the collection is not open');
+    const result = await bulkUpdateDocumentLabels(orgId, selectedId, documentIds, change);
+    if (!isCurrent()) return result;
+    if (result.failed.some((f) => f.reason === 'not_found')) latestReloadDocs.current(); // the list shows documents that are gone
+    else applySaved(result.updated);
+    if (result.failed.length === 0) {
+      openLabelDialog(null);
+      setTicked(new Set());
+      setPendingFocus('documents'); // the bar that opened the dialog goes with the ticks
+      toast.success(t('bulkLabelsSaved', { count: result.updated.length }));
+    }
+    return result;
+  };
+
+  /** Labels are metadata: a reindex re-embeds passages and does not touch them, so these
+   *  controls wait only for the caller's access, never for the write lock. */
+  const canLabel = Boolean(selected) && !selected?.managed && showWrites;
+  const tickedIds = new Set(tickedDocs.map((d) => d.documentId));
+  const labelControlsFor = (d: KbDocument): LabelControls | undefined => (canLabel ? {
+    selected: tickedIds.has(d.documentId),
+    disabled: accessPending,
+    onSelect: (id, on) => {
+      const next = new Set(tickedIds);
+      if (on) next.add(id); else next.delete(id);
+      setTicked(next);
+    },
+    onEdit: (document) => openLabelDialog({ kind: 'one', document }),
+  } : undefined);
 
   if (access.loading) return <Skeleton />;
   if (!access.enabled) {
@@ -944,6 +1095,12 @@ export function KnowledgeBasePage(): JSX.Element {
                 </Notice>
               ) : null}
 
+              {/* ADR 1250 — filters. A failed document read is said, because "no filters" would
+                  read as "nothing here has a folder or tag". The retry is the list's own. */}
+              {docsFailed ? <p className="u-label-sm muted u-m-0">{t('facetsUnread')}</p>
+                : !docs && !docFilter ? <p className="u-label-sm muted u-m-0">{t('facetsLoading')}</p> : null}
+              <DocumentFacets choice={facets} onChange={changeFacets} options={labelOptions} />
+
               {/* Search */}
               <div className="surface-card u-gap-3">
                 <h2 className="u-fs-16 u-m-0">{t('searchHeading', { name: selected.name })}</h2>
@@ -1013,10 +1170,15 @@ export function KnowledgeBasePage(): JSX.Element {
                       if (!q) return null;
                       return (
                         <>
+                          {/* ADR 1225 D1 — `keyword` says what the built-in hash does: it
+                              matches words, not meaning. An unresolved provider keeps its
+                              own "unavailable — keyword search only" line. */}
                           <span className={q.embedder.available ? 'chip' : 'chip chip--muted'}>
-                            {q.embedder.available
-                              ? t(`embedderProvenance_${q.embedder.funding}`, { provider: q.embedder.provider, model: q.embedder.model })
-                              : t('embedderUnavailable')}
+                            {!q.embedder.available
+                              ? t('embedderUnavailable')
+                              : q.embedder.kind === 'keyword'
+                                ? t('embedderKeyword')
+                                : t(`embedderProvenance_${q.embedder.funding}`, { provider: q.embedder.provider, model: q.embedder.model })}
                           </span>
                           {q.indexState !== 'current' ? <span className="chip chip--muted">{t(`indexState_${q.indexState}`)}</span> : null}
                         </>
@@ -1071,7 +1233,7 @@ export function KnowledgeBasePage(): JSX.Element {
                       <Skeleton />
                     </div>
                   ) : searchState.hits.length === 0 ? (
-                    <span className="u-label-sm">{t('noMatches')}</span>
+                    <span className="u-label-sm">{t(docFilter ? 'noMatchesFiltered' : 'noMatches')}</span>
                   ) : (
                     <div className="u-grid u-gap-2">
                       {searchState.hits.map((h) => (
@@ -1089,6 +1251,9 @@ export function KnowledgeBasePage(): JSX.Element {
                               <span className="chip chip--muted" title={t('scoreUnavailableTooltip')}>—<span className="sr-only"> {t('scoreUnavailableTooltip')}</span></span>
                             )}
                           </div>
+                          {/* KNO-05 — where in the document the passage sits, and a way
+                              to open that document. The server already sent both. */}
+                          <HitSource hit={h} canOpen={Boolean(docs?.some((d) => d.documentId === h.documentId))} onOpen={() => { selectDoc(h.documentId); announce(t('hitOpened', { title: h.title })); }} />
                           <span className="kbase-hit-text">{h.text}</span>
                         </div>
                       ))}
@@ -1105,15 +1270,21 @@ export function KnowledgeBasePage(): JSX.Element {
                   <h2 className="u-fs-16 u-m-0">{t('addDocumentHeading')}</h2>
                   <input value={docTitle} onChange={(e) => setDocTitle(e.target.value)} placeholder={t('titlePlaceholder')} aria-label={t('titlePlaceholder')} disabled={writesDisabled} />
                   <textarea value={docText} onChange={(e) => setDocText(e.target.value)} placeholder={t('ingestPlaceholder')} aria-label={t('ingestPlaceholder')} rows={5} disabled={writesDisabled} />
+                  {/* ADR 1250 — applies to whichever of the four ways below adds the document. */}
+                  <details>
+                    <summary className="u-fs-13">{t('newLabelsSummary')}</summary>
+                    <div className="u-grid u-gap-2 u-mt-2" role="group" aria-label={t('newLabelsSummary')}>
+                      <p className="u-label-sm muted u-m-0">{t('newLabelsHelp')}</p>
+                      <FolderField draft={newLabels} onChange={setNewLabels} options={labelOptions} disabled={writesDisabled} />
+                      <TagFields draft={newLabels} onChange={setNewLabels} options={labelOptions} disabled={writesDisabled} />
+                    </div>
+                  </details>
                   <div className="u-flex u-justify-end">
                     <Button variant="primary" disabled={ingesting || writesDisabled || !docText.trim()} title={lockReason} onClick={() => void ingest()}><PlusIcon /> {ingesting ? t('ingesting') : t('ingest')}</Button>
                   </div>
-                  <label className="field">
-                    <span className="field-label"><PaperclipIcon size={14} /> {t('uploadFileLabel')}</span>
-                    <input type="file" accept={KB_UPLOAD_ACCEPT} disabled={uploading || writesDisabled}
-                      onChange={(e) => { void uploadFile(e.target.files?.[0]); e.target.value = ''; }} />
-                    <span className="field-help">{uploading ? t('uploading') : writesDisabled ? lockReason : t('uploadFileHint')}</span>
-                  </label>
+                  {selected ? (
+                    <KbUploadQueue key={selected.collectionId} orgId={orgId} collectionId={selected.collectionId} disabled={writesDisabled} lockReason={lockReason} onAdded={onFilesAdded} onBusy={setUploading} takeLabels={takeNewLabels} />
+                  ) : null}
                   {/* ADR 0351 P4 — add a web page by URL (server-side fetch, untrusted-fenced). */}
                   <label className="field">
                     <span className="field-label">{t('urlLabel')}</span>
@@ -1147,6 +1318,8 @@ export function KnowledgeBasePage(): JSX.Element {
               {/* Documents — the §4.5 grid/list collection-view canon (rule 11) */}
               <div className="u-grid u-gap-2">
                 <h2 className="u-fs-16 u-m-0" ref={docsHeadingRef} tabIndex={-1}>{t('documentsHeading')}</h2>
+                {/* KNO-10 — which documents are past, or near, their expiry or review date. */}
+                {docs && !docsFailed ? <DatesAttention documents={docs} nowMs={Date.now()} /> : null}
                 {/* KB-UX-4 — failed above loading above empty. "No documents
                     yet" is a claim about the collection; a failed read has not
                     earned it. */}
@@ -1171,7 +1344,10 @@ export function KnowledgeBasePage(): JSX.Element {
                       <FileTextIcon size={18} aria-hidden />
                       <strong className="u-fs-15">{selectedDoc.title}</strong>
                       <span className="chip chip--muted">{t(`docSource_${selectedDoc.source.kind}`)}</span>
+                      <LabelChips labels={selectedDoc} all />
+                      <DateChips dates={selectedDoc} nowMs={Date.now()} />
                     </div>
+                    <DocumentUsedIn use={briefUse} documentId={selectedDoc.documentId} />
                     {/* Plain-text child — React auto-escapes; KB content can be fenced-untrusted (ADR 0336, no innerHTML). */}
                     {docError ? (
                       <StateCard announce title={t('loadDocumentsFailed')} action={<Button variant="primary" onClick={() => setDocReloadKey((k) => k + 1)}>{t('common:retry')}</Button>} />
@@ -1194,23 +1370,39 @@ export function KnowledgeBasePage(): JSX.Element {
                       <ViewToggle value={viewMode} onChange={setViewMode} className="u-ml-auto" />
                     </div>
 
+                    {canLabel && visibleDocs.length > 0 ? (
+                      <div className="u-flex u-items-center u-gap-2 u-wrap" role="group" aria-label={t('bulkGroup')}>
+                        <Button variant="quiet" size="sm" disabled={accessPending || tickedDocs.length === visibleDocs.length}
+                          onClick={() => setTicked(new Set(visibleDocs.map((d) => d.documentId)))}>{t('selectAllShown', { count: visibleDocs.length })}</Button>
+                        {tickedDocs.length > 0 ? (
+                          <>
+                            <span className="u-label-sm">{t('selectedCount', { count: tickedDocs.length })}</span>
+                            <Button variant="secondary" size="sm" disabled={tickedDocs.length > LABEL_LIMITS.bulkDocuments}
+                              onClick={() => openLabelDialog({ kind: 'many', documents: tickedDocs })}>{t('bulkEditLabels')}</Button>
+                            <Button variant="quiet" size="sm" onClick={() => setTicked(new Set())}>{t('clearSelection')}</Button>
+                            {tickedDocs.length > LABEL_LIMITS.bulkDocuments ? <span className="u-label-sm">{t('bulkTooMany', { max: LABEL_LIMITS.bulkDocuments })}</span> : null}
+                          </>
+                        ) : null}
+                      </div>
+                    ) : null}
+
                     {visibleDocs.length === 0 ? (
                       <StateCard
                         icon={<FileTextIcon size={20} />}
                         title={t('docNoMatchTitle')}
-                        body={t('docNoMatchBody')}
-                        action={<Button variant="secondary" onClick={() => setDocQuery('')}>{t('clearDocSearch')}</Button>}
+                        body={t(docFilter ? 'docNoMatchFilteredBody' : 'docNoMatchBody')}
+                        action={<Button variant="secondary" onClick={clearDocFilters}>{t(docFilter ? 'clearFacets' : 'clearDocSearch')}</Button>}
                       />
                     ) : viewMode === 'grid' ? (
                       <div className="card-grid">
                         {visibleDocs.map((d) => (
-                          <DocumentCard key={d.documentId} document={d} onRemove={(id) => void removeDoc(id)} onOpen={selectDoc} canRemove={!selected.managed && showWrites} removeDisabledReason={lockReason} />
+                          <DocumentCard key={d.documentId} document={d} usedIn={citingCount(briefUse, d.documentId)} onRemove={(id) => void removeDoc(id)} onOpen={selectDoc} canRemove={!selected.managed && showWrites} removeDisabledReason={lockReason} labelControls={labelControlsFor(d)} onRefresh={(id) => void refreshDoc(id)} refreshing={refreshingDoc === d.documentId} />
                         ))}
                       </div>
                     ) : (
                       <div className="surface-card list-view">
                         {visibleDocs.map((d) => (
-                          <DocumentRow key={d.documentId} document={d} onRemove={(id) => void removeDoc(id)} onOpen={selectDoc} canRemove={!selected.managed && showWrites} removeDisabledReason={lockReason} />
+                          <DocumentRow key={d.documentId} document={d} usedIn={citingCount(briefUse, d.documentId)} onRemove={(id) => void removeDoc(id)} onOpen={selectDoc} canRemove={!selected.managed && showWrites} removeDisabledReason={lockReason} labelControls={labelControlsFor(d)} onRefresh={(id) => void refreshDoc(id)} refreshing={refreshingDoc === d.documentId} />
                         ))}
                       </div>
                     )}
@@ -1225,6 +1417,9 @@ export function KnowledgeBasePage(): JSX.Element {
                   same class of control as the three cosmetic dropdowns it used to
                   sit beside, and at ≤760px it wrapped under them with no
                   separator saying otherwise. */}
+              {/* KNO-08 — what this collection covers, and the gaps, before drafting. */}
+              <CoverageCheck key={`coverage:${orgId}:${selected.collectionId}`} orgId={orgId} collectionId={selected.collectionId} collectionName={selected.name} />
+
               {selected.managed ? null : (
                 <ReindexPanel
                   key={`${orgId}:${selected.collectionId}`}
@@ -1252,6 +1447,14 @@ export function KnowledgeBasePage(): JSX.Element {
           )}
         </div>
       </OrgSelectionState>
+      {/* Outside the collection's own pane, which unmounts while the collection list re-reads
+          and would take a half-finished edit with it. */}
+      {labelDialog?.kind === 'one' ? (
+        <EditLabelsDialog key={labelDialog.document.documentId} document={labelDialog.document} options={labelOptions}
+          onSave={(change) => saveOneDocument(labelDialog.document, change)} onClose={() => openLabelDialog(null)} />
+      ) : labelDialog?.kind === 'many' ? (
+        <BulkLabelsDialog documents={labelDialog.documents} options={labelOptions} onSave={saveManyDocuments} onClose={() => openLabelDialog(null)} />
+      ) : null}
     </div>
   );
 }

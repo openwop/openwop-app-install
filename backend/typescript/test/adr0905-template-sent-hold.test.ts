@@ -23,7 +23,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import {
-  __resetEmailStore, createTemplate, createCampaign, sendCampaign, setSenderAddress, updateTemplate, getTemplate,
+  __resetEmailStore, createTemplate, createCampaign, sendCampaign, setEmailSender, updateTemplate, getTemplate,
   getTemplateVersion, listTemplateVersions, restoreTemplateVersion, deleteTemplate, getCampaign, campaignsUsingTemplate,
   __setBeforePinHookForTests,
   type EmailMessage, type EmailTemplate,
@@ -47,7 +47,7 @@ beforeEach(async () => {
   process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';
   await __resetEmailStore(); await __resetCrmStore(); await __resetConsentStore();
   delivered.length = 0;
-  await setSenderAddress(T, ORG, 'sender@acme.test', 'u1');
+  await setEmailSender(T, ORG, { senderAddress: 'sender@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u1');
   for (const x of ['a', 'b']) await createContact({ tenantId: T, name: x, email: `${x}@x.com`, stage: 'lead' });
 });
 

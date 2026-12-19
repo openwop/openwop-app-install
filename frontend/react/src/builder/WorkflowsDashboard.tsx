@@ -69,6 +69,22 @@ function compareWorkflows(a: WorkflowSummary, b: WorkflowSummary, by: SortBy): n
   }
 }
 
+/**
+ * What the dashboard says when a workflow delete is refused, by the server's
+ * reason. grade-ux: `workflow_referenced` offers Archive (the only way out), and
+ * its message is the same whoever's run holds the definition (ADR 0369: one
+ * bit); a schedule or a live editing room cannot be fixed by retrying.
+ */
+export function deleteRefusal(reason: string | undefined, name: string, t: (key: string, opts: Record<string, unknown>) => string): { message: string; archive: boolean } {
+  switch (reason) {
+    case 'workflow_referenced': return { message: t('deleteReferencedBody', { name }), archive: true };
+    case 'workflow_scheduled': return { message: t('deleteScheduledBody', { name }), archive: false };
+    case 'workflow_room_live': return { message: t('deleteRoomLiveBody', { name }), archive: false };
+    case 'forbidden_scope': return { message: t('deleteReadOnly', {}), archive: false };
+    default: return { message: t('deleteFailed', { name }), archive: false };
+  }
+}
+
 export function WorkflowsDashboard() {
   const { t } = useTranslation('builder');
   const nav = useNavigate();
@@ -143,6 +159,8 @@ export function WorkflowsDashboard() {
     const completed = fleet.workflows.reduce((a, w) => a + w.completed, 0);
     const failed = fleet.workflows.reduce((a, w) => a + w.failed, 0);
     const cost = fleet.workflows.reduce((a, w) => a + w.costUsdTotal, 0);
+    // ADR 1235 D2 — forks from before per-run own-spend stamps are not counted.
+    const olderForks = fleet.workflows.reduce((a, w) => a + (w.excludedV1Forks ?? 0), 0);
     const p95s = fleet.workflows.map((w) => w.p95Ms).filter((v): v is number => v !== null);
     return [
       { key: 'runs', label: t('fleetRuns'), value: formatNumber(fleet.rowsConsidered) },
@@ -157,7 +175,10 @@ export function WorkflowsDashboard() {
         ...(failed > 0 ? { tone: 'attention' as const } : {}),
       },
       { key: 'p95', label: t('fleetP95'), value: p95s.length > 0 ? t('fleetSeconds', { s: formatNumber(Math.max(...p95s) / 1000, { maximumFractionDigits: 1 }) }) : '—' },
-      { key: 'cost', label: t('fleetCost'), value: formatCurrency(cost, 'USD', { maximumFractionDigits: cost > 0 && cost < 0.01 ? 4 : 2 }) },
+      {
+        key: 'cost', label: t('fleetCost'), value: formatCurrency(cost, 'USD', { maximumFractionDigits: cost > 0 && cost < 0.01 ? 4 : 2 }),
+        ...(olderForks > 0 ? { sub: t('fleetCostOlderForks', { count: olderForks }), subTone: 'neutral' as const } : {}),
+      },
     ];
   }, [fleet, t]);
   /** ADR 0434 — HTTP status when the workflow list was REFUSED (0 = transport
@@ -400,17 +421,11 @@ export function WorkflowsDashboard() {
       // `err.message === 'workflow_referenced'` equality silently stopped
       // matching (the message is now `sync_failed_409: workflow_referenced`),
       // which would have lost this friendly toast and rethrown instead.
-      if (err instanceof SyncFailureError && err.reason === 'workflow_referenced') {
-        toast.error(t('deleteReferencedBody', { name: wf.name }));
-        return;
-      }
-      // ADR 0770 (grade BLD-12) — every other refusal was RETHROWN from a click
-      // handler: an unhandled rejection with no feedback at all.
-      toast.error(
-        err instanceof SyncFailureError && err.reason === 'forbidden_scope'
-          ? t('deleteReadOnly')
-          : t('deleteFailed', { name: wf.name }),
-      );
+      // ADR 0770 (grade BLD-12) — every refusal is answered, never rethrown from
+      // a click handler (an unhandled rejection with no feedback at all).
+      const refusal = deleteRefusal(err instanceof SyncFailureError ? err.reason : undefined, wf.name, (k, o) => t(k, o));
+      if (refusal.archive) toast.withAction('error', refusal.message, { label: t('archive'), run: () => { void onArchiveToggle(wf); } }, 0);
+      else toast.error(refusal.message);
       return;
     }
     refresh();

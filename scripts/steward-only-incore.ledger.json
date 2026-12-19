@@ -1,0 +1,19 @@
+{
+  "$doc": [
+    "ADR 0630 P3 / ADR 1241 G4: the EXACT list of steward-only features (distributions/bundles.json `stewardOnly`) that may still be core, each carrying an `inCore` reason there. Read by scripts/gen-distribution.mjs checkBundleCatalog.",
+    "The set of ids with `inCore` must equal `ids`, so a new steward-only id cannot be added already excepted from the tier gate. SHRINK-ONLY: the size must equal the last ceilingHistory record, and --check compares the records with origin/main so a record can be appended but never edited, and no record may raise the ceiling above the one before it."
+  ],
+  "ceilingHistory": [
+    {
+      "date": "2026-12-11",
+      "count": 1,
+      "why": "First record (core-shrink G4): manual-tests is steward-only and still core; ADR 1241 Wave 1 moves it out of core, which drops it from this list and appends a ceiling of 0."
+    },
+    {
+      "date": "2026-12-16",
+      "count": 0,
+      "why": "ADR 1241 P5 Wave 1: manual-tests left core (standalone, toggle manual-tests default on), so no steward-only feature is core any more."
+    }
+  ],
+  "ids": []
+}

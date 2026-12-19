@@ -1,5 +1,5 @@
 /**
- * ADR 0118 Phase 2 / Phase 5 — usage rollup (`features/usage-analytics/usageRollupService.ts`).
+ * ADR 0118 Phase 2 / Phase 5 — usage rollup (`host/usageRollup.ts`).
  *
  * What turns each case red (wave-24 probes): resetting `calls` or reversing the
  * total-token sort (accumulates); dropping the negative clamp or the `'unknown'`
@@ -12,7 +12,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
-import { recordUsage, getUsageRollup, getUsageRollupWithCost } from '../src/features/usage-analytics/usageRollupService.js';
+import { recordUsage, getUsageRollup, getUsageRollupWithCost } from '../src/host/usageRollup.js';
 
 beforeAll(async () => { initHostExtPersistence(await openStorage('memory://')); });
 

@@ -113,6 +113,11 @@ eraser.
 >   pruned, so each instance had its own. It is now the shared counter
 >   (`takeShared`, scope `account.data-export`, 1 per minute per person, `open`
 >   failure posture).
+>
+>   > **CORRECTED 2026-12-07:** the posture is now `closed` (a 503 with
+>   > `Retry-After` when the shared count cannot be checked), because this export
+>   > returns personal data from every workspace. Reason and details: ADR 0934 D2
+>   > correction. Test case 12.
 > - **Bounded request:** at most 25 workspaces, personal first, and a 60-second
 >   budget for the whole request. Workspaces left out are listed in
 >   `skippedWorkspaces` and counted in `failed`, so the export is never reported

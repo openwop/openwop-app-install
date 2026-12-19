@@ -50,7 +50,7 @@ function composeCron(freq: Frequency, time: string, dow: number): string {
 }
 
 export function ChannelSchedulePanel({ channelId, agents }: Props): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatChannels']);
   const { t: tc } = useTranslation('common');
   const [posts, setPosts] = useState<ChannelScheduledPost[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -78,17 +78,17 @@ export function ChannelSchedulePanel({ channelId, agents }: Props): JSX.Element 
 
   // Humanize a stored cron for the list (ADR 0985 D7 — the one shared parser).
   const cadenceLabel = useCallback((cron: string): string => describeCadence(cron, {
-    hourly: () => t('schedLabelHourly'),
-    daily: (time) => t('schedLabelDaily', { time }),
-    weekdays: (time) => t('schedLabelWeekdays', { time }),
-    weekly: (day, time) => t('schedLabelWeekly', { day, time }),
+    hourly: () => t('chatChannels:schedLabelHourly'),
+    daily: (time) => t('chatChannels:schedLabelDaily', { time }),
+    weekdays: (time) => t('chatChannels:schedLabelWeekdays', { time }),
+    weekly: (day, time) => t('chatChannels:schedLabelWeekly', { day, time }),
   }), [t]);
 
   const run = useCallback(async (op: () => Promise<unknown>): Promise<void> => {
     setBusy(true);
     setError(null);
     try { await op(); await reload(); }
-    catch { setError(t('schedError')); }
+    catch { setError(t('chatChannels:schedError')); }
     finally { setBusy(false); }
   }, [reload, t]);
 
@@ -110,13 +110,13 @@ export function ChannelSchedulePanel({ channelId, agents }: Props): JSX.Element 
   const tz = browserTz();
 
   return (
-    <section className="chansched" aria-label={t('schedPostsTitle')}>
-      <h3 className="u-fs-13 u-mb-1">{t('schedPostsTitle')}</h3>
-      <p className="muted u-fs-11 u-mt-0 u-mb-2">{t('schedPostsHint')}</p>
+    <section className="chansched" aria-label={t('chatChannels:schedPostsTitle')}>
+      <h3 className="u-fs-13 u-mb-1">{t('chatChannels:schedPostsTitle')}</h3>
+      <p className="muted u-fs-11 u-mt-0 u-mb-2">{t('chatChannels:schedPostsHint')}</p>
 
       {loadFailed && (
         <div className="u-flex u-items-center u-gap-2 u-mb-2">
-          <span className="alert error u-fs-11" role="alert">{t('schedLoadError')}</span>
+          <span className="alert error u-fs-11" role="alert">{t('chatChannels:schedLoadError')}</span>
           <Button variant="secondary" size="sm" onClick={() => void reload()}>{tc('retry')}</Button>
         </div>
       )}
@@ -131,16 +131,16 @@ export function ChannelSchedulePanel({ channelId, agents }: Props): JSX.Element 
                   <span className="u-truncate"><strong>{known?.displayName ?? s.agentId}</strong> · {cadenceLabel(s.cronExpr)}</span>
                   <span className="muted u-truncate u-fs-11">{s.prompt}</span>
                   <span className="muted u-fs-10">
-                    {!known ? t('schedAgentRemoved') : s.enabled ? t('schedNextRun', { when: fmt(s.nextRunAt) }) : t('schedPaused')}
+                    {!known ? t('chatChannels:schedAgentRemoved') : s.enabled ? t('chatChannels:schedNextRun', { when: fmt(s.nextRunAt) }) : t('chatChannels:schedPaused')}
                   </span>
                   {/* ADR 0879 D7 — a schedule never fails silently. */}
                   {s.lastError && (
-                    <span className="u-fs-10 u-text-danger">{s.lastError.code === 'conversation_write_refused' ? t('schedLastRunNotPosted') : t('schedLastRunFailed', { reason: s.lastError.message })}</span>
+                    <span className="u-fs-10 u-text-danger">{s.lastError.code === 'conversation_write_refused' ? t('chatChannels:schedLastRunNotPosted') : t('chatChannels:schedLastRunFailed', { reason: s.lastError.message })}</span>
                   )}
                 </span>
                 {confirmingDeleteId === s.chatId ? (
                   <span className="u-flex u-items-center u-gap-1">
-                    <span className="muted u-fs-11">{t('schedConfirmDelete')}</span>
+                    <span className="muted u-fs-11">{t('chatChannels:schedConfirmDelete')}</span>
                     <Button variant="secondary" size="sm" disabled={busy} onClick={() => setConfirmingDeleteId(null)}>{tc('cancel')}</Button>
                     <Button ref={confirmRef} variant="primary" size="sm" disabled={busy} onClick={() => void run(async () => { await deleteChannelScheduledPost(channelId, s.chatId); setConfirmingDeleteId(null); })}>{tc('remove')}</Button>
                   </span>
@@ -148,10 +148,10 @@ export function ChannelSchedulePanel({ channelId, agents }: Props): JSX.Element 
                   <span className="u-flex u-items-center u-gap-1">
                     {known && (
                       <Button variant="secondary" size="sm" disabled={busy} onClick={() => void run(() => setChannelScheduledPostEnabled(channelId, s.chatId, !s.enabled))}>
-                        {s.enabled ? t('schedPauseCta') : t('schedResumeCta')}
+                        {s.enabled ? t('chatChannels:schedPauseCta') : t('chatChannels:schedResumeCta')}
                       </Button>
                     )}
-                    <Button variant="secondary" size="sm" disabled={busy} onClick={() => setConfirmingDeleteId(s.chatId)} aria-label={t('schedDeleteAria')}>
+                    <Button variant="secondary" size="sm" disabled={busy} onClick={() => setConfirmingDeleteId(s.chatId)} aria-label={t('chatChannels:schedDeleteAria')}>
                       {tc('remove')}
                     </Button>
                   </span>
@@ -161,33 +161,33 @@ export function ChannelSchedulePanel({ channelId, agents }: Props): JSX.Element 
           })}
         </ul>
       )}
-      {posts && posts.length === 0 && !loadFailed && <p className="muted u-fs-12 u-mb-2">{t('schedPostsEmpty')}</p>}
+      {posts && posts.length === 0 && !loadFailed && <p className="muted u-fs-12 u-mb-2">{t('chatChannels:schedPostsEmpty')}</p>}
 
       {agents.length === 0 ? (
-        <p className="muted u-fs-12">{t('schedNoAgents')}</p>
+        <p className="muted u-fs-12">{t('chatChannels:schedNoAgents')}</p>
       ) : (
         <div className="chansched-form u-flex u-flex-col u-gap-1">
           <label className="field">
-            <span className="field-label">{t('schedAgentLabel')}</span>
+            <span className="field-label">{t('chatChannels:schedAgentLabel')}</span>
             <select value={agentId} onChange={(e) => { setAgentId(e.target.value); setJustScheduled(false); }} disabled={busy}>
-              <option value="">{t('schedAgentPlaceholder')}</option>
+              <option value="">{t('chatChannels:schedAgentPlaceholder')}</option>
               {agents.map((a) => <option key={a.agentId} value={a.agentId}>{a.displayName}</option>)}
             </select>
           </label>
           <label className="field">
-            <span className="field-label">{t('schedPromptLabel')}</span>
-            <textarea value={prompt} onChange={(e) => { setPrompt(e.target.value); setJustScheduled(false); }} placeholder={t('schedPromptPlaceholder')} rows={2} maxLength={2000} disabled={busy} />
+            <span className="field-label">{t('chatChannels:schedPromptLabel')}</span>
+            <textarea value={prompt} onChange={(e) => { setPrompt(e.target.value); setJustScheduled(false); }} placeholder={t('chatChannels:schedPromptPlaceholder')} rows={2} maxLength={2000} disabled={busy} />
           </label>
           <div className="u-flex u-flex-wrap u-gap-2">
             <label className="field chansched-cad">
-              <span className="field-label">{t('schedCadenceLabel')}</span>
+              <span className="field-label">{t('chatChannels:schedCadenceLabel')}</span>
               <select value={frequency} onChange={(e) => setFrequency(e.target.value as Frequency)} disabled={busy}>
                 {FREQUENCIES.map((f) => <option key={f} value={f}>{t(`schedFreq_${f}`)}</option>)}
               </select>
             </label>
             {frequency === 'weekly' && (
               <label className="field chansched-cad">
-                <span className="field-label">{t('schedDayLabel')}</span>
+                <span className="field-label">{t('chatChannels:schedDayLabel')}</span>
                 <select value={dow} onChange={(e) => setDow(Number(e.target.value))} disabled={busy}>
                   {[0, 1, 2, 3, 4, 5, 6].map((d) => <option key={d} value={d}>{formatWeekday(d)}</option>)}
                 </select>
@@ -195,15 +195,15 @@ export function ChannelSchedulePanel({ channelId, agents }: Props): JSX.Element 
             )}
             {frequency !== 'hourly' && (
               <label className="field chansched-cad">
-                <span className="field-label">{t('schedTimeLabel')}</span>
+                <span className="field-label">{t('chatChannels:schedTimeLabel')}</span>
                 <input type="time" value={time} onChange={(e) => setTime(e.target.value)} disabled={busy} />
               </label>
             )}
           </div>
-          {tz && frequency !== 'hourly' && <p className="muted u-fs-10 u-mt-0 u-mb-0">{t('schedTzHint', { tz })}</p>}
+          {tz && frequency !== 'hourly' && <p className="muted u-fs-10 u-mt-0 u-mb-0">{t('chatChannels:schedTzHint', { tz })}</p>}
           <div className="u-flex u-items-center u-justify-between u-gap-2">
-            <span className="u-fs-11" role="status">{justScheduled ? t('schedScheduled') : ''}</span>
-            <Button variant="secondary" size="sm" disabled={busy || !agentId || !prompt.trim()} onClick={onCreate}>{t('schedCreateCta')}</Button>
+            <span className="u-fs-11" role="status">{justScheduled ? t('chatChannels:schedScheduled') : ''}</span>
+            <Button variant="secondary" size="sm" disabled={busy || !agentId || !prompt.trim()} onClick={onCreate}>{t('chatChannels:schedCreateCta')}</Button>
           </div>
         </div>
       )}

@@ -1,17 +1,20 @@
 /**
  * ADR 0139 — the pure navigation resolver.
  *
- * `resolveNav` overlays a (tenant ← user) `MenuConfig` on the declared
- * `FEATURES` nav and returns the grouped, ordered workspace + admin rails. It
+ * `resolveNav` overlays an (adopter ← tenant ← user) `MenuConfig` on the declared
+ * `FEATURES` nav (ADR 1106 D2 added the adopter base layer) and returns the grouped, ordered workspace + admin rails. It
  * does NOT re-implement grouping: it applies the sparse overrides, re-runs the
  * feature-toggle hard gate, then routes through the ONE shared `navGroups`
  * primitive (chrome/features.tsx) before applying header rename/reorder. With
  * empty layers + allow-all access it reproduces today's `WORKSPACE_NAV` /
  * `ADMIN_NAV_GROUPS` exactly (pinned by resolveNav.test.ts).
  */
-import type { FeatureRoute, FeatureTier } from '../featureTypes.js';
+import type { FeatureNav, FeatureRoute, FeatureTier } from '../featureTypes.js';
 import { navGroups, groupRank, type NavGroup } from '../features.js';
-import { EMPTY_MENU_CONFIG, type HeaderDef, type ItemOverride, type MenuConfig } from './types.js';
+import {
+  EMPTY_ADOPTER_MENU, EMPTY_MENU_CONFIG,
+  type AdopterHeaderDef, type AdopterItemOverride, type AdopterMenuConfig, type HeaderDef, type ItemOverride, type MenuConfig,
+} from './types.js';
 
 export interface ResolvedNav {
   workspace: NavGroup[];
@@ -36,6 +39,9 @@ export type AccessPredicate = (featureId?: string) => boolean;
 
 export interface ResolveNavInput {
   features: FeatureRoute[];
+  /** ADR 1106 D2 — the adopter's build-time base layer (`src/adopter/menu.ts`).
+   *  The only layer whose renames and header `labelKey`s are honoured. */
+  adopter?: AdopterMenuConfig;
   tenant?: MenuConfig;
   user?: MenuConfig;
   access: AccessPredicate;
@@ -60,17 +66,52 @@ export function authorityAllows(f: FeatureRoute, authority?: NavAuthority): bool
   return true;
 }
 
-/** Merge the two layers into one effective config (user wins, per field). */
-export function mergeLayers(tenant: MenuConfig, user: MenuConfig): MenuConfig {
+/** Merge layers into one effective config, lowest first (a later layer wins,
+ *  per field): `mergeLayers(adopter, tenant, user)`. */
+export function mergeLayers(...layers: MenuConfig[]): MenuConfig {
   const items: Record<string, ItemOverride> = {};
-  for (const [path, ov] of Object.entries(tenant.items)) items[path] = { ...ov };
-  for (const [path, ov] of Object.entries(user.items)) items[path] = { ...items[path], ...ov };
-
   const headers = new Map<string, HeaderDef>();
-  for (const h of tenant.headers) headers.set(h.id, { ...h });
-  for (const h of user.headers) headers.set(h.id, { ...headers.get(h.id), ...h });
-
+  for (const layer of layers) {
+    for (const [path, ov] of Object.entries(layer.items)) items[path] = { ...items[path], ...ov };
+    for (const h of layer.headers) headers.set(h.id, { ...headers.get(h.id), ...h });
+  }
   return { items, headers: [...headers.values()] };
+}
+
+/**
+ * The effective placement of the three layers, `adopter ← tenant ← user`. The
+ * Menu settings editor reads this same merge, so what it shows and what the rails
+ * render cannot differ. Entry and header WORDS are never read from it: they come
+ * from the adopter layer object alone (`adopterNav`, `adopterHeaderKeys`), so a
+ * stored row cannot rename anything whatever it holds.
+ */
+export function effectiveMenuConfig(adopter: AdopterMenuConfig, ...stored: MenuConfig[]): MenuConfig {
+  return mergeLayers(adopter, ...stored);
+}
+
+/**
+ * ADR 1106 D2 — apply an adopter rename to a declared nav entry. Setting
+ * `label` and/or `labelKey` replaces the declared label PAIR (a declared host
+ * key would otherwise beat an adopter literal); `hint`/`hintKey` likewise. An
+ * override without words returns the entry unchanged.
+ */
+export function adopterNav(nav: FeatureNav, ov: AdopterItemOverride | undefined): FeatureNav {
+  if (!ov) return nav;
+  const renamesLabel = ov.label !== undefined || ov.labelKey !== undefined;
+  const renamesHint = ov.hint !== undefined || ov.hintKey !== undefined;
+  if (!renamesLabel && !renamesHint) return nav;
+  const out: FeatureNav = { ...nav };
+  if (renamesLabel) {
+    delete out.label; delete out.labelKey;
+    if (ov.label !== undefined) out.label = ov.label;
+    if (ov.labelKey !== undefined) out.labelKey = ov.labelKey;
+  }
+  if (renamesHint) {
+    delete out.hint; delete out.hintKey;
+    if (ov.hint !== undefined) out.hint = ov.hint;
+    if (ov.hintKey !== undefined) out.hintKey = ov.hintKey;
+  }
+  return out;
 }
 
 /**
@@ -79,12 +120,15 @@ export function mergeLayers(tenant: MenuConfig, user: MenuConfig): MenuConfig {
  * group order honours an override's `order`, falling back to GROUP_ORDER rank.
  * Stable sort keeps equal ranks in their incoming (navGroups) order.
  */
-function applyHeaderOverrides(groups: NavGroup[], headers: Map<string, HeaderDef>): NavGroup[] {
+function applyHeaderOverrides(groups: NavGroup[], headers: Map<string, HeaderDef>, labelKeys: ReadonlyMap<string, string>): NavGroup[] {
   const decorated = groups.map((g) => {
     const h = headers.get(g.id);
     if (h?.label != null && h.label !== '') {
       return { ...g, label: h.label, custom: true };
     }
+    // ADR 1106 D2 — an adopter header key, read by `navGroupTitle` (navText.ts).
+    const key = labelKeys.get(g.id);
+    if (key) return { ...g, labelKey: key };
     return g;
   });
   const rankOf = (id: string): number => {
@@ -102,8 +146,8 @@ function applyHeaderOverrides(groups: NavGroup[], headers: Map<string, HeaderDef
 /**
  * Resolve the effective navigation. Pure: no DOM / cookie / network access.
  */
-export function resolveNav({ features, tenant = EMPTY_MENU_CONFIG, user = EMPTY_MENU_CONFIG, access, authority }: ResolveNavInput): ResolvedNav {
-  const merged = mergeLayers(tenant, user);
+export function resolveNav({ features, adopter = EMPTY_ADOPTER_MENU, tenant = EMPTY_MENU_CONFIG, user = EMPTY_MENU_CONFIG, access, authority }: ResolveNavInput): ResolvedNav {
+  const merged = effectiveMenuConfig(adopter, tenant, user);
   const knownHeaderIds = new Set(merged.headers.map((h) => h.id));
 
   const effective: FeatureRoute[] = [];
@@ -136,7 +180,8 @@ export function resolveNav({ features, tenant = EMPTY_MENU_CONFIG, user = EMPTY_
     const orderEff = ov.order ?? f.nav.order;
 
     // exactOptionalPropertyTypes: only set `order` when defined (never `: undefined`).
-    const navEff = { ...f.nav, group: groupEff, ...(orderEff !== undefined ? { order: orderEff } : {}) };
+    // 4. words — an adopter rename (ADR 1106 D2); never from a stored layer.
+    const navEff = { ...adopterNav(f.nav, adopter.items[f.path]), group: groupEff, ...(orderEff !== undefined ? { order: orderEff } : {}) };
     // A saved legacy `tier` override is deliberately ignored. The declared
     // tier selects the route shell and its authority gate; menu configuration
     // may arrange a route only inside that boundary.
@@ -150,9 +195,9 @@ export function resolveNav({ features, tenant = EMPTY_MENU_CONFIG, user = EMPTY_
   const siteHeaders = filterByTier(headerMap, 'site');
 
   return {
-    workspace: applyHeaderOverrides(navGroups(effective.filter((f) => f.tier === 'workspace')), wsHeaders),
-    admin: applyHeaderOverrides(navGroups(effective.filter((f) => f.tier === 'admin')), adHeaders),
-    site: applyHeaderOverrides(navGroups(effective.filter((f) => f.tier === 'site')), siteHeaders),
+    workspace: applyHeaderOverrides(navGroups(effective.filter((f) => f.tier === 'workspace')), wsHeaders, adopterHeaderKeys(adopter.headers, 'workspace')),
+    admin: applyHeaderOverrides(navGroups(effective.filter((f) => f.tier === 'admin')), adHeaders, adopterHeaderKeys(adopter.headers, 'admin')),
+    site: applyHeaderOverrides(navGroups(effective.filter((f) => f.tier === 'site')), siteHeaders, adopterHeaderKeys(adopter.headers, 'site')),
   };
 }
 
@@ -169,6 +214,11 @@ export function nextHeaderId(existing: Iterable<string>): string {
   const set = new Set(existing);
   while (set.has(`hdr_${n}`)) n += 1;
   return `hdr_${n}`;
+}
+
+/** The adopter's header `labelKey`s in one tier, by header id. */
+export function adopterHeaderKeys(headers: readonly AdopterHeaderDef[], tier: FeatureTier): Map<string, string> {
+  return new Map(headers.flatMap((h) => (h.labelKey && h.tier === tier ? [[h.id, h.labelKey] as const] : [])));
 }
 
 function filterByTier(headers: Map<string, HeaderDef>, tier: FeatureTier): Map<string, HeaderDef> {

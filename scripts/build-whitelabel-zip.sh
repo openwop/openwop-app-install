@@ -75,7 +75,14 @@ mkdir -p "$OUT_DIR"
 # ADR 1048 — `packs/.adopter-manifest.json` is the adopter's pack attestation. An
 # upstream copy would be merged into every adopter on sync and could attest
 # packs on the adopter's behalf, so upstream may never track one.
-ADOPTER_PATHS=(frontend/react/src/adopter backend/typescript/src/adopter backend/typescript/test/adopter packs/.adopter-manifest.json)
+# ADR 1210 D2 — `scripts/adopter-check.sh` is the fork's own gate step, which
+# `npm run ci` and the pre-push hook run when present. An upstream copy would
+# land in every fork on sync and either overwrite its check or switch one on in a
+# fork that has none, so upstream may never track one either.
+# ADR 1208 D3 — adopter film scene/transition descriptors live under contracts/adopter/.
+# ADR 1241 Q18 (core-shrink G5) — `distributions/core-delta.json` is the fork's
+# own addition to upstream core; an upstream copy would add core ids in every fork.
+ADOPTER_PATHS=(frontend/react/src/adopter backend/typescript/src/adopter backend/typescript/test/adopter contracts/adopter packs/.adopter-manifest.json scripts/adopter-check.sh distributions/core-delta.json)
 ADOPTER_TRACKED="$(git -C "$ROOT" ls-tree -r --name-only HEAD -- "${ADOPTER_PATHS[@]}")"
 if [[ -n "$ADOPTER_TRACKED" ]]; then
   echo "[whitelabel-zip] FAIL: openwop-app tracks files under an adopter-owned path (ADR 1031):" >&2
@@ -87,6 +94,20 @@ fi
 # Tracked files only, the whole repo, under a clean top-level dir.
 echo "[whitelabel-zip] archiving HEAD @ $(git -C "$ROOT" rev-parse --short HEAD) → $ZIP"
 git -C "$ROOT" archive --format=zip --prefix="$PREFIX" -o "$ZIP" HEAD
+
+# ADR 1241 Q18 (core-shrink G5) — `distributions/upstream-core.json`, the release's
+# core. Produced exactly once: here in openwop-app, from the ARCHIVED commit. The
+# openwop-app-install mirror tracks it (publish-install-repo.sh `git add -A`s the
+# unzipped bundle) and rebuilds the zip with this script, so there a tracked stamp
+# is VERIFIED against that commit's bundles.json and kept, never regenerated: its
+# `commit` must keep naming openwop-app's release commit (#6770 review).
+if git -C "$ROOT" cat-file -e HEAD:distributions/bundles.json 2>/dev/null; then
+  node "$ROOT/scripts/lib/stamp-upstream-core.mjs" zip "$ROOT" "$ZIP" "$PREFIX"
+  if ! unzip -Z1 "$ZIP" | grep -xF "${PREFIX}distributions/upstream-core.json" >/dev/null; then  # no -q: an early grep exit SIGPIPEs unzip under pipefail
+    echo "[whitelabel-zip] FATAL: distributions/upstream-core.json is not in the zip (ADR 1241 Q18)." >&2
+    exit 1
+  fi
+fi
 
 # Strip the steward's REAL env files but KEEP `*.example`. We can't use a
 # broad `zip -d "*/.env.*"` glob — that would also delete the secret-free
@@ -190,6 +211,37 @@ done < <(unzip -Z1 "$ZIP" | grep -E '\.md$' || true)
 if (( ${#STEWARD_DROP[@]} > 0 )); then
   echo "[whitelabel-zip] stripping ${#STEWARD_DROP[@]} steward-internal doc(s) (not adopter deliverables)"
   zip -q -d "$ZIP" "${STEWARD_DROP[@]}" || [[ $? -eq 12 ]]
+fi
+
+# `scripts/docs-lane-opaque.tsv` (ADR 1228) lists test files by path, and the
+# docs-lane self-test (`test-docs-lane.sh`) fails when a row names a file that
+# does not exist. The strips above remove files it lists (today
+# `test/steward/adr-status-not-stale.test.ts`), so a shipped copy made every
+# adopter's selftests lane red: MEASURED 2026-12-11 on KickTodo #192, train
+# 192-r4 ("docs lane: 75 passed, 1 failed"). Drop each row whose path is no
+# longer in the zip. Rows are `path<TAB>…`; `#` comment lines are kept as they are.
+DL_TSV="scripts/docs-lane-opaque.tsv"
+# Listing first: `unzip | grep -q` under pipefail reads SIGPIPE as "not in the zip"
+# once the listing outgrows the pipe buffer, and this block was then skipped silently.
+DL_LISTING="$(unzip -Z1 "$ZIP")"
+if grep -qxF "${PREFIX}${DL_TSV}" <<<"$DL_LISTING"; then
+  DL_TMP="$(mktemp -d)"
+  unzip -Z1 "$ZIP" > "$DL_TMP/members"
+  mkdir -p "$DL_TMP/${PREFIX}scripts"
+  unzip -p "$ZIP" "${PREFIX}${DL_TSV}" \
+    | awk -F'\t' -v prefix="$PREFIX" -v members="$DL_TMP/members" '
+        BEGIN { while ((getline m < members) > 0) have[m] = 1 }
+        $0 !~ /^#/ && $1 ~ /\// && !((prefix $1) in have) { dropped++; print $1 > "/dev/stderr"; next }
+        { print }
+        END { if (dropped) printf "%d\n", dropped > "/dev/stderr" }' \
+    > "$DL_TMP/${PREFIX}${DL_TSV}" 2> "$DL_TMP/dropped"
+  if [ -s "$DL_TMP/dropped" ]; then
+    echo "[whitelabel-zip] $DL_TSV: dropping rows for stripped test files:"
+    sed '$d' "$DL_TMP/dropped" | sed 's/^/  /'
+    ZIP_ABS="$(cd "$(dirname "$ZIP")" && pwd)/$(basename "$ZIP")"   # OUT_DIR may be relative
+    ( cd "$DL_TMP" && zip -q "$ZIP_ABS" "${PREFIX}${DL_TSV}" )
+  fi
+  rm -rf "$DL_TMP"
 fi
 
 # Fail loudly if any REAL (non-example) .env file survived — e.g. a future

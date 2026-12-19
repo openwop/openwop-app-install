@@ -29,7 +29,7 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createOrg, listOrgs } from '../src/host/accessControlService.js';
 import {
-  getCampaign, getTemplate, setSenderAddress, createTemplate, createCampaign, sendCampaign,
+  getCampaign, getTemplate, setEmailSender, createTemplate, createCampaign, sendCampaign,
 } from '../src/features/email/emailService.js';
 
 const TENANT = 'default';
@@ -98,7 +98,7 @@ describe('CFP-1 — get-campaign: the app-state read path', () => {
     // A NON-draft campaign in the same org, so the draft-only filter can fail: an empty
     // audience exhausts on the first pass, which marks the campaign 'sent'.
     const orgId = (await listOrgs(TENANT))[0]!.orgId;
-    await setSenderAddress(TENANT, orgId, 'news@acme.test', 'u-1');
+    await setEmailSender(TENANT, orgId, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u-1');
     const prevBase = process.env.OPENWOP_EMAIL_LINK_BASE_URL;
     process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';
     let sentId = '';

@@ -15,6 +15,9 @@
  *   - the tenant's open Stripe subscriptions (plan + bundle add-ons) are
  *     canceled FIRST (MyndHyve R2): if that fails the delete is refused (503)
  *     and nothing is wiped, so a deleted account is never left being billed.
+ *     (Core-shrink S9: billing does this through the account-deletion hook seam,
+ *     `host/accountDeletion.ts`, registered from `billing/feature.ts`. A build
+ *     without billing runs no hook and reports zero subscriptions.)
  *
  * What the account delegated in OTHER tenants (API keys, CLI logins, pairings)
  * is revoked first too, as the admin erase route does (ADR 0833 D7).
@@ -42,8 +45,8 @@ import { eraseTenantOwnedUsage } from '../providers/managedProvider.js';
 import { OpenwopError } from '../types.js';
 import type { Storage } from '../storage/storage.js';
 import { createLogger } from '../observability/logger.js';
-import { clearTenantSecretCache, resolveSecret } from '../byok/secretResolver.js';
-import { cancelTenantStripeSubscriptions, STRIPE_KEY_REF } from '../features/billing/billingService.js';
+import { clearTenantSecretCache } from '../byok/secretResolver.js';
+import { runAccountDeletionHooks } from '../host/accountDeletion.js';
 import { bumpSessionEpoch, getUser, sessionEpochOf, type UserStatus } from '../features/users/usersService.js';
 import { userErased } from '../features/users/emit.js';
 import { notifySubjectErased } from '../host/delegatedSubject.js';
@@ -63,7 +66,7 @@ import { exportSubject, type SubjectExportResult } from '../host/subjectExport.j
 import { takeShared } from '../host/sharedRateLimit.js';
 import { completeDsarRequest } from '../host/dsarRequestLog.js';
 import { recordGovernanceDecision } from '../host/governanceDecisionLog.js';
-import { hashSubjectKey } from '../features/consent/consentService.js';
+import { hashSubjectKey } from '../host/subjectKeyHash.js';
 import {
   sharedWorkspaceMembershipsForSubject,
   countOwners,
@@ -74,9 +77,13 @@ import {
 const log = createLogger('routes.account');
 
 /** ADR 1170 — one self-serve export per subject per minute, across every
- *  instance (the shared counter, ADR 0934; `open` failure posture falls back to a
- *  per-process window). A brake on an expensive read, not a security boundary:
- *  the export only ever returns the caller's own data. */
+ *  instance (the shared counter, ADR 0934). The export only ever returns the
+ *  caller's own data, but from EVERY workspace they belong to, so the limit fails
+ *  CLOSED (ADR 0934 D2 correction, 2026-12-07): when the shared count cannot be
+ *  read or swapped the request is a 503 `service_unavailable` with `Retry-After`,
+ *  never a per-process fallback that does not know about exports already counted.
+ *  Known limit: the window is FIXED, so "1 per 60 s" admits at most 2 in any
+ *  sliding 60 s (one at the end of a window, one at the start of the next). */
 const SELF_EXPORT_WINDOW_S = 60;
 /** The whole request's budget. Workspaces still unread when it runs out are
  *  listed as `skipped` so the person can export again for the rest (review). */
@@ -98,7 +105,7 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
         throw new OpenwopError('unauthenticated', 'A data export needs a signed-in user.', 401);
       }
       const now = Date.now();
-      const take = await takeShared({ scope: 'account.data-export', key: subject, limit: 1, windowS: SELF_EXPORT_WINDOW_S, failure: 'open' });
+      const take = await takeShared({ scope: 'account.data-export', key: subject, limit: 1, windowS: SELF_EXPORT_WINDOW_S, failure: 'closed' });
       if (!take.allowed) {
         res.setHeader('Retry-After', String(take.retryAfterS));
         throw new OpenwopError('rate_limited', 'You exported your data a moment ago. Try again shortly.', 429, { retryAfterS: take.retryAfterS });
@@ -233,8 +240,11 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
       //
       // MyndHyve R2 — (1) stops the tenant's recurring charges before the wipe
       // deletes the billing rows that name them. ONE Stripe client
-      // (`features/billing/stripeApi.ts`) via the billing service.
-      const billing = await cancelTenantStripeSubscriptions(tenantId, await resolveSecret(STRIPE_KEY_REF));
+      // (`host/stripe/stripeApi.ts`) via the billing service.
+      // Core-shrink S9 — reached through the account-deletion hooks (billing
+      // registers one); a hook's throw propagates here exactly as the inline
+      // call's did, before anything irreversible.
+      const { subscriptions: billing } = await runAccountDeletionHooks(tenantId, req.userId ? { actingUserId: req.userId } : {});
 
       if (erasedUser) {
         // (2) `prevStatus` is read from the row the swap LANDS on, not from the
@@ -252,9 +262,9 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
           log.error('account-delete: delegation revocation failed — delete stopped', { tenantId, error: err instanceof Error ? err.message : String(err) });
           throw new OpenwopError(
             'internal_error',
-            `Deleting your account did not finish. Some of your API keys or app connections may already be revoked${billing.canceled.length > 0 ? ', and your subscription has been canceled' : ''}. Sign in again and retry the delete.`,
+            `Deleting your account did not finish. Some of your API keys or app connections may already be revoked${billing.canceled > 0 ? ', and your subscription has been canceled' : ''}. Sign in again and retry the delete.`,
             500,
-            { stage: 'revoke_delegations', stripeSubscriptionsCanceled: billing.canceled.length },
+            { stage: 'revoke_delegations', stripeSubscriptionsCanceled: billing.canceled },
           );
         }
       }
@@ -380,7 +390,7 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
         // failing backend only in a server log made "named, never folded into the success
         // count" true inside the process and false at the API boundary: the caller was
         // told `{deleted:true}` either way.
-        payload: { ...counts, hostExtRows: hostExt.deleted, hostExtGhostRows: hostExt.ghostRows, hostExtCollections: hostExt.collections, membershipsRemoved, vectorRows: vectors.purged, vectorBackends: vectors.backends, vectorBackendsFailed: vectors.failed, stripeSubscriptionsCanceled: billing.canceled.length, stripeSubscriptionsAlreadyEnded: billing.alreadyEnded.length, stripeSubscriptionsUnknown: billing.unknownToStripe.length },
+        payload: { ...counts, hostExtRows: hostExt.deleted, hostExtGhostRows: hostExt.ghostRows, hostExtCollections: hostExt.collections, membershipsRemoved, vectorRows: vectors.purged, vectorBackends: vectors.backends, vectorBackendsFailed: vectors.failed, stripeSubscriptionsCanceled: billing.canceled, stripeSubscriptionsAlreadyEnded: billing.alreadyEnded, stripeSubscriptionsUnknown: billing.unknown },
       });
 
       // ADR 1191 — the teardown finished: drop its progress record, then compare
@@ -409,7 +419,7 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
         ...counts,
         toggleOverridesPurged: toggleOverrides.length,
         membershipsRemoved,
-        stripeSubscriptionsCanceled: billing.canceled.length,
+        stripeSubscriptionsCanceled: billing.canceled,
         // KB-2 R2 — `vectorBackendsFailed` non-empty means the delete is INCOMPLETE.
         // It is reported rather than folded into a bare `deleted:true` (see the audit
         // payload above); `deleted` stays true because the tenant's own rows ARE gone.

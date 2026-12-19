@@ -70,10 +70,26 @@ declareCollection('custom-domains:meta', { // ADR 1169 P2
   owner: 'host', description: 'The shared version counter bumped on every custom-domain change, so each instance rebuilds its hostname cache', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row, advanced in place and never deleted' },
 });
 async function bumpDomainsVersion(): Promise<void> {
+  // ADR 0695 sweep (2026-12-19) — was get-then-put: two concurrent mutations both
+  // wrote N+1, so a reader that rebuilt between them saw no second move and kept
+  // a map missing the later change until the TTL fallback. Bounded CAS loop.
   try {
-    const cur = await domainsMeta.get('version');
-    await domainsMeta.put({ id: 'version', tenantId: '__meta', value: (cur?.value ?? 0) + 1 });
+    for (let attempt = 0; attempt < DOMAINS_VERSION_CAS_ATTEMPTS; attempt += 1) {
+      if (attempt > 0) await new Promise((res) => setTimeout(res, Math.random() * 25));
+      const cur = (await domainsMeta.get('version')) ?? null;
+      if (await domainsMeta.compareAndSwap(cur, { id: 'version', tenantId: '__meta', value: (cur?.value ?? 0) + 1 })) return;
+    }
+    log.warn('custom_domains_version_contention', { attempts: DOMAINS_VERSION_CAS_ATTEMPTS });
   } catch { /* best-effort — the TTL fallback still bounds staleness */ }
+}
+
+/** ADR 0695 sweep — the bound `usageRollup.ts` / `workflowBudgets.ts` use. */
+const DOMAINS_VERSION_CAS_ATTEMPTS = 8;
+
+/** Test seam (ADR 0695 sweep witness). */
+export async function __bumpDomainsVersionForTest(): Promise<number> {
+  await bumpDomainsVersion();
+  return (await domainsMeta.get('version'))?.value ?? 0;
 }
 
 const MAX_PER_ORG = 20;

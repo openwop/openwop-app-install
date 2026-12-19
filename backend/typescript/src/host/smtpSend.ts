@@ -140,13 +140,16 @@ export function classifySmtpFailure(err: unknown): SmtpFailureClass {
 /**
  * Send `args` over SMTP as the resolved `smtp` connection. `ledgerKey` is the
  * fork-stable key the caller already checked (miss) — we `recordSend` on accept.
- * `makeTransport` is injectable for tests (default: nodemailer over TCP).
+ * `makeTransport` is injectable for tests (default: nodemailer over TCP). `finalize` makes the
+ * message to send from `args`, called once the connection and the dial checks have passed (an
+ * unsubscribe link is a stored row, so a send that cannot happen must not make one).
  */
 export async function sendViaSmtp(
   deps: EmailAdapterDeps,
   args: EmailSendArgs,
   ledgerKey: string,
   makeTransport: SmtpTransportFactory = defaultTransportFactory,
+  finalize?: () => Promise<EmailSendArgs>,
 ): Promise<EmailSendResult> {
   const provider = 'smtp';
   const resolved = await resolveConnectionCredential({
@@ -157,6 +160,8 @@ export async function sendViaSmtp(
     ...(deps.orgId ? { orgId: deps.orgId } : {}),
   });
   if (!resolved) return { sent: false, provider, error: 'email_not_connected' };
+  // ADR 1214 P2 — connected, but the provider is down: not a reconnect.
+  if ('unavailable' in resolved) return { sent: false, provider, error: 'email_provider_unavailable' };
 
   const cfg = parseSmtpConfig(resolved.secret);
   if (!cfg) return { sent: false, provider, error: 'smtp_config_invalid' };
@@ -189,6 +194,7 @@ export async function sendViaSmtp(
     ...(servername ? { servername } : {}),
   });
 
+  if (finalize) args = await finalize();
   const lu = listUnsubscribeHeaders(args);
   const msg: SmtpMessage = {
     from: args.fromName !== undefined ? { name: args.fromName, address: args.from } : args.from,
@@ -218,7 +224,7 @@ export async function sendViaSmtp(
       reasonCode: `smtp_${failure}`,
       ...(responseCode !== undefined ? { responseCode } : {}),
     });
-    return { sent: false, provider, error: 'email_request_failed' };
+    return { sent: false, provider, error: 'email_request_failed', ...(failure === 'rejected' ? { rejected: true as const } : {}) };
   }
 
   const messageId = info.messageId ?? '';

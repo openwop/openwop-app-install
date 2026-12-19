@@ -30,7 +30,7 @@ import { getReview, type ReviewAuthCtx } from '../../host/reviewProjection.js';
 import { resolveEffectiveAccess } from '../../host/accessControlService.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { normalizeHandoffRecord, type HandoffRecordV1 } from '../../host/handoff/handoffRecord.js';
-import { callerHoldsTenantScope } from '../featureRoute.js';
+import { callerHoldsTenantScope, requireFeatureEnabled } from '../featureRoute.js';
 import { reviewerOf } from '../../routes/interrupts.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -62,6 +62,11 @@ async function targetMayDecide(storage: RouteDeps['storage'], tenantId: string, 
   return !!review && review.status === 'pending' && review.canDecide !== false;
 }
 
+/** Core-shrink Wave 1 (ADR 1106 D3.5) — the toggle + plan choke every handoff
+ *  route enters first: 404 when OFF for the workspace, 403 when only the plan
+ *  refuses. Literal ids, so this module does not import `feature.ts` (a cycle). */
+const gate = (req: Request): Promise<unknown> => requireFeatureEnabled(req, 'structured-handoffs', 'Structured handoffs');
+
 export function registerApprovalHandoffRoutes(deps: RouteDeps): void {
   const { app } = deps;
   const reviewAs = async (req: Request, reviewId: string) => {
@@ -75,6 +80,7 @@ export function registerApprovalHandoffRoutes(deps: RouteDeps): void {
 
   app.get('/host/openwop-app/reviews/:reviewId/handoff', async (req, res, next) => {
     try {
+      await gate(req);
       await requireProtocolScope(req, 'runs:read');
       const { review } = await reviewAs(req, req.params.reviewId ?? '');
       if (!review) throw new OpenwopError('not_found', 'Review not found.', 404, {});
@@ -84,6 +90,7 @@ export function registerApprovalHandoffRoutes(deps: RouteDeps): void {
 
   app.post('/host/openwop-app/reviews/:reviewId/handoff', async (req, res, next) => {
     try {
+      await gate(req);
       await requireProtocolScope(req, 'approvals:respond');
       const tenantId = tenantOf(req);
       const { review, holdsRespond, me } = await reviewAs(req, req.params.reviewId ?? '');

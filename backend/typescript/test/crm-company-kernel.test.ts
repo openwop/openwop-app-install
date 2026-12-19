@@ -15,7 +15,7 @@ import { openStorage } from '../src/storage/index.js';
 import {
   createCompany, getCompany, casUpdateCompany, migrateCompaniesToKernel, type Company,
 } from '../src/features/crm/entities/companies.js';
-import { getEntityType, getSystemEntity, queryEntities } from '../src/features/entities/entitiesService.js';
+import { getEntityType, getSystemEntity, queryEntities } from '../src/host/contentKernel/entitiesService.js';
 import { readPublicEntities } from '../src/features/entities/publicRead.js';
 
 const T = 'tenant-crm-kernel';

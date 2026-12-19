@@ -19,10 +19,18 @@
 # PRIORITY CLASSES (ADR 1232 D2). When the slot frees, the waiter that goes next
 # is chosen by, in order:
 #   1. age: a waiter that has waited OPENWOP_HEAVY_STARVE_MIN (default 60) is
-#      served before every younger one, so no class starves;
+#      served before every younger one, so no class starves. AMONG AGED
+#      waiters it is first come, first served by enqueue time, class only
+#      breaking a tie (CORRECTED 2026-12-07: class order among the aged let
+#      aged trains beat an older aged pre-pr for 3 h+ and two agent jobs gave
+#      up at their 2 h bound);
 #   2. class, highest first:
 #        train   a merge-train gate (and its bisect sub-gates)
 #        pre-pr  a pre-PR check: `npm run ci` / ci:quick by hand or pre-push
+#        prove   the Tracegate daemon proving the next train's tree ahead of it
+#                (ADR 1237 P4; user decision 2026-12-08: above agent, below
+#                pre-pr). It yields to any gate mid-run, so it never holds up a
+#                train; a pre-pr check waits at most one prove hold.
 #        agent   an exploratory or agent run (the default)
 #        health  a drain main-health quick check
 #      `deploy` is a class too, but it never takes the slot: a deploy waits
@@ -34,7 +42,12 @@
 # name decides, by this fixed table (so existing callers keep working):
 #   *:deploy, *:deploy:*      -> deploy     *main-health*, *:health -> health
 #   drain:*, night:*, heartbeat:*, rm:*, smash-gate:*, *:train* -> train
-#   *:ci, *:ci-quick          -> pre-pr     anything else           -> agent
+#   *:ci, *:ci-quick          -> pre-pr     *:prove, *:prove:*      -> prove
+#   anything else             -> agent
+# An OLDER copy (another repo before its next host sync) does not know `prove`:
+# it reads such a ticket by owner name, as agent. Until every copy is synced a
+# prove waiter can therefore be passed by an older copy's earlier agent waiter
+# (a priority inversion, never two holders: the slot is still one mkdir).
 #
 # --light marks a SHORT job: at most ~5 test files, or one static check. It
 # goes before heavy waiters of ITS OWN class, never before a higher class
@@ -47,13 +60,21 @@
 #                 wait     hold
 #   train        14400    43200   (a bisecting train runs several gates)
 #   pre-pr       14400    10800
+#   prove         3600     7200   (a speculation an hour old is likely stale:
+#                                   it gives up, and the next tick re-plans)
 #   agent         7200     7200
 #   health       14400     5400
 # Override with OPENWOP_HEAVY_MAX_WAIT_<CLASS> / OPENWOP_HEAVY_MAX_HOLD_<CLASS>
 # (CLASS upper-case, PRE_PR for pre-pr), or for every class with
 # OPENWOP_HEAVY_MAX_WAIT / OPENWOP_HEAVY_MAX_HOLD, or per call with --max-wait /
 # --max-hold. Past its wait a waiter gives up loudly: exit 75, a line on stderr,
-# a `gave-up` row in the history. Past its hold the holder stops its command
+# a `gave-up` row in the history. An AGED pre-pr or agent waiter does not give
+# up while it waits only for a holder or an older aged waiter in this slot:
+# that work is itself bounded by max hold, and giving up would discard the
+# turn aging earned it (2026-12-07). The hold has a ceiling,
+# OPENWOP_HEAVY_AGED_WAIT_X (default 3) times its max wait, because a stopped
+# waiter or a lease-less holder ahead of it is NOT bounded. It still gives up
+# while it waits on memory or another repo's slot. Past its hold the holder stops its command
 # (TERM to the whole process tree, KILL after OPENWOP_HEAVY_KILL_GRACE_S,
 # default 30) and exits 124: a wedged step must not keep the machine
 # (MEASURED 2026-12-03: kicktodo's stale self-test hung inside the slot 1 h 50 m).
@@ -81,10 +102,18 @@
 # OPENWOP_HEAVY_BESIDE_LOAD_PCT (default 60) percent of the cores. Otherwise
 # it waits like any other job: one heavy job at a time.
 #
+# BESIDE SHADOW (ADR 1253 D5). While BESIDE is off, a --light pre-pr or agent
+# waiter still evaluates that same rule on every poll and notes the first moment
+# it would have been admitted. Its history row carries, as `beside_shadow_s`, the
+# seconds between that moment and its real grant (or give-up): the wait a beside
+# run would have removed. It changes nothing about who runs when. It is an upper
+# bound: the one-beside-job-at-a-time limit is not modelled, so two waiters in
+# the same gap both count it.
+#
 # HISTORY (ADR 1232 D7). Every grant, give-up, nested run and unslotted run is
 # appended to OPENWOP_HEAVY_HISTORY (default <state dir>/history.tsv), one
 # tab-separated line: end epoch, end UTC, owner, class, light, outcome, waited
-# s, held s, exit, host, pid, beside, load at grant, token. Outcomes: ran,
+# s, held s, exit, host, pid, beside, load at grant, token, beside shadow s. Outcomes: ran,
 # gave-up, expired (max hold), lost (lease), nested, unslotted, off.
 # `--status` summarises the last 24 h; `--history N` prints the last N lines.
 #
@@ -123,6 +152,8 @@
 #   OPENWOP_HEAVY_STARVE_MIN   age that beats class (default 60; legacy name
 #                              OPENWOP_HEAVY_LIGHT_STARVE_MIN is still read)
 #   OPENWOP_HEAVY_LIGHT_MAX_MIN  a light job running longer warns (default 10)
+#   OPENWOP_HEAVY_AGED_WAIT_X  ceiling on an aged pre-pr/agent waiter's held max
+#                              wait, as a multiple of it (default 3; 1 = no hold)
 #   OPENWOP_HEAVY_SLOT=off     no slot at all: run the command directly (CI
 #                              containers, machines without the slot dir)
 #   OPENWOP_HEAVY_HELD         set BY heavy.sh for its command (see Nesting)
@@ -153,6 +184,8 @@ PHASE_GRACE_S="${OPENWOP_HEAVY_PHASE_GRACE_S:-3600}"
 # mkdir and the owner write.
 ORPHAN_S="${OPENWOP_HEAVY_ORPHAN_S:-60}"
 BESIDE="${OPENWOP_HEAVY_BESIDE:-off}"
+# An aged pre-pr/agent waiter's held max wait still ends at this multiple of it.
+AGED_WAIT_X="${OPENWOP_HEAVY_AGED_WAIT_X:-3}"
 BESIDE_LOAD_PCT="${OPENWOP_HEAVY_BESIDE_LOAD_PCT:-60}"
 BESIDE_MIN_SAMPLES="${OPENWOP_HEAVY_BESIDE_MIN_SAMPLES:-6}"
 
@@ -187,16 +220,17 @@ class_for_owner() {
     *main-health*|*:health|*:health:*) echo health ;;
     drain:*|night:*|heartbeat:*|rm:*|smash-gate:*|train:*|*:train|*:train:*|*:train-*) echo train ;;
     *:ci|*:ci-quick) echo pre-pr ;;
+    *:prove|*:prove:*) echo prove ;;
     *) echo agent ;;
   esac
 }
 class_prio() {
-  case "$1" in deploy) echo 0 ;; train) echo 1 ;; pre-pr) echo 2 ;; agent) echo 3 ;; health) echo 4 ;; *) echo 3 ;; esac
+  case "$1" in deploy) echo 0 ;; train) echo 1 ;; pre-pr) echo 2 ;; prove) echo 3 ;; agent) echo 4 ;; health) echo 5 ;; *) echo 4 ;; esac
 }
-valid_class() { case "$1" in deploy|train|pre-pr|agent|health) return 0 ;; *) return 1 ;; esac; }
+valid_class() { case "$1" in deploy|train|pre-pr|prove|agent|health) return 0 ;; *) return 1 ;; esac; }
 class_var() { printf '%s' "$1" | tr 'a-z-' 'A-Z_'; }
 class_default_wait() {
-  case "$1" in train|pre-pr|health) echo 14400 ;; *) echo 7200 ;; esac
+  case "$1" in train|pre-pr|health) echo 14400 ;; prove) echo 3600 ;; *) echo 7200 ;; esac
 }
 class_default_hold() {
   case "$1" in train) echo 43200 ;; pre-pr) echo 10800 ;; health) echo 5400 ;; *) echo 7200 ;; esac
@@ -333,8 +367,15 @@ ticket_class() {
   if valid_class "$c"; then echo "$c"; else class_for_owner "$(awk '{print $1; exit}' "$1" 2>/dev/null)"; fi
 }
 
-# Serving order (see the header): aged first, then class, then light, then FIFO.
+# Serving order (see the header): aged first, FIFO among the aged (class only on
+# a tie); among the young, class, then light, then FIFO.
 # Prints the ticket name that goes next.
+#
+# Aged FIFO (2026-12-07) needs every queued copy to agree. A ticket written by a
+# copy that knows it carries ` aged=fifo`; while any class= ticket lacks it, the
+# aged are ranked by class as before (ADR 1232 D2), for the same reason as below:
+# an old copy holding an aged train and a new copy holding an older aged agent
+# would each wait for the other with the slot free.
 #
 # Mixed versions (ADR 1232 D2): while ANY waiter's ticket has no `class=` (an
 # older heavy.sh is queued on this machine), every copy serves by the OLD rule
@@ -343,9 +384,10 @@ ticket_class() {
 # each wait for the other (neither goes), or both decide they are next (they
 # race the mkdir, which is safe, but the order is then nobody's).
 next_ticket() {
-  local t name epoch age aged prio lt
+  local t name epoch age aged prio lt fifo=1
   local nw; nw=$(now)
   if next_ticket_legacy_needed; then next_ticket_legacy "$nw"; return; fi
+  aged_fifo_agreed || fifo=0
   for t in "$QUEUE_DIR"/*; do
     [ -e "$t" ] || continue
     name=${t##*/}
@@ -356,8 +398,28 @@ next_ticket() {
     prio=$(class_prio "$(ticket_class "$t")")
     # Light-first only among the young: past the age bound it is first come, first served.
     if [ "$aged" = 1 ] && ticket_light "$t"; then lt=0; else lt=1; fi
-    printf '%s %s %s %s %s\n' "$aged" "$prio" "$lt" "$((10#$epoch))" "$name"
+    # Among the aged, enqueue time first and class only on a tie.
+    if [ "$aged" = 0 ] && [ "$fifo" = 1 ]; then
+      printf '%s %s %s %s %s\n' "$aged" "$((10#$epoch))" "$prio" "$lt" "$name"
+    else
+      printf '%s %s %s %s %s\n' "$aged" "$prio" "$lt" "$((10#$epoch))" "$name"
+    fi
   done | sort -k1,1n -k2,2n -k3,3n -k4,4n -k5,5 | head -1 | cut -d' ' -f5
+}
+
+aged_fifo_agreed() { # does every queued ticket come from a copy that serves the aged FIFO?
+  local t
+  for t in "$QUEUE_DIR"/*; do
+    [ -e "$t" ] || continue
+    grep -q ' aged=fifo' "$t" 2>/dev/null || return 1
+  done
+  return 0
+}
+queue_rule() { # the rule next_ticket applies now, in words (for --status)
+  if next_ticket_legacy_needed; then echo "an old heavy.sh is queued: aged heavy, then light, then heavy, FIFO"
+  elif ! aged_fifo_agreed; then echo "a pre-2026-12-07 heavy.sh is queued: age past $(( STARVE_S / 60 )) min, then train > pre-pr > agent > health, then light, then FIFO"
+  else echo "waiters past $(( STARVE_S / 60 )) min first, FIFO by enqueue time; then train > pre-pr > agent > health, then light, then FIFO"
+  fi
 }
 
 next_ticket_legacy_needed() {
@@ -474,10 +536,10 @@ check_isolation() {
 history_row() { # outcome waited held exit beside load token
   local dir; dir=$(dirname "$HISTORY")
   mkdir -p "$dir" 2>/dev/null || return 0
-  [ -s "$HISTORY" ] || printf '# end_epoch\tend_utc\towner\tclass\tlight\toutcome\twaited_s\theld_s\texit\thost\tpid\tbeside\tload1\ttoken\n' >> "$HISTORY" 2>/dev/null
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  [ -s "$HISTORY" ] || printf '# end_epoch\tend_utc\towner\tclass\tlight\toutcome\twaited_s\theld_s\texit\thost\tpid\tbeside\tload1\ttoken\tbeside_shadow_s\n' >> "$HISTORY" 2>/dev/null
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$(now)" "$(utc)" "$(printf '%s' "$OWNER" | tr '\t\n' '  ')" "$CLASS" "$LIGHT" "$1" "$2" "$3" "$4" \
-    "$(host_name)" "$$" "$5" "$6" "$7" >> "$HISTORY" 2>/dev/null || true
+    "$(host_name)" "$$" "$5" "$6" "$7" "${SHADOW_SAVED:-0}" >> "$HISTORY" 2>/dev/null || true
 }
 
 history_summary() {
@@ -495,6 +557,10 @@ history_summary() {
       seen[c]=1 }
     END { for (c in seen) printf "  %-7s grants %d, mean wait %ds, max wait %ds, mean hold %ds, gave up %d, expired %d, lost %d, beside %d, unslotted %d\n",
             c, n[c], (n[c]? w[c]/n[c] : 0), mw[c], (n[c]? h[c]/n[c] : 0), g[c], e[c], l[c], b[c], u[c] }' "$HISTORY" | sort
+  awk -F'\t' -v since="$since" '
+    /^#/ || $1 < since || $15 == "" { next }
+    { rows++; if ($15 > 0) { n++; s += $15 } }
+    END { if (rows) printf "  beside shadow: %d of %d waiter(s) could have started earlier beside a holder, %ds of wait in all (upper bound; ADR 1253 D5)\n", n, rows, s }' "$HISTORY"
 }
 
 # --- process tree ---------------------------------------------------------------------
@@ -530,10 +596,10 @@ print_status() {
   echo "memory pressure level: $(pressure_level || true) (1 normal, 2 warn, 4 critical; empty = not reported)"
   echo "load: $(load1) on $(ncpu) cores"
   echo "waiting: $(find "$QUEUE_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')"
-  echo "next up: $(next_ticket 2>/dev/null || true) (age past $(( STARVE_S / 60 )) min, then train > pre-pr > agent > health, then light, then FIFO)"
+  echo "next up: $(next_ticket 2>/dev/null || true) ($(queue_rule 2>/dev/null || true))"
   find "$QUEUE_DIR" -type f 2>/dev/null | sort | head -15 | while read -r t; do
     if ticket_light "$t"; then l=light; else l=heavy; fi
-    echo "  $l  $(sed -e 's/ \[light\]$//' -e 's/ class=[a-z-]*$//' "$t" 2>/dev/null) [$(ticket_class "$t")]"
+    echo "  $l  $(sed -e 's/ \[light\]$//' -e 's/ aged=fifo$//' -e 's/ class=[a-z-]*$//' "$t" 2>/dev/null) [$(ticket_class "$t")]"
   done
   history_summary
 }
@@ -573,7 +639,7 @@ case "$OWNER" in
 esac
 [ -n "$CLASS" ] || CLASS="${OPENWOP_HEAVY_CLASS:-}"
 [ -n "$CLASS" ] || CLASS=$(class_for_owner "$OWNER")
-valid_class "$CLASS" || { say "unknown class '$CLASS' (train, pre-pr, agent, health, deploy)"; usage; }
+valid_class "$CLASS" || { say "unknown class '$CLASS' (train, pre-pr, prove, agent, health, deploy)"; usage; }
 MAX_WAIT=$(class_bound wait "$CLASS" "$MAX_WAIT")
 MAX_HOLD=$(class_bound hold "$CLASS" "$MAX_HOLD")
 for v in "$MAX_WAIT" "$MAX_HOLD"; do case "$v" in ''|*[!0-9]*) say "bounds must be whole seconds, got '$v'"; usage ;; esac; done
@@ -605,13 +671,14 @@ mkdir -p "$(dirname "$SLOT_DIR")" 2>/dev/null || die "cannot create $(dirname "$
 
 TICKET="$QUEUE_DIR/$(now)-$$"
 tag=""; [ "$LIGHT" = 1 ] && tag=" [light]"
-printf '%s waiting since %s class=%s%s\n' "$OWNER" "$(utc)" "$CLASS" "$tag" > "$TICKET"
+printf '%s waiting since %s class=%s aged=fifo%s\n' "$OWNER" "$(utc)" "$CLASS" "$tag" > "$TICKET"
 release_ticket() { [ -n "$TICKET" ] && rm -f "$TICKET"; TICKET=""; }
 trap 'release_ticket' EXIT
 
 # Beside admission (ADR 1232 D5): may this waiter run next to the holder now?
-beside_ok() {
-  [ "$BESIDE" = on ] || return 1
+beside_ok() { [ "$BESIDE" = on ] && beside_room; }
+# The rule itself, whatever the switch says: the shadow asks it while BESIDE is off.
+beside_room() {
   [ "$LIGHT" = 1 ] || return 1
   case "$CLASS" in pre-pr|agent) ;; *) return 1 ;; esac
   [ "$(pressure_level)" = 1 ] || return 1
@@ -639,6 +706,9 @@ waited_for=""
 last_poll=$START
 stale_seen_since=""; stale_seen_id=""
 BESIDE_RUN=0
+SHADOW_AT=""; SHADOW_SAVED=0   # beside shadow (ADR 1253 D5): see the header
+shadow_settle() { [ -z "$SHADOW_AT" ] || SHADOW_SAVED=$(( $(now) - SHADOW_AT )); }
+aged_hold_said=0
 while :; do
   t=$(now)
   # A gap far longer than a poll means this waiter was asleep (a laptop lid):
@@ -680,6 +750,7 @@ while :; do
   if [ -d "$SLOT_DIR" ] && slot_live && beside_ok && take_beside; then
     BESIDE_RUN=1; release_ticket; break
   fi
+  if [ "$BESIDE" != on ] && [ -z "$SHADOW_AT" ] && [ -d "$SLOT_DIR" ] && slot_live && beside_room; then SHADOW_AT=$(now); fi
 
   if ! swap_ok; then
     want="memory (pressure level $(pressure_level), free swap $(free_swap_mb) MB < ${MIN_SWAP_MB} MB)"
@@ -692,8 +763,27 @@ while :; do
   fi
   if [ "$want" != "$waited_for" ]; then say "waiting for $want"; waited_for="$want"; fi
 
+  # An aged pre-pr/agent waiter keeps its earned turn while only this slot's work
+  # is ahead of it (a holder, or an older aged waiter); see the header. Not while
+  # an older copy is queued: there the aged are ranked by class, so a stream of
+  # aged trains could pass it, and its bound is what stops it. The hold has a
+  # CEILING of AGED_WAIT_X x the max wait: what is ahead is NOT always bounded.
+  # A stopped (SIGSTOP, Ctrl-Z) or pid-reused ticket is never pruned and stays
+  # next forever, and a lease-less (older copy) or --max-hold 0 holder never
+  # expires. A progress check per ticket would need every copy to refresh its
+  # ticket, which old copies do not; a ceiling needs nothing from anyone.
+  held_cap=$(( MAX_WAIT * AGED_WAIT_X ))
+  case "$CLASS:$want" in
+    pre-pr:holder\ *|pre-pr:turn\ *|agent:holder\ *|agent:turn\ *)
+      if [ $(( $(now) - START )) -ge "$STARVE_S" ] && [ $(( $(now) - START )) -lt "$held_cap" ] && aged_fifo_agreed; then
+        if [ "$aged_hold_said" = 0 ]; then say "past ${STARVE_S}s: aged, so the ${MAX_WAIT}s max wait is held (up to ${held_cap}s) while only this slot's work is ahead"; aged_hold_said=1; fi
+        sleep "$POLL"; continue
+      fi ;;
+  esac
   if [ "$MAX_WAIT" != "0" ] && [ $(( $(now) - START )) -ge "$MAX_WAIT" ]; then
+    [ "$aged_hold_said" = 1 ] && say "the held wait reached its ${held_cap}s ceiling (${AGED_WAIT_X}x the max wait)"
     say "GAVE UP after ${MAX_WAIT}s ($CLASS max wait) waiting for $want — the command did NOT run"
+    shadow_settle
     history_row gave-up $(( $(now) - START )) 0 75 0 "$(load1)" ""
     exit 75
   fi
@@ -701,6 +791,7 @@ while :; do
 done
 
 WAITED=$(( $(now) - START ))
+shadow_settle
 GRANT_LOAD=$(load1)
 if [ "$BESIDE_RUN" = 1 ]; then
   say "acquired BESIDE $(owner_field owner) ($OWNER, $CLASS, light, background priority, waited ${WAITED}s)"

@@ -1,0 +1,329 @@
+{
+  "$comment": "ADR 1218 D8. One row per pack and tier. A step is passed only with an evidence file under docs/qualification/packs/<pack>/. Regenerate packs.md with: node scripts/qualification-table.mjs",
+  "rows": [
+    {
+      "pack": "compose",
+      "tier": "small-team",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "pending: scripts/qualify-compose.sh has not run yet",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "pending; the oldest supported release's fixture (v0.1.0, ADR 1215 P6) is not built yet",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "pending: scripts/qualify-compose.sh has not run yet",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    },
+    {
+      "pack": "compose",
+      "tier": "production",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "above Compose's ceiling: it has no point-in-time recovery or standby (ADR 1201 D9)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "above Compose's ceiling: it has no point-in-time recovery or standby (ADR 1201 D9)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "above Compose's ceiling: it has no point-in-time recovery or standby (ADR 1201 D9)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    },
+    {
+      "pack": "gcp",
+      "tier": "small-team",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    },
+    {
+      "pack": "gcp",
+      "tier": "production",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    },
+    {
+      "pack": "aws",
+      "tier": "small-team",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    },
+    {
+      "pack": "aws",
+      "tier": "production",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    },
+    {
+      "pack": "azure",
+      "tier": "small-team",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    },
+    {
+      "pack": "azure",
+      "tier": "production",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    },
+    {
+      "pack": "fly",
+      "tier": "small-team",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    },
+    {
+      "pack": "fly",
+      "tier": "production",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    },
+    {
+      "pack": "render",
+      "tier": "small-team",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    },
+    {
+      "pack": "render",
+      "tier": "production",
+      "steps": {
+        "install": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "upgrade": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        },
+        "drill": {
+          "status": "not-run",
+          "reason": "needs a funded install (ADR 1218 D8)",
+          "release": null,
+          "date": null,
+          "evidence": null
+        }
+      }
+    }
+  ]
+}

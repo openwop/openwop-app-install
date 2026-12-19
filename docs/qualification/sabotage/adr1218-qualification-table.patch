@@ -1,0 +1,19 @@
+--- a/docs/qualification/packs.json
++++ b/docs/qualification/packs.json
+@@ -6,11 +6,11 @@
+       "tier": "small-team",
+       "steps": {
+         "install": {
+-          "status": "not-run",
+-          "reason": "pending: scripts/qualify-compose.sh has not run yet",
+-          "release": null,
+-          "date": null,
+-          "evidence": null
++          "status": "passed",
++          "reason": null,
++          "release": "0.25.0",
++          "date": "2026-12-17",
++          "evidence": "docs/qualification/packs/compose/2026-12-17-small-team-install.json"
+         },
+         "upgrade": {
+           "status": "not-run",

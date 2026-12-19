@@ -21,6 +21,7 @@ import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { getAgentProfile, activateAgentCapability } from '../../host/agentProfileService.js';
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError, type AgentCapabilityId } from '../../types.js';
+import { registerActionApprovalOwner } from '../../host/actionQueue/owner.js';
 
 const log = createLogger('features.assistant.capability');
 
@@ -126,6 +127,16 @@ export async function ensureAssistantAgent(tenantId: string): Promise<RosterEntr
 // revoked reads for exactly the white-label tenants documented above as having no
 // seedable agent. A predicate that reads like a gate and is not one is worse than none,
 // because the next reader trusts it.
+
+/**
+ * Core-shrink S10 (ADR 1241 P5) — register the assistant as the owner of action
+ * approvals on the host queue (every kind, the service desk's replies included),
+ * resolved by `ensureAssistantAgent` exactly as the queue used to call it.
+ * Called from the feature's boot; a storage-only test calls it directly.
+ */
+export function registerAssistantApprovalOwner(): void {
+  registerActionApprovalOwner('assistant', (tenantId) => ensureAssistantAgent(tenantId));
+}
 
 // Back-compat: a read-only lookup that does not bootstrap (used by tests +
 // surfaces that only want to know if an assistant agent already exists).

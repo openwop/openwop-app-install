@@ -34,7 +34,7 @@ import type { Storage } from '../../storage/storage.js';
 import type { HostEventOrigin } from '../../host/hostEventDispatcher.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
-import { getEmailSettings } from '../email/emailService.js';
+import { orgSenderAddress } from '../../host/orgMailPort.js';
 import { isEmailVouched, type User } from '../users/usersService.js';
 import { deliverInviteEmail, type InviteDeliveryOutcome } from './inviteDelivery.js';
 import { invitationAccepted, invitationCreated, invitationDeclined, type SupersededStatus } from './emit.js';
@@ -270,8 +270,7 @@ export interface CreateAndDeliverResult {
 export async function createInvitationAndDeliver(input: CreateAndDeliverInput): Promise<CreateAndDeliverResult> {
   await requireOrgInTenant(input.tenantId, input.orgId);
   if (!input.tokenEchoed) {
-    const settings = await getEmailSettings(input.tenantId, input.orgId);
-    if (!settings?.senderAddress) {
+    if (!(await orgSenderAddress(input.tenantId, input.orgId))) {
       throw new OpenwopError(
         'validation_error',
         'This invitation could not be delivered: no email sender is configured for this organization. Set one on the Email page and try again — an undeliverable invitation would be unusable.',

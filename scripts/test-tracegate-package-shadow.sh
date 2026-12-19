@@ -24,8 +24,10 @@ mv "$T/good.mjs" "$T/good.cjs"
 printf 'process.exit(3);\n' > "$T/bad.cjs"
 printf "require('child_process').spawn('sh', ['-c', 'exec -a owp-tg-pkg-hang-%s sleep 600'], { stdio: 'ignore' }); setInterval(() => {}, 1000);\n" "$$" > "$T/hang.cjs"
 
-shadow() { # shadow <fake cli> [timeout] → exit code; the row lands in $T/ledger
+mkdir -m 700 "$T/shadow-tmp"
+shadow() { # shadow <fake cli> [timeout] [keep] → exit code; row lands in $T/ledger
   TRACEGATE_PACKAGE_CLI="node $1" TRACEGATE_PACKAGE_LEDGER="$T/ledger" TRACEGATE_PACKAGE_TIMEOUT_S="${2:-30}" \
+    TMPDIR="$T/shadow-tmp" OPENWOP_CI_KEEP_RUN_ARTIFACTS="${3:-0}" \
     bash "$SCRIPT" shadow-compare frontend "$fork" >"$T/out.txt" 2>&1
 }
 last() { tail -1 "$T/ledger/compare-frontend.tsv" | cut -f"$1"; }
@@ -41,9 +43,25 @@ check "...with fork 3, package 3, 1 only the fork runs, 1 only the package, not 
 check "...read from predict.json (what it would run), not its whole-lane selected.txt" $? "$(tail -1 "$T/ledger/compare-frontend.tsv")"
 ls "$T"/ledger/compare-frontend.before-*.tsv >/dev/null 2>&1 && ! grep -q '^old$' "$T/ledger/compare-frontend.tsv" && head -1 "$T/ledger/compare-frontend.tsv" | grep -q 'basis$'
 check "...and an older log (no basis column) is set aside, not mixed in" $?
+[ -z "$(ls -A "$T/shadow-tmp")" ] && ! grep -q '^ci run artifact ' "$T/out.txt"
+check "default shadow selection still removes its actual temporary run" $?
+
+shadow "$T/good.cjs" 30 1; rc=$?
+kept="$(sed -n 's/^ci run artifact (tracegate-package-frontend): //p' "$T/out.txt")"
+[ "$rc" = 0 ] && [ "$(last 3)" = ok ] && [ -f "$kept/select.log" ] && [ -f "$kept/predict.json" ] \
+  && grep -qF "$ROOT/d.test.ts" "$kept/selected.txt"
+check "keep1 registers and retains the actual successful package selection and log" $?
+
+shadow "$T/bad.cjs" 30 1; rc=$?
+kept="$(sed -n 's/^ci run artifact (tracegate-package-frontend): //p' "$T/out.txt")"
+[ "$rc" = 0 ] && [ "$(last 3)" = error-3 ] && [ -f "$kept/select.log" ] && [ ! -e "$kept/predict.json" ] \
+  && grep -q 'ignored' "$T/out.txt"
+check "keep1 preserves a failed partial package run without fabricating a prediction or changing ignored-error policy" $?
 
 # The fork's side is its must-run files from predict.json, never its audit draw: here the
 # fork selected a, b, c, but c is only an audit (run false, audit true).
+# The keep1 runs above also compare and may leave diffs: count only what fork2 adds.
+diffs_before="$(ls "$T"/ledger/compare-frontend-diff/ 2>/dev/null | wc -l | tr -d ' ')"
 fork2="$T/fork2"; mkdir -p "$fork2"; cp "$fork/selected.txt" "$fork2/"
 printf '{"decisions":{"%s/a.test.ts":{"run":true},"%s/b.test.ts":{"run":true},"%s/c.test.ts":{"run":false,"audit":true}}}' "$ROOT" "$ROOT" "$ROOT" > "$fork2/predict.json"
 TRACEGATE_PACKAGE_CLI="node $T/good.cjs" TRACEGATE_PACKAGE_LEDGER="$T/ledger" bash "$SCRIPT" shadow-compare frontend "$fork2" >/dev/null 2>&1
@@ -52,7 +70,7 @@ check "the fork's side is its must-run files (predict.json), not its audit draw"
 [ "$(tail -2 "$T/ledger/compare-frontend.tsv" | head -1 | cut -f11)" = selected ]
 check "...and selected.txt only when the fork wrote no decisions (fork_basis = selected)" $? "$(tail -2 "$T/ledger/compare-frontend.tsv")"
 d="$(ls -t "$T"/ledger/compare-frontend-diff/*.json 2>/dev/null | head -1)"
-[ "$(ls "$T"/ledger/compare-frontend-diff/ | wc -l | tr -d ' ')" = 2 ] && node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(j.onlyFork.length===0&&j.onlyPackage.join()==="d.test.ts"?0:1)' "$d"
+[ "$(ls "$T"/ledger/compare-frontend-diff/ | wc -l | tr -d ' ')" = "$((diffs_before + 1))" ] && node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(j.onlyFork.length===0&&j.onlyPackage.join()==="d.test.ts"?0:1)' "$d"
 check "...and each row that differs keeps which files, repo-relative (here only the package's d)" $? "$(cat "$d" 2>/dev/null)"
 
 shadow "$T/bad.cjs"; rc=$?
@@ -85,7 +103,7 @@ check "...and a row with no difference keeps no diff file" $?
 repo="$T/repo"; mkdir -p "$repo/scripts" "$T/bin"
 git -C "$repo" init -q && cp "$SCRIPT" "$ROOT/scripts/tracegate-package.config.json" "$repo/scripts/"
 printf '#!/bin/sh\ntouch "%s/npx-called"\nexit 0\n' "$T" > "$T/bin/npx"; chmod +x "$T/bin/npx"
-( cd "$repo" && PATH="$T/bin:$PATH" TRACEGATE_PACKAGE_LEDGER="$T/ledger3" bash scripts/tracegate-package.sh shadow-compare frontend "$fork" >"$T/out.txt" 2>&1 ); rc=$?
+( cd "$repo" && PATH="$T/bin:$PATH" TMPDIR="$T/shadow-tmp" OPENWOP_CI_KEEP_RUN_ARTIFACTS=0 TRACEGATE_PACKAGE_LEDGER="$T/ledger3" bash scripts/tracegate-package.sh shadow-compare frontend "$fork" >"$T/out.txt" 2>&1 ); rc=$?
 [ "$rc" = 0 ] && [ ! -e "$T/npx-called" ] && [ "$(tail -1 "$T/ledger3/compare-frontend.tsv" | cut -f3)" = not-installed ] && grep -q "not in this checkout's root node_modules" "$T/out.txt"
 check "not installed: skipped as not-installed, exit 0, and npx never called" $? "$(cat "$T/out.txt")"
 
@@ -173,6 +191,16 @@ t0=$(date +%s)
 wait "$sp" 2>/dev/null; secs=$(( $(date +%s) - t0 )); kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null
 [ "$secs" -ge 6 ]
 check "sabotage witness: without the timeout the hang runs on (stopped by the watchdog at ${secs}s)" $?
+
+# ADR 1028 P1b/P3 prep — every lane in the package config loads the package's recorder,
+# and only under TRACEGATE_RECORD without OPENWOP_TRACEGATE_RECORD (two recorders would
+# share one V8 session). Without it `tracegate-package.sh record <lane>` records nothing
+# and doctor --canary fails the lane (the backend lacked it until 2026-12-02).
+for lane_dir in $(node -e 'const c=require(process.argv[1]);for(const l of Object.values(c.lanes))console.log(l.dir)' "$ROOT/scripts/tracegate-package.config.json"); do
+  cfg="$ROOT/$lane_dir/vitest.config.ts"
+  grep -qF "...(process.env.TRACEGATE_RECORD && !process.env.OPENWOP_TRACEGATE_RECORD ? ['tracegate-ci/vitest-setup'] : [])," "$cfg"
+  check "$lane_dir loads the package recorder, only without the fork's" $? "$cfg"
+done
 
 if [ "$fail" = 0 ]; then echo "== tracegate package shadow: $pass passed =="; else echo "== tracegate package shadow: $fail FAILED, $pass passed =="; fi
 [ "$fail" = 0 ]

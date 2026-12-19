@@ -22,7 +22,7 @@ import { filterVisibleCrmRecords, type CrmVisibilityTarget } from '../../host/cr
 import type { User } from '../users/usersService.js';
 import type { Scope } from '../../host/accessControlService.js';
 import { crmMutated } from './emit.js';
-import { createContact, getContact, listContacts } from './contactsService.js';
+import { createContact, findContactByEmail, getContact, listContacts } from './contactsService.js';
 import {
   assertUnderCap,
   MAX_PER_ORG_ENTITIES,
@@ -39,6 +39,7 @@ import {
   type FieldDef,
   type FieldType,
 } from './crmEntitiesService.js';
+import { parseStageOutcome, withStageOutcomes, type StageOutcome } from './entities/pipelines.js';
 import {
   createActivity,
   createCompany,
@@ -190,7 +191,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
     try {
       const ctx = await authorize(req, 'workspace:read');
       await getOrCreateDefaultPipeline(ctx.tenantId, ctx.orgId); // ensure one exists
-      res.json({ pipelines: await listPipelines(ctx.tenantId, ctx.orgId) });
+      res.json({ pipelines: (await listPipelines(ctx.tenantId, ctx.orgId)).map(withStageOutcomes) }); // CRM-05 — each stage with the outcome in force
     } catch (err) {
       next(err);
     }
@@ -202,10 +203,13 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
       const body = (req.body ?? {}) as { name?: unknown; stages?: unknown };
       const name = requireString(body.name, 'name');
       const stages = Array.isArray(body.stages)
-        ? body.stages.map((s) => ({ name: requireString((s as { name?: unknown })?.name, 'stage.name'), probability: num((s as { probability?: unknown })?.probability) ?? 0 }))
+        ? body.stages.map((s) => {
+            const outcome = parseStageOutcome((s as { outcome?: unknown })?.outcome);
+            return { name: requireString((s as { name?: unknown })?.name, 'stage.name'), probability: num((s as { probability?: unknown })?.probability) ?? 0, ...(outcome ? { outcome } : {}) };
+          })
         : [];
       const pipeline = await createPipeline(ctx.tenantId, ctx.orgId, name, stages, undefined, { actor: ctx.user.userId }); // ADR 0627 D2 — events fire inside the services
-      res.status(201).json(pipeline);
+      res.status(201).json(withStageOutcomes(pipeline));
     } catch (err) {
       next(err);
     }
@@ -215,17 +219,18 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
     try {
       const ctx = await authorize(req, 'workspace:write');
       const body = (req.body ?? {}) as { name?: unknown; stages?: unknown };
-      const patch: { name?: string; stages?: Array<{ stageId?: string; name: string; probability?: number }> } = {};
+      const patch: { name?: string; stages?: Array<{ stageId?: string; name: string; probability?: number; outcome?: StageOutcome }> } = {};
       if (typeof body.name === 'string') patch.name = body.name;
       if (Array.isArray(body.stages)) {
         patch.stages = body.stages.map((s) => {
-          const o = (s ?? {}) as { stageId?: unknown; name?: unknown; probability?: unknown };
-          return { ...(typeof o.stageId === 'string' ? { stageId: o.stageId } : {}), name: requireString(o.name, 'stage.name'), probability: num(o.probability) ?? 0 };
+          const o = (s ?? {}) as { stageId?: unknown; name?: unknown; probability?: unknown; outcome?: unknown };
+          const outcome = parseStageOutcome(o.outcome);
+          return { ...(typeof o.stageId === 'string' ? { stageId: o.stageId } : {}), name: requireString(o.name, 'stage.name'), probability: num(o.probability) ?? 0, ...(outcome ? { outcome } : {}) };
         });
       }
       const updated = await updatePipeline(ctx.tenantId, ctx.orgId, req.params.pipelineId, patch, { actor: ctx.user.userId });
       if (!updated) throw new OpenwopError('not_found', 'Pipeline not found.', 404, { pipelineId: req.params.pipelineId });
-      res.json(updated);
+      res.json(withStageOutcomes(updated));
     } catch (err) {
       next(err);
     }
@@ -734,13 +739,24 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
   });
 
   // ── CSV/JSON import (Phase 3) ──
-  // Body: { entityType: 'company'|'contact', rows: object[], mapping?: {srcCol→field}, dedupeBy?: field }.
+  // Body: { entityType: 'company'|'contact', rows: object[], mapping?: {srcCol→field}, dedupeBy?: field, dryRun?: boolean }.
   // CSV is parsed to `rows` client-side. Companies land in this org; contacts in
   // the tenant rolodex. Returns a per-row summary (created / skipped / errors).
+  //
+  // Campaign Studio CRM-12 — `dryRun: true` is the preview: the same rows go through
+  // the same mapping, dedupe, cap and custom-field checks, and NOTHING is written
+  // (no row, no email claim, no `imported` event). The answer adds `dryRun: true` and
+  // `rows[]`, one verdict per input row. `created` then counts rows that WOULD be
+  // created. A duplicate email is the one check the real import makes inside
+  // `createContact` (the email claim); the preview reads for it instead.
   app.post(`${BASE}/import`, async (req, res, next) => {
     try {
       const ctx = await authorize(req, 'workspace:write');
-      const body = (req.body ?? {}) as { entityType?: unknown; rows?: unknown; mapping?: unknown; dedupeBy?: unknown };
+      const body = (req.body ?? {}) as { entityType?: unknown; rows?: unknown; mapping?: unknown; dedupeBy?: unknown; dryRun?: unknown };
+      // A `dryRun` that is not a boolean is refused: `"false"` read as "write" or as
+      // "preview" would each surprise someone.
+      if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') throw new OpenwopError('validation_error', '`dryRun` must be true or false.', 400, { field: 'dryRun' });
+      const dryRun = body.dryRun === true;
       const entityType = requireString(body.entityType, 'entityType');
       if (entityType !== 'company' && entityType !== 'contact') {
         throw new OpenwopError('validation_error', 'entityType must be `company` or `contact`.', 400, { field: 'entityType' });
@@ -774,7 +790,11 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
 
       let created = 0;
       let skipped = 0;
+      const skippedAt: number[] = [];
       const errors: Array<{ index: number; message: string }> = [];
+      // CRM-12 — the preview's emails so far, so a file that repeats an address shows
+      // the second row as the failure the real import would make of it.
+      const previewEmails = new Map<string, number>();
       for (let i = 0; i < body.rows.length; i++) {
         const raw = body.rows[i];
         if (typeof raw !== 'object' || raw === null) { errors.push({ index: i, message: 'row is not an object' }); continue; }
@@ -782,7 +802,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
         try {
           if (dedupeBy) {
             const key = typeof row[dedupeBy] === 'string' ? String(row[dedupeBy]).toLowerCase() : '';
-            if (key && seen.has(key)) { skipped++; continue; }
+            if (key && seen.has(key)) { skipped++; skippedAt.push(i); continue; }
             if (key) seen.add(key);
           }
           if (entityType === 'company') {
@@ -796,7 +816,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
             // silent bypass of the validation the direct create enforces.
             const customFields = await resolveCustomFields(ctx, 'company', row.customFields, true, companyFieldDefs);
             // ADR 0627 D2 — per-row SILENT; the ONE `imported` event below carries `count`.
-            await createCompany({
+            if (!dryRun) await createCompany({
               tenantId: ctx.tenantId, orgId: ctx.orgId, name: row.name, domain: row.domain, industry: row.industry, tags: row.tags,
               ...(customFields ? { customFields } : {}), createdBy: ctx.user.userId, skipCapCheck: true, silent: true,
             });
@@ -808,6 +828,18 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
             const customFields = await resolveContactCustomFields(ctx.tenantId, row.customFields, true, contactFieldDefs);
             // ADR 0627 D2 — per-row SILENT (a 1000-row import must not start 1000
             // `route-new-lead` runs); the ONE `contact.imported` below carries `count`.
+            if (dryRun) {
+              const email = typeof row.email === 'string' ? row.email.trim() : '';
+              if (email) {
+                const key = email.toLowerCase();
+                const earlier = previewEmails.get(key);
+                if (earlier !== undefined) { errors.push({ index: i, message: `This email is also on row ${earlier + 1} of this file.` }); continue; }
+                previewEmails.set(key, i);
+                if (await findContactByEmail(ctx.tenantId, email)) { errors.push({ index: i, message: 'A contact with this email already exists.' }); continue; }
+              }
+              created++;
+              continue;
+            }
             await createContact({ tenantId: ctx.tenantId, name: row.name, ...(typeof row.email === 'string' ? { email: row.email } : {}), ...(typeof row.company === 'string' ? { company: row.company } : {}), ...(customFields ? { customFields } : {}), silent: true });
           }
           created++;
@@ -818,6 +850,14 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
       // ONE event for the whole batch (not per-row) — the ADR 0627 D2 batch lane:
       // the per-row creates above are silent, and `count` says how many rows this
       // single event stands for (entityId keeps the legacy `import:<n>` shape).
+      if (dryRun) {
+        const errorAt = new Map(errors.map((e) => [e.index, e.message]));
+        const skip = new Set(skippedAt);
+        const rows = body.rows.map((_r, index) => errorAt.has(index) ? { index, verdict: 'error' as const, message: errorAt.get(index)! }
+          : skip.has(index) ? { index, verdict: 'skip' as const } : { index, verdict: 'create' as const });
+        res.json({ entityType, dryRun: true, created, skipped, errors, rows });
+        return;
+      }
       crmMutated({
         entity: entityType,
         verb: 'imported',

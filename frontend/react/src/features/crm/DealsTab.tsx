@@ -5,6 +5,7 @@
  * stage `<select>` now shares that pattern via `useOptimisticField`
  * (CRMGAP-FE-4) instead of waiting on the round trip before showing the pick.
  */
+import { CrmExportButton } from './CrmExportButton.js';
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -263,6 +264,7 @@ export function DealsTab({ orgId }: Props): JSX.Element {
             post without a `pipelineId`. */}
         {pipelinesFailed ? <p className="muted u-fs-12 u-m-0">{t('addDealBlockedNoPipelines')}</p> : null}
         <Button variant="primary" type="submit" disabled={busy || !title.trim() || pipelinesFailed}>{t('addDeal')}</Button>
+        <CrmExportButton entity="deals" orgId={orgId} />
       </form>
       {/* One filterbar row (§4.5 rules 5+11+13): pipeline scope + gated search +
           status facet, with the SHARED view control (never a hand-rolled pair —

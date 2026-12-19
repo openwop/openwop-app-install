@@ -17,12 +17,12 @@
  */
 
 import { Button } from '../ui/Button.js';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import { deleteKey, getActiveConfig, listStoredRefs, storeKey } from './lib/byokClient.js';
+import { deleteKey, getActiveConfig, listStoredRefs, putActiveConfig, storeKey, type ActiveConfigEnvelope } from './lib/byokClient.js';
 import { duplicateKeysNotice } from './lib/duplicateKeysNotice.js';
-import { PROVIDERS, type ProviderConfig } from './lib/providers.js';
+import { PROVIDERS, getDefaultModel, type ProviderConfig } from './lib/providers.js';
 import { AiDefaultCard } from './AiDefaultCard.js';
 import { CompatEndpointsCard } from './CompatEndpointsCard.js';
 import { PageHeader } from '../ui/PageHeader.js';
@@ -47,6 +47,7 @@ import { SubscriptionCredentialCard } from './SubscriptionCredentialCard.js';
 import { isCardOwnedRef, parseCredentialRef, WEB_SEARCH_REF } from './lib/credentialRef.js';
 import { featureCardOwnedCredentialRefPrefixes } from '../features/featureExtensions.js';
 import { detectProviderByKeyPrefix } from './keyPrefix.js';
+import { listSpeechProviders, type SpeechProviderDescriptor } from './lib/speechProvidersClient.js';
 
 /** KEYS-REF-1 — refs are grouped by the provider they NAME, by the backend's own
  *  rule (`lib/credentialRef.ts`): `byok:google` (the wizard's shape, ADR 0517) and
@@ -54,8 +55,19 @@ import { detectProviderByKeyPrefix } from './keyPrefix.js';
  *  the unscoped bucket — never counted and then shown nowhere. The web-search key
  *  (ADR 0101 P3) and subscription / managed refs are owned by their own cards. */
 const BYOK_PROVIDER_IDS: readonly string[] = PROVIDERS.filter((p) => !p.managed && !p.hidden).map((p) => p.id);
-function parseRef(ref: string): CredentialEntry {
-  return parseCredentialRef(ref, BYOK_PROVIDER_IDS);
+
+/** The fields a provider card + its add-key form read. A chat provider is a full
+ *  `ProviderConfig`; a speech-only one (ADR 1212 A3) is built from the host's
+ *  speech-provider descriptor and carries `speech: true`. */
+type KeyCardProvider = Pick<ProviderConfig, 'id' | 'label' | 'apiKeyPrefix' | 'apiKeyPlaceholder' | 'apiKeyHelpText' | 'apiKeyConsoleUrl' | 'searchSuitability'> & { speech?: true };
+
+/** ADR 1212 A3 — the speech providers that need their OWN card: a user key is
+ *  accepted, no managed key serves them, and no chat card already covers them
+ *  (OpenAI and Google speech reuse the chat key, as before). Today: ElevenLabs. */
+export function speechOnlyKeyCards(descriptors: readonly SpeechProviderDescriptor[], chatIds: readonly string[]): KeyCardProvider[] {
+  return descriptors
+    .filter((d) => d.byok && !d.managed && !d.testOnly && !chatIds.includes(d.id))
+    .map((d) => ({ id: d.id, label: d.label, ...(d.apiKeyConsoleUrl ? { apiKeyConsoleUrl: d.apiKeyConsoleUrl } : {}), speech: true as const }));
 }
 
 const LEGACY = '__legacy__';
@@ -65,6 +77,14 @@ export function KeysPage(): JSX.Element {
   const { embedded } = useHub();
   const [refs, setRefs] = useState<readonly string[] | null>(null);
   const [refsUnreadable, setRefsUnreadable] = useState(false);
+  // ADR 1212 A3 — the host's speech providers; `'failed'` is a stated state, not
+  // an empty list (its refs then show as unscoped, and the page says why).
+  const [speechProviders, setSpeechProviders] = useState<readonly SpeechProviderDescriptor[] | 'failed' | null>(null);
+  const loadSpeechProviders = useCallback(async () => {
+    try { setSpeechProviders(await listSpeechProviders()); }
+    catch { setSpeechProviders('failed'); }
+  }, []);
+  useEffect(() => { void loadSpeechProviders(); }, [loadSpeechProviders]);
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState<string | null>(null);
   // ADR 0916 (P8) — a key moved from the wrong card to the right one.
@@ -92,13 +112,17 @@ export function KeysPage(): JSX.Element {
   // invitation to delete the wrong one. `null` = no binding; `'unknown'` = we
   // could not read it, which must NOT be rendered as "none are in use".
   const [activeRef, setActiveRef] = useState<string | null | 'unknown'>('unknown');
+  // The binding's provider + model, so "Use for chat" can keep the model when the
+  // key changes within the same provider.
+  const [activeConfig, setActiveConfig] = useState<ActiveConfigEnvelope['config']>(null);
+  const [binding, setBinding] = useState(false);
 
   const refresh = useCallback(async () => {
     // Read the binding alongside the refs. A failure here is isolated: the key
     // list is still worth showing, we just decline to claim which one is live.
     void getActiveConfig()
-      .then((env) => setActiveRef(env.config?.credentialRef ?? null))
-      .catch(() => setActiveRef('unknown'));
+      .then((env) => { setActiveRef(env.config?.credentialRef ?? null); setActiveConfig(env.config); })
+      .catch(() => { setActiveRef('unknown'); setActiveConfig(null); });
     try {
       setError(null);
       const list = await listStoredRefs();
@@ -115,13 +139,26 @@ export function KeysPage(): JSX.Element {
 
   useEffect(() => { void refresh(); }, [refresh]);
 
+  // BYOK-only providers (the managed Try-it-free entry doesn't take
+  // a user-supplied key; MiniMax is hidden — its key is server-side).
+  const byokProviders = useMemo(
+    () => PROVIDERS.filter((p) => !p.managed && !p.hidden),
+    [],
+  );
+  const speechCards = useMemo<KeyCardProvider[]>(
+    () => (Array.isArray(speechProviders) ? speechOnlyKeyCards(speechProviders, PROVIDERS.map((p) => p.id)) : []),
+    [speechProviders],
+  );
+  const allCards = useMemo<KeyCardProvider[]>(() => [...byokProviders, ...speechCards], [byokProviders, speechCards]);
+  const refProviderIds = useMemo(() => [...BYOK_PROVIDER_IDS, ...speechCards.map((p) => p.id)], [speechCards]);
+
   const entries = useMemo<CredentialEntry[]>(() => {
     return (refs ?? []).map((ref) => {
-      const parsed = parseRef(ref);
+      const parsed = parseCredentialRef(ref, refProviderIds);
       const masked = maskedByRef[ref];
       return masked ? { ...parsed, masked } : parsed;
     });
-  }, [refs, maskedByRef]);
+  }, [refs, maskedByRef, refProviderIds]);
 
   // Group by provider for a clean per-provider section layout.
   const grouped = useMemo(() => {
@@ -134,13 +171,6 @@ export function KeysPage(): JSX.Element {
     }
     return byProvider;
   }, [entries]);
-
-  // BYOK-only providers (the managed Try-it-free entry doesn't take
-  // a user-supplied key; MiniMax is hidden — its key is server-side).
-  const byokProviders = useMemo(
-    () => PROVIDERS.filter((p) => !p.managed && !p.hidden),
-    [],
-  );
 
   // Exclude card-owned refs from the "unscoped/legacy" warning list: the web-search
   // key (ADR 0101 P3, its own card below) and subscription / managed refs.
@@ -162,7 +192,7 @@ export function KeysPage(): JSX.Element {
     const tiles: KeyFigureItem[] = [
       { key: '__all__', label: t('totalKeys'), value: totalKeys },
     ];
-    for (const p of byokProviders) {
+    for (const p of allCards) {
       const count = grouped.get(p.id)?.length ?? 0;
       if (count > 0) tiles.push({ key: p.id, label: p.label, value: count });
     }
@@ -170,7 +200,7 @@ export function KeysPage(): JSX.Element {
       tiles.push({ key: LEGACY, label: t('unscoped'), value: legacy.length, tone: 'attention' });
     }
     return tiles;
-  }, [byokProviders, grouped, totalKeys, legacy.length, t]);
+  }, [allCards, grouped, totalKeys, legacy.length, t]);
 
   const onToggleFigure = useCallback((key: string) => {
     setFilter((prev) => (key === '__all__' || prev === key ? null : key));
@@ -178,9 +208,33 @@ export function KeysPage(): JSX.Element {
 
   // Apply the active provider filter to which sections render.
   const visibleProviders = filter
-    ? byokProviders.filter((p) => p.id === filter)
-    : byokProviders;
+    ? allCards.filter((p) => p.id === filter)
+    : allCards;
   const showLegacy = legacy.length > 0 && (!filter || filter === LEGACY);
+
+  /** ADR 0517 correction (2026-12-16) — bind the workspace's chat to this saved
+   *  key. The same server-owned binding (PUT active-config) and write gate the chat
+   *  wizard uses; the binding is per WORKSPACE, so it changes the chat for every
+   *  member. Keeps the model when the provider is unchanged, else the provider's
+   *  recommended model, as the wizard pre-selects. */
+  async function bindChatKey(p: Pick<ProviderConfig, 'id' | 'label'>, ref: string): Promise<void> {
+    const model = activeConfig?.provider === p.id ? activeConfig.model : getDefaultModel(p.id)?.id;
+    setError(null);
+    if (!model) {
+      setError(t('useForChatNoModel', { provider: p.label }));
+      return;
+    }
+    setBinding(true);
+    try {
+      const saved = await putActiveConfig({ provider: p.id, model, credentialRef: ref });
+      setActiveRef(saved.config?.credentialRef ?? ref);
+      setActiveConfig(saved.config ?? { provider: p.id, model, credentialRef: ref });
+    } catch (err) {
+      setError(byokErrorMessage(t, err));
+    } finally {
+      setBinding(false);
+    }
+  }
 
   function requestDelete(ref: string): void {
     setPendingDelete(ref);
@@ -302,7 +356,7 @@ export function KeysPage(): JSX.Element {
               body={canManage ? t('noKeysBody') : t('readOnlyNotice')}
               {...(canManage ? { action: (
                 <div className="u-flex u-gap-2 u-flex-wrap u-justify-center">
-                  {byokProviders.map((p, i) => (
+                  {allCards.map((p, i) => (
                     <Button key={p.id} variant={i === 0 ? 'primary' : 'secondary'} onClick={() => setAdding(p.id)}>
                       <span className="u-iflex u-gap-1"><PlusIcon size={15} aria-hidden /> {t('addProviderKey', { provider: p.label })}</span>
                     </Button>
@@ -313,13 +367,29 @@ export function KeysPage(): JSX.Element {
           </div>
         )}
 
+        {speechProviders === 'failed' && (
+          <Notice variant="warning">
+            {t('speechProvidersFailed')}{' '}
+            <Button variant="quiet" size="sm" onClick={() => { void loadSpeechProviders(); }}>{t('common:retry')}</Button>
+          </Notice>
+        )}
+
         {readOk && (totalKeys > 0 || adding !== null) && visibleProviders
           .filter((p) => totalKeys > 0 || adding === p.id)
-          .map((p) => {
+          .map((p, i, shown) => {
           const list = grouped.get(p.id) ?? [];
           const isAdding = adding === p.id;
+          // ADR 1212 A3 — speech-only keys get their own heading, once.
+          const firstSpeech = p.speech === true && shown.findIndex((x) => x.speech === true) === i;
           return (
-            <div key={p.id} className="surface-card">
+            <Fragment key={p.id}>
+            {firstSpeech && (
+              <div>
+                <h2 className="u-fs-16 u-fw-600 u-m-0">{t('speechKeysHeading')}</h2>
+                <p className="muted u-m-0">{t('speechKeysLede')}</p>
+              </div>
+            )}
+            <div className="surface-card">
               <div className="keys-provider-head action-bar u-justify-between">
                 <div className="keys-provider-name u-iflex u-gap-2">
                   <span className="chip chip--accent">
@@ -379,6 +449,14 @@ export function KeysPage(): JSX.Element {
                 viewMode={viewMode}
                 caption={t('storedProviderKeys', { provider: p.label })}
                 {...(canManage ? { onDelete: requestDelete } : {})}
+                // A speech-only key (ADR 1212 A3) cannot run the chat: no chat column.
+                {...(p.speech === true ? {} : { chat: {
+                  chatRef: activeRef === 'unknown' ? null : activeRef,
+                  chatBusy: binding,
+                  // An unread binding is not "none": offering the action then could
+                  // rebind (and reset the model of) the key the chat already uses.
+                  ...(canManage && activeRef !== 'unknown' ? { onUseForChat: (ref: string) => { void bindChatKey(p, ref); } } : {}),
+                } })}
                 empty={
                   <StateCard
                     icon={<KeyIcon size={24} />}
@@ -393,6 +471,7 @@ export function KeysPage(): JSX.Element {
                 }
               />
             </div>
+            </Fragment>
           );
         })}
 
@@ -535,7 +614,7 @@ function AddKeyForm({
   initialValue = '',
   onSwitchProvider,
 }: {
-  provider: ProviderConfig;
+  provider: KeyCardProvider;
   existingLabels: readonly string[];
   onCancel: () => void;
   /** ADR 0916 (P8) — every BYOK card, to recognise a key pasted under the wrong one. */

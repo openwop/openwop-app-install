@@ -59,4 +59,10 @@ export const funnelsFeature: BackendFeature = {
   // Checkout/upsell steps ride commerce; step-event tracking is consent-gated
   // (imports `../consent`) — both advisory.
   recommends: ['commerce', 'consent', 'cdp', 'cms'],
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d1; user decision Q15) — consent left core.
+  // The routes and the forms attribution sink import the consent store,
+  // so every build that ships this feature must ship consent: without it the store
+  // would compile unregistered, and it reads an unregistered toggle as OFF
+  // (permissive). Build scope only: no disable-lock, no bundle pull-in.
+  buildRequires: ['consent'],
 };

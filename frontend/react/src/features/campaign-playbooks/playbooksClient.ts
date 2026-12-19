@@ -66,6 +66,26 @@ const send = async <T>(method: 'POST' | 'PUT', path: string, body: unknown): Pro
 export async function listPlaybooks(): Promise<PlaybookSummary[]> {
   return (await get<{ playbooks: PlaybookSummary[] }>('/playbooks')).playbooks;
 }
+/** The editable draft a publish freezes. Only what the screen shows is typed here;
+ *  the chains themselves are authored elsewhere and are counted, not edited. */
+export interface PlaybookDraft {
+  playbookId: string; title: string; changelog: string; entryChainId: string;
+  chains: Array<{ chainId: string }>; slots: unknown[]; content?: unknown[];
+  updatedAt: string;
+}
+/** PLT-03 — the playbook's draft, or `null` when it has none (404). */
+export async function getDraft(playbookId: string): Promise<PlaybookDraft | null> {
+  try { return (await get<{ draft: PlaybookDraft }>(`/playbooks/${enc(playbookId)}/draft`)).draft; }
+  catch (e) { if (e instanceof PlaybooksError && e.status === 404) return null; throw e; }
+}
+/**
+ * PLT-03 — freeze the draft as `version`. A published version never changes.
+ * Refusals: 400 bad version; 404 no draft; 409 `playbook_version_exists` or
+ * `playbook_version_not_newer`; 422 `sub_chain_unresolved`.
+ */
+export async function publishVersion(playbookId: string, version: string): Promise<PlaybookVersion> {
+  return (await send<{ version: PlaybookVersion }>('POST', `/playbooks/${enc(playbookId)}/versions`, { version })).version;
+}
 export async function listVersions(playbookId: string): Promise<PlaybookVersion[]> {
   return (await get<{ versions: PlaybookVersion[] }>(`/playbooks/${enc(playbookId)}/versions`)).versions;
 }

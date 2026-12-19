@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { seedExampleAgents } from '../agents/rosterClient.js';
+import { seedExampleAgents } from '../agents/rosterListClient.js';
 import { loadDemoMode } from '../client/demoMode.js';
 import { onAuthChanged } from '../auth/firebase.js';
 

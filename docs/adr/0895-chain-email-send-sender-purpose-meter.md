@@ -89,3 +89,8 @@ with N instances the effective cap is N×, accepted for an abuse brake.
 Sabotage-witnessed: disabling both `lane === 'chain'` branches in the adapter turns
 6 of the 11 cases red (every refusal, the blank-from fill and both demotions); the
 other 5 assert pass-through behaviour that must hold either way.
+
+Correction (2026-12-15): the adapter also asks whether the run's campaign is paused or
+archived (`host/campaignSendStop.ts`), after the egress guard and before the meter, so a refused
+send spends no budget. A stopped or deleted campaign's marketing email is refused typed; transactional mail is not.
+See ADR 0942.

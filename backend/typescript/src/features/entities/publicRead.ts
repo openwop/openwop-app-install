@@ -18,7 +18,7 @@ import {
   queryEntities,
   toPublicEntity,
   type PublicEntity,
-} from './entitiesService.js';
+} from '../../host/contentKernel/entitiesService.js';
 import {
   hasContentSectionResolver,
   registerContentSectionResolver,

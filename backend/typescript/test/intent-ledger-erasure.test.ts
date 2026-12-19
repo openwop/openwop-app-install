@@ -25,9 +25,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
-import { eraseIntentLedgerSubject, getLedger, saveLedger } from '../src/features/intent-ledger/ledgerStore.js';
+import { eraseIntentLedgerSubject, getLedger, saveLedger } from '../src/host/intentLedger/store.js';
 import { ERASED } from '../src/host/subjectErasureRedaction.js';
-import type { IntentLedger } from '../src/features/intent-ledger/types.js';
+import type { IntentLedger } from '../src/host/intentLedger/types.js';
 
 const T = 'ws:il-erase';
 const CREATED = '2026-06-24T00:00:00.000Z';

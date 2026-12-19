@@ -185,4 +185,10 @@ export const messages = {
   playRunwayHowRuns: 'Démarre quand vous la lancez, ou selon une planification ajoutée dans l’éditeur.',
   readOnlyNote: 'Vous pouvez consulter les comptes ici. Pour en ajouter ou les modifier, il faut un accès en modification à cet espace de travail.',
   playSetUpLabel: 'Configurer {{play}} dans l’éditeur',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  csmUnmeasured_one: '{{count}} compte non évalué',
+  csmUnmeasured_other: '{{count}} comptes non évalués',
+  csmEmpty: 'Aucun compte pour l’instant.',
+  csmBandUnmeasured: 'Non évalué',
 } as const;

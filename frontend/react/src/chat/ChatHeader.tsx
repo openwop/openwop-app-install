@@ -22,8 +22,7 @@ import { formatUsd, sessionCostUsd } from './lib/cost.js';
 import { HashIcon, MenuIcon, MoreHorizontalIcon, PanelRightIcon, SettingsIcon, UsersIcon } from '../ui/icons/index.js';
 import { Avatar } from '../ui/Avatar.js';
 import { Menu, type MenuEntry } from '../ui/Menu.js';
-import { IntentLedgerButton } from '../intentLedger/IntentLedgerPanel.js';
-import { TaskDeckButton } from '../taskDeck/TaskDeckPanel.js';
+import { ChatHeaderFeatureActions } from './ChatHeaderFeatureActions.js';
 
 interface Props {
   config: BYOKActiveConfig;
@@ -216,12 +215,11 @@ export function ChatHeader({
         )}
         {/* ADR 0132 — per-conversation tool scope + approvals now lives at the
             COMPOSER (next to the web/tools modifiers — see ChatSidebar). */}
-        {/* ADR 0136 — the intent ledger / mission contract. IL2UX-1: only once the
-            conversation exists server-side (its first turn) — before that the
-            mission has nothing to attach to and the read is a 404. */}
-        {hasTurns && <IntentLedgerButton sessionId={session.id} {...(lastUserText ? { lastUserMessage: lastUserText } : {})} />}
-        {/* ADR 0133 — the run/task deck (self-gates on the task-deck feature). */}
-        <TaskDeckButton />
+        {/* Core-shrink Wave 1 (ADR 1241) — actions features contribute through the
+            registry (`chatHeaderActions`), each hidden while its feature is off or
+            plan-locked. Wave 4: the intent ledger's Mission button is one of them
+            (features/intent-ledger), shown once the conversation has a turn. */}
+        <ChatHeaderFeatureActions context={{ sessionId: session.id, hasTurns, ...(lastUserText ? { lastUserMessage: lastUserText } : {}) }} />
         {/* ADR 0154 Phase 2 — channel settings (rename · archive · members),
             only for a channel conversation. */}
         {onOpenChannelDetails && (

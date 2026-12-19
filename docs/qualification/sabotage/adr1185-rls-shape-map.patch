@@ -1,0 +1,10 @@
+--- a/backend/typescript/src/storage/postgres/rlsShapeMap.ts
++++ b/backend/typescript/src/storage/postgres/rlsShapeMap.ts
+@@ -110,7 +110,6 @@
+   // ISO-9 (PG mig 58 / SQLite mig 60): a nullable tenant_id copied from the parent at write.
+   run_budget: { shape: 'tenant-private', tenantKey: 'nullable', group: 3, backends: BOTH, reason: 'Per-tenant run budget buckets (ISO-9); stamped from the caller\'s tenant; a pre-column deep bucket stays NULL and ages out with its window.' },
+   chat_messages: { shape: 'tenant-private', tenantKey: 'nullable', group: 3, backends: BOTH, reason: 'Chat content (ISO-9); tenant copied from its chat_sessions row at write.' },
+-  relay_outbound: { shape: 'tenant-private', tenantKey: 'nullable', group: 3, backends: BOTH, reason: 'Relay egress (ISO-9); tenant copied from its relay_devices row at write.' },
+   effect_escape_ledger: { shape: 'tenant-private', tenantKey: 'nullable', group: 3, backends: BOTH, reason: 'A run child (ISO-9); tenant copied from its run at write.' },
+ 
+   // ── never ──

@@ -11,6 +11,7 @@
 import type { BackendFeature } from '../types.js';
 import { registerEmailRoutes } from './routes.js';
 import { registerEmailEgressGuard } from './egressGuard.js';
+import { registerEmailUnsubscribeMinter } from './marketingUnsubscribeMinter.js';
 import { registerChainEmailSenderLookup } from '../../host/chainEmailPolicy.js';
 import { listVerifiedSenders } from './emailService.js';
 import { registerEmailFormsConsentSink } from './formsConsentSink.js';
@@ -20,15 +21,20 @@ import { registerEmailSendApprovalGate } from './sendApproval.js';
 import { setTransactionalEmailTransport } from '../../host/transactionalEmail.js';
 import { brokeredTransactionalEmailReady, sendBrokeredTransactionalEmail } from './brokeredProvider.js';
 import { registerEmailPlaybookContent } from './playbookContent.js';
+import { emailDemo } from './demoSeeders.js';
 
 export const emailFeature: BackendFeature = {
   id: 'email',
+  demo: emailDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
     registerEmailPlaybookContent(); // ADR 0959 D5 — this feature owns its playbook content kind
     registerEmailRoutes(deps);
     // ADR 0655 D1 — arm the recipient egress guard on the host seam. Toggle-
     // independent: a refusal floor for every lane, not a feature capability.
     registerEmailEgressGuard();
+    // The opt-out link of every marketing send that is not a broadcast (ADR 0848
+    // D7). Toggle-independent: without it the adapter refuses marketing mail.
+    registerEmailUnsubscribeMinter();
     // ADR 0895 D1 — the chain lane's `from` binds to these senders. Toggle-independent
     // for the same reason: a configured sender is an operator statement.
     registerChainEmailSenderLookup(listVerifiedSenders);
@@ -115,6 +121,12 @@ export const emailFeature: BackendFeature = {
   // ADR 0194 — a hard dependency: campaigns resolve their audience live from CRM
   // contacts (`crmService`), so Email Marketing has no audience without CRM. The
   // disable-lock blocks turning `crm` off while `email` is enabled.
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d1; user decision Q15) — consent left core.
+  // The egress guard, engagement, the forms sink and the routes import the consent store,
+  // so every build that ships this feature must ship consent: without it the store
+  // would compile unregistered, and it reads an unregistered toggle as OFF
+  // (permissive). Build scope only: no disable-lock, no bundle pull-in.
   dependsOn: ['crm'],
+  buildRequires: ['consent'],
   recommends: ['consent'], // ADR 0655 D9 (EM-20)
 };

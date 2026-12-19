@@ -21,7 +21,6 @@ import {
   recordMeeting,
   listStakeholders,
   upsertStakeholder,
-  listPendingActions,
   projectCommitmentToBoard,
   contentHashOf,
   ENQUEUEABLE_ACTION_KINDS,
@@ -30,9 +29,10 @@ import {
   type CommitmentStatus,
   type EnqueueableActionKind,
 } from './assistantService.js';
+import { listPendingActions } from '../../host/actionQueue/store.js';
 import { prioritize, PRIORITY_PROFILES, type PriorityProfile } from './prioritization.js';
 import { composeBriefing } from './briefing.js';
-import { enqueueActionWithApproval } from './actionApproval.js';
+import { enqueueActionWithApproval } from '../../host/actionQueue/approval.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { sanitizeFreeText } from '../../byok/textRedaction.js';
 import { createLogger } from '../../observability/logger.js';
@@ -106,7 +106,7 @@ export function buildAssistantSurface(scope: BundleScope): FeatureSurface {
       // tenant-trusted, as on every surface (the briefing loop).
       const person = scope.actingUserId ?? scope.orgScopeSubject;
       if (!person) return { pendingActions: all.map(project) };
-      const { mayActOnAction } = await import('./actionApproval.js');
+      const { mayActOnAction } = await import('../../host/actionQueue/approval.js');
       // The personal-owner exit is the ACTOR's only — a causing member is answered by
       // membership (ADR 0832 D3).
       const actor = { spellings: [person], ...(scope.actingUserId && scope.personalTenant === tenantId ? { isPersonalOwner: true } : {}) };

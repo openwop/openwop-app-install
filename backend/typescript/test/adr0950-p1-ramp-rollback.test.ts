@@ -43,6 +43,10 @@ import { assignVisitorArm, getExperiment as getPageExperiment } from '../src/fea
 import { createDraft, launch, lockPlan } from '../src/features/experiments/experimentsService.js';
 import { createFunnel, getFunnel } from '../src/features/funnels/funnelsService.js';
 
+// Campaign Studio EXP-01 — a plan locks only once the experiment says what it expects
+// and why, so every fixture that locks one carries this.
+const WHY = { hypothesis: 'A shorter hero lifts signups', rationale: { evidence: 'Most visitors leave before the form.', change: 'A shorter hero section.', audience: 'New visitors.' } } as const;
+
 let n = 0;
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
@@ -85,7 +89,7 @@ async function cmsPromotion() {
   await updatePage(tenantId, orgId, page.pageId, { sections: [{ type: 'hero', data: { heading: 'Baseline copy' } }] }, 'u');
   await transitionPage(tenantId, orgId, page.pageId, 'publish', 'u');
   const baselineVersion = (await listVersions(tenantId, orgId, page.pageId))[0]!.versionId;
-  const d = await createDraft(tenantId, orgId, 'u', { name: 'Hero', surface: { kind: 'cms.page', ref: page.pageId }, arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: winnerVersion, weight: 50 }] });
+  const d = await createDraft(tenantId, orgId, 'u', { name: 'Hero', ...WHY, surface: { kind: 'cms.page', ref: page.pageId }, arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: winnerVersion, weight: 50 }] });
   await lockPlan(tenantId, orgId, d.experimentId, PLAN);
   await launch(tenantId, orgId, d.experimentId, 'u');
   return { tenantId, orgId, page, id: d.experimentId, winnerVersion, baselineVersion };
@@ -139,7 +143,7 @@ describe('ADR 0950 P1 — 2/3/4. ramp, finalize, rollback, the decision log', ()
     const challenger = await createPage({ tenantId, orgId: 'o', title: 'New', createdBy: 'u', sections: [{ type: 'hero', data: { heading: 'New' } }] });
     for (const p of [holdout, challenger]) await transitionPage(tenantId, 'o', p.pageId, 'publish', 'u');
     const f = await createFunnel({ tenantId, orgId: 'o', createdBy: 'u', name: 'F', steps: [{ stepId: 's1', kind: 'landing', pageId: holdout.pageId }] });
-    const d = await createDraft(tenantId, 'o', 'u', { name: 'Step', surface: { kind: 'funnel.step', ref: `${f.funnelId}:s1` }, arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: challenger.pageId, weight: 50 }] });
+    const d = await createDraft(tenantId, 'o', 'u', { name: 'Step', ...WHY, surface: { kind: 'funnel.step', ref: `${f.funnelId}:s1` }, arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: challenger.pageId, weight: 50 }] });
     await lockPlan(tenantId, 'o', d.experimentId, PLAN);
     await launch(tenantId, 'o', d.experimentId, 'u');
     await applyRamp(tenantId, 'o', d.experimentId, { stage: 1, winner: 'b', winnerPct: 98, holdoutPct: 2 }, ctx());

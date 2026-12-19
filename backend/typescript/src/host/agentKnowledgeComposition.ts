@@ -27,6 +27,7 @@ import { neutralizeUntrusted, fenceUntrustedItems } from './untrustedContent.js'
 import { getSubjectKnowledge } from './subjectKnowledge.js';
 import { createSubjectMemoryPort, subjectMemoryScope } from './subjectMemory.js';
 import { resolveAgentMemory, resolveAgentMemoryScope, type AgentMemoryResolution, type AgentMemoryScopeContext } from './agentMemoryAdapter.js';
+import { personalMemoryEnabled } from './personalMemoryGate.js';
 import type { Subject } from './subject.js';
 import { createLogger } from '../observability/logger.js';
 
@@ -271,7 +272,7 @@ export async function resolveAgentKnowledgeRetrieve(
 ): Promise<AgentKnowledgeRetrieve | undefined> {
   const profile = await getAgentProfile(tenantId, agentId);
   if (!profile || !(profile.capabilities ?? []).includes('knowledge')) return undefined;
-  const memoryScope = resolveAgentMemoryScope(profile, actor);
+  const memoryScope = resolveAgentMemoryScope(profile, await withPersonalMemoryGate(tenantId, profile, actor));
   return resolveSubjectKnowledgeRetrieve(tenantId, withClientCollections(profile.knowledge, clientCollectionIds), memory, memoryScope, caller);
 }
 
@@ -301,7 +302,23 @@ export async function resolveDispatchMemory(
   ctx: AgentMemoryScopeContext,
 ): Promise<AgentMemoryResolution> {
   const profile = await getAgentProfile(tenantId, profileId);
-  return resolveAgentMemory(profile ?? { profileId }, ctx);
+  return resolveAgentMemory(profile ?? { profileId }, await withPersonalMemoryGate(tenantId, profile, ctx));
+}
+
+/**
+ * Core-shrink W2 (ADR 1241 P5; user decision 2026-12-17, "Personal Memory OFF means
+ * OFF") — a `per-user` agent's person scope is recalled from and written to only while
+ * the `profile-memory` toggle is on for that person in this workspace (fail-closed: a
+ * build without the feature counts as off). Only the lanes that would use the person's
+ * own scope read the toggle: a client-bound dispatch and every other scope are unchanged.
+ */
+async function withPersonalMemoryGate(
+  tenantId: string,
+  profile: Parameters<typeof resolveAgentMemory>[0] | null | undefined,
+  ctx: AgentMemoryScopeContext | undefined,
+): Promise<AgentMemoryScopeContext | undefined> {
+  if (profile?.memoryScope !== 'per-user' || !ctx?.userId || ctx.client) return ctx;
+  return (await personalMemoryEnabled(tenantId, ctx.userId)) ? ctx : { ...ctx, personalMemory: 'off' };
 }
 
 /**

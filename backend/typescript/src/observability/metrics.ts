@@ -393,6 +393,28 @@ export const METRIC_CATALOG: readonly MetricSpec[] = [
     // stale is a read-only DB question, not metric cardinality.
     labels: ['reader'],
   },
+  {
+    name: 'openwop.tenant_op_lock.fenced',
+    description:
+      'Feature-store writes refused by the tenant operation lock fence: a holder whose lock a newer ' +
+      'holder took tried to write (ADR 1223 D4). A refusal is the fence working, not an error.',
+    kind: 'counter',
+    // `lock_family` is the lock key before its first `:` (`crm-merge`): a closed,
+    // code-defined set. Never the tenant, never a row id.
+    labels: ['lock_family'],
+  },
+  {
+    name: 'openwop.app_alert.transitions',
+    description:
+      'ADR 1242 D2 — `app_alert` lines written: one per alert transition ' +
+      '(`firing`, `reminder`, `resolved`). Incremented by the process that ' +
+      'wrote the line, so a collector\u2019s sum is right across instances. ' +
+      'Secondary to the log line, which every pack already ships.',
+    kind: 'counter',
+    // All three from closed, code-defined sets: a catalog or test signal name, the two
+    // severities and the three states. Never a tenant, a check param or a path.
+    labels: ['signal', 'alert_severity', 'state'],
+  },
 ];
 
 const SPECS = new Map(METRIC_CATALOG.map((m) => [m.name, m]));

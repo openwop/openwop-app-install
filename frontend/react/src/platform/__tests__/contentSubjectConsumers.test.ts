@@ -34,7 +34,7 @@ const code = (src: string): string =>
 /** content key → the React module that must re-read when the subject settles. */
 const CONSUMERS: Record<string, string> = {
   chatSessionsIndex: 'chat/hooks/useChatSessions.ts',
-  promptsUser: 'prompts/PromptLibraryPage.tsx',
+  promptsUser: 'features/prompts/PromptLibraryPage.tsx',
   builderWorkflows: 'builder/WorkflowsDashboard.tsx',
   chatSession: 'chat/hooks/chatSession/core.ts',
 };

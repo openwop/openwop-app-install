@@ -164,7 +164,6 @@ describe('ADR 1014 D4 — the ratchet: every execution site reads through resolv
     'features/agent-deployments/prefetch.ts',
     'features/campaign-ops/agentBindingService.ts',
     'features/campaign-ops/teamService.ts',
-    'features/channels/feature.ts',
     'features/chat-widget/routes.ts', // ADR 1018: save-time check that the bound agent exists; the gateway serves it
     'features/channel-ingress/routes.ts', // ADR 1042: save-time check that a lane's configured agent exists in this workspace; the turn serves it through host/chatContext.ts
     'features/connections/providerRegistry.ts',
@@ -174,6 +173,7 @@ describe('ADR 1014 D4 — the ratchet: every execution site reads through resolv
     'host/agentServing.ts',
     'host/agentChannelPin.ts', // ADR 1014 M6: the mechanism; it records the served version, the dispatch runs it
     'host/agentVisibility.ts',
+    'host/subjectDisplay.ts', // core-shrink W3 (ADR 1241 S10): the agent-label default, moved from features/channels/feature.ts; reads label/persona only
     'host/evals/createEvalRun.ts', // ADR 1014 D5: checks a named version exists; the eval runs through the dispatcher
     'routes/agentAllowlists.ts',
     'routes/agents.ts',

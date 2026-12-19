@@ -21,8 +21,8 @@ import { MAX, MAX_PER_ORG_ENTITIES, assertUnderCap, cleanStr, cleanTags, nowIso,
 // dependency (crm → entities); the kernel never imports crm.
 import {
   mintSystemType, listAllSystemRows, type EntityRecord,
-} from '../../entities/entitiesService.js';
-import { makeKernelAdapter } from '../../entities/kernelAdapter.js';
+} from '../../../host/contentKernel/entitiesService.js';
+import { makeKernelAdapter } from '../../../host/contentKernel/kernelAdapter.js';
 import { changedFields, crmMutated, emitOptsOf, type CrmEmitOptions } from '../emit.js';
 
 // ── crm.company kernel adapter (ADR 0409 Phase 2) ───────────────────────────

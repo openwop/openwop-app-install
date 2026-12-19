@@ -15,7 +15,8 @@ import type { BackendFeature } from '../types.js';
 import { registerPublishingRoutes } from './routes.js';
 import { registerSeoAssetGrantProvider } from './assetGrantProvider.js';
 import { onCmsPageLifecycle } from '../../host/cmsPageLifecycle.js';
-import { deleteSeoForPage } from './publishingService.js';
+import { deleteSeoForPage, seedDraftPageDescription } from './publishingService.js';
+import { registerDraftPageDescriptionWriter } from '../../host/draftPageDescription.js';
 
 export const publishingFeature: BackendFeature = {
   id: 'publishing',
@@ -26,5 +27,7 @@ export const publishingFeature: BackendFeature = {
     onCmsPageLifecycle('publishing.seoCascade', async (e) => {
       if (e.event === 'deleted') await deleteSeoForPage(e.tenantId, e.orgId, e.pageId);
     });
+    // GEN-02 — a workflow-created draft page's generated search description (cms asks, publishing writes).
+    registerDraftPageDescriptionWriter((i) => seedDraftPageDescription(i.tenantId, i.orgId, i.pageId, i.actor, i.description));
   },
 };

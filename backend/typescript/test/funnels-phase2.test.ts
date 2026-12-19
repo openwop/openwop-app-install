@@ -27,6 +27,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { setServeDefaults } from '../src/host/experiments/serveDefaults.js';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
@@ -113,6 +114,11 @@ describe('funnelRouting — pure evaluation', () => {
     expect(resolveNextStepIx(steps, 's1', { outcome: 'declined' })).toEqual({ ix: 2 });
     // Both rules match: the FIRST authored one wins.
     expect(resolveNextStepIx(steps, 's1', { outcome: 'accepted', utm: { source: 'newsletter' } })).toEqual({ ix: 3 });
+  });
+  it('a rule key typed as it appears in a link (`utm_source`) is the same tag', () => {
+    const typed = [{ stepId: 'a', routing: [{ when: { utm: { key: 'utm_source', value: 'newsletter' } }, goto: 'c' }] }, { stepId: 'b' }, { stepId: 'c' }];
+    expect(resolveNextStepIx(typed, 'a', { utm: { source: 'newsletter' } })).toEqual({ ix: 2 });
+    expect(resolveNextStepIx(typed, 'a', { utm: { source: 'ads' } })).toEqual({ ix: 1 });
   });
   it('unknown from errors (never silently restarts)', () => {
     expect(resolveNextStepIx(steps, 'nope', {})).toEqual({ error: 'unknown_step' });
@@ -223,6 +229,33 @@ describe('funnels Phase 2 — public serving over HTTP', () => {
     }
   });
 
+  it('a UTM rule routes the visitor over HTTP, with all six tags in the address, in the viewer\'s order', async () => {
+    const { user, orgId, tenantId } = await marketer();
+    const p = await publishedPage(user, orgId, 'Tagged P2');
+    const created = await user.post<{ funnel: { funnelId: string } }>(authed(orgId), {
+      name: 'Tagged', slug: 'tagged',
+      steps: [
+        { stepId: 'in', kind: 'landing', pageId: p.pageId, routing: [{ when: { utm: { key: 'id', value: 'c-42' } }, goto: 'vip' }] },
+        { stepId: 'std', kind: 'landing', pageId: p.pageId },
+        { stepId: 'vip', kind: 'thankyou', pageId: p.pageId },
+      ],
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect((await user.post(authed(orgId, `/${created.body.funnel.funnelId}/publish`))).status).toBe(200);
+    const v = anon();
+    const tags = 'utm_source=news&utm_medium=email&utm_campaign=aug&utm_term=t&utm_content=c&utm_id=';
+    expect((await v.get<StepBody>(pub(orgId, `/tagged/next?from=in&${tags}c-42`))).body.step.stepId).toBe('vip');
+    expect((await v.get<StepBody>(pub(orgId, `/tagged/next?from=in&${tags}other`))).body.step.stepId).toBe('std');
+
+    // RTE-07 — with the client on defaults a tag rule does not fire: the tagged
+    // visitor takes the step order. Off again, the rule is back.
+    // Sabotage (run, red): the advance route not reading the switch.
+    await setServeDefaults(tenantId, orgId, true, 'test');
+    expect((await v.get<StepBody>(pub(orgId, `/tagged/next?from=in&${tags}c-42`))).body.step.stepId).toBe('std');
+    await setServeDefaults(tenantId, orgId, false, 'test');
+    expect((await v.get<StepBody>(pub(orgId, `/tagged/next?from=in&${tags}c-42`))).body.step.stepId).toBe('vip');
+  });
+
   it('step events: a vk-carrying visitor lands funnel.step_* on the CDP spine; anonymous emits nothing', async () => {
     const { tenantId, orgId } = await liveFunnel();
     const v = anon();
@@ -244,7 +277,8 @@ describe('funnels Phase 2 — public serving over HTTP', () => {
       'funnel.step_completed:st-landing', 'funnel.step_viewed:st-landing', 'funnel.step_viewed:st-offer',
     ]);
     const find = (type: string, stepId: string) => events.find((e) => e.eventType === type && e.payload.stepId === stepId)?.payload;
-    // the entry view carried the utm; the /next view legitimately did not
+    // each event says what ITS request carried (the viewer sends the tags on every one:
+    // funnelCampaignTags.test.tsx); this /next carried none
     expect(find('funnel.step_viewed', 'st-landing')).toMatchObject({ visitor: vk, funnelSlug: 'live-path', utm: { source: 'newsletter' } });
     const offerView = find('funnel.step_viewed', 'st-offer');
     expect(offerView).toMatchObject({ visitor: vk, funnelSlug: 'live-path' });

@@ -30,6 +30,9 @@
  * @see RFCS/0070-agent-manifest-runtime.md
  */
 
+import { randomUUID } from 'node:crypto';
+import { APPROVAL_GONE_MESSAGE } from './heldCallCard.js';
+import type { ToolRoundObserver } from '../providers/googleToolRoundSession.js';
 import { getAgentRegistry, type ResolvedAgentManifest } from '../executor/agentRegistry.js';
 import { computeArgsHash, extractToolErrorCode, deriveToolErrorCode, CAPABILITY_PRECONDITION_CODES } from './toolHooks.js';
 import { LeaseLostError } from './runEffectContext.js';
@@ -1073,8 +1076,36 @@ interface ToolLoopCtx {
   tools: CompiledTool[];
 }
 
+/** What a failed attempt already did, for the attempt that goes on with the turn on another
+ *  model (ADR 0834, 2026-12-16). Without it the next model starts over and asks again for
+ *  calls that already ran. In memory only: never on an event or a wire. */
+export interface ToolLoopCarry {
+  /** The transcript this attempt added after the history: its calls and their results. */
+  messages: AiCallMessage[];
+  /** Tools that ran, so the firewall still sees the whole turn's combination. */
+  toolsRun: string[];
+  /** Calls held for approval, which the person must still be asked about. */
+  pendingApprovals: PendingToolApproval[];
+  /** Model rounds spent, for the turn's count. */
+  rounds: number;
+  /** Rounds left, with any a tool's unfinished work earned (ADR 0773 B.7). */
+  roundsLeft: number;
+  /** The per-turn limits and repeat guards, as the attempt left them. */
+  guards: {
+    continuations: number; pendingContinuation: string | undefined; announceNudged: boolean; toolOutputSeen: boolean;
+    writeGeneration: number; ranAtGeneration: Map<string, number>;
+    refusedTools: Map<string, string>; refusedCalls: Map<string, string>;
+    turnWrites: string[]; citationsByUrl: Map<string, AiCitation>;
+  };
+}
+
 /** Inputs to the shared observe→act core (`runChatToolLoop`). */
 export interface ChatToolLoopOpts {
+  /** The turn's earlier attempt, when this one continues it on a fallback model. */
+  carried?: ToolLoopCarry;
+  /** Each call's result event with its private occurrence key (the `callKey` the approval
+   *  gates got), because the event's own `callId` can repeat within a turn. */
+  onCallReturned?: (occurrenceKey: string, event: AgentEvent) => void;
   /**
    * ADR 1156 P2 (D11) — calls the person approved on a held-call card, run as this turn's
    * first round BEFORE any model call. They are the model's own calls from the turn that
@@ -1144,6 +1175,9 @@ export interface ChatToolLoopOpts {
     check: (toolName: string, origin: 'baseline' | 'policy' | undefined, input: Record<string, unknown> | undefined, callKey: string) => boolean;
     /** ADR 1156 D6 — the person declined exactly this call; the gate refuses it at once. */
     declined?: (toolName: string, input: Record<string, unknown> | undefined) => boolean;
+    /** ADR 0834 (2026-12-17) — take the one-call approval this call used, right before it
+     *  runs. False ⇒ it is gone, and the call is refused. Required, so no lane can skip it. */
+    claimForRun: (callKey: string) => Promise<boolean>;
   };
   /** ADR 0397 Phase 1 — best-effort sink for a firewall verdict that narrowed a tool
    *  call (`deny` / `require-approval`). The host closure captures the tenant + run and
@@ -1210,6 +1244,8 @@ export interface ChatToolLoopResult {
   events: AgentEvent[];
   rounds: number;
   error?: { code: string; message: string };
+  /** Set when a model call failed: what the attempt did, for a fallback model to go on from. */
+  carry?: ToolLoopCarry;
   /** ADR 0132 Phase 3 — tool calls deferred for per-conversation approval (not
    *  executed). Empty/absent ⇒ none. */
   pendingApprovals?: PendingToolApproval[];
@@ -1329,11 +1365,37 @@ export async function runChatToolLoop(
   deps: {
     callAIWithTools: NonNullable<LiveDispatchDeps['callAIWithTools']>;
     executeTool: NonNullable<LiveDispatchDeps['executeTool']>;
+    /** Host-private direct-chat seam; workflow callers retain their wrapped callback. */
+    toolRoundObserver?: ToolRoundObserver;
   },
 ): Promise<ChatToolLoopResult> {
   const { provider, model, credentialRef, systemPrompt, tools, agentId, persona } = opts;
+  try {
   const maxRounds = typeof opts.maxRounds === 'number' && opts.maxRounds > 0 ? Math.floor(opts.maxRounds) : DEFAULT_MAX_TOOL_ROUNDS;
-  const messages: AiCallMessage[] = [...opts.messages];
+  const messages: AiCallMessage[] = [...opts.messages, ...(opts.carried?.messages ?? [])];
+  // ADR 0834 correction: the approval gates key each actual call by a private occurrence
+  // (a namespace per loop + an ordinal), never by the provider's call id, which repeats
+  // across model rounds and fallback loops. The key never reaches an event or a provider.
+  const approvalNamespace = randomUUID();
+  let approvalOrdinal = 0;
+  let occurrenceKey: string | undefined;
+  // ADR 1156 P2 — the host-run round precedes the first model call, so a native session has
+  // no reply to accept and none to match its results to (it refuses both, and it should). It
+  // reaches the model as plain history through `messages`, which that session reads on its first round.
+  let hostRound = false;
+  let semanticSequence = 0;
+  const appendDirective = (message: AiCallMessage): void => {
+    messages.push(message);
+    deps.toolRoundObserver?.append({ sequence: semanticSequence++, kind: 'host-directive', message });
+  };
+  const appendModel = (message: AiCallMessage): void => {
+    messages.push(message);
+    if (!hostRound) deps.toolRoundObserver?.append({ sequence: semanticSequence++, kind: 'model-representation' });
+  };
+  const appendOutcome = (callId: string, content: string, result = content): void => {
+    messages.push({ role: 'user', content });
+    if (!hostRound) deps.toolRoundObserver?.append({ sequence: semanticSequence++, kind: 'tool-result-representation', callId, result });
+  };
   // ADR 0132 — a per-conversation capability scope offers the model only the
   // `enabled` tools (the agent's full compiled `tools` stays available for the
   // execution-time lookup + the defensive in-loop scope check below). A `null`
@@ -1348,20 +1410,22 @@ export async function runChatToolLoop(
   // card; on approve the agent re-attempts and the loop executes it (the fold
   // happens upstream, in conversationToolLoop).
   const requireApprovalSet = opts.capabilityScope ? new Set(opts.capabilityScope.requireApproval) : null;
-  const pendingApprovals: PendingToolApproval[] = [];
+  const pendingApprovals: PendingToolApproval[] = [...(opts.carried?.pendingApprovals ?? [])];
   // ADR 0135 — the within-turn set of tool names already run, fed to the firewall to
   // detect risky COMBINATIONS (read-then-egress). Accumulated across this turn's rounds.
-  const firewallSeen: string[] = [];
+  const firewallSeen: string[] = [...(opts.carried?.toolsRun ?? [])];
   const events: AgentEvent[] = [];
   const emit = async (e: AgentEvent): Promise<void> => {
     events.push(e);
+    if (occurrenceKey !== undefined && e.type === 'agent.toolReturned') opts.onCallReturned?.(occurrenceKey, e);
     if (opts.onEvent) { try { await opts.onEvent(e); } catch { /* best-effort observability */ } }
   };
   await emit({ type: 'agent.reasoned', agentId, reasoning: `${persona} ran a ${provider}/${model} tool-using turn over ${tools.length} permitted tool(s).` });
 
   let lastText = '';
   let lastData: unknown;
-  let rounds = 0;
+  const priorRounds = opts.carried?.rounds ?? 0;
+  let rounds = priorRounds;
   // ADR 1006 — the one validator-fed repair of a refused `openwop:ask-user`.
   let clarifyRepaired = false;
   // ADR 1011 — the one repair of a round cut off by the output limit.
@@ -1369,11 +1433,11 @@ export async function runChatToolLoop(
   // ADR 1006 — the ask this round ended on; the node suspends on it.
   let pendingAsk: PendingClarification | undefined;
   // ADR 1001 D4 — any tool ran this turn (its output is untrusted context).
-  let toolOutputSeen = false;
+  let toolOutputSeen = opts.carried?.guards.toolOutputSeen ?? false;
   // ADR 1001 D7 — a tool ended the turn (`openwop:ask-user`); its reply.
   let endTurnText: string | undefined;
   // ADR 0796 — the one-per-turn "you announced it, now call it" follow-up.
-  let announceNudged = false;
+  let announceNudged = opts.carried?.guards.announceNudged ?? false;
   // ADR 0975 D6 / CC-AGENT-3 / #5932 — the repeat guard. Each call that RAN to a
   // finished success (name + args hash) is remembered with the turn's write
   // generation at that point. A later identical call is answered with a note, not
@@ -1389,26 +1453,27 @@ export async function runChatToolLoop(
   // Residual: two DIFFERENT writes alternating (A,B,A,B, both writes) still run,
   // because each changes what the other reads; the round budget ends that turn
   // with the typed `tool_rounds_exhausted`.
-  const ranAtGeneration = new Map<string, number>();
-  let writeGeneration = 0;
+  const ranAtGeneration = new Map<string, number>(opts.carried?.guards.ranAtGeneration);
+  let writeGeneration = opts.carried?.guards.writeGeneration ?? 0;
   const effectOf = opts.toolEffect ?? ((name: string) => builtinAgentTool(name)?.effect);
-  const turnWrites: string[] = []; // #5908 — successful `write` calls this turn, for turnWritesNote
+  const turnWrites: string[] = [...(opts.carried?.guards.turnWrites ?? [])]; // #5908 — successful `write` calls this turn, for turnWritesNote
   // CC-CHAN-1 — refusals this turn. A plan/feature refusal does not depend on the
   // arguments, so a later call to that TOOL is answered from it; any other
   // `forbidden` answers only an identical repeat. MEASURED live on 373d4863a: the
   // Channel Generator called a plan-refused tool five times and spent the turn.
-  const refusedTools = new Map<string, string>();
-  const refusedCalls = new Map<string, string>();
+  const refusedTools = new Map<string, string>(opts.carried?.guards.refusedTools);
+  const refusedCalls = new Map<string, string>(opts.carried?.guards.refusedCalls);
   // Did the model end the turn with an answer (vs. running out of rounds)?
   let answered = false;
   // Native web-search/grounding sources accumulated across rounds, deduped by
   // URL, appended as a Sources footer (ADR 0101 Phase 2).
-  const citationsByUrl = new Map<string, AiCitation>();
+  const citationsByUrl = new Map<string, AiCitation>(opts.carried?.guards.citationsByUrl);
   // ADR 0773 B.7 — a tool that reports unfinished work (`continueTurn`) earns the
   // turn a follow-up when the model stops early, and the rounds to act on it.
-  let roundBudget = maxRounds;
-  let pendingContinuation: string | undefined;
-  let continuations = 0;
+  // A continued turn has what its first attempt left (a failed model call spends none).
+  let roundBudget = Math.max(1, opts.carried?.roundsLeft ?? maxRounds);
+  let pendingContinuation: string | undefined = opts.carried?.guards.pendingContinuation;
+  let continuations = opts.carried?.guards.continuations ?? 0;
   // ADR 1156 P2 (D11) — the approved calls are a round the model did not spend.
   const approvedCalls = opts.approvedCalls && opts.approvedCalls.length > 0 ? opts.approvedCalls : undefined;
   if (approvedCalls) {
@@ -1416,18 +1481,26 @@ export async function runChatToolLoop(
     await emit({ type: 'agent.reasoned', agentId, reasoning: `${persona} ran ${approvedCalls.length} call(s) the person approved before replying.` });
   }
   for (let round = 0; round < roundBudget; round += 1) {
-    rounds = round + 1;
+    rounds = priorRounds + round + 1;
     let out: AiToolCallResult;
     if (round === 0 && approvedCalls) {
       out = { toolCalls: approvedCalls, finishReason: 'tool-call' };
+      hostRound = true;
     } else try {
       // ADR 1003 D3 — rounds after the first repeat this turn's tools + system
       // byte-for-byte, so they may carry a conversation cache breakpoint.
       out = await deps.callAIWithTools({ provider, model, systemPrompt, messages: [...messages], credentialRef, tools: toolDefs, ...(opts.webSearch ? { webSearch: true } : {}), ...(round > 0 ? { cacheConversation: true } : {}) });
     } catch (err) {
+      const code = managedLimitCode(err) ?? (err as { code?: string })?.code ?? 'provider_error';
+      // ADR 1238 D2 — this return was the turn's only record of the failure, and it
+      // logged nothing. Code and round only; the message can carry provider text.
+      log.warn('tool_loop_round_failed', { agentId, provider, model, round: rounds, code });
       return {
         finalText: lastText, finalData: lastData, events, rounds,
-        error: { code: managedLimitCode(err) ?? (err as { code?: string })?.code ?? 'provider_error', message: err instanceof Error ? err.message : String(err) },
+        error: { code, message: err instanceof Error ? err.message : String(err) },
+        carry: { messages: messages.slice(opts.messages.length), toolsRun: [...firewallSeen], pendingApprovals: [...pendingApprovals],
+          rounds: priorRounds + round - (approvedCalls ? 1 : 0), roundsLeft: roundBudget - round,
+          guards: { continuations, pendingContinuation, announceNudged, toolOutputSeen, writeGeneration, ranAtGeneration, refusedTools, refusedCalls, turnWrites, citationsByUrl } },
       };
     }
     const calls = out.toolCalls ?? [];
@@ -1452,9 +1525,12 @@ export async function runChatToolLoop(
         };
       }
       truncationRepaired = true;
-      messages.push({ role: 'user', content: TRUNCATED_CALLS_NOTE });
+      deps.toolRoundObserver?.discardModel();
+      appendDirective({ role: 'user', content: TRUNCATED_CALLS_NOTE });
       continue;
     }
+    if (out.finishReason === 'content-filter') deps.toolRoundObserver?.discardModel();
+    else if (!hostRound) deps.toolRoundObserver?.acceptModel(); // a host-run round has no model reply
     if (typeof out.content === 'string' && out.content) lastText = out.content;
     if (out.data !== undefined) lastData = out.data;
     for (const c of out.citations ?? []) { if (c.url && !citationsByUrl.has(c.url)) citationsByUrl.set(c.url, c); }
@@ -1472,21 +1548,21 @@ export async function runChatToolLoop(
       // turn's tool results only, so a replay takes the same branch.
       if (out.finishReason !== 'content-filter' && pendingContinuation && continuations < MAX_CONTINUATIONS && toolDefs.length > 0) {
         continuations += 1;
-        roundBudget = Math.min(Math.max(roundBudget, round + 1 + CONTINUATION_ROUNDS), maxRounds + MAX_CONTINUATIONS * CONTINUATION_ROUNDS);
-        if (out.content) messages.push({ role: 'assistant', content: defangUntrustedFence(out.content) });
+        roundBudget = Math.min(Math.max(roundBudget, round + 1 + CONTINUATION_ROUNDS), maxRounds + MAX_CONTINUATIONS * CONTINUATION_ROUNDS - priorRounds);
+        if (out.content) appendModel({ role: 'assistant', content: defangUntrustedFence(out.content) });
         // Stays armed: only a tool result says the work moved on. Disarming here
         // made the second follow-up unreachable when the model answered the first
         // with another announcement and no call (MEASURED, managed tier case 4,
         // 2026-10-05). MAX_CONTINUATIONS is the bound, not this flag.
-        messages.push({ role: 'user', content: pendingContinuation });
+        appendDirective({ role: 'user', content: pendingContinuation });
         await emit({ type: 'agent.reasoned', agentId, reasoning: `${persona} stopped with its plan unfinished; asked once to continue.` });
         log.info('unfinished_plan_followup', { agentId, round, continuations, roundBudget });
         continue;
       }
       if (out.finishReason !== 'content-filter' && !announceNudged && toolDefs.length > 0 && round < roundBudget - 1 && endsOnAnnouncement(out.content)) {
         announceNudged = true;
-        messages.push({ role: 'assistant', content: defangUntrustedFence(out.content!) });
-        messages.push({ role: 'user', content: ANNOUNCED_WITHOUT_CALL_NUDGE });
+        appendModel({ role: 'assistant', content: defangUntrustedFence(out.content!) });
+        appendDirective({ role: 'user', content: ANNOUNCED_WITHOUT_CALL_NUDGE });
         await emit({ type: 'agent.reasoned', agentId, reasoning: `${persona} announced an action without calling a tool; asked once to make the call.` });
         // Counts only. The event above reaches the run's stream, not the log, so
         // a live eval could not tell whether this ever fired (ADR 0773 G-10b).
@@ -1500,15 +1576,17 @@ export async function runChatToolLoop(
     // a round with no text. Without this turn the next round read a bare
     // "Result of X" as something the person pasted, and after an approved gated
     // call the agent denied making it (casavoga-prod, 2026-11-13, three runs).
-    messages.push({ role: 'assistant', content: defangUntrustedFence(toolCallTurn(out.content, calls)) });
+    appendModel({ role: 'assistant', content: defangUntrustedFence(toolCallTurn(out.content, calls)) });
     const roundWrites: string[] = [];
     for (const call of calls) {
+      const approvalOccurrenceKey = `${approvalNamespace}:${++approvalOrdinal}`;
+      occurrenceKey = approvalOccurrenceKey;
       // ADR 1001 D7 — the turn already ended on an earlier call this round: the
       // rest are recorded as not performed, never run behind the person's back.
       if (endTurnText !== undefined) {
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'turn_ended', message: 'The turn ended on a question before this call ran.' } });
         // A run continues after the answer, so the model must not assume it ran.
-        messages.push({ role: 'user', content: `Tool "${call.name}" was not run: your turn ended on your question. Call it again if you still need it.` });
+        appendOutcome(call.id, `Tool "${call.name}" was not run: your turn ended on your question. Call it again if you still need it.`);
         continue;
       }
       // ADR 1006 — the run lane's ask. It stays in the loop instead of going
@@ -1541,7 +1619,7 @@ export async function runChatToolLoop(
             };
           }
           clarifyRepaired = true;
-          messages.push({ role: 'user', content: `Tool "${call.name}" refused your question (${message}). Fix it and ask again, or finish without asking.` });
+          appendOutcome(call.id, `Tool "${call.name}" refused your question (${message}). Fix it and ask again, or finish without asking.`);
           continue;
         }
         const argsHash = computeArgsHash(call.input);
@@ -1549,7 +1627,7 @@ export async function runChatToolLoop(
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'ok', durationMs: 0 });
         await emit({ type: 'agent.reasoned', agentId, reasoning: `${persona} asked ${lifted.questions.length} clarification question(s) (round ${askRound} of ${c.cap}).` });
         const askText = renderAskText(lifted.questions);
-        messages.push({ role: 'assistant', content: defangUntrustedFence(askText) });
+        appendModel({ role: 'assistant', content: defangUntrustedFence(askText) });
         endTurnText = askText;
         pendingAsk = {
           questions: lifted.questions, data: lifted.data, resumeSchema: lifted.resumeSchema, digest: lifted.digest,
@@ -1561,7 +1639,7 @@ export async function runChatToolLoop(
       // §A14 — a call to a tool not on the allowlist is refused, never executed.
       if (!compiled) {
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'not_on_allowlist', message: 'This tool is not on the agent\'s allowlist.' } });
-        messages.push({ role: 'user', content: `Tool "${call.name}" is not permitted for this agent.` });
+        appendOutcome(call.id, `Tool "${call.name}" is not permitted for this agent.`);
         continue;
       }
       {
@@ -1569,7 +1647,7 @@ export async function runChatToolLoop(
         if (refusedCode !== undefined) {
           await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'repeated_refusal', message: `Already refused this turn (${refusedCode}).` } });
           log.info('tool_refusal_repeat_suppressed', { agentId, toolName: call.name, code: refusedCode, round });
-          messages.push({ role: 'user', content: repeatedRefusalNote(call.name, refusedCode) });
+          appendOutcome(call.id, repeatedRefusalNote(call.name, refusedCode));
           continue;
         }
       }
@@ -1583,7 +1661,7 @@ export async function runChatToolLoop(
       // The forbidden verdict is recorded (RFC 0064) so replay reuses it verbatim.
       if (scopeEnabled && !scopeEnabled.has(call.name)) {
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'not_in_conversation_scope', message: 'This tool is not enabled for this conversation.' } });
-        messages.push({ role: 'user', content: `Tool "${call.name}" is not enabled for this conversation.` });
+        appendOutcome(call.id, `Tool "${call.name}" is not enabled for this conversation.`);
         continue;
       }
       // ADR 1011 (RFC 0256 §B) — arguments are validated before any gate, so a
@@ -1595,7 +1673,7 @@ export async function runChatToolLoop(
         // `status:'error'` (the old `status:'invalid_args'` was never a valid wire
         // enum member — `ok|error|forbidden|rate_limited`), with NO `durationMs`.
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'error', error: { code: 'invalid_args', message: scrubSecretShaped(`arguments failed validation: ${v.errors ?? 'invalid'}`) } });
-        messages.push({ role: 'user', content: `Tool "${call.name}" arguments failed validation: ${v.errors ?? 'invalid'}.` });
+        appendOutcome(call.id, `Tool "${call.name}" arguments failed validation: ${v.errors ?? 'invalid'}.`);
         continue;
       }
       // ADR 0999 D3.2 (TOC2CD-3) — under a `lossy` decision, refuse an input that
@@ -1609,7 +1687,7 @@ export async function runChatToolLoop(
       const markerPath = opts.compaction?.mode === 'lossy' ? findCompactionMarkerPath(call.input) : undefined;
       if (markerPath) {
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'error', error: { code: COMPACTION_MARKER_IN_INPUT, message: scrubSecretShaped(`input contains a compaction marker at ${markerPath}`) } });
-        messages.push({ role: 'user', content: `Result of ${call.name}: ${compactionMarkerRefusal(call.name, markerPath)}` });
+        appendOutcome(call.id, `Result of ${call.name}: ${compactionMarkerRefusal(call.name, markerPath)}`);
         continue;
       }
       // ADR 0132 Phase 3 — per-conversation approval gate. The tool is enabled but
@@ -1626,17 +1704,17 @@ export async function runChatToolLoop(
       // (asking again would raise no card; the decision for these arguments stands).
       if (opts.approvalGrant?.declined?.(call.name, call.input)) {
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'approval_declined', message: 'The person declined this exact request.' } });
-        messages.push({ role: 'user', content: `Tool "${call.name}": the person declined this exact request. Do not retry it with the same arguments; ask what they would like instead.` });
+        appendOutcome(call.id, `Tool "${call.name}": the person declined this exact request. Do not retry it with the same arguments; ask what they would like instead.`);
         continue;
       }
-      if (requireApprovalSet && requireApprovalSet.has(call.name) && !opts.approvalGrant?.check(call.name, 'baseline', call.input, call.id)) {
+      if (requireApprovalSet && requireApprovalSet.has(call.name) && !opts.approvalGrant?.check(call.name, 'baseline', call.input, approvalOccurrenceKey)) {
         if (!pendingApprovals.some((p) => p.toolName === call.name)) {
           // ADR 0834 D2 (FW2-CD-5) — the owner's OWN scope ask is user-level: approving
           // it must not satisfy a later workspace/platform ask on the same tool.
           pendingApprovals.push({ toolName: call.name, callId: call.id, input: call.input, origin: 'baseline' });
         }
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'approval_required', message: 'This tool needs a person\'s approval in this conversation.' } });
-        messages.push({ role: 'user', content: `Tool "${call.name}" requires human approval for this conversation. The action was requested for review, not performed. Do not retry it; explain that it is awaiting approval.` });
+        appendOutcome(call.id, `Tool "${call.name}" requires human approval for this conversation. The action was requested for review, not performed. Do not retry it; explain that it is awaiting approval.`);
         continue;
       }
       // ADR 0102 — per-tool read/write permission gate (host-local guardrail).
@@ -1654,7 +1732,7 @@ export async function runChatToolLoop(
           log.info('agent_tool_permission_denied', { agentId, toolName: call.name, reason: perm.reason, enforced: enforcing });
           if (enforcing) {
             await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'agent_guardrail_denied', message: scrubSecretShaped(`Blocked by the agent's guardrails (${perm.reason}).`) } });
-            messages.push({ role: 'user', content: `Tool "${call.name}" is blocked by ${persona}'s guardrails (${perm.reason}).` });
+            appendOutcome(call.id, `Tool "${call.name}" is blocked by ${persona}'s guardrails (${perm.reason}).`);
             continue;
           }
         }
@@ -1665,7 +1743,7 @@ export async function runChatToolLoop(
       // ADR 0132 approval (collected as a pending approval, recorded upstream). Runs
       // after the per-tool gates; narrows only.
       if (opts.firewall) {
-        const fw = opts.firewall.evaluate(firewallSeen, call.name, call.input, call.id);
+        const fw = opts.firewall.evaluate(firewallSeen, call.name, call.input, approvalOccurrenceKey);
         if (fw.decision === 'deny') {
           // CGOV-6: operator-alertable audit on a firewall denial (mirrors the
           // ADR 0102 perm gate's `agent_tool_permission_denied`). No secret material
@@ -1674,7 +1752,7 @@ export async function runChatToolLoop(
           // ADR 0397 Phase 1 — decision observability (best-effort, host records it).
           try { opts.onFirewallDecision?.({ toolName: call.name, decision: 'deny', ...(fw.reason ? { reason: fw.reason } : {}), ...(fw.ruleId ? { ruleId: fw.ruleId } : {}) }); } catch { /* observability never breaks the turn */ }
           await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'capability_firewall_denied', message: scrubSecretShaped(fw.reason ?? 'risky combination') } });
-          messages.push({ role: 'user', content: `Tool "${call.name}" is blocked by the capability firewall: ${fw.reason ?? 'risky combination'}.` });
+          appendOutcome(call.id, `Tool "${call.name}" is blocked by the capability firewall: ${fw.reason ?? 'risky combination'}.`);
           continue;
         }
         if (fw.decision === 'require-approval') {
@@ -1684,7 +1762,7 @@ export async function runChatToolLoop(
           if (!held) pendingApprovals.push({ toolName: call.name, callId: call.id, input: call.input, ...(fw.origin ? { origin: fw.origin } : {}) });
           else if (fw.origin === 'policy') held.origin = 'policy';
           await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'capability_firewall_approval_required', message: scrubSecretShaped(fw.reason ?? 'risky combination') } });
-          messages.push({ role: 'user', content: `Tool "${call.name}" requires approval (capability firewall: ${fw.reason ?? 'risky combination'}). Requested for review, not performed; do not retry — explain it is awaiting approval.` });
+          appendOutcome(call.id, `Tool "${call.name}" requires approval (capability firewall: ${fw.reason ?? 'risky combination'}). Requested for review, not performed; do not retry — explain it is awaiting approval.`);
           continue;
         }
       }
@@ -1692,7 +1770,15 @@ export async function runChatToolLoop(
       if (ranAtGeneration.get(callKey) === writeGeneration) {
         await emit({ type: 'agent.reasoned', agentId, reasoning: `${persona} repeated ${call.name} with the same arguments; the earlier result was kept, not re-run.` });
         log.info('tool_call_repeat_suppressed', { agentId, toolName: call.name, round });
-        messages.push({ role: 'user', content: repeatedCallNote(call.name) });
+        appendOutcome(call.id, repeatedCallNote(call.name));
+        continue;
+      }
+      // ADR 0834 (2026-12-17) — the last step before the call runs: a one-call approval is
+      // taken out of the ledger first, so two turns at once cannot both run on it.
+      if (opts.approvalGrant && !(await opts.approvalGrant.claimForRun(approvalOccurrenceKey))) {
+        log.info('tool_approval_claim_lost', { agentId, toolName: call.name, round });
+        await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'approval_no_longer_available', message: APPROVAL_GONE_MESSAGE } });
+        appendOutcome(call.id, `Tool "${call.name}" did not run: ${APPROVAL_GONE_MESSAGE} Do not retry it in this reply; tell the person.`);
         continue;
       }
       firewallSeen.push(call.name); // ADR 0135 — this tool's classes now count toward later combinations this turn
@@ -1768,8 +1854,10 @@ export async function runChatToolLoop(
       // again and re-wrap closed catalogs (`slides.catalog`,
       // `app-builder.catalog`) in a distrust warning about the very vocabulary
       // the model must author against.
-      messages.push({ role: 'user', content: `Result of ${call.name}: ${compactedContent}` });
+      appendOutcome(call.id, `Result of ${call.name}: ${compactedContent}`, compactedContent);
     }
+    occurrenceKey = undefined;
+    hostRound = false;
     if (roundWrites.length > 0) {
       turnWrites.push(...roundWrites);
       messages.push({ role: 'user', content: turnWritesNote(turnWrites) });
@@ -1831,6 +1919,7 @@ export async function runChatToolLoop(
     finalData: lastData, events, rounds,
     ...(pendingApprovals.length ? { pendingApprovals } : {}),
   };
+  } finally { deps.toolRoundObserver?.dispose(); }
 }
 
 /** Append a compact markdown Sources list for native web-search/grounding

@@ -8,6 +8,7 @@
  * envelopes, etc.) — see `core.openwop.ai/index.mjs`.
  */
 
+import { OFFICE_MARKER_MIME } from './officeMarkerMime.js';
 import { fetch as undiciFetch } from 'undici';
 import { parseRefusal, type RefusalSignal } from '@openwop/openwop';
 import { ThinkBlockSplitter } from './thinkBlockSplitter.js';
@@ -21,6 +22,7 @@ import { createLogger } from '../observability/logger.js';
 import { isLoopbackHttpUrl } from '../aiProviders/copilotSubscription.js';
 import { cacheableAnthropicSystem, extractAnthropicCacheTokens } from './promptCaching.js';
 import { isAdaptiveThinkingOnly } from './catalog.js';
+import type { LogReasonCode } from '../observability/logReasonCodes.js';
 import { toGeminiSchema, geminiSchemaViolations } from './geminiSchema.js';
 
 const log = createLogger('providers.dispatch');
@@ -238,13 +240,62 @@ function streamIncomplete(
     { streamIncomplete: true as const });
 }
 
+/** How far one floor-guarded dispatch got: counts and timings only, never
+ *  content. Read when the default floor fires, so the log says WHERE the call
+ *  stalled. C6 smoke 2026-12-14: a chat-lane Gemini turn died at 120 s with
+ *  only "The operation was aborted due to timeout"; the chat lane calls
+ *  dispatchChat directly (no aiProvidersHost, so no provider_call_timed_out),
+ *  and dispatchGoogle logs nothing until its stream ends. `rateLimitWaits` keeps
+ *  "awaiting_response" honest: that phase also covers time slept on 429s. */
+interface DispatchProgress { startedAt: number; headersAt?: number; status?: number; chunks: number; lastChunkAt?: number; rateLimitWaits: number; rateLimitWaitMs: number }
+const dispatchProgress = new WeakMap<DispatchRequest, DispatchProgress>();
+
+/** The provider answered (final response, after any 429/400 retry ladder). */
+function noteResponseHeaders(req: DispatchRequest, status: number): void {
+  const p = dispatchProgress.get(req);
+  if (p) { p.headersAt = Date.now(); p.status = status; }
+}
+
+/** One stream event arrived. */
+function noteStreamChunk(req: DispatchRequest): void {
+  const p = dispatchProgress.get(req);
+  if (p) { p.chunks += 1; p.lastChunkAt = Date.now(); }
+}
+
 export async function dispatchChat(reqIn: DispatchRequest): Promise<DispatchResult> {
-  // Apply a default timeout floor so an unguarded caller can't hang forever.
-  // When the caller already passed a signal we leave it untouched (it carries
-  // the caller's own deadline / cancellation).
-  const req: DispatchRequest = reqIn.signal
-    ? reqIn
-    : { ...reqIn, signal: AbortSignal.timeout(DEFAULT_DISPATCH_TIMEOUT_MS) };
+  // When the caller passed a signal it carries the caller's own deadline /
+  // cancellation (aiProvidersHost logs its own provider_call_timed_out).
+  if (reqIn.signal) return routeDispatch(reqIn);
+  // Otherwise apply a default timeout floor so an unguarded caller can't hang
+  // forever, and log where the call was when the floor fired.
+  const req: DispatchRequest = { ...reqIn, signal: AbortSignal.timeout(DEFAULT_DISPATCH_TIMEOUT_MS) };
+  const progress: DispatchProgress = { startedAt: Date.now(), chunks: 0, rateLimitWaits: 0, rateLimitWaitMs: 0 };
+  dispatchProgress.set(req, progress);
+  try {
+    return await routeDispatch(req);
+  } catch (err) {
+    if (req.signal?.aborted) {
+      const now = Date.now();
+      const phase = progress.headersAt === undefined ? 'awaiting_response'
+        : progress.chunks === 0 ? 'awaiting_first_chunk' : 'streaming';
+      log.warn('provider_dispatch_timed_out', {
+        provider: req.provider,
+        model: req.model,
+        timeoutMs: DEFAULT_DISPATCH_TIMEOUT_MS,
+        phase,
+        ...(progress.headersAt !== undefined ? { msToResponse: progress.headersAt - progress.startedAt, status: progress.status } : {}),
+        chunks: progress.chunks,
+        rateLimitWaits: progress.rateLimitWaits,
+        rateLimitWaitMs: progress.rateLimitWaitMs,
+        ...(progress.lastChunkAt !== undefined ? { msSinceLastChunk: now - progress.lastChunkAt } : {}),
+        code: 'provider_timed_out',
+      });
+    }
+    throw err;
+  }
+}
+
+function routeDispatch(req: DispatchRequest): Promise<DispatchResult> {
   switch (req.provider) {
     case 'anthropic':
       return dispatchAnthropic(req);
@@ -278,22 +329,25 @@ export async function dispatchChat(reqIn: DispatchRequest): Promise<DispatchResu
  *  caller doesn't sit in a backoff loop for tens of seconds. */
 const RATE_LIMIT_MAX_ATTEMPTS = 3;
 
+/** The most time ONE request may spend asleep on 429s, summed over its retries.
+ *  Summed, not per wait: two 60 s waits fill a 120 s call timeout, so the caller
+ *  saw "aborted due to timeout" instead of the rate limit. */
+const RATE_LIMIT_WAIT_BUDGET_MS = 60_000;
+
 /** Parse `Retry-After` (seconds OR HTTP-date per RFC 9110 §10.2.3).
- *  Returns ms when known; null on bad/missing headers so callers fall
- *  back to exponential backoff. */
+ *  Returns the provider's own wait in ms, unclamped, so the caller can tell
+ *  "back in a second" from "back in an hour"; null on bad/missing headers so
+ *  callers fall back to exponential backoff. */
 function parseRetryAfterMs(header: string | null): number | null {
   if (!header) return null;
   const trimmed = header.trim();
   if (/^\d+$/.test(trimmed)) {
-    const seconds = Number(trimmed);
-    if (!Number.isFinite(seconds) || seconds < 0) return null;
-    // Clamp so a buggy provider that emits Retry-After: 999999 can't
-    // hang the whole turn beyond the dispatcher's outer 120s timeout.
-    return Math.min(seconds * 1000, 60_000);
+    const ms = Number(trimmed) * 1000;
+    return Number.isSafeInteger(ms) ? ms : Number.MAX_SAFE_INTEGER;
   }
   const epoch = Date.parse(trimmed);
   if (!Number.isFinite(epoch)) return null;
-  return Math.max(0, Math.min(epoch - Date.now(), 60_000));
+  return Math.max(0, epoch - Date.now());
 }
 
 /** Cancellable sleep that aborts on the upstream signal so the per-call
@@ -315,34 +369,53 @@ async function delayAbortable(ms: number, signal: AbortSignal | undefined): Prom
 }
 
 /** Wrap a fetch thunk with 429 backoff. Returns the FIRST non-429
- *  response, OR the last 429 response after the attempt cap is hit
- *  (the caller's `res.ok` check then throws the canonical
- *  `<provider>_429: <body>` error). Honors the upstream `Retry-After`
- *  header when present; falls back to exponential backoff (1s → 2s).
+ *  response, OR a 429 response with its body unread (the caller's `res.ok`
+ *  check then throws the canonical `<provider>_429: <body>` error). Honors the
+ *  upstream `Retry-After` header when present; falls back to exponential
+ *  backoff (1s → 2s).
  *
  *  Per chat-improvements plan §2B.3 — caps retries at 3 attempts so a
  *  hard-blocked caller surfaces the failure promptly instead of
- *  silently absorbing the limit. */
+ *  silently absorbing the limit. For the same reason a wait is refused when it
+ *  would overrun `RATE_LIMIT_WAIT_BUDGET_MS`, or the default floor's deadline
+ *  when that floor guards the call. A caller's own signal does not expose its
+ *  deadline, so there the budget alone applies.
+ *
+ *  Every 429 is logged: timings and counts only, never the body, URL or headers. */
 async function fetchWith429Retry(
   thunk: () => Promise<Response>,
   signal: AbortSignal | undefined,
+  target: { provider: string; model: string; req?: DispatchRequest },
 ): Promise<Response> {
-  let lastRes: Response | null = null;
-  for (let attempt = 0; attempt < RATE_LIMIT_MAX_ATTEMPTS; attempt++) {
+  const progress = target.req ? dispatchProgress.get(target.req) : undefined;
+  let waitedMs = 0;
+  for (let attempt = 1; ; attempt++) {
     const res = await thunk();
     if (res.status !== 429) return res;
-    lastRes = res;
-    if (attempt === RATE_LIMIT_MAX_ATTEMPTS - 1) break;
-    const headerMs = parseRetryAfterMs(res.headers.get('Retry-After'));
-    const backoffMs = headerMs ?? 1000 * Math.pow(2, attempt);
+    const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'));
+    const waitMs = retryAfterMs ?? 1000 * Math.pow(2, attempt - 1);
+    const floorLeftMs = progress ? progress.startedAt + DEFAULT_DISPATCH_TIMEOUT_MS - Date.now() : Infinity;
+    const giveUp: LogReasonCode | undefined = attempt >= RATE_LIMIT_MAX_ATTEMPTS ? 'rate_limit_attempts_exhausted'
+      : waitedMs + waitMs > RATE_LIMIT_WAIT_BUDGET_MS ? 'rate_limit_wait_over_budget'
+        : waitMs >= floorLeftMs ? 'rate_limit_wait_past_deadline' : undefined;
+    log.warn('provider_rate_limited', {
+      provider: target.provider,
+      model: target.model,
+      status: 429,
+      attempt,
+      waitMs,
+      ...(retryAfterMs !== null ? { retryAfterMs } : {}),
+      action: giveUp ? 'give_up' : 'wait',
+      ...(giveUp ? { reasonCode: giveUp } : {}), // not `reason`: the PII mask hashes that name (ADR 0900 D2)
+    });
+    if (giveUp) return res;
+    waitedMs += waitMs;
+    if (progress) { progress.rateLimitWaits += 1; progress.rateLimitWaitMs += waitMs; }
     // Drain the body before sleeping so the underlying socket can be
     // reused on retry (Undici/Node fetch otherwise holds the chunk).
     try { await res.body?.cancel(); } catch { /* */ }
-    await delayAbortable(backoffMs, signal);
+    await delayAbortable(waitMs, signal);
   }
-  // Unreachable in practice — the loop always either returns a non-429
-  // or breaks with `lastRes` set on the final attempt.
-  return lastRes ?? new Response(null, { status: 429 });
 }
 
 // ── Anthropic Messages API ────────────────────────────────────────────
@@ -420,7 +493,7 @@ async function dispatchAnthropic(req: DispatchRequest): Promise<DispatchResult> 
       } : {}),
     }),
     ...(req.signal ? { signal: req.signal } : {}),
-  }), req.signal);
+  }), req.signal, { provider: 'anthropic', model: req.model, req });
   let res = await sendMessages(thinkingEnabled);
   if (!res.ok && forceTool && res.status === 400) {
     const body = await res.text().catch(() => '');
@@ -630,7 +703,7 @@ async function dispatchOpenAI(req: DispatchRequest): Promise<DispatchResult> {
           : {}),
     }),
     ...(req.signal ? { signal: req.signal } : {}),
-  }), req.signal);
+  }), req.signal, { provider: 'openai', model: req.model, req });
   let f = 0;
   let res = await send(formats[f]!);
   while (!res.ok && res.status === 400 && f + 1 < formats.length) {
@@ -799,6 +872,7 @@ async function dispatchOpenAICompatible(
       ? () => undiciFetch(url, { ...init, redirect: 'error', dispatcher: webhookEgressDispatcher() })
       : () => fetch(url, init),
     req.signal,
+    { provider: opts.providerId, model: req.model, req },
   );
   if (!res.ok) {
     throw await providerHttpError(opts.providerId, res);
@@ -1192,7 +1266,7 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
     headers: { 'content-type': 'application/json', 'x-goog-api-key': req.apiKey },
     body: buildBody(shape),
     ...(req.signal ? { signal: req.signal } : {}),
-  }), req.signal);
+  }), req.signal, { provider: 'google', model: req.model, req });
   const memoShape = googleThinkingShapeMemo.get(memoKey);
   let rung = memoShape ? Math.max(0, ladder.indexOf(memoShape)) : 0;
   let res = await send(ladder[rung]!);
@@ -1218,6 +1292,7 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
   if (!res.ok) {
     throw await providerHttpError('google', res);
   }
+  noteResponseHeaders(req, res.status);
   if (!res.body) throw new Error('google_no_response_body');
 
   let completion = '';
@@ -1265,6 +1340,7 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
 
   for await (const event of parseSseStream(res.body)) {
     chunkCount++;
+    noteStreamChunk(req);
     lastRawChunk = event.data;
     let data: GeminiSseData;
     try {
@@ -1396,9 +1472,19 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
 /** MIME types we inline as decoded UTF-8 text on every provider. */
 const TEXT_FILE_MIME = new Set(['text/plain', 'text/markdown', 'application/json', 'text/csv']);
 
+/** The ADR 1195 P2 marker for an office `file` part, or null when the part isn't one. Needs
+ *  no bytes, so an unresolved URL part gets it too. */
+function asOfficeMarker(part: ContentPart): string | null {
+  if (part.type !== 'file' || !OFFICE_MARKER_MIME.has(part.mimeType)) return null;
+  const label = part.name ? `Attached file "${part.name}"` : 'Attached file';
+  return `\n\n[${label} (${part.mimeType}): its contents are not included here. A tool that reads the person's attachments can read it; without one, say you cannot open this file.]\n`;
+}
+
 /** Decode a text-like `file` part to a UTF-8 string wrapped with a small
- *  header, or null when the part isn't a text-like file. */
+ *  header (an office file gets its marker), or null when the part is neither. */
 function asInlinedText(part: ContentPart): string | null {
+  const marker = asOfficeMarker(part);
+  if (marker !== null) return marker;
   if (part.type !== 'file' || !TEXT_FILE_MIME.has(part.mimeType)) return null;
   if (!part.dataBase64) throw new Error('attachment bytes unavailable (file not resolved before dispatch)');
   const body = Buffer.from(part.dataBase64, 'base64').toString('utf8');
@@ -1434,6 +1520,25 @@ export function contentToText(content: string | readonly ContentPart[], provider
     const inlined = asInlinedText(part);
     if (inlined !== null) { out += inlined; continue; }
     throw unsupported(providerLabel, part);
+  }
+  return out;
+}
+
+/** ADR 1195 P2 — flatten for the managed tool loop, which carries text only.
+ *  Text, text-like files and office markers render as {@link contentToText}
+ *  does; a part this lane cannot carry (an image, PDF, audio, or a file whose
+ *  bytes were not resolved) becomes a one-line note. It never throws and never
+ *  drops the person's words along with an attachment. */
+export function contentToTextWithNotes(content: string | readonly ContentPart[]): string {
+  if (typeof content === 'string') return content;
+  let out = '';
+  for (const part of content) {
+    if (part.type === 'text') { out += part.text; continue; }
+    let inlined: string | null = null;
+    try { inlined = asInlinedText(part); } catch { /* unresolved bytes: noted below */ }
+    if (inlined !== null) { out += inlined; continue; }
+    const name = part.type === 'file' && part.name ? ` "${part.name}"` : '';
+    out += `\n\n[Attached ${part.type}${name} (${part.mimeType}): not shown on this model.]\n`;
   }
   return out;
 }
@@ -1499,6 +1604,9 @@ export function contentToGeminiParts(content: string | readonly ContentPart[]): 
       out.push({ text: part.text });
     } else if (part.type === 'audio') {
       out.push({ inlineData: { mimeType: part.mimeType, data: part.dataBase64 } });
+    } else if (asOfficeMarker(part) !== null) {
+      // Before the File API branch: an office part keeps its media-store url.
+      out.push({ text: asOfficeMarker(part) });
     } else if (part.type === 'file' && part.url) {
       // A file already uploaded to the Gemini File API (ADR 0111) — reference it by URI
       // instead of inlining the bytes. `dispatchGoogle` rewrites large audio parts to this.
@@ -1605,7 +1713,7 @@ async function dispatchOpenAIEmbeddings(req: EmbeddingsRequest): Promise<Embeddi
     headers: { 'content-type': 'application/json', authorization: `Bearer ${req.apiKey}` },
     body: JSON.stringify({ model: req.model, input: req.texts, dimensions: req.dimensions }),
     ...(req.signal ? { signal: req.signal } : {}),
-  }), req.signal);
+  }), req.signal, { provider: 'openai', model: req.model });
   if (!res.ok) throw await providerHttpError('openai', res);
   const body = await res.json() as { data?: Array<{ index: number; embedding: number[] }> };
   const rows = (body.data ?? []).slice().sort((a, b) => a.index - b.index);
@@ -1627,7 +1735,7 @@ async function dispatchGoogleEmbeddings(req: EmbeddingsRequest): Promise<Embeddi
       })),
     }),
     ...(req.signal ? { signal: req.signal } : {}),
-  }), req.signal);
+  }), req.signal, { provider: 'google', model: req.model });
   if (!res.ok) throw await providerHttpError('google', res);
   const body = await res.json() as { embeddings?: Array<{ values: number[] }> };
   const rows = body.embeddings ?? [];
@@ -1651,7 +1759,7 @@ async function dispatchCohereEmbeddings(req: EmbeddingsRequest): Promise<Embeddi
     headers: { 'content-type': 'application/json', authorization: `Bearer ${req.apiKey}` },
     body: JSON.stringify({ model: req.model, texts: req.texts, input_type: req.inputType === 'query' ? 'search_query' : 'search_document', embedding_types: ['float'], truncate: 'END' }),
     ...(req.signal ? { signal: req.signal } : {}),
-  }), req.signal);
+  }), req.signal, { provider: 'cohere', model: req.model });
   if (!res.ok) throw await providerHttpError('cohere', res);
   const body = await res.json() as { embeddings?: { float?: number[][] } | number[][] };
   const raw = Array.isArray(body.embeddings) ? body.embeddings : body.embeddings?.float;

@@ -24,7 +24,7 @@ import { randomUUID } from 'node:crypto';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { Pool } from 'pg';
 import {
-  HNSW_EXACT_ONLY, createPgVectorVector, createTableSql, ensureHnswIndex, hnswIndexName, hnswLockKey, nearestSql,
+  ADVISORY_LOCK_CLASS, HNSW_EXACT_ONLY, createPgVectorVector, createTableSql, ensureHnswIndex, hnswIndexName, hnswLockKey, nearestSql,
   pgVectorEmbedderIndexTask, pgVectorHnswIndexTask, registerPgVectorAdapter, toVectorLiteral, verifyPgVectorBackend,
   type SqlRunner,
 } from '../src/host/vector/pgVectorVector.js';
@@ -240,11 +240,13 @@ describe('pgvector HNSW per embedder (live, ADR 1184 VEC-4)', () => {
     const c = await pool!.connect();
     try {
       // ADR 1184 review: the lock is per TABLE, taken before the embedder is chosen.
-      await holder.query('SELECT pg_advisory_lock(hashtext($1))', [hnswLockKey(t)]);
+      // The same two-key lock the builder tries (ADVISORY_TRY_LOCK_SQL). The one-key
+      // form is a different lock space, so holding it never made the builder back off.
+      await holder.query(`SELECT pg_advisory_lock(hashtext($1), ${ADVISORY_LOCK_CLASS})`, [hnswLockKey(t)]);
       const cfg = { mode: 'on' as const, minRows: MIN_ROWS, efSearch: 100 };
       expect(await ensureHnswIndex(c, t, cfg, { lockTimeoutMs: 1000 })).toBe('busy');
       expect(await indexValid(idx)).toBeUndefined();
-      await holder.query('SELECT pg_advisory_unlock(hashtext($1))', [hnswLockKey(t)]);
+      await holder.query(`SELECT pg_advisory_unlock(hashtext($1), ${ADVISORY_LOCK_CLASS})`, [hnswLockKey(t)]);
       expect(await ensureHnswIndex(c, t, cfg, { lockTimeoutMs: 1000 })).toBe('built');
       expect(await indexValid(idx)).toBe(true);
     } finally {

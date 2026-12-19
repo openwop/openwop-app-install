@@ -1112,7 +1112,9 @@ export async function eraseCompensationSubject(tenantId: string, subjectKey: str
       ...(inputHit && r.compensationInput ? { compensationInput: redactMentioningStrings(r.compensationInput, mention) as Record<string, unknown> } : {}),
     };
   };
-  const redacted = await rewriteRowsWithCas(rows, (r) => `${r.tenantId}::${r.inverseActionId}`, (await rows.list()).filter((r) => rewrite(r) !== null), rewrite, 'compensation obligation erasure');
+  const redacted = await rewriteRowsWithCas(rows, (r) => `${r.tenantId}::${r.inverseActionId}`, (await rows.list()).filter((r) => r.tenantId === tenantId), rewrite, 'compensation obligation erasure');
+  // ADR 1237 P5 — the tenant's rows go to `rewriteRowsWithCas` whole: `rewrite` runs
+  // there, under its per-row guard, so one malformed obligation fails alone.
   if (redacted > 0) log.info('compensation_obligations_redacted', { tenantId, redacted });
   return redacted;
 }

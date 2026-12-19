@@ -1,6 +1,17 @@
 # ADR 1129 — Film creative assists
 
-Status: Proposed (2026-11-15). Planning only. Part of ADR 1126, release 1 (user decision).
+Status: Accepted (decided 2026-12-19); sequenced after ADR 1126 P0 and the ADR 1127 browser render
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** accepted, and sequenced after ADR 1126 P0 and the ADR 1127 browser render. This is part of the ADR 1126 film program: its phases are accepted as written, browser-first (ADR 1240), with an `/architect` pass and then `/feature-refinement` before the film builds. "Amazing UX" is a hard requirement.
+>
+> Prior Status line, kept for the record: Proposed (2026-11-15). Planning only. Part of ADR 1126, release 1 (user decision).
+Status: Accepted (2026-12-19, the user: sequenced after ADR 1126 P0 and the ADR 1127 browser render; refined by ADR 1255). Proposed 2026-11-15. Planning only. Part of ADR 1126, release 1 (user decision).
+
+> **DECISION NOTE 2026-12-19 (ADR 1255).** Accepted and sequenced as wave W6, after 1126 P0 (W0)
+> and the 1127 browser render (W4), and after the W5 Film Director so assists are chat-drivable
+> from the start. Browser-first changes only D4 (see its note). The per-screen UX is ADR 1255
+> UX §10. Copy rewrite is also a Film Director tool (`film.request-alternatives`, on
+> `campaign-channels` refine; no second path).
 
 ## Context
 
@@ -66,6 +77,10 @@ artifact-type pack.
   the render meter (ADR 1127 D5).
 
 ### D4 — Image derivatives that produce new images
+
+> **CORRECTION 2026-12-19 (ADR 1255 D6):** nothing runs in a job. AI derivatives (extend, remove
+> text) run at the provider through `dispatchImages` and its budget. Non-AI crop and extend run in
+> the browser. The resource-bounds review still sets input and output pixel caps for both.
 
 `image-derivative` adds real derivatives (crop to a format, extend background, remove text, repair
 artifacts) as new Media assets, beside today's crop-box derivatives. Before it ships, a

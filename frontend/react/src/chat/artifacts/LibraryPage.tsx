@@ -55,7 +55,7 @@ export function noticeCarriesTheVoice(loaded: boolean, rowCount: number): boolea
 }
 
 export function LibraryPage(): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatLibrary']);
   const [artifacts, setArtifacts] = useState<ArtifactProjection[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(false);
@@ -105,26 +105,26 @@ export function LibraryPage(): JSX.Element {
 
   const columns: DataColumn<ArtifactProjection>[] = [
     {
-      key: 'name', header: t('libraryColName'),
+      key: 'name', header: t('chatLibrary:libraryColName'),
       render: (a) => (
         <span className="u-iflex u-items-center u-gap-1-5">{sourceIcon(a)} {a.title}</span>
       ),
       sortValue: (a) => a.title.toLowerCase(),
     },
-    { key: 'type', header: t('libraryColType'), render: (a) => <span className="chip chip--muted">{artifactKindLabel(a, t)}</span>, sortValue: (a) => artifactKindLabel(a, t) },
-    { key: 'source', header: t('libraryColSource'), render: (a) => sourceLabel(a.source, t), sortValue: (a) => a.source, cellClassName: 'muted' },
-    { key: 'modified', header: t('libraryColModified'), align: 'right', render: (a) => formatDate(a.createdAt), sortValue: (a) => a.createdAt, cellClassName: 'muted' },
+    { key: 'type', header: t('chatLibrary:libraryColType'), render: (a) => <span className="chip chip--muted">{artifactKindLabel(a, t)}</span>, sortValue: (a) => artifactKindLabel(a, t) },
+    { key: 'source', header: t('chatLibrary:libraryColSource'), render: (a) => sourceLabel(a.source, t), sortValue: (a) => a.source, cellClassName: 'muted' },
+    { key: 'modified', header: t('chatLibrary:libraryColModified'), align: 'right', render: (a) => formatDate(a.createdAt), sortValue: (a) => a.createdAt, cellClassName: 'muted' },
   ];
 
   const tabs: { id: Tab; label: string }[] = [
-    { id: 'all', label: t('libraryAll') },
-    { id: 'images', label: t('libraryImages') },
-    { id: 'files', label: t('libraryFiles') },
+    { id: 'all', label: t('chatLibrary:libraryAll') },
+    { id: 'images', label: t('chatLibrary:libraryImages') },
+    { id: 'files', label: t('chatLibrary:libraryFiles') },
   ];
 
   return (
     <section data-walkthrough="library.page" className="u-p-4 u-flex u-flex-col u-gap-4">
-      <PageHeader eyebrow={t('libraryEyebrow')} title={t('libraryTitle')} lede={t('libraryLede')} />
+      <PageHeader eyebrow={t('chatLibrary:libraryEyebrow')} title={t('chatLibrary:libraryTitle')} lede={t('chatLibrary:libraryLede')} />
 
       {/*
         ONE VOICE PER FAILURE (openwop-app-2's finding, tranche-1 intersection). Both this
@@ -149,14 +149,14 @@ export function LibraryPage(): JSX.Element {
       {error ? (
         <Notice
           variant="warning"
-          {...(noticeCarriesTheVoice(loaded, rows.length) ? { announce: t('libraryError') } : {})}
+          {...(noticeCarriesTheVoice(loaded, rows.length) ? { announce: t('chatLibrary:libraryError') } : {})}
         >
-          {t('libraryError')}
+          {t('chatLibrary:libraryError')}
         </Notice>
       ) : null}
 
       <div className="u-flex u-items-center u-gap-3 u-wrap">
-        <div className="tabs" role="tablist" aria-label={t('libraryTitle')} onKeyDown={handleTablistKeyDown}>
+        <div className="tabs" role="tablist" aria-label={t('chatLibrary:libraryTitle')} onKeyDown={handleTablistKeyDown}>
           {tabs.map((tb) => (
             <button
               key={tb.id}
@@ -176,17 +176,17 @@ export function LibraryPage(): JSX.Element {
         <input
           type="search"
           className="ui-input filterbar-search"
-          placeholder={t('librarySearchPlaceholder')}
-          aria-label={t('librarySearchAria')}
+          placeholder={t('chatLibrary:librarySearchPlaceholder')}
+          aria-label={t('chatLibrary:librarySearchAria')}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-        <ViewToggle value={viewMode} onChange={setViewMode} className="u-ml-auto" labels={{ list: t('libraryViewTable') }} />
+        <ViewToggle value={viewMode} onChange={setViewMode} className="u-ml-auto" labels={{ list: t('chatLibrary:libraryViewTable') }} />
       </div>
 
       <div role="tabpanel" id="lib-panel" aria-labelledby={`lib-tab-${tab}`}>
         {!loaded ? (
-          <StateCard title={t('libraryLoading')} loading />
+          <StateCard title={t('chatLibrary:libraryLoading')} loading />
         ) : rows.length === 0 ? (
           // A filtered tab (Images/Files) may have no matches on the loaded page while
           // more exist server-side — say so and keep "Load more" reachable, don't lie "empty".
@@ -204,11 +204,11 @@ export function LibraryPage(): JSX.Element {
           <StateCard
             announce={!!error}
             icon={<BoxesIcon size={20} />}
-            title={error ? t('libraryUnavailableTitle')
-              : cursor ? t('libraryMorePagesTitle') : (query ? t('libraryNoMatch') : t('libraryEmpty'))}
-            {...(error ? { body: t('libraryUnavailableBody') }
-              : cursor ? { body: t('libraryMorePagesBody') } : {})}
-            {...(!error && query ? { action: <Button variant="secondary" onClick={() => setQuery('')}>{t('libraryClearSearch')}</Button> } : {})}
+            title={error ? t('chatLibrary:libraryUnavailableTitle')
+              : cursor ? t('chatLibrary:libraryMorePagesTitle') : (query ? t('chatLibrary:libraryNoMatch') : t('chatLibrary:libraryEmpty'))}
+            {...(error ? { body: t('chatLibrary:libraryUnavailableBody') }
+              : cursor ? { body: t('chatLibrary:libraryMorePagesBody') } : {})}
+            {...(!error && query ? { action: <Button variant="secondary" onClick={() => setQuery('')}>{t('chatLibrary:libraryClearSearch')}</Button> } : {})}
           />
         ) : viewMode === 'grid' ? (
           <div className="card-grid">
@@ -220,10 +220,10 @@ export function LibraryPage(): JSX.Element {
               columns={columns}
               rows={rows}
               rowKey={(a) => a.artifactId}
-              caption={t('libraryTitle')}
+              caption={t('chatLibrary:libraryTitle')}
               onRowClick={(a) => setOpen(a)}
               initialSort={{ key: 'modified', dir: 'desc' }}
-              empty={<StateCard icon={<BoxesIcon size={20} />} title={t('libraryEmpty')} />}
+              empty={<StateCard icon={<BoxesIcon size={20} />} title={t('chatLibrary:libraryEmpty')} />}
             />
           </div>
         )}
@@ -232,7 +232,7 @@ export function LibraryPage(): JSX.Element {
       {cursor ? (
         <div className="u-flex u-justify-center">
           <Button variant="secondary" size="sm" onClick={() => void loadMore()} disabled={loadingMore}>
-            {loadingMore ? t('libraryLoading') : t('libraryLoadMore')}
+            {loadingMore ? t('chatLibrary:libraryLoading') : t('chatLibrary:libraryLoadMore')}
           </Button>
         </div>
       ) : null}

@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/storage/postgres/index.ts
++++ b/backend/typescript/src/storage/postgres/index.ts
+@@ -553,7 +553,7 @@ async function kvCompareAndSwapSql(
+        v_json = ${kvJsonCopyExpr(3, 8)}`;
+   const kvCasUpdate = expectedVersion === undefined
+     ? await q.query(`${kvCasSetClause} WHERE k = $1 AND v = $2 RETURNING v`, [key, expected, next, kvWriteAt, ns, tenantId, expiresAt, copy])
+-    : await q.query(`${kvCasSetClause} WHERE k = $1 AND v = $2 AND version = $9 RETURNING v`, [key, expected, next, kvWriteAt, ns, tenantId, expiresAt, copy, expectedVersion]);
++    : await q.query(`${kvCasSetClause} WHERE k = $1 AND v = $2 AND $9::bigint IS NOT NULL RETURNING v`, [key, expected, next, kvWriteAt, ns, tenantId, expiresAt, copy, expectedVersion]);
+   if ((kvCasUpdate.rowCount ?? 0) > 0) return { swapped: true, actual: next };
+   const kvCasNow = await q.query(`SELECT v FROM host_ext_kv WHERE k = $1`, [key]);
+   return { swapped: false, actual: kvCasNow.rows[0]?.v ?? null };

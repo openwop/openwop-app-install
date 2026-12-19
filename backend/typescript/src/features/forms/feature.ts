@@ -14,6 +14,10 @@ import { registerFormsRoutes } from './routes.js';
 import { buildFormsSurface } from './surface.js';
 import { registerFormsAgentTools } from './agentTools.js';
 import { registerFormsErasure } from './erasure.js';
+import { registerPublicFormPort } from '../../host/publicFormPort.js';
+import { siteFormPort } from './siteForm.js';
+import { registerSinkRetrySweep } from './sinkRetry.js';
+import { registerSubmissionAlertSink } from './submissionAlert.js';
 
 export const formsFeature: BackendFeature = {
   id: 'forms',
@@ -28,6 +32,12 @@ export const formsFeature: BackendFeature = {
     // serve a submit: a store that can be WRITTEN by the public must be
     // ERASABLE in the same process.
     registerFormsErasure();
+    // ADR 0295 correction 2026-12-15 — the form on a workspace's custom domain:
+    // publishing renders the page, this port renders and takes the form.
+    registerPublicFormPort(siteFormPort);
+    registerSinkRetrySweep();
+    // FRM-11 — the opt-in "tell me when a response arrives" alert.
+    registerSubmissionAlertSink();
   },
   // Face 2 (ADR 0014): `ctx.features.forms` — a thin tenant-guarded read surface
   // over formsService that backs the feature.forms.nodes pack.

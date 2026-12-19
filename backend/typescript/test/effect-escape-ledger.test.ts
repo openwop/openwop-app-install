@@ -44,6 +44,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openStorage } from '../src/storage/index.js';
+import type { Storage } from '../src/storage/storage.js';
 
 // A fresh on-disk db per test: `memory://` mints a new sqlite per openStorage()
 // call, so a shared in-memory handle would not be shared anyway, and a real
@@ -53,9 +54,20 @@ async function freshStorage() {
   return openStorage(`sqlite://${join(dir, 'ledger.db')}`);
 }
 
+// ADR 1222 D4 — the ledger is a keyed run child, so an escape for a run that
+// does not exist is refused (`run_not_found`). Each case creates its runs first
+// through the real storage API, as the executor does.
+async function seedRuns(storage: Storage, ...runIds: string[]): Promise<void> {
+  const at = '2026-08-21T00:00:00.000Z';
+  for (const runId of runIds) {
+    await storage.insertRun({ runId, workflowId: 'wf.adr0591', tenantId: 'default', status: 'running', inputs: {}, metadata: {}, configurable: {}, createdAt: at, updatedAt: at });
+  }
+}
+
 describe('ADR 0591 — effect escape ledger', () => {
   it('records a SECOND escape of the same identity as a SECOND row (the anti-collapse invariant)', async () => {
     const storage = await freshStorage();
+    await seedRuns(storage, 'r1');
     const base = { runId: 'r1', nodeId: 'effect', invocationId: 'ord0', effectKind: 'http' };
 
     await storage.appendEffectEscape({ ...base, createdAt: '2026-08-21T00:00:00.000Z' });
@@ -73,6 +85,7 @@ describe('ADR 0591 — effect escape ledger', () => {
     // when a graph holds exactly one identity — a property of the fixture, not
     // of the host. Two identities is the case that separates the instruments.
     const storage = await freshStorage();
+    await seedRuns(storage, 'r2');
     const at = '2026-08-21T00:00:00.000Z';
     await storage.appendEffectEscape({ runId: 'r2', nodeId: 'a', invocationId: 'ordA', effectKind: 'http', createdAt: at });
     await storage.appendEffectEscape({ runId: 'r2', nodeId: 'b', invocationId: 'ordB', effectKind: 'http', createdAt: at });
@@ -85,6 +98,7 @@ describe('ADR 0591 — effect escape ledger', () => {
 
   it('is scoped per run — one run cannot inflate another run’s count', async () => {
     const storage = await freshStorage();
+    await seedRuns(storage, 'r3', 'r4');
     const at = '2026-08-21T00:00:00.000Z';
     await storage.appendEffectEscape({ runId: 'r3', nodeId: 'n', invocationId: 'ord0', effectKind: 'http', createdAt: at });
     await storage.appendEffectEscape({ runId: 'r4', nodeId: 'n', invocationId: 'ord0', effectKind: 'http', createdAt: at });
@@ -106,6 +120,7 @@ describe('ADR 0591 — effect escape ledger', () => {
     // actual behaviour: the ledger is run-keyed with no tenant_id, so if it is
     // not cascaded its rows survive tenant teardown as orphans.
     const storage = await freshStorage();
+    await seedRuns(storage, 'r6');
     const at = '2026-08-21T00:00:00.000Z';
     await storage.appendEffectEscape({ runId: 'r6', nodeId: 'n', invocationId: 'ord0', effectKind: 'http', createdAt: at });
     expect(await storage.listEffectEscapes('r6')).toHaveLength(1);
@@ -123,6 +138,7 @@ describe('ADR 0591 — effect escape ledger', () => {
     // That must be two rows and must not throw; the earlier draft did both
     // wrong (see the docblock measurement).
     const storage = await freshStorage();
+    await seedRuns(storage, 'r5');
     const identical = {
       runId: 'r5', nodeId: 'notify', invocationId: 'ord0',
       effectKind: 'http', createdAt: '2026-08-21T00:00:00.000Z',

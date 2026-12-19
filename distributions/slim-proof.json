@@ -1,7 +1,7 @@
 {
   "name": "slim-proof",
   "proofOnly": true,
-  "description": "The ADR 0366 Phase-1 PROOF distribution (not a product SKU): excludes the sales cluster + commerce to demonstrate tree-shaken exclusion, closure validation, and the honesty gates. Exclude-list semantics are Phase-1-only; Phase 2's bundle catalog brings include-based manifests (the licensing-safe direction).",
+  "description": "The ADR 0366 Phase-1 PROOF distribution (not a product SKU): excludes the sales cluster + commerce to demonstrate tree-shaken exclusion, closure validation, and the honesty gates. It also excludes the steward-only `manual-tests` (ADR 0630 P3 / ADR 1241 G4: every non-default manifest must, since it left core). Exclude-list semantics are Phase-1-only; Phase 2's bundle catalog brings include-based manifests (the licensing-safe direction).",
   "exclude": [
     "territories",
     "sales-commissions",
@@ -12,6 +12,7 @@
     "commerce-ucp-buyer",
     "recommendations",
     "promotions",
-    "discovery"
+    "discovery",
+    "manual-tests"
   ]
 }

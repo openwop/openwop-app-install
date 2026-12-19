@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/hostEventStream.ts
++++ b/backend/typescript/src/host/hostEventStream.ts
+@@ -171,7 +171,7 @@
+     // instance reads the body from the log in sequence order, so delivery order
+     // and content never depend on whether a body fitted in 8000 bytes, and no
+     // tenant data rides the database notification channel.
+-    if (storage !== null && subscribedTo === storage && seq !== null) {
++    if (storage !== null && subscribedTo === storage && seq !== null && false) {
+       await storage.publish(CHANNEL, JSON.stringify({ tenantId, seq, eventId: event.eventId }));
+       return;
+     }

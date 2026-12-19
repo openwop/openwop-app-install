@@ -63,6 +63,23 @@ function cleanPalette(raw: unknown): string[] | undefined {
   return p.length > 0 ? p : undefined;
 }
 
+/** CRV-01 — the smallest and largest side a brief may ask for, in pixels. */
+export const SIZE_PX = { min: 16, max: 16384 } as const;
+
+/** CRV-01 — an exact size is a whole number of pixels on BOTH sides. A half size
+ *  (one side) or a side out of range is refused, never dropped: a designer handed
+ *  "1080 wide" with no height would have to guess. */
+function sizeFrom(o: Record<string, unknown>): { widthPx: number; heightPx: number } | undefined {
+  const given = (v: unknown): boolean => v !== undefined && v !== null && v !== '';
+  const w = o.widthPx; const h = o.heightPx;
+  if (!given(w) && !given(h)) return undefined;
+  const ok = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= SIZE_PX.min && v <= SIZE_PX.max;
+  if (!ok(w) || !ok(h)) {
+    throw new OpenwopError('validation_error', `An exact size needs both \`platformSpec.widthPx\` and \`platformSpec.heightPx\`, each a whole number of pixels from ${SIZE_PX.min} to ${SIZE_PX.max}.`, 400, { field: 'platformSpec' });
+  }
+  return { widthPx: w, heightPx: h };
+}
+
 function cleanPlatformSpec(raw: unknown): PlatformSpec | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const o = raw as Record<string, unknown>;
@@ -70,6 +87,7 @@ function cleanPlatformSpec(raw: unknown): PlatformSpec | undefined {
     ...(str(o.platform, 60) ? { platform: str(o.platform, 60)! } : {}),
     ...(str(o.format, 60) ? { format: str(o.format, 60)! } : {}),
     ...(typeof o.textRulePct === 'number' && Number.isFinite(o.textRulePct) ? { textRulePct: Math.max(0, Math.min(100, o.textRulePct)) } : {}),
+    ...(sizeFrom(o) ?? {}),
   };
   return Object.keys(spec).length > 0 ? spec : undefined;
 }
@@ -94,8 +112,11 @@ async function mustGet(tenantId: string, orgId: string, briefId: string): Promis
   return b;
 }
 
+/** The optional content fields an update may clear by sending them empty. */
+const CLEARABLE = ['subject', 'composition', 'cameraAngle', 'lighting', 'brandPalette', 'messagingIntent'] as const;
+
 export interface BriefContentInput {
-  title?: unknown; assetType?: unknown; sceneDescription?: unknown; composition?: unknown;
+  title?: unknown; assetType?: unknown; sceneDescription?: unknown; subject?: unknown; composition?: unknown;
   cameraAngle?: unknown; lighting?: unknown; brandPalette?: unknown; messagingIntent?: unknown;
   platformSpec?: unknown; directions?: unknown; moodBoard?: unknown; campaignBriefId?: unknown;
 }
@@ -105,6 +126,7 @@ function contentFrom(input: BriefContentInput): Omit<CreativeBriefVersion['snaps
     title: cleanString(input.title, MAX.title),
     assetType: cleanString(input.assetType, 80) || 'image',
     sceneDescription: cleanString(input.sceneDescription, MAX.str),
+    ...(str(input.subject) ? { subject: str(input.subject)! } : {}),
     ...(str(input.composition) ? { composition: str(input.composition)! } : {}),
     ...(str(input.cameraAngle, 120) ? { cameraAngle: str(input.cameraAngle, 120)! } : {}),
     ...(str(input.lighting, 120) ? { lighting: str(input.lighting, 120)! } : {}),
@@ -125,6 +147,7 @@ async function captureVersion(b: CreativeBrief, actor: string): Promise<void> {
     version: b.version,
     snapshot: {
       title: b.title, assetType: b.assetType, sceneDescription: b.sceneDescription,
+      ...(b.subject ? { subject: b.subject } : {}),
       ...(b.composition ? { composition: b.composition } : {}),
       ...(b.cameraAngle ? { cameraAngle: b.cameraAngle } : {}),
       ...(b.lighting ? { lighting: b.lighting } : {}),
@@ -195,6 +218,7 @@ export async function updateBrief(tenantId: string, orgId: string, briefId: stri
       title: input.title ?? existing.title,
       assetType: input.assetType ?? existing.assetType,
       sceneDescription: input.sceneDescription ?? existing.sceneDescription,
+      subject: input.subject ?? existing.subject,
       composition: input.composition ?? existing.composition,
       cameraAngle: input.cameraAngle ?? existing.cameraAngle,
       lighting: input.lighting ?? existing.lighting,
@@ -221,6 +245,13 @@ export async function updateBrief(tenantId: string, orgId: string, briefId: stri
     // `content`, so the spread above resurrects the stored value: no payload
     // shape could clear the field (the Save button then re-armed forever).
     if (input.platformSpec === null) delete next.platformSpec;
+    // CRV-01 — the same resurrection hit every optional field: a field the caller
+    // SENT and that cleaned to nothing (an emptied text box, an emptied palette) is
+    // absent from `content`, so the spread kept the stored value and it could never
+    // be cleared. Sent-and-empty now clears; absent still keeps.
+    for (const key of CLEARABLE) {
+      if (input[key] !== undefined && content[key] === undefined) delete next[key];
+    }
     return next;
   });
 }
@@ -262,7 +293,7 @@ export async function deleteBrief(tenantId: string, orgId: string, briefId: stri
   // extended to every child: a failed cascade throws while the brief still
   // exists, so the delete fails visibly and a retry finishes it. (Before, the
   // render and comment cascades lived on the DELETE route only, so the demo
-  // clear in `host/campaignShowcaseSeed.ts` orphaned both; WF-SHARE-3 moved the
+  // clear in `features/campaign-orchestration/campaignShowcaseSeed.ts` orphaned both; WF-SHARE-3 moved the
   // share-link cascade here for the same reason.)
   //
   // Dynamic imports: `sharing/sharingService.ts`, `render/renderService.ts` and
@@ -386,6 +417,9 @@ async function stampMoodBoardUsage(b: CreativeBrief): Promise<void> {
 
 // ── The ported BUILD modes (ADR 0353 P2 — from vendor.myndhyve.ads-studio-core) ──
 
+/** CRV-02 — the fewest creative directions a brief may be approved with. */
+export const MIN_DIRECTIONS = 2;
+
 export interface BuildIssue { field: string; severity: 'error' | 'warning'; message: string }
 
 /** Deterministic completeness validation (the pilot pack's `validateBrief`,
@@ -394,7 +428,16 @@ export function validateBriefContent(b: Pick<CreativeBrief, 'title' | 'sceneDesc
   const issues: BuildIssue[] = [];
   if (!b.title?.trim()) issues.push({ field: 'title', severity: 'error', message: 'A title is required' });
   if (!b.sceneDescription?.trim()) issues.push({ field: 'sceneDescription', severity: 'error', message: 'A scene description is required' });
-  if (!b.directions || b.directions.length === 0) issues.push({ field: 'directions', severity: 'warning', message: 'No creative directions — execution may lack variety' });
+  // CRV-02 — one direction is not a choice, and a direction with no reason cannot be
+  // weighed against another. Both block approval (approval is what unlocks sharing).
+  const directions = b.directions ?? [];
+  if (directions.length < MIN_DIRECTIONS) {
+    issues.push({ field: 'directions', severity: 'error', message: `At least ${MIN_DIRECTIONS} creative directions are required (this brief has ${directions.length}).` });
+  }
+  const unreasoned = directions.filter((d) => !d.rationale?.trim());
+  if (unreasoned.length > 0) {
+    issues.push({ field: 'directions', severity: 'error', message: `Every creative direction needs a reason. Missing for: ${unreasoned.map((d) => `"${d.label}"`).join(', ')}.` });
+  }
   if (!b.messagingIntent?.trim()) issues.push({ field: 'messagingIntent', severity: 'warning', message: 'Messaging intent helps the designer land the point' });
   if (!b.platformSpec?.platform) issues.push({ field: 'platformSpec', severity: 'warning', message: 'No platform target selected' });
   return issues;

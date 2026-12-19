@@ -24,7 +24,7 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import {
   mintSystemType, putSystemEntity, updateEntityType, getEntityType,
-} from '../src/features/entities/entitiesService.js';
+} from '../src/host/contentKernel/entitiesService.js';
 import { readPublicEntities } from '../src/features/entities/publicRead.js';
 
 const T = 'tenant-neverpublic';

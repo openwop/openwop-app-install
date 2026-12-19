@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { RenderSection } from '../SectionRenderer.js';
+import i18n from '../../../i18n/index.js';
 import type { Section } from '../cmsClient.js';
 
 afterEach(cleanup);
@@ -72,5 +73,76 @@ describe('films section (ADR 1082)', () => {
   it('a film whose src is not https renders no player', () => {
     const c = renderFilms({ films: [film(1, { src: 'http://cdn.example.test/f1.mp4' })] });
     expect(c.querySelector('video')).toBeNull();
+  });
+});
+
+
+function gallery(data: Record<string, unknown>): JSX.Element {
+  const section: Section = { sectionId: 'sec:films-current', type: 'films', data };
+  return <MemoryRouter><RenderSection section={section} mode="public" /></MemoryRouter>;
+}
+function filterGroup(): HTMLElement {
+  return screen.getByRole('group', { name: i18n.t('cms:filmFilterLabel') });
+}
+
+describe('films current-data selection (ADR 1082 correction)', () => {
+  it('a removed selected category immediately shows current films when no filter chips remain', () => {
+    const view = render(gallery({ filter: 'useCase', films: [film(1, { useCase: 'Sales' }), film(2, { useCase: 'Onboarding' })] }));
+    fireEvent.click(within(filterGroup()).getByRole('button', { name: 'Sales' }));
+    expect(items(view.container).map((item) => item.hidden)).toEqual([false, true]);
+    view.rerender(gallery({ filter: 'useCase', films: [film(2, { useCase: 'Onboarding' })] }));
+    expect(items(view.container)).toHaveLength(1);
+    expect(items(view.container).map((item) => item.hidden)).toEqual([false]);
+    expect(view.container.querySelectorAll('video')).toHaveLength(1);
+    expect(screen.queryByRole('group', { name: i18n.t('cms:filmFilterLabel') })).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('disabling the facet immediately shows all current films without stale filtering', () => {
+    const films = [film(1, { useCase: 'Sales' }), film(2, { useCase: 'Onboarding' })];
+    const view = render(gallery({ filter: 'useCase', films }));
+    fireEvent.click(within(filterGroup()).getByRole('button', { name: 'Sales' }));
+    expect(items(view.container).map((item) => item.hidden)).toEqual([false, true]);
+    view.rerender(gallery({ films }));
+    expect(items(view.container).map((item) => item.hidden)).toEqual([false, false]);
+    expect(screen.queryByRole('group', { name: i18n.t('cms:filmFilterLabel') })).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('changing facet does not reinterpret a matching old value in the new domain', () => {
+    const films = [film(1, { useCase: '16:9', shape: '16:9' }), film(2, { useCase: '9:16', shape: '9:16' })];
+    const view = render(gallery({ filter: 'useCase', films }));
+    fireEvent.click(within(filterGroup()).getByRole('button', { name: '16:9' }));
+    expect(items(view.container).map((item) => item.hidden)).toEqual([false, true]);
+    view.rerender(gallery({ filter: 'shape', films }));
+    const group = filterGroup();
+    expect(items(view.container).map((item) => item.hidden)).toEqual([false, false]);
+    expect(within(group).getByRole('button', { name: i18n.t('cms:filmFilterAll', { count: 2 }) }).getAttribute('aria-pressed')).toBe('true');
+    expect(within(group).getByRole('button', { name: '16:9' }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByRole('status').textContent).toBe(i18n.t('cms:filmFilterShowing', { shown: 2, total: 2 }));
+  });
+
+  it('a still-valid same-facet selection survives current-data refresh with consistent cards and count', () => {
+    const view = render(gallery({ filter: 'useCase', films: [film(1, { useCase: 'Sales' }), film(2, { useCase: 'Onboarding' })] }));
+    fireEvent.click(within(filterGroup()).getByRole('button', { name: 'Sales' }));
+    view.rerender(gallery({ filter: 'useCase', films: [film(1, { useCase: 'Sales' }), film(3, { useCase: 'Sales' }), film(2, { useCase: 'Onboarding' })] }));
+    const group = filterGroup();
+    expect(items(view.container)).toHaveLength(3);
+    expect(items(view.container).map((item) => item.hidden)).toEqual([false, false, true]);
+    expect(within(group).getByRole('button', { name: 'Sales' }).getAttribute('aria-pressed')).toBe('true');
+    expect(within(group).getByRole('button', { name: i18n.t('cms:filmFilterAll', { count: 3 }) }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByRole('status').textContent).toBe(i18n.t('cms:filmFilterShowing', { shown: 2, total: 3 }));
+  });
+
+  it('a single named category plus an untagged valid film shows All when the filter controls disappear', () => {
+    const view = render(gallery({ filter: 'useCase', films: [film(1, { useCase: 'Sales' }), film(2, { useCase: 'Onboarding' })] }));
+    fireEvent.click(within(filterGroup()).getByRole('button', { name: 'Sales' }));
+    expect(items(view.container).map((item) => item.hidden)).toEqual([false, true]);
+    view.rerender(gallery({ filter: 'useCase', films: [film(1, { useCase: 'Sales' }), film(2)] }));
+    expect(items(view.container)).toHaveLength(2);
+    expect(items(view.container).map((item) => item.hidden)).toEqual([false, false]);
+    expect(view.container.querySelectorAll('video')).toHaveLength(2);
+    expect(screen.queryByRole('group', { name: i18n.t('cms:filmFilterLabel') })).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
   });
 });

@@ -23,6 +23,7 @@ import {
   createPage, getPage, listPages, transitionPage, updatePage,
   type Page, type Section,
 } from '../features/cms/cmsService.js';
+import { StorageScopedOnce } from './storageScopedOnce.js';
 
 const log = createLogger('host.systemSite');
 
@@ -547,7 +548,8 @@ declareCollection('system-site-seed', { // ADR 1169 P2
 /** Run-once-per-process: dedupes concurrent callers within an instance (the
  *  common race). A cross-instance first-boot race is benign — the fixed org id
  *  upserts, and a duplicate draft page would never be the published one. */
-let ensuring: Promise<SystemSite> | null = null;
+// ADR 1237 P2 — once per bound storage, not per process (storageScopedOnce.ts).
+const ensuring = new StorageScopedOnce<SystemSite>();
 
 async function findHomePage(): Promise<Page | null> {
   const pages = await listPages(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG);
@@ -612,8 +614,7 @@ async function doEnsure(): Promise<SystemSite> {
 
 /** Ensure the reserved system site org + a published home page exist (idempotent). */
 export function ensureSystemSite(): Promise<SystemSite> {
-  if (!ensuring) ensuring = doEnsure().catch((err) => { ensuring = null; throw err; });
-  return ensuring;
+  return ensuring.run(doEnsure);
 }
 
 /**

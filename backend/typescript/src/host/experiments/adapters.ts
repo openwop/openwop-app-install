@@ -51,6 +51,11 @@ export interface ExperimentSurfaceAdapter {
   finalize?(experiment: Experiment, winner: string, actor: string): Promise<{ baselineRef: string | null; pendingApproval?: boolean }>;
   /** ADR 0950 P1 — put the recorded baseline back. */
   restoreBaseline?(experiment: Experiment, baselineRef: string | null, actor: string): Promise<void>;
+  /** Campaign Studio EXP-05 — how many NEW units reached the target in
+   *  `[sinceIso, untilIso)`, each counted once, and when the first did. Read-only,
+   *  and independent of the experiment's own exposures (it is asked before launch).
+   *  A target that no longer exists has had none. Absent ⇒ the surface cannot say. */
+  recentTraffic?(experiment: Experiment, sinceIso: string, untilIso: string): Promise<{ units: number; firstAt: string | null }>;
 }
 
 const adapters = new Map<string, ExperimentSurfaceAdapter>();

@@ -32,20 +32,24 @@ function inputs(ctx) {
     collectionId: typeof i.collectionId === 'string' ? i.collectionId : '',
     query: typeof i.query === 'string' ? i.query : '',
     topK: typeof i.topK === 'number' ? i.topK : undefined,
+    // Passed on as given: the surface refuses a filter it cannot read. Dropping one here
+    // would search every document for a caller who asked for fewer.
+    folder: i.folder,
+    tags: i.tags,
   };
 }
 
 export async function search(ctx) {
   const kb = ensureKb(ctx);
-  const { orgId, collectionId, query, topK } = inputs(ctx);
-  const out = await kb.search({ orgId, collectionId, query, topK });
+  const { orgId, collectionId, query, topK, folder, tags } = inputs(ctx);
+  const out = await kb.search({ orgId, collectionId, query, topK, folder, tags });
   return { status: 'success', outputs: { results: out.results ?? [] } };
 }
 
 export async function rag(ctx) {
   const kb = ensureKb(ctx);
-  const { orgId, collectionId, query, topK } = inputs(ctx);
-  const out = await kb.rag({ orgId, collectionId, query, topK });
+  const { orgId, collectionId, query, topK, folder, tags } = inputs(ctx);
+  const out = await kb.rag({ orgId, collectionId, query, topK, folder, tags });
   return {
     status: 'success',
     outputs: {

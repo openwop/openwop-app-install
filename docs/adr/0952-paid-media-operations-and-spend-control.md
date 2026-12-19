@@ -671,3 +671,143 @@ a push refuses `commerce_off` with no vendor call. It is never an empty feed: th
 would turn every listing into a removal and delete the client's platform catalog
 over a toggle.
 
+## Correction — a campaign's status pauses its ads (2026-12-15)
+
+`setCampaignStatus` (`campaign-orchestration/campaignPause.ts`) is the one path for a status
+change. `paused` and `archived` write the status first, then pause every dispatched platform
+campaign through `setDeliveryStatus(paused)` (D1: never gated, reads first). The D4 staged
+"pause" action uses the same helper, and now reports a ledger row that lost its ad account
+instead of dropping it.
+
+Ads not confirmed paused (refused, timed out, no connection, no verified writer, no account on
+record) stay on `campaign.adPause.unconfirmed`, and the campaign page lists them with a retry.
+The retry is the same status again. Until a platform's status writer is sandbox-verified its
+ads always land on that list. Nothing is resumed automatically: leaving `paused` calls no
+platform, and a person launches again through D1's gate. A campaign paused before this change
+has no record, so the page says its ads may still be running and offers the same button.
+
+A launch already past its gate when the pause lands can still write `active` after it.
+
+## Correction — deleting a campaign pauses its ads (2026-12-15)
+
+The delete dialog said the ads left on a platform were paused; nothing paused them. Every
+delete now goes through `deleteCampaignStoppingAds`: it stops the campaign with the same
+helper, then deletes. While an ad is not confirmed paused the delete is refused (409
+`campaign_ads_running`, naming each ad) and the campaign stays, stopped, with its list. A
+person can still delete it by accepting those ads by name (`?keepRunning=meta:123`); an ad
+they were not shown is asked about again, and the audit trail keeps the list. With a
+platform's status writer off, its ads always need that answer. An unreadable dispatch ledger
+refuses (503), because there is no list to accept.
+
+Nobody can answer for a clean-up, so clearing demo data, deleting an account and the
+abandoned-anonymous-tenant sweep try the pause (20 s in all for a tenant) and go on. An
+account delete does it after billing's refusal point and before any credential is wiped.
+Deleting an organization is refused while it holds campaigns, so it needs nothing here.
+
+## Correction — a launch that crosses a pause (2026-12-15)
+
+This closes the gap the first correction of this date left open ("a launch already past its
+gate"). `setDeliveryStatus(active)` finds the campaign the ad was dispatched for (the ledger
+row, else its brief, else the run tag) and reads its status immediately before the platform
+write and again after it. Stopped before: `refused` with `campaign_paused`,
+`campaign_archived` or `campaign_deleted`, nothing written, and the approval is returned
+unused. Stopped after: the ad is paused again through the same helper. If the platform
+confirms it the result is the same refusal; if not it is `ad_may_be_running`, and the ad joins
+the campaign's list. The stop is stored before the pause pass starts, so one of the two
+always sees the other. A write that failed is checked too, because the platform may have
+applied it. A status that cannot be read counts as stopped.
+
+## Correction — a launch for a campaign that is gone, and one that got no answer (2026-12-16)
+
+The corrections above are changed in four ways.
+
+- `setDeliveryStatus(active)` finds the campaign before its first platform call and refuses a
+  stopped or deleted one there, so it opens no approval. It still asks again immediately before
+  and after the write. A campaign that was already gone when the call started used to be let
+  through, so a delete between two ads of one launch did not stop the second.
+- An activation the platform left undecided (`timeout`, `request_failed`, a 2xx that cannot be
+  read, a 5xx, or a 408 or 499, which only say someone stopped waiting) may have been applied, or can still be after the ad has been paused and
+  re-read. On a running campaign the result is `failed` with `mayBeRunning`, and the launch step
+  says the ad may be running. On a stopped one such an ad is paused, but it is reported `ad_may_be_running` and
+  listed as `activated_late` until a later retry confirms it.
+- Every `ad_may_be_running` is also written to the audit trail (`campaign.ads.launch-not-undone`,
+  with the platform, account, ad and campaign ids). A deleted campaign has no page to list it on.
+- "Leaving `paused` calls no platform" is true only of `active`. Any other status keeps the
+  campaign stopped (ADR 0942, same date) and tries its ads again. An older pause pass that
+  finishes after a newer one no longer overwrites the newer list.
+
+This also changes rule 3 of the launch-claim repair above ("preserve the claim on every failed or
+ambiguous external attempt"). Keeping the claim after a plain refusal made every later launch of
+that ad `launch_outcome_unknown`, for good. Now the claim goes back to its approved mapping when
+the platform took none of the launch: a 4xx whatever its body (a 429 too, which is refused before
+it is processed), a 2xx that carries the platform's own refusal, or nothing sent. It cannot launch
+twice. The claim is held until the platform has answered, so no other launch is under way; it is
+returned by CAS on that claim only; and the next launch reads the ad first and must win the claim
+again. The approval was never used. An undecided outcome keeps the claim as before, and so does a
+LinkedIn launch that turned the group on and failed on a campaign under it, which is also reported
+as `mayBeRunning`.
+
+Not covered:
+
+- An activation that timed out while the campaign was running, when the pause that follows reads
+  "paused" and the platform applies the activation after that.
+- The process stopping between the activation and the check after it. If the campaign was stopped
+  in that moment, the ad runs and nothing lists it. Its launch claim stays `claimed`, so the same
+  approval cannot launch it again, and pausing the campaign again pauses it.
+
+### Addition: the change history of a campaign's ads (Campaign Studio ADS-08, part) — 2026-12-19
+
+`GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/ad-changes`
+reads the `campaign.ads.*` audit rows for the platform campaigns the campaign's
+dispatch ledger names (`campaign-orchestration/adChangeHistory.ts`), with the
+campaign's own access check. One indexed read per platform campaign, scoped to
+the tenant; rows naming another platform, client or tenant are left out.
+
+**Decision: the value before a change is derived on read, not recorded on
+write.** `recordAdsAction` stores only the new value. Recording the old one
+would need a platform read before every budget or status write, on the spend
+path. The reader instead takes the value the previous recorded change of the
+same kind left (the published budget for the first budget change), and reports
+it as absent when no earlier record is in the window. It is never guessed.
+
+Limits, each stated on the screen: changes made on the platform itself are not
+in the audit log; 200 records per platform campaign and 40 platform campaigns
+are read.
+
+Not built: the old value at write time, a failed audit write that does more
+than warn, a history per single ad, and audience changes.
+## Addition 2026-12-19 — ADS-14 (part): files to upload by hand
+
+When no ad account is connected, approved ad copy went only to a draft document a person copied
+from. The campaign page now builds a CSV file for **Google Ads Editor** or **Meta Ads Manager** from
+the same copy (`GET …/campaign-orchestration/campaigns/:campaignId/ad-upload/:platform?finalUrl=&dailyBudget=`,
+`features/campaign-orchestration/adUploadFiles.ts`, panel `AdUploadPanel.tsx`).
+
+- **Approved copy only.** The ad channel must be `approved` or `published`, the same bar a live
+  dispatch has. The draft is the newest draft step of the channel's run, read through the run's
+  campaign tag (`readChannelOutputs`, shared with the GEN-05 checks), so a run id recorded on another
+  campaign is never read.
+- **Nothing spends on import.** Every campaign, ad group, ad set and ad in the file is paused.
+- **What the copy does not hold is asked for:** the landing page (a full `https://` address with no
+  user name or password) and an optional daily budget (up to two decimals, above zero). With no
+  budget the file says so.
+- **Google:** one responsive search ad per file. Duplicate lines appear once; a headline over 30
+  characters or a description over 90 is left out and counted; more than 15 headlines or 4
+  descriptions are cut and counted. Fewer than 3 headlines or 2 descriptions is refused with the
+  counts (409 `too_few_for_google`).
+- **Meta:** one ad per variant, objective `OUTCOME_TRAFFIC`. A call to action that is not one of the
+  mapped buttons is left empty and named in a warning.
+- **The file is safe to open in a spreadsheet:** a cell that starts with `=`, `+`, `-`, `@` or a tab
+  gets a leading apostrophe and a warning naming the column. Line breaks become spaces, quotes are
+  doubled, and the file is UTF-8 with a byte-order mark.
+
+**Not verified against a real import (user decision 2026-12-19: build from the public docs, marked
+unverified).** The Google column names come from Google Ads Editor's "CSV file columns" help article
+(support.google.com/google-ads/editor/answer/57747); its "Ad type" column is not on that page. Meta's
+help centre could not be read, so the Meta names are the ones its Ads Manager export uses as far as
+we know. Both the panel and the server's answer (`verified: false`) say so. The first real import of
+each closes this, or corrects the columns.
+
+Not built: images in the file (Meta's image column needs an uploaded image's name or hash), TikTok and
+LinkedIn files, and more than one ad group or ad set.
+

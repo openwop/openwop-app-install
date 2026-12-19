@@ -80,7 +80,7 @@ beforeEach(() => {
   api.updatePipeline.mockImplementation(async (_o, _p, patch) => ({
     ...PIPELINE,
     name: patch.name ?? PIPELINE.name,
-    stages: (patch.stages ?? []).map((s, i) => ({ stageId: s.stageId ?? `new${i}`, name: s.name, probability: s.probability })),
+    stages: (patch.stages ?? []).map((s, i) => ({ stageId: s.stageId ?? `new${i}`, name: s.name, probability: s.probability, ...(s.outcome ? { outcome: s.outcome } : {}) })),
   }));
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -388,3 +388,69 @@ describe('MEDIUM-1 — the deals read is territory-filtered, so a zero is a LOWE
     expect(msg).not.toContain('returned 500');
   });
 });
+
+// Campaign Studio CRM-05 (part) — each stage says what it means.
+// Red when: the outcome in force is not shown; a changed outcome is not sent, or is
+// sent for the wrong stage; a set outcome is dropped from an unrelated save; a stage
+// from an older backend (no outcome) is sent a guess; a new stage is not sent as open;
+// the "decided by its name" choice is offered on a stage that has one, or can be
+// chosen back; the note about deals already on a stage is missing.
+describe('CRM-05 — a stage says what it means', () => {
+  const WITH: Pipeline = { pipelineId: 'p1', name: 'Ventes', stages: [
+    { stageId: 's1', name: 'Nouveau', probability: 10, outcome: 'open' },
+    { stageId: 's2', name: 'Gagné', probability: 100, outcome: 'won' },
+    { stageId: 's3', name: 'Perdu', probability: 0, outcome: 'lost' },
+  ] };
+  const outcome = (name: string): HTMLSelectElement => screen.getByLabelText(`What ${name} means`) as HTMLSelectElement;
+  const options = (name: string): string[] => within(outcome(name)).getAllByRole('option').map((o) => o.textContent ?? '');
+  const savedStages = async (): Promise<unknown> => {
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.updatePipeline).toHaveBeenCalled());
+    return api.updatePipeline.mock.calls.at(-1)![2].stages;
+  };
+
+  it('shows the outcome in force, sends a change for that stage only, and keeps the others set', async () => {
+    api.listPipelines.mockResolvedValue([WITH]);
+    view();
+    await screen.findByDisplayValue('Ventes');
+    expect([outcome('Nouveau').value, outcome('Gagné').value, outcome('Perdu').value]).toEqual(['open', 'won', 'lost']);
+    expect(options('Gagné')).toEqual(['Still open', 'Won', 'Lost']);
+    expect(screen.getByTestId('stage-outcome-help').textContent).toBe('A deal moved onto a stage takes that stage’s meaning. Deals already on a stage keep their status until they are moved.');
+    fireEvent.change(outcome('Nouveau'), { target: { value: 'lost' } });
+    expect(await savedStages()).toEqual([
+      { stageId: 's1', name: 'Nouveau', probability: 10, outcome: 'lost' },
+      { stageId: 's2', name: 'Gagné', probability: 100, outcome: 'won' },
+      { stageId: 's3', name: 'Perdu', probability: 0, outcome: 'lost' },
+    ]);
+  });
+
+  it('a save that touches nothing else still sends each set outcome back, and a new stage goes as open', async () => {
+    api.listPipelines.mockResolvedValue([WITH]);
+    view();
+    await screen.findByDisplayValue('Ventes');
+    fireEvent.click(screen.getByRole('button', { name: 'Add stage' }));
+    fireEvent.change(screen.getByLabelText('Stage 4'), { target: { value: 'Négociation' } });
+    expect(outcome('Négociation').value).toBe('open');
+    expect(await savedStages()).toEqual([
+      { stageId: 's1', name: 'Nouveau', probability: 10, outcome: 'open' },
+      { stageId: 's2', name: 'Gagné', probability: 100, outcome: 'won' },
+      { stageId: 's3', name: 'Perdu', probability: 0, outcome: 'lost' },
+      { name: 'Négociation', probability: 0, outcome: 'open' },
+    ]);
+  });
+
+  it('a stage from an older backend is not sent a guess, and once set cannot be handed back to its name', async () => {
+    // PIPELINE (the file's default) carries no outcome on either stage.
+    view();
+    await screen.findByDisplayValue('Sales');
+    expect(outcome('Won').value).toBe('');
+    expect(options('Won')).toEqual(['Decided by its name', 'Still open', 'Won', 'Lost']);
+    fireEvent.change(outcome('Won'), { target: { value: 'won' } });
+    expect(options('Won')).toEqual(['Still open', 'Won', 'Lost']);
+    expect(await savedStages()).toEqual([
+      { stageId: 's1', name: 'New', probability: 10 },
+      { stageId: 's2', name: 'Won', probability: 90, outcome: 'won' },
+    ]);
+  });
+});
+

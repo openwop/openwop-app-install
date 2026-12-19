@@ -58,13 +58,42 @@ upgrade is neither: list it in `breakingConfig`.
   releases upgrade fixtures start from: the oldest, every release that changed
   how migrations run (`rollingSafe: false`, `requiredStop`, or
   `migrationRunnerChange`), and the three newest. DEPLOY.md § Upgrading has the
-  fixture plan.
+  fixture plan. The release being cut is never in the set: its fixture is built
+  from its tag at the NEXT cut (ADR 1215 D5 correction).
 - **`migrationRunnerChange`** (optional, a one-line reason): set it on a release
   that changes HOW migrations run (the runner, its lock, its version stamps),
   not only what they do. The first release with the ADR 1163 migration lock
   needs it.
 
 ## Version log
+
+### v0.26.0 — 2026-12-19
+
+- **Required stop:** no. **Rolling-safe:** yes. **Install this.** It supersedes v0.25.1 (tagged, never published), so an install on v0.24.0 jumps straight here: do v0.25.0's and v0.25.1's items too (`node scripts/upgrade-plan.mjs 0.24.0` prints them all).
+- **Schema:** sqlite 61 / postgres 59 (unchanged) · **App migrations:** 27 (unchanged).
+- **Background conversions:** none.
+- **Added:** the Campaign Studio build-out (about 100 PRs), journey mode in the builder (ADR 1254, behind `campaign-journeys`), Launch later (ADR 1246), core-shrink Wave 3 (core 29 → 28: `channels` → the sellable `team-collaboration` bundle).
+- **Breaking:** marketing email needs a postal address per sending organization (ADR 1249); until an admin sets one, every marketing send is refused. No route, env var or config key removed or renamed.
+- **Operator action:** set the postal address; if you narrow `OPENWOP_BILLING_PLAN_FEATURES`, add `channels` or `bundle:team-collaboration` to the plans that keep channels; forks with an include-mode manifest select `channels`. See [CHANGELOG](./CHANGELOG.md#0260--2026-12-19).
+
+### v0.25.1 — 2026-12-17
+
+- **Required stop:** no. **Rolling-safe:** yes. **Install this, not v0.25.0** (tagged and deployed, never published). A patch number on minor-sized work: the release commit (#6914, `ea7da16598`) carries 41 PRs beyond the security fix.
+- **Schema:** sqlite 61 / postgres 59 (unchanged) · **App migrations:** 27 (unchanged).
+- **Background conversions:** none.
+- **Security:** vite GHSA-p4f5-76q4-ffq7 (critical, dev server only): frontend 7.3.7 → 7.3.8, backend (via vitest) 8.2.4 → 8.2.6.
+- **Added:** core-shrink Wave 2 (ADR 1241, core 43 → 29), speech providers and voice verification (ADR 1212), opt-in install alerts (ADR 1242), one campaign Launch screen (ADR 1246). **Fixed:** an approval is used up before its action runs (#6856); erasure by email finds every form lead (#6855).
+- **Operator action:** if you price `content`, `leadership`, `canvases`, `governance` or `agents`, add `entities`, `team-intent-ledger`, `interactive-artifacts`, `usage-analytics` and `assistant` respectively to the plans that keep them; forks with an include-mode manifest select the features that left core.
+- **Upgrading from 0.24.x:** v0.25.0's operator actions and configuration items apply (below), including what the v0.25.0 tag carried beyond its first notes: core 51 → 43 (`goals` and `task-deck` join `agents`; operator consoles, `manual-tests`, `structured-handoffs` and `tutorials` leave core) and the tenant operation fence (`OPENWOP_TENANT_OP_FENCE=off` restores the old locks). See [CHANGELOG](./CHANGELOG.md#0251--2026-12-17).
+
+### v0.25.0 — 2026-12-16
+
+- **Required stop:** no. **Rolling-safe:** yes. **Migration runner changed** (ADR 1241 S4: feature-owned app-migration bodies; a slot whose owner is absent is recorded and replayed when it returns), so this release is in the upgrade fixture set.
+- **Schema:** sqlite 61 / postgres 59 (unchanged) · **App migrations:** 27 (unchanged).
+- **Background conversions:** none.
+- **Added:** core-shrink Wave 0 + Wave 1 (ADR 1241, core 56 → 51), Proofline (ADR 1237 P1–P5), run-child integrity (ADR 1222 P1–P3), Postgres RLS on group 1 behind an evidence bar (ADR 1185, off by default).
+- **Operator action:** if you price the `governance` bundle, add `agent-deployments` and `tool-output-compaction` to the plans that keep them; forks with an include-mode manifest select the features that left core.
+- **Breaking:** no route, env var or config key removed or renamed. A run-child write for a deleted run is refused (`OPENWOP_PG_RUN_CHILD_FK=off` restores the old behaviour); `OPENWOP_AGENT_VERSIONS=on` refuses boot without `agent-deployments`. See [CHANGELOG](./CHANGELOG.md#0250--2026-12-16).
 
 ### v0.24.0 — 2026-12-05
 

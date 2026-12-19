@@ -25,6 +25,7 @@ import { onRosterMemberDeleted } from '../../host/rosterLifecycle.js';
 import { disableWidgetsForDeletedAgent, purgeTenantWidgetTokens } from './widgetService.js';
 import { registerAnonSurfaceWriteGate } from '../../host/anonymousActor.js';
 import { registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
+import { declarePurgeHook } from '../../host/dataCatalog.js';
 
 export const chatWidgetFeature: BackendFeature = {
   id: 'chat-widget',
@@ -61,5 +62,6 @@ export const chatWidgetFeature: BackendFeature = {
     // purgeTenantHostExt walk cannot reach it. This enumerates the tenant's
     // widgets (while they still resolve) and drops each one's token-index entry.
     registerTenantPurgeHook('chat-widget', purgeTenantWidgetTokens);
+    declarePurgeHook({ id: 'chat-widget', owner: 'chat-widget', covers: ['chatwidget:tokenidx'], description: "The token-index rows of the tenant's surviving widgets" });
   },
 };

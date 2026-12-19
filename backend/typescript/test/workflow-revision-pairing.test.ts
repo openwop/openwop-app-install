@@ -32,7 +32,7 @@ const SRC = join(here, '../src');
 const ALLOWLIST: Record<string, string> = {
   'host/workflowsRegistry.ts': 'the registrar itself',
   'host/workflowAuthorSeed.ts': 'seed/sample defs',
-  'host/demoWalkthroughsSeed.ts': 'seed defs + lifecycle-only unarchive',
+  'features/walkthroughs/demoSeed.ts': 'seed defs + lifecycle-only unarchive (moved from host/demoWalkthroughsSeed.ts, core-shrink Wave 4 U14)',
   // RFC 0142 leg B. Registers a throwaway one-node definition under the
   // conformance-only tenant so the witness can start a REAL run; env-gated and
   // 404 in production. Not tenant content, so there is no history to skip —

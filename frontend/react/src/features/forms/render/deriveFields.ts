@@ -11,12 +11,20 @@
  */
 
 import { validateInputs, type DerivedField, type FieldError } from '../../../lib/formEngine.js';
+import { formSteps, visibleFields, type FieldWhen, type FormStep } from '../../../lib/formVisibility.js';
+import { isCalendarDate, isPhoneShaped } from './fieldFormats.js';
+
+// ADR 0808 — the visibility rule lives in `lib/` so the custom-domain runtime can
+// use it without importing this feature; callers here keep their import.
+export { formSteps, visibleFields, type FieldWhen, type FormStep };
 
 /** The public render schema's field shape (`GET /public-forms/:formId`). */
 export interface PublicFormField {
   key: string;
   label: string;
-  type: 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox';
+  /** ADR 0558 — `pageBreak` is a step marker: `label` names the step, `when`
+   *  says when it is shown, and it is never a question (never validated or sent). */
+  type: 'text' | 'email' | 'number' | 'textarea' | 'select' | 'checkbox' | 'tel' | 'date' | 'pageBreak';
   required: boolean;
   options?: string[];
   /** UX_UPGRADE-forms F-G1 — optional per-field help text (authored in the
@@ -36,54 +44,13 @@ export interface PublicFormField {
   autocomplete?: string;
 }
 
-/** ADR 0808 — the edge-condition operators this host evaluates (it refuses
- *  `expression` / `regex` when a form is authored, so none reaches here). */
-export interface FieldWhen {
-  type: 'equals' | 'notEquals' | 'contains' | 'truthy' | 'falsy';
-  left: string;
-  right?: unknown;
-}
-
-/** The verdict for one condition. MIRRORS the server's `evaluateCondition`
- *  (`executor/scheduler.ts`) over `mapEdgeCondition` exactly — JSON equality,
- *  JS truthiness, string-includes / array-some for `contains` — so the visitor
- *  sees the same fields the server will judge. Pinned case-for-case against
- *  the server by `deriveFields.when.test.ts` and `adr0808-…test.ts`. */
-function holds(when: FieldWhen, seen: Record<string, unknown>): boolean {
-  const key = when.left.startsWith('fields.') ? when.left.slice('fields.'.length) : when.left;
-  const v = seen[key];
-  switch (when.type) {
-    case 'equals': return JSON.stringify(v) === JSON.stringify(when.right);
-    case 'notEquals': return JSON.stringify(v) !== JSON.stringify(when.right);
-    case 'truthy': return Boolean(v);
-    case 'falsy': return !v;
-    case 'contains':
-      if (typeof v === 'string') return v.includes(String(when.right));
-      if (Array.isArray(v)) return v.some((x) => JSON.stringify(x) === JSON.stringify(when.right));
-      return false;
-    default: return false;
-  }
-}
-
-/** The fields a visitor can see given `values`, in authored order. A hidden
- *  controller hides its dependents: it is judged on visible values only. */
-export function visibleFields<F extends { key: string; when?: FieldWhen }>(fields: readonly F[], values: Record<string, unknown>): F[] {
-  const seen: Record<string, unknown> = {};
-  const out: F[] = [];
-  for (const f of fields) {
-    if (f.when && !holds(f.when, seen)) continue;
-    out.push(f);
-    if (values[f.key] !== undefined) seen[f.key] = values[f.key];
-  }
-  return out;
-}
-
 // `number` maps to the engine's EXISTING `number` FieldKind (`formEngine.ts:25`)
 // — no new validation machinery, the same reuse this bridge exists for.
-const KIND_BY_TYPE = { text: 'text', email: 'email', number: 'number', textarea: 'text', select: 'enum', checkbox: 'boolean' } as const;
+const KIND_BY_TYPE = { text: 'text', email: 'email', number: 'number', textarea: 'text', select: 'enum', checkbox: 'boolean', tel: 'text', date: 'text' } as const;
 
 export function toDerivedFields(fields: PublicFormField[]): DerivedField[] {
-  return fields.map((f) => ({
+  // ADR 0558 — a step marker is never a question, whatever list it arrives in.
+  return fields.flatMap((f) => (f.type === 'pageBreak' ? [] : [{ ...f, type: f.type }])).map((f) => ({
     name: f.key,
     kind: KIND_BY_TYPE[f.type],
     label: f.label,
@@ -159,6 +126,18 @@ function constraintErrors(fields: PublicFormField[], values: Record<string, unkn
   return out;
 }
 
+/** Campaign Studio FRM-01 — phone and date, judged by the server's own rules (`fieldFormats.ts`). */
+function formatErrors(fields: PublicFormField[], values: Record<string, unknown>): FieldError[] {
+  const out: FieldError[] = [];
+  for (const f of fields) {
+    const v = values[f.key];
+    if (typeof v !== 'string' || v.trim() === '') continue;
+    if (f.type === 'tel' && !isPhoneShaped(v)) out.push({ name: f.key, key: 'errPhone' });
+    if (f.type === 'date' && !isCalendarDate(v)) out.push({ name: f.key, key: 'errDate' });
+  }
+  return out;
+}
+
 /** R2 F4 — a required checkbox must be TRUE (consent semantics): the engine
  *  treats `false` as a present value, so check-then-uncheck satisfied
  *  "required". Mirrors the server rule exactly. */
@@ -170,7 +149,7 @@ function consentErrors(fields: PublicFormField[], values: Record<string, unknown
 
 export function validatePublicValues(fields: PublicFormField[], values: Record<string, unknown>): FieldError[] {
   const engine = validateInputs(toDerivedFields(fields), engineValues(fields, values));
-  const extras = [...lengthErrors(fields, values), ...consentErrors(fields, values), ...constraintErrors(fields, values)];
+  const extras = [...lengthErrors(fields, values), ...consentErrors(fields, values), ...constraintErrors(fields, values), ...formatErrors(fields, values)];
   const flagged = new Set(engine.map((e) => e.name));
   return [...engine, ...extras.filter((e) => !flagged.has(e.name))];
 }
@@ -192,5 +171,6 @@ export function validatePublicField(
   return validateInputs(toDerivedFields([field]), engineValues([field], one))[0]
     ?? lengthErrors([field], one)[0]
     ?? consentErrors([field], one)[0]
-    ?? constraintErrors([field], one)[0];
+    ?? constraintErrors([field], one)[0]
+    ?? formatErrors([field], one)[0];
 }

@@ -59,6 +59,10 @@ import {
 import { resolveStepExperiment, storesAsPointer } from '../src/features/funnels/stepExperimentsEngine.js';
 import { createDraft, launch, lockPlan } from '../src/features/experiments/experimentsService.js';
 
+// Campaign Studio EXP-01 — a plan locks only once the experiment says what it expects
+// and why, so every fixture that locks one carries this.
+const WHY = { hypothesis: 'A shorter hero lifts signups', rationale: { evidence: 'Most visitors leave before the form.', change: 'A shorter hero section.', audience: 'New visitors.' } } as const;
+
 const legacy = new DurableCollection<PageExperiment>('cms:pageexperiment', (e) => e.experimentId);
 const funnelRows = new DurableCollection<Funnel>('funnels:funnel', (f) => f.funnelId, undefined, (f) => f.tenantId);
 let n = 0;
@@ -205,7 +209,7 @@ describe('ADR 0949 P2c — funnel steps store the pointer', () => {
       await transitionPage(tenantId, 'o', page.pageId, 'publish', 'u');
     }
     const f = await createFunnel({ tenantId, orgId: 'o', createdBy: 'u', name: `M ${n++}`, steps: [{ stepId: 's1', kind: 'landing', pageId: page.pageId }] });
-    const d = await createDraft(tenantId, 'o', 'u', { name: 'Step', surface: { kind: 'funnel.step', ref: `${f.funnelId}:s1` }, arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: page.pageId, weight: 50 }] });
+    const d = await createDraft(tenantId, 'o', 'u', { name: 'Step', ...WHY, surface: { kind: 'funnel.step', ref: `${f.funnelId}:s1` }, arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: page.pageId, weight: 50 }] });
     await lockPlan(tenantId, 'o', d.experimentId, PLAN);
     await launch(tenantId, 'o', d.experimentId, 'u');
     return { tenantId, page, funnelId: f.funnelId, id: d.experimentId };
@@ -227,7 +231,7 @@ describe('ADR 0949 P2c — funnel steps store the pointer', () => {
 
   it('a draft, or an experiment held for another step, is never stored as a pointer', async () => {
     const { tenantId, page, funnelId } = await managedOnStep();
-    const draft = await createDraft(tenantId, 'o', 'u', { name: 'Draft', surface: { kind: 'funnel.step', ref: `${funnelId}:s1` }, arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: page.pageId, weight: 50 }] });
+    const draft = await createDraft(tenantId, 'o', 'u', { name: 'Draft', ...WHY, surface: { kind: 'funnel.step', ref: `${funnelId}:s1` }, arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: page.pageId, weight: 50 }] });
     expect(await storesAsPointer(tenantId, 'o', funnelId, 's1', draft.experimentId)).toBe(false);
     // Same tenant and org, another funnel's step: the engine holds it, for that step only.
     const { id: otherStep, funnelId: otherFunnel } = await managedOnStep({ tenantId, page });

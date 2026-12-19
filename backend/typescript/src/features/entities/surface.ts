@@ -34,7 +34,7 @@ import {
   updateEntity,
   type EntityRecord,
   type EntityTypeRecord,
-} from './entitiesService.js';
+} from '../../host/contentKernel/entitiesService.js';
 
 const INTERNAL = new Set(['tenantId', 'recordKey', 'typeId']);
 

@@ -57,6 +57,8 @@ const envDir = process.env.OPENWOP_VITE_ENV_DIR ? resolve(process.env.OPENWOP_VI
 // bundle. Default: no alias — byte-identical build.
 const distributionName = process.env.OPENWOP_DISTRIBUTION ?? 'default';
 const canonicalRegistry = resolve(__dirname, 'src/features/registry.ts');
+// Core-shrink S8 — the dashboard tile registry, filtered and substituted the same way.
+const canonicalTileRegistry = resolve(__dirname, 'src/features/dashboardTiles.registry.ts');
 // ADR 0873 — the registry text this build compiles (the distribution's when one
 // is set), which is what the service-worker generator reads the offline
 // declarations from. Set by distributionPlugin below.
@@ -80,7 +82,7 @@ const distributionPlugin = (() => {
   // `npm run build` can no longer disagree. The backend wrapper already runs
   // the generator itself (backend/typescript/scripts/build.mjs) — this closes
   // the same hole on the frontend side.
-  const { generated, frontendSource } = generate(distributionName, { write: false });
+  const { generated, frontendSource, frontendTilesSource } = generate(distributionName, { write: false });
   if (!generated || !frontendSource) return [];
   composedRegistrySource = frontendSource;
   // A load()-hook substitution keyed on the RESOLVED path — resolve.alias
@@ -90,7 +92,8 @@ const distributionPlugin = (() => {
     name: 'distribution-registry-substitute',
     enforce: 'pre' as const,
     load(id: string) {
-      return id === canonical ? frontendSource : null;
+      if (id === canonical) return frontendSource;
+      return id === canonicalTileRegistry && frontendTilesSource ? frontendTilesSource : null;
     },
   }];
 })();
@@ -129,6 +132,10 @@ export default defineConfig(({ mode }) => {
 
   return {
     envDir,
+    // ADR 1107 D3 — adopter wording overrides are compiled in only when the
+    // adopter ships `src/adopter/i18n/overrides/`. The stock tree has none, so the
+    // merge code is dropped and the i18n chunk is byte-identical (src/i18n/resources.ts).
+    define: { __ADOPTER_WORDING__: JSON.stringify(existsSync(resolve(__dirname, 'src/adopter/i18n/overrides'))) },
     // react-router 7's `exports` map names only its `dist/development` build, so a
     // production bundle shipped the dev build: its warning strings and checks sat
     // in the entry chunk of every page. The package ships `dist/production` beside
@@ -392,7 +399,11 @@ export default defineConfig(({ mode }) => {
           manualChunks(id) {
             const n = id.replace(/\\/g, '/');
             if (n.includes('/node_modules/')) {
-              if (/\/node_modules\/(i18next|react-i18next|void-elements|html-parse-stringify)\//.test(n)) return 'i18n';
+              // The i18next runtime gets its own chunk, apart from the `i18n` catalogs (it
+              // builds as `c-[hash].js`: it is not in chunkNames.mjs NAMED_CHUNKS):
+              // i18next 26 added ~2 kB gzip and tipped the catalog chunk past its
+              // budget. It loads beside the catalogs, so this only adds a parallel request.
+              if (/\/node_modules\/(i18next|react-i18next|void-elements|html-parse-stringify)\//.test(n)) return 'i18next';
               if (/\/node_modules\/(@firebase|firebase)\//.test(n)) return 'firebase';
               // KaTeX (~70 kB gz) is shared by the chat markdown renderer AND the
               // canvas.document math node (ADR 0334 2b-2) — its own chunk so it
@@ -428,7 +439,7 @@ export default defineConfig(({ mode }) => {
               // `i18n` for `en` below (2026-11-30: `i18n-fr` had reached the 150 kB
               // chunk ceiling). Keep in sync with LAZY_AREA_NAMESPACES in
               // src/i18n/resources.ts — namespaceSplit.test.ts pins the lists together.
-              if (/\/src\/(featureToggles|assistantAction|workforces|settings)\/i18n\/(?:pt-BR|fr|es)\.ts$/.test(n)) return undefined;
+              if (/\/src\/(featureToggles|assistantAction|workforces|settings|chatChannels|chatVoice|chatLibrary)\/i18n\/(?:pt-BR|fr|es)\.ts$/.test(n)) return undefined;
               const lazy = n.match(/\/i18n\/(?:locales\/)?(pt-BR|fr|es)(?:\/|\.ts$)/);
               if (lazy) return `i18n-${lazy[1]}`;
             }
@@ -447,7 +458,7 @@ export default defineConfig(({ mode }) => {
             // lazily-imported admin panel; `assistantAction` (ADR 0862) only in its
             // lazily-imported card-fields module; `workforces` and `settings` only in
             // lazily-imported route pages (src/i18n/resources.ts says why).
-            if (/\/src\/(featureToggles|assistantAction|workforces|settings)\/i18n\/en\.ts$/.test(n)) return undefined;
+            if (/\/src\/(featureToggles|assistantAction|workforces|settings|chatChannels|chatVoice|chatLibrary)\/i18n\/en\.ts$/.test(n)) return undefined;
             if (/\/src\/i18n\//.test(n) || /\/i18n\/(en|[a-z]{2}(-[A-Z]{2})?)\.ts$/.test(n)) return 'i18n';
             return undefined;
           },

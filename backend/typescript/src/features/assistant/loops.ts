@@ -31,6 +31,7 @@ import { parseCron } from '../../host/cronSchedule.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
+import { ASSISTANT_TOGGLE } from './access.js';
 
 const log = createLogger('features.assistant.loops');
 
@@ -112,7 +113,10 @@ export const ASSISTANT_LOOPS: readonly AssistantLoopDef[] = [
  */
 export function registerAssistantLoopWorkflows(): void {
   for (const loop of ASSISTANT_LOOPS) {
-    registerChainBackedWorkflow(loop.workflowId, { postProcess: stripAutoTerminalOutputRole });
+    // Core-shrink Wave 2 (ADR 1241) — owned by the `assistant` toggle: the run-start
+    // gate refuses a launch (a scheduled fire included) while it is off for the tenant,
+    // and the job resumes when it is on again. The job rows carry no `featureId`.
+    registerChainBackedWorkflow(loop.workflowId, { postProcess: stripAutoTerminalOutputRole, featureId: ASSISTANT_TOGGLE });
   }
 }
 

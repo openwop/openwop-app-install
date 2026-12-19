@@ -30,6 +30,11 @@
 # leaseUntil; release_bus_hold replaces the EXIT trap instead of chaining; the
 # hook calls `exit`; renew is missing, shortens a lease or revives a released one;
 # release_bus_hold stops renewing while the caller runs (6 red on main's lib).
+# Also red when a timed-out gcloud's process group is not killed: its worker
+# pool outlives it (1 red with the group kill removed, 2026-12-02).
+# Failure packets: red when the credential scan is skipped or covers only log.txt (a
+# packet with a secret is uploaded), when the excerpt keeps every line, or when
+# failure-show accepts a path-shaped id.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/release-bus.XXXXXX")"
@@ -55,6 +60,14 @@ const dir = process.env.FAKE_GCS; const log = process.env.FAKE_GCLOUD_LOG;
 const argv = process.argv.slice(2);
 if (log) fs.appendFileSync(log, argv.join(' ') + '\n');
 const mode = process.env.FAKE_GCLOUD_MODE || '';
+if (mode === 'orphan') {
+  // gcloud storage's worker pool (resource_tracker + spawn workers): a child in
+  // gcloud's process group that ignores TERM/HUP and outlives its parent.
+  const { spawn } = require('child_process');
+  const c = spawn('/bin/sh', ['-c', 'trap "" TERM HUP; echo $$ > "$FAKE_ORPHAN_PID"; exec sleep 41'], { stdio: 'ignore' });
+  c.unref();
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); process.exit(0);
+}
 if (mode === 'hang') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); process.exit(0); }
 if (mode === 'unauth') { process.stderr.write('ERROR: (gcloud.storage) You do not currently have an active account selected.\n'); process.exit(1); }
 const args = argv.filter((a) => a !== '--quiet');
@@ -78,7 +91,7 @@ if (sub === 'cat') {
   process.stdout.write(out); process.exit(0);
 }
 if (sub === 'ls') {
-  const prefix = obj(args[2]).replace(/\*$/, '');
+  const prefix = obj(args[2]).replace(/\*+$/, '');
   const names = fs.readdirSync(dir).filter((f) => !f.endsWith('.gen')).map((f) => f.replace(/__/g, '/')).filter((n) => n.startsWith(prefix)).sort();
   process.stdout.write(names.map((n) => `gs://bucket/${n}`).join('\n') + (names.length ? '\n' : '')); process.exit(0);
 }
@@ -149,8 +162,32 @@ out="$(BUS notes --for openwop-app-b7@davids-macbook-air --minutes 10)"
 has "$out" "2 note(s)" "notes --for reads notes to that session (with or without @host) and to everyone"
 has "$out" "d8@hosta -> openwop-app-b7 \[5295\] please re-run your train after 109b" "  ...with from, to, re and text"
 hasnt "$out" "not for b7" "  ...never a note to someone else"
+# A long window is listed by UTC day, not by hour: each listing starts gcloud
+# (~1 s) inside a 10 s budget, so 16 hourly listings for 15 hours never finished
+# (2026-12-19). Plant a note 10 hours old and read it back in at most 2 listings.
+old=$(node -e 'const d=new Date(Date.now()-10*3600e3);console.log(d.toISOString().replace(/[-:]/g,"").replace(/\.\d+Z$/,"Z"))')
+printf '%s\n' '{"kind":"note","host":"hostc","from":"old@hostc","to":"*","re":"old-1","text":"ten hours old"}' > "$TMP/gcs/events__${old}-hostc-abc123.json"
+echo 1 > "$TMP/gcs/events__${old}-hostc-abc123.json.gen"
+: > "$TMP/calls"
+out="$(BUS notes --minutes 900)"
+has "$out" "ten hours old" "notes --minutes 900 reads a note 10 hours old"
+check "$(grep -c 'storage ls' "$TMP/calls" | tr -d ' ')" "$(node -e 'const a=new Date(Date.now()-900*60e3).toISOString().slice(0,10),b=new Date(Date.now()+3600e3).toISOString().slice(0,10);console.log(a===b?1:2)')" "  ...in one listing per UTC day, not one per hour"
+: > "$TMP/calls"
+out="$(BUS notes --minutes 60)"
+has "$out" "slot 115 starts in 10 min" "notes --minutes 60 still reads a fresh note"
+check "$([ "$(grep -c 'storage ls' "$TMP/calls")" -le 2 ] && echo few || echo many)" "few" "  ...in at most 2 listings"
 out="$(BUS status --minutes 10)"
 has "$out" "note .*14@hosta -> \* \[slot-115\] slot 115 starts in 10 min" "status prints a note's from, to and text"
+# ADR 0991 D10: a role address is for the role holder on THAT machine only.
+NOTE_FROM=hyvefloor BUS note --to release-manager@hosta --re relay-1 'relay this to deck-4a' >/dev/null
+NOTE_FROM=hyvefloor HOSTN=hostb BUS note --to release-manager@hostb --re relay-2 'for the other machine' >/dev/null
+NOTE_FROM=hyvefloor BUS note --to release-manager --re relay-3 'every release manager' >/dev/null
+out="$(BUS notes --for openwop-app-76,release-manager --minutes 10)"
+has "$out" "relay this to deck-4a" "notes --for release-manager reads the role address for this host"
+has "$out" "every release manager" "  ...and the role with no host"
+hasnt "$out" "for the other machine" "  ...never another host's release manager"
+out="$(BUS notes --for deck-4a --minutes 10)"
+hasnt "$out" "relay this to deck-4a" "  ...and a role address is not a session name"
 for secret in 'key sk-abcdefghijklmnopqrstuvwxyz0123' 'dsn postgres://app:hunter2@10.0.0.5:5432/db' '-----BEGIN RSA PRIVATE KEY-----'; do
   n_before=$(ls "$TMP/gcs" | grep -c '^events__.*json$')
   out="$(BUS note --to '*' --re x -- "$secret")"
@@ -162,6 +199,210 @@ has "$out" "note needs --to" "a note without text is refused, not sent empty"
 out="$(FAKE_GCLOUD_MODE=unauth BUS note --to '*' --re x hello; echo "rc=$?")"
 has "$out" "unavailable" "an unreachable bus: the note is unavailable"
 has "$out" "rc=0" "  ...exit 0"
+
+# ── failure packets (ADR 0991 amendment 2026-12-10): the evidence reaches other machines ──
+fresh
+FLOG="$TMP/train.log"
+{ printf '\033[1m▶ backend: vitest\033[0m \033[2m[+12s]\033[0m\n'
+  for i in $(seq 1 400); do echo "noise line $i"; done
+  printf '\033[31m FAIL  test/widget.test.ts > erases the creator\033[0m\n'
+  echo "AssertionError: expected 'x' to be 'y'"
+  printf 'an OSC title \033]0;evil\007 and a bell \007 here\n'
+  for i in $(seq 1 400); do echo "after line $i"; done; } > "$FLOG"
+echo '{"id":"backend-abc","lane":"backend"}' > "$TMP/red-backend-abc.json"
+out="$(BUS failure-put --repo openwop-app --prs 6645,6644 --kind red --log "$FLOG" --attach "$TMP/red-backend-abc.json")"
+id="$(sed -n 's/^release-bus: failure packet \([^ ]*\) gs:.*/\1/p' <<< "$out")"
+has "$id" "^openwop-app/[0-9T]*Z-hosta-red-6645$" "failure-put names the packet <repo>/<UTC>-<host>-<kind>-<pr>"
+show="$(BUS failure-show "$id")"
+has "$show" "FAIL  test/widget.test.ts > erases the creator" "the packet carries the failing test line, ANSI stripped"
+hasnt "$show" $'\033' "  ...with no escape codes at all (CSI or OSC)"
+hasnt "$show" $'\007' "  ...and no other control characters"
+has "$show" "after line 400" "  ...and the log's tail"
+hasnt "$show" "noise line 50$" "  ...but not every line far from a failure"
+has "$show" '"step": "backend: vitest"' "meta.json names the gate step the failure sits under"
+has "$show" '"prs": \['  "meta.json records the PRs"
+has "$show" "red-backend-abc.json" "the Tracegate red packet is attached"
+has "$(cat "$TMP/calls")" "failures/.*--if-generation-match=0" "packets are create-only"
+out="$(BUS failures --repo openwop-app)"
+has "$out" "1 failure packet(s)" "failures lists the packet"
+has "$out" "$id" "  ...by its id"
+out="$(BUS failure-fetch "$id" --to "$TMP/fetched")"
+check "$(ls "$TMP/fetched/$id" | sort | paste -sd, -)" "log.txt,meta.json,red-backend-abc.json" "failure-fetch writes every file locally"
+out="$(BUS failure-show '../../queue.json'; echo "rc=$?")"
+has "$out" "not a packet id" "a path-shaped id is refused"
+has "$out" "rc=0" "  ...exit 0"
+out="$(FAKE_GCLOUD_MODE=unauth BUS failure-put --repo r --log "$FLOG"; echo "rc=$?")"
+has "$out" "unavailable" "an unreachable bus: failure-put is unavailable"
+has "$out" "rc=0" "  ...exit 0"
+out="$(BUS failure-put --repo r --log "$TMP/nope.log"; echo "rc=$?")"
+has "$out" "cannot read" "a missing log is reported, not uploaded"
+# A credential-shaped file WITHHOLDS THE WHOLE PACKET: never redact-and-upload (review-lane
+# block on #6727). Built by concatenation so this file carries no live-looking literal.
+a24=$(printf 'a%.0s' $(seq 1 24)); h64=$(printf '0f%.0s' $(seq 1 32))
+for secret in "postgres://app:hunter2@10.0.0.5:5432/db" "postgresql://:pw1234@db.internal/x" \
+  "Authorization: Bearer ${a24}" "Authorization: Basic ${a24}" "ey""J${a24}.ey""J${a24}.sig${a24}" \
+  "ya""29.${a24}" "wh""sec_${a24}" "PG""PASSWORD=${a24}" "OPENWOP_BOOT_""SECRETS=${a24}" "api: GITHUB_TO""KEN: ${a24}" \
+  "$(printf 'K+/%.0s' $(seq 1 25))" "    $(printf 'K+/%.0s' $(seq 1 25))" "pass""word: '${a24}'" "client_""secret=${a24}" \
+  "GET /cb?access_""token=${a24}&x=1" "{\"to""ken\":\"${a24}\"}" "x-api-""key: ${a24}" "DB_PA""SS=${a24}" \
+  "github_""pat_${a24}${a24}" "gl""pat-${a24}" "np""m_${a24}${a24}" "1""//${a24}" \
+  "https://${a24}@github.com/o/r.git" "Cookie: session=${a24}" "Set-Cookie: sid=${a24}; HttpOnly" \
+  "{\"env\":\"STRIPE_API_""KEY=\\\"${a24}\\\"\"}" "https://hooks.sl""ack.com/services/T000/B000/${a24}" \
+  "OPENWOP_BYOK_ENCRYPTION_""KEY=${h64}" "OPENWOP_PII_HASH_""KEY=${h64}" "OPENWOP_AP2_SIGNING_""KEY: ${h64}" \
+  "h""f_${a24}" "r""8_${a24}" "xa""i-${a24}"; do
+  fresh
+  SLOG="$TMP/secret.log"; { cat "$FLOG"; echo "$secret"; } > "$SLOG"
+  out="$(BUS failure-put --repo openwop-app --prs 1 --log "$SLOG"; echo "rc=$?")"
+  check "$(grep -c 'WITHHELD' <<< "$out")/$(ls "$TMP/gcs" | grep -c '^failures__')" "1/0" "a credential in the log withholds the whole packet (${secret:0:14}…)"
+done
+# ...but an ordinary log still uploads: counts, booleans and placeholders are not secrets.
+fresh
+OK_LOG="$TMP/ok.log"; { cat "$FLOG"; echo "maxTo""kens: 128000"; echo "pass""word: undefined"; echo " Tests  28933 passed | 13 expected fail";
+  echo "remote https://git@github.com/o/r.git"; echo "cookie name"; echo "sha256 ${h64}"; echo "tree hash: ${h64}"; echo "signingKey: undefined"; echo "1// short";
+  echo "api_""key: <your-key>"; echo "integrity sha512-$(printf 'K+/%.0s' $(seq 1 25))"; } > "$OK_LOG"
+out="$(BUS failure-put --repo openwop-app --prs 1 --log "$OK_LOG")"
+has "$out" "failure packet openwop-app/" "a log with token counts, placeholders and an integrity hash still uploads (no false withhold)"
+fresh
+SATT="$TMP/red-secret.json"; echo "{\"env\":\"STRIPE_API_""KEY=sk_""live_${a24}\"}" > "$SATT"
+out="$(BUS failure-put --repo openwop-app --prs 1 --log "$FLOG" --attach "$SATT"; echo "rc=$?")"
+check "$(grep -c 'WITHHELD.*red-secret.json' <<< "$out")/$(ls "$TMP/gcs" | grep -c '^failures__')" "1/0" "a credential in an ATTACHMENT withholds the whole packet, log.txt too"
+has "$out" "rc=0" "  ...exit 0"
+# A secret on the far side of the size cap is never split into a shape the scan misses.
+fresh
+pad=$(printf 'p%.0s' $(seq 1 4000))
+BIG="$TMP/big.log"; { echo " FAIL  x"; for i in $(seq 1 400); do echo "$i $pad"; done; echo "PG""PASSWORD=${a24}"; } > "$BIG"
+out="$(BUS failure-put --repo openwop-app --prs 1 --log "$BIG")"
+check "$(grep -c 'WITHHELD' <<< "$out")" "1" "a log over the 1 MB cap is cut on whole lines, so its last-line secret still withholds it"
+fresh
+{ echo " FAIL  x"; for i in $(seq 1 400); do echo "$i $pad"; done; } > "$BIG"
+id="$(BUS failure-put --repo openwop-app --prs 1 --log "$BIG" | sed -n 's/^release-bus: failure packet \([^ ]*\) gs:.*/\1/p')"
+has "$(BUS failure-show "$id")" "truncated: the first [0-9]* lines dropped" "  ...and a clean capped log uploads, marked truncated"
+# bus-report-issue.sh (what drain, heartbeat and deploy-queued call, headless) links the packet.
+fresh
+RI() { PATH="$BIN:$PATH" FAKE_GCS="$TMP/gcs" OPENWOP_RELEASE_BUS=on OPENWOP_RELEASE_BUS_HOST=hosta OPENWOP_CFG_DIR="$TMP/cfg" \
+  OPENWOP_FAILURE_RED_MIN=0 OPENWOP_SESSION_NAME=drain bash "$ROOT/scripts/bus-report-issue.sh" "$@" 2>&1; }
+RI openwop-app "6645 6644" "$FLOG" --kind red >/dev/null
+ev="$(cat "$TMP"/gcs/events__*)"
+has "$ev" '"re":"pr-issue:openwop-app#6645"' "bus-report-issue posts the pr-issue note"
+has "$ev" 'packet: openwop-app/[0-9T]*Z-hosta-red-6645' "  ...linking the uploaded packet"
+has "$ev" 'failure-show openwop-app/' "  ...with the command that reads it"
+check "$(ls "$TMP/gcs" | grep -c '^failures__openwop-app__.*__meta.json$')" "1" "  ...and the packet is on the bus"
+fresh
+OPENWOP_FAILURE_PACKETS=off RI openwop-app 6645 "$FLOG" >/dev/null
+check "$(ls "$TMP/gcs" | grep -c '^failures__')/$(cat "$TMP"/gcs/events__* | grep -c 'pr-issue')" "0/1" "OPENWOP_FAILURE_PACKETS=off: the note alone, no packet"
+fresh
+FAKE_GCLOUD_MODE=unauth RI openwop-app 6645 "$FLOG" >/dev/null; rc=$?
+check "$rc" "0" "an unreachable bus never fails bus-report-issue"
+fresh
+RI openwop-app 6645 "$SLOG" >/dev/null
+ev="$(cat "$TMP"/gcs/events__*)"
+check "$(ls "$TMP/gcs" | grep -c '^failures__')" "0" "bus-report-issue on a credential-shaped log uploads no packet"
+has "$ev" 'packet: withheld' "  ...and its note says the packet was withheld"
+hasnt "$ev" "${a24}" "  ...and carries no part of the secret"
+# The secret ON a FAIL line, the one the note quotes (review-lane on #6727 at c42c525ace).
+FSLOG="$TMP/fail-secret.log"; { cat "$FLOG"; echo " FAIL  test/auth.test.ts > rejects ya""29.${a24}"; } > "$FSLOG"
+fresh
+RI openwop-app 6645 "$FSLOG" >/dev/null
+ev="$(cat "$TMP"/gcs/events__* 2>/dev/null)"
+check "$(ls "$TMP/gcs" | grep -c '^failures__')/$(grep -c 'pr-issue' <<< "$ev")" "0/1" "a token on a FAIL line: no packet, and the note is still sent"
+hasnt "$ev" "${a24}" "  ...and the note does not quote the token"
+has "$ev" 'failure lines withheld' "  ...it says the failure lines were withheld"
+fresh
+OPENWOP_FAILURE_PACKETS=off RI openwop-app 6645 "$FSLOG" >/dev/null
+ev="$(cat "$TMP"/gcs/events__* 2>/dev/null)"
+check "$(grep -c 'pr-issue' <<< "$ev")" "1" "packets off, a token on a FAIL line: the note is still sent"
+hasnt "$ev" "${a24}" "  ...without the token"
+fresh
+out="$(BUS note --to '*' --re x -- "rejects ya""29.${a24}")"
+check "$(grep -c 'NOT sent' <<< "$out")/$(ls "$TMP/gcs" | grep -c '^events__')" "1/0" "every note now uses the packet scan (a ya29. token is not sent)"
+
+# A token SPLIT by a non-SGR escape — ya29.\e[K… (review-lane on #6727 at 6602a963a7).
+# The shell sed strips only SGR (…m) sequences; \e[K survives into the detail, the raw
+# scan misses the interrupted token, and every terminal reassembles it on display.
+ESLOG="$TMP/esc-secret.log"; { cat "$FLOG"; printf ' FAIL  test/auth.test.ts > rejects ya29.%s[K%s\n' "$(printf '\033')" "${a24}"; } > "$ESLOG"
+for pk in on off; do
+  fresh
+  if [ "$pk" = off ]; then OPENWOP_FAILURE_PACKETS=off RI openwop-app 6645 "$ESLOG" >/dev/null; else RI openwop-app 6645 "$ESLOG" >/dev/null; fi
+  ev="$(cat "$TMP"/gcs/events__* 2>/dev/null)"
+  check "$(grep -c 'pr-issue' <<< "$ev")" "1" "packets $pk, an escape-split token on a FAIL line: the note is still sent"
+  hasnt "$ev" "${a24}" "  ...without the token"
+  hasnt "$ev" "${a24:0:12}" "  ...and without even its prefix"
+  has "$ev" 'failure lines withheld' "  ...it says the failure lines were withheld"
+done
+fresh
+out="$(BUS note --to '*' --re x -- "$(printf 'rejects ya29.\033[K%s' "${a24}")")"
+check "$(grep -c 'NOT sent' <<< "$out")/$(ls "$TMP/gcs" | grep -c '^events__')" "1/0" "note() scans the escape-cleaned text too (an escape-split token is not sent)"
+fresh
+out="$(BUS note --to '*' --re x -- "$(printf 'plain note \033[1min bold\033[0m end')")"
+ev="$(cat "$TMP"/gcs/events__* 2>/dev/null)"
+has "$ev" 'plain note in bold end' "a note publishes escape-cleaned (no control characters on the bus)"
+hasnt "$ev" '\\u001b' "  ...no raw escapes in the event json"
+# Truncation is no guard: scan runs BEFORE cut -c1-220, so a token across the cut is caught whole.
+# The padding puts ya29. at column ~207: cut -c1-220 would leak a 13-character prefix of it.
+pad30=$(printf 'x%.0s' $(seq 1 30))
+pad10=$(printf 'x%.0s' $(seq 1 10))
+LSLOG="$TMP/long-secret.log"; { cat "$FLOG"; echo " FAIL  test/auth.test.ts > rejects the thing ${pad30}${pad30}${pad30}${pad30}${pad30}${pad10} ya29.${a24}"; } > "$LSLOG"
+fresh
+OPENWOP_FAILURE_PACKETS=off RI openwop-app 6645 "$LSLOG" >/dev/null
+ev="$(cat "$TMP"/gcs/events__* 2>/dev/null)"
+check "$(grep -c 'pr-issue' <<< "$ev")" "1" "a token across the cut: the note is still sent"
+hasnt "$ev" 'ya29' "  ...and carries no token prefix from before the cut"
+has "$ev" 'failure lines withheld' "  ...the lines were scanned whole and withheld"
+# scan itself, as a shell-facing contract: ok/FAIL on stdout, raw and cleaned stdin.
+out="$(printf 'noise only\n' | BUS scan)"
+has "$out" 'scan ok' "scan passes clean stdin"
+out="$(printf 'x ya29.%s y\n' "${a24}" | BUS scan)"
+has "$out" 'scan FAIL (google-oauth)' "scan fails a credential shape, naming it"
+out="$(printf 'x ya29.\033[K%s y\n' "${a24}" | BUS scan)"
+has "$out" 'scan FAIL' "scan catches the escape-split token"
+check "$(printf 'password: undefined\n' | BUS scan)" "release-bus: scan ok" "scan passes a placeholder (no false positive)"
+
+# Round 4 (review-lane at 67c415c745): non-CSI escapes — charset designates (\e(B, which
+# tput sgr0 emits before \e[m) and single-byte Fs (\e7 \e8 \e= \e>) split a token in the
+# raw bytes but vanish on display.
+for esc in '\033(B' '\0337' '\033=' '\033>' '\033)0'; do
+  out="$(printf "x ya29.${esc}%s y\n" "${a24}" | BUS scan)"
+  has "$out" 'scan FAIL' "scan catches the token split by a non-CSI escape (${esc})"
+done
+fresh
+out="$(BUS note --to '*' --re x -- "$(printf 'rejects ya29.\033(B%s' "${a24}")")"
+check "$(grep -c 'NOT sent' <<< "$out")/$(ls "$TMP/gcs" | grep -c '^events__')" "1/0" "note() refuses a token split by a charset escape"
+fresh
+out="$(BUS note --to '*' --re x -- "$(printf 'rejects ya2\03379.%s' "${a24}")")"
+check "$(grep -c 'NOT sent' <<< "$out")/$(ls "$TMP/gcs" | grep -c '^events__')" "1/0" "note() refuses a token split by an Fs escape inside it"
+# ...and the same split on a FAIL line in a log, through bus-report-issue with packets off.
+ES4LOG="$TMP/esc4-secret.log"; { cat "$FLOG"; printf ' FAIL  test/auth.test.ts > rejects ya29.\033(B%s\n' "${a24}"; } > "$ES4LOG"
+fresh
+OPENWOP_FAILURE_PACKETS=off RI openwop-app 6645 "$ES4LOG" >/dev/null
+ev="$(cat "$TMP"/gcs/events__* 2>/dev/null)"
+check "$(grep -c 'pr-issue' <<< "$ev")" "1" "charset-split token on a FAIL line (packets off): the note is still sent"
+hasnt "$ev" "${a24:0:12}" "  ...without the token"
+has "$ev" 'failure lines withheld' "  ...the lines were withheld"
+
+# Round 5 (review-lane on #6727 at 3b4f5ea4c6): Unicode invisible characters — the C1
+# range (U+0080–U+009F) and format characters (Cf: U+00AD soft hyphen, U+200B zero-width
+# space, bidi marks) split a token in the raw bytes but render as nothing on display.
+zwsp=$(printf '\xe2\x80\x8b')   # U+200B
+shy=$(printf '\xc2\xad')       # U+00AD
+nel=$(printf '\xc2\x85')       # U+0085 (C1)
+for inv in "$zwsp" "$shy" "$nel"; do
+  out="$(printf "x ya29.${inv}%s y\n" "${a24}" | BUS scan)"
+  has "$out" 'scan FAIL' "scan catches the token split by an invisible unicode char"
+done
+fresh
+out="$(BUS note --to '*' --re x -- "$(printf 'rejects ya29.%s%s' "$zwsp" "${a24}")")"
+check "$(grep -c 'NOT sent' <<< "$out")/$(ls "$TMP/gcs" | grep -c '^events__')" "1/0" "note() refuses a token split by a zero-width space"
+fresh
+UILOG="$TMP/uni-secret.log"; { cat "$FLOG"; printf ' FAIL  test/auth.test.ts > rejects ya29.%s%s\n' "$shy" "${a24}"; } > "$UILOG"
+RI openwop-app 6645 "$UILOG" >/dev/null
+ev="$(cat "$TMP"/gcs/events__* 2>/dev/null)"
+check "$(grep -c 'pr-issue' <<< "$ev")" "1" "soft-hyphen-split token on a FAIL line: the note is still sent"
+hasnt "$ev" "${a24:0:12}" "  ...without the token"
+has "$ev" 'failure lines withheld' "  ...the lines were withheld"
+fresh
+out="$(BUS failure-put --repo openwop-app --prs 1 --log "$UILOG"; echo "rc=$?")"
+check "$(grep -c 'WITHHELD' <<< "$out")/$(ls "$TMP/gcs" | grep -c '^failures__')" "1/0" "a unicode-split credential withholds the whole packet"
+# ...while a tput-sgr0-shaped sequence around ordinary text still scans clean.
+check "$(printf 'plain \033(B\033[mtext\n' | BUS scan)" "release-bus: scan ok" "a real tput sgr0 sequence around clean text is not a false positive"
 
 # ── an unavailable bus never fails its caller ───────────────────────────────
 fresh
@@ -177,6 +418,23 @@ NOG="$TMP/nogcloud"; mkdir -p "$NOG"; ln -sf "$(command -v node)" "$NOG/node"
 out="$(PATH="$NOG" OPENWOP_RELEASE_BUS=on node "$ROOT/scripts/lib/release-bus.mjs" status 2>&1; echo "rc=$?")"
 has "$out" "release-bus: unavailable (no gcloud)" "no gcloud on PATH: unavailable"
 has "$out" "rc=0" "  ...exit 0"
+ln -sf "$(command -v perl)" "$NOG/perl"
+out="$(PATH="$NOG" OPENWOP_RELEASE_BUS=on node "$ROOT/scripts/lib/release-bus.mjs" status 2>&1; echo "rc=$?")"
+has "$out" "release-bus: unavailable (no gcloud)" "no gcloud on PATH (perl present): unavailable"
+has "$out" "rc=0" "  ...exit 0"
+rm -f "$NOG/perl"
+# A timed-out gcloud takes its whole process tree with it. gcloud storage spawns
+# a multiprocessing pool; killing only gcloud orphaned it (53 Python processes,
+# ~1.5 GB, oldest 20 days on one Mac, measured 2026-12-02).
+fresh; rm -f "$TMP/orphan.pid"
+out="$(FAKE_GCLOUD_MODE=orphan FAKE_ORPHAN_PID="$TMP/orphan.pid" OPENWOP_RELEASE_BUS_TIMEOUT_MS=1500 BUS claim --id g5 --kind gate; echo "rc=$?")"
+has "$out" "release-bus: unavailable (timed out)" "a gcloud with a worker pool times out"
+has "$out" "rc=0" "  ...exit 0"
+opid="$(cat "$TMP/orphan.pid" 2>/dev/null)"
+check "$([ -n "$opid" ] && echo spawned || echo none)" "spawned" "  ...the fake pool child did start"
+sleep 0.3
+if [ -n "$opid" ] && kill -0 "$opid" 2>/dev/null; then alive=orphaned; kill -9 "$opid" 2>/dev/null; else alive=gone; fi
+check "$alive" "gone" "  ...and no pool child survives the timeout"
 fresh
 out="$(PATH="$BIN:$PATH" FAKE_GCS="$TMP/gcs" FAKE_GCLOUD_LOG="$TMP/calls" OPENWOP_RELEASE_BUS=off node "$ROOT/scripts/lib/release-bus.mjs" claim --id g4 --kind gate 2>&1)"
 check "$(wc -c < "$TMP/calls" | tr -d ' ')" "0" "OPENWOP_RELEASE_BUS=off calls nothing"
@@ -371,7 +629,7 @@ setup_train() {
   ( cd "$TMP/repo"
     mkdir -p scripts/lib backend/typescript frontend/react
     cp "$ROOT/scripts/merge-train.sh" scripts/
-    cp "$ROOT/scripts/lib/train-lock.sh" "$ROOT/scripts/lib/release-bus.sh" "$ROOT/scripts/lib/release-bus.mjs" scripts/lib/
+    cp "$ROOT/scripts/lib/train-lock.sh" "$ROOT/scripts/lib/release-bus.sh" "$ROOT/scripts/lib/release-bus.mjs" "$ROOT/scripts/lib/gcloud-storage.mjs" "$ROOT/scripts/lib/entry-module.mjs" scripts/lib/
     printf '#!/usr/bin/env bash\nexit 0\n' > scripts/release-freeze.sh
     echo '{}' > backend/typescript/package-lock.json; echo '{}' > frontend/react/package-lock.json
     printf '{"version":1,"preset":"openwop"}\n' > hyvemind.json

@@ -14,7 +14,7 @@
  * intent-ledger-agent-tools 'the owner drafts a contract…' and 'refuses to clobber…'.)
  */
 import { describe, it, expect } from 'vitest';
-import { validateLedgerInput } from '../src/features/intent-ledger/ledgerStore.js';
+import { validateLedgerInput } from '../src/host/intentLedger/store.js';
 
 describe('validateLedgerInput (fail-closed)', () => {
   it('accepts a well-formed draft', () => {

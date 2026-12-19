@@ -31,7 +31,11 @@ const READY: LaunchPlan = {
 };
 const BLOCKED: LaunchPlan = {
   ready: false,
-  blockers: [{ reason: 'channel-not-approved', channel: 'email_sequence', state: 'awaiting-review' }, { reason: 'campaign-closed', status: 'archived' }],
+  blockers: [
+    { reason: 'channel-not-approved', channel: 'email_sequence', state: 'awaiting-review' }, { reason: 'campaign-closed', status: 'archived' },
+    // ADR 1154 D2 — the brief items block a launch too (local walk, 2026-12-05).
+    { reason: 'preflight', item: 'brief-complete', missing: ['channels'] },
+  ],
   ads: [], adsWithoutAccount: 1, handoffs: [],
 };
 
@@ -43,7 +47,7 @@ const button = (): HTMLButtonElement => screen.getByRole('button', { name: 'Laun
 
 describe('GoLiveSection', () => {
   it('a ready plan says what launch will do per channel and enables the button', async () => {
-    h.getLaunchPlan.mockResolvedValue({ plan: READY, canLaunch: true });
+    h.getLaunchPlan.mockResolvedValue({ plan: READY, canLaunch: true, scheduled: null });
     view();
     const plan = await screen.findByRole('list', { name: 'What launch will do' });
     expect(plan.textContent).toContain('Turns on 2 paused ad campaigns after spend approval.');
@@ -55,24 +59,35 @@ describe('GoLiveSection', () => {
   });
 
   it('a blocked plan names each blocker and keeps the button disabled', async () => {
-    h.getLaunchPlan.mockResolvedValue({ plan: BLOCKED, canLaunch: true });
+    h.getLaunchPlan.mockResolvedValue({ plan: BLOCKED, canLaunch: true, scheduled: null });
     view();
     const list = await screen.findByRole('list', { name: 'Not ready to launch' });
     expect(list.textContent).toContain('Emails: waiting for review.');
     expect(list.textContent).toContain('The campaign is archived.');
+    // The preflight item's own label, the one the Autopilot checklist shows.
+    expect(list.textContent).toContain('Still needed: Brief is complete.');
     expect(screen.getByText(/1 older ad campaign has no ad account/)).toBeTruthy();
     expect(button().disabled).toBe(true);
+    // ADR 1246 D5 — a closed campaign cannot be scheduled, so "Launch later" is not drawn.
+    expect(screen.queryByTestId('schedule-launch')).toBeNull();
+  });
+
+  it('a ready plan offers "Launch later", and shows a launch already set', async () => {
+    h.getLaunchPlan.mockResolvedValue({ plan: READY, canLaunch: true, scheduled: { launchAt: '2030-03-04T15:30:00.000Z', scheduledBy: 'u1', state: 'pending' } });
+    view();
+    await screen.findByTestId('schedule-launch');
+    expect(screen.getByTestId('schedule-launch-pending').textContent).toMatch(/Scheduled to launch on/);
   });
 
   it('a viewer sees the plan, with the button disabled and the reason said', async () => {
-    h.getLaunchPlan.mockResolvedValue({ plan: READY, canLaunch: false });
+    h.getLaunchPlan.mockResolvedValue({ plan: READY, canLaunch: false, scheduled: null });
     view();
     await screen.findByText('You can see the plan; launching needs edit access to this client.');
     expect(button().disabled).toBe(true);
   });
 
   it('launching says it started and tells the page; a second launch says it continues', async () => {
-    h.getLaunchPlan.mockResolvedValue({ plan: READY, canLaunch: true });
+    h.getLaunchPlan.mockResolvedValue({ plan: READY, canLaunch: true, scheduled: null });
     h.goLive.mockResolvedValueOnce({ runId: 'r1', campaignId: 'c1', reused: false }).mockResolvedValueOnce({ runId: 'r1', campaignId: 'c1', reused: true });
     const onStarted = vi.fn();
     view(onStarted);
@@ -86,7 +101,7 @@ describe('GoLiveSection', () => {
   });
 
   it('a refusal says why', async () => {
-    h.getLaunchPlan.mockResolvedValue({ plan: READY, canLaunch: true });
+    h.getLaunchPlan.mockResolvedValue({ plan: READY, canLaunch: true, scheduled: null });
     h.goLive.mockRejectedValueOnce(new AutopilotError(403, 'no')).mockRejectedValueOnce(new AutopilotError(422, 'not ready', 'launch_not_ready'));
     view();
     await waitFor(() => expect(button().disabled).toBe(false));
@@ -99,7 +114,7 @@ describe('GoLiveSection', () => {
   });
 
   it('a failed read is said, never drawn as a ready plan', async () => {
-    h.getLaunchPlan.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce({ plan: READY, canLaunch: true });
+    h.getLaunchPlan.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce({ plan: READY, canLaunch: true, scheduled: null });
     view();
     await screen.findByText('The launch plan could not be loaded.');
     expect(screen.queryByRole('list', { name: 'What launch will do' })).toBeNull();

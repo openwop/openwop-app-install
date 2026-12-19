@@ -31,6 +31,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerWorkflow, deleteRegisteredWorkflow } from '../src/host/workflowsRegistry.js';
+import { registerJob, deleteJob } from '../src/host/schedulingService.js';
 
 let storage: Storage;
 beforeAll(async () => {
@@ -182,6 +183,26 @@ describe('run retention sweeper (ADR 0371 P2)', () => {
       await storage.deleteRun(keptRun);
       deleteRegisteredWorkflow(kept);
       deleteRegisteredWorkflow(live);
+    }
+  });
+
+  it('the 0369 GC never collects an archived draft a scheduler job of its owner names (it would leave the job pointing at nothing)', async () => {
+    const sched = `gc-sched-${Date.now()}`;
+    const lc = { transient: true, generatedBy: 'workflow-builder', archivedAt: PAST };
+    registerWorkflow({ workflowId: sched, nodes: [{ nodeId: 'a', typeId: 'core.noop' }], metadata: { lifecycle: lc } });
+    await recordOwnership('org:gc-sched', sched, { nodeCount: 1, transient: true });
+    await registerJob({ jobId: `job-${sched}`, tenantId: 'org:gc-sched', cronExpr: '0 9 * * *', workflowId: sched, enabled: false });
+    try {
+      const g = await __runTransientDefGcOnce(storage);
+      expect(g.gcDeleted).toBe(0);
+      expect(getRegisteredWorkflow(sched)).toBeTruthy();
+      expect(await getOwned('org:gc-sched', sched)).not.toBeNull();
+      // With the job gone, the next pass collects it.
+      expect(await deleteJob(`job-${sched}`)).toBe(true);
+      expect((await __runTransientDefGcOnce(storage)).gcDeleted).toBe(1);
+      expect(getRegisteredWorkflow(sched)).toBeUndefined();
+    } finally {
+      deleteRegisteredWorkflow(sched);
     }
   });
 

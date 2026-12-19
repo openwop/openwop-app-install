@@ -37,6 +37,7 @@ import {
 import { useClientRegistration } from './useClientRegistration.js';
 import { ClientRegistrationDialog } from './ClientRegistrationDialog.js';
 import { ChangeDiff } from './ChangeDiff.js';
+import { ReviewDueField, ReviewDueLine, reviewDueIso, reviewDueProblem } from './ReviewDue.js';
 import { AddPageDialog } from './AddPageDialog.js';
 import { ClientApproversPanel, SendToClient } from './ClientApproval.js';
 
@@ -758,6 +759,9 @@ function ChangeSetCard({ orgId, policy, cs, requestText, onStatus, onDone }: {
   const [error, setError] = useState<string | null>(null);
   const [rejecting, setRejecting] = useState(false);
   const [note, setNote] = useState('');
+  // GOV-05 — the optional due time for this review (a `datetime-local` value).
+  const [due, setDue] = useState('');
+  const [dueProblem, setDueProblem] = useState<ReturnType<typeof reviewDueProblem>>(null);
   const approvalId = useRef<string | null>(null);
 
   useEffect(() => {
@@ -794,10 +798,22 @@ function ChangeSetCard({ orgId, policy, cs, requestText, onStatus, onDone }: {
       {diffFailed ? <p className="u-m-0 u-fs-13 u-text-danger">{t('diffFailed')}</p>
         : diff === null ? <p className="u-m-0 u-fs-13 u-text-muted">{t('diffLoading')}</p>
         : <ChangeDiff diff={diff} />}
+      {cs.status === 'proposed' ? (
+        <ReviewDueField value={due} problem={dueProblem} disabled={busy !== null} onChange={(v) => { setDue(v); setDueProblem(null); }} />
+      ) : null}
+      {cs.status === 'in_review' && cs.reviewDueAt ? <ReviewDueLine dueAt={cs.reviewDueAt} nowMs={Date.now()} /> : null}
       <div className="u-flex u-flex-wrap u-gap-2">
         {cs.status === 'proposed' ? (
           <Button size="sm" variant="primary" loading={busy === 'review'} disabled={busy !== null}
-            onClick={() => void act('review', async () => { const out = await requestApproval(orgId, cs.changeSetId); approvalId.current = out.approvalId; }, t('sentForReview'))}>
+            onClick={() => {
+              // Judged at the press, against the clock then: a time that was fine
+              // when typed can be too close by the time it is sent.
+              const problem = reviewDueProblem(due, Date.now());
+              setDueProblem(problem);
+              if (problem) return;
+              const dueAt = reviewDueIso(due);
+              void act('review', async () => { const out = await requestApproval(orgId, cs.changeSetId, dueAt ? { dueAt } : {}); approvalId.current = out.approvalId; }, t('sentForReview'));
+            }}>
             {t('sendForReview')}
           </Button>
         ) : null}

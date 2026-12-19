@@ -28,9 +28,9 @@ export const messages = {
   tabSchedules: 'Planifications',
   tabActivity: 'Activité',
   tabConnections: 'Connexions',
-  tabMemory: 'Mémoire',
-  tabKnowledge: 'Connaissances',
   tabTwin: 'Qui peut consulter ma mémoire',
+  featureTabReadFailedTitle: 'Impossible de vérifier si cette section est activée',
+  featureTabReadFailedBody: 'Les réglages des fonctionnalités de l\'espace de travail ne se sont pas chargés. Réessayez pour l\'afficher.',
 
   // Identity card
   avatarAlt: 'avatar',
@@ -230,4 +230,9 @@ export const messages = {
   wsSharedToast: 'Votre profil est maintenant partagé avec cet espace de travail.',
   wsUnsharedToast: 'Votre profil n’est plus partagé avec cet espace de travail.',
   wsNoSharedBodyMine: 'Votre profil est partagé ici. Les autres apparaissent dès qu’ils partagent le leur.',
+  // Campaign Studio PRO-01 / PRO-07 — growth interests on the profile.
+  growthInterestsLabel: "Envies de progression (séparées par des virgules)",
+  growthInterestsPlaceholder: "montage vidéo, social payant",
+  growthInterestsHint: "Les compétences que vous voulez développer. Les suggestions d’affectation les privilégient, et votre équipe peut les voir.",
+  growthPrefix: "Souhaite progresser en : {{list}}",
 } as const;

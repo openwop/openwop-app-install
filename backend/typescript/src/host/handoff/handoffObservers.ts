@@ -27,14 +27,17 @@ export interface HandoffRecorded {
 }
 
 type Observer = (e: HandoffRecorded) => Promise<void>;
-const observers: Observer[] = [];
+// ADR 1237 P2 — keyed, so a repeat boot REPLACES its observer instead of appending
+// a second one bound to the previous boot's storage (which leaked every booted app
+// and ran each event against every earlier storage in the process).
+const observers = new Map<string, Observer>();
 
-export function registerHandoffObserver(fn: Observer): void {
-  observers.push(fn);
+export function registerHandoffObserver(key: string, fn: Observer): void {
+  observers.set(key, fn);
 }
 
 export async function notifyHandoffRecorded(e: HandoffRecorded): Promise<void> {
-  for (const fn of observers) {
+  for (const fn of observers.values()) {
     try {
       await fn(e);
     } catch (err) {

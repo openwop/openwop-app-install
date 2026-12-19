@@ -1,0 +1,45 @@
+{
+  "kind": "alert-test",
+  "pack": "gcp",
+  "delivery": "gcp-monitoring",
+  "install": "openwop-dev (app.openwop.dev)",
+  "revision": "openwop-app-backend-01400-wcj",
+  "commit": "ea7da1659",
+  "at": "2026-12-18T11:28:16.475Z",
+  "signals": {
+    "page": {
+      "signal": "data.alerting.test-page",
+      "severity": "page",
+      "logSeverity": "ERROR",
+      "lineWritten": "2026-12-18T11:28:16.490Z",
+      "metricCounted": "2026-12-18T11:28:54Z",
+      "policy": "openwop data alert page",
+      "incidentOpened": "2026-12-18T11:32:35Z",
+      "incidentClosed": "2026-12-18T11:37:01Z",
+      "emitToNotifySeconds": 259
+    },
+    "ticket": {
+      "signal": "data.alerting.test-ticket",
+      "severity": "ticket",
+      "logSeverity": "WARNING",
+      "lineWritten": "2026-12-18T11:28:16.490Z",
+      "metricCounted": "2026-12-18T11:28:54Z",
+      "policy": "openwop data alert ticket",
+      "incidentOpened": "2026-12-18T11:31:32Z",
+      "incidentClosed": "2026-12-18T11:37:01Z",
+      "emitToNotifySeconds": 196
+    }
+  },
+  "sabotage": {
+    "what": "Scheduler job openwop-alerts-evaluate paused, no evaluator heartbeat",
+    "lastHeartbeat": "2026-12-18T11:30:17Z",
+    "policy": "openwop data evaluator silent",
+    "incidentOpened": "2026-12-18T12:25:07Z",
+    "incidentClosed": "2026-12-18T12:48:44Z",
+    "heartbeatResumed": "2026-12-18T12:46:25Z",
+    "inboxConfirmed": "fired and recovered emails read by the operator from alerting-noreply@google.com"
+  },
+  "source": "incident open/close times from the Cloud Monitoring alerts API (projects/openwop-dev/alerts); log and metric times from Cloud Logging and Monitoring",
+  "caveat": "incidentOpened is when Cloud Monitoring opened the incident and sent the email. For the silence alert the operator's inbox showed the email at the open time; the inbox times of the two test emails were not read back by the operator.",
+  "verdict": "PASS"
+}

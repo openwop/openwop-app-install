@@ -30,9 +30,12 @@ import { RLS_SHAPE_MAP, rlsTablesFor, rlsTenantKeyFor, type RlsTenantKey } from 
 
 const PG_SCHEMA = readFileSync(join(__dirname, '..', 'src', 'storage', 'postgres', 'schema.ts'), 'utf8');
 
-/** Postgres tables, from the migration source. */
+/** Postgres tables, from the migration source: created and not later dropped
+ *  (ADR 1008 P2: pg mig 61 drops `envelope_correlations`). */
 function pgTables(): string[] {
-  return [...new Set([...PG_SCHEMA.matchAll(/CREATE TABLE IF NOT EXISTS\s+([a-z_][a-z0-9_]*)\s*\(/gi)].map((m) => m[1]))].sort();
+  const dropped = new Set([...PG_SCHEMA.matchAll(/DROP TABLE IF EXISTS\s+([a-z_][a-z0-9_]*)\s*;/gi)].map((m) => m[1]));
+  return [...new Set([...PG_SCHEMA.matchAll(/CREATE TABLE IF NOT EXISTS\s+([a-z_][a-z0-9_]*)\s*\(/gi)].map((m) => m[1]))]
+    .filter((t) => !dropped.has(t)).sort();
 }
 
 /**
@@ -139,6 +142,7 @@ describe('ADR 1185 — the RLS table→shape map', () => {
     expect(Object.entries(RLS_SHAPE_MAP).filter(([, e]) => e.shape === 'tenant-private' && e.tenantKey === 'none' && e.sqliteTenantKey === undefined).map(([t]) => t))
       .toEqual([]);
     expect(RLS_SHAPE_MAP.idempotency.shape).toBe('host-only');
-    expect(RLS_SHAPE_MAP.envelope_correlations.shape).toBe('retired');
+    // ADR 1008 P2: the one retired table was dropped on both backends.
+    expect(RLS_SHAPE_MAP.envelope_correlations).toBeUndefined();
   });
 });

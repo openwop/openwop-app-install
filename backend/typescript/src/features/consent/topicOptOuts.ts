@@ -121,3 +121,9 @@ export function registerTopicOptOutLifecycle(): void {
 
 /** Test-only. */
 export async function __resetTopicOptOuts(): Promise<void> { await optOuts.__clear(); }
+
+// Core-shrink W2d1 — register on load, beside the store: this module is compiled into
+// every build that can write these rows (consentService imports it), including one that
+// leaves the consent FEATURE out, so its eraser must not wait for `feature.ts`.
+// Idempotent (the eraser/exporter by reference, the merge hook by key).
+registerTopicOptOutLifecycle();

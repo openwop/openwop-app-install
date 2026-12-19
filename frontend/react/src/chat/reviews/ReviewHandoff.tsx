@@ -2,11 +2,18 @@
  * ADR 0854 D1 — "Ask someone else to decide" on one pending review, and the
  * note that came with a handoff. A handoff moves the work and adds context; it
  * never grants authority (the server refuses a target who could not already
- * decide, and the decide routes re-check everything). Always shown (no toggle
- * since 2026-10-07).
+ * decide, and the decide routes re-check everything).
+ *
+ * Core-shrink Wave 1 (ADR 1241 P5, 2026-12-16): the routes belong to the
+ * `structured-handoffs` feature, which left core for the `agents` bundle and has
+ * a toggle again. This control lives in core chat, so it is gated on that toggle
+ * (ADR 1106 D3.3): hidden, with no request made, when the toggle is off, the plan
+ * does not include it, or a build leaves the feature out (an unknown toggle
+ * resolves disabled).
  */
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { Button } from '../../ui/Button.js';
 import { Notice } from '../../ui/Notice.js';
 import { loadOrgMembers } from '../../orgs/orgMembers.js';
@@ -17,7 +24,13 @@ import { getReviewHandoff, handOffReview, type ReviewHandoff as Handoff } from '
 
 const lines = (s: string): string[] => s.split('\n').map((l) => l.trim()).filter((l) => l.length > 0);
 
-export function ReviewHandoff({ reviewId, canHandOff }: { reviewId: string; canHandOff: boolean }): JSX.Element | null {
+export function ReviewHandoff(props: { reviewId: string; canHandOff: boolean }): JSX.Element | null {
+  const access = useFeatureAccess('structured-handoffs');
+  if (!access.enabled || access.locked) return null;
+  return <ReviewHandoffBody {...props} />;
+}
+
+function ReviewHandoffBody({ reviewId, canHandOff }: { reviewId: string; canHandOff: boolean }): JSX.Element | null {
   const { t } = useTranslation('chat');
   const [handoff, setHandoff] = useState<Handoff | null>(null);
   const [open, setOpen] = useState(false);

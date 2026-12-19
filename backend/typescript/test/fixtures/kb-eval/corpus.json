@@ -1517,6 +1517,1742 @@
           "grade": 2
         }
       ]
+    },
+    {
+      "id": "q-061",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "What is the minimum password length required by SEC-PW-1?",
+      "relevant": [
+        {
+          "doc": "doc-en-035",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-062",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "Under HP-HR-101, how many unused vacation days can I carry over and by when must I use them?",
+      "relevant": [
+        {
+          "doc": "doc-en-005",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-063",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "Can an HP-HR-112 sabbatical be split into shorter breaks or combined with vacation?",
+      "relevant": [
+        {
+          "doc": "doc-en-004",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-064",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "Which expenses are not reimbursable under FIN-EXP-2?",
+      "relevant": [
+        {
+          "doc": "doc-en-011",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-065",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "When does FIN-TRV-1 allow business class flights?",
+      "relevant": [
+        {
+          "doc": "doc-en-012",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-066",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "What should I do if my Harbor Card is lost or stolen?",
+      "relevant": [
+        {
+          "doc": "doc-en-013",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-067",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "What happens during the canary when I run shipyard deploy tidewater-api?",
+      "relevant": [
+        {
+          "doc": "doc-en-019",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-068",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "The pinecone-router health check shows config_valid=false — what should I do?",
+      "relevant": [
+        {
+          "doc": "doc-en-021",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-028",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-069",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "How do I check that KEEL_AUTH_ISSUER and the host clock are correct?",
+      "relevant": [
+        {
+          "doc": "doc-en-026",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-070",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "How do I use driftwood dlq move to deal with a poison message?",
+      "relevant": [
+        {
+          "doc": "doc-en-032",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-071",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "How do I swap an on-call shift in PagerTide?",
+      "relevant": [
+        {
+          "doc": "doc-en-023",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-005",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-072",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "What is Keyring used for and how may work credentials be shared?",
+      "relevant": [
+        {
+          "doc": "doc-en-035",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-036",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-073",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "Under macro MAC-REF-01, what do I do if the customer already filed a chargeback?",
+      "relevant": [
+        {
+          "doc": "doc-en-048",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-074",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "How does MAC-PWD-02 handle a user who lost their two-factor device?",
+      "relevant": [
+        {
+          "doc": "doc-en-050",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-075",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "What temperature range does zone F have under WH-CC-1?",
+      "relevant": [
+        {
+          "doc": "doc-en-053",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-076",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "What does shipment exception code SX-31 mean?",
+      "relevant": [
+        {
+          "doc": "doc-en-054",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-077",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "Who fills in form WS-3 and by when?",
+      "relevant": [
+        {
+          "doc": "doc-en-058",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-078",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "What is the difference between hp_test_ and hp_live_ API keys?",
+      "relevant": [
+        {
+          "doc": "doc-en-045",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-079",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "How many shipments can I send in one call to /v2/shipments:batch?",
+      "relevant": [
+        {
+          "doc": "doc-en-027",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-080",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "When does a supplier need to provide a W-8BEN-E form?",
+      "relevant": [
+        {
+          "doc": "doc-en-015",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-081",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "How do I register a visitor in the Lobby app?",
+      "relevant": [
+        {
+          "doc": "doc-en-059",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-060",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-082",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "What does the Customs Pack add-on include and what does it cost?",
+      "relevant": [
+        {
+          "doc": "doc-en-042",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-083",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "What are the storage rules for lithium batteries in Zone H?",
+      "relevant": [
+        {
+          "doc": "doc-en-057",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-084",
+      "locale": "en",
+      "kind": "exact-term",
+      "query": "How should Beacon feature flags be named?",
+      "relevant": [
+        {
+          "doc": "doc-en-029",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-085",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How much is the home office stipend for new hybrid and remote employees?",
+      "relevant": [
+        {
+          "doc": "doc-en-006",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-086",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "When do merit increases from the October performance review take effect?",
+      "relevant": [
+        {
+          "doc": "doc-en-007",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-087",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How many working days before a new hire starts should the manager open an IT request for the laptop?",
+      "relevant": [
+        {
+          "doc": "doc-en-008",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-088",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How many days of jury duty does the company pay for each year?",
+      "relevant": [
+        {
+          "doc": "doc-en-009",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-089",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How much is the referral bonus for an engineering hire and when is it paid?",
+      "relevant": [
+        {
+          "doc": "doc-en-010",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-090",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "On which dates are salaried employees paid and what is the payroll cut-off?",
+      "relevant": [
+        {
+          "doc": "doc-en-017",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-091",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "When does the fiscal year start and when is the annual budget locked?",
+      "relevant": [
+        {
+          "doc": "doc-en-018",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-007",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-092",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How many approvals does a pull request to the billing module need?",
+      "relevant": [
+        {
+          "doc": "doc-en-030",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-093",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How long does the postmortem owner have to write the postmortem draft?",
+      "relevant": [
+        {
+          "doc": "doc-en-031",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-022",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-094",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "Which incident severity requires a status page update within 15 minutes?",
+      "relevant": [
+        {
+          "doc": "doc-en-022",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-095",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How often are service credentials such as database passwords rotated?",
+      "relevant": [
+        {
+          "doc": "doc-en-033",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-096",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How long does the staging data refresh take and is personal data masked?",
+      "relevant": [
+        {
+          "doc": "doc-en-034",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-037",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-097",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "Which multi-factor authentication factors are allowed and are SMS codes permitted?",
+      "relevant": [
+        {
+          "doc": "doc-en-036",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-098",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "What happens if I click a link in a simulated phishing email?",
+      "relevant": [
+        {
+          "doc": "doc-en-039",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-099",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How quickly is system access revoked when an employee leaves the company?",
+      "relevant": [
+        {
+          "doc": "doc-en-041",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-100",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How much does the Starter tier cost per month and how many shipments are included?",
+      "relevant": [
+        {
+          "doc": "doc-en-042",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-101",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How long are proof-of-delivery photos kept for route optimization customers?",
+      "relevant": [
+        {
+          "doc": "doc-en-046",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-102",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How long is customer data kept after an account is closed?",
+      "relevant": [
+        {
+          "doc": "doc-en-047",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-103",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "What is the first-response target for a P1 ticket from an Enterprise customer?",
+      "relevant": [
+        {
+          "doc": "doc-en-051",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-104",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How far in advance must carriers book a dock appointment at the Reno distribution centre?",
+      "relevant": [
+        {
+          "doc": "doc-en-055",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-105",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How much does a monthly parking permit cost at the Portland headquarters?",
+      "relevant": [
+        {
+          "doc": "doc-en-060",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-106",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How long until a booked meeting room is released if nobody checks in?",
+      "relevant": [
+        {
+          "doc": "doc-en-061",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-107",
+      "locale": "en",
+      "kind": "keyword",
+      "query": "How much is the monthly phone stipend for employees who must be reachable on mobile?",
+      "relevant": [
+        {
+          "doc": "doc-en-040",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-108",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "The court wants me as a juror for two weeks — will my salary keep coming the whole time?",
+      "relevant": [
+        {
+          "doc": "doc-en-009",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-109",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "A delivery truck rolls up to the Reno warehouse 45 minutes after its booked time — will they still unload it?",
+      "relevant": [
+        {
+          "doc": "doc-en-055",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-110",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "I left my ID card at home this morning — how do I get into the building?",
+      "relevant": [
+        {
+          "doc": "doc-en-059",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-111",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "Some days I take the train and other days I bike to the Portland office — can I get the company money for both?",
+      "relevant": [
+        {
+          "doc": "doc-en-060",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-112",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "I'm starting a remote job here — will the company pay for my desk and chair at home, and how much?",
+      "relevant": [
+        {
+          "doc": "doc-en-006",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-113",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "My phone keeps asking me to approve a sign-in I never started — what should I do?",
+      "relevant": [
+        {
+          "doc": "doc-en-036",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-039",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-114",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "If I recommend a friend for a software developer opening and they get hired, how much do I earn and when is it paid?",
+      "relevant": [
+        {
+          "doc": "doc-en-010",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-115",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "A customer says the carrier hasn't scanned their parcel for four days — what should support do?",
+      "relevant": [
+        {
+          "doc": "doc-en-049",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-054",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-116",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "I took a client to dinner and it came to $150 a head including wine — will the company pay it all back?",
+      "relevant": [
+        {
+          "doc": "doc-en-011",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-117",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "Can I sit in the lie-flat seats for a twelve-hour flight to a client meeting overseas?",
+      "relevant": [
+        {
+          "doc": "doc-en-012",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-118",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "A mistake left my last paycheck about $300 short — how quickly will I get the difference?",
+      "relevant": [
+        {
+          "doc": "doc-en-017",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-119",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "If our department doesn't spend all its money this year, can we keep the leftover for next year?",
+      "relevant": [
+        {
+          "doc": "doc-en-018",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-120",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "We want to switch a new capability on for customers bit by bit — what percentages should we step through and how long should each stage last?",
+      "relevant": [
+        {
+          "doc": "doc-en-029",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-121",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "Which days and hours am I allowed to push a new version of the customer-facing API live?",
+      "relevant": [
+        {
+          "doc": "doc-en-019",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-122",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "Two of our internal services keep rejecting each other's credentials right after we set up a brand-new server — what is most likely wrong?",
+      "relevant": [
+        {
+          "doc": "doc-en-026",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-123",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "Does the spring evaluation change my pay, or only the autumn one?",
+      "relevant": [
+        {
+          "doc": "doc-en-007",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-124",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "The shipping-event pipeline has fallen far behind on tracking messages — at what point is it hurting customers and how serious an incident is that?",
+      "relevant": [
+        {
+          "doc": "doc-en-032",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-022",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-125",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "Can I pull real customer records from the live system onto my laptop to reproduce a bug?",
+      "relevant": [
+        {
+          "doc": "doc-en-034",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-037",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-126",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "I accidentally pasted a database password into a team chat — what do I have to do now?",
+      "relevant": [
+        {
+          "doc": "doc-en-033",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-037",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-127",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "A lift truck nearly hit a picker in the aisle but nobody was hurt — do we still have to write it up?",
+      "relevant": [
+        {
+          "doc": "doc-en-058",
+          "grade": 2
+        },
+        {
+          "doc": "doc-en-052",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-128",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "A returned item came back opened but with everything still in the box — what happens to it?",
+      "relevant": [
+        {
+          "doc": "doc-en-056",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-129",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "The heating in our part of the office stopped working — how fast will someone come to fix it?",
+      "relevant": [
+        {
+          "doc": "doc-en-062",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-130",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "A customer was billed twice for the same month and it's been over two weeks — can we still give the money back?",
+      "relevant": [
+        {
+          "doc": "doc-en-048",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-131",
+      "locale": "en",
+      "kind": "paraphrase",
+      "query": "I moved to a new job internally and no longer need my rights to sign off on payments — when are they taken away?",
+      "relevant": [
+        {
+          "doc": "doc-en-041",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-132",
+      "locale": "es",
+      "kind": "exact-term",
+      "query": "¿Qué significa el código de excepción SX-17 en un envío refrigerado?",
+      "relevant": [
+        {
+          "doc": "doc-es-009",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-133",
+      "locale": "es",
+      "kind": "exact-term",
+      "query": "¿Para qué usa Seguridad Anchor MDM cuando se pierde una laptop?",
+      "relevant": [
+        {
+          "doc": "doc-es-015",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-134",
+      "locale": "es",
+      "kind": "exact-term",
+      "query": "¿Cuánto cuesta al mes el complemento Carta Porte de Tidewater?",
+      "relevant": [
+        {
+          "doc": "doc-es-014",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-135",
+      "locale": "es",
+      "kind": "exact-term",
+      "query": "¿Cómo cambio mi semana de guardia en PagerTide si no puedo cubrirla?",
+      "relevant": [
+        {
+          "doc": "doc-es-007",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-136",
+      "locale": "es",
+      "kind": "exact-term",
+      "query": "¿Qué pasa si el proveedor emite el CFDI con el RFC genérico XAXX010101000?",
+      "relevant": [
+        {
+          "doc": "doc-es-006",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-137",
+      "locale": "es",
+      "kind": "exact-term",
+      "query": "¿A qué correo envío una solicitud de derechos ARCO y en cuántos días responden?",
+      "relevant": [
+        {
+          "doc": "doc-es-012",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-138",
+      "locale": "es",
+      "kind": "exact-term",
+      "query": "¿Cómo reservo hotel con TideTravel y qué pasa si supera el tope?",
+      "relevant": [
+        {
+          "doc": "doc-es-005",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-139",
+      "locale": "es",
+      "kind": "exact-term",
+      "query": "¿En qué mes se paga la PTU?",
+      "relevant": [
+        {
+          "doc": "doc-es-004",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-140",
+      "locale": "es",
+      "kind": "exact-term",
+      "query": "¿Qué debo guardar en Keyring?",
+      "relevant": [
+        {
+          "doc": "doc-es-011",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-141",
+      "locale": "es",
+      "kind": "keyword",
+      "query": "¿Qué rango de temperatura debe mantener la cámara de refrigerados del CEDIS Monterrey?",
+      "relevant": [
+        {
+          "doc": "doc-es-009",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-142",
+      "locale": "es",
+      "kind": "keyword",
+      "query": "¿Cuál es la velocidad máxima de los montacargas en los pasillos del CEDIS?",
+      "relevant": [
+        {
+          "doc": "doc-es-010",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-143",
+      "locale": "es",
+      "kind": "keyword",
+      "query": "¿Cuántos caracteres mínimos debe tener la contraseña y cada cuánto se cambian las de administrador?",
+      "relevant": [
+        {
+          "doc": "doc-es-011",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-144",
+      "locale": "es",
+      "kind": "keyword",
+      "query": "¿Cuál es el precio mensual del plan Crecimiento y cuántos envíos incluye?",
+      "relevant": [
+        {
+          "doc": "doc-es-014",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-145",
+      "locale": "es",
+      "kind": "keyword",
+      "query": "¿En cuántos días hábiles se refleja un reembolso y quién emite la nota de crédito?",
+      "relevant": [
+        {
+          "doc": "doc-es-013",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-146",
+      "locale": "es",
+      "kind": "keyword",
+      "query": "¿Cuál es la suma asegurada y el deducible del seguro de gastos médicos mayores?",
+      "relevant": [
+        {
+          "doc": "doc-es-003",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-147",
+      "locale": "es",
+      "kind": "keyword",
+      "query": "¿Cuánto se paga si trabajo en un día de descanso obligatorio en el CEDIS?",
+      "relevant": [
+        {
+          "doc": "doc-es-016",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-148",
+      "locale": "es",
+      "kind": "paraphrase",
+      "query": "Acabo de ser papá: ¿cuántos días me dan con sueldo para estar con mi bebé?",
+      "relevant": [
+        {
+          "doc": "doc-es-002",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-149",
+      "locale": "es",
+      "kind": "paraphrase",
+      "query": "Cuando la paquetería tarda demasiado en contestar y falla la cotización, ¿le cobramos la etiqueta al cliente?",
+      "relevant": [
+        {
+          "doc": "doc-es-008",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-150",
+      "locale": "es",
+      "kind": "paraphrase",
+      "query": "Si sospecho que se filtró información de empleados, ¿qué tan rápido tengo que avisar?",
+      "relevant": [
+        {
+          "doc": "doc-es-012",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-151",
+      "locale": "es",
+      "kind": "paraphrase",
+      "query": "Me asaltaron y se llevaron la computadora del trabajo, ¿tengo que ir a levantar una denuncia?",
+      "relevant": [
+        {
+          "doc": "doc-es-015",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-152",
+      "locale": "es",
+      "kind": "paraphrase",
+      "query": "Mi tarjeta fue rechazada al pagar la suscripción de Tidewater, ¿van a borrar mi información?",
+      "relevant": [
+        {
+          "doc": "doc-es-014",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-153",
+      "locale": "es",
+      "kind": "paraphrase",
+      "query": "Uso mi propio coche para visitar a un cliente, ¿cuánto me devuelven por la distancia recorrida?",
+      "relevant": [
+        {
+          "doc": "doc-es-005",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-154",
+      "locale": "es",
+      "kind": "paraphrase",
+      "query": "¿Puedo pedir que me paguen en efectivo los días de descanso anual que no he usado?",
+      "relevant": [
+        {
+          "doc": "doc-es-001",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-155",
+      "locale": "fr",
+      "kind": "exact-term",
+      "query": "Quel algorithme est utilisé pour l'en-tête X-Tidewater-Signature ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-010",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-156",
+      "locale": "fr",
+      "kind": "exact-term",
+      "query": "Code SX-22 : que dire à un client dont le colis est bloqué en douane ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-013",
+          "grade": 2
+        },
+        {
+          "doc": "doc-fr-014",
+          "grade": 1
+        }
+      ]
+    },
+    {
+      "id": "q-157",
+      "locale": "fr",
+      "kind": "exact-term",
+      "query": "Combien coûte l'option Pack Douane par mois ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-014",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-158",
+      "locale": "fr",
+      "kind": "exact-term",
+      "query": "CACES R489 catégorie 5 : de quel engin s'agit-il ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-011",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-159",
+      "locale": "fr",
+      "kind": "exact-term",
+      "query": "Dans quel délai la CNIL doit-elle être notifiée d'une violation de données ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-012",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-160",
+      "locale": "fr",
+      "kind": "exact-term",
+      "query": "Combien de temps à l'avance faut-il enregistrer un visiteur dans Lobby ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-016",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-161",
+      "locale": "fr",
+      "kind": "exact-term",
+      "query": "Carte Swile perdue : que faire et que devient le solde ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-005",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-162",
+      "locale": "fr",
+      "kind": "exact-term",
+      "query": "Quel est le budget des activités sociales et culturelles du CSE ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-001",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-163",
+      "locale": "fr",
+      "kind": "exact-term",
+      "query": "Comment échanger une semaine d'astreinte dans PagerTide ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-009",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-164",
+      "locale": "fr",
+      "kind": "keyword",
+      "query": "Quel est le prix mensuel de l'offre Growth et combien d'envois sont inclus ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-014",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-165",
+      "locale": "fr",
+      "kind": "keyword",
+      "query": "Quel est le montant de la prime d'astreinte hebdomadaire du titulaire ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-009",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-166",
+      "locale": "fr",
+      "kind": "keyword",
+      "query": "Quelle est la valeur faciale des titres-restaurant et quelle part paie l'employeur ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-005",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-167",
+      "locale": "fr",
+      "kind": "keyword",
+      "query": "Combien de jours de congés payés non pris au 31 mai peut-on reporter ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-002",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-168",
+      "locale": "fr",
+      "kind": "keyword",
+      "query": "Quel est le forfait optique de la mutuelle pour une paire de lunettes ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-015",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-169",
+      "locale": "fr",
+      "kind": "keyword",
+      "query": "Combien de jours d'absence pour enfant malade sont payés par an ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-004",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-170",
+      "locale": "fr",
+      "kind": "keyword",
+      "query": "Combien de jours par an peut-on télétravailler depuis l'étranger ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-007",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-171",
+      "locale": "fr",
+      "kind": "paraphrase",
+      "query": "Je dois aller de Lyon à Paris pour une réunion : ai-je le droit de prendre l'avion ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-006",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-172",
+      "locale": "fr",
+      "kind": "paraphrase",
+      "query": "J'ai encore égaré ma carte d'accès au bureau, est-ce que je vais devoir payer la nouvelle ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-016",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-173",
+      "locale": "fr",
+      "kind": "paraphrase",
+      "query": "Je viens de quitter l'entreprise et je touche le chômage : puis-je garder ma complémentaire santé ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-015",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-174",
+      "locale": "fr",
+      "kind": "paraphrase",
+      "query": "Si une alerte me réveille en pleine nuit, combien de temps dois-je me reposer avant de reprendre le travail ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-009",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-175",
+      "locale": "fr",
+      "kind": "paraphrase",
+      "query": "Un client refuse nos notifications depuis qu'il a changé sa clé dans le tableau de bord : pendant combien de temps continue-t-on d'essayer de les envoyer ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-010",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-176",
+      "locale": "fr",
+      "kind": "paraphrase",
+      "query": "Un client s'inquiète que son colis n'ait pas été scanné depuis une journée : faut-il lancer une réclamation auprès du transporteur ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-013",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-177",
+      "locale": "fr",
+      "kind": "paraphrase",
+      "query": "Combien de temps gardez-vous mon CV si ma candidature n'a pas été retenue ?",
+      "relevant": [
+        {
+          "doc": "doc-fr-012",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-178",
+      "locale": "pt-BR",
+      "kind": "exact-term",
+      "query": "O que significa o código de exceção SX-17 num palete refrigerado?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-011",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-179",
+      "locale": "pt-BR",
+      "kind": "exact-term",
+      "query": "Quanto custa o complemento Route Optimizer e em quais planos ele está disponível?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-014",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-180",
+      "locale": "pt-BR",
+      "kind": "exact-term",
+      "query": "Como pedir um adiantamento de viagem no Ledgerly?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-006",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-181",
+      "locale": "pt-BR",
+      "kind": "exact-term",
+      "query": "Como faço uma troca de plantão no PagerTide?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-008",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-182",
+      "locale": "pt-BR",
+      "kind": "exact-term",
+      "query": "O que a Segurança faz pelo Anchor MDM quando um notebook é perdido?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-015",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-183",
+      "locale": "pt-BR",
+      "kind": "exact-term",
+      "query": "Rejeição 778 da SEFAZ ao emitir a NF-e: como corrigir?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-009",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-184",
+      "locale": "pt-BR",
+      "kind": "exact-term",
+      "query": "Até quando devo pedir a prorrogação da licença-maternidade pelo Empresa Cidadã?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-003",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-185",
+      "locale": "pt-BR",
+      "kind": "exact-term",
+      "query": "O que o plano odontológico Sorriso+ cobre?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-016",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-186",
+      "locale": "pt-BR",
+      "kind": "exact-term",
+      "query": "Com quanta antecedência preciso registrar minhas férias no Compass?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-002",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-187",
+      "locale": "pt-BR",
+      "kind": "keyword",
+      "query": "Qual o valor do vale-refeição por dia útil e quando ele é creditado?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-005",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-188",
+      "locale": "pt-BR",
+      "kind": "keyword",
+      "query": "Qual a velocidade máxima da empilhadeira nos corredores do armazém?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-010",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-189",
+      "locale": "pt-BR",
+      "kind": "keyword",
+      "query": "Em quantos dias o titular recebe o acesso completo aos seus dados pessoais?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-012",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-190",
+      "locale": "pt-BR",
+      "kind": "keyword",
+      "query": "Qual a faixa de temperatura da câmara de resfriados?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-011",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-191",
+      "locale": "pt-BR",
+      "kind": "keyword",
+      "query": "Qual a multa e os juros cobrados num boleto vencido?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-014",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-192",
+      "locale": "pt-BR",
+      "kind": "keyword",
+      "query": "Quanto o titular e o suplente recebem por semana de sobreaviso?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-008",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-193",
+      "locale": "pt-BR",
+      "kind": "keyword",
+      "query": "Até que horas vai o expediente nas vésperas de Natal e Ano-Novo?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-001",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-194",
+      "locale": "pt-BR",
+      "kind": "paraphrase",
+      "query": "Preciso levar meu filho pequeno a uma consulta; a empresa abona essa falta?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-004",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-195",
+      "locale": "pt-BR",
+      "kind": "paraphrase",
+      "query": "Esqueci de marcar a entrada ontem; como acerto isso?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-007",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-196",
+      "locale": "pt-BR",
+      "kind": "paraphrase",
+      "query": "Dá para trocar parte do dinheiro do almoço por saldo para gastar no mercado?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-005",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-197",
+      "locale": "pt-BR",
+      "kind": "paraphrase",
+      "query": "Fui acionado de madrugada para resolver uma pane no sistema; quanto tempo de descanso tenho antes de voltar a trabalhar?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-008",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-198",
+      "locale": "pt-BR",
+      "kind": "paraphrase",
+      "query": "Se faltar luz no armazém, em quanto tempo a energia de reserva liga?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-011",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-199",
+      "locale": "pt-BR",
+      "kind": "paraphrase",
+      "query": "Acabei de me casar; até quando posso colocar minha esposa no convênio médico sem cumprir carência?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-016",
+          "grade": 2
+        }
+      ]
+    },
+    {
+      "id": "q-200",
+      "locale": "pt-BR",
+      "kind": "paraphrase",
+      "query": "A compra que fiz do exterior ficou presa na alfândega; quanto tempo costuma demorar para liberar?",
+      "relevant": [
+        {
+          "doc": "doc-pt-BR-013",
+          "grade": 2
+        }
+      ]
     }
   ]
 }

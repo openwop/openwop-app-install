@@ -83,6 +83,10 @@ export interface BrandConfig {
    *  still sets `VITE_BRAND_SITE_PUBLIC_MENU` (or copies the example env file) is
    *  not refused as an unknown brand variable. */
   sitePublicMenu: boolean;
+  /** ADR 1243 D7 — whether the public header and footer carry the `/pricing` link.
+   *  On by default; `VITE_BRAND_PRICING_NAV=off` hides it on a site that sells
+   *  nothing (the route itself still renders). Build-time only. */
+  pricingNav: boolean;
 }
 
 /** The stock signed-in landing path (ADR 0487). */
@@ -113,6 +117,17 @@ export function appHomePath(raw: string | undefined): string {
  * (surrounding whitespace ignored). Anything else, unset included, is off, so a
  * stock build and every adopter that does not set it are unchanged.
  */
+/**
+ * ADR 1243 D7 — `VITE_BRAND_PRICING_NAV` as a boolean: off only for exactly `off`,
+ * `false` or `0` (case and surrounding whitespace ignored). Anything else, unset
+ * included, is on, so a stock build and every adopter that does not set it keep
+ * the Pricing link.
+ */
+export function pricingNav(raw: string | undefined): boolean {
+  const v = raw?.trim().toLowerCase();
+  return !(v === 'off' || v === 'false' || v === '0');
+}
+
 export function sitePublicMenu(raw: string | undefined): boolean {
   const v = raw?.trim();
   return v === 'true' || v === '1';
@@ -180,6 +195,7 @@ export const BRAND_DEFAULTS: BrandConfig = {
   appGate: { mode: 'none', password: '' },
   appHomePath: DEFAULT_APP_HOME_PATH,
   sitePublicMenu: false,
+  pricingNav: true,
 };
 
 /**
@@ -282,6 +298,7 @@ export const BRAND_ENV_KEYS = {
   consentFooter: 'VITE_BRAND_CONSENT_FOOTER',
   appHomePath: 'VITE_BRAND_APP_HOME_PATH',
   sitePublicMenu: 'VITE_BRAND_SITE_PUBLIC_MENU',
+  pricingNav: 'VITE_BRAND_PRICING_NAV',
 } as const;
 
 /** Every `VITE_BRAND_*` build variable this app reads. The Vite config refuses any
@@ -392,6 +409,7 @@ export function resolveBrandFromEnv(
     },
     appHomePath: appHomePath(env[k.appHomePath]),
     sitePublicMenu: sitePublicMenu(env[k.sitePublicMenu]),
+    pricingNav: pricingNav(env[k.pricingNav]),
   };
 }
 

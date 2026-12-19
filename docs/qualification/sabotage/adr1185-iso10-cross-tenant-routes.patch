@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/routes/runs.ts
++++ b/backend/typescript/src/routes/runs.ts
+@@ -1681,7 +1681,7 @@
+       await requireProtocolScope(req, 'runs:cancel');
+       const tenantId = req.tenantId ?? 'default';
+       const run = await storage.getRun(req.params.runId);
+-      if (!run || run.tenantId !== tenantId) {
++      if (!run) {
+         throw new OpenwopError('run_not_found', `run ${req.params.runId} not found`, 404);
+       }
+       await assertRunClientReadable(req, run, 'runs:cancel'); // ADR 1121

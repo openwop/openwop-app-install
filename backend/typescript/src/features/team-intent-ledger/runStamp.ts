@@ -20,6 +20,7 @@ import { runProject } from '../../host/runProjectBinding.js';
 import { getProject, resolveProjectAccess } from '../projects/projectsService.js';
 import { getLedger } from './ledgerStore.js';
 import { ledgerEvidence, TEAM_LEDGER_STAMP_SHAPE } from './evidence.js';
+import { teamLedgerEnabled } from './toggle.js';
 
 export const TEAM_LEDGER_STAMP_KEY = 'teamLedger';
 
@@ -40,6 +41,7 @@ export async function teamLedgerRunStartContributor(ctx: RunStartContext): Promi
   if (actor !== undefined && (await resolveProjectAccess(ctx.tenantId, project.id, actor)) === 'none') return {};
   const ledger = await getLedger(ctx.tenantId, project.id);
   if (!ledger) return {};
+  if (!(await teamLedgerEnabled(ctx.tenantId))) return {}; // core-shrink W2c — no new stamp while off
   const stamp: TeamLedgerStamp = { ledgerId: ledger.ledgerId, version: ledger.version };
   await ledgerEvidence.record(ctx.tenantId, `project:${project.id}`, new Date(), TEAM_LEDGER_STAMP_SHAPE); // ADR 0831 P5 (fail-soft)
   return { [TEAM_LEDGER_STAMP_KEY]: stamp };

@@ -127,7 +127,7 @@ describe('ticket lifecycle', () => {
 describe('kernel discipline', () => {
   it('the generic entities API refuses ticket writes (system type) and the type is minted neverPublic', async () => {
     await createTicket({ ...BASE, subject: 'Seed the type', externalKey: 'form:mint' });
-    const { createEntity, getEntityType } = await import('../src/features/entities/entitiesService.js');
+    const { createEntity, getEntityType } = await import('../src/host/contentKernel/entitiesService.js');
     await expect(createEntity({ tenantId: T, typeName: TICKET_TYPE, values: { org_id: ORG, subject: 'sneak', ticket_status: 'open', priority: 'low', channel: 'manual' }, createdBy: 'u1' }))
       .rejects.toMatchObject({ code: 'validation_error' });
     const type = await getEntityType(T, undefined, TICKET_TYPE);
@@ -260,8 +260,8 @@ describe('ADR 0422 P3 — the governed agent lane', () => {
     // The approval decision executes the append (the executor case). Deps:
     // the servicedesk branch touches neither the catalog nor run starting —
     // only policy (default approval-required) reads storage for the audit.
-    const { executeApprovedAction } = await import('../src/features/assistant/actionExecution.js');
-    const { getPendingAction } = await import('../src/features/assistant/assistantService.js');
+    const { executeApprovedAction } = await import('../src/host/actionQueue/execution.js');
+    const { getPendingAction } = await import('../src/host/actionQueue/store.js');
     const { openStorage } = await import('../src/storage/index.js');
     const depsStorage = await openStorage('memory://');
     const runDeps = { storage: depsStorage, hostSuite: {} } as unknown as Parameters<typeof executeApprovedAction>[0]; // test-only justified cast: the servicedesk branch reads only deps.storage (policy audit); it never starts a run, so the hostSuite slots are unreachable

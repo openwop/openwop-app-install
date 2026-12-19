@@ -25,7 +25,8 @@
  * `DSAR_PARTIAL_KEY_GRACE_DAYS` past its due date, so a request nobody
  * finishes does not keep the key for ever.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import { dsarSubjectHash } from './dsarSubjectHash.js';
 import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
@@ -66,11 +67,9 @@ export interface DsarRequest {
   outcome?: { rows?: number; failed?: number };
 }
 
-/** Same derivation as the consent feature's `hashSubjectKey`, so a log row and a
- *  governance decision for one request carry the same subject reference. */
-export function dsarSubjectHash(tenantId: string, subjectKey: string): string {
-  return createHash('sha256').update(`${tenantId}:${subjectKey}`).digest('hex').slice(0, 16);
-}
+/** Same derivation as the consent feature's `hashSubjectKey` (moved to its own
+ *  module so the erasure fan-out can log it without an import cycle). */
+export { dsarSubjectHash };
 
 const requests = new DurableCollection<DsarRequest>('dsar:request', (r) => `${r.tenantId}:${r.id}`, undefined, (r) => r.tenantId);
 declareCollection('dsar:request', { // ADR 1169 P2

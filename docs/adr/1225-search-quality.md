@@ -1,6 +1,6 @@
 # ADR 1225 — Search quality: an honest embedder label, hybrid as measured, a recall gate, declared adapter limits, and a pgvector fallback
 
-Status: Proposed
+Status: Accepted (2026-12-09). P1, P2 implemented; the rest open
 
 Date: 2026-12-03
 
@@ -81,6 +81,38 @@ What changes is the label, in three places, from one function:
 
 No flag. No stored data changes. Existing installs see the new wording on upgrade.
 
+> **NOTE 2026-12-09 (P1, decided where D1 was silent):**
+> - **An unresolved provider reports `kind: 'keyword'`.** D1 derives the kind from the embedder
+>   id, and a provider collection whose embedder does not resolve has no id. Its search runs
+>   lexical-only (`searchDetailed` labels it `lexical-only`), so `keyword` is what it gets. The chip
+>   for that case keeps its own line, "Embedder unavailable — keyword search only".
+> - **The tool text stays ONE fixed string.** ADR 0904 D11 chose a configuration-independent
+>   description so the tool block stays byte-stable for prompt caching, and one
+>   `openwop:knowledge.search` call can span collections on different embedders. Checked in P1: it
+>   said "semantic and keyword retrieval" in every configuration, which the local embedder makes
+>   false. So instead of a per-configuration string, it now says what is true everywhere: "keyword
+>   matching over its document collections, plus meaning-based matching where a collection uses an
+>   AI embedding provider". The `core.rag.retriever-*` description and the `kb-researcher` prompt
+>   (`vendor.openwop-app.kb.agents` 1.0.3 → 1.0.4) say the same. Pinned in
+>   `agent-prompt-tool-ids.test.ts` and `kb-1225-embedder-kind.test.ts`. This answers open question 4.
+>
+>   > **CORRECTED 2026-12-10 (review of #6724):** "says what is true everywhere" was false as
+>   > written. The quoted wording promised keyword matching in every collection. A `dense`
+>   > collection has no keyword channel: a collection can choose `dense`, the
+>   > `OPENWOP_KB_RETRIEVAL_MODE=dense` setting applies it to every collection, and `envDefaultMode`
+>   > picks it above 5,000 chunks when there is no persisted keyword index. The fixed string now
+>   > reads "keyword matching, meaning-based matching, or both, depending on each collection's
+>   > settings; meaning-based matching only where a collection uses an AI embedding provider". The
+>   > same wording is in the `core.rag.retriever-*` description, the `kb-researcher` prompt and the
+>   > pack description, still `vendor.openwop-app.kb.agents` 1.0.4 (unpublished). The pins now
+>   > require the per-collection phrase and refuse "plus meaning-based". Not changed here, and
+>   > recorded as follow-ups: `feature.kb.nodes` describes itself as "Semantic search", and the
+>   > user-facing `retrievalModeDense` label reads "Standard (semantic)", which the local embedder
+>   > makes false in the same way.
+> - **The chip key.** `embedderProvenance_none` ("Embedded by: built-in model") is removed, and the
+>   new `embedderKeyword` key holds the D1 wording in en, es, fr and pt-BR. It lives in the lazily
+>   loaded `kb` namespace, so the entry and i18n chunks do not grow.
+
 ### D2 — VEC-7: hybrid with RRF is the default as built; the fusion method does not change
 
 - Fusion: Reciprocal Rank Fusion, k = 60, 24 candidates per channel, deterministic id tiebreak. It
@@ -114,6 +146,13 @@ No flag. No stored data changes. Existing installs see the new wording on upgrad
   measured in P2 minus 0.02, and it is not accepted below **0.85**: hybrid already scores 0.850 at
   recall@5 on the current queries, and recall@10 cannot be lower than recall@5 on the same queries.
   If the 200-query measurement lands under 0.87, the fixture or the retrieval is fixed first.
+
+  > **MEASURED 2026-12-09 (P2):** on the 200-query set (local-hash, memory), `hybrid` recall@10 is
+  > **0.920**, over the 0.87 bar, so **`floors.hybrid.recallAt10` = 0.90**. For comparison: recall@5
+  > 0.850, MRR 0.772, nDCG@10 0.801. `dense` recall@10 0.803 (recall@5 0.725) and `hybrid+rerank`
+  > 0.898. The default lane resolves to `hybrid` and scores the same as it. By kind, hybrid recall@10
+  > is exact-term 0.979, keyword 1.000 and paraphrase 0.773: paraphrase is where the local embedder's
+  > keyword matching shows (D1). The mixed-mode `multi` lane is 0.738.
 - **Real pgvector.** A new `test/kb-eval-postgres-live.test.ts` (named to match the lane's glob)
   runs the same corpus through the registered pgvector adapter and the persisted lexical index in
   the lane's scratch database, and asserts the same floor. The lane fails a file that skips, so it
@@ -124,6 +163,29 @@ No flag. No stored data changes. Existing installs see the new wording on upgrad
   run on an install with a key and a budget. Not in any gate. Deferred.
 - **Per release.** The committed `baseline.json` at the release tag is the record of recall@10 for
   that release.
+
+> **NOTE 2026-12-09 (P2, decided where D3 was silent):**
+> - **The floor also holds for a new `default` lane.** The eval sets each lane's mode explicitly,
+>   so a floor on `single.hybrid` alone could never go red when the *default* mode changed. That is
+>   the second sabotage the plan names. The report therefore gains `default: { mode, lane }`: the
+>   eval collection before any mode is set, searched through `tenantRetrieve` (the path
+>   `ctx.knowledge` and the chat tool take). `floorFailures` asserts the hybrid floor on both
+>   `single.hybrid` and `default.lane`. D2 makes hybrid the default, so a default that is not hybrid,
+>   or scores worse than hybrid, is below the floor.
+> - **The floor and the pin are separate soft assertions** in one test, so a red names which one
+>   moved.
+> - **`--write-baseline` keeps `floors`.** It re-pins the measured report and copies the committed
+>   floors unchanged. Only a person edits a floor. A baseline without `floors` is refused
+>   (`splitBaseline`).
+> - **How the 140 new queries were written.** Four writer sub-agents each read every document of
+>   their locale in full and labelled every document that answers a query. They worked from a
+>   written brief that forbade running any search or the harness, so the set was not tuned to the
+>   engine. The brief also forbade rewording an existing query. The labels are fixed in the fixture.
+>   No model runs at test time, which is the rule D3 states. The split is en 101, es 33, fr 33,
+>   pt-BR 33, and by kind exact-term 73, keyword 63, paraphrase 64. No documents were added: every
+>   query is answerable from the existing 110. Twenty queries carry a second, grade-1 label. In the
+>   es, fr and pt-BR documents topics overlap little, so nearly every query there has exactly one
+>   relevant document.
 
 ### D4 — VEC-9: every vector and search adapter declares its query cost; full-scan adapters are labelled and limited, not replaced
 
@@ -247,6 +309,13 @@ dimension" is one index. An index per historical embedder would charge about 1.8
 Nothing here needs cloud spend. A provider-embedder eval run is deferred to an install with a key
 and a budget.
 
+### Implementation record
+
+| Phase | What landed | Test | Sabotage witnessed (2026-12-10) |
+|---|---|---|---|
+| P1 | `embedderIsSemantic` (`host/vector/embedderIdentity.ts`); `CollectionQuality.embedder.kind`; the KB chip "Keyword matching (built-in, no AI provider)" in en/es/fr/pt-BR (`embedderKeyword`, lazy `kb` namespace); the knowledge tool descriptions and the `kb-researcher` prompt (`vendor.openwop-app.kb.agents` 1.0.4) | `test/kb-1225-embedder-kind.test.ts` (local ⇒ `keyword`, BYOK and operator ⇒ `semantic`, unresolved ⇒ `keyword`, tool text); `agent-prompt-tool-ids.test.ts`; FE `enrichmentControl.test.tsx` "the embedder kind chip" | `embedderIsSemantic` returns `true` for `local` ⇒ 2 red (predicate and local collection). The chip ignores `kind` ⇒ the keyword chip leg is red. |
+| P2 | `corpus.json` grows from 60 to 200 queries (no new documents); recall@10 in `scoreQuery` and `Metrics`; a `default` lane; `floors` in `baseline.json` (0.90), kept by `--write-baseline`; `splitBaseline` and `floorFailures` shared by the CLI and the test; baseline regenerated | `kb-0904-fair-fusion.test.ts`: the equality pin and the floor, as soft assertions; recall@10 unit leg | `DEFAULT_RRF_K` = 1 ⇒ the equality pin is red. The floor held, so this is the "this changed" signal only. The default mode set to `dense` ⇒ the floor is red (`default (dense) recall@10 0.8025 < floor 0.9`) and so is the pin. |
+
 ## A+ exit test
 
 From the plan, corrected:
@@ -329,9 +398,9 @@ ever needs to see "dense unavailable" as a normative error code, that is an RFC 
 Assumptions made instead of asking:
 
 1. The floor rule (measured minus 0.02, never under 0.85) is acceptable. The number itself is
-   written into this ADR by P2.
+   written into this ADR by P2. *(Written 2026-12-09: 0.920 measured, floor 0.90.)*
 2. 10,000 and 50,000 rows are the starting scan numbers, to be confirmed by P3's measurement.
 3. New installs get `enforce` for the scan limit; existing installs get `warn`.
-4. The tool description under the local embedder may need a wording change; P1 finds out.
+4. The tool description under the local embedder may need a wording change; P1 finds out. *(Answered 2026-12-09: it did. See the D1 note.)*
 5. Not verified: how the product index behaves when the vector surface throws; whether the KB's
    inline ingest tolerates a skipped vector write without other changes. P4 covers both.

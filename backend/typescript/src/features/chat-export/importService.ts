@@ -45,7 +45,7 @@ import { ensureConversationMeta } from '../../host/conversationStore.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { OpenwopError } from '../../types.js';
 import type { ImportedConversation } from './importParser.js';
-import { messageView } from './transcriptRenderer.js';
+import { messageView } from '../../host/transcriptRenderer.js';
 
 export const MAX_TURNS = 2000;
 export const MAX_CONTENT = 100_000;

@@ -711,6 +711,7 @@ export function reelPromptForBrief(brief: CreativeBrief, directionIndex?: number
     brief.title,
     dir?.label,
     brief.sceneDescription,
+    brief.subject ? `Subject: ${brief.subject}` : undefined,
     brief.composition ? `Composition: ${brief.composition}` : undefined,
     brief.cameraAngle ? `Camera: ${brief.cameraAngle}` : undefined,
     brief.lighting ? `Lighting: ${brief.lighting}` : undefined,

@@ -14,6 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { cleanString } from '../../host/boundedStrings.js';
+import { postBodyCaps } from '../../host/contentRules/channelSpecs.js';
 import { OpenwopError } from '../../types.js';
 import { SOCIAL_PLATFORMS, type SocialMedia, type SocialPlatform, type SocialPost, type SocialPostStatus } from './types.js';
 
@@ -28,10 +29,12 @@ declareCollection('social:post', { // ADR 1169 P2
   references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'keep' }, { field: 'connectionId', target: 'connections:connection', onDelete: 'keep' }, { field: 'media.mediaAssetId', target: 'media:asset', onDelete: 'keep' }, { field: 'source.runId', target: 'run', onDelete: 'keep' }, { field: 'approval.approvalId', target: 'approval', onDelete: 'keep' }],
 });
 
-/** Caption limits from each platform's publishing docs. Over the limit is refused
- *  at save, so a draft never holds text the platform would reject. */
+/** Caption limits. Over the limit is refused at save, so a draft never holds text the
+ *  platform would reject. Where the ONE channel spec table (ADR 0946) has an official
+ *  maximum, that is the number used; the rest are what it has no official page for. */
+const CAPS = postBodyCaps();
 export const TEXT_LIMITS: Readonly<Record<SocialPlatform, number>> = {
-  'facebook-page': 63_206, instagram: 2_200, linkedin: 3_000, x: 280, tiktok: 2_200, youtube: 5_000,
+  'facebook-page': 63_206, instagram: CAPS.instagram, linkedin: CAPS.linkedin, x: CAPS.x, tiktok: 2_200, youtube: 5_000,
 };
 const MEDIA_MAX = 10;
 /** Stored posts per org. Bounds the per-org scan; Q5's pending cap lands with P2. */

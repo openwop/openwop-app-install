@@ -15,11 +15,16 @@
  * exemption names an eraser that does not exist, or the exempt set changes (7); the self-serve door returns someone else's data, skips the
  * throttle, or answers an anonymous caller (8, 9); the admin door answers a
  * non-member (10); in a shared workspace one person's export holds another's rows
- * or unmasked id, or another workspace's rows (11).
+ * or unmasked id, or another workspace's rows (11); a shared-counter failure during
+ * the self-serve throttle serves an export (or a 500, or no Retry-After) instead of a
+ * typed 503, or spends the person's unit (12 — ADR 0934 D2 correction 2026-12-07).
+ *
+ * Sabotage (12), run 2026-12-07: `failure: 'open'` restored in routes/account.ts →
+ * red (the per-process fallback answers 200 with the export body).
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   exportSubject, registerSubjectExporter, registeredSubjectExporterIds, scrubSecrets, subjectExportCoverage,
   __resetSubjectExporters, type SubjectExportResult, type SubjectExportSections,
@@ -28,6 +33,8 @@ import { registerSubjectKeyResolver, registeredSubjectEraserIds, __resetSubjectK
 import { setMessageFeedback } from '../src/host/messageFeedbackStore.js';
 import { addReaction } from '../src/host/messageReactionsStore.js';
 import { ensureConversationMeta, dmKeyOf } from '../src/host/conversationStore.js';
+import { hostExtStorage } from '../src/host/hostExtPersistence.js';
+import { SHARED_RATE_LIMIT_PREFIX } from '../src/host/sharedRateLimit.js';
 
 /** MEASURED 2026-11-28 on a booted app: registered erasers that no exporter
  *  mirrors and no exemption names. Zero since batch 13: a new eraser now needs an
@@ -171,23 +178,36 @@ describe('ADR 1170 — a booted app', () => {
 
   it('8. self-serve: a signed-in user downloads their own account record, then is throttled', async () => {
     const me = await login();
-    const r = await me.c.get<SelfExport>('/host/openwop-app/account/data-export');
-    expect(r.status, JSON.stringify(r.body)).toBe(200);
-    expect(r.headers.get('content-disposition')).toMatch(/^attachment; filename="openwop-data-export-\d{4}-\d{2}-\d{2}\.json"$/);
-    expect(r.headers.get('cache-control')).toBe('no-store');
-    const personal = r.body!.workspaces.find((w) => w.personal)!;
-    expect(personal.tenantId).toBe(me.tenantId);
-    const account = personal.export.parts.find((p) => p.exporter === 'userExporter');
-    expect(account?.sections.account?.[0]).toMatchObject({ email: me.email });
-    expect(JSON.stringify(r.body)).not.toMatch(/sessionEpoch|revokedFamilies/);
-    // Another user's export never contains this user's address.
-    const other = await login();
-    const o = await other.c.get<SelfExport>('/host/openwop-app/account/data-export');
-    expect(o.status).toBe(200);
-    expect(JSON.stringify(o.body)).not.toContain(me.email);
-    const again = await me.c.get<{ error?: { code?: string } }>('/host/openwop-app/account/data-export');
-    expect(again.status).toBe(429);
-    expect(Number(again.headers.get('retry-after'))).toBeGreaterThan(0);
+    // The export throttle is a FIXED window aligned to the epoch
+    // (`sharedRateLimit.ts`: index = floor(now / 60 s)), so two takes that
+    // straddle a minute boundary land in different windows and the second is
+    // admitted, however close together they are. The odds are the gap over
+    // 60 s; under a loaded gate this case took 2.5 s and went red with 200
+    // (train D, 2026-12-07). Freeze only `Date` (timers and I/O run normally) so
+    // both takes read the same instant: the second one is inside the first's
+    // window by construction, whatever the machine's speed.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() });
+    try {
+      const r = await me.c.get<SelfExport>('/host/openwop-app/account/data-export');
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      expect(r.headers.get('content-disposition')).toMatch(/^attachment; filename="openwop-data-export-\d{4}-\d{2}-\d{2}\.json"$/);
+      expect(r.headers.get('cache-control')).toBe('no-store');
+      const personal = r.body!.workspaces.find((w) => w.personal)!;
+      expect(personal.tenantId).toBe(me.tenantId);
+      const account = personal.export.parts.find((p) => p.exporter === 'userExporter');
+      expect(account?.sections.account?.[0]).toMatchObject({ email: me.email });
+      expect(JSON.stringify(r.body)).not.toMatch(/sessionEpoch|revokedFamilies/);
+      // Another user's export never contains this user's address.
+      const other = await login();
+      const o = await other.c.get<SelfExport>('/host/openwop-app/account/data-export');
+      expect(o.status).toBe(200);
+      expect(JSON.stringify(o.body)).not.toContain(me.email);
+      const again = await me.c.get<{ error?: { code?: string } }>('/host/openwop-app/account/data-export');
+      expect(again.status).toBe(429);
+      expect(Number(again.headers.get('retry-after'))).toBeGreaterThan(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('9. self-serve refuses an anonymous caller', async () => {
@@ -230,5 +250,39 @@ describe('ADR 1170 — a booted app', () => {
     expect(conv?.participants.map((p) => p.subjectRef).sort()).toEqual([A, 'other-participant'].sort());
     expect(conv?.dmKey).toBeUndefined();
     expect(a.parts.find((p) => p.exporter === 'exportSubjectReactions')?.rowCount ?? 0).toBe(0); // only B reacted
+  });
+
+  it('12. self-serve: a shared-counter failure is a typed 503 with Retry-After, serves no export, and spends nothing', async () => {
+    const me = await login();
+    // Fault-inject ONLY the export throttle's row in the shared store (the way the
+    // ADR 0934 tests break the counter), so the rest of the booted app still works.
+    const store = hostExtStorage();
+    const isExportRow = (k: string): boolean => k.startsWith(`${SHARED_RATE_LIMIT_PREFIX}account.data-export:`);
+    const realGet = store.kvGet.bind(store);
+    const get = vi.spyOn(store, 'kvGet').mockImplementation(async (k: string) => {
+      if (isExportRow(k)) throw new Error('db down');
+      return realGet(k);
+    });
+    try {
+      const down = await me.c.get<{ error?: string; details?: { reason?: string }; workspaces?: unknown }>('/host/openwop-app/account/data-export');
+      expect(down.status, JSON.stringify(down.body)).toBe(503);
+      expect(down.body?.error).toBe('service_unavailable');
+      expect(down.body?.details?.reason).toBe('rate_limit_unavailable');
+      expect(down.headers.get('retry-after')).toBe('5');
+      expect(down.headers.get('content-disposition')).toBeNull();
+      expect(down.body?.workspaces).toBeUndefined();
+      expect(JSON.stringify(down.body)).not.toContain(me.email);
+      // A second try while the store is still down is refused the same way: no
+      // per-process window quietly takes over.
+      expect((await me.c.get('/host/openwop-app/account/data-export')).status).toBe(503);
+      expect(get.mock.calls.some(([k]) => isExportRow(k))).toBe(true);
+    } finally {
+      get.mockRestore();
+    }
+    // The refusals spent nothing: once the store answers, the export runs.
+    const back = await me.c.get<SelfExport>('/host/openwop-app/account/data-export');
+    expect(back.status, JSON.stringify(back.body)).toBe(200);
+    expect(back.body!.workspaces.find((w) => w.personal)?.tenantId).toBe(me.tenantId);
+    expect((await me.c.get('/host/openwop-app/account/data-export')).status).toBe(429);
   });
 });

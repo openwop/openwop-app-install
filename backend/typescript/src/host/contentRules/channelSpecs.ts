@@ -27,6 +27,9 @@ export interface TextLimit {
   hardMax?: number;
   recommended?: number;
   min?: number;
+  /** Posts only: the network counts every link as this many characters, whatever
+   *  its real length (X wraps links). Absent: a link counts as it is written. */
+  linkLength?: number;
   /** The unsourced MyndHyve value; kept for the vendor pack's output shape. */
   legacyMax: number;
   source: TextLimitSource;
@@ -75,6 +78,9 @@ function readText(v: unknown, where: string): Record<string, TextLimit> {
     if (s.type === 'unsourced' && (raw.hardMax !== undefined || raw.recommended !== undefined)) {
       throw new Error(`channelSpecs.json: ${at} is unsourced and so carries no limit`);
     }
+    if (raw.linkLength !== undefined && (!posInt(raw.linkLength) || s.type !== 'official' || typeof s.url !== 'string')) {
+      throw new Error(`channelSpecs.json: ${at}.linkLength must be a positive integer and cite an official URL`);
+    }
     if (raw.recommended !== undefined && !posInt(raw.recommended)) throw new Error(`channelSpecs.json: ${at}.recommended must be a positive integer`);
     const source: TextLimitSource = {
       type: s.type as TextLimitSource['type'], retrieved: s.retrieved,
@@ -85,6 +91,7 @@ function readText(v: unknown, where: string): Record<string, TextLimit> {
     out[field] = {
       ...(raw.hardMax !== undefined ? { hardMax: raw.hardMax } : {}),
       ...(typeof raw.recommended === 'number' ? { recommended: raw.recommended } : {}),
+      ...(typeof raw.linkLength === 'number' ? { linkLength: raw.linkLength } : {}),
       ...(typeof raw.legacy.min === 'number' ? { min: raw.legacy.min } : {}),
       legacyMax: raw.legacy.max,
       source,

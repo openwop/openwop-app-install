@@ -176,4 +176,9 @@ export const messages = {
   invalidTransition: "Ce changement de statut n’est pas autorisé depuis le statut actuel.",
   readOnlyNotice: "Vous pouvez lire ce document. Pour le modifier, il faut un accès en écriture à cette organisation.",
   saving: "Enregistrement…",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  untitledDocument: 'Document sans titre',
+  continueEmpty: 'Rien à reprendre pour l’instant.',
+  documentsEmpty: 'Aucun document pour l’instant.',
 } as const;

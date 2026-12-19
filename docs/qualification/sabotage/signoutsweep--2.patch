@@ -1,0 +1,10 @@
+--- a/frontend/react/src/auth/adoptAnonContent.ts
++++ b/frontend/react/src/auth/adoptAnonContent.ts
+@@ -36,6 +36,7 @@
+   // adopted here is stranded at the anonymous key with no server copy to
+   // recover from. Owned by its own module because the envelope shape differs.
+   adoptAnonUserPrompts(subject);
++  try { localStorage.removeItem('openwop-app.chat.session'); } catch { /* storage disabled */ }
+ 
+   // The two CHAT keys are deliberately NOT adopted. They are cold-start caches
+   // for a thread that already write-throughs to the backend, and the backend

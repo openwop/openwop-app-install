@@ -37,7 +37,9 @@ import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { buildAssistantSurface } from '../src/features/assistant/surface.js';
-import { __resetAssistantStore, listPendingActions } from '../src/features/assistant/assistantService.js';
+import { __resetAssistantStore } from '../src/features/assistant/assistantService.js';
+import { registerAssistantApprovalOwner } from '../src/features/assistant/capability.js';
+import { listPendingActions } from '../src/host/actionQueue/store.js';
 
 /** The resume value the form card sends: one answer per field (ADR 1013 D4). */
 const answers = (values: Record<string, unknown>): { answers: Array<{ id: string; answer: unknown }> } => ({
@@ -57,6 +59,9 @@ describe('Assistant email.send A2UI clarification (ADR 0051 §3/§5)', () => {
     // directly, and `enqueueActionWithApproval` seeds the assistant agent on demand.
     initHostExtPersistence(await openStorage('memory://'));
     initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-email-a2ui-')) });
+    // Core-shrink S10 — the owner the assistant's boot registers on the host
+    // queue; this suite does not boot, so it registers it itself.
+    registerAssistantApprovalOwner();
     await __resetAssistantStore();
     nodes = (await import('../../../packs/feature.assistant.nodes/index.mjs')).nodes;
   });

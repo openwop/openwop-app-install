@@ -20,6 +20,8 @@ import { normalizeEmail } from './suppressionService.js';
 import {
   reindexContact,
   unindexContact,
+  fillMissingIndexEntries,
+  dropOutdatedIndexEntries,
   resolveContactIdByIdentifier,
   validateIdentifier,
   normalizeIdentifierValue,
@@ -498,6 +500,25 @@ export async function ensureContactWithOutcome(input: {
   }
 }
 
+/**
+ * ADR 0627 D6 correction 2026-12-16 — a process that dies between writing a contact and
+ * writing its index entries leaves a contact no address resolves to. A repeat at the same
+ * id completes the index from the row as it stands now, so a later edit is kept. It emits
+ * nothing: the first attempt may still be running and about to announce the creation.
+ * The row is read again AFTER the write: an edit or an erasure in between has changed the
+ * address, and then the entry goes too. So does one whose row cannot be read again.
+ */
+async function completeContactIndex(row: Contact): Promise<void> {
+  if (row.mergedInto) return; // its addresses belong to the survivor
+  if (!(await fillMissingIndexEntries(row, async (id) => (await resolveContactSurvivor(row.tenantId, id)) !== null))) return;
+  let now: Contact | null = null;
+  try {
+    now = await store.get(row.contactId);
+  } finally {
+    await dropOutdatedIndexEntries(row, now);
+  }
+}
+
 export async function createContact(input: {
   tenantId: string;
   name: string;
@@ -518,7 +539,8 @@ export async function createContact(input: {
   phone?: unknown;
   /** Caller-supplied deterministic id (ADR 0162 pattern — ADR 0208 §2 groundwork).
    *  MUST be `crm:`-prefixed. A row already at this id in the SAME tenant is
-   *  returned unchanged (idempotent re-run/fork); a row at this id in a
+   *  returned unchanged (idempotent re-run/fork), with any missing index entry
+   *  written (`completeContactIndex`); a row at this id in a
    *  DIFFERENT tenant 404s rather than leaking or being silently overwritten. */
   contactId?: string;
 } & CrmEmitOptions): Promise<Contact> {
@@ -528,7 +550,10 @@ export async function createContact(input: {
     }
     const existing = await store.get(input.contactId);
     if (existing) {
-      if (existing.tenantId === input.tenantId) return deriveContactRead(existing);
+      if (existing.tenantId === input.tenantId) {
+        await completeContactIndex(existing);
+        return deriveContactRead(existing);
+      }
       throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId: input.contactId });
     }
   }
@@ -561,14 +586,35 @@ export async function createContact(input: {
   // (insert-only CAS + the ident-index check, see `ContactKeyClaim`). A
   // duplicate is a typed 409 that NAMES the existing contact. No email ⇒ no claim.
   if (contact.email) await claimPrimaryEmailOrThrow(contact.tenantId, contact.email, contact.contactId);
+  let landed: Contact | null = null; // another attempt's row at this id
   try {
-    await store.put(contact);
-    await reindexContact(null, contact); // ADR 0263 — seed the by-identifier index
+    if (input.contactId === undefined) await store.put(contact);
+    else if (!(await store.compareAndSwap(null, contact))) {
+      // Another attempt at this deterministic id landed after the read above. Its row
+      // stands, with its claim, and it announces the creation.
+      const winner = await store.get(contact.contactId);
+      if (!winner || winner.tenantId !== contact.tenantId) throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId: contact.contactId });
+      const held = winner.email?.trim() ? normalizeIdentifierValue('email', winner.email) : '';
+      if (contact.email && normalizeIdentifierValue('email', contact.email) !== held) await releaseContactKey(contact.tenantId, contact.email, contact.contactId);
+      landed = winner;
+    }
+    if (!landed) await reindexContact(null, contact); // ADR 0263 — seed the by-identifier index
   } catch (err) {
-    // Review B1 (2): a failed put must not leave a claim with no row behind it —
-    // a phantom claim is the CRASH case only, never the failed-write case.
-    if (contact.email) await releaseContactKey(contact.tenantId, contact.email, contact.contactId).catch(() => undefined);
+    // A row with no index entry and no `contact.created` must not stay: a retry at the
+    // same id would return it as done. Only the exact row THIS attempt wrote goes; a row
+    // another attempt wrote, or a person edited since, stays with its claim and index.
+    const removed = await store.compareAndDelete(contact).catch(() => false);
+    if (removed || !(await store.rowExists(contact.contactId).catch(() => true))) {
+      // Review B1 (2): a failed put must not leave a claim with no row behind it —
+      // a phantom claim is the CRASH case only, never the failed-write case.
+      if (contact.email) await releaseContactKey(contact.tenantId, contact.email, contact.contactId).catch(() => undefined);
+      await unindexContact(contact).catch(() => undefined);
+    }
     throw err;
+  }
+  if (landed) { // outside the `try`: its cleanup is for a row THIS attempt wrote
+    await completeContactIndex(landed);
+    return deriveContactRead(landed);
   }
   // ADR 0627 D2 — the ONE `contact.created` site, NEW row only (the idempotent
   // same-id return above is not a creation). Bulk lanes pass `{ silent: true }`.
@@ -781,6 +827,9 @@ export async function recordContactTriageResult(
 export async function unmergeRestore(input: {
   survivorId: string; sourceId: string; tenantId: string;
   filledFields: Record<string, string>; absorbedIdentifiers: ContactIdentifier[];
+  /** ADR 1245 D5 — absorbed identifiers the survivor ALREADY held: they stay on the
+   *  survivor and keep resolving to it. Absent on merges recorded before D5. */
+  survivorHeldIdentifiers?: ContactIdentifier[];
 }): Promise<boolean> {
   const survivor = await store.get(input.survivorId);
   const source = await store.get(input.sourceId);
@@ -789,7 +838,11 @@ export async function unmergeRestore(input: {
 
   // 1. survivor: drop absorbed identifiers + clear filled fields
   const sPrev = projectContact(survivor);
-  const absorbedKeys = new Set(input.absorbedIdentifiers.map((i) => `${i.type}::${normalizeIdentifierValue(i.type, i.value)}`));
+  const keyOf = (i: ContactIdentifier): string => `${i.type}::${normalizeIdentifierValue(i.type, i.value)}`;
+  const heldKeys = new Set((input.survivorHeldIdentifiers ?? []).map(keyOf));
+  // ADR 1245 D5 — an identifier the survivor held before the merge was never the
+  // source's to take back: it stays on the survivor.
+  const absorbedKeys = new Set(input.absorbedIdentifiers.map(keyOf).filter((k) => !heldKeys.has(k)));
   const survivorIdentifiers = (sPrev.identifiers ?? []).filter((i) => !absorbedKeys.has(`${i.type}::${normalizeIdentifierValue(i.type, i.value)}`));
   const sNext: Contact = { ...sPrev, updatedAt: new Date().toISOString() };
   if (survivorIdentifiers.length > 0) sNext.identifiers = survivorIdentifiers;
@@ -810,6 +863,9 @@ export async function unmergeRestore(input: {
   delete srcNext.mergedAt;
   await store.put(srcNext);
   await reindexContact(null, srcNext);
+  // ADR 1245 D5 — the source's re-index just pointed every key it holds at itself,
+  // shared ones included. The survivor held those first: point them back at it.
+  if (heldKeys.size > 0) await reindexContact(null, sNext);
   // ADR 0627 D6 — the restored source re-claims its primary, best-effort (see
   // `ContactKeyClaim`: a contact created at that address meanwhile keeps it).
   if (srcNext.email) await claimContactKey(srcNext.tenantId, srcNext.email, srcNext.contactId);

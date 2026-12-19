@@ -144,12 +144,14 @@ describe.skipIf(!dsn)('ADR 1185 ISO-12 — isolation posture on real Postgres', 
     try {
       const m = await read(member);
       expect(m).toMatchObject({ role: MEMBER, superuser: false, inherit: true });
-      expect(m.tables).toEqual([{ table: 'run_budget', owner: OWNER, ownedByLogin: true, rowSecurity: false, forceRowSecurity: false }]);
+      expect(m.tables).toEqual([{ table: 'run_budget', owner: OWNER, ownedByLogin: true, rowSecurity: false, forceRowSecurity: false, enforcePolicy: false, otherPolicies: 0, otherLogins: [ROLE] }]);
       const c = await dbIsolationPostureCheck({ dbIsolationPosture: () => readPgIsolationPosture(member) });
       expect(c).toMatchObject({ code: 'observed', params: { role: MEMBER, owned: 1, tables: 1, inherit: 1 } });
+      // RLS-4: ROLE reaches the table through its OWNER membership, so it is an
+      // "other" login for MEMBER (and MEMBER for ROLE, below).
       // The same membership without INHERIT gives no owner privileges until SET ROLE.
       const n = await read(noInherit);
-      expect(n.tables).toEqual([{ table: 'run_budget', owner: OWNER, ownedByLogin: false, rowSecurity: false, forceRowSecurity: false }]);
+      expect(n.tables).toEqual([{ table: 'run_budget', owner: OWNER, ownedByLogin: false, rowSecurity: false, forceRowSecurity: false, enforcePolicy: false, otherPolicies: 0, otherLogins: [MEMBER] }]);
     } finally {
       await member.end();
       await noInherit.end();

@@ -1,0 +1,10 @@
+--- a/backend/typescript/src/host/appVersion.ts
++++ b/backend/typescript/src/host/appVersion.ts
+@@ -14,6 +14,7 @@
+ import { APP_VERSION } from '../version.js';
+ import { createLogger } from '../observability/logger.js';
+ import { runAppMigrations } from './appMigrations.js';
++import type { DataHealthReport } from '../features/data-health/service.js';
+ 
+ const log = createLogger('host.appVersion');
+ 

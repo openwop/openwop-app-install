@@ -30,9 +30,12 @@ import { onRosterMemberDeleted } from '../../host/rosterLifecycle.js';
 import { buildAdvisoryBoardSurface } from './surface.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportAdvisoryBoardData } from './dataExport.js';
+import { advisoryBoardAppMigrations } from './appMigrations.js';
+import { advisoryBoardDemo } from './demoSeeders.js';
 
 export const advisoryBoardFeature: BackendFeature = {
   id: 'advisory-board',
+  demo: advisoryBoardDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
     registerFeatureDataExporter('advisory-board', exportAdvisoryBoardData); // ADR 0820 §7 — read-only export, served after a plan lapse
     registerAdvisoryBoardRoutes(deps);
@@ -58,6 +61,7 @@ export const advisoryBoardFeature: BackendFeature = {
   },
   surface: { id: 'advisory-board', build: buildAdvisoryBoardSurface },
   requiredPacks: ['feature.advisory-board.nodes'],
+  hostContributions: { appMigrations: advisoryBoardAppMigrations }, // ADR 1241 S4 — this feature's app-migration bodies
   toggleDefault: {
     id: 'advisory-board',
     label: 'Board of Advisors',

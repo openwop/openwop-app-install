@@ -18,9 +18,9 @@ import type { Storage } from '../src/storage/storage.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { createWorkspace } from '../src/host/accessControlService.js';
 import {
-  KANBAN_CARD_TYPE, createBoard, createCard, deleteCard, moveCard, sortableOrder, stampCardTenants, updateCardFields, __resetKanbanStore,
+  KANBAN_CARD_TYPE, createBoard, createCard, deleteCard, eraseSubjectKanban, moveCard, sortableOrder, stampCardTenants, updateCardFields, __resetKanbanStore,
 } from '../src/host/kanbanService.js';
-import { checkSystemIndex, rebuildSystemIndex } from '../src/features/entities/systemIndex.js';
+import { checkSystemIndex, rebuildSystemIndex } from '../src/host/contentKernel/systemIndex.js';
 
 const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
@@ -76,6 +76,36 @@ describe('ADR 1155 P3b — the kanban card store index', () => {
     expect(await markerKeys()).toEqual([]);
     expect((await stampCardTenants()).stamped).toBe(1);
     expect((await markerKeys()).filter((k) => k.startsWith('board:'))).toHaveLength(1);
+  });
+
+  // Core-shrink S10.4 (ADR 1241): subject-erasure-coverage.test.ts classifies entity:sysidx and
+  // entity:sysidx-manifest as ERASED by eraseSubjectKanban, because a card's markers carry its
+  // assignee id. This is the witness for that claim: after the eraser, no index row of the
+  // tenant (marker key, marker projection or manifest key list) still names the subject.
+  it('the DSAR eraser leaves no trace of the subject in the card index (markers and manifest)', async () => {
+    const board = await createBoard({ tenantId, name: 'Erase' });
+    await createCard({ boardId: board.id, columnId: 'todo', title: 'Mine', assigneeId: 'user:alice', facets: { room: 'alice-study' } });
+    await createCard({ boardId: board.id, columnId: 'todo', title: 'Other', assigneeId: 'user:bob' });
+    const indexRows = async (): Promise<string[]> => [
+      ...(await storage.kvList(`hostext:entity:sysidx:${tenantId}:`)),
+      ...(await storage.kvList(`hostext:entity:sysidx-manifest:${tenantId}:`)),
+    ].map((r) => `${r.key} ${r.value}`);
+    const names = (rows: string[], who: string): string[] => rows.filter((r) => r.includes(who) || r.includes(encodeURIComponent(who)));
+    await rebuildSystemIndex(tenantId, KANBAN_CARD_TYPE); // a built tenant index, as in production
+    const before = await indexRows();
+    expect(names(before, 'user:alice').length, 'the index named the assignee before erasure (non-vacuous)').toBeGreaterThan(0);
+    expect(before.some((r) => r.includes('alice-study')), 'the projection carried the facet').toBe(true);
+
+    await eraseSubjectKanban(tenantId, 'user:alice');
+
+    const after = await indexRows();
+    expect(names(after, 'user:alice'), 'an index row still names the erased subject').toEqual([]);
+    expect(after.filter((r) => r.includes('alice-study')), 'an index row still carries the erased card\'s facet').toEqual([]);
+    expect(names(after, 'user:bob').length, 'another person\'s card is untouched').toBeGreaterThan(0);
+    // The eraser's index writes leave exactly what the erased rows derive, and no drift.
+    expect(await checkSystemIndex(tenantId, KANBAN_CARD_TYPE)).toBe(true);
+    await rebuildSystemIndex(tenantId, KANBAN_CARD_TYPE);
+    expect(await indexRows(), 'the eraser left the index different from what the erased rows derive').toEqual(after);
   });
 
   it('every card write goes through the indexed store', () => {

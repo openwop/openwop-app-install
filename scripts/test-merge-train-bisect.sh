@@ -37,6 +37,7 @@ setup() {
   cd "$TMP/repo"
   mkdir -p scripts/lib backend/typescript frontend/react
   cp "$ROOT/scripts/merge-train.sh" scripts/
+  [ ! -f "$ROOT/scripts/train-ready.mjs" ] || cp "$ROOT/scripts/train-ready.mjs" scripts/
   cp "$ROOT/scripts/lib/train-lock.sh" scripts/lib/
   cp "$ROOT/scripts/lib/remote-gate-train.sh" scripts/lib/
   if [ "${2:-0}" = 1 ]; then
@@ -198,6 +199,34 @@ rc=$(OPENWOP_TRAIN_RETRY_RED=1 run_train 3)
 rc=$(run_train 3)
 [ "$rc" = 0 ] && ok "a NEW head (the fix) is gated and lands" || bad "fixed head: rc $rc, $(tail -3 "$TMP/out")"
 
+echo "▶ merge-train, OPENWOP_TRAIN_REQUIRE_READY=1 gates only heads that already passed"
+# 2026-11-30: a train should test the COMBINATION of PRs whose own heads passed.
+# A green pre-gate verdict (scripts/train-ready.mjs) is what READY means here.
+setup
+ready_verdict() { # ready_verdict <pr> <verdict>
+  local oid; oid="$(git --git-dir="$TMP/origin.git" rev-parse "refs/heads/pr$1")"
+  mkdir -p "$TMP/repo/.git/tracegate"
+  printf '%s\t%s\t%s\tabc123abc123\t%s\tgreen\tgreen\t-\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$oid" "$2" >> "$TMP/repo/.git/tracegate/pregate-verdicts.tsv"
+}
+ready_verdict 1 green; ready_verdict 2 green; ready_verdict 3 red
+rc=$(OPENWOP_TRAIN_REQUIRE_READY=1 run_train 1 2 3 4)
+[ "$rc" = 0 ] && ok "a train of READY and non-READY PRs gates the READY ones and exits 0" || bad "require-ready: rc $rc, $(tail -5 "$TMP/out")"
+grep -q 'SKIP #3: not READY (RED: pre-gate red' "$TMP/out" && grep -q 'SKIP #4: not READY (UNKNOWN: no pre-gate verdict' "$TMP/out" \
+  && ok "...each dropped PR gets a SKIP line saying why" || bad "SKIP lines missing: $(grep -E 'SKIP|READY' "$TMP/out")"
+files="$(landed)"
+case "$files" in *f1.txt*f2.txt*) ok "...the READY PRs landed";; *) bad "READY PRs did not land: $files";; esac
+case "$files" in *f3.txt*|*f4.txt*|*BREAK*) bad "a non-READY PR landed: $files";; *) ok "...and no non-READY PR rode the train";; esac
+[ "$(wc -l < "$TMP/fake/gates" | tr -d ' ')" = 1 ] && ok "...in one gate (no bisect: the red head never boarded)" || bad "it took $(wc -l < "$TMP/fake/gates") gates"
+rc=$(OPENWOP_TRAIN_REQUIRE_READY=1 run_train 4)
+[ "$rc" = 1 ] && grep -q 'no PR.s current head is READY' "$TMP/out" && [ "$(wc -l < "$TMP/fake/gates" | tr -d ' ')" = 1 ] \
+  && ok "a train with no READY PR exits 1 without a gate" || bad "none ready: rc $rc, $(tail -3 "$TMP/out")"
+printf '#!/usr/bin/env node\nprocess.exit(1)\n' > "$TMP/repo/scripts/train-ready.mjs"
+rc=$(OPENWOP_TRAIN_REQUIRE_READY=1 run_train 4)
+[ "$rc" = 1 ] && grep -q 'could not classify the heads' "$TMP/out" && [ "$(wc -l < "$TMP/fake/gates" | tr -d ' ')" = 1 ] \
+  && ok "a selector that cannot answer refuses the train (fails closed, no gate)" || bad "broken selector: rc $rc, $(tail -3 "$TMP/out")"
+rc=$(run_train 4)
+[ "$rc" = 0 ] && ok "without the flag an UNKNOWN head still gates and lands (off by default)" || bad "flag off: rc $rc, $(tail -3 "$TMP/out")"
+
 echo "▶ merge-train, root dependencies (missing, unchanged, changed)"
 # The root installed only when node_modules was MISSING, so a root devDependency
 # (#5586, tracegate-ci) never reached a train worktree that already had one.
@@ -299,6 +328,47 @@ setup
 rc=$(vtrain 1); first="$(sed -n '1s/.* id=\([^ ]*\) .*/\1/p' "$TMP/fake/gate-env")"
 rc=$(vtrain 2); second="$(sed -n '2s/.* id=\([^ ]*\) .*/\1/p' "$TMP/fake/gate-env")"
 [ -n "$first" ] && [ -n "$second" ] && [ "$second" != "$first" ] && ok "a new train invocation gets a new train id" || bad "train ids: $(cat "$TMP/fake/gate-env")"
+
+echo "▶ merge-train blame (ADR 1253 D3): advisory, asked once per red, settled after the bisect"
+# A fake scripts/train-blame.mjs in the fixture repo logs how it was called. It
+# must change NOTHING about the train: same exit, same culprit, same gates,
+# whether it answers, fails, or is switched off.
+fake_blame() {
+  cat > "$TMP/repo/scripts/train-blame.mjs" <<'FAKE'
+import fs from 'node:fs';
+fs.appendFileSync(`${process.env.FAKE_DIR}/blame`, process.argv.slice(2).join(' ') + '\n');
+if (process.env.FAKE_BLAME_FAIL) { console.error('boom'); process.exit(3); }
+if (process.argv[2] === 'predict') console.log('blame (advisory): named #3 — fake');
+FAKE
+  ( cd "$TMP/repo" && G add scripts/train-blame.mjs && G commit -qm 'fake blame' && G push -q origin main ) >/dev/null 2>&1
+}
+setup; fake_blame
+rc=$(FAKE_VERDICT_SEQ=bisect vtrain 1 2 3 4); base_gates=$(ngates)
+[ "$rc" = 1 ] && grep -q 'RED, left open: #3$' "$TMP/out" && ok "with blame on, the bisect still names #3 (exit 1)" || bad "blame on: rc $rc, $(tail -3 "$TMP/out")"
+grep -q '^  blame (advisory): named #3 — fake$' "$TMP/out" && ok "...and the advisory line is printed under the verdict" || bad "no advisory line: $(grep -n 'blame' "$TMP/out" | head -3)"
+tid="$(sed -n '1s/.* id=\([^ ]*\) .*/\1/p' "$TMP/fake/gate-env")"
+first="$(sed -n '1p' "$TMP/fake/blame")"
+case "$first" in "predict --head "*" --base "*" --train $tid --cars 1="*",2="*",3="*",4="*) ok "...asked for the whole train first, with every car and its head";; *) bad "first blame call: $first";; esac
+oid3="$(git -C "$TMP/repo" rev-parse origin/pr3)"
+case "$first" in *"3=$oid3"*) ok "...and car 3's head is the PR's own head";; *) bad "car 3 head not $oid3 in: $first";; esac
+[ "$(tail -1 "$TMP/fake/blame")" = "actual --train $tid --culprits 3" ] && ok "...and the bisect's answer is logged last (actual: #3)" || bad "last blame call: $(tail -1 "$TMP/fake/blame")"
+[ "$(grep -c '^actual ' "$TMP/fake/blame")" = 1 ] && ok "...exactly once" || bad "actual logged $(grep -c '^actual ' "$TMP/fake/blame") times"
+setup; fake_blame
+rc=$(FAKE_BLAME_FAIL=1 FAKE_VERDICT_SEQ=bisect vtrain 1 2 3 4)
+[ "$rc" = 1 ] && grep -q 'RED, left open: #3$' "$TMP/out" && [ "$(ngates)" = "$base_gates" ] && ok "a blame tool that FAILS changes nothing: same exit, culprit and gate count" || bad "failing blame: rc $rc, $(ngates) gates (want $base_gates), $(tail -3 "$TMP/out")"
+case "$(landed)" in *f1.txt*f2.txt*f4.txt*) ok "...and the green PRs still land";; *) bad "green PRs missing: $(landed)";; esac
+setup; fake_blame
+rc=$(OPENWOP_TRAIN_BLAME=off FAKE_VERDICT_SEQ=bisect vtrain 1 2 3 4)
+[ "$rc" = 1 ] && [ ! -e "$TMP/fake/blame" ] && grep -q 'RED, left open: #3$' "$TMP/out" && ok "OPENWOP_TRAIN_BLAME=off never calls it" || bad "blame off: rc $rc, calls: $(cat "$TMP/fake/blame" 2>/dev/null)"
+setup; fake_blame
+rc=$(FAKE_ALWAYS_RED=1 FAKE_VERDICT_SEQ=do-not-bisect:load vtrain 1 2 4)
+grep -q '^predict ' "$TMP/fake/blame" && ! grep -q '^actual ' "$TMP/fake/blame" && ok "a do-not-bisect stop logs the prediction and NO actual (there is no bisect result)" || bad "stop: $(cat "$TMP/fake/blame" 2>/dev/null)"
+setup; fake_blame
+rc=$(FAKE_VERDICT_SEQ=bisect vtrain --no-bisect 1 2 3 4)
+grep -q '^predict ' "$TMP/fake/blame" && ! grep -q '^actual ' "$TMP/fake/blame" && ok "--no-bisect logs NO actual (every car is blamed, which is not a bisect answer)" || bad "--no-bisect: rc $rc, $(cat "$TMP/fake/blame" 2>/dev/null)"
+setup; fake_blame
+rc=$(vtrain 1 2)
+[ "$rc" = 0 ] && [ ! -e "$TMP/fake/blame" ] && ok "a green train never asks" || bad "green train: rc $rc, calls: $(cat "$TMP/fake/blame" 2>/dev/null)"
 
 echo "▶ merge-train verdict (d): both halves are gated before either is acted on"
 setup
@@ -454,6 +524,16 @@ rc=$(FAKE_REMOTE=green remote_train 1 2 4)
 setup; remote_setup
 rc=$(FAKE_REMOTE=green OPENWOP_CI_CONFIG_DIR="$TMP/ociconf" run_train 1 2 4)
 [ ! -e "$TMP/fake/remote-calls" ] && [ "$(gates_local)" = 1 ] && ok "without OPENWOP_REMOTE_GATE=1 the remote gate is never called" || bad "the remote gate ran while switched off"
+
+echo "▶ merge-train, OPENWOP_TRAIN_EXPECT_HEADS (ADR 1230 D5: the drain's reviewed heads)"
+setup
+oid1=$(git --git-dir="$TMP/origin.git" rev-parse refs/heads/pr1)
+rc=$(OPENWOP_TRAIN_EXPECT_HEADS="1:0000000000000000000000000000000000000000" run_train 1 2)
+[ "$rc" = 1 ] && grep -q "^merge-train: #1 head is $oid1, not the expected 0000000000000000000000000000000000000000" "$TMP/out" \
+  && ok "a head that is not the expected one is refused" || bad "expected-head mismatch: rc $rc, $(tail -3 "$TMP/out")"
+[ ! -e "$TMP/fake/gates" ] && ok "  ...before any gate runs" || bad "a gate ran for a refused head"
+rc=$(OPENWOP_TRAIN_EXPECT_HEADS="1:$oid1" run_train 1 2)
+[ "$rc" = 0 ] && ok "  ...the expected head trains and lands" || bad "matching expected head: rc $rc, $(tail -3 "$TMP/out")"
 
 echo
 echo "== merge-train bisect: $pass passed, $fail failed =="

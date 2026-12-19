@@ -11,6 +11,7 @@
  *   GET  /pack-enablement                           workspace's disabled packs (toggle + authed)
  *   PUT  /pack-enablement/:packName {enabled}       curate availability (toggle + authed, own workspace)
  *   POST /install  {packName, version}              install (toggle + SUPERADMIN)
+ *   (the revocation kill switch under the same base is core: routes/packRevocations.ts)
  *   POST /skills/import[/preview], GET /skills/imported   SKILL.md import (ADR 1044 — skillImportRoutes.ts)
  *   GET  /orgs/:orgId/listings/:packName/reviews    reviews list (workspace:read)
  *   POST /orgs/:orgId/listings/:packName/reviews    upsert review (workspace:write)
@@ -29,15 +30,12 @@ import { resolveListingPricing } from './listingPricingHook.js';
 import { requireSuperadmin, isSuperadmin } from '../../host/superadmin.js';
 import { resolveEffectiveAccess } from '../../host/accessControlService.js';
 import { resolveDefaultPackDir, isSafePackName } from '../../packs/registryInstaller.js';
-import { assertInstallable, installFromConfiguredRegistry, translateInstallError, PACK_SEMVER_RE } from '../../packs/installLane.js';
-import { listPackRevocations, revokePack, unrevokePack, REVOKE_ALL_VERSIONS } from '../../host/packRevocations.js';
-import { BACKEND_FEATURES } from '../index.js';
-import { callerSubject } from '../../host/requestSubject.js';
+import { assertInstallable, installFromConfiguredRegistry, translateInstallError } from '../../packs/installLane.js';
 import { createLogger } from '../../observability/logger.js';
 import { listListings, getListing } from './listingService.js';
 import { listReviews, ratingSummary, upsertReview, deleteReview } from './reviewService.js';
-// Importing the service also registers the host/packVisibility resolver (ADR 0194 P3).
-import { disabledPacks, disablePack, enablePack } from './packEnablementService.js';
+// ADR 0194 P3 — the deny store is host code (core-shrink S10); these routes are its curation UI.
+import { disabledPacks, disablePack, enablePack } from '../../host/packEnablementStore.js';
 import { featureBundleCatalog } from './bundleCatalog.js';
 import {
   bundleActivationState, disableBundleForTenant, enableBundleForTenant, isKnownBundle,
@@ -111,12 +109,6 @@ function packTypeIds(packDir: string): PackManifestRead {
   }
 }
 const FEATURE = { toggleId: 'marketplace', label: 'Marketplace' };
-
-/** Feature ids whose `requiredPacks` pin `packName` at ANY version — what a
- *  revocation of it takes down (ADR 0826 /architect A6). */
-function featuresRequiring(packName: string): string[] {
-  return BACKEND_FEATURES.filter((f) => (f.requiredPacks ?? []).includes(packName)).map((f) => f.id).sort();
-}
 const BASE = '/host/openwop-app/marketplace';
 const ORG = `${BASE}/orgs/:orgId`;
 type Scope = 'workspace:read' | 'workspace:write';
@@ -178,12 +170,6 @@ function refusalError(bundleId: string, refused: BundleRefusal): OpenwopError {
 export function registerMarketplaceRoutes(deps: RouteDeps): void {
   const { app } = deps;
   const authz = (req: Request, scope: Scope) => authorizeOrgScope(req, FEATURE, scope);
-  /** ADR 0826 D5 — revocations land in the durable audit log. Best-effort: the
-   *  revocation has already taken effect, so an audit-store failure is logged,
-   *  never turned into a 500 that reads as "not revoked". */
-  const auditRevocation = (action: string, by: string, packName: string, version: string, payload: Record<string, unknown>): Promise<void> =>
-    deps.storage.appendAudit({ timestamp: new Date().toISOString(), principalId: by, action, resource: `pack:${packName}@${version}`, outcome: 'success', payload })
-      .catch((err: unknown) => log.error('marketplace_revocation_audit_failed', { packName, version, error: err instanceof Error ? err.message : String(err) }));
 
   // ── Phase 1: browse listings (toggle + authenticated caller) ──
   // Listings are a host-GLOBAL projection (installed pack set is process-global),
@@ -411,63 +397,10 @@ export function registerMarketplaceRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
-  // ── ADR 0826 D5: pack REVOCATION — the kill switch (SUPERADMIN, NOT toggle-gated) ──
-  // ADR 0555 built the store and its enforcement; nothing could WRITE to it. A
-  // revocation stops a version executing on every instance within one refresh
-  // tick (`startPackRevocationRefresh`), refuses its (re)install, and breaks
-  // replay of runs that used it — deliberately (ADR 0555). Deliberately NOT
-  // behind the `marketplace` toggle: the ADR 0575 operator-remediation class — a
-  // kill switch must not vanish because a feature (or an incident) turned it off.
-  // Distinct from tombstone (removal from authoring; still runs).
-  app.get(`${BASE}/revocations`, async (req, res, next) => {
-    try {
-      requireSuperadmin(req, 'Pack revocations');
-      const rows = await listPackRevocations();
-      res.json({ revocations: rows.sort((a, b) => b.revokedAt.localeCompare(a.revokedAt)) });
-    } catch (err) { next(err); }
-  });
-
-  app.post(`${BASE}/packs/:packName/revocations`, async (req, res, next) => {
-    try {
-      requireSuperadmin(req, 'Pack revocation');
-      const packName = safePackName(req.params.packName);
-      const body = (req.body ?? {}) as { version?: unknown; reason?: unknown };
-      const version = typeof body.version === 'string' ? body.version : '';
-      if (version !== REVOKE_ALL_VERSIONS && !PACK_SEMVER_RE.test(version)) {
-        throw new OpenwopError('validation_error', '`version` must be a SemVer string, or "*" for every version.', 400, { field: 'version' });
-      }
-      const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
-      if (reason.length === 0 || reason.length > 500) {
-        throw new OpenwopError('validation_error', 'A reason (1–500 characters) is required — it is what the next operator reads.', 400, { field: 'reason' });
-      }
-      const by = callerSubject(req) ?? 'superadmin';
-      const row = await revokePack({ packName, version, by, reason });
-      // /architect A6 — the blast radius, stated: the features that pin this pack
-      // stop working. Not refused (a compromised core pack must be killable).
-      const requiredBy = featuresRequiring(packName);
-      log.warn('marketplace_pack_revoked', { packName, version, by, reason, requiredBy });
-      // A security action outlives its log line: the durable audit log (ADR 0028).
-      await auditRevocation('marketplace.pack.revoked', by, packName, version, { reason, requiredBy });
-      res.status(201).json({ revocation: row, requiredBy });
-    } catch (err) { next(err); }
-  });
-
-  app.delete(`${BASE}/packs/:packName/revocations/:version`, async (req, res, next) => {
-    try {
-      requireSuperadmin(req, 'Pack revocation');
-      const packName = safePackName(req.params.packName);
-      const version = String(req.params.version);
-      if (version !== REVOKE_ALL_VERSIONS && !PACK_SEMVER_RE.test(version)) {
-        throw new OpenwopError('validation_error', '`version` must be a SemVer string, or "*".', 400, { field: 'version' });
-      }
-      const existed = await unrevokePack(packName, version);
-      if (!existed) throw new OpenwopError('not_found', 'No such revocation.', 404, { packName, version });
-      const by = callerSubject(req) ?? 'superadmin';
-      log.warn('marketplace_pack_unrevoked', { packName, version, by });
-      await auditRevocation('marketplace.pack.unrevoked', by, packName, version, {});
-      res.status(204).end();
-    } catch (err) { next(err); }
-  });
+  // ADR 0826 D5 — the pack REVOCATION kill switch (GET /revocations, POST/DELETE
+  // /packs/:packName/revocations) is core, not this feature's: it moved to
+  // `routes/packRevocations.ts` (core-shrink S10, ADR 1241) with the same paths,
+  // so a build without the marketplace still has it.
 
   // ── Phase 2: install (toggle + SUPERADMIN; delegates to registryInstaller) ──
   // Install mutates PROCESS-GLOBAL pack state — a privileged, host:*-scoped action

@@ -28,6 +28,9 @@ function personaSection(personas: Persona[]): string {
     if (p.painPoints.length) lines.push(`  Pain points: ${p.painPoints.join('; ')}`);
     if (p.objections.length) lines.push(`  Objections to overcome: ${p.objections.join('; ')}`);
     if (p.goals.length) lines.push(`  Goals: ${p.goals.join('; ')}`);
+    // CMP-04 — what convinces them, and the words they use for the problem.
+    if (p.proofNeeds?.length) lines.push(`  Proof they need before believing a claim: ${p.proofNeeds.join('; ')}`);
+    if (p.language?.length) lines.push(`  Words and phrases they use (write in these where it fits; do not quote them as testimonials): ${p.language.join('; ')}`);
     if (p.demographics) lines.push(`  Audience notes: ${p.demographics}`);
     return lines.join('\n');
   });
@@ -51,6 +54,11 @@ export function assembleBriefContextText(brief: CampaignBrief, personas: Persona
 
   const audience = personaSection(personas);
   if (audience) parts.push(audience);
+  // CMP-02 — the campaign's own buying stage, when the brief sets one. It sits
+  // right under the audience so it is read as the rule for the stages named there.
+  if (brief.buyerStage) {
+    parts.push(`## Buying stage for this campaign\nWrite for the ${brief.buyerStage} stage. ${BUYER_STAGE_GUIDANCE[brief.buyerStage] ?? ''} Where an audience entry above names a different stage, this campaign's stage wins.`.replace(/  +/g, ' '));
+  }
 
   const m = brief.messaging;
   const messaging: string[] = ['## Messaging direction'];

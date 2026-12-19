@@ -11,9 +11,12 @@
  * `*italic*` / `` `code` `` / `[label](url)` with an http(s)/mailto /
  * internal-path guard.
  */
+import { PageTitleContext, SectionTitle } from './SectionTitle.js';
+import { SectionAnchor, useSectionAnchor } from './sectionAnchor.js';
+import { pageTitleSectionIndex } from './pageTitleRule.js';
 import { DesignSection, HeroQueue, isDesignSection, RichTextCard } from './DesignSections.js';
 import { CtaLink, isFragment, isInternal, isSafeHref } from './CtaLink.js';
-import type { CSSProperties, ReactNode } from 'react';
+import type { CSSProperties, ReactNode, RefObject } from 'react';
 import { Fragment, Suspense, lazy, useEffect, useId, useRef, useState } from 'react';
 import { formatNumber } from '../../i18n/format.js';
 import { useTranslation } from 'react-i18next';
@@ -33,9 +36,10 @@ import { useFormat } from '../../i18n/useFormat.js';
 import { useDemoMode } from '../../client/useDemoMode.js';
 import { brand } from '../../brand/brand.js';
 import { prefersReducedMotion } from '../../ui/motion.js';
+import { youtubeEmbedSrc, youtubeVideoId } from './youtube.js';
 import { isStockOpenwopBrand } from '../../brand/defaults.js';
 // ADR 0331 §D2 — the ONE public fill renderer, lazy so public pages without a
-// form section never load it (and cms/→forms/ stays a soft edge).
+// form reference never load it (and cms/→forms/ stays a soft edge).
 // ADR 0820 §7 — the pricing section (tier grid, cadence switch, comparison,
 // add-ons, credit packs) is its own chunk: only /pricing and pages that author a
 // pricing section ever load it.
@@ -44,7 +48,7 @@ const LazyPublicFormRenderer = lazy(() => import('../forms/render/PublicFormRend
 import type { IconCmp } from '../../chrome/featureTypes.js';
 import {
   MessageSquareIcon, MessageCircleIcon, BotIcon, WorkflowIcon, FolderIcon,
-  InboxIcon, ColumnsIcon, ClockIcon, MonitorIcon, PlayIcon, PauseIcon, BoxesIcon,
+  InboxIcon, ColumnsIcon, ClockIcon, MonitorIcon, PlayIcon, PauseIcon, BoxesIcon, XIcon,
   PackageIcon, BriefcaseIcon, ShieldIcon, DatabaseIcon, StarIcon, ActivityIcon,
   BookOpenIcon, FileTextIcon, PencilIcon, MicIcon, SparklesIcon, ImageIcon,
   LayoutGridIcon, GlobeIcon, ClipboardIcon, ScaleIcon, FlagIcon, LifeBuoyIcon,
@@ -155,7 +159,7 @@ function SectionHead({ eyebrow, heading, lede }: { eyebrow?: string | undefined;
           same ids for bots. Two sections sharing one heading collide: in the
           prerender first-wins (documented there); in the docs SPA `deriveToc`
           rewrites the LATER duplicate (R2R-1), keeping the first id stable. */}
-      {heading ? <h2 id={headingSlug(stripHeadingEmphasis(heading))} className="fp-head__title"><HeadingText text={heading} /></h2> : null}
+      {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-head__title"><HeadingText text={heading} /></SectionTitle> : null}
       {lede ? <p className="fp-head__lede">{inlineMarkdown(lede, 'lede')}</p> : null}
     </header>
   );
@@ -172,7 +176,7 @@ function FeatureHead({ d, eyebrow, heading }: { d: Record<string, unknown>; eyeb
     <header className="fp-head fp-head--feature">
       <div className="fp-head__copy">
         {eyebrow ? <p className="fp-eyebrow">{eyebrow}</p> : null}
-        {heading ? <h2 id={headingSlug(stripHeadingEmphasis(heading))} className="fp-head__title"><HeadingText text={heading} /></h2> : null}
+        {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-head__title"><HeadingText text={heading} /></SectionTitle> : null}
         <p className="fp-head__stat">
           <span className="fp-head__stat-n"><StatValue title={String(st.value)} /></span>
           <span className="fp-head__stat-label">{str(st.label)}</span>
@@ -345,17 +349,19 @@ const RUN_LEDGER: readonly { at: string; event: string; gloss: string; waits?: b
  * cue — the one human-action state on the page. Illustrative, not live, so it
  * is aria-hidden: the authored hero copy carries the claim.
  */
-function HeroRunLedger(): JSX.Element {
+function HeroRunLedger({ loop = false }: { loop?: boolean }): JSX.Element {
   const { t } = useTranslation(SITE_NS);
-  return (
+  const { t: cmsT } = useTranslation('cms');
+  const [paused, setPaused] = useState(false);
+  const ledger = (
     <div className="fp-run" aria-hidden="true">
       <div className="fp-run__bar">
         <span className="fp-run__id"><span className="fp-run__mark" />{t('site:heroRunName')}</span>
         <span>{t('site:heroRunLog')}</span>
       </div>
       <ol role="list" className="fp-run__list">
-        {RUN_LEDGER.map((row) => (
-          <li key={row.event} className={row.waits ? 'fp-run__row fp-run__row--waits' : 'fp-run__row'}>
+        {RUN_LEDGER.map((row, i) => (
+          <li key={row.event} className={row.waits ? 'fp-run__row fp-run__row--waits' : 'fp-run__row'} style={loop ? { '--run-i': i } as CSSProperties : undefined}>
             <span className="fp-run__at">{row.at}</span>
             <span className="fp-run__event">{row.event}</span>
             <span className="fp-run__gloss">
@@ -368,6 +374,10 @@ function HeroRunLedger(): JSX.Element {
       <div className="fp-run__foot">{t('site:heroRunFooter')}</div>
     </div>
   );
+  return loop ? <div className={`fp-run-loop${paused ? ' is-paused' : ''}`}>
+    {ledger}
+    <Button variant="quiet" size="sm" className="fp-run-loop__toggle" aria-pressed={paused} onClick={() => setPaused((p) => !p)}>{paused ? cmsT('runLogPlay') : cmsT('runLogPause')}</Button>
+  </div> : ledger;
 }
 
 /**
@@ -540,6 +550,7 @@ function FilteredTiles({ cols, head, note, cls, stg }: {
   cols: Array<{ title?: string; text?: string; badge?: string; future?: boolean; partial?: boolean; eyebrow?: string }>;
   head: ReactNode; note: ReactNode; cls: string; stg: string;
 }): JSX.Element {
+  const anchor = useSectionAnchor();
   const { t } = useTranslation('cms');
   const [pick, setPick] = useState<string | null>(null);
   const badges = [...new Set(cols.map((c) => str(c.badge)).filter(Boolean))];
@@ -548,7 +559,7 @@ function FilteredTiles({ cols, head, note, cls, stg }: {
     <Button key={value ?? '*'} variant="quiet" size="sm" className="fp-filter__chip" aria-pressed={pick === value} onClick={() => setPick(value)}>{label}</Button>
   );
   return (
-    <section className={cls}>
+    <section {...anchor} className={cls}>
       <div className="fp-shell">
         {head}
         {badges.length > 1 ? (
@@ -597,17 +608,39 @@ function VideoSection({ d, eyebrow, heading, sx = '' }: { d: Record<string, unkn
   // ADR 1063 P2b — the section's `chip` applies to both films.
   const corner = d.chip === 'corner';
   const second = film2 ? <SectionFilm d={film2} corner={corner} /> : null;
+  // ADR 1247 — `layout: 'split'`: the copy (head, markdown body, one button) beside
+  // one film; `side: 'start'` puts the film first. A second film keeps the stacked layout.
+  // D7 — the body, button and footnote show in every layout, as the prerender emits them.
+  const ctaLabel = str(d.ctaLabel); const ctaUrl = str(d.ctaUrl);
+  const body = str(d.text) ? <div className="fp-video-split__body"><RichText text={str(d.text)} className="fp-prose__p" /></div> : null;
+  const cta = ctaLabel && ctaUrl ? <p className="fp-video-split__cta"><CtaLink label={ctaLabel} url={ctaUrl} primary /></p> : null;
+  const note = str(d.note) ? <p className="fp-films__note">{inlineMarkdown(str(d.note), 'films-note')}</p> : null;
+  if (d.layout === 'split' && !second) {
+    return (
+      <section className={`cms-public-section fp-section fp-video-split${sx}`}>
+        <div className={`fp-shell fp-video-split__grid${d.side === 'start' ? ' fp-video-split__grid--start' : ''}`}>
+          <div className="fp-video-split__copy">
+            <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.lede) || undefined} />
+            {body}
+            {cta}
+          </div>
+          <div className="fp-video-split__media"><SectionFilm d={d} corner={corner} />{note}</div>
+        </div>
+      </section>
+    );
+  }
   return (
     <section className={`cms-public-section fp-section${second ? ' fp-films' : ''}${sx}`}>
       <div className="fp-shell">
         <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.lede) || undefined} />
+        {body || cta ? <div className="fp-video-copy">{body}{cta}</div> : null}
         {second ? (
           <div className="fp-films__grid">
             <SectionFilm d={d} corner={corner} />
             {second}
           </div>
         ) : <SectionFilm d={d} corner={corner} />}
-        {str(d.note) ? <p className="fp-films__note">{inlineMarkdown(str(d.note), 'films-note')}</p> : null}
+        {note}
       </div>
     </section>
   );
@@ -623,18 +656,39 @@ function VideoSection({ d, eyebrow, heading, sx = '' }: { d: Record<string, unkn
  */
 const FILM_SHAPE_CLASS: Record<string, string> = { '16:9': '16x9', '9:16': '9x16', '1:1': '1x1' };
 function FilmsSection({ d, eyebrow, heading, sx = '' }: { d: Record<string, unknown>; eyebrow?: string | undefined; heading?: string | undefined; sx?: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const { t } = useTranslation('cms');
-  const [pick, setPick] = useState<string | null>(null);
+  const [selection, setSelection] = useState<{ facet: 'useCase' | 'shape'; value: string } | null>(null);
   const films = (Array.isArray(d.films) ? d.films : []).filter((f): f is Record<string, unknown> => typeof f === 'object' && f !== null);
   const facet = d.filter === 'useCase' || d.filter === 'shape' ? d.filter : null;
   const valueOf = (f: Record<string, unknown>): string => (facet === 'shape' ? str(f.shape) || '16:9' : facet ? str(f.useCase) : '');
   const values = facet ? [...new Set(films.map(valueOf).filter(Boolean))] : [];
+  // Keep the originating facet and require its value in the current data.
+  // With no filter controls, All must also include films with an absent facet.
+  // Ineligible selection renders All immediately, without a reset effect.
+  const pick = values.length > 1 && selection && selection.facet === facet && values.includes(selection.value) ? selection.value : null;
   const shown = films.filter((f) => pick === null || valueOf(f) === pick).length;
+  // ADR 1243 D11 — `initialCount`: the first N films of the current filter, then a
+  // "Load more" button that reveals the rest. The rest stay in the DOM (`hidden`),
+  // like filtered films; the prerender lists every film for crawlers and no-JS readers.
+  const [expanded, setExpanded] = useState(false);
+  const limit = typeof d.initialCount === 'number' && d.initialCount >= 1 ? Math.floor(d.initialCount) : 0;
+  const rankOf = new Map<number, number>();
+  films.forEach((f, i) => { if (pick === null || valueOf(f) === pick) rankOf.set(i, rankOf.size); });
+  const capped = limit > 0 && !expanded && shown > limit;
+  const isHidden = (i: number): boolean => !rankOf.has(i) || (capped && (rankOf.get(i) ?? 0) >= limit);
+  const firstRevealed = useRef<HTMLLIElement>(null);
+  const revealRest = (): void => {
+    setExpanded(true);
+    // Keyboard focus moves to the first newly shown film, not back to the page top.
+    requestAnimationFrame(() => firstRevealed.current?.focus({ preventScroll: false }));
+  };
+  const revealAt = (i: number): boolean => limit > 0 && rankOf.get(i) === limit;
   const chip = (label: string, value: string | null): JSX.Element => (
-    <Button key={value ?? '*'} variant="quiet" size="sm" className="fp-filter__chip" aria-pressed={pick === value} onClick={() => setPick(value)}>{label}</Button>
+    <Button key={value ?? '*'} variant="quiet" size="sm" className="fp-filter__chip" aria-pressed={pick === value} onClick={() => setSelection(value === null || facet === null ? null : { facet, value })}>{label}</Button>
   );
   return (
-    <section className={`cms-public-section fp-section fp-film-gallery${sx}`}>
+    <section {...anchor} className={`cms-public-section fp-section fp-film-gallery${sx}`}>
       <div className="fp-shell">
         <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.lede) || undefined} />
         {values.length > 1 ? (
@@ -646,9 +700,9 @@ function FilmsSection({ d, eyebrow, heading, sx = '' }: { d: Record<string, unkn
             <p className="sr-only" role="status">{t('filmFilterShowing', { shown, total: films.length })}</p>
           </>
         ) : null}
-        <ul role="list" className="fp-film-gallery__grid">
+        {d.player === 'dialog' ? <FilmDialogGallery films={films} hiddenAt={isHidden} revealRef={(i) => (revealAt(i) ? firstRevealed : undefined)} /> : <ul role="list" className="fp-film-gallery__grid">
           {films.map((f, i) => (
-            <li key={i} className={`fp-film-gallery__item fp-film-gallery__item--${FILM_SHAPE_CLASS[str(f.shape)] ?? '16x9'}`} hidden={pick !== null && valueOf(f) !== pick}>
+            <li key={i} ref={revealAt(i) ? firstRevealed : undefined} tabIndex={revealAt(i) ? -1 : undefined} className={`fp-film-gallery__item fp-film-gallery__item--${FILM_SHAPE_CLASS[str(f.shape)] ?? '16x9'}`} hidden={isHidden(i)}>
               <SectionFilm d={f} />
               {str(f.useCase) || str(f.shape) ? (
                 <p className="fp-film-gallery__tags">
@@ -658,7 +712,12 @@ function FilmsSection({ d, eyebrow, heading, sx = '' }: { d: Record<string, unkn
               ) : null}
             </li>
           ))}
-        </ul>
+        </ul>}
+        {capped ? (
+          <div className="fp-film-gallery__more">
+            <Button variant="quiet" onClick={revealRest}>{t('filmLoadMore')}</Button>
+          </div>
+        ) : null}
       </div>
     </section>
   );
@@ -675,6 +734,24 @@ function SectionFilm({ d, corner = false }: { d: Record<string, unknown>; corner
   // caption line, shown with the corner chip too.
   const chipLabel = str(d.chipLabel) || title;
   const filmCaption = str(d.caption);
+  // ADR 1243 D1 — no file, but a YouTube video: the youtube-nocookie facade.
+  if ((!src || !poster) && youtube && youtubeVideoId(youtube)) {
+    return (
+      <YouTubeFilm
+        url={youtube}
+        title={title}
+        poster={poster || undefined}
+        length={str(d.length) || undefined}
+        description={str(d.description) || undefined}
+        caption={title || filmCaption ? (
+          <>
+            {title ? <span className="fp-film__title">{title}</span> : null}
+            {filmCaption ? <span className="fp-film__caption">{filmCaption}</span> : null}
+          </>
+        ) : null}
+      />
+    );
+  }
   if (!src || !poster) return null;
   const titleShown = Boolean(title && !corner);
   return (
@@ -701,12 +778,158 @@ function SectionFilm({ d, corner = false }: { d: Record<string, unknown>; corner
   );
 }
 
-function RunHero({ copy, mx = '' }: { copy: ReactNode; mx?: string }): JSX.Element {
+/**
+ * ADR 1243 D1 — a YouTube film behind a facade: the poster (or a plain frame) and a
+ * play button, and nothing loads from YouTube until the reader presses it. Then the
+ * youtube-nocookie player replaces the facade and takes focus. `autoStart` (the
+ * gallery dialog, D2) mounts the player at once: the reader already chose to play.
+ */
+function YouTubeFilm({ url, title, poster, length, description, caption, autoStart = false }: {
+  url: string; title: string; poster?: string | undefined; length?: string | undefined;
+  description?: string | undefined; caption?: ReactNode; autoStart?: boolean;
+}): JSX.Element | null {
+  const { t } = useTranslation(SITE_NS);
+  const [on, setOn] = useState(autoStart);
+  const frame = useRef<HTMLIFrameElement>(null);
+  const descId = useId();
+  useEffect(() => { if (on && !autoStart) frame.current?.focus({ preventScroll: true }); }, [on, autoStart]);
+  const id = youtubeVideoId(url);
+  if (!id) return null;
   return (
-    <section className={`cms-public-section fp-hero fp-hero--run${mx}`}>
+    <figure className="fp-film fp-film--youtube">
+      <div className="fp-film__frame">
+        {on ? (
+          <iframe
+            ref={frame}
+            className="fp-film__embed"
+            src={youtubeEmbedSrc(id)}
+            title={title || t('site:filmPlay')}
+            allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+            allowFullScreen
+            referrerPolicy="strict-origin-when-cross-origin"
+            aria-describedby={description ? descId : undefined}
+          />
+        ) : (
+          <>
+            {poster ? <img className="fp-film__embed" src={poster} alt="" loading="lazy" decoding="async" /> : <span className="fp-film__embed fp-film__blank" aria-hidden="true" />}
+            <button type="button" className="fp-film__play" onClick={() => setOn(true)}>
+              <PlayIcon size={18} />
+              <span>{t('site:filmPlay')}</span>
+              {title ? <span className="sr-only">: {title}</span> : null}
+              {length ? <span className="fp-film__len">{length}</span> : null}
+            </button>
+          </>
+        )}
+      </div>
+      {description ? <span id={descId} className="sr-only">{description}</span> : null}
+      {caption ? <figcaption className="fp-film__cap">{caption}</figcaption> : null}
+    </figure>
+  );
+}
+
+/**
+ * ADR 1243 D2 — a `films` section with `player: 'dialog'`: each film is a tile (its
+ * poster, title and length) that opens the film in a modal dialog, playing. Escape, the
+ * close button or the backdrop closes it, stops playback (the player unmounts) and
+ * returns focus to the tile that opened it.
+ */
+function FilmDialogGallery({ films, hiddenAt, revealRef }: { films: Record<string, unknown>[]; hiddenAt: (i: number) => boolean; revealRef?: (i: number) => RefObject<HTMLLIElement> | undefined }): JSX.Element {
+  const { t } = useTranslation('cms');
+  const [open, setOpen] = useState<number | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    const el = dialog.current;
+    if (!el || open === null) return;
+    if (typeof el.showModal === 'function') { if (!el.open) el.showModal(); } else el.setAttribute('open', '');
+  }, [open]);
+  const close = (): void => {
+    const el = dialog.current;
+    if (el && typeof el.close === 'function' && el.open) el.close(); else el?.removeAttribute('open');
+    onClosed(); // the `close` event may also call it; running twice is harmless
+  };
+  const onClosed = (): void => { setOpen(null); opener.current?.focus({ preventScroll: true }); };
+  const film = open === null ? null : films[open] ?? null;
+  // A click on the backdrop (the dialog element itself, outside its body) closes it.
+  // Bound natively: the keyboard already closes a modal dialog with Escape.
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  useEffect(() => {
+    const el = dialog.current;
+    if (!el) return undefined;
+    const onBackdrop = (e: MouseEvent): void => { if (e.target === el) closeRef.current(); };
+    el.addEventListener('click', onBackdrop);
+    return () => el.removeEventListener('click', onBackdrop);
+  }, []);
+  return (
+    <>
+      <ul role="list" className="fp-film-gallery__grid fp-film-gallery__grid--tiles">
+        {films.map((f, i) => {
+          const poster = httpsOnly(f.poster);
+          return (
+            <li key={i} ref={revealRef?.(i)} tabIndex={revealRef?.(i) ? -1 : undefined} className={`fp-film-gallery__item fp-film-gallery__item--${FILM_SHAPE_CLASS[str(f.shape)] ?? '16x9'}`} hidden={hiddenAt(i)}>
+              <button type="button" className="fp-film-tile" aria-haspopup="dialog" onClick={(e) => { opener.current = e.currentTarget; setOpen(i); }}>
+                <span className="fp-film-tile__frame">
+                  {poster ? <img src={poster} alt="" loading="lazy" decoding="async" /> : <span className="fp-film__blank" aria-hidden="true" />}
+                  <span className="fp-film-tile__play" aria-hidden="true"><PlayIcon size={18} /></span>
+                </span>
+                <span className="fp-film-tile__title">{str(f.title)}</span>
+                {str(f.length) ? <span className="fp-film__len">{str(f.length)}</span> : null}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      <dialog ref={dialog} className="fp-film-dialog" aria-label={film ? str(film.title) : undefined} onClose={onClosed}>
+        {film ? (
+          <div className="fp-film-dialog__body">
+            <Button variant="quiet" size="sm" className="fp-film-dialog__close" onClick={close} aria-label={t('filmDialogClose')}><XIcon size={18} /></Button>
+            {httpsOnly(film.src) ? (
+              <video className="fp-film-dialog__video" src={httpsOnly(film.src)} poster={httpsOnly(film.poster) || undefined} controls autoPlay playsInline crossOrigin="anonymous">
+                {httpsOnly(film.captions) ? <track kind="captions" srcLang="en" src={httpsOnly(film.captions)} default /> : null}
+              </video>
+            ) : httpsOnly(film.youtubeUrl) ? (
+              <YouTubeFilm url={httpsOnly(film.youtubeUrl)} title={str(film.title)} autoStart />
+            ) : null}
+            {str(film.description) ? <p className="fp-film-dialog__text">{str(film.description)}</p> : null}
+          </div>
+        ) : null}
+      </dialog>
+    </>
+  );
+}
+
+/** ADR 1243 D5 — a `cta` band's background film: muted, looping, decorative (the band's
+ *  words carry the message), still for a reader who prefers reduced motion, with a
+ *  pause control. Paths are same-origin (checked at save). */
+function CtaVideo({ src, poster }: { src: string; poster: string }): JSX.Element {
+  const { t } = useTranslation(SITE_NS);
+  const ref = useRef<HTMLVideoElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const start = (): void => {
+    const v = ref.current;
+    if (!v) return;
+    try { void Promise.resolve(v.play()).then(() => setPlaying(true), () => setPlaying(false)); } catch { setPlaying(false); }
+  };
+  useEffect(() => { if (!prefersReducedMotion()) start(); }, [src]);
+  return (
+    <>
+      <video ref={ref} className="fp-cta__photo fp-cta__video" src={src} poster={poster} muted loop playsInline preload="metadata" aria-hidden="true" />
+      <button type="button" className="fp-cta__video-toggle" onClick={() => { if (playing) { ref.current?.pause(); setPlaying(false); } else start(); }}>
+        <span aria-hidden="true">{playing ? <PauseIcon size={16} /> : <PlayIcon size={16} />}</span>
+        <span className="sr-only">{t(playing ? 'site:heroVideoPause' : 'site:heroVideoPlay')}</span>
+      </button>
+    </>
+  );
+}
+
+function RunHero({ copy, mx = '', loop = false }: { copy: ReactNode; mx?: string; loop?: boolean }): JSX.Element {
+  const anchor = useSectionAnchor();
+  return (
+    <section {...anchor} className={`cms-public-section fp-hero fp-hero--run${mx}`}>
       <div className="fp-shell fp-hero__inner fp-hero__split">
         <div className="fp-hero__copy">{copy}</div>
-        <HeroRunLedger />
+        <HeroRunLedger loop={loop} />
       </div>
     </section>
   );
@@ -718,10 +941,11 @@ function RunHero({ copy, mx = '' }: { copy: ReactNode; mx?: string }): JSX.Eleme
  *  anywhere else this is the run hero. The demo read lives here, not in
  *  PublicSection, so only a film hero ever asks the host. */
 function FilmOrRunHero({ copy, mx = '' }: { copy: ReactNode; mx?: string }): JSX.Element {
+  const anchor = useSectionAnchor();
   const demo = useDemoMode();
   if (!demo) return <RunHero copy={copy} mx={mx} />;
   return (
-    <section className={`cms-public-section fp-hero fp-hero--film${mx}`}>
+    <section {...anchor} className={`cms-public-section fp-hero fp-hero--film${mx}`}>
       <div className="fp-shell fp-hero__inner fp-hero__stack">
         <div className="fp-hero__copy">{copy}</div>
         <HeroFilm />
@@ -1108,6 +1332,11 @@ function HeroVideo({ src, poster }: { src: string; poster?: string | undefined }
 }
 
 function PublicSection({ section }: { section: Section }): JSX.Element {
+  return <SectionAnchor sectionId={section.sectionId} root={usePublicSectionRoot(section)} />;
+}
+
+/** The section's root element; `PublicSection` puts the section's stored id on it. */
+function usePublicSectionRoot(section: Section): JSX.Element {
   const { t } = useTranslation('cms');
   const d = section.data;
   const eyebrow = str(d.eyebrow) || undefined;
@@ -1139,14 +1368,25 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
               <CtaLink label={str(d.ctaLabel2)} url={str(d.ctaUrl2)} icon={d.ctaIcon2 === 'play' ? <PlayIcon size={18} /> : undefined} />
             </div>
           ) : null}
-          {str(d.note) ? <p className="fp-hero__note">{str(d.note)}</p> : null}
+          {str(d.note) && visual !== 'form' ? <p className="fp-hero__note">{str(d.note)}</p> : null}
         </>
       );
       // The run ledger is the hero's subject, not its backdrop: it sits IN the
       // grid beside the copy (and under it on a phone) instead of floating
       // behind it and disappearing below 900px like the other visuals.
       if (visual === 'film') return <FilmOrRunHero copy={copy} mx={mx} />;
-      if (visual === 'run') return <RunHero copy={copy} mx={mx} />;
+      if (visual === 'run') return <RunHero copy={copy} mx={mx} loop={d.loop === true} />;
+      if (visual === 'form') return (
+        <section className={`cms-public-section fp-hero fp-hero--form${mx}`}>
+          <div className="fp-shell fp-hero__grid">
+            <div className="fp-hero__copy">{copy}<div className="fp-hero__contact">{str(d.imageToken) ? <img className="fp-hero__portrait" src={assetUrl(str(d.imageToken))} alt={str(d.alt)} /> : null}{str(d.note) ? <p className="fp-hero__note">{str(d.note)}</p> : null}</div></div>
+            {str(d.formId) ? <div className="fp-hero__form">
+              {str(d.formHeading) ? <h2 id={headingSlug(str(d.formHeading))} className="fp-h2">{str(d.formHeading)}</h2> : null}
+              <Suspense fallback={<div role="status"><Skeleton /></div>}><LazyPublicFormRenderer formId={str(d.formId)} hideTitle={Boolean(str(d.formHeading))} /></Suspense>
+            </div> : null}
+          </div>
+        </section>
+      );
       // ADR 0920 D3 — the example plan sits IN the grid beside the copy (the
       // run-ledger model), and under it on a phone.
       // ADR 1080 D7 — the queue sits in the same grid as the plan card.
@@ -1177,6 +1417,21 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
       // competes with it). Without a src it falls through to the default art.
       // Same-origin paths only, checked again here: a stored or mirrored section
       // that bypassed the validator never loads another origin's film.
+      // ADR 1243 D9 (a correction to ADR 1150 D3's "always band") — `placement: 'cover'`
+      // sets the copy ON the film or photo, which fills the section, over a scrim that
+      // keeps inverse text at AA contrast. Opt-in: without it, nothing changes.
+      if (d.placement === 'cover' && ((visual === 'video' && isInternal(str(d.videoSrc))) || (visual === 'image' && str(d.imageToken)))) {
+        return (
+          <section className={`cms-public-section fp-hero fp-hero--cover fp-tone fp-tone--inverse${mx}`}>
+            <div className="fp-hero__cover-media">
+              {visual === 'video'
+                ? <HeroVideo src={str(d.videoSrc)} poster={isInternal(str(d.posterSrc)) ? str(d.posterSrc) : undefined} />
+                : <img className="fp-hero__photo" src={assetUrl(str(d.imageToken))} alt={str(d.alt)} />}
+            </div>
+            <div className="fp-shell fp-hero__inner fp-hero__cover-copy">{copy}</div>
+          </section>
+        );
+      }
       if (visual === 'video' && isInternal(str(d.videoSrc))) {
         return (
           <section className={`cms-public-section fp-hero fp-hero--band fp-hero--video${mx}`}>
@@ -1280,7 +1535,20 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
       );
       }
 
-    case 'richText':
+    case 'richText': {
+      const rawLabels = d.sourceLabels ?? d.sources;
+      const labels = Array.isArray(rawLabels) ? rawLabels.filter((value): value is string => typeof value === 'string') : [];
+      const lede = str(d.lede);
+      const editorial = Boolean(lede || labels.length);
+      const body = <>
+        {lede ? <p className="fp-prose__p">{inlineMarkdown(lede, 'intro')}</p> : null}
+        <RichText text={str(d.text)} className="fp-prose__p" sources={d.sources === true} />
+        {labels.length ? <ul role="list" className="fp-sources">{labels.map((label, index) => <li key={index}>{label}</li>)}</ul> : null}
+      </>;
+      const visualCopy = <>
+        {editorial && str(d.quote) ? <blockquote className="fp-prose__quote"><p>{str(d.quote)}</p></blockquote> : null}
+        {body}
+      </>;
       // ADR 0920 D5 — with a `chat` picture the copy and the picture sit side by side.
       if (d.visual === 'chat' && d.chat) {
         return (
@@ -1288,7 +1556,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
             <div className="fp-shell fp-prose__split">
               <div className="fp-prose__copy">
                 <SectionHead eyebrow={eyebrow} heading={heading} />
-                <div className="fp-prose__body"><RichText text={str(d.text)} className="fp-prose__p" sources={d.sources === true} /></div>
+                <div className="fp-prose__body">{visualCopy}</div>
               </div>
               <ChatCard chat={d.chat} />
             </div>
@@ -1304,7 +1572,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
             <div className={`fp-shell fp-prose__split${d.side === 'start' ? ' fp-prose__split--start' : ''}`}>
               <div className="fp-prose__copy">
                 <SectionHead eyebrow={eyebrow} heading={heading} />
-                <div className="fp-prose__body"><RichText text={str(d.text)} className="fp-prose__p" sources={d.sources === true} /></div>
+                <div className="fp-prose__body">{visualCopy}</div>
               </div>
               <RichTextCard card={d.card} />
             </div>
@@ -1318,7 +1586,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
             <div className={`fp-shell fp-prose__split${d.side === 'start' ? ' fp-prose__split--start' : ''}`}>
               <div className="fp-prose__copy">
                 <SectionHead eyebrow={eyebrow} heading={heading} />
-                <div className="fp-prose__body"><RichText text={str(d.text)} className="fp-prose__p" sources={d.sources === true} /></div>
+                <div className="fp-prose__body">{visualCopy}</div>
               </div>
               <figure className="fp-prose__figure">
                 <ColumnShot token={str(d.imageToken)} alt={str(d.alt)} frameUrl={str(d.frameUrl)} className="fp-prose__shot" />
@@ -1327,6 +1595,15 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
             </div>
           </section>
         );
+      }
+      // ADR 1061 — editorial split: a sticky quote/head, prose and source labels.
+      if (editorial) {
+        return <section className={`cms-public-section fp-section fp-prose fp-editorial${sx}${mx}`}>
+          <div className="fp-shell fp-editorial__grid">
+            <div className="fp-editorial__head"><SectionHead eyebrow={eyebrow} heading={heading} />{str(d.quote) ? <blockquote className="fp-editorial__quote">{str(d.quote)}</blockquote> : null}</div>
+            <div className="fp-prose__body">{body}</div>
+          </div>
+        </section>;
       }
       return (
         <section className={`cms-public-section fp-section fp-prose${sx}${mx}`}>
@@ -1338,10 +1615,11 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
                 <blockquote className="fp-prose__quote"><p>{str(d.quote)}</p></blockquote>
               </div>
             ) : <SectionHead eyebrow={eyebrow} heading={heading} />}
-            <div className="fp-prose__body"><RichText text={str(d.text)} className="fp-prose__p" sources={d.sources === true} /></div>
+            <div className="fp-prose__body">{body}</div>
           </div>
         </section>
       );
+    }
 
     case 'image': {
       // ADR 1032 — an optional head over the figure, and a browser frame (a
@@ -1372,17 +1650,19 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
       // #6150 — a photo behind the band (`imageToken`, alt required at save) and the
       // hero's queue card beside the copy (`queue`). Unset, the markup is unchanged.
       const ctaPhoto = str(d.imageToken);
+      // ADR 1243 D5 — a background film (same-origin paths; a poster is required with it).
+      const ctaFilm = isInternal(str(d.videoSrc)) && isInternal(str(d.posterSrc)) ? { src: str(d.videoSrc), poster: str(d.posterSrc) } : null;
       const ctaQueue = typeof d.queue === 'object' && d.queue !== null;
       return (
         // ADR 1062 D4 — `split` puts the copy at the start and the button (with
         // its `note`) at the end on wide screens; `start` keeps the button under
         // left-aligned copy. A `note` ("No card needed") sits under the button.
-        <section className={`cms-public-section fp-section fp-cta${d.align === 'start' ? ' fp-cta--start' : d.align === 'split' ? ' fp-cta--split' : ''}${ctaPhoto ? ' fp-cta--photo' : ''}${ctaQueue ? ' fp-cta--queue' : ''}${sx}${mx}`}>
-          {ctaPhoto ? <img className="fp-cta__photo" src={assetUrl(ctaPhoto)} alt={str(d.alt)} loading="lazy" decoding="async" /> : null}
+        <section className={`cms-public-section fp-section fp-cta${d.align === 'start' ? ' fp-cta--start' : d.align === 'split' ? ' fp-cta--split' : ''}${ctaPhoto || ctaFilm ? ' fp-cta--photo' : ''}${ctaFilm ? ' fp-cta--film' : ''}${ctaQueue ? ' fp-cta--queue' : ''}${sx}${mx}`}>
+          {ctaFilm ? <CtaVideo src={ctaFilm.src} poster={ctaFilm.poster} /> : ctaPhoto ? <img className="fp-cta__photo" src={assetUrl(ctaPhoto)} alt={str(d.alt)} loading="lazy" decoding="async" /> : null}
           <div className="fp-shell fp-cta__inner">
             <div className="fp-cta__copy">
               {eyebrow ? <p className="fp-eyebrow fp-eyebrow--accent">{eyebrow}</p> : null}
-              {heading ? <h2 id={headingSlug(stripHeadingEmphasis(heading))} className="fp-cta__title"><HeadingText text={heading} /></h2> : null}
+              {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-cta__title"><HeadingText text={heading} /></SectionTitle> : null}
               {str(d.subheading) ? <p className="fp-cta__lede">{str(d.subheading)}</p> : null}
             </div>
             <div className="fp-cta__actions">
@@ -1421,12 +1701,18 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
       // Inline markdown like every other columns text field, so a link in the
       // footnote renders as a link instead of `[label](/url)` source.
       // ADR 1069 D2 — `noteStyle: 'callout'` boxes the footnote with a mark.
-      const note = !str(d.note) ? null : d.noteStyle === 'callout' ? (
+      const noteText = !str(d.note) ? null : d.noteStyle === 'callout' ? (
         <p className="fp-cols__note fp-cols__note--callout">
           <span className="fp-cols__note-mark" aria-hidden="true">!</span>
           <span>{inlineMarkdown(str(d.note), 'cols-note')}</span>
         </p>
       ) : <p className="fp-cols__note">{inlineMarkdown(str(d.note), 'cols-note')}</p>;
+      // ADR 1243 D10 — the section's one button, centred under the grid and above the
+      // footnote. It rides `note`, which every layout already places under its grid.
+      const colCta = str(d.ctaLabel) && str(d.ctaUrl)
+        ? <div className="fp-cols__cta"><CtaLink label={str(d.ctaLabel)} url={str(d.ctaUrl)} primary /></div>
+        : null;
+      const note = colCta || noteText ? <>{colCta}{noteText}</> : null;
 
       // ADR 1064 P3b — tiles with `filter: true`: chips filter the tiles by their
       // badge, and each badge is coloured by the column's status flags.
@@ -1559,6 +1845,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
                   );
                 })}
               </dl>
+              {colCta}
             </div>
           </section>
         );
@@ -1680,6 +1967,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
                     {rowsList}
                   </div>
                 ) : rowsList}
+                {colCta}
               </div>
             </section>
           );
@@ -1696,6 +1984,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
                   </li>
                 ))}
               </ul>
+              {colCta}
             </div>
           </section>
         );
@@ -1733,7 +2022,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
                 <div className="fp-incidents__side">
                   {str(d.lede) ? <p className="fp-head__lede">{inlineMarkdown(str(d.lede), 'lede')}</p> : null}
                   {list}
-                  {incidentNote}
+                  {colCta}{incidentNote}
                 </div>
               </div>
             </section>
@@ -1744,7 +2033,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
             <div className="fp-shell">
               <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.lede) || undefined} />
               {list}
-              {incidentNote}
+              {colCta}{incidentNote}
             </div>
           </section>
         );
@@ -1861,6 +2150,30 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
           </section>
         );
       }
+      // ADR 1243 D6 — a logo strip: one centred, wrapping row of marks, no cards.
+      // A mark with a link is the link; the alt text names it.
+      if (layout === 'logos') {
+        return (
+          <section className={`cms-public-section fp-section fp-logos-section${sx}${mx}`}>
+            <div className="fp-shell">
+              <SectionHead eyebrow={eyebrow} heading={heading} lede={str(d.lede) || undefined} />
+              <ul role="list" className={`fp-logos${d.monochrome === true ? ' fp-logos--mono' : ''}`}>
+                {cols.filter((c) => str(c.imageToken)).map((c, i) => {
+                  const img = <img className="fp-logos__img" src={assetUrl(str(c.imageToken))} alt={str(c.alt)} loading="lazy" decoding="async" />;
+                  return (
+                    <li key={i} className="fp-logos__item">
+                      {isInternal(str(c.href)) ? <Link className="fp-logos__link" to={str(c.href)}>{img}</Link>
+                        : str(c.href) && isSafeHref(str(c.href)) ? <a className="fp-logos__link" href={str(c.href)} rel="noopener noreferrer">{img}</a>
+                        : img}
+                    </li>
+                  );
+                })}
+              </ul>
+              {note}
+            </div>
+          </section>
+        );
+      }
       // ADR 1029 D5 — a marquee: the items' titles drifting sideways, pausable.
       if (layout === 'marquee') {
         return (
@@ -1911,6 +2224,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
                   </li>
                 ))}
               </ol>
+              {colCta}
             </div>
           </section>
         );
@@ -1938,6 +2252,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
                   return <li key={i}>{card}</li>;
                 })}
               </ul>
+              {colCta}
             </div>
           </section>
         );
@@ -1962,6 +2277,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
                   </li>
                 ))}
               </ol>
+              {colCta}
             </div>
           </section>
         );
@@ -1985,6 +2301,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
                   </li>
                 ))}
               </ol>
+              {colCta}
             </div>
           </section>
         );
@@ -2014,6 +2331,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
                   return <article key={i} className="fp-showcase-card">{cardInner}</article>;
                 })}
               </div>
+              {colCta}
             </div>
           </section>
         );
@@ -2063,7 +2381,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
         <section className={`cms-public-section${mx}`}>
           <div className="fp-shell">
             {eyebrow ? <p className="fp-eyebrow">{eyebrow}</p> : null}
-            {heading ? <h2 id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2"><HeadingText text={heading} /></h2> : null}
+            {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2"><HeadingText text={heading} /></SectionTitle> : null}
             <ProductGridSection storeOrgId={str(d.storeOrgId)} productIds={Array.isArray(d.productIds) ? (d.productIds as unknown[]).filter((x): x is string => typeof x === 'string') : []} />
           </div>
         </section>
@@ -2171,7 +2489,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
         <section className={`cms-public-section${mx}`}>
           <div className="fp-shell">
             {eyebrow ? <p className="fp-eyebrow">{eyebrow}</p> : null}
-            {heading ? <h2 id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2"><HeadingText text={heading} /></h2> : null}
+            {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2"><HeadingText text={heading} /></SectionTitle> : null}
             <Suspense fallback={<div className="u-p-2" role="status"><Skeleton /></div>}>
               <LazyPublicFormRenderer formId={formId} hideTitle={Boolean(heading)} submitLabel={str(d.submitLabel) || undefined} />
             </Suspense>
@@ -2190,7 +2508,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
         <section className={`cms-public-section${mx}`}>
           <div className="fp-shell">
             {eyebrow ? <p className="fp-eyebrow">{eyebrow}</p> : null}
-            {heading ? <h2 id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2"><HeadingText text={heading} /></h2> : null}
+            {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2"><HeadingText text={heading} /></SectionTitle> : null}
             <EntityListSection
               tenantId={str(d.tenantId)} typeName={str(d.typeName)}
               titleField={str(d.titleField)} bodyField={str(d.bodyField) || undefined}
@@ -2210,7 +2528,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
         <section className={`cms-public-section${mx}`}>
           <div className="fp-shell">
             {eyebrow ? <p className="fp-eyebrow">{eyebrow}</p> : null}
-            {heading ? <h2 id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2"><HeadingText text={heading} /></h2> : null}
+            {heading ? <SectionTitle id={headingSlug(stripHeadingEmphasis(heading))} className="fp-h2"><HeadingText text={heading} /></SectionTitle> : null}
             <EntityDetailSection
               tenantId={str(d.tenantId)} typeName={str(d.typeName)} entityId={str(d.entityId)}
               titleField={str(d.titleField)} bodyField={str(d.bodyField) || undefined}
@@ -2294,7 +2612,7 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
     }
 
     // ADR 1080 D1–D4 — the design section types; ADR 1105 the two worksheets.
-    case 'statusTable': case 'dateCalc': case 'conversation': case 'featureIndex': case 'decisionTree': case 'scheduleSim': case 'marginCalc': case 'allowanceGap': case 'partyViews': case 'stageChart':
+    case 'statusTable': case 'dateCalc': case 'conversation': case 'featureIndex': case 'decisionTree': case 'scheduleSim': case 'marginCalc': case 'allowanceGap': case 'partyViews': case 'stageChart': case 'downtimeCalc': case 'embed':
       return <DesignSection section={section} sx={`${sx}${mx}`} />;
 
     case 'faq': {
@@ -2349,7 +2667,8 @@ function PublicSection({ section }: { section: Section }): JSX.Element {
     }
 
     case 'video':
-      return <VideoSection d={d} eyebrow={eyebrow} heading={heading} sx={`${sx}${mx}`} />;
+      // Called, not mounted: it has no hooks, so its root is stamped like the ones here.
+      return VideoSection({ d, eyebrow, heading, sx: `${sx}${mx}` });
 
     case 'films':
       return <FilmsSection d={d} eyebrow={eyebrow} heading={heading} sx={`${sx}${mx}`} />;
@@ -2612,8 +2931,13 @@ function EditorPreview({ section }: { section: Section }): JSX.Element {
 }
 
 /** Render one typed section in editor or public mode. */
-export function RenderSection({ section, mode = 'editor' }: { section: Section; mode?: SectionRenderMode }): JSX.Element {
-  return mode === 'public' ? <PublicSection section={section} /> : <EditorPreview section={section} />;
+export function RenderSection({ section, mode = 'editor', pageTitle = false }: {
+  section: Section; mode?: SectionRenderMode;
+  /** ADR 1244 — this section's heading is the page's <h1> (see `pageTitleSectionIndex`). */
+  pageTitle?: boolean;
+}): JSX.Element {
+  const out = mode === 'public' ? <PublicSection section={section} /> : <EditorPreview section={section} />;
+  return pageTitle ? <PageTitleContext.Provider value>{out}</PageTitleContext.Provider> : out;
 }
 
 /** Render an ordered list of sections.
@@ -2625,8 +2949,11 @@ export function RenderSection({ section, mode = 'editor' }: { section: Section; 
  * working, so the affordance is an overlay chip, not a whole-block hijack).
  * The wrapper div exists ONLY on this path — the public page's markup (and
  * its `.cms-public-page > .cms-public-section` stagger) is untouched. */
-export function RenderSections({ sections, mode = 'editor', onEditSection, selectedSectionId }: {
+export function RenderSections({ sections, mode = 'editor', onEditSection, selectedSectionId, pageTitle = false }: {
   sections: Section[];
+  /** ADR 1244 — a published page that owns no other <h1>: with no hero, its first
+   *  section heading becomes the <h1>. Pages with their own <h1> (a post, Pricing) omit it. */
+  pageTitle?: boolean;
   mode?: SectionRenderMode;
   onEditSection?: (sectionId: string) => void;
   /** The page workspace's selected section, outlined on the page. */
@@ -2634,7 +2961,8 @@ export function RenderSections({ sections, mode = 'editor', onEditSection, selec
 }): JSX.Element {
   const { t } = useTranslation('cms');
   const list = Array.isArray(sections) ? sections : [];
-  if (!onEditSection) return <>{list.map((s) => <RenderSection key={s.sectionId} section={s} mode={mode} />)}</>;
+  const titleAt = pageTitle ? pageTitleSectionIndex(list) : -1;
+  if (!onEditSection) return <>{list.map((s, i) => <RenderSection key={s.sectionId} section={s} mode={mode} pageTitle={i === titleAt} />)}</>;
   return (
     <>
       {list.map((s) => (

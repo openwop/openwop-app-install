@@ -1,0 +1,146 @@
+# Release tooling that scripts/sync-release-tooling.sh carries to the white-label
+# repos. Paths are relative to scripts/.
+#
+# ROOTS (plain lines): the release and deploy entry points, plus the test
+# scripts that exercise them. The sync carries the transitive closure of every
+# scripts/ file these use (hard or guarded references, as
+# scripts/lib/release-tooling.mjs reads them), so a helper a root starts
+# sourcing arrives with it. A test moves with the files it tests: if the white-label
+# kept an old test beside a new script, its gate would red on the sync.
+#
+# EXCLUDES (`!pattern [soft]  # why`): subsystems that are not release tooling.
+# The closure stops at them. A hard reference to an excluded file still needs that
+# file to exist in the white-label after the merge; if it does not, the sync skips
+# the referring file. An entry marked `soft` drops that requirement: it means every
+# caller survives the file being absent, which was checked by reading each call
+# site (see the reason). `*` matches any run of characters, `/` included (as
+# readList in scripts/lib/release-tooling.mjs implements it).
+#
+# DATA FILES. The reader treats every file-shaped token in a file as a reference,
+# so a data file that NAMES repo paths (a table of tests, a baseline) pulls every
+# path it names into the closure. Exclude such a file when it is the repo's own
+# data. Re-run `node scripts/lib/release-tooling.mjs closure --repo . --rev HEAD
+# --list scripts/release-tooling.list` after editing this list, and justify every
+# file it prints as release tooling.
+
+# Deploy
+deploy.sh
+preflight-deploy.sh
+verify-deploy.sh
+update-env.sh
+lib/firebase-identity.sh
+
+# Merge train, gate scheduling, the release bus
+merge-train.sh
+batch.sh
+heavy.sh
+# merge-train.sh sources it under `[ -f ]` and calls into it only with
+# OPENWOP_REMOTE_GATE=1, but test-merge-train-bisect.sh and -allocate.sh copy it
+# into their fixture (hard), and it must match the merge-train.sh that sources
+# it. A root, so the remote-gate exclude below does not stop it; the rest of
+# the remote gate stays excluded.
+lib/remote-gate-train.sh
+preflight-suite.sh
+lib/release-bus.mjs
+lib/release-bus.sh
+
+# Their tests
+test-deploy-gates.sh
+test-deploy-smoke.sh
+test-deploy-smoke.mjs
+test-owned-deploy.mjs
+test-firebase-identity.sh
+test-merge-train-bisect.sh
+test-merge-train-allocate.sh
+test-batch.sh
+test-batch-auto.sh
+test-release-bus.sh
+test-heavy.sh
+test-preflight-suite.sh
+test-preflight-gate-age.sh
+test-pin-node.sh
+test-ci-claims.sh
+test-broker-observe.mjs
+
+# The local gate. preflight-suite.sh names it only in env values and ps patterns;
+# test-preflight-suite.sh, test-preflight-gate-age.sh, test-deploy-gates.sh and
+# test-broker-observe.mjs read it as a fixture (hard). It runs every product check
+# in the repo, so it is synced with the full bundle, never here.
+!ci.sh
+# The gate's own self-test: it covers ci.sh's lanes as much as merge-train's lock,
+# so it moves with ci.sh. Not referenced by any root; listed so nobody adds it as one.
+!test-gate-tooling.sh
+# Tracegate (ADR 0880), its daemon and the vendored tracegate-ci package.
+# merge-train.sh imports tracegate.mjs only inside `… 2>/dev/null || echo "?"` and
+# `… ) || true` (it prints "?" or finds no red files); lib/broker-observe.sh starts
+# the vendored broker detached under `|| true`. test-ci-claims.sh and
+# test-broker-observe.mjs read tracegate-daemon.sh as a fixture, so that one is
+# hard. The first matching exclude wins.
+!tracegate-daemon.sh
+!tracegate.mjs soft
+!tracegate-*.sh soft
+!tracegate-package* soft
+!lib/tracegate-* soft
+!vendor/* soft
+# The remote gate VM (ADR 0863 D9). lib/remote-gate-train.sh (a root above)
+# names remote-gate-install-controller.sh only under a guard.
+!lib/remote-gate-* soft
+!remote-gate* soft
+# Conformance certification: the known-red/blocked lists are each repo's own
+# measurement against its own pin, never upstream's. deploy.sh runs
+# check-conformance-major2.sh (hard), so it must exist; every white-label has it.
+!check-conformance-major2.sh
+!conformance-v2-known-*.txt
+# The deployed host's wire claims (verify-deploy.sh runs it, hard). A conformance
+# check of the product, synced with the product.
+!check-wire-claims.mjs
+# Pack pin drift (preflight-deploy.sh runs it, hard): a product check over the
+# repo's own packs, and pin-drift-known.json is the repo's own data.
+!check-pack-pin-drift.mjs
+!pin-drift-known.json
+# The docs lane's opaque-test table (ADR 1228). It is this repo's own data: each row
+# classifies one of THIS repo's tests at a blob and commit of this repo, and its
+# `runs` column names the product scripts those tests spawn (check-billing-config,
+# build-whitelabel-zip, pg-live-lane, restore-drill, upgrade-plan, ...). Read as
+# references, those names pulled ~27 product scripts into the closure (measured
+# 2026-12-12: 96 files with it, 69 without). soft: lib/docs-lane.mjs reads it with
+# `git show` inside a try/catch and, when it is absent, refuses the docs lane
+# ("opaque classification unreadable"), so the train runs its full re-gate.
+!docs-lane-opaque.tsv soft
+# The gate-machine pool (ADR 1233) and its vitest sharding: part of the gate, like
+# ci.sh and the remote gate, not of the train. soft: merge-train.sh sources
+# lib/gate-pool-hook.sh under `[ -f ]`, and the hook calls gate-pool.mjs only when
+# OPENWOP_GATE_POOL_JOB is set (set only by the pool's own worker); inside a pool
+# job with the file absent it refuses to land, fail-closed.
+!lib/gate-pool.mjs soft
+!gate-pool.sh soft
+!vitest-shard.mjs soft
+# Product checks and vendoring. Nothing in the closure should reach them; listed
+# so that a new data file or a new edge naming one stops here instead of syncing
+# the product's own checks. Not soft: a hard reference to one of them from release
+# tooling is a mistake to look at, so the sync must see the file present.
+!check-billing-config.mjs
+!build-whitelabel-zip.sh
+!pg-live-lane.sh
+!restore-drill.sh
+!upgrade-plan.mjs
+!check-branding.sh
+!check-adr-refs.mjs
+!check-metric-labels.mjs
+!check-v1-reliance.mjs
+!v1RelianceScan.mjs
+!v1-reliance-baseline.json
+!check-vendored-fixtures.mjs
+!check-feature-import-boundary.mjs
+!feature-import-boundary.allowlist.json
+!gen-distribution.mjs
+!gen-steward-manifest.mjs
+!ads-sandbox-verify.mjs
+!ui-plugin-operator-trust.mjs
+!sync-*.sh
+!lib/pack-content-digest.mjs
+!lib/adopter-pack-manifest.mjs
+!lib/packNodeReach.mjs
+!lib/side-effect-floor.mjs
+!lib/distribution-import-closure.mjs
+!distribution-import-closure.allowlist.json

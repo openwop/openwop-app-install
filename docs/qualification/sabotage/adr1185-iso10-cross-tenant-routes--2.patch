@@ -1,0 +1,10 @@
+--- a/backend/typescript/src/routes/runs.ts
++++ b/backend/typescript/src/routes/runs.ts
+@@ -1672,6 +1672,7 @@
+   // deletion surface (see admin.ts); this is sample-app cleanup UX. Tenant-
+   // scoped: a caller may only delete a run under its own tenant, and a miss
+   // returns 404 (never reveal another tenant's run by id). Returns 204.
++  app.get('/runs/:runId/zz-breakit-probe', (_req, res) => { res.status(204).end(); });
+   app.delete(['/runs/:runId', vendorPath('/runs/:runId')], async (req, res, next) => {
+     try {
+       const principal = req.principal;

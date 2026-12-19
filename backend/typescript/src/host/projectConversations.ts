@@ -28,8 +28,12 @@ export async function postSystemNotice(tenantId: string, conversationId: string,
     messageId: randomUUID(), sessionId: conversationId, role: 'system', content,
     meta: JSON.stringify(meta), authorSubject: null, createdAt: new Date().toISOString(),
   };
+  // ADR 0695 sweep (2026-12-19) — `appendChatMessage` bumps `message_count` and
+  // `updated_at` ATOMICALLY with the insert, and its contract says callers must
+  // not bump again. The `updateChatSession({ messageCount: session.messageCount
+  // + 1 })` that followed wrote back a count read BEFORE the append, so any
+  // concurrent append's atomic bump was overwritten (a lost update). Removed.
   await hostExtStorage().appendChatMessage(record);
-  await hostExtStorage().updateChatSession(tenantId, conversationId, { messageCount: session.messageCount + 1, updatedAt: new Date().toISOString() });
   publishChatMessageAppended(record, tenantId);
 }
 

@@ -1,7 +1,7 @@
 /**
  * ADR 0789 — seeded workflows are ONE global definition shared by every seeded
  * tenant (`wf.seed.*` — `host/seedWorkflows.ts`; `openwop-app.authored.*` —
- * `host/workflowAuthorSeed.ts`; two demo walkthroughs — `host/demoWalkthroughsSeed.ts`).
+ * `host/workflowAuthorSeed.ts`; two demo walkthroughs — `features/walkthroughs/demoSeed.ts`).
  * Only OWNERSHIP is per tenant. So any write a tenant makes to "its" seeded
  * workflow must never reach the shared row: otherwise one tenant's builder save
  * changes the steps every other seeded tenant runs, with that tenant's own keys.
@@ -35,7 +35,7 @@ import type { RunRecord } from '../src/types.js';
 import { getSetCookies } from './headerCookies.js';
 import { seedZeroConfigWorkflows, retractInternalSeedOwnership, seedWorkflowId } from '../src/host/seedWorkflows.js';
 import { seedWorkflowAuthorShowcase, WORKFLOW_AUTHOR_SHOWCASE } from '../src/host/workflowAuthorSeed.js';
-import { seedDemoWalkthroughs, DEMO_WALKTHROUGHS } from '../src/host/demoWalkthroughsSeed.js';
+import { seedDemoWalkthroughs, DEMO_WALKTHROUGHS } from '../src/features/walkthroughs/demoSeed.js';
 import { listOwned, getOwned, recordOwnership, isSharedWorkflowId, setPublishedRevision, purgeTenantOwnedWorkflowDefs } from '../src/host/workflowOwnership.js';
 import { putWorkflowBudget, getWorkflowBudget } from '../src/host/workflowBudgets.js';
 import { putDebugPin, listDebugPins } from '../src/host/workflowDebugPins.js';

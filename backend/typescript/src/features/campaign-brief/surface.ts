@@ -157,6 +157,11 @@ export function buildCampaignBriefSurface(scope: BundleScope): FeatureSurface {
         hooks: (await listHooks(tenantId, brief.orgId, { status: 'tested', limit: 20 }))
           .map((h) => ({ id: h.id, text: h.text, format: h.format, ...(h.angleId ? { angleId: h.angleId } : {}) })),
         contextText: assembleBriefContextText(brief, personas),
+        // GEN-04 — the persona ids in the order the Audience section of
+        // `contextText` lists them (the same `personas` array), so a generator can
+        // point at ONE entry by its position. The context names personas by name
+        // only; an id is not in it.
+        personaOrder: personas.map((p) => p.id),
         ...validateBrief(brief),
       };
     },

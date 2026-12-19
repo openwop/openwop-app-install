@@ -107,31 +107,46 @@ export async function resolveMoodBoardNames(b: CreativeBrief): Promise<Map<strin
  *  the selection notes + the internal needsAsset note; `'shared'` (the public
  *  page) renders neither. The PDF renderer owns its visible title; only that
  *  producer passes includeTitle:false. Other Markdown keeps its H1. */
-export function briefToMarkdown(b: CreativeBrief, opts: { moodBoardNames: ReadonlyMap<string, string>; audience: 'internal' | 'shared'; includeTitle?: boolean }): string {
+/** PRO-05 — who a brief PDF is written for. `internal` is the team's own copy.
+ *  `agency` is the whole brief without the team's working notes. `contractor` is
+ *  what a person needs to make the asset: no messaging strategy and no reasons
+ *  behind the directions. */
+export type BriefPdfAudience = 'internal' | 'contractor' | 'agency';
+export const BRIEF_PDF_AUDIENCES: readonly BriefPdfAudience[] = ['internal', 'contractor', 'agency'];
+const OUTSIDE_LABEL: Record<Exclude<BriefPdfAudience, 'internal'>, string> = { contractor: 'Contractor', agency: 'Agency' };
+
+export function briefToMarkdown(b: CreativeBrief, opts: { moodBoardNames: ReadonlyMap<string, string>; audience: BriefPdfAudience | 'shared'; includeTitle?: boolean }): string {
+  const internal = opts.audience === 'internal';
+  const production = opts.audience === 'contractor';
   const lines: string[] = [
     ...(opts.includeTitle === false ? [] : [`# ${b.title}`, '']),
     `**Asset type:** ${b.assetType} · **Status:** ${b.status} · **Version:** ${b.version}`,
+    // A copy leaving the team names its reader, and says so when nobody has approved it.
+    ...(opts.audience === 'contractor' || opts.audience === 'agency'
+      ? ['', `**Prepared for:** ${OUTSIDE_LABEL[opts.audience]}${b.status === 'approved' ? '' : ' · **Not approved yet.** Do not start work from this copy.'}`]
+      : []),
     '',
     '## Scene',
     b.sceneDescription,
   ];
+  if (b.subject) lines.push('', '## Subject', b.subject);
   if (b.composition) lines.push('', '## Composition', b.composition);
   if (b.cameraAngle || b.lighting) lines.push('', '## Camera & lighting', [b.cameraAngle, b.lighting].filter(Boolean).join(' · '));
   if (b.brandPalette?.length) lines.push('', '## Brand palette', b.brandPalette.join(', '));
-  if (b.messagingIntent) lines.push('', '## Messaging intent', b.messagingIntent);
-  if (b.platformSpec) lines.push('', '## Platform spec', [b.platformSpec.platform, b.platformSpec.format, b.platformSpec.textRulePct !== undefined ? `text ≤ ${b.platformSpec.textRulePct}%` : ''].filter(Boolean).join(' · '));
+  if (b.messagingIntent && !production) lines.push('', '## Messaging intent', b.messagingIntent);
+  if (b.platformSpec) lines.push('', '## Platform spec', [b.platformSpec.platform, b.platformSpec.format, b.platformSpec.widthPx && b.platformSpec.heightPx ? `${b.platformSpec.widthPx} × ${b.platformSpec.heightPx} px` : '', b.platformSpec.textRulePct !== undefined ? `text ≤ ${b.platformSpec.textRulePct}%` : ''].filter(Boolean).join(' · '));
   if (b.directions.length > 0) {
     lines.push('', '## Creative directions');
-    for (const d of b.directions) lines.push(`- **${d.label}**${d.rationale ? ` — ${d.rationale}` : ''}`);
+    for (const d of b.directions) lines.push(`- **${d.label}**${d.rationale && !production ? ` — ${d.rationale}` : ''}`);
   }
   const board = b.moodBoard
     .map((m) => ({ name: opts.moodBoardNames.get(m.mediaAssetId), note: m.note }))
     .filter((m): m is { name: string; note: string | undefined } => Boolean(m.name));
   if (board.length > 0) {
     lines.push('', '## Mood board');
-    for (const m of board) lines.push(`- ${m.name}${opts.audience === 'internal' && m.note ? ` — ${m.note}` : ''}`);
+    for (const m of board) lines.push(`- ${m.name}${internal && m.note ? ` — ${m.note}` : ''}`);
   }
-  if (opts.audience === 'internal' && b.needsAssetNote) lines.push('', '> ' + b.needsAssetNote);
+  if (internal && b.needsAssetNote) lines.push('', '> ' + b.needsAssetNote);
   return lines.join('\n');
 }
 
@@ -320,9 +335,13 @@ export function registerCreativeBriefsRoutes(deps: RouteDeps): void {
       const { orgId, tenantId } = await authz(req, 'workspace:read');
       const b = await getBrief(tenantId, orgId, req.params.briefId);
       if (!b) throw notFound(req.params.briefId);
-      const pdf = await renderMarkdownToPdf(briefToMarkdown(b, { moodBoardNames: await resolveMoodBoardNames(b), audience: 'internal', includeTitle: false }), { title: b.title });
+      // PRO-05 — absent means the team's own copy, as before; anything else must be a known reader.
+      const asked = (req.body as { audience?: unknown } | undefined)?.audience;
+      const audience = asked === undefined || asked === null ? 'internal' : BRIEF_PDF_AUDIENCES.find((a) => a === asked);
+      if (!audience) throw new OpenwopError('validation_error', `audience must be one of: ${BRIEF_PDF_AUDIENCES.join(', ')}.`, 400, { field: 'audience' });
+      const pdf = await renderMarkdownToPdf(briefToMarkdown(b, { moodBoardNames: await resolveMoodBoardNames(b), audience, includeTitle: false }), { title: b.title });
       res.setHeader('content-type', 'application/pdf');
-      res.setHeader('content-disposition', `attachment; filename="${b.title.replace(/[^\w.-]+/g, '_').slice(0, 80)}.pdf"`);
+      res.setHeader('content-disposition', `attachment; filename="${b.title.replace(/[^\w.-]+/g, '_').slice(0, 80)}${audience === 'internal' ? '' : `_${audience}`}.pdf"`);
       res.send(pdf);
     } catch (err) { next(err); }
   });

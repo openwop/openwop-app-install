@@ -418,6 +418,36 @@ expressible scope today; that is a follow-up `comments:write` scope in
       lane; the same `SYSTEM_MINT_ONLY` rule probably applies (CRM's to decide).
 
 
+> **ADDED 2026-12-18 (Campaign Studio GOV-05): a due time on one review.**
+> "Send for review" takes an optional `dueAt` (ISO 8601). It is stored on the
+> change set (`reviewDueAt`) and becomes that review's own ladder
+> (`approval.ts` `reviewDueLadder`, swept by the existing `approvalSla.ts`
+> per-row pass): the client's approvers are reminded a day before, or halfway
+> when under two days are left, and at the due time the client's owners and
+> admins are told. A due time decides nothing. Only the 14-day expiry rejects,
+> and it is unchanged.
+>
+> - **Bounds:** at least an hour away and at most 13 days, so every rung falls
+>   before the expiry. Anything else is a typed 400 and the change does not
+>   enter review.
+> - **Fixed as review opens.** A repeat of the call keeps the first time. There
+>   is no route to change it; a change that needs a new time is regenerated.
+> - **A single-decision review now carries a row policy** when it has a due
+>   time: `requiredApprovals: 1` plus the ladder. Every reader treats one
+>   required approval as "not a quorum" (`evaluateQuorum`, `reviewProjection`),
+>   so one decision still resolves it; the test approves such a row to hold
+>   that. A two-party row keeps its parties and expiry and gains the two rungs.
+> - **A row with its own ladder is skipped by the workspace-wide ladder**
+>   (ADR 0942 D7, unchanged). So a due-dated single-decision review no longer
+>   gets a workspace-wide expiry rung, if the workspace set one.
+> - **Under `client` approval the reminder goes to the agency's team on that
+>   client, not to the client's approver.** The portal approver has no
+>   notification lane here; the team chases them, or re-sends the link.
+>
+> Not built: changing a due time after review opens, a default due time per
+> client, reminding the client's portal approver by email, and the same field
+> on other review kinds (content approvals, campaign gates).
+
 ## Implementation record
 
 | Phase | Commit / PR | Tests |
@@ -616,4 +646,33 @@ Residuals, stated:
   defences are the audit, the C3.3 notice to the other admins and the visible
   approver email, until ADR 0958 signed-in stakeholders. In a one-admin agency
   nobody else is told.
+
+## Correction, 2026-12-18 — a custom role may vote for the agency when named on the client (Campaign Studio GOV-01)
+
+> **Decided by the user, 2026-12-18.** P2b fixed the agency party of a two-party
+> review to the built-in roles (`AGENCY_APPROVER_ROLES` = owner, admin, editor)
+> and said "a custom role does not vote for the agency on a two-party row". That
+> is now the DEFAULT, not the only case.
+>
+> - `ClientAccount.agencyApproverRoles` holds custom role ids an admin has named
+>   for that one client. `changeSetApproverSpec` adds them to the built-in roles
+>   when a review opens, and the result is frozen into the row as before.
+> - A named role must be a custom role of that client org and carry both
+>   `approvals:respond` and `workspace:write`. The second is P2b's own
+>   `cannot_write` rule: an approved change is written under the agency voter.
+>   So a named approver can still edit the client's work; an approver who cannot
+>   edit is still not possible, and that part of the gap stays open.
+> - The list is checked when it is saved (refused whole on any bad entry) and
+>   again as each review opens (a role deleted or narrowed since is left out and
+>   audited `approval.named_role_skipped`).
+> - Changing the list closes the client's open reviews (`policy_changed`), the
+>   same as changing the approval mode, so a removed role cannot keep voting on a
+>   row opened under the old list.
+> - Only a caller with `host:members:manage` on the client can name roles (the
+>   existing client PATCH).
+>
+> **ADR 0942 D10.1 is not relaxed.** It requires every approval to name
+> role-based approvers; a named custom role is a role ref, compiled by the same
+> compiler. D10.2 (no self-approval) and the API-key and outside-agent rules are
+> untouched. Test: `backend/typescript/test/gov01-agency-approver-roles.test.ts`.
 

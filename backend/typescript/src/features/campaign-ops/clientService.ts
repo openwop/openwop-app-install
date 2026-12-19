@@ -136,7 +136,9 @@ export async function createClient(input: {
 export async function updateClient(
   tenantId: string,
   orgId: string,
-  patch: { status?: ClientStatus; mode?: ClientMode; name?: string; approvalPolicy?: ApprovalPolicyMode; externalAgents?: ExternalAgentsAccess },
+  patch: { status?: ClientStatus; mode?: ClientMode; name?: string; approvalPolicy?: ApprovalPolicyMode; externalAgents?: ExternalAgentsAccess;
+    /** GOV-01 — the validated list; an empty list clears it. */
+    agencyApproverRoles?: string[] },
 ): Promise<ClientAccount | null> {
   const cur = await getClient(tenantId, orgId);
   if (!cur) return null;
@@ -145,6 +147,10 @@ export async function updateClient(
   if (patch.mode) next.mode = patch.mode;
   if (patch.approvalPolicy) next.approvalPolicy = patch.approvalPolicy;
   if (patch.externalAgents) next.externalAgents = patch.externalAgents;
+  if (patch.agencyApproverRoles !== undefined) {
+    if (patch.agencyApproverRoles.length > 0) next.agencyApproverRoles = [...new Set(patch.agencyApproverRoles)];
+    else delete next.agencyApproverRoles;
+  }
   if (patch.name !== undefined) {
     const n = cleanString(patch.name, 120, '').trim();
     if (!n) throw new OpenwopError('validation_error', 'A client needs a name.', 400, { field: 'name' });

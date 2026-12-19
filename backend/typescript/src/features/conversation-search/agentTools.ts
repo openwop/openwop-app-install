@@ -10,6 +10,8 @@
  */
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import { searchVisibleConversations } from './searchEngine.js';
+import { featureUnavailable, resolveFeatureAccess } from '../../host/agentToolKit.js';
+import { CONVERSATION_SEARCH_LABEL, CONVERSATION_SEARCH_TOGGLE } from './routes.js';
 import { isChannelIngressConversation } from '../../host/channelConversationGuard.js';
 import type { Storage } from '../../storage/storage.js';
 import type { ConversationType } from '../../host/conversationStore.js';
@@ -44,6 +46,10 @@ export function registerConversationSearchAgentTools(storage: Storage): void {
       if (!scope.actingUserId) {
         return { content: JSON.stringify({ hits: [], truncated: false, note: 'no acting user on this run — nothing searchable' }) };
       }
+      // Core-shrink W2 (ADR 1106 D3.5) — the access the route asks, as a typed refusal
+      // the model can relay, never an empty result that reads as "nothing found".
+      const access = await resolveFeatureAccess(CONVERSATION_SEARCH_TOGGLE, scope);
+      if (access?.enabled !== true) return featureUnavailable(access, CONVERSATION_SEARCH_LABEL);
       const type = typeof input.type === 'string' && VALID_TYPES.has(input.type) ? (input.type as ConversationType) : undefined;
       const limit = typeof input.limit === 'number' && input.limit > 0 ? Math.min(input.limit, 50) : 10;
       const found = await searchVisibleConversations(storage, scope.tenantId, scope.actingUserId, String(input.query ?? ''), {

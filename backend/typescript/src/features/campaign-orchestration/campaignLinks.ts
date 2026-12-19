@@ -106,7 +106,7 @@ export async function detachDeletedProduct(e: { tenantId: string; orgId: string;
       if (c.orgId !== e.orgId || !(c.productRefs ?? []).some((r) => r.productId === e.productId)) return null;
       const refs = (c.productRefs ?? []).filter((r) => r.productId !== e.productId);
       const flag: CampaignAttention = { reason: 'product_deleted', productId: e.productId, at };
-      const attention = [...(c.attention ?? []).filter((a) => !(a.reason === flag.reason && a.productId === flag.productId)), flag].slice(-MAX_ATTENTION);
+      const attention = [...(c.attention ?? []).filter((a) => !(a.reason === 'product_deleted' && a.productId === flag.productId)), flag].slice(-MAX_ATTENTION);
       const next: MarketingCampaign = { ...c, attention, updatedAt: at };
       if (refs.length > 0) next.productRefs = refs;
       else delete next.productRefs;

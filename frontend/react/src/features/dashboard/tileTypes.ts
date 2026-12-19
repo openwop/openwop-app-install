@@ -56,6 +56,13 @@ export interface DashboardTileDef {
   i18nNamespace?: string;
 }
 
+/** Core-shrink S8 — one first-party feature's tiles, listed in
+ *  `features/dashboardTiles.registry.ts`. Every tile is gated on `featureId`'s own toggle. */
+export interface FeatureDashboardTiles {
+  featureId: string;
+  tiles: readonly DashboardTileDef[];
+}
+
 /** ADR 1031 — the namespace a tile's label + description translate in. */
 export function tileNamespace(def: Pick<DashboardTileDef, 'i18nNamespace'>): string {
   return def.i18nNamespace ?? 'dashboard';

@@ -26,8 +26,9 @@
  *     resolves product references live client-side (commerce public read);
  *     the server renderer does NOT import the commerce feature (feature→feature
  *     coupling) — crawlers get the section's own text + a followable link.
- *   - `form` renders its heading/eyebrow label stub only (interactive fill is
- *     JS-only; ADR 0384 table).
+ *   - `form` renders its heading/eyebrow label stub only, UNLESS the caller passes
+ *     the form itself (`opts.formHtml`): the custom-domain page does, because
+ *     no SPA runs there (ADR 0295 correction 2026-12-15).
  *
  * An UNKNOWN/future section type returns null, and `pageBodyHtml` then returns
  * null — the prerender path falls back to serving the SPA shell (honest-off,
@@ -36,6 +37,7 @@
 import { designSectionHtml, heroQueueHtml, richTextCardHtml } from '../cms/designSections.js';
 import { pricingPlans } from '../cms/pricingPlans.js';
 import { isFragmentHref, isInternalHref } from '../../host/internalHref.js';
+import { sectionAnchorId } from '../../host/sectionAnchor.js';
 import type { Section } from '../cms/cmsService.js';
 import type { ResolvedContentSection } from '../../host/contentDataSources.js';
 import { vendorPublicBase } from '../featureRoute.js';
@@ -138,6 +140,37 @@ export interface SectionHtmlOptions {
    *  only (the honest degradation; the existing golden/coverage tests pass no
    *  map, so they stay unchanged). */
   resolvedSections?: Record<string, ResolvedContentSection>;
+  /** The working form of a `form` section or a hero's form visual, keyed by
+   *  sectionId: escaped HTML from the forms feature (`host/publicFormPort.ts`).
+   *  Absent ⇒ the heading stub, as before. */
+  formHtml?: Record<string, string>;
+  /** ADR 1244 — this section's heading is the page's <h1> (set per section by
+   *  `pageBodyHtml` from `pageTitleSectionIndex`; never set it by hand). */
+  pageTitle?: boolean;
+}
+
+/**
+ * ADR 1244 — which section's heading is the page's <h1>. A page with a hero has
+ * the hero's <h1>, so the answer is -1. A page with no hero (a calculator page, a
+ * legal page) used to have no <h1> at all, since every other section heading is an
+ * <h2>: its FIRST section with a heading is the page title. The SPA applies the
+ * same rule (frontend `features/cms/pageTitleRule.ts`); a test holds the two to
+ * one answer.
+ */
+export function pageTitleSectionIndex(sections: readonly { type: string; data?: unknown }[]): number {
+  if (sections.some((s) => s.type === 'hero')) return -1;
+  return sections.findIndex((s) => {
+    const d = (s.data && typeof s.data === 'object' ? s.data : {}) as Record<string, unknown>;
+    if (typeof d.heading !== 'string' || d.heading.trim() === '') return false;
+    // The SPA draws these with no content as an empty band, heading and all
+    // (the ADR 1244 audit), so their heading cannot be the page title.
+    const items = Array.isArray(d.items) ? (d.items as Record<string, unknown>[]) : [];
+    const filled = (k: string): boolean => items.some((it) => typeof it?.[k] === 'string' && (it[k] as string).trim() !== '');
+    if (s.type === 'faq') return items.some((it) => typeof it?.q === 'string' && it.q.trim() !== '' && typeof it?.a === 'string' && it.a.trim() !== '');
+    if (s.type === 'quotes') return filled('quote');
+    if (s.type === 'form') return typeof d.formId === 'string' && d.formId.trim() !== '';
+    return true;
+  });
 }
 
 const assetUrl = (base: string, token: string): string =>
@@ -319,9 +352,12 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
   // R2-D10 — section headings carry the same stable anchor id the SPA emits,
   // so fragment links work in the prerendered document too. Duplicate headings
   // collide first-wins on both sides — identical behaviour, documented.
-  const head = (level: 2 | 3 = 2): string =>
+  // ADR 1244 — the page-title section's heading is the page's <h1>.
+  const head = (level: 1 | 2 | 3 = opts.pageTitle ? 1 : 2): string =>
     (eyebrow ? `<p>${escapeHtml(eyebrow)}</p>\n` : '') +
-    (heading ? `<h${level} id="${escapeHtml(headingSlug(stripHeadingEmphasis(heading)))}">${headingEmphasisHtml(heading)}</h${level}>\n` : '');
+    // ADR 1244 — `data-owp-title` marks the promoted heading, so the designed-pages
+    // sheet (site.css) draws it like the <h2> it replaces, not like a hero title.
+    (heading ? `<h${level}${level === 1 ? ' data-owp-title' : ''} id="${escapeHtml(headingSlug(stripHeadingEmphasis(heading)))}">${headingEmphasisHtml(heading)}</h${level}>\n` : '');
 
   switch (section.type) {
     case 'hero': {
@@ -359,6 +395,9 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
       // ADR 1060 — the illustrated visuals (receipt, …), as text.
       const art = heroArtHtml(d);
       if (art) parts.push(art);
+
+      if (visual === 'form' && str(d.formId) && str(d.formHeading)) parts.push(`<h2 id="${escapeHtml(headingSlug(str(d.formHeading)))}">${escapeHtml(str(d.formHeading))}</h2>`);
+      if (visual === 'form' && opts.formHtml?.[section.sectionId]) parts.push(opts.formHtml[section.sectionId]!);
       parts.push('</header>');
       return parts.join('\n');
     }
@@ -376,7 +415,11 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
         : '';
       // ADR 1080 D8 — the card picture, when it is the visual shown.
       const card = d.visual === 'card' ? richTextCardHtml(d.card, escapeHtml, (t) => assetUrl(opts.assetBase, t)) : '';
-      return `<section>\n${head()}${quote}${paragraphsHtml(str(d.text))}\n${chat ? `${chat}\n` : ''}${shot}${card}</section>`;
+      const lede = str(d.lede);
+      const rawLabels = d.sourceLabels ?? d.sources;
+      const labels = Array.isArray(rawLabels) ? rawLabels.filter((value): value is string => typeof value === 'string') : [];
+      const sources = labels.length ? `<ul>${labels.map((value) => `<li>${escapeHtml(value)}</li>`).join('')}</ul>\n` : '';
+      return `<section>\n${head()}${quote}${lede ? `<p>${inlineMarkdownHtml(lede)}</p>\n` : ''}${paragraphsHtml(str(d.text))}\n${sources}${chat ? `${chat}\n` : ''}${shot}${card}</section>`;
     }
 
     case 'image': {
@@ -406,7 +449,9 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
       const cols: { title?: unknown; text?: unknown; href?: unknown }[] = Array.isArray(d.columns) ? (d.columns as never[]) : [];
       const layout = str(d.layout) || 'cards';
       // ADR 0920 D4 — a footnote under the grid (any layout).
-      const colNote = str(d.note) ? `<p><small>${escapeHtml(str(d.note))}</small></p>\n` : '';
+      // ADR 1243 D10 — the section's one button sits above the footnote, in every layout.
+      const colCta = str(d.ctaLabel) && str(d.ctaUrl) ? `<p>${anchorHtml(str(d.ctaLabel), str(d.ctaUrl))}</p>\n` : '';
+      const colNote = `${colCta}${str(d.note) ? `<p><small>${escapeHtml(str(d.note))}</small></p>\n` : ''}`;
       if (layout === 'stats') {
         const items = cols
           .map((c) => `<div><dt>${escapeHtml(str(c.title))}</dt><dd>${escapeHtml(str(c.text))}</dd></div>`)
@@ -424,6 +469,15 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
       }
       // ADR 1029 D5 — a timeline is an ordered sequence, like steps. ADR 1063 D3
       // — so are incidents (timestamped events), which lead with their time too.
+      // ADR 1243 D6 — a logo strip: each mark's alt text, linked when it has a link.
+      if (layout === 'logos') {
+        const marks = cols.map((c) => {
+          const cc = c as { alt?: unknown; href?: unknown };
+          const alt = escapeHtml(str(cc.alt));
+          return `<li>${str(cc.href) ? anchorHtml(str(cc.alt), str(cc.href)) : alt}</li>`;
+        }).join('');
+        return `<section>\n${head()}${str(d.lede) ? `<p>${inlineMarkdownHtml(str(d.lede))}</p>\n` : ''}<ul>${marks}</ul>\n${colNote}</section>`;
+      }
       if (layout === 'steps' || layout === 'timeline' || layout === 'incidents') {
         const items = cols
           .map((c, i) => {
@@ -529,10 +583,11 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
       return `<section>\n${head()}${link}</section>`;
     }
 
-    // Interactive fill is JS-only; a label stub keeps the section noscript-safe.
+    // The form itself when the caller resolved it (a bound custom domain), else a
+    // heading stub (a crawler on the platform origin, where the SPA has the form).
     case 'form':
       // ADR 1068 D3 — the card's note under the form is visible text.
-      return `<section>\n${head()}${str(d.note) ? `<p>${escapeHtml(str(d.note))}</p>\n` : ''}</section>`;
+      return `<section>\n${head()}${opts.formHtml?.[section.sectionId] ?? ''}${str(d.note) ? `<p>${escapeHtml(str(d.note))}</p>\n` : ''}</section>`;
 
     // ADR 0407 D3 — entity-backed sections resolve SERVER-SIDE for crawlers via
     // the core content-section registry (opts.resolvedSections, populated by the
@@ -662,7 +717,10 @@ export function sectionHtml(section: Section, opts: SectionHtmlOptions): string 
         links.length > 0 ? `<p>${links.join(' ')}</p>` : '',
       ].filter(Boolean).join('\n');
       const img = poster ? `<img src="${escapeHtml(poster)}" alt="${escapeHtml(title)}" width="1920" height="1080">\n` : '';
-      return `<section>\n${head()}${lede ? `<p>${inlineMarkdownHtml(lede)}</p>\n` : ''}<figure>\n${img}${cap ? `<figcaption>\n${cap}\n</figcaption>\n` : ''}</figure>\n${film2}${videoNote}</section>`;
+      // ADR 1247 — the split layout's body and button, after the lede.
+      const body = str(d.text) ? `${paragraphsHtml(str(d.text))}\n` : '';
+      const videoCta = str(d.ctaLabel) && str(d.ctaUrl) ? `<p>${anchorHtml(str(d.ctaLabel), str(d.ctaUrl))}</p>\n` : '';
+      return `<section>\n${head()}${lede ? `<p>${inlineMarkdownHtml(lede)}</p>\n` : ''}${body}${videoCta}<figure>\n${img}${cap ? `<figcaption>\n${cap}\n</figcaption>\n` : ''}</figure>\n${film2}${videoNote}</section>`;
     }
 
     // ADR 0748 — a protocol-authored `fields` section: flat named scalars, every
@@ -699,13 +757,26 @@ function withSectionHooks(html: string, section: Section): string {
     const v = str(d[key]);
     if (v && /^[a-z][a-z-]{0,23}$/.test(v)) attrs.push(`${name}="${escapeHtml(v)}"`);
   }
+  // ADR 0951 P1 — the stored section id, which the heat map counts attention and
+  // clicks by. The SPA renderer stamps the same one (`cms/sectionAnchor.tsx`).
+  const anchor = sectionAnchorId(section.sectionId);
+  if (anchor) attrs.push(`data-owx-section="${escapeHtml(anchor)}"`);
   return html.replace(/^<(section|header|figure)(?=[\s>])/, (_m, tag: string) => `<${tag} ${attrs.join(' ')}`);
 }
 
-export function pageBodyHtml(sections: Section[], opts: SectionHtmlOptions): string | null {
+export function pageBodyHtml(
+  sections: Section[],
+  opts: SectionHtmlOptions & {
+    /** ADR 1244 — the page owns no other <h1> (not a post, whose title is its
+     *  <h1>): with no hero, its first section heading becomes the <h1>. */
+    pageTitle?: boolean;
+  },
+): string | null {
+  const { pageTitle, ...base } = opts;
+  const titleAt = pageTitle ? pageTitleSectionIndex(sections) : -1;
   const parts: string[] = [];
-  for (const s of sections) {
-    const html = sectionHtml(s, opts);
+  for (const [i, s] of sections.entries()) {
+    const html = sectionHtml(s, i === titleAt ? { ...base, pageTitle: true } : base);
     if (html === null) return null;
     parts.push(withSectionHooks(html, s));
   }

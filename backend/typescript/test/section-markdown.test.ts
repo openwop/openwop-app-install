@@ -35,6 +35,8 @@ function fixture(type: Section['type']): Section {
     case 'allowanceGap': return { ...base, data: { heading: 'Allowances', currency: 'USD', lines: [{ name: 'Tile', allowance: 8000, specified: 9500 }, { name: 'Lighting', allowance: 6000, specified: 5200 }, { name: 'Plumbing fixtures', allowance: 4000 }] } };
     case 'partyViews': return { ...base, data: { heading: 'Who sees what', parties: [{ label: 'Builder', needs: ['Dates that hold'], viewTitle: 'Builder view', rows: [{ title: 'Tile order', status: 'Late', tone: 'bad' }] }, { label: 'Client', needs: ['Fewer surprises'] }] } };
     case 'stageChart': return { ...base, data: { heading: 'When decisions lock', unit: 'decisions', groups: [{ key: 'early', label: 'Before walls' }], stages: [{ label: 'Rough-in', count: 120, group: 'early' }, { label: 'Finishes', count: 30 }] } };
+    case 'embed': return { ...base, data: { heading: 'Try it', title: 'Calculator', src: 'https://calc.example.com/' } };
+    case 'downtimeCalc': return { ...base, data: { heading: 'Downtime', introQuestion: 'What does an hour cost?', industries: [{ label: 'Grocery', ecom: 100, retail: 1000, wholesale: 3000 }], laborRate: 35, productivityLoss: 0.7, recoveryMultiplier: 1.5, supportLevels: [{ label: 'Standard', min: 5, max: 8 }], aboutText: 'Estimates only.' } };
     case 'hero': return { ...base, data: { heading: 'Hero', subheading: 'Sub', ctaLabel: 'Go', ctaUrl: '/p/next' } };
     case 'richText': return { ...base, data: { heading: 'Rich', text: 'Para one.' } };
     case 'image': return { ...base, data: { token: 'tok-abc', alt: 'An alt', caption: 'A caption' } };

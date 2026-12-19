@@ -69,11 +69,11 @@ beforeAll(async () => {
   process.env.OPENWOP_VOICE_MOCK = 'true'; // deterministic transcription/TTS (no provider key) — voice mocks key on their own flag
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
-});
+}, 120_000);
 afterAll(async () => {
   for (const k of ENV_KEYS) { const v = savedEnv[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   await __clearToggleStore();
-  await new Promise<void>((res) => server.close(() => res()));
+  if (server) await new Promise<void>((res) => server.close(() => res()));
 });
 
 describe('ADR 0138 P1 — live voice mode routes', () => {

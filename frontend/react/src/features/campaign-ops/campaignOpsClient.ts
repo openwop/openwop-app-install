@@ -41,6 +41,8 @@ export interface ClientAccount {
   synthetic?: boolean; createdAt: string; updatedAt: string;
   /** ADR 0962 D7 — what outside agents (MCP) may do for this client. Absent ⇒ off. */
   externalAgents?: ExternalAgentsAccess;
+  /** GOV-01 — custom roles named to cast the agency's vote on a both-party review. */
+  agencyApproverRoles?: string[];
   /** The house-client ADR — the firm's own business (display only; sorts first). */
   house?: boolean;
 }
@@ -77,6 +79,8 @@ export interface ChangeSet {
   staleReason?: 'request_changed' | 'asset_changed' | 'policy_changed';
   /** ADR 0924 P2b (Q2) — the client rejected by asking for changes. */
   rejectedAs?: 'changes_requested';
+  /** GOV-05 — when the sender asked for this review back (ISO 8601). */
+  reviewDueAt?: string;
   createdAt: string;
 }
 export interface DiffField { field: string; before: unknown; after: unknown }
@@ -147,7 +151,7 @@ export async function setUpHouseClient(input: { name?: string; copyBrandKit?: bo
 export function orderClients(clients: readonly ClientAccount[]): ClientAccount[] {
   return [...clients].sort((a, b) => Number(b.house === true) - Number(a.house === true) || a.displayName.localeCompare(b.displayName));
 }
-export async function updateClient(orgId: string, patch: { mode?: ClientMode; status?: ClientStatus; name?: string; approvalPolicy?: ApprovalPolicyMode; externalAgents?: ExternalAgentsAccess }): Promise<ClientAccount> {
+export async function updateClient(orgId: string, patch: { mode?: ClientMode; status?: ClientStatus; name?: string; approvalPolicy?: ApprovalPolicyMode; externalAgents?: ExternalAgentsAccess; agencyApproverRoles?: string[] }): Promise<ClientAccount> {
   return (await send<{ client: ClientAccount }>('PATCH', `${base}/clients/${enc(orgId)}`, patch)).client;
 }
 export async function listAssets(orgId: string): Promise<CampaignAsset[]> {
@@ -188,8 +192,8 @@ export async function getChangeSetDiff(orgId: string, changeSetId: string): Prom
   return get(`/clients/${enc(orgId)}/change-sets/${enc(changeSetId)}`);
 }
 /** Idempotent for a change set already in review: returns the same approval id. */
-export async function requestApproval(orgId: string, changeSetId: string): Promise<{ changeSet: ChangeSet; approvalId: string }> {
-  return send('POST', `${base}/clients/${enc(orgId)}/change-sets/${enc(changeSetId)}/request-approval`, {});
+export async function requestApproval(orgId: string, changeSetId: string, opts: { dueAt?: string } = {}): Promise<{ changeSet: ChangeSet; approvalId: string }> {
+  return send('POST', `${base}/clients/${enc(orgId)}/change-sets/${enc(changeSetId)}/request-approval`, opts.dueAt ? { dueAt: opts.dueAt } : {});
 }
 export async function listJobs(orgId: string): Promise<Job[]> {
   return (await get<{ jobs: Job[] }>(`/clients/${enc(orgId)}/jobs`)).jobs;
@@ -248,7 +252,7 @@ export async function unbindRoleAgent(orgId: string, bindingId: string): Promise
 
 // ── Client memory (ADR 0944) ──
 
-export interface ClientNote { id: string; content: string; contentTrust: 'trusted' | 'untrusted'; authoredBy?: string; createdAt: string }
+export interface ClientNote { id: string; content: string; contentTrust: 'trusted' | 'untrusted'; source?: 'user' | 'auto-extract'; authoredBy?: string; createdAt: string; updatedAt?: string }
 export interface ClientNoteProposal {
   proposalId: string; content: string; rationale?: string;
   status: 'pending' | 'approved' | 'rejected'; createdAt: string;
@@ -260,7 +264,7 @@ export interface ClientMemoryPurgeReport {
   receipts: number; proposals: number; snapshots: number; sources: number; complete: boolean;
 }
 
-const sendRaw = async (method: 'DELETE' | 'PUT' | 'POST', url: string, body?: unknown): Promise<Response> => {
+const sendRaw = async (method: 'DELETE' | 'PUT' | 'POST' | 'PATCH', url: string, body?: unknown): Promise<Response> => {
   const res = await fetch(url, fetchOpts({ method, headers: jsonHeaders(), ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }));
   if (!res.ok) await asJson(res);
   return res;
@@ -271,6 +275,14 @@ export async function listClientNotes(orgId: string): Promise<ClientNote[]> {
 }
 export async function addClientNote(orgId: string, content: string): Promise<void> {
   await send('POST', `${base}/clients/${enc(orgId)}/memory/notes`, { content });
+}
+/** AGT-15 — edit a note in place. `expectedContent` is the text the editor saw, so
+ *  a note someone else changed meanwhile is a 409 and never overwritten.
+ *  `recallUpdated:false` = saved, but the old text may still be recalled briefly. */
+export async function updateClientNote(orgId: string, noteId: string, content: string, expectedContent: string): Promise<{ recallUpdated: boolean }> {
+  const res = await sendRaw('PATCH', `${base}/clients/${enc(orgId)}/memory/notes/${enc(noteId)}`, { content, expectedContent });
+  const body = (await res.json()) as { recallUpdated?: boolean };
+  return { recallUpdated: body.recallUpdated !== false };
 }
 /** `recallCleared:false` = the note is deleted but may still be recalled briefly. */
 export async function removeClientNote(orgId: string, noteId: string): Promise<{ recallCleared: boolean }> {

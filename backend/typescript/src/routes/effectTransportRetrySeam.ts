@@ -23,7 +23,7 @@
  * suite's fixture fail on demand. So the seam forces the second attempt directly
  * — which is what its name says — while the thing under test, the key and its
  * stability, is the production derivation (`host/providerIdempotencyKey.ts`,
- * the same function `features/billing/stripeApi.ts` calls on every POST).
+ * the same function `host/stripe/stripeApi.ts` calls on every POST).
  *
  * The effect is recorded through the real Layer-2 pair (`claim()` then `put()`),
  * as `fireEffectSeam` does, so `GET /runs/{runId}/effects` witnesses it. The

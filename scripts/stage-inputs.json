@@ -1,0 +1,10 @@
+{
+  "$comment": "ADR 1253 D1 — what each gate stage reads. A stage not matched here is keyed on the WHOLE tree, which is always safe. status: 'candidate' entries are unvalidated and feed the shadow report only; nothing may reuse a verdict on a candidate scope. A scope becomes 'witnessed' only with a recorded read trace and a sabotage witness.",
+  "always": ["scripts", ".nvmrc", "package.json", "package-lock.json", "tracegate.config.json"],
+  "stages": [
+    { "name": "^frontend-static$", "inputs": ["frontend", "contracts", "schemas", "distributions", "backend/typescript/src", "backend/typescript/package.json", "docs", "firebase.json", "Dockerfile"], "status": "candidate", "basis": "static read of the lane 2026-12-19 (no run trace yet): frontend src and tests import contracts/*.js and backend/typescript/src (features, host, aiProviders); the prebuild (scripts/gen-distribution.mjs) reads backend/typescript/src/features, backend/typescript/package.json and distributions/; the build checks read schemas/, docs/, firebase.json and the Dockerfile. The 2026-12-18 guess of [frontend] alone was WRONG: a backend-only change can red this lane" },
+    { "name": "^frontend: ", "inputs": ["frontend", "contracts", "schemas", "distributions", "backend/typescript/src", "backend/typescript/package.json", "docs", "firebase.json", "Dockerfile"], "status": "candidate", "basis": "same static read as frontend-static, 2026-12-19" },
+    { "name": "^backend: (typecheck|build)", "inputs": ["backend", "contracts", "schemas"], "status": "candidate", "basis": "guess, 2026-12-18; ADR 1237 E1 found backend code loading contracts/*.ts; no read trace yet" },
+    { "name": "^conformance-m2$", "inputs": ["backend", "contracts", "schemas", "conformance-fixtures", "packs"], "status": "candidate", "basis": "guess, 2026-12-18; no read trace yet" }
+  ]
+}

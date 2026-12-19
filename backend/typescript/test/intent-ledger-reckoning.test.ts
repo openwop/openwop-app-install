@@ -7,7 +7,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { reckonLedger } from '../src/features/intent-ledger/ledgerReckoning.js';
-import type { IntentLedgerStamp } from '../src/features/intent-ledger/types.js';
+import type { IntentLedgerStamp } from '../src/host/intentLedger/types.js';
 
 const stamp: IntentLedgerStamp = {
   conversationId: 'c1', goal: 'Draft the Q3 report',

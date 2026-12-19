@@ -1,0 +1,959 @@
+{
+ "valid": [],
+ "steps": [
+  {
+   "sceneId": "opening",
+   "cueId": null,
+   "label": "Story",
+   "durationMs": 0
+  },
+  {
+   "sceneId": "opening",
+   "cueId": "reveal-message",
+   "label": "Reveal message",
+   "durationMs": 500
+  }
+ ],
+ "audience": {
+  "version": 1,
+  "title": "Story",
+  "scenes": [
+   {
+    "id": "opening",
+    "title": "Story",
+    "elements": [
+     {
+      "id": "heading",
+      "kind": "text",
+      "text": "Story",
+      "size": "title",
+      "width": 0.84,
+      "height": 0.3,
+      "initial": {
+       "x": 0.08,
+       "y": 0.18,
+       "opacity": 1,
+       "scale": 1
+      }
+     },
+     {
+      "id": "message",
+      "kind": "text",
+      "text": "One visual story. Your pace.",
+      "size": "body",
+      "width": 0.84,
+      "height": 0.25,
+      "initial": {
+       "x": 0.08,
+       "y": 0.6,
+       "opacity": 0,
+       "scale": 1
+      }
+     }
+    ],
+    "cues": [
+     {
+      "id": "reveal-message",
+      "label": "Reveal message",
+      "durationMs": 500,
+      "changes": [
+       {
+        "elementId": "message",
+        "to": {
+         "opacity": 1,
+         "y": 0.55
+        }
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "samples": {
+  "-1@0": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@1": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@default": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@-0.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@0.1": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@0.25": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@1/3": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@0.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@0.75": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@0.9": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@0.999": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@1.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "-1@NaN": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@0": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@1": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@default": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@-0.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@0.1": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@0.25": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@1/3": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@0.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@0.75": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@0.9": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@0.999": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@1.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "0@NaN": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "1@0": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "1@1": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.55,
+     "opacity": 1,
+     "scale": 1
+    }
+   }
+  },
+  "1@default": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.55,
+     "opacity": 1,
+     "scale": 1
+    }
+   }
+  },
+  "1@-0.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "1@0.1": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.595,
+     "opacity": 0.1,
+     "scale": 1
+    }
+   }
+  },
+  "1@0.25": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.5875,
+     "opacity": 0.25,
+     "scale": 1
+    }
+   }
+  },
+  "1@1/3": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.5833333333333334,
+     "opacity": 0.3333333333333333,
+     "scale": 1
+    }
+   }
+  },
+  "1@0.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.575,
+     "opacity": 0.5,
+     "scale": 1
+    }
+   }
+  },
+  "1@0.75": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.5625,
+     "opacity": 0.75,
+     "scale": 1
+    }
+   }
+  },
+  "1@0.9": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.555,
+     "opacity": 0.9,
+     "scale": 1
+    }
+   }
+  },
+  "1@0.999": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.55005,
+     "opacity": 0.999,
+     "scale": 1
+    }
+   }
+  },
+  "1@1.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.55,
+     "opacity": 1,
+     "scale": 1
+    }
+   }
+  },
+  "1@NaN": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.55,
+     "opacity": 1,
+     "scale": 1
+    }
+   }
+  },
+  "2@0": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "2@1": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.55,
+     "opacity": 1,
+     "scale": 1
+    }
+   }
+  },
+  "2@default": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.55,
+     "opacity": 1,
+     "scale": 1
+    }
+   }
+  },
+  "2@-0.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.6,
+     "opacity": 0,
+     "scale": 1
+    }
+   }
+  },
+  "2@0.1": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.595,
+     "opacity": 0.1,
+     "scale": 1
+    }
+   }
+  },
+  "2@0.25": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.5875,
+     "opacity": 0.25,
+     "scale": 1
+    }
+   }
+  },
+  "2@1/3": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.5833333333333334,
+     "opacity": 0.3333333333333333,
+     "scale": 1
+    }
+   }
+  },
+  "2@0.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.575,
+     "opacity": 0.5,
+     "scale": 1
+    }
+   }
+  },
+  "2@0.75": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.5625,
+     "opacity": 0.75,
+     "scale": 1
+    }
+   }
+  },
+  "2@0.9": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.555,
+     "opacity": 0.9,
+     "scale": 1
+    }
+   }
+  },
+  "2@0.999": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.55005,
+     "opacity": 0.999,
+     "scale": 1
+    }
+   }
+  },
+  "2@1.5": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.55,
+     "opacity": 1,
+     "scale": 1
+    }
+   }
+  },
+  "2@NaN": {
+   "scene": "opening",
+   "poses": {
+    "heading": {
+     "x": 0.08,
+     "y": 0.18,
+     "opacity": 1,
+     "scale": 1
+    },
+    "message": {
+     "x": 0.08,
+     "y": 0.55,
+     "opacity": 1,
+     "scale": 1
+    }
+   }
+  }
+ }
+}

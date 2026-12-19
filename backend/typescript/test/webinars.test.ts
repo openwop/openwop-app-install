@@ -16,9 +16,10 @@
  *    describe, which boots the app so `registerRoutes` runs, then fires the real
  *    seams (`fireFormDeleted`, `fireCrmRecordDeleted`). The `form-lifecycle` and
  *    `contact-delete` describes above it test the SEAM and the HELPER, and say so
- *    in their titles. The contact consumer's own effect is BLOCKED-ON-PRODUCT
- *    (WEBINAR-CONTACT-PRUNE-1, pinned as it.fails below): a sibling CRM consumer
- *    runs first and leaves it nothing to delete.
+ *    in their titles. The contact lifecycle case follows ADR 0627 D7: retain
+ *    the timeline rows and unlink the deleted contact. It checks both halves
+ *    through deleteContact, including tenant-wide cross-org references. The old
+ *    WEBINAR-CONTACT-PRUNE-1 deletion oracle is preserved in source history.
  */
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
@@ -33,8 +34,9 @@ import { normalizeZoomEvent, ingestWebinarEvent } from '../src/features/webinars
 import { computeEventCounts, computeEventCountsBatch } from '../src/features/webinars/webinarSyncService.js';
 import { __clearWebinars, upsertMarketingEvent, bindFormToEvent, getFormBinding, unbindForm, getMarketingEvent } from '../src/features/webinars/entities/marketingEvent.js';
 import { onFormDeleted, fireFormDeleted, __resetFormLifecycleHooks } from '../src/host/formLifecycle.js';
-import { __resetCrmStore, findContactByEmail } from '../src/features/crm/contactsService.js';
-import { deleteActivitiesForContactByPrefix } from '../src/features/crm/entities/activities.js';
+import { __resetCrmStore, deleteContact, findContactByEmail, getContact } from '../src/features/crm/contactsService.js';
+import { createActivity, deleteActivitiesForContactByPrefix, getActivity } from '../src/features/crm/entities/activities.js';
+import { makeLinkValidators } from '../src/features/crm/entities/tasks.js';
 import { __resetCrmEntities, listActivitiesByIdPrefix } from '../src/features/crm/crmEntitiesService.js';
 import { fireCrmRecordDeleted } from '../src/host/crmRecordLifecycle.js';
 
@@ -233,7 +235,8 @@ describe('webinars — contact-delete activity unlink (grade-data WEB-1)', () =>
     await ingestWebinarEvent('t1', 'o1', undefined, { ...base, phase: 'registered', participantEmail: 'b@x.test' });
     expect((await computeEventCounts('t1', 'o1', '77')).registrantCount).toBe(2);
 
-    // Contact A is deleted → its webinar activities are pruned (the seam handler).
+    // Direct helper behavior only; this is not the ADR 0627 contact lifecycle.
+    // The real deleteContact witness below requires retained, unlinked rows.
     const a = await findContactByEmail('t1', 'a@x.test');
     const removed = await deleteActivitiesForContactByPrefix('t1', a!.contactId, 'act:webinar:');
     expect(removed).toBe(1);
@@ -284,22 +287,81 @@ describe('webinars — the feature\'s REAL lifecycle consumers (booted app: regi
   });
 
   /**
-   * WEBINAR-CONTACT-PRUNE-1 (BLOCKED-ON-PRODUCT). `features/webinars/feature.ts:44`
-   * registers `webinars-activity-unlink` to DELETE a deleted contact's webinar
-   * activities, but `features/crm/entities/activities.ts:63`
-   * (`activities-crm-unlink`, registered first, at import) runs before it and
-   * strips `contactId` from every activity, so the webinars consumer's
-   * `a.contactId === contactId` filter (`activities.ts:102`) matches nothing and
-   * the rows survive as contact-less husks. Counts are right (a row with no
-   * contact is not counted); the prune the feature promises never happens.
-   * Fix-probe: 8fw4g2-wb-contact-prune-fix-r2.
+   * WEBINAR-CONTACT-PRUNE-1 / ADR 0627 D7 contract correction (2026-11-22).
+   * The former it.fails expected physical pruning; D7 and the SPA promise that
+   * activities are KEPT and unlinked. Keep that old oracle in source history,
+   * not as a new deletion policy. Drive the real contact service and booted
+   * consumers; counts alone cannot distinguish retention from cascade deletion.
    */
-  it.fails('the webinars consumer deletes the contact\'s webinar rows (WEBINAR-CONTACT-PRUNE-1)', async () => {
+  it('deleteContact keeps webinar history, unlinks tenant-wide, and preserves unrelated rows (WEBINAR-CONTACT-PRUNE-1)', async () => {
     const base = { provider: 'zoom', providerEventId: 'C2', title: 'Launch' } as const;
-    await ingestWebinarEvent('t1', 'o1', undefined, { ...base, phase: 'registered', participantEmail: 'a@x.test' });
-    await ingestWebinarEvent('t1', 'o1', undefined, { ...base, phase: 'registered', participantEmail: 'b@x.test' });
+    const outcomes = [
+      await ingestWebinarEvent('t1', 'o1', undefined, { ...base, phase: 'registered', participantEmail: 'a@x.test' }),
+      await ingestWebinarEvent('t1', 'o1', undefined, { ...base, phase: 'attended', participantEmail: 'a@x.test' }),
+      await ingestWebinarEvent('t1', 'o1', undefined, { ...base, phase: 'registered', participantEmail: 'b@x.test' }),
+      await ingestWebinarEvent('t1', 'o2', undefined, { ...base, providerEventId: 'C2-other-org', phase: 'registered', participantEmail: 'a@x.test' }),
+      await ingestWebinarEvent('t2', 'o1', undefined, { ...base, phase: 'registered', participantEmail: 'c@x.test' }),
+    ];
+    expect(outcomes, 'fixture: every real ingest must record its row').toEqual(['recorded', 'recorded', 'recorded', 'recorded', 'recorded']);
     const a = await findContactByEmail('t1', 'a@x.test');
+    const b = await findContactByEmail('t1', 'b@x.test');
+    const c = await findContactByEmail('t2', 'c@x.test');
+    expect(a, 'fixture: contact A exists').toMatchObject({ tenantId: 't1', email: 'a@x.test' });
+    expect(b, 'fixture: contact B exists').toMatchObject({ tenantId: 't1', email: 'b@x.test' });
+    expect(c, 'fixture: another tenant has its own live contact').toMatchObject({ tenantId: 't2', email: 'c@x.test' });
+    expect(new Set([a!.contactId, b!.contactId, c!.contactId]).size, 'fixture: three distinct contacts').toBe(3);
+
+    const manualA = await createActivity({ tenantId: 't1', orgId: 'o1', kind: 'note', body: 'Keep this manual timeline entry', contactId: a!.contactId, createdBy: 'u1', activityId: 'act:manual:C2:A', validators: makeLinkValidators('t1', 'o1') });
+    const otherOrgB = await createActivity({ tenantId: 't1', orgId: 'o2', kind: 'note', body: 'Another contact in the other org', contactId: b!.contactId, createdBy: 'u1', activityId: 'act:manual:C2:B-other-org', validators: makeLinkValidators('t1', 'o2') });
+    const alreadyUnlinked = await createActivity({ tenantId: 't1', orgId: 'o1', kind: 'webinar', body: 'Earlier retained webinar history', createdBy: 'u1', activityId: 'act:webinar:C2:already-unlinked:registered', validators: makeLinkValidators('t1', 'o1') });
+    // Deliberate legacy cross-tenant soft ref, like crm-unlink-cascades' collided
+    // org fixture. Globally unique normal contact ids alone cannot test scope.
+    const foreignRef = await createActivity({ tenantId: 't2', orgId: 'o1', kind: 'note', body: 'Foreign tenant history is untouched', contactId: a!.contactId, createdBy: 'u2', activityId: 'act:manual:C2:foreign-ref', validators: { ...makeLinkValidators('t2', 'o1'), validateContact: async () => true } });
+    const sameOrgBefore = await listActivitiesByIdPrefix('t1', 'o1', 'act:webinar:C2:');
+    const otherOrgBefore = await listActivitiesByIdPrefix('t1', 'o2', 'act:webinar:C2-other-org:');
+    const foreignBefore = await listActivitiesByIdPrefix('t2', 'o1', 'act:webinar:C2:');
+    expect(sameOrgBefore.map((r) => r.activityId).sort(), 'fixture: all physical webinar rows exist').toEqual([
+      `act:webinar:C2:${a!.contactId}:registered`, `act:webinar:C2:${a!.contactId}:attended`,
+      `act:webinar:C2:${b!.contactId}:registered`, alreadyUnlinked.activityId,
+    ].sort());
+    expect(otherOrgBefore, 'fixture: A also has an in-scope row in another org').toHaveLength(1);
+    expect(otherOrgBefore[0]).toMatchObject({ activityId: `act:webinar:C2-other-org:${a!.contactId}:registered`, tenantId: 't1', orgId: 'o2', contactId: a!.contactId });
+    expect(foreignBefore, 'fixture: the other tenant has its own webinar row').toHaveLength(1);
+    expect(foreignBefore[0]).toMatchObject({ activityId: `act:webinar:C2:${c!.contactId}:registered`, contactId: c!.contactId });
+    expect(await computeEventCounts('t1', 'o1', 'C2')).toEqual({ registrantCount: 2, attendeeCount: 1, noShowCount: 0 });
+    expect(await computeEventCounts('t1', 'o2', 'C2-other-org')).toEqual({ registrantCount: 1, attendeeCount: 0, noShowCount: 0 });
+    expect(await computeEventCounts('t2', 'o1', 'C2')).toEqual({ registrantCount: 1, attendeeCount: 0, noShowCount: 0 });
+
+    // Manual first: retaining contactId must reach the unlink assertion even if
+    // the later webinar-only prune would delete its own rows under that fault.
+    const affected = [manualA, ...sameOrgBefore.filter((r) => r.contactId === a!.contactId), ...otherOrgBefore];
+    const untouched = [otherOrgB, foreignRef, ...sameOrgBefore.filter((r) => r.contactId !== a!.contactId), ...foreignBefore];
+    expect(affected, 'fixture: all four references to A are covered').toHaveLength(4);
+    expect(untouched, 'fixture: five unrelated or already-unlinked rows are covered').toHaveLength(5);
+    expect(await deleteContact(a!.contactId), 'the real service deletes the parent').toBe(true);
+    expect(await getContact(a!.contactId), 'the parent is actually gone').toBeNull();
+    expect(await findContactByEmail('t1', 'a@x.test')).toBeNull();
+    expect(await getContact(b!.contactId)).toEqual(b);
+    expect(await getContact(c!.contactId)).toEqual(c);
+
+    for (const row of affected) {
+      const kept = await getActivity(row.tenantId, row.orgId, row.activityId);
+      expect(kept, `retained timeline row: ${row.activityId}`).not.toBeNull();
+      expect(kept, `removed contact pointer: ${row.activityId}`).not.toHaveProperty('contactId');
+      const { contactId, ...withoutContact } = row;
+      expect(contactId, 'fixture: this was a reference to A').toBe(a!.contactId);
+      expect(kept, 'only the contact pointer changed; body, identity and provenance remain').toStrictEqual(withoutContact);
+    }
+    for (const row of untouched) {
+      expect(await getActivity(row.tenantId, row.orgId, row.activityId), `unrelated row unchanged: ${row.activityId}`).toStrictEqual(row);
+    }
+    expect(await computeEventCounts('t1', 'o1', 'C2')).toEqual({ registrantCount: 1, attendeeCount: 0, noShowCount: 0 });
+    expect(await computeEventCounts('t1', 'o2', 'C2-other-org')).toEqual({ registrantCount: 0, attendeeCount: 0, noShowCount: 0 });
+    expect(await computeEventCounts('t2', 'o1', 'C2')).toEqual({ registrantCount: 1, attendeeCount: 0, noShowCount: 0 });
+
+    const afterFirst = await Promise.all([...affected, ...untouched].map((row) => getActivity(row.tenantId, row.orgId, row.activityId)));
+    expect(await deleteContact(a!.contactId), 'a missing parent is not deleted twice').toBe(false);
     await fireCrmRecordDeleted({ tenantId: 't1', entity: 'contact', recordId: a!.contactId });
-    expect(await phasesOf('C2')).toEqual(['registered']);
+    expect(await Promise.all([...affected, ...untouched].map((row) => getActivity(row.tenantId, row.orgId, row.activityId))), 'repeat fan-out changes no retained or unrelated row').toStrictEqual(afterFirst);
   });
 });

@@ -30,4 +30,7 @@ export const messages = {
   consentError: 'Impossible de mettre à jour le paramètre d’apprentissage de la mémoire.',
   consentLoadFailed: 'Impossible de savoir si l’apprentissage de mémoire est activé. Il peut être ACTIVÉ — ceci ne confirme pas qu’il est désactivé.',
   consentRetry: 'Réessayer',
+  // My Profile tab labels (the `profileTabs` slot, core-shrink W2; moved from `profiles`)
+  tabMemory: 'Mémoire',
+  tabKnowledge: 'Connaissances',
 } as const;

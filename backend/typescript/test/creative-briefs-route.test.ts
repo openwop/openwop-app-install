@@ -26,6 +26,7 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import { TWO_DIRECTIONS } from './creativeBriefFixture.js';
 
 /** ADR 0659 D1 — the route can no longer surface a dead target's rows, so the cascade is
  *  asserted at the store instead. Same collection + key shape as `commentsService`. */
@@ -132,7 +133,7 @@ describe('creative-briefs lifecycle', () => {
     const { c, orgId } = await ownerWithOrg();
     const created = await c.post(CB(orgId, '/briefs'), {
       title: 'Hero shot', assetType: 'image', sceneDescription: 'Robot picking produce in a bright warehouse.',
-      directions: [{ label: 'Product in use', rationale: 'Outcome-first' }],
+      directions: TWO_DIRECTIONS,
     });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const id = created.body.briefId;
@@ -185,7 +186,7 @@ describe('creative-briefs lifecycle', () => {
 
   it('sharing is approved-only; cross-tenant reads are uniform 404', async () => {
     const { c, orgId } = await ownerWithOrg();
-    const created = await c.post(CB(orgId, '/briefs'), { title: 'Sharable', sceneDescription: 'S' });
+    const created = await c.post(CB(orgId, '/briefs'), { title: 'Sharable', sceneDescription: 'S', directions: TWO_DIRECTIONS });
     const id = created.body.briefId;
 
     // Draft brief refuses to mint a share link (409 from the resolver).
@@ -235,7 +236,7 @@ describe('creative-briefs lifecycle', () => {
   it('mood-board assembly demotes an APPROVED brief + purges its share links, like PATCH (CB-CODE-1)', async () => {
     const { c, orgId } = await ownerWithOrg();
     await c.post(M(orgId, '/assets'), { contentBase64: PNG, contentType: 'image/png', name: 'fp.png', marketing: { product: 'FlashPick' } });
-    const created = await c.post(CB(orgId, '/briefs'), { title: 'Demote me', sceneDescription: 'S' });
+    const created = await c.post(CB(orgId, '/briefs'), { title: 'Demote me', sceneDescription: 'S', directions: TWO_DIRECTIONS });
     const id = created.body.briefId;
     await c.post(CB(orgId, `/briefs/${id}/transition`), { status: 'review' });
     expect((await c.post(CB(orgId, `/briefs/${id}/transition`), { status: 'approved' })).body.status).toBe('approved');
@@ -289,7 +290,7 @@ describe('creative-briefs lifecycle', () => {
 
   it('the public share renders mood-board asset NAMES only — no raw ids, no internal notes (CB-CODE-6)', async () => {
     const { c, orgId } = await ownerWithOrg();
-    const created = await c.post(CB(orgId, '/briefs'), { title: 'Public brief', sceneDescription: 'S' });
+    const created = await c.post(CB(orgId, '/briefs'), { title: 'Public brief', sceneDescription: 'S', directions: TWO_DIRECTIONS });
     const id = created.body.briefId;
     // Land a needsAssetNote while the library is empty.
     const gap = await c.post(CB(orgId, `/briefs/${id}/moodboard`), { product: 'Ghost' });
@@ -317,6 +318,13 @@ describe('creative-briefs lifecycle', () => {
     const pdf = await c.post(CB(orgId, `/briefs/${id}/pdf`), {});
     expect(pdf.status).toBe(200);
     expect(pdf.pdf?.subarray(0, 5).toString()).toBe('%PDF-');
+    // PRO-05 — a known reader exports; an unknown one is refused, not served the team's copy.
+    for (const audience of ['internal', 'contractor', 'agency']) {
+      const out = await c.post(CB(orgId, `/briefs/${id}/pdf`), { audience });
+      expect(out.status, audience).toBe(200);
+      expect(out.pdf?.subarray(0, 5).toString(), audience).toBe('%PDF-');
+    }
+    for (const audience of ['client', 'shared', '', 7]) expect((await c.post(CB(orgId, `/briefs/${id}/pdf`), { audience })).status, String(audience)).toBe(400);
   });
 
   it('concurrent updates never lose a write — every committed write bumps the version once (CB-CODE-3)', async () => {

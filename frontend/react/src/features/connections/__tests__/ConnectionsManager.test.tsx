@@ -276,6 +276,22 @@ describe('ConnectionsManager (FP-2)', () => {
     expect(screen.queryByLabelText('Reconnect Other Page')).toBeNull();
   });
 
+  it("ADR 1214 P3: an unreachable provider says Can't reach, offers Retry now, and never says reconnect", async () => {
+    const { testConnection } = await import('../connectionsClient.js');
+    vi.mocked(testConnection).mockResolvedValue({ ok: false, status: 'active', providerUnavailable: true });
+    mProviders.mockResolvedValue([prov({ id: 'slack', label: 'Slack', kind: 'oauth2', oauthConfigured: true })]);
+    mConnections.mockResolvedValue([
+      conn({ connectionId: 'c-down', provider: 'slack', kind: 'oauth2', displayName: 'Team Slack', status: 'active', unreachable: { lastFailureAt: '2026-12-09T11:58:00.000Z', attempts: 3 } }),
+    ]);
+    render(<ConnectionsManager />);
+    await waitFor(() => expect(screen.getByText('Team Slack')).toBeTruthy());
+    expect(screen.getByText(/^Can't reach Slack/)).toBeTruthy();
+    expect(screen.queryByLabelText('Reconnect Team Slack'), 'reconnecting would not help').toBeNull();
+    fireEvent.click(screen.getByLabelText('Retry Team Slack now'));
+    await waitFor(() => expect(vi.mocked(toast.error)).toHaveBeenCalledWith(expect.stringMatching(/^Couldn't reach Slack\. Team Slack is still connected/)));
+    expect(vi.mocked(toast.error)).not.toHaveBeenCalledWith(expect.stringMatching(/needs to reconnect/));
+  });
+
   it('CONNUX-6: revoking the LAST row lands focus on the list heading, not <body>', async () => {
     mProviders.mockResolvedValue([prov()]);
     mConnections.mockResolvedValueOnce([conn()]).mockResolvedValue([]);

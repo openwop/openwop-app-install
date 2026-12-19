@@ -61,6 +61,12 @@ export const campaignJourneysFeature: BackendFeature = {
   // enrollment is. Advisory (`recommends`), never a `dependsOn` disable-lock: with
   // campaign-ops off the client store still answers (no client ⇒ workspace keys, ADR 0222).
   recommends: ['crm', 'email', 'consent', 'campaign-ops'],
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d1; user decision Q15) — consent left core.
+  // Enrollment and the journey surface import the consent store,
+  // so every build that ships this feature must ship consent: without it the store
+  // would compile unregistered, and it reads an unregistered toggle as OFF
+  // (permissive). Build scope only: no disable-lock, no bundle pull-in.
+  buildRequires: ['consent'],
   // ADR 0955 D4 / ADR 0941 D5 — journey SMS sends are a capability inside this feature:
   // a sub-toggle, AND-gated in code with `campaign-journeys` and `consent` (`smsSend.ts`).
   // The STOP observer and the SMS exit guard are never gated by it.

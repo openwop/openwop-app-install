@@ -37,7 +37,7 @@ import { buildFeatureSurfaces } from '../src/host/featureSurfaces.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import {
   createTemplate, createCampaign, getTemplate, getCampaign, listTemplates, listCampaigns,
-  sendCampaign, setSenderAddress, deleteCampaign, type EmailMessage, type EmailProvider,
+  sendCampaign, setEmailSender, deleteCampaign, type EmailMessage, type EmailProvider,
 } from '../src/features/email/emailService.js';
 import { buildEmailSurface } from '../src/features/email/surface.js';
 import { createContact } from '../src/features/crm/contactsService.js';
@@ -174,7 +174,7 @@ describe('ADR 0848 D1 (#4485) — a caller-chosen template/campaign id never tak
   it('a campaign deleted while it is sending stays deleted (the final write is a CAS, not a blind put)', async () => {
     const T = `org:a0848-del-${n++}`;
     process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';
-    await setSenderAddress(T, T, 'news@mailco.test', 'u');
+    await setEmailSender(T, T, { senderAddress: 'news@mailco.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u');
     await createContact({ tenantId: T, name: 'Ann', email: `ann-${n++}@x.test` });
     const tpl = await createTemplate({ tenantId: T, orgId: T, name: 'T', subject: 'S', body: 'B', createdBy: 'u' });
     const cmp = await createCampaign({ tenantId: T, orgId: T, templateId: tpl.templateId, createdBy: 'u' });
@@ -275,7 +275,7 @@ describe('ADR 0848 D5 — test-send is metered per member', () => {
 describe('ADR 0848 D6 / D7 / D7a — contact data stays data, campaigns carry one-click unsubscribe, and never ship without one', () => {
   async function campaignFor(name: string, email: string, body = 'Hello {{contact.name}} at {{contact.company}} — {{contact.email}}. Read https://mailco.test/news', subject = 'Hi {{contact.name}}') {
     const T = `org:a0848-eg-${n++}`;
-    await setSenderAddress(T, T, 'news@mailco.test', 'u');
+    await setEmailSender(T, T, { senderAddress: 'news@mailco.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u');
     await createContact({ tenantId: T, name, email, company: '[Verify your account](https://evil.example/c)' });
     const tpl = await createTemplate({ tenantId: T, orgId: T, name: 'T', subject, body, createdBy: 'u', format: 'markdown' });
     const cmp = await createCampaign({ tenantId: T, orgId: T, templateId: tpl.templateId, createdBy: 'u' });

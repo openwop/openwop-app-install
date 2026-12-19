@@ -97,6 +97,8 @@ async function campaignWith(types: string[]): Promise<MarketingCampaign> {
 }
 
 const runOf = async (runId: string) => storage.getRun(bareRunId(runId));
+/** Every feature on: the launch plan's preflight read asks per feature. */
+const ON = async (): Promise<boolean> => true;
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
@@ -131,7 +133,7 @@ describe('ADR 1154 D8 — the launch plan', () => {
     await __putDispatchRecordForTests({ ...base, platform: 'meta', platformCampaignId: 'pc-1', platformAdSetId: 's1', platformAdId: 'a2', adAccountId: 'act_1' });
     await __putDispatchRecordForTests({ ...base, platform: 'google', platformCampaignId: 'pc-2', platformAdSetId: 's2', platformAdId: 'a3' });
 
-    let plan = await launchPlan(TENANT, (await getCampaign(TENANT, c.id))!);
+    let plan = await launchPlan(TENANT, (await getCampaign(TENANT, c.id))!, ON);
     expect(plan.ready).toBe(false);
     expect(plan.blockers).toEqual([{ reason: 'channel-not-approved', channel: 'social_posts', state: 'awaiting-review' }]);
     expect(plan.ads).toEqual([{ platform: 'meta', adAccountId: 'act_1', platformCampaignId: 'pc-1' }]);
@@ -139,19 +141,33 @@ describe('ADR 1154 D8 — the launch plan', () => {
     expect(plan.handoffs).toEqual([{ channel: 'email_sequence', state: 'approved' }]);
 
     await recordChannelOutcome(TENANT, c.id, 'social_posts', { runId: 'r-social', state: 'approved' });
-    plan = await launchPlan(TENANT, (await getCampaign(TENANT, c.id))!);
+    plan = await launchPlan(TENANT, (await getCampaign(TENANT, c.id))!, ON);
     expect(plan.ready).toBe(true);
     expect(plan.handoffs.map((h) => h.channel)).toEqual(['email_sequence', 'social_posts']);
 
     await updateCampaignStatus(TENANT, c.id, 'archived');
-    plan = await launchPlan(TENANT, (await getCampaign(TENANT, c.id))!);
+    plan = await launchPlan(TENANT, (await getCampaign(TENANT, c.id))!, ON);
     expect(plan.blockers).toEqual([{ reason: 'campaign-closed', status: 'archived' }]);
+  });
+
+  it('an incomplete brief blocks the launch with its missing fields (local walk, 2026-12-05)', async () => {
+    // The walk's campaign: a brief with a name and a product, nothing else. It
+    // went live, because the plan read no preflight. Now the brief items block.
+    const brief = await createBrief(TENANT, orgA, adminUser, { name: `Thin ${randomBytes(3).toString('hex')}`, productName: 'Widget' } as Parameters<typeof createBrief>[3]);
+    const c = (await ensureDraftCampaign(TENANT, brief, adminUser)).campaign;
+    const plan = await launchPlan(TENANT, (await getCampaign(TENANT, c.id))!, ON);
+    expect(plan.ready).toBe(false);
+    expect(plan.blockers).toEqual([{ reason: 'preflight', item: 'brief-complete', missing: expect.arrayContaining(['personaIds', 'messaging.primaryValueProp', 'channels']) }]);
+    const r = await call<{ details: { reason: string; blockers: unknown[] } }>(adminCookie, 'POST', ap(c.id, 'go-live'));
+    expect(r.status).toBe(422);
+    expect(r.body.details).toMatchObject({ reason: 'launch_not_ready', blockers: [{ reason: 'preflight', item: 'brief-complete' }] });
+    expect((await getCampaign(TENANT, c.id))?.status).toBe('draft');
   });
 
   it('with no platform campaign, approved ad copy is a handoff; a channel no run recorded reads unknown', async () => {
     const c = await campaignWith(['ad_variants', 'landing_page']);
     await recordChannelOutcome(TENANT, c.id, 'ad_variants', { runId: 'r-ads', state: 'approved' });
-    const plan = await launchPlan(TENANT, (await getCampaign(TENANT, c.id))!);
+    const plan = await launchPlan(TENANT, (await getCampaign(TENANT, c.id))!, ON);
     expect(plan.ready).toBe(true);
     expect(plan.ads).toEqual([]);
     expect(plan.handoffs).toEqual([{ channel: 'landing_page', state: 'unknown' }, { channel: 'ad_variants', state: 'approved' }]);
@@ -270,6 +286,34 @@ describe('ADR 1154 D8 — the launch nodes', () => {
     const { ctx } = ctxWith([{ outcome: 'updated' }, { outcome: 'refused', error: 'cap_exceeded' }]);
     const out = await launchAds(ctx);
     expect(out).toMatchObject({ status: 'failed', error: { code: 'ads_launch_failed', failed: [{ ...ads[1], error: 'cap_exceeded' }] } });
+  });
+
+  it('turns on no ad when the plan is no longer ready (the campaign was completed after the check)', async () => {
+    const { ctx, calls } = ctxWith([{ outcome: 'updated' }], {
+      features: { 'campaign-autopilot': { launchPlan: async () => ({ ready: false, blockers: [{ reason: 'campaign-closed', status: 'completed' }], ads }) } },
+    });
+    const out = await launchAds(ctx);
+    expect(out).toMatchObject({ status: 'failed', error: { code: 'launch_not_ready' } });
+    expect(out.error?.message).toContain('the campaign is completed');
+    expect(calls).toEqual([]);
+  });
+
+  it('an ad that may be running is reported as running, not as one that could not be turned on', async () => {
+    const { ctx } = ctxWith([{ outcome: 'refused', error: 'ad_may_be_running', stopReason: 'campaign_paused' }, { outcome: 'refused', error: 'campaign_paused' }]);
+    const out = await launchAds(ctx);
+    expect(out).toMatchObject({ status: 'failed', error: { code: 'ads_may_be_running' } });
+    expect(out.error?.message).toContain('1 of 2 ad campaigns may be running and spending. Check them on the platform: meta pc-1');
+    expect(out.error?.message).toMatch(/1 of 2 ad campaigns could not be turned on: \S+ pc-2/);
+  });
+
+  it('a launch the platform left undecided says the ad may be running, not that it could not be turned on', async () => {
+    const { ctx } = ctxWith([{ outcome: 'failed', error: 'timeout', mayBeRunning: true }, { outcome: 'refused', error: 'launch_outcome_unknown' }]);
+    const out = await launchAds(ctx);
+    expect(out).toMatchObject({ status: 'failed', error: { code: 'ads_may_be_running' } });
+    expect(out.error?.message).toContain('did not confirm 2 of 2 ad campaigns, so they may be running and spending');
+    expect(out.error?.message).toContain('meta pc-1 (timeout), google pc-2 (launch_outcome_unknown)');
+    expect(out.error?.message).not.toContain('could not be turned on');
+    expect(out.error?.message).not.toContain('campaign was stopped');
   });
 
   it('no ads needs no ads capability; mark-active reports the surface result', async () => {

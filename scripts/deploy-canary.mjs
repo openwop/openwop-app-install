@@ -114,7 +114,11 @@ function schemaNow() {
   try {
     const pg = readFileSync(join(ROOT, 'backend/typescript/src/storage/postgres/schema.ts'), 'utf8');
     const app = readFileSync(join(ROOT, 'backend/typescript/src/host/appMigrations.ts'), 'utf8');
-    const pgBody = pg.slice(pg.indexOf('MIGRATIONS'), pg.indexOf('LATEST_SCHEMA_VERSION'));
+    // Search for the end marker AFTER the table: `LATEST_SCHEMA_VERSION` is also
+    // named near the top of schema.ts, and slicing to that first hit gave an empty
+    // body, so every ledger record said postgres 0 and no contract could ever pass.
+    const pgStart = pg.indexOf('MIGRATIONS');
+    const pgBody = pg.slice(pgStart, pg.indexOf('LATEST_SCHEMA_VERSION', pgStart));
     const pgMax = Math.max(0, ...[...pgBody.matchAll(/^\s+(\d+):\s*(?:async\s*)?\(/gm)].map((m) => Number(m[1])));
     const appMax = Math.max(0, ...[...app.slice(app.indexOf('APP_MIGRATIONS')).matchAll(/version:\s*(\d+)/g)].map((m) => Number(m[1])));
     return { postgres: pgMax, app: appMax };
@@ -183,7 +187,8 @@ export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
   const base = await readWithRetry(prevRev, shiftAt - windowMin * 60, shiftAt);
   if (base.error) return roll(`canary: the baseline could not be read (${base.error})`);
   const b = base.stats;
-  console.log(`  baseline  ${b ? `${b.requests} req, ${b.r5xx} 5xx, p95 ${b.p95Ms ?? '?'} ms, ${b.errorLogs} error logs` : 'none recorded'}`);
+  const how = (x) => (x?.p95Source === 'request-log' ? ` (${x.streams} live stream(s) left out)` : x?.p95Source ? ' (metric: live streams counted)' : '');
+  console.log(`  baseline  ${b ? `${b.requests} req, ${b.r5xx} 5xx, p95 ${b.p95Ms ?? '?'} ms${how(b)}, ${b.errorLogs} error logs` : 'none recorded'}`);
   // Interim reads stop early on a clear breach (enough traffic to judge); the final read decides.
   while (nowS() + pollS < end + lagS) {
     await sleep(pollS * 1000);
@@ -191,7 +196,7 @@ export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
     const r = await readWithRetry(newRev, shiftAt, t);
     if (r.error) continue;
     const v = judgeCanary({ baseline: b, canary: r.stats, baselineMin: windowMin, canaryMin: Math.max((t - shiftAt) / 60, 1 / 60), thresholds });
-    console.log(`  t+${Math.round((t - shiftAt) / 60)}m     ${r.stats?.requests ?? 0} req, ${r.stats?.r5xx ?? 0} 5xx, p95 ${r.stats?.p95Ms ?? '?'} ms, ${r.stats?.errorLogs ?? 0} error logs${v.healthy ? '' : ` — BREACH: ${v.breaches.join('; ')}`}`);
+    console.log(`  t+${Math.round((t - shiftAt) / 60)}m     ${r.stats?.requests ?? 0} req, ${r.stats?.r5xx ?? 0} 5xx, p95 ${r.stats?.p95Ms ?? '?'} ms${how(r.stats)}, ${r.stats?.errorLogs ?? 0} error logs${v.healthy ? '' : ` — BREACH: ${v.breaches.join('; ')}`}`);
     if (!v.healthy && (r.stats?.requests ?? 0) >= thresholds.minRequests) return roll(`canary breach at t+${Math.round((t - shiftAt) / 60)}m: ${v.breaches.join('; ')}`);
   }
   await sleep((end + lagS - nowS()) * 1000);
@@ -199,7 +204,7 @@ export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
   if (fin.error) return roll(`canary: the new revision's metrics could not be read (${fin.error})`);
   const v = judgeCanary({ baseline: b, canary: fin.stats ?? { requests: 0, r5xx: 0, p95Ms: null, errorLogs: 0 }, baselineMin: windowMin, canaryMin: windowMin, thresholds });
   const s = fin.stats ?? { requests: 0, r5xx: 0, p95Ms: null, errorLogs: 0 };
-  console.log(`  window    ${s.requests} req, ${s.r5xx} 5xx, p95 ${s.p95Ms ?? '?'} ms, ${s.errorLogs} error logs`);
+  console.log(`  window    ${s.requests} req, ${s.r5xx} 5xx, p95 ${s.p95Ms ?? '?'} ms${how(s)}, ${s.errorLogs} error logs`);
   for (const n of v.notes) console.log(`  note      ${n}`);
   if (!v.healthy) return roll(`canary breach: ${v.breaches.join('; ')}`);
   console.log(`  canary    HEALTHY — ${newRev} keeps 100%`);

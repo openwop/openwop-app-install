@@ -21,6 +21,7 @@
 import type { Storage } from '../storage/storage.js';
 import { OpenwopError } from '../types.js';
 import { withTenantOpLock } from './tenantOpLock.js';
+import { tenantOpLockKey } from './tenantOpLockPurge.js';
 
 /** A held lock older than this is assumed orphaned (its request was killed
  *  mid-run) and may be stolen. Sized well above the longest full reseed so a
@@ -28,7 +29,7 @@ import { withTenantOpLock } from './tenantOpLock.js';
 const LOCK_TTL_MS = 60 * 60 * 1000; // 1 hour
 
 function lockKey(tenantId: string): string {
-  return `demo-seed-lock:${tenantId}`;
+  return tenantOpLockKey('demo-seed-lock', tenantId);
 }
 
 /**
@@ -42,7 +43,12 @@ function lockKey(tenantId: string): string {
  * freed the NEW holder's lock).
  */
 export async function withSeedLock<T>(storage: Storage, tenantId: string, fn: () => Promise<T>): Promise<T> {
-  const out = await withTenantOpLock(storage, lockKey(tenantId), LOCK_TTL_MS, fn);
+  // ADR 1223 — deliberately NOT fenced (see `tenantOpLock.ts`'s file doc): a
+  // stale seed holder can only duplicate demo rows, and a fence would make each
+  // of a seed's thousands of writes a four-round-trip transaction. `tenantId`
+  // only stamps the lock rows (D5). Teardown reaches them through the
+  // `tenant-op-lock` purge hook (`tenantOpLockPurge.ts`), by key.
+  const out = await withTenantOpLock(storage, lockKey(tenantId), LOCK_TTL_MS, fn, { tenantId });
   if (!out.held) {
     throw new OpenwopError(
       'conflict',

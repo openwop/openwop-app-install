@@ -124,13 +124,19 @@ export async function setMessageReaction(sessionId: string, messageId: string, e
 async function http<T>(
   path: string,
   init: RequestInit = {},
+  check?: () => void,
 ): Promise<T> {
-  const res = await fetch(`${config.baseUrl}${path}`, {
+  check?.();
+  const options: RequestInit = {
     ...fetchOpts(init),
     headers: { ...(init.headers ?? {}), ...authedHeaders({ 'content-type': 'application/json' }) },
-  });
+  };
+  check?.(); // Auth/header preparation can synchronously retire an owned load.
+  const res = await fetch(`${config.baseUrl}${path}`, options);
+  check?.();
   if (res.status === 204) return undefined as unknown as T;
   const body = (await res.json().catch(() => ({}))) as unknown;
+  check?.();
   if (!res.ok) {
     const err = body as { error?: string; message?: string };
     throw new Error(`${err.error ?? 'http_error'}: ${err.message ?? `HTTP ${res.status}`}`);
@@ -227,11 +233,11 @@ export async function createChatSession(opts?: {
   boardId?: string;
   /** ADR 0944 D2 — bind the new conversation to a client org (checked server-side). */
   clientOrgId?: string;
-}): Promise<ChatSessionHeader> {
+}, check?: () => void): Promise<ChatSessionHeader> {
   return http<ChatSessionHeader>(PATH, {
     method: 'POST',
     body: JSON.stringify(opts ?? {}),
-  });
+  }, check);
 }
 
 /** Open-or-resume a 1:1 conversation with a single subject (ADR 0043).
@@ -298,8 +304,8 @@ export async function markConversationRead(sessionId: string): Promise<void> {
   });
 }
 
-export async function getChatSession(sessionId: string): Promise<ChatSessionHeader> {
-  return http<ChatSessionHeader>(`/host/openwop-app/chat/sessions/${encodeURIComponent(sessionId)}`);
+export async function getChatSession(sessionId: string, check?: () => void): Promise<ChatSessionHeader> {
+  return http<ChatSessionHeader>(`/host/openwop-app/chat/sessions/${encodeURIComponent(sessionId)}`, {}, check);
 }
 
 export async function renameChatSession(sessionId: string, title: string): Promise<ChatSessionHeader> {
@@ -352,24 +358,29 @@ export interface ChatMessagePage {
 export async function listChatSessionMessagesPage(
   sessionId: string,
   opts: { limit: number; before?: string },
+  check?: () => void,
 ): Promise<ChatMessagePage> {
   const params = new URLSearchParams({ limit: String(opts.limit) });
   if (opts.before) params.set('before', opts.before);
   return http<ChatMessagePage>(
     `/host/openwop-app/chat/sessions/${encodeURIComponent(sessionId)}/messages?${params.toString()}`,
+    {}, check,
   );
 }
 
 export async function appendChatMessage(
   sessionId: string,
   msg: { messageId: string; role: string; content: string; meta?: string },
+  // ADR 1149 passes a bare work-retirement check; ADR 0327's failed-attempt save passes { signal }.
+  options?: { signal?: AbortSignal; check?: () => void } | (() => void),
 ): Promise<ChatMessagePersisted> {
   return http<ChatMessagePersisted>(
     `/host/openwop-app/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
     {
       method: 'POST',
+      ...(typeof options === 'object' && options.signal ? { signal: options.signal } : {}),
       body: JSON.stringify(msg),
-    },
+    }, typeof options === 'function' ? options : options?.check,
   );
 }
 
@@ -381,19 +392,20 @@ export async function updateChatMessage(
   sessionId: string,
   messageId: string,
   body: { content: string; meta?: string },
+  check?: () => void,
 ): Promise<void> {
   await http<void>(
     `/host/openwop-app/chat/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}`,
-    { method: 'PUT', body: JSON.stringify(body) },
+    { method: 'PUT', body: JSON.stringify(body) }, check,
   );
 }
 
 /** The caller's 👍/👎 across a whole session (ADR 0102 Phase 3) — so reopening a
  *  chat re-displays feedback in one round-trip. Maps `messageId → rating`
  *  (`up`/`down`/`neutral`). Best-effort; the caller merges onto restored messages. */
-export async function getSessionFeedback(sessionId: string): Promise<Record<string, 'up' | 'down' | 'neutral'>> {
+export async function getSessionFeedback(sessionId: string, check?: () => void): Promise<Record<string, 'up' | 'down' | 'neutral'>> {
   const r = await http<{ feedback?: Record<string, 'up' | 'down' | 'neutral'> }>(
-    `/host/openwop-app/chat/sessions/${encodeURIComponent(sessionId)}/feedback`,
+    `/host/openwop-app/chat/sessions/${encodeURIComponent(sessionId)}/feedback`, {}, check,
   );
   return r.feedback ?? {};
 }
@@ -415,9 +427,9 @@ export async function setConversationFocus(sessionId: string, focus: { kind: str
 
 /** Record the conversation RUN id backing a chat (ADR 0067 continuity) so a
  *  later open reuses the same suspended run. Best-effort; 204 No Content. */
-export async function setConversationRun(sessionId: string, conversationRunId: string): Promise<void> {
+export async function setConversationRun(sessionId: string, conversationRunId: string, check?: () => void): Promise<void> {
   await http<void>(
     `/host/openwop-app/chat/sessions/${encodeURIComponent(sessionId)}/conversation-run`,
-    { method: 'PUT', body: JSON.stringify({ conversationRunId }) },
+    { method: 'PUT', body: JSON.stringify({ conversationRunId }) }, check,
   );
 }

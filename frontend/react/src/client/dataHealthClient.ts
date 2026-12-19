@@ -20,16 +20,37 @@ export interface DataHealthCheck {
   status: DataHealthStatus;
   /** Which outcome this is, per check id; the page localizes from id + code. */
   code: string;
-  params?: Record<string, string | number>;
+  params?: Record<string, string | number | boolean>;
+  /** `delete-engine` only (ADR 1188 P2 / REF-2b): every delete path and where
+   *  it stands. Absent from a backend older than the evidence bar's review. */
+  seams?: DataHealthSeam[];
+  /** `storage-growth` only (ADR 1221 D8): up to five namespaces over their
+   *  class budget, most bytes first. Namespace names, never tenant ids. */
+  overBudget?: Array<{ namespace: string; class: string; rows: number; bytes: number; rule: string }>;
   /** The backend's English rendering (what `scripts/doctor.mjs` prints). */
   detail: string;
   action?: string;
 }
 
+/** One delete path against the REF-2b evidence bar. Names and codes come from
+ *  the code and are never translated; the page localizes each code. */
+export interface DataHealthSeam {
+  collection: string;
+  /** A state this page predates is shown as waiting. */
+  state: 'ready' | 'ready-vacuous' | 'blocked' | 'needs-action' | 'waiting' | (string & {});
+  reasons: Array<{ code: string; kind: string; references: string[] }>;
+  /** ADR 1235 A3 — a path already moved to the engine that no longer meets the bar. */
+  regressed?: true;
+}
+
 export interface DataConversion {
   id: string;
   description: string;
-  status: 'pending' | 'running' | 'done';
+  /** ADR 1235 E1 — `not-applicable`: the conversion does not apply to this
+   *  install (re-checked every pass); neither open nor done. */
+  status: 'pending' | 'running' | 'done' | 'not-applicable';
+  /** ADR 1235 E1 — started under an earlier setup, does not apply now; blocks the next required stop. */
+  stalledHere?: { reason: string | null };
   processed: number;
   remaining: number | null;
   lastError: string | null;
@@ -88,7 +109,20 @@ export interface DataHealthReport {
   /** ADR 1201 — the declared recovery tier, what the app could observe, and the
    *  tier's targets. Absent from a backend older than ADR 1201. */
   recovery?: RecoveryReport;
+  /** ADR 1242 D2 — the last install alert pass, read from its stored state.
+   *  Absent from a backend older than ADR 1242 P1b. */
+  alerts?: AlertsReport;
 }
+
+export interface AlertsReport {
+  lastPassAt: string | null;
+  intervalMinutes: number;
+  firing: AlertFiring[];
+  /** ADR 1242 P1c — the serving instance's own instance-scoped alerts. Absent from older backends. */
+  instance?: { evaluatedAt: string | null; firing: AlertFiring[] };
+}
+
+export interface AlertFiring { signal: string; alertSeverity: 'ticket' | 'page'; checkId: string; code: string; since: string | null }
 
 export type RecoveryTier = 'evaluation' | 'small-team' | 'production';
 

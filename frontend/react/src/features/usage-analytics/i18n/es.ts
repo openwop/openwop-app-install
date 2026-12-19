@@ -34,4 +34,12 @@ export const messages = {
   costUnpriced: "—",
   costUnpricedHint: "No hay tarifa registrada para este modelo, así que su coste es desconocido, no cero.",
   costIncomplete: "{{count}} modelo(s) no tienen tarifa registrada, así que su coste es desconocido y los totales aquí están incompletos.",
+  // Core-shrink W2 (w2b1) — the AI spend and Cost by model dashboard tile bodies,
+  // moved here from the `dashboard` catalog with the tiles (their labels stay there).
+  tileError: 'No se pudo cargar este mosaico.',
+  aiSpendEmpty: 'Aún no hay uso de IA registrado.',
+  aiSpendCost: 'Coste',
+  aiSpendCalls: 'Llamadas',
+  aiSpendTopModel: 'Modelo principal',
+  costByModelEmpty: 'Aún no hay coste de IA registrado.',
 } as const;

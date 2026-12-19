@@ -1,0 +1,2965 @@
+{
+  "schema": 1,
+  "about": "ADR 1216 D4: one row per scripts/break-it.mjs run. Rows are appended, never rewritten; a rewritten patch keeps its old rows (patchSha256 tells them apart).",
+  "runs": [
+    {
+      "ratchet": "adr0384-shell-url",
+      "patchSha256": "fe60b0071924b4af888a0a122b38666f99f8517ab73fdbdeb9c9646e7fb22cb0",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:37:44.054Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "#5840 — a release that prunes the cached bundle is picked up before the TTL, cache-busted",
+      "failingCases": [
+        "#5840 — a release that prunes the cached bundle is picked up before the TTL, cache-busted"
+      ],
+      "firstFailure": {
+        "case": "#5840 — a release that prunes the cached bundle is picked up before the TTL, cache-busted",
+        "file": "backend/typescript/test/adr0384-shell-url.test.ts",
+        "line": 306
+      },
+      "control": {
+        "result": "green",
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 12,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1163-migration-lock-postgres-live",
+      "patchSha256": "d2dcbfb3d4792a9823c624f6896beec9ef21176c352ffafce7d6092b4961854b",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:37:47.945Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "3. two real boots apply each step exactly once, and a failed step rolls its DDL back",
+      "failingCases": [
+        "3. two real boots apply each step exactly once, and a failed step rolls its DDL back"
+      ],
+      "firstFailure": {
+        "case": "3. two real boots apply each step exactly once, and a failed step rolls its DDL back",
+        "file": "backend/typescript/test/adr1163-migration-lock-postgres-live.test.ts",
+        "line": 124
+      },
+      "control": {
+        "result": "green",
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1164-backfill-framework",
+      "patchSha256": "df5020d9ae0a403ff114eb8789183738f6d8216094d2580e82eae5f1128711b9",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:38:18.105Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "4. a live lease held by another instance is respected: no batch runs",
+      "failingCases": [
+        "4. a live lease held by another instance is respected: no batch runs"
+      ],
+      "firstFailure": {
+        "case": "4. a live lease held by another instance is respected: no batch runs",
+        "file": "backend/typescript/test/adr1164-backfill-framework.test.ts",
+        "line": 121
+      },
+      "control": {
+        "result": "green",
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 14,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1164-backfill-framework--2",
+      "patchSha256": "23c8e7e4fb038c45ccf39f2ce2eb862bad7e422bd97eab91ca39e34935edd5d9",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:38:48.433Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "10. a fresh install records its own version; an existing one records what it came from",
+      "failingCases": [
+        "10. a fresh install records its own version; an existing one records what it came from"
+      ],
+      "firstFailure": {
+        "case": "10. a fresh install records its own version; an existing one records what it came from",
+        "file": "backend/typescript/test/adr1164-backfill-framework.test.ts",
+        "line": 266
+      },
+      "control": {
+        "result": "green",
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 14,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1164-backfill-framework--3",
+      "patchSha256": "9e479d82a98ab54519fe88af9c8eb67e8c054e425491037d1f6918d598785117",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:39:18.560Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "12. a release that requires a conversion needs a required stop above the release that starts it",
+      "failingCases": [
+        "12. a release that requires a conversion needs a required stop above the release that starts it"
+      ],
+      "firstFailure": {
+        "case": "12. a release that requires a conversion needs a required stop above the release that starts it",
+        "file": "backend/typescript/test/adr1164-backfill-framework.test.ts",
+        "line": 297
+      },
+      "control": {
+        "result": "green",
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 14,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1167-data-health",
+      "patchSha256": "8cae6d3579e5897714236678fa4e9605812b25c68172c2ac08ea5c4df47a4db7",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:39:50.334Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "2. backups are NEVER reported ok: the app cannot see them",
+      "failingCases": [
+        "2. backups are NEVER reported ok: the app cannot see them"
+      ],
+      "firstFailure": {
+        "case": "2. backups are NEVER reported ok: the app cannot see them",
+        "file": "backend/typescript/test/adr1167-data-health.test.ts",
+        "line": 45
+      },
+      "control": {
+        "result": "green",
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 14,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1167-data-health--2",
+      "patchSha256": "dc70e62e904bd3c958fe4bc06f1679588f6a2c294ed253b7951c98488b4b1488",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:40:21.886Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "1. denies a non-superadmin on both routes — 403",
+      "failingCases": [
+        "1. denies a non-superadmin on both routes — 403"
+      ],
+      "firstFailure": {
+        "case": "1. denies a non-superadmin on both routes — 403",
+        "file": "backend/typescript/test/adr1167-data-health.test.ts",
+        "line": 177
+      },
+      "control": {
+        "result": "green",
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 14,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1169-cat9-cat10-erasure",
+      "patchSha256": "86bfadce468ff9130dec3e70aae0a91a5089134b7b0108ca2211d46364cb1f99",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:40:54.717Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "never matches a bare key; matches email and tagged forms on token boundaries",
+      "failingCases": [
+        "never matches a bare key; matches email and tagged forms on token boundaries"
+      ],
+      "firstFailure": {
+        "case": "never matches a bare key; matches email and tagged forms on token boundaries",
+        "file": "backend/typescript/test/adr1169-cat9-cat10-erasure.test.ts",
+        "line": 248
+      },
+      "control": {
+        "result": "green",
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 14,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1169-data-catalog",
+      "patchSha256": "826d54d25f6354875e43cf89fdaa3eb2537577cfd3d143c13a75081a134d7a96",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:41:25.434Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "4. malformed declarations are refused",
+      "failingCases": [
+        "4. malformed declarations are refused"
+      ],
+      "firstFailure": {
+        "case": "4. malformed declarations are refused",
+        "file": "backend/typescript/test/adr1169-data-catalog.test.ts",
+        "line": 115
+      },
+      "control": {
+        "result": "green",
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 6,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1170-exporters-batch11",
+      "patchSha256": "352f6c4ab98687ccc5084f36ba823ae60d5528684915ce7f8e3a4c05da7d698a",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:41:35.804Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "3. bi, site brand and promotions: what the person created or set, this tenant only",
+      "failingCases": [
+        "3. bi, site brand and promotions: what the person created or set, this tenant only"
+      ],
+      "firstFailure": {
+        "case": "3. bi, site brand and promotions: what the person created or set, this tenant only",
+        "file": "backend/typescript/test/adr1170-exporters-batch11.test.ts",
+        "line": 155
+      },
+      "control": {
+        "result": "green",
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 5,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1170-subject-export",
+      "patchSha256": "a3d3f5aea42a41dd4283e53c7415a425dade355d125374f5c71a3e4df5367ef8",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:42:06.856Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "2. a throwing exporter is counted and named, and the others still run",
+      "failingCases": [
+        "2. a throwing exporter is counted and named, and the others still run",
+        "3. an exporter that never answers times out as a failure, and a failed resolver counts"
+      ],
+      "firstFailure": {
+        "case": "2. a throwing exporter is counted and named, and the others still run",
+        "file": "backend/typescript/test/adr1170-subject-export.test.ts",
+        "line": 65
+      },
+      "control": {
+        "result": "green",
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 9,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1170-whatsapp-attestation-export",
+      "patchSha256": "4df610efa69aa172b166843399ad405d423025d98e42d1887fa345edc32e10f8",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:42:37.589Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "returns the attestation to the member who signed it, and to no one else",
+      "failingCases": [
+        "returns the attestation to the member who signed it, and to no one else"
+      ],
+      "firstFailure": {
+        "case": "returns the attestation to the member who signed it, and to no one else",
+        "file": "backend/typescript/test/adr1170-whatsapp-attestation-export.test.ts",
+        "line": 23
+      },
+      "control": {
+        "result": "green",
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 1,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1173-lock-fencing",
+      "patchSha256": "5da5043350a2a7f3b2609abb2469d5adf123d4900c6842403f27fdc87a1004d6",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:42:41.527Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "3. a holder whose lock was taken stops before its write, and leaves the new holder's lock alone",
+      "failingCases": [
+        "3. a holder whose lock was taken stops before its write, and leaves the new holder's lock alone",
+        "5. THE STATED LIMIT: a holder that passes the re-check and then loses the lock still writes (it is not a fencing token)"
+      ],
+      "firstFailure": {
+        "case": "3. a holder whose lock was taken stops before its write, and leaves the new holder's lock alone",
+        "file": "backend/typescript/test/adr1173-lock-fencing.test.ts",
+        "line": 64
+      },
+      "control": {
+        "result": "green",
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 5,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1173-lock-fencing--2",
+      "patchSha256": "86e452859e8810ee6a5d1c7477cb64e0ee85a575d919774779c11329276d1a74",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:42:45.349Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "4. with a log sequence only {tenantId, seq, eventId} is published; without one the body still goes",
+      "failingCases": [
+        "4. with a log sequence only {tenantId, seq, eventId} is published; without one the body still goes"
+      ],
+      "firstFailure": {
+        "case": "4. with a log sequence only {tenantId, seq, eventId} is published; without one the body still goes",
+        "file": "backend/typescript/test/adr1173-lock-fencing.test.ts",
+        "line": 149
+      },
+      "control": {
+        "result": "green",
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 6,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1176-host-feature-import-ratchet",
+      "patchSha256": "7c9c6ed467cd315e6a719d48a6eefeda4f391e550218a02bcd3b15324d88fce8",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:42:46.874Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "1. no host module imports a feature unless it already did",
+      "failingCases": [
+        "1. no host module imports a feature unless it already did",
+        "2. the fixture is trimmed when an import is removed (the count only goes down)"
+      ],
+      "firstFailure": {
+        "case": "1. no host module imports a feature unless it already did",
+        "file": "backend/typescript/test/adr1176-host-feature-import-ratchet.test.ts",
+        "line": 44
+      },
+      "control": {
+        "result": "green",
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 0,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1179-one-handle-per-namespace",
+      "patchSha256": "41933af0ceb0177b3d1cc4b029366bcb0b771542eea7ca5b3ae420513533fc88",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:43:17.246Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "1. no namespace gains a second handle",
+      "failingCases": [
+        "1. no namespace gains a second handle"
+      ],
+      "firstFailure": {
+        "case": "1. no namespace gains a second handle",
+        "file": "backend/typescript/test/adr1179-one-handle-per-namespace.test.ts",
+        "line": 33
+      },
+      "control": {
+        "result": "green",
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1180-durable-list-ratchet",
+      "patchSha256": "a75814b7039065a27e8c4dd3702a9a09707932db2fa8665d9a114dde6416d9f7",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:43:30.104Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "the resolved list() call sites match the pinned table exactly",
+      "failingCases": [
+        "the resolved list() call sites match the pinned table exactly"
+      ],
+      "firstFailure": {
+        "case": "the resolved list() call sites match the pinned table exactly",
+        "file": "backend/typescript/test/adr1180-durable-list-ratchet.test.ts",
+        "line": 251
+      },
+      "control": {
+        "result": "green",
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 5,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1180-kv-backfill-postgres-live",
+      "patchSha256": "843e08d7686c3b9b601c3ec1b0a86e92e3a99a5a31cf62bd9c88588336ce3084",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:43:33.928Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "a stamp on an unchanged row fills NULLs only, and re-running it is a no-op",
+      "failingCases": [
+        "a concurrent write between list and stamp keeps the writer's stamp",
+        "a stamp on an unchanged row fills NULLs only, and re-running it is a no-op"
+      ],
+      "firstFailure": {
+        "case": "a concurrent write between list and stamp keeps the writer's stamp",
+        "file": "backend/typescript/test/adr1180-kv-backfill-postgres-live.test.ts",
+        "line": null
+      },
+      "control": {
+        "result": "green",
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 6,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1180-kv-columns-postgres-live",
+      "patchSha256": "75bcc4bcb076425844c5084128d9b19ad7fb80f57a3eea84c9a0b2fd3f544c9d",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:43:37.465Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "the columns and indexes exist with the declared types",
+      "failingCases": [
+        "the columns and indexes exist with the declared types"
+      ],
+      "firstFailure": {
+        "case": "the columns and indexes exist with the declared types",
+        "file": "backend/typescript/test/adr1180-kv-columns-postgres-live.test.ts",
+        "line": 71
+      },
+      "control": {
+        "result": "green",
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 10,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1180-kv-json-copy-postgres-live",
+      "patchSha256": "50db741d9b7c1631edf4dae3982847920a94ac4b3fb73dedaeff39178aea2fdf",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:43:41.259Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "kvSet writes the copy beside v, v keeps its exact bytes, and a later non-JSON write clears the copy",
+      "failingCases": [
+        "an OLD binary that sets v alone clears the copy (plain UPDATE and the upsert DO UPDATE arm), so no stale copy survives",
+        "a new-binary write whose copy equals the old one is cleared (harmless) and the CAS result is unchanged",
+        "a value over OPENWOP_KV_JSON_COPY_MAX_BYTES gets no copy, from a writer or the backfill",
+        "kvSet writes the copy beside v, v keeps its exact bytes, and a later non-JSON write clears the copy",
+        "DurableCollection put / compareAndSwap / putIfAbsent carry the copy, and the P5 version CAS still holds",
+        "a write between the job's read and its fill: the fill copies what the row holds NOW, never what the job read"
+      ],
+      "firstFailure": {
+        "case": "an OLD binary that sets v alone clears the copy (plain UPDATE and the upsert DO UPDATE arm), so no stale copy survives",
+        "file": "backend/typescript/test/adr1180-kv-json-copy-postgres-live.test.ts",
+        "line": 138
+      },
+      "control": {
+        "result": "green",
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 11,
+        "failed": 6,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1180-kv-json-copy-read-guard",
+      "patchSha256": "0798db53d3aba941aab757976d7920e1a25a5e2b6923df98e36da49205b8632e",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:43:43.091Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "the hash- and definition-bearing prefixes always read v",
+      "failingCases": [
+        "the hash- and definition-bearing prefixes always read v"
+      ],
+      "firstFailure": {
+        "case": "the hash- and definition-bearing prefixes always read v",
+        "file": "backend/typescript/test/adr1180-kv-json-copy-read-guard.test.ts",
+        "line": 79
+      },
+      "control": {
+        "result": "green",
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1180-kv-version-cas-postgres-live",
+      "patchSha256": "0c42460623cb88b5846ea7752a8360f2f96112f0103f83c79eb3896b47044276",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:43:46.639Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "storage: a text ABA between read and CAS is ACCEPTED text-only (the old behaviour) and REFUSED with the version",
+      "failingCases": [
+        "storage: a text ABA between read and CAS is ACCEPTED text-only (the old behaviour) and REFUSED with the version",
+        "storage: text AND version must both match; a matching pair swaps and bumps the version by one",
+        "collection: a text ABA between get() and compareAndSwap makes the CAS fail",
+        "collection: the same ABA is caught for objects read through list() and listByPrefix()",
+        "collection: an indexed (tenantOf) collection checks the version too and repairs nothing it should not",
+        "collection: the first CAS of a read is still version-checked, and consumes it"
+      ],
+      "firstFailure": {
+        "case": "storage: a text ABA between read and CAS is ACCEPTED text-only (the old behaviour) and REFUSED with the version",
+        "file": "backend/typescript/test/adr1180-kv-version-cas-postgres-live.test.ts",
+        "line": null
+      },
+      "control": {
+        "result": "green",
+        "passed": 18,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 12,
+        "failed": 6,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1180-value-cap",
+      "patchSha256": "01d3696d9528f6ac5d1dd81e7e6292d4c5be2db8ba44668facd598b36d555fcf",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:44:05.869Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "refuses a 300 KB value in test mode, on every write path, and writes nothing",
+      "failingCases": [
+        "refuses a 300 KB value in test mode, on every write path, and writes nothing",
+        "counts UTF-8 bytes, not string length",
+        "OPENWOP_HOSTEXT_VALUE_CAP_BYTES overrides the cap; an invalid value keeps the default",
+        "warn mode (outside the runner) logs namespace and size, never content, and still writes",
+        "warn mode logs one line per namespace per 5 minutes and counts what it suppressed",
+        "a refusal that reaches a route answers 413 hostext_value_over_cap in the flat envelope, not 500"
+      ],
+      "firstFailure": {
+        "case": "refuses a 300 KB value in test mode, on every write path, and writes nothing",
+        "file": "backend/typescript/test/adr1180-value-cap.test.ts",
+        "line": 100
+      },
+      "control": {
+        "result": "green",
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 9,
+        "failed": 6,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1181-orphan-scan-catalog",
+      "patchSha256": "4b5fc227db13941536a7b2a5444f9f141511658c3a705f61c56c0175bbaf0858",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:44:36.385Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "the resolvable share does not fall below the measured floor",
+      "failingCases": [
+        "the resolvable share does not fall below the measured floor"
+      ],
+      "firstFailure": {
+        "case": "the resolvable share does not fall below the measured floor",
+        "file": "backend/typescript/test/adr1181-orphan-scan-catalog.test.ts",
+        "line": 83
+      },
+      "control": {
+        "result": "green",
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 3,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1182-collection-schemas",
+      "patchSha256": "c4a7a3e3b1b5600400d863277939506bb0ba889a3df1d6be32b89c675b5c128f",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:44:47.297Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "7. the reference consumers: their real writers match their declared schemas",
+      "failingCases": [
+        "7. the reference consumers: their real writers match their declared schemas"
+      ],
+      "firstFailure": {
+        "case": "7. the reference consumers: their real writers match their declared schemas",
+        "file": "backend/typescript/test/adr1182-collection-schemas.test.ts",
+        "line": 176
+      },
+      "control": {
+        "result": "green",
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 7,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-iso10-cross-tenant-routes",
+      "patchSha256": "0484b0c1d845c161fbe1f25e2358c8689c8b12ff35b070a0c690f217ca2d2721",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:45:19.070Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "DELETE DELETE /runs/:runId (rebound id) → 404",
+      "failingCases": [
+        "DELETE DELETE /runs/:runId (rebound id) → 404",
+        "DELETE DELETE /host/openwop-app/runs/:runId → 404"
+      ],
+      "firstFailure": {
+        "case": "DELETE DELETE /runs/:runId (rebound id) → 404",
+        "file": "backend/typescript/test/adr1185-iso10-cross-tenant-routes.test.ts",
+        "line": 652
+      },
+      "control": {
+        "result": "green",
+        "passed": 91,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 89,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-iso10-cross-tenant-routes--2",
+      "patchSha256": "8e76a8546aa7ab08c1065145e2438bd4f55d84a74238735fd699b08d9a592250",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:45:51.176Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "a new by-id route is either covered here or allowlisted",
+      "failingCases": [
+        "a new by-id route is either covered here or allowlisted"
+      ],
+      "firstFailure": {
+        "case": "a new by-id route is either covered here or allowlisted",
+        "file": "backend/typescript/test/adr1185-iso10-cross-tenant-routes.test.ts",
+        "line": 705
+      },
+      "control": {
+        "result": "green",
+        "passed": 91,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 90,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-isolation-posture-postgres-live",
+      "patchSha256": "d58bb04a172b9d6b76730649a3af6018042538b498843d557c6dacd1924244de",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:46:02.603Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "reads the RLS flags (ENABLE and FORCE) per table, on a throwaway table",
+      "failingCases": [
+        "reads the RLS flags (ENABLE and FORCE) per table, on a throwaway table"
+      ],
+      "firstFailure": {
+        "case": "reads the RLS flags (ENABLE and FORCE) per table, on a throwaway table",
+        "file": "backend/typescript/test/adr1185-isolation-posture-postgres-live.test.ts",
+        "line": 180
+      },
+      "control": {
+        "result": "green",
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 5,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-isolation-posture",
+      "patchSha256": "85a10262be1910723e866811a49f88d40d438b72e4da7d38870619d65245c2ed",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:46:13.522Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "a superuser is attention, and superuser wins over BYPASSRLS",
+      "failingCases": [
+        "a superuser is attention, and superuser wins over BYPASSRLS"
+      ],
+      "firstFailure": {
+        "case": "a superuser is attention, and superuser wins over BYPASSRLS",
+        "file": "backend/typescript/test/adr1185-isolation-posture.test.ts",
+        "line": 51
+      },
+      "control": {
+        "result": "green",
+        "passed": 10,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 9,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-rls-cost-postgres-live",
+      "patchSha256": "462e193ba7574adf2fcf1c48d71f26dfd183566461ff80057a2f4e1c5459c9c5",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:46:24.912Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "holds every fact the model rests on",
+      "failingCases": [
+        "holds every fact the model rests on"
+      ],
+      "firstFailure": {
+        "case": "holds every fact the model rests on",
+        "file": "backend/typescript/test/adr1185-rls-cost-postgres-live.test.ts",
+        "line": 94
+      },
+      "control": {
+        "result": "green",
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-rls-shadow-policies",
+      "patchSha256": "2885af2c02f00fd0ca33b540b66624ded350ec5363ec8f68b38887b178c20fe3",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:46:35.861Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "enforce is refused with a typed error, and so is an unknown value",
+      "failingCases": [
+        "enforce is refused with a typed error, and so is an unknown value",
+        "enforce is refused by the adapter at open, before it connects",
+        "pg-mem sends no SQLSTATE, so it reads as failed (it cannot be told from an outage), and the adapter still boots"
+      ],
+      "firstFailure": {
+        "case": "enforce is refused with a typed error, and so is an unknown value",
+        "file": "backend/typescript/test/adr1185-rls-shadow-policies.test.ts",
+        "line": 54
+      },
+      "control": {
+        "result": "green",
+        "passed": 18,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 15,
+        "failed": 3,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-rls-shadow-policies--2",
+      "patchSha256": "718af7a99d0dea4b532bea1c5171822f7c78d11109351f395985edfd6d10c67e",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:46:46.487Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "a superuser login is not-observable (attention), and so is BYPASSRLS",
+      "failingCases": [
+        "a superuser login is not-observable (attention), and so is BYPASSRLS"
+      ],
+      "firstFailure": {
+        "case": "a superuser login is not-observable (attention), and so is BYPASSRLS",
+        "file": "backend/typescript/test/adr1185-rls-shadow-policies.test.ts",
+        "line": 174
+      },
+      "control": {
+        "result": "green",
+        "passed": 18,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 17,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-rls-shadow-postgres-live",
+      "patchSha256": "c4a755f0e4785c968e730db1f0200dd38f4d3ad638e221c6f4474d0940880a32",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:47:35.675Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "the cap holds at 10 warnings per transaction, and a new transaction warns again",
+      "failingCases": [
+        "the cap holds at 10 warnings per transaction, and a new transaction warns again"
+      ],
+      "firstFailure": {
+        "case": "the cap holds at 10 warnings per transaction, and a new transaction warns again",
+        "file": "backend/typescript/test/adr1185-rls-shadow-postgres-live.test.ts",
+        "line": 323
+      },
+      "control": {
+        "result": "green",
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 14,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-rls-shape-map",
+      "patchSha256": "f9b248566671cf2c5b88921d5f432d40a675b1eb73ae79d706fd623a0bb56d5b",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:47:37.206Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "every Postgres table is mapped, and every Postgres entry exists",
+      "failingCases": [
+        "every Postgres table is mapped, and every Postgres entry exists",
+        "every SQLite table is mapped, and every SQLite entry exists (migrations run)",
+        "the shapes and groups are consistent with each other"
+      ],
+      "firstFailure": {
+        "case": "every Postgres table is mapped, and every Postgres entry exists",
+        "file": "backend/typescript/test/adr1185-rls-shape-map.test.ts",
+        "line": 63
+      },
+      "control": {
+        "result": "green",
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 3,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-tenant-row-shadow",
+      "patchSha256": "2bde78ddfe0652b1dad8751975163ac54beec110a848caa38c0884692aea1336",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:47:48.018Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "postgres: a cross-tenant read is counted on runs, and the caller gets the same row",
+      "failingCases": [
+        "postgres: a cross-tenant read is counted on runs, and the caller gets the same row",
+        "postgres: the own tenant, an unscoped statement and the host-job bypass are silent"
+      ],
+      "firstFailure": {
+        "case": "postgres: a cross-tenant read is counted on runs, and the caller gets the same row",
+        "file": "backend/typescript/test/adr1185-tenant-row-shadow.test.ts",
+        "line": 151
+      },
+      "control": {
+        "result": "green",
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 15,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-tenant-row-shadow--2",
+      "patchSha256": "8bcb9753769bd827135574252c3f96378d2839c7a4f9997a0016543506b9bb6e",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:47:58.790Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "a declared tenant outranks the ambient one, and a host job is not stamped, even one carrying a tenant",
+      "failingCases": [
+        "a declared tenant outranks the ambient one, and a host job is not stamped, even one carrying a tenant"
+      ],
+      "firstFailure": {
+        "case": "a declared tenant outranks the ambient one, and a host job is not stamped, even one carrying a tenant",
+        "file": "backend/typescript/test/adr1185-tenant-row-shadow.test.ts",
+        "line": 213
+      },
+      "control": {
+        "result": "green",
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 16,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1188-delete-engine-compare",
+      "patchSha256": "8a9da3e7bddabb5d39c9f8fd5547ea52453464a0bab4b481668f2583b4beeb40",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:48:10.757Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "(1) a bespoke delete that forgets one child: one miss, on the right reference",
+      "failingCases": [
+        "(1) a bespoke delete that forgets one child: one miss, on the right reference",
+        "(3) an unlink reference left dangling is recorded, array fields included",
+        "(6) only the deleted row's tenant counts; a tenant-prefixed source is read in its slice",
+        "(8) the row bound and the per-delete read budget are honoured",
+        "(10) the summary row folds diffs per collection and reference, with no ids",
+        "(13) the reference read is LIMITed in the database to cap+1, and truncated comes from it",
+        "(14) the read budget holds inside a reference, before each per-row tenant read",
+        "runs the compare in the background against the live catalog and records it",
+        "DEL-1: with no orphan report, a reference with nothing left is unverified, never clean, and the compare is not complete",
+        "DEL-1: a field that stores `conn:<id>` (valuePrefix) is matched on the prefixed value, and a bare-id search would have been unverified"
+      ],
+      "firstFailure": {
+        "case": "(1) a bespoke delete that forgets one child: one miss, on the right reference",
+        "file": "backend/typescript/test/adr1188-delete-engine-compare.test.ts",
+        "line": 166
+      },
+      "control": {
+        "result": "green",
+        "passed": 38,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 28,
+        "failed": 10,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1188-delete-engine-compare--2",
+      "patchSha256": "f6eb9cfa460eb446b9fc3afc2723d647a8ed0b62d5c3b42ef3bf1026be26bb0a",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:48:22.871Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "(11) each seam reports its catalog namespace after its handlers ran",
+      "failingCases": [
+        "(11) each seam reports its catalog namespace after its handlers ran",
+        "(11d) DEL-6: a re-run delete of an already retired campaign and an unregistered workflow are not reported"
+      ],
+      "firstFailure": {
+        "case": "(11) each seam reports its catalog namespace after its handlers ran",
+        "file": "backend/typescript/test/adr1188-delete-engine-compare.test.ts",
+        "line": 501
+      },
+      "control": {
+        "result": "green",
+        "passed": 38,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 36,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1189-execute-run-tenant",
+      "patchSha256": "b8b1b879a4b9d14f7f63f49a3fe8c307d651f210c8d440a548cb3366e79dd7ee",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:48:30.855Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "a run of tenant B launched inside a request of tenant A stamps B, and counts no mismatch",
+      "failingCases": [
+        "a run of tenant B launched inside a request of tenant A stamps B, and counts no mismatch"
+      ],
+      "firstFailure": {
+        "case": "a run of tenant B launched inside a request of tenant A stamps B, and counts no mismatch",
+        "file": "backend/typescript/test/adr1189-execute-run-tenant.test.ts",
+        "line": 85
+      },
+      "control": {
+        "result": "green",
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 0,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1189-tenant-tx-context-postgres-live",
+      "patchSha256": "f281ccff95b04a32c1e09a796d39312f16c48a5a7321813a321aec8c29bcdfc7",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:48:34.259Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "the setting does not leak to the next transaction on the same pooled connection",
+      "failingCases": [
+        "a worker transaction carries the bypass marker and its job, and no tenant",
+        "the setting does not leak to the next transaction on the same pooled connection",
+        "a rolled-back transaction leaks nothing either",
+        "TXC-5: the FOLDED form sets the tenant in the advisory-lock statement, before any data statement",
+        "TXC-N6: a surface-backend transaction (foreignDb) carries the tenant AND its BEGIN-message SET LOCAL"
+      ],
+      "firstFailure": {
+        "case": "a worker transaction carries the bypass marker and its job, and no tenant",
+        "file": "backend/typescript/test/adr1189-tenant-tx-context-postgres-live.test.ts",
+        "line": 84
+      },
+      "control": {
+        "result": "green",
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 5,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1189-tenant-tx-context",
+      "patchSha256": "f281ccff95b04a32c1e09a796d39312f16c48a5a7321813a321aec8c29bcdfc7",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:48:44.738Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "every set_config is transaction-local (is_local = true)",
+      "failingCases": [
+        "a tenant costs ONE parameterised statement after BEGIN, never a spliced literal",
+        "every set_config is transaction-local (is_local = true)",
+        "sets the request tenant inside the transaction",
+        "fold columns bind from the given parameter number",
+        "with a tenant: a bare BEGIN, and the tenant rides the site's first statement",
+        "TXC-3: 'close' BEFORE the response finished (a client disconnect) keeps the tenant and counts the work as aborted",
+        "a transaction started after the response finished binds nothing and is counted after-response",
+        "under a host-job scope, the ANN transaction carries the tenant it was given (beside the job)",
+        "under another request's tenant, the vector's tenant wins",
+        "alsoInBegin rides the BEGIN message: bare, bypass, and tenant scopes",
+        "foreignDb: a refusal gets a bare transaction and latches THAT SITE off, never the main database"
+      ],
+      "firstFailure": {
+        "case": "a tenant costs ONE parameterised statement after BEGIN, never a spliced literal",
+        "file": "backend/typescript/test/adr1189-tenant-tx-context.test.ts",
+        "line": 107
+      },
+      "control": {
+        "result": "green",
+        "passed": 64,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 53,
+        "failed": 11,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1189-tenant-tx-context--2",
+      "patchSha256": "6af0645e2159ba2e69ad86b1cc3ce1c4f9a2951a7b4386a7fb5cb036e6d58f6f",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:48:55.234Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "every query('BEGIN…') in src/ goes through beginTenantTx / beginTenantTxFolded",
+      "failingCases": [
+        "every query('BEGIN…') in src/ goes through beginTenantTx / beginTenantTxFolded",
+        "the sites TXC-N6 named carry a scope"
+      ],
+      "firstFailure": {
+        "case": "every query('BEGIN…') in src/ goes through beginTenantTx / beginTenantTxFolded",
+        "file": "backend/typescript/test/adr1189-tenant-tx-context.test.ts",
+        "line": 610
+      },
+      "control": {
+        "result": "green",
+        "passed": 64,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 62,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1189-worker-job-names",
+      "patchSha256": "5d1720d80204f677e2cc1b578f98d75f0636c954bead4cbed93ec2174e7867c7",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:48:56.881Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "no runUnderWorkerContract call site relies on the stack-derived name",
+      "failingCases": [
+        "no runUnderWorkerContract call site relies on the stack-derived name"
+      ],
+      "firstFailure": {
+        "case": "no runUnderWorkerContract call site relies on the stack-derived name",
+        "file": "backend/typescript/test/adr1189-worker-job-names.test.ts",
+        "line": 87
+      },
+      "control": {
+        "result": "green",
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 1,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1190-secret-envelope-migration",
+      "patchSha256": "41d68d5e0b82a2dba0dae572f48a8259fb023bc3adea5852491b1a9beb415450",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:56:02.196Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "1. every legacy row becomes a v2 envelope under the current key and still decrypts to the same secret",
+      "failingCases": [
+        "1. every legacy row becomes a v2 envelope under the current key and still decrypts to the same secret",
+        "1b. a legacy row written under a PREVIOUS key is re-wrapped under the CURRENT key",
+        "2. a second run, and a run from a stale cursor, change no stored byte",
+        "2b. a batch boundary resumes where it stopped (batch size 1, five rows, two stores)",
+        "3b. the removal gate refuses without the marker, and with the marker but a v1 row written after it",
+        "4. no plaintext in any log line, the job state, the report, the outcome, or a blocked-row error",
+        "5. a row is re-sealed under its own row only: the converted record does not open on another tenant's key",
+        "6. blocks done, does not stop the walk, and clears once the row is fixed",
+        "ENV-N1. a row whose quarantine slot is already held is left alone: no swap, no overwrite of the held original",
+        "7. a read-back holding bytes that are not ours is never written over (superseded); an unreadable one stays quarantined",
+        "7b. a concurrent write between read and swap wins; the job re-reads and leaves it alone",
+        "7c. a newer valid secret saved right after our swap wins: superseded, no second write, quarantine cleared",
+        "7d. our own write reading back as a valid conversion clears the quarantine row",
+        "7e. a malformed read-back is damage, not \"gone\": the original is put back and the quarantine row cleared",
+        "7g. a failed restore leaves the quarantine row, and neither remaining() nor the removal gate can report done",
+        "15. the runner reopens the done job, converts the late row and finishes again; Data Health shows the counts",
+        "16. rows sharing iv and ct block the job by name, stay v1, and the job finishes once the copy is removed",
+        "ENV-2a. a kept OAuth original holds the sealed record only: no clientId, no updatedBy, no raw row",
+        "ENV-4. details() re-reads at most once per TTL, and a batch drops the cache"
+      ],
+      "firstFailure": {
+        "case": "1. every legacy row becomes a v2 envelope under the current key and still decrypts to the same secret",
+        "file": "backend/typescript/test/adr1190-secret-envelope-migration.test.ts",
+        "line": 195
+      },
+      "control": {
+        "result": "green",
+        "passed": 33,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 14,
+        "failed": 19,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1191-org-delete-own-cascade",
+      "patchSha256": "cb7131973cab588a759a4fe1e8e1ea8a993a6643542386574f458365d83fa8ff",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:56:05.165Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "1. the source: every `<collection>.delete(` in deleteOrg is listed, and nothing else is",
+      "failingCases": [
+        "1. the source: every `<collection>.delete(` in deleteOrg is listed, and nothing else is",
+        "after deleteOrg, no listed collection holds a row for the org"
+      ],
+      "firstFailure": {
+        "case": "1. the source: every `<collection>.delete(` in deleteOrg is listed, and nothing else is",
+        "file": "backend/typescript/test/adr1191-org-delete-own-cascade.test.ts",
+        "line": 52
+      },
+      "control": {
+        "result": "green",
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 0,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1192-analytics-grade-fixes",
+      "patchSha256": "0022c1f8af9901c5f44a2207632e665d87e9d652d12fbacf16add7f4dcdf8f4c",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:56:16.642Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "outbox rows go before the prefix, so a mid-batch exporter finds the tenant gone",
+      "failingCases": [
+        "outbox rows go before the prefix, so a mid-batch exporter finds the tenant gone"
+      ],
+      "firstFailure": {
+        "case": "outbox rows go before the prefix, so a mid-batch exporter finds the tenant gone",
+        "file": "backend/typescript/test/adr1192-analytics-grade-fixes.test.ts",
+        "line": 339
+      },
+      "control": {
+        "result": "green",
+        "passed": 25,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 24,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1192-analytics-parquet",
+      "patchSha256": "0201f97b65a4b4a4d94d65ba578f5842202a8379cd016074c6d02a25c36f8345",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:56:31.294Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "5. a query reads only the caller's partitions, even if a listing returns a neighbour's key",
+      "failingCases": [
+        "5. a query reads only the caller's partitions, even if a listing returns a neighbour's key"
+      ],
+      "firstFailure": {
+        "case": "5. a query reads only the caller's partitions, even if a listing returns a neighbour's key",
+        "file": "backend/typescript/test/adr1192-analytics-parquet.test.ts",
+        "line": 208
+      },
+      "control": {
+        "result": "green",
+        "passed": 24,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 23,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1200-pg-live-lane",
+      "patchSha256": "48ca5ae3dea7c84e65d31d0c5f8596f141299a5f40ffb987c3a52a7dfb7b7e4c",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:56:32.998Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "a skipped test fails the file (the verdict reads skips, not the exit code)",
+      "failingCases": [
+        "a skipped test fails the file (the verdict reads skips, not the exit code)"
+      ],
+      "firstFailure": {
+        "case": "a skipped test fails the file (the verdict reads skips, not the exit code)",
+        "file": "backend/typescript/test/adr1200-pg-live-lane.test.ts",
+        "line": 112
+      },
+      "control": {
+        "result": "green",
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 7,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1201-deploy-pack-tiers",
+      "patchSha256": "4976e5b018df4e555ed8958fc6a88824d84b7e79b96ffdbb63d27e1c45852543",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:56:34.391Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "1. every pack sets OPENWOP_RECOVERY_TIER on the app, to a known tier",
+      "failingCases": [
+        "1. every pack sets OPENWOP_RECOVERY_TIER on the app, to a known tier"
+      ],
+      "firstFailure": {
+        "case": "1. every pack sets OPENWOP_RECOVERY_TIER on the app, to a known tier",
+        "file": "backend/typescript/test/adr1201-deploy-pack-tiers.test.ts",
+        "line": 31
+      },
+      "control": {
+        "result": "green",
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1201-recovery-tier",
+      "patchSha256": "943ed43ecc012561f3751ae642efc39a4d51d1c46ef7418db1b96bb273c0cb1f",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:57:04.241Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "6. deploy/recovery-tiers.json is exactly the TypeScript table",
+      "failingCases": [
+        "3b. each tier resolves to its own targets; production always has PITR",
+        "5. the backups check stays unknown and carries the tier targets and drill command",
+        "6. deploy/recovery-tiers.json is exactly the TypeScript table"
+      ],
+      "firstFailure": {
+        "case": "3b. each tier resolves to its own targets; production always has PITR",
+        "file": "backend/typescript/test/adr1201-recovery-tier.test.ts",
+        "line": 90
+      },
+      "control": {
+        "result": "green",
+        "passed": 10,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 7,
+        "failed": 3,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1201-restore-drill-targets",
+      "patchSha256": "bf2ff9b102f2cf77181965255cf0ed6c7ee7e47f93a0547621403fcfb6346192",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:57:13.083Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "1. a restore over the tier budget fails; one within it passes",
+      "failingCases": [
+        "1. a restore over the tier budget fails; one within it passes"
+      ],
+      "firstFailure": {
+        "case": "1. a restore over the tier budget fails; one within it passes",
+        "file": "backend/typescript/test/adr1201-restore-drill-targets.test.ts",
+        "line": 96
+      },
+      "control": {
+        "result": "green",
+        "passed": 10,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 9,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1202-anon-secret-purge-tick",
+      "patchSha256": "b69f4ac2f0acce92eefc1902d18906b3a9c7e8108d19169bff9548907fa221df",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:57:42.654Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "3. boot starts the loop for the lane alone (every other trigger off)",
+      "failingCases": [
+        "3. boot starts the loop for the lane alone (every other trigger off)"
+      ],
+      "firstFailure": {
+        "case": "3. boot starts the loop for the lane alone (every other trigger off)",
+        "file": "backend/typescript/test/adr1202-anon-secret-purge-tick.test.ts",
+        "line": 84
+      },
+      "control": {
+        "result": "green",
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1203-typed-table-parity",
+      "patchSha256": "4685660dba6f2e536090f28abd86016047d315587b238b955a2a3798b058f452",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:57:46.661Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "finds the defined tables (a floor, so an empty registry cannot pass)",
+      "failingCases": [
+        "finds the defined tables (a floor, so an empty registry cannot pass)",
+        "every defined table equals its migrated table on SQLite",
+        "every defined table equals its migrated table on pg-mem, and has its version sequence"
+      ],
+      "firstFailure": {
+        "case": "finds the defined tables (a floor, so an empty registry cannot pass)",
+        "file": "backend/typescript/test/adr1203-typed-table-parity.test.ts",
+        "line": 84
+      },
+      "control": {
+        "result": "green",
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 3,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1203-typed-table-ratchets",
+      "patchSha256": "2beee56c132356999f71da5efc3e7966317aed48ce9798107bcba28591218ee9",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:57:48.658Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "no other module under src/ calls a table* storage method",
+      "failingCases": [
+        "no other module under src/ calls a table* storage method"
+      ],
+      "firstFailure": {
+        "case": "no other module under src/ calls a table* storage method",
+        "file": "backend/typescript/test/adr1203-typed-table-ratchets.test.ts",
+        "line": 84
+      },
+      "control": {
+        "result": "green",
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1203-typed-table-ratchets--2",
+      "patchSha256": "f5c719179fe1f95e57abcc71133f8e87aff68cb08058fc6e65e519b150bc1ad3",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:57:50.645Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "each walker also walks registeredTypedTables, or is allowlisted with a reason",
+      "failingCases": [
+        "each walker also walks registeredTypedTables, or is allowlisted with a reason"
+      ],
+      "firstFailure": {
+        "case": "each walker also walks registeredTypedTables, or is allowlisted with a reason",
+        "file": "backend/typescript/test/adr1203-typed-table-ratchets.test.ts",
+        "line": 100
+      },
+      "control": {
+        "result": "green",
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "host-slot-table",
+      "patchSha256": "1ac0255d677920dcd443bbcc524227311e373a115e719a279848596ad8f31490",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:58:01.966Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "ARCHITECTURE.md carries the generated table unchanged",
+      "failingCases": [
+        "ARCHITECTURE.md carries the generated table unchanged"
+      ],
+      "firstFailure": {
+        "case": "ARCHITECTURE.md carries the generated table unchanged",
+        "file": "backend/typescript/test/host-slot-table.test.ts",
+        "line": 42
+      },
+      "control": {
+        "result": "green",
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 6,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "kb-0904-fair-fusion",
+      "patchSha256": "cd5e3e94bf622a13897a7d06c11ba885bc6d4b674a338c8a1c322774bbd24575",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:58:18.764Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "reproduces baseline.json exactly on the deterministic local-hash embedder",
+      "failingCases": [
+        "scoreThreshold applies to the calibrated relevance — a hybrid collection survives a 0.2 floor",
+        "reproduces baseline.json exactly on the deterministic local-hash embedder"
+      ],
+      "firstFailure": {
+        "case": "scoreThreshold applies to the calibrated relevance — a hybrid collection survives a 0.2 floor",
+        "file": "backend/typescript/test/kb-0904-fair-fusion.test.ts",
+        "line": 122
+      },
+      "control": {
+        "result": "green",
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 7,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "pgvector-embedder-identity-live",
+      "patchSha256": "33b39fd0f276c328f3858889210306fb6f61e046997a45a93945a641545566eb",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:58:30.370Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "control-red",
+      "case": "two embedders at the same width: a query from A never returns B's rows",
+      "failingCases": [
+        "two embedders at the same width: a query from A never returns B's rows",
+        "legacy rows: served in the migration window, hidden after the first stamped write; empty namespace is not an error",
+        "upgrades a table created before embedder_id: idempotent, rows kept as legacy",
+        "a pre-existing table with rows: boot adds the column, then builds the index CONCURRENTLY in the background",
+        "once the column exists, boot takes no table lock: it completes even while another session holds ACCESS EXCLUSIVE; a blocked index build is deferred, not fatal",
+        "an INVALID index left by a cancelled concurrent build is dropped and rebuilt; a second builder backs off"
+      ],
+      "firstFailure": {
+        "case": "two embedders at the same width: a query from A never returns B's rows",
+        "file": "backend/typescript/test/pgvector-embedder-identity-live.test.ts",
+        "line": 86
+      },
+      "control": {
+        "result": "red",
+        "passed": 8,
+        "failed": 1,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 3,
+        "failed": 6,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "pgvector-hnsw-live",
+      "patchSha256": "983d722b156df4c3f4ffdfc2f898008e1f4b2fe08e63d5dfc141444d2e0aca74",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:58:42.731Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "control-red",
+      "case": "the planner uses the partial index for the real query shape on a large namespace, and never runs it for a small one",
+      "failingCases": [
+        "the planner uses the partial index for the real query shape on a large namespace, and never runs it for a small one",
+        "ANN results match the exact top-10 with recall >= 0.95; small namespaces are exactly the exact answer",
+        "a second builder that does not hold the advisory lock backs off; once released, it builds"
+      ],
+      "firstFailure": {
+        "case": "the planner uses the partial index for the real query shape on a large namespace, and never runs it for a small one",
+        "file": "backend/typescript/test/pgvector-hnsw-live.test.ts",
+        "line": 179
+      },
+      "control": {
+        "result": "red",
+        "passed": 4,
+        "failed": 2,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 3,
+        "failed": 3,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "pgvector-vector",
+      "patchSha256": "14eb33dbfe2e2999ec4ba4b7616734dc91c1b6a0142f6491dfb3b6d4721e268e",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:58:44.985Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "nearest uses the cosine distance operator, similarity score, ordered",
+      "failingCases": [
+        "nearest uses the cosine distance operator, similarity score, ordered"
+      ],
+      "firstFailure": {
+        "case": "nearest uses the cosine distance operator, similarity score, ordered",
+        "file": "backend/typescript/test/pgvector-vector.test.ts",
+        "line": 37
+      },
+      "control": {
+        "result": "green",
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 8,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "ri12-approval-authority-and-retention",
+      "patchSha256": "1e8ebf86314def0c8eb81ab301fbaacaa5591063b5099c1d80052f3c68f793da",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:58:53.709Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "3. the scope gate folds no approval whose approver lost authority",
+      "failingCases": [
+        "1. an approval by a former owner no longer lets the call through; it is asked again",
+        "3. the scope gate folds no approval whose approver lost authority"
+      ],
+      "firstFailure": {
+        "case": "1. an approval by a former owner no longer lets the call through; it is asked again",
+        "file": "backend/typescript/test/ri12-approval-authority-and-retention.test.ts",
+        "line": 125
+      },
+      "control": {
+        "result": "green",
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "ri12-approval-authority-and-retention--2",
+      "patchSha256": "de1ed40f09f4d2d72a820394b702c3fc7f88a162498b40cb19aa63b62aae339a",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:59:02.418Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "4. an undecided in-app ask past 30 days and an expired channel row go; decisions and fresh asks stay",
+      "failingCases": [
+        "4. an undecided in-app ask past 30 days and an expired channel row go; decisions and fresh asks stay"
+      ],
+      "firstFailure": {
+        "case": "4. an undecided in-app ask past 30 days and an expired channel row go; decisions and fresh asks stay",
+        "file": "backend/typescript/test/ri12-approval-authority-and-retention.test.ts",
+        "line": 180
+      },
+      "control": {
+        "result": "green",
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 3,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "ri12-commission-orphan-claims",
+      "patchSha256": "bd5f789a3f977d2489123ac4656020fbd8c62c2cead916048983a546067f6b9b",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:59:11.612Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "1. an approved statement can be paid over an orphan claim on its deal",
+      "failingCases": [
+        "1. an approved statement can be paid over an orphan claim on its deal",
+        "2. a draft can be approved over an orphan claim no approved statement carries"
+      ],
+      "firstFailure": {
+        "case": "1. an approved statement can be paid over an orphan claim on its deal",
+        "file": "backend/typescript/test/ri12-commission-orphan-claims.test.ts",
+        "line": 64
+      },
+      "control": {
+        "result": "green",
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "ri12-commission-orphan-claims--2",
+      "patchSha256": "ccbc6cb8195e6c8f7891abf3eb119de604ee46e91ec71b338f4c330130603118",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:59:20.917Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "4. a claim whose statement row exists but fails validation is kept",
+      "failingCases": [
+        "4. a claim whose statement row exists but fails validation is kept"
+      ],
+      "firstFailure": {
+        "case": "4. a claim whose statement row exists but fails validation is kept",
+        "file": "backend/typescript/test/ri12-commission-orphan-claims.test.ts",
+        "line": 116
+      },
+      "control": {
+        "result": "green",
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 3,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "ri12-knowledge-sync-orphan-cursors",
+      "patchSha256": "fa4d11ae7b5c0b441b0a08988c5119f4047e38889caef31f5432ec220b78a14c",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T14:59:51.738Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "1. a cursor a late pass wrote after its source was deleted is removed",
+      "failingCases": [
+        "1. a cursor a late pass wrote after its source was deleted is removed"
+      ],
+      "firstFailure": {
+        "case": "1. a cursor a late pass wrote after its source was deleted is removed",
+        "file": "backend/typescript/test/ri12-knowledge-sync-orphan-cursors.test.ts",
+        "line": 54
+      },
+      "control": {
+        "result": "green",
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 1,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "ri12-voice-bound-conversation-recheck",
+      "patchSha256": "28475ddf51e5e70403d8cc6d51a5c937ea3bc9bb51889e677a6d9fed5174480b",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:00:22.519Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "2. an opener removed from the conversation: the session no longer resolves",
+      "failingCases": [
+        "2. an opener removed from the conversation: the session no longer resolves",
+        "4. the OpenAI sideband refuses the tool call and ends the call once the opener lost the conversation"
+      ],
+      "firstFailure": {
+        "case": "2. an opener removed from the conversation: the session no longer resolves",
+        "file": "backend/typescript/test/ri12-voice-bound-conversation-recheck.test.ts",
+        "line": 66
+      },
+      "control": {
+        "result": "green",
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "ri12-voice-bound-conversation-recheck--2",
+      "patchSha256": "a8ef2668e61e895a51df22b31396d85e8afab31f206987254159621f55fef51f",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:00:53.230Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "6. a store error on the …/tool-call resolve is a retryable 503, not a lost session",
+      "failingCases": [
+        "5. a store error on the sideband re-check refuses that event and keeps the call; a deletion still revokes",
+        "6. a store error on the …/tool-call resolve is a retryable 503, not a lost session"
+      ],
+      "firstFailure": {
+        "case": "5. a store error on the sideband re-check refuses that event and keeps the call; a deletion still revokes",
+        "file": "backend/typescript/test/ri12-voice-bound-conversation-recheck.test.ts",
+        "line": 93
+      },
+      "control": {
+        "result": "green",
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "sql-table-erasure-classification",
+      "patchSha256": "f57aa169932eeb538ff196688c75a2be1af524544cf4e42f5e7cec28691dcd12",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:00:54.770Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "a TORN_DOWN or ERASED table has a tenant_id column, so tenant teardown reaches it",
+      "failingCases": [
+        "a TORN_DOWN or ERASED table has a tenant_id column, so tenant teardown reaches it"
+      ],
+      "firstFailure": {
+        "case": "a TORN_DOWN or ERASED table has a tenant_id column, so tenant teardown reaches it",
+        "file": "backend/typescript/test/sql-table-erasure-classification.test.ts",
+        "line": 160
+      },
+      "control": {
+        "result": "green",
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 5,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "storage-adapter-parity",
+      "patchSha256": "11c1ec3640563b121df513fa7206a9e1427f4a1abc20474cd4861e97699fc60a",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:01:01.274Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "every Storage method is exercised by the suite or allowlisted with a reason",
+      "failingCases": [
+        "every Storage method is exercised by the suite or allowlisted with a reason"
+      ],
+      "firstFailure": {
+        "case": "every Storage method is exercised by the suite or allowlisted with a reason",
+        "file": "backend/typescript/test/storage-adapter-parity.test.ts",
+        "line": 1075
+      },
+      "control": {
+        "result": "green",
+        "passed": 181,
+        "failed": 0,
+        "skipped": 54
+      },
+      "sabotaged": {
+        "passed": 180,
+        "failed": 1,
+        "skipped": 54,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "storage-ports",
+      "patchSha256": "68f6dbf0b02fcb767e614fef9eb9bb07fefebed1e40cc6e2b3df7871dd8a9ab2",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:01:03.591Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "maps every Storage member to exactly one port",
+      "failingCases": [
+        "maps every Storage member to exactly one port"
+      ],
+      "firstFailure": {
+        "case": "maps every Storage member to exactly one port",
+        "file": "backend/typescript/test/storage-ports.test.ts",
+        "line": 47
+      },
+      "control": {
+        "result": "green",
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 3,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "teardown-child-drift-guard",
+      "patchSha256": "e2f9351458ebb23c68652acfef598de80bf2ffa1daa9123082bb86236257db6c",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:01:05.049Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "every run_id/session_id-keyed table (no tenant_id) is cascaded or explicitly allow-listed",
+      "failingCases": [
+        "every run_id/session_id-keyed table (no tenant_id) is cascaded or explicitly allow-listed"
+      ],
+      "firstFailure": {
+        "case": "every run_id/session_id-keyed table (no tenant_id) is cascaded or explicitly allow-listed",
+        "file": "backend/typescript/test/teardown-child-drift-guard.test.ts",
+        "line": 69
+      },
+      "control": {
+        "result": "green",
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 1,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "upgrade-plan",
+      "patchSha256": "67cda9d0f1828a903b708916fc4ac32d022bed67685f5af993ce669c15fdb9e3",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:01:06.811Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "follows the manifest: a migration-runner change joins, and a bad value is refused",
+      "failingCases": [
+        "follows the manifest: a migration-runner change joins, and a bad value is refused"
+      ],
+      "firstFailure": {
+        "case": "follows the manifest: a migration-runner change joins, and a bad value is refused",
+        "file": "backend/typescript/test/upgrade-plan.test.ts",
+        "line": 261
+      },
+      "control": {
+        "result": "green",
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 12,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "vector-embedder-identity",
+      "patchSha256": "7c4e065f6b82503cba9553c1de4345fd7976e4fbd68cc189435f85b9cba05349",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:01:16.648Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "selectComparable: same embedder only; legacy only inside the migration window",
+      "failingCases": [
+        "selectComparable: same embedder only; legacy only inside the migration window",
+        "two embedders at the same width: a query from A never returns B's rows",
+        "a per-item embedderId is ignored: the call stamps the row",
+        "two embedders at the same width: a query from A never returns B's rows",
+        "a per-item embedderId is ignored: the call stamps the row"
+      ],
+      "firstFailure": {
+        "case": "selectComparable: same embedder only; legacy only inside the migration window",
+        "file": "backend/typescript/test/vector-embedder-identity.test.ts",
+        "line": 61
+      },
+      "control": {
+        "result": "green",
+        "passed": 23,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 18,
+        "failed": 5,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "vector-embedder-identity--2",
+      "patchSha256": "061b55c5f702ac03914a3a46ba5c4452ea20a5ba48f1f64684a15d40e4cd86c9",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:01:26.423Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "nearest compares only the querying embedder, legacy only in the window, tenant-scoped in both scans",
+      "failingCases": [
+        "nearest compares only the querying embedder, legacy only in the window, tenant-scoped in both scans"
+      ],
+      "firstFailure": {
+        "case": "nearest compares only the querying embedder, legacy only in the window, tenant-scoped in both scans",
+        "file": "backend/typescript/test/vector-embedder-identity.test.ts",
+        "line": 154
+      },
+      "control": {
+        "result": "green",
+        "passed": 23,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 22,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "signoutsweep",
+      "patchSha256": "74c0da62d8a71342fe2967c7f17dd54f92f9ce5f94a4cccda431d9827d96a538",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:01:31.141Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "1. removes server-backed caches and drafts, bare and subject-scoped",
+      "failingCases": [
+        "1. removes server-backed caches and drafts, bare and subject-scoped",
+        "3. the most specific declaration wins",
+        "4. a forced sign-out (account erased) sweeps too"
+      ],
+      "firstFailure": {
+        "case": "1. removes server-backed caches and drafts, bare and subject-scoped",
+        "file": "frontend/react/src/platform/__tests__/signOutSweep.test.ts",
+        "line": 35
+      },
+      "control": {
+        "result": "green",
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 3,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "signoutsweep--2",
+      "patchSha256": "5738ed607fded33e768c5e10ad5f4dfd6d70af7f869c9330e1dab1bcdadc1d28",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:01:33.896Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "5. modules touching storage directly only go down, and every prefix owner exists",
+      "failingCases": [
+        "5. modules touching storage directly only go down, and every prefix owner exists"
+      ],
+      "firstFailure": {
+        "case": "5. modules touching storage directly only go down, and every prefix owner exists",
+        "file": "frontend/react/src/platform/__tests__/signOutSweep.test.ts",
+        "line": 92
+      },
+      "control": {
+        "result": "green",
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "datahealthpage",
+      "patchSha256": "cbea9e22c7816081e1a22cade5fc8f2e18aab996dfa6577beaafe214ec777697",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:01:38.432Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "shows \"can't check from here\" for backups, never the fine chip",
+      "failingCases": [
+        "the db-isolation-posture check is localized in every code (ADR 1185 ISO-12)",
+        "unfinished teardowns name what to do per lane, and an unreadable list is not fine (ADR 1191 review)",
+        "shows \"can't check from here\" for backups, never the fine chip",
+        "a failed org-subscriber compare is shown as unreadable, never dropped (DH3-2)"
+      ],
+      "firstFailure": {
+        "case": "the db-isolation-posture check is localized in every code (ADR 1185 ISO-12)",
+        "file": "frontend/react/src/settings/__tests__/dataHealthPage.test.tsx",
+        "line": 414
+      },
+      "control": {
+        "result": "green",
+        "passed": 50,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 46,
+        "failed": 4,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "datahealthpage--2",
+      "patchSha256": "01e15804e1782de3e50965de9d4ebc9452d115a709067661eaa46bcd6bd99c9c",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:01:42.484Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "shows the assumed tier, its targets as durations and its limits, with no success chip",
+      "failingCases": [
+        "shows the assumed tier, its targets as durations and its limits, with no success chip"
+      ],
+      "firstFailure": {
+        "case": "shows the assumed tier, its targets as durations and its limits, with no success chip",
+        "file": "frontend/react/src/settings/__tests__/dataHealthPage.test.tsx",
+        "line": 1111
+      },
+      "control": {
+        "result": "green",
+        "passed": 50,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 49,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "datahealthpage--3",
+      "patchSha256": "0f9e8cf98e444761d742324a78635e90d990987a1686bde9be90e1402f65a7c0",
+      "commit": "d4464acef30dd1b84c2d2a79362e02200f401820",
+      "date": "2026-12-06T15:01:46.534Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "before a full count, says it is not measured instead of showing zeros",
+      "failingCases": [
+        "before a full count, says it is not measured instead of showing zeros"
+      ],
+      "firstFailure": {
+        "case": "before a full count, says it is not measured instead of showing zeros",
+        "file": "frontend/react/src/settings/__tests__/dataHealthPage.test.tsx",
+        "line": 682
+      },
+      "control": {
+        "result": "green",
+        "passed": 50,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 49,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-isolation-posture-postgres-live",
+      "patchSha256": "48d50c3cdc01f4e70323ff7e51a905e3c9489d1f53a96df8a242bedc0e592051",
+      "commit": "1f41cc55dc963a269d191507b22fedb2856df0d1",
+      "date": "2026-12-08T04:51:23.979Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "reads the RLS flags (ENABLE and FORCE) per table, on a throwaway table",
+      "failingCases": [
+        "reads the RLS flags (ENABLE and FORCE) per table, on a throwaway table"
+      ],
+      "firstFailure": {
+        "case": "reads the RLS flags (ENABLE and FORCE) per table, on a throwaway table",
+        "file": "backend/typescript/test/adr1185-isolation-posture-postgres-live.test.ts",
+        "line": 180
+      },
+      "control": {
+        "result": "green",
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 5,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-rls-shadow-policies",
+      "patchSha256": "664f3c2f27ca4ec62ddfda0cb0d4972a9e1f9952d863df96aa7e0b5ae89312f2",
+      "commit": "1f41cc55dc963a269d191507b22fedb2856df0d1",
+      "date": "2026-12-08T04:51:23.985Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "rehearse and enforce are refused when the tenant setting is switched off",
+      "failingCases": [
+        "rehearse and enforce are refused when the tenant setting is switched off"
+      ],
+      "firstFailure": {
+        "case": "rehearse and enforce are refused when the tenant setting is switched off",
+        "file": "backend/typescript/test/adr1185-rls-shadow-policies.test.ts",
+        "line": 66
+      },
+      "control": {
+        "result": "green",
+        "passed": 18,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 17,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-tenant-row-shadow",
+      "patchSha256": "19812e73135dc902eca2cbd5dee6f43184f76fd61a4117ef2f771b3237b97557",
+      "commit": "1f41cc55dc963a269d191507b22fedb2856df0d1",
+      "date": "2026-12-08T04:51:23.987Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "postgres: a cross-tenant read is counted on runs, and the caller gets the same row",
+      "failingCases": [
+        "postgres: a cross-tenant read is counted on runs, and the caller gets the same row",
+        "postgres: the own tenant, an unscoped statement and the host-job bypass are silent"
+      ],
+      "firstFailure": {
+        "case": "postgres: a cross-tenant read is counted on runs, and the caller gets the same row",
+        "file": "backend/typescript/test/adr1185-tenant-row-shadow.test.ts",
+        "line": 151
+      },
+      "control": {
+        "result": "green",
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 15,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-rls-enforce",
+      "patchSha256": "a62714358ed86f7b59c4782433995557785c0ba198280155c13c19e3c690cf7e",
+      "commit": "894e0a9c15f8ee5dde75c14df490eef25f2dc972",
+      "date": "2026-12-08T09:06:35.056Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "a window shorter than the minimum is census-short",
+      "failingCases": [
+        "a window shorter than the minimum is census-short",
+        "a would-be refusal restarts the clean window from its own time",
+        "a rollback blocks the gate until a whole fresh window has passed after it (review HIGH-4)",
+        "a database-shadow finding can be acknowledged up to a past time; a missing scope or a mismatch never can",
+        "off and shadow say how to start; rehearse reports every table with its blockers"
+      ],
+      "firstFailure": {
+        "case": "a window shorter than the minimum is census-short",
+        "file": "backend/typescript/test/adr1185-rls-enforce.test.ts",
+        "line": 57
+      },
+      "control": {
+        "result": "green",
+        "passed": 45,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 40,
+        "failed": 5,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-tenant-bypass-ratchet",
+      "patchSha256": "07f97c45e622958a8a3cb798c93c5b69cadfa8eac7c079acaaf74d0a5fd13191",
+      "commit": "894e0a9c15f8ee5dde75c14df490eef25f2dc972",
+      "date": "2026-12-08T09:06:37.950Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "only the storage layer sets it, only transaction-local, except the migration client and the operator scripts",
+      "failingCases": [
+        "only the storage layer sets it, only transaction-local, except the migration client and the operator scripts"
+      ],
+      "firstFailure": {
+        "case": "only the storage layer sets it, only transaction-local, except the migration client and the operator scripts",
+        "file": "backend/typescript/test/adr1185-tenant-bypass-ratchet.test.ts",
+        "line": 90
+      },
+      "control": {
+        "result": "green",
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-storage-scope-map",
+      "patchSha256": "a1fffbd243635348a4ebd64633f412ac8dbd2f1e884db51f4bb1e340570b81ad",
+      "commit": "894e0a9c15f8ee5dde75c14df490eef25f2dc972",
+      "date": "2026-12-08T09:06:42.017Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "pins every host reason a storage method declares",
+      "failingCases": [
+        "pins every host reason a storage method declares",
+        "pins which methods run under each reason"
+      ],
+      "firstFailure": {
+        "case": "pins every host reason a storage method declares",
+        "file": "backend/typescript/test/adr1185-storage-scope-map.test.ts",
+        "line": 127
+      },
+      "control": {
+        "result": "green",
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 15,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1215-migration-ladder",
+      "patchSha256": "a71b9a1b01ca9f6435793056ce8a7548ad343e679be0d475b99c07012b1295f7",
+      "commit": "894e0a9c15f8ee5dde75c14df490eef25f2dc972",
+      "date": "2026-12-08T09:06:44.833Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "a SQLite step added alone fails the gate, naming the offset",
+      "failingCases": [
+        "a SQLite step added alone fails the gate, naming the offset",
+        "a Postgres step added alone fails it too"
+      ],
+      "firstFailure": {
+        "case": "a SQLite step added alone fails the gate, naming the offset",
+        "file": "backend/typescript/test/adr1215-migration-ladder.test.ts",
+        "line": 65
+      },
+      "control": {
+        "result": "green",
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1215-release-manifest",
+      "patchSha256": "7b7b475a71724bca530d5cd8ca5f5c187680ebecc4f2a3ddb03aa0bb10932fb0",
+      "commit": "894e0a9c15f8ee5dde75c14df490eef25f2dc972",
+      "date": "2026-12-08T09:06:54.784Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "SECRET_ENVELOPE_FINISH_ON (the literal LegacySecretsNotRetiredError names) equals finishOnFor (MAN-W4-3)",
+      "failingCases": [
+        "SECRET_ENVELOPE_FINISH_ON (the literal LegacySecretsNotRetiredError names) equals finishOnFor (MAN-W4-3)"
+      ],
+      "firstFailure": {
+        "case": "SECRET_ENVELOPE_FINISH_ON (the literal LegacySecretsNotRetiredError names) equals finishOnFor (MAN-W4-3)",
+        "file": "backend/typescript/test/adr1215-release-manifest.test.ts",
+        "line": 240
+      },
+      "control": {
+        "result": "green",
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 7,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1235-provider-usage-emit-ratchet",
+      "patchSha256": "0fbc33c3e134e5fdd6fed3dbf54b67d1498e12a05f8382c59da6df28fdfbe4c0",
+      "commit": "894e0a9c15f8ee5dde75c14df490eef25f2dc972",
+      "date": "2026-12-08T09:07:03.065Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "a node cannot emit provider.usage, in either form (the registry-pack path, ADR 1235 D1)",
+      "failingCases": [
+        "every provider.usage string literal in src, packs and examples is classified (exact counts)",
+        "a node cannot emit provider.usage, in either form (the registry-pack path, ADR 1235 D1)"
+      ],
+      "firstFailure": {
+        "case": "every provider.usage string literal in src, packs and examples is classified (exact counts)",
+        "file": "backend/typescript/test/adr1235-provider-usage-emit-ratchet.test.ts",
+        "line": 176
+      },
+      "control": {
+        "result": "green",
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-enforce-postgres-live",
+      "patchSha256": "d79c75ee16c122cd46a29284889a7712508ef87088b5a0546f790d16ae0df139",
+      "commit": "f1bfada5afdf09bb0bc2aaae0b6b4300e15be510",
+      "date": "2026-12-08T09:07:52.251Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "1. enforce without a passing gate changes no table to enforcing, and says why",
+      "failingCases": [
+        "1. enforce without a passing gate changes no table to enforcing, and says why",
+        "2. with the gate passed, all five tables are enforced, FORCEd, and a second pass issues no DDL",
+        "12. the gate end to end on a real census: rehearse, flush, time passes, exactly the ready table is enforced",
+        "14. RLS-2: another PERMISSIVE policy blocks enforcing a table, and once enforced Data Health is attention, not enforcing"
+      ],
+      "firstFailure": {
+        "case": "1. enforce without a passing gate changes no table to enforcing, and says why",
+        "file": "backend/typescript/test/adr1185-enforce-postgres-live.test.ts",
+        "line": 218
+      },
+      "control": {
+        "result": "green",
+        "passed": 20,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 16,
+        "failed": 4,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-enforce-replay-postgres-live",
+      "patchSha256": "13e74752d97bfcda79b68cf1faf2dbfea8a59fa94759644bdcc9bc24df455ca7",
+      "commit": "f1bfada5afdf09bb0bc2aaae0b6b4300e15be510",
+      "date": "2026-12-08T09:08:26.876Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "completeness: the methods the replay reached are exactly the ones pinned as route-replayed",
+      "failingCases": [
+        "completeness: the methods the replay reached are exactly the ones pinned as route-replayed"
+      ],
+      "firstFailure": {
+        "case": "completeness: the methods the replay reached are exactly the ones pinned as route-replayed",
+        "file": "backend/typescript/test/adr1185-enforce-replay-postgres-live.test.ts",
+        "line": 149
+      },
+      "control": {
+        "result": "green",
+        "passed": 95,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 94,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1188-ref2b-edge-coverage",
+      "patchSha256": "6b7ee03576d119c6bfae25ff3afa558753f88058bb851d6773f7c6ae80df14a7",
+      "commit": "1095ea0ff7149d1dabb9448df0fedf818d241010",
+      "date": "2026-12-08T11:26:37.159Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "ratchet: every inbound reference of a seam collection that is not `keep` has a fixture",
+      "failingCases": [
+        "ratchet: every inbound reference of a seam collection that is not `keep` has a fixture",
+        "crm:task: the real bespoke delete, over a real row on every inbound reference",
+        "every verdict that is not clean or refused carries its reason, and REF2B_EDGE_COVERED is exactly the seams this test shows covered"
+      ],
+      "firstFailure": {
+        "case": "ratchet: every inbound reference of a seam collection that is not `keep` has a fixture",
+        "file": "backend/typescript/test/adr1188-ref2b-edge-coverage.test.ts",
+        "line": 629
+      },
+      "control": {
+        "result": "green",
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 11,
+        "failed": 3,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1219-media-fold",
+      "patchSha256": "e59433a1ba6bf74f136b1de358a27475e6d5b283fa35db308723cc74745de7c5",
+      "commit": "1095ea0ff7149d1dabb9448df0fedf818d241010",
+      "date": "2026-12-08T11:26:46.665Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "3. teardown of the destination tenant removes the object it adopted, and its own",
+      "failingCases": [
+        "1. still resolves for the destination tenant, and the object did not move",
+        "2. deleting the folded asset removes its object",
+        "3. teardown of the destination tenant removes the object it adopted, and its own",
+        "7. purging the OLD tenant after a fold leaves the object the destination still names (MEDIA-1)",
+        "4. bytes the conversion moves out of a row are found after a fold too"
+      ],
+      "firstFailure": {
+        "case": "1. still resolves for the destination tenant, and the object did not move",
+        "file": "backend/typescript/test/adr1219-media-fold.test.ts",
+        "line": 81
+      },
+      "control": {
+        "result": "green",
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 5,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1226-p1-fork-run-cost",
+      "patchSha256": "3c1fd6fdd91931085814572869e9e4cb8917907a1bf1541b37575e03cd900f2b",
+      "commit": "1095ea0ff7149d1dabb9448df0fedf818d241010",
+      "date": "2026-12-08T11:27:18.567Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "(b) a branch fork that spends nothing: own 0, inherited X, the budget does not move",
+      "failingCases": [
+        "(b) a branch fork that spends nothing: own 0, inherited X, the budget does not move",
+        "(c) a branch fork that then spends Y: own Y (its first own event sits AT parentSeq), inherited X"
+      ],
+      "firstFailure": {
+        "case": "(b) a branch fork that spends nothing: own 0, inherited X, the budget does not move",
+        "file": "backend/typescript/test/adr1226-p1-fork-run-cost.test.ts",
+        "line": 179
+      },
+      "control": {
+        "result": "green",
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 6,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr0384-shell-url",
+      "patchSha256": "6e86b30028d2d357070c58381260fee51361dc9731b5d820734b30226479afff",
+      "commit": "02817b95bf33501951502720cd848b5e65fe4173",
+      "date": "2026-12-12T16:53:21.406Z",
+      "runner": "openwop-app-1a",
+      "outcome": "red",
+      "case": "#5840 — a release that prunes the cached bundle is picked up before the TTL, cache-busted",
+      "failingCases": [
+        "#5840 — a release that prunes the cached bundle is picked up before the TTL, cache-busted",
+        "ADR 1224 — a pruned bundle logs spa_shell_changed once, with the new bundle and how long the old shell was served after it was last seen live"
+      ],
+      "firstFailure": {
+        "case": "#5840 — a release that prunes the cached bundle is picked up before the TTL, cache-busted",
+        "file": "backend/typescript/test/adr0384-shell-url.test.ts",
+        "line": 313
+      },
+      "control": {
+        "result": "green",
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 15,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1226-p1-fork-run-cost",
+      "patchSha256": "194bc5b9e127867d154f4df8eaa493bbb7b594580b0dd0ce8c518e42986e96a4",
+      "commit": "02817b95bf33501951502720cd848b5e65fe4173",
+      "date": "2026-12-12T16:53:21.410Z",
+      "runner": "openwop-app-1a",
+      "outcome": "red",
+      "case": "(b) a branch fork that spends nothing: own 0, inherited X, the budget does not move",
+      "failingCases": [
+        "(b) a branch fork that spends nothing: own 0, inherited X, the budget does not move",
+        "(c) a branch fork that then spends Y: own Y (its first own event sits AT parentSeq), inherited X"
+      ],
+      "firstFailure": {
+        "case": "(b) a branch fork that spends nothing: own 0, inherited X, the budget does not move",
+        "file": "backend/typescript/test/adr1226-p1-fork-run-cost.test.ts",
+        "line": 179
+      },
+      "control": {
+        "result": "green",
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 6,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1235-v1-fork-spend",
+      "patchSha256": "9aeb1022f6965e1cf2b4f8f2fb575bd61737fe1124faaed3b1c4288753633a94",
+      "commit": "02817b95bf33501951502720cd848b5e65fe4173",
+      "date": "2026-12-12T16:53:21.413Z",
+      "runner": "openwop-app-1a",
+      "outcome": "red",
+      "case": "2. fleet stats leave a v1 fork out of every cost figure and count it",
+      "failingCases": [
+        "1. only a fork with a stamped cost and no costStampV is a v1 fork stamp",
+        "2. fleet stats leave a v1 fork out of every cost figure and count it",
+        "3. workforce metrics leave a v1 fork out of the cost sum and its divisor, and count it"
+      ],
+      "firstFailure": {
+        "case": "1. only a fork with a stamped cost and no costStampV is a v1 fork stamp",
+        "file": "backend/typescript/test/adr1235-v1-fork-spend.test.ts",
+        "line": 49
+      },
+      "control": {
+        "result": "green",
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 0,
+        "failed": 3,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "storage-adapter-parity",
+      "patchSha256": "9aa72fbe96f48e73b90f86eaa844e854125acc24ea101dae715b3f200e43cc37",
+      "commit": "bba90ef223c7d47b3de555b63db1fb360a3facfd",
+      "date": "2026-12-19T16:50:28.270Z",
+      "runner": "openwop-app-76-bil",
+      "outcome": "red",
+      "case": "every Storage method is exercised by the suite or allowlisted with a reason",
+      "failingCases": [
+        "every Storage method is exercised by the suite or allowlisted with a reason"
+      ],
+      "firstFailure": {
+        "case": "every Storage method is exercised by the suite or allowlisted with a reason",
+        "file": "backend/typescript/test/storage-adapter-parity.test.ts",
+        "line": 1079
+      },
+      "control": {
+        "result": "green",
+        "passed": 191,
+        "failed": 0,
+        "skipped": 58
+      },
+      "sabotaged": {
+        "passed": 190,
+        "failed": 1,
+        "skipped": 58,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1185-storage-scope-map",
+      "patchSha256": "08d7dc3869d20e413a44236ad712b7672762973f84bf4db113fd66acc812b737",
+      "commit": "bba90ef223c7d47b3de555b63db1fb360a3facfd",
+      "date": "2026-12-19T16:50:31.684Z",
+      "runner": "openwop-app-76-bil",
+      "outcome": "red",
+      "case": "pins every host reason a storage method declares",
+      "failingCases": [
+        "pins every host reason a storage method declares",
+        "pins which methods run under each reason"
+      ],
+      "firstFailure": {
+        "case": "pins every host reason a storage method declares",
+        "file": "backend/typescript/test/adr1185-storage-scope-map.test.ts",
+        "line": 134
+      },
+      "control": {
+        "result": "green",
+        "passed": 18,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 16,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    }
+  ]
+}

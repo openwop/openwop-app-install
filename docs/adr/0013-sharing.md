@@ -207,3 +207,26 @@ expiry), the org's active links with **copyable public URLs** + revoke.
   unguessable-link-only.
 - [ ] **More resource types** (profiles once org-scoping is reconciled; a shared
   KB search per alt. 4).
+
+## Correction 2026-12-10 — the resolver registry is open (core-shrink S2, ADR 1241 Wave 0)
+
+The "static resolver registry" this ADR describes became a closed `RESOLVERS`
+map in `sharingService.ts` that statically imported crm, commerce,
+campaign-ops, creative-briefs, documents, app-builder, slides, cms, kb and
+prompts into a core feature, so a distribution that dropped any of them still
+shipped them through sharing. The map is now a seam:
+`registerShareResolver(type, resolver)` (`sharing/shareResolverRegistry.ts`).
+Each owning feature registers its resolver from its `feature.ts`
+(`<feature>/shareResolver.ts`); sharing registers only `conversation` and
+`collab_invite`, which read host stores (`sharing/coreShareResolvers.ts`).
+
+- The resolver objects moved verbatim: the same toggle ids, mint `validate`,
+  publisher `entitlement` and public `load`/`card` projections. The default
+  build's table is pinned by `test/sharing-resolver-registry.test.ts`.
+- **Fail closed.** A link whose type has no registered resolver is treated as
+  its owning feature being off: the uniform reason-less 404 on resolve, card and
+  frame view, a 404 at mint and adopt, no public assets, and `featureDisabled`
+  on the owner list. It never reaches another type's resolver and never 500s.
+- Not yet inverted: the recipient lane still resolves a contact through
+  `crm/contactsService` (`resolveContactSurvivor`), and the share-code mail rides
+  the `email` feature. Those are separate seams.

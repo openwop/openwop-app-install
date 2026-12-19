@@ -98,6 +98,18 @@ beforeEach(async () => {
   await _resetCompensationLedgerForTest();
 });
 
+/**
+ * ADR 1222 D4 — an interrupt is a keyed run child, so its run must exist before
+ * `createInterrupt` (an orphan is refused with `run_not_found`). The approval
+ * runs are seeded settled (`cancelled`): `timeoutApprovalGateIfDue` then leaves
+ * the run untouched after the CAS, which is the path these cases measured when
+ * no run row existed at all. The seam under test is the metric, not the router.
+ */
+async function seedRun(runId: string, status: 'running' | 'cancelled'): Promise<void> {
+  const at = new Date().toISOString();
+  await storage.insertRun({ runId, workflowId: 'wf.metrics-seam', tenantId: 'default', status, inputs: {}, metadata: {}, configurable: {}, createdAt: at, updatedAt: at });
+}
+
 function attrsOf(name: string): Array<Record<string, unknown>> {
   return emissionsOf(name).map((e) => ({ ...e.attributes }));
 }
@@ -288,6 +300,7 @@ describe('ADR 0556 P1 — the REAL unwind drives the compensation metrics', () =
 
 describe('ADR 0556 P1 — interrupt age', () => {
   it('counts the interrupt at creation and its AGE at resolution', async () => {
+    await seedRun('run-interrupt-1', 'cancelled');
     const created = await getSuspendManager().createInterrupt({
       runId: 'run-interrupt-1',
       nodeId: 'gate',
@@ -315,6 +328,7 @@ describe('ADR 0556 P1 — interrupt age', () => {
   });
 
   it('a LOSING compare-and-set records nothing — one wait, one observation', async () => {
+    await seedRun('run-interrupt-2', 'cancelled');
     const created = await getSuspendManager().createInterrupt({
       runId: 'run-interrupt-2',
       nodeId: 'gate',
@@ -543,6 +557,7 @@ describe('ADR 0556 P1 — the SECOND idempotent endpoint', () => {
 
 describe('ADR 0556 P1 — a timer interrupt that elapses', () => {
   it('records the age with `resolution: timer`, distinct from a rejected timeout', async () => {
+    await seedRun('run-timer-1', 'running');
     const created = await getSuspendManager().createInterrupt({
       runId: 'run-timer-1',
       nodeId: 'wait',

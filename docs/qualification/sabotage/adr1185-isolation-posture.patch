@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/features/data-health/service.ts
++++ b/backend/typescript/src/features/data-health/service.ts
+@@ -556,7 +556,7 @@
+     role: p.role, tables: p.tables.length, owned, rls, force,
+     inherit: p.inherit ? 1 : 0, missing: p.missingTables.length, unmapped: p.unmappedTables,
+   };
+-  if (p.superuser) {
++  if (p.superuser && !p.bypassRls) {
+     return { id, label, status: 'attention', code: 'superuser', params, detail: `The database login "${p.role}" is a superuser. Row-level security never applies to a superuser, so the database can neither enforce nor observe tenant isolation on this install.`, action: 'Run the app as an ordinary login role, not a superuser (ADR 1185 D4). Create it, grant it the tables (or run the migrations as it), and point OPENWOP_STORAGE_DSN at it.' };
+   }
+   if (p.bypassRls) {

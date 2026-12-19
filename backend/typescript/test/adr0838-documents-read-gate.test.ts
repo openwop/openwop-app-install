@@ -225,8 +225,17 @@ describe('ADR 0838 D3 — ratchet: every module that reads document versions imp
   const NOT_AN_EXIT: Record<string, string> = {
     'features/documents/erasure.ts': 'anonymises ids in place; returns nothing',
     'features/documents/seedTemplates.ts': 'starter catalog only',
-    'features/sharing/sharingService.ts': 'serves publicDocumentView (the pinned approved version) to the public lane; the MINT calls canReadDocument',
+    'features/documents/shareResolver.ts': 'core-shrink S2 (was sharing/sharingService.ts) — serves publicDocumentView (the pinned approved version) to the public lane; the MINT calls canReadDocument',
     'features/podcasts/podcastsService.ts': 'DOC2CD-4 — filed: public transcript serves the newest version (pre-existing, owned by podcasts)',
+    // ADR 1162 — the playback link is authorized by CURRENT SOURCE read access, by design
+    // ("ordinary source readers may open an explicit approved link"). The gate is
+    // `load(req, revision, 'read')`, run on every list/read before `read()`; the record's kind
+    // is bound to sha(sourceId, revision), its content must name that source and revision, and
+    // approvedBy must be the owner. canReadDocument would narrow the link to the approver.
+    // Revocation follows the source: films-access.test.ts "reviewed automatic film playback"
+    // makes the project private and the reader's known playback id 404s. Generic Document
+    // reads of these records keep the owner gate.
+    'features/films/playbacks.ts': "ADR 1162 — gated by load(req, revision, 'read') (source read access), not the document ACL",
   };
   it('no module reading document versions skips canReadDocument', () => {
     const root = join(__dirname, '..', 'src');

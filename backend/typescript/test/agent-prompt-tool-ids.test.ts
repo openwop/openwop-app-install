@@ -156,10 +156,16 @@ describe('ADR 0904 D11 — knowledge tool text tells the model the truth', () =>
     const { KNOWLEDGE_TOOL_DESCRIPTION, KNOWLEDGE_RETRIEVER_DESCRIPTION } = await import('../src/host/agentToolProvider.js');
     for (const text of [KNOWLEDGE_TOOL_DESCRIPTION, KNOWLEDGE_RETRIEVER_DESCRIPTION]) {
       expect(text).not.toMatch(/lexical|no network|deterministic|seeded corpus/i);
-      expect(text).toMatch(/semantic and keyword/);
+      // ADR 1225 D1 — "semantic" only where a provider embeds; the local hash matches words.
+      expect(text).toContain("keyword matching, meaning-based matching, or both, depending on each collection's settings");
+      expect(text).toMatch(/meaning-based matching only where a collection uses an AI embedding provider/);
+      // Never an unconditional channel: `dense` has no keyword channel, the local hash no meaning.
+      expect(text).not.toMatch(/semantic and keyword|plus meaning-based|keyword matching over/);
     }
     const prompt = readFileSync(join(PACKS_DIR, 'vendor.openwop-app.kb.agents/prompts/kb-researcher.md'), 'utf8');
     expect(prompt).not.toMatch(/lexical|seeded corpus/i);
+    expect(prompt.replace(/\s+/g, ' ')).toContain("keyword matching, meaning-based matching, or both, depending on each collection's settings");
+    expect(prompt).not.toMatch(/semantic and keyword|plus meaning-based/);
     const src = readFileSync(join(SRC_DIR, 'host/agentToolProvider.ts'), 'utf8');
     expect(src, 'both tools use the shared constants').toMatch(/description:\s*\n?\s*KNOWLEDGE_TOOL_DESCRIPTION/);
     expect(src).toMatch(/description:\s*\n?\s*KNOWLEDGE_RETRIEVER_DESCRIPTION/);

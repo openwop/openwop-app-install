@@ -12,6 +12,7 @@ import { buildServiceDeskSurface } from './surface.js';
 import { startSlaSweep } from './sla.js';
 import { registerServiceDeskWidgetRoutes } from './widgetRoutes.js';
 import { registerServiceDeskErasure } from './tickets.js';
+import { registerServiceDeskReplyAction } from './replyAction.js';
 
 export const serviceDeskFeature: BackendFeature = {
   id: 'service-desk',
@@ -19,6 +20,7 @@ export const serviceDeskFeature: BackendFeature = {
     registerServiceDeskRoutes(deps);
     registerServiceDeskIntake(); // P2 — WhatsApp observer + forms sink (existing seams)
     registerServiceDeskAgentTools(); // P3 — ADR 0308 seam
+    registerServiceDeskReplyAction(); // core-shrink S10 — the reply kind's org + executor on the host action queue
     startSlaSweep(); // P4 — bounded timer-row sweep (never a ticket scan)
     registerServiceDeskWidgetRoutes(deps); // P5 — the public widget lane (double-toggle fail-closed)
     registerServiceDeskErasure(); // D8 (chat-first port) — DSAR redacts requester/customer PII in place

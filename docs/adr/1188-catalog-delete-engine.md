@@ -1,7 +1,8 @@
 # ADR 1188 — A catalog-driven delete engine, in compare mode first
 
 Status: Accepted (2026-11-28) for the compare phase (P1), implemented in the PR
-that carries this ADR. P2–P4 are Proposed. Data A+ plan Wave 3, WS12
+that carries this ADR. P2–P4 are Proposed. The bar that gates P2 was replaced on
+2026-12-03 (see the corrections at D4 and under Phases). Data A+ plan Wave 3, WS12
 (referential integrity), item REF-2. Builds on ADR 1182 (the data catalog's
 `references: [{ field, target, onDelete }]`) and ADR 1181 (the orphan scan and
 its resolver). Host-only: no wire change, no RFC.
@@ -188,6 +189,158 @@ is the REF-2b bar.
 > and shows the complete/incomplete counts in all four locales; `days` stays the
 > days since the last diff, for display.
 
+> **CORRECTED 2026-12-03 (user direction) — `daysWithoutDiff` is no longer the
+> REF-2b bar.** The user's direction, verbatim: "You will need to extrapolate
+> this information or come up with a solution that doesn't require days of
+> observation: Delete engine: needs 14 days of clean compares before it can take
+> over." Fourteen days of organic deletes was also weak evidence: a collection
+> nobody deletes from never fills its window, and `chat:conversation` could never
+> pass at all (its polymorphic `comments:thread.resourceId` reference is never
+> `verified`, so every one of its compares is incomplete). The bar is now
+> `host/deleteEngine.ts` `ref2bReadiness(entries, orphanReport, summary, now)`,
+> per seam collection (`REF2B_SEAM_COLLECTIONS`, ten namespaces), from evidence
+> that exists now:
+>
+> 1. **Census.** Every inbound reference that is not `keep` has a full clean
+>    read by the orphan scan no older than 48 hours
+>    (`REF2B_CENSUS_MAX_AGE_MS`; the scan is nightly, so 48 hours tolerates one
+>    missed night) and is in the report's `verified` list. A child row a bespoke
+>    delete ever missed is an orphan today, so one full clean read covers every
+>    delete that collection has ever had, which fourteen days of organic deletes
+>    never did.
+> 2. **Edge coverage, measured in CI only.**
+>    `test/adr1188-ref2b-edge-coverage.test.ts` runs the REAL bespoke delete of
+>    each seam over a real row on every inbound reference that is not `keep`
+>    (plus a decoy row in another tenant holding the same id) and takes the
+>    engine's own compare as the verdict per edge. A running install cannot
+>    measure this, so the build carries the result: `REF2B_EDGE_COVERED` lists
+>    the seams the test shows fully handled, the test fails when that list and
+>    what it observes differ, and `ref2bReadiness` reads `edge-uncovered` for
+>    any other seam. A completeness ratchet in the test fails when a declared
+>    reference of a seam collection has no fixture.
+> 3. **No live diff.** No compare of the collection differed or stayed
+>    incomplete after the census in (1). **This part is best-effort between
+>    scans** (review, 2026-12-03): it sees only deletes that were compared and
+>    recorded. A collection nobody deleted from, a compare skipped under load
+>    and still held in memory, or a process that exited before recording shows
+>    nothing, and "nothing" reads as no diff. The next census is what covers
+>    those deletes. With compare mode off (`OPENWOP_DELETE_ENGINE_COMPARE=false`)
+>    nothing is observed at all, so every seam reads `live-unobserved` and is
+>    not ready; `ref2bReadiness` takes the switch as a required argument.
+>
+> Where the code did not fit that design as first written, and what was done:
+>
+> - **The stored orphan report could not answer (1).** It is ONE pass, its
+>   coverage rotates under a read budget, and `compactOrphanReport` drops every
+>   clean reference, so "clean" could not be told from "not reached" or
+>   "sampled". `verified` does not mean clean either (a reference with orphans
+>   is verified as soon as one id resolves). The scan now also accumulates
+>   `cleanAt` (`OrphanScanReport.cleanAt`, `mergeCleanAt`): per reference, when a
+>   pass last read it in full (`truncated: false`, nothing skipped) and found it
+>   `clean` or `no-rows`. A pass that reads it and finds anything else removes
+>   the entry; a pass that does not reach it leaves it; entries older than 30
+>   days go. Freshness is per reference, not the report's `generatedAt`.
+> - **The scan samples.** It reads at most `OPENWOP_ORPHAN_SCAN_ROWS_PER_REF`
+>   (2000) rows per source. A sampled read is not a census and never sets
+>   `cleanAt`, so a collection with a larger source is not ready until that knob
+>   covers it. The census is whole-population only where the scan read the whole
+>   population.
+> - **(3) cannot be "zero diffs and zero incomplete compares" on the summary's
+>   counters.** They never reset, and every install has incomplete compares from
+>   before its first scan verified anything. The test is a diff or an incomplete
+>   compare AFTER the census (`lastDiffAt` / `lastIncompleteAt` later than the
+>   oldest `cleanAt` among the collection's required references). One before it
+>   is covered by it: the rows it left would be orphans.
+> - **`campaign-orchestration:campaign` is census-blind** (`REF2B_CENSUS_BLIND`).
+>   Its delete leaves a `retired: true` marker, which the scan reads as a present
+>   row (only the engine reads it as gone, DEL-5), so a missed child is not an
+>   orphan to the scan. It reads `census-blind` and is never ready until the scan
+>   can tell a retired marker from a live row.
+> - **A polymorphic reference that is not `keep` blocks** (`census-polymorphic`):
+>   neither the scan nor the engine can check it. Today that is
+>   `comments:thread.resourceId` → `chat:conversation`, which is wrong twice: the
+>   field is declared against seven targets, and for a conversation it stores
+>   `<conversationId>#<messageId>`, never the conversation id. The catalog needs
+>   a way to say which target a row's value belongs to, and how the value is
+>   formed, before that seam can switch.
+> - **Three seam targets are kernel-backed** (`crm:company`, `crm:deal`,
+>   `commerce:product`). Their live rows are in `entity:record`; the namespace
+>   the references name is the read-dark legacy store. The scan and the engine
+>   resolve an id against `hostext:<target>:<id>` only, so no reference to them
+>   is ever `verified`, the scan reads every such reference as orphans, and the
+>   engine reads a live target as gone. They are in `REF2B_CENSUS_BLIND` and are
+>   not edge-covered. Neither bar, old or new, could pass them; the resolver has
+>   to learn the kernel first.
+> - **`campaign-studio:plan-link.campaignId` is declared `unlink` and is not
+>   unlinked**: the bespoke path stamps `clearedAt` and leaves `campaignId`.
+> - **`refuse` references** are required in (1) like the others. In (2) they
+>   cannot be "seed, delete, expect nothing left": `deleteOrg` refuses while the
+>   org holds rows, which is the declared behaviour. The test asserts the
+>   refusal per edge instead (seventeen references, all to `access-orgs`).
+> - **Seeding in (2)** goes through each source store's exported create or put
+>   function, except where none is exported (raw rows, each marked in the test)
+>   and for the `refuse` rows. Each fixture also runs for a second tenant with
+>   the same target id, and the test pins whether that row survived (`DECOYS`).
+>   38 decoys survive. Four do not: `deleteOrg` lists teams, members, groups and
+>   custom roles by `orgId` in any tenant, so it deletes another tenant's row
+>   that names its org. The engine scopes to the deleted row's tenant and would
+>   leave those rows, so P2 for `access-orgs` changes that behaviour and must
+>   say so. Eighteen edges can hold no decoy (the create path checks the target
+>   in the caller's tenant, or the key has no tenant in it).
+> - **MEASURED 2026-12-03, first run of that test: a throwing handler deletes
+>   nothing and five of the eight seams say nothing.** A raw row with no id in a
+>   tenant-indexed store made `ensureTenantIndex` throw inside seven handlers;
+>   the product, roster, connection, conversation and campaign seams catch with
+>   an empty block. Compare mode did report every leftover as `missed`. Not
+>   changed here; recorded for P2, where the engine must not inherit it.
+>
+> `daysWithoutDiff`, `REF2B_MIN_COMPLETE_COMPARES` and the `cleanDays` /
+> `minComplete` params stay, for display. Data Health's `delete-engine` check
+> carries `seams`, `ready`, `waitingOnScan`, `waitingOnCompare`,
+> `censusMaxAgeHours` and `notReady` (collection names and reason codes, no ids)
+> (plus `waitingOnCoverage`) on every code including `not-run`, and the page
+> says how many delete paths are ready and what the others wait for, in all four
+> locales.
+>
+> > **CORRECTED 2026-12-03 (static review of this change, same day).**
+> >
+> > - **Data Health said blocked seams were "waiting for the nightly scan".**
+> >   Every `census-*` reason was counted as `waitingOnScan`. The census part
+> >   is now one of three counts per seam, the most blocking first: `blocked`
+> >   (`census-blind`, `census-polymorphic`: no scan clears it, the code must
+> >   change), `needsAction` (`census-orphans`, `census-sampled`,
+> >   `census-unchecked`: remove the orphans or raise
+> >   `OPENWOP_ORPHAN_SCAN_ROWS_PER_REF`) and `waitingOnScan` (`census-missing`,
+> >   `census-not-read`, `census-stale`, `census-unverified`). `needsDecision`
+> >   and `compareOff` are new counts (below). *(Corrected 2026-12-06: `compareOff`
+> >   was a 0/1 number; it is now the boolean `compareEnabled`.)*
+> > - **The per-seam result was built and never shown.** The `notReady` string
+> >   param is gone. The check carries a typed `seams` list (collection, state,
+> >   reasons with code, kind and reference names). The page renders it, and
+> >   the English `detail` ends with the not-ready seams and their codes, so
+> >   `scripts/doctor.mjs` prints them. `REF2B_REASON_KIND` is the one table
+> >   behind the counts, the state and the doctor text.
+> > - **A reference no pass had resolved an id through could read ready
+> >   (DEL-12).** An empty source grants `verified` and a clean read. A later
+> >   pass that read rows and looked up no id (the field absent from every row)
+> >   renewed `cleanAt` and revoked nothing. Such a pass now revokes `verified`
+> >   and drops the `cleanAt` entry (`readNoId`). Cost: a reference whose rows
+> >   all leave the field unset is not ready, and its compares stay
+> >   `unverified`, until one row uses the field.
+> > - **A timestamp that did not parse failed open.** A NaN comparison read a
+> >   garbage `cleanAt` as fresh and a garbage `lastDiffAt` as before the census,
+> >   and `new Date(NaN).toISOString()` threw, which took the whole Data Health
+> >   report down. A `cleanAt` that does not parse is `census-not-read`; a
+> >   compare stamp that does not parse counts as after the census; nothing
+> >   throws.
+> > - **`access-orgs` read ready though switching it changes behaviour.** The
+> >   four deleted decoys were in this note and the test's `DECOY_DELETED` only.
+> >   `REF2B_BEHAVIOUR_CHANGE` now carries the seam in code: it reads
+> >   `behaviour-change` and is never ready on evidence alone. The edge-coverage
+> >   test pins the map's keys to the seams whose decoys it sees deleted. The
+> >   change that switches `access-orgs` removes its entry and says what happens
+> >   to another tenant's row that names the org.
+
 ### D5 — Data Health: the `delete-engine` check, info level
 
 Data Health (ADR 1167) and `scripts/doctor.mjs` gain a `delete-engine` check:
@@ -220,6 +373,83 @@ codes in four locales.
 | P3 (REF-4) | Org cascade through the engine (ADR 1161's hooks become catalog-driven) | Proposed |
 | P4 (REF-5) | Tenant teardown as a catalog walk | Proposed |
 
+> **CORRECTED 2026-12-03 (user direction) — the P2 row's bar is replaced, and
+> the switch has rules.** "14 days, at least 20 complete compares" is no longer
+> what gates a seam. A seam switches when `ref2bReadiness` reads `ready` for its
+> collection on the install being switched (census and no live diff, D4
+> correction) AND the edge-coverage test is green for it at the commit being
+> deployed. Three rules for the switch itself, recorded here before P2 is built:
+>
+> - **A flag per seam.** Each seam gets its own switch (for example
+>   `OPENWOP_DELETE_ENGINE_OWNS=<collection>[,<collection>…]`), default off. One
+>   seam moving never moves another.
+> - **The bespoke path stays for one release.** The seam's handlers and its
+>   `fire…` call are kept in the tree, behind the flag, for the release that
+>   turns the engine on for it, so turning the flag off restores the old delete
+>   with no deploy. They are removed in the release after.
+> - **The monitor after the switch is what gated it.** The nightly orphan scan
+>   keeps running (a reference to a switched collection that shows orphans, or
+>   loses its `cleanAt`, turns `ref2bReadiness` not-ready again, which is the
+>   signal to turn the flag off), and compare keeps running after every delete
+>   of a switched collection, now checking the engine's own work.
+>
+> P2 itself (the generated subscribers) is still Proposed and is NOT built by
+> the PR that carries this correction.
+
+> **ADDED 2026-12-07 (ADR 1235 A2) — what the edge-coverage effect diff sees.**
+> `test/adr1188-ref2b-edge-coverage.test.ts` seeds a raw row on every `keep`
+> edge and diffs every `hostext:` row, and every user table of the test app's
+> SQLite database (found by introspection, rows attributed to a tenant, with a
+> canary run per tenant), before and after each bespoke delete.
+> `REF2B_BEHAVIOUR_CHANGE` now lists six seams: `access-orgs` (found before
+> this note) and five this diff found: `crm:contact`, `chat:conversation`,
+> `wfreg`, `campaign-orchestration:campaign`, and, from the SQL half,
+> `connections:connection` (its stored secret in `byok_secrets` is deleted on
+> revoke; the catalog engine has no SQL step). The SQL half also found the
+> chat messages `deleteChatSession` deletes, under the already-listed
+> `chat:conversation`. It sees only what this
+> test app's SQLite holds, not a Postgres-only table. The `keep` rows are written
+> raw (an id, the declared field and an index marker), not through each
+> store's own create path, so a bespoke path that finds rows by another key is
+> seen only by the store diff.
+
+> **CORRECTED 2026-12-07 (ADR 1235 A1 and A3) — "ready" now needs evidence from
+> the install, and the post-switch monitor is three named signals.**
+>
+> - **The switch rule.** A seam's flag may be set when `ref2bReadiness` reads
+>   `ready` for it. It may also be set when it reads `ready-vacuous` AND the
+>   operator lists the seam in `OPENWOP_DELETE_ENGINE_ACCEPT_VACUOUS`.
+>   `ready-vacuous` means no reason holds the seam back, but no required
+>   reference's clean read found rows (or none is required): the evidence is the
+>   CI edge coverage alone. A complete compare does not lift it: it shows nothing
+>   points at the deleted id afterwards, which an empty source shows too.
+>   `ref2bSwitchPermitted` is that rule in code; the P2 switch PR calls it.
+> - **The monitor, replacing the third rule above.** After a seam switches,
+>   compare checks the engine against the catalog it deleted by, so it can only
+>   confirm itself. A mismatch is one of three signals:
+>   1. the edge-coverage test run with the seam's flag ON disagrees with its
+>      pinned `EXPECTED` (the P2 switch PR adds this run for every seam it
+>      switches; a red blocks the merge);
+>   2. the nightly census shows the delete went wrong: orphans on a required
+>      reference (`census-orphans`) or a reference it could no longer check
+>      (`census-unchecked`). A `cleanAt` that aged out, was capped or was read
+>      only in part (`census-not-read`, `census-stale`, `census-sampled`) says
+>      "not known" and is NOT a regression;
+>   3. a compare of the engine's own delete reports `missed` or `incomplete`.
+>      That is an EXECUTION check (the delete partly failed or ran out of
+>      budget), not a plan check.
+>   Signals 2 and 3 turn the Data Health delete-engine check to `attention`
+>   (`owned-regressed`, the seam marked `regressed`) and log
+>   `delete_engine_owned_regressed` with the collection and reference names.
+>   Only evidence that the delete went wrong counts (`REF2B_REGRESSION_CODES`:
+>   `census-orphans`, `census-unchecked`, `live-diff`, `live-incomplete`). A
+>   census that is missing or stale, compare mode off, or a seam that only went
+>   `ready-vacuous` says "not known", not "wrong", and is not a regression. The line is written when Data Health is built (the page, the
+>   doctor); the P2 switch PR must also write it from the nightly pass, so an
+>   alert does not wait for a reader. The response is to turn the seam's flag off.
+>   Nothing reverts by itself. The switched set is `DELETE_ENGINE_SWITCHED_SEAMS`,
+>   empty until the P2 switch PR makes a delete path honour the flag.
+
 P1 tests: `backend/typescript/test/adr1188-delete-engine-compare.test.ts`: a
 forgotten child is one `missed` on the right reference; a complete cascade is
 zero diff; a dangling `unlink` is recorded; a `refuse` delete that went through
@@ -240,10 +470,33 @@ seams. These were written while a peer's merge train held the shared heavy slot,
 so they had not been run when they were committed.
 Frontend: the `delete-engine/diff` case in `settings/__tests__/dataHealthPage.test.tsx`.
 
+REF-2b evidence bar (2026-12-03): `backend/typescript/test/adr1188-ref2b-readiness.test.ts`
+(nothing is ready without a report; one real nightly pass is enough; a missed
+row blocks and names its reference; 48-hour freshness; a sampled, unused or
+polymorphic reference is never clean; the census map accumulates, revokes and
+forgets; a diff or incomplete compare after the census blocks and one before it
+does not; the census-blind collection; Data Health carries it) and
+`backend/typescript/test/adr1188-ref2b-edge-coverage.test.ts` (part 2 of the
+bar). Frontend: the readiness case in `settings/__tests__/dataHealthPage.test.tsx`.
+
 ## Open questions
 
 - [ ] Which collections reach 14 clean days first? Read the summary row after a
       week in production before choosing the first REF-2b seam.
+      (2026-12-03: superseded by the evidence bar. Read `ready` and `notReady`
+      on Data Health's `delete-engine` check after the first nightly scan that
+      follows the deploy.)
+- [ ] Five of the ten seam collections cannot meet the bar as the code stands:
+      `crm:company`, `crm:deal` and `commerce:product` (kernel-backed targets
+      the resolver cannot see), `campaign-orchestration:campaign` (retired
+      marker; `plan-link` not unlinked) and `chat:conversation` (the
+      `comments:thread.resourceId` declaration). Each needs its fix before P2
+      reaches it.
+- [ ] Liveness of the census under rotation (review L5, not built): the scan's
+      coverage rotates under a read budget, so on a large install a seam's
+      references may not all be read in full inside one 48-hour window and the
+      seam would read `census-stale` for ever. Measure `notReached` on
+      production before building anything.
 - [ ] Seams not hooked in P1: media asset, form, project and other feature-local
       deletes that have no shared seam. Each gets the one-line call when it is
       next touched, or a seam of its own.

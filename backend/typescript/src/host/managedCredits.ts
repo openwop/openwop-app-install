@@ -7,7 +7,7 @@
  * aggregate and force a primary-key migration in both adapters. So the cap row is
  * untouched and attribution goes HERE: one `DurableCollection` row per
  * `(tenant, UTC day, featureId)`, CAS-folded (the `usage:rollup` precedent,
- * `features/usage-analytics/usageRollupService.ts`), written AFTER the call and
+ * `host/usageRollup.ts`), written AFTER the call and
  * best-effort — an attribution write failure logs and never fails the call.
  *
  * The row carries NO subject: it is operator accounting per tenant, so it is not
@@ -68,7 +68,7 @@ declareCollection('managed:feature-spend', { // ADR 1169 P2
 export const FEATURE_SPEND_RETENTION_DAYS = 400;
 registerKvAgeOut({ id: 'managed:feature-spend', prefix: 'hostext:managed:feature-spend:', ttlDays: FEATURE_SPEND_RETENTION_DAYS, timestampField: 'updatedAt', acceptIndexed: true });
 
-/** Same bound as `usageRollupService` / `workflowBudgets`. */
+/** Same bound as `usageRollup` / `workflowBudgets`. */
 const CAS_ATTEMPTS = 8;
 
 /** A feature id safe to embed in the row key: no `:` (the key separator), bounded. */

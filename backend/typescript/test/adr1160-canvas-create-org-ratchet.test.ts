@@ -59,7 +59,7 @@ const HOST_REVIEWED: Record<string, number> = {
   'features/campaign-studio/agentTools.ts': 1,
   'features/app-builder/renderCore.ts': 1, // `...args.org`, required by RenderDesignArgs
   'features/app-builder/mcpControlNodes.ts': 1, // system: a run has no org (D6)
-  'host/demoAppBuilderSeed.ts': 1, // system: tenant-shared demo
+  'features/app-builder/demoAppBuilderSeed.ts': 1, // system: tenant-shared demo
   'features/ui-plugins/routes.ts': 2, // system: the RFC 0238 fixture and the demo artifact
 };
 const REVIEWED: Record<string, number> = { ...HOST_REVIEWED, ...declaredPathTable<number>('adr1160.create') };

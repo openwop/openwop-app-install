@@ -27,12 +27,12 @@ import {
 } from '../src/host/subjectExport.js';
 import { registerSubjectEraser } from '../src/host/subjectErasure.js';
 import { exportApprovalHandoffSubject } from '../src/features/structured-handoffs/approvalHandoffs.js';
-import { exportConversationToolApprovalsSubject } from '../src/features/conversation-tools/approvalLedger.js';
-import { exportEntitiesSubject } from '../src/features/entities/erasure.js';
+import { exportConversationToolApprovalsSubject } from '../src/host/conversationTools/approvalLedger.js';
+import { exportEntitiesSubject } from '../src/host/contentKernel/erasure.js';
 import { exportEnvironmentsSubject } from '../src/features/environments/erasure.js';
 import { exportFeatureToggleSubject } from '../src/host/featureToggles/erasure.js';
 import { exportInsightsSuiteSubject } from '../src/features/insights-suite/insightsSuiteService.js';
-import { exportIntentLedgerSubject } from '../src/features/intent-ledger/ledgerStore.js';
+import { exportIntentLedgerSubject } from '../src/host/intentLedger/store.js';
 import { exportProfileKnowledgeSubject } from '../src/features/profiles/profilesKnowledgeService.js';
 import { exportSubjectReplays } from '../src/features/analytics/replayStore.js';
 import { exportIdentityLinksSubject } from '../src/features/analytics/identityLinkService.js';

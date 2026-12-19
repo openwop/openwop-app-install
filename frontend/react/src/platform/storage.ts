@@ -413,7 +413,8 @@ export const STORAGE_PREFIXES = {
   builderMigrationFlags: { prefix: 'openwop-app.builder.workflows.migration.', area: 'local', cls: 'pref', owner: 'builder/persistence/localStore.ts', note: 'one-time migration markers' },
   chatPanelState: { prefix: 'openwop-app.chat.', area: 'local', cls: 'pref', owner: 'chat/', note: 'per-tenant panel open state and active tab (content keys under it are declared above and win)' },
   voiceAgentFor: { prefix: 'owp.voice.agentFor:', area: 'local', cls: 'ref', owner: 'chat/voice/VoiceAgentPicker.tsx', note: 'the agent or board a conversation\'s voice session last talked to (grade-code UI-4: conversation ids and roster/board ids are the person\'s, swept on sign-out)' },
-  teamLedgerSeen: { prefix: 'team-ledger:seen:', area: 'local', cls: 'pref', owner: 'features/projects/teamLedgerClient.ts', note: 'last-seen marker per project' },
+  teamLedgerSeen: { prefix: 'team-ledger:seen:', area: 'local', cls: 'pref', owner: 'features/team-intent-ledger/teamLedgerClient.ts', note: 'last-seen marker per project' },
+  shellOrg: { prefix: 'openwop-app.shell.org:', area: 'local', cls: 'ref', owner: 'ui/shellOrg.ts', note: 'the shell\'s selected organization id per `${tenantId}:${userId}` (ADR 1107 D1); a convenience, every route still checks the org' },
 } as const satisfies Record<string, StoragePrefixSpec>;
 
 const SWEPT: ReadonlySet<DataClass> = new Set<DataClass>(['content', 'ref']);

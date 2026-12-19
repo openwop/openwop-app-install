@@ -12,8 +12,9 @@
  *
  * Tracker TST-CQC-2 (w68). Sabotage-witnessed: red when the settings toggle id is
  * renamed to its package id (stale alias + offender) and when a core toggle id
- * (`chat-autotitle`) drifts from its package id. The non-vacuity floor (> 5) is a
- * floor, not a baseline: measured ≈ 13 toggled core features on 2026-10-29.
+ * (`chat-autotitle`) drifts from its package id. The non-vacuity floor (>= 5) is a
+ * floor, not a baseline: measured ≈ 13 toggled core features on 2026-10-29, and 5
+ * after core-shrink Wave 2 (2026-12-17).
  */
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -34,7 +35,17 @@ describe('ADR 0820 §8.6 — a toggled core feature’s toggle id = its package 
   const toggledCore = BACKEND_FEATURES.filter((f) => core.has(f.id) && f.toggleDefault);
 
   it('non-vacuity: several core features carry a toggle', () => {
-    expect(toggledCore.length).toBeGreaterThan(5);
+    // Core-shrink Wave 2 (ADR 1241 P5, merge chain T16): core went 43 -> 30, and the
+    // toggled core features from 10 to 5 (developer-tools, multi-tab-chat, operations,
+    // settings, walkthroughs; measured 2026-12-17). The floor follows the measurement,
+    // and the alias case below must stay non-vacuous: settings is still a toggled core
+    // feature. Core-shrink Wave 4 (U14) moved walkthroughs out to standalone: 5 -> 4,
+    // measured on the w4c branch (developer-tools, multi-tab-chat, operations, settings).
+    // The other Wave 4 moves lower it again (developer-tools, multi-tab-chat and
+    // operations left core in the same batch, measured 2026-12-19: 4 -> 1); settings
+    // is what keeps it non-vacuous.
+    expect(toggledCore.length).toBeGreaterThanOrEqual(1);
+    expect(toggledCore.map((f) => f.id), 'the listed alias still has a core feature to check').toContain('settings');
   });
 
   it('every toggled core feature’s toggle id equals its package id or its alias', () => {

@@ -67,7 +67,7 @@ const {
   resolveProjectAccess, listVisibleProjects, buildProjectContextBlock, eraseSubjectProjects,
 } = await import('../src/features/projects/projectsService.js');
 const { createProjectSchedule } = await import('../src/features/projects/projectScheduleService.js');
-const { clearDemoOpsPlanning } = await import('../src/host/demoOpsPlanningSeed.js');
+const { clearDemoOpsPlanning } = await import('../src/features/strategy/demoOpsPlanningSeed.js');
 
 const T = 'tAdr0839';
 const ORG = 'org-adr0839';

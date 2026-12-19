@@ -213,7 +213,7 @@ const HOST_BUILT: Record<string, string> = {
   'features/commerce/commerceService.ts': 'host-global Stripe key',
   'features/commerce/routes.ts': 'host-global Stripe key and webhook secret',
   'features/commerce/subscriptions.ts': 'host-global Stripe key',
-  'routes/account.ts': 'host-global Stripe key',
+  'features/billing/accountDeletionHook.ts': 'host-global Stripe key (core-shrink S9: moved from routes/account.ts)',
   'features/connections/connectionsService.ts': 'owner: connection:<id> (the broker)',
   'features/connections/inboundWebhooks.ts': 'owner: connection-inbound:<id>',
   'features/email/bounceWebhooks.ts': 'owner: email-webhook:<id>',
@@ -230,6 +230,7 @@ const HOST_BUILT: Record<string, string> = {
 /** Files that resolve a USER-named ref: they call only `resolveUserNamedSecret`. */
 const USER_NAMED = [
   'executor/executor.ts', 'routes/runs.ts', 'host/runCredentials.ts', 'host/chatByokConfig.ts',
+  'routes/speech.ts', // ADR 1212 A2 — the speech voice lookup's BYOK ref
   'host/conversationToolLoop.ts', 'host/exchange/dispatchTurn.ts', 'host/headlessAi.ts', 'host/promptCompose.ts',
   'features/media/imageGenRoutes.ts', 'features/voice/routes.ts', 'features/voice/realtime/routes.ts',
   'host/outsiderTurnCredential.ts', 'features/campaign-ops/agentBindingService.ts', // ADR 1099 D5: moved from chat-widget/widgetCredential.ts

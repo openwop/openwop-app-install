@@ -114,6 +114,36 @@ describe('performanceService — dedup + KPI', () => {
     expect(kpi.byPlatform[0].platform).toBe('google');
   });
 
+  // Campaign Studio INT-01 — a preview checks the file and saves nothing.
+  // Sabotage (performanceService.ts): writing under `dryRun` reds the first case; not
+  // returning the mapping reds the second.
+  it('INT-01: a dry run counts new, replaced and invalid rows, saves nothing, and the import then matches it', async () => {
+    const stored = 'Platform,Campaign,Ad Set,Day,Cost,Impr.,Clicks\nGoogle,Q4,Set A,2026-01-05,100,1000,50';
+    await importCsv('t-dry', 'o1', stored);
+    const file = 'Platform,Campaign,Ad Set,Day,Cost,Impr.,Clicks\nGoogle,Q4,Set A,2026-01-05,120,1100,55\nGoogle,Q4,Set A,2026-01-06,80,900,40\nGoogle,Q4,Set A,not-a-date,10,10,1';
+    const dry = await importCsv('t-dry', 'o1', file, { dryRun: true });
+    expect([dry.dryRun, dry.imported, dry.deduped, dry.invalid]).toEqual([true, 1, 1, 1]);
+    expect(dry.issues.filter((i) => i.severity === 'error')).toHaveLength(1);
+    // Nothing moved: still one row, with the stored spend.
+    const before = await kpiSummary('t-dry', 'o1');
+    expect([before.recordCount, before.totals.spend]).toEqual([1, 100]);
+    // The same file for real does what the preview said.
+    const real = await importCsv('t-dry', 'o1', file);
+    expect([real.imported, real.deduped, real.invalid]).toEqual([dry.imported, dry.deduped, dry.invalid]);
+    expect('dryRun' in real || 'mapping' in real || 'headers' in real).toBe(false);
+    const after = await kpiSummary('t-dry', 'o1');
+    expect([after.recordCount, after.totals.spend]).toEqual([2, 200]);
+  });
+
+  it('INT-01: a dry run says which column was read as which field, with and without a preset', async () => {
+    const meta = 'Campaign name,Ad set name,Day,Amount spent,Impressions,Link clicks,Results\nSpring,Set 1,2026-02-01,50,500,20,2';
+    const dry = await importCsv('t-dry2', 'o1', meta, { dryRun: true, preset: 'meta', defaultPlatform: 'meta' });
+    expect(dry.headers).toEqual(['Campaign name', 'Ad set name', 'Day', 'Amount spent', 'Impressions', 'Link clicks', 'Results']);
+    expect(dry.mapping).toMatchObject({ campaignName: 'Campaign name', adSet: 'Ad set name', date: 'Day', spend: 'Amount spent', impressions: 'Impressions', clicks: 'Link clicks', conversions: 'Results' });
+    expect([dry.imported, dry.invalid]).toEqual([1, 0]);
+    expect((await kpiSummary('t-dry2', 'o1')).recordCount).toBe(0);
+  });
+
   it('R2 CC-SP-2/7: record currencies drive the KPI currency; NO evidence anywhere = currencyKnown false', async () => {
     // Currency evidence from the RECORDS' own captured field.
     const withCur = 'Platform,Campaign,Ad Set,Day,Cost,Currency\nGoogle,Q4,Set A,2026-01-05,100,EUR';
@@ -169,6 +199,26 @@ describe('campaign-connectors — routes + sync node', () => {
     const kpi = await c.get(`/host/openwop-app/campaign-connectors/kpi?orgId=${orgId}`);
     expect(kpi.status).toBe(200);
     expect(kpi.body).toMatchObject({ recordCount: 1, totals: { spend: 200, revenue: 1000 }, byPlatform: [{ platform: 'meta', spend: 200 }] });
+  });
+
+  // Campaign Studio INT-01 — the route's preview: 200 (nothing was created), nothing saved,
+  // and a `dryRun` that is not a boolean is refused rather than guessed.
+  // Sabotage (routes.ts): removing the dry-run branch saves the rows (KPI recordCount 1).
+  it('INT-01: dryRun over HTTP answers 200 with the preview and saves nothing; a non-boolean is a 400', async () => {
+    const c = client();
+    expect((await c.post('/host/openwop-app/test/login', { email: `cc-dry-${Date.now()}-${n++}@acme.test` })).status).toBe(201);
+    const org = await c.post('/host/openwop-app/orgs', { name: 'Acme' });
+    const orgId = (org.body as { orgId: string }).orgId;
+    const csv = 'Platform,Campaign,Day,Cost,Impr.,Clicks\nMeta,Promo,2026-02-01,200,4000,100';
+    const dry = await c.post('/host/openwop-app/campaign-connectors/import', { orgId, csv, dryRun: true });
+    expect(dry.status, JSON.stringify(dry.body)).toBe(200);
+    expect(dry.body).toMatchObject({ dryRun: true, imported: 1, deduped: 0, invalid: 0, headers: ['Platform', 'Campaign', 'Day', 'Cost', 'Impr.', 'Clicks'], mapping: { campaignName: 'Campaign', date: 'Day', spend: 'Cost' } });
+    expect((await c.get(`/host/openwop-app/campaign-connectors/kpi?orgId=${orgId}`)).body).toMatchObject({ recordCount: 0 });
+    for (const dryRun of ['true', 1, null]) {
+      const bad = await c.post('/host/openwop-app/campaign-connectors/import', { orgId, csv, dryRun });
+      expect([bad.status, (bad.body as { details?: { field?: string } }).details?.field], JSON.stringify(dryRun)).toEqual([400, 'dryRun']);
+    }
+    expect((await c.get(`/host/openwop-app/campaign-connectors/kpi?orgId=${orgId}`)).body).toMatchObject({ recordCount: 0 });
   });
 
   // ADR 0215 (C2) → ADR 0907 D3: the sync node asks the feature surface for a

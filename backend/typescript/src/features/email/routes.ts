@@ -29,7 +29,7 @@ import {
   listTemplateVersions, getTemplateVersion, restoreTemplateVersion, templateVersionOf, emailApprovalGateOn, emailWarmupOn, setEmailApprovers, assertSendAllowed,
   listTopics, createTopic, updateTopic, deleteTopic, MAX_TOPICS_PER_ORG,
   listCampaigns, getCampaign, createCampaign, deleteCampaign, listSends, sendCampaign, sendTestEmail,
-  getEmailSettings, setSenderAddress,
+  getEmailSettings, setEmailSender,
 } from './emailService.js';
 import { recordClick, recordOpen, recordUnsubscribe, resolveUnsubscribeToken, siblingPreferencesToken, resolvePreferencesToken, engagementStats, listEngagement } from './engagementService.js';
 import { renderMarkdownPreview } from './safeMarkdown.js';
@@ -167,7 +167,7 @@ export function registerEmailRoutes(deps: RouteDeps): void {
         return false;
       });
       res.json({
-        senderAddress: s?.senderAddress ?? '', configured: !!s?.senderAddress, canEdit,
+        senderAddress: s?.senderAddress ?? '', configured: !!s?.senderAddress, postalAddress: s?.postalAddress ?? '', canEdit,
         // ADR 0905 D3/D4 — the org's extra send approvers + whether sends need approval.
         approverRoleRefs: s?.approverRoleRefs ?? [], approverGroupRefs: s?.approverGroupRefs ?? [],
         approvalGate: await emailApprovalGateOn(tenantId),
@@ -178,9 +178,12 @@ export function registerEmailRoutes(deps: RouteDeps): void {
     try {
       const { user, orgId, tenantId } = await authz(req, 'host:members:manage'); // ADR 0848 D4
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const senderAddress = typeof body.senderAddress === 'string' ? body.senderAddress : '';
-      const s = await setSenderAddress(tenantId, orgId, senderAddress, user.userId);
-      res.json({ senderAddress: s.senderAddress, configured: !!s.senderAddress });
+      // ADR 1249 — an absent field keeps its value; '' unsets it. A body with neither still unsets
+      // the sender, as it always has.
+      const postalAddress = typeof body.postalAddress === 'string' ? body.postalAddress : undefined;
+      const senderAddress = typeof body.senderAddress === 'string' ? body.senderAddress : postalAddress === undefined ? '' : undefined;
+      const s = await setEmailSender(tenantId, orgId, { ...(senderAddress !== undefined ? { senderAddress } : {}), ...(postalAddress !== undefined ? { postalAddress } : {}) }, user.userId);
+      res.json({ senderAddress: s.senderAddress, configured: !!s.senderAddress, postalAddress: s.postalAddress ?? '' });
     } catch (err) { next(err); }
   });
 

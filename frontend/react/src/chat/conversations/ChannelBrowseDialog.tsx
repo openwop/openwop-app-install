@@ -23,7 +23,7 @@ interface Props {
 }
 
 export function ChannelBrowseDialog({ onClose, onOpen, onJoined }: Props): JSX.Element {
-  const { t } = useTranslation('chat');
+  const { t } = useTranslation(['chat', 'chatChannels']);
   const [rows, setRows] = useState<ChannelListEntry[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -31,7 +31,7 @@ export function ChannelBrowseDialog({ onClose, onOpen, onJoined }: Props): JSX.E
   const load = useCallback(async (): Promise<void> => {
     setError(null);
     try { setRows(await listJoinableChannels()); }
-    catch { setError(t('manageError')); setRows([]); }
+    catch { setError(t('chatChannels:manageError')); setRows([]); }
   }, [t]);
   useEffect(() => { void load(); }, [load]);
 
@@ -40,15 +40,15 @@ export function ChannelBrowseDialog({ onClose, onOpen, onJoined }: Props): JSX.E
     setError(null);
     void (async () => {
       try { await joinChannel(id); onJoined(id); onClose(); }
-      catch { setError(t('joinChannelError')); setBusy(false); }
+      catch { setError(t('chatChannels:joinChannelError')); setBusy(false); }
     })();
   };
 
   return (
-    <Modal onClose={onClose} label={t('browseChannelsTitle')} showClose loading={rows === null} {...(error ? { error } : {})}>
-      <h2 className="u-mt-0 u-fs-16">{t('browseChannelsTitle')}</h2>
+    <Modal onClose={onClose} label={t('chatChannels:browseChannelsTitle')} showClose loading={rows === null} {...(error ? { error } : {})}>
+      <h2 className="u-mt-0 u-fs-16">{t('chatChannels:browseChannelsTitle')}</h2>
       {rows && rows.length === 0 ? (
-        <StateCard title={t('noPublicChannels')} body={t('noPublicChannelsBody')} />
+        <StateCard title={t('chatChannels:noPublicChannels')} body={t('chatChannels:noPublicChannelsBody')} />
       ) : (
         <ul className="u-list-none u-m-0 u-p-0">
           {(rows ?? []).map((r) => (
@@ -64,17 +64,17 @@ export function ChannelBrowseDialog({ onClose, onOpen, onJoined }: Props): JSX.E
                 {(r.memberCount !== undefined || r.agentCount !== undefined) && (
                   <span className="muted u-fs-11 u-mono">
                     {[
-                      r.memberCount !== undefined ? t('channelMemberCount', { count: r.memberCount }) : null,
-                      r.agentCount ? t('channelAgentCount', { count: r.agentCount }) : null,
-                      r.lastActivityAt ? t('channelLastActivity', { time: formatRelativeTime(r.lastActivityAt) }) : null,
+                      r.memberCount !== undefined ? t('chatChannels:channelMemberCount', { count: r.memberCount }) : null,
+                      r.agentCount ? t('chatChannels:channelAgentCount', { count: r.agentCount }) : null,
+                      r.lastActivityAt ? t('chatChannels:channelLastActivity', { time: formatRelativeTime(r.lastActivityAt) }) : null,
                     ].filter(Boolean).join(' · ')}
                   </span>
                 )}
               </span>
               {r.joined ? (
-                <Button variant="secondary" size="sm" onClick={() => { onOpen(r.conversationId); onClose(); }}>{t('openChannelCta')}</Button>
+                <Button variant="secondary" size="sm" onClick={() => { onOpen(r.conversationId); onClose(); }}>{t('chatChannels:openChannelCta')}</Button>
               ) : (
-                <Button variant="primary" size="sm" disabled={busy} onClick={() => onJoin(r.conversationId)}>{t('joinChannelCta')}</Button>
+                <Button variant="primary" size="sm" disabled={busy} onClick={() => onJoin(r.conversationId)}>{t('chatChannels:joinChannelCta')}</Button>
               )}
             </li>
           ))}

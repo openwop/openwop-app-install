@@ -62,7 +62,7 @@ import type { PreparedSubmission } from './pipeline.js';
 import type { JobDigest } from '../domain/digest.js';
 import type { FitProfile } from '../domain/fitScoring.js';
 import type { ApplicantConstraints } from '../domain/eligibility.js';
-import type { EntityRecord } from '../../entities/entitiesService.js';
+import type { EntityRecord } from '../../../host/contentKernel/entitiesService.js';
 
 const log = createLogger('jobSearch.campaignRun');
 

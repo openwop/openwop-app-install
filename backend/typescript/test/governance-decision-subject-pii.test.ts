@@ -107,7 +107,7 @@ const ALLOWED_SUBJECT_EXPRESSIONS = new Set<string>([
  * leading `await` covers an async digest helper without widening the shape.
  */
 const HASHING_HELPERS = [
-  'hashSubjectKey',   // features/consent/consentService.ts — tenant-salted SHA-256, 16 chars
+  'hashSubjectKey',   // host/subjectKeyHash.ts (core-shrink S9; re-exported by consentService) — tenant-salted SHA-256, 16 chars
 ] as const;
 const HASH_CALL = new RegExp(`^(?:await\\s+)?(?:${HASHING_HELPERS.join('|')})\\s*\\(`);
 

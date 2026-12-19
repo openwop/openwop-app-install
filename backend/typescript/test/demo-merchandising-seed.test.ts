@@ -24,9 +24,9 @@ import { getEffectiveConfig, saveConfig } from '../src/host/featureToggles/servi
 import { openStorage } from '../src/storage/index.js';
 import { seedDemoPeople } from '../src/host/demoPeopleSeed.js';
 import { seedDemoMedia } from '../src/host/demoMediaSeed.js';
-import { seedDemoCrm } from '../src/host/demoCrmSeed.js';
-import { seedDemoCommerceDepth } from '../src/host/demoCommerceDepthSeed.js';
-import { seedDemoMerchandising, clearDemoMerchandising, countDemoMerchandising } from '../src/host/demoMerchandisingSeed.js';
+import { seedDemoCrm } from '../src/features/crm/demoCrmSeed.js';
+import { seedDemoCommerceDepth } from '../src/features/commerce/demoCommerceDepthSeed.js';
+import { seedDemoMerchandising, clearDemoMerchandising, countDemoMerchandising } from '../src/features/commerce/demoMerchandisingSeed.js';
 import { listPromotions } from '../src/features/promotions/promotionsService.js';
 import { listCollections, listMerchRules } from '../src/features/discovery/discoveryService.js';
 import { listPlacements } from '../src/features/recommendations/recommendationsService.js';

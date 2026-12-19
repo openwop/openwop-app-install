@@ -21,10 +21,15 @@ import { ConversationLineup } from './ConversationLineup.js';
 import type { ActiveAgentRow } from '../activeAgents/types.js';
 import type { ChannelRosterEntry } from '../../client/channelsClient.js';
 import { XIcon } from '../../ui/icons/index.js';
+import { featureChannelMemberPanels } from '../../features/featureExtensions.js';
+import { useFeatureLocked, useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 
 const ChannelRosterPanel = lazy(() => import('./ChannelRosterPanel.js').then((m) => ({ default: m.ChannelRosterPanel })));
-const ChannelLedgerPanel = lazy(() => import('./ChannelLedgerPanel.js').then((m) => ({ default: m.ChannelLedgerPanel })));
 const ChannelPresenceBar = lazy(() => import('./ChannelPresenceBar.js').then((m) => ({ default: m.ChannelPresenceBar })));
+/** Core-shrink W2c (ADR 1241) — panels features add above the roster (the team
+ *  ledger's bound-project summary). The pane never imports one, so a distribution
+ *  that excludes the feature ships none of it. */
+const CHANNEL_PANELS = featureChannelMemberPanels();
 
 interface Props {
   isChannel: boolean;
@@ -61,6 +66,8 @@ export function MembersPane({
   onClose,
 }: Props): JSX.Element {
   const { t } = useTranslation('chat');
+  const visible = useFeatureVisible();
+  const locked = useFeatureLocked();
   const headingId = 'members-pane-heading';
   return (
     <aside
@@ -82,7 +89,7 @@ export function MembersPane({
         {isChannel && channelRoster ? (
           <Suspense fallback={null}>
             <ChannelPresenceBar channelId={channelId} />
-            <ChannelLedgerPanel channelId={channelId} />
+            {CHANNEL_PANELS.filter((p) => visible(p.featureId) && !locked(p.featureId)).map((p) => <p.component key={`${p.featureId}:${p.id}`} channelId={channelId} />)}
             <ChannelRosterPanel
               roster={channelRoster.roster}
               viewerCanManage={channelRoster.viewerCanManage}

@@ -9,7 +9,8 @@
 #
 # Writes e2e/*-snapshots/*-pinned.png and e2e/pinned-baselines.lock.json (checked by
 # scripts/check-pinned-baselines.mjs in every gate) in this checkout, and REVIEW_DIR/index.html,
-# a side-by-side sheet (darwin | pinned) for the review. Needs Docker and a built
+# a side-by-side sheet (darwin | pinned) for the review. -pinned is the standard the gate
+# compares (ADR 1210 D1); a -darwin twin is optional and shown when present. Needs Docker and a built
 # backend (backend/typescript/lib/index.js). --record-version writes the connected
 # browser's version into pinned-browser.json (first use, or after a pin change).
 set -euo pipefail
@@ -31,8 +32,9 @@ trap cleanup EXIT
 . "$ROOT/scripts/lib/e2e-backend.sh"
 
 echo "▶ pinned renderer: ${IMAGE%%:*}@$DIGEST (Playwright $PW), amd64"
-docker run -d --rm --name "$NAME" --platform linux/amd64 --init -p "127.0.0.1:$PW_PORT:3000" "${IMAGE%%:*}@$DIGEST" \
-  /bin/sh -c "cd /tmp && npx -y playwright@$PW run-server --port 3000 --host 0.0.0.0" >/dev/null
+# The one documented start recipe, shared with the gate's lane (scripts/lib/pinned-lane.sh).
+. "$ROOT/scripts/lib/pinned-lane.sh"
+pinned_lane_docker_run "$ROOT" "$NAME" "$PW_PORT" --rm >/dev/null
 for _ in $(seq 1 150); do docker logs "$NAME" 2>&1 | grep -qi listening && break; sleep 2; done
 docker logs "$NAME" 2>&1 | grep -qi listening || { echo "the pinned run-server never listened" >&2; docker logs "$NAME" | tail -5 >&2; exit 1; }
 # Only the visual specs connect to it (test.use, e2e/support/visualGuard.ts).

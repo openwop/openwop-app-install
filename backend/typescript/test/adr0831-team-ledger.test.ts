@@ -88,17 +88,22 @@ async function setup(): Promise<{ tenantId: string; orgId: string; projectId: st
 }
 
 describe('ADR 0831 P1 — team intent ledger', () => {
-  it('always on: no toggle is registered, and a STORED "off" row left from when it had one changes nothing', async () => {
-    // Production still holds config rows for both retired ids (a per-workspace
-    // override saved them with a global "off"); they must not hide anything.
-    expect(getToggleDefault('team-intent-ledger')).toBeNull();
-    expect(getToggleDefault('structured-handoffs')).toBeNull();
-    for (const id of ['team-intent-ledger', 'structured-handoffs']) {
-      await saveConfig({ id, status: 'off', bucketUnit: 'tenant', salt: id }, 'test');
-    }
+  it('the toggle is back (core-shrink W2c): default ON serves, a stored "off" now refuses', async () => {
+    // Always on from 2026-10-07 until it left core for the leadership bundle (ADR 1241
+    // P5 Wave 2): a bundle member must be a toggle id, so it regained one, default ON.
+    // (This case used to pin "no toggle, a stored off row changes nothing"; the full
+    // per-workspace off-leg is `core-shrink-w2-w2c.test.ts`.)
+    expect(getToggleDefault('team-intent-ledger')).toMatchObject({ status: 'on', bucketUnit: 'tenant' });
     const s = await setup();
     expect((await s.owner.post(s.L)).status).toBe(201);
     expect((await s.owner.get(s.L)).status).toBe(200);
+    const d = getToggleDefault('team-intent-ledger')!;
+    await saveConfig({ ...d, status: 'off' }, 'test');
+    try {
+      expect((await s.owner.get(s.L)).status).toBe(404);
+    } finally {
+      await saveConfig({ ...d, status: 'on' }, 'test');
+    }
   });
 
   it('create: one per project, creator owns it, version 1 holds the charter goal', async () => {

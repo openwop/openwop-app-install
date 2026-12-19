@@ -38,6 +38,26 @@ function containsPhrase(haystackLower: string, phrase: string): boolean {
   return re.test(haystackLower);
 }
 
+/** Campaign Studio BRD-05 — the most places one issue marks in the text. */
+export const MAX_ISSUE_SPANS = 50;
+
+/** Every place `phrase` occurs in `text`, by the same rule as `containsPhrase`
+ *  (whole words when the phrase starts and ends in a word character), ignoring case. */
+export function phraseSpans(text: string, phrase: string): Array<{ start: number; end: number }> {
+  const needle = phrase.trim();
+  if (!needle) return [];
+  const anchored = /^\w/.test(needle) && /\w$/.test(needle);
+  const re = new RegExp(anchored ? `\\b${escapeRegExp(needle)}\\b` : escapeRegExp(needle), 'gi');
+  const out: Array<{ start: number; end: number }> = [];
+  for (const m of text.matchAll(re)) {
+    if (out.length >= MAX_ISSUE_SPANS) break;
+    out.push({ start: m.index, end: m.index + m[0].length });
+  }
+  return out;
+}
+
+const byStart = (a: { start: number }, b: { start: number }): number => a.start - b.start;
+
 /** Casual markers used by the formality heuristic (deterministic, English v1). */
 const CASUAL_MARKERS = [
   'gonna', 'wanna', 'gotta', 'kinda', 'sorta', 'yeah', 'nope', 'hey', 'awesome',
@@ -51,6 +71,28 @@ export interface ScoreOptions {
   passThreshold?: number;
   /** ADR 0354 P3 — ADDITIVE parent-brand bans (resolveEffectiveBrandRules). */
   extraBannedPhrases?: string[];
+  /** BRD-03 — score against this persona's channel rule when one exists. */
+  personaId?: string;
+}
+
+/**
+ * BRD-03 — the ONE place a channel rule is chosen, shared by the prompt block
+ * (`resolveVoice`) and the scorer, so what a generator is told and what it is
+ * scored against are the same rule.
+ *
+ *   1. the rule bound to this persona, when a persona is named and has one;
+ *   2. else the channel's generic rule (no persona);
+ *   3. else none.
+ *
+ * A rule bound to ANOTHER persona is never used. Both callers used to end on
+ * "the first rule for the channel", so content for one persona (or for nobody)
+ * could be held to a different persona's length cap and avoid list.
+ */
+export function channelRuleFor(brand: Brand, channel: BrandChannel | undefined, personaId?: string): Brand['channelVoiceRules'][number] | undefined {
+  if (!channel) return undefined;
+  const persona = personaId?.trim();
+  return (persona ? brand.channelVoiceRules.find((r) => r.channel === channel && r.personaId === persona) : undefined)
+    ?? brand.channelVoiceRules.find((r) => r.channel === channel && !r.personaId);
 }
 
 /**
@@ -70,6 +112,7 @@ export function scoreComplianceDeterministic(
 
   // ── HARD: banned phrases (caps the score) ──
   let hasBannedPhrase = false;
+  const own = new Set(brand.keyPhrases.bannedPhrases);
   const allBanned = [...brand.keyPhrases.bannedPhrases, ...(opts.extraBannedPhrases ?? [])];
   for (const phrase of allBanned) {
     if (containsPhrase(lower, phrase)) {
@@ -79,26 +122,36 @@ export function scoreComplianceDeterministic(
         severity: 'error',
         description: `Content uses the banned phrase "${phrase}".`,
         suggestion: 'Remove or replace this phrase — it violates the brand guardrails.',
+        rule: own.has(phrase) ? 'banned' : 'banned-inherited',
+        phrase,
+        spans: phraseSpans(text, phrase),
       });
     }
   }
 
   // ── SOFT: avoid phrases (voice + the active channel rule) ──
-  const channelRule = opts.channel
-    ? brand.channelVoiceRules.find((r) => r.channel === opts.channel)
-    : undefined;
+  const channelRule = channelRuleFor(brand, opts.channel, opts.personaId);
   const avoid = [...brand.voiceProfile.avoidPhrases, ...(channelRule?.avoidPhrases ?? [])];
-  for (const phrase of avoid) {
+  // BRD-05 — the brand's own sample phrases are the on-brand alternatives it has
+  // written down. Named when there are any; nothing is invented when there are none.
+  const alternatives = brand.voiceProfile.samplePhrases.map((p) => p.trim()).filter(Boolean).slice(0, 3);
+  avoid.forEach((phrase, i) => {
     if (containsPhrase(lower, phrase)) {
       issues.push({
         category: 'voice',
         severity: 'warning',
         description: `Content uses the off-voice phrase "${phrase}".`,
-        suggestion: 'Prefer an on-brand alternative.',
+        suggestion: alternatives.length > 0
+          ? `Prefer an on-brand alternative, such as ${alternatives.map((a) => `"${a}"`).join(' or ')}.`
+          : 'Prefer an on-brand alternative.',
+        rule: i < brand.voiceProfile.avoidPhrases.length ? 'avoid' : 'channel-avoid',
+        phrase,
+        spans: phraseSpans(text, phrase),
+        ...(alternatives.length > 0 ? { alternatives } : {}),
       });
       score -= 8;
     }
-  }
+  });
 
   // ── SOFT: formality register heuristic ──
   const formality = channelRule?.formalityOverride ?? brand.voiceProfile.formalityLevel;
@@ -110,6 +163,9 @@ export function scoreComplianceDeterministic(
         severity: 'warning',
         description: `Content reads casual (${casual.slice(0, 3).join(', ')}…) but the brand voice is ${FORMALITY_LABELS[formality] ?? 'formal'}.`,
         suggestion: 'Tighten the tone to match the brand formality.',
+        rule: 'casual',
+        words: casual,
+        spans: casual.flatMap((m) => phraseSpans(text, m)).sort(byStart).slice(0, MAX_ISSUE_SPANS),
       });
       score -= Math.min(20, casual.length * 6);
     }
@@ -122,6 +178,8 @@ export function scoreComplianceDeterministic(
       severity: 'error',
       description: `Content is ${text.length} chars; the ${opts.channel} limit is ${channelRule.maxLength}.`,
       suggestion: `Trim to ${channelRule.maxLength} characters or fewer.`,
+      rule: 'length',
+      spans: [{ start: channelRule.maxLength, end: text.length }],
     });
     score -= 25;
   }
@@ -186,13 +244,7 @@ export function defangBrandText(s: string): string {
 export function resolveVoice(brand: Brand, opts: ResolveVoiceOptions = {}): string {
   const vp = brand.voiceProfile;
   // ADR 0354 P4 — a persona-specific rule wins over the channel-generic one.
-  const channelRule = opts.channel
-    ? (opts.personaId
-        ? brand.channelVoiceRules.find((r) => r.channel === opts.channel && r.personaId === opts.personaId)
-        : undefined)
-      ?? brand.channelVoiceRules.find((r) => r.channel === opts.channel && !r.personaId)
-      ?? brand.channelVoiceRules.find((r) => r.channel === opts.channel)
-    : undefined;
+  const channelRule = channelRuleFor(brand, opts.channel, opts.personaId);
   const register = opts.register ? vp.toneRegisters.find((r) => r.name === opts.register) : undefined;
   const formality = channelRule?.formalityOverride ?? register?.formalityLevel ?? vp.formalityLevel;
 

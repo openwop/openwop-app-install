@@ -1,6 +1,7 @@
 /**
  * ADR 0874 amendment (2026-10-18) — a named white-label distribution may declare
- * an entry share; the host ceiling stays 131 kB for the default build.
+ * an entry share; the host ceiling (131 kB since 2026-12-18) stays the limit for the
+ * default build.
  *
  * Runs the REAL `check-bundle-budget.mjs` on a fixture `dist/` whose entry is
  * incompressible random bytes ~300 B over the host ceiling. Red under: the share

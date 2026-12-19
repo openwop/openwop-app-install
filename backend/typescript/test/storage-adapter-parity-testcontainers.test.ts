@@ -37,6 +37,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execSync } from 'node:child_process';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import pg from 'pg';
 import { openPostgresStorage } from '../src/storage/postgres/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { IdempotentClaim } from '../src/host/idempotentResponse.js';
@@ -189,9 +190,21 @@ describe('Postgres parity (real DB): ADR 0551 P1 dispatch outbox — FOR UPDATE 
   it.skipIf(skipNoDocker)('a failed intent write rolls the run back (real BEGIN/COMMIT)', async () => {
     const s = storage!;
     const run = mkRun('pg-outbox-rollback');
-    await s.insertRun(run, { dispatchOutbox: { nextAttemptAt: 1_000 } });
-    expect(await s.deleteRun(run.runId)).toBe(true);
-    // The intent row survives `deleteRun`, so re-inserting collides on its PK.
+    // ADR 1222 D1: `deleteRun` removes the intent with its run, so the colliding
+    // run-less intent is pre-1222 residue, seeded raw (the table has no foreign
+    // key, D3). Inserting the run then collides on the intent's PK.
+    const raw = new pg.Client({ connectionString: container!.getConnectionUri() });
+    await raw.connect();
+    try {
+      await raw.query(
+        `INSERT INTO dispatch_outbox (run_id, tenant_id, workflow_id, status, attempts, next_attempt_at, created_at, updated_at)
+         VALUES ($1, $2, $3, 'pending', 0, 1000, $4, $4)`,
+        [run.runId, run.tenantId, run.workflowId, baseTime],
+      );
+    } finally {
+      await raw.end();
+    }
+    expect(await s.getDispatchOutbox(run.runId)).not.toBeNull();
     await expect(s.insertRun(run, { dispatchOutbox: { nextAttemptAt: 1_000 } })).rejects.toThrow();
     expect(await s.getRun(run.runId)).toBeNull();
   });

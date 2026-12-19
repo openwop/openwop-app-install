@@ -20,7 +20,7 @@
  * — rule 12 is about destructive actions, and it is here, beside the name that
  * says which funnel is about to go.
  */
-import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Button } from '../../ui/Button.js';
@@ -43,7 +43,7 @@ import { listForms, type FormDef } from '../forms/formsClient.js';
 import { listDomains } from '../custom-domains/domainsClient.js';
 import {
   listOrgs, getFunnel, updateFunnel, deleteFunnel,
-  getFunnelStats, rebuildFunnelStats,
+  getFunnelStats, rebuildFunnelStats, FUNNEL_STATS_PERIODS, type FunnelStatsPeriod,
   setStepExperiment, stopStepExperiment, getExperimentResults, funnelViewerUrl, publicFunnelUrl,
   FUNNEL_STEP_KINDS,
   type Funnel, type FunnelStep, type FunnelStepKind, type StepRule,
@@ -51,6 +51,8 @@ import {
 } from './funnelsClient.js';
 import { funnelsErrorText, isForbidden, isNotFound, isStaleEdit } from './funnelsErrors.js';
 import { useFunnelsOrgAccess } from './useFunnelsOrgAccess.js';
+import { FunnelTestRunPanel } from './FunnelTestRunPanel.js';
+import { linesUpWithNewSplit } from './stepSplitGroups.js';
 
 interface EditStep { stepId?: string; kind: FunnelStepKind; pageId: string; name?: string; routing?: StepRule[]; webinar?: { marketingEventId: string } | null; application?: { formId: string } | null }
 
@@ -113,6 +115,8 @@ export function FunnelDetailPage(): JSX.Element {
   const [stats, setStats] = useState<FunnelStats | null>(null);
   const [expStepId, setExpStepId] = useState('');
   const [expChallenger, setExpChallenger] = useState('');
+  // EXP-04 — the step whose split the new one shares its visitor groups with ('' = none).
+  const [expSameAs, setExpSameAs] = useState('');
   const [expResults, setExpResults] = useState<ExperimentResults | null>(null);
   const [expResultsFailed, setExpResultsFailed] = useState(false);
 
@@ -120,13 +124,28 @@ export function FunnelDetailPage(): JSX.Element {
   // the in-flight fetch). Distinct states + a retry-able loader.
   const [statsFailed, setStatsFailed] = useState(false);
   const [statsLoading, setStatsLoading] = useState(true);
+  // FUN-07 — the period the analytics cover; null is every day there is.
+  // The period is read through a ref so that `loadStats` keeps its identity: the
+  // page's load effect depends on it, and a period change must re-read the stats
+  // only, never the funnel (which would discard unsaved step edits).
+  const [statsPeriod, setStatsPeriod] = useState<FunnelStatsPeriod>(null);
+  const statsPeriodRef = useRef<FunnelStatsPeriod>(null);
   const loadStats = useCallback(async (): Promise<void> => {
     if (!orgId || !funnelId) return;
+    const period = statsPeriodRef.current;
     setStatsLoading(true);
-    try { setStats(await getFunnelStats(orgId, funnelId)); setStatsFailed(false); }
-    catch { setStats(null); setStatsFailed(true); }
-    finally { setStatsLoading(false); }
+    try {
+      const next = period === null ? await getFunnelStats(orgId, funnelId) : await getFunnelStats(orgId, funnelId, period);
+      if (statsPeriodRef.current !== period) return; // a later choice owns the screen
+      setStats(next); setStatsFailed(false);
+    } catch { if (statsPeriodRef.current === period) { setStats(null); setStatsFailed(true); } }
+    finally { if (statsPeriodRef.current === period) setStatsLoading(false); }
   }, [orgId, funnelId]);
+  const chooseStatsPeriod = useCallback((period: FunnelStatsPeriod): void => {
+    statsPeriodRef.current = period;
+    setStatsPeriod(period);
+    void loadStats();
+  }, [loadStats]);
 
   // R2R F3 — the completion-CTA edit state, seeded from the loaded funnel.
   const [ctaLabel, setCtaLabel] = useState('');
@@ -219,6 +238,20 @@ export function FunnelDetailPage(): JSX.Element {
     () => funnel?.steps.find((s) => s.stepId === expStepId) ?? null,
     [funnel, expStepId],
   );
+  // EXP-04 — the other steps whose running split lines up with the one this form
+  // starts (control/b at 50/50): only those can share their visitor groups. The form
+  // shows only for a step with no split, so the step itself is never among them.
+  const sameAsOptions = useMemo(
+    () => (funnel?.steps ?? []).map((st, ix) => ({ st, ix })).filter(({ st }) => linesUpWithNewSplit(st.experiment)),
+    [funnel],
+  );
+  useEffect(() => { setExpSameAs(''); }, [expStepId]);
+  const sameAs = sameAsOptions.some(({ st }) => st.stepId === expSameAs) ? expSameAs : '';
+  const numberedStep = useCallback((stepId: string): string => {
+    const ix = funnel?.steps.findIndex((s) => s.stepId === stepId) ?? -1;
+    const st = ix === -1 ? null : funnel!.steps[ix]!;
+    return st ? `${ix + 1}. ${st.name ?? t(`kind_${st.kind}`)}` : t('sameVisitorsStepGone');
+  }, [funnel, t]);
 
   useEffect(() => {
     setExpResults(null);
@@ -278,12 +311,12 @@ export function FunnelDetailPage(): JSX.Element {
       await setStepExperiment(orgId, funnel.funnelId, expStepId, [
         { key: 'control', pageId: null, weight: 50 },
         { key: 'b', pageId: expChallenger, weight: 50 },
-      ]);
+      ], sameAs || undefined);
       toast.success(t('experimentStarted'));
       await reload();
     } catch (e) { toast.error(funnelsErrorText(e, t, 'updateFailed')); }
     finally { setBusy(false); }
-  }, [funnel, orgId, expStepId, expChallenger, reload, t]);
+  }, [funnel, orgId, expStepId, expChallenger, sameAs, reload, t]);
 
   const stopExperiment = useCallback(async () => {
     if (!funnel || !expStepId) return;
@@ -359,12 +392,26 @@ export function FunnelDetailPage(): JSX.Element {
     { key: 'dropoff', header: t('colDropOff'), render: (s) => s.dropOff === null ? '—' : `−${s.dropOff}%`, sortValue: (s) => s.dropOff ?? null },
     { key: 'completions', header: t('colCompletions'), render: (s) => fmt.number(s.completions), sortValue: (s) => s.completions },
     { key: 'conversion', header: t('colConversion'), render: (s) => s.conversion === null ? '—' : `${Math.round(s.conversion * 100)}%` },
+    // ANL-04 — the typical time from a visitor's first view to completing the step,
+    // as a range. Not measured (older data) and too few to tell are said, never 0.
+    {
+      key: 'time', header: t('colTypicalTime'),
+      render: (s) => !s.typicalTime ? '—'
+        : s.typicalTime.bucket === null ? <span className="muted">{s.typicalTime.timed > 0 ? t('stepTimeTooFew') : '—'}</span>
+        : <span title={t('stepTimeBasis', { count: s.typicalTime.timed })}>{t(`stepTimeRange_${s.typicalTime.bucket}`)}</span>,
+      sortValue: (s) => s.typicalTime?.bucket ?? null,
+    },
     { key: 'orders', header: t('colOrders'), render: (s) => fmt.number(s.orders), sortValue: (s) => s.orders },
     { key: 'revenue', header: t('colRevenue'), render: renderRevenue, sortValue: (s) => s.revenue },
   ], [t, fmt, renderRevenue]);
 
   // FN-B-1 — steps whose bound page is not currently published (their public
   // read 404s). Computed only from a SUCCESSFUL pages read.
+  const structureProblems = funnel?.structureProblems ?? [];
+  const stepLabel = (stepId: string): string => {
+    const step = funnel?.steps.find((s) => s.stepId === stepId);
+    return step ? step.name || t(`kind_${step.kind}`) : stepId;
+  };
   const deadSteps = useMemo(() => {
     if (!funnel || pagesFailed) return [] as string[];
     const byId = new Map(pages.map((p) => [p.pageId, p]));
@@ -453,6 +500,19 @@ export function FunnelDetailPage(): JSX.Element {
       {funnel.status === 'published' && !pagesFailed && deadSteps.length > 0 ? (
         <Notice variant="error">
           {t('deadStepsWarning', { n: deadSteps.length, steps: deadSteps.join(', ') })}
+        </Notice>
+      ) : null}
+
+      {/* FUN-06 — routing mistakes in the funnel AS SAVED, named before anyone presses
+          Publish. The server decides which ones refuse a publish. */}
+      {funnel.status !== 'archived' && structureProblems.length > 0 ? (
+        <Notice variant={structureProblems.some((p) => p.blocksPublish) ? 'error' : 'warning'}>
+          <p className="u-m-0">{t(structureProblems.some((p) => p.blocksPublish) ? (funnel.status === 'published' ? 'structureBlockingLive' : 'structureBlocking') : 'structureWarning')}</p>
+          <ul className="u-m-0">
+            {structureProblems.map((p) => (
+              <li key={`${p.kind}:${p.stepId}:${p.rule ?? 0}`}>{t(`structure_${p.kind}`, { position: p.position, step: stepLabel(p.stepId), rule: p.rule })}</li>
+            ))}
+          </ul>
         </Notice>
       ) : null}
 
@@ -636,10 +696,19 @@ export function FunnelDetailPage(): JSX.Element {
         </section>
       ) : null}
 
+      <FunnelTestRunPanel orgId={orgId} funnel={funnel} />
+
       <section className="u-grid u-gap-2">
         <header className="u-flex u-items-center u-gap-2">
           <h3 className="u-m-0">{t('statsHeading')}</h3>
           {orgAccess.canWrite ? <Button variant="quiet" disabled={rebuilding} loading={rebuilding} onClick={() => void rebuild()}>{t('rebuildStats')}</Button> : null}
+          <label className="u-flex u-items-center u-gap-1 u-ml-auto">
+            <span className="u-label-sm">{t('statsPeriodLabel')}</span>
+            <select value={statsPeriod ?? ''} onChange={(e) => chooseStatsPeriod(e.target.value ? (Number(e.target.value) as FunnelStatsPeriod) : null)}>
+              <option value="">{t('statsPeriodAll')}</option>
+              {FUNNEL_STATS_PERIODS.map((d) => <option key={d} value={d}>{t('statsPeriodDays', { count: d })}</option>)}
+            </select>
+          </label>
         </header>
         {statsLoading ? <Skeleton /> : statsFailed ? (
           <div role="alert" className="u-grid u-gap-1 u-justify-start">
@@ -654,6 +723,9 @@ export function FunnelDetailPage(): JSX.Element {
                 form submission, a view older than the window): counted, but never
                 inside a conversion rate, so a rate cannot pass 100%. */}
             {unattributedTotal > 0 ? <p className="u-label-sm muted u-m-0">{t('unattributedNote', { count: unattributedTotal })}</p> : null}
+            {/* FUN-07 — what a period counts: visitors by the day they FIRST reached a
+                step, so a returning visitor is not counted again in a later period. */}
+            {stats.period?.since ? <p className="u-label-sm muted u-m-0" data-testid="stats-period-note">{t('statsPeriodNote', { since: fmt.date(`${stats.period.since}T12:00:00Z`) })}</p> : null}
             {/* FN-B-6 — the freshness the payload always carried: when the
                 rollup last ran, and that views/completions age out of the
                 event window while revenue joins all orders. */}
@@ -709,6 +781,15 @@ export function FunnelDetailPage(): JSX.Element {
                   {pages.filter((p) => p.status === 'published' && p.pageId !== expStep.pageId).map((p) => <option key={p.pageId} value={p.pageId}>{p.title}</option>)}
                 </select>
               </label>
+              {sameAsOptions.length > 0 ? (
+                <label className="u-grid u-gap-1">
+                  <span className="u-label-sm">{t('fieldSameVisitors')}</span>
+                  <select value={sameAs} onChange={(e) => setExpSameAs(e.target.value)}>
+                    <option value="">{t('sameVisitorsNone')}</option>
+                    {sameAsOptions.map(({ st, ix }) => <option key={st.stepId} value={st.stepId}>{ix + 1}. {st.name ?? t(`kind_${st.kind}`)}</option>)}
+                  </select>
+                </label>
+              ) : null}
               <Button variant="primary" onClick={() => void startExperiment()} disabled={busy || locked || !expChallenger}>{t('startExperiment')}</Button>
             </>
           ) : null}
@@ -719,6 +800,9 @@ export function FunnelDetailPage(): JSX.Element {
             </span>
           ) : null}
         </div>
+        {/* EXP-04 — what sharing groups does to the result, before and after starting. */}
+        {expStep && !expStep.experiment && sameAs ? <p className="u-label-sm muted u-m-0" data-testid="same-visitors-hint">{t('sameVisitorsHint', { step: numberedStep(sameAs) })}</p> : null}
+        {expStep?.experiment?.sameVisitorsAsStepId ? <p className="u-label-sm muted u-m-0" data-testid="same-visitors-note">{t('sameVisitorsNote', { step: numberedStep(expStep.experiment.sameVisitorsAsStepId) })}</p> : null}
         {expResultsFailed ? (
           <div role="alert"><p className="u-m-0 u-label-sm">{t('resultsLoadFailed')}</p></div>
         ) : null}
@@ -739,7 +823,9 @@ export function FunnelDetailPage(): JSX.Element {
                   <td>{fmt.number(v.sessions)}</td>
                   <td>{fmt.number(v.conversions)}</td>
                   <td>{`${Math.round(v.conversionRate * 100)}%`}</td>
-                  <td>{v.insufficientSample ? t('verdictInsufficient', { min: expResults.minSessionsPerVariant }) : v.significant === null ? '—' : v.significant ? t('verdictSignificant') : t('verdictNotSignificant')}</td>
+                  {/* EXP-07 — the verdict is valid read once, at the end: a running test shows
+                      none (the counts stay). It appears when the test is stopped. */}
+                  <td>{v.insufficientSample ? t('verdictInsufficient', { min: expResults.minSessionsPerVariant }) : v.significant === null ? '—' : expResults.status === 'running' ? t('verdictWhenStopped') : v.significant ? t('verdictSignificant') : t('verdictNotSignificant')}</td>
                 </tr>
               ))}
             </tbody>

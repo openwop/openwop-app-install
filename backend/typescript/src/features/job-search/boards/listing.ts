@@ -27,7 +27,7 @@
  * the capture time — all of which differ across boards for one job.
  */
 import { createHash } from 'node:crypto';
-import { mintSystemType, putSystemEntity, getSystemEntity, listSystemEntities, updateEntityType, getEntityType } from '../../entities/entitiesService.js';
+import { mintSystemType, putSystemEntity, getSystemEntity, listSystemEntities, updateEntityType, getEntityType } from '../../../host/contentKernel/entitiesService.js';
 import { screenPostingText, type SkipReason } from './screening.js';
 
 export const LISTING_TYPE = 'job.listing';

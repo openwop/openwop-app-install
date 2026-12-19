@@ -332,3 +332,83 @@ describe('brand — guardrail audit trail (ADR 0354 P5 / BRAND-CODE-3)', () => {
     for (const r of rows) expect(r.actor).not.toBe('editor');
   });
 });
+
+// Campaign Studio BRD-05 — check a piece of text against a brand over HTTP. Sabotage
+// (each reds a case here): the parent brand's bans left out; the channel ignored; a
+// reader in another org answered; an unknown channel or an empty or oversized text
+// accepted; the check writing an audit row or changing the brand.
+describe('BRD-05 — POST brands/:brandId/check', () => {
+  interface CheckBody {
+    report: { deterministicScore: number; passesThreshold: boolean; hasBannedPhrase: boolean; issues: Array<{ rule?: string; phrase?: string; spans?: Array<{ start: number; end: number }> }> };
+    checked: { channel: string | null; channelRule: boolean; inheritedBanned: number };
+  }
+
+  it("scores the text over the brand's rules and its parent's bans, per channel, and changes nothing", async () => {
+    const { owner, orgId } = await ownerWithOrg();
+    const parent = (await owner.post<BrandBody>(B, { orgId, name: 'House', keyPhrases: { bannedPhrases: ['guaranteed'] } })).body.brand;
+    const child = (await owner.post<BrandBody>(B, {
+      orgId, name: 'FlashPick', parentBrandId: parent.id,
+      voiceProfile: { avoidPhrases: ['synergy'] }, keyPhrases: { bannedPhrases: ['cheap'] },
+      channelVoiceRules: [{ channel: 'social_posts', tone: 'short', maxLength: 20 }],
+    })).body.brand;
+    expect(child.parentBrandId).toBe(parent.id);
+    const before = (await owner.get<BrandBody>(`${B}/${child.id}`)).body.brand;
+    const audit = async (): Promise<number> => (await owner.get<{ audit: unknown[] }>(`${B}/${child.id}/audit`)).body.audit.length;
+    const rowsBefore = await audit();
+
+    const text = 'Cheap synergy, guaranteed.';
+    const plain = await owner.post<CheckBody>(`${B}/${child.id}/check`, { content: text });
+    expect(plain.status, JSON.stringify(plain.body)).toBe(200);
+    expect(plain.body.report.issues.map((i) => [i.rule, i.phrase, (i.spans ?? []).map((s) => text.slice(s.start, s.end))])).toEqual([
+      ['banned', 'cheap', ['Cheap']],
+      ['banned-inherited', 'guaranteed', ['guaranteed']],
+      ['avoid', 'synergy', ['synergy']],
+    ]);
+    expect(plain.body.report).toMatchObject({ hasBannedPhrase: true, passesThreshold: false });
+    expect(plain.body.report.deterministicScore).toBeLessThanOrEqual(30);
+    expect(plain.body.checked).toEqual({ channel: null, channelRule: false, inheritedBanned: 1 });
+
+    // With the channel, its length limit applies; a channel with no rule says so.
+    const social = await owner.post<CheckBody>(`${B}/${child.id}/check`, { content: text, channel: 'social_posts' });
+    expect(social.body.report.issues.map((i) => i.rule)).toEqual(['banned', 'banned-inherited', 'avoid', 'length']);
+    expect(social.body.checked).toEqual({ channel: 'social_posts', channelRule: true, inheritedBanned: 1 });
+    expect((await owner.post<CheckBody>(`${B}/${child.id}/check`, { content: text, channel: 'landing_page' })).body.checked).toEqual({ channel: 'landing_page', channelRule: false, inheritedBanned: 1 });
+
+    // Clean text passes with nothing to mark.
+    const clean = await owner.post<CheckBody>(`${B}/${child.id}/check`, { content: 'Pick faster.' });
+    expect(clean.body.report).toMatchObject({ deterministicScore: 100, passesThreshold: true, hasBannedPhrase: false, issues: [] });
+
+    // A read: the brand and its audit trail are as they were.
+    expect((await owner.get<BrandBody>(`${B}/${child.id}`)).body.brand).toEqual(before);
+    expect(await audit()).toBe(rowsBefore);
+  });
+
+  it.each([
+    [{}, 'content'],
+    [{ content: '   ' }, 'content'],
+    [{ content: 42 }, 'content'],
+    [{ content: 'x'.repeat(20_001) }, 'content'],
+    [{ content: 'ok', channel: 'billboard' }, 'channel'],
+    [{ content: 'ok', channel: 7 }, 'channel'],
+  ])('%j is a typed 400 naming %s', async (body, field) => {
+    const { owner, orgId } = await ownerWithOrg();
+    const id = (await owner.post<BrandBody>(B, { orgId, name: 'FlashPick' })).body.brand.id;
+    const r = await owner.post<{ details?: { field?: string } }>(`${B}/${id}/check`, body);
+    expect([r.status, r.body.error, r.body.details?.field]).toEqual([400, 'validation_error', field]);
+  });
+
+  it('text at the size limit is read; a member with no read in the brand org, and a signed-out caller, get nothing', async () => {
+    const t = await orgTenant();
+    const id = (await t.owner.post<BrandBody>(B, { orgId: t.orgId, name: 'Secret Brand', keyPhrases: { bannedPhrases: ['cheap'] } })).body.brand.id;
+    expect((await t.owner.post(`${B}/${id}/check`, { content: 'x'.repeat(20_000) })).status).toBe(200);
+    const nonMember = await nonMemberOf(t.tenantId);
+    const refused = await nonMember.post<{ report?: unknown }>(`${B}/${id}/check`, { content: 'cheap' });
+    expect([refused.status, refused.body.error, refused.body.report]).toEqual([404, 'not_found', undefined]);
+    const missing = await t.owner.post(`${B}/brand:nope/check`, { content: 'cheap' });
+    expect([missing.status, missing.body.error]).toEqual([404, 'not_found']);
+    // Signed out: the same answer as a stranger, so the id is not confirmed to exist.
+    const anon = await client().post<{ report?: unknown }>(`${B}/${id}/check`, { content: 'cheap' });
+    expect([anon.status, anon.body.report]).toEqual([404, undefined]);
+  });
+});
+

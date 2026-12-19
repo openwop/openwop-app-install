@@ -62,6 +62,9 @@ export interface MockBehavior {
    *  partial reply), as the fixture contract requires. Opt-in, so the scenarios
    *  that program fixed counts are unchanged. */
   clampOutputToMaxTokens?: boolean;
+  /** ADR 1238 — wait this long before answering (the stand-in for a provider
+   *  call that does not come back in time). Non-tool completion path only. */
+  delayMs?: number;
 }
 
 export type MockProgram = readonly MockBehavior[];
@@ -291,6 +294,7 @@ export async function dispatchMock(req: DispatchRequest & { nodeId?: string; run
       ? state.program[state.cursor++]!
       : {};
 
+  if (behavior.delayMs && behavior.delayMs > 0) await new Promise((r) => setTimeout(r, behavior.delayMs));
   // ADR 0326 P3a — a programmed failure throws (a plain coded error; the
   // adapter's mapDispatchErrors classifies it into an AiProviderError).
   if (behavior.errorCode) {

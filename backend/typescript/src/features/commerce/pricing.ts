@@ -26,7 +26,7 @@ import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { recordCommerceAction } from './telemetry.js';
 import { CURRENCIES, type Product } from './commerceService.js';
-import { toStripeMinorUnits, fromStripeMinorUnits } from '../billing/stripeApi.js';
+import { toStripeMinorUnits, fromStripeMinorUnits } from '../../host/stripe/stripeApi.js';
 
 /** ADR 0875 D7 — every resolved price is a whole number of minor units. A stored 0.125
  *  billed 13¢ per Stripe line while the order expected 50¢ for four, so the webhook

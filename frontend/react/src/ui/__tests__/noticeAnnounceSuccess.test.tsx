@@ -106,7 +106,7 @@ const HOST_WIRED = [
   'features/profiles/ProfileWorkflowsTab.tsx',
   'features/projects/ProjectWorkflowsTab.tsx',
   'features/sharing/SharedQuoteView.tsx',
-  'orgs/InvitesSection.tsx',
+  'features/orgs/InvitesSection.tsx',
 ];
 /** ADR 1031 P2 — plus each feature package's `noticeAnnounceSuccess.wired` rows
  *  (`<feature>/gateDeclarations.json`, both feature roots). */
@@ -120,7 +120,7 @@ const WIRED = [...HOST_WIRED, ...declaredRows(SRC, 'noticeAnnounceSuccess', 'wir
 const NOT_ANNOUNCED: ReadonlyArray<readonly [string, string]> = [
   ['a11y/A11yIssuesPanel.tsx', 'empty-issues state display, not the act of checking'],
   ['agents/AgentConnectionStatusPanel.tsx', '`allConfigured` is standing status'],
-  ['settings/HeartbeatSettingsPage.tsx', 'banner describing current settings'],
+  ['features/heartbeat-admin/HeartbeatSettingsPage.tsx', 'banner describing current settings'],
   ['workforces/WorkforcesGalleryPage.tsx', '`allClear` is standing status'],
 ];
 

@@ -22,6 +22,8 @@ import { Field } from '../../ui/Field.js';
 import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { StatusBadge } from '../../ui/StatusBadge.js';
 import { toast } from '../../ui/toast.js';
+import { PlanEstimate } from './PlanEstimate.js';
+import { PlanScope } from './PlanScope.js';
 import { confirm } from '../../ui/confirm.js';
 import { handleTablistKeyDown } from '../../ui/rovingTabs.js';
 import { PlusIcon, PencilIcon, TrashIcon, SparklesIcon } from '../../ui/icons/index.js';
@@ -48,8 +50,9 @@ import {
   PRICE_UNITS,
   type PriceUnit,
   type ProductionPlan,
-  type PlanStatus,
+  type PlanStatus, pastProjectsFromLines, safeWebsiteHref,
 } from './productionClient.js';
+import { PlanMatches } from './PlanMatches.js';
 
 const PRODUCTION_PLANNER_AGENT = 'vendor.openwop-app.production.agents.production-planner';
 
@@ -169,6 +172,19 @@ function VendorsTab({ orgId }: { orgId: string }): JSX.Element {
     { key: 'name', header: t('colName'), render: (v) => <strong>{v.name}</strong>, sortValue: (v) => v.name },
     { key: 'type', header: t('colType'), render: (v) => typeLabel(v.type), sortValue: (v) => v.type },
     { key: 'capabilities', header: t('colCapabilities'), render: (v) => v.capabilities.map((c) => c.name).join(', ') || <span className="muted">—</span> },
+    // PRO-02 — how to reach the vendor and what they have done. A website is a link
+    // only when it is a plain http(s) address; anything else shows as text.
+    { key: 'contact', header: t('colContact'), render: (v) => {
+      const href = safeWebsiteHref(v.website);
+      if (!v.contactEmail && !v.website) return <span className="muted">—</span>;
+      return (
+        <span className="u-grid">
+          {v.contactEmail ? <a href={`mailto:${v.contactEmail}`}>{v.contactEmail}</a> : null}
+          {v.website ? (href ? <a href={href} target="_blank" rel="noopener noreferrer">{v.website}</a> : <span>{v.website}</span>) : null}
+        </span>
+      );
+    } },
+    { key: 'pastWork', header: t('colPastWork'), render: (v) => v.pastProjects.map((p) => p.name).join(', ') || <span className="muted">—</span> },
     { key: 'status', header: t('colStatus'), render: (v) => <StatusBadge status={v.contractStatus === 'preferred' ? 'completed' : v.contractStatus === 'inactive' ? 'cancelled' : 'running'} label={t(`status_${v.contractStatus}`)} />, sortValue: (v) => v.contractStatus },
     {
       key: 'actions',
@@ -241,6 +257,10 @@ function VendorForm({ orgId, vendor, onClose, onSaved }: { orgId: string; vendor
   const [region, setRegion] = useState(vendor?.region ?? '');
   const [contractStatus, setContractStatus] = useState<ContractStatus>(vendor?.contractStatus ?? 'active');
   const [notes, setNotes] = useState(vendor?.notes ?? '');
+  // PRO-02 — contact and past work were in the API and never on the form.
+  const [contactEmail, setContactEmail] = useState(vendor?.contactEmail ?? '');
+  const [website, setWebsite] = useState(vendor?.website ?? '');
+  const [pastWork, setPastWork] = useState((vendor?.pastProjects ?? []).map((p) => p.name).join('\n'));
   const [capabilities, setCapabilities] = useState<VendorCapability[]>(vendor?.capabilities ?? []);
   // PROD2-B3 — the vendor form rendered six controls and none of them was
   // pricing, while `vendorsEmptyBody`, the toggle description and manual test
@@ -286,6 +306,9 @@ function VendorForm({ orgId, vendor, onClose, onSaved }: { orgId: string; vendor
       // Region/Notes a silent no-op under a "Vendor updated" toast.
       ...(region.trim() ? { region: region.trim() } : vendor ? { region: null } : {}),
       ...(notes.trim() ? { notes: notes.trim() } : vendor ? { notes: null } : {}),
+      ...(contactEmail.trim() ? { contactEmail: contactEmail.trim() } : vendor ? { contactEmail: null } : {}),
+      ...(website.trim() ? { website: website.trim() } : vendor ? { website: null } : {}),
+      pastProjects: pastProjectsFromLines(pastWork, vendor?.pastProjects ?? []),
       capabilities: capabilities.filter((c) => c.name.trim()).map((c) => ({ name: c.name.trim(), category: c.category, ...(c.qualityRating ? { qualityRating: c.qualityRating } : {}) })),
       // Omitted entirely when the caller never saw them — the route patches only
       // keys that are PRESENT, so omission is what leaves the stored rates alone.
@@ -333,6 +356,17 @@ function VendorForm({ orgId, vendor, onClose, onSaved }: { orgId: string; vendor
         </div>
         <Field label={t('fieldRegion')}>
           {(w) => <input {...w} value={region} onChange={(e) => setRegion(e.target.value)} maxLength={120} />}
+        </Field>
+        <div className="u-grid u-gap-3">
+          <Field label={t('fieldContactEmail')}>
+            {(w) => <input {...w} type="email" autoComplete="off" value={contactEmail} onChange={(e) => setContactEmail(e.target.value)} maxLength={200} />}
+          </Field>
+          <Field label={t('fieldWebsite')} help={t('websiteHelp')}>
+            {(w) => <input {...w} type="url" value={website} onChange={(e) => setWebsite(e.target.value)} maxLength={200} placeholder="https://" />}
+          </Field>
+        </div>
+        <Field label={t('fieldPastWork')} help={t('pastWorkHelp')}>
+          {(w) => <textarea {...w} value={pastWork} onChange={(e) => setPastWork(e.target.value)} rows={3} />}
         </Field>
 
         <Field label={t('fieldCapabilities')} help={t('capabilitiesHelp')}>
@@ -512,6 +546,8 @@ function PlanDetail({ orgId, plan, onClose, onChanged }: { orgId: string; plan: 
           <StatusBadge status={PLAN_TONE[current.status]} label={t(`planStatus_${current.status}`)} />
         </div>
         {current.strategySummary && <p className="u-m-0">{current.strategySummary}</p>}
+        <PlanEstimate plan={current} />
+        <PlanScope orgId={orgId} plan={current} />
 
         {current.recommendations.length > 0 && (
           <div className="u-grid u-gap-2">
@@ -523,6 +559,8 @@ function PlanDetail({ orgId, plan, onClose, onChanged }: { orgId: string; plan: 
                   <span className="chip">{routeLabel(r.executionRoute)}</span>
                 </div>
                 {r.rationale && <p className="u-m-0 u-text-sm muted">{r.rationale}</p>}
+                {/* PRO-03 — who and which vendors back this route, and whether any do. */}
+                <PlanMatches rec={r} />
                 {/* PROD2-B2 — the figure is MODEL-GENERATED. Even grounded in
                     the vendor rates now supplied to the prompt, it is an
                     estimate, and this modal rendered it as a plain number range
@@ -534,6 +572,9 @@ function PlanDetail({ orgId, plan, onClose, onChanged }: { orgId: string; plan: 
                   <span className="chip chip--muted u-ml-1">{t('budgetEstimated')}</span>
                   {r.timelineEstimate ? ` · ${r.timelineEstimate}` : ''}
                 </div>
+                {r.budget.min === 0 && r.budget.max === 0 && (
+                  <Notice variant="info">{t('budgetZeroCheck')}</Notice>
+                )}
               </div>
             ))}
           </div>

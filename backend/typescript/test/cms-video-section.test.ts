@@ -51,7 +51,9 @@ describe('video section — validation', () => {
   });
 
   it.each(['src', 'poster', 'title', 'description', 'length'])('requires %s', (field) => {
-    const { [field as keyof typeof GOOD]: _drop, ...rest } = GOOD;
+    // ADR 1243 D1: a youtubeUrl alone now carries the film, so the file fields are
+    // required only without one; drop it to test the file-film requirements.
+    const { [field as keyof typeof GOOD]: _drop, youtubeUrl: _yt, ...rest } = GOOD;
     expect(() => video(rest)).toThrow(new RegExp(`video\\.${field}`));
   });
 

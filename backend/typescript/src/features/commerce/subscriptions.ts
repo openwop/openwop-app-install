@@ -4,7 +4,7 @@
  * (distinct DIRECTION from the sell-side `Order`, like `UcpPurchase`) + the recurring
  * order cycle. COMPOSES `createOrder` (the discounted period order rides the internal
  * unitPriceOverride seam — a subscription's negotiated recurring price) and, in LIVE
- * mode, the single `billing/stripeApi` client as the recurrence clock.
+ * mode, the single `host/stripe/stripeApi` client as the recurrence clock.
  *
  * Demo-mode default (ADR 0279 posture): without a Stripe key the subscription is
  * RECORDED and the first period order is placed, but no live recurring charge is set
@@ -23,7 +23,7 @@ import { getProduct, getOrder, createOrder, markAsPaid, quantizeMoney, type Orde
 import { resolvePrice } from './pricing.js';
 import { setSubscriptionInvoiceHook } from '../billing/subscriptionInvoiceHook.js';
 import { onProductDeleted } from './productLifecycleSeam.js';
-import { createStripeSubscription, cancelStripeSubscription, type StorefrontCharge } from '../billing/stripeApi.js';
+import { createStripeSubscription, cancelStripeSubscription, type StorefrontCharge } from '../../host/stripe/stripeApi.js';
 import { getContact } from '../crm/contactsService.js';
 import { createLogger } from '../../observability/logger.js';
 import { recordCommerceAction } from './telemetry.js';

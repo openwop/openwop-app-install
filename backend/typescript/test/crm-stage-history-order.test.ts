@@ -5,7 +5,7 @@ import { openStorage } from '../src/storage/index.js';
 import { DurableCollection, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { createDeal, getDeal, getStageHistory, updateDeal, type StageHistoryRow } from '../src/features/crm/entities/deals.js';
 import { createPipeline } from '../src/features/crm/entities/pipelines.js';
-import { getSystemEntity, putSystemEntity } from '../src/features/entities/entitiesService.js';
+import { getSystemEntity, putSystemEntity } from '../src/host/contentKernel/entitiesService.js';
 
 const T = 'tenant-stage-history-order';
 const ORG = 'org-stage-order';

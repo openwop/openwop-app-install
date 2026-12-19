@@ -24,7 +24,7 @@ import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { useFormat } from '../../i18n/useFormat.js';
 import {
   listOrgs, listFunnels, createFunnel,
-  publishFunnel, unpublishFunnel, archiveFunnel,
+  publishFunnel, unpublishFunnel, archiveFunnel, cloneFunnel,
   type Org, type Funnel,
 } from './funnelsClient.js';
 import { funnelsErrorText, isNotFound } from './funnelsErrors.js';
@@ -137,6 +137,22 @@ export function FunnelsPage(): JSX.Element {
     }
   }, [orgId, refresh, t]);
 
+  // FUN-10 — a draft copy, then straight to it: staying on the table would hide the
+  // thing just made among the rows (the same rule as creating a funnel).
+  const [cloning, setCloning] = useState('');
+  const duplicate = useCallback(async (f: Funnel) => {
+    if (cloning) return; // a double click would make two copies
+    setCloning(f.funnelId);
+    try {
+      const copy = await cloneFunnel(orgId, f.funnelId, t('duplicateName', { name: f.name }).slice(0, 200));
+      toast.success(t('duplicated', { name: copy.name }));
+      navigate(funnelHref(copy.funnelId));
+    } catch (e) {
+      if (isNotFound(e)) { toast.error(t('errRowGone', { name: f.name })); await refresh(); return; }
+      toast.error(funnelsErrorText(e, t, 'duplicateFailed'));
+    } finally { setCloning(''); }
+  }, [orgId, cloning, navigate, funnelHref, refresh, t]);
+
   const columns = useMemo<DataColumn<Funnel>[]>(() => [
     // §4.5 rule 12 — a real `<Link>` to the funnel's own URL. As an onClick it
     // looked identical and silently broke cmd-click, middle-click, "copy link
@@ -149,6 +165,7 @@ export function FunnelsPage(): JSX.Element {
       orgAccess.canWrite ? <span className="action-bar">
         {f.status === 'draft' ? <Button variant="quiet" aria-disabled={f.steps.length === 0} onClick={() => { if (f.steps.length === 0) { toast.error(t('publishNeedsSteps')); return; } void lifecycle(f, 'publish'); }}>{t('publish')}</Button> : null}
         {f.status === 'published' ? <Button variant="quiet" onClick={() => void lifecycle(f, 'unpublish')}>{t('unpublish')}</Button> : null}
+        <Button variant="quiet" disabled={cloning !== ''} loading={cloning === f.funnelId} onClick={() => void duplicate(f)}>{t('duplicate')}</Button>
         {f.status !== 'archived' ? <Button variant="quiet" onClick={() => void lifecycle(f, 'archive')}>{t('archive')}</Button> : null}
         {/* Delete is NOT here — §4.5 rule 12 puts destructive actions on the
             entity's own surface, beside the name that says which funnel is
@@ -156,7 +173,7 @@ export function FunnelsPage(): JSX.Element {
             take while scanning the table (the rule-11 `<DataTable>` lane). */}
       </span> : null
     ) },
-  ], [t, fmt, lifecycle, funnelHref, orgAccess.canWrite]);
+  ], [t, fmt, lifecycle, duplicate, cloning, funnelHref, orgAccess.canWrite]);
 
   // The toggle has not resolved yet — a shape-matched skeleton UNDER the real
   // header, not a `StateCard`: the card's only text would be the page title, so

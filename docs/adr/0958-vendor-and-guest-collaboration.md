@@ -799,3 +799,35 @@ running cost.
   - Stop the sidecar: expect `503 scan_unavailable`, fail closed.
 - [ ] **Then, and only then,** turn on external collaborators per tenant.
 
+
+## Addendum (2026-12-11) — the collaborator pages leave core (core-shrink Wave 1, ADR 1241 P5)
+
+The frontend feature `collab` (`/collab`, `/collab/accept/:token`, `/collab/:grantId`,
+matrix row 10) was in `distributions/bundles.json` `core` only because gen-distribution
+treats a frontend-only feature that no toggle names as always-on. It is now a reviewed
+frontend-only **standalone** (`FRONTEND_ALWAYS_ON_STANDALONE` in
+`scripts/gen-distribution.mjs`). The stock distribution builds every feature, so nothing
+changes there. An include-mode distribution that does not select `collab` leaves the
+pages out.
+
+- **It stays ungated, on purpose.** These pages show only what the GRANT allows, decided
+  server-side on the grant's tenant by host code (`routes/externalCollaborators.ts`,
+  which does not move). A route `featureId` would be read in the collaborator's OWN
+  workspace, where the agency's switch (`campaign-ops.external-collab`,
+  `projects.client-portal`) is not theirs and is off by default. A `collab` toggle in a
+  sold bundle would let `EntitlementGuard` lock invitees out of accepting. So the core
+  review's suggested prerequisite (put `featureId: 'projects.client-portal'` on the
+  routes) was not taken. It would also have passed the scanner for the wrong reason:
+  routes with no nav entry hide nothing. And it could not have passed at all: projects
+  declares that sub-toggle through a constant, which `toggleCatalog()` does not read.
+- **Not in the `collaboration` bundle.** A sellable bundle lists only toggle ids
+  (`bundle-ids-are-toggle-ids`, ADR 0820 §1), and `collab` must not have a toggle (above).
+  It can join that bundle once `sellable: false` groupings exist (ADR 1241 U7).
+- **Who sends invite links must ship it.** `FRONTEND_REQUIRED_BY` makes
+  generation fail when a build keeps `campaign-ops` and drops `collab`.
+- **Known residual:** `projects.client-portal` is a sub-toggle of core projects. A
+  sub-toggle strips nothing (ADR 1241 D-v), so a build without `collab` still ships that
+  switch, off by default. Turning it on there sends links to a missing page. The fix is
+  the projects client-portal package split (core review SYNTHESIS §5 Wave 3, deferred).
+  Until then, a distribution that offers project client access selects `collab`.
+- Pinned by `backend/typescript/test/gen-distribution.test.ts` ("collab leaves core").

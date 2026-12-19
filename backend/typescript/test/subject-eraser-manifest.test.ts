@@ -26,14 +26,16 @@
  *     rather than a silent success.
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 // ADR 1031 P2 — the manifest is the host set ∪ composed features' declared erasers.
-import { expectedSubjectErasers } from '../src/host/subjectEraserManifest.js';
+import { expectedSubjectErasers, classifySubjectErasers } from '../src/host/subjectEraserManifest.js';
 import {
-  registeredSubjectEraserIds, missingSubjectErasers, registerSubjectEraser, __isSyntheticEraserRegistry,
+  registeredSubjectEraserIds, missingSubjectErasers, excludedSubjectErasers, registerSubjectEraser, __isSyntheticEraserRegistry,
 } from '../src/host/subjectErasure.js';
+import { BUILD_EXCLUDED_SUBJECT_ERASERS } from '../src/host/subjectEraserExclusions.js';
 import { stripComments } from './helpers/stripComments.js';
+
 
 const SRC = join(__dirname, '..', 'src');
 
@@ -70,6 +72,20 @@ function idsFromSource(): Set<string> {
   return out;
 }
 
+/** The `features/<dir>` holding each eraser's registration (`HOST` outside
+ *  `features/`). This is the unit the build's reachability rule works in. */
+function registeringDirs(): Map<string, string> {
+  const out = new Map<string, string>();
+  const RE = /registerSubjectEraser\(\s*(?:async\s+function\s+)?([A-Za-z_$][\w$]*)/g;
+  for (const file of walk(SRC)) {
+    if (file.endsWith(join('host', 'subjectErasure.ts'))) continue;
+    const parts = relative(SRC, file).split(sep);
+    const dir = parts[0] === 'features' && parts.length >= 3 ? parts[1]! : 'HOST';
+    for (const m of stripComments(readFileSync(file, 'utf8')).matchAll(RE)) out.set(m[1]!, dir);
+  }
+  return out;
+}
+
 describe('WF-CONS-2 — the subject-eraser expected set', () => {
   it('LAYER 1: the manifest equals what source declares (it cannot drift silently)', () => {
     const derived = idsFromSource();
@@ -81,6 +97,36 @@ describe('WF-CONS-2 — the subject-eraser expected set', () => {
     expect(derived.has('eraseSubjectApplyGrants'), 'the LIVE instance this finding named').toBe(true);
     expect(derived.has('eraseSalesCommissionsSubject'), 'the eraser that had to be NAMED to be visible').toBe(true);
     expect([...derived].sort()).toEqual([...expectedSubjectErasers()].sort());
+  });
+
+  it('LAYER 1c: an exporter or export exemption names only erasers of its own feature directory or host ones', () => {
+    // ADR 1170 / ADR 1237 `erasers-have-exporters` compares REGISTERED erasers
+    // with REGISTERED exporters. On a distribution build an eraser is `excluded`
+    // only when no module of its feature directory is bundled (ADR 0586 D6
+    // correction), so its same-directory exporter is absent too and the rule stays
+    // consistent. A host exporter mirroring a feature eraser, or one feature
+    // mirroring another's, would break that.
+    const dirs = registeringDirs();
+    const MIR = /registerSubjectExporter\(\s*([A-Za-z_$][\w$]*)\s*,\s*\{\s*mirrors:\s*\[([^\]]*)\]/g;
+    const EX = /declareSubjectExportExempt\(\s*'([^']+)'/g;
+    const cross: string[] = [];
+    let checked = 0;
+    for (const file of walk(SRC)) {
+      if (file.endsWith(join('host', 'subjectExport.ts'))) continue;
+      const parts = relative(SRC, file).split(sep);
+      const declarer = parts[0] === 'features' && parts.length >= 3 ? parts[1]! : 'HOST';
+      const src = stripComments(readFileSync(file, 'utf8'));
+      const named: string[] = [];
+      for (const m of src.matchAll(MIR)) named.push(...m[2]!.split(',').map((t) => t.trim().replace(/['"]/g, '')).filter(Boolean));
+      for (const m of src.matchAll(EX)) named.push(m[1]!);
+      for (const id of named) {
+        checked += 1;
+        const owner = dirs.get(id) ?? 'HOST';
+        if (owner !== 'HOST' && owner !== declarer) cross.push(`${id} (registered in features/${owner}) named by ${declarer} in ${relative(SRC, file)}`);
+      }
+    }
+    expect(checked, 'the scan must find the exporters').toBeGreaterThanOrEqual(150);
+    expect(cross).toEqual([]);
   });
 
   it('the registry refuses an ANONYMOUS eraser (unreportable + manifest-invisible)', () => {
@@ -142,6 +188,75 @@ describe('WF-CONS-2 — LAYER 3: a missing eraser is a TYPED FAILURE on the DSAR
       // The denominator does not shrink to hide it.
       expect(out.total).toBe(live.length + out.missing.length);
     } finally {
+      (manifest as Set<string>).delete(ghost);
+    }
+  });
+});
+
+describe('ADR 0586 D6 correction — `excluded` comes from the build, never from composition', () => {
+  const classify = (buildExcluded: Iterable<string>, live: ReadonlySet<string>) =>
+    classifySubjectErasers({ expected: expectedSubjectErasers(), buildExcluded: new Set(buildExcluded), live });
+
+  it('the default build excludes nothing: every manifest eraser is expected', () => {
+    expect(BUILD_EXCLUDED_SUBJECT_ERASERS).toEqual([]);
+    expect(Object.isFrozen(BUILD_EXCLUDED_SUBJECT_ERASERS)).toBe(true);
+    expect(excludedSubjectErasers()).toEqual([]);
+    expect(missingSubjectErasers()).toEqual([]);
+  });
+
+  it('an unregistered eraser on the build list is excluded; one NOT on it is still missing (WF-CONS-2 holds)', () => {
+    // The build list names only erasers whose feature directory has no bundled
+    // module (test/subject-eraser-build-exclusions.test.ts measures it). Anything
+    // else that did not register is a failure, whatever the feature's composition.
+    const live = new Set(registeredSubjectEraserIds());
+    for (const id of ['eraseSubjectDealers', 'eraseSubjectTerritories', 'eraseCrmSubject', 'eraseSubjectCanvas']) {
+      expect(live.delete(id), `${id} registers on the default build`).toBe(true);
+    }
+    const out = classify(['eraseSubjectDealers'], live);
+    expect(out.excluded).toEqual(['eraseSubjectDealers']);
+    // territories is left out of slim-proof's registry, but a host seeder bundles
+    // its entities module, so the build never lists it: its absence is missing.
+    expect(out.missing).toEqual(['eraseCrmSubject', 'eraseSubjectCanvas', 'eraseSubjectTerritories']);
+  });
+
+  it('a REGISTERED eraser is never excluded, even if the list names it', () => {
+    const live = new Set(registeredSubjectEraserIds());
+    const out = classify(['eraseSubjectDealers'], live);
+    expect(out).toEqual({ missing: [], excluded: [] });
+  });
+
+  it('a feature TOGGLED OFF is bundled, so its eraser stays expected', () => {
+    // whatsapp ships `status: 'off'`. A toggle never edits the bundle, so the
+    // default build's (empty) list never names it: unregistered means missing.
+    const live = new Set(registeredSubjectEraserIds());
+    live.delete('eraseWhatsAppSubject');
+    const out = classify(BUILD_EXCLUDED_SUBJECT_ERASERS, live);
+    expect(out.missing).toEqual(['eraseWhatsAppSubject']);
+    expect(out.excluded).toEqual([]);
+  });
+
+  it('eraseSubject reports excluded apart from failed, and does not count it', async () => {
+    // Runtime path, against the real boot registry: a manifest eraser that never
+    // registered and that the build list names.
+    const { EXPECTED_SUBJECT_ERASERS: manifest } = await import('../src/host/subjectEraserManifest.js');
+    const { eraseSubject } = await import('../src/host/subjectErasure.js');
+    const { __setBuildExcludedSubjectErasersForTest } = await import('../src/host/subjectErasure.js');
+    const ghost = '__eraserOfAnUnbundledFeature';
+    (manifest as Set<string>).add(ghost);
+    __setBuildExcludedSubjectErasersForTest([ghost]);
+    try {
+      const out = await eraseSubject('t-excluded-eraser', 'nobody');
+      expect(out.excluded).toEqual([ghost]);
+      expect(out.missing).toEqual([]);
+      expect(out.failed).toBe(0);
+      expect(out.failedFeatures.some((f) => f.includes(ghost))).toBe(false);
+      expect(out.total).toBe(registeredSubjectEraserIds().length);
+      // The access export carries the same build-measured list, so a person's
+      // export says which features this build does not contain.
+      const { exportSubject } = await import('../src/host/subjectExport.js');
+      expect((await exportSubject('t-excluded-eraser', 'nobody')).excludedErasers).toEqual([ghost]);
+    } finally {
+      __setBuildExcludedSubjectErasersForTest(undefined);
       (manifest as Set<string>).delete(ghost);
     }
   });

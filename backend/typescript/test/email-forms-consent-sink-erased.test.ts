@@ -52,7 +52,7 @@ const form: FormDef = {
 };
 const submission = (contactId: string): Submission => ({
   submissionId: `s-${contactId}`, tenantId: T, orgId: 'o1', formId: 'f-optin', contactId,
-  values: { optin: true }, meta: {}, createdAt: new Date().toISOString(),
+  values: { optin: true }, optIn: { field: 'optin', label: 'News', required: false }, meta: {}, createdAt: new Date().toISOString(),
 });
 
 describe('EMWF-11 — the forms opt-in sink never re-consents an erased subject', () => {

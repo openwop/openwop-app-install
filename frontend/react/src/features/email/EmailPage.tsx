@@ -26,6 +26,7 @@ import { Skeleton } from '../../ui/Skeleton.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
 import { getProviderStatus, type ProviderStatus } from './emailClient.js';
 import { toast } from '../../ui/toast.js';
+import { SequencePlan } from './SequencePlan.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { GlobeIcon, LockIcon, PlusIcon, SaveIcon, SendIcon, TrashIcon, SparklesIcon } from '../../ui/icons/index.js';
 import {
@@ -35,6 +36,7 @@ import {
 } from './emailClient.js';
 import { TemplateCard, TemplateRow } from './EmailTemplateViews.js';
 import { EmailTopicsCard } from './EmailTopicsCard.js';
+import { EmailBounceWebhookCard } from './EmailBounceWebhookCard.js';
 
 type AudienceMode = 'all' | 'stage' | 'segment';
 
@@ -83,8 +85,11 @@ export function EmailPage(): JSX.Element {
     useOrgSelection<Org>(listOrgs, access.enabled, searchParams.get('org') ?? '');
   // EMAIL-TEMPLATE-VALIDATION-1: the action and handler share the same required
   // fields. SMS has no subject; email and Markdown require one (ADR 0955 D8).
+  // Creation has always submitted trim(); count those exact submission bytes.
+  const newSmsCount = useMemo(() => nt.format === 'sms' ? smsSegments(nt.body.trim()) : null, [nt.body, nt.format]);
   const templateReady = Boolean(orgId && nt.name.trim() && nt.body.trim()
-    && (nt.format === 'sms' || nt.subject.trim()));
+    && (nt.format === 'sms' || nt.subject.trim())
+    && (newSmsCount === null || (newSmsCount.kind === 'counted' && newSmsCount.segments <= 10)));
   /** One-shot snapshot of the inbound `?org=` deep link (the Funnels idiom):
    *  keeps the orgs effect's dep list honest without a lint suppression. */
   const chooseOrg = useCallback((next: string) => {
@@ -143,9 +148,13 @@ export function EmailPage(): JSX.Element {
   // ADR 0655 D10 — the Suppressions disclosure (EM-UX-5 / EM-UX-23). Closed by
   // default: the panel mounts (and reads) only when opened.
   const [suppressionsOpen, setSuppressionsOpen] = useState(false);
+  const [bounceOpen, setBounceOpen] = useState(false); // LIF-07: mounts, and reads, only when opened
   // Sender identity (per-org). Campaigns can't send until configured — the
   // backend 501s honestly; this surfaces that state up front.
   const [sender, setSender] = useState('');
+  const [postal, setPostal] = useState('');
+  /** ADR 1249 — the SAVED address is empty, so marketing email is refused. Null while unknown. */
+  const [postalMissing, setPostalMissing] = useState<boolean | null>(null);
   const [senderConfigured, setSenderConfigured] = useState<boolean | null>(null);
   // R2 EM-SP-5 — a FAILED settings read left the sender input empty, and Save
   // would then persist '' — which the backend treats as a deliberate UNSET.
@@ -222,9 +231,10 @@ export function EmailPage(): JSX.Element {
     });
     setSenderLoaded(false);
     setSenderFailed(false);
+    setPostal(''); setPostalMissing(null);
     setSender(''); // review F5 — never show the previous org's address in a form that can't save
     void getEmailSettings(org)
-      .then((s) => { if (!fresh()) return; setSender(s.senderAddress); setSenderConfigured(s.configured); setSenderCanEdit(s.canEdit !== false); setApprovalGate(s.approvalGate === true); setSenderLoaded(true); })
+      .then((s) => { if (!fresh()) return; setSender(s.senderAddress); setPostal(s.postalAddress ?? ''); setPostalMissing(s.postalAddress === undefined ? null : s.postalAddress === ''); setSenderConfigured(s.configured); setSenderCanEdit(s.canEdit !== false); setApprovalGate(s.approvalGate === true); setSenderLoaded(true); })
       .catch(() => { if (fresh()) { setSenderConfigured(null); setSenderFailed(true); } });
     setProviderStatus(null);
     void getProviderStatus(org).then((p) => { if (fresh()) setProviderStatus(p); }).catch(() => { if (fresh()) setProviderStatus('error'); });
@@ -243,6 +253,11 @@ export function EmailPage(): JSX.Element {
   const addTemplate = useCallback(async () => {
     // ADR 0955 D8 — an SMS template has no subject line.
     if (!templateReady) return;
+    // Recheck at the action boundary, even if a stale enabled button was retained.
+    if (nt.format === 'sms') {
+      const count = smsSegments(nt.body.trim());
+      if (count.kind !== 'counted' || count.segments > 10) return;
+    }
     setTemplateBusy(true);
     try { await createTemplate(orgId, { name: nt.name.trim(), subject: nt.format === 'sms' ? '' : nt.subject.trim(), body: nt.body.trim(), format: nt.format }); setNt({ name: '', subject: '', body: '', format: 'text' }); load(orgId); toast.success(t('templateCreated')); }
     catch (e) { toast.error(e instanceof Error ? e.message : t('createFailed')); }
@@ -266,10 +281,10 @@ export function EmailPage(): JSX.Element {
 
   const saveSender = useCallback(async () => {
     setSenderBusy(true);
-    try { const s = await putEmailSettings(orgId, sender.trim()); setSender(s.senderAddress); setSenderConfigured(s.configured); toast.success(t('senderSaved')); }
+    try { const s = await putEmailSettings(orgId, { senderAddress: sender.trim(), postalAddress: postal.trim() }); setSender(s.senderAddress); setPostal(s.postalAddress ?? ''); setPostalMissing(!s.postalAddress); setSenderConfigured(s.configured); toast.success(t('senderSaved')); }
     catch (e) { toast.error(e instanceof Error ? e.message : t('saveFailed')); }
     finally { setSenderBusy(false); }
-  }, [orgId, sender, t]);
+  }, [orgId, sender, postal, t]);
 
   // Hoisted above `send`: the send confirmation names the template + audience,
   // so these lookups must be declared before the callback that reads them.
@@ -475,6 +490,10 @@ export function EmailPage(): JSX.Element {
             </Notice>
           ) : null}
 
+          {postalMissing ? (
+            <Notice variant="info" announce={t(senderCanEdit ? 'postalMissingNotice' : 'postalMissingAskAdmin')}>{t(senderCanEdit ? 'postalMissingNotice' : 'postalMissingAskAdmin')}</Notice>
+          ) : null}
+
           {/* EM-UX-27 — a FAILED provider-status read renders a failed state
               with retry, never absence: "unknown" must not look like "not
               connected" or like "still loading". Polite: it appears on load. */}
@@ -512,6 +531,7 @@ export function EmailPage(): JSX.Element {
             <label className="u-grid u-gap-1"><span className="u-label-sm">{t('senderLabel')}</span>
               <input type="email" value={sender} onChange={(e) => setSender(e.target.value)} placeholder={t('senderPlaceholder')} disabled={!senderLoaded} readOnly={!senderCanEdit} aria-readonly={!senderCanEdit || undefined} aria-describedby={senderLoaded && !senderCanEdit ? 'email-sender-admin-only' : undefined} />
             </label>
+            <TextareaField label={t('postalLabel')} value={postal} rows={3} maxLength={300} autoComplete="off" onChange={(e) => setPostal(e.target.value)} placeholder={t('postalPlaceholder')} disabled={!senderLoaded} readOnly={!senderCanEdit} help={t('postalHint')} />
             {senderLoaded && !senderCanEdit ? <p id="email-sender-admin-only" className="muted u-fs-12 u-m-0">{t('senderAdminOnly')}</p> : null}
             {senderFailed ? (
               // Review F5 — a FAILED read must not dress as eternal loading.
@@ -540,7 +560,9 @@ export function EmailPage(): JSX.Element {
             </label>
             {nt.format === 'sms' ? null : <label className="u-grid u-gap-1"><span className="u-label-sm">{t('subjectLabel')}</span><input value={nt.subject} onChange={(e) => setNt({ ...nt, subject: e.target.value })} placeholder={t('subjectPlaceholder')} /></label>}
             <TextareaField label={t('bodyLabel')} value={nt.body} rows={nt.format === 'sms' ? 4 : 8} onChange={(e) => setNt({ ...nt, body: e.target.value })} placeholder={t('bodyPlaceholder')} aria-describedby={nt.format === 'sms' ? 'email-new-sms-hint' : undefined} />
-            {nt.format === 'sms' ? <p id="email-new-sms-hint" className="muted u-fs-12 u-m-0">{t('smsHint', { count: smsSegments(nt.body) })}</p> : null}
+            {newSmsCount ? <p id="email-new-sms-hint" className="muted u-fs-12 u-m-0">{newSmsCount.kind === 'unavailable'
+              ? t('smsCountUnavailable')
+              : newSmsCount.segments > 10 ? t('smsCountTooLong', { count: newSmsCount.segments }) : t('smsHint', { count: newSmsCount.segments })}</p> : null}
             <Button variant="primary" disabled={templateBusy || !templateReady} onClick={() => void addTemplate()}><PlusIcon /> {t('newTemplate')}</Button>
           </div>
 
@@ -661,6 +683,15 @@ export function EmailPage(): JSX.Element {
           </div>
 
           {orgId ? <EmailSendingHealthCard orgId={orgId} /> : null}
+          {orgId ? (
+            <div className="surface-card u-gap-2">
+              <div className="u-flex u-items-center u-gap-2 u-flex-wrap">
+                <h2 className="u-fs-16 u-m-0">{t('bounceHeading')}</h2>
+                <Button variant="quiet" size="sm" className="u-ml-auto" aria-expanded={bounceOpen} aria-controls="email-bounce-webhook" onClick={() => setBounceOpen((o) => !o)}>{bounceOpen ? t('bounceHide') : t('bounceShow')}</Button>
+              </div>
+              {bounceOpen ? <EmailBounceWebhookCard id="email-bounce-webhook" orgId={orgId} /> : null}
+            </div>
+          ) : null}
           {orgId ? <EmailTopicsCard orgId={orgId} topics={topics.topics} max={topics.max} onChanged={() => loadTopics(orgId)} /> : null}
 
           <div className="surface-card u-gap-2">
@@ -754,6 +785,8 @@ export function EmailPage(): JSX.Element {
                     <Button variant="quiet" disabled={sendingId !== ''} title={t('deleteCampaign')} aria-label={t('deleteCampaign')} onClick={() => void removeCampaign(c.campaignId)}><TrashIcon /></Button>
                   </div>
                 </div>
+                {/* LIF-14 — what the drafted sequence planned for this email. */}
+                <SequencePlan orgId={orgId} campaign={c} template={templateList.find((tpl) => tpl.templateId === c.templateId)} onChanged={() => load(orgId)} />
                 {/* ADR 0905 D3 — where the send review stands, and what it covers. */}
                 {c.review && (c.status === 'in_review' || c.status === 'approved') ? (
                   <p className="muted u-fs-12 u-m-0">{t(c.status === 'approved' ? 'reviewApprovedLine' : 'reviewPendingLine', { version: formatNumber(c.review.pin.templateVersion) })}</p>

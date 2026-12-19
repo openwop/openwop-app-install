@@ -983,6 +983,134 @@ kill "$LAST_PID" 2>/dev/null; wait "$LAST_PID" 2>/dev/null
 rm -rf "$CLAIM_TMP"; export OPENWOP_PREFLIGHT_CLAIM_DIR="$SAFE_CLAIM"
 git -C "$ROOT" worktree remove --force "$WT4" 2>/dev/null; git -C "$ROOT" worktree remove --force "$WT5" 2>/dev/null
 
+# --- arm 17 (ADR 1248): a foreign gate QUEUED in the heavy slot is not waited on --
+# 12-14/15: an openwop-app train held the heavy slot while its preflight
+# waited (--wait-foreign) on a CasaVoga train whose ci.sh sat in heavy.sh's queue
+# behind that very train: a mutual wait until the 90-min cap. Each arm is a stand-in
+# train in ANOTHER repo (a ci-claims marker, which is how the real one was listed)
+# and a private heavy slot. (a) only queued -> not waited on, own line; (b) the
+# tree HOLDS the slot -> waited on; (c) a suite running with no heavy.sh -> waited
+# on; (d) slot state unreadable or missing -> waited on (uncertain means wait);
+# (e) queued + running in one worktree -> waited on; (f) ps unreadable -> waited on;
+# (g) a tab in a marker's label or path -> still judged, so waited on.
+HS="$TMP/h17-slot"; HQ="$TMP/h17-queue"; HST="$TMP/h17-state"; mkdir -p "$HQ" "$HST"
+H17CLAIM="$TMP/h17-claim"
+HENV=(env OPENWOP_HEAVY_SLOT_DIR="$HS" OPENWOP_HEAVY_QUEUE_DIR="$HQ" OPENWOP_HEAVY_STATE_DIR="$HST"
+  OPENWOP_PREFLIGHT_CLAIM_DIR="$H17CLAIM" OPENWOP_PREFLIGHT_POLL_S=1 OPENWOP_PREFLIGHT_JITTER_S=1 OPENWOP_PREFLIGHT_LOAD1=0.05)
+TRAIN_SH="$TMP/fake-train/merge-train.sh"; mkdir -p "$(dirname "$TRAIN_SH")"
+cat > "$TRAIN_SH" <<'SH'
+case "$1" in
+  queued) bash "$FAKE_HEAVY" casavoga-train:casavoga-first -- node node_modules/vitest/vitest.mjs run & ;;
+  suite)  node "$FAKE_VITEST" run & ;;
+  install) sleep 600 & ;;
+esac
+c=$!; trap 'kill $c 2>/dev/null; exit 0' TERM INT; wait $c
+SH
+start_train() { # start_train queued|suite|install [label] -> TRAIN (marker pid) and TCHILD (its child)
+  ( cd "$FOREIGN" && FAKE_HEAVY="$HDIR/heavy.sh" FAKE_VITEST="$TMP/nm/node_modules/.bin/vitest" exec bash "$TRAIN_SH" "$1" ) &
+  TRAIN="$!"; PIDS+=("$TRAIN"); TCHILD=""
+  for _ in $(seq 1 40); do TCHILD="$(pgrep -P "$TRAIN" 2>/dev/null | head -1)"; [ -n "$TCHILD" ] && break; sleep 0.25; done
+  ( cd "$FOREIGN" && . "$ROOT/scripts/lib/ci-claims.sh" && CI_CLAIM_PID="$TRAIN" ci_claim_publish gating "${2:-#1268 1273}" )
+}
+stop_train() { kill_tree "$TRAIN"; wait "$TRAIN" 2>/dev/null; rm -f "$OPENWOP_CI_CLAIMS_DIR/$TRAIN.claim" "$HQ"/*; }
+hold_slot() { rm -rf "$HS"; mkdir -p "$HS"; printf 'owner=%s\npid=%s\nclass=train\n' "$1" "$2" > "$HS/owner"; }
+run_h17() { out="$(cd "$ROOT" && "${HENV[@]}" bash "$PF" --wait=2 --wait-foreign 2>&1)"; rc=$?; rm -rf "$H17CLAIM"; }
+waited_on_train() { [ "$rc" -eq 1 ] && grep -q 'another project is running (--wait-foreign)' <<<"$out" && grep -q "pid $TRAIN " <<<"$(foreign_block "$out")"; }
+sleep 600 & SLOT_HOLDER="$!"; PIDS+=("$SLOT_HOLDER")
+
+# (a) queued behind a live holder that is not in the train's tree.
+start_train queued; [ -n "$TCHILD" ] || bad "(a) the stand-in train never started its heavy.sh"
+touch "$HQ/$(date +%s)-$TCHILD"; hold_slot openwop-app-d9:train "$SLOT_HOLDER"
+run_h17
+if [ "$rc" -eq 0 ] && grep -q 'clear after 0s' <<<"$out" && grep -q "queued    : pid $TRAIN " <<<"$out" \
+   && grep -q "queued in the heavy slot behind openwop-app-d9:train (pid $SLOT_HOLDER) — not a competitor" <<<"$out" \
+   && ! grep -q 'another project is running' <<<"$out"; then
+  ok "(a) a foreign gate only QUEUED in the heavy slot is not waited on, and gets its own 'queued' line"
+else
+  bad "(a) a queued foreign gate was waited on, or not reported (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -12
+fi
+# (f) the same queued tree, but `ps` returns nothing for a process in it that is
+#     still ALIVE: not "exited", so uncertain, so wait. Each column read is checked.
+mkdir -p "$TMP/h17-ps"
+cat > "$TMP/h17-ps/ps" <<'SH'
+#!/bin/sh
+case " $* " in *" $H17_HIDE "*) exit 0 ;; esac
+exec /bin/ps "$@"
+SH
+chmod +x "$TMP/h17-ps/ps"
+for col in command ppid; do
+  out="$(cd "$ROOT" && "${HENV[@]}" PATH="$TMP/h17-ps:$PATH" H17_HIDE="$col= -p $TRAIN" bash "$PF" --wait=2 --wait-foreign 2>&1)"; rc=$?; rm -rf "$H17CLAIM"
+  waited_on_train && ok "(f) ps cannot read a live process's $col: the gate IS waited on" \
+    || { bad "(f) an empty ps $col for a live process was read as 'exited' (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -8; }
+done
+# (d) the same queued tree, but the slot state cannot be read: uncertain means wait.
+chmod 000 "$HS/owner"; run_h17; chmod 644 "$HS/owner"
+waited_on_train && ok "(d) an unreadable slot owner file: the queued gate IS waited on" \
+  || { bad "(d) proceeded past a foreign gate with an unreadable slot (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -8; }
+mv "$HQ" "$HQ.gone"; run_h17; mv "$HQ.gone" "$HQ"
+waited_on_train && ok "(d) a missing queue directory: the queued gate IS waited on" \
+  || { bad "(d) proceeded past a foreign gate with no readable queue (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -8; }
+rm -rf "$HS"; run_h17
+waited_on_train && ok "(d) no slot holder at all: the queued gate IS waited on" \
+  || { bad "(d) proceeded past a foreign gate with no slot holder (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -8; }
+# (b) the train's heavy.sh now HOLDS the slot (its ticket gone, as heavy.sh does).
+rm -f "$HQ"/*; hold_slot casavoga-train:casavoga-first "$TCHILD"
+run_h17
+waited_on_train && ok "(b) a foreign gate that HOLDS the heavy slot IS waited on" \
+  || { bad "(b) proceeded past a foreign gate that holds the slot (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -8; }
+stop_train
+
+# (c) a foreign suite running with no heavy.sh at all (slot held elsewhere, queue readable).
+start_train suite; hold_slot openwop-app-d9:train "$SLOT_HOLDER"
+run_h17
+waited_on_train && ok "(c) a foreign suite running outside the heavy slot IS waited on" \
+  || { bad "(c) proceeded past a foreign suite running with no heavy.sh (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -8; }
+stop_train
+
+# (g) a train still INSTALLING, with a TAB in its marker's label and then in its path:
+#     a marker is always judged, however many tab-separated fields its line has. It
+#     runs no suite, so the marker is the only thing that can make the gate wait; a
+#     suite would be found by argv, and the arm would pass with the marker dropped.
+start_train install $'#1268\t1273'
+run_h17
+waited_on_train && ok "(g) a running train whose marker label holds a tab IS waited on" \
+  || { bad "(g) a tab in a marker's label skipped the queued check (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -8; }
+stop_train
+start_train install
+MARK="$OPENWOP_CI_CLAIMS_DIR/$TRAIN.claim"; sed "s|^worktree=.*|worktree=/elsewhere/a$(printf '\t')b|" "$MARK" > "$TMP/h17-mark" && mv -f "$TMP/h17-mark" "$MARK"
+run_h17
+waited_on_train && ok "(g) ...and so is one whose path holds a tab" \
+  || { bad "(g) a tab in a marker's path skipped the queued check (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -8; }
+stop_train
+# (e) a queued suite AND a running one in the SAME foreign worktree, the queued one
+#     listed first. The detector groups by worktree and names the first pid, so a
+#     verdict taken per worktree drops the running suite with the queued one. No
+#     marker here: both are found by argv (a waiter's argv names its vitest run).
+for _ in 1 2 3; do
+  ( cd "$FOREIGN" && exec bash "$HDIR/heavy.sh" casavoga:unit -- node node_modules/vitest/vitest.mjs run b.test.ts ) & QW="$!"; PIDS+=("$QW")
+  for _ in $(seq 1 40); do ps -ww -o command= -p "$QW" 2>/dev/null | grep -q 'heavy.sh casavoga:unit' && break; sleep 0.25; done
+  make_fake_vitest "$FOREIGN" || bad "(e) the running stand-in never became visible"; QR="$LAST_PID"
+  first="$(ps -Ao pid= | awk -v a="$QW" -v b="$QR" '$1 == a || $1 == b { print $1; exit }')"
+  [ "$first" = "$QW" ] && break
+  kill_tree "$QW"; kill_tree "$QR"; wait "$QW" "$QR" 2>/dev/null
+done
+[ "$first" = "$QW" ] || bad "(e) is vacuous: the queued suite was never listed first"
+touch "$HQ/$(date +%s)-$QW"
+out="$(cd "$ROOT" && "${HENV[@]}" OPENWOP_CI_FOREIGN_CPU_FLOOR=0 bash "$PF" --wait=2 --wait-foreign 2>&1)"; rc=$?; rm -rf "$H17CLAIM"
+if [ "$rc" -eq 1 ] && grep -q "pid $QR " <<<"$(foreign_block "$out")" && grep -q "queued    : pid $QW " <<<"$out" \
+   && ! grep -q "queued    : pid $QR " <<<"$out"; then
+  ok "(e) queued + running suites in one foreign worktree: waits on the running one, reports the queued one"
+else
+  bad "(e) a running suite was dropped with the queued one beside it (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/      /' | grep -E 'queued|elsewhere|pid |clear|another' | head -8
+fi
+kill_tree "$QR"; wait "$QR" 2>/dev/null
+# ...and once the running one ends, the waiter alone does not hold the gate.
+out="$(cd "$ROOT" && "${HENV[@]}" OPENWOP_CI_FOREIGN_CPU_FLOOR=0 bash "$PF" --wait=2 --wait-foreign 2>&1)"; rc=$?; rm -rf "$H17CLAIM"
+[ "$rc" -eq 0 ] && grep -q "queued    : pid $QW " <<<"$out" && ok "(e) ...and the queued suite alone is not waited on" \
+  || { bad "(e) a queued suite alone held the gate (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -8; }
+kill_tree "$QW"; wait "$QW" 2>/dev/null
+kill "$SLOT_HOLDER" 2>/dev/null; wait "$SLOT_HOLDER" 2>/dev/null; rm -rf "$HS" "$HQ" "$HST"
+
 # --- arm 3: the CLEAR path ------------------------------------------------------
 # Only observable when nothing else is really running, so it is opportunistic —
 # but it SKIPS OUT LOUD rather than silently, because a branch nobody has ever

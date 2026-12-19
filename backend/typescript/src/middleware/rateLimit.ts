@@ -106,6 +106,10 @@ interface Limits {
   /** ADR 1045 D2 — per-principal budget for inbound A2A run-starting methods
    *  (`message/send`, `SendMessage`, `SendStreamingMessage`), on the per-IP floor. */
   a2aPrincipalReqsPerMin: number;
+  /** ADR 0557 (revised) — per-IP budget for ANONYMOUS calls on the MCP mount's
+   *  public-docs lane. Never `0` = off: an unbounded anonymous lane is not a
+   *  setting, so a value below 1 reads as the default. */
+  mcpAnonIpReqsPerMin: number;
   /** ADR 0771 — write budget per OPERATOR-CONFIGURED key, replacing the per-IP
    *  write bucket for that caller only. */
   keyWriteReqsPerMin: number;
@@ -126,6 +130,7 @@ type RateLimitReason =
   | 'ip_runs_per_day'
   | 'mcp_principal_rate'
   | 'a2a_principal_rate'
+  | 'mcp_anon_ip_rate'
   | 'key_write_rate'
   | 'api_key_rate'
   | 'key_runs_per_day'
@@ -166,6 +171,8 @@ function loadLimits(): Limits {
     // under it (MCP-1).
     mcpPrincipalReqsPerMin: n('OPENWOP_MCP_PRINCIPAL_REQS_PER_MIN', 60),
     a2aPrincipalReqsPerMin: n('OPENWOP_A2A_PRINCIPAL_REQS_PER_MIN', 60),
+    // ADR 0557 (revised). Not tied to `forced` (its own lane and env). Floored at 1.
+    mcpAnonIpReqsPerMin: Math.max(1, n('OPENWOP_MCP_ANON_IP_REQS_PER_MIN', 20)),
     // ADR 0771. Tied to `forced`, unlike MCP: the harness that induces the
     // canonical 429 IS an operator-key caller, so a keyed bucket that ignored
     // FORCE would make `rate-limit-envelope` unable to ever see its 429.
@@ -198,6 +205,8 @@ const RATE_LIMIT_SCOPE: Record<RateLimitReason, 'tenant' | 'route' | 'global' | 
   // Per authenticated MCP principal (subject-scoped, like the per-session buckets).
   mcp_principal_rate: 'tenant',
   a2a_principal_rate: 'tenant',
+  // ADR 0557 (revised) — keyed on the anonymous caller's source IP.
+  mcp_anon_ip_rate: 'key',
   // ADR 0771 — per operator-configured key.
   key_write_rate: 'key',
   api_key_rate: 'key',
@@ -222,6 +231,8 @@ const mcpPrincipalReqTimes = new Map<string, number[]>();
 /** ADR 1045 D2 — keyed on tenant + principal (NUL-joined), so one principal id
  *  acting in two workspaces does not share one budget. */
 const a2aPrincipalReqTimes = new Map<string, number[]>();
+/** ADR 0557 (revised) — anonymous MCP calls per source IP. */
+const mcpAnonIpReqTimes = new Map<string, number[]>();
 /** ADR 1042 D6 — sliding-window inbound timestamps per channel bucket. */
 const channelInboundTimes = new Map<string, number[]>();
 
@@ -390,6 +401,40 @@ export function enforceMcpPrincipalRateLimit(res: import('express').Response, pr
   return false;
 }
 
+
+/**
+ * ADR 0557 (revised 2026-12-19) — the per-IP budget for ANONYMOUS calls on the
+ * MCP mount's public-docs lane. The twin of {@link enforceMcpPrincipalRateLimit},
+ * keyed on the source IP instead of the principal, because an anonymous caller
+ * has no stable principal: the cookie posture mints a fresh `session:<sid>` for
+ * every credential-less request, so a per-principal bucket would never fill.
+ * Counts EVERY anonymous request (list and call alike), on top of the global
+ * per-IP floor. Same sliding 60 s window, same canonical 429 with `Retry-After`,
+ * its own reason (`mcp_anon_ip_rate`). Same per-instance residual as its twin;
+ * the fleet half applies when shared limits are on.
+ */
+export function enforceMcpAnonIpRateLimit(res: import('express').Response, ip: string): boolean {
+  if (process.env.OPENWOP_RATELIMIT_DISABLED === 'true') return false;
+  const limit = loadLimits().mcpAnonIpReqsPerMin;
+  const now = Date.now();
+  const fleetWait = fleet.refused('mw.mcp-anon-ip', ip);
+  if (fleetWait !== null) {
+    log.warn('mcp anonymous ip rate limit hit', { tier: 'fleet', limit });
+    rejectRateLimited(res, 'mcp_anon_ip_rate', fleetWait);
+    return true;
+  }
+  const times = pruneWindow(mcpAnonIpReqTimes.get(ip) ?? [], 60_000, now);
+  if (times.length >= limit) {
+    const oldest = times[0]!;
+    log.warn('mcp anonymous ip rate limit hit', { recentCalls: times.length, limit });
+    rejectRateLimited(res, 'mcp_anon_ip_rate', (oldest + 60_000 - now) / 1000);
+    return true;
+  }
+  times.push(now);
+  mcpAnonIpReqTimes.set(ip, times);
+  fleet.admitted('mw.mcp-anon-ip', ip, limit);
+  return false;
+}
 
 /**
  * ADR 1045 D2 (CHAN-P6-2) — the A2A twin of {@link enforceMcpPrincipalRateLimit}:
@@ -835,6 +880,7 @@ export function _resetRateLimitState(): void {
   keyWriteTimes.clear();
   mcpPrincipalReqTimes.clear();
   a2aPrincipalReqTimes.clear();
+  mcpAnonIpReqTimes.clear();
   channelInboundTimes.clear();
   ingestFailureTimes.clear();
   runWindowEpoch += 1;

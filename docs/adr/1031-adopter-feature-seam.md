@@ -66,6 +66,7 @@ from outside the feature tree. Two consequences, both recorded here:
 | Its i18n catalogs | `frontend/react/src/adopter/features/<id>/i18n/<locale>.ts` (namespace `<id>`) | adopter |
 | Backend feature package | `backend/typescript/src/adopter/features/<id>/feature.ts` exporting `<camelId>Feature: BackendFeature` | adopter |
 | Adopter pack pins | `backend/typescript/src/adopter/packPins.ts` exporting `ADOPTER_PACK_PINS` (optional) | adopter |
+| Adopter default menu *(row added 2026-12-08, ADR 1106 D2 / ADR 1236 PR 1)* | `frontend/react/src/adopter/menu.ts` exporting `ADOPTER_MENU: AdopterMenuConfig` (optional) | adopter |
 | Tests | `backend/typescript/test/adopter/**`, `frontend/react/src/adopter/**/__tests__/` | adopter |
 | Packs | `packs/<name>/` with a name upstream never uses | adopter |
 
@@ -146,6 +147,22 @@ seeder reusing an id throws too (D5).
 | Review cards | `FrontendFeature.reviewArtifactRenderers`, which the ADR 0459 review-renderer registry (`chat/reviews/reviewArtifactRenderers.tsx`) registers on its FIRST lookup via `featureReviewArtifactRenderers()`. On first lookup, not at registry load: that module is in a lazy chunk, and registering from `registry.ts` would have pulled it into the entry chunk | renderers registered by name in `reviewArtifactRenderers.tsx` |
 | Chat cards / commands | none needed: `chat/registry/CardRegistry.ts` and `CommandRegistry.ts` are already tiny module-scope registries a feature can call from its `routes.tsx` | — |
 | Chain-backed workflows | none needed: a feature can call `registerChainBackedWorkflow` from its own `registerRoutes`, which runs before `validateChainBackedSubChainBinds` | `features/index.ts` names the kicktodo source arrays |
+
+> **CORRECTION 2026-12-10 (core-shrink S7, ADR 1241 Wave 0): five more first-party
+> starts moved onto `onStart`.** `src/index.ts` still started the cdp segment-entry
+> daemon, the ambient work-graph sweep (`OPENWOP_WORKGRAPH_SWEEP_ENABLED`), the crm
+> snapshot daemon (`OPENWOP_CRM_SNAPSHOT_ENABLED`), the billing funnel weekly summary
+> (`OPENWOP_BILLING_FUNNEL_WEEKLY_SUMMARY`) and the knowledge-sync boot backfill by
+> name, and `createApp` injected destination-sync's warehouse-load Storage by name.
+> Each now lives in its feature (`onStart`, or `registerRoutes` for the Storage
+> injection), with its gate and arguments unchanged. One difference from the
+> kicktodo row above: start order is NOT byte-identical. The four daemons used to
+> start just before the operator-access sweep, in the order cdp, ambient, crm,
+> billing; they now start just after it, in `BACKEND_FEATURES` order (crm, cdp,
+> ambient, billing). All of it runs synchronously in one tick, and none of the four
+> runs a tick at start (each only arms an unref'd timer and logs a line), so the
+> reorder moves log lines and nothing else. Shutdown stops them through the
+> `featureDaemons` loop. Pinned by `test/core-shrink-s7-feature-daemons.test.ts`.
 
 ### D6 — Distribution tooling and ratchets
 
@@ -510,6 +527,120 @@ adopts the same files in the sync that carries this deletion, using its own
     this repo.
 
 **`_kickbot` / `kickbot`:** no longer host code. Round 3 (above) moved both into kicktodo-core's `hostContributions`, so they leave with the package, and the generic probes name only `_team`.
+
+## Addendum — first-party tiles leave the host list (2026-12-10, core-shrink S8)
+
+First-party product tiles now ride their owning feature (ADR 1241 Wave 0,
+SYNTHESIS D-iii). They do so through a distribution-filtered tile registry,
+not this ADR's `dashboardTiles` / `lazyExtensions` seams, which stay for
+adopter features.
+
+- **What moved.** 28 of the 55 `HOST_DASHBOARD_TILES` were owned by a non-core
+  feature, and their modules imported that feature's client. They moved with
+  their tests into `features/<dir>/tiles/`. Each owner declares its tiles in
+  `features/<dir>/dashboardTiles.ts` (`<camelId>DashboardTiles`, a
+  `{ featureId, tiles }`); the 21 owners include crm, commerce, campaign-intel,
+  funnels, bi, csm and documents. `features/dashboardTiles.registry.ts` lists
+  them, and only `dashboard/allTiles.ts` imports it, so it lives in the lazy
+  dashboard chunk.
+- **Distribution filtering.** `scripts/gen-distribution.mjs` filters the tile
+  registry with the same `filterRegistry` it uses for `registry.ts` (suffix
+  `DashboardTiles` instead of `Feature`). `vite.config.ts` substitutes the
+  filtered source, so a distribution that excludes one of those features drops
+  its tiles and its client. The ADR 1106 D4 import-closure scanner
+  (`scripts/lib/distribution-import-closure.mjs`, #6704) skips the tile
+  registry exactly as it skips `registry.ts` (`alsoRegistries`). Its allowlist
+  lost the 25 `dashboard/tiles/*` sites that no longer exist, so the ceiling
+  went from 415 (where the core-shrink-w0 batch left it) to 390.
+- **What stayed in the host list.** The shell and work-hub tiles, the tiles of
+  core owners (media, kb, cms, connections, usage-analytics,
+  ambient-work-graph), and `recent-notebooks`, whose owner has no
+  `FrontendFeature`.
+- **Behaviour-identical.** Every definition is byte-for-byte the host's: same
+  id, which is the persisted layout key, and the same order, tier, size,
+  default and labels (still in the `dashboard` catalog). `resolveTiles` sorts by
+  `defaultOrder` and then id, so the array position never decided placement.
+- **Named distributions, saved layouts.** A named distribution that excludes a
+  feature has no definition for that feature's tiles. On a user's next save,
+  `mergeForPersist` then drops the user's saved layout row for those tiles,
+  because it keeps only rows whose id is still in the registry. A build that
+  later includes the feature again shows the tile at its default position, not
+  where the user had put it. The default distribution is unaffected.
+- **Pins.** `features/dashboard/__tests__/featureOwnedTiles.test.ts` pins each
+  moved tile to its owner and its own toggle. It also holds a shrink-only list of
+  host tiles with non-core owners, read against `distributions/bundles.json`.
+  The ADR 0377 tier table in `catalog.test.ts` now covers every first-party
+  tile, not only the host's.
+- **Why not `lazyExtensions`.** The first cut used it, and the entry grew
+  560 B gzip, 221 B over the ceiling: each per-feature hop puts one chunk hash
+  in the entry. The tile registry costs the entry 0 B (measured: 130.7 kB gzip,
+  as on the base). The chunk partition is the base's, except that the
+  dashboard chunk also holds the 21 small declaration modules and the
+  registry. Every tile component chunk is unchanged, and the count stays at
+  1146.
+
+## Addendum — 2026-12-10: whole-app checks that arrived without an adopter seam
+
+The first KickTodo sync after ADRs 1179, 1180, 1185 (ISO-10), 1200 (SEC-8) and
+1208 went red on five checks; four of them need the seams below. Each one reads the whole `src/` tree or boots the
+whole app, so it now sees adopter code, but none of them had a way for an
+adopter to declare its own exceptions. The only fix available downstream was to
+edit upstream fixtures, which would add a merge-tax file to every later sync.
+The fix follows the P2 rule: a feature package declares its own reviewed
+exceptions, and the check unions them with its host table.
+
+| Check | Seam |
+|---|---|
+| `adr1180-durable-list-ratchet` (DOC-5) | `durableListSites`: file (relative to the feature) → [exact count, why]. Pinned like a host row; outside `COLLECTION_LIST_CEILING`. |
+| `adr1179-one-handle-per-namespace` | `hostExtSeveralHandles`: namespace → why. Red when the namespace no longer has several handles. |
+| `adr1185-iso10-cross-tenant-routes` | `crossTenantUncoveredRoutes`: route key → why. Outside `MAX_UNCOVERED`. Red when the route is gone, when the suite covers it, or when the host allowlist also lists it. An entry here is cross-tenant isolation debt in the adopter, not a waiver: adopters should cover their routes and shrink the map. |
+| `host-slot-table` (SEC-8) | No declaration: reader counts skip `src/adopter/`, because ARCHITECTURE.md is upstream's document. |
+| `films-1208-*` | Fixed separately by 9996173817 (`ADOPTER_FILM_FEATURE_DIRS` in the import-free film index), so no seam is needed here. |
+
+The three maps are **adopter-only**: a declaration from a first-party package
+(`src/features/<x>/`) is red. A first-party exception still goes in the
+ratchet's own host table, under its ceiling, where upstream review sees it; a
+first-party declaration would let an upstream feature add a by-id route or a
+list scan outside `MAX_UNCOVERED` or `COLLECTION_LIST_CEILING`.
+
+The adopter-only, merge, duplicate-owner, stale and reason rules live in
+`test/helpers/featureRatchetSeams.ts`, and
+`test/adr1031-feature-ratchet-seams.test.ts` witnesses each one with synthetic
+declarations, because openwop-app itself declares none.
+
+## Addendum — first-party demo seeders (ADR 1241 S4, 2026-12-10)
+
+`BackendFeature.demo.seeders` was adopter-only. Every first-party seeder sat in
+`host/exampleDataSeeders.ts`, and 19 host seed modules imported non-core features.
+User decision Q17 (core-shrink program) routes seeders through the registry, so an
+excluded feature's seed leaves with it.
+
+- **What moved.** The 20 seeders that touch a non-core feature (plus `tutorials`,
+  named by the review) moved to their owner's `demo.seeders`
+  (`features/<id>/demoSeeders.ts`). Their 19 seed modules moved from `host/` into
+  the owning package, with the same basename. Each seeder loads its module on first
+  use, so the boot import graph does not grow. 12 core-only seeders stay in the
+  host.
+- **Order is the host's.** `EXAMPLE_DATA_SEED_ORDER` lists every seeder id in the
+  pre-S4 array order. `composeExampleDataSeeders` sorts host and feature seeders by
+  it, and appends any unlisted (adopter) seeder after the listed ones. This keeps the
+  P1 rule above. A host seeder missing from the list is an error.
+- **Recorded at composition.** `features/index.ts` records every composed feature's
+  `demo` when it loads (`recordFeatureDemoContributions`), next to
+  `recordFeatureHostContributions`. Reading the seeders before that throws, so a
+  caller that never loaded the registry cannot seed a silent subset.
+- **`seedEverything` hook.** `demo.seedEverything` replaces the direct
+  `seedAdvisoryBoards` call in `host/seedEverything.ts`. It keeps the same logger,
+  event and best-effort catch.
+- **Residue.** The content-marketing seeder is one module across five toggles. It
+  lives with `email` and still imports campaign-brief, campaign-orchestration,
+  documents and forms. Each of its sub-steps skips when its toggle is off.
+  `test/example-data-seed-composition.test.ts` pins those four edges as shrink-only.
+  Splitting the seeder changes the dashboard's steps, so it is left to a later wave.
+
+Pinned by `test/example-data-seed-composition.test.ts`: the default order (32
+steps), each seeder's owner, a host seeder registry closed over core, and the
+`no-sales` slim composition and dry run.
 
 ## Open questions
 

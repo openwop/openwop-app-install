@@ -116,4 +116,10 @@ export const messages = {
   inReviewChip: 'En revisión',
   reviewSupersededChip: 'Revisión cerrada: operaciones ya aprobadas',
   recomputeButton: 'Recalcular',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'No se pudo cargar este mosaico.',
+  commissionsEmpty: 'Aún no hay liquidaciones.',
+  commissionsDraft: 'Borrador',
+  commissionsApproved: 'Aprobada',
+  commissionsPaid: 'Pagada',
 } as const;

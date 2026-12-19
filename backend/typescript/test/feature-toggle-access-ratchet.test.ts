@@ -77,6 +77,10 @@ const ALLOWED: Record<string, number> = {
   // Public form-submission sinks.
   'features/crm/formsSubmissionSink.ts': 1,
   'features/email/formsConsentSink.ts': 1,
+  'features/forms/formConversion.ts': 1,
+  // ADR 0238 — checkout on a public page, tenant from the store. With analytics off
+  // nothing reads a visit, so none is kept on the order; it opens nothing.
+  'features/commerce/orderSource.ts': 1,
   'features/funnels/formsAttributionSink.ts': 1,
   'features/webinars/formsSubmissionSink.ts': 1,
   // ADR 0850 D1 — the service-desk form sink now reads its toggle (FRMWF-13); a

@@ -36,6 +36,8 @@ import {
 } from '../src/host/contentRules/channelSpecs.js';
 import { AD_POLICY_RULES } from '../src/host/contentRules/adPolicyRules.js';
 import { findNearDuplicates as hostFindNearDuplicates } from '../src/host/contentRules/similarity.js';
+import { AD_PLATFORMS } from '../src/features/campaign-connectors/types.js';
+import { TEXT_LIMITS } from '../src/features/social-publishing/postService.js';
 import { AD_LAYOUT_TEMPLATES as TEMPLATES } from '../src/features/creative-briefs/render/templates.js';
 import * as channelLimits from '../../../packs/feature.campaign-channels.nodes/platformLimits.mjs';
 import { platformSpecs } from '../../../packs/vendor.myndhyve.ads-platforms/index.mjs';
@@ -100,6 +102,13 @@ describe('ADR 0946 P1 — the channel spec table', () => {
     expect(channelLimits.adVariantRecommendations(draft)).toEqual([{ platform: 'linkedin', set: 0, index: 0, field: 'headline', length: 120, limit: 70 }]);
     // Over Google's published 30 is a hard finding.
     expect(channelLimits.validateAdVariants({ platformSets: [{ platform: 'google', variants: [{ headline: 'y'.repeat(31) }] }] })).toHaveLength(1);
+  });
+
+  it('every platform name the app itself uses resolves, and the post composer has no second set of limits', () => {
+    for (const name of [...AD_PLATFORMS, ...Object.keys(adCopyCaps()), ...Object.keys(adCopyRecommendations())]) expect(channelLimits.adPlatformOf(name), name).not.toBeNull();
+    for (const name of [...Object.keys(TEXT_LIMITS), ...Object.keys(postBodyCaps()), ...Object.keys(postBodyRecommendations())]) expect(channelLimits.socialPlatformOf(name), name).not.toBeNull();
+    const caps = postBodyCaps();
+    expect([TEXT_LIMITS.x, TEXT_LIMITS.linkedin, TEXT_LIMITS.instagram]).toEqual([caps.x, caps.linkedin, caps.instagram]);
   });
 
   it('near-duplicate detection is the host implementation', () => {

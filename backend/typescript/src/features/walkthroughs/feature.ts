@@ -12,10 +12,10 @@
  */
 import type { BackendFeature } from '../types.js';
 import { createLogger } from '../../observability/logger.js';
-import { registerWalkthroughNodes } from './walkthroughNodes.js';
 import { registerChainBackedWorkflow } from '../../host/chainBackedWorkflows.js';
 import { CAMPAIGN_STUDIO_WALKTHROUGH_ID, LEGACY_CAMPAIGN_STUDIO_ID, WALKTHROUGH_STEP_TYPE_ID } from './walkthroughIds.js';
-import { DEMO_WALKTHROUGHS } from '../../host/demoWalkthroughsSeed.js';
+import { DEMO_WALKTHROUGHS } from './demoSeed.js';
+import { demoWalkthroughsSeeder } from './exampleData.js';
 import { registerWalkthroughAuthorTool } from './walkthroughAuthorTool.js';
 import type { WorkflowDefinition } from '../../executor/types.js';
 import { requireFeatureEnabled, requireTenantScope } from '../featureRoute.js';
@@ -32,8 +32,9 @@ const log = createLogger('features.walkthroughs');
  * definitions surfaced by a hard-coded frontend card list, so a tenant could
  * neither edit nor delete them and nothing on `/example-data` accounted for
  * them. They are now ordinary demo data owned by the tenant that seeds them —
- * definitions live in `host/demoWalkthroughsSeed.ts`, seeded through the
- * `demo-walkthroughs` step. Their ids are unchanged.
+ * definitions live in `demoSeed.ts` (moved from host in core-shrink Wave 4,
+ * U14), seeded through the `demo-walkthroughs` step this feature contributes on
+ * `demo.seeders`. Their ids are unchanged.
  *
  * Only the pre-rename LEGACY alias stays a builtin: it carries no user-facing
  * listing (it is filtered out of `listWalkthroughs`) and exists purely so runs
@@ -116,13 +117,14 @@ export function registerWalkthroughWorkflows(): void {
 
 export const walkthroughsFeature: BackendFeature = {
   id: 'walkthroughs',
-  requiredPacks: ['feature.walkthroughs.nodes'], // NP-WALK-1 (ctx reads; the ui.walkthrough.* step nodes stay host-registered by design)
+  requiredPacks: ['feature.walkthroughs.nodes'], // NP-WALK-1 (ctx reads; the ui.walkthrough.* step nodes are host-registered by design, host/walkthroughNodes.ts)
   // ADR 0368 P6d — the honest `ctx.features.walkthroughs` READ surface (no
   // launch; a run can read walkthrough state to gate a branch). Toggle-gated by the
   // feature registry (surface id = toggle id).
   surface: { id: 'walkthroughs', build: buildWalkthroughsSurface },
   registerRoutes: ({ app, storage }) => {
-    registerWalkthroughNodes();
+    // The ui.walkthrough.* step nodes are host engine code since core-shrink Wave 4
+    // (U14): `bootstrap/nodes.ts` registers them at boot (host/walkthroughNodes.ts).
     registerWalkthroughWorkflows();
     registerWalkthroughAuthorTool();
 
@@ -275,6 +277,9 @@ export const walkthroughsFeature: BackendFeature = {
       })();
     });
   },
+  // Core-shrink Wave 4, U14 (ADR 1241; ADR 1031): the `demo-walkthroughs` seeder and
+  // the demo toggle ride the feature, so a build without walkthroughs drops both.
+  demo: { seeders: [demoWalkthroughsSeeder], enableToggles: ['walkthroughs'] },
   toggleDefault: {
     id: 'walkthroughs',
     label: 'Guided walkthroughs',

@@ -23,7 +23,7 @@
  *   `HostSurfaceBundle`. NodeContext typing doesn't change.
  */
 
-import { declareCollection } from './dataCatalog.js';
+import { declareCollection, declarePurgeHook } from './dataCatalog.js';
 import type { CurrentUserTurn } from './currentUserTurn.js';
 import type { ChatClarificationSink } from './clarificationChat.js';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -62,7 +62,9 @@ import { createWebResearchSurface, type WebResearchSurface } from './webResearch
 import { createLaunchStudioSurface, type LaunchStudioSurface } from './launchStudioSurface.js';
 import { registerVectorTenantPurger, registerVectorNamespacePurger } from './vector/vectorTenantPurge.js';
 import { readEmbedderId, selectComparable } from './vector/embedderIdentity.js';
+import { readDocumentIds, rowsInDocuments } from './vector/documentScope.js';
 import { assetServeUrl } from './assetServePath.js';
+import { checkRange } from './blob/blobRange.js';
 import { VENDOR_ROOT } from '../middleware/protocolVersion.js';
 import type { NegotiationRecorder } from './negotiationDecided.js';
 import { hostLaneSurfaces } from './runSurfaceNamespace.js';
@@ -168,6 +170,18 @@ export type BlobSurface = {
   list: SurfaceFn;
   presign: SurfaceFn;
 };
+/** ADR 1219 D5 — one ranged read: `length` bytes from byte `start`. */
+export interface BlobRangeArgs { key: string; start: number; length: number }
+/** The bytes of the range, shorter than `length` at the object's end; empty at or past it. */
+export type BlobRangeResult = { found: false } | { found: true; bytes: Buffer };
+/**
+ * ADR 1219 D5 — a blob adapter as the HOST sees it. `getRange` is optional (an
+ * adapter without it is read with `get` and sliced) and deliberately NOT on
+ * `BlobSurface`: that type is the `storage.blob` capability a node sees, and a
+ * verb there would be a wire change needing an RFC. `guardBlobWrites` strips it
+ * from every run bundle; only `mediaBlob()` reaches it.
+ */
+export type HostBlobSurface = BlobSurface & { getRange?: (args: BlobRangeArgs) => Promise<BlobRangeResult> };
 export type QueueSurface = {
   enqueue: SurfaceFn;
   dequeue: SurfaceFn;
@@ -709,9 +723,13 @@ export function resolvePresignToken(token: string, now: number = Date.now()):
  * safe to re-run on replay. (`presign` hands out a URL that may already have
  * been used, which is a compensation concern for ADR 0554 — it is not a write.)
  */
-function guardBlobWrites(surface: BlobSurface): BlobSurface {
+function guardBlobWrites(surface: HostBlobSurface): BlobSurface {
+  // ADR 1219 D5 — the five `storage.blob` verbs, named, never a spread: a spread
+  // would hand a node the host-internal `getRange` (mapVerbs copies every key).
   return {
-    ...surface,
+    get: surface.get,
+    list: surface.list,
+    presign: surface.presign,
     async put(args) {
       // First statement, before any I/O — the shape `smtpEgress`/`webhookEgressGuard`
       // use. Outside a run this is a no-op, so the retention sweeper and the
@@ -735,7 +753,7 @@ export function blobListLimit(limit: unknown): number {
   return Number.isInteger(n) && n > 0 ? Math.min(n, BLOB_LIST_PAGE_MAX) : BLOB_LIST_PAGE_MAX;
 }
 
-function createBlob(state: TenantMap<BlobEntry>, scope: BundleScope): BlobSurface {
+function createBlob(state: TenantMap<BlobEntry>, scope: BundleScope): HostBlobSurface {
   const bucket = () => state.bucket(scope.tenantId);
   return {
     async put({ key, contentBase64, contentType }) {
@@ -746,6 +764,14 @@ function createBlob(state: TenantMap<BlobEntry>, scope: BundleScope): BlobSurfac
       const e = bucket().get(String(key));
       if (!e) return { found: false };
       return { found: true, contentBase64: e.contentBase64, contentType: e.contentType };
+    },
+    // ADR 1219 D5 — host-internal (see `HostBlobSurface`). Process memory: the
+    // object is already here, so this is a slice, not a saving.
+    async getRange(args) {
+      const { start, length } = checkRange(args);
+      const e = bucket().get(String(args.key));
+      if (!e) return { found: false };
+      return { found: true, bytes: Buffer.from(e.contentBase64, 'base64').subarray(start, start + length) };
     },
     async delete({ key }) {
       return { ok: true, deleted: bucket().delete(String(key)) };
@@ -890,7 +916,7 @@ function createVector(state: TenantMap<Map<string, VectorEntry>>, scope: BundleS
       for (const it of arr) m.set(it.id, { id: it.id, vector: it.vector, metadata: it.metadata, ...(eid ? { embedderId: eid } : {}) });
       return { upserted: arr.length };
     },
-    async query({ namespace, vector, topK, embedderId }) {
+    async query({ namespace, vector, topK, embedderId, documentIds }) {
       const m = ns(namespace);
       const q = vector as number[];
       const eid = readEmbedderId(embedderId);
@@ -898,7 +924,8 @@ function createVector(state: TenantMap<Map<string, VectorEntry>>, scope: BundleS
       // the namespace's migration window).
       const { eligible, reembedNeeded } = selectComparable(m.values(), eid);
       const results: Array<{ id: string; score: number; metadata?: Record<string, unknown> }> = [];
-      for (const e of eligible) {
+      // ADR 1250 D3 — the document restriction applies before the sort and the cut.
+      for (const e of rowsInDocuments(eligible, readDocumentIds(documentIds))) {
         const s = cosine(q, e.vector);
         results.push({ id: e.id, score: s, metadata: e.metadata });
       }
@@ -2018,8 +2045,17 @@ interface MediaAssetEntry {
   contentBase64: string;
   /** ADR 1168 — where the bytes live. Absent = inline in this row (every row
    *  written before ADR 1168, and every row on a host with no object storage).
-   *  `'blob'` = the object at `mediaBlobKey(tenantId, token)`. */
+   *  `'blob'` = the object at `blobKey` (or, on a row written before ADR 1219,
+   *  at `mediaBlobKey(tenantId, token)`). */
   bytesAt?: 'blob';
+  /** ADR 1219 D7 — the object key the bytes were WRITTEN under. Stored, never
+   *  re-derived: the tenant fold rewrites `tenantId` in this row but cannot move
+   *  the object, so a key recomputed from `tenantId` after a fold names an
+   *  object that is not there. Absent on inline rows and on `'blob'` rows
+   *  written before ADR 1219 (read with the derived key, `storedBlobKey`).
+   *  The fold leaves it alone: it rewrites only colon-bounded tenant segments,
+   *  and the tenant here is URI-encoded behind `media/`. */
+  blobKey?: string;
   contentType: string;
   /** Decoded asset size in bytes. */
   bytes: number;
@@ -2145,8 +2181,10 @@ export function mediaBlobTenantPrefix(tenantId: string): string {
   return `media/${encodeURIComponent(tenantId)}/`;
 }
 
-function mediaBlob(): BlobSurface {
-  return resolveSurface('blob', (s) => createBlob(_blobState, s), { tenantId: MEDIA_BLOB_ROOT });
+/** The media root's blob adapter, as the host sees it (ADR 1219 D5: with the
+ *  optional `getRange`). Host-internal: never placed in a run bundle. */
+function mediaBlob(): HostBlobSurface {
+  return resolveSurface<HostBlobSurface>('blob', (s) => createBlob(_blobState, s), { tenantId: MEDIA_BLOB_ROOT });
 }
 
 /**
@@ -2180,12 +2218,20 @@ async function readMediaEntryRaw(token: string): Promise<MediaAssetEntry | null>
   return (await _mediaAssets.get(token)) ?? (await _legacyMediaBytes.get(token));
 }
 
-async function deleteMediaBlob(e: Pick<MediaAssetEntry, 'tenantId' | 'token' | 'bytesAt'>): Promise<void> {
+/** ADR 1219 D7 — where a `'blob'` row's bytes are: the key stored at write
+ *  time, else (a row written before ADR 1219) the key derived from the row. A
+ *  pre-1219 row that was ALREADY folded derives the wrong key; that case is
+ *  recorded in ADR 1219 P1, not guessed at here. */
+function storedBlobKey(e: Pick<MediaAssetEntry, 'tenantId' | 'token' | 'blobKey'>): string {
+  return e.blobKey ?? mediaBlobKey(e.tenantId, e.token);
+}
+
+async function deleteMediaBlob(e: Pick<MediaAssetEntry, 'tenantId' | 'token' | 'bytesAt' | 'blobKey'>): Promise<void> {
   if (e.bytesAt !== 'blob') return;
   // Best effort, and never thrown: a failed delete leaves an orphan object that
   // the tenant-prefix purge or a bucket lifecycle rule removes; a throw here
   // would leave the ROW behind too, which is worse.
-  await mediaBlob().delete({ key: mediaBlobKey(e.tenantId, e.token) }).catch((err: unknown) => {
+  await mediaBlob().delete({ key: storedBlobKey(e) }).catch((err: unknown) => {
     log.warn('media_blob_delete_failed', { token: e.token.slice(0, 8), error: err instanceof Error ? err.message : String(err) });
   });
 }
@@ -2259,9 +2305,10 @@ export async function storeMediaAsset(
   // them. In that order a crash between the two leaves an orphan object (which
   // nothing references and a prefix purge removes), never a row with no bytes.
   let externalized = false;
+  const blobKey = mediaBlobKey(tenantId, token);
   if (mediaBytesTarget() === 'blob') {
     try {
-      const res = (await mediaBlob().put({ key: mediaBlobKey(tenantId, token), contentBase64: input.contentBase64, contentType: input.contentType })) as { ok?: boolean } | null | undefined;
+      const res = (await mediaBlob().put({ key: blobKey, contentBase64: input.contentBase64, contentType: input.contentType })) as { ok?: boolean } | null | undefined;
       externalized = res?.ok === true;
       if (!externalized) log.error('media_blob_put_refused', { token: token.slice(0, 8), note: 'storing inline instead' });
     } catch (err) {
@@ -2272,7 +2319,7 @@ export async function storeMediaAsset(
       log.error('media_blob_put_failed', { token: token.slice(0, 8), error: err instanceof Error ? err.message : String(err), note: 'storing inline instead' });
     }
   }
-  await _mediaAssets.put(externalized ? { ...meta, contentBase64: '', bytesAt: 'blob' } : { ...meta, contentBase64: input.contentBase64 });
+  await _mediaAssets.put(externalized ? { ...meta, contentBase64: '', bytesAt: 'blob', blobKey } : { ...meta, contentBase64: input.contentBase64 });
   maybeSweepExpiredMediaAssets();
   return { token, url: assetServeUrl(token), bytes, expiresAt: new Date(expiresAtMs).toISOString() };
 }
@@ -2284,6 +2331,66 @@ export async function storeMediaAsset(
  *  `media-asset-url-tenant-scoped` invariant (the token is unguessable, so a
  *  cross-tenant read requires already holding tenant A's token). */
 export async function resolveMediaAsset(token: string): Promise<MediaAssetEntry | null> {
+  const e = await resolveMediaRow(token);
+  if (!e) return null;
+  if (e.bytesAt !== 'blob') return e;
+  // ADR 1168 — the row points at an object: fetch it. A row whose object is
+  // gone resolves to null (the asset is unservable) and is logged loudly; it is
+  // NOT deleted here, so a transient read failure cannot destroy the pointer.
+  let got: { found?: boolean; contentBase64?: unknown } | null | undefined;
+  try {
+    got = (await mediaBlob().get({ key: storedBlobKey(e) })) as { found?: boolean; contentBase64?: unknown };
+  } catch (err) {
+    log.error('media_blob_get_failed', { token: token.slice(0, 8), error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
+  if (!got?.found || typeof got.contentBase64 !== 'string') {
+    log.error('media_blob_missing', { token: token.slice(0, 8), note: 'the row points at an object that is not there' });
+    return null;
+  }
+  return { ...e, contentBase64: got.contentBase64 };
+}
+
+/**
+ * ADR 1219 D5 (BLOB-7) — the first `maxBytes` of an asset's bytes, or null when
+ * the token is unknown, expired, another tenant's, or its object is missing.
+ * The tenant is checked BEFORE any object read.
+ *
+ *  - inline row: the prefix of the stored base64 is decoded, as before;
+ *  - `'blob'` row, adapter with `getRange`: one ranged read of `[0, maxBytes)`,
+ *    so a 4 MB image costs a 512 KiB fetch, not 4 MB;
+ *  - `'blob'` row, adapter without it: the old path, `get` and slice.
+ *
+ * Up to two bytes more than `maxBytes` may come back on the base64 paths (whole
+ * base64 quanta are decoded), which is what `readHead` always returned.
+ */
+export async function readMediaAssetHead(tenantId: string, token: string, maxBytes: number): Promise<Buffer | null> {
+  const e = await resolveMediaRow(token);
+  if (!e || e.tenantId !== tenantId) return null;
+  const quanta = Math.ceil(maxBytes / 3) * 4;
+  if (e.bytesAt !== 'blob') return Buffer.from(e.contentBase64.slice(0, quanta), 'base64');
+  const blob = mediaBlob();
+  const key = storedBlobKey(e);
+  try {
+    if (typeof blob.getRange === 'function') {
+      const got = await blob.getRange({ key, start: 0, length: maxBytes });
+      if (got.found) return got.bytes;
+    } else {
+      const got = (await blob.get({ key })) as { found?: boolean; contentBase64?: unknown };
+      if (got?.found && typeof got.contentBase64 === 'string') return Buffer.from(got.contentBase64.slice(0, quanta), 'base64');
+    }
+  } catch (err) {
+    log.error('media_blob_get_failed', { token: token.slice(0, 8), error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
+  log.error('media_blob_missing', { token: token.slice(0, 8), note: 'the row points at an object that is not there' });
+  return null;
+}
+
+/** The STORED row for a token (bytes not hydrated) after the legacy-prefix
+ *  migrate-on-read and the expired-on-read delete. Shared by the full read
+ *  (`resolveMediaAsset`) and the head read (`readMediaAssetHead`). */
+async function resolveMediaRow(token: string): Promise<MediaAssetEntry | null> {
   let e = await _mediaAssets.get(token);
   if (!e) {
     // #2 — fall back to the legacy `media:asset` byte-store + MIGRATE on read: an asset
@@ -2300,22 +2407,7 @@ export async function resolveMediaAsset(token: string): Promise<MediaAssetEntry 
     await removeMediaEntry(e);
     return null;
   }
-  if (e.bytesAt !== 'blob') return e;
-  // ADR 1168 — the row points at an object: fetch it. A row whose object is
-  // gone resolves to null (the asset is unservable) and is logged loudly; it is
-  // NOT deleted here, so a transient read failure cannot destroy the pointer.
-  let got: { found?: boolean; contentBase64?: unknown } | null | undefined;
-  try {
-    got = (await mediaBlob().get({ key: mediaBlobKey(e.tenantId, e.token) })) as { found?: boolean; contentBase64?: unknown };
-  } catch (err) {
-    log.error('media_blob_get_failed', { token: token.slice(0, 8), error: err instanceof Error ? err.message : String(err) });
-    return null;
-  }
-  if (!got?.found || typeof got.contentBase64 !== 'string') {
-    log.error('media_blob_missing', { token: token.slice(0, 8), note: 'the row points at an object that is not there' });
-    return null;
-  }
-  return { ...e, contentBase64: got.contentBase64 };
+  return e;
 }
 
 /** PROF-1 — extend a stored asset's expiry IN PLACE (tenant-checked, monotonic:
@@ -2456,13 +2548,15 @@ export async function moveInlineMediaBytesPage(afterToken: string | null, limit:
     if (e.expiresAtMs <= now) { await removeMediaEntry(e); continue; }
     if (!e.contentBase64) { skipped += 1; continue; } // nothing to move
     try {
-      const res = (await mediaBlob().put({ key: mediaBlobKey(e.tenantId, e.token), contentBase64: e.contentBase64, contentType: e.contentType })) as { ok?: boolean } | null | undefined;
+      const blobKey = mediaBlobKey(e.tenantId, e.token);
+      const res = (await mediaBlob().put({ key: blobKey, contentBase64: e.contentBase64, contentType: e.contentType })) as { ok?: boolean } | null | undefined;
       if (res?.ok !== true) { skipped += 1; continue; }
       // Read back before dropping the inline copy: the ONLY copy must be proven
       // readable and identical first.
-      const back = (await mediaBlob().get({ key: mediaBlobKey(e.tenantId, e.token) })) as { found?: boolean; contentBase64?: unknown };
+      const back = (await mediaBlob().get({ key: blobKey })) as { found?: boolean; contentBase64?: unknown };
       if (!back?.found || back.contentBase64 !== e.contentBase64) { skipped += 1; log.error('media_blob_move_verify_failed', { token: e.token.slice(0, 8) }); continue; }
-      const swapped = await _mediaAssets.compareAndSwap(e, { ...e, contentBase64: '', bytesAt: 'blob' });
+      // ADR 1219 D7 — the pointer records the key, so a later fold cannot lose it.
+      const swapped = await _mediaAssets.compareAndSwap(e, { ...e, contentBase64: '', bytesAt: 'blob', blobKey });
       if (swapped) moved += 1; else skipped += 1;
     } catch (err) {
       skipped += 1;
@@ -2487,16 +2581,43 @@ export async function countInlineMediaBytes(): Promise<{ rows: number; bytes: nu
 
 /** ADR 1168 — delete every media object under a tenant's prefix. Registered as a
  *  tenant purge hook: teardown removes the ROWS through the collection registry,
- *  and the rows are what named the objects, so the objects must go first. */
+ *  and the rows are what named the objects, so the objects must go first.
+ *
+ *  ADR 1219 D7 — first the objects the tenant's ROWS name. A tenant that adopted
+ *  another by a fold owns rows whose objects sit under the OLD tenant's prefix,
+ *  which the prefix walk below never lists. Then the prefix, which still covers
+ *  rows written before ADR 1219 and objects no row names (a crash between the
+ *  object write and the row write).
+ *
+ *  MEDIA-1 — the prefix walk SKIPS an object another tenant's row records as its
+ *  `blobKey`. After a fold the destination tenant's rows still name objects
+ *  under the OLD tenant's prefix, so a later purge of the old tenant must not
+ *  delete them: the destination's asset would stop resolving. Those objects go
+ *  when the destination tenant is purged (the named pass above) or the asset
+ *  is deleted. */
 export async function purgeTenantMediaBlobs(tenantId: string): Promise<number> {
+  if (!tenantId) return 0;
   const blob = mediaBlob();
   const prefix = mediaBlobTenantPrefix(tenantId);
   let removed = 0;
+  // Narrowed in the database by the tenant id's text; `matches` decides. Only
+  // keys OUTSIDE this tenant's prefix need it: the walk below removes the rest.
+  const named = await _mediaAssets.listContainingText(tenantId, (e) => e.tenantId === tenantId && e.bytesAt === 'blob' && typeof e.blobKey === 'string' && !e.blobKey.startsWith(prefix));
+  for (const e of named) {
+    const res = (await blob.delete({ key: storedBlobKey(e) }).catch(() => ({ ok: false }))) as { ok?: boolean } | null | undefined;
+    if (res?.ok) removed += 1;
+  }
   let cursor: string | undefined;
   for (let page = 0; page < 10_000; page++) {
     const r = (await blob.list({ prefix, ...(cursor ? { cursor } : {}) })) as { entries?: Array<{ key?: unknown }>; nextCursor?: string };
     for (const entry of r.entries ?? []) {
       if (typeof entry.key !== 'string') continue;
+      // MEDIA-1 — the token is the key's last segment (base64url, no `/`).
+      // A row that cannot be read keeps its object: an orphan can be swept later,
+      // a deleted object that another tenant's row names cannot be brought back.
+      let owner: Awaited<ReturnType<typeof readMediaEntryRaw>>;
+      try { owner = await readMediaEntryRaw(entry.key.slice(prefix.length)); } catch { continue; }
+      if (owner && owner.tenantId !== tenantId && owner.blobKey === entry.key) continue;
       const res = (await blob.delete({ key: entry.key }).catch(() => ({ ok: false }))) as { ok?: boolean } | null | undefined;
       if (res?.ok) removed += 1;
     }
@@ -2506,6 +2627,8 @@ export async function purgeTenantMediaBlobs(tenantId: string): Promise<number> {
   return removed;
 }
 registerTenantPurgeHook('media:blob-bytes', purgeTenantMediaBlobs);
+declarePurgeHook({ id: 'media:blob-bytes', owner: 'host', covers: ['external:media-blobs'],
+  description: 'Media file bytes in object storage under media/<tenant>/ (ADR 1168); the media:bytes rows that name them go through the collection walk' });
 
 /** Build a per-run scoped surface bundle. Inject into NodeContext at
  *  run kickoff. Each call gives the run a tenant-scoped view of the

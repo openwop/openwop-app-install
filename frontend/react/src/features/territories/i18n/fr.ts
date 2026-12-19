@@ -177,4 +177,7 @@ export const messages = {
   field_company: "Nom de l’entreprise",
   field_score: "Score du prospect",
   managerOnlyLifecycle: 'Seul un responsable des territoires peut activer ou archiver des modèles.',
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  tileError: 'Cette tuile n’a pas pu se charger.',
+  attainmentEmpty: 'Aucun modèle de territoires actif pour l’instant.',
 } as const;

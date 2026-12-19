@@ -973,17 +973,19 @@ rm -rf "$rgc"
 pbt="$(mktemp -d)"; pbs="$pbt/frontend/react/e2e/x.spec.ts-snapshots"; mkdir -p "$pbs"
 for n in a b; do printf 'mac-%s' "$n" > "$pbs/$n-chromium-darwin.png"; printf 'vm-%s' "$n" > "$pbs/$n-chromium-pinned.png"; done
 echo '{"version":1}' > "$pbt/frontend/react/e2e/pinned-baselines.lock.json"
+echo "test('x', async ({ page }) => { await expect(page).toHaveScreenshot('a.png'); });" > "$pbt/frontend/react/e2e/x.spec.ts"
 pbc() { node "$ROOT/scripts/check-pinned-baselines.mjs" --root "$pbt" "$@" 2>&1; }
 pbc --write >/dev/null; out="$(pbc)" && ok "pinned baselines: a lock written beside its images passes" || bad "pinned baselines: a fresh lock fails: $out"
 printf 'mac-a2' > "$pbs/a-chromium-darwin.png"
 out="$(pbc)"; rc=$?; [ "$rc" = 1 ] && grep -q 'x.spec.ts-snapshots/a-chromium: the -darwin image changed' <<< "$out" \
   && ok "pinned baselines: a -darwin image re-recorded alone FAILS, naming the pair" || bad "pinned baselines: a lone -darwin change passed (rc $rc): $out"
 pbc --write >/dev/null; rm "$pbs/b-chromium-pinned.png"
-out="$(pbc)"; [ $? = 1 ] && grep -q 'b-chromium: has a -darwin image but no -pinned twin' <<< "$out" \
+out="$(pbc)"; [ $? = 1 ] && grep -q 'b-chromium-pinned.png: missing (its -darwin twin exists' <<< "$out" \
   && ok "pinned baselines: a missing -pinned twin FAILS" || bad "pinned baselines: a missing twin passed: $out"
 rm "$pbs/b-chromium-darwin.png"
-out="$(pbc)"; [ $? = 1 ] && grep -q 'b-chromium: lock entry names no image' <<< "$out" \
-  && ok "pinned baselines: a lock entry with no images FAILS" || bad "pinned baselines: an orphan entry passed: $out"
+# ADR 1210 D1: -darwin is advisory now, so an entry whose images are both gone is a note.
+out="$(pbc)"; [ $? = 0 ] && grep -q 'b-chromium: stale "darwin" lock entry' <<< "$out" \
+  && ok "pinned baselines: a lock entry with no images is named as stale" || bad "pinned baselines: an orphan entry was not named: $out"
 rm -rf "$pbt"
 grep -qF 'node "$ROOT/scripts/check-pinned-baselines.mjs"' "$ROOT/scripts/ci.sh" \
   && ok "pinned baselines: the gate runs the check" || bad "pinned baselines: ci.sh does not run check-pinned-baselines.mjs"

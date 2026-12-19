@@ -123,8 +123,8 @@ describe('ADR 1170 P2 — exporters batch 7', () => {
   it('5. settings: A\'s prefs and BYOK counter; B\'s and the other tenant\'s absent', async () => {
     const { T, T2, A, B } = seed();
     await putUserPrefs(T, A, { personalBudget: { dailyTokenCap: 5000 }, privacy: { analyticsOptOut: true } });
-    await putUserPrefs(T, B, { personalBudget: { dailyTokenCap: 999 } });
-    await putUserPrefs(T2, A, { personalBudget: { dailyTokenCap: 123 } });
+    await putUserPrefs(T, B, { personalBudget: { dailyTokenCap: 4_242_421 } });
+    await putUserPrefs(T2, A, { personalBudget: { dailyTokenCap: 3_131_317 } });
     await incrementUserByokUsage(T, A, '2026-11-27', 10, 20);
     await incrementUserByokUsage(T, B, '2026-11-27', 7, 7);
     const p = await part(T, A, 'exportSettingsSubject');
@@ -132,8 +132,10 @@ describe('ADR 1170 P2 — exporters batch 7', () => {
     expect(rows(p, 'settingsByokUsage')).toEqual([expect.objectContaining({ userId: A, day: '2026-11-27', inputTokens: 10, outputTokens: 20 })]);
     const s = JSON.stringify(p.sections);
     expect(s).not.toContain(B);
-    expect(s).not.toContain('999');
-    expect(s).not.toContain('123');
+    // Sentinels, not '999'/'123': a 3-digit substring also matches export timestamps
+    // and generated ids by chance (train red 2026-12-06, tree 1b8fa3c8ebeb).
+    expect(s).not.toContain('4242421');
+    expect(s).not.toContain('3131317');
   });
 
   it('6. navigation: A\'s own layer and the tenant edit, without the tenant menu', async () => {

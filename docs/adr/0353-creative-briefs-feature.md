@@ -127,3 +127,26 @@ idempotent on `briefId`.
 | 2 | `mode: extraction|merge` create + ported validator · channel generator creates entities via the surface (toggle-gated, falls back to transient drafts) · vendor pack retired · channels pack 1.4.0 | same + `packs/feature.campaign-channels.nodes` |
 | 3 | Mood board via `media.select` + `needsAssetNote` gap + `creative-brief` usage-ref stamping | same |
 | 4 | `creative_brief` sharing resolver (APPROVED-only, demotion purges links, toggle-dark) + comments resource kind + PDF export (ADR 0057 renderer) | same |
+
+### Addition: a brief PDF is written for its reader (Campaign Studio PRO-05, part) — 2026-12-19
+
+The PDF route takes `audience`: `internal` (the default, unchanged), `contractor`
+or `agency`. Anything else is a 400, never the team's copy by default.
+
+| Section | internal | agency | contractor |
+|---|---|---|---|
+| Scene, subject, composition, camera, palette, platform spec | yes | yes | yes |
+| Messaging intent | yes | yes | no |
+| Directions | with reasons | with reasons | labels only |
+| Mood board | names and selection notes | names | names |
+| "Go shoot this" note | yes | no | no |
+| "Prepared for" line | no | yes | yes |
+
+An outside copy of a brief that is not approved says so in that line. The export
+is not refused: the same authenticated member can already export the team's
+copy, so refusing would only hide the warning. The public share page
+(`audience: 'shared'`) is unchanged.
+
+Not built: rights, deadlines and deliverable lists (the brief has no such
+fields), and a send step.
+

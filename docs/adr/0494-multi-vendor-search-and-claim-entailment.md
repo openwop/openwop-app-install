@@ -1,6 +1,10 @@
 # ADR 0494 — Multi-vendor web search, and claim-entailment as the next evidence rung
 
-Status: **Phase 1 implemented · Phase 2 implemented** (P2a fetch+extract, P2b entailment verdicts)
+Status: implemented — Phase 1 (decided 2026-12-19). Phase 2 left the repo with KickTodo (ADR 1031); claim entailment is rebuilt as a shared host capability in a new ADR
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** Phase 1 (multi-vendor search) is implemented. Phase 2 (fetch plus entailment verdicts, #2642) lived in `features/kicktodo-creator`, which left this repo with ADR 1031, so the host no longer has it. Follow-up: a NEW ADR rebuilds claim entailment as a shared host capability, for Campaign Studio grounding and research. That ADR is written with its build, not here.
+>
+> Prior Status line, kept for the record: **Phase 1 implemented · Phase 2 implemented** (P2a fetch+extract, P2b entailment verdicts)
 
 > **Status corrected 2026-08-10.** The top line read `Phase 2 Proposed` while §P2b's own
 > heading read `(implemented)` and its two open questions were both marked settled — the

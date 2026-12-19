@@ -6,7 +6,7 @@
  * other's positive control (`/operations` is feature-gated, so `hidden` applies).
  */
 import { describe, expect, it } from 'vitest';
-import { EMPTY_MENU_CONFIG } from '../../../chrome/navConfig/types.js';
+import { EMPTY_ADOPTER_MENU, EMPTY_MENU_CONFIG } from '../../../chrome/navConfig/types.js';
 import { resolveMenuPreview } from '../menuPreview.js';
 
 const authority = { admin: true, superadmin: true, scopes: [] };
@@ -16,7 +16,7 @@ describe('Menu Settings live preview parity', () => {
     const preview = resolveMenuPreview('user', EMPTY_MENU_CONFIG, {
       tenant: { headers: [], items: { '/operations': { hidden: true } } },
       user: EMPTY_MENU_CONFIG,
-    }, () => true, authority);
+    }, () => true, authority, EMPTY_ADOPTER_MENU);
     expect(preview.admin.flatMap((group) => group.items).some((item) => item.to === '/operations')).toBe(false);
   });
 
@@ -24,7 +24,18 @@ describe('Menu Settings live preview parity', () => {
     const preview = resolveMenuPreview('tenant', EMPTY_MENU_CONFIG, {
       tenant: EMPTY_MENU_CONFIG,
       user: { headers: [], items: { '/operations': { hidden: true } } },
-    }, () => true, authority);
+    }, () => true, authority, EMPTY_ADOPTER_MENU);
     expect(preview.admin.flatMap((group) => group.items).some((item) => item.to === '/operations')).toBe(true);
+  });
+
+  // ADR 1106 D2 — red if the preview drops the adopter layer: the editor would
+  // preview a menu the rails do not render.
+  it('both previews sit on the adopter layer', () => {
+    const adopter = { items: { '/operations': { hidden: true } }, headers: [] };
+    const bundle = { tenant: EMPTY_MENU_CONFIG, user: EMPTY_MENU_CONFIG };
+    for (const scope of ['user', 'tenant'] as const) {
+      const preview = resolveMenuPreview(scope, EMPTY_MENU_CONFIG, bundle, () => true, authority, adopter);
+      expect(preview.admin.flatMap((group) => group.items).some((item) => item.to === '/operations')).toBe(false);
+    }
   });
 });

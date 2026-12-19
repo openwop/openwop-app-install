@@ -52,21 +52,79 @@ export function sanitizeWhen(raw: unknown, index: number, key: string, earlierKe
   return { type: c.type, left: host.path, ...('value' in host ? { right: host.value } : {}) };
 }
 
+/** ADR 0558 — the step marker of a multi-page form. A row of the field list,
+ *  not a separate `pages[]` model, so every walker of `fields` keeps working.
+ *  It collects no value; its `when` decides whether the step it opens is shown. */
+export const PAGE_BREAK_TYPE = 'pageBreak';
+
+type ConditionRow = { key: string; when?: FieldWhen; type?: string };
+
 /**
- * The keys a visitor can see given `values`, in authored order. Judged
- * against the values of VISIBLE earlier fields only, so a hidden controller
- * hides its dependents.
+ * ADR 0558 — the visibility of every row given `values`, in authored order.
+ *
+ * - `visible`: the DATA fields a visitor can see (a page break is never in it).
+ * - `skipped`: data field key → the key of the page break whose step the
+ *   visitor's answers skip. A field in a skipped step is not shown, not
+ *   required, and a value posted for it is REFUSED by the submit path (user
+ *   decision 2026-12-19), unlike a field hidden by its own `when`, whose value
+ *   is dropped (ADR 0808).
+ *
+ * A step's condition is judged like a field's: against the values of VISIBLE
+ * earlier fields, so a field in a skipped step cannot reveal anything later.
  */
-export function visibleFieldKeys(fields: ReadonlyArray<{ key: string; when?: FieldWhen }>, values: Record<string, unknown>): Set<string> {
+export function fieldVisibility(fields: ReadonlyArray<ConditionRow>, values: Record<string, unknown>): { visible: Set<string>; skipped: Map<string, string> } {
   const visible = new Set<string>();
+  const skipped = new Map<string, string>();
   const seen: Record<string, unknown> = {};
+  let skippedBy: string | null = null;
   for (const f of fields) {
-    const shown = f.when === undefined
+    const holds = f.when === undefined
       || evaluateCondition(mapEdgeCondition(f.when, `field ${f.key}`), { fields: seen });
-    if (shown) {
+    if (f.type === PAGE_BREAK_TYPE) {
+      skippedBy = holds ? null : f.key;
+      continue;
+    }
+    if (skippedBy !== null) { skipped.set(f.key, skippedBy); continue; }
+    if (holds) {
       visible.add(f.key);
       if (values[f.key] !== undefined) seen[f.key] = values[f.key];
     }
   }
-  return visible;
+  return { visible, skipped };
 }
+
+/**
+ * The keys a visitor can see given `values`, in authored order. Judged
+ * against the values of VISIBLE earlier fields only, so a hidden controller
+ * hides its dependents. A field in a step skipped by its page break (ADR 0558)
+ * is not visible either, and a page break itself never is.
+ */
+export function visibleFieldKeys(fields: ReadonlyArray<ConditionRow>, values: Record<string, unknown>): Set<string> {
+  return fieldVisibility(fields, values).visible;
+}
+
+/**
+ * Campaign Studio FRM-03 — a condition judged once every answer is in (a form's
+ * ending). Same grammar and operators as `when`; `left` may name ANY field of the
+ * form, because nothing is rendered in order after the submit. `path` names the
+ * authored location in the refusal.
+ */
+export function sanitizeAnswerCondition(raw: unknown, path: string, keys: ReadonlySet<string>): FieldWhen {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new OpenwopError('validation_error', `${path} MUST be an edge condition object { type, left, right }.`, 400, { field: path });
+  }
+  const c = raw as WireEdgeCondition & Record<string, unknown>;
+  const host = mapEdgeCondition(c, path);
+  const m = LEFT.exec(host.path);
+  if (!m) throw new OpenwopError('validation_error', `${path}.left MUST be "fields.<key>" of a field of this form.`, 400, { field: path });
+  if (!keys.has(m[1]!)) {
+    throw new OpenwopError('validation_error', `${path}.left names "${m[1]}", which is not a field of this form.`, 400, { field: path, reason: 'field_missing' });
+  }
+  return { type: c.type, left: host.path, ...('value' in host ? { right: host.value } : {}) };
+}
+
+/** The first rule whose condition the kept answers meet, in authored order. */
+export function firstMatchingRule<T extends { when: FieldWhen }>(rules: ReadonlyArray<T>, values: Record<string, unknown>): T | undefined {
+  return rules.find((r) => evaluateCondition(mapEdgeCondition(r.when, 'ending'), { fields: values }));
+}
+

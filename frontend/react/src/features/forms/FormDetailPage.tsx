@@ -40,12 +40,13 @@ import { bidiIsolate } from '../../lib/bidi.js';
 import { ArrowDownIcon, ArrowUpIcon, ClipboardIcon, GlobeIcon, InboxIcon, LockIcon, PlusIcon, SaveIcon, SendIcon, TrashIcon } from '../../ui/icons/index.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
 import {
-  deleteForm, deleteSubmission, releaseSubmission, getForm, hostedFormUrl, listIntakeLists, listOrgs, listSubmissionsPage, publicFormUrl,
-  setFormStatus, updateForm, FIELD_TYPES, FormsRequestError,
-  type FieldType, type FormDef, type FormField, type IntakeBinding, type Submission,
+  deleteForm, deleteSubmission, releaseSubmission, retrySubmissionContact, getForm, hostedFormUrl, listIntakeLists, listOrgs, listSubmissionsPage, publicFormUrl,
+  setFormStatus, updateForm, FIELD_TYPES, FormsRequestError, isPageBreak,
+  type FieldType, type FormDef, type FormEnding, type FormField, type IntakeBinding, type Submission,
 } from './formsClient.js';
 import { statusChipClass } from './FormViews.js';
 import { FieldWhenEditor, controllerKeyOf, whenProblem } from './FieldWhenEditor.js';
+import { FormEndingsEditor, endingProblem, endingsForSave, followRename } from './FormEndingsEditor.js';
 import { effectiveKey, slug } from './fieldKeys.js';
 
 /** The SERVER's caps on authored strings (`formsService`: MAX_TITLE, MAX_LABEL,
@@ -114,7 +115,7 @@ type DraftField = FormField & { _rid: string };
 /** ADR 0246 — the intake routing draft. An empty `listId` means "not routed"
  *  (cleared on save); a set `listId` requires a `titleField`. */
 interface DraftIntake { listId: string; titleField: string; requesterField: string; notesField: string }
-interface Draft { title: string; fields: DraftField[]; createToContact: boolean; createTicket: boolean; emailOptInField: string; submitMessage: string; intake: DraftIntake }
+interface Draft { title: string; fields: DraftField[]; createToContact: boolean; createTicket: boolean; alertOnSubmission: boolean; strictSpamCheck: boolean; emailOptInField: string; submitMessage: string; endings: FormEnding[]; intake: DraftIntake }
 
 const EMPTY_INTAKE: DraftIntake = { listId: '', titleField: '', requesterField: '', notesField: '' };
 
@@ -136,6 +137,7 @@ const HELD_REASON_KEY: Record<NonNullable<Submission['flagged']>, string> = {
   honeypot: 'submissionHeldHoneypot',
   guard: 'submissionHeldGuard',
   burst: 'submissionHeldBurst',
+  timing: 'submissionHeldTiming',
 };
 
 /** ADR 0850 D2 — is the designated email opt-in a REQUIRED checkbox? */
@@ -156,6 +158,9 @@ function copy(text: string): void {
 // exactly that: the UI was recruiting the operator into the erasure-resurrection
 // D2 exists to prevent. It gets its own label, a non-danger chip, and a body line.
 const ERR_LABEL_KEY: Record<string, string> = { no_contact_fields: 'forms:errNoContactFields', contact_create_failed: 'forms:errContactCreateFailed', suppressed: 'forms:errSuppressed', erased: 'forms:errSuppressed', suppression_unreadable: 'forms:errSuppressionUnreadable' };
+/** Failures that can pass: the server tries again by itself, then a person can. */
+const RETRYABLE_ERRORS = new Set(['contact_create_failed', 'suppression_unreadable']);
+const deliveryFailed = (s: Submission): boolean => !s.contactId && !s.flagged && !s.erasedAt && s.error !== undefined && RETRYABLE_ERRORS.has(s.error);
 
 /** Hydrate the editable draft from a stored form. */
 function toDraft(f: FormDef): Draft {
@@ -164,8 +169,11 @@ function toDraft(f: FormDef): Draft {
     fields: f.fields.map((x) => ({ ...x, _rid: nextRid() })),
     createToContact: f.createToContact,
     createTicket: f.createTicket === true,
+    alertOnSubmission: f.alertOnSubmission === true,
+    strictSpamCheck: f.strictSpamCheck === true,
     emailOptInField: f.emailOptInField ?? '',
     submitMessage: f.submitMessage ?? '',
+    endings: f.endings ?? [],
     intake: f.intakeBinding
       ? { listId: f.intakeBinding.listId, titleField: f.intakeBinding.titleField, requesterField: f.intakeBinding.requesterField ?? '', notesField: f.intakeBinding.notesField ?? '' }
       : { ...EMPTY_INTAKE },
@@ -211,6 +219,8 @@ export function FormDetailPage(): JSX.Element {
     const over: string[] = [];
     if (overBy(draft.title, CAPS.title)) over.push(t('titleLabel'));
     if (overBy(draft.submitMessage, CAPS.submitMessage)) over.push(t('submitMessageLabel'));
+    // FRM-03 — an ending that cannot be saved, or could never be reached, is named.
+    draft.endings.forEach((e, idx) => { if (endingProblem(draft.fields, e)) over.push(t('blockerEnding', { n: idx + 1 })); });
     const seenKeys = new Set<string>();
     draft.fields.forEach((f, idx) => {
       if (overBy(f.label, CAPS.label) || overBy(f.description ?? '', CAPS.description)) over.push(f.label || f.key);
@@ -232,6 +242,10 @@ export function FormDetailPage(): JSX.Element {
       // option mismatch would otherwise ship a field that silently never shows.
       const problem = whenProblem(draft.fields, idx);
       if (problem) over.push(t(`blockerWhen_${problem}`, { label: f.label || effKey }));
+      // ADR 0558 — a page break with nothing after it (the end, or another
+      // break) opens an empty step; the server refuses it, so name it here.
+      const next = draft.fields[idx + 1];
+      if (isPageBreak(f) && (!next || isPageBreak(next))) over.push(t('blockerEmptyStep', { label: f.label || effKey }));
     });
     // ADR 0850 D2 — consent is never a condition of submitting. Mirrors the
     // server: moving INTO a required opt-in is blocked; a stored (pre-ADR)
@@ -396,6 +410,8 @@ export function FormDetailPage(): JSX.Element {
           ...f,
           key: effectiveKey(f),
           ...(f.type === 'select' ? { options: (f.options ?? []).map((o) => o.trim()).filter(Boolean) } : {}),
+          // ADR 0558 — a page break is never required (the server forces it too).
+          ...(isPageBreak(f) ? { required: false } : {}),
         }))
         .filter((f) => f.key && f.label.trim());
       const sm = draft.submitMessage.trim();
@@ -411,7 +427,7 @@ export function FormDetailPage(): JSX.Element {
           ...(draft.intake.notesField ? { notesField: draft.intake.notesField } : {}),
         };
       }
-      const saved = await updateForm(orgId, form.formId, { title: draft.title.trim() || t('untitledForm'), fields, createToContact: draft.createToContact, createTicket: draft.createTicket, emailOptInField: draft.emailOptInField || null, submitMessage: sm, intakeBinding });
+      const saved = await updateForm(orgId, form.formId, { title: draft.title.trim() || t('untitledForm'), fields, createToContact: draft.createToContact, createTicket: draft.createTicket, alertOnSubmission: draft.alertOnSubmission, strictSpamCheck: draft.strictSpamCheck, emailOptInField: draft.emailOptInField || null, submitMessage: sm, ...(draft.endings.length > 0 || (form.endings?.length ?? 0) > 0 ? { endings: endingsForSave(draft.endings) } : {}), intakeBinding });
       setForm(saved); setDirty(false);
       toast.success(t('saved'));
     } catch (e) { toastFailure(e, 'saveFailed'); }
@@ -518,7 +534,8 @@ export function FormDetailPage(): JSX.Element {
       // exporting only current fields silently dropped the orphaned columns
       // the keyRenameHint warns about — the exact truncation this exists to
       // prevent. Orphans use their raw key as the header.
-      const cols = form.fields.map((f) => f.key);
+      // ADR 0558 — a page break is a step marker with no answer: no column.
+      const cols = form.fields.filter((f) => !isPageBreak(f)).map((f) => f.key);
       for (const sub of all) for (const k of Object.keys(sub.values)) if (!cols.includes(k)) cols.push(k);
       const labelOf = (k: string): string => form.fields.find((f) => f.key === k)?.label || k;
       const header = [...cols.map(labelOf), t('csvSubmittedAt'), t('csvHeld'), t('csvDestination'), t('subMetaReferrer'), t('csvUtm'), t('csvContext')].map(esc).join(',');
@@ -637,6 +654,21 @@ export function FormDetailPage(): JSX.Element {
     } finally { setRowBusy(null); }
   }, [form, orgId, t, toastFailure, rowBusy]);
 
+  /** Send a lead to CRM again after the automatic attempts ran out. */
+  const retryContact = useCallback(async (sub: Submission) => {
+    if (!form || rowBusy) return;
+    setRowBusy(sub.submissionId);
+    try {
+      const r = await retrySubmissionContact(orgId, form.formId, sub.submissionId);
+      setSubs((prev) => (prev ?? []).map((s) => (s.submissionId === sub.submissionId ? r.submission : s)));
+      if (r.delivered) toast.success(t('retryContactDone'));
+      else toast.error(t('retryContactStill'));
+      refocusAfterRowAction(sub.submissionId);
+    } catch (e) {
+      toastFailure(e, 'retryContactFailed');
+    } finally { setRowBusy(null); }
+  }, [form, orgId, t, toastFailure, rowBusy]);
+
   /** ADR 0850 D7 — set or CLEAR a field's condition. Clearing deletes the key
    *  (an absent `when` is "always shown"), which a patch spread cannot express. */
   const setFieldWhen = (i: number, when: FormField['when'] | undefined): void => {
@@ -685,7 +717,9 @@ export function FormDetailPage(): JSX.Element {
         : fields;
       // A key change can orphan an intake mapping — prune it so save never emits
       // a dangling field reference (FE#1).
-      return { ...d, fields: followed, emailOptInField, intake: patch.key !== undefined ? pruneIntake(followed, d.intake) : d.intake };
+      // FRM-03 — an ending follows its question's rename on the same terms.
+      const endings = oldK && newK && oldK !== newK && !stillOwned ? followRename(d.endings, oldK, newK) : d.endings;
+      return { ...d, fields: followed, endings, emailOptInField, intake: patch.key !== undefined ? pruneIntake(followed, d.intake) : d.intake };
     });
   };
 
@@ -830,14 +864,20 @@ export function FormDetailPage(): JSX.Element {
           <p className="u-label-sm muted u-m-0">{t('keyRenameHint')}</p>
         ) : null}
         <span className="sr-only" aria-live="polite">{moveNotice}</span>
-        {draft.fields.map((f, i) => (
+        {draft.fields.map((f, i) => {
+          // ADR 0558 — a page break row: a step name, its one condition, and the
+          // move/remove controls. No required flag, help, sensitivity or autofill.
+          const brk = isPageBreak(f);
+          const stepNo = draft.fields.slice(0, i + 1).filter(isPageBreak).length + (draft.fields[0] && isPageBreak(draft.fields[0]) ? 0 : 1);
+          return (
           <div key={f._rid} className="surface-inset u-grid u-gap-1">
+            {brk ? <p className="u-label-sm muted u-m-0">{t('pageBreakRowHint', { n: stepNo })}</p> : null}
             {/* ADR 0850 D7 — conditional visibility is AUTHORED here now (ADR 0808
                 shipped the model; this page could only display it). A condition
                 that can never be met is a named save blocker above. */}
             <FieldWhenEditor fields={draft.fields} index={i} onChange={(when) => setFieldWhen(i, when)} />
             <div className="u-flex u-gap-1 u-items-center u-wrap">
-              <input value={f.label} onChange={(e) => patchField(i, { label: e.target.value })} placeholder={t('fieldLabelPlaceholder')} aria-label={t('fieldLabelAria')} className="u-flex-1" />
+              <input value={f.label} onChange={(e) => patchField(i, { label: e.target.value })} placeholder={t(brk ? 'pageBreakLabelPlaceholder' : 'fieldLabelPlaceholder')} aria-label={t(brk ? 'pageBreakLabelPlaceholder' : 'fieldLabelAria')} className="u-flex-1" />
               <input
                 value={f.key} onChange={(e) => patchField(i, { key: e.target.value })}
                 placeholder={t('fieldKeyPlaceholder')} aria-label={t('fieldKeyAria')} className="u-w-auto"
@@ -849,7 +889,7 @@ export function FormDetailPage(): JSX.Element {
                 {/* R2 FRM2-11 — human labels, not raw catalog ids, x4 locales. */}
                 {FIELD_TYPES.map((ft) => <option key={ft} value={ft}>{t(`fieldType_${ft}`)}</option>)}
               </select>
-              <label className="u-label-sm u-flex u-gap-1 u-items-center"><input type="checkbox" checked={f.required} onChange={(e) => patchField(i, { required: e.target.checked })} /> {t('fieldRequired')}</label>
+              {brk ? null : <label className="u-label-sm u-flex u-gap-1 u-items-center"><input type="checkbox" checked={f.required} onChange={(e) => patchField(i, { required: e.target.checked })} /> {t('fieldRequired')}</label>}
               {/* R2 FRM2-10 — keyboard-reachable reordering (rows are keyed by
                   _rid, so DOM identity — and focus — survives the swap). The
                   move is announced via the list-level live region below. */}
@@ -913,6 +953,7 @@ export function FormDetailPage(): JSX.Element {
               role="status"
             >{keyInvalid(f.key) ? t('fieldKeyInvalid') : ''}</span>
             <CharCount value={f.label} max={CAPS.label} />
+            {brk ? null : (<>
             {/* UX_UPGRADE-forms F-G1 — optional per-field help text. Its own
                 row so it can breathe at the width the guidance needs. */}
             <input
@@ -964,10 +1005,13 @@ export function FormDetailPage(): JSX.Element {
                 </select>
               </label>
             ) : null}
+            </>)}
           </div>
-        ))}
-        <div className="u-flex u-justify-start">
+          );
+        })}
+        <div className="u-flex u-justify-start u-gap-2">
           <Button variant="quiet" onClick={() => editDraft((d) => ({ ...d, fields: [...d.fields, { key: '', label: '', type: 'text', required: false, _rid: nextRid() }] }))}><PlusIcon /> {t('addField')}</Button>
+          <Button variant="quiet" onClick={() => editDraft((d) => ({ ...d, fields: [...d.fields, { key: '', label: '', type: 'pageBreak', required: false, _rid: nextRid() }] }))}><PlusIcon /> {t('addPageBreak')}</Button>
         </div>
 
         {/* ADR 0330 §D4 — the CRM destination is an OPTIONAL integration:
@@ -994,6 +1038,24 @@ export function FormDetailPage(): JSX.Element {
         ) : draft.createTicket ? (
           <Notice variant="info">{t('ticketDisabledNotice')}</Notice>
         ) : null}
+        {/* FRM-11 — tell the form's creator in the app when a response arrives.
+            Per form, off by default; the alert names the form, never the answers. */}
+        <label className="u-label-sm u-flex u-gap-1 u-items-center">
+          <input type="checkbox" checked={draft.alertOnSubmission} onChange={(e) => editDraft((d) => ({ ...d, alertOnSubmission: e.target.checked }))} />
+          {t('alertOnSubmission')}
+        </label>
+        {draft.alertOnSubmission ? <p className="muted u-fs-12 u-m-0">{t('alertOnSubmissionHelp')}</p> : null}
+        {/* FRM-06 — every form holds a submission sent faster than a person
+            can type. This opt-in also holds one that arrives without the
+            form's timer, which a cached page or an old open tab can cause, so
+            the trade is said beside the box. */}
+        <div>
+          <label className="u-label-sm u-flex u-gap-1 u-items-center">
+            <input type="checkbox" checked={draft.strictSpamCheck} aria-describedby="form-strict-spam-hint" onChange={(e) => editDraft((d) => ({ ...d, strictSpamCheck: e.target.checked }))} />
+            {t('strictSpamCheck')}
+          </label>
+          <p id="form-strict-spam-hint" className="u-label-sm muted u-m-0">{t('strictSpamCheckHint')}</p>
+        </div>
         {/* ADR 0338 §D1 — designate ONE checkbox field as the explicit
             email marketing opt-in (renders only when email is enabled
             and a checkbox field exists). */}
@@ -1036,6 +1098,7 @@ export function FormDetailPage(): JSX.Element {
           <input value={draft.submitMessage} onChange={(e) => editDraft((d) => ({ ...d, submitMessage: e.target.value }))} placeholder={t('submitMessagePlaceholder')} />
           <CharCount value={draft.submitMessage} max={CAPS.submitMessage} />
         </label>
+        <FormEndingsEditor fields={draft.fields} endings={draft.endings} onChange={(endings) => editDraft((d) => ({ ...d, endings }))} />
 
         {/* ADR 0246 — route submissions to a priority-matrix intake list. */}
         <div className="surface-inset u-gap-2 u-flex u-flex-col">
@@ -1052,7 +1115,7 @@ export function FormDetailPage(): JSX.Element {
                   re-saving is an explicit choice (FE#3). While still loading
                   (null), render the saved value so the select isn't blank. */}
               {draft.intake.listId && !(intakeLists ?? []).some((l) => l.id === draft.intake.listId)
-                ? <option value={draft.intake.listId}>{intakeLists === null ? t('common:loading') : t('intakeListUnknown')}</option> : null}
+                ? <option value={draft.intake.listId}>{intakeLists === null && !intakeListsFailed ? t('common:loading') : t('intakeListUnknown')}</option> : null}
             </select>
           </label>
           {intakeListsFailed ? <p className="u-label-sm u-m-0 muted" role="alert">{t('intakeListsFailed')}</p>
@@ -1070,7 +1133,7 @@ export function FormDetailPage(): JSX.Element {
                     <label key={slot} className="u-label-sm u-flex-1">{t(`intake_${slot}`)}
                       <select value={draft.intake[slot]} onChange={(e) => editDraft((d) => ({ ...d, intake: { ...d.intake, [slot]: e.target.value } }))}>
                         <option value="">{slot === 'titleField' ? t('intakePickRequired') : t('intakePickOptional')}</option>
-                        {draft.fields.filter((f) => f.key.trim()).map((f) => <option key={f._rid} value={f.key}>{f.label || f.key}</option>)}
+                        {draft.fields.filter((f) => f.key.trim() && !isPageBreak(f)).map((f) => <option key={f._rid} value={f.key}>{f.label || f.key}</option>)}
                       </select>
                     </label>
                   ))}
@@ -1205,7 +1268,7 @@ export function FormDetailPage(): JSX.Element {
                     <span className="chip chip--warning" title={t(HELD_REASON_KEY[s.flagged])}>
                       {t('submissionHeld')}
                     </span>
-                  ) : s.contactId ? <span className="chip chip--success">{t('submissionContact')}</span> : s.error === 'suppressed' || s.error === 'erased' ? <span className="chip chip--muted" title={t('errSuppressedBody')}>{t('errSuppressed')}</span> : s.error ? <span className="chip chip--danger">{t(ERR_LABEL_KEY[s.error] ?? 'forms:submissionError')}</span> : null}
+                  ) : s.contactId ? <span className="chip chip--success">{t('submissionContact')}</span> : s.error === 'suppressed' || s.error === 'erased' ? <span className="chip chip--muted" title={t('errSuppressedBody')}>{t('errSuppressed')}</span> : deliveryFailed(s) && s.sinkRetry?.nextAt ? <span className="chip chip--warning">{t('contactRetrying')}</span> : s.error ? <span className="chip chip--danger">{t(ERR_LABEL_KEY[s.error] ?? 'forms:submissionError')}</span> : null}
                   {s.releasedAt ? <span className="chip chip--muted" title={formatDateTime(s.releasedAt)}>{t('submissionReleased')}</span> : null}
                   <span className="u-label-sm" title={s.createdAt}>{formatDateTime(s.createdAt)}</span>
                 </summary>
@@ -1222,6 +1285,12 @@ export function FormDetailPage(): JSX.Element {
                   ) : null}
                   {s.error === 'suppressed' || s.error === 'erased' ? (
                     <div key="suppressed"><dt className="muted">{t('errSuppressed')}</dt><dd className="muted">{t('errSuppressedBody')}</dd></div>
+                  ) : null}
+                  {deliveryFailed(s) ? (
+                    <div key="delivery">
+                      <dt className="muted">{t(ERR_LABEL_KEY[s.error ?? ''] ?? 'forms:submissionError')}</dt>
+                      <dd className="muted">{s.sinkRetry?.nextAt ? t('contactRetryingBody', { when: formatDateTime(s.sinkRetry.nextAt) }) : t('contactFailedBody')}</dd>
+                    </div>
                   ) : null}
                 </dl>
                 {/* FORM-BUDGET-1 — the discard, on HELD rows only. The
@@ -1240,6 +1309,9 @@ export function FormDetailPage(): JSX.Element {
                   // Issue 5960 — a clean row's Delete, quiet rather than filled
                   // red: it is a housekeeping action on a row that is not in trouble.
                   <div className="u-flex u-justify-end u-gap-1 u-p-2">
+                    {deliveryFailed(s) && !s.sinkRetry?.nextAt ? (
+                      <Button variant="secondary" size="sm" disabled={rowBusy !== null} onClick={() => void retryContact(s)}>{t('retryContact')}</Button>
+                    ) : null}
                     <Button variant="quiet" size="sm" loading={rowBusy === s.submissionId} disabled={rowBusy !== null} onClick={() => void deleteCleanSubmission(s)}>{t('deleteSubmission')}</Button>
                   </div>
                 )}

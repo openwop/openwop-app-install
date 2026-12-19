@@ -53,3 +53,18 @@ export async function sendReportForReview(orgId: string, definitionId: string): 
 export async function listReports(orgId: string): Promise<ClientReport[]> {
   return (await get<{ reports: ClientReport[] }>(`${base(orgId)}/reports`)).reports;
 }
+
+/** ADR 0957 P2 — one client contact's link to a published report. The URL is
+ *  returned once, here; `emailed: false` means no email went out and the
+ *  operator has to pass the link on. */
+export interface SentReportLink { collaboratorId: string; displayName: string; email: string; url: string; expiresAt?: string; emailed: boolean }
+
+/** Send a published report to the client's active contacts (one link each).
+ *  409 reasons: `portal_off`, `client_inactive`, `report_not_published`, `no_client_contact`. */
+export async function sendReportLinks(orgId: string, reportId: string): Promise<SentReportLink[]> {
+  return (await post<{ links: SentReportLink[] }>(`${base(orgId)}/reports/${encodeURIComponent(reportId)}/links`, {})).links;
+}
+/** Withdraw a published report: its client links stop working. Needs member management (403 otherwise). */
+export async function withdrawReport(orgId: string, reportId: string): Promise<ClientReport> {
+  return (await post<{ report: ClientReport }>(`${base(orgId)}/reports/${encodeURIComponent(reportId)}/withdraw`, {})).report;
+}

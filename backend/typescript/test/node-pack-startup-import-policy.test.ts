@@ -24,25 +24,37 @@ vi.mock('../src/host/featureDefaultOrgs.js', async (original) => {
   } };
 });
 
-let fixture: ReturnType<typeof signedRegistry> | undefined;
+// Fixture, env and the app's module graph load at COLLECTION time, not inside
+// beforeAll: importing src/index.js transforms and evaluates the whole server
+// graph, which scales with machine load, and inside the hook it was charged to
+// the 30 s hookTimeout (this file timed out even alone at 33 s on a loaded
+// machine). Collection has no timer. The env overrides are still in place before
+// any app module reads them; createApp, the install it performs and every
+// observation stay exactly where they were.
+const fixture = signedRegistry('startup', ['1.1.0']);
 let environment: ReturnType<typeof captureLocalEnvironment> | undefined;
+let modules: { seam: typeof import('../src/routes/authTestSeam.js'); index: typeof import('../src/index.js') };
+try {
+  boundary.packDir = fixture.packDir; boundary.name = fixture.name;
+  environment = captureLocalEnvironment(localOverrides(fixture.packDir, fixture.registry, fixture.name + '@1.1.0', '', false));
+  modules = { seam: await import('../src/routes/authTestSeam.js'), index: await import('../src/index.js') };
+} catch (error) {
+  try { fixture.close(); } finally { environment?.restore(); }
+  throw error;
+}
 let app: Awaited<ReturnType<typeof import('../src/index.js')['createApp']>> | undefined;
 beforeAll(async () => {
-  fixture = signedRegistry('startup', ['1.1.0']);
-  boundary.packDir = fixture.packDir; boundary.name = fixture.name;
+  if (!environment) throw new Error('Local environment fixture was not captured');
   expect(existsSync(join(fixture.packDir, fixture.name)), 'owned target starts absent').toBe(false);
-  environment = captureLocalEnvironment(localOverrides(fixture.packDir, fixture.registry, fixture.name + '@1.1.0', '', false));
-  const { testAuthSeamStartupError } = await import('../src/routes/authTestSeam.js');
   // Evaluate the real deployment refusal against the unmodified initial env,
   // before constructing an app or serving any test seam.
-  expect(testAuthSeamStartupError({ ...environment.original, OPENWOP_TEST_AUTH_ENABLED: 'true' }), 'local fixture admission').toBeNull();
-  const { createApp } = await import('../src/index.js');
-  app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'node-policy-startup', serviceVersion: '0.0.0', enableConsoleTracer: false });
+  expect(modules.seam.testAuthSeamStartupError({ ...environment.original, OPENWOP_TEST_AUTH_ENABLED: 'true' }), 'local fixture admission').toBeNull();
+  app = await modules.index.createApp({ port: 0, storageDsn: 'memory://', serviceName: 'node-policy-startup', serviceVersion: '0.0.0', enableConsoleTracer: false });
 });
-afterAll(() => { try { fixture?.close(); } finally { environment?.restore(); } });
+afterAll(() => { try { fixture.close(); } finally { environment?.restore(); } });
 
 it('cold requested-version installation completes before the actual post-install bootstrap boundary and first lazy execution', async () => {
-  if (!fixture || !app) throw new Error('Real cold app did not finish fixture admission');
+  if (!app) throw new Error('Real cold app did not finish fixture admission');
   // If createApp drops its await, this real synchronous next-call observation
   // sees an absent marker while the installer is suspended on its first fetch.
   expect(boundary.observations).toEqual([{ version: '1.1.0', marker: true }]);

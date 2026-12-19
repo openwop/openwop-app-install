@@ -60,4 +60,18 @@ export const messages = {
   missed: "Perdida",
   inertHint: "No tiene un flujo de trabajo que ejecutar, así que no se ejecuta nada.",
   creatorErasedHint: "La persona que la creó fue eliminada, así que no se puede reanudar. Elimínala.",
+  // Dashboard tile copy, moved here with the tiles (core-shrink S8, ADR 1241; ADR 0490: a tile reads only its own feature's namespace).
+  briefingSeedPrompt: 'Configura un resumen matutino recurrente para mí: cada día laborable a las 8:00, resume lo que cambió en este espacio de trabajo y lo que necesita mi atención hoy.',
+  tileError: 'No se pudo cargar este mosaico.',
+  briefingGone: 'Esa conversación ya no existe o no es visible para ti. Elige otro chat programado.',
+  briefingPickLabel: 'Mostrar la última actualización de',
+  briefingPickPlaceholder: 'Elige un chat programado…',
+  briefingSaving: 'Guardando…',
+  briefingSave: 'Guardar',
+  briefingEmpty: 'Aún no hay chats de agentes programados. Pide a un agente que te envíe un resumen recurrente.',
+  briefingCreateCta: 'Crear un resumen matutino',
+  briefingNotRunYet: 'Este resumen aún no ha producido una actualización — aparecerá aquí después de la próxima ejecución programada.',
+  briefingOpen: 'Abrir conversación',
+  briefingAgentFallback: 'Agente',
+  scheduledAgentsEmpty: 'No hay agentes programados próximos que puedas ver.',
 } as const;

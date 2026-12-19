@@ -39,7 +39,11 @@ export type FunnelStepKind = (typeof FUNNEL_STEP_KINDS)[number];
 
 export interface StepRule { when?: { outcome?: 'accepted' | 'declined'; utm?: { key: string; value: string } }; goto: string }
 export interface StepExperimentVariant { key: string; pageId: string | null; weight: number }
-export interface StepExperiment { experimentId: string; status: 'running' | 'stopped'; variants: StepExperimentVariant[]; createdAt: string }
+export interface StepExperiment {
+  experimentId: string; status: 'running' | 'stopped'; variants: StepExperimentVariant[]; createdAt: string;
+  /** EXP-04 — the step whose split this one shares its visitor groups with. */
+  sameVisitorsAsStepId?: string;
+}
 export interface FunnelStep {
   stepId: string; kind: FunnelStepKind; pageId: string; name?: string; routing?: StepRule[]; experiment?: StepExperiment;
   /** ADR 0948 D4 — webinar steps bind a same-org webinar; application steps a same-org form. */
@@ -54,14 +58,26 @@ export interface Funnel {
   completionCta?: { label: string; url: string };
   /** ADR 0948 P6a — a live custom domain of this org (links use it once funnels are served there). */
   primaryHostname?: string;
+  /** FUN-06 — the routing mistakes of the funnel as saved. Read-only, and present only
+   *  on `getFunnel` (the server works them out; they are never sent back). */
+  structureProblems?: FunnelStructureProblem[];
+}
+/** FUN-06 — one routing mistake (backend `funnelStructure.ts`). `blocksPublish` is the
+ *  server's verdict: a publish is refused while one of these is true. */
+export interface FunnelStructureProblem {
+  kind: 'unreachable_step' | 'no_way_out' | 'rule_never_used';
+  stepId: string; position: number; rule?: number; blocksPublish: boolean;
 }
 export interface Org { orgId: string; name: string }
 
 /** ADR 1023 D5 — `views` are distinct visitors (first view), `completions` how many
  *  of THOSE viewers completed the step, `unattributed` completions with no tracked
  *  view (never part of `conversion`; absent from an older backend). */
-export interface StepStatRow { stepId: string; kind: string; name?: string; views: number; completions: number; unattributed?: number; revenue: number; orders: number; conversion: number | null; revenueByCurrency?: Record<string, number> }
-export interface FunnelStats { funnelId: string; steps: StepStatRow[]; days: Array<{ day: string; steps: Record<string, { views: number; completions: number; unattributed?: number; revenue: number; orders: number }> }>; eventWindow: number; rebuiltAt: string | null }
+export interface StepStatRow { stepId: string; kind: string; name?: string; views: number; completions: number; unattributed?: number; revenue: number; orders: number; conversion: number | null; revenueByCurrency?: Record<string, number>;
+  /** ANL-04 — the range the median first-view-to-completion time falls in. `bucket`
+   *  is null under five timed completions; the field is absent from an older backend. */
+  typicalTime?: { timed: number; bucket: number | null; fromSeconds: number | null; toSeconds: number | null } }
+export interface FunnelStats { funnelId: string; steps: StepStatRow[]; /** FUN-07 — the period the numbers cover. Absent from an older backend (all time). */ period?: { days: number | null; since: string | null }; days: Array<{ day: string; steps: Record<string, { views: number; completions: number; unattributed?: number; revenue: number; orders: number }> }>; eventWindow: number; rebuiltAt: string | null }
 
 export interface VariantResult { key: string; pageId: string | null; weight: number; sessions: number; conversions: number; conversionRate: number; zScore: number | null; significant: boolean | null; insufficientSample: boolean }
 export interface ExperimentResults {
@@ -105,11 +121,20 @@ export interface FunnelDraft { name: string; slug?: string; steps?: Array<Pick<F
 export async function getFunnel(orgId: string, funnelId: string): Promise<Funnel> {
   const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}`, { headers: authedHeaders(), ...fetchOpts });
   // The existing GET response wraps the entity beside its public URL.
-  return (await parse<{ funnel: Funnel; publicUrl: string }>(res)).funnel;
+  const body = await parse<{ funnel: Funnel; publicUrl: string; structureProblems?: FunnelStructureProblem[] }>(res);
+  // Absent from a backend older than this client: then nothing is claimed either way.
+  return body.structureProblems ? { ...body.funnel, structureProblems: body.structureProblems } : body.funnel;
 }
 
 export async function createFunnel(orgId: string, draft: FunnelDraft): Promise<Funnel> {
   const res = await fetch(orgBase(orgId), { method: 'POST', headers: jsonHeaders(), body: JSON.stringify(draft), ...fetchOpts });
+  return (await parse<{ funnel: Funnel }>(res)).funnel;
+}
+
+/** FUN-10 — a draft copy of a funnel in the same workspace (new step ids, routing kept,
+ *  no experiments, not published). `name` is the copy's name, localized by the caller. */
+export async function cloneFunnel(orgId: string, funnelId: string, name: string): Promise<Funnel> {
+  const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}/clone`, { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ name }), ...fetchOpts });
   return (await parse<{ funnel: Funnel }>(res)).funnel;
 }
 
@@ -131,8 +156,12 @@ export const publishFunnel = (orgId: string, funnelId: string): Promise<Funnel> 
 export const unpublishFunnel = (orgId: string, funnelId: string): Promise<Funnel> => lifecycle(orgId, funnelId, 'unpublish');
 export const archiveFunnel = (orgId: string, funnelId: string): Promise<Funnel> => lifecycle(orgId, funnelId, 'archive');
 
-export async function getFunnelStats(orgId: string, funnelId: string): Promise<FunnelStats> {
-  const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}/stats`, { headers: authedHeaders(), ...fetchOpts });
+/** FUN-07 — the periods the stats read offers. `null` is every day there is. */
+export const FUNNEL_STATS_PERIODS = [7, 30, 90] as const;
+export type FunnelStatsPeriod = (typeof FUNNEL_STATS_PERIODS)[number] | null;
+
+export async function getFunnelStats(orgId: string, funnelId: string, days?: FunnelStatsPeriod): Promise<FunnelStats> {
+  const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}/stats${days ? `?days=${days}` : ''}`, { headers: authedHeaders(), ...fetchOpts });
   return parse<FunnelStats>(res);
 }
 
@@ -141,8 +170,8 @@ export async function rebuildFunnelStats(orgId: string, funnelId: string): Promi
   await parse<{ ok: boolean }>(res);
 }
 
-export async function setStepExperiment(orgId: string, funnelId: string, stepId: string, variants: StepExperimentVariant[]): Promise<Funnel> {
-  const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}/steps/${encodeURIComponent(stepId)}/experiment`, { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ variants }), ...fetchOpts });
+export async function setStepExperiment(orgId: string, funnelId: string, stepId: string, variants: StepExperimentVariant[], sameVisitorsAs?: string): Promise<Funnel> {
+  const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}/steps/${encodeURIComponent(stepId)}/experiment`, { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ variants, ...(sameVisitorsAs ? { sameVisitorsAs } : {}) }), ...fetchOpts });
   return (await parse<{ funnel: Funnel }>(res)).funnel;
 }
 
@@ -154,6 +183,28 @@ export async function stopStepExperiment(orgId: string, funnelId: string, stepId
 export async function getExperimentResults(orgId: string, funnelId: string, stepId: string): Promise<ExperimentResults> {
   const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}/steps/${encodeURIComponent(stepId)}/experiment/results`, { headers: authedHeaders(), ...fetchOpts });
   return parse<ExperimentResults>(res);
+}
+
+/** FUN-12 — one stop on a test run (backend `funnelTestRun.ts`). */
+export interface TestRunStop {
+  stepId: string; position: number; kind: string; name?: string; pageId: string;
+  arrivedBy: 'start' | 'rule' | 'order'; rule?: number; outcome?: 'accepted' | 'declined';
+}
+export interface TestRunResult { path: TestRunStop[]; end: 'complete' | 'loop' | 'empty'; loopStepId?: string }
+export interface TestRunVisitor { utm?: Record<string, string>; outcomes?: Record<string, 'accepted' | 'declined'> }
+
+/** FUN-12 — the path one described visitor would take through the funnel as SAVED.
+ *  A read: nothing is recorded. `utm` keys are bare (`source`, not `utm_source`). */
+export async function testRunFunnel(orgId: string, funnelId: string, visitor: TestRunVisitor): Promise<TestRunResult> {
+  const q = new URLSearchParams();
+  for (const [key, value] of Object.entries(visitor.utm ?? {})) if (value.trim()) q.set(`utm_${key}`, value.trim());
+  for (const outcome of ['accepted', 'declined'] as const) {
+    const ids = Object.entries(visitor.outcomes ?? {}).filter(([, o]) => o === outcome).map(([stepId]) => stepId);
+    if (ids.length > 0) q.set(outcome, ids.join(','));
+  }
+  const query = q.toString();
+  const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}/test-run${query ? `?${query}` : ''}`, { headers: authedHeaders(), ...fetchOpts });
+  return parse<TestRunResult>(res);
 }
 
 /** ADR 0339 — the hosted SPA viewer URL (share this); the JSON API URL below

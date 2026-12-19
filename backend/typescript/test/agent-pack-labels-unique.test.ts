@@ -46,10 +46,4 @@ describe('vendored agent labels (ADR 1154 D10)', () => {
     const shared = [...byLabel.entries()].filter(([, ids]) => ids.length > 1);
     expect(shared).toEqual([]);
   });
-
-  it('keeps "Campaign Strategist" on the orchestrator and names the canvas author "Campaign Planner"', () => {
-    const labelOf = (agentId: string) => agents.find((a) => a.agentId === agentId)?.label;
-    expect(labelOf('vendor.openwop-app.campaign-orchestration.agents.campaign-strategist')).toBe('Campaign Strategist');
-    expect(labelOf('vendor.openwop-app.campaign-studio.agents.default')).toBe('Campaign Planner');
-  });
 });

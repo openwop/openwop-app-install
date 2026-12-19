@@ -15,6 +15,7 @@ import type { ChatSubjectContextRequest } from '../../host/chatSubjectContextPro
 import { createLogger } from '../../observability/logger.js';
 import { currentState, findLedgerById, getLedger, stateAt } from './ledgerStore.js';
 import { readTeamLedgerStamp } from './runStamp.js';
+import { teamLedgerEnabled } from './toggle.js';
 import type { LedgerState } from './types.js';
 
 const RECENT_DECISIONS = 5;
@@ -69,6 +70,7 @@ async function recentDecisionTitles(project: Project, state: LedgerState): Promi
  */
 export async function teamLedgerChatContextProvider(req: ChatSubjectContextRequest): Promise<string | undefined> {
   if (req.ownerSubject.kind !== 'project') return undefined;
+  if (!(await teamLedgerEnabled(req.tenantId))) return undefined; // core-shrink W2c — live per turn
   const project = await getProject(req.tenantId, req.ownerSubject.id);
   if (!project) return undefined;
   if ((await resolveProjectAccess(req.tenantId, project.id, req.callerUserId)) === 'none') return undefined;

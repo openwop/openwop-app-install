@@ -284,7 +284,7 @@ describe('ADR 0835 D1 — honest-off and the no-caller-named-service ratchet', (
     // The only OTHER references, each reviewed: the runtime-posture GET of the
     // host's OWN service (K_SERVICE from the platform, read-only — ADR 0742) and
     // a comment. Anything new here is a new Cloud Run caller: review its name source.
-    const REVIEWED = ['features/publishing/routes.ts', 'features/runtime-posture/liveRead.ts'];
+    const REVIEWED = ['host/siteShell.ts', 'features/runtime-posture/liveRead.ts'];
     expect(hits.filter((h) => !REVIEWED.includes(h)).sort()).toEqual(['features/app-builder/deploy/adapter.ts']);
     const adapter = readFileSync(join(SRC, 'features/app-builder/deploy/adapter.ts'), 'utf8');
     const verbs = adapter.slice(adapter.indexOf('export function makeCloudRunAdapter'));

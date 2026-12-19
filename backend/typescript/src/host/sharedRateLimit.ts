@@ -102,7 +102,11 @@ function takeLocal(id: string, limit: number, cost: number, windowEnd: number, n
 
 function unavailable(scope: string, err: unknown): OpenwopError {
   log.warn('shared_rate_limit_unavailable', { scope, error: err instanceof Error ? err.message : String(err) });
-  return new OpenwopError('service_unavailable', 'This is briefly unavailable. Try again in a few seconds.', 503, { reason: 'rate_limit_unavailable', retryAfterS: 5 });
+  // `retryAfterSeconds` is the field the error envelope turns into a `Retry-After`
+  // header on a 503 (`middleware/errorEnvelope.ts`); `retryAfterS` stays for
+  // callers that already read it. Without the former, the header D2 promised was
+  // never sent (found 2026-12-07 wiring the self-serve export to `closed`).
+  return new OpenwopError('service_unavailable', 'This is briefly unavailable. Try again in a few seconds.', 503, { reason: 'rate_limit_unavailable', retryAfterS: 5, retryAfterSeconds: 5 });
 }
 
 /** Take `cost` units from the shared window, or refuse without spending. */

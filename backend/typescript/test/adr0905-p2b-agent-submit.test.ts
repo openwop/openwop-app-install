@@ -35,7 +35,7 @@ import { EMAIL_SAVE_DRAFT_TOOL_ID, EMAIL_SUBMIT_FOR_REVIEW_TOOL_ID } from '../sr
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createOrg, listOrgs } from '../src/host/accessControlService.js';
-import { getCampaign, setSenderAddress, createTemplate, createCampaign } from '../src/features/email/emailService.js';
+import { getCampaign, setEmailSender, createTemplate, createCampaign } from '../src/features/email/emailService.js';
 import { buildEmailSurface } from '../src/features/email/surface.js';
 import { pinnedPackRef } from '../src/features/packPins.js';
 import { getApproval } from '../src/host/approvalService.js';
@@ -107,7 +107,7 @@ describe('ADR 0905 D5 — packs', () => {
 describe('ADR 0905 D5 — the chat tool and the run surface', () => {
   it('the tool queues ONE review; a resubmit repins it; no human turn ⇒ typed failure', async () => {
     const orgId = (await listOrgs(TENANT))[0]!.orgId;
-    await setSenderAddress(TENANT, orgId, 'news@acme.test', 'u-1');
+    await setEmailSender(TENANT, orgId, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u-1');
     const p = createAgentToolProvider({ tenantId: TENANT, actingUserId: 'u-1', runId: 'run-submit' });
     const campaignId = field(JSON.parse((await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { subject: 'Spring', body: 'Hello' } })).content), 'campaignId');
 
@@ -129,7 +129,7 @@ describe('ADR 0905 D5 — the chat tool and the run surface', () => {
 
   it('ctx.features.email can submit, and still has no send or approve method', async () => {
     const orgId = (await listOrgs(TENANT))[0]!.orgId;
-    await setSenderAddress(TENANT, orgId, 'news@acme.test', 'u-1');
+    await setEmailSender(TENANT, orgId, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u-1');
     const tpl = await createTemplate({ tenantId: TENANT, orgId, name: 'N', subject: 'S', body: 'B', createdBy: 'u-1' });
     const c = await createCampaign({ tenantId: TENANT, orgId, templateId: tpl.templateId, createdBy: 'u-1' });
     const surface = buildEmailSurface({ tenantId: TENANT, actingUserId: 'u-1', orgScopeSubject: 'not-the-actor', runId: 'run-x' });

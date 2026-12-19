@@ -46,7 +46,7 @@ import { demoMode } from '../host/demoMode.js';
 import { registerV2Extension, v2Extensions } from '../host/discoveryExtensions.js';
 import { hostI18nEnabled, hostDefaultLocale, hostSupportedLocales, hostContentLocales } from '../host/i18n/index.js';
 import type { Storage } from '../storage/storage.js';
-import { INPUT_MODALITIES } from '../aiProviders/aiProvidersHost.js';
+import { INPUT_MODALITIES, REAL_VIDEO_PROVIDERS, videoGenerationAdvertised } from '../aiProviders/aiProvidersHost.js';
 import { hostAdvertisedSelfHosted } from '../host/compatEndpoints.js';
 import { subscriptionAdvertisedProviders, advertisedSubscriptionOnlyProviders } from '../aiProviders/aiProvidersHost.js';
 import {
@@ -66,12 +66,11 @@ import { subWorkflowInputMappingHonoured } from '../host/capabilityOverlay.js';
 import { listArtifactTypes } from '../host/artifactTypes.js';
 import { triggerIngestionEnabled, streamCdcIngestionEnabled, inboundSigningEnabled, MAX_INGEST_BODY_BYTES } from '../host/triggerIngestionService.js';
 import { TRIGGER_DEAD_LETTER_MAX_PAGE_SIZE, TRIGGER_DEAD_LETTER_RETENTION_DAYS } from '../host/triggerBridgeService.js';
-import { dataResidencyAdvertised, dataResidencyRegions } from '../features/cdp/dataResidency.js';
 import { anonymousActorAdvertised, anonymousActorCapability } from '../host/anonymousActor.js';
-import { proposalsFacet } from '../features/proposals/capability.js';
-import { agentDeploymentFacet } from '../features/agent-deployments/capability.js';
+// Core-shrink S6 (ADR 1241, D-viii) — feature-served facets are contributed by the
+// feature that serves them; discovery never imports it and emits only what is registered.
+import { discoveryFacet } from '../host/discoveryFacets.js';
 import { evalSuiteCapability } from '../host/evals/evalCapability.js';
-import { requiresBounds as goalsRequiresBounds } from '../features/goals/goalsService.js';
 import { uiPluginsCapability, uiPluginOperationsServed } from '../host/uiPluginRpc.js';
 import { presentationEnabled } from '../host/hostProfile.js';
 import { readOidcConfigFromEnv, OIDC_REVOCATION_WINDOW_S } from '../middleware/oidcVerifier.js';
@@ -156,7 +155,14 @@ const discoveryLog = createLogger('routes.discovery');
  * under `extensions`, not smuggled into a core facet).
  */
 function v2AiProvidersFamily(): Record<string, unknown> {
+  // ADR 0411 (2026-12-19) — `videoGeneration` is claimed ONLY while a video
+  // provider is configured, and then the provider a `callVideoGenerator` call
+  // names (`replicate`) joins `providers`, because host-services.md §aiProviders
+  // requires every provider a `ctx` call names to be listed there. Unconfigured,
+  // the facet is ABSENT (no claim), and `providers` is unchanged.
+  const video = videoGenerationAdvertised();
   const providers = ['anthropic', 'openai', 'google', 'minimax', ...hostAdvertisedSelfHosted(), ...advertisedSubscriptionOnlyProviders()];
+  if (video) for (const p of REAL_VIDEO_PROVIDERS) if (!providers.includes(p)) providers.push(p);
   const byProvider = subscriptionAdvertisedProviders();
   // host-services.md §aiProviders names the vocabulary `apiKey`, `oauth-pkce`,
   // `oauth-device`, `none`, `subscription`, and a client MUST ignore an unknown
@@ -186,6 +192,7 @@ function v2AiProvidersFamily(): Record<string, unknown> {
       // above (line 151 spreads the same call), so v2 says "is a self-hosted
       // class offered" and the identifiers stay discoverable.
       selfHosted: hostAdvertisedSelfHosted().length > 0,
+      ...(video ? { videoGeneration: true } : {}),
       // RFC 0248 (ADR 0966): every `ctx.callAI` result carries `attempts`, and
       // the request's `retry` policy is honoured. Both are unconditional in
       // `aiProvidersHost.ts`, so both flags are unconditionally true.
@@ -914,9 +921,10 @@ export function agentsCapability(): Record<string, unknown> {
     evalSuite: { supported: true, ...evalSuiteCapability() },
     // RFC 0082 agent deployment lifecycle (ADR 1005). Served by
     // `features/agent-deployments/` and the executor's channel pin; advertised
-    // only under `OPENWOP_AGENT_DEPLOYMENT=on`, from the ONE builder the routes read.
+    // only under `OPENWOP_AGENT_DEPLOYMENT=on`, from the ONE builder the routes read
+    // (registered by the feature into the S6 facet seam).
     ...((): Record<string, unknown> => {
-      const facet = agentDeploymentFacet();
+      const facet = discoveryFacet('agents.deployment');
       return facet ? { deployment: facet } : {};
     })(),
     // RFC 0096 reviewable-learning proposals, served at v2 by the RFC 0249
@@ -929,7 +937,7 @@ export function agentsCapability(): Record<string, unknown> {
     // `clientDrafts` + `readback` with it. `direct-rbac` is the only mode (ADR
     // 0938 D2). Dup-detection not implemented (honest false).
     ...((): Record<string, unknown> => {
-      const facet = proposalsFacet();
+      const facet = discoveryFacet('agents.proposals');
       return facet ? { proposals: facet } : {};
     })(),
     // RFC 0097 standing goals — the ADR 0412 controller under
@@ -942,16 +950,13 @@ export function agentsCapability(): Record<string, unknown> {
     // from the advertisement (never wired — ADR 0412 P4 decision);
     // `heartbeat` stays honest-omitted. `requiresBounds` true ⇒ create
     // without RFC 0058 bounds is 422, and bounds are runtime-enforced (P2).
-    // `test/goals-advertisement-guard.test.ts` pins ad↔behavior parity.
-    ...(process.env.OPENWOP_GOALS_ENABLED === 'true'
-      ? {
-          goals: {
-            judge: 'verifier',
-            continuation: ['schedule', 'manual'],
-            requiresBounds: goalsRequiresBounds(),
-          },
-        }
-      : {}),
+    // `test/goals-advertisement-guard.test.ts` pins ad↔behavior parity. The value
+    // is the goals feature's ONE builder (`features/goals/capability.ts`), read
+    // through the S6 facet seam, so a build without goals cannot advertise it.
+    ...((): Record<string, unknown> => {
+      const facet = discoveryFacet('agents.goals');
+      return facet ? { goals: facet } : {};
+    })(),
   };
 }
 
@@ -1071,7 +1076,11 @@ function v2HostServiceFamilies(since: string, until: string): Record<string, unk
     // When it holds, the run-create admission gate (`routes/runs.ts`,
     // `dataResidencyEnabled()`) refuses any region outside `dataResidencyRegions()`
     // with `422 residency_unavailable` before a run exists; `regions` is that list.
-    ...(dataResidencyAdvertised() ? { dataResidency: rec({ regions: dataResidencyRegions() }) } : {}),
+    // Read through the S6 facet seam: the cdp feature registers it.
+    ...((): Record<string, unknown> => {
+      const facet = discoveryFacet('dataResidency');
+      return facet ? { dataResidency: rec({ ...facet }) } : {};
+    })(),
     // `anonymousActor` — under the gate the anon surfaces read
     // (`anonymousActorAdvertised()` ⇒ `OPENWOP_ANON_ACTOR_ENABLED`), facets from
     // `anonymousActorCapability()` minus v1's `supported`.

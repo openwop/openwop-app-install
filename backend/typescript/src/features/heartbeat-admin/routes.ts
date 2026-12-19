@@ -9,6 +9,7 @@
  */
 import { createLogger } from '../../observability/logger.js';
 import { requireSuperadmin } from '../../host/superadmin.js';
+import { requireFeatureEnabled } from '../featureRoute.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { getView, saveConfig, validateConfig } from './service.js';
 
@@ -22,6 +23,8 @@ export function registerHeartbeatAdminRoutes(deps: RouteDeps): void {
   app.get(BASE, async (req, res, next) => {
     try {
       requireSuperadmin(req);
+      // Core-shrink W1b (ADR 1241): operators first, then the console's own toggle.
+      await requireFeatureEnabled(req, 'heartbeat-admin', 'Heartbeat settings');
       res.json(await getView());
     } catch (err) {
       next(err);
@@ -31,6 +34,8 @@ export function registerHeartbeatAdminRoutes(deps: RouteDeps): void {
   app.put(BASE, async (req, res, next) => {
     try {
       requireSuperadmin(req);
+      // Core-shrink W1b (ADR 1241): operators first, then the console's own toggle.
+      await requireFeatureEnabled(req, 'heartbeat-admin', 'Heartbeat settings');
       const config = validateConfig(req.body);
       const saved = await saveConfig(config, req.userId ?? 'admin'); // census wave G: the acting user's id, not the caller's tenant id
       log.info('heartbeat_admin_saved', {

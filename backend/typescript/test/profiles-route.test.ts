@@ -671,6 +671,15 @@ describe('PROF-2 — admin user-delete cascades the profile PII', () => {
       if (id.includes(':_team:profile:')) return Promise.reject(new Error('kb delete sabotage'));
       return origDelete.call(this, id);
     });
+    // ADR 1250 D2: the KB delete tries an exact compareAndDelete first, then the plain delete.
+    // Both paths are sabotaged, so the KB removal still fails however it is attempted.
+    const origCad = DurableCollection.prototype.compareAndDelete;
+    const cadSpy = vi.spyOn(DurableCollection.prototype, 'compareAndDelete').mockImplementation(function (this: DurableCollectionType<unknown>, expected: unknown) {
+      const row = expected as { documentId?: unknown; id?: unknown };
+      const tag = `${String(row?.documentId ?? '')}|${String(row?.id ?? '')}`;
+      if (tag.includes('profile:')) return Promise.reject(new Error('kb delete sabotage'));
+      return origCad.call(this, expected);
+    });
     try {
       const del = await bob.del(`/host/openwop-app/users/users/${encodeURIComponent(aliceId)}`);
       expect(del.status, JSON.stringify(del.body)).toBe(500); // refused — NOT a silent partial delete
@@ -680,6 +689,7 @@ describe('PROF-2 — admin user-delete cascades the profile PII', () => {
       expect(stillThere.status).toBe(200);
     } finally {
       spy.mockRestore();
+      cadSpy.mockRestore();
     }
 
     // The retry (sabotage lifted) completes the whole cascade.

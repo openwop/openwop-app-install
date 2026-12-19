@@ -84,6 +84,10 @@ function envFor(f, extra = {}) {
     OPENWOP_DEPLOY_LEDGER: path.join(f.dir, 'ledger.jsonl'),
     OPENWOP_CANARY_MIN: '0.02', OPENWOP_CANARY_POLL_S: '0.5', OPENWOP_CANARY_LAG_S: '0', OPENWOP_CANARY_CHECK_READINESS: '0',
     BASE: '', TRACEGATE_ROLE_EPOCH: '',
+    // Pin the repo a fix request names. Unpinned, deploy-canary.mjs reads it from
+    // this checkout's origin remote, so a fork (kicktodo) would fail every literal
+    // 'fix-request openwop-app …' assertion below. The remote path has its own test.
+    OPENWOP_CANARY_REPO: 'openwop-app',
     ...extra,
   };
 }
@@ -157,6 +161,15 @@ test('deploy-canary.mjs has no rollback of its own: deploy-rollback.sh is the on
 
 // ── F5: notify — the fix request, the ledger, the restore command ────────────
 const notifyArgs = (extra = []) => ['notify', '--sha', sha, '--prev-commit', prevCommit, '--revision', NEW, ...extra];
+test('unpinned, the fix request names the repo from this checkout\'s origin remote (so a fork names itself)', () => {
+  const f = fake();
+  const url = spawnSync('git', ['-C', root, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).stdout.trim();
+  const expected = /([^/:]+?)(?:\.git)?$/.exec(url)?.[1] ?? 'openwop-app';
+  const r = canary(notifyArgs(['--reason', 'canary breach', '--outcome', 'rolled-back']), envFor(f, { OPENWOP_CANARY_REPO: '' }));
+  assert.equal(r.code, 0, r.out);
+  assert.equal(f.bus().find((e) => e.kind === 'note')?.re, `fix-request ${expected} deploy ${sha}`);
+});
+
 test('notify publishes a fix request naming the PRs in the release and records the deploy unhealthy', () => {
   const f = fake();
   const r = canary(notifyArgs(['--reason', 'canary breach: 5xx rate 15.00%', '--outcome', 'rolled-back']), envFor(f));
@@ -270,7 +283,7 @@ test('a contract is refused without 7 days of live, healthy history for its expa
 function fixtureRepo() {
   const dir = path.join(tmp, `repo-${++n}`);
   const w = (rel, text) => { fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); fs.writeFileSync(path.join(dir, rel), text); };
-  for (const rel of ['scripts/migration-guard.mjs', 'scripts/deploy-canary.mjs', 'scripts/lib/entry-module.mjs', 'scripts/lib/deploy-ledger.mjs', 'scripts/lib/cloud-monitoring.mjs', 'scripts/lib/release-bus.mjs']) {
+  for (const rel of ['scripts/migration-guard.mjs', 'scripts/deploy-canary.mjs', 'scripts/lib/entry-module.mjs', 'scripts/lib/deploy-ledger.mjs', 'scripts/lib/cloud-monitoring.mjs', 'scripts/lib/release-bus.mjs', 'scripts/lib/gcloud-storage.mjs']) {
     w(rel, fs.readFileSync(path.join(root, rel), 'utf8'));
   }
   const schema = (entries) => `export const MIGRATIONS: Record<number, (c: Q) => Promise<void>> = {\n${entries}};\n\nexport const LATEST_SCHEMA_VERSION = Math.max(...Object.keys(MIGRATIONS).map(Number));\n`;
@@ -406,6 +419,7 @@ test('the real client reads request counts, a distribution p95 and ERROR logs pe
   const { createMonitoringClient } = await import(path.join(root, 'scripts/lib/cloud-monitoring.mjs'));
   const seen = [];
   const fetchImpl = async (url) => {
+    if (url.startsWith('https://logging.')) return { ok: false, status: 403 }; // no logging.viewer: the metric judges
     const q = new URL(url).searchParams;
     seen.push(Object.fromEntries(q));
     const f = q.get('filter');
@@ -418,7 +432,7 @@ test('the real client reads request counts, a distribution p95 and ERROR logs pe
   };
   const c = createMonitoringClient({ project: 'p', service: 'svc', token: () => 't', fetchImpl });
   const s = await c.revisionStats('svc-00002-new', 1000, 1900);
-  assert.deepEqual(s, { requests: 106, r5xx: 6, p95Ms: 136.67, errorLogs: 0 });
+  assert.deepEqual(s, { requests: 106, r5xx: 6, p95Ms: 136.67, p95Source: 'metric-with-streams', errorLogs: 0 });
   assert.equal(seen.length, 3);
   for (const q of seen) {
     assert.match(q.filter, /resource\.labels\.revision_name="svc-00002-new"/);
@@ -427,6 +441,119 @@ test('the real client reads request counts, a distribution p95 and ERROR logs pe
   }
   assert.equal(seen[1]['aggregation.crossSeriesReducer'], 'REDUCE_PERCENTILE_95');
   assert.match(seen[2].filter, /metric\.labels\.severity=one_of\("ERROR"/);
+});
+
+// ── F5: live streams are not slow pages (the 2026-12-17 false rollback) ───────
+// The window under test is epoch 1000–1900 s; a request ends at 1500 unless told otherwise.
+const req = (path, latency, { status = 200, endS = 1500, method = 'GET' } = {}) => ({
+  timestamp: new Date((endS - latency) * 1000).toISOString(),
+  httpRequest: { requestMethod: method, requestUrl: `https://app.example${path}`, latency: `${latency}s`, status },
+});
+async function statsFrom({ entries, requests = entries.length, pages }) {
+  const { createMonitoringClient } = await import(path.join(root, 'scripts/lib/cloud-monitoring.mjs'));
+  const bodies = [];
+  const fetchImpl = async (url, init) => {
+    let body = {};
+    if (url.startsWith('https://logging.')) {
+      bodies.push(JSON.parse(init.body));
+      body = pages ? pages(bodies.length) : { entries };
+    } else {
+      const f = new URL(url).searchParams.get('filter');
+      if (f.includes('request_count')) body = { timeSeries: [{ metric: { labels: { response_code_class: '2xx' } }, points: [{ value: { int64Value: String(requests) } }] }] };
+      else if (f.includes('request_latencies')) body = { timeSeries: [{ points: [{ value: { doubleValue: 9999 } }] }] };
+    }
+    return { ok: true, json: async () => body, text: async () => '' };
+  };
+  const c = createMonitoringClient({ project: 'p', service: 'svc', token: () => 't', fetchImpl });
+  return { stats: await c.revisionStats('svc-00002-new', 1000, 1900), bodies };
+}
+const judge = async (canaryStats, p95Ms = 44) => (await import(path.join(root, 'scripts/lib/cloud-monitoring.mjs')))
+  .judgeCanary({ baseline: { requests: 10, r5xx: 0, p95Ms, errorLogs: 0 }, canary: canaryStats, baselineMin: 15, canaryMin: 7 });
+const fast = (n) => Array.from({ length: n }, () => req('/api/runs', 0.04));
+
+test('closing live streams do not breach the p95 (the shape that rolled back f53d1510)', async () => {
+  const entries = [...fast(120), ...Array.from({ length: 6 }, () => req('/api/runs', 0.6)),
+    req('/host/openwop-app/notifications/stream', 283.2), req('/host/openwop-app/notifications/stream?x=1', 293.4)];
+  const { stats, bodies } = await statsFrom({ entries });
+  assert.equal(stats.p95Source, 'request-log');
+  assert.equal(stats.streams, 2);
+  assert.equal(stats.p95Samples, 126);
+  assert.equal(stats.p95Ms, 40);
+  assert.match(bodies[0].filter, /resource\.labels\.revision_name="svc-00002-new".*run\.googleapis\.com%2Frequests/);
+  assert.equal((await judge(stats)).healthy, true);
+});
+
+test('slow ordinary pages still breach, streams or not', async () => {
+  const { stats } = await statsFrom({ entries: [...fast(110), ...Array.from({ length: 10 }, () => req('/api/runs', 0.6)), req('/host/openwop-app/notifications/stream', 290)] });
+  const v = await judge(stats);
+  assert.equal(v.healthy, false);
+  assert.match(v.breaches.join(), /p95 600 ms/);
+});
+
+test('only the routes that hold a connection open are left out', async () => {
+  const { isStreamRequest } = await import(path.join(root, 'scripts/lib/cloud-monitoring.mjs'));
+  for (const p of ['/host/openwop-app/notifications/stream', '/api/host/openwop-app/channels/c1/stream', '/host/openwop-app/channels/c1/presence', '/host/events', '/api/runs/r1/events', '/host/openwop-app/kanban/boards/b1/events', '/host/openwop-app/present/tok/events']) {
+    assert.equal(isStreamRequest(req(p, 1).httpRequest), true, p);
+  }
+  for (const p of ['/', '/dashboard', '/api/runs', '/host/openwop-app/orgs/o/webinars/events', '/host/openwop-app/orgs/o/analytics/events', '/host/openwop-app/crm/merge-events', '/runs/r1/events/token', '/runs/r1/events/poll', '/api/runs/r1/events/poll', '/streams', '/api/runs?next=/stream']) {
+    assert.equal(isStreamRequest(req(p, 1).httpRequest), false, p);
+  }
+  assert.equal(isStreamRequest(req('/host/voice', 60, { status: 101 }).httpRequest), true);
+  assert.equal(isStreamRequest(req('/host/events', 60, { method: 'POST' }).httpRequest), false);
+});
+
+test('every stream route the rate limiter knows is left out here too, and nothing else but /host/events', async () => {
+  const cm = fs.readFileSync(path.join(root, 'scripts/lib/cloud-monitoring.mjs'), 'utf8');
+  const rl = fs.readFileSync(path.join(root, 'backend/typescript/src/middleware/rateLimit.ts'), 'utf8');
+  const list = (src, name) => [...new RegExp(`const ${name}[^=]*= \\[\\n([\\s\\S]*?)\\n\\];`).exec(src)[1].matchAll(/^\s*(\/\^.*\$\/),$/gm)].map((m) => m[1]);
+  const limiter = list(rl, 'SSE_STREAM_PATHS');
+  assert.ok(limiter.length >= 7, `read ${limiter.length} routes from rateLimit.ts`);
+  assert.deepEqual(list(cm, 'STREAM_PATHS').sort(), [...limiter, '/^\\/host\\/events$/'].sort());
+});
+
+test('slow run-event polls are ordinary pages and still breach', async () => {
+  const { stats } = await statsFrom({ entries: [...fast(30), ...Array.from({ length: 100 }, () => req('/api/runs/r1/events/poll', 8))] });
+  assert.equal((await judge(stats)).healthy, false);
+});
+
+test('a request belongs to the window it ENDED in, as in the metric', async () => {
+  const entries = [...fast(40), req('/host/openwop-app/notifications/stream', 700, { endS: 1200 }), // opened before the window
+    ...Array.from({ length: 30 }, () => req('/api/runs', 9, { endS: 990 })), ...Array.from({ length: 30 }, () => req('/api/runs', 9, { endS: 1905 }))];
+  const { stats, bodies } = await statsFrom({ entries, requests: 41 });
+  assert.deepEqual([stats.p95Source, stats.p95Samples, stats.streams, stats.p95Ms], ['request-log', 40, 1, 40]);
+  assert.ok(bodies[0].filter.includes(`timestamp>="${new Date((1000 - 3600) * 1000).toISOString()}"`), bodies[0].filter);
+  assert.ok(bodies[0].filter.includes(`timestamp<"${new Date(1900 * 1000).toISOString()}"`), bodies[0].filter);
+});
+
+test('a baseline made of live streams cannot hide a slowdown', async () => {
+  const { judgeCanary } = await import(path.join(root, 'scripts/lib/cloud-monitoring.mjs'));
+  const slow = { requests: 100, r5xx: 0, p95Ms: 8000, p95Samples: 100, p95Source: 'request-log', errorLogs: 0 };
+  const against = (p95Ms) => judgeCanary({ baseline: { requests: 13, r5xx: 0, p95Ms, p95Source: 'metric-with-streams', errorLogs: 0 }, canary: slow, baselineMin: 15, canaryMin: 15 });
+  const v = against(305738);
+  assert.equal(v.healthy, false);
+  assert.match(v.notes.join(), /is live streams, not pages/);
+  assert.equal(against(7000).healthy, true, 'an ordinary metric baseline still counts');
+});
+
+test('an incomplete or oversized request log never judges: the metric does', async () => {
+  const lagging = await statsFrom({ entries: fast(30), requests: 100 });
+  assert.equal(lagging.stats.p95Source, 'metric-with-streams');
+  assert.equal(lagging.stats.p95Ms, 9999);
+  assert.equal((await statsFrom({ entries: fast(89), requests: 100 })).stats.p95Source, 'metric-with-streams');
+  assert.equal((await statsFrom({ entries: fast(90), requests: 100 })).stats.p95Source, 'request-log');
+  const endless = await statsFrom({ entries: fast(1), requests: 20000, pages: () => ({ entries: fast(1000), nextPageToken: 'more' }) });
+  assert.equal(endless.stats.p95Source, 'metric-with-streams');
+  assert.equal(endless.bodies.length, 10);
+  const paged = await statsFrom({ entries: [], requests: 60, pages: (n) => (n === 1 ? { entries: fast(30), nextPageToken: 'b' } : { entries: fast(30) }) });
+  assert.equal(paged.stats.p95Samples, 60);
+  assert.equal(paged.bodies[1].pageToken, 'b');
+});
+
+test('with almost only streams there is no p95 to judge, and the canary says so', async () => {
+  const { stats } = await statsFrom({ entries: [...Array.from({ length: 30 }, () => req('/runs/r/events', 200)), req('/', 2)] });
+  const v = await judge(stats);
+  assert.equal(v.healthy, true);
+  assert.match(v.notes.join(), /only 1 requests were not live streams/);
 });
 
 test('the backend logger writes the `severity` field the canary\'s ERROR count reads (Cloud Logging ignores `level`)', () => {

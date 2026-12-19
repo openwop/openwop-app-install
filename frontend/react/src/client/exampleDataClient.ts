@@ -6,43 +6,17 @@
  * step the backend reports, so adding a future demo data type needs no frontend
  * change. Raw fetch (host extension, not in the SDK), mirroring workforcesClient.
  */
-import { authedHeaders, config, fetchOpts, onAuthChange } from './config.js';
+import { authedHeaders, config, fetchOpts } from './config.js';
+import { withExampleDataScope } from './exampleDataScope.js';
 
 const base = `${config.baseUrl}/host/openwop-app/example-data`;
 // Streaming seeds hit Cloud Run DIRECTLY (like SSE) — the Firebase `/api` rewrite
 // caps ~60s and buffers, which is exactly what breaks the full reseed. ADR 0292.
 const streamBase = `${config.sseBaseUrl}/host/openwop-app/example-data`;
 
-/** Capture host workspace intent before any asynchronous write preparation.
- * The ID is only an assertion; the server retains all tenant/role authority. */
-export async function withExampleDataScope<T>(
-  run: (scope: { expectedTenantId: string; signal: AbortSignal; assertCurrent: () => void; selectionHeaders: Record<string, string> }) => Promise<T>,
-): Promise<T> {
-  const controller = new AbortController();
-  let changed = false;
-  const unsubscribe = onAuthChange(() => { changed = true; controller.abort(); });
-  const assertCurrent = (): void => {
-    if (changed) throw new Error('The workspace changed. Review the selected example data and try again.');
-  };
-  try {
-    // Loaded here, not statically: the roster client imports this module from the
-    // entry chunk, and the workspace client need not ride with it.
-    const { listMyWorkspaces, WORKSPACE_SELECTION_HEADER } = await import('./workspaceClient.js');
-    assertCurrent(); // an auth change while it loaded: no scope read at all
-    const workspace = await listMyWorkspaces({ rememberTenant: false });
-    assertCurrent();
-    if (typeof workspace.active !== 'string' || !workspace.active) throw new Error('The active workspace could not be confirmed. Reload and try again.');
-    // ADR 1158 — the streamed writes go straight to the backend host, where this
-    // origin's cookie (and with it the workspace switch) does not travel: carry
-    // the selection explicitly. The server still checks membership.
-    const selectionHeaders: Record<string, string> = workspace.selectionToken ? { [WORKSPACE_SELECTION_HEADER]: workspace.selectionToken } : {};
-    const result = await run({ expectedTenantId: workspace.active, signal: controller.signal, assertCurrent, selectionHeaders });
-    assertCurrent();
-    return result;
-  } finally {
-    unsubscribe();
-  }
-}
+// The write scope lives in its own module so the entry-loaded roster client
+// does not pull this whole client into the entry chunk (#6783, bundle budget).
+export { withExampleDataScope } from './exampleDataScope.js';
 
 export type SeedAction = 'created' | 'skipped' | 'error' | 'cleared';
 

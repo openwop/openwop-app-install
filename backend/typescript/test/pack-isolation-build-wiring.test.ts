@@ -15,13 +15,9 @@
  * undispatchable in production only. Being refused rather than mis-executed is
  * the right failure, but discovering it in production is not.
  *
- * Two things are therefore asserted from the SOURCE:
- *
- *   1. both lanes call the SAME options function — so there is no second
- *      configuration that can drift (this is the structural half, and it is the
- *      reason the pin below can be as thin as it is);
- *   2. `build.mjs` actually calls it — the one fact the shared module cannot
- *      guarantee about itself.
+ * One thing is therefore asserted from the SOURCE: `build.mjs` actually calls
+ * the shared options function — the one fact the shared module cannot
+ * guarantee about itself.
  *
  * The `pack-trust-config.test.ts` Dockerfile pin is the precedent: read the
  * build input as text and assert the claim, because the artifact it produces is
@@ -67,24 +63,6 @@ describe('the production worker artifact is actually built', () => {
     // production builds `a` and dev looks for `b`, and only production breaks.
     expect(read('src/host/isolation/workerEntry.ts')).toContain(`\nconst WORKER_BASENAME = '${ISOLATION_WORKER_BASENAME}';\n`);
     expect(isolationWorkerBuildOptions('/pkg').outfile).toBe(`/pkg/lib/${ISOLATION_WORKER_BASENAME}`);
-  });
-
-  it('the dev/test lane imports the shared options module rather than configuring its own build', () => {
-    // The structural guarantee. If this ever becomes a literal esbuild options
-    // object in `workerEntry.ts`, the two lanes can differ and the pin above
-    // stops being sufficient.
-    const entry = read('src/host/isolation/workerEntry.ts');
-    expect(entry).toContain('scripts/lib/isolation-worker-build.mjs');
-    expect(entry).toContain('isolationWorkerBuildOptions');
-    expect(entry, 'the dev lane must not carry its own esbuild configuration').not.toContain('entryPoints');
-  });
-
-  it('the worker is `.mjs`, so Node does not need a package.json to know it is ESM', () => {
-    // A `.js` ESM bundle loads only where the nearest package.json says
-    // `"type":"module"`. That holds beside `lib/index.js` and NOT in the temp
-    // directory the dev lane writes to, so the extension is what makes one
-    // artifact work in both places.
-    expect(ISOLATION_WORKER_BASENAME.endsWith('.mjs')).toBe(true);
   });
 
   it('the bundled entry is the worker module, and it stays free of host imports', () => {

@@ -56,7 +56,7 @@ import { registerFeatureAgentTool } from '../src/host/agentToolProvider.js';
 import { runConversationAgentToolTurn, approvedCallId } from '../src/host/conversationToolLoop.js';
 import { APPROVED_CALLS_NOTE } from '../src/host/agentDispatch.js';
 import { ensureConversationMeta, setConversationCapabilityScope } from '../src/host/conversationStore.js';
-import { listToolApprovals, resolveToolApproval, claimApprovedCallsToRun, openSealedInput, eraseConversationToolApprovalsSubject } from '../src/features/conversation-tools/approvalLedger.js';
+import { listToolApprovals, resolveToolApproval, claimApprovedCallsToRun, openSealedInput, eraseConversationToolApprovalsSubject } from '../src/host/conversationTools/approvalLedger.js';
 import { configureKmsClient, createLocalAesKmsClient, _resetKmsForTesting } from '../src/byok/kmsEncryption.js';
 import { ERASED } from '../src/host/subjectErasureRedaction.js';
 import { randomBytes } from 'node:crypto';

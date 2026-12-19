@@ -141,8 +141,8 @@ describe('ADR 1030 — designed pages on a bound custom domain', () => {
     // Off, the page keeps the prerender's public cache: `no-cache` belongs only to
     // a page that names the image's stylesheet (or script).
     expect(page.headers['cache-control']).toMatch(/^public, max-age=\d+$/);
-    expect(page.body).toContain('<header data-owp-section="hero" data-owp-visual="activity" data-owp-motion="rise">');
-    expect(page.body).toContain('<section data-owp-section="columns" data-owp-layout="timeline" data-owp-motion="stagger">');
+    expect(page.body).toMatch(/<header data-owp-section="hero" data-owp-visual="activity" data-owp-motion="rise" data-owx-section="sec:[0-9a-f-]{36}">/);
+    expect(page.body).toMatch(/<section data-owp-section="columns" data-owp-layout="timeline" data-owp-motion="stagger" data-owx-section="sec:[0-9a-f-]{36}">/);
   });
 
   it('on: one stylesheet link in <head>, <body data-owp-site>, no-cache, and no script without the runtime toggle', async () => {

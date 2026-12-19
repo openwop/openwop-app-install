@@ -11,10 +11,17 @@ import { registerDestinationSyncRoutes } from './routes.js';
 import { buildDestinationSyncSurface } from './surface.js';
 import { registerDestinationSyncAgentTools } from './agentTools.js';
 import { registerWarehouseLoadEligibility } from './approvalEligibility.js';
+import { setWarehouseLoadStorage } from './warehouseLoadService.js';
 
 export const destinationSyncFeature: BackendFeature = {
   id: 'destination-sync',
   registerRoutes: (deps) => {
+    // ADR 0292 / CDP-D §6 — the `warehouseLoad` surface verb runs the governed
+    // BigQuery insert through brokeredEgress, which types a `Storage`; a feature
+    // surface is built from a BundleScope with no storage handle, so inject the app
+    // Storage here. `createApp` used to do this by name (core-shrink S7, ADR 1241);
+    // it is the same handle, set before any route or run can reach the verb.
+    setWarehouseLoadStorage(deps.storage);
     // ADR 0820 §7 / G6 — this feature OWNS its chain-backed workflows (registered
     // in `features/index.ts`): every launch resolves 'destination-sync' (toggle + plan).
     registerWorkflowsFeature(ONWARD_SYNC_WORKFLOWS.map((w) => w.workflowId), 'destination-sync');
@@ -39,7 +46,13 @@ export const destinationSyncFeature: BackendFeature = {
   // Hard dep: onward sync imports CDP's purpose-label engine (`../cdp/purposeLabels`),
   // so it cannot function without the CDP core — disabling CDP while this is on would
   // orphan it (ADR 0194 disable-lock).
+  // Core-shrink Wave 2 (ADR 1241 P5, W2d1; user decision Q15) — consent left core.
+  // Onward sync imports the consent store,
+  // so every build that ships this feature must ship consent: without it the store
+  // would compile unregistered, and it reads an unregistered toggle as OFF
+  // (permissive). Build scope only: no disable-lock, no bundle pull-in.
   dependsOn: ['cdp'],
+  buildRequires: ['consent'],
   // Egress needs a BYOK Connection; purpose-propagation on onward sync needs Consent.
   recommends: ['connections', 'consent'],
   requiredPacks: ['feature.destination-sync.nodes'],

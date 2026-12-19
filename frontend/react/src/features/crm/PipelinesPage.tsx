@@ -67,6 +67,8 @@ import {
   type Deal,
   type Pipeline,
   type PipelineStage,
+  type StageOutcome,
+  STAGE_OUTCOMES,
 } from './crmOrgClient.js';
 import { crmActionError } from './crmUiHelpers.js';
 
@@ -80,6 +82,8 @@ interface StageDraft {
   /** Held as a STRING so the field can be empty mid-typing without snapping to
    *  0 — the number-field lesson from the round-2 forms pass. */
   probability: string;
+  /** CRM-05 — absent only for a stage read from an older backend that sent none. */
+  outcome?: StageOutcome;
 }
 
 function newKey(): string {
@@ -87,7 +91,7 @@ function newKey(): string {
 }
 
 function toDrafts(stages: readonly PipelineStage[]): StageDraft[] {
-  return stages.map((s) => ({ key: newKey(), stageId: s.stageId, name: s.name, probability: String(s.probability) }));
+  return stages.map((s) => ({ key: newKey(), stageId: s.stageId, name: s.name, probability: String(s.probability), ...(s.outcome ? { outcome: s.outcome } : {}) }));
 }
 
 export function PipelinesPage(): JSX.Element {
@@ -303,7 +307,7 @@ function PipelineEditor({ orgId, pipeline, dealsByStage, pipelineDealCount, onSa
       return next;
     });
   const removeStage = (key: string): void => setStages((cur) => cur.filter((s) => s.key !== key));
-  const addStage = (): void => setStages((cur) => (cur.length >= PIPELINE_MAX.stages ? cur : [...cur, { key: newKey(), name: '', probability: '0' }]));
+  const addStage = (): void => setStages((cur) => (cur.length >= PIPELINE_MAX.stages ? cur : [...cur, { key: newKey(), name: '', probability: '0', outcome: 'open' as const }]));
 
   // MEDIUM-2 — a blank name on an EXISTING stage is a VALIDATION ERROR, never a
   // removal. `save` used to `.filter((s) => s.name)` over every draft, so a
@@ -332,6 +336,8 @@ function PipelineEditor({ orgId, pipeline, dealsByStage, pipelineDealCount, onSa
         // An empty/garbage box is 0, not NaN — the server clamps to 0–100 anyway,
         // but sending NaN would serialize to `null` and read as "unspecified".
         probability: Number.isFinite(Number(s.probability)) ? Math.max(0, Math.min(100, Math.round(Number(s.probability)))) : 0,
+        // CRM-05 — a set outcome is sent back so it stays set; a stage with none is left for the server to read.
+        ...(s.outcome ? { outcome: s.outcome } : {}),
       }));
     if (clean.length === 0) { toast.error(t('pipelineNeedsAStage')); return; }
     setBusy(true);
@@ -370,6 +376,7 @@ function PipelineEditor({ orgId, pipeline, dealsByStage, pipelineDealCount, onSa
 
       <div className="u-grid u-gap-2">
         <span className="u-label-sm">{t('pipelineStagesLabel')}</span>
+        <span className="u-label-sm muted" data-testid="stage-outcome-help">{t('stageOutcomeHelp')}</span>
         <p className="muted u-fs-12 u-m-0">{t('pipelineProbabilityHint')}</p>
         <ul className="u-grid u-gap-2 u-list-none u-p-0 u-m-0">
           {stages.map((s, i) => {
@@ -399,6 +406,16 @@ function PipelineEditor({ orgId, pipeline, dealsByStage, pipelineDealCount, onSa
                     value={s.probability}
                     onChange={(e) => patchStage(s.key, { probability: e.target.value })}
                   />
+                </label>
+                <label className="u-grid u-gap-1 is-narrow">
+                  <span className="u-label-sm">{t('stageOutcomeLabel', { name: stageLabel })}</span>
+                  <select
+                    value={s.outcome ?? ''}
+                    onChange={(e) => { const o = STAGE_OUTCOMES.find((x) => x === e.target.value); if (o) patchStage(s.key, { outcome: o }); }}
+                  >
+                    {s.outcome ? null : <option value="">{t('stageOutcomeByName')}</option>}
+                    {STAGE_OUTCOMES.map((o) => <option key={o} value={o}>{t(`stageOutcome_${o}`)}</option>)}
+                  </select>
                 </label>
                 {/* Deal count as a LABELED chip — never a colour alone (§5.3).
                     MEDIUM-1: a POSITIVE count only; a zero from the filtered

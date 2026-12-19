@@ -42,9 +42,10 @@ vi.mock('../BackendStatusCard.js', () => ({
 vi.mock('../../featureToggles/FeatureAccessContext.js', () => ({
   useFeatureAccess: () => makeFeatureAccess({ enabled: false }),
 }));
-// The ready branch lazily registers `/p-` prompt commands, which reads the org
-// list over the network; a stub keeps the ready case off a live fetch.
-vi.mock('../promptCommands.js', () => ({ registerWorkspacePromptCommands: vi.fn(async () => undefined) }));
+// The ready branch lazily renders the features' chat mounts (the prompt library's
+// `/p-` commands read the org list over the network); a stub keeps the ready case
+// off a live fetch and off the registry reader.
+vi.mock('../ChatFeatureMounts.js', () => ({ ChatFeatureMounts: () => null }));
 vi.mock('../../auth/useAuth.js', () => ({
   useAuth: () => ({ user: null, loading: false, isConfigured: true, signIn: { google: vi.fn(), github: vi.fn() }, signOut: vi.fn() }),
 }));
@@ -107,6 +108,24 @@ describe('ChatTab BYOK states (ADR 0517)', () => {
     await settle();
     expect(screen.getByTestId('session-expired')).toBeTruthy();
     expect(screen.queryByTestId('wizard')).toBeNull();
+  });
+
+  it('unsupported-config → an explanation, NEVER the wizard (whose save would replace the binding)', async () => {
+    // ADR 0517 rescue (Codex 4acb6138e4): a saved binding this build cannot use is not a missing key.
+    state({ status: 'unsupported-config' });
+    render(<MemoryRouter><ChatTab /></MemoryRouter>);
+    await settle();
+    expect(screen.getByText(/cannot be used by this version of the app/)).toBeTruthy();
+    expect(screen.queryByTestId('wizard')).toBeNull();
+  });
+
+  it('unsupported-config → replacing it is an explicit choice that opens the wizard', async () => {
+    state({ status: 'unsupported-config' });
+    render(<MemoryRouter><ChatTab /></MemoryRouter>);
+    await settle();
+    await act(async () => { screen.getByRole('button', { name: 'Choose a different provider' }).click(); });
+    await settle();
+    expect(screen.getByTestId('wizard')).toBeTruthy();
   });
 
   it('needs-key → the wizard, SEEDED with stored refs so it can offer an existing key', async () => {

@@ -1,7 +1,8 @@
 /**
  * ADR 0139 — the nav-config provider + resolution hooks.
  *
- * Holds the fetched (tenant ← user) `MenuConfigBundle` and exposes:
+ * Holds the fetched (tenant ← user) `MenuConfigBundle` and exposes (the adopter
+ * base layer is build-time data, `ADOPTER_MENU_LAYER`, never fetched):
  *   - `useNavConfig()`  — the raw bundle + loading + save/reload mutators (the editor).
  *   - `useResolvedNav()`— the effective { workspace, admin } rails, the declared
  *     FEATURES nav overlaid with the bundle and gated by the live feature access.
@@ -20,6 +21,7 @@ import { FEATURES } from '../features.js';
 import { useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 import { onAuthChange } from '../../client/config.js';
 import { resolveNav, type ResolvedNav } from './resolveNav.js';
+import { ADOPTER_MENU_LAYER } from './adopterMenu.js';
 import { EMPTY_MENU_CONFIG_BUNDLE, type MenuConfig, type MenuConfigBundle } from './types.js';
 import { isAdminCaller, useEffectiveAccessState } from '../../client/useEffectiveAccess.js';
 
@@ -130,6 +132,7 @@ export function useResolvedNav(): ResolvedNav & { degraded: boolean } {
   return {
     ...resolveNav({
       features: FEATURES,
+      adopter: ADOPTER_MENU_LAYER,
       tenant: bundle.tenant,
       user: bundle.user,
       access: isVisible,

@@ -30,7 +30,7 @@ const files = walk(SRC).map((p) => ({ rel: relative(SRC, p), text: readFileSync(
 const isAdopter = (rel: string): boolean => rel.split('\\').join('/').startsWith('adopter/');
 // First-party callers only (see Scope above); `files` itself stays whole.
 const callersOf = (fn: string): string[] =>
-  files.filter((f) => !isAdopter(f.rel) && f.rel !== 'features/billing/stripeApi.ts' && new RegExp(`\\b${fn}\\(`).test(f.text)).map((f) => f.rel).sort();
+  files.filter((f) => !isAdopter(f.rel) && f.rel !== 'host/stripe/stripeApi.ts' && new RegExp(`\\b${fn}\\(`).test(f.text)).map((f) => f.rel).sort();
 // Shared by the guards and their witnesses, so a witness exercises the exact predicate.
 const minters = (fs: { rel: string; text: string }[]): string[] =>
   fs.filter((f) => /[^`]\bas\s+(?:unknown\s+as\s+)?StorefrontCharge\b|<StorefrontCharge>/.test(f.text)).map((f) => f.rel);

@@ -27,11 +27,11 @@ import { filterVisibleCrmRecords, registerCrmKernelProjection } from '../../../h
 import { fireCrmRecordDeleted, onCrmRecordDeleted } from '../../../host/crmRecordLifecycle.js';
 import { OpenwopError } from '../../../types.js';
 import { MAX, MAX_PER_ORG_ENTITIES, assertUnderCap, cleanStr, isStrictDate, nowIso, optStr } from './shared.js';
-import { getOrCreateDefaultPipeline, getPipeline } from './pipelines.js';
+import { getOrCreateDefaultPipeline, getPipeline, stageOutcomeOf, type StageOutcome } from './pipelines.js';
 import {
   mintSystemType, type EntityRecord,
-} from '../../entities/entitiesService.js';
-import { makeKernelAdapter } from '../../entities/kernelAdapter.js';
+} from '../../../host/contentKernel/entitiesService.js';
+import { makeKernelAdapter } from '../../../host/contentKernel/kernelAdapter.js';
 import { changedFields, crmMutated, emitOptsOf, type CrmEmitOptions } from '../emit.js';
 
 export type DealStatus = 'open' | 'won' | 'lost';
@@ -56,8 +56,8 @@ export interface Deal {
   /** Expected close date, strict YYYY-MM-DD. (ADR 0008 amendment.) */
   closeDate?: string;
   /** Explicit outcome. Derived at WRITE time from the stage name when a stage
-   *  move doesn't set it (English "won"/"lost" heuristic — an explicit value
-   *  always wins); projected `?? 'open'` at read for pre-amendment rows. */
+   *  move doesn't set it (the stage's own outcome, CRM-05; read from the stage's
+   *  English name only when nobody set one — an explicit value always wins); projected `?? 'open'` at read for pre-amendment rows. */
   status?: DealStatus;
   customFields: Record<string, string | number | boolean>;
   createdBy: string;
@@ -257,15 +257,6 @@ export async function listStageHistoryForPipeline(tenantId: string, orgId: strin
   return (await stageHistory.listForTenantIndexed(tenantId)).filter((r) => r.orgId === orgId && r.pipelineId === pipelineId);
 }
 
-/** Write-time status derivation from a stage's display name. User-authored
- *  stage names are free text, so this is a best-effort English heuristic; the
- *  explicit `status` field is the authoritative override. */
-function deriveStatusFromStageName(stageName: string): DealStatus {
-  if (/\bwon\b/i.test(stageName)) return 'won';
-  if (/\blost\b/i.test(stageName)) return 'lost';
-  return 'open';
-}
-
 function parseDealStatus(value: unknown): DealStatus {
   if (typeof value === 'string' && (DEAL_STATUSES as readonly string[]).includes(value)) return value as DealStatus;
   throw new OpenwopError('validation_error', `status must be one of: ${DEAL_STATUSES.join(', ')}.`, 400, { status: value });
@@ -291,14 +282,15 @@ registerCrmKernelProjection(CRM_DEAL_TYPE, {
 
 /** Resolve the (pipeline, stage) a deal should sit on — defaulting to the org's
  *  default pipeline's first stage, validating any explicit ids belong to the org. */
-async function resolveStage(tenantId: string, orgId: string, pipelineId?: string, stageId?: string): Promise<{ pipelineId: string; stageId: string; stageName: string; stageIndex: number }> {
+async function resolveStage(tenantId: string, orgId: string, pipelineId?: string, stageId?: string): Promise<{ pipelineId: string; stageId: string; stageOutcome: StageOutcome; stageIndex: number }> {
   const pipeline = pipelineId ? await getPipeline(tenantId, orgId, pipelineId) : await getOrCreateDefaultPipeline(tenantId, orgId);
   if (!pipeline) throw new OpenwopError('not_found', 'Pipeline not found in this org.', 404, { pipelineId });
   if (pipeline.stages.length === 0) throw new OpenwopError('validation_error', 'Pipeline has no stages.', 409, { pipelineId: pipeline.pipelineId });
   const stageIndex = stageId ? pipeline.stages.findIndex((s) => s.stageId === stageId) : 0;
   const resolvedStage = stageIndex >= 0 ? pipeline.stages[stageIndex] : undefined;
   if (!resolvedStage) throw new OpenwopError('not_found', 'Stage not found in this pipeline.', 404, { stageId });
-  return { pipelineId: pipeline.pipelineId, stageId: resolvedStage.stageId, stageName: resolvedStage.name, stageIndex };
+  // CRM-05 — the stage's own outcome (set by a person, or read from its name when unset).
+  return { pipelineId: pipeline.pipelineId, stageId: resolvedStage.stageId, stageOutcome: stageOutcomeOf(resolvedStage), stageIndex };
 }
 
 export async function listDeals(tenantId: string, orgId: string, filter: { pipelineId?: string; stageId?: string; companyId?: string; q?: string } = {}, viewerSubject?: string): Promise<Deal[]> {
@@ -360,8 +352,8 @@ export async function createDeal(input: {
     }
   }
   assertUnderCap((await listDeals(input.tenantId, input.orgId)).length, MAX_PER_ORG_ENTITIES, 'deals');
-  const { pipelineId, stageId, stageName, stageIndex } = await resolveStage(input.tenantId, input.orgId, input.pipelineId, input.stageId);
-  const status: DealStatus = input.status !== undefined ? parseDealStatus(input.status) : deriveStatusFromStageName(stageName);
+  const { pipelineId, stageId, stageOutcome, stageIndex } = await resolveStage(input.tenantId, input.orgId, input.pipelineId, input.stageId);
+  const status: DealStatus = input.status !== undefined ? parseDealStatus(input.status) : stageOutcome;
   const closeDate = input.closeDate !== undefined ? parseCloseDate(input.closeDate) : undefined;
   if (input.companyId && !(await input.validateCompany(input.companyId))) {
     throw new OpenwopError('not_found', 'Linked company not found in this org.', 404, { companyId: input.companyId });
@@ -451,14 +443,14 @@ export async function updateDeal(
     let movedToPosition = -1;
     if (patch.title !== undefined) next.title = cleanStr(patch.title, MAX.name, d.title);
     if (patch.pipelineId !== undefined || patch.stageId !== undefined) {
-      const { pipelineId, stageId, stageName, stageIndex } = await resolveStage(tenantId, orgId, patch.pipelineId ?? d.pipelineId, patch.stageId);
+      const { pipelineId, stageId, stageOutcome, stageIndex } = await resolveStage(tenantId, orgId, patch.pipelineId ?? d.pipelineId, patch.stageId);
       movedToPosition = stageIndex;
       if (stageId !== d.stageId || pipelineId !== d.pipelineId) stageMoved = true;
       next.pipelineId = pipelineId;
       next.stageId = stageId;
       // A stage move re-derives the outcome unless the same patch sets it
       // explicitly (explicit always wins — see Deal.status contract note).
-      if (patch.status === undefined) next.status = deriveStatusFromStageName(stageName);
+      if (patch.status === undefined) next.status = stageOutcome;
     }
     if (patch.status !== undefined) next.status = parseDealStatus(patch.status);
     if (patch.owner !== undefined) {

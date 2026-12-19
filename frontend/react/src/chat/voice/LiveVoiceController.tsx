@@ -16,8 +16,9 @@
  * The path is LATCHED while a session is active — a mid-session board summon
  * never tears down a live call; the next session starts in board mode.
  *
- * `onToggle` is kept STABLE (a ref indirection) so pushing state up doesn't churn
- * the parent every render.
+ * `onToggle` uses ref indirection for live controls. A changed start admission
+ * deliberately binds a new callback; old picker/onboarding work retains its
+ * original admission and cannot inherit a later owner's start permission.
  */
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -45,7 +46,7 @@ export interface LiveVoiceState {
   active: boolean;
   /** Fine-grained phase, for the placeholder/aria word. */
   phase: LiveVoicePhase;
-  /** Start (or, while active, end) the live conversation. Stable identity. */
+  /** Start (or, while active, end) the live conversation. Bound to start admission. */
   onToggle: () => void;
   /** RT-8: live analyser taps for the voice waveform. Realtime sessions only —
    *  null when idle or on the walkie fallback (which has no live audio graph). */
@@ -62,6 +63,8 @@ interface ControllerProps {
   conversationId?: string;
   onSend: (text: string) => void;
   isSending: boolean;
+  /** Admission for NEW starts only; never prevents ending an active call. */
+  canStart?: () => boolean;
   messages: readonly ChatMessage[];
   /** Push the latest live-voice state up to the composer owner. */
   onState: (state: LiveVoiceState) => void;
@@ -105,7 +108,7 @@ export function LiveVoiceController(props: ControllerProps): JSX.Element {
   // The session TARGET (who to talk to) is owned here, so a board pick can
   // reroute the PATH (realtime → board walkie). Remembered per conversation.
   const [target, setTarget] = useState<VoiceTarget | undefined>(() => rememberedVoiceTarget(props.conversationId));
-  const [autoStartBoard, setAutoStartBoard] = useState(false);
+  const [autoStartBoard, setAutoStartBoard] = useState<{ canStart?: () => boolean } | null>(null);
   const activeRef = useRef(false);
   useEffect(() => {
     // Don't clobber the target while a session is LIVE. A board summon changes
@@ -115,7 +118,7 @@ export function LiveVoiceController(props: ControllerProps): JSX.Element {
     // (the board-voice teardown). Restore the remembered target only when idle.
     if (activeRef.current) return;
     setTarget(rememberedVoiceTarget(props.conversationId));
-    setAutoStartBoard(false);
+    setAutoStartBoard(null);
   }, [props.conversationId]);
 
   const boardMode = target?.kind === 'board' || props.boardActive === true;
@@ -136,9 +139,10 @@ export function LiveVoiceController(props: ControllerProps): JSX.Element {
     onState(s);
   }, [onState]);
 
-  const handlePickTarget = useCallback((t: VoiceTarget) => {
+  const handlePickTarget = useCallback((t: VoiceTarget, canStart?: () => boolean) => {
+    if (canStart?.() === false) return;
     setTarget(t);
-    if (t.kind === 'board') setAutoStartBoard(true); // mic tap → picker → board: start the boardroom now
+    if (t.kind === 'board') setAutoStartBoard({ ...(canStart ? { canStart } : {}) });
   }, []);
 
   if (path === 'probe') {
@@ -175,12 +179,13 @@ function useToastOnError(error: string | null): void {
   }, [error]);
 }
 
-function WalkieController({ agentId, conversationId, onSend, isSending, messages, onState }: ControllerProps): JSX.Element {
-  const [onboarding, setOnboarding] = useState(false);
+function WalkieController({ agentId, conversationId, onSend, isSending, messages, onState, canStart }: ControllerProps): JSX.Element {
+  const [onboarding, setOnboarding] = useState<{ canStart?: () => boolean } | null>(null);
   const { supported, phase, active, toggle, audioGraph, error } = useVoiceMode({
     ...(agentId ? { agentId } : {}),
     ...(conversationId ? { conversationId } : {}),
     onSend, isSending, lastAssistantText: lastAssistantText(messages),
+    ...(canStart ? { canStart } : {}),
   });
   useToastOnError(error);
 
@@ -189,45 +194,55 @@ function WalkieController({ agentId, conversationId, onSend, isSending, messages
   const phaseRef = useRef(phase); phaseRef.current = phase;
   const toggleRef = useRef(toggle); toggleRef.current = toggle;
   const onToggle = useCallback(() => {
+    if (!active && canStart?.() === false) return;
     // First idle start while realtime is unconfigured → explain realtime setup;
     // thereafter use recorded voice directly (the ADR 0141 onboarding).
     if (phaseRef.current === 'idle' && !realtimeOnboardingSeen()) {
       markRealtimeOnboardingSeen();
-      setOnboarding(true);
+      setOnboarding({ ...(canStart ? { canStart } : {}) });
       return;
     }
     toggleRef.current();
-  }, []);
+  }, [active, canStart]);
 
   useEffect(() => {
     onState({ available: supported, active, phase, onToggle, audioGraph });
   }, [supported, active, phase, onToggle, onState, audioGraph]);
 
   return onboarding
-    ? <RealtimeVoiceOnboarding onClose={() => setOnboarding(false)} onUseRecorded={() => toggleRef.current()} />
+    ? <RealtimeVoiceOnboarding onClose={() => setOnboarding(null)} onUseRecorded={() => {
+      if (onboarding.canStart?.() !== false && canStart?.() !== false) toggleRef.current();
+    }} />
     : <></>;
 }
 
 /** ADR 0304 D2/D3 — the live boardroom: the walkie loop in multi-speaker mode.
  *  Each committed utterance summons the board (`@@<handle>`, when targeted) and
  *  every settled attributed assistant turn is voiced in its own agent's voice. */
-function BoardVoiceController({ agentId, conversationId, onSend, isSending, messages, onState, boardTarget, autoStart }: ControllerProps & { boardTarget?: VoiceTarget & { kind: 'board' }; autoStart?: boolean }): JSX.Element {
+function BoardVoiceController({ agentId, conversationId, onSend, isSending, messages, onState, canStart, boardTarget, autoStart }: ControllerProps & { boardTarget?: VoiceTarget & { kind: 'board' }; autoStart?: { canStart?: () => boolean } | null }): JSX.Element {
   const { supported, phase, active, toggle, board, audioGraph, error } = useVoiceMode({
     ...(agentId ? { agentId } : {}),
     ...(conversationId ? { conversationId } : {}),
     onSend, isSending, lastAssistantText: lastAssistantText(messages),
+    ...(canStart ? { canStart } : {}),
     voiceAllTurns: true,
     messages,
     ...(boardTarget ? { boardHandle: boardTarget.handle } : {}),
   });
   useToastOnError(error);
   const toggleRef = useRef(toggle); toggleRef.current = toggle;
-  const onToggle = useCallback(() => { toggleRef.current(); }, []);
+  const onToggle = useCallback(() => {
+    if (!active && canStart?.() === false) return;
+    toggleRef.current();
+  }, [active, canStart]);
   // An explicit board pick came from a mic tap — start the boardroom immediately.
   const startedRef = useRef(false);
   useEffect(() => {
-    if (autoStart && !startedRef.current) { startedRef.current = true; toggleRef.current(); }
-  }, [autoStart]);
+    if (autoStart && !startedRef.current) {
+      startedRef.current = true;
+      if (autoStart.canStart?.() !== false && canStart?.() !== false) toggleRef.current();
+    }
+  }, [autoStart, canStart]);
   useEffect(() => {
     onState({ available: supported, active, phase, onToggle, audioGraph, ...(board ? { boardVoice: board } : {}) });
   }, [supported, active, phase, onToggle, onState, board, audioGraph]);
@@ -242,15 +257,15 @@ function agentChoiceOf(target: VoiceTarget | undefined): string | null | undefin
   return undefined; // a board target never reaches the realtime path (routed above)
 }
 
-function RealtimeController({ agentId, conversationId, onState, onLiveTranscript, target, onPickTarget }: ControllerProps & { target?: VoiceTarget; onPickTarget: (t: VoiceTarget) => void }): JSX.Element {
-  const { t } = useTranslation('chat');
+function RealtimeController({ agentId, conversationId, onState, onLiveTranscript, canStart, target, onPickTarget }: ControllerProps & { target?: VoiceTarget; onPickTarget: (t: VoiceTarget, canStart?: () => boolean) => void }): JSX.Element {
+  const { t } = useTranslation(['chat', 'chatVoice']);
   // ADR 0199 P3 — an UNSCOPED chat asks who to talk to before starting (an
   // unscoped realtime session has no persona/memories and no tools). The
   // choice is remembered per conversation; scoped chats never see the picker.
   // `null` = the explicit workspace-assistant (generic) choice.
   const chosenAgent = agentChoiceOf(target);
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const [startAfterPick, setStartAfterPick] = useState(false);
+  const [pickerStart, setPickerStart] = useState<{ canStart?: () => boolean } | null>(null);
+  const [startAfterPick, setStartAfterPick] = useState<{ canStart?: () => boolean } | null>(null);
   const effectiveAgentId = agentId ?? (chosenAgent ?? undefined);
   // Resolve the scoped agent's PERSONA display name so the transcript bubble reads
   // "Ava", not slugToName(rosterId) → "Host:ava Fdf5f7f0". Keyed by BOTH rosterId and
@@ -286,25 +301,27 @@ function RealtimeController({ agentId, conversationId, onState, onLiveTranscript
     ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
     ...(conversationId ? { conversationId } : {}),
     ...(onTranscript ? { onTranscript } : {}),
+    ...(canStart ? { canStart } : {}),
   });
   const toggleRef = useRef(toggle); toggleRef.current = toggle;
   const phaseRef = useRef(phase); phaseRef.current = phase;
   const needsPickRef = useRef(false);
   needsPickRef.current = !agentId && chosenAgent === undefined;
   const onToggle = useCallback(() => {
+    if ((phaseRef.current === 'idle' || phaseRef.current === 'error') && canStart?.() === false) return;
     // Starting from idle in an unscoped chat with no remembered choice → ask.
     if ((phaseRef.current === 'idle' || phaseRef.current === 'error') && needsPickRef.current) {
-      setPickerOpen(true);
+      setPickerStart({ ...(canStart ? { canStart } : {}) });
       return;
     }
     toggleRef.current();
-  }, []);
+  }, [canStart]);
   // After a pick, start once the hook has re-bound to the chosen agent.
   useEffect(() => {
     if (!startAfterPick || chosenAgent === undefined) return;
-    setStartAfterPick(false);
-    toggleRef.current();
-  }, [startAfterPick, chosenAgent]);
+    setStartAfterPick(null);
+    if (startAfterPick.canStart?.() !== false && canStart?.() !== false) toggleRef.current();
+  }, [startAfterPick, chosenAgent, canStart]);
   const active = phase === 'live' || phase === 'connecting';
   // RT-9a — surface session errors. The hook captured them but nothing consumed
   // them, so a server-side close (bad model, quota, rejected audio) looked like
@@ -326,7 +343,7 @@ function RealtimeController({ agentId, conversationId, onState, onLiveTranscript
   useEffect(() => {
     if (degraded.includes('whole') && !wholeWarnedRef.current) {
       wholeWarnedRef.current = true;
-      toast.error(t('voiceContextCollapsed'));
+      toast.error(t('chatVoice:voiceContextCollapsed'));
     }
     if (degraded.length === 0) wholeWarnedRef.current = false;
   }, [degraded, t]);
@@ -336,8 +353,8 @@ function RealtimeController({ agentId, conversationId, onState, onLiveTranscript
   // the dialog IS a deny (never leaves the model hanging).
   if (pendingApproval) {
     return (
-      <Modal label={t('voiceApprovalTitle')} onClose={() => resolvePendingApproval(false)} showClose>
-        <h2 className="u-mt-0">{t('voiceApprovalTitle')}</h2>
+      <Modal label={t('chatVoice:voiceApprovalTitle')} onClose={() => resolvePendingApproval(false)} showClose>
+        <h2 className="u-mt-0">{t('chatVoice:voiceApprovalTitle')}</h2>
         <p>{t('voiceApprovalBody', { tool: pendingApproval.name })}</p>
         {pendingApproval.reason ? <p className="muted u-fs-13">{pendingApproval.reason}</p> : null}
         <div className="action-bar">
@@ -351,17 +368,19 @@ function RealtimeController({ agentId, conversationId, onState, onLiveTranscript
       </Modal>
     );
   }
-  return pickerOpen ? (
+  return pickerStart ? (
     <VoiceAgentPicker
       {...(conversationId ? { conversationId } : {})}
       onPick={(picked) => {
-        setPickerOpen(false);
-        onPickTarget(picked);
+        setPickerStart(null);
+        if (pickerStart.canStart?.() === false || canStart?.() === false) return;
+        onPickTarget(picked, pickerStart.canStart);
         // A board pick reroutes the PATH (the parent mounts the boardroom, which
         // auto-starts); an agent/generic pick starts here once the hook re-binds.
-        if (picked.kind !== 'board') setStartAfterPick(true);
+        if (picked.kind !== 'board') setStartAfterPick(pickerStart);
       }}
-      onClose={() => setPickerOpen(false)}
+      canPick={() => pickerStart.canStart?.() !== false && canStart?.() !== false}
+      onClose={() => setPickerStart(null)}
     />
   ) : <></>;
 }

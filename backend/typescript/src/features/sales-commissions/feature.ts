@@ -25,6 +25,7 @@ import { registerSubjectExporter, type SubjectExportSections } from '../../host/
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportSalesCommissionsData } from './dataExport.js';
+import { salesCommissionsDemo } from './demoSeeders.js';
 
 /** R2 COM2-M9 — subject erasure over FOUR subject-keyed fields no ratchet can see. */
 async function eraseSalesCommissionsSubject(tenantId: string, subjectKey: string): Promise<void> {
@@ -34,6 +35,7 @@ async function eraseSalesCommissionsSubject(tenantId: string, subjectKey: string
 
 export const salesCommissionsFeature: BackendFeature = {
   id: 'sales-commissions',
+  demo: salesCommissionsDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
     registerFeatureDataExporter('sales-commissions', exportSalesCommissionsData); // ADR 0820 §7 — read-only export, served after a plan lapse
     registerCommissionRoutes(deps);

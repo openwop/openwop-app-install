@@ -13,9 +13,9 @@ import { initHostExtPersistence, DurableCollection } from '../src/host/hostExtPe
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { openStorage } from '../src/storage/index.js';
 import { seedDemoPeople } from '../src/host/demoPeopleSeed.js';
-import { seedDemoCrm } from '../src/host/demoCrmSeed.js';
-import { seedDemoDealers } from '../src/host/demoDealersSeed.js';
-import { seedDemoSalesMaps, clearDemoSalesMaps, countDemoSalesMaps } from '../src/host/demoSalesMapsSeed.js';
+import { seedDemoCrm } from '../src/features/crm/demoCrmSeed.js';
+import { seedDemoDealers } from '../src/features/dealers/demoDealersSeed.js';
+import { seedDemoSalesMaps, clearDemoSalesMaps, countDemoSalesMaps } from '../src/features/sales-maps/demoSalesMapsSeed.js';
 import { geocode, getCachedGeocode } from '../src/features/sales-maps/entities/geocode.js';
 import { listOrgs } from '../src/host/accessControlService.js';
 

@@ -217,6 +217,15 @@ ADR 0566 (180 days). This ADR adds no authority branch for them. The first draft
 batches. Prod sizing (§ Open questions) decides whether a one-shot
 materialisation is warranted. If it is, it is a background app job, never boot DDL.
 
+> **CORRECTED 2026-12-19 (ADR 0566 implemented; user decision, release manager
+> session 76):** "they age out under ADR 0566 (180 days)" was false when written:
+> ADR 0566 was still Proposed and nothing deleted notification rows by age. It is
+> now built, but OFF by default. D6 is true on a deployment that sets
+> `OPENWOP_RETENTION_SWEEP_ENABLED=true` and `OPENWOP_NOTIFICATIONS_RETENTION_DAYS=180`;
+> until an operator does, pre-0816 shared rows still persist. A shared row linked
+> to an open approval or interrupt stays past the window (ADR 0566's exemption).
+> The same holds for `NTFCD-10`'s "persist to retention" below.
+
 ### D7 — the service worker applies the in-app path guard
 
 `sw-push.js` navigates only to a value that passes the `isSafeActionUrl` rule,

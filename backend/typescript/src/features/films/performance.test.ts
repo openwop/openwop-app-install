@@ -47,3 +47,14 @@ describe('silent performance timing', () => {
     expect(compileFilmPerformance(film, take)(0).step).toBe(1);
   });
 });
+
+it('binds review to safe appearance and refuses arbitrary CSS without changing existing take identity', async () => {
+  const { filmPlaybackHash, validFilmAppearance } = await import('../../../../../contracts/filmPlayback.js');
+  const film = blankFilm('Appearance review'), timing = await filmTimingHash(film);
+  const appearance = { paper: '#ffffff', ink: '#111111', accent: '#de0026', fontStack: 'Georgia, serif' };
+  expect(validFilmAppearance(appearance)).toBe(true);
+  const first = await filmPlaybackHash(film, appearance);
+  expect(await filmPlaybackHash(film, { ...appearance, accent: '#0000ff' })).not.toBe(first);
+  film.scenes[0]!.notes = 'SECRET-NOTES'; expect(await filmPlaybackHash(film, appearance)).toBe(first); expect(await filmTimingHash(film)).toBe(timing);
+  for (const invalid of [{ ...appearance, fontStack: 'url(https://example.test)' }, { ...appearance, paper: 'red;display:none' }, { ...appearance, extra: true }]) expect(validFilmAppearance(invalid)).toBe(false);
+});

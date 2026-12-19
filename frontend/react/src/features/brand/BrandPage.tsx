@@ -14,18 +14,21 @@ import { PageHeader } from '../../ui/PageHeader.js';
 import { Notice } from '../../ui/Notice.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { Modal } from '../../ui/Modal.js';
-import { formatDateTime } from '../../i18n/format.js';
 import { ConfirmDialog } from '../../ui/ConfirmDialog.js';
 import { TextField, TextareaField, SelectField, CheckboxField } from '../../ui/Field.js';
 import { loadOrgMembers } from '../../orgs/orgMembers.js';
+import { BrandAuditTrail } from './BrandAuditTrail.js';
 import type { OrgMember } from '../../client/accessClient.js';
 import { MegaphoneIcon, PlusIcon, TrashIcon } from '../../ui/icons/index.js';
+import { BrandParentField } from './BrandParentField.js';
 import {
   listBrands, createBrand, updateBrand, deleteBrand, listOrgs, getBrandAudit, type BrandAuditRow,
   listBrandFonts, uploadBrandFont, deleteBrandFont,
   BRAND_CHANNELS, FeatureDisabledError,
   type Brand, type BrandChannel, type BrandInput, type BrandLockLevel, type BrandFontMeta, type BrandFontRole, type ChannelVoiceRule, type OrgRef,
 } from './brandClient.js';
+import { BrandVisualRulesDialog } from './BrandVisualRulesDialog.js';
+import { BrandCheckDialog } from './BrandCheckDialog.js';
 
 type TFn = ReturnType<typeof useTranslation>['t'];
 
@@ -45,6 +48,8 @@ export function BrandPage(): JSX.Element {
   const [disabled, setDisabled] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<Brand | 'new' | null>(null);
+  const [visualRulesFor, setVisualRulesFor] = useState<Brand | null>(null); // BRD-01
+  const [checkFor, setCheckFor] = useState<Brand | null>(null); // BRD-05
   const [confirmDelete, setConfirmDelete] = useState<Brand | null>(null);
 
   // UX-01 (gap-closure plan S07 / audit) — only the NEWEST read may settle the
@@ -198,14 +203,26 @@ export function BrandPage(): JSX.Element {
       ) : (
         <ul className="surface-card list-view u-list-none u-m-0">
           {visibleBrands.map((b) => (
-            <BrandRow key={b.id} brand={b} t={t} onEdit={() => setEditing(b)} onDelete={() => setConfirmDelete(b)} />
+            <BrandRow key={b.id} brand={b} t={t} onEdit={() => setEditing(b)} onVisualRules={() => setVisualRulesFor(b)} onCheck={() => setCheckFor(b)} onDelete={() => setConfirmDelete(b)} />
           ))}
         </ul>
       )}
 
+      {checkFor ? <BrandCheckDialog brand={checkFor} onClose={() => setCheckFor(null)} /> : null}
+
+      {visualRulesFor ? (
+        <BrandVisualRulesDialog
+          brand={visualRulesFor}
+          onClose={() => setVisualRulesFor(null)}
+          onSaved={async () => { setVisualRulesFor(null); await refresh(); }}
+        />
+      ) : null}
+
+
       {editing ? (
         <BrandEditor
           brand={editing === 'new' ? null : editing}
+          brands={brands ?? []}
           orgs={orgs}
           t={t}
           onClose={() => setEditing(null)}
@@ -236,7 +253,7 @@ export function BrandPage(): JSX.Element {
   );
 }
 
-function BrandRow({ brand, t, onEdit, onDelete }: { brand: Brand; t: TFn; onEdit: () => void; onDelete: () => void }): JSX.Element {
+function BrandRow({ brand, t, onEdit, onVisualRules, onCheck, onDelete }: { brand: Brand; t: TFn; onEdit: () => void; onVisualRules: () => void; onCheck: () => void; onDelete: () => void }): JSX.Element {
   const banned = brand.keyPhrases.bannedPhrases.length;
   const channels = brand.channelVoiceRules.length;
   return (
@@ -256,6 +273,10 @@ function BrandRow({ brand, t, onEdit, onDelete }: { brand: Brand; t: TFn; onEdit
         {banned > 0 ? <span className="chip chip--danger">{t('bannedChip', { count: banned })}</span> : null}
         {channels > 0 ? <span className="chip chip--accent">{t('channelsChip', { count: channels })}</span> : null}
       </div>
+      {/* BRD-01 — the visual rules have their own save (and their own authority check). */}
+      <Button variant="secondary" size="sm" onClick={onVisualRules}>{t('visualOpen')}</Button>
+      {/* BRD-05 — try a draft against this brand's rules; a read, nothing is saved. */}
+      <Button variant="secondary" size="sm" onClick={onCheck}>{t('checkOpen')}</Button>
       <Button variant="quiet" size="sm" aria-label={t('common:delete')} onClick={onDelete}><TrashIcon size={15} /></Button>
     </li>
   );
@@ -275,6 +296,20 @@ interface EditorState {
   channelRules: ChannelVoiceRule[];
   lockLevel: BrandLockLevel;
   allowedEditors: string[];
+  /** BRD-06 — when an ad waits for approval on brand compliance. */
+  blockPublish: 'off' | 'critical' | 'threshold';
+  /** The score (0–100) below which an ad waits, under `threshold`. Text while typed. */
+  blockThreshold: string;
+  /** BRD-09 — '' means no parent. */
+  parentBrandId: string;
+}
+
+/** BRD-06 — the rule as saved. A threshold is a whole number 0–100; a blank or
+ *  unreadable one falls back to 60, the server's own default, and is shown as such. */
+export function publishRuleOf(blockPublish: 'off' | 'critical' | 'threshold', threshold: string): { blockPublish: 'off' | 'critical' | 'threshold'; blockThreshold?: number } {
+  if (blockPublish !== 'threshold') return { blockPublish };
+  const n = Number(threshold);
+  return { blockPublish, blockThreshold: threshold.trim() !== '' && Number.isFinite(n) ? Math.max(0, Math.min(100, Math.floor(n))) : 60 };
 }
 
 function initialState(brand: Brand | null, orgs: OrgRef[]): EditorState {
@@ -282,6 +317,7 @@ function initialState(brand: Brand | null, orgs: OrgRef[]): EditorState {
     return {
       orgId: orgs[0]?.orgId ?? '', name: '', description: '', voice: '', formalityLevel: 3, guidelines: '',
       approved: '', banned: '', tagline: '', elevatorPitch: '', channelRules: [], lockLevel: 'none', allowedEditors: [],
+      blockPublish: 'off', blockThreshold: '60', parentBrandId: '',
     };
   }
   return {
@@ -298,11 +334,14 @@ function initialState(brand: Brand | null, orgs: OrgRef[]): EditorState {
     channelRules: brand.channelVoiceRules,
     lockLevel: brand.governance.lockLevel,
     allowedEditors: brand.governance.allowedEditors,
+    blockPublish: brand.governance.compliance?.blockPublish ?? 'off',
+    blockThreshold: String(brand.governance.compliance?.blockThreshold ?? 60),
+    parentBrandId: brand.parentBrandId ?? '',
   };
 }
 
-function BrandEditor({ brand, orgs, t, onClose, onSaved, onError }: {
-  brand: Brand | null; orgs: OrgRef[]; t: TFn;
+function BrandEditor({ brand, brands, orgs, t, onClose, onSaved, onError }: {
+  brand: Brand | null; brands: Brand[]; orgs: OrgRef[]; t: TFn;
   onClose: () => void; onSaved: () => void; onError: (m: string) => void;
 }): JSX.Element {
   const [s, setS] = useState<EditorState>(() => initialState(brand, orgs));
@@ -318,9 +357,14 @@ function BrandEditor({ brand, orgs, t, onClose, onSaved, onError }: {
   const [auditOpen, setAuditOpen] = useState(false);
   const [audit, setAudit] = useState<BrandAuditRow[] | null>(null);
   const [auditFailed, setAuditFailed] = useState(false);
+  const [auditNames, setAuditNames] = useState<Map<string, string> | null>(null);
   const loadAudit = (): void => {
     if (!brand) return;
     setAuditFailed(false); setAudit(null);
+    // BRD-12 — names for the history's actors. The partial-lock picker loads members
+    // only under a partial lock, so the history asks for itself. A failed load leaves
+    // the names unknown, which the history says; it never guesses "left the client".
+    if (s.orgId) void loadOrgMembers(s.orgId).then((m) => setAuditNames(new Map(m.filter((x) => typeof x.subject === 'string' && x.subject).map((x) => [x.subject as string, x.displayName])))).catch(() => setAuditNames(null));
     void getBrandAudit(brand.id).then(setAudit).catch(() => setAuditFailed(true));
   };
   const toggleAudit = (): void => {
@@ -395,7 +439,12 @@ function BrandEditor({ brand, orgs, t, onClose, onSaved, onError }: {
       keyPhrases: { ...brand?.keyPhrases, approvedTaglines: splitLines(s.approved), bannedPhrases: splitLines(s.banned) },
       positioning: { ...brand?.positioning, tagline: s.tagline, elevatorPitch: s.elevatorPitch },
       channelVoiceRules: s.channelRules,
-      governance: { ...brand?.governance, lockLevel: s.lockLevel, allowedEditors: s.allowedEditors },
+      // BRD-06 — the publish rule is edited here now. 'off' sends `blockPublish: 'off'`,
+      // which the server stores as no rule; the spread before it keeps `requireApproval`.
+      governance: { ...brand?.governance, lockLevel: s.lockLevel, allowedEditors: s.allowedEditors, compliance: publishRuleOf(s.blockPublish, s.blockThreshold) },
+      // BRD-09 — the parent is sent only when it was changed here ('' clears it),
+      // so an ordinary save never re-runs the parent check.
+      ...(s.parentBrandId !== (brand?.parentBrandId ?? '') ? { parentBrandId: s.parentBrandId } : {}),
       // R2 BR-SP-5 — a stale editor gets a 409, never a silent clobber.
       ...(brand ? { expectedUpdatedAt: brand.updatedAt } : {}),
     };
@@ -444,12 +493,13 @@ function BrandEditor({ brand, orgs, t, onClose, onSaved, onError }: {
         <fieldset className="u-mb-4 u-border-none u-p-0">
           <legend className="u-fw-600 u-mb-2">{t('secIdentity')}</legend>
           {!brand ? (
-            <SelectField label={t('fieldOrg')} value={s.orgId} onChange={(e) => set('orgId', e.target.value)} required>
+            <SelectField label={t('fieldOrg')} value={s.orgId} onChange={(e) => setS((p) => ({ ...p, orgId: e.target.value, parentBrandId: '' }))} required>
               {orgs.map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
             </SelectField>
           ) : null}
           <TextField label={t('fieldName')} value={s.name} placeholder={t('fieldNamePlaceholder')} onChange={(e) => set('name', e.target.value)} required />
           <TextareaField label={t('fieldDescription')} value={s.description} rows={2} onChange={(e) => set('description', e.target.value)} />
+          <BrandParentField brands={brands} orgId={s.orgId} brandId={brand?.id} value={s.parentBrandId} onChange={(v) => set('parentBrandId', v)} />
         </fieldset>
 
         <fieldset className="u-mb-4 u-border-none u-p-0">
@@ -532,10 +582,20 @@ function BrandEditor({ brand, orgs, t, onClose, onSaved, onError }: {
           {brand ? (
             <p className="muted u-fs-13 u-m-0">
               {t(brand.governance.requireApproval ? 'governanceApprovalOn' : 'governanceApprovalOff')}
-              {' · '}
-              {t(`governancePublish_${brand.governance.compliance?.blockPublish ?? 'off'}`, { threshold: brand.governance.compliance?.blockThreshold ?? 60 })}
             </p>
           ) : null}
+          {/* BRD-06 — the publish rule, editable. It covers ads only: pages, emails
+              and social posts are not checked, and the help text says so. */}
+          <SelectField label={t('fieldPublishRule')} value={s.blockPublish} onChange={(e) => set('blockPublish', e.target.value as EditorState['blockPublish'])}>
+            {(['off', 'critical', 'threshold'] as const).map((v) => <option key={v} value={v}>{t(`publishRule_${v}`)}</option>)}
+          </SelectField>
+          {s.blockPublish === 'threshold' ? (
+            <TextField label={t('fieldPublishThreshold')} type="number" min={0} max={100} step={1} inputMode="numeric" value={s.blockThreshold} onChange={(e) => set('blockThreshold', e.target.value)} />
+          ) : null}
+          <p className="muted u-fs-13 u-m-0" data-testid="publish-rule-effect">
+            {t(`governancePublish_${s.blockPublish}`, { threshold: publishRuleOf(s.blockPublish, s.blockThreshold).blockThreshold ?? 60 })}
+            {' '}{t('publishRuleScope')}
+          </p>
         </fieldset>
 
         {/* ADR 0399 OQ-1 — ad-render fonts. Edit-mode only (needs a brandId);
@@ -563,16 +623,7 @@ function BrandEditor({ brand, orgs, t, onClose, onSaved, onError }: {
                   <span className="u-fs-13 muted">{t('auditLoadFailed')} <Button type="button" variant="quiet" size="sm" onClick={loadAudit}>{t('common:retry')}</Button></span>
                 ) : audit === null ? <span className="u-fs-13 muted">{t('common:loading')}</span> : audit.length === 0 ? (
                   <span className="u-fs-13 muted">{t('auditEmpty')}</span>
-                ) : audit.slice(0, 20).map((row) => (
-                  <div key={row.auditId} className="u-fs-13">
-                    <span className="muted">{formatDateTime(row.changedAt)}</span> · <code>{row.actor}</code>
-                    <ul className="u-m-0 u-pl-3">
-                      {row.changes.map((c, i) => (
-                        <li key={i}><code>{c.field}</code>: {JSON.stringify(c.from)} → {JSON.stringify(c.to)}</li>
-                      ))}
-                    </ul>
-                  </div>
-                ))}
+                ) : <BrandAuditTrail rows={audit} memberNames={auditNames} />}
               </div>
             ) : null}
           </fieldset>

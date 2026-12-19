@@ -7,6 +7,8 @@
  * wire contract (no run-event field, no /.well-known/openwop entry).
  */
 
+import type { AssignmentHash } from '../variantAssignment.js';
+
 /** A toggle's coarse state. `on` == 100% of eligible traffic. */
 export type FeatureToggleStatus = 'on' | 'off' | 'beta';
 
@@ -57,6 +59,9 @@ export interface ToggleConfig {
   bucketUnit: BucketUnit;
   /** Per-toggle salt — decorrelates experiments / kills carryover bias. */
   salt: string;
+  /** The assignment hash (absent ⇒ legacy djb2). Set by `saveConfig` when a toggle
+   *  first splits traffic, never by the caller: changing it moves every subject. */
+  assignmentHash?: AssignmentHash;
   /** Weighted variants. Absent/empty ⇒ a plain on/off toggle (single 100%). */
   variants?: Variant[];
   /** When `status:'beta'`, the eligible cohort: tenant ids and/or user ids.

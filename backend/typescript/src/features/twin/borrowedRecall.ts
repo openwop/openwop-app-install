@@ -30,6 +30,7 @@
  */
 
 import { resolveOne } from '../../host/featureToggles/service.js';
+import { personalMemoryEnabled } from '../../host/personalMemoryGate.js';
 import { getTwinLink, getActiveGrant } from '../../host/twinService.js';
 import { getProfile } from '../profiles/profilesService.js';
 import { getUser } from '../users/usersService.js';
@@ -296,7 +297,12 @@ export async function resolveBorrowedRecall(
     return closed('owner-unresolvable', tenantId, agentId);
   }
   const wantKnowledge = grant.scopes.includes('knowledge');
-  const wantMemory = grant.scopes.includes('memory');
+  // Core-shrink W2 (ADR 1241 P5; user decision 2026-12-17, "Personal Memory OFF means
+  // OFF") — the owner's memory notes are their Personal Memory, so they are read only
+  // while `profile-memory` is on for the owner in their HOME workspace (where the notes
+  // live), fail-closed (a build without the feature counts as off). The bound KB
+  // documents are a separate store under the same grant, so the knowledge half stays.
+  const wantMemory = grant.scopes.includes('memory') && await personalMemoryEnabled(ownerHome, link.userId);
   const sources: ('kb' | 'memory')[] = [...(wantKnowledge ? (['kb'] as const) : []), ...(wantMemory ? (['memory'] as const) : [])];
   const ownerProfile = wantKnowledge ? await getProfile(ownerHome, link.userId) : null;
   const binding: SubjectKnowledgeBinding = {

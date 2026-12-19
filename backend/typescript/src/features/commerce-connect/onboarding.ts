@@ -8,7 +8,7 @@
 import { OpenwopError } from '../../types.js';
 import { resolveSecret } from '../../byok/secretResolver.js';
 import { STRIPE_KEY_REF } from '../billing/billingService.js';
-import { createStripeConnectAccount, createStripeAccountLink, getStripeConnectAccount } from '../billing/stripeApi.js';
+import { createStripeConnectAccount, createStripeAccountLink, getStripeConnectAccount } from '../../host/stripe/stripeApi.js';
 import { accountIndex, nowIso, requireStripeKey, assertFoldEligibleTenant, sellerRows, type SellerAccount, type SellerRef } from './stores.js';
 import { bindSellerAccount } from './stores.js';
 

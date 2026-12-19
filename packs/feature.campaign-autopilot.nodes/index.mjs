@@ -116,14 +116,19 @@ const BLOCKER_LABEL = {
   'channel-not-approved': (b) => `${b.channel} is ${b.state}`,
 };
 
+/** The typed refusal of a launch plan that is not ready, or null when it is. */
+function notReady(plan) {
+  if (plan && plan.ready === true) return null;
+  const blockers = Array.isArray(plan && plan.blockers) ? plan.blockers : [];
+  const why = blockers.map((b) => (BLOCKER_LABEL[b.reason] ? BLOCKER_LABEL[b.reason](b) : b.reason)).join('; ');
+  return { status: 'failed', error: { code: 'launch_not_ready', message: `This campaign is not ready to launch: ${why || 'unknown'}.`, blockers } };
+}
+
 /** Read the launch plan and refuse, typed, while it is not ready (a draft was
  *  reopened or rejected after the click). Read-only. */
 export async function launchCheck(ctx) {
   const plan = await ensureAutopilot(ctx, ['launchPlan']).launchPlan({});
-  if (plan && plan.ready === true) return { status: 'success', outputs: { plan } };
-  const blockers = Array.isArray(plan && plan.blockers) ? plan.blockers : [];
-  const why = blockers.map((b) => (BLOCKER_LABEL[b.reason] ? BLOCKER_LABEL[b.reason](b) : b.reason)).join('; ');
-  return { status: 'failed', error: { code: 'launch_not_ready', message: `This campaign is not ready to launch: ${why || 'unknown'}.`, blockers } };
+  return notReady(plan) || { status: 'success', outputs: { plan } };
 }
 
 /**
@@ -136,10 +141,15 @@ export async function launchCheck(ctx) {
  *
  * Honest outcomes: a writer that is not sandbox-verified (`unsupported`) or a
  * missing connection leaves the ad paused and says so (`notActivated`); a
- * refusal or a failure fails the step, so the campaign is not marked active.
+ * refusal or a failure fails the step, so the campaign is not marked active. An
+ * ad the host turned on and could not confirm paused again (`ad_may_be_running`:
+ * the campaign was stopped meanwhile) is reported apart: it may be spending.
  */
 export async function launchAds(ctx) {
   const plan = await ensureAutopilot(ctx, ['launchPlan']).launchPlan({});
+  // Asked again here: the campaign can be closed, or a draft reopened, after the check.
+  const refused = notReady(plan);
+  if (refused) return refused;
   const ads = Array.isArray(plan && plan.ads) ? plan.ads : [];
   if (ads.length === 0) return { status: 'success', outputs: { activated: [], notActivated: [], total: 0 } };
   if (!ctx.ads || typeof ctx.ads.setDeliveryStatus !== 'function') {
@@ -164,7 +174,7 @@ export async function launchAds(ctx) {
     if (r.outcome === 'updated' || r.outcome === 'unchanged') activated.push({ ...ad, outcome: r.outcome });
     else if (r.outcome === 'requires_approval') { awaitApprovalId = r.approvalId; break; }
     else if (r.outcome === 'unsupported' || r.outcome === 'no_connection') notActivated.push({ ...ad, reason: r.outcome === 'unsupported' ? (r.reason || 'unsupported') : 'no_connection' });
-    else failed.push({ ...ad, error: r.error || r.outcome });
+    else failed.push({ ...ad, error: r.error || r.outcome, ...(r.stopReason ? { stopReason: r.stopReason } : {}), ...(r.mayBeRunning || r.error === 'launch_outcome_unknown' ? { mayBeRunning: true } : {}) });
   }
   if (awaitApprovalId) {
     if (typeof ctx.suspend !== 'function') {
@@ -175,7 +185,15 @@ export async function launchAds(ctx) {
     return { status: 'failed', error: { code: 'spend_approval_pending', message: `Ad launch approval ${awaitApprovalId} was not decided when this step resumed.` } };
   }
   if (failed.length > 0) {
-    return { status: 'failed', error: { code: 'ads_launch_failed', message: `${failed.length} of ${ads.length} ad campaigns could not be turned on: ${failed.map((f) => `${f.platform} ${f.platformCampaignId} (${f.error})`).join(', ')}.`, failed, activated, notActivated } };
+    const stopped = failed.filter((f) => f.error === 'ad_may_be_running');
+    const undecided = failed.filter((f) => f.mayBeRunning === true); // this launch, or an earlier try, got no clear answer
+    const off = failed.filter((f) => f.error !== 'ad_may_be_running' && f.mayBeRunning !== true);
+    const message = [
+      ...(stopped.length > 0 ? [`The campaign was stopped during the launch, and ${stopped.length} of ${ads.length} ad campaigns may be running and spending. Check them on the platform: ${stopped.map((f) => `${f.platform} ${f.platformCampaignId} (${f.stopReason || 'campaign stopped'})`).join(', ')}.`] : []),
+      ...(undecided.length > 0 ? [`The platform did not confirm ${undecided.length} of ${ads.length} ad campaigns, so they may be running and spending. Check them on the platform before launching again: ${undecided.map((f) => `${f.platform} ${f.platformCampaignId} (${f.error})`).join(', ')}.`] : []),
+      ...(off.length > 0 ? [`${off.length} of ${ads.length} ad campaigns could not be turned on: ${off.map((f) => `${f.platform} ${f.platformCampaignId} (${f.error})`).join(', ')}.`] : []),
+    ].join(' ');
+    return { status: 'failed', error: { code: stopped.length + undecided.length > 0 ? 'ads_may_be_running' : 'ads_launch_failed', message, failed, activated, notActivated } };
   }
   return { status: 'success', outputs: { activated, notActivated, total: ads.length } };
 }
@@ -261,6 +279,20 @@ export async function markActive(ctx) {
   return { status: 'success', outputs: { status: out.status, changed: out.changed === true } };
 }
 
+/**
+ * ADR 1246 D5/D8 — set (or move) the launch time of the run's campaign: a
+ * one-shot job on the existing scheduler that starts the launch run then, as
+ * the person who set it. Go Live's checks run when it is due. Inputs:
+ * { launchAt } (ISO date-time), else config.launchAt.
+ */
+export async function scheduleLaunch(ctx) {
+  const i = ctx.inputs ?? {};
+  const cfg = ctx.config ?? {};
+  const launchAt = typeof i.launchAt === 'string' && i.launchAt ? i.launchAt : (typeof cfg.launchAt === 'string' ? cfg.launchAt : '');
+  const out = await ensureAutopilot(ctx, ['scheduleLaunch']).scheduleLaunch({ launchAt });
+  return { status: 'success', outputs: { scheduled: out.scheduled } };
+}
+
 export const nodes = {
   'feature.campaign-autopilot.nodes.preflight': preflight,
   'feature.campaign-autopilot.nodes.start-stage': startStage,
@@ -269,6 +301,7 @@ export const nodes = {
   'feature.campaign-autopilot.nodes.launch-pages': launchPages,
   'feature.campaign-autopilot.nodes.launch-emails': launchEmails,
   'feature.campaign-autopilot.nodes.mark-active': markActive,
+  'feature.campaign-autopilot.nodes.schedule-launch': scheduleLaunch,
 };
 
 export default nodes;

@@ -31,6 +31,17 @@ export interface BrandGovernance { lockLevel: BrandLockLevel; allowedEditors: st
   compliance?: { blockPublish: 'off' | 'critical' | 'threshold'; blockThreshold?: number };
 }
 
+/** ADR 0946 D4 — the server's `CreativeLocks`. Zones are percentages of the canvas;
+ *  colours are `#hex`; an empty list means that facet is not locked. */
+export interface BrandCreativeLocks {
+  logo?: { required: boolean; zones: Array<{ x: number; y: number; w: number; h: number }>; minPx: number };
+  textColours: string[];
+  backgroundColours: string[];
+  fonts: string[];
+  overrideBounds: { maxScale: number; maxOffsetPct: number };
+  requiredDisclaimer?: string;
+}
+
 export interface Brand {
   id: string;
   tenantId: string;
@@ -44,6 +55,8 @@ export interface Brand {
   keyPhrases: BrandKeyPhrases;
   channelVoiceRules: ChannelVoiceRule[];
   governance: BrandGovernance;
+  /** ADR 0946 D4 — the visual rules the ad renderer enforces (BRD-01 editor). */
+  creativeLocks?: BrandCreativeLocks;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -59,11 +72,15 @@ export interface BrandInput {
   name?: string;
   description?: string;
   status?: 'active' | 'archived';
+  /** BRD-09 — the parent brand's id; an empty string clears it. Same org only (server-checked). */
+  parentBrandId?: string;
   voiceProfile?: Partial<BrandVoiceProfile>;
   positioning?: Partial<BrandPositioning>;
   keyPhrases?: Partial<BrandKeyPhrases>;
   channelVoiceRules?: ChannelVoiceRule[];
   governance?: Partial<BrandGovernance>;
+  /** The whole object; `null` clears the rules. Needs governance-change authority. */
+  creativeLocks?: BrandCreativeLocks | null;
 }
 
 /** Thrown when the `brand` toggle is OFF (the route 404s with "not enabled"). */
@@ -94,6 +111,31 @@ export interface BrandAuditRow {
 export async function getBrandAudit(brandId: string): Promise<BrandAuditRow[]> {
   const res = await fetch(`${base}/brands/${encodeURIComponent(brandId)}/audit`, fetchOpts({ headers: authedHeaders() }));
   return (await asJson<{ audit: BrandAuditRow[] }>(res, 'getBrandAudit')).audit;
+}
+
+/** Campaign Studio BRD-05 — one piece of text checked against a brand's rules. */
+export type BrandCheckRule = 'banned' | 'banned-inherited' | 'avoid' | 'channel-avoid' | 'casual' | 'length';
+export interface BrandCheckIssue {
+  category: 'banned-phrase' | 'formality' | 'length' | 'voice';
+  severity: 'error' | 'warning' | 'info';
+  description: string;
+  suggestion?: string;
+  rule?: BrandCheckRule;
+  phrase?: string;
+  words?: string[];
+  /** `[start, end)` offsets into the text that was sent. */
+  spans?: Array<{ start: number; end: number }>;
+  /** The brand's own sample phrases, offered in place of an avoided one. */
+  alternatives?: string[];
+}
+export interface BrandCheck {
+  report: { deterministicScore: number; issues: BrandCheckIssue[]; hasBannedPhrase: boolean; passesThreshold: boolean; checkedAt: string };
+  /** What the score looked at: the channel asked for, whether the brand has a rule for it, and how many bans came from a parent brand. */
+  checked: { channel: BrandChannel | null; channelRule: boolean; inheritedBanned: number };
+}
+export async function checkBrandText(brandId: string, input: { content: string; channel?: BrandChannel }): Promise<BrandCheck> {
+  const res = await fetch(`${base}/brands/${encodeURIComponent(brandId)}/check`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
+  return asJson<BrandCheck>(res, 'checkBrandText');
 }
 
 export async function listBrands(orgId?: string): Promise<Brand[]> {

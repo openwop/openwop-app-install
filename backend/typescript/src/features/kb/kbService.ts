@@ -68,6 +68,8 @@ import { listAssets as listMediaAssets, getCollection as getMediaCollection } fr
 import { checkEmbedBudget, reserveEmbedBudget, estimateTokens } from './embedBudget.js'; // ADR 0398 P3
 import { connectionRerank, RERANK_PROVIDER } from './externalReranker.js';
 import { vertexRerank, vertexRerankEnabled } from './vertexReranker.js';
+import { applyLabelEdit, labelsOf, matchesDocumentFilter, parseBulkLabelEdit, parseLabelEdit, parseNewLabels, type DocumentFilter, type DocumentLabels, type DocumentTags, type LabelEdit } from './documentLabels.js'; // ADR 1250
+import { applyLifecycleEdit, isExpired, lifecycleEditIsEmpty, lifecycleOf, parseLifecycleEdit, type LifecycleEdit } from './documentLifecycle.js';
 import type { KnowledgeRetrieveArgs, KnowledgeResult } from '../../host/knowledgeSurface.js';
 import { registerCredentialRefConsumer } from '../../host/credentialRefRegistry.js';
 import { featureKbManagedSourceOwner, featureKbTenantNamespaces, reserveHostValues } from '../../host/featureContributions.js';
@@ -104,7 +106,7 @@ import { fenceUntrustedBlock, neutralizeUntrusted } from '../../host/untrustedCo
 import { parseFileText, AUDIO_MIME, type ExtractedText, type ParseFileTextOptions } from '../../host/fileText/parseFileText.js'; // ADR 1197 P1 — the ONE extraction owner
 import { parseDocAiConfig, parseWithDocumentAi } from './parsers/documentAi.js';
 import { lexicalIndex, lexicalMaintenanceIndex } from '../../host/vector/pgLexical.js';
-import { formatEmbedderId, localEmbedderId } from '../../host/vector/embedderIdentity.js';
+import { embedderIsSemantic, formatEmbedderId, localEmbedderId } from '../../host/vector/embedderIdentity.js';
 import { ENRICH_DOC_CHARS, callTokens as enrichCallTokens, chunkHashOf, cachedPrefixesForCollection, llmEnrichToken, prefixesFor, purgeEnrichCacheForDoc, purgeOrphanEnrichRows, resolveLlmEnricher, type LlmEnricher, type EnrichRow, MAX_PREFIX_CHARS } from './contextualEnrichment.js';
 
 const log = createLogger('features.kb');
@@ -325,13 +327,17 @@ export interface InternalDocumentFields extends KbEmitOptions {
    *  `/docs/<slug>` page of a docs-collection page). Set only by an owning feature's
    *  indexer; never from a body. Carried onto retrieval `sources[].url`. */
   sourceUrl?: string;
+  /** KNO-02 — text and source an in-process caller has ALREADY resolved (the URL
+   *  refresh reads the page once, compares, and only then replaces). When set, the
+   *  ingest does not resolve `input` again. Never from a body. */
+  resolved?: { text: string; source: DocSource };
   /* `origin` / `silent` (ADR 0643 D3) ride here for the same reason the three
    * above do: they are decisions only an in-process caller may express. A route
    * body never reaches them (`ingestDocument` reads them from THIS argument only). */
 }
 
 const PRIVILEGED_COLLECTION_FIELDS = ['collectionId', 'managed', 'boundSubject'] as const;
-const PRIVILEGED_DOCUMENT_FIELDS = ['documentId', 'revision', 'contentTrust', 'managedWrite', 'enrichmentGeneration', 'enrichmentCache', 'sourceUrl'] as const;
+const PRIVILEGED_DOCUMENT_FIELDS = ['documentId', 'revision', 'contentTrust', 'managedWrite', 'enrichmentGeneration', 'enrichmentCache', 'sourceUrl', 'resolved'] as const;
 
 /**
  * Refuse a privileged field that arrived through the UNTRUSTED `input` object.
@@ -391,6 +397,12 @@ export interface KnowledgeCollection {
   /** ADR 0113 — per-collection retrieval pipeline config. Absent ⇒ the env
    *  default (`OPENWOP_KB_RETRIEVAL_MODE`; unset ⇒ `hybrid`, ADR 0904 D5). */
   retrievalConfig?: RetrievalConfig;
+  /** KNO-10 — set (and never unset) the first time a document here is given an expiry
+   *  date. Retrieval reads the document rows to leave expired ones out only when this is
+   *  set, so a collection that never used expiry pays nothing for it. It is written
+   *  BEFORE the document's date, so it can be set with no dated document, never the
+   *  other way round. */
+  hasExpiry?: boolean;
   /** ADR 0351 — `<mode>:<model>:<dims>` of the vectors last written to this
    *  collection's namespace. A mismatch with the effective config means the
    *  namespace holds STALE vectors (wrong model/width) and MUST be wiped +
@@ -611,7 +623,13 @@ export function resolveRetrievalMode(col: Pick<KnowledgeCollection, 'retrievalCo
 // it would leak asset access to any workspace:read member who lists documents
 // (and it has no post-ingest value — media assets are immutable token-addressed
 // blobs). Provenance is the kind only.
-export type DocSource = { kind: 'text' } | { kind: 'media' } | { kind: 'url'; url: string };
+export type DocSource =
+  | { kind: 'text' }
+  | { kind: 'media' }
+  /** KNO-02 — `fetchedAt` is when the stored text was read from the page; `checkedAt`
+   *  is the last time the page was read again and found the same. Both absent on a
+   *  document stored before they existed (its `createdAt` is then the capture time). */
+  | { kind: 'url'; url: string; fetchedAt?: string; checkedAt?: string };
 
 export interface KnowledgeDocument {
   /** Internal incarnation and derived prefixes; omitted from public projections. */
@@ -623,6 +641,16 @@ export interface KnowledgeDocument {
   orgId: string;
   title: string;
   source: DocSource;
+  /** ADR 1250 — folder and grouped tags. Absent ⇒ none (every row before ADR 1250). Kept on
+   *  the document row ONLY, never in chunk or vector metadata: a filter resolves them here to
+   *  document ids, so an edit needs no re-embedding. */
+  folder?: string;
+  tags?: DocumentTags;
+  /** KNO-10 — calendar dates (`YYYY-MM-DD`, UTC), each the last good day
+   *  (`documentLifecycle.ts`). Past `expiresAt`, retrieval leaves the document out;
+   *  `reviewBy` only warns. Document row only, like the labels. */
+  reviewBy?: string;
+  expiresAt?: string;
   /** Content-trust provenance (RFC 0021 / ADR 0038 §C). `'untrusted'` for
    *  provider/trigger-derived content (Google Drive import, webhook/email/form
    *  auto-ingest) AND for any FILE/media upload — extracted content is never
@@ -755,7 +783,7 @@ export function _setCollectionCasInterferenceForTest(fn: ((key: string, attempt:
 }
 const documents = new DurableCollection<KnowledgeDocument>('kb:document', (d) => `${d.tenantId}:${d.orgId}:${d.documentId}`);
 declareCollection('kb:document', { // ADR 1169 P2
-  owner: 'kb', description: 'A knowledge document in a collection: title, full text, source URL, page offsets, chunk count, revision, enrichment cache and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'text'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the document or its collection; erasure deletes subject-keyed documents and replaces the creator id elsewhere' }, references: [{ field: 'collectionId', target: 'kb:collection', onDelete: 'cascade' }],
+  owner: 'kb', description: 'A knowledge document in a collection: title, folder, grouped tags, review and expiry dates, full text, source URL, page offsets, chunk count, revision, enrichment cache and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'text'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the document or its collection; erasure deletes subject-keyed documents and replaces the creator id elsewhere' }, references: [{ field: 'collectionId', target: 'kb:collection', onDelete: 'cascade' }],
 });
 
 function sameEnrichmentSource(a: KnowledgeDocument, b: KnowledgeDocument): boolean {
@@ -1158,7 +1186,7 @@ function vectorSurface(tenantId: string) {
   const base = buildHostSurfaceBundle({ tenantId }).db.vector;
   return {
     delete: base.delete,
-    query: (args: { namespace: string; vector: number[]; topK: number; embedderId: string }) => base.query(args),
+    query: (args: { namespace: string; vector: number[]; topK: number; embedderId: string; documentIds?: string[] }) => base.query(args),
     upsert: async (args: { namespace?: string; items: unknown[]; embedderId: string }) => base.upsert({
     ...args, items: args.items.map(item => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
@@ -1212,10 +1240,12 @@ type LexicalChannel = { hits: Array<{ id: string; score: number; relevance: numb
 
 /** Reconcile only after a durable generation change; ready searches validate
  * bounded candidate documents rather than trusting copied index metadata. */
-async function lexicalChannel(tenantId: string, orgId: string, collectionId: string, col: KnowledgeCollection, query: string, k: number): Promise<LexicalChannel> {
+async function lexicalChannel(tenantId: string, orgId: string, collectionId: string, col: KnowledgeCollection, query: string, k: number, only?: ReadonlySet<string>): Promise<LexicalChannel> {
   const enrichment = await resolveEnrichment(tenantId, col);
   const sourceRevision = textHash(JSON.stringify([CHUNKER_VERSION, enrichment.token]));
-  const lex = persistedLexicalFor(col);
+  // ADR 1250 D3 — the persisted index has no document predicate, so a filtered search ranks
+  // the matching documents' own chunks in process. Cutting its page down would be thin.
+  const lex = only ? null : persistedLexicalFor(col);
   if (lex) {
     try {
       const owner = lexicalOwner(orgId, collectionId);
@@ -1256,7 +1286,7 @@ async function lexicalChannel(tenantId: string, orgId: string, collectionId: str
       log.warn('kb_lexical_read_failed', { tenantId, collectionId });
     }
   }
-  const corpus = await collectionChunks(tenantId, orgId, collectionId, enrichment);
+  const corpus = await collectionChunks(tenantId, orgId, collectionId, enrichment, only);
   const metaById = new Map(corpus.map((r) => [r.id, r.metadata]));
   const hits = bm25Search(corpus.map((r) => ({ id: r.id, text: keywordText(r.metadata) })), query, k).map((h) => ({ ...h, relevance: bm25Relevance(h.score) }));
   return { hits, metaById };
@@ -1297,6 +1327,9 @@ function staleWipeIds(doc: KnowledgeDocument, newCount: number): string[] {
   return Array.from({ length: n }, (_v, i) => `${doc.documentId}:${i}`);
 }
 
+/** ADR 1250 D2 — how often a write to a document row is tried again after losing its swap. */
+const DOCUMENT_CAS_TRIES = 8;
+
 /** ADR 0398 P1 — after a re-chunk (signature change), persist each doc's NEW chunk count
  *  so `doc.chunkCount` stays equal to the vectors actually in the namespace (the invariant
  *  `staleWipeIds` relies on across successive reindexes). Returns the delta to apply to the
@@ -1305,8 +1338,16 @@ async function reconcileChunkCounts(entries: Array<{ doc: KnowledgeDocument; new
   let delta = 0;
   for (const { doc, newCount } of entries) {
     const old = doc.chunkCount ?? 0;
-    if (old !== newCount && await documents.compareAndSwap(doc, { ...doc, chunkCount: newCount })) {
-      delta += newCount - old;
+    if (old === newCount) continue;
+    let current = doc;
+    for (let attempt = 0; attempt < DOCUMENT_CAS_TRIES; attempt += 1) {
+      if (await documents.compareAndSwap(current, { ...current, chunkCount: newCount })) { delta += newCount - old; break; }
+      // ADR 1250 D2 — a folder or tag edit may have landed since `doc` was read. The content,
+      // and so the count, is still right: apply it to the fresh row. A changed document or an
+      // already corrected count belongs to whoever wrote it.
+      const fresh = await documentRow(doc.tenantId, doc.orgId, doc.collectionId, doc.documentId);
+      if (!fresh || !sameEnrichmentSource(fresh, doc) || (fresh.chunkCount ?? 0) !== old) break;
+      current = fresh;
     }
   }
   return delta;
@@ -1338,8 +1379,9 @@ async function docsInCollection(tenantId: string, orgId: string, collectionId: s
 
 /** The collection's chunk corpus (metadata-only) for the lexical channel — the
  *  SAME durable chunk text `hydrate` feeds the dense channel (no parallel corpus). */
-async function collectionChunks(tenantId: string, orgId: string, collectionId: string, resolved?: ResolvedEnrichment): Promise<Array<{ id: string; metadata: ChunkRow['metadata'] }>> {
-  const docs = await docsInCollection(tenantId, orgId, collectionId);
+async function collectionChunks(tenantId: string, orgId: string, collectionId: string, resolved?: ResolvedEnrichment, only?: ReadonlySet<string>): Promise<Array<{ id: string; metadata: ChunkRow['metadata'] }>> {
+  const all = await docsInCollection(tenantId, orgId, collectionId);
+  const docs = only ? all.filter((d) => only.has(d.documentId)) : all;
   const rows = docs.flatMap(chunkMetaRows);
   // ADR 0904 D7 (wart 6) — on an LLM-enriched collection the keyword channel sees raw text
   // + the situating prefix: one cache scan for the collection, applied only where the
@@ -1627,7 +1669,14 @@ export interface CollectionQuality {
   name: string;
   /** `funding`: `none` = the free local hash; `byok` = the tenant's key; `host` = the
    *  operator's embedder (ADR 0904 D1). */
-  embedder: { mode: 'local' | 'provider'; funding: 'none' | 'byok' | 'host'; provider: string; model: string; available: boolean; pinned: boolean };
+  embedder: {
+    mode: 'local' | 'provider'; funding: 'none' | 'byok' | 'host'; provider: string; model: string; available: boolean; pinned: boolean;
+    /** ADR 1225 D1 — what the collection's search actually matches on, from
+     *  `embedderIsSemantic` over the embedder id: `keyword` for the built-in hash (it
+     *  matches words, not meaning) and for a provider embedder that does not resolve now
+     *  (search runs lexical-only); `semantic` for a resolved learned model. */
+    kind: 'semantic' | 'keyword';
+  };
   dims: number;
   retrievalMode: RetrievalMode;
   rerank: 'none' | 'local' | 'connection' | 'vertex';
@@ -1660,6 +1709,11 @@ function enrichmentEstimate(col: Pick<KnowledgeCollection, 'chunkCount' | 'docum
   return Math.round(chunks * (Math.min(ENRICH_DOC_CHARS / 4, perDoc * 300) + enrichCallTokens('', '')  + 300));
 }
 
+/** ADR 1225 D1 — the quality report's `embedder.kind`, from the ONE predicate. */
+function embedderKind(embedderId: string): CollectionQuality['embedder']['kind'] {
+  return embedderIsSemantic(embedderId) ? 'semantic' : 'keyword';
+}
+
 export async function collectionQuality(tenantId: string, orgId: string, caller?: SubjectCaller): Promise<CollectionQuality[]> {
   const cols = await listCollections(tenantId, orgId, caller); // the gated listing — one read door
   const dims = effectiveEmbedDims();
@@ -1674,15 +1728,16 @@ export async function collectionQuality(tenantId: string, orgId: string, caller?
     let embedder: CollectionQuality['embedder'];
     let expectedSignature: string | null;
     if (embedMode === 'local') {
-      embedder = { mode: 'local', funding: 'none', provider: 'local', model: LOCAL_EMBEDDING_MODEL, available: true, pinned: !!col.embeddingSpec };
+      embedder = { mode: 'local', funding: 'none', provider: 'local', model: LOCAL_EMBEDDING_MODEL, available: true, pinned: !!col.embeddingSpec, kind: embedderKind(localEmbedderId(dims)) };
       expectedSignature = signatureForResolved(false, LOCAL_EMBEDDING_MODEL, dims, enrich);
     } else {
       const resolved = await resolveCollectionEmbedder(tenantId, col, dims).catch(() => null);
       // The resolved embedder SAYS who pays; the config shape answers only when nothing resolved.
       const funding = resolved?.funding ?? (col.embeddingSpec || col.retrievalConfig?.embedder === 'provider' ? 'byok' : 'host');
       embedder = resolved
-        ? { mode: 'provider', funding, provider: resolved.provider, model: resolved.model, available: true, pinned: !!col.embeddingSpec }
-        : { mode: 'provider', funding, provider: col.embeddingSpec?.provider ?? 'unresolved', model: col.embeddingSpec?.model ?? 'unavailable', available: false, pinned: !!col.embeddingSpec };
+        ? { mode: 'provider', funding, provider: resolved.provider, model: resolved.model, available: true, pinned: !!col.embeddingSpec, kind: embedderKind(providerEmbedderId(resolved, dims)) }
+        // Unresolved ⇒ the search answers lexical-only (`searchDetailed`), so it is keyword matching.
+        : { mode: 'provider', funding, provider: col.embeddingSpec?.provider ?? 'unresolved', model: col.embeddingSpec?.model ?? 'unavailable', available: false, pinned: !!col.embeddingSpec, kind: 'keyword' };
       expectedSignature = resolved ? signatureForEmbedder(resolved, dims, enrich) : null;
     }
     const servingSignature = col.activeSignature ?? col.vectorSignature ?? null;
@@ -2045,9 +2100,10 @@ export async function deleteCollection(tenantId: string, orgId: string, collecti
 
 // ─── documents (ingest) ──────────────────────────────────────────────────
 
-export async function listDocuments(tenantId: string, orgId: string, collectionId: string, caller?: SubjectCaller): Promise<Array<Omit<KnowledgeDocument, 'text'>>> {
+export async function listDocuments(tenantId: string, orgId: string, collectionId: string, caller?: SubjectCaller, filter?: DocumentFilter): Promise<Array<Omit<KnowledgeDocument, 'text'>>> {
   await mustGetCollection(tenantId, orgId, collectionId, caller, true); // G8 — a content read
   return (await docsInCollection(tenantId, orgId, collectionId)) // DEBT-2 — bounded org slice
+    .filter((d) => !filter || matchesDocumentFilter(d, filter)) // ADR 1250
     .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
     // Drop the (potentially large) full text from the list projection.
     .map(({ text: _text, enrichmentGeneration: _generation, enrichmentCache: _cache, ...rest }) => rest);
@@ -2069,6 +2125,13 @@ async function documentRow(tenantId: string, orgId: string, collectionId: string
   return d && d.tenantId === tenantId && d.orgId === orgId && d.collectionId === collectionId ? d : null;
 }
 
+/** What a caller may send to create a document. */
+interface IngestInput {
+  title?: unknown; text?: unknown; mediaToken?: unknown; contentBase64?: unknown; contentType?: unknown; url?: unknown;
+  /** ADR 1250 — parsed by `parseNewLabels`; nothing sent ⇒ none. */
+  folder?: unknown; tags?: unknown;
+}
+
 /**
  * Ingest pasted text OR a Media-asset token into a collection: resolve the
  * source text, chunk → embed → upsert to the collection's vector namespace, and
@@ -2079,7 +2142,7 @@ export async function ingestDocument(
   orgId: string,
   actor: string,
   collectionId: string,
-  input: { title?: unknown; text?: unknown; mediaToken?: unknown; contentBase64?: unknown; contentType?: unknown; url?: unknown },
+  input: IngestInput,
   /** KB-1 R2 — privileged fields, reachable ONLY from in-process callers. */
   internal: InternalDocumentFields = {},
   caller?: SubjectCaller,
@@ -2101,7 +2164,7 @@ async function prepareIngest(
   orgId: string,
   actor: string,
   collectionId: string,
-  input: { title?: unknown; text?: unknown; mediaToken?: unknown; contentBase64?: unknown; contentType?: unknown; url?: unknown },
+  input: IngestInput,
   internal: InternalDocumentFields,
   caller: SubjectCaller | undefined,
   replacing?: KnowledgeDocument,
@@ -2138,7 +2201,8 @@ async function prepareIngest(
     }
   }
 
-  const { text, source, derivedTitle, pageOffsets } = await resolveSource(tenantId, input);
+  const newLabels = parseNewLabels(input); // ADR 1250 — refused before any extraction is paid for
+  const { text, source, derivedTitle, pageOffsets }: Awaited<ReturnType<typeof resolveSource>> = internal.resolved ?? await resolveSource(tenantId, input);
   const title = cleanString(input.title, MAX.title) || derivedTitle || 'Untitled';
 
   const doc: KnowledgeDocument = {
@@ -2152,6 +2216,7 @@ async function prepareIngest(
     orgId,
     title,
     source,
+    ...newLabels,
     // Content extracted from an uploaded FILE or media token is never human-reviewed —
     // a PDF/DOCX can hide white-on-white or off-screen text, and an image/audio can carry
     // adversarial text the uploader never saw (the parser/vision-LLM surfaces it). So
@@ -2265,8 +2330,14 @@ export async function deleteDocument(tenantId: string, orgId: string, collection
 /** Remove a document's vectors + durable row + collection counts — the shared
  *  core of the USER-FACING delete and the stable-id upsert's internal replace
  *  (KB-CODE-9). Deliberately does NOT touch the provider-vector cache or the
- *  revision log, and fires no lifecycle event — the callers own those. */
-async function removeDocumentRow(doc: KnowledgeDocument): Promise<void> {
+ *  revision log, and fires no lifecycle event — the callers own those.
+ *
+ *  Returns the row that was actually removed. `doc` can be older than that: the vector
+ *  deletes run in between, and a folder or tag edit may land there (ADR 1250 D2). A replace
+ *  needs the labels of the row it destroyed, so the delete is exact while it can be. After
+ *  `DOCUMENT_CAS_TRIES` lost races it deletes whatever is there: an erasure must not fail
+ *  because someone keeps editing a tag. */
+async function removeDocumentRow(doc: KnowledgeDocument): Promise<KnowledgeDocument> {
   const { tenantId, orgId, collectionId } = doc;
   const col = await collectionRow(tenantId, orgId, collectionId);
   const lexicalMutation = await beginLexicalMutation(tenantId, orgId, collectionId,
@@ -2297,7 +2368,15 @@ async function removeDocumentRow(doc: KnowledgeDocument): Promise<void> {
   // COMPLETE erasure while the subject's chunk text survived — the exact failure ADR 0581
   // names as its own rationale. Best-effort second delete, same ids, same bound.
   if (col) await gcLegacyNamespace(tenantId, col, ids);
-  await documents.delete(`${tenantId}:${orgId}:${doc.documentId}`);
+  let removed = doc;
+  let exact = false;
+  for (let attempt = 0; attempt < DOCUMENT_CAS_TRIES && !exact; attempt += 1) {
+    const fresh = await documentRow(tenantId, orgId, collectionId, doc.documentId);
+    if (!fresh) break;
+    removed = fresh;
+    exact = await documents.compareAndDelete(fresh);
+  }
+  if (!exact) await documents.delete(`${tenantId}:${orgId}:${doc.documentId}`);
   if (lexicalMutation) await lexicalMutation.lex.finishMutation(tenantId, lexicalMutation.owner, lexicalMutation.operation);
   hydrated.delete(hydrateKey(tenantId, orgId, collectionId));
   if (col) {
@@ -2306,10 +2385,11 @@ async function removeDocumentRow(doc: KnowledgeDocument): Promise<void> {
     await commitCollection(tenantId, orgId, collectionId, (fresh) => ({
       ...fresh,
       documentCount: Math.max(0, fresh.documentCount - 1),
-      chunkCount: Math.max(0, fresh.chunkCount - doc.chunkCount),
+      chunkCount: Math.max(0, fresh.chunkCount - removed.chunkCount),
       updatedAt: now,
     }));
   }
+  return removed;
 }
 
 /** #5756 — undo `removeDocumentRow` for a replace whose new row never landed: the
@@ -2348,7 +2428,7 @@ export async function upsertDocument(
   actor: string,
   /** `silent` / `origin` (ADR 0643 D3) intersect the input the way `crm/emit.ts`'s
    *  `emitOptsOf` does — this is an in-process-only path, so they are never a body. */
-  input: { title?: unknown; text?: unknown; contentTrust?: 'trusted' | 'untrusted'; mediaToken?: unknown; contentBase64?: unknown; contentType?: unknown; url?: unknown; sourceUrl?: string } & KbEmitOptions,
+  input: { title?: unknown; text?: unknown; contentTrust?: 'trusted' | 'untrusted'; mediaToken?: unknown; contentBase64?: unknown; contentType?: unknown; url?: unknown; sourceUrl?: string; /** ADR 1250 — for a FIRST ingest only: a replace keeps the labels the document has. */ labels?: DocumentLabels; resolved?: { text: string; source: DocSource } } & KbEmitOptions,
   caller?: SubjectCaller,
 ): Promise<Omit<KnowledgeDocument, 'text'>> {
   await mustGetCollection(tenantId, orgId, collectionId, caller); // KBC-1 — the collection's subject gate, before the replace destroys the prior row
@@ -2384,13 +2464,14 @@ export async function upsertDocument(
   // KB-1 R2 — the privileged trio rides the INTERNAL parameter. `upsertDocument` is the
   // sanctioned in-process replace path (never a route), so it is exactly the caller that
   // is allowed to express them; forwarding them inside `input` would now be refused.
-  const { contentTrust, silent, origin, sourceUrl, ...publicInput } = input;
+  const { contentTrust, silent, origin, sourceUrl, labels: firstLabels, resolved, ...publicInput } = input;
   const internal: InternalDocumentFields = {
     documentId,
     revision,
     managedWrite: true,
     ...(contentTrust ? { contentTrust } : {}),
     ...(sourceUrl ? { sourceUrl } : {}),
+    ...(resolved ? { resolved } : {}),
     ...(origin ? { origin } : {}),
     // ADR 0643 D3 — a REPLACE is an `updated` transition, owned below; its ingest
     // half is therefore silent so the two never double-emit. A first-time upsert
@@ -2403,8 +2484,9 @@ export async function upsertDocument(
   // collection — after the old version was already gone. A refusal here (gate, cap,
   // an unresolvable source) now leaves the prior document, its revision and its
   // vector cache exactly as they were, and burns no revision.
-  const prepared = await prepareIngest(tenantId, orgId, actor, collectionId, publicInput, internal, caller, prior ?? undefined);
+  const prepared = await prepareIngest(tenantId, orgId, actor, collectionId, prior ? publicInput : { ...publicInput, ...firstLabels }, internal, caller, prior ?? undefined);
   let projection: Omit<KnowledgeDocument, 'text'>;
+  let replaced = prior;
   try {
     if (prior) {
       // Internal replace (KB-CODE-9/10): PRESERVE the per-chunk provider-vector
@@ -2415,7 +2497,11 @@ export async function upsertDocument(
       // re-ingest has landed, so a concurrent retention sweep can never see this document
       // as an orphan mid-replace.
       upsertsInFlight.add(inFlightKey);
-      await removeDocumentRow(prior);
+      replaced = await removeDocumentRow(prior);
+      // ADR 1250 D2 — the source re-synced; the folder and tags people gave it stay.
+      // KNO-10 — and so do its review and expiry dates: a re-sync must not bring an
+      // expired document back into retrieval.
+      Object.assign(prepared.doc, labelsOf(replaced), lifecycleOf(replaced));
     }
     try {
       projection = await commitIngest(tenantId, orgId, actor, collectionId, prepared, internal);
@@ -2423,7 +2509,7 @@ export async function upsertDocument(
       // #5756 — a write fault after the remove (the durable put, the lexical mark).
       // If the new row never landed, put the prior one back; if it did, the replace
       // happened and only its vectors are pending (`commitIngest`'s self-heal).
-      if (prior && !(await documentRow(tenantId, orgId, collectionId, documentId))) await restoreDocumentRow(prior);
+      if (replaced && !(await documentRow(tenantId, orgId, collectionId, documentId))) await restoreDocumentRow(replaced);
       throw err;
     }
   } finally {
@@ -2444,6 +2530,139 @@ export async function upsertDocument(
   return projection;
 }
 
+/**
+ * ADR 1250 D2 — the ONE writer of a document's labels after create. The edit is applied to
+ * the FRESH row on every try, so an enrichment prefix, a chunk count or another person's tag
+ * written in between is kept, and a swap that loses is tried again on what won.
+ *
+ * Nothing the index holds changes: no embedding, no revision, no staleness event, and no
+ * wait for a live reindex. `null` ⇒ the document is not in this collection.
+ */
+async function commitLabels(tenantId: string, orgId: string, collectionId: string, documentId: string, edit: LabelEdit, life: LifecycleEdit = {}): Promise<KnowledgeDocument | null> {
+  for (let attempt = 0; attempt < DOCUMENT_CAS_TRIES; attempt += 1) {
+    const fresh = await documentRow(tenantId, orgId, collectionId, documentId);
+    if (!fresh) return null;
+    // KNO-10 — the two dates ride the same writer and the same rules as the labels.
+    const { folder: _folder, tags: _tags, reviewBy: _reviewBy, expiresAt: _expiresAt, ...rest } = fresh;
+    const next: KnowledgeDocument = { ...rest, ...applyLabelEdit(fresh, edit), ...applyLifecycleEdit(fresh, life) };
+    if (JSON.stringify([labelsOf(next), lifecycleOf(next)]) === JSON.stringify([labelsOf(fresh), lifecycleOf(fresh)])) return fresh;
+    if (await documents.compareAndSwap(fresh, next)) return next;
+  }
+  log.warn('kb_document_labels_cas_exhausted', { tenantId, collectionId, documentId });
+  throw new OpenwopError('conflict', 'The document was changed by someone else at the same time. Try again.', 409, { documentId, reason: 'document_cas_exhausted' });
+}
+
+function withoutText(doc: KnowledgeDocument): Omit<KnowledgeDocument, 'text'> {
+  const { text: _text, ...projection } = publicDocument(doc);
+  return projection;
+}
+
+/** Set the folder and tags of one document. The org scope is the route's; the collection's
+ *  subject gate and the managed refusal are asked here. */
+export async function updateDocumentLabels(
+  tenantId: string, orgId: string, collectionId: string, documentId: string,
+  raw: { folder?: unknown; tags?: unknown; reviewBy?: unknown; expiresAt?: unknown }, caller?: SubjectCaller,
+): Promise<Omit<KnowledgeDocument, 'text'>> {
+  const col = await mustGetCollection(tenantId, orgId, collectionId, caller); // KBC-1 — the subject gate
+  refuseManagedCollection(col);
+  const life = parseLifecycleEdit(raw); // KNO-10 — refused before anything is written
+  // An edit of the dates alone names no label, which `parseLabelEdit` would refuse.
+  const namesLabels = raw.folder !== undefined || raw.tags !== undefined;
+  const edit: LabelEdit = namesLabels || lifecycleEditIsEmpty(life) ? parseLabelEdit(raw) : {};
+  if (lifecycleEditIsEmpty(life)) {
+    const only = await commitLabels(tenantId, orgId, collectionId, documentId, edit);
+    if (!only) throw new OpenwopError('not_found', 'Document not found.', 404, { documentId });
+    return withoutText(only);
+  }
+  if (!(await documentRow(tenantId, orgId, collectionId, documentId))) throw new OpenwopError('not_found', 'Document not found.', 404, { documentId });
+  // The collection is marked FIRST: retrieval looks for expired documents only in a
+  // marked collection, so a date written before the mark could be missed.
+  if (life.expiresAt && !col.hasExpiry) {
+    await commitCollection(tenantId, orgId, collectionId, (fresh) => (fresh.hasExpiry ? null : { ...fresh, hasExpiry: true }));
+  }
+  const doc = await commitLabels(tenantId, orgId, collectionId, documentId, edit, life);
+  if (!doc) throw new OpenwopError('not_found', 'Document not found.', 404, { documentId });
+  return withoutText(doc);
+}
+
+export interface BulkLabelResult {
+  updated: Array<Omit<KnowledgeDocument, 'text'>>;
+  /** Every requested document is in `updated` or here. A document of another collection or
+   *  org is `not_found`, the same answer as one that does not exist. */
+  failed: Array<{ documentId: string; reason: 'not_found' | 'conflict' | 'tag_limit' | 'write_failed' }>;
+}
+
+/** Change the folder and tags of many documents, each on its own: one failure is reported
+ *  beside the rest, never hidden and never undoing them. */
+export async function bulkUpdateDocumentLabels(
+  tenantId: string, orgId: string, collectionId: string,
+  raw: { documentIds?: unknown; folder?: unknown; addTags?: unknown; removeTags?: unknown }, caller?: SubjectCaller,
+): Promise<BulkLabelResult> {
+  refuseManagedCollection(await mustGetCollection(tenantId, orgId, collectionId, caller)); // KBC-1 — the subject gate
+  const { documentIds, edit } = parseBulkLabelEdit(raw);
+  const result: BulkLabelResult = { updated: [], failed: [] };
+  for (const documentId of documentIds) {
+    try {
+      const doc = await commitLabels(tenantId, orgId, collectionId, documentId, edit);
+      if (doc) result.updated.push(withoutText(doc));
+      else result.failed.push({ documentId, reason: 'not_found' });
+    } catch (err) {
+      if (err instanceof OpenwopError && err.httpStatus === 409) result.failed.push({ documentId, reason: 'conflict' });
+      else if (err instanceof OpenwopError && err.httpStatus === 400) result.failed.push({ documentId, reason: 'tag_limit' });
+      else {
+        log.error('kb_document_labels_write_failed', { tenantId, collectionId, documentId, error: err instanceof Error ? err.message : String(err) });
+        result.failed.push({ documentId, reason: 'write_failed' });
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * KNO-02 — read a web-page document's address again and replace the stored text only
+ * if the page changed.
+ *
+ *  - Only a document added from a web address can be refreshed (409 otherwise).
+ *  - The page is read ONCE. Unchanged text patches `source.checkedAt` in place: no
+ *    re-embed, no revision bump, no change event. Changed text goes through
+ *    `upsertDocument` (the one sanctioned replace path): same document id, same title,
+ *    revision + 1, fresh `fetchedAt`, and the staleness seam fires.
+ *  - A page that cannot be read, or reads back empty, is a typed refusal and the
+ *    stored document is left exactly as it was. Web text stays fenced untrusted.
+ *  - A managed collection is refused here as well as at the route: `upsertDocument`
+ *    writes with the indexer's authority, and a member's refresh must not borrow it.
+ */
+export async function refreshUrlDocument(
+  tenantId: string,
+  orgId: string,
+  collectionId: string,
+  documentId: string,
+  actor: string,
+  caller?: SubjectCaller,
+): Promise<{ changed: boolean; document: Omit<KnowledgeDocument, 'text'> }> {
+  const col = await mustGetCollection(tenantId, orgId, collectionId, caller);
+  refuseManagedCollection(col);
+  await assertNoLiveReindex(tenantId, orgId, collectionId);
+  const prior = await documentRow(tenantId, orgId, collectionId, documentId);
+  if (!prior) throw new OpenwopError('not_found', 'Document not found.', 404, { documentId });
+  if (prior.source.kind !== 'url') {
+    throw new OpenwopError('conflict', 'Only a document added from a web address can be refreshed.', 409, { documentId, source: prior.source.kind });
+  }
+  const resolved = await resolveSource(tenantId, { url: prior.source.url });
+  if (resolved.text === prior.text) {
+    const patched: KnowledgeDocument = { ...prior, source: { ...prior.source, checkedAt: new Date().toISOString() } };
+    // A lost race means someone else just wrote this row; their write stands.
+    const row = (await documents.compareAndSwap(prior, patched)) ? patched : (await documentRow(tenantId, orgId, collectionId, documentId)) ?? prior;
+    const { text: _t, enrichmentGeneration: _generation, enrichmentCache: _cache, ...projection } = row;
+    return { changed: false, document: projection };
+  }
+  const document = await upsertDocument(tenantId, orgId, collectionId, documentId, actor, {
+    title: prior.title,
+    resolved: { text: resolved.text, source: resolved.source },
+  }, caller);
+  return { changed: true, document };
+}
+
 /** ADR 0398 P2 — the media-collection → KB bridge. Ingests every EXTRACTABLE asset of a
  *  media collection into this KB collection as an untrusted-fenced document, keyed by a
  *  STABLE `media:<assetId>` id so re-running is an idempotent upsert (no orphan/duplicate
@@ -2461,6 +2680,8 @@ export async function ingestMediaCollection(
   collectionId: string,
   mediaCollectionId: string,
   caller?: SubjectCaller,
+  /** ADR 1250 — given to assets that are new here; one already imported keeps its own. */
+  labels?: DocumentLabels,
 ): Promise<IngestMediaCollectionResult> {
   // ADR 0830 D4 — this lane writes through `upsertDocument`, whose `managedWrite` is the
   // indexers' pass, so the managed refusal must be asked HERE, at this lane's own entry.
@@ -2480,6 +2701,7 @@ export async function ingestMediaCollection(
       await upsertDocument(tenantId, orgId, collectionId, `media:${asset.assetId}`, actor, {
         title: asset.name,
         mediaToken: asset.serveToken,
+        ...(labels ? { labels } : {}),
         silent: true, // ADR 0643 D3 (R4 Should 2) — a BULK lane: one batch event below, never one per asset
       }, caller); // #5756 — the gate above passed WITH the caller; the upsert re-asks it
       ingested += 1;
@@ -2514,22 +2736,59 @@ export interface EmbeddingInfo {
   funding?: 'byok' | 'host';
 }
 
+/** The label for a search that had nothing to rank (ADR 1250): what the collection is
+ *  embedded with, since no query was embedded. */
+function configuredEmbedding(status: HydrateStatus): EmbeddingInfo {
+  if (!status.denseAvailable) return { mode: 'lexical-only' };
+  if (status.embedMode === 'local') return { mode: 'local', model: status.model };
+  if (!status.embedder) return { mode: 'lexical-only' };
+  return { mode: 'provider', model: status.model, provider: status.embedder.provider, funding: status.embedder.funding ?? 'byok' };
+}
+
 /** ADR 0351 Phase 4 (CSG-KB-8) — which reranker the config REQUESTED vs what was
  *  actually APPLIED, for the honesty label: a connection-reranker failure
  *  degrades to the local deterministic reranker as `local-degraded`. Present
  *  only on `hybrid+rerank` searches that reached the rerank stage. */
 export interface RerankInfo { requested: 'local' | 'connection' | 'vertex'; applied: 'local' | 'connection' | 'vertex' | 'local-degraded' }
 
-export async function search(tenantId: string, orgId: string, collectionId: string, queryRaw: unknown, topKRaw: unknown, mode: RetrievalMode = 'dense', caller?: SubjectCaller): Promise<SearchHit[]> {
-  return (await searchDetailed(tenantId, orgId, collectionId, queryRaw, topKRaw, mode, caller)).hits;
+export async function search(tenantId: string, orgId: string, collectionId: string, queryRaw: unknown, topKRaw: unknown, mode: RetrievalMode = 'dense', caller?: SubjectCaller, filter?: DocumentFilter): Promise<SearchHit[]> {
+  return (await searchDetailed(tenantId, orgId, collectionId, queryRaw, topKRaw, mode, caller, filter)).hits;
 }
 
-export async function searchDetailed(tenantId: string, orgId: string, collectionId: string, queryRaw: unknown, topKRaw: unknown, mode: RetrievalMode = 'dense', caller?: SubjectCaller): Promise<{ hits: SearchHit[]; embedding: EmbeddingInfo; rerank?: RerankInfo }> {
+/**
+ * KNO-10 — `skippedExpired` is how many documents this search left out because they are
+ * past their expiry date (of those the folder and tag filter would otherwise have
+ * searched). Absent when none were.
+ */
+export async function searchDetailed(tenantId: string, orgId: string, collectionId: string, queryRaw: unknown, topKRaw: unknown, mode: RetrievalMode = 'dense', caller?: SubjectCaller, filter?: DocumentFilter): Promise<Awaited<ReturnType<typeof searchInScope>> & { skippedExpired?: number }> {
+  const scope = { skippedExpired: 0 };
+  const out = await searchInScope(tenantId, orgId, collectionId, queryRaw, topKRaw, mode, caller, filter, scope);
+  return scope.skippedExpired > 0 ? { ...out, skippedExpired: scope.skippedExpired } : out;
+}
+
+async function searchInScope(tenantId: string, orgId: string, collectionId: string, queryRaw: unknown, topKRaw: unknown, mode: RetrievalMode, caller: SubjectCaller | undefined, filter: DocumentFilter | undefined, scope: { skippedExpired: number }): Promise<{ hits: SearchHit[]; embedding: EmbeddingInfo; rerank?: RerankInfo }> {
   const col = await mustGetCollection(tenantId, orgId, collectionId, caller, true); // G8 — a content read
   const query = cleanString(queryRaw, MAX.query);
   if (query.length === 0) throw new OpenwopError('validation_error', 'Field `query` is required.', 400, { field: 'query' });
   const topK = clampTopK(topKRaw);
   const status = await hydrate(tenantId, orgId, collectionId);
+
+  // ADR 1250 D3 — the filter becomes a set of document ids, read from the durable rows now,
+  // and both channels rank only those documents. No match is an answer (no hits), and it is
+  // given before a query embedding or a reranker is paid for.
+  //
+  // KNO-10 — in a collection that has ever used expiry, the same read also drops the
+  // documents past their date, by the same means: they are not in the set either
+  // channel may rank. With none expired the set is left as it was (absent ⇒ everything).
+  let only: Set<string> | undefined;
+  if (filter || col.hasExpiry) {
+    const nowMs = Date.now();
+    const matching = (await docsInCollection(tenantId, orgId, collectionId)).filter((d) => !filter || matchesDocumentFilter(d, filter));
+    const live = col.hasExpiry ? matching.filter((d) => !isExpired(d, nowMs)) : matching;
+    scope.skippedExpired = matching.length - live.length;
+    if (filter || scope.skippedExpired > 0) only = new Set(live.map((d) => d.documentId));
+  }
+  if (only?.size === 0) return { hits: [], embedding: configuredEmbedding(status) };
 
   // Resolve the query vector per the namespace's embedder — NEVER mix models
   // (a local-hash query against provider chunk vectors is noise, not fallback).
@@ -2570,7 +2829,7 @@ export async function searchDetailed(tenantId: string, orgId: string, collection
   // Dense channel unavailable ⇒ lexical-only over the durable corpus (honest
   // degrade for ANY requested mode — better ranked hits than none).
   if (!queryVector) {
-    const { hits: lexical, metaById } = await lexicalChannel(tenantId, orgId, collectionId, col, query, Math.max(topK, HYBRID_CANDIDATES));
+    const { hits: lexical, metaById } = await lexicalChannel(tenantId, orgId, collectionId, col, query, Math.max(topK, HYBRID_CANDIDATES), only);
     const hits: SearchHit[] = lexical.map((f) => {
       const m = metaById.get(f.id);
       return {
@@ -2592,7 +2851,7 @@ export async function searchDetailed(tenantId: string, orgId: string, collection
   // Dense channel (always) — for hybrid, pull a wider candidate pool so fusion
   // has something to reorder.
   const denseK = mode === 'dense' ? topK : Math.max(topK, HYBRID_CANDIDATES);
-  const res = await vectorSurface(tenantId).query({ namespace: collectionNamespace(col), vector: queryVector, topK: denseK, embedderId: queryEmbedderId });
+  const res = await vectorSurface(tenantId).query({ namespace: collectionNamespace(col), vector: queryVector, topK: denseK, embedderId: queryEmbedderId, ...(only ? { documentIds: [...only] } : {}) });
   // ADR 1184 — the namespace holds rows this embedder cannot vouch for (pre-1184 or
   // another model's). They were NOT compared; a hydrate/reindex rewrites them stamped.
   // grade-data VEC-2 — so drop this collection's hydrated marker, and the NEXT search
@@ -2609,7 +2868,8 @@ export async function searchDetailed(tenantId: string, orgId: string, collection
   }
   const indexedMatches = (res.matches ?? []) as Array<{ id: string; score: number; metadata?: ChunkRow['metadata'] }>;
   const canonical = await currentIndexedMetadata(tenantId, orgId, collectionId, indexedMatches);
-  const matches = indexedMatches.filter((m) => canonical.has(m.id)).map((m) => ({ ...m, metadata: canonical.get(m.id)! }));
+  const matches = indexedMatches.filter((m) => canonical.has(m.id)).map((m) => ({ ...m, metadata: canonical.get(m.id)! }))
+    .filter((m) => !only || only.has(m.metadata.documentId)); // ADR 1250 — a second check; every backend already restricted
   const denseHits: SearchHit[] = matches.map((m) => ({
     chunkId: m.id,
     documentId: m.metadata?.documentId ?? '',
@@ -2630,7 +2890,7 @@ export async function searchDetailed(tenantId: string, orgId: string, collection
   // lexical-only hit (no dense match) is still fully projected — with its trust.
   // The lexical await may cross a delete or source replacement. Revalidate the
   // earlier dense candidates before fusing or sending text to a reranker.
-  const { hits: lexical, metaById } = await lexicalChannel(tenantId, orgId, collectionId, col, query, HYBRID_CANDIDATES);
+  const { hits: lexical, metaById } = await lexicalChannel(tenantId, orgId, collectionId, col, query, HYBRID_CANDIDATES, only);
   const currentDense = await currentIndexedMetadata(tenantId, orgId, collectionId, matches);
   const currentDenseHits = denseHits.filter(h => currentDense.has(h.chunkId));
   for (const [id, metadata] of currentDense) if (!metaById.has(id)) metaById.set(id, metadata);
@@ -2700,7 +2960,7 @@ export async function searchDetailed(tenantId: string, orgId: string, collection
  * out-of-box demo still works and the surface only serves real data when there
  * is some. Closes the ADR-0011 "back host.knowledge with the real store" question.
  */
-export async function tenantRetrieve(tenantId: string, args: KnowledgeRetrieveArgs, caller?: SubjectCaller): Promise<KnowledgeResult | null> {
+export async function tenantRetrieve(tenantId: string, args: KnowledgeRetrieveArgs & { /** ADR 1250 */ filter?: DocumentFilter }, caller?: SubjectCaller): Promise<KnowledgeResult | null> {
   // KB is always-on (toggle removed); a tenant with no collections still falls
   // through to the demo path below.
   const allRows = (await collections.listForTenant(tenantId)).filter((c) => c.tenantId === tenantId); // DEBT-2
@@ -2752,7 +3012,7 @@ export async function tenantRetrieve(tenantId: string, args: KnowledgeRetrieveAr
   // is the slowest single search, not the sum). Each is fault-isolated to [].
   const perCollection = await Promise.all(
     wanted.map((c) =>
-      search(tenantId, c.orgId, c.collectionId, args.query, Math.max(resultLimit, 8), resolveRetrievalMode(c), KB_MAINTENANCE_CALLER) // KBC-1 + G8 — `filterReadable(…, content)` above already resolved BOTH gates for every row in `wanted` with the real caller; re-resolving here without the user would drop a user-cohort row
+      search(tenantId, c.orgId, c.collectionId, args.query, Math.max(resultLimit, 8), resolveRetrievalMode(c), KB_MAINTENANCE_CALLER, args.filter) // KBC-1 + G8 — `filterReadable(…, content)` above already resolved BOTH gates for every row in `wanted` with the real caller; re-resolving here without the user would drop a user-cohort row
         .then((hits) => hits.map((hit) => ({ hit, collectionId: c.collectionId })))
         .catch(() => [] as Array<{ hit: SearchHit; collectionId: string }>),
     ),
@@ -2886,7 +3146,7 @@ function buildRagContextBlock(contexts: readonly SearchHit[]): string {
   return blocks.join('\n\n');
 }
 
-export async function ragQuery(tenantId: string, orgId: string, collectionId: string, queryRaw: unknown, topKRaw: unknown, opts?: { minScore?: number }, caller?: SubjectCaller): Promise<RagResult> {
+export async function ragQuery(tenantId: string, orgId: string, collectionId: string, queryRaw: unknown, topKRaw: unknown, opts?: { minScore?: number }, caller?: SubjectCaller, filter?: DocumentFilter): Promise<RagResult> {
   const query = cleanString(queryRaw, MAX.query);
   // ADR 0830 D5 — the collection's configured retrieval mode (ADR 0113), as `search`
   // and `kb.search` already honour it. This was a literal `'dense'`, so a collection
@@ -2894,7 +3154,7 @@ export async function ragQuery(tenantId: string, orgId: string, collectionId: st
   // while its own search preview showed the reranked ones.
   const col = await getCollection(tenantId, orgId, collectionId, caller);
   const mode: RetrievalMode = col ? resolveRetrievalMode(col) : 'dense';
-  const detailed = await searchDetailed(tenantId, orgId, collectionId, queryRaw, topKRaw, mode, caller);
+  const detailed = await searchDetailed(tenantId, orgId, collectionId, queryRaw, topKRaw, mode, caller, filter);
   const embedding = detailed.embedding;
   // ADR 0904 D4 — `minScore` applies to the CALIBRATED relevance. It compared the mode's
   // raw score, so on a hybrid collection (RRF ≈0.03) any floor above that dropped every
@@ -3013,7 +3273,7 @@ async function resolveSource(
     if (!text) {
       throw new OpenwopError('validation_error', 'The URL returned no extractable text.', 422, { url });
     }
-    return { text: text.slice(0, MAX.text), source: { kind: 'url', url }, ...(page?.title ? { derivedTitle: page.title } : {}) };
+    return { text: text.slice(0, MAX.text), source: { kind: 'url', url, fetchedAt: new Date().toISOString() }, ...(page?.title ? { derivedTitle: page.title } : {}) };
   }
   // Direct file-upload path: bytes + MIME → extracted text (file upload to KBs).
   const contentBase64 = typeof input.contentBase64 === 'string' ? input.contentBase64 : '';
@@ -4037,7 +4297,7 @@ export const ERASED_ACTOR = 'erased';
  *     blocked collections instead of an anonymous eraser failure.
  * The cancel is NOT admin-gated by construction. This eraser is registered on the ADR 0464
  * fan-out, whose drivers are the admin DSAR route (`features/users/routes.ts:365`) and
- * `consent.deleteSubject` — and the latter is called by `host/demoCdpSeed.ts:205` with no
+ * `consent.deleteSubject` — and the latter is called by `features/cdp/demoCdpSeed.ts:205` with no
  * acting user at all. So "an admin's reindex can be cancelled by an erasure" understates
  * it: no human need be present on either side.
  *
@@ -4201,7 +4461,7 @@ registerRetentionPurger({
  *  - `kbSubjectDocuments`: documents keyed to the person (`<key>`, `profile:<key>`,
  *    `user:<key>`), the ones erasure deletes: title, source kind and text;
  *  - `kbDocumentsAuthored`: other documents the person added. The header only
- *    (id, collection, title, source kind, revision, time): the text is the org's
+ *    (id, collection, title, folder, tags, source kind, revision, time): the text is the org's
  *    knowledge, which erasure keeps;
  *  - `kbCollections`: collections the person created or last updated, the other
  *    of the two masked as `other-participant`.
@@ -4220,7 +4480,7 @@ export async function exportSubjectKb(tenantId: string, subjectKey: string): Pro
     for (const doc of await docsInCollection(tenantId, col.orgId, col.collectionId)) {
       const head = {
         documentId: doc.documentId, collectionId: doc.collectionId, orgId: doc.orgId, title: doc.title,
-        sourceKind: doc.source.kind, revision: doc.revision ?? 1, createdAt: doc.createdAt,
+        sourceKind: doc.source.kind, ...labelsOf(doc), revision: doc.revision ?? 1, createdAt: doc.createdAt,
       };
       if (keyed.has(doc.documentId)) { own.push({ ...head, createdBy: mask(doc.createdBy), text: doc.text }); continue; }
       if (doc.createdBy === subjectKey) authored.push({ ...head, createdBy: doc.createdBy });

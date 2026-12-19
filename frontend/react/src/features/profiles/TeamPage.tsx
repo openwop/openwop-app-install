@@ -435,6 +435,10 @@ export function TeamPage(): JSX.Element {
                 {p.interests.length > 0 ? (
                   <span className="teampage-meta teampage-interests">{t('interestsPrefix', { list: f.list(p.interests) })}</span>
                 ) : null}
+                {/* PRO-01 / PRO-07 — what the person wants to grow into, so a lead can offer it. */}
+                {(p.growthInterests ?? []).length > 0 ? (
+                  <span className="teampage-meta teampage-interests" data-testid="team-growth">{t('growthPrefix', { list: f.list(p.growthInterests ?? []) })}</span>
+                ) : null}
 
                 {self === true ? (
                   <div className="teampage-footer">

@@ -17,7 +17,9 @@ import { isAutopilotStage, startStageRun, taggedCampaignOf } from './stageRun.js
 import { launchPlan } from './golive.js';
 import { LAUNCH_CHAIN_ID } from './ids.js';
 import { updateCampaignStatus } from '../campaign-orchestration/campaignService.js';
+import { stopOf } from '../campaign-orchestration/types.js';
 import { listCampaignRuns } from '../campaign-orchestration/campaignRunTag.js';
+import { scheduleLaunch } from './scheduledLaunch.js';
 
 export function buildCampaignAutopilotSurface(scope: BundleScope): FeatureSurface {
   return {
@@ -46,12 +48,32 @@ export function buildCampaignAutopilotSurface(scope: BundleScope): FeatureSurfac
       }
       return { orgId: campaign.orgId, runIds: [...ids] };
     },
+    /**
+     * ADR 1246 D5/D8 — set (or move) the launch time of the run's campaign, the
+     * route's own `scheduleLaunch`. The campaign comes only from the run's tag,
+     * and its person must hold `workspace:write` there. The scheduled launch run
+     * acts for the person who set it, so only an acting user may set it: a
+     * causing member is a narrowing floor, never someone a run may act for
+     * (ADR 0832 D3). Go Live's checks run when it is due, not now.
+     */
+    scheduleLaunch: async (args) => {
+      const launchAt = str(args.launchAt);
+      if (!scope.actingUserId) throw new OpenwopError('forbidden_scope', 'Scheduling a launch needs a person behind the run.', 403, { reason: 'no_acting_user' });
+      const { campaign } = await taggedCampaignOf(scope, 'workspace:write');
+      const scheduled = await scheduleLaunch({
+        tenantId: scope.tenantId, campaign, actingUserId: scope.actingUserId, launchAt,
+        ...(scope.personalTenant ? { personalTenant: scope.personalTenant } : {}),
+      });
+      return { scheduled: { ...scheduled } };
+    },
     /** ADR 1154 D8 — the launch plan of the run's campaign. Read-only. */
-    launchPlan: async () => ({ ...(await launchPlan(scope.tenantId, (await taggedCampaignOf(scope, 'workspace:read')).campaign)) }),
+    launchPlan: async () => ({ ...(await launchPlan(scope.tenantId, (await taggedCampaignOf(scope, 'workspace:read')).campaign, (featureId) => resolveFeatureToggle(featureId, scope))) }),
     /**
      * ADR 1154 D8 — mark the run's campaign active. Only the launch run may
      * (a drafting stage or another chain cannot flip the lifecycle). Idempotent:
-     * an active campaign is unchanged; a completed or archived one is refused.
+     * an active campaign is unchanged; a completed or archived one is refused, and so
+     * is a paused one (someone paused it while this run was going: a launch never
+     * undoes that). The refusal is decided inside the write.
      */
     markLaunched: async () => {
       const { campaign, person, sourceRun } = await taggedCampaignOf(scope, 'workspace:write');
@@ -62,8 +84,12 @@ export function buildCampaignAutopilotSurface(scope: BundleScope): FeatureSurfac
       if (campaign.status === 'completed' || campaign.status === 'archived') {
         throw new OpenwopError('conflict', 'This campaign is closed.', 409, { reason: 'campaign_closed', status: campaign.status });
       }
-      const next = await updateCampaignStatus(scope.tenantId, campaign.id, 'active', person);
+      const next = await updateCampaignStatus(scope.tenantId, campaign.id, 'active', person, { unlessFrom: ['paused', 'completed', 'archived'] });
       if (!next) throw new OpenwopError('not_found', 'Campaign not found.', 404, { campaignId: campaign.id });
+      if (next.status !== 'active') {
+        const paused = stopOf(next) === 'paused';
+        throw new OpenwopError('conflict', paused ? 'This campaign was paused. Resume it, then launch again.' : 'This campaign is closed.', 409, { reason: paused ? 'campaign_paused' : 'campaign_closed', status: next.status });
+      }
       return { status: next.status, changed: true };
     },
   };

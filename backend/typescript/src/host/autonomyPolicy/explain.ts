@@ -23,7 +23,7 @@ export const ALWAYS_APPLIES: Readonly<Record<string, string>> = {
   'floor:fork-posture': 'A branch copy or a re-run asks for approval again before it reaches people or spends money.',
   'agent:never': 'An agent\'s own "never do this" rules block the step.',
   'agent:hitl': 'An agent set to need a human asks for approval.',
-  'live:campaign-status': 'A paused or stopped campaign does not send, post or spend.',
+  'live:campaign-status': 'A paused, archived or deleted campaign does not send, post or spend.',
   'live:halt': 'An emergency halt stops every external step.',
   'self-approval': 'Nobody can approve their own request.',
 };

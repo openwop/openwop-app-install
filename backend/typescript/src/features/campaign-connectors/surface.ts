@@ -11,7 +11,7 @@ import { OpenwopError } from '../../types.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { importCsv, kpiSummary } from './performanceService.js';
-import { attemptOf, claimSync, noteSyncAttempt, planSync, recordAccountRows, isLiveSyncPlatform } from './syncService.js';
+import { attemptOf, claimSync, noteDeliveryAttempt, noteSyncAttempt, planSync, recordAccountRows, isLiveSyncPlatform, syncDeliveryStates } from './syncService.js';
 import { listTenantDispatchRecords, makeAdsAdapter, type AccountMetricsRow } from '../../host/adsAdapter.js';
 import { assertOrgScope } from '../../host/accessControlService.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
@@ -38,6 +38,8 @@ export const CAMPAIGN_CONNECTORS_SURFACE_POLICY = {
 
 export function buildCampaignConnectorsSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
+  // `recordAccountRows` shadows `scope` with the sync scope; the run's identity stays reachable here.
+  const bundleScope = scope;
   return {
     // ADR 1022 D3 — an org is required (the service refuses ''); no org-less
     // read of the whole tenant's performance.
@@ -109,8 +111,19 @@ export function buildCampaignConnectorsSurface(scope: BundleScope): FeatureSurfa
         .filter((f) => f && typeof f.adAccountId === 'string' && allowed.has(f.adAccountId))
         .map((f) => ({ reason: typeof f.reason === 'string' ? f.reason.slice(0, 120) : 'unknown' }));
       const recorded = rows.length > 0 ? await recordAccountRows(tenantId, orgId, planned.plan, rows) : { imported: 0, deduped: 0, campaigns: 0 };
-      await noteSyncAttempt(tenantId, orgId, platform, attemptOf(okAccounts, failures));
-      return { ...recorded, ...(droppedBatches > 0 ? { droppedBatches } : {}) };
+      // ADR 0571 D1 — the delivery-state half of the SAME sync, under the claim the
+      // node already holds, read host-side through the run owner's connections (the
+      // deliverConversions identity rule), so the pack needs no new call. No owner
+      // ⇒ no read, never a system identity. Its failures make the attempt partial.
+      let delivery: Awaited<ReturnType<typeof syncDeliveryStates>> | { outcome: 'no_acting_user' } = { outcome: 'no_acting_user' };
+      if (bundleScope.actingUserId && okAccounts > 0) {
+        const adapter = makeAdsAdapter({ storage: hostExtStorage(), tenantId, runId: bundleScope.runId ?? `hostext:sync-delivery:${orgId}`, actingUserId: bundleScope.actingUserId, orgId });
+        delivery = await syncDeliveryStates(adapter, tenantId, orgId, planned.plan);
+      }
+      const deliveryFailures = delivery.outcome === 'read' ? delivery.failures.map((f) => ({ reason: f.reason })) : [];
+      await noteSyncAttempt(tenantId, orgId, platform, attemptOf(okAccounts, [...failures, ...deliveryFailures]));
+      await noteDeliveryAttempt(tenantId, orgId, platform, delivery);
+      return { ...recorded, ...(droppedBatches > 0 ? { droppedBatches } : {}), delivery: delivery.outcome };
     },
     // ADR 0907 D7 — the scheduled delivery node's ONE call. Acts as the RUN
     // OWNER (a schedule fires as its creator, ADR 0816 D8): the broker resolves

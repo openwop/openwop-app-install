@@ -1,6 +1,6 @@
 # ADR 1217 — Operator-facing delivery: packs, runbooks, upgrade notes, and operator-added features
 
-Status: Proposed
+Status: Accepted (P1 implemented 2026-12-05; P2–P10 open)
 Date: 2026-12-03
 Plan tasks: WL-9, WL-10, WL-11, WL-13, WL-15, MAN-3, MAN-12, MAN-13
 
@@ -315,6 +315,13 @@ SQLite as the evaluation tier, as `resolveRecoveryTier` does.
 
 Rollback, every phase: revert the commit. P7's files are new, so removing them
 changes no existing install.
+
+### Implementation record
+
+| Phase | Commit | Test |
+|---|---|---|
+| P1 (D4, MAN-13) | branch `fix/catalog-ratchet-steward-lane` (this PR) | `test/steward/adr1182-data-catalog-ratchet.test.ts` holds the old cases 1, 2 and 2b unchanged (exact match, `UNDECLARED_CEILING = 0`, `SCHEMALESS_CEILING = 607`, declared-but-never-registered, `OPENWOP_UPDATE_DATA_CATALOG=1`). `test/adr1169-data-catalog.test.ts` (shipped) registers an undeclared `adopter-fixture:widget` before building the catalog and passes: cases 1 (builds, sorted), 1b (every upstream namespace still registered equals its committed entry), 1c (the operator collection is printed as "your collections, not in the upstream catalog" and reported `declared: false`), 1d (a changed upstream entry is caught), and validation cases 3–5. The same fixture in the pre-split file reddened cases 1, 2 and 2b (the schemaless count also rises to 608), and reddens the steward copy the same way. |
+| P5 (D8, MAN-12) | branch `docs/feature-data-map-pointer` (#6649, after #6655) | `docs/research/feature-data-map.md` is now a pointer to `docs/data-catalog.json`, the `/data-catalog` page and ADR 1182. The old body is at `e0841337d`. It landed before P4: the pointer links only to shipped files (`docs/data-catalog.json`, `docs/adr/`) and to its two companions beside it, so P4's shipped-link check has nothing new to catch. P4 still owns the `ARCHITECTURE.md` link fix. Docs only, no test run. |
 
 ## A+ exit test
 

@@ -21,11 +21,13 @@ import { registerCampaignRunTagHooks } from './campaignRunTag.js';
 import { registerCampaignLinkHooks } from './campaignLinks.js';
 import { registerCampaignOrchestrationAgentTools } from './agentTools.js';
 import { buildCampaignStudioSurface } from './surface.js';
+import { setChannelRunDeps } from './channelRetry.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportCampaignOrchestrationData } from './dataExport.js';
 import { onCampaignDeleted } from '../../host/campaignLifecycle.js';
 import { registerCampaignAutonomyStamp, autonomyTogglesOn } from './autonomyStamp.js';
 import { getCampaign, listCampaigns } from './campaignService.js';
+import { stopOf } from './types.js';
 import {
   DIGEST_CHAIN_ID, registerAutonomySpendEligibility, setApprovalResumeDeps, setAutonomyCampaignStatusResolver, setAutonomyToggleResolver,
 } from '../../host/autonomyPolicy/index.js';
@@ -37,9 +39,14 @@ import { isCreativeReviewApproved } from './creativeReview.js';
 import { registerVariantSetRoutes, VARIANT_FACTORY_TOGGLE } from './variants/routes.js';
 import { deleteVariantSetsForCampaign } from './variants/variantSetService.js';
 import { registerVariantSetErasure } from './variants/erasure.js';
+import { pauseLateLaunch, pauseTenantCampaignAds } from './campaignPause.js';
+import { registerAccountDeletionHook } from '../../host/accountDeletion.js';
+import { registerLateLaunchPauser } from '../../host/adsAdapter.js';
+import { campaignOrchestrationDemo } from './demoSeeders.js';
 
 export const campaignOrchestrationFeature: BackendFeature = {
   id: 'campaign-orchestration',
+  demo: campaignOrchestrationDemo, // ADR 1241 S4 — this feature's example-data seeders
   // ADR 0852 D1 — a campaign's board, chat and team ledger live on its linked project.
   dependsOn: ['projects'],
   registerRoutes: (deps) => {
@@ -47,6 +54,8 @@ export const campaignOrchestrationFeature: BackendFeature = {
     // ADR 0820 §7 / G6 — this feature OWNS its chain-backed workflows (registered
     // in `features/index.ts`): every launch resolves 'campaign-orchestration' (toggle + plan).
     registerWorkflowsFeature([campaignOrchestrationParallel].map((w) => w.workflowId), 'campaign-orchestration');
+    // ADR 1246 D8 — the workflow surface's `startChannel` starts runs (it carries no deps).
+    setChannelRunDeps({ storage: deps.storage, hostSuite: deps.hostSuite });
     registerCampaignStudioRoutes(deps);
     // ADR 0945 × 0942 — the publish gate's "did a person approve this asset at this verdict?"
     registerCreativeReviewApproval(isCreativeReviewApproved);
@@ -71,8 +80,20 @@ export const campaignOrchestrationFeature: BackendFeature = {
     });
     // ADR 0942 D3 layer 5 + the toggle, for the host effect chokepoints (seams:
     // the host never imports this feature).
-    setAutonomyCampaignStatusResolver(async (tenantId, campaignId) => (await getCampaign(tenantId, campaignId))?.status ?? null);
+    setAutonomyCampaignStatusResolver(async (tenantId, campaignId) => {
+      const c = await getCampaign(tenantId, campaignId);
+      return c ? stopOf(c) ?? c.status : null;
+    });
     setAutonomyToggleResolver(autonomyTogglesOn);
+    // ADR 0952 D1 — an ad a launch turned on after its campaign stopped is paused again,
+    // and a tenant being erased has its ads paused while its connections still exist.
+    registerLateLaunchPauser(pauseLateLaunch);
+    registerAccountDeletionHook({
+      id: 'campaign-orchestration',
+      order: 200, // after billing, whose refusal must leave the account as it was
+      beforeDelete: (tenantId, ctx) => pauseTenantCampaignAds(deps.storage, tenantId, ctx?.actingUserId),
+      beforeAnonTeardown: (tenantId) => pauseTenantCampaignAds(deps.storage, tenantId),
+    });
     // ADR 0942 D5 — the PendingApproval lane: decide-time eligibility for
     // autonomy-gated spend rows, and the deps that resume runs waiting on them.
     registerAutonomySpendEligibility(deps.storage);

@@ -29,8 +29,9 @@ import { createApp } from '../src/index.js';
 import { __clearToggleStore } from '../src/host/featureToggles/service.js';
 import { __resetConnectionsStore, resolveConnectionCredential } from '../src/features/connections/connectionsService.js';
 import { __resetGovernanceStore, setGovernancePolicy } from '../src/host/governanceService.js';
-import { __resetAssistantStore, getPendingAction } from '../src/features/assistant/assistantService.js';
-import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/features/assistant/actionApproval.js';
+import { __resetAssistantStore } from '../src/features/assistant/assistantService.js';
+import { getPendingAction } from '../src/host/actionQueue/store.js';
+import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/host/actionQueue/approval.js';
 import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 
 /** ADR 1035 — these cases test selection, not a destination: a host-fixed egress. */

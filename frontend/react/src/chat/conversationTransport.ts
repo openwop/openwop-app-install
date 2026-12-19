@@ -35,6 +35,35 @@ export const CONVERSATION_WORKFLOW_ID = 'openwop-app.conversation';
 /** The gate node id in that workflow (see host/index.ts synth). */
 export const CONVERSATION_GATE_NODE_ID = 'gate';
 
+/** Captured by the existing chat core lease. Helpers only consume its local
+ * continuation/resource admission; it grants no remote or workspace authority. */
+export interface ConversationLifetime {
+  isCurrent(): boolean;
+  own(cleanup: () => void): () => void;
+}
+
+function checkLifetime(lifetime?: ConversationLifetime): void {
+  if (lifetime && !lifetime.isCurrent()) throw new Error('chat_session_work_retired');
+}
+
+/** Retirement releases this wait immediately; an already dispatched request is
+ * left alone. The next continuation must recheck before starting another read. */
+async function waitForGatePoll(delay: number, lifetime?: ConversationLifetime): Promise<void> {
+  checkLifetime(lifetime);
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    let disown = (): void => {};
+    const finish = (): void => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); disown(); resolve();
+    };
+    const timer = setTimeout(finish, delay);
+    disown = lifetime?.own(finish) ?? (() => {});
+    if (settled) disown(); // own() may synchronously retire a newly-stale wait.
+  });
+  checkLifetime(lifetime);
+}
+
 /** A minimal chat bubble shape the hook adapts into its ChatMessage state.
  *  `content` may be a multimodal ContentPart[] (a voice-clip/attachment turn) —
  *  MessageRenderer renders text/audio/image/file parts natively. */
@@ -226,8 +255,10 @@ export interface ConversationFetch {
  * rescanning the whole log from seq 0 on every refresh; the caller folds the
  * returned turns into its accumulated thread.
  */
-export async function fetchTurns(runId: string, sinceSeq = 0): Promise<ConversationFetch> {
+export async function fetchTurns(runId: string, sinceSeq = 0, lifetime?: ConversationLifetime): Promise<ConversationFetch> {
+  checkLifetime(lifetime);
   const polled = await pollEvents(runId, sinceSeq);
+  checkLifetime(lifetime);
   let lastSeq = sinceSeq;
   const events = polled.events.map((e) => {
     if (typeof e.sequence === 'number' && e.sequence > lastSeq) lastSeq = e.sequence;
@@ -320,17 +351,20 @@ const GATE_OPEN_TIMEOUT_MS = 10_000;
  * turn needs this — the gate stays suspended across exchanges, so later turns
  * never race.
  */
-async function waitForGateOpen(runId: string, nodeId: string): Promise<void> {
+async function waitForGateOpen(runId: string, nodeId: string, lifetime?: ConversationLifetime): Promise<void> {
   const deadline = Date.now() + GATE_OPEN_TIMEOUT_MS;
   let delay = 60;
   let polls = 0;
   for (;;) {
+    checkLifetime(lifetime);
     const open = await listOpenInterrupts(runId).catch(() => []);
+    checkLifetime(lifetime);
     if (open.some((i) => i.nodeId === nodeId)) return;
     // Every few polls, confirm the run didn't error/complete before suspending
     // (don't fetch the run every iteration — keep the read fan-out bounded).
     if (++polls % 4 === 0) {
       const run = await getRun(runId).catch(() => null);
+      checkLifetime(lifetime);
       if (run && ['failed', 'completed', 'cancelled'].includes(run.status)) {
         throw new Error(`The conversation could not start (run ${run.status}).`);
       }
@@ -346,6 +380,7 @@ async function waitForGateOpen(runId: string, nodeId: string): Promise<void> {
       // renders the localized title/body; the message stays the English
       // diagnostic fallback for logs + unknown-code rendering.
       const last = await getRun(runId).catch(() => null);
+      checkLifetime(lifetime);
       const stuckPending = last?.status === 'pending';
       const err = new Error(
         stuckPending
@@ -355,7 +390,7 @@ async function waitForGateOpen(runId: string, nodeId: string): Promise<void> {
       err.code = stuckPending ? 'conversation_start_timeout' : 'conversation_gate_timeout';
       throw err;
     }
-    await new Promise((r) => setTimeout(r, delay));
+    await waitForGatePoll(delay, lifetime);
     delay = Math.min(Math.round(delay * 1.5), 400);
   }
 }
@@ -492,11 +527,13 @@ export function recallUsedFromEvent(
 }
 
 /** The async-exchange error payload (best-effort fields off `openwop-app.ai.message-error`). */
-export function exchangeErrorPayload(ev: { payload?: unknown }): { code?: string; message?: string } {
-  const p = ev.payload as { code?: unknown; message?: unknown } | undefined;
+export function exchangeErrorPayload(ev: { payload?: unknown }): { code?: string; message?: string; reason?: string } {
+  const p = ev.payload as { code?: unknown; message?: unknown; reason?: unknown } | undefined;
   return {
     ...(typeof p?.code === 'string' ? { code: p.code } : {}),
     ...(typeof p?.message === 'string' ? { message: p.message } : {}),
+    // ADR 1238 — the machine cause (e.g. `turn_deadline_exceeded`) the card keys on.
+    ...(typeof p?.reason === 'string' && p.reason ? { reason: p.reason } : {}),
   };
 }
 
@@ -556,7 +593,8 @@ export function toolActivityFromEvent(
 /** Open a conversation run for a chat session, carrying the provider config.
  *  Resolves only once the gate is suspended, so the caller's first `exchange`
  *  can't race the background dispatch (see `waitForGateOpen`). */
-export async function openConversationSession(cfg: ConversationProviderConfig = {}): Promise<{ runId: string; nodeId: string }> {
+export async function openConversationSession(cfg: ConversationProviderConfig = {}, lifetime?: ConversationLifetime): Promise<{ runId: string; nodeId: string }> {
+  checkLifetime(lifetime);
   const inputs: Record<string, unknown> = {};
   if (cfg.provider) inputs.provider = cfg.provider;
   if (cfg.model) inputs.model = cfg.model;
@@ -570,7 +608,9 @@ export async function openConversationSession(cfg: ConversationProviderConfig = 
       ? { metadata: { ...(cfg.chatSessionId ? { chatSessionId: cfg.chatSessionId } : {}), ...(cfg.agentScope ? { agentScope: cfg.agentScope } : {}) } }
       : {}),
   });
-  await waitForGateOpen(runId, CONVERSATION_GATE_NODE_ID);
+  checkLifetime(lifetime);
+  await waitForGateOpen(runId, CONVERSATION_GATE_NODE_ID, lifetime);
+  checkLifetime(lifetime);
   return { runId, nodeId: CONVERSATION_GATE_NODE_ID };
 }
 
@@ -597,9 +637,13 @@ export async function sendConversationTurn(
   // opaque on the RFC 0005 wire; the exchange client already posts it verbatim.
   input: { content: string | readonly ContentPart[]; to?: string; exchangeKey?: string; webSearch?: boolean; model?: string; provider?: string; permissionMode?: 'safe' | 'bypass'; clarificationAnswer?: { askId: string; answers: unknown } },
   sinceSeq = 0,
+  lifetime?: ConversationLifetime,
 ): Promise<SendResult> {
+  checkLifetime(lifetime);
   const { notice } = await exchange(runId, nodeId, input);
-  const fetched = await fetchTurns(runId, sinceSeq);
+  checkLifetime(lifetime);
+  const fetched = await fetchTurns(runId, sinceSeq, lifetime);
+  checkLifetime(lifetime);
   return { ...fetched, ...(notice ? { notice } : {}) };
 }
 

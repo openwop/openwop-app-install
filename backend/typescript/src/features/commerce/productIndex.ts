@@ -1,6 +1,6 @@
 /**
  * ADR 1110 D1 — commerce.product's declared index: the families the kernel keeps
- * beside every product row (`entities/systemIndex.ts`), and the text normalisation
+ * beside every product row (`host/contentKernel/systemIndex.ts`), and the text normalisation
  * search shares with them. Pure: no store, no I/O.
  *
  *  n   `<org>:<nameKey>`             name order: the default list, paging, the whole-catalog
@@ -15,8 +15,8 @@
  * filters to the full row it hydrates, so a projection a crash left stale can only
  * hide a product until the repair, never show a wrong one.
  */
-import type { EntityRecord } from '../entities/entitiesService.js';
-import type { IndexMarker, SystemIndexDecl } from '../entities/systemIndex.js';
+import type { EntityRecord } from '../../host/contentKernel/entitiesService.js';
+import type { IndexMarker, SystemIndexDecl } from '../../host/contentKernel/systemIndex.js';
 import type { Product } from './commerceService.js';
 
 /** Searchable tokens per product, and characters kept per token. */

@@ -1,0 +1,11 @@
+--- a/backend/typescript/src/host/siteShell.ts
++++ b/backend/typescript/src/host/siteShell.ts
+@@ -272,7 +272,7 @@ export async function spaShellHtml(): Promise<string | null> {
+       if (bundle) {
+         let gone = false;
+         await withDeadline(bundleGone(bundle).then((g) => { gone = g; }), SHELL_REFRESH_AWAIT_MS);
+-        if (gone) {
++        if (gone && false) {
+           log.warn('spa_shell_bundle_gone', { bundle, shellAgeMs: now - shellFetchedAt });
+           expired = true;
+           bust = true;

@@ -36,7 +36,7 @@ import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { declareCollection } from '../../../host/dataCatalog.js';
 import { hashToken, mintToken } from '../../../host/capabilityToken.js';
 import { buildClaimSet, findAttestableApplication, type ClaimSet } from './claims.js';
-import { registerSubjectEraser } from '../../../host/subjectErasure.js';
+import { registerSubjectEraser, subjectEraserRowGuard } from '../../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../../host/subjectExport.js';
 
@@ -320,23 +320,27 @@ export async function eraseSubjectAttestations(tenantId: string, subjectKey: str
   if (!tenantId || !subjectKey) return;
   const { forms } = subjectKeyForms(subjectKey);
   const erasedIds = new Set<string>();
+  // ADR 1237 P5 — one malformed record is a failed row, never the end of this erasure.
+  const guard = subjectEraserRowGuard('eraseSubjectAttestations');
   for (const rec of await attestations.listByPrefix(`${tenantId}:`)) {
-    const namesSubject =
-      forms.has(rec.issuedBy) ||
-      rec.claims.claims.some((c) => c.type === 'authorised-by-person' && forms.has(c.grantedBy));
-    if (!namesSubject) continue;
-    erasedIds.add(rec.attestationId);
-    await attestations.put({
-      ...rec,
-      issuedBy: '[erased]',
-      revokedAt: rec.revokedAt ?? new Date().toISOString(),
-      claims: {
-        ...rec.claims,
-        claims: rec.claims.claims.map((c) =>
-          c.type === 'authorised-by-person' && forms.has(c.grantedBy) ? { ...c, grantedBy: '[erased]' } : c,
-        ),
-      },
-    });
+    await guard.row(async () => {
+      const namesSubject =
+        forms.has(rec.issuedBy) ||
+        rec.claims.claims.some((c) => c.type === 'authorised-by-person' && forms.has(c.grantedBy));
+      if (!namesSubject) return;
+      erasedIds.add(rec.attestationId);
+      await attestations.put({
+        ...rec,
+        issuedBy: '[erased]',
+        revokedAt: rec.revokedAt ?? new Date().toISOString(),
+        claims: {
+          ...rec.claims,
+          claims: rec.claims.claims.map((c) =>
+            c.type === 'authorised-by-person' && forms.has(c.grantedBy) ? { ...c, grantedBy: '[erased]' } : c,
+          ),
+        },
+      });
+    }, rec.attestationId);
   }
   // JS-DATA-3 / JS-RI-2 — the hash index must not outlive an ERASED record:
   // after erasure the person's tokens stop resolving entirely (verify reads
@@ -349,6 +353,7 @@ export async function eraseSubjectAttestations(tenantId: string, subjectKey: str
       if (erasedIds.has(row.attestationId)) await hashIndex.delete(row.key);
     }
   }
+  guard.done();
 }
 
 registerSubjectEraser(eraseSubjectAttestations);

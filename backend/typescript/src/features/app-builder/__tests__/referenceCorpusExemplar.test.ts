@@ -25,7 +25,7 @@
  *     NOT enforced — it would fire on the kit's legitimate footer links.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
-import { auroraDoc } from '../../../host/demoAppBuilderSeed.js';
+import { auroraDoc } from '../demoAppBuilderSeed.js';
 import { SCREEN_TEMPLATES } from '../screenTemplates.js';
 import { APP_BUILDER_COMPONENTS } from '../componentCatalog.js';
 import {

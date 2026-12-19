@@ -27,7 +27,7 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { readSessionSecret } from '../../middleware/cookieSession.js';
 import { registerDefaultWindowSweep } from '../../host/retentionPurger.js';
-import { resolveNextStepIx, type StepOutcome } from './funnelRouting.js';
+import { resolveNextStepIx, type RoutingContext, type StepOutcome } from './funnelRouting.js';
 import type { Funnel, FunnelStep } from './funnelsService.js';
 
 const DOMAIN = 'funnel-offer:v1:';
@@ -115,15 +115,15 @@ export function routingOutcomeOf(d: OfferDecision | null): StepOutcome | undefin
 
 /**
  * The ONE offer step the buyer may decide now: walk the funnel's own routing from
- * the checkout step (no UTM context: a claim the server cannot place is refused,
- * which fails closed), following recorded decisions; the first upsell/downsell
+ * the checkout step, with the campaign tags the paid order recorded at checkout (the
+ * ones the viewer routes by; none when the buyer did not allow analytics), following recorded decisions; the first upsell/downsell
  * without a decision. `null` when the path ends, or reaches no undecided offer.
  */
-export async function currentOfferStep(tenantId: string, funnel: Pick<Funnel, 'funnelId' | 'steps'>, checkoutStepId: string, parentOrderId: string): Promise<FunnelStep | null> {
+export async function currentOfferStep(tenantId: string, funnel: Pick<Funnel, 'funnelId' | 'steps'>, checkoutStepId: string, parentOrderId: string, utm: RoutingContext['utm']): Promise<FunnelStep | null> {
   let from = checkoutStepId;
   let outcome: StepOutcome | undefined;
   for (let guard = 0; guard <= funnel.steps.length; guard++) {
-    const r = resolveNextStepIx(funnel.steps, from, outcome ? { outcome } : {});
+    const r = resolveNextStepIx(funnel.steps, from, { ...(outcome ? { outcome } : {}), ...(utm ? { utm } : {}) });
     if (!('ix' in r)) return null;
     const step = funnel.steps[r.ix]!;
     if (OFFER_STEP_KINDS.includes(step.kind)) {
