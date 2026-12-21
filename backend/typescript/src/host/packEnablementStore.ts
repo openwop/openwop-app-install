@@ -44,7 +44,7 @@ interface PackDisable {
 // and tenant teardown need. Self-healing backfill, no re-key, no migration.
 const store = new DurableCollection<PackDisable>('marketplace:pack-disable', (r) => r.id, undefined, (r) => r.tenantId);
 declareCollection('marketplace:pack-disable', { // ADR 1169 P2
-  owner: 'host', description: 'A per-workspace deny row hiding one pack from authoring surfaces, with when and by whom it was disabled', tenantKey: 'indexed', pii: ['disabledBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the pack is re-enabled' },
+  owner: 'host', description: 'A per-workspace deny row hiding one pack from authoring surfaces, with when and by whom it was disabled', tenantKey: 'indexed', pii: ['disabledBy'], erasure: 'eraser', eraser: 'erasePackEnablementSubject', retention: { kind: 'permanent', reason: 'kept until the pack is re-enabled' },
 });
 
 // ADR 0763 — keyed by the pack's storage spelling, so the renamed agent packs

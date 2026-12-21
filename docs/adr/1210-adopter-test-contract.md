@@ -235,3 +235,26 @@ hooks) and never reaches the OpenWOP protocol surface. No RFC is needed.
 - **D3, a hold with no matching repo checkout on this machine:** report and skip, or
   hand to the machine that owns the repo through the release bus. Default: report
   and skip.
+
+## Decision note — the adopter owns its brand-baseline lock (2026-12-20, release manager session 76)
+
+D1's lock kept the brand-snapshots/ hashes in upstream's
+`frontend/react/e2e/pinned-baselines.lock.json` (`brandDarwin`, kicktodo#182). Every
+fork had to edit that upstream file, which meant a fifth sync edit and a merge conflict
+on each sync (KickTodo `fcee35934`). **Decided:** the brand root's hashes now live in
+an adopter-owned `frontend/react/e2e/brand-snapshots/pinned-baselines.lock.json`,
+shaped `{ "version": 1, "note": "…", "darwin": { "<spec>-snapshots/<name>": "<sha256 of the -darwin image>" } }`.
+
+- **The directory is adopter-owned.** `frontend/react/e2e/brand-snapshots` joins the
+  fork signal (`scripts/lib/fork-signal.mjs`) and `build-whitelabel-zip.sh`
+  `ADOPTER_PATHS`, so upstream can never ship it.
+- **`--write` in brand mode writes only the brand lock.** It never touches upstream's
+  lock, so a fork's older checker still passes.
+- **Upstream is unchanged.** It has no brand root, so upstream's lock and checks behave
+  exactly as before.
+- **No fork reddens on the day this lands.** A fork with no brand lock is still read
+  through upstream's `brandDarwin` (and the first D1 cut's `darwin` keying), and
+  `--write` moves it.
+- **Proof:** `scripts/test-pinned-visual-lane.sh` covers the fork cases, and the
+  "fake fork" blocks in `core-shrink-g4-steward-only.test.ts` run the real checker on a
+  scratch fork made from upstream-only content.

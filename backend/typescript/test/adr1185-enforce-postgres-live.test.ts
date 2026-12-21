@@ -53,6 +53,9 @@ import {
   setRlsRuntimeTables, TenantScopeMismatchError, TenantScopeMissingError,
 } from '../src/storage/rlsEnforce.js';
 import { rlsEnforceCheck } from '../src/features/data-health/service.js';
+import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import { listRunningDecideClients, putExperimentRow } from '../src/host/experiments/store.js';
+import type { Experiment } from '../src/host/experiments/types.js';
 
 const dsn = process.env.OPENWOP_PG_TEST_DSN;
 const SUFFIX = randomBytes(4).toString('hex');
@@ -987,6 +990,42 @@ describe.skipIf(!dsn)('ADR 1185 — enforcement on real Postgres', () => {
       spy.mockRestore();
       await listener.close();
       resetRlsEnforceForTests();
+    }
+  });
+
+  // Campaign Studio EXP-09 (post-merge review of #7088). The hourly split watch finds
+  // every client's running Decide experiment by ONE cross-tenant page walk
+  // (`listRunningDecideClients` → `experiments.listByPrefixPage('')`) in the
+  // daemon's host-job scope. Does it see anything under enforcement? The store is
+  // `host_ext_kv`, ADR 1185 group 4: it carries no policy, so the walk works for that
+  // reason. If group 4 is ever enforced, this case says whether the host-job bypass
+  // still lets the sweep see every tenant.
+  it('18. EXP-09: the split watch\'s cross-tenant walk returns every tenant\'s running Decide client, in the daemon\'s scope', async () => {
+    const { admin: su, storage: st } = live();
+    const saved = process.env.OPENWOP_PG_RLS;
+    process.env.OPENWOP_PG_RLS = 'enforce';
+    try {
+      initHostExtPersistence(st);
+      const exp = (tenantId: string, orgId: string, experimentId: string, over: Partial<Experiment> = {}): Experiment => ({
+        experimentId, tenantId, orgId, name: experimentId, hypothesis: 'h', surface: { kind: 'cms.page', ref: 'p1' }, unit: 'visitor',
+        design: { type: 'ab' }, arms: [], mode: 'decide', status: 'running', salt: 's', plan: {} as NonNullable<Experiment['plan']>, ...over,
+      } as Experiment);
+      await runUnderWorkerContract(() => putExperimentRow(exp(A, 'org-a', 'e1')), { tenantId: A });
+      await runUnderWorkerContract(() => putExperimentRow(exp(B, 'org-b', 'e1')), { tenantId: B });
+      // Not candidates: a draft, an Optimize test, a legacy row, one with no locked plan.
+      await runUnderWorkerContract(() => putExperimentRow(exp(A, 'org-c', 'd1', { status: 'draft' })), { tenantId: A });
+      await runUnderWorkerContract(() => putExperimentRow(exp(A, 'org-c', 'l1', { mode: 'optimize' })), { tenantId: A });
+      await runUnderWorkerContract(() => putExperimentRow(exp(A, 'org-c', 'g1', { legacy: true })), { tenantId: A });
+      await runUnderWorkerContract(() => putExperimentRow(exp(B, 'org-c', 'n1', { plan: undefined })), { tenantId: B });
+      const kv = await su.query<{ rls: boolean; policies: number }>(
+        `SELECT c.relrowsecurity AS rls, (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid = c.oid) AS policies
+           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'host_ext_kv'`,
+      );
+      expect(kv.rows[0], 'host_ext_kv is group 4: no row security today').toEqual({ rls: false, policies: 0 });
+      const found = await runUnderWorkerContract(() => listRunningDecideClients(2), { job: 'experiments-split-watch' });
+      expect(found.sort((x, y) => x.tenantId.localeCompare(y.tenantId))).toEqual([{ tenantId: A, orgId: 'org-a' }, { tenantId: B, orgId: 'org-b' }]);
+    } finally {
+      if (saved === undefined) delete process.env.OPENWOP_PG_RLS; else process.env.OPENWOP_PG_RLS = saved;
     }
   });
 });

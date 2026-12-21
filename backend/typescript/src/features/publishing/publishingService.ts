@@ -22,6 +22,7 @@ import { getPage, getPublishedBySlug, getVersion, listPages, getContentLanguageS
 // ADR 0593 D1 — the ONE approval-gate predicate (see the class-enumeration note
 // in `putSeo`). Publishing already depends on cms for its page reads.
 import { liveEditRefusal, refuseLiveEdit } from '../cms/contentApproval.js';
+import type { PlanExemptScope } from '../../host/operatorPlanExemption.js';
 import { negotiateLocale } from '../../host/i18n/index.js';
 import { resolveOperatorDisplayNames, resolveSubjectDisplays } from '../../host/subjectDisplay.js';
 import { SYSTEM_SITE_ORG, SYSTEM_SITE_TENANT } from '../../host/systemSite.js';
@@ -128,7 +129,8 @@ export async function putSeo(
   // ADR 0836 D6 — the caller's status-dependent authority, decided on THIS read.
   // Optional because the boot seeds (`systemSiteSeo.ts`, `systemSiteBlog.ts`)
   // write with host authority and no request; every HTTP caller passes it.
-  opts?: { authorize?: (page: Page) => Promise<void> },
+  // CC-GATE-3 (#7180 review) — `exemption`: the request's ADR 1108 scope for the gate.
+  opts?: { authorize?: (page: Page) => Promise<void>; exemption?: PlanExemptScope },
 ): Promise<PageSeo> {
   // The page MUST exist in THIS org (cross-page/org id fails closed).
   const page = await getPage(tenantId, orgId, pageId);
@@ -155,7 +157,7 @@ export async function putSeo(
   // title, og image or `noindex` of a page ALREADY UNDER REVIEW, and the approve
   // shipped them: the reviewer signed off a body while the head changed
   // underneath. Both arms now come from the ONE shared rule.
-  if (await refuseLiveEdit(tenantId, orgId, page.status)) {
+  if (await refuseLiveEdit(tenantId, orgId, page.status, opts?.exemption)) {
     throw liveEditRefusal(
       'this page’s SEO metadata',
       [{ pageId: page.pageId, title: page.title, status: page.status }],

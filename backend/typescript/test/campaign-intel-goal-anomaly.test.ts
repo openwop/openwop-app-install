@@ -284,8 +284,18 @@ describe('funnel + performers (P4)', () => {
       rec('meta', '2026-06-01', { impressions: 5_000, clicks: 50, conversions: 3 }),
     ]);
     expect(funnel).toEqual([
-      { platform: 'google', impressions: 20_000, clicks: 400, conversions: 20 },
-      { platform: 'meta', impressions: 5_000, clicks: 50, conversions: 3 },
+      { platform: 'google', impressions: 20_000, clicks: 400, conversions: 20, conversionsReported: true },
+      { platform: 'meta', impressions: 5_000, clicks: 50, conversions: 3, conversionsReported: true },
+    ]);
+    // ANL-17 — a platform whose rows report no conversions is flagged, so a reader
+    // shows "not reported" rather than the 0 the sum gives. A reported 0 is reported.
+    const unreported = funnelByPlatform([
+      ...records,
+      rec('meta', '2026-06-01', { impressions: 5_000, clicks: 50, conversions: null }),
+      rec('linkedin', '2026-06-01', { impressions: 1_000, clicks: 10, conversions: 0 }),
+    ]);
+    expect(unreported.map((r) => [r.platform, r.conversions, r.conversionsReported])).toEqual([
+      ['google', 20, true], ['meta', 0, false], ['linkedin', 0, true],
     ]);
     const perf = topBottomPerformers(records, { minSpend: 100 });
     expect(perf.top.map((p) => p.campaignName)).toEqual(['Big']); // Tiny filtered

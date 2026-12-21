@@ -37,12 +37,16 @@ import { buildFeatureSurfaces } from '../src/host/featureSurfaces.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import {
   createTemplate, createCampaign, getTemplate, getCampaign, listTemplates, listCampaigns,
-  sendCampaign, setEmailSender, deleteCampaign, type EmailMessage, type EmailProvider,
+  sendCampaign, setEmailSender, deleteCampaign, listSends, settleCampaignSendFromProvider, pendingCampaignRecipients, type EmailMessage, type EmailProvider,
 } from '../src/features/email/emailService.js';
 import { buildEmailSurface } from '../src/features/email/surface.js';
 import { createContact } from '../src/features/crm/contactsService.js';
 import { mintToken, recordClick, deleteSubjectEngagement, listEngagement } from '../src/features/email/engagementService.js';
-import { setWebhookConfig, listWebhookConfigs } from '../src/features/email/bounceWebhooks.js';
+import { setWebhookConfig, listWebhookConfigs, ingestBounceWebhook } from '../src/features/email/bounceWebhooks.js';
+import { reserveSend, markSendUnconfirmed, sendTag, priorSend, sweepExpiredEmailSent, releaseHeldForResend } from '../src/host/emailSentLedger.js';
+import { tellFirstHold } from '../src/features/email/unconfirmedSends.js';
+import { listChain } from '../src/host/auditChainService.js';
+import { askPostmark, isUnconfirmedSendSweepRunning, processUnconfirmedSends, UNCONFIRMED_WAIT_MS, type PostmarkAnswer } from '../src/features/email/unconfirmedSendSweep.js';
 
 let BASE: string;
 let server: http.Server;
@@ -383,3 +387,288 @@ describe('ADR 0848 D9 — engagement erasure follows the address, and an unread 
   });
 });
 
+
+describe('ADR 1266 D2 — a campaign send the provider timed out on is unconfirmed: counted apart, never resent', () => {
+  it('the person is logged `unknown`, the campaign can finish, and a later pass skips them while it retries a real failure', async () => {
+    process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';
+    const T = `org:a1266-${n++}`;
+    await setEmailSender(T, T, { senderAddress: 'news@mailco.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u');
+    for (const who of ['slow', 'bad', 'ok']) await createContact({ tenantId: T, name: who, email: `${who}@x${n}.test` });
+    const tpl = await createTemplate({ tenantId: T, orgId: T, name: 'T', subject: 'Hi', body: 'Hello', createdBy: 'u' });
+    const cmp = await createCampaign({ tenantId: T, orgId: T, templateId: tpl.templateId, createdBy: 'u' });
+    const tried: string[] = [];
+    let badFails = true;
+    const provider: EmailProvider = { id: 'flaky', async send(m) {
+      tried.push(m.to);
+      if (m.to.startsWith('slow@')) throw new Error('email_unconfirmed');
+      if (m.to.startsWith('bad@') && badFails) throw new Error('email_request_failed');
+    } };
+    const first = await sendCampaign(T, T, cmp.campaignId, { provider });
+    expect(first!.status, 'a real failure keeps it sending').toBe('sending');
+    expect(first!.stats).toMatchObject({ sent: 1, failed: 1, unconfirmed: 1 });
+    const logs = await listSends(T, cmp.campaignId);
+    expect(logs.find((l) => l.status === 'unknown')).toMatchObject({ error: 'email_unconfirmed' });
+
+    tried.length = 0; badFails = false;
+    const second = await sendCampaign(T, T, cmp.campaignId, { provider });
+    expect(tried.map((a) => a.split('@')[0])).toEqual(['bad']);
+    expect(second!.status, 'an unconfirmed person does not hold it in sending').toBe('sent');
+    expect(second!.stats).toMatchObject({ sent: 2, failed: 0, unconfirmed: 1 });
+  });
+
+  // Post-merge review of #7105 — a settled bounce is a `failed` row, and `failed` rows are
+  // retried, so the next pass sent the person again: the adapter then found the settled
+  // ledger row and answered "sent", and stats and the CRM activity said delivered.
+  it('a bounce is final: a later pass never tries that person again, and it does not hold the campaign', async () => {
+    process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';
+    const T = `org:a1266c-${n++}`;
+    await setEmailSender(T, T, { senderAddress: 'news@mailco.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u');
+    const people: Record<string, string> = {};
+    for (const who of ['slow', 'bad', 'gone']) people[who] = (await createContact({ tenantId: T, name: who, email: `${who}@z${n}.test` })).contactId;
+    const tpl = await createTemplate({ tenantId: T, orgId: T, name: 'T', subject: 'Hi', body: 'Hello', createdBy: 'u' });
+    const cmp = await createCampaign({ tenantId: T, orgId: T, templateId: tpl.templateId, createdBy: 'u' });
+    const tried: string[] = [];
+    let badFails = true;
+    const provider: EmailProvider = { id: 'bouncy', async send(m) {
+      tried.push(m.to.split('@')[0]!);
+      if (m.to.startsWith('slow@')) throw new Error('email_unconfirmed');
+      if (m.to.startsWith('gone@')) throw new Error('email_bounced'); // the adapter's answer for a settled bounce
+      if (m.to.startsWith('bad@') && badFails) throw new Error('email_request_failed');
+    } };
+    const first = await sendCampaign(T, T, cmp.campaignId, { provider });
+    expect(first!.status, 'only the real failure keeps it sending').toBe('sending');
+    expect((await listSends(T, cmp.campaignId)).find((r) => r.contactId === people.gone)).toMatchObject({ status: 'failed', error: 'email_bounced' });
+    // The unconfirmed send is then settled by a provider event as BOUNCED.
+    expect(await settleCampaignSendFromProvider(T, `${T}:cmp:${cmp.campaignId}:g0:${people.slow}`, 'bounced')).toBe(true);
+    tried.length = 0; badFails = false;
+    const second = await sendCampaign(T, T, cmp.campaignId, { provider });
+    expect(tried, 'neither bounced person is tried again').toEqual(['bad']);
+    expect(second!.status, 'bounces do not hold it in sending').toBe('sent');
+    expect(second!.stats).toMatchObject({ sent: 1, failed: 2 });
+  });
+
+  it('a pass whose only miss is an unconfirmed send finishes the campaign on that pass', async () => {
+    process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';
+    const T = `org:a1266b-${n++}`;
+    await setEmailSender(T, T, { senderAddress: 'news@mailco.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u');
+    const people: Record<string, string> = {};
+    for (const who of ['slow', 'ok']) people[who] = (await createContact({ tenantId: T, name: who, email: `${who}@y${n}.test` })).contactId;
+    const tpl = await createTemplate({ tenantId: T, orgId: T, name: 'T', subject: 'Hi', body: 'Hello', createdBy: 'u' });
+    const cmp = await createCampaign({ tenantId: T, orgId: T, templateId: tpl.templateId, createdBy: 'u' });
+    const provider: EmailProvider = { id: 'slowish', async send(m) { if (m.to.startsWith('slow@')) throw new Error('email_unconfirmed'); } };
+    const out = await sendCampaign(T, T, cmp.campaignId, { provider });
+    expect(out!.status, 'unconfirmed is not a failure that keeps it sending').toBe('sent');
+    expect(out!.stats).toMatchObject({ sent: 1, failed: 0, unconfirmed: 1 });
+
+    // ADR 1266 D3 — the provider's Delivery event for that send (the adapter's ledger
+    // row, which this fake provider does not write, is seeded as the adapter would).
+    const key = `${T}:cmp:${cmp.campaignId}:g0:${people.slow}`;
+    await reserveSend({ key, tenantId: T, provider: 'postmark', messageId: '', createdAt: new Date().toISOString() });
+    expect(await markSendUnconfirmed(key)).toBe(true);
+    const hook = await setWebhookConfig({ tenantId: T, orgId: T, provider: 'postmark', verificationSecret: 'pu:pp' });
+    const body = { RecordType: 'Delivery', Recipient: `slow@y${n}.test`, MessageID: 'pm-9', Metadata: { owp_send: sendTag(key) } };
+    const got = await ingestBounceWebhook({ webhookId: hook.webhookId, rawBody: JSON.stringify(body), body, headers: { authorization: `Basic ${Buffer.from('pu:pp').toString('base64')}` }, now: Date.now() });
+    expect(got).toMatchObject({ status: 'ok', failed: 0, settled: 1 });
+    const after = await getCampaign(T, T, cmp.campaignId);
+    expect(after?.stats, 'the campaign counts it as sent').toMatchObject({ sent: 2, failed: 0 });
+    expect(after?.stats?.unconfirmed ?? 0).toBe(0);
+    const settledRow = (await listSends(T, cmp.campaignId)).find((r) => r.contactId === people.slow && r.status === 'sent');
+    expect(settledRow?.basis).toBe('provider_event');
+  });
+});
+
+describe('ADR 1266 D4/D5 — the reconcile sweep settles, retries once, or holds an unconfirmed send', () => {
+  /** A campaign whose `slow` person timed out, with the adapter's ledger row for them
+   *  seeded as the adapter writes it, unconfirmed at `at`. */
+  async function timedOut(provider: string, at: Date) {
+    process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';
+    const T = `org:a1266s-${n++}`;
+    await setEmailSender(T, T, { senderAddress: 'news@mailco.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u');
+    const people: Record<string, string> = {};
+    for (const who of ['slow', 'ok']) people[who] = (await createContact({ tenantId: T, name: who, email: `${who}@s${n}.test` })).contactId;
+    const tpl = await createTemplate({ tenantId: T, orgId: T, name: 'T', subject: 'Hi', body: 'Hello', createdBy: 'u' });
+    const cmp = await createCampaign({ tenantId: T, orgId: T, templateId: tpl.templateId, createdBy: 'u' });
+    const tried: string[] = [];
+    let slowTimesOut = true;
+    const fake: EmailProvider = { id: 'fake', async send(m) {
+      tried.push(m.to.split('@')[0]!);
+      if (slowTimesOut && m.to.startsWith('slow@')) { slowTimesOut = false; throw new Error('email_unconfirmed'); }
+    } };
+    const first = await sendCampaign(T, T, cmp.campaignId, { provider: fake });
+    expect(first!.stats).toMatchObject({ sent: 1, unconfirmed: 1 });
+    const key = `${T}:cmp:${cmp.campaignId}:g0:${people.slow}`;
+    await reserveSend({ key, tenantId: T, provider, messageId: '', createdAt: at.toISOString() });
+    expect(await markSendUnconfirmed(key, at)).toBe(true);
+    tried.length = 0;
+    return { T, cmp, key, people, tried, fake };
+  }
+  const never = async (): Promise<PostmarkAnswer> => { throw new Error('must not ask Postmark'); };
+  const answer = (a: PostmarkAnswer) => { const asked: string[] = []; return { asked, fn: async (_t: string, _o: string | undefined, tag: string) => { asked.push(tag); return a; } }; };
+  const T0 = Date.parse('2026-12-20T12:00:00Z');
+
+  it('is started at boot', () => { expect(isUnconfirmedSendSweepRunning()).toBe(true); });
+
+  it('waits 15 minutes, then a Postmark hit settles it as sent and the campaign counts it', async () => {
+    const { T, cmp, key } = await timedOut('postmark', new Date(T0));
+    const pm = answer({ result: 'found', messageId: 'pm-77' });
+    const early = await processUnconfirmedSends(T0 + UNCONFIRMED_WAIT_MS - 1000, { askPostmark: pm.fn });
+    expect(early.waiting).toBeGreaterThanOrEqual(1);
+    expect(pm.asked, 'nothing is asked before the wait is over').toHaveLength(0);
+    await processUnconfirmedSends(T0 + UNCONFIRMED_WAIT_MS, { askPostmark: pm.fn });
+    expect(pm.asked).toContain(sendTag(key));
+    expect(await priorSend(key)).toMatchObject({ messageId: 'pm-77', settledAs: 'sent', settledBy: 'provider_event' });
+    const after = await getCampaign(T, T, cmp.campaignId);
+    expect(after?.stats).toMatchObject({ sent: 2 });
+    expect(after?.stats?.unconfirmed ?? 0).toBe(0);
+  });
+
+  it('Postmark answered and has no such message: released once, and the next pass sends it', async () => {
+    const { T, cmp, key, people, tried, fake } = await timedOut('postmark', new Date(T0));
+    expect((await getCampaign(T, T, cmp.campaignId))?.status, 'an unconfirmed person let it finish').toBe('sent');
+    await processUnconfirmedSends(T0 + UNCONFIRMED_WAIT_MS, { askPostmark: answer({ result: 'not_found' }).fn });
+    expect(await priorSend(key)).toMatchObject({ state: 'retry', retried: true });
+    const reopened = await getCampaign(T, T, cmp.campaignId);
+    expect(reopened?.status, 'back to sending, so Continue sending (or the schedule) picks it up').toBe('sending');
+    const latest = (await listSends(T, cmp.campaignId)).filter((r) => r.contactId === people.slow).sort((a, b) => a.ts.localeCompare(b.ts)).pop();
+    expect(latest).toMatchObject({ status: 'failed', error: 'email_unconfirmed_retry' });
+    const second = await sendCampaign(T, T, cmp.campaignId, { provider: fake });
+    expect(tried, 'only the released person is sent to').toEqual(['slow']);
+    expect(second?.status).toBe('sent');
+    // Their retry was sent: a later `sent` row is final again, release or not.
+    expect(await pendingCampaignRecipients(T, T, cmp.campaignId), 'nobody is left to send').toEqual([]);
+  });
+
+  it('no Postmark, but a live webhook from that provider: released once', async () => {
+    const { T, key } = await timedOut('sendgrid', new Date(T0));
+    // A verified event from SendGrid a day ago (ADR 1266 D3 writes this on every one).
+    const { __seedWebhookLivenessForTest } = await import('../src/features/email/bounceWebhooks.js');
+    await __seedWebhookLivenessForTest(T, 'sendgrid', new Date(T0 - 86_400_000).toISOString());
+    await processUnconfirmedSends(T0 + UNCONFIRMED_WAIT_MS, { askPostmark: never });
+    expect(await priorSend(key)).toMatchObject({ state: 'retry', retried: true });
+  });
+
+  it('held when nothing can answer: no webhook, a stale one, Postmark unavailable, or SMTP', async () => {
+    const { __seedWebhookLivenessForTest } = await import('../src/features/email/bounceWebhooks.js');
+    const none = await timedOut('sendgrid', new Date(T0));
+    const stale = await timedOut('sendgrid', new Date(T0));
+    await __seedWebhookLivenessForTest(stale.T, 'sendgrid', new Date(T0 - 8 * 86_400_000).toISOString());
+    const pmDown = await timedOut('postmark', new Date(T0));
+    const smtp = await timedOut('smtp', new Date(T0));
+    await processUnconfirmedSends(T0 + UNCONFIRMED_WAIT_MS, { askPostmark: answer({ result: 'unavailable' }).fn });
+    for (const c of [none, stale, pmDown, smtp]) {
+      expect(await priorSend(c.key), c.key).toMatchObject({ state: 'held' });
+      const camp = await getCampaign(c.T, c.T, c.cmp.campaignId);
+      expect(camp?.stats?.unconfirmed, 'still counted as not confirmed').toBe(1);
+      const rows = (await listSends(c.T, c.cmp.campaignId)).filter((r) => r.contactId === c.people.slow);
+      expect(rows.some((r) => r.status === 'unknown' && r.error === 'email_unconfirmed_held')).toBe(true);
+    }
+    // A held send does not reopen the campaign: nothing sends it until a person decides.
+    expect((await getCampaign(none.T, none.T, none.cmp.campaignId))?.status).toBe('sent');
+    await processUnconfirmedSends(T0 + 2 * UNCONFIRMED_WAIT_MS, { askPostmark: answer({ result: 'not_found' }).fn });
+    expect(await priorSend(pmDown.key), 'a later tick never releases a held send').toMatchObject({ state: 'held' });
+  });
+
+  it('the 30-day ledger cleanup keeps a released or held send', async () => {
+    const old = new Date(Date.now() - 60 * 86_400_000);
+    const released = await timedOut('postmark', old);
+    const held = await timedOut('smtp', old);
+    await processUnconfirmedSends(Date.now(), { askPostmark: answer({ result: 'not_found' }).fn });
+    expect(await priorSend(released.key)).toMatchObject({ state: 'retry' });
+    expect(await priorSend(held.key)).toMatchObject({ state: 'held' });
+    await sweepExpiredEmailSent();
+    expect(await priorSend(released.key), 'deleting it would lose `retried`').toMatchObject({ state: 'retry', retried: true });
+    expect(await priorSend(held.key), 'deleting it would make it sendable').toMatchObject({ state: 'held' });
+  });
+
+  it('a send that already had its retry is held, even when Postmark says it never saw it', async () => {
+    const { key } = await timedOut('postmark', new Date(T0));
+    const { DurableCollection: DC } = await import('../src/host/hostExtPersistence.js');
+    const ledger = new DC<Record<string, unknown>>('email:sent', (r) => r.key as string);
+    const cur = await ledger.get(key);
+    expect(await ledger.compareAndSwap(cur, { ...cur!, retried: true })).toBe(true);
+    await processUnconfirmedSends(T0 + UNCONFIRMED_WAIT_MS, { askPostmark: answer({ result: 'not_found' }).fn });
+    expect(await priorSend(key)).toMatchObject({ state: 'held', retried: true });
+  });
+
+  it('asks Postmark by the tag, on its own header, and reads found, none and a refusal', async () => {
+    const calls: Array<{ url: string; authHeaderName?: string; method?: string }> = [];
+    const reply = (status: number, body: unknown) => (async (_d: unknown, o: { url: string; authHeaderName?: string; method?: string }) => {
+      calls.push(o);
+      return { outcome: 'sent', res: { status, json: async () => body }, provenance: {} };
+    }) as unknown as Parameters<typeof askPostmark>[3];
+    const tag = 'a'.repeat(32);
+    expect(await askPostmark('t', 'o', tag, reply(200, { TotalCount: 1, Messages: [{ MessageID: 'pm-1' }] }))).toEqual({ result: 'found', messageId: 'pm-1' });
+    expect(calls[0]!.url).toContain(`metadata_owp_send=${tag}`);
+    expect(calls[0]).toMatchObject({ method: 'GET', authHeaderName: 'X-Postmark-Server-Token' });
+    expect(await askPostmark('t', 'o', tag, reply(200, { TotalCount: 0, Messages: [] }))).toEqual({ result: 'not_found' });
+    expect(await askPostmark('t', 'o', tag, reply(401, { ErrorCode: 10, TotalCount: 0 })), 'a refusal is never read as "not found"').toEqual({ result: 'unavailable' });
+    expect(await askPostmark('t', 'o', tag, reply(200, { nope: true }))).toEqual({ result: 'unavailable' });
+    const noConn = (async () => ({ outcome: 'no_connection' })) as unknown as Parameters<typeof askPostmark>[3];
+    expect(await askPostmark('t', 'o', tag, noConn)).toEqual({ result: 'unavailable' });
+  });
+});
+
+describe('ADR 1266 P4 — a held email: who is told, the list, Send again and Drop', () => {
+  it('tells the author and admins once, lists it, and lets a writer send it again or drop it', async () => {
+    process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';
+    const w = await workspace();
+    const { tenantId: T, orgId } = w;
+    await setEmailSender(T, orgId, { senderAddress: 'news@mailco.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, w.ownerId);
+    const people: Record<string, string> = {};
+    for (const who of ['slow1', 'slow2', 'ok']) people[who] = (await createContact({ tenantId: T, orgId, name: who, email: `${who}@h${n}.test` })).contactId;
+    const tpl = await createTemplate({ tenantId: T, orgId, name: 'T', subject: 'Hi', body: 'Hello', createdBy: w.editorId });
+    const cmp = await createCampaign({ tenantId: T, orgId, templateId: tpl.templateId, createdBy: w.editorId });
+    const fake: EmailProvider = { id: 'fake', async send(m) { if (m.to.startsWith('slow')) throw new Error('email_unconfirmed'); } };
+    await sendCampaign(T, orgId, cmp.campaignId, { provider: fake });
+    const at = new Date(Date.now() - 20 * 60_000);
+    const keyOf = (c: string) => `${T}:cmp:${cmp.campaignId}:g0:${c}`;
+    for (const who of ['slow1', 'slow2']) {
+      await reserveSend({ key: keyOf(people[who]!), tenantId: T, provider: 'smtp', messageId: '', createdAt: at.toISOString() });
+      expect(await markSendUnconfirmed(keyOf(people[who]!), at)).toBe(true);
+    }
+    const list = async (who = w.viewer) => (await who.get<{ people: Array<{ contactId: string; state: string; name?: string; email?: string }> }>(`${EM(orgId)}/campaigns/${encodeURIComponent(cmp.campaignId)}/unconfirmed`)).body.people;
+    expect((await list()).map((p) => p.state), 'before the sweep: still being checked').toEqual(['waiting', 'waiting']);
+
+    await processUnconfirmedSends(Date.now(), { askPostmark: async () => ({ result: 'unavailable' }) });
+    const held = await list();
+    expect(held.map((p) => p.state)).toEqual(['held', 'held']);
+    expect(held.find((p) => p.contactId === people.slow1)).toMatchObject({ name: 'slow1', email: `slow1@h${n}.test` });
+    const inbox = async (who: ReturnType<typeof client>) => ((await who.get<{ notifications: Array<{ type: string }> }>('/host/openwop-app/notifications?limit=50')).body.notifications ?? []).filter((x) => x.type === 'email.unconfirmed');
+    expect(await inbox(w.owner), 'an admin is told once, not once per person').toHaveLength(1);
+    expect(await inbox(w.editor), 'the author is told').toHaveLength(1);
+    expect(await inbox(w.viewer), 'a viewer who wrote nothing is not').toHaveLength(0);
+    // An author who can no longer read the org is not told.
+    const outsider = client();
+    const outsiderId = (await outsider.post<Login>('/host/openwop-app/test/login', { email: uniq('out'), tenantId: T })).body.user.userId;
+    await tellFirstHold(T, orgId, cmp.campaignId, outsiderId);
+    expect(await inbox(outsider)).toHaveLength(0);
+    expect(await inbox(w.owner), 'while a reader still is').toHaveLength(2);
+
+    const act = (who: ReturnType<typeof client>, c: string, what: 'send-again' | 'drop') => who.post(`${EM(orgId)}/campaigns/${encodeURIComponent(cmp.campaignId)}/unconfirmed/${encodeURIComponent(c)}/${what}`);
+    expect((await act(w.viewer, people.slow1!, 'send-again')).status, 'a viewer cannot').toBe(403);
+    expect((await act(w.editor, people.ok!, 'drop')).status, 'a confirmed person is not on the list').toBe(404);
+
+    const again = await act(w.editor, people.slow1!, 'send-again');
+    expect(again.status).toBe(200);
+    expect(await priorSend(keyOf(people.slow1!))).toMatchObject({ state: 'retry', retried: true });
+    expect((await getCampaign(T, orgId, cmp.campaignId))?.status, 'Continue sending picks it up').toBe('sending');
+    const notHeld = await act(w.editor, people.slow1!, 'send-again');
+    expect(notHeld.status, 'only a held one').toBe(409);
+    expect(notHeld.body.details?.reason, 'and the page is told why').toBe('unconfirmed_ready_to_retry');
+
+    expect((await act(w.owner, people.slow2!, 'drop')).status).toBe(200);
+    expect((await act(w.owner, people.slow2!, 'drop')).status, 'once').toBe(404);
+    expect(await priorSend(keyOf(people.slow2!)), 'still unsendable').toMatchObject({ state: 'held', dropped: true });
+    expect(await releaseHeldForResend(keyOf(people.slow2!)), 'a dropped send can never be released').toBe(false);
+    expect((await list()).map((p) => [p.contactId, p.state])).toEqual([[people.slow1, 'ready_to_retry']]);
+    const pending = (await pendingCampaignRecipients(T, orgId, cmp.campaignId))!.map((p) => p.contactId);
+    expect(pending, 'the dropped person is never sent; the released one is').toEqual([people.slow1]);
+
+    const tried: string[] = [];
+    await sendCampaign(T, orgId, cmp.campaignId, { provider: { id: 'ok', async send(m) { tried.push(m.to.split('@')[0]!); } } });
+    expect(tried).toEqual(['slow1']);
+    const kinds = (await listChain(T)).map((e) => e.kind);
+    expect(kinds).toContain('email.unconfirmed.send-again');
+    expect(kinds).toContain('email.unconfirmed.drop');
+  });
+});

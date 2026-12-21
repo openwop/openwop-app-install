@@ -142,12 +142,25 @@ const CAMPAIGN_ATTRIBUTION_KEYS = ['campaignOrchestration', 'campaignChannel', '
  */
 export const APPROVER_SCOPE_KEYS = ['approverOrgId'] as const;
 
+/**
+ * RFC 0132 §A — the anonymous-actor markers. Only the host's anon lane writes them
+ * (`runAnonReadTurn` through `runScopedToolTurn`, and the sample seam), straight
+ * into `buildRunRecord`, never through a caller strip. Readers trust them as
+ * host-minted: the `runOwner` fallback takes `anonPrincipal` as the run's owner
+ * (and so who may read its payloads), `statedAnswers` takes them as proof of a real
+ * visitor turn, and ADR 1264 D5 refuses a fork on them. A caller who could set them
+ * could forge a visitor's turn, or name another visitor as owner. Not reserved
+ * globally: the anon lane writes them on purpose.
+ */
+export const ANON_ACTOR_KEYS = ['anonPrincipal', 'principalKind'] as const;
+
 // ADR 0902 D2 — and the task-deck parent linkage (`runLinkage.ts`).
 export function stripCallerAttribution(metadata: Record<string, unknown>): Record<string, unknown> {
   const out = { ...metadata };
   for (const k of ATTRIBUTION_KEYS) delete out[k];
   for (const k of CAMPAIGN_ATTRIBUTION_KEYS) delete out[k];
   for (const k of APPROVER_SCOPE_KEYS) delete out[k];
+  for (const k of ANON_ACTOR_KEYS) delete out[k];
   for (const k of CALLER_LINKAGE_KEYS) delete out[k];
   // A caller never chooses the run's AI key (runLinkage.ts, CALLER_AI_DEFAULT_KEYS).
   for (const k of CALLER_AI_DEFAULT_KEYS) delete out[k];

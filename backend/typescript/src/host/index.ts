@@ -32,6 +32,7 @@ import { conformanceNodesEnabled } from '../bootstrap/conformanceMockAgent.js';
 import { SUPERVISOR_CALLS_LIVE_MODEL } from '../bootstrap/nodes.js';
 import { implementedMemoryActions } from '../bootstrap/conformanceMemoryProbe.js';
 import { CONFORMANCE_STORAGE_PROBE_TYPE_ID } from '../bootstrap/conformanceStorageProbe.js';
+import { TOOL_TURN_FIXTURE_ID, toolAdmissionAdvertised } from './toolAdmission.js';
 import { CALLAI_CACHE_KEY_TYPE_ID, CALLAI_ECHO_ATTEMPTS_TYPE_ID } from '../bootstrap/conformanceCallAiFixture.js';
 import { CONFORMANCE_TABLE_SCHEMA_PROBE_FIXTURE, CONFORMANCE_TABLE_SCHEMA_PROBE_TYPE_ID } from '../bootstrap/conformanceTableSchemaProbe.js';
 import { v2AdvertisedStorageFamilies } from './storageFamilyAdvert.js';
@@ -412,6 +413,9 @@ export function listLoadedConformanceFixtures(supervisorCallsLiveModel: boolean 
     // `replay.llmCacheKeyRecipe` MUST NOT advertise this fixture." The node
     // registers only at a boot with the flag on; this holds a later flip too.
     if (id === 'conformance-llm-cache-key' && !llmCacheKeyRecipe2Enabled()) continue;
+    // RFC 0256 (conformance/fixtures.md): "A host that does not advertise
+    // `aiProviders.toolAdmission` MUST NOT advertise this fixture." One source with discovery.
+    if (id === TOOL_TURN_FIXTURE_ID && !toolAdmissionAdvertised()) continue;
     if (fixtureIsAdvertisable(id, enabled, isResolvable)) advertised.push(id);
     else reportWithheldFixture(id, isResolvable);
   }

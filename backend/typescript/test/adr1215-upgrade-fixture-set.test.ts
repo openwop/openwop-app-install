@@ -10,9 +10,11 @@
  * from the list is red too. (Decision recorded in ADR 1215, implementation record,
  * 2026-12-09.)
  *
- * Each directory holds D5's three files, its manifest names the release it was
- * built from, the file hashes match the bytes, and the whole tree stays under the
- * 5 MB D5 allows before the Postgres dumps must move to a release asset.
+ * Each directory holds the manifest and the SQLite file, its manifest names the
+ * release it was built from and both dumps' hashes, the committed tree stays under
+ * the 5 MB D5 allows, and the Postgres dump lives on the `upgrade-fixtures`
+ * release (P6a, `scripts/upgrade-fixture/pg-dumps.mjs`). A dump fetched into the
+ * directory must match its manifest.
  *
  * Sabotage witness (P4 row): remove one fixture directory and the set case reds.
  */
@@ -22,6 +24,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { fixtureSet, readManifest } from '../../../scripts/upgrade-plan.mjs';
+import { DUMP, dumpMatches } from '../../../scripts/upgrade-fixture/pg-dumps.mjs';
 
 const DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'upgrade');
 /** D5's extra fixture: the 0.23.0 build seeded with 50 tenants. */
@@ -30,7 +33,8 @@ const EXTRAS: Record<string, string> = { '0.23.0-50t': '0.23.0' };
 const PENDING_P6 = ['0.1.0', '0.2.0', '0.11.0', '0.14.0'];
 /** D5: over 5 MB in total, the Postgres dumps move to a release asset. */
 const MAX_TOTAL_BYTES = 5 * 1024 * 1024;
-const FILES = ['manifest.json', 'postgres.sql.gz', 'sqlite.db.gz'];
+/** Committed per fixture. The Postgres dump is a release asset (P6a). */
+const FILES = ['manifest.json', 'sqlite.db.gz'];
 
 interface FixtureManifest {
   fixture: string;
@@ -70,8 +74,9 @@ describe('ADR 1215 D5 — the upgrade fixtures', () => {
     }
   });
 
-  it.each(dirs)('%s holds the three files, and its manifest matches them', (d) => {
-    expect(readdirSync(join(DIR, d)).sort()).toEqual(FILES);
+  it.each(dirs)('%s holds its files, and its manifest matches them', (d) => {
+    // A fetched Postgres dump may sit beside them (git ignores it).
+    expect(readdirSync(join(DIR, d)).filter((f) => f !== DUMP).sort()).toEqual(FILES);
     const m = readFixture(d);
     expect(m.fixture).toBe(d);
     expect(m.version).toBe(EXTRAS[d] ?? d);
@@ -87,9 +92,12 @@ describe('ADR 1215 D5 — the upgrade fixtures', () => {
     expect(m.postgres?.major ?? 0).toBeGreaterThanOrEqual(15);
     expect(Object.keys(m.rowCounts?.sqlite ?? {}).length).toBeGreaterThan(0);
     expect(Object.keys(m.rowCounts?.postgres ?? {}).length).toBeGreaterThan(0);
-    for (const f of ['sqlite.db.gz', 'postgres.sql.gz']) {
-      const bytes = readFileSync(join(DIR, d, f));
-      expect(m.files?.[f]).toEqual({ bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
+    const bytes = readFileSync(join(DIR, d, 'sqlite.db.gz'));
+    expect(m.files?.['sqlite.db.gz']).toEqual({ bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
+    const dump = m.files?.[DUMP];
+    expect(dump?.sha256 ?? '', `${d}: the manifest must name its Postgres dump's hash`).toMatch(/^[0-9a-f]{64}$/);
+    if (dump && existsSync(join(DIR, d, DUMP))) {
+      expect(dumpMatches(join(DIR, d, DUMP), dump), `${d}/${DUMP} differs from its manifest`).toBe(true);
     }
   });
 

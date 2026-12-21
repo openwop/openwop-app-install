@@ -45,7 +45,7 @@ export interface PackTombstone {
 // tombstone with its pre-rename name.
 const store = new DurableCollection<PackTombstone>('pack-tombstone', (r) => packStorageName(r.packName));
 declareCollection('pack-tombstone', { // ADR 1169 P2
-  owner: 'host', description: 'One removed pack name, who removed it and when, so the pack stays removed across instances and boots', tenantKey: 'host-global', pii: ['tombstonedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'host pack list, kept until the pack is restored' },
+  owner: 'host', description: 'One removed pack name, who removed it and when, so the pack stays removed across instances and boots', tenantKey: 'host-global', pii: ['tombstonedBy'], erasure: 'eraser', eraser: 'eraseOperatorAttributionSubject', retention: { kind: 'permanent', reason: 'host pack list, kept until the pack is restored' },
 });
 
 /** In-process cache so sync surfaces (catalog scan, packPresence) can consult

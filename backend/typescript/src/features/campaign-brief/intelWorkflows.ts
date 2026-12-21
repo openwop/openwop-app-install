@@ -41,6 +41,20 @@ export const KERNEL_WORKFLOWS: ReadonlyArray<RoleMap> = [{
   ],
 }];
 
+/** ADR 1270 — the copy bank: one node, which writes the bank and is the output. */
+export const COPY_BANK_WORKFLOW_ID = 'campaign-studio.copy-bank';
+export const COPY_BANK_WORKFLOWS: ReadonlyArray<RoleMap> = [{
+  workflowId: COPY_BANK_WORKFLOW_ID,
+  nodes: [{ nodeId: 'generate_copy_bank', outputRole: 'primary' }],
+}];
+
+/** ADR 1272 — the brief seeds: one node, which proposes and is the output. */
+export const BRIEF_SEEDS_WORKFLOW_ID = 'campaign-studio.brief-seeds';
+export const BRIEF_SEEDS_WORKFLOWS: ReadonlyArray<RoleMap> = [{
+  workflowId: BRIEF_SEEDS_WORKFLOW_ID,
+  nodes: [{ nodeId: 'extract_seeds', outputRole: 'primary' }],
+}];
+
 export const MARKET_INTEL_WORKFLOWS: ReadonlyArray<RoleMap> = [{
   workflowId: MARKET_INTEL_WORKFLOW_ID,
   nodes: [

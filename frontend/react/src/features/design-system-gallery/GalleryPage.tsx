@@ -28,6 +28,7 @@ import { KeyFigureBand } from '../../ui/KeyFigure.js';
 import { Sparkline } from '../../ui/Sparkline.js';
 import { Avatar } from '../../ui/Avatar.js';
 import { Tabs } from '../../ui/Tabs.js';
+import { ViewToggle, type CollectionView } from '../../ui/ViewToggle.js';
 import { IconButton } from '../../ui/IconButton.js';
 import { Button } from '../../ui/Button.js';
 import { InlineState } from '../../ui/InlineState.js';
@@ -36,7 +37,7 @@ import { Tooltip } from '../../ui/Tooltip.js';
 import { ToastCard } from '../../ui/ToasterView.js';
 import { CreateDialog } from '../../ui/CreateDialog.js';
 import { StepRail, type StepRailState } from '../../ui/StepRail.js';
-import { AlertIcon, CheckIcon, ChevronDownIcon, SearchIcon, SettingsIcon, ShieldIcon, UserIcon, WorkflowIcon } from '../../ui/icons/index.js';
+import { AlertIcon, CheckIcon, ChevronDownIcon, SearchIcon, SettingsIcon, ShieldIcon, UserIcon, WorkflowIcon, XIcon } from '../../ui/icons/index.js';
 import { NavRailItemContent, NavRailSection } from '../../chrome/NavRailPrimitives.js';
 import { EnvelopeEventsTimeline } from '../../chat/EnvelopeEventsTimeline.js';
 import { RunStepBar } from '../../chat/WorkflowRunBubble.js';
@@ -206,6 +207,8 @@ function AdminRailSpecimen({ mode, label, title, group, overview, capabilities, 
 export function GalleryPage(): JSX.Element {
   const { t } = useTranslation('design-system-gallery');
   const [tab, setTab] = useState<'first' | 'second' | 'third'>('first');
+  const [chipOn, setChipOn] = useState(true);
+  const [view, setView] = useState<CollectionView>('grid');
   /* Fixed, not interactive-by-accident: the gallery is a determinism contract,
      so the active figure tile is seeded and stays put across renders. */
   const [figureKey, setFigureKey] = useState<string | null>('total');
@@ -241,6 +244,18 @@ export function GalleryPage(): JSX.Element {
           <Tooltip text={t('searchLabel')}><IconButton label={t('searchLabel')} icon={<SearchIcon size={15} />} onClick={() => undefined} /></Tooltip>
           <Button variant="secondary"><CheckIcon size={14} /> With glyph</Button>
         </Specimen>
+        <Specimen label="IconButton variant: standard / filled / tonal / outlined / quiet (btn-ghost)">
+          <IconButton label={t('searchLabel')} icon={<SearchIcon size={18} />} onClick={() => undefined} />
+          <IconButton variant="filled" label={t('searchLabel')} icon={<SearchIcon size={18} />} onClick={() => undefined} />
+          <IconButton variant="tonal" label={t('searchLabel')} icon={<SettingsIcon size={18} />} onClick={() => undefined} />
+          <IconButton variant="outlined" label={t('searchLabel')} icon={<UserIcon size={18} />} onClick={() => undefined} />
+          <IconButton className="btn-ghost" label={t('searchLabel')} icon={<ShieldIcon size={18} />} onClick={() => undefined} />
+        </Specimen>
+        <Specimen label="Button quiet (text button): md / sm / disabled">
+          <Button variant="quiet">Text button</Button>
+          <Button variant="quiet" size="sm">Small text</Button>
+          <Button variant="quiet" disabled>Disabled</Button>
+        </Specimen>
       </Section>
 
       <Section id="inline-states" title={t('inlineStates')}>
@@ -262,6 +277,13 @@ export function GalleryPage(): JSX.Element {
           <span className="chip chip--warning">Degraded</span>
           <span className="chip chip--danger">Failed</span>
           <span className="chip chip--ai">AI</span>
+        </Specimen>
+        <Specimen label="button.chip: assist / filter (aria-pressed) / selected with icon / tone / input chip (chip-remove)">
+          <Button variant="primary" className="chip"><WorkflowIcon size={16} aria-hidden /> Assist</Button>
+          <Button variant="primary" className="chip" aria-pressed={chipOn} onClick={() => setChipOn((v) => !v)}>Filter</Button>
+          <Button variant="primary" className="chip" aria-pressed="false">Unselected</Button>
+          <Button variant="primary" className="chip chip--accent">Accent</Button>
+          <span className="chip">Input<Button variant="primary" className="chip-remove" aria-label={t('chipRemove')}><XIcon size={14} aria-hidden /></Button></span>
         </Specimen>
       </Section>
 
@@ -325,6 +347,24 @@ export function GalleryPage(): JSX.Element {
         </div>
         <Field label={t('fieldTextarea')}>{(p) => <textarea {...p} rows={2} defaultValue="Multiline content" />}</Field>
         <ComboboxSpecimen label={t('fieldCombobox')} help={t('fieldComboboxHelp')} />
+        {/* ADR 1267 D5 reversal — the notched label's edge cases: a label longer
+            than a narrow field (ellipsis + title), disabled, required, a
+            placeholder under an always-floated label, a hand-built wrapping
+            <label>, and the label-above opt-out. */}
+        <div className="surface-form">
+          <TextField label={t('fieldLong')} defaultValue="Mar 3" className="is-narrow" />
+          <TextField label={t('fieldLong')} defaultValue="Mar 3" />
+        </div>
+        <div className="u-grid-3 u-gap-3">
+          <TextField label={t('fieldDisabled')} defaultValue="Read only here" disabled />
+          <TextField label={t('fieldRequired')} required defaultValue="" />
+          <TextField label={t('fieldPlaceholder')} placeholder={t('fieldPlaceholderHint')} />
+          <label className="u-grid u-gap-1">
+            <span>{t('fieldRaw')}</span>
+            <input defaultValue="Raw markup" />
+          </label>
+          <TextField label={t('fieldAbove')} labelPlacement="above" defaultValue="Stacked" />
+        </div>
       </Section>
 
       <Section id="table" title={t('table')}>
@@ -378,6 +418,14 @@ export function GalleryPage(): JSX.Element {
           onChange={setTab}
         />
         <div id="gallery-tabs-panel" role="tabpanel" className="u-fs-13 muted">{t('tabsPanel', { tab })}</div>
+        <Specimen label="segmented (aria-pressed) / ViewToggle">
+          <div className="segmented" role="group" aria-label={t('tabsLabel')}>
+            <Button variant="primary" aria-pressed={tab === 'first'} onClick={() => setTab('first')}>First</Button>
+            <Button variant="primary" aria-pressed={tab === 'second'} onClick={() => setTab('second')}>Second</Button>
+            <Button variant="primary" aria-pressed={tab === 'third'} onClick={() => setTab('third')}>Third</Button>
+          </div>
+          <ViewToggle value={view} onChange={setView} />
+        </Specimen>
       </Section>
 
       <Section id="chat-recovery" title={t('chatRecovery')}>

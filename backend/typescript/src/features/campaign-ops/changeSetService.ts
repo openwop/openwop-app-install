@@ -153,7 +153,7 @@ export async function proposeChangeSet(input: {
 /** Status moves by CAS. Returns null when the change set is not in `from`. */
 export async function transitionChangeSet(
   tenantId: string, orgId: string, changeSetId: string, from: readonly ChangeSetStatus[], to: ChangeSetStatus,
-  extra: Partial<Pick<ChangeSet, 'staleReason' | 'rejectedAs' | 'reviewDueAt'>> = {},
+  extra: Partial<Pick<ChangeSet, 'staleReason' | 'rejectedAs' | 'reviewDueAt' | 'writtenAs'>> = {},
 ): Promise<ChangeSet | null> {
   const cur = await getChangeSet(tenantId, orgId, changeSetId);
   if (!cur || !from.includes(cur.status)) return null;

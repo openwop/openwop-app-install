@@ -9,6 +9,7 @@ import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import type { FeatureSurface } from '../../host/featureSurfaces.js';
 import { getDestinationSync, prepareSyncBatch, advanceCursor, buildOnwardEnvelopes, purposePropagationEnabled, normalizePeerIngestUrl } from './destinationSyncService.js';
 import { warehouseLoad, warehouseLoadDeps } from './warehouseLoadService.js';
+import { isSyncDisabled, recordSyncRun, workflowRunKey } from './syncRunRecords.js';
 
 export function buildDestinationSyncSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
@@ -26,6 +27,7 @@ export function buildDestinationSyncSurface(scope: BundleScope): FeatureSurface 
       const records = Array.isArray(args.records) ? (args.records as Record<string, unknown>[]) : [];
       const sync = await getDestinationSync(tenantId, syncId);
       if (!sync) return { error: 'sync_not_found', payloads: [], count: 0 };
+      if (await isSyncDisabled(sync)) return { error: 'sync_disabled', payloads: [], count: 0 }; // ADR 1268
       const batch = await prepareSyncBatch(sync, records);
       // No `dropped` here (grade-code L2): this output is recorded on the run, readable at
       // workspace:read beside the run's records, so a count that includes erased subjects
@@ -55,11 +57,20 @@ export function buildDestinationSyncSurface(scope: BundleScope): FeatureSurface 
       if (!sync) return { error: 'sync_not_found', envelopes: [], count: 0 };
       if (sync.destinationKind !== 'openwop-host') return { error: 'not_openwop_host', envelopes: [], count: 0 };
       if (!sync.peerIngestUrl) return { error: 'not_configured', envelopes: [], count: 0 };
+      if (await isSyncDisabled(sync)) return { error: 'sync_disabled', envelopes: [], count: 0 }; // ADR 1268
       const requested = typeof args.peerIngestUrl === 'string' ? normalizePeerIngestUrl(args.peerIngestUrl) : null;
       if (requested === null || requested !== normalizePeerIngestUrl(sync.peerIngestUrl)) {
         return { error: 'destination_mismatch', envelopes: [], count: 0 };
       }
       const batch = await buildOnwardEnvelopes(sync, records, dedupField ? { dedupField } : undefined);
+      // ADR 1268 — the onward run's row (shared with the chat tool and the terminal hook by
+      // the run id). Counts only: no `dropped` on a workspace:read record.
+      if (scope.runId) {
+        await recordSyncRun(tenantId, sync.syncId, {
+          source: 'onward-workflow', status: 'prepared', counts: { prepared: batch.count },
+          workflowRunId: scope.runId, upsertKey: workflowRunKey(scope.runId),
+        });
+      }
       return {
         envelopes: batch.envelopes,
         peerIngestUrl: sync.peerIngestUrl,
@@ -87,7 +98,16 @@ export function buildDestinationSyncSurface(scope: BundleScope): FeatureSurface 
     advance: async (args) => {
       const syncId = typeof args.syncId === 'string' ? args.syncId : '';
       const cursor = typeof args.cursor === 'string' ? args.cursor : '';
-      const updated = cursor ? await advanceCursor(tenantId, syncId, cursor) : null;
+      const sync = cursor ? await getDestinationSync(tenantId, syncId) : null;
+      if (sync && (await isSyncDisabled(sync))) return { advanced: false, error: 'sync_disabled' }; // ADR 1268
+      const updated = sync ? await advanceCursor(tenantId, syncId, cursor) : null;
+      if (updated) {
+        await recordSyncRun(tenantId, updated.syncId, {
+          source: 'advance', status: 'advanced', finished: true,
+          ...(updated.cursor !== undefined ? { cursor: updated.cursor } : {}),
+          ...(scope.runId ? { workflowRunId: scope.runId } : {}),
+        });
+      }
       return { advanced: updated !== null, ...(updated?.cursor !== undefined ? { cursor: updated.cursor } : {}) };
     },
   };

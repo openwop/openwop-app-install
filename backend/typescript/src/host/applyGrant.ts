@@ -84,7 +84,7 @@ export const applyGrants = new DurableCollection<ApplyGrant>(
   (g) => g.tenantId,
 );
 declareCollection('job-search:apply-grant', { // ADR 1169 P2
-  owner: 'host', description: 'A grant letting the auto-apply agent submit applications for one person: who granted it, the campaign, submit and prepare ceilings, pace, tiers, origins, resume policy, expiry and revocation', tenantKey: 'indexed', pii: ['subjectId', 'grantedBy', 'campaignId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept as the authority record after it expires or is revoked; deleted when the subject or the grantor is erased' },
+  owner: 'host', description: 'A grant letting the auto-apply agent submit applications for one person: who granted it, the campaign, submit and prepare ceilings, pace, tiers, origins, resume policy, expiry and revocation', tenantKey: 'indexed', pii: ['subjectId', 'grantedBy', 'campaignId'], erasure: 'eraser', eraser: 'eraseSubjectApplyGrants', retention: { kind: 'permanent', reason: 'kept as the authority record after it expires or is revoked; deleted when the subject or the grantor is erased' },
 });
 
 /** Deterministic submission claims — `(subjectId, canonicalListingId)`. CAS-claimed
@@ -106,7 +106,7 @@ export const submissionClaims = new DurableCollection<SubmissionClaim>(
   (c) => c.tenantId,
 );
 declareCollection('job-search:submission-claim', { // ADR 1169 P2
-  owner: 'host', description: 'A claim that one person applied to one listing under a grant, taken before the send so a duplicate application is refused', tenantKey: 'indexed', pii: ['claimKey', 'subjectId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept to refuse duplicates; released when a send fails and deleted when the subject is erased' },
+  owner: 'host', description: 'A claim that one person applied to one listing under a grant, taken before the send so a duplicate application is refused', tenantKey: 'indexed', pii: ['claimKey', 'subjectId'], erasure: 'eraser', eraser: 'eraseSubjectApplyGrants', retention: { kind: 'permanent', reason: 'kept to refuse duplicates; released when a send fails and deleted when the subject is erased' },
 });
 
 export interface CreateApplyGrantInput {

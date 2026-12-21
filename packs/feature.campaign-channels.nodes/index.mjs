@@ -34,7 +34,7 @@ function str(v) { return typeof v === 'string' ? v : ''; }
 
 import {
   PLATFORM_LIMITS, PLATFORM_RECOMMENDED, SOCIAL_LIMITS, SOCIAL_RECOMMENDED, AD_FIELD_SCHEMA_MAX, validateAdVariants, validateSocialPosts, truncateCited,
-  adPlatformOf, limitsNotChecked, strictClaimFailures, hashtagLine, fitPost,
+  adPlatformOf, limitsNotChecked, strictClaimFailures, strictClaimVerdicts, sentencesOf, withoutSentences, hashtagLine, fitPost,
   adVariantRecommendations, socialPostRecommendations,
   findNearDuplicates, readabilityBand, findUnsupportedClaims, verifyClaims, ITERATION_OPS,
 } from './platformLimits.mjs';
@@ -278,6 +278,11 @@ export async function generate(ctx) {
       if (groundingPolicy === 'strict' && groundingInfo.coverage === 'none') {
         return { status: 'failed', error: { code: 'grounding_insufficient', message: 'The knowledge base returned no coverage for this channel (coverage: none). Add relevant documents or relax the grounding policy.' } };
       }
+      // KNO-07 — strict refuses THIN coverage too: one passage is not enough to
+      // write a channel's worth of claims from.
+      if (groundingPolicy === 'strict' && groundingInfo.coverage === 'thin') {
+        return { status: 'failed', error: { code: 'grounding_insufficient', message: 'Only one knowledge-base passage matched this channel (coverage: thin). Strict grounding needs at least two. Add relevant documents or relax the grounding policy.' } };
+      }
     } catch (e) {
       if (groundingPolicy === 'strict') {
         return { status: 'failed', error: { code: 'grounding_insufficient', message: `KB retrieval failed under strict grounding: ${e instanceof Error ? e.message : 'error'}` } };
@@ -470,16 +475,34 @@ export async function generate(ctx) {
   // generate → approve pipeline (the executor's input-ref vocabulary doesn't
   // carry MyndHyve's cross-node {connection} wiring — the honest realization
   // composes the checks here, where the brand surface already is).
-  const qualityReport = scoreQuality(draft, channel, 0, contexts);
-  // ADR 0355 decision 2 — strict grounding fails CLOSED on a claim the knowledge
-  // base does not support AND on a claim with no source (correction 2026-12-15: the
-  // second used to warn only, so leaving the citation out passed). Best-effort/off
-  // keep both as warnings in the report. Coverage:none already failed above.
+  // ADR 0355 decision 2 — under strict grounding a claim the knowledge base does not
+  // support, or one with no source, never reaches the reviewer as written
+  // (correction 2026-12-15: an uncited one used to warn only). KNO-07 (correction
+  // 2026-12-19): the claim is WITHHELD rather than failing the whole draft — taken
+  // out of its field and listed on the draft with the evidence it would need, so the
+  // reviewer sees exactly what was left out at the approval gate. Only when leaving
+  // a claim out would empty a field the draft needs does the draft fail, as before.
+  // Best-effort/off keep both as warnings in the report. Coverage none/thin failed above.
+  let withheld = [];
   if (strict) {
-    const bad = strictFailures(draft);
-    if (bad.count > 0) {
-      return { status: 'failed', error: { code: 'grounding_insufficient', message: `${bad.count} claim(s) fail strict grounding. ${strictClaimMessage(bad)}` } };
+    const failing = strictClaimVerdicts(claimTextsOf(draft, channel, true), contexts);
+    if (failing.length > 0) {
+      const out = withholdStrictClaims(draft, channel, failing);
+      if (out.emptied.length > 0) {
+        const bad = strictFailures(draft);
+        return { status: 'failed', error: { code: 'grounding_insufficient', message: `${bad.count} claim(s) fail strict grounding. ${strictClaimMessage(bad)} Leaving them out would empty ${out.emptied.slice(0, 3).join(', ')}${out.emptied.length > 3 ? ` and ${out.emptied.length - 3} more` : ''}, so no draft is offered.`, details: { emptied: out.emptied.slice(0, 20) } } };
+      }
+      out.apply();
+      withheld = out.withheld;
+      draft.withheldClaims = withheld;
     }
+  }
+  const qualityReport = scoreQuality(draft, channel, 0, contexts, brief.offer);
+  if (withheld.length > 0) {
+    // A warning, not an error: the draft the reviewer sees no longer holds them.
+    qualityReport.issues.push({ dimension: 'factCheck', severity: 'warning', code: 'claims_withheld', description: `${withheld.length} claim(s) left out under strict grounding, each listed on the draft (withheldClaims) with the evidence it needs.`, claims: withheld.map((w) => `${w.claim} (${w.evidenceNeeded})`) });
+    qualityReport.overallScore -= 10;
+    qualityReport.passesThreshold = qualityReport.overallScore >= 70;
   }
   let complianceReport = null;
   if (brief.brandId && brand && typeof brand.checkComplianceDeterministic === 'function') {
@@ -636,7 +659,7 @@ export async function createCreativeBriefs(ctx) {
  *  internal notes are left out: they carry no claim. `strict` adds the landing page's
  *  title and description, which are published like the rest, and drops a creative
  *  brief's scene, which directs an image ("a 50% tint") and states nothing. */
-function claimTextsOf(draft, channel, strict = false) {
+export function claimTextsOf(draft, channel, strict = false) {
   const texts = channel === 'ad_variants'
     ? (draft?.platformSets ?? []).flatMap((sset) => (Array.isArray(sset?.variants) ? sset.variants : []).flatMap((v) => [v?.headline, v?.description]))
     : channel === 'social_posts' ? (draft?.posts ?? []).map((pp) => pp?.content)
@@ -645,6 +668,118 @@ function claimTextsOf(draft, channel, strict = false) {
     : channel === 'creative_briefs' ? (draft?.briefs ?? []).flatMap((b) => [...(strict ? [] : [b?.sceneDescription]), b?.messagingContext])
     : [];
   return texts.filter((t) => typeof t === 'string' && t.length > 0);
+}
+
+// ── CMP-05 (ADR 1273) — offer terms ──────────────────────────────────────────
+const MONEY_CODES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY'];
+/** Amounts written with a currency sign, or with a code: the common ones and the offer's own. */
+function moneyRe(offerCurrency) {
+  const codes = [...new Set([...MONEY_CODES, ...(/^[A-Z]{3}$/.test(String(offerCurrency ?? '')) ? [offerCurrency] : [])])].join('|');
+  return new RegExp(`(?:[$€£¥]\\s?(\\d+(?:,\\d{3})*(?:\\.\\d+)?)|\\b(\\d+(?:,\\d{3})*(?:\\.\\d+)?)\\s?(?:${codes})\\b)`, 'g');
+}
+const DISCOUNT_RE = /\b(\d{1,3})\s?%\s?(?:off|discount)\b/gi;
+const URGENCY_RE = /\b(?:today only|limited[- ]time|ends (?:soon|tonight|today|midnight)|last chance|hurry|only \d+ (?:left|spots?|seats?)|while (?:supplies|stocks?) last|act now|expires? (?:soon|today|tonight))\b/gi;
+const GUARANTEE_RE = /\b(?:money[- ]back|guarantee[ds]?|full refund|risk[- ]free)\b/gi;
+
+/**
+ * CMP-05 — offer terms in the copy that the brief's offer does not hold. Pure; the
+ * texts are the draft's copy fields with source markers removed, and `offer` is the
+ * host's projection (`presentOffer`: money as exact major-unit strings). Returns one entry
+ * per kind: `offer_price_not_in_offer`, `offer_discount_not_in_offer`,
+ * `offer_urgency_not_in_offer`, `offer_guarantee_not_in_offer`.
+ */
+export function offerTermIssues(texts, offer) {
+  const out = [];
+  const offerRaw = [offer.promise, offer.price?.note, offer.guarantee, offer.urgency?.note, offer.riskReversal, ...(Array.isArray(offer.bonuses) ? offer.bonuses.map((b) => b?.name) : [])]
+    .filter((t) => typeof t === 'string').join(' ');
+  const offerText = offerRaw.toLowerCase();
+  // The amounts the offer states, as the host presented them (exact major-unit strings).
+  const MONEY_RE = moneyRe(offer.price?.currency);
+  const allowed = new Set();
+  const majors = [offer.pricePresentation?.major, ...(Array.isArray(offer.bonusValuePresentation) ? offer.bonusValuePresentation : [])];
+  for (const m of majors) if (typeof m === 'string' && Number.isFinite(Number(m))) allowed.add(Number(m));
+  // A sum the offer itself spells out (a bundle total in its text) is the offer's own.
+  for (const m of offerRaw.matchAll(MONEY_RE)) allowed.add(Number((m[1] ?? m[2]).replace(/,/g, '')));
+  const prices = new Set();
+  const discounts = new Set();
+  const pushes = new Set();
+  const guarantees = new Set();
+  for (const t of texts) {
+    for (const m of t.matchAll(MONEY_RE)) {
+      const n = Number((m[1] ?? m[2]).replace(/,/g, ''));
+      if (Number.isFinite(n) && n > 0 && ![...allowed].some((a) => Math.abs(a - n) < 0.005)) prices.add(m[0].trim());
+    }
+    for (const m of t.matchAll(DISCOUNT_RE)) if (!offerText.includes(`${m[1]}%`) && !offerText.includes(`${m[1]} %`)) discounts.add(m[0].trim());
+    if (!offer.urgency) for (const m of t.matchAll(URGENCY_RE)) pushes.add(m[0].trim().toLowerCase());
+    if (!offer.guarantee && !offer.riskReversal) for (const m of t.matchAll(GUARANTEE_RE)) guarantees.add(m[0].trim().toLowerCase());
+  }
+  const list = (set) => [...set].slice(0, 3).map((x) => `"${x}"`).join(', ');
+  if (prices.size > 0) out.push({ code: 'offer_price_not_in_offer', found: [...prices], description: `${prices.size} price(s) the offer does not state: ${list(prices)}. Use the offer's price or remove them.` });
+  if (discounts.size > 0) out.push({ code: 'offer_discount_not_in_offer', found: [...discounts], description: `${discounts.size} discount(s) the offer does not state: ${list(discounts)}. Remove them or add the discount to the offer.` });
+  if (pushes.size > 0) out.push({ code: 'offer_urgency_not_in_offer', found: [...pushes], description: `The copy pushes to act now (${list(pushes)}), but the offer sets no urgency. Remove it or add urgency to the offer.` });
+  if (guarantees.size > 0) out.push({ code: 'offer_guarantee_not_in_offer', found: [...guarantees], description: `The copy promises a guarantee (${list(guarantees)}), but the offer has no guarantee or risk reversal. Remove it or add one to the offer.` });
+  return out;
+}
+
+/** KNO-07 — the same fields `claimTextsOf(draft, channel, true)` reads, each with
+ *  where it is and whether the draft needs it. Pinned to `claimTextsOf` by test. */
+export function strictClaimFields(draft, channel) {
+  const refs = [];
+  const at = (obj, key, path, required = true) => {
+    if (obj && typeof obj[key] === 'string' && obj[key].length > 0) refs.push({ obj, key, path, required });
+  };
+  if (channel === 'ad_variants') {
+    (draft?.platformSets ?? []).forEach((set, si) => (Array.isArray(set?.variants) ? set.variants : []).forEach((v, vi) => {
+      at(v, 'headline', `platformSets[${si}].variants[${vi}].headline`);
+      at(v, 'description', `platformSets[${si}].variants[${vi}].description`);
+    }));
+  } else if (channel === 'social_posts') {
+    (draft?.posts ?? []).forEach((pp, pi) => at(pp, 'content', `posts[${pi}].content`));
+  } else if (channel === 'email_sequence') {
+    (draft?.emails ?? []).forEach((e, ei) => {
+      (Array.isArray(e?.subjectLines) ? e.subjectLines : []).forEach((_l, li) => at(e.subjectLines, li, `emails[${ei}].subjectLines[${li}]`));
+      at(e, 'previewText', `emails[${ei}].previewText`, false);
+      at(e, 'body', `emails[${ei}].body`);
+    });
+  } else if (channel === 'landing_page') {
+    at(draft, 'title', 'title');
+    at(draft, 'metaDescription', 'metaDescription', false);
+    (draft?.sections ?? []).forEach((sec, si) => { at(sec, 'heading', `sections[${si}].heading`); at(sec, 'body', `sections[${si}].body`); });
+  } else if (channel === 'creative_briefs') {
+    (draft?.briefs ?? []).forEach((b, bi) => at(b, 'messagingContext', `briefs[${bi}].messagingContext`));
+  }
+  return refs;
+}
+
+/** KNO-07 — plan taking the failing claim sentences out of the draft. Nothing changes
+ *  until `apply()`; `emptied` names each field the draft needs that would be left
+ *  with no words, in which case the caller fails the draft instead. */
+function withholdStrictClaims(draft, channel, failing) {
+  const drop = failing.map((f) => f.sentence);
+  const plan = [];
+  const emptied = [];
+  const withheld = [];
+  for (const ref of strictClaimFields(draft, channel)) {
+    const before = ref.obj[ref.key];
+    const inField = sentencesOf(before);
+    const hits = failing.filter((f) => inField.includes(f.sentence));
+    if (hits.length === 0) continue;
+    const after = withoutSentences(before, drop);
+    const empty = !/[\p{L}\p{N}]/u.test(stripSourceMarkers(after));
+    if (empty && ref.required) emptied.push(ref.path);
+    plan.push({ ref, after: empty ? '' : after });
+    for (const h of hits) withheld.push({ field: ref.path, claim: h.claim, reason: h.reason, evidenceNeeded: h.evidenceNeeded });
+  }
+  return {
+    emptied, withheld,
+    apply: () => {
+      for (const { ref, after } of plan) {
+        if (after || ref.required) ref.obj[ref.key] = after;
+        else if (Array.isArray(ref.obj)) ref.obj[ref.key] = after;
+        else delete ref.obj[ref.key];
+      }
+    },
+  };
 }
 
 /** Names each failing claim, so the reader knows what to source or reword. */
@@ -661,7 +796,7 @@ function strictClaimMessage({ uncited, unsupported }) {
  *  SearchHit[], ADR 0355 decision 2) drives per-claim verdicts; when it is
  *  undefined (standalone check / ungrounded run) the fact-check degrades to the
  *  `[src_N]`-presence check for uncited claims only. */
-function scoreQuality(draft, channel, maxLength, contexts) {
+function scoreQuality(draft, channel, maxLength, contexts, offer) {
   const text = JSON.stringify(draft ?? {});
   const issues = [];
   let score = 100;
@@ -766,6 +901,16 @@ function scoreQuality(draft, channel, maxLength, contexts) {
       description: `${generic.length} stock phrase(s) that read as generic: ${generic.slice(0, 5).map((g) => `"${g.phrase}"`).join(', ')}${generic.length > 5 ? ', and more' : ''}. Replace each with something specific to this product.`,
     });
     score -= Math.min(10, generic.length * 2);
+  }
+  // CMP-05 (ADR 1273) — the brief's offer is the only source of offer terms. A price,
+  // a discount, a deadline-style push or a guarantee the offer does not hold is named
+  // on the report. WARNING only (5 points a kind): the reviewer decides at approval.
+  if (offer && typeof offer === 'object') {
+    const terms = offerTermIssues([...new Set([...claimTextsOf(draft, channel), ...claimTextsOf(draft, channel, true)])].map((t) => stripSourceMarkers(t)), offer);
+    for (const t of terms) {
+      issues.push({ dimension: 'offerTerms', severity: 'warning', code: t.code, found: t.found.slice(0, 5), description: t.description });
+      score -= 5;
+    }
   }
   // Readability banding (informational — persona targeting arrives upstream).
   const bodyText = channel === 'landing_page' ? (draft?.sections ?? []).map((sec) => sec.body ?? '').join(' ') : text;

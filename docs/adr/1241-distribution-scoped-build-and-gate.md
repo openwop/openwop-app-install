@@ -2541,3 +2541,177 @@ WAVE4-CANDIDATES §1 row 7. Core shrinks by one.
   importer scan over both trees, the host map, the seeder, generated registries,
   the boot node list, and the toggle gate on every route with a positive control,
   without importing the feature index).
+
+## Decision note — the checks are fork-aware (2026-12-20, release manager session 76)
+
+**Why.** The core-shrink checks ship in the white-label bundle, so every fork runs
+them on its own tree. A clean KickTodo sync of `6fd507557c` went red on 27 of 119
+tests in 9 files (`kicktodo-1b`, `.git/probes/core-review/FORK-BREAKAGE.md`), in
+five shapes: (1) G4 made a fork's `default` non-exempt, and the only fix open to the
+fork was editing upstream's `default.json`, which upstream pins as `exclude: []`;
+(2) "reads as upstream" asserted `forkSignal(REPO)` equals `[]`; (3) and (4)
+upstream's proof manifests (`no-sales`, `slim-proof`, a test's temp manifest)
+checked the fork's adopter code in the dependsOn and import closures; (5) the seed
+composition pinned upstream's exact list.
+
+**Decided (the release manager's brief; upstream behaviour unchanged):**
+
+- **Fork overlay for `default`.** `distributions/adopter/default-exclude.json`,
+  `{ "exclude": { "<id>": "<why>" } }`, adopter-owned. `distributions/adopter/`
+  joins `ADOPTER_SIGNAL_PATHS` and `build-whitelabel-zip.sh` `ADOPTER_PATHS`, so
+  upstream can never ship it and a sync never overwrites it. Only `default` reads
+  it, and only **steward-only** ids are allowed (any other slimming is the
+  adopter's own manifest's job). A malformed file or a non-steward-only id fails
+  closed. The backend `build.mjs` and the frontend `vite.config.ts` substitute the
+  generated registry for `default` when the file exists, so the exclusion is real
+  in the fork's default build, not just in the check. (A Docker build context
+  without the repo root still builds the full registry, as every distribution
+  there already does.) The G4 error for `default` now names the overlay.
+  Considered and rejected: a `forkDefaultExcludes` field in
+  `packs/.adopter-manifest.json` (a generated pack attestation, not distribution
+  data; CasaVoga has none) and `distributions/<adopter>.default-exclude.json`
+  (every `distributions/*.json` walk reads it as a manifest).
+- **`proofOnly` covers both closures.** ADR 1031 P3 skipped only the adopter half
+  of the dependsOn closure, so the import closure still scanned `src/adopter/**`.
+  A `proofOnly` manifest now drops adopter edges from the import closure too.
+  `no-sales` is marked `proofOnly` (it is upstream's include-mode proof and has no
+  shipped-feature ledger), and the temp manifests in the touched tests carry it.
+  An adopter's OWN manifest keeps both closures. The witness is
+  the "a fake fork" blocks in `core-shrink-g4-steward-only.test.ts`. The guard is `proofOnly`, not the fork
+  signal: an upstream proof is never about adopter code, fork or not, and in
+  openwop-app there is no adopter code, so nothing changes upstream.
+- **Manifest walks skip fork data files.** `committedManifestNames()` leaves out
+  `bundles.json`, `upstream-core.json` and `core-delta.json`. Before this, the
+  `--check` walk and `check-feature-import-boundary` read a fork's release stamp as
+  a manifest and threw.
+- **Tests.** `test/helpers/forkAware.ts`: "default generates nothing" becomes "a
+  fork's default drops exactly its overlay ids"; "reads as upstream" becomes "the
+  evidence is exactly the adopter paths present"; and g5 runs G5 on the fork's own
+  stamp and delta. Seed composition is split into upstream (must equal the pin),
+  adopter-owned extras, and strays (must be empty). On upstream each one makes
+  exactly the old assertion.
+- **`scripts/adopter-check.sh` stays in the fork signal.** The report said upstream
+  ships it. It does not: upstream ships `scripts/lib/adopter-check.sh`, and
+  `test-adopter-check.sh` asserts openwop-app tracks no `scripts/adopter-check.sh`.
+  KickTodo's copy is its own (ADR 1210 D2).
+- **Not done:** moving `offVia` out of `features/manual-tests` (optional in the
+  brief, a frontend move); KickTodo's local copy keeps working.
+- **Measured on KickTodo (read-only).** `sync/openwop-app-6fd507557c` @ `d51ce4eac`
+  was copied with `git archive` into a scratch directory, and the 9 files were run
+  there. As synced: 27 of 119 fail, the same 27 the report lists. With this change
+  applied and the adopter's own `distributions/adopter/default-exclude.json`
+  (`manual-tests`) added: 0 of 120 fail (the extra test is the new pure seed-split
+  case). The overlay is the one adopter-side step. KickTodo itself was not
+  modified.
+
+**CORRECTED 2026-12-20 (#7146 review, local/review = failure at `8fa1bd7c81`):**
+
+- **Upstream needs exact pins of its own.** The shipped helpers decide "fork" from
+  the fork signal and then check against that same signal. So if upstream
+  committed an overlay, every one of them would flip to fork mode and stay green,
+  while `build.mjs` and `vite.config.ts` slimmed upstream's default. The exact
+  pins (`forkSignal(REPO)` is `[]`, and `loadForkDefaultExcludes()` is `null`)
+  now live in `backend/typescript/test/steward/steward-lane-ratchet.test.ts`. The
+  white-label zip strips that lane, so forks never run these pins and upstream
+  always does. Sabotage-witnessed by committing the overlay.
+- **A fork never builds a `proofOnly` manifest.** Otherwise a fork could mark its
+  own product manifest `proofOnly` and skip both closures for its adopter code.
+  `refuseForkProofBuild()` runs on every build path: the generator's write mode
+  (which backend `build.mjs` and the frontend `prebuild` run) and
+  `vite.config.ts`. It throws when the manifest is `proofOnly` and the tree shows
+  a fork signal. `generate()` itself still accepts proofs, because the tests run
+  them, and upstream still builds slim-proof (`npm run ci:distribution`).
+- **The overlay refuses an id that is still in core** (in `core`, or carrying
+  `stewardOnly[id].inCore`). Core is never excludable.
+- **Docker limit.** A Docker build whose context has no repo root (`backend/`
+  only, as the Cloud Run image is built) has neither the generator nor the
+  overlay, so it builds the full registry and ignores the overlay. This affects
+  forks only: upstream has no overlay. Such a build already refuses every named
+  distribution for the same reason. A fork that needs the exclusion in its image
+  must build with the repo root in the context. Making the overlay reach a
+  backend-only context would mean copying `distributions/` and the generator
+  into it, which is a Dockerfile change and out of scope here.
+
+**FOLLOW-UP 2026-12-20 (KickTodo `fcee35934`, synced from `d085bf5ff4` with the overlay):**
+the remaining fork-only reds, each fixed without changing upstream behaviour.
+
+- **The fake-fork cases inherited the real tree's fork files when run IN a fork.**
+  KickTodo's own `scripts/adopter-check.sh` made the signal four paths, and its
+  `distributions/kicktodo.json` was walked as a manifest and failed on the fixture's
+  dependency. The scratch copy is now built from upstream-only content: every
+  `ADOPTER_SIGNAL_PATHS` entry, any `<dir>/upstream.json` pin, the stamp and delta,
+  `distributions/deployed/`, and every non-upstream `distributions/*.json` are removed
+  before the fixture is added. A precondition case asserts the copy reads as upstream.
+- **Importer scans read the generated registries.** A fork's default build now writes
+  the gitignored `index.distribution.ts` and `registry.distribution.ts` (the overlay).
+  The W1, W1b and W4a "nothing but the registries imports it" scans counted them as
+  importers. They are the registry, filtered, so these scans now skip
+  `*.distribution.ts(x)`. Upstream had the same latent red after any named-distribution
+  build.
+- **`check-unwrapped-buttons` walked `src/adopter/`** (ADR 1031 P3). It now skips the
+  top-level `src/adopter`. MEASURED: upstream `origin/main` @ `b17eee8f18` counts 250,
+  and `d085bf5ff4` counts 250; KickTodo's tree with `src/adopter` skipped counts 250,
+  and its adopter tree alone counts 8. So 258 was 250 upstream plus 8 adopter, not 251
+  plus 7. No upstream PR went over the baseline, and the baseline is not raised.
+- **The brand-baseline lock is adopter-owned** (ADR 1210 decision note of the same
+  date). It is `frontend/react/e2e/brand-snapshots/pinned-baselines.lock.json`, and
+  `frontend/react/e2e/brand-snapshots` joins the fork signal and the zip's refusal
+  list.
+
+**FOLLOW-UP 2026-12-20, part 2 (KickTodo `19fe5a0c2`): one first-party walk for every
+count ratchet.** Fixing the forks one ratchet at a time was whack-a-mole. After #7163,
+KickTodo's next red was `check-failed-read-sentinels`: 41 against a baseline of 37,
+of which 10 were adopter sites and upstream's were 31.
+
+- **The fix is one shared walk.** `frontend/react/scripts/lib/firstPartyFiles.mjs`
+  skips only the top-level `src/adopter` (ADR 1031 P3).
+- **Every count ratchet in `frontend/react/scripts/check-*.mjs` that walks `src/`
+  now uses it.** There are 11: `breakpoints`, `failed-read-sentinels`,
+  `failure-card-announce`, `failure-card-recovery`, `inline-styles`, `live-regions`,
+  `notice-announce`, `silent-write-failures`, `spacing-literals`,
+  `typography-literals` and `unwrapped-buttons`.
+- **Upstream output is unchanged.** Every one of the 11 prints byte-identical output
+  before and after on `origin/main`.
+- **Ten whole-build gates keep reading adopter code, by design.** Each holds an
+  invariant at zero, or resolves references across the tree: `aria-prohibited`,
+  `classnames`, `color-mix-space`, `css-tokens`, `i18n`, `inert-mocks`,
+  `legacy-aliases`, `nav-destination-orphans`, `orphan-classes` and
+  `tsx-color-literals`.
+- **A guard holds the line.** `scripts/__tests__/gates.test.ts` refuses a new
+  `check-*.mjs` that walks `src/` without the helper unless it is listed among those
+  ten with its reason. A listed gate that grows a baseline is refused too.
+- **No backend or root script ratchet walks an adopter directory with a count.**
+  `scripts/check-entry-guard.mjs` is a zero gate and keeps covering adopter code.
+
+**FOLLOW-UP 2026-12-20, part 3 (KickTodo full gate, kicktodo#201 at `9c546ec67`): the
+backend test sweep.** About 22 backend files were red on the fork, in the same classes
+as before, in tests #7146 and #7163 never touched. This fixes them as a sweep, not file
+by file:
+
+- **Shared helpers** in `backend/typescript/test/helpers/forkAware.ts`:
+  - `firstPartySources` is the one U1 importer walk. It treats the generated
+    `*.distribution.ts(x)` registries as registries, which a fork's build rewrites on
+    every run because of the overlay. It also skips the top-level `src/adopter`.
+  - `proofManifest` makes every temp manifest a proof.
+  - `forkSafeExclude` builds q5's deployable manifest so that it keeps what the fork's
+    code needs.
+  - `expectAdvertCovers` makes the S6 snapshot assert "upstream ⊆ fork" on a fork.
+  - `HAS_STEWARD_LANE` lets the warm-pool hand list skip steward files only in a
+    stripped bundle.
+- **Coverage:** 18 core-shrink files use these helpers, and every raw "default
+  generates nothing" assertion goes through `expectStockDefault`. On upstream each
+  makes exactly its old assertion.
+- **Guards:**
+  - g4 has a run-order fake-fork case: generate first, then run the U1 scan.
+  - g4 also has a guard that refuses the old patterns anywhere in backend tests: a raw
+    default assertion, a hand-rolled `sources()` walker in a distribution test, and a
+    temp manifest that is neither `proofManifest` nor `forkSafeExclude`.
+- **Not fork gaps: upstream main is red on three tests on a clean checkout.** Measured
+  at `1689b77ece` and still red at `06c5879ebe`:
+  - `bundle-gating-invariant`: data-health's routes gate through `requireSuperadmin`,
+    which is not in the gate-helper pattern;
+  - `feature-toggle-access-ratchet` and `idempotency-lane-tripwire`:
+    `host/dsarDueNotify.ts` (#7149) is in neither allowlist.
+
+  They need their owners' decisions, because both allowlists are no-growth, and are left
+  to them.

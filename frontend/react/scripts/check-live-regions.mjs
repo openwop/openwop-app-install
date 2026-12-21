@@ -57,7 +57,8 @@
  * The self-checks below are what make a green run mean anything: a scanner that
  * silently matches nothing looks exactly like a clean codebase.
  */
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { firstPartyFiles } from './lib/firstPartyFiles.mjs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative } from 'node:path';
 import { readGateBaseline } from './gateBaseline.mjs';
@@ -213,14 +214,8 @@ function stripComments(src) {
     .join('\n');
 }
 
-function walk(dir, out = []) {
-  for (const name of readdirSync(dir)) {
-    const full = join(dir, name);
-    if (statSync(full).isDirectory()) walk(full, out);
-    else if (/\.tsx$/.test(full) && !isSkipped(full)) out.push(full);
-  }
-  return out;
-}
+// ADR 1031 P3: firstPartyFiles skips a fork's top-level src/adopter/ (upstream's ratchet, upstream's code).
+const walk = (dir) => firstPartyFiles(dir, { src: SRC, file: (full) => /\.tsx$/.test(full) && !isSkipped(full) });
 
 const files = walk(SRC);
 

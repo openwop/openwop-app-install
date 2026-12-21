@@ -26,16 +26,16 @@ import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { resolveFeatureToggle, type ToolAccessScope } from '../../host/agentToolKit.js';
 import { listOrgs } from '../../host/accessControlService.js';
 import { startWorkflowRun, type StartRunDeps } from '../../host/runStarter.js';
-import { filterReadableEpisodes, generateTargetAccess, orgAllows } from './podcastsAccess.js';
+import { aiIngestEnabled, filterReadableEpisodes, generateTargetAccess, ingestAudioAccess, ingestTargetAccess, orgAllows } from './podcastsAccess.js';
 import { claimIgnition, recordIgnitionRun, releaseIgnition, ignitionKey } from '../../host/ignitionGuard.js';
 import { makeTurn } from '../../host/conversation.js';
 import { persistExchangedPair } from '../../host/exchange/persistExchange.js';
 import { loadTurns } from '../../host/exchange/loadTurns.js';
 import { getConversationMeta } from '../../host/conversationStore.js';
-import { PODCASTS_GENERATE_ID } from './generateWorkflow.js';
+import { PODCASTS_GENERATE_ID, PODCASTS_INGEST_ID } from './generateWorkflow.js';
 import {
   listEpisodeProfiles, listSpeakerProfiles, listShows, listEpisodes,
-  getEpisodeProfile, createEpisode, claimEpisodeGeneration, deleteEpisode, projectStatus,
+  getEpisodeProfile, createEpisode, createIngestEpisode, claimEpisodeGeneration, deleteEpisode, projectStatus,
   type PodcastEpisode,
 } from './podcastsService.js';
 import { randomUUID } from 'node:crypto';
@@ -46,6 +46,7 @@ const log = createLogger('podcasts.producer-tools');
 
 export const PODCASTS_LIST_TOOL_ID = 'openwop:podcasts.list';
 export const PODCASTS_PRODUCE_TOOL_ID = 'openwop:podcasts.produce';
+export const PODCASTS_INGEST_TOOL_ID = 'openwop:podcasts.ingest';
 
 const PRODUCER_AGENT_ID = 'vendor.openwop-app.podcasts.agents.producer';
 
@@ -155,7 +156,7 @@ export function registerPodcastsAgentTools(deps: StartRunDeps): void {
       const projected = await Promise.all(episodes.map(async (e: PodcastEpisode) => {
         let runStatus: string | undefined;
         if (e.runId) { try { runStatus = (await deps.storage.getRun(e.runId))?.status; } catch { /* run gone */ } }
-        return { id: e.id, title: e.title, notebookId: e.notebookId, episodeProfileId: e.episodeProfileId, status: projectStatus(runStatus) };
+        return { id: e.id, title: e.title, notebookId: e.notebookId, episodeProfileId: e.episodeProfileId, ...(e.source ? { source: e.source } : {}), status: projectStatus(runStatus) };
       }));
       return { content: JSON.stringify({ episodeProfiles, speakerProfiles, shows, episodes: projected }) };
     },
@@ -275,6 +276,95 @@ export function registerPodcastsAgentTools(deps: StartRunDeps): void {
       if (scope.conversationId) await appendWorkflowRunTurn(deps.storage, scope.tenantId, scope.conversationId, runId, agentId);
       log.info('podcast_generation_dispatched', { tenantId: scope.tenantId, orgId, episodeId: episode.id, runId });
       return { content: JSON.stringify({ episodeId: episode.id, runId, status: 'queued' }) };
+    },
+  });
+  // ── ACTION: bring a recorded episode in from UPLOADED audio (ADR 0562 P3b). ──
+  registerFeatureAgentTool({
+    contentTrust: 'untrusted',
+    effect: 'write',
+    def: {
+      name: PODCASTS_INGEST_TOOL_ID,
+      description:
+        'Bring an episode the user recorded elsewhere into Podcasts from audio they UPLOADED. Pass `audioUrl` (the '
+        + 'workspace media link of the uploaded audio file, e.g. "/host/openwop-app/assets/…" — never an outside link) and '
+        + '`notebookId` (the project the episode belongs to). Optional `title`. Starts the `podcasts.ingest` run: it '
+        + 'transcribes the audio, drafts a title, description and chapters, and then WAITS for the user to approve the '
+        + 'draft in chat; nothing is saved to the episode before that, and it never publishes. Returns `episodeId` + '
+        + '`runId`. Requires workspace write access and the "bring in recorded audio" setting.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          audioUrl: { type: 'string', description: 'The workspace media link of the uploaded audio (from the user\'s upload).' },
+          notebookId: { type: 'string', description: 'The project the episode belongs to (must be readable in the org).' },
+          title: { type: 'string', description: 'Optional working title until the draft is approved (default "Untitled episode").' },
+          orgId: { type: 'string', description: 'The organization; defaults to the workspace\'s sole org.' },
+        },
+        required: ['audioUrl', 'notebookId'],
+        additionalProperties: false,
+      },
+    },
+    async run(input, scope) {
+      if (!(await podcastsEnabled(scope))) return toolError('feature_disabled', 'Podcasts is not enabled for this workspace.');
+      if (!(await aiIngestEnabled(scope))) return toolError('feature_disabled', 'Bringing in recorded audio is turned off for this workspace.');
+      const resolved = await resolveOrgScope(scope, str(input.orgId), 'workspace:write');
+      if ('content' in resolved) return resolved;
+      const { orgId, actingUserId } = resolved;
+      const notebookId = str(input.notebookId);
+      const audioUrl = str(input.audioUrl);
+      if (!notebookId) return toolError('validation_error', '`notebookId` is required.');
+      if (!audioUrl) return toolError('validation_error', '`audioUrl` is required: the link of the audio file the user uploaded.');
+      const target = await ingestTargetAccess(scope.tenantId, orgId, notebookId, actingUserId);
+      if ('refused' in target) {
+        if (target.refused === 'forbidden') return toolError('forbidden_scope', 'The user does not have write access to that organization.');
+        return toolError('not_found', 'Project not found.', { notebookId });
+      }
+      // Uploads only (the user's decision). The SAME rule the run lane applies
+      // (`ingestAudioAccess`, ADR 1211 D5.3), with the target project as the home
+      // project; it returns the canonical serve path, never the model's string.
+      // One answer for missing and not-yours.
+      const audio = await ingestAudioAccess(scope.tenantId, orgId, actingUserId, audioUrl, notebookId);
+      if (!audio) {
+        return toolError('audio_not_found', 'That audio upload was not found. Ask the user to upload the audio file with "Bring in a recording" in the Podcast Studio, which opens this chat with its link; outside links are not fetched.');
+      }
+      const title = str(input.title) ?? 'Untitled episode';
+      const key = ignitionKey('podcasts.ingest', notebookId, audio.url, actingUserId, title);
+      const claim = await claimIgnition(scope.tenantId, key);
+      if (!claim.claimed) {
+        return { content: JSON.stringify({ runId: claim.existingRunId ?? null, ignited: false, note: 'an identical ingest was started moments ago — reusing it' }) };
+      }
+      const episode = await createIngestEpisode(scope.tenantId, orgId, { notebookId, title, audio });
+      // ADR 1115 D5 — claim BEFORE the start, so the run is the episode's claimed run
+      // from its first node (the run lane refuses an unclaimed run's writes).
+      const mintedRunId = randomUUID();
+      const claimedRow = await claimEpisodeGeneration(scope.tenantId, episode, mintedRunId);
+      const runId = claimedRow
+        ? await startWorkflowRun(deps, {
+          runId: mintedRunId,
+          tenantId: scope.tenantId,
+          ...forwardedPlanExemption(scope),
+          ...(scope.personalTenant ? { personalTenant: scope.personalTenant } : {}),
+          workflowId: PODCASTS_INGEST_ID,
+          inputs: { episodeId: episode.id },
+          metadata: {
+            actingUserId,
+            ...(scope.conversationId ? { chatSessionId: scope.conversationId } : {}),
+            podcastEpisode: { episodeId: episode.id, notebookId: episode.notebookId },
+          },
+        }).catch((err) => {
+          log.warn('podcast_ingest_dispatch_threw', { tenantId: scope.tenantId, orgId, episodeId: episode.id, error: err instanceof Error ? err.message : String(err) });
+          return null;
+        })
+        : null;
+      if (!runId) {
+        await deleteEpisode(scope.tenantId, episode.id);
+        await releaseIgnition(scope.tenantId, key);
+        return toolError('dispatch_failed', 'The podcast ingest workflow could not start.');
+      }
+      await recordIgnitionRun(scope.tenantId, key, runId);
+      const agentId = scope.agentProfileId ?? PRODUCER_AGENT_ID;
+      if (scope.conversationId) await appendWorkflowRunTurn(deps.storage, scope.tenantId, scope.conversationId, runId, agentId);
+      log.info('podcast_ingest_dispatched', { tenantId: scope.tenantId, orgId, episodeId: episode.id, runId });
+      return { content: JSON.stringify({ episodeId: episode.id, runId, status: 'queued', next: 'the run transcribes and drafts, then waits for the user to approve the draft in chat' }) };
     },
   });
 }

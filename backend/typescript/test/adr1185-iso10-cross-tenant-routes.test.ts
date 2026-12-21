@@ -50,6 +50,7 @@
 import { addSubjectNote, listSubjectNotes } from '../src/host/subjectMemory.js';
 import { orgSubject } from '../src/host/subject.js';
 import { createCoupon } from '../src/features/commerce/commerceService.js';
+import { RUN_RECORDS_TOGGLE } from '../src/features/destination-sync/syncRunRecords.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -123,6 +124,7 @@ let bravo: Call;
 
 /** Bravo's seeded ids. */
 const ids = {
+  emailCampaign: '', // LIF-02 (ADR 1257) — bravo's email campaign, for the schedule routes
   funnel: '',
   cloneFunnel: '', // FUN-10 — bravo's funnel, for the clone route
   experiment: '', // EXP-05 — bravo's draft experiment on bravo's page
@@ -148,6 +150,7 @@ const ids = {
   org: '', // bravo's own org (ADR 0391 blog door: it holds bravo's published post)
   filmCanvas: '', // bravo's film canvas in that org (#6550 reviewed playback)
   brand: '', // BRD-05 — bravo's brand; the marker is its name and its one banned phrase
+  dsync: '', // ADR 1268 — bravo's destination sync; its one run row's cursor carries the marker
   filmRev: '', // its saved revision
   filmTake: '', // bravo's saved rehearsal take
   filmReviewHash: '', // the review hash bravo approved against
@@ -414,6 +417,13 @@ beforeAll(async () => {
   });
   expect(camp.status, camp.text).toBe(201);
   ids.campaign = String((camp.json?.campaign as { id?: string } | undefined)?.id);
+  // LIF-02 (ADR 1257) — bravo's email campaign, for the schedule routes.
+  for (const id of ['crm', 'email']) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
+  const etpl = await bravo('POST', `/host/openwop-app/email/orgs/${enc(bOrgId)}/templates`, { name: `bravo ${SECRET}`, subject: SECRET, body: SECRET });
+  expect(etpl.status, etpl.text).toBe(201);
+  const ecmp = await bravo('POST', `/host/openwop-app/email/orgs/${enc(bOrgId)}/campaigns`, { templateId: String(etpl.json?.templateId) });
+  expect(ecmp.status, ecmp.text).toBe(201);
+  ids.emailCampaign = String(ecmp.json?.campaignId);
   // ADR 1246 D7 — bravo's brief, for the autosaved-draft routes.
   const brf = await bravo('POST', '/host/openwop-app/campaign-brief/briefs', { orgId: bOrgId, name: `brief ${SECRET}`, productName: SECRET });
   expect(brf.status, brf.text).toBe(201);
@@ -458,6 +468,18 @@ beforeAll(async () => {
   const bb = await bravo('POST', '/host/openwop-app/brand/brands', { orgId: bOrgId, name: `bravo ${SECRET}`, keyPhrases: { bannedPhrases: [SECRET] } });
   expect(bb.status, bb.text).toBe(201);
   ids.brand = String((bb.json?.brand as { id?: string } | undefined)?.id);
+  // ADR 1268 — bravo's destination sync and one run row (an advance, through the real route;
+  // the cursor carries the marker). The run-history sub-flag is default OFF, so turn it on.
+  for (const id of ['cdp', 'destination-sync', RUN_RECORDS_TOGGLE]) {
+    const d = getToggleDefault(id);
+    if (!d) throw new Error(`no toggle ${id}`);
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const ds = await bravo('POST', '/host/openwop-app/destination-sync/syncs', { name: `bravo ${SECRET}`, destinationKind: 'webhook', fieldMap: [{ from: 'email', to: 'e' }] });
+  expect(ds.status, ds.text).toBe(201);
+  ids.dsync = String(ds.json?.syncId);
+  const adv = await bravo('POST', `/host/openwop-app/destination-sync/syncs/${enc(ids.dsync)}/advance`, { cursor: `cursor-${SECRET}` });
+  expect(adv.status, adv.text).toBe(200);
   const fc = await bravo('POST', `/host/openwop-app/films/orgs/${enc(bOrgId)}/canvases`, { name: `bravo ${SECRET}` });
   expect(fc.status, fc.text).toBe(201);
   ids.filmCanvas = String(fc.json?.canvasId ?? (fc.json?.canvas as { canvasId?: string } | undefined)?.canvasId);
@@ -760,6 +782,19 @@ const CAMPAIGN_CASES: Case[] = [
       expect(r.status, r.text).toBe(200);
       expect(r.text).toContain(SECRET);
     } },
+  // ADR 1270 P2 — the brief's copy bank: its read, and a start that must leave
+  // bravo's brief with no run.
+  { routes: ['GET /host/openwop-app/campaign-brief/briefs/:briefId/copy-bank'], method: 'GET', path: () => `${H}/campaign-brief/briefs/${enc(ids.brief)}/copy-bank`, refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/campaign-brief/briefs/:briefId/copy-bank'], method: 'POST', path: () => `${H}/campaign-brief/briefs/${enc(ids.brief)}/copy-bank`, body: () => ({ headlines: 3 }), refuse: NF,
+    intact: async () => {
+      const r = await bravo('GET', `${H}/campaign-brief/briefs/${enc(ids.brief)}/copy-bank`);
+      expect(r.status, r.text).toBe(200);
+      expect(r.text).toContain('"lastRun":null');
+    } },
+  // ADR 1272 — start from a source: read, start and apply, each in the brief's org.
+  { routes: ['GET /host/openwop-app/campaign-brief/briefs/:briefId/seeds'], method: 'GET', path: () => `${H}/campaign-brief/briefs/${enc(ids.brief)}/seeds`, refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/campaign-brief/briefs/:briefId/seeds'], method: 'POST', path: () => `${H}/campaign-brief/briefs/${enc(ids.brief)}/seeds`, body: () => ({ url: 'https://example.com/' }), refuse: NF },
+  { routes: ['POST /host/openwop-app/campaign-brief/briefs/:briefId/seeds/apply'], method: 'POST', path: () => `${H}/campaign-brief/briefs/${enc(ids.brief)}/seeds/apply`, body: () => ({ runId: 'r-any', version: 1, personas: [0] }), refuse: NF },
   { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/results'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/results`, refuse: NF, ownerOk: true },
   // ADS-08 — the change history of a campaign's ads: the same refusal as the campaign.
   { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/ad-changes'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/ad-changes`, refuse: NF, ownerOk: true },
@@ -768,6 +803,18 @@ const CAMPAIGN_CASES: Case[] = [
   // GEN-04 — the personas a draft can be written for: the same refusal as the campaign.
   { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/personas'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/personas`, refuse: NF, ownerOk: true },
   // GEN-05 — a channel draft's recorded checks: the same refusal as the campaign.
+  // LIF-02 (ADR 1257) — the email schedule routes: bravo's client org and campaign.
+  { routes: ['GET /host/openwop-app/email/orgs/:orgId/campaigns/:campaignId/schedule'], method: 'GET', path: () => `${H}/email/orgs/${enc(ids.org)}/campaigns/${enc(ids.emailCampaign)}/schedule`, refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/email/orgs/:orgId/campaigns/:campaignId/schedule'], method: 'POST', path: () => `${H}/email/orgs/${enc(ids.org)}/campaigns/${enc(ids.emailCampaign)}/schedule`, body: () => ({ at: '2027-01-05T14:00:00Z' }), refuse: NF },
+  { routes: ['DELETE /host/openwop-app/email/orgs/:orgId/campaigns/:campaignId/schedule'], method: 'DELETE', path: () => `${H}/email/orgs/${enc(ids.org)}/campaigns/${enc(ids.emailCampaign)}/schedule`, refuse: NF },
+  { routes: ['POST /host/openwop-app/email/orgs/:orgId/campaigns/:campaignId/schedule/hold'], method: 'POST', path: () => `${H}/email/orgs/${enc(ids.org)}/campaigns/${enc(ids.emailCampaign)}/schedule/hold`, body: () => ({}), refuse: NF },
+  { routes: ['POST /host/openwop-app/email/orgs/:orgId/campaigns/:campaignId/schedule/resume'], method: 'POST', path: () => `${H}/email/orgs/${enc(ids.org)}/campaigns/${enc(ids.emailCampaign)}/schedule/resume`, body: () => ({}), refuse: NF },
+  // ADR 1256 P4 — who a send reaches, and how many not-assigned contacts it left out.
+  { routes: ['GET /host/openwop-app/email/orgs/:orgId/campaigns/:campaignId/audience'], method: 'GET', path: () => `${H}/email/orgs/${enc(ids.org)}/campaigns/${enc(ids.emailCampaign)}/audience`, refuse: NF, ownerOk: true },
+  // ADR 1266 P4 — who the provider never confirmed, and Send again / Drop for a held one.
+  { routes: ['GET /host/openwop-app/email/orgs/:orgId/campaigns/:campaignId/unconfirmed'], method: 'GET', path: () => `${H}/email/orgs/${enc(ids.org)}/campaigns/${enc(ids.emailCampaign)}/unconfirmed`, refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/email/orgs/:orgId/campaigns/:campaignId/unconfirmed/:contactId/send-again'], method: 'POST', path: () => `${H}/email/orgs/${enc(ids.org)}/campaigns/${enc(ids.emailCampaign)}/unconfirmed/ct-any/send-again`, body: () => ({}), refuse: NF },
+  { routes: ['POST /host/openwop-app/email/orgs/:orgId/campaigns/:campaignId/unconfirmed/:contactId/drop'], method: 'POST', path: () => `${H}/email/orgs/${enc(ids.org)}/campaigns/${enc(ids.emailCampaign)}/unconfirmed/ct-any/drop`, body: () => ({}), refuse: NF },
   { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/channels/:channel/checks'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/channels/email_sequence/checks`, refuse: NF, ownerOk: true },
   // CMP-01 — a campaign's owner: the same refusal as the campaign.
   { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/owner'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/owner`, refuse: NF, ownerOk: true },
@@ -802,6 +849,16 @@ const CAMPAIGN_CASES: Case[] = [
       expect(r.text).toContain(SECRET);
     },
     snapshot: campaignState },
+  // ADR 1246 P7 — a follow-up campaign copies the parent's brief into a new
+  // draft brief and campaign: the same refusal, the parent untouched, and no
+  // brief or campaign made in bravo's lists.
+  { routes: ['POST /host/openwop-app/campaign-orchestration/campaigns/:campaignId/follow-up'], method: 'POST', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/follow-up`, body: () => ({ name: 'alpha follow-up' }), refuse: NF,
+    intact: async () => {
+      const r = await bravo('GET', `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}`);
+      expect(r.status, r.text).toBe(200);
+      expect(r.text).toContain(SECRET);
+    },
+    snapshot: async () => `${await campaignState()}\n${await reads([`${H}/campaign-orchestration/campaigns`, `${H}/campaign-brief/briefs`])}` },
 ];
 
 // ADR 1197 P2 — a collaborator's chat files. A firm member is not the collaborator,
@@ -888,6 +945,14 @@ const SERVE_DEFAULTS_CASES: Case[] = [
       const r = await bravo('GET', SERVE_DEFAULTS());
       expect(r.status, r.text).toBe(200);
       expect(r.json?.serveDefaults, 'alpha must not have switched bravo to defaults').toEqual({ on: false });
+    } },
+  // EXP-09 — what the hourly split watch does for the client. Alpha may neither read it nor change it.
+  { routes: ['GET /host/openwop-app/experiments/orgs/:orgId/split-watch'], method: 'GET', path: () => `${H}/experiments/orgs/${enc(ids.org)}/split-watch`, refuse: NF, ownerOk: true, refusedBy: filmOrgWall },
+  { routes: ['PUT /host/openwop-app/experiments/orgs/:orgId/split-watch'], method: 'PUT', path: () => `${H}/experiments/orgs/${enc(ids.org)}/split-watch`, body: () => ({ mode: 'notify' }), refuse: NF, refusedBy: filmOrgWall,
+    intact: async () => {
+      const r = await bravo('GET', `${H}/experiments/orgs/${enc(ids.org)}/split-watch`);
+      expect(r.status, r.text).toBe(200);
+      expect(r.json?.splitWatch, 'alpha must not have changed what bravo\'s split watch does').toEqual({ mode: 'stop' });
     } },
 ];
 const KB_CASES: Case[] = [
@@ -1006,7 +1071,16 @@ const PLAN_LIST_CASES: Case[] = [
   { routes: ['GET /host/openwop-app/campaign-studio/orgs/:orgId/plans'], method: 'GET', path: () => `${H}/campaign-studio/orgs/${enc(ids.org)}/plans`, refuse: NF, ownerOk: true },
 ];
 
+// ADR 1268 — a sync's run history, read by id: alpha naming bravo's sync is the same 404 as a
+// missing sync, and bravo's own read returns the row (the marker rides its cursor).
+const DSYNC_RUNS = (): string => `${H}/destination-sync/syncs/${enc(ids.dsync)}/runs`;
+const DESTINATION_SYNC_RUN_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/destination-sync/syncs/:id/runs'], method: 'GET', path: DSYNC_RUNS, refuse: NF, ownerOk: true,
+    control: async () => { expect((await bravo('GET', DSYNC_RUNS())).text).toContain(SECRET); } },
+];
+
 const FAMILIES: Array<[string, Case[]]> = [
+  ['destination-sync runs', DESTINATION_SYNC_RUN_CASES],
   ['kb-refresh', KB_REFRESH_CASES],
   ['funnel-clone', FUNNEL_CLONE_CASES],
   ['runs', RUN_CASES],

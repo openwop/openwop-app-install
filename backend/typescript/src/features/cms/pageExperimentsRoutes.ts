@@ -16,6 +16,7 @@ import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { launchSubjectOf, requireString } from '../featureRoute.js';
 import { requireCmsScope } from './cmsScope.js';
+import { planExemptScopeOfRequest } from '../../host/operatorPlanExemption.js';
 import { getLocaleGrant } from './cmsService.js';
 import {
   createExperiment,
@@ -107,7 +108,7 @@ export function registerPageExperimentRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/:experimentId/start`, async (req, res, next) => {
     try {
       const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
-      const exp = await startExperiment(tenantId, orgId, req.params.pageId, req.params.experimentId, user.userId);
+      const exp = await startExperiment(tenantId, orgId, req.params.pageId, req.params.experimentId, user.userId, { exemption: planExemptScopeOfRequest(req, tenantId) });
       if (!exp) notFound(req.params.experimentId);
       res.json(exp);
     } catch (err) { next(err); }
@@ -133,6 +134,7 @@ export function registerPageExperimentRoutes(deps: RouteDeps): void {
         req.params.experimentId,
         requireString(body.variantKey, 'variantKey'),
         user.userId,
+        planExemptScopeOfRequest(req, tenantId),
       );
       if (!result) notFound(req.params.experimentId);
       res.json(result);

@@ -21,10 +21,11 @@
  */
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { generate, checkBundleCatalog } from '../../../scripts/gen-distribution.mjs';
+import { expectStockDefault, firstPartySources, proofManifest } from './helpers/forkAware.js';
 import { createApp } from '../src/index.js';
 import {
   bundleOfFeature, isSellableBundleFeature, knownBundleIds, readBundleCatalog,
@@ -40,23 +41,18 @@ const GROUPING = 'chat-extras';
 interface RawFile { core: string[]; bundles: Record<string, { features: string[]; sellable?: unknown }> }
 const file = (): RawFile => JSON.parse(readFileSync(join(REPO, 'distributions/bundles.json'), 'utf8')) as RawFile;
 
-/** Every non-test source file under `dir`, recursively. */
-function sources(dir: string, out: string[] = []): string[] {
-  for (const e of readdirSync(dir)) {
-    if (e === '__tests__' || e === 'node_modules') continue;
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) sources(p, out);
-    else if (/\.(ts|tsx|mts|mjs)$/.test(e) && !/\.test\.(ts|tsx)$/.test(e)) out.push(p);
-  }
-  return out;
-}
+/** U1 importer scan: the shared first-party walk (skips generated *.distribution.ts(x) and a fork's src/adopter). */
+const sources = (dir: string): string[] => firstPartySources(dir);
 
 /** Generate a temporary include-mode manifest (named relative to distributions/,
  *  as gen-distribution.test.ts does) and return the result. */
 function generateInclude(manifest: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), 'w1-autotitle-'));
   try {
-    writeFileSync(join(dir, 'm.json'), JSON.stringify(manifest), 'utf8');
+    // proofOnly (ADR 1241 G4 fork overlay, 2026-12-20): a test's temp manifest is an
+    // upstream proof, so a fork's own features stay out of both closures (else every
+    // fork whose adopter code depends on a feature this manifest drops goes red).
+    writeFileSync(join(dir, 'm.json'), JSON.stringify(proofManifest(manifest)), 'utf8');
     return generate(relative(join(REPO, 'distributions'), join(dir, 'm')), { write: false });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -96,7 +92,7 @@ describe('core-shrink W1 — chat-autotitle: catalog and build scope', () => {
   });
 
   it('the default distribution generates nothing: the stock build keeps it, byte-identical', () => {
-    expect(generate('default', { write: false }).generated).toBe(false);
+    expectStockDefault(generate('default', { write: false }));
   });
 
   it('an include manifest without chat-extras drops it from the generated registry', () => {

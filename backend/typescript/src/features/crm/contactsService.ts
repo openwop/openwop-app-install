@@ -82,6 +82,11 @@ export function parseStage(value: unknown, opts: { required: boolean } = { requi
 export interface Contact {
   contactId: string;
   tenantId: string;
+  /** ADR 1256 D1 — the client this contact belongs to. Absent = not assigned: the
+   *  workspace's own contact, visible to members of the workspace root (not to a
+   *  client's people) until an admin assigns it (`assignContacts`). Never inferred.
+   *  Who sees and writes which contact is `contactVisibility.ts`, the one helper. */
+  orgId?: string;
   name: string;
   email?: string;
   company?: string;
@@ -208,10 +213,13 @@ declareCollection('crm:contact', { // ADR 1169 P2
  * erasure-reachable via `contactId` (the ADR 0464 feature-store gate binds it).
  */
 export interface ContactKeyClaim {
-  /** `${tenantId}::email::${normalizedEmail}` */
+  /** `${tenantId}::email::${normalizedEmail}`, plus `::org::${orgId}` for a
+   *  client's contact (ADR 1256 D3: one contact per address PER CLIENT). */
   claimId: string;
   tenantId: string;
   contactId: string;
+  /** ADR 1256 P3 — the client namespace; absent for a not-assigned contact. */
+  orgId?: string;
   /** ISO — when this claim was taken; the in-flight grace clock (review B1).
    *  Optional only for rows written before the field existed: those are past
    *  any grace window by construction. */
@@ -222,12 +230,19 @@ export interface ContactKeyClaim {
 export const CLAIM_INFLIGHT_GRACE_MS = 60_000;
 const contactKeyClaims = new DurableCollection<ContactKeyClaim>('crm:contactkeyclaim', (c) => c.claimId, undefined, (c) => c.tenantId);
 declareCollection('crm:contactkeyclaim', { // ADR 1169 P2
-  owner: 'crm', description: 'The primary-email uniqueness claim for one contact, keyed by tenant and normalized address', tenantKey: 'indexed', pii: ['claimId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'follows the contact holding the address; released on delete or merge, deleted on erasure' },
+  owner: 'crm', description: 'The primary-email uniqueness claim for one contact, keyed by tenant, normalized address and client (none for a not-assigned contact)', tenantKey: 'indexed', pii: ['claimId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'follows the contact holding the address; released on delete or merge, deleted on erasure' },
   references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'cascade' }],
 });
 
-function contactKeyClaimId(tenantId: string, email: string): string {
-  return `${tenantId}::email::${normalizeIdentifierValue('email', email)}`;
+function contactKeyClaimId(tenantId: string, email: string, orgId?: string): string {
+  return `${tenantId}::email::${normalizeIdentifierValue('email', email)}${orgId ? `::org::${orgId}` : ''}`;
+}
+
+/** The normalized address a claim row guards, whichever namespace it is in. */
+export function claimAddressOf(row: Pick<ContactKeyClaim, 'claimId' | 'orgId'>): string {
+  const rest = row.claimId.split('::').slice(2).join('::');
+  const suffix = row.orgId ? `::org::${row.orgId}` : '';
+  return suffix && rest.endsWith(suffix) ? rest.slice(0, -suffix.length) : rest;
 }
 
 /** The `details` shape of the D6 duplicate-email 409 — `existingContactId` is
@@ -260,14 +275,14 @@ function duplicateEmailError(existingContactId: string): OpenwopError {
  * D6 409 naming the live holder; on the index refusal the just-taken claim is
  * released first so nothing is left half-claimed.
  */
-async function claimPrimaryEmailOrThrow(tenantId: string, email: string, contactId: string): Promise<void> {
-  const holder = await claimContactKey(tenantId, email, contactId);
+async function claimPrimaryEmailOrThrow(tenantId: string, email: string, contactId: string, orgId: string | undefined): Promise<void> {
+  const holder = await claimContactKey(tenantId, email, contactId, orgId);
   if (holder) throw duplicateEmailError(holder);
-  const indexed = await resolveContactIdByIdentifier(tenantId, 'email', email);
+  const indexed = await resolveContactIdByIdentifier(tenantId, 'email', email, { orgId });
   if (indexed && indexed !== contactId) {
     const live = await resolveContactSurvivor(tenantId, indexed);
-    if (live && live.contactId !== contactId) {
-      await releaseContactKey(tenantId, email, contactId);
+    if (live && live.contactId !== contactId && (live.orgId ?? undefined) === (orgId || undefined)) {
+      await releaseContactKey(tenantId, email, contactId, orgId);
       throw duplicateEmailError(live.contactId);
     }
   }
@@ -278,9 +293,9 @@ async function claimPrimaryEmailOrThrow(tenantId: string, email: string, contact
  * LIVE contact that already holds it. ONE takeover attempt on a stale holder —
  * a second loss means a concurrent live claimant won, which is a duplicate.
  */
-async function claimContactKey(tenantId: string, email: string, contactId: string): Promise<string | null> {
-  const claimId = contactKeyClaimId(tenantId, email);
-  const next: ContactKeyClaim = { claimId, tenantId, contactId, claimedAt: new Date().toISOString() };
+async function claimContactKey(tenantId: string, email: string, contactId: string, orgId: string | undefined): Promise<string | null> {
+  const claimId = contactKeyClaimId(tenantId, email, orgId);
+  const next: ContactKeyClaim = { claimId, tenantId, contactId, ...(orgId ? { orgId } : {}), claimedAt: new Date().toISOString() };
   if (await contactKeyClaims.compareAndSwap(null, next)) return null;
   const holder = await contactKeyClaims.get(claimId);
   if (holder && (await claimHolderIsLive(holder, tenantId, contactId))) return holder.contactId;
@@ -290,8 +305,8 @@ async function claimContactKey(tenantId: string, email: string, contactId: strin
 }
 
 /** Release `email`'s claim iff `contactId` holds it (never another contact's). */
-async function releaseContactKey(tenantId: string, email: string, contactId: string): Promise<void> {
-  const claimId = contactKeyClaimId(tenantId, email);
+async function releaseContactKey(tenantId: string, email: string, contactId: string, orgId: string | undefined): Promise<void> {
+  const claimId = contactKeyClaimId(tenantId, email, orgId);
   const holder = await contactKeyClaims.get(claimId);
   if (holder && holder.contactId === contactId) await contactKeyClaims.delete(claimId);
 }
@@ -302,11 +317,11 @@ async function releaseContactKey(tenantId: string, email: string, contactId: str
 async function syncContactKeyClaim(prev: IndexableContactLike | null, next: IndexableContactLike | null): Promise<void> {
   const prevNorm = prev?.email?.trim() ? normalizeIdentifierValue('email', prev.email) : '';
   const nextNorm = next?.email?.trim() ? normalizeIdentifierValue('email', next.email) : '';
-  if (prevNorm === nextNorm) return;
-  if (prev && prevNorm) await releaseContactKey(prev.tenantId, prev.email!, prev.contactId);
-  if (next && nextNorm) await claimContactKey(next.tenantId, next.email!, next.contactId);
+  if (prevNorm === nextNorm && (prev?.orgId ?? '') === (next?.orgId ?? '')) return;
+  if (prev && prevNorm) await releaseContactKey(prev.tenantId, prev.email!, prev.contactId, prev.orgId);
+  if (next && nextNorm) await claimContactKey(next.tenantId, next.email!, next.contactId, next.orgId);
 }
-type IndexableContactLike = { tenantId: string; contactId: string; email?: string };
+type IndexableContactLike = { tenantId: string; contactId: string; email?: string; orgId?: string };
 
 /**
  * ADR 0627 D6 — the MERGE leg of the claim lifecycle (called by `mergeContacts`
@@ -318,18 +333,20 @@ type IndexableContactLike = { tenantId: string; contactId: string; email?: strin
  */
 export async function repointContactKeyClaimForMerge(source: IndexableContactLike, survivor: IndexableContactLike): Promise<void> {
   if (!source.email?.trim()) return;
-  const claimId = contactKeyClaimId(source.tenantId, source.email);
+  const claimId = contactKeyClaimId(source.tenantId, source.email, source.orgId);
   const holder = await contactKeyClaims.get(claimId);
   if (!holder || holder.contactId !== source.contactId) return;
-  const survivorHoldsIt = !!survivor.email?.trim()
+  // A not-assigned source merged into a client's contact (ADR 1256 D3, admin only): the
+  // survivor holds the address in ITS namespace, so the source's claim is released.
+  const survivorHoldsIt = !!survivor.email?.trim() && (survivor.orgId ?? '') === (source.orgId ?? '')
     && normalizeIdentifierValue('email', survivor.email) === normalizeIdentifierValue('email', source.email);
   if (survivorHoldsIt) await contactKeyClaims.compareAndSwap(holder, { ...holder, contactId: survivor.contactId, claimedAt: new Date().toISOString() });
   else await contactKeyClaims.delete(claimId);
 }
 
-/** Read a claim (tests + the merge/erasure witnesses). */
-export async function getContactKeyClaim(tenantId: string, email: string): Promise<ContactKeyClaim | null> {
-  return contactKeyClaims.get(contactKeyClaimId(tenantId, email));
+/** Read a claim in one namespace (tests + the merge/erasure witnesses). */
+export async function getContactKeyClaim(tenantId: string, email: string, orgId?: string): Promise<ContactKeyClaim | null> {
+  return contactKeyClaims.get(contactKeyClaimId(tenantId, email, orgId));
 }
 
 /** The caller's contacts, newest first. Tombstoned (merged-away) contacts are
@@ -379,12 +396,14 @@ export async function resolveContactSurvivor(tenantId: string, contactId: string
  *  bounded by the tenant's contact cap). Excludes tombstoned (merged-away)
  *  contacts — `listContacts` already filters those out. Returns null when no
  *  contact carries this email; the caller (Gmail inbox sync) never creates one. */
-export async function findContactByEmail(tenantId: string, email: string): Promise<Contact | null> {
+export async function findContactByEmail(tenantId: string, email: string, scope: { orgId?: string }): Promise<Contact | null> {
   const needle = email.trim();
   if (!needle) return null;
+  const orgId = scope.orgId || undefined;
   // ADR 0263 — O(1) index lookup (was a linear tenant scan). Follow a tombstone
   // to its survivor so a merged contact still resolves to the live record.
-  const id = await resolveContactIdByIdentifier(tenantId, 'email', needle);
+  // ADR 1256 D3 — in ONE namespace: the client's contacts, or the not-assigned ones.
+  const id = await resolveContactIdByIdentifier(tenantId, 'email', needle, { orgId });
   if (id) {
     // KT-PORT-7b — the canonical multi-hop survivor resolver (was a one-hop follow
     // that returned a tombstone on an A→B→C chain).
@@ -396,7 +415,7 @@ export async function findContactByEmail(tenantId: string, email: string): Promi
   // lookup is O(1) — no separate backfill migration needed, and never a silent
   // miss for legacy data. Tombstones are excluded (listContacts already omits them).
   const lower = needle.toLowerCase();
-  const found = (await listContacts(tenantId)).find((c) => c.email?.toLowerCase() === lower) ?? null;
+  const found = (await listContacts(tenantId)).find((c) => c.email?.toLowerCase() === lower && (c.orgId || undefined) === orgId) ?? null;
   if (found) await reindexContact(null, found);
   return found;
 }
@@ -419,8 +438,23 @@ export async function findContactByEmail(tenantId: string, email: string): Promi
  * survivor", so the anon-widget / webinar / commerce / booking lanes race
  * safely and both callers get the same id.
  */
+/** ADR 1256 D4 — the `orgId` a captured contact is stamped with: the client the
+ *  capture ran under, never the workspace root (a root capture is not assigned).
+ *  A capture never loses its lead over the stamp: an org that is not a client of
+ *  this workspace (deleted since, or never one) leaves the contact not assigned,
+ *  logged, where an admin can assign it. */
+export async function captureClient(tenantId: string, orgId: string | undefined): Promise<{ orgId?: string }> {
+  if (!orgId || orgId === tenantId) return {};
+  try { await requireClientOf(tenantId, orgId); return { orgId }; }
+  catch { log.warn('crm_capture_client_unknown', { tenantId }); return {}; }
+}
+
 export async function ensureContact(input: {
   tenantId: string; email?: string | null; name?: string; leadSource?: string;
+  /** ADR 1256 D4 — the client the capture ran under; a NEW contact belongs to it.
+   *  The workspace root (or none) ⇒ not assigned. An existing contact is returned
+   *  as it is: only an admin moves one (D5). */
+  orgId?: string;
 } & CrmEmitOptions): Promise<Contact | null> {
   return (await ensureContactWithOutcome(input)).contact;
 }
@@ -458,10 +492,16 @@ export async function subjectErasureState(tenantId: string, email: string): Prom
  */
 export async function ensureContactWithOutcome(input: {
   tenantId: string; email?: string | null; name?: string; leadSource?: string;
+  /** ADR 1256 D4 — see `ensureContact`. */
+  orgId?: string;
 } & CrmEmitOptions): Promise<{ contact: Contact | null; created: boolean; erased?: true; erasureUnreadable?: true }> {
   const email = (input.email ?? '').trim();
   if (!email) return { contact: null, created: false }; // no email ⇒ no contact (D3)
-  const existing = await findContactByEmail(input.tenantId, email);
+  // ADR 1256 D3 (P3) — the capture's client is the namespace: its own contact for this
+  // address, or a new one. A not-assigned contact, or another client's, at the same
+  // address is a different record and is never returned here.
+  const client = await captureClient(input.tenantId, input.orgId);
+  const existing = await findContactByEmail(input.tenantId, email, client);
   if (existing) return { contact: existing, created: false };
   // ADR 0837 D4 — this seam is how every UNATTENDED lane makes a contact (public
   // booking, guest checkout, the anonymous widget, webinar sync). An erased
@@ -479,6 +519,7 @@ export async function ensureContactWithOutcome(input: {
       name: (input.name ?? '').trim() || email,
       email,
       ...(input.leadSource ? { leadSource: input.leadSource } : {}),
+      ...client,
       ...emitOptsOf(input),
     });
     return { contact, created: true };
@@ -494,7 +535,7 @@ export async function ensureContactWithOutcome(input: {
     // network round-trip away). ONE short backoff + re-read by email before the
     // honest 409 — never a spin.
     await new Promise<void>((r) => setTimeout(r, 25));
-    const landed = await findContactByEmail(input.tenantId, email);
+    const landed = await findContactByEmail(input.tenantId, email, client);
     if (landed) return { contact: landed, created: false };
     throw err; // still not there — surface the honest 409
   }
@@ -519,8 +560,80 @@ async function completeContactIndex(row: Contact): Promise<void> {
   }
 }
 
+/** ADR 1256 D1 — a contact's client must be a client of its own workspace (never the
+ *  workspace root, which is not a client). Uniform 404 for anything else. */
+async function requireClientOf(tenantId: string, orgId: string): Promise<void> {
+  const { getOrg } = await import('../../host/accessControlService.js');
+  const org = orgId && orgId !== tenantId ? await getOrg(orgId) : null;
+  if (!org || org.tenantId !== tenantId) throw new OpenwopError('not_found', 'Client not found.', 404, { orgId });
+}
+
+export interface AssignResult {
+  contactId: string;
+  /** `conflict` (P3): the target client already has a contact at this address, named in
+   *  `existingContactId`; nothing changed, and the admin merges instead (D5). */
+  outcome: 'assigned' | 'moved' | 'unchanged' | 'not_found' | 'conflict';
+  from?: string;
+  existingContactId?: string;
+}
+
+/**
+ * ADR 1256 D5 — assign contacts to a client, or move them between clients. The
+ * route has already required a workspace admin. Each contact is written by CAS and
+ * audited (`crm.contact.assign`, from and to); a contact that is missing, merged
+ * away or in another workspace is `not_found` and nothing else changes. At most 500
+ * per call.
+ *
+ * P3 — the email claim and the identifier index are per client, so a move takes them
+ * along: the address is claimed in the target client FIRST (a contact already there is
+ * `conflict`, naming it, and nothing changes), then the row is written by CAS, then the
+ * index moves, and only then is the old claim released.
+ */
+export async function assignContacts(tenantId: string, contactIds: readonly string[], orgId: string, actor: string): Promise<AssignResult[]> {
+  if (contactIds.length === 0 || contactIds.length > 500) {
+    throw new OpenwopError('validation_error', 'contactIds must list 1 to 500 contacts.', 400, { field: 'contactIds' });
+  }
+  await requireClientOf(tenantId, orgId);
+  const { appendAudit } = await import('../../host/auditChainService.js');
+  const out: AssignResult[] = [];
+  for (const contactId of [...new Set(contactIds)]) {
+    let result: AssignResult = { contactId, outcome: 'not_found' };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const cur = await store.get(contactId);
+      if (!cur || cur.tenantId !== tenantId || cur.mergedInto) break;
+      if (cur.orgId === orgId) { result = { contactId, outcome: 'unchanged' }; break; }
+      const next: Contact = { ...cur, orgId, updatedAt: new Date().toISOString() };
+      if (cur.email?.trim()) {
+        try { await claimPrimaryEmailOrThrow(tenantId, cur.email, contactId, orgId); }
+        catch (e) {
+          const existingContactId = duplicateEmailContactIdOf(e);
+          if (!existingContactId) throw e;
+          result = { contactId, outcome: 'conflict', existingContactId };
+          break;
+        }
+      }
+      if (!(await store.compareAndSwap(cur, next))) {
+        if (cur.email?.trim()) await releaseContactKey(tenantId, cur.email, contactId, orgId);
+        continue;
+      }
+      await reindexContact(cur, next);
+      if (cur.email?.trim()) await releaseContactKey(tenantId, cur.email, contactId, cur.orgId);
+      result = { contactId, outcome: cur.orgId ? 'moved' : 'assigned', ...(cur.orgId ? { from: cur.orgId } : {}) };
+      try { await appendAudit(tenantId, 'crm.contact.assign', { contactId, from: cur.orgId ?? null, to: orgId, by: actor }); }
+      catch (e) { log.warn('crm_contact_assign_audit_failed', { contactId, error: e instanceof Error ? e.message : String(e) }); }
+      break;
+    }
+    out.push(result);
+  }
+  return out;
+}
+
 export async function createContact(input: {
   tenantId: string;
+  /** ADR 1256 D4 — the client the capture ran under; absent = not assigned. The
+   *  caller has checked the right to create in it; this checks only that it is a
+   *  client of this workspace. */
+  orgId?: string;
   name: string;
   email?: string;
   company?: string;
@@ -557,6 +670,7 @@ export async function createContact(input: {
       throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId: input.contactId });
     }
   }
+  if (input.orgId !== undefined) await requireClientOf(input.tenantId, input.orgId);
   const title = optContactStr(input.title, 'title', MAX_TITLE);
   const address = optContactStr(input.address, 'address', MAX_ADDRESS);
   const leadSource = optContactStr(input.leadSource, 'leadSource', MAX_LEADSOURCE);
@@ -569,6 +683,7 @@ export async function createContact(input: {
   const contact: Contact = {
     contactId: input.contactId ?? `crm:${randomUUID()}`,
     tenantId: input.tenantId,
+    ...(input.orgId ? { orgId: input.orgId } : {}),
     name: input.name,
     stage: input.stage ?? 'lead',
     customFields: input.customFields ?? {},
@@ -585,7 +700,7 @@ export async function createContact(input: {
   // ADR 0627 D6 (`CRM-22`) — claim the primary email BEFORE the row lands
   // (insert-only CAS + the ident-index check, see `ContactKeyClaim`). A
   // duplicate is a typed 409 that NAMES the existing contact. No email ⇒ no claim.
-  if (contact.email) await claimPrimaryEmailOrThrow(contact.tenantId, contact.email, contact.contactId);
+  if (contact.email) await claimPrimaryEmailOrThrow(contact.tenantId, contact.email, contact.contactId, contact.orgId);
   let landed: Contact | null = null; // another attempt's row at this id
   try {
     if (input.contactId === undefined) await store.put(contact);
@@ -595,7 +710,8 @@ export async function createContact(input: {
       const winner = await store.get(contact.contactId);
       if (!winner || winner.tenantId !== contact.tenantId) throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId: contact.contactId });
       const held = winner.email?.trim() ? normalizeIdentifierValue('email', winner.email) : '';
-      if (contact.email && normalizeIdentifierValue('email', contact.email) !== held) await releaseContactKey(contact.tenantId, contact.email, contact.contactId);
+      const sameKey = normalizeIdentifierValue('email', contact.email ?? '') === held && (winner.orgId ?? '') === (contact.orgId ?? '');
+      if (contact.email && !sameKey) await releaseContactKey(contact.tenantId, contact.email, contact.contactId, contact.orgId);
       landed = winner;
     }
     if (!landed) await reindexContact(null, contact); // ADR 0263 — seed the by-identifier index
@@ -607,7 +723,7 @@ export async function createContact(input: {
     if (removed || !(await store.rowExists(contact.contactId).catch(() => true))) {
       // Review B1 (2): a failed put must not leave a claim with no row behind it —
       // a phantom claim is the CRASH case only, never the failed-write case.
-      if (contact.email) await releaseContactKey(contact.tenantId, contact.email, contact.contactId).catch(() => undefined);
+      if (contact.email) await releaseContactKey(contact.tenantId, contact.email, contact.contactId, contact.orgId).catch(() => undefined);
       await unindexContact(contact).catch(() => undefined);
     }
     throw err;
@@ -663,15 +779,15 @@ export async function updateContact(
   const prevNorm = prev.email?.trim() ? normalizeIdentifierValue('email', prev.email) : '';
   const nextNorm = next.email?.trim() ? normalizeIdentifierValue('email', next.email) : '';
   const emailChanged = prevNorm !== nextNorm;
-  if (emailChanged && nextNorm) await claimPrimaryEmailOrThrow(next.tenantId, next.email!, contactId);
+  if (emailChanged && nextNorm) await claimPrimaryEmailOrThrow(next.tenantId, next.email!, contactId, next.orgId);
   try {
     await store.put(next);
     await reindexContact(prev, next); // ADR 0263 — an email/phone change re-points the index
   } catch (err) {
-    if (emailChanged && nextNorm) await releaseContactKey(next.tenantId, next.email!, contactId).catch(() => undefined);
+    if (emailChanged && nextNorm) await releaseContactKey(next.tenantId, next.email!, contactId, next.orgId).catch(() => undefined);
     throw err;
   }
-  if (emailChanged && prevNorm) await releaseContactKey(prev.tenantId, prev.email!, contactId);
+  if (emailChanged && prevNorm) await releaseContactKey(prev.tenantId, prev.email!, contactId, prev.orgId);
   // ADR 0627 D2 — `changed` is the FIELD NAMES whose value differs between the
   // pre-image and the landed row (never values): an empty patch AND a
   // value-equal re-PATCH are not updates and emit nothing (review S1).
@@ -868,7 +984,7 @@ export async function unmergeRestore(input: {
   if (heldKeys.size > 0) await reindexContact(null, sNext);
   // ADR 0627 D6 — the restored source re-claims its primary, best-effort (see
   // `ContactKeyClaim`: a contact created at that address meanwhile keeps it).
-  if (srcNext.email) await claimContactKey(srcNext.tenantId, srcNext.email, srcNext.contactId);
+  if (srcNext.email) await claimContactKey(srcNext.tenantId, srcNext.email, srcNext.contactId, srcNext.orgId);
   return true;
 }
 
@@ -881,7 +997,7 @@ export async function deleteContact(contactId: string, opts: CrmEmitOptions = {}
   // ADR 0627 D6 — release the primary-email claim (iff this contact holds it) so
   // a re-created contact at that address can exist; the retention purger routes
   // through here, so a purge releases too.
-  if (existing?.email) await releaseContactKey(existing.tenantId, existing.email, contactId);
+  if (existing?.email) await releaseContactKey(existing.tenantId, existing.email, contactId, existing.orgId);
   if (deleted && existing) {
     // ADR 0283 — fire AFTER the row is gone (fail-closed ordering) so consumer
     // features can drop their soft references. Contacts are tenant-scoped: no orgId.

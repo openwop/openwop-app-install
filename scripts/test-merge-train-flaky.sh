@@ -21,6 +21,12 @@ ok() { printf '  \033[32m✓\033[0m %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf '  \033[31m✗\033[0m %s\n' "$1"; fail=$((fail + 1)); }
 G() { git -c user.email=t@t -c user.name=t "$@"; }
 LIB="$ROOT/scripts/lib"
+# The full-run fixtures are THIS host's rows: a foreign row counts only on a tree in
+# our history (lib/tracegate-full.mjs, ADR 0880 D8 note 2026-12-19).
+TGHOST="$(node -e 'process.stdout.write((process.env.OPENWOP_TRACEGATE_HOST || require("os").hostname().split(".")[0] || "host").replace(/[^A-Za-z0-9_-]/g, "_"))')"
+# Our own log counts as ours only while sealed by full-done (second review of #7091):
+# a fixture standing in for full-done's output seals it too.
+seal_own() { node --input-type=module -e 'const m = await import(process.argv[1]); m.sealOwn(process.argv[2], process.argv[3]);' "$LIB/tracegate-full.mjs" "$1" "$TGHOST"; }
 
 # ── unit: train-flaky.mjs ────────────────────────────────────────────────────
 echo "▶ train-flaky.mjs: failure kind, critical areas, the verdict"
@@ -260,7 +266,8 @@ D="$TMP/delta"; mkdir -p "$D/repo" "$D/ledger"
   && G add -A && G commit -qm base && echo b > backend/typescript/src/a.ts && G commit -qam src && echo '{"x":1}' > backend/typescript/package.json && G commit -qam pkg )
 now="$(node -e 'console.log(new Date().toISOString())')"
 old="$(node -e 'console.log(new Date(Date.now() - 30 * 3600e3).toISOString())')"
-printf 'at\tlane\thead\n%s\tbackend\tx\n%s\tfrontend\tx\n' "$now" "$now" > "$D/ledger/full-h.tsv"
+printf 'at\tlane\thead\n%s\tbackend\tx\n%s\tfrontend\tx\n' "$now" "$now" > "$D/ledger/full-$TGHOST.tsv"
+seal_own "$D/ledger"
 decide() { ( cd "$D/repo" && OPENWOP_TRACEGATE_LEDGER="$D/ledger" node "$LIB/train-delta.mjs" decide --old "$1" --new "$2" ); }
 lanes() { node -e 'const j = JSON.parse(process.argv[1]); process.stdout.write(`${j.lanes.backend}/${j.lanes.frontend}`)' "$1"; }
 r="$(decide HEAD~2 HEAD~1)"; [ "$(lanes "$r")" = enforce/enforce ] && ok "a source-only move with fresh full runs: both lanes enforce" || bad "src-only: $r"
@@ -270,9 +277,20 @@ for tv in OPENWOP_TRACEGATE=off OPENWOP_TRACEGATE_BACKEND=shadow OPENWOP_TRACEGA
   r="$(env "$tv" bash -c "$(declare -f decide); D='$D'; LIB='$LIB'; decide HEAD~2 HEAD~1")"
   [ "$(lanes "$r")" = null/null ] && grep -q 'the caller set' <<<"$r" && ok "caller set $tv: no delta, never overridden" || bad "caller $tv: $r"
 done
-printf 'at\tlane\thead\n%s\tbackend\tx\n%s\tfrontend\tx\n' "$now" "$old" > "$D/ledger/full-h.tsv"
+printf 'at\tlane\thead\n%s\tbackend\tx\n%s\tfrontend\tx\n' "$now" "$old" > "$D/ledger/full-$TGHOST.tsv"
+seal_own "$D/ledger"
 r="$(decide HEAD~2 HEAD~1)"; [ "$(lanes "$r")" = enforce/null ] && ok "a lane with no full run in 24 h keeps its own mode (the daily full run)" || bad "stale full: $r"
-printf 'at\tlane\thead\n%s\tbackend\tx\n%s\tfrontend\tx\n' "$now" "$now" > "$D/ledger/full-h.tsv"
+# Another host's fresh frontend full run (synced in): it counts only on a tree in the train's history.
+anc="$(cd "$D/repo" && G rev-parse --short=12 HEAD~2)"
+( cd "$D/repo" && G checkout -q -b side HEAD~2 && echo s > side.txt && G add side.txt && G commit -qm side && G checkout -q main )
+off="$(cd "$D/repo" && G rev-parse --short=12 side)"; offtree="$(cd "$D/repo" && G rev-parse side^{tree})"
+printf 'at\tlane\thead\ttree\n%s\tfrontend\t%s\t%s\n' "$now" "$off" "$offtree" > "$D/ledger/full-otherhost.tsv"
+r="$(decide HEAD~2 HEAD~1)"; [ "$(lanes "$r")" = enforce/null ] && ok "a foreign full run on a commit NOT in the train's history does not reset the clock" || bad "foreign off-history: $r"
+printf 'at\tlane\thead\n%s\tfrontend\t%s\n' "$now" "$anc" > "$D/ledger/full-otherhost.tsv"
+r="$(decide HEAD~2 HEAD~1)"; [ "$(lanes "$r")" = enforce/enforce ] && ok "...one on an ancestor of the rebuilt train does" || bad "foreign ancestor: $r"
+rm -f "$D/ledger/full-otherhost.tsv"
+printf 'at\tlane\thead\n%s\tbackend\tx\n%s\tfrontend\tx\n' "$now" "$now" > "$D/ledger/full-$TGHOST.tsv"
+seal_own "$D/ledger"
 printf 'at\tlane\thead\tfile\treason\n%s\tbackend\th1\tbackend/typescript/test/x.test.ts\tgreen\n' "$now" > "$D/ledger/misses-h.tsv"
 r="$(decide HEAD~2 HEAD~1)"; [ "$(lanes "$r")" = null/enforce ] && grep -q 'untriaged miss' <<<"$r" && ok "an untriaged miss keeps that lane's selection suspended" || bad "untriaged miss: $r"
 printf 'at\tlane\tfile\thead\tverdict\n%s\tbackend\tbackend/typescript/test/x.test.ts\th1\tflake\n' "$now" > "$D/ledger/triage-h.tsv"
@@ -298,7 +316,7 @@ setup() {
   mkdir -p scripts/lib backend/typescript/test frontend/react
   cp "$ROOT/scripts/merge-train.sh" scripts/
   cp "$LIB/train-lock.sh" "$LIB/remote-gate-train.sh" "$LIB/release-bus.sh" "$LIB/risk-rules.mjs" scripts/lib/
-  for t in train-flaky train-window train-delta; do cp "$LIB/$t.mjs" scripts/lib/; done
+  for t in train-flaky train-window train-delta tracegate-full; do cp "$LIB/$t.mjs" scripts/lib/; done
   printf '#!/usr/bin/env bash\nexit 0\n' > scripts/release-freeze.sh
   # The bus: a stand-in for release-bus.mjs that logs what it was asked.
   printf '%s\n' "import { appendFileSync } from 'node:fs';" "appendFileSync(process.env.FAKE_DIR + '/bus', process.argv.slice(2).join(' ') + '\n');" > scripts/lib/release-bus.mjs
@@ -396,7 +414,8 @@ FAKE
   printf '#!/usr/bin/env bash\ncase "$*" in "-y npm@10.9.8 ci") shift 2; exec npm "$@" ;; *) exit 2 ;; esac\n' > "$TMP/bin/npx"
   chmod +x "$TMP/bin/gh" "$TMP/bin/npm" "$TMP/bin/npx"
   now="$(node -e 'console.log(new Date().toISOString())')"
-  printf 'at\tlane\thead\n%s\tbackend\tx\n%s\tfrontend\tx\n' "$now" "$now" > "$TMP/ledger/full-h.tsv"
+  printf 'at\tlane\thead\n%s\tbackend\tx\n%s\tfrontend\tx\n' "$now" "$now" > "$TMP/ledger/full-$TGHOST.tsv"
+  seal_own "$TMP/ledger"
   # What each fixture test LOADED (ADR 1229 review-lane correction): the flaky one
   # loads only neutral source; the kb one loads storage/ (tenant data).
   # Recorded at main's base commit (what a gate on a recent main would record).

@@ -39,8 +39,19 @@ export function checkCoreSyncList(opts?: { coreDeltaPath?: string; upstreamCoreP
   note: string;
 };
 
-/** `importClosureAllowlist` and `coreDeltaPath` are test seams. */
-export function generate(name: string, opts?: { write?: boolean; recording?: boolean; backend?: boolean; importClosureAllowlist?: string; coreDeltaPath?: string }): {
+/** ADR 1241 G4 fork overlay — the steward-only ids a fork's `default` excludes
+ *  (`distributions/adopter/default-exclude.json`), or null when absent. Throws on a
+ *  malformed file or a non-steward-only id. */
+export function loadForkDefaultExcludes(path?: string, catalog?: unknown): { exclude: Record<string, string> } | null;
+
+/** #7146 review — throws when `name` is a proofOnly manifest and the tree is a fork (build paths only). */
+export function refuseForkProofBuild(name: string, root?: string): void;
+
+/** The committed distribution manifests (`distributions/*.json` minus data files and `__test*`). */
+export function committedManifestNames(root?: string): string[];
+
+/** `importClosureAllowlist`, `coreDeltaPath` and `forkDefaultExcludePath` are test seams. */
+export function generate(name: string, opts?: { write?: boolean; recording?: boolean; backend?: boolean; importClosureAllowlist?: string; coreDeltaPath?: string; forkDefaultExcludePath?: string }): {
   name: string;
   generated: boolean;
   reason?: string;

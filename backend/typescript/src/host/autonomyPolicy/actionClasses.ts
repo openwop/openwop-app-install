@@ -30,6 +30,8 @@ export const NODE_ACTION_CLASSES: Readonly<Record<string, ActionClassEntry>> = O
   'feature.campaign-brief.nodes.extract-voc': { class: 'creative.generate', why: 'Model extraction of voice-of-customer from sources; a draft.' },
   'feature.campaign-brief.nodes.build-targeting': { class: 'creative.generate', why: 'Model-built targeting draft.' },
   'feature.campaign-brief.nodes.generate-angles': { class: 'creative.generate', why: 'Model-generated creative angles; a draft.' },
+  'feature.campaign-brief.nodes.extract-seeds': { class: 'creative.generate', why: 'Model-proposed personas, product summary and competitors from a brief\'s sources; a person applies them (ADR 1272).' },
+  'feature.campaign-brief.nodes.generate-copy-bank': { class: 'creative.generate', why: 'Model-generated candidate lines in the hook bank; a person promotes them (ADR 1270).' },
   'feature.campaign-channels.nodes.generate': { class: 'creative.generate', why: 'Generates one channel\'s drafts.' },
   'feature.campaign-channels.nodes.create-creative-briefs': { class: 'none', why: 'ADR 1020 D14: creates the APPROVED creative_briefs draft as managed briefs on the Creative Briefs page, after the approval; nothing leaves the host and nothing is charged.' },
   // ADR 0162 correction (CMS2WF-6): each channel chain now ends in its publish
@@ -60,6 +62,7 @@ export const NODE_ACTION_CLASSES: Readonly<Record<string, ActionClassEntry>> = O
   'feature.campaign-autopilot.nodes.mark-active': { class: 'none', why: 'ADR 1154 D8: sets the campaign\'s host status to active (launch run only); nothing leaves the host and nothing is charged.' },
   'feature.campaign-autopilot.nodes.schedule-launch': { class: 'none', why: 'ADR 1246 D5/D8: sets a one-shot scheduler job for the campaign\'s launch run; nothing leaves the host now. When it fires, the launch run\'s own nodes go through their chokepoints (ads.launch, the page and email reviews) as a Go Live click would.' },
   'feature.campaign-orchestration.nodes.start-channel': { class: 'none', why: 'ADR 1246 D3/D8: starts the campaign\'s existing channel chain (a draft run). Each node in that chain keeps its own class, review gate and spend chokepoint; this node grants no external authority.' },
+  'feature.campaign-orchestration.nodes.start-follow-up': { class: 'none', why: 'ADR 1246 D8/P7: copies the campaign\'s brief as a draft and makes a linked draft campaign; nothing is generated, launched or charged, and nothing leaves the host. The follow-up\'s own steps keep their own classes and gates.' },
   'feature.campaign-autopilot.nodes.start-stage':{ class: 'none', why: 'ADR 0961 starts an internal drafting stage with projected, frozen campaign decisions. Each child effect retains its own approval and spend chokepoint; this node grants no external authority.' },
   'feature.campaign-brief.nodes.validate': { class: 'none', why: 'Validates the brief; writes nothing outside it.' },
   'feature.campaign-brief.nodes.promote-kernel': { class: 'none', why: 'ADR 1020 D8: saves the APPROVED messaging kernel onto the brief, after the approval; nothing leaves the host.' },

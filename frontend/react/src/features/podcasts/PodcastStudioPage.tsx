@@ -38,6 +38,7 @@ import { Link } from 'react-router-dom';
 import { announce } from '../../ui/announce.js';
 import { ShowsManager } from './ShowsManager.js';
 import { PodcastAudio } from './PodcastAudio.js';
+import { IngestRecordingCard } from './IngestRecordingCard.js';
 
 const MAX_SPEAKERS = 4;
 
@@ -158,6 +159,8 @@ function Studio({ fixedOrgId, fixedNotebookId }: { fixedOrgId?: string; fixedNot
   // "notebooks is off" from its notebooks read; the project-embedded panel never makes
   // that read, so it asks the feature resolver.
   const notebooksAccess = useFeatureAccess('notebooks');
+  // ADR 0562 P3b — the ingest lane's own toggle (default OFF); the door shows only with it.
+  const ingestAccess = useFeatureAccess('podcasts-ai-ingest');
   const notebooksOff = embedded ? (!notebooksAccess.loading && !notebooksAccess.enabled) : notebooksUnavailable;
 
   const [speakerProfiles, setSpeakerProfiles] = useState<SpeakerProfile[] | null>(null);
@@ -644,6 +647,11 @@ function Studio({ fixedOrgId, fixedNotebookId }: { fixedOrgId?: string; fixedNot
           <Button variant="primary" type="submit" disabled={genBusy || !genNotebookId || !genProfileId}><SparklesIcon size={14} /> {t('generate')}</Button>
         </form> : null}
       </div>
+
+      {/* ADR 0562 P3b — bring in a recording: upload, then the Producer in the one chat. */}
+      {writable && orgId && ingestAccess.enabled ? (
+        <IngestRecordingCard orgId={orgId} projects={notebooks} {...(fixedNotebookId ? { fixedProjectId: fixedNotebookId } : {})} />
+      ) : null}
 
       {/* Shows & distribution (ADR 0390) */}
       {orgId ? <ShowsManager orgId={orgId} /> : null}

@@ -95,7 +95,7 @@ describe('feature.campaign-brief.nodes — node pack', () => {
     // Module ↔ manifest parity: every declared node has a handler and vice versa.
     const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'packs', 'feature.campaign-brief.nodes', 'pack.json'), 'utf8')) as { nodes: Array<{ typeId: string }> };
     const declared = manifest.nodes.map((n) => n.typeId).sort();
-    expect(declared).toHaveLength(14); // + promote-kernel (ADR 1020 D8)
+    expect(declared).toHaveLength(15); // + promote-kernel (ADR 1020 D8), + generate-copy-bank (ADR 1270)
     expect(Object.keys(nodePack).sort()).toEqual(declared);
   });
 
@@ -240,6 +240,8 @@ describe('protected-field re-approval (BRIEF-1) — order-insensitive diff', () 
   it.each([
     { groundingPolicy: 'strict' },
     { competitors: ['A new competitor'] },
+    // CMP-05 (ADR 1273) — the offer is in the context every generator reads.
+    { offer: { promise: 'Twice as fast in 30 days', bonuses: [], guarantee: '', riskReversal: '' } },
   ])('requires fresh approval and refuses an in-flight old-context kernel after %j changes', async (patch) => {
     // These inputs change the generator's evidence/differentiation context.
     // An already-approved kernel and a kernel waiting on review must both expire.
@@ -288,9 +290,12 @@ describe('vendor.openwop-app.campaign-brief.agents — agent pack', () => {
     // (`openwop:campaign-brief.<verb>`) — `generate-kernel` ignites the
     // messaging-kernel builtin workflow (assemble → callAI → setKernel → human gate).
     expect([...(loaded[0].toolAllowlist ?? [])].sort()).toEqual([
+      'openwop:campaign-brief.copy-bank',
+      'openwop:campaign-brief.create-brief',
       'openwop:campaign-brief.generate-kernel',
       'openwop:campaign-brief.get-brief',
       'openwop:campaign-brief.research.run',
+      'openwop:campaign-brief.seeds.run',
       'openwop:campaign-brief.validate',
     ]);
   });

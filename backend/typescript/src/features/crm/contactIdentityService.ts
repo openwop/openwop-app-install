@@ -18,6 +18,16 @@
  * "cdp owns the index" to avoid a crm→cdp write dependency, an ADR 0001 cross-feature
  * import smell.)
  *
+ * §Per client (ADR 1256 D3, P3): one person is one contact PER CLIENT, so an
+ * identifier is unique within a namespace, not across the workspace. A not-assigned
+ * contact keeps the original key, `${tenantId}::${type}::${value}`; a client's
+ * contact adds `::org::${orgId}`. No existing row moves, because every contact
+ * existing before ADR 1256 is not assigned. Two lookups, and every caller picks
+ * one: `resolveContactIdByIdentifier` (one namespace, for anything that creates,
+ * matches or merges) and `resolveContactIdsByIdentifier` (every namespace, for
+ * what belongs to the person across the workspace: erasure, suppression, consent
+ * refusals, inbound STOP).
+ *
  * §Consistency (review finding #5 / TOCTOU): the index is a derived structure kept
  * consistent with the contact on every create/update/merge/tombstone via
  * `reindexContact`. The index is last-writer-wins on a key; `resolveContactIdByIdentifier`
@@ -62,12 +72,14 @@ export function normalizeIdentifierValue(type: string, value: string): string {
 }
 
 interface IdentIndexRow {
-  /** `${tenantId}::${type}::${normalizedValue}` */
+  /** `${tenantId}::${type}::${normalizedValue}`, plus `::org::${orgId}` for a client's contact */
   key: string;
   tenantId: string;
   type: string;
   value: string; // normalized
   contactId: string;
+  /** ADR 1256 P3 — the client namespace; absent for a not-assigned contact. */
+  orgId?: string;
 }
 
 // Tenant secondary index armed (mirrors `crm:contact`) so a tenant slice is a
@@ -79,11 +91,16 @@ const identIndex = new DurableCollection<IdentIndexRow>(
   (r) => r.tenantId,
 );
 declareCollection('cdp:contact-ident', { // ADR 1169 P2
-  owner: 'crm', description: 'The index from one normalized contact identifier (email, phone, loyalty, device, cookie or external id) to its contact id', tenantKey: 'indexed', pii: ['key', 'value', 'contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a derived index kept in step with its contact; a stale key is deleted on reindex and an erasure deletes the rows' },
+  owner: 'crm', description: 'The index from one normalized contact identifier (email, phone, loyalty, device, cookie or external id) to its contact id, per client (none for a not-assigned contact)', tenantKey: 'indexed', pii: ['key', 'value', 'contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a derived index kept in step with its contact; a stale key is deleted on reindex and an erasure deletes the rows' },
 });
 
-function indexKey(tenantId: string, type: string, normValue: string): string {
-  return `${tenantId}::${type}::${normValue}`;
+function indexKey(tenantId: string, type: string, normValue: string, orgId?: string): string {
+  return `${tenantId}::${type}::${normValue}${orgId ? `::org::${orgId}` : ''}`;
+}
+
+/** The index row for one entry of `contact`, in the contact's own namespace. */
+function indexRow(contact: IndexableContact, type: string, norm: string): IdentIndexRow {
+  return { key: indexKey(contact.tenantId, type, norm, contact.orgId), tenantId: contact.tenantId, type, value: norm, contactId: contact.contactId, ...(contact.orgId ? { orgId: contact.orgId } : {}) };
 }
 
 /** A minimal contact shape the index needs (avoids importing the full Contact
@@ -91,6 +108,8 @@ function indexKey(tenantId: string, type: string, normValue: string): string {
 export interface IndexableContact {
   tenantId: string;
   contactId: string;
+  /** ADR 1256 — the contact's client; absent ⇒ not assigned. Picks the namespace. */
+  orgId?: string;
   email?: string;
   identifiers?: ContactIdentifier[];
 }
@@ -119,19 +138,16 @@ function computeIndexEntries(contact: IndexableContact): { type: string; norm: s
 export async function reindexContact(prev: IndexableContact | null, next: IndexableContact | null): Promise<void> {
   const tenantId = next?.tenantId ?? prev?.tenantId;
   if (!tenantId) return;
-  const prevKeys = new Set((prev ? computeIndexEntries(prev) : []).map((e) => indexKey(prev!.tenantId, e.type, e.norm)));
-  const nextEntries = next ? computeIndexEntries(next) : [];
-  const nextKeyed = nextEntries.map((e) => ({ k: indexKey(next!.tenantId, e.type, e.norm), e }));
-  const nextKeys = new Set(nextKeyed.map((x) => x.k));
+  // A contact moved between clients (ADR 1256 D5) has every key in a new namespace:
+  // the old keys go, the new ones are written.
+  const prevKeys = new Set((prev ? computeIndexEntries(prev) : []).map((e) => indexKey(prev!.tenantId, e.type, e.norm, prev!.orgId)));
+  const nextRows = next ? computeIndexEntries(next).map((e) => indexRow(next, e.type, e.norm)) : [];
+  const nextKeys = new Set(nextRows.map((r) => r.key));
 
   for (const k of prevKeys) {
     if (!nextKeys.has(k)) await identIndex.delete(k);
   }
-  if (next) {
-    for (const { k, e } of nextKeyed) {
-      await identIndex.put({ key: k, tenantId: next.tenantId, type: e.type, value: e.norm, contactId: next.contactId });
-    }
-  }
+  for (const row of nextRows) await identIndex.put(row);
 }
 
 /**
@@ -143,10 +159,10 @@ export async function reindexContact(prev: IndexableContact | null, next: Indexa
 export async function fillMissingIndexEntries(contact: IndexableContact, isLive: (contactId: string) => Promise<boolean>): Promise<boolean> {
   let wrote = false;
   for (const e of computeIndexEntries(contact)) {
-    const key = indexKey(contact.tenantId, e.type, e.norm);
-    const held = await identIndex.get(key);
+    const row = indexRow(contact, e.type, e.norm);
+    const held = await identIndex.get(row.key);
     if (held && (held.contactId === contact.contactId || await isLive(held.contactId))) continue;
-    if (await identIndex.compareAndSwap(held, { key, tenantId: contact.tenantId, type: e.type, value: e.norm, contactId: contact.contactId })) wrote = true;
+    if (await identIndex.compareAndSwap(held, row)) wrote = true;
   }
   return wrote;
 }
@@ -154,9 +170,9 @@ export async function fillMissingIndexEntries(contact: IndexableContact, isLive:
 /** Remove the entries that still name `contact` for identifiers it no longer has in
  *  `now` (`null`: it has none). An entry that names another contact is not touched. */
 export async function dropOutdatedIndexEntries(contact: IndexableContact, now: IndexableContact | null): Promise<void> {
-  const current = new Set((now ? computeIndexEntries(now) : []).map((e) => indexKey(contact.tenantId, e.type, e.norm)));
+  const current = new Set((now ? computeIndexEntries(now) : []).map((e) => indexKey(now!.tenantId, e.type, e.norm, now!.orgId)));
   for (const e of computeIndexEntries(contact)) {
-    const key = indexKey(contact.tenantId, e.type, e.norm);
+    const key = indexKey(contact.tenantId, e.type, e.norm, contact.orgId);
     if (current.has(key)) continue;
     const held = await identIndex.get(key);
     if (held?.contactId === contact.contactId) await identIndex.compareAndDelete(held);
@@ -169,17 +185,42 @@ export async function unindexContact(contact: IndexableContact): Promise<void> {
 }
 
 /**
- * Resolve a contactId by any identifier (O(1) point lookup). Returns null when
- * unknown. Tenant-guarded. The caller MUST re-check the resolved contact for a
- * `mergedInto` tombstone and follow it (the index is last-writer-wins and does
- * not itself prune tombstones — the golden-record resolver does).
+ * Resolve a contactId by any identifier WITHIN ONE NAMESPACE (O(1) point lookup):
+ * `scope.orgId` names the client, absent means the not-assigned contacts (ADR 1256
+ * D3). Returns null when unknown. Tenant-guarded. The caller MUST re-check the
+ * resolved contact for a `mergedInto` tombstone and follow it (the index is
+ * last-writer-wins and does not itself prune tombstones — the golden-record
+ * resolver does). The scope is required so no caller reads one client's contact
+ * by accident: a lookup for the person across clients is
+ * `resolveContactIdsByIdentifier`.
  */
-export async function resolveContactIdByIdentifier(tenantId: string, type: string, value: string): Promise<string | null> {
+export async function resolveContactIdByIdentifier(tenantId: string, type: string, value: string, scope: { orgId?: string }): Promise<string | null> {
   if (!tenantId || !isIdentifierType(type)) return null;
   const norm = normalizeIdentifierValue(type, value);
   if (!norm) return null;
-  const row = await identIndex.get(indexKey(tenantId, type, norm));
+  const row = await identIndex.get(indexKey(tenantId, type, norm, scope.orgId || undefined));
   return row && row.tenantId === tenantId ? row.contactId : null;
+}
+
+/**
+ * ADR 1256 D3/D6 — every contact the identifier names, in every namespace: the
+ * not-assigned contact first, then each client's in key order. For what belongs to
+ * the person across the workspace (erasure, suppression, consent refusals, an
+ * inbound STOP), never to pick one contact to write to. One prefix read, then an
+ * exact match on the stored value, so `a@b.co` never returns `a@b.com`'s contact.
+ */
+export async function resolveContactIdsByIdentifier(tenantId: string, type: string, value: string): Promise<string[]> {
+  if (!tenantId || !isIdentifierType(type)) return [];
+  const norm = normalizeIdentifierValue(type, value);
+  if (!norm) return [];
+  const base = indexKey(tenantId, type, norm);
+  // The prefix also returns LONGER values (`a@b.co` reads `a@b.com`'s rows). The key
+  // decides: a row is this value's only when its key is this value's key in its own
+  // client (the key carries the type and the value, so they need no second check).
+  const rows = (await identIndex.listByPrefix(base))
+    .filter((r) => r.tenantId === tenantId && (r.key === base || r.key === indexKey(tenantId, type, norm, r.orgId)))
+    .sort((a, b) => (a.key === base ? -1 : b.key === base ? 1 : a.key.localeCompare(b.key)));
+  return [...new Set(rows.map((r) => r.contactId))];
 }
 
 /** Merge two identifier lists, de-duplicating by (type, normalizedValue); the

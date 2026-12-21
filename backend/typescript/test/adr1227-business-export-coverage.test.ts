@@ -39,14 +39,14 @@ const EXPORTER_ALIASES: ReadonlyMap<string, string> = new Map([
 const EXPORT_DEBT: readonly string[] = [
   'agent-author', 'agent-deployments', 'ambient-work-graph', 'analytics', 'assistant', 'bi', 'billing', 'brand', 'cad',
   'campaign-connectors', 'campaign-intel', 'campaign-journeys', 'campaign-ops', 'campaign-playbooks', 'campaign-studio',
-  'cdp', 'channel-ingress', 'chat-widget', 'cms', 'comments', 'commerce-connect', 'consent', 'conversation-tools',
+  'cdp', 'channel-ingress', 'chat-widget', 'cms', 'commerce-connect', 'consent', 'conversation-tools',
   'creative-video', 'csm', 'dashboard', 'discovery', 'documents', 'email', 'entities', 'environments', 'evals', 'forms',
   'goals', 'intent-ledger', 'kb', 'manual-tests', 'marketplace', 'media', 'notebooks', 'podcasts', 'production',
   'profiles', 'projects', 'prompts', 'proposals', 'publishing', 'recommendations', 'scheduled-agent-chats',
   'service-desk', 'sharing', 'social-publishing', 'structured-handoffs', 'team-intent-ledger', 'users', 'voice',
   'whatsapp',
 ];
-const EXPORT_DEBT_CEILING = 57;
+const EXPORT_DEBT_CEILING = 56; // 57 → 56: comments exported (ADR 1157 P1, issue 6184)
 
 /** Owners whose non-scratch, tenant-keyed rows are settings, caches, credentials
  *  or operational state: nothing a workspace needs handed back to leave. */
@@ -55,7 +55,7 @@ const NO_BUSINESS_ROWS: ReadonlyMap<string, string> = new Map([
   ['claude-code', 'operational state: paired devices, presence, and short-lived task and terminal rows'],
   ['computer-use', 'operational state: browser presence, a spend budget counter and short-lived sessions'],
   ['connections', 'credentials: connection configs and their secret tombstones; the export must never hand out credentials'],
-  ['destination-sync', 'operational state: destination sync cursors and warehouse-load approvals'],
+  ['destination-sync', 'operational state: destination sync cursors, warehouse-load approvals and run records (ADR 1268: counts, status and codes, 90-day retention)'],
   ['developer-keys', 'credentials: API key records, their hash index and key policy; never exported'],
   ['insights-suite', 'settings: one insights configuration row'],
   ['knowledge-sync', 'operational state: per-file sync state and the source configuration'],

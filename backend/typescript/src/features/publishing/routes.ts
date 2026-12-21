@@ -53,6 +53,7 @@ import { boundSiteOf, boundSiteOrigin } from '../../host/boundSite.js';
 import { PUBLIC_FORM_SECTION_PARAM, publicFormPort, type PublicFormOutcome } from '../../host/publicFormPort.js';
 import { OpenwopError } from '../../types.js';
 import { llmsTxtAnswers } from '../../host/llmsTxtAnswers.js';
+import { planExemptScopeOfRequest } from '../../host/operatorPlanExemption.js';
 
 export function registerPublishingRoutes(deps: RouteDeps): void {
   const { app } = deps;
@@ -86,6 +87,7 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
       res.json({
         seo: await putSeo(tenantId, orgId, req.params.pageId, user.userId, body, {
           authorize: async (page) => { if (isLiveTierPage(page)) await requireLiveTier(req); },
+          exemption: planExemptScopeOfRequest(req, tenantId),
         }),
       });
     } catch (err) { next(err); }
@@ -300,6 +302,9 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
         return;
       }
       logDoc('form_posted');
+      // FRM-03 — an ending that sends the visitor on (to this client's own live
+      // domain only; `redirectTarget` decided). The thank-you page is not sent.
+      if (taken.redirect) { res.redirect(303, taken.redirect); return; }
       res.status(taken.status);
       res.setHeader('Content-Language', out.locale);
       res.vary('Accept-Language, Accept-Encoding');

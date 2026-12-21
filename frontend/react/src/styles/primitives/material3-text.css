@@ -1,0 +1,335 @@
+/* ── Material 3 text blocks (ADR 1267, wave 2) ──────────────────────────────
+ * Page headers, section headings, empty / loading / error states, prose and the
+ * small labels of the signed-in app. CSS and tokens only: no markup changes and
+ * no copy changes.
+ *
+ * Scope. Every selector starts with `:where(body:has(.app-shell, .app-gate))`,
+ * as in material3.css: the public site and the CMS preview keep their look and
+ * the prefix adds no specificity. A rule here weighs what its unscoped selector
+ * weighs and comes later than global.css, so it replaces the stock rule of the
+ * same weight, while a utility class on the element (`u-fs-16`, `u-m-0`, …)
+ * still wins wherever the rule below wraps the element in `:where()`.
+ *
+ * Tokens. Wave-2 names are read directly (`--app-line-body`, `--app-measure`, …;
+ * they have no shell-scope base copy). Wave-1 surfaces are read through their
+ * shell-scope base names (`--surface-low`, `--container`, …). The brand seams
+ * `--page-title-font`, `--page-title-weight`, `--label-font` and `--label-case`
+ * still win when a brand sets them. */
+
+/* ── 1. Page headers: headline + one supporting line ─────────────────────
+ * No hairline under the header (the page's first card already marks the
+ * edge), a calmer headline weight, a quiet sans eyebrow instead of the mono
+ * uppercase kicker, and the action cluster centred on the title block. */
+:where(body:has(.app-shell, .app-gate)) .page-header {
+  align-items: center;
+  column-gap: var(--space-5);
+  row-gap: var(--space-3);
+  margin-bottom: var(--space-5);
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .page-header__lead {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  flex: 1 1 20rem;
+  min-inline-size: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .page-header__eyebrow {
+  margin: 0;
+  font-family: var(--label-font, var(--sans));
+  font-size: var(--text-sm);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  line-height: var(--app-line-title);
+  text-transform: var(--label-case, none);
+  color: var(--ink-3);
+}
+:where(body:has(.app-shell, .app-gate)) .page-header__breadcrumb {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+}
+/* The back link: a quiet text link with a state layer, no standing underline. */
+:where(body:has(.app-shell, .app-gate)) .page-header__back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-block-size: 32px;
+  margin-inline-start: calc(-1 * var(--space-2));
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--app-shape-full);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  color: var(--ink-2);
+  text-decoration: none;
+}
+:where(body:has(.app-shell, .app-gate)) .page-header__back:hover {
+  background: var(--state-hover);
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) .page-header__back:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .page-header__title {
+  font-family: var(--page-title-font, var(--sans));
+  font-weight: var(--page-title-weight, var(--app-weight-title));
+  letter-spacing: normal;
+  line-height: var(--app-line-title);
+}
+:where(body:has(.app-shell, .app-gate)) .page-header__lede {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-body);
+  line-height: var(--app-line-body);
+  color: var(--ink-2);
+  max-inline-size: var(--app-measure);
+}
+:where(body:has(.app-shell, .app-gate)) .page-header__actions {
+  align-items: center;
+}
+/* Phone: a smaller headline, the actions on their own row, and 44px targets. */
+@media (max-width: 640px) {
+  :where(body:has(.app-shell, .app-gate)) .page-header__title { font-size: var(--text-title); }
+  :where(body:has(.app-shell, .app-gate)) .page-header__back { min-block-size: 44px; }
+}
+
+/* ── 2. Section headings ─────────────────────────────────────────────────
+ * `.panel-title` (ui/layout <Panel>) and a card's own h2/h3 read as M3 titles:
+ * medium size, title weight, title leading. Wrapped in :where() so a heading's
+ * utility classes (`u-fs-16`, `u-m-0`, …) still win. */
+:where(body:has(.app-shell, .app-gate)) .panel-title {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-lg);
+  font-weight: var(--app-weight-title);
+  line-height: var(--app-line-title);
+  letter-spacing: normal;
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) :where(.surface-card) :where(h2, h3) {
+  margin-block: 0 var(--space-2);
+  font-weight: var(--app-weight-title);
+  line-height: var(--app-line-title);
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) :where(.surface-card) :where(h2) { font-size: var(--text-lg); }
+:where(body:has(.app-shell, .app-gate)) :where(.surface-card) :where(h3) { font-size: var(--text-body); }
+/* A heading that is the card's own child: the card's gap already spaces it. */
+:where(body:has(.app-shell, .app-gate)) :where(.surface-card) > :where(h2, h3) { margin-block: 0; }
+
+/* ── 3. Empty, loading and error states ──────────────────────────────────
+ * <StateCard>: a filled card (no dashed frame, no dot grid) with the icon in a
+ * tonal disc, a title, one sentence and the action. */
+:where(body:has(.app-shell, .app-gate)) .state-card {
+  gap: var(--space-2);
+  padding: var(--space-6) var(--space-5);
+  border: 0;
+  border-radius: var(--app-card-radius);
+  background-color: var(--app-surface-high);
+  background-image: none;
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .state-card__glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: calc(var(--space-6) + var(--space-5));
+  block-size: calc(var(--space-6) + var(--space-5));
+  margin-bottom: var(--space-2);
+  border-radius: var(--app-shape-full);
+  background: var(--container);
+  color: var(--on-container);
+  font-size: var(--text-title);
+}
+:where(body:has(.app-shell, .app-gate)) .state-card__title {
+  font-size: var(--text-lg);
+  font-weight: var(--app-weight-title);
+  line-height: var(--app-line-title);
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) .state-card__body {
+  font-size: var(--text-body);
+  line-height: var(--app-line-body);
+  color: var(--ink-2);
+  max-inline-size: 52ch;
+}
+/* A loading card's body is usually a <Skeleton width="80%">: give it the card's
+ * width to resolve against (shrink-to-fit left it 0px wide, so nothing drew). */
+:where(body:has(.app-shell, .app-gate)) .state-card[aria-busy="true"] .state-card__body {
+  inline-size: 100%;
+  margin-inline: auto;
+}
+:where(body:has(.app-shell, .app-gate)) .state-card__actions { margin-top: var(--space-3); }
+/* The render-crash message: a quiet code block under the sentence. */
+:where(body:has(.app-shell, .app-gate)) .errboundary-message {
+  margin: var(--space-3) auto 0;
+  padding: var(--space-2) var(--space-3);
+  max-inline-size: var(--app-measure);
+  border-radius: var(--app-shape-sm);
+  background: var(--surface-container);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  line-height: var(--app-line-body);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+/* <InlineState> / <EmptyRow>: the compact twin. A filled row at list-item
+ * height; a failed read is the error container with the icon in the danger
+ * colour (the wave-1 banner treatment). */
+:where(body:has(.app-shell, .app-gate)) .inline-state {
+  gap: var(--space-3);
+  min-block-size: var(--app-list-item-height);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--app-shape-sm);
+  background: var(--app-surface-high);
+  font-size: var(--text-body);
+  line-height: var(--app-line-body);
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .inline-state--failed {
+  background: color-mix(in oklab, var(--color-danger) 14%, var(--paper));
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) .inline-state--failed > svg { color: var(--color-danger-text); }
+:where(body:has(.app-shell, .app-gate)) .inline-state--loading { background: transparent; }
+:where(body:has(.app-shell, .app-gate)) .inline-state > :where(a, button):last-child { margin-inline-start: auto; }
+
+/* Skeletons: M3 surface tone, 4px corner, the shimmer on the standard curve. */
+:where(body:has(.app-shell, .app-gate)) .skeleton {
+  background: var(--app-outline-variant);
+  border-radius: var(--app-shape-xs);
+}
+:where(body:has(.app-shell, .app-gate)) .skeleton::after {
+  background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--paper) 60%, transparent), transparent);
+  animation-timing-function: var(--app-ease);
+}
+
+/* Backend resting / spin-up: a filled card, an M3 headline, a 40px filled
+ * pill and a quiet "details" label. */
+:where(body:has(.app-shell, .app-gate)) .backend-resting-card {
+  padding: var(--space-6);
+  background: var(--surface-low);
+  border: 0;
+  border-radius: var(--app-shape-lg);
+}
+:where(body:has(.app-shell, .app-gate)) .backend-resting-title {
+  margin: 0 0 var(--space-3);
+  font-style: normal;
+  font-size: var(--text-display);
+  font-weight: var(--app-weight-title);
+  line-height: var(--app-line-title);
+  letter-spacing: normal;
+}
+:where(body:has(.app-shell, .app-gate)) .backend-resting-body {
+  font-size: var(--text-body);
+  line-height: var(--app-line-body);
+  max-inline-size: 52ch;
+}
+:where(body:has(.app-shell, .app-gate)) .backend-resting-actions { gap: var(--space-3); }
+:where(body:has(.app-shell, .app-gate)) .backend-resting-refresh {
+  min-block-size: 40px;
+  padding: var(--space-2) var(--space-5);
+  font-size: var(--text-body);
+  letter-spacing: var(--app-tracking-label);
+  border-radius: var(--button-radius);
+}
+:where(body:has(.app-shell, .app-gate)) .backend-resting-refresh:hover {
+  background: color-mix(in oklab, var(--paper) 12%, var(--ink));
+  border-color: transparent;
+  transform: none;
+}
+:where(body:has(.app-shell, .app-gate)) .backend-resting-link { font-size: var(--text-body); }
+:where(body:has(.app-shell, .app-gate)) .backend-resting-detail {
+  border-top-color: var(--app-outline-variant);
+  font-size: var(--text-sm);
+}
+:where(body:has(.app-shell, .app-gate)) .backend-resting-detail summary {
+  font-family: var(--label-font, var(--sans));
+  font-size: var(--text-sm);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  text-transform: var(--label-case, none);
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .backend-resting-detail p { line-height: var(--app-line-body); }
+@media (max-width: 640px) {
+  :where(body:has(.app-shell, .app-gate)) .backend-resting-card { padding: var(--space-5) var(--space-4); }
+  :where(body:has(.app-shell, .app-gate)) .backend-resting-title { font-size: var(--text-title); }
+  :where(body:has(.app-shell, .app-gate)) .backend-resting-refresh { min-block-size: 44px; }
+}
+
+/* ── 4. Prose ────────────────────────────────────────────────────────────
+ * ui/<Markdown> (`.chat-md.mdview-root`: agent instructions, documents, task
+ * details) reads at the body leading, held to the measure, with paragraph
+ * spacing. Chat bubbles render `.chat-md` without `.mdview-root` and keep
+ * their own rhythm. */
+:where(body:has(.app-shell, .app-gate)) .mdview-root {
+  max-inline-size: var(--app-measure);
+  line-height: var(--app-line-body);
+}
+:where(body:has(.app-shell, .app-gate)) .mdview-root p { margin: 0 0 var(--space-3); line-height: var(--app-line-body); }
+:where(body:has(.app-shell, .app-gate)) .mdview-root ul,
+:where(body:has(.app-shell, .app-gate)) .mdview-root ol { margin: 0 0 var(--space-3); }
+:where(body:has(.app-shell, .app-gate)) .mdview-root li { margin-block: var(--space-1); }
+:where(body:has(.app-shell, .app-gate)) .mdview-root h1,
+:where(body:has(.app-shell, .app-gate)) .mdview-root h2,
+:where(body:has(.app-shell, .app-gate)) .mdview-root h3,
+:where(body:has(.app-shell, .app-gate)) .mdview-root h4,
+:where(body:has(.app-shell, .app-gate)) .mdview-root h5,
+:where(body:has(.app-shell, .app-gate)) .mdview-root h6 {
+  margin: var(--space-5) 0 var(--space-2);
+  font-weight: var(--app-weight-title);
+  line-height: var(--app-line-title);
+}
+:where(body:has(.app-shell, .app-gate)) .mdview-root > :where(h1, h2, h3, h4, h5, h6):first-child { margin-top: 0; }
+:where(body:has(.app-shell, .app-gate)) .mdview-root > :last-child { margin-bottom: 0; }
+:where(body:has(.app-shell, .app-gate)) .mdview-root blockquote {
+  margin: var(--space-3) 0;
+  padding: var(--space-2) var(--space-4);
+  border-inline-start-color: var(--app-outline-variant);
+  border-radius: 0 var(--app-shape-sm) var(--app-shape-sm) 0;
+  background: var(--surface-low);
+  font-style: normal;
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .mdview-root hr { margin: var(--space-5) 0; border-top-color: var(--app-outline-variant); }
+:where(body:has(.app-shell, .app-gate)) .mdview-root th,
+:where(body:has(.app-shell, .app-gate)) .mdview-root td { border-color: var(--app-outline-variant); padding: var(--space-2) var(--space-3); }
+:where(body:has(.app-shell, .app-gate)) .mdview-root th { background: var(--surface-container); }
+
+/* <MarkdownEditor>: the source in the body size at prose leading; the counter
+ * and warning at helper size. */
+:where(body:has(.app-shell, .app-gate)) .mdeditor-textarea {
+  font-size: var(--text-body);
+  line-height: var(--app-line-body);
+}
+:where(body:has(.app-shell, .app-gate)) .mdeditor-preview { padding: var(--space-3) var(--space-4); }
+:where(body:has(.app-shell, .app-gate)) .mdeditor-footer { margin-top: var(--space-1); }
+:where(body:has(.app-shell, .app-gate)) .mdeditor-count,
+:where(body:has(.app-shell, .app-gate)) .mdeditor-over-warning {
+  font-size: var(--text-sm);
+  line-height: var(--leading);
+}
+:where(body:has(.app-shell, .app-gate)) .mdeditor-over-warning { margin-top: var(--space-1); }
+
+/* ── 5. Labels: quiet sans instead of mono uppercase ─────────────────────
+ * The shared small-label registers. A brand that wants the old mono capitals
+ * back sets `--app-label-font` / `--app-label-case`. */
+:where(body:has(.app-shell, .app-gate)) .proj-eyebrow,
+:where(body:has(.app-shell, .app-gate)) .builder-inspector-field-label,
+:where(body:has(.app-shell, .app-gate)) .builder-inspector-section-label {
+  font-family: var(--label-font, var(--sans));
+  font-size: var(--text-sm);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  text-transform: var(--label-case, none);
+  color: var(--ink-3);
+}
+
+/* ── Forced colours: the tonal fills vanish, so keep an edge. ───────────── */
+@media (forced-colors: active) {
+  :where(body:has(.app-shell, .app-gate)) .state-card,
+  :where(body:has(.app-shell, .app-gate)) .inline-state,
+  :where(body:has(.app-shell, .app-gate)) .backend-resting-card { border: 1px solid CanvasText; }
+  :where(body:has(.app-shell, .app-gate)) .state-card__glyph { border: 1px solid CanvasText; }
+}

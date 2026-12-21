@@ -61,6 +61,8 @@ vi.mock('../emailClient.js', async (importOriginal) => ({
   listSends: (...a: Parameters<typeof EC.listSends>) => api.listSends(...a),
   getProviderStatus: (...a: Parameters<typeof EC.getProviderStatus>) => api.getProviderStatus(...a),
   listSegments: async () => [],
+  // ADR 1256 P4 — the confirm reads the campaign's audience; a failed read keeps the countless copy.
+  getCampaignAudience: async () => { throw new Error('not in this test'); },
   listTopics: async () => ({ topics: [], max: 20 } satisfies Awaited<ReturnType<typeof EC.listTopics>>),
   getEmailSettings: async () => ({ senderAddress: 'news@acme.test', configured: true } satisfies EC.EmailSettings),
   listOrgs: async () => [{ orgId: 'org:1', name: 'Acme' }] satisfies EC.Org[],

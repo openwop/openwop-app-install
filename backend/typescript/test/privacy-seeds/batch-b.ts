@@ -5,7 +5,7 @@ import {
   headlessAiDefaultSeed, hostEventBindingSeed, packRevocationSeed, packTombstoneSeed, siteBrandSeed, siteConfigSeed,
 } from './host-attribution.js';
 import { applyGrantSeed, dsarRequestSeed, relaySeed, subjectLinkDenySeed, workspaceJoinSeed } from './host-person-stores.js';
-import { auditChainSeed, collabSeedClaimSeed, emailSentSeed, hostEventLogSeed, runArtifactSeed } from './host-tenant-only.js';
+import { auditChainSeed, collabSeedClaimSeed, emailSentSeed, emailUnconfirmedTagSeed, hostEventLogSeed, runArtifactSeed } from './host-tenant-only.js';
 import { collabPortalContentSeed, extCollabSeed } from './host-extcollab.js';
 
 export const SEEDS_B: readonly PrivacySeed[] = [
@@ -23,6 +23,7 @@ export const SEEDS_B: readonly PrivacySeed[] = [
   workspaceJoinSeed,
   auditChainSeed,
   emailSentSeed,
+  emailUnconfirmedTagSeed,
   hostEventLogSeed,
   runArtifactSeed,
   collabSeedClaimSeed,

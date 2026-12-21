@@ -167,12 +167,13 @@ describe('GOV-01 — a custom role votes for the agency only when named on the c
 
   it('4. naming refuses what must not vote, and a refused list changes nothing', async () => {
     const { orgId, roleId } = await freshClient();
+    // ADR 1258: a role that can answer but not edit IS nameable (it is no longer a refusal case).
     const noWrite = await createCustomRole({ tenantId: TENANT, orgId, name: 'Read and answer', scopes: ['workspace:read', 'approvals:respond'] });
     const noAnswer = await createCustomRole({ tenantId: TENANT, orgId, name: 'Write only', scopes: ['workspace:read', 'workspace:write'] });
     const cases: Array<[unknown, string | undefined]> = [
       [['editor'], 'role_built_in'], [['viewer'], 'role_built_in'], [['no-such-role'], 'role_not_found'],
-      [[noWrite.roleId], 'role_missing_scope'], [[noAnswer.roleId], 'role_missing_scope'],
-      [[roleId, noWrite.roleId], 'role_missing_scope'],
+      [[noAnswer.roleId], 'role_missing_scope'],
+      [[roleId, noAnswer.roleId], 'role_missing_scope'],
       ['not-a-list', undefined], [[7], undefined], [[''], undefined],
       [Array.from({ length: MAX_AGENCY_APPROVER_ROLES + 1 }, (_, i) => `r${i}`), 'too_many'],
     ];
@@ -184,6 +185,7 @@ describe('GOV-01 — a custom role votes for the agency only when named on the c
     expect((await getClient(TENANT, orgId))?.agencyApproverRoles).toBeUndefined();
     // A good list saves; an empty list clears it.
     expect((await name(orgId, [roleId, roleId])).body.client?.agencyApproverRoles).toEqual([roleId]);
+    expect((await name(orgId, [noWrite.roleId])).body.client?.agencyApproverRoles, 'ADR 1258: answering without editing is enough').toEqual([noWrite.roleId]);
     expect((await name(orgId, [])).status).toBe(200);
     expect((await getClient(TENANT, orgId))?.agencyApproverRoles).toBeUndefined();
   });
@@ -209,7 +211,8 @@ describe('GOV-01 — a custom role votes for the agency only when named on the c
   it('6. a role narrowed after it was named is left out of the next review', async () => {
     const { orgId, roleId } = await freshClient();
     expect((await name(orgId, [roleId])).status).toBe(200);
-    await updateCustomRole(roleId, { scopes: ['workspace:read', 'approvals:respond'] as never });
+    // ADR 1258: what a named role needs is the right to answer approvals.
+    await updateCustomRole(roleId, { scopes: ['workspace:read', 'workspace:write'] as never });
     const { cs, approvalId } = await inReview(orgId, 'Narrowed');
     expect((await getApproval(approvalId))?.policy?.approverRoleRefs).toEqual([...AGENCY_APPROVER_ROLES]);
     expect((await approve(reviewerCookie, approvalId, cs.hash)).status).toBe(403);

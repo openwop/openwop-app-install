@@ -31,7 +31,8 @@
  *    (`podcastsFailureRecovery.test.tsx`), not here.
  * 3. A card inside the baseline is not "reviewed", merely pre-existing.
  */
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { firstPartyFiles } from './lib/firstPartyFiles.mjs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative } from 'node:path';
 import { readGateBaseline } from './gateBaseline.mjs';
@@ -74,14 +75,8 @@ const isExpected = (rel, el) => EXPECTED_NO_ACTION.some((x) => rel === x.file &&
 
 const isSkipped = (p) => p.includes('__tests__') || p.endsWith('.test.ts') || p.endsWith('.test.tsx');
 
-function walk(dir, out = []) {
-  for (const name of readdirSync(dir)) {
-    const full = join(dir, name);
-    if (statSync(full).isDirectory()) walk(full, out);
-    else if (/\.tsx$/.test(full) && !isSkipped(full)) out.push(full);
-  }
-  return out;
-}
+// ADR 1031 P3: firstPartyFiles skips a fork's top-level src/adopter/ (upstream's ratchet, upstream's code).
+const walk = (dir) => firstPartyFiles(dir, { src: SRC, file: (full) => /\.tsx$/.test(full) && !isSkipped(full) });
 
 const files = walk(SRC);
 

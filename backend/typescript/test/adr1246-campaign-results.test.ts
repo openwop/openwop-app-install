@@ -14,6 +14,12 @@
  *   Failure.  A section that throws or runs past its bound is `failed` alone; the
  *             other sections still answer.
  *   Scope.    404 for an unknown campaign and with campaign-orchestration off.
+ *   Experiment (P7). The suggested experiment comes from the experiments engine
+ *             and the campaign's own funnels: `unavailable` with experiments or
+ *             funnels off; `none` with no funnel or none published; `suggest`
+ *             names the first step of the published funnel; an experiment already
+ *             set up on one of its steps is `active`, never a second suggestion;
+ *             another campaign's funnel is never read.
  *
  * Red when (sabotage-witnessed in the PR): `funnelByPlatform` goes back to a
  * private loop that sums differently from `summarizePerformance`.
@@ -35,6 +41,9 @@ import { kpiSummary, listRecords, persistRecords } from '../src/features/campaig
 import type { ParsedRow } from '../src/features/campaign-connectors/csvImport.js';
 import { funnelByPlatform } from '../src/features/campaign-intel/budgetPlanner.js';
 import { campaignResultsSectionKeys, readCampaignResults, registerCampaignResultsSection } from '../src/host/campaignResults.js';
+import { createPage, transitionPage } from '../src/features/cms/cmsService.js';
+import { createFunnel, publishFunnel } from '../src/features/funnels/funnelsService.js';
+import { createDraft } from '../src/features/experiments/experimentsService.js';
 
 declare module '../src/host/campaignResults.js' {
   interface CampaignResultsSectionMap {
@@ -159,7 +168,7 @@ describe('ADR 1246 D2 — the campaign results read', () => {
       const { status, body } = await results(mine.id);
       expect(status).toBe(200);
       const funnel = okData(body.sections.funnel) as { funnel: Array<{ platform: string; impressions: number }> };
-      expect(funnel.funnel).toEqual([{ platform: 'google', impressions: 400, clicks: 10, conversions: 1 }]);
+      expect(funnel.funnel).toEqual([{ platform: 'google', impressions: 400, clicks: 10, conversions: 1, conversionsReported: true }]);
       expect(okData(body.sections.anomalies)).toEqual({ anomalies: [] });
       expect(okData(body.sections.reallocations)).toEqual({ plans: [] });
       const pacing = okData(body.sections.pacing) as { row: unknown };
@@ -181,6 +190,61 @@ describe('ADR 1246 D2 — the campaign results read', () => {
   });
 });
 
+describe('ADR 1246 D8 / P7 — the suggested experiment', () => {
+  async function publishedPage(): Promise<string> {
+    const page = await createPage({ tenantId: TENANT, orgId: orgA, title: `Landing ${n++}`, createdBy: adminUser, sections: [{ type: 'hero', data: { heading: 'Hi' } }] });
+    await transitionPage(TENANT, orgA, page.pageId, 'publish', adminUser);
+    return page.pageId;
+  }
+  async function funnelFor(campaignId: string, publish: boolean): Promise<{ funnelId: string; steps: string[] }> {
+    const pageId = await publishedPage();
+    const f = await createFunnel({ tenantId: TENANT, orgId: orgA, createdBy: adminUser, name: `F ${n++}`, campaignId,
+      steps: [{ stepId: 'land', kind: 'landing', pageId }, { stepId: 'buy', kind: 'sales', pageId }] });
+    if (publish) await publishFunnel(TENANT, orgA, f.funnelId, { direct: true });
+    return { funnelId: f.funnelId, steps: f.steps.map((s) => s.stepId) };
+  }
+
+  it('unavailable while experiments or funnels is off; none, then suggest, then active as the records change', async () => {
+    const mine = await campaignIn(orgA);
+    await setToggle('experiments', false);
+    await setToggle('funnels', true);
+    try {
+      expect((await results(mine.id)).body.sections.experiment).toEqual({ status: 'unavailable', reason: 'feature_off' });
+      await setToggle('experiments', true);
+      await setToggle('funnels', false);
+      expect((await results(mine.id)).body.sections.experiment, 'funnels off: the section does not read funnels').toEqual({ status: 'unavailable', reason: 'feature_off' });
+      await setToggle('funnels', true);
+
+      expect(okData((await results(mine.id)).body.sections.experiment)).toEqual({ state: 'none', reason: 'no_funnel' });
+      // Another campaign's published funnel is not this campaign's landing page.
+      await funnelFor((await campaignIn(orgA)).id, true);
+      expect(okData((await results(mine.id)).body.sections.experiment)).toEqual({ state: 'none', reason: 'no_funnel' });
+
+      const draft = await funnelFor(mine.id, false);
+      expect(okData((await results(mine.id)).body.sections.experiment)).toEqual({ state: 'none', reason: 'not_published' });
+
+      await publishFunnel(TENANT, orgA, draft.funnelId, { direct: true });
+      const suggested = okData((await results(mine.id)).body.sections.experiment) as { state: string; target: { ref: string; stepId: string; stepKind: string } };
+      expect(suggested.state).toBe('suggest');
+      expect(suggested.target).toMatchObject({ ref: `${draft.funnelId}:land`, stepId: 'land', stepKind: 'landing' });
+
+      const variant = await publishedPage();
+      const exp = await createDraft(TENANT, orgA, adminUser, {
+        name: 'Second headline', surface: { kind: 'funnel.step', ref: `${draft.funnelId}:buy` },
+        arms: [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: variant, weight: 50 }],
+      });
+      const active = okData((await results(mine.id)).body.sections.experiment);
+      expect(active).toEqual({
+        state: 'active', target: expect.objectContaining({ ref: `${draft.funnelId}:buy` }),
+        experiment: { experimentId: exp.experimentId, name: 'Second headline', status: 'draft' },
+      });
+    } finally {
+      await setToggle('experiments', false);
+      await setToggle('funnels', false);
+    }
+  });
+});
+
 describe('ADR 1246 D2.5 — one aggregation', () => {
   it("campaign-intel's funnel equals the KPI summary's per-platform sums on the same records", async () => {
     const mine = await campaignIn(orgA);
@@ -194,11 +258,14 @@ describe('ADR 1246 D2.5 — one aggregation', () => {
     const records = await listRecords(TENANT, orgA, mine.id);
     expect(records).toHaveLength(4);
     const kpi = await kpiSummary(TENANT, orgA, mine.id);
-    const fromKpi = Object.fromEntries(kpi.byPlatform.map((p) => [p.platform, { impressions: p.impressions, clicks: p.clicks, conversions: p.conversions }]));
+    // ANL-17 — the funnel's "reported" flag agrees with the summary's count too.
+    const fromKpi = Object.fromEntries(kpi.byPlatform.map((p) => [p.platform, { impressions: p.impressions, clicks: p.clicks, conversions: p.conversions, conversionsReported: (p.reportedConversionRecordCount ?? 0) > 0 }]));
     const fromFunnel = Object.fromEntries(funnelByPlatform(records).map(({ platform, ...v }) => [platform, v]));
     expect(fromFunnel).toEqual(fromKpi);
     // And the numbers are the honest ones, not merely equal to each other.
-    expect(fromFunnel.meta).toEqual({ impressions: 500, clicks: 20, conversions: 3 });
+    expect(fromFunnel.meta).toEqual({ impressions: 500, clicks: 20, conversions: 3, conversionsReported: true });
+    expect(fromFunnel.tiktok, 'no tiktok row reports conversions').toEqual({ impressions: 700, clicks: 4, conversions: 0, conversionsReported: false });
+    expect(fromFunnel.google, 'a reported 0 is reported').toMatchObject({ conversions: 0, conversionsReported: true });
   });
 });
 

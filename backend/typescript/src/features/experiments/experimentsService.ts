@@ -21,10 +21,15 @@ import { observeExperiment, verdictFromCells } from '../../host/experiments/obse
 import { ASSIGNMENT_HASH, hashString } from '../../host/variantAssignment.js';
 import { epochAt } from '../../host/experiments/runFreeze.js';
 import { countFirstExposures, deleteFirstExposures, FIRST_EXPOSURE_CAP } from '../../host/experiments/sticky.js';
+import { getSplitWatchSettings, type SplitWatchMode } from '../../host/experiments/splitWatchSettings.js';
+import { resolveEffectiveAccess } from '../../host/accessControlService.js';
+import { getNotificationEmitter } from '../../notifications/emitter.js';
+import { createLogger } from '../../observability/logger.js';
 
 export const MAX = { arms: MAX_ARMS, name: 120, hypothesis: 1000, rationale: 1000, armKey: 40, ref: 200 } as const;
 
 const nowIso = (): string => new Date().toISOString();
+const watchLog = createLogger('experiments.split-watch');
 const bad = (field: string, message: string, extra: Record<string, unknown> = {}): never => {
   throw new OpenwopError('validation_error', message, 400, { field, ...extra });
 };
@@ -420,8 +425,14 @@ export interface SplitWatchOutcome {
   /** Running Decide experiments whose split was judged. */
   checked: number;
   stopped: Array<{ experimentId: string; name: string; chiSquare: number; pValue: number; units: Record<string, number> }>;
+  /** Broken splits left running because the client chose notice only (newly found this pass). */
+  noticed: Array<{ experimentId: string; name: string; chiSquare: number; pValue: number; units: Record<string, number> }>;
+  /** What the client chose (`stop` unless it chose notice only). */
+  mode: SplitWatchMode;
+  /** People told this pass: the owner, or (notice only) the workspace admins when the owner cannot be told. */
+  notified: number;
   /** Running experiments the watch left alone, with why. */
-  skipped: Array<{ experimentId: string; reason: 'optimize' | 'legacy' | 'promoting' | 'no_plan' | 'error' }>;
+  skipped: Array<{ experimentId: string; reason: 'optimize' | 'legacy' | 'promoting' | 'no_plan' | 'error' | 'notice_failed' }>;
 }
 
 /**
@@ -444,7 +455,8 @@ export interface SplitWatchOutcome {
  * so it is not judged twice and `autoStop` is written once.
  */
 export async function stopBrokenSplits(tenantId: string, orgId: string, actor: string, now = nowIso()): Promise<SplitWatchOutcome> {
-  const out: SplitWatchOutcome = { checked: 0, stopped: [], skipped: [] };
+  const { mode } = await getSplitWatchSettings(tenantId, orgId);
+  const out: SplitWatchOutcome = { checked: 0, stopped: [], noticed: [], skipped: [], mode, notified: 0 };
   const running = (await listExperimentRows(tenantId, orgId)).filter((e) => e.status === 'running').sort((a, b) => a.experimentId.localeCompare(b.experimentId));
   for (const exp of running) {
     const skip = exp.legacy === true ? 'legacy' : exp.mode !== 'decide' ? 'optimize' : exp.promotion ? 'promoting' : !exp.plan ? 'no_plan' : null;
@@ -455,14 +467,82 @@ export async function stopBrokenSplits(tenantId: string, orgId: string, actor: s
       out.checked += 1;
       if (decided.verdict.kind !== 'srm_halt' || !decided.srm) continue;
       const seen = { chiSquare: decided.srm.chiSquare, pValue: decided.srm.pValue, units: Object.fromEntries(decided.arms.map((a) => [a.key, a.units])) };
+      if (mode === 'notify') {
+        // Told once: the notice is recorded on the row, and a row that has one is not told again.
+        if (exp.splitNotice) continue;
+        // Notice only leaves a broken test RUNNING, so somebody must hear of it: the
+        // owner, or the workspace admins when the owner cannot be told (gone, or no
+        // longer in the client). The notice is recorded only AFTER someone was told;
+        // a failed send leaves the row unmarked and the next pass tries again
+        // (post-merge review of #7088). Two passes racing could each tell once
+        // before one records; the per-hour claim makes that rare, and a duplicate
+        // notice is the safe side of an untold broken split.
+        const told = await tellOwner(exp, 'noticed', seen, { adminsIfNoOwner: true });
+        if (told === 'failed' || told === 'nobody') { out.skipped.push({ experimentId: exp.experimentId, reason: 'notice_failed' }); continue; }
+        out.notified += 1;
+        let first = false;
+        await mutateExperimentRow(tenantId, orgId, exp.experimentId, (row) => {
+          if (row.status !== 'running' || row.splitNotice) return null;
+          first = true;
+          return { ...row, splitNotice: { reason: 'sample_ratio_mismatch', at: now, ...seen }, updatedAt: now };
+        });
+        if (first) out.noticed.push({ experimentId: exp.experimentId, name: exp.name, ...seen });
+        continue;
+      }
       await stop(tenantId, orgId, exp.experimentId, actor);
-      await mutateExperimentRow(tenantId, orgId, exp.experimentId, (row) => (row.status !== 'stopped' || row.autoStop ? null : { ...row, autoStop: { reason: 'sample_ratio_mismatch', at: now, ...seen } }));
+      let recorded = false;
+      await mutateExperimentRow(tenantId, orgId, exp.experimentId, (row) => {
+        if (row.status !== 'stopped' || row.autoStop) return null;
+        recorded = true;
+        return { ...row, autoStop: { reason: 'sample_ratio_mismatch', at: now, ...seen }, updatedAt: now };
+      });
       out.stopped.push({ experimentId: exp.experimentId, name: exp.name, ...seen });
+      if (recorded && (await tellOwner(exp, 'stopped', seen)) === 'owner') out.notified += 1;
     } catch {
       out.skipped.push({ experimentId: exp.experimentId, reason: 'error' });
     }
   }
   return out;
+}
+
+export const SPLIT_WATCH_NOTICE_TYPE = 'experiments.split-broken';
+
+/** Tells the experiment's owner, if they can still read the client. With
+ *  `adminsIfNoOwner` (notice only, where nothing else acts on the broken split),
+ *  an owner who cannot be told is replaced by the workspace admins
+ *  (`recipientRole: 'admin'`, who can act on every client: the ADR 1022 D8
+ *  fallback). Returns who was told, `nobody` when nobody qualified, or `failed`
+ *  when the send itself failed. A failure to tell never undoes a stop; it is logged. */
+async function tellOwner(
+  exp: Experiment, what: 'stopped' | 'noticed', seen: { units: Record<string, number> },
+  opts: { adminsIfNoOwner?: boolean } = {},
+): Promise<'owner' | 'admins' | 'nobody' | 'failed'> {
+  const who = exp.createdBy;
+  let ownerOk = false;
+  if (who && !who.startsWith('system:')) {
+    const access = await resolveEffectiveAccess(exp.tenantId, { subject: who, orgId: exp.orgId }).catch(() => null);
+    ownerOk = !!access && access.scopes.includes('workspace:read');
+  }
+  if (!ownerOk && !opts.adminsIfNoOwner) return 'nobody';
+  try {
+    const counts = Object.entries(seen.units).map(([k, v]) => `${k} ${v}`).join(', ');
+    await getNotificationEmitter().emit({
+      tenantId: exp.tenantId,
+      ...(ownerOk ? { recipientUserId: who! } : { recipientRole: 'admin' as const }),
+      type: SPLIT_WATCH_NOTICE_TYPE,
+      priority: 'high',
+      title: what === 'stopped' ? `Test stopped: ${exp.name}` : `Broken split: ${exp.name}`,
+      message: what === 'stopped'
+        ? `The visitors in "${exp.name}" no longer match its planned split (${counts}), so its result could not be trusted. It was stopped automatically and its page or step now serves the default version.`
+        : `The visitors in "${exp.name}" no longer match its planned split (${counts}), so its result cannot be trusted. It is still running because this client chose to be told only. Stop it from the test's page.`,
+      actionUrl: `/experiments/${encodeURIComponent(exp.experimentId)}?org=${encodeURIComponent(exp.orgId)}`,
+      metadata: { kind: SPLIT_WATCH_NOTICE_TYPE, orgId: exp.orgId, experimentId: exp.experimentId, action: what },
+    });
+    return ownerOk ? 'owner' : 'admins';
+  } catch (err) {
+    watchLog.warn('split_watch_notice_failed', { orgId: exp.orgId, experimentId: exp.experimentId, error: err instanceof Error ? err.message : String(err) });
+    return 'failed';
+  }
 }
 
 export async function results(tenantId: string, orgId: string, experimentId: string, now = nowIso()): Promise<DecideResults | OptimizeResults> {

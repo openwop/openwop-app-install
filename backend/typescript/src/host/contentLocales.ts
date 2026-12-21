@@ -38,7 +38,7 @@ const langSettings = new DurableCollection<ContentLanguageSettings>(
   (s) => `${s.tenantId}:${s.orgId}`,
 );
 declareCollection('cms:langsettings', { // ADR 1169 P2
-  owner: 'host', description: 'The content-locale settings of an org: base locale, supported locales, auto-translate flag and the last editor', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place; erasure replaces the editor id' },
+  owner: 'host', description: 'The content-locale settings of an org: base locale, supported locales, auto-translate flag and the last editor', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseCmsSubject', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place; erasure replaces the editor id' },
 });
 
 /** The org's content-locale settings, or a host-default skeleton (NOT persisted

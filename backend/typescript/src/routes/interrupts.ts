@@ -1216,8 +1216,8 @@ export function isCancelCascade(interrupt: InterruptRecord): boolean {
  *  - anything else (an anon cookie, an `apikey:`): no identity, so a quorum or
  *    ACL gate fails closed — never the raw `session:<sid>` (C5).
  */
-const reviewerMemo = new WeakMap<Request, Promise<{ subjectRef: string; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; resolvedBy?: RunSubjectV2 }>>();
-export function reviewerOf(req: Request): Promise<{ subjectRef: string; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; resolvedBy?: RunSubjectV2 }> {
+const reviewerMemo = new WeakMap<Request, Promise<{ subjectRef: string; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; sessionLane: boolean; resolvedBy?: RunSubjectV2 }>>();
+export function reviewerOf(req: Request): Promise<{ subjectRef: string; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; sessionLane: boolean; resolvedBy?: RunSubjectV2 }> {
   // Once per request (grade-code `APCD-9`): `resolveCallerUser` can write (the
   // canonical-user fold), and the inbox read calls this for `canDecide`.
   let hit = reviewerMemo.get(req);
@@ -1228,7 +1228,7 @@ export function reviewerOf(req: Request): Promise<{ subjectRef: string; resolved
   return hit;
 }
 
-async function deriveReviewer(req: Request): Promise<{ subjectRef: string; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; resolvedBy?: RunSubjectV2 }> {
+async function deriveReviewer(req: Request): Promise<{ subjectRef: string; resolvedBy?: RunSubjectV2 } | { capabilityToken: boolean; sessionLane: boolean; resolvedBy?: RunSubjectV2 }> {
   // ADR 0932 — the Subject that resolved, from the SAME mapping the run owner
   // stamp uses, so `resolvedBy` and `run.started.owner.subject` agree.
   const resolvedBy = requestSubjectV2(req, tenantOf(req));
@@ -1249,7 +1249,21 @@ async function deriveReviewer(req: Request): Promise<{ subjectRef: string; resol
   // Only when the request names its tenant: a `*` env key has no `req.tenantId`,
   // and a Subject stamped with the fallback tenant would be valid and FALSE.
   const envKey = capabilityToken && req.principal?.auth?.kind === 'env-key' && typeof req.tenantId === 'string';
-  return { capabilityToken, ...(envKey && resolvedBy ? { resolvedBy } : {}) };
+  return { capabilityToken, sessionLane: isInteractiveSessionLane(req), ...(envKey && resolvedBy ? { resolvedBy } : {}) };
+}
+
+/**
+ * ADR 1009 (corrected 2026-12-20) — is this request a person in the app? A
+ * POSITIVE rule: only a signed-in subject (cookie session or OIDC bearer) or an
+ * anonymous cookie session is. Every credential lane — an env key (`bearer:`),
+ * an `owk_` key (`apikey:`), the test-seam principal, a principal with no
+ * recorded provenance, and any credential kind added later — is not, so it never
+ * decides an approval in a run that read untrusted content. Keying this on the
+ * `bearer:` id prefix missed `owk_` keys, which carry `apikey:<keyId>`.
+ */
+function isInteractiveSessionLane(req: Request): boolean {
+  const kind = req.principal?.auth?.kind;
+  return kind === 'subject' || kind === 'anon';
 }
 
 /**
@@ -1610,6 +1624,12 @@ export async function resolveAndResume(
   reviewer?: {
     subjectRef?: string;
     capabilityToken?: boolean;
+    /** ADR 1009 (corrected 2026-12-20) — `false` when a REQUEST lane is not a
+     *  person in the app (`isInteractiveSessionLane`): an `owk_` key, the test
+     *  seam. Such a lane is refused an approval in an untrusted-context run like
+     *  a capability token. Absent on host-internal callers, which this leaves
+     *  as they were. */
+    sessionLane?: boolean;
     /** ADR 0932 (Book AI P6) — the resolving Subject, recorded as
      *  `interrupt.resolved.resolvedBy` (the v1 interrupt.md MUST carried into
      *  v2). Present on the session lanes; a bare capability token has no
@@ -1650,11 +1670,15 @@ export async function resolveAndResume(
   // person cannot be answered over a capability-token lane: there `approverRefs`
   // is not subject binding (ISWF-23), so anyone holding the link would answer
   // in that person's place. Fail closed; the in-app card is a session lane.
-  if (reviewer?.capabilityToken === true && reviewer.preclaimed !== true && isRestrictedAgentClarification(interrupt.data)) {
+  // Corrected 2026-12-20 (ADR 1009 correction, D4): any credential lane, not only a
+  // `bearer:` one. On a run with no acting person the question records no
+  // `approverRefs`, so the vote lane admits any voter and this is the only guard.
+  if ((reviewer?.capabilityToken === true || reviewer?.sessionLane === false) && reviewer.preclaimed !== true && isRestrictedAgentClarification(interrupt.data)) {
     throw new OpenwopError('forbidden', 'This question can only be answered by the person the agent asked, in the app.', 403, { reason: 'clarification_requires_session' });
   }
   // ADR 1009 — the same rule for an approval in a run that read untrusted content.
-  if (reviewer?.capabilityToken === true && reviewer.preclaimed !== true) await assertApprovalTokenLaneTrusted(storage, interrupt);
+  // Corrected 2026-12-20: any credential lane, not only a `bearer:` one (an `owk_` key decided here unchecked).
+  if ((reviewer?.capabilityToken === true || reviewer?.sessionLane === false) && reviewer.preclaimed !== true) await assertApprovalTokenLaneTrusted(storage, interrupt);
   // ADR 1120 (Book AI P53) — a gate configured `decide: 'signed-in'` is never decided
   // by presenting its resume token, on any token door. Keyed on the RECORDED gate data,
   // so a leaked or newly minted token does not bypass it. The run-scoped door is the

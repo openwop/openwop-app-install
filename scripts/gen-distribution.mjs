@@ -37,6 +37,12 @@
  *    adopter build may ship one: every manifest except `default` must exclude
  *    each non-core steward-only id, none may be sold, and one still in core
  *    carries an `inCore` reason (the exact tier-gate backlog).
+ *  - ADR 1241 G4 fork overlay (2026-12-20): a FORK's `default` excludes the
+ *    steward-only ids its adopter lists in `distributions/adopter/default-exclude.json`
+ *    (adopter-owned, never written upstream), so upstream's `default.json` stays
+ *    `exclude: []` and generates nothing upstream. A `proofOnly` manifest (an
+ *    upstream proof: slim-proof, no-sales, a test's temp manifest) leaves adopter
+ *    code out of BOTH closures; an adopter's own manifest keeps both.
  */
 import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -52,7 +58,7 @@ import {
 } from './lib/core-reachability.mjs';
 // ADR 1031 — the adopter seam's backend scanner lives inside the backend package
 // (the Docker build copies only that subtree); the root tooling reuses it.
-import { forkSignal, upstreamPins } from './lib/fork-signal.mjs';
+import { forkSignal, upstreamPins, DEFAULT_EXCLUDE_OVERLAY } from './lib/fork-signal.mjs';
 import { verifyStamp, showAt, STAMP_PATH } from './lib/stamp-upstream-core.mjs';
 import { adopterDependsOn } from '../backend/typescript/scripts/gen-adopter-features.mjs';
 // ADR 1241 Q5 — a shipped feature's eraser + exporter keep shipping after it is dropped.
@@ -74,6 +80,8 @@ const IMPORT_CLOSURE_ALLOWLIST = join(ROOT, 'scripts', 'distribution-import-clos
 const CORE_DELTA = join(ROOT, 'distributions', 'core-delta.json');
 const UPSTREAM_CORE = join(ROOT, 'distributions', 'upstream-core.json');
 const STEWARD_INCORE_LEDGER = join(ROOT, 'scripts', 'steward-only-incore.ledger.json');
+// ADR 1241 G4 fork overlay — adopter-owned, never tracked upstream (see fork-signal.mjs).
+const FORK_DEFAULT_EXCLUDE = join(ROOT, DEFAULT_EXCLUDE_OVERLAY);
 const CORE_REACHABILITY_LEDGER = join(ROOT, 'scripts', 'core-reachability.ledger.json');
 
 /**
@@ -233,6 +241,54 @@ export function subToggleParents(registered = registeredFeatureIds()) {
 }
 
 const manifestPath = (name) => join(ROOT, 'distributions', `${name}.json`);
+
+/** `distributions/*.json` files that are data, not distribution manifests: the
+ *  bundle catalog, and the two ADR 1241 Q18 core-sync files a FORK carries (the
+ *  release stamp the white-label zip writes, and the adopter's core delta). */
+const NON_MANIFEST_FILES = new Set(['bundles.json', 'upstream-core.json', 'core-delta.json']);
+
+/** The committed distribution manifests every `--check`-style walk generates:
+ *  `distributions/*.json` minus the non-manifest data files and the `__test*`
+ *  fixtures. Before 2026-12-20 each walk filtered only bundles.json, so a fork's
+ *  `upstream-core.json` was read as a manifest and every walk threw on it. */
+export function committedManifestNames(root = ROOT) {
+  return readdirSync(join(root, 'distributions'))
+    .filter((f) => f.endsWith('.json') && !f.startsWith('__test') && !NON_MANIFEST_FILES.has(f))
+    .map((f) => f.replace(/\.json$/, ''))
+    .sort();
+}
+
+/**
+ * ADR 1241 G4 fork overlay (2026-12-20) — the steward-only ids a FORK's `default`
+ * excludes: `{ exclude: { <id>: <why> } }` in `distributions/adopter/default-exclude.json`,
+ * or null when the file is absent (upstream always; a fork that ships no
+ * steward-only feature). G4 made a fork's `default` non-exempt, and the only fix
+ * open to the fork was editing upstream's `default.json`, which upstream pins as
+ * `exclude: []` ("default generates nothing"). The overlay lives at a path upstream
+ * never writes, so a sync neither overwrites it nor carries it to other forks.
+ * Only STEWARD-ONLY ids: any other slimming is the adopter's own manifest's job,
+ * so the overlay cannot quietly turn `default` into a second product build.
+ * Throws on a malformed file (fail-closed, like `loadCoreDelta`).
+ */
+export function loadForkDefaultExcludes(path = FORK_DEFAULT_EXCLUDE, catalog = loadBundles()) {
+  if (!existsSync(path)) return null;
+  const parsed = JSON.parse(readFileSync(path, 'utf8'));
+  const extra = Object.keys(parsed).filter((k) => k !== '$doc' && k !== 'exclude');
+  if (extra.length > 0) throw new Error(`${path}: unknown key(s) ${extra.join(', ')} — the fork overlay only lists \`exclude: { <id>: <why> }\` for the fork's default build (ADR 1241 G4)`);
+  if (!parsed.exclude || typeof parsed.exclude !== 'object' || Array.isArray(parsed.exclude)) throw new Error(`${path}: \`exclude\` must be an object { <id>: <why> }`);
+  const steward = catalog.stewardOnly ?? {};
+  const core = new Set(catalog.core ?? []);
+  const errors = [];
+  for (const [id, why] of Object.entries(parsed.exclude)) {
+    if (typeof why !== 'string' || why.trim() === '') errors.push(`'${id}' has no reason`);
+    if (!Object.hasOwn(steward, id)) errors.push(`'${id}' is not steward-only (distributions/bundles.json stewardOnly): the overlay drops only the steward's own features from a fork's default; slim a product build in the adopter's own manifest`);
+    // #7146 review: a core id is never excludable (upstream code imports core
+    // unguarded); one still in core (`inCore`) is the tier gate's backlog, not the fork's.
+    else if (core.has(id) || steward[id]?.inCore !== undefined) errors.push(`'${id}' is steward-only but still in core (stewardOnly['${id}'].inCore): core is never excludable, so the overlay cannot drop it`);
+  }
+  if (errors.length > 0) throw new Error(`${path} (ADR 1241 G4 fork overlay):\n  ${errors.join('\n  ')}`);
+  return { exclude: parsed.exclude };
+}
 
 /**
  * ADR 0630 P3 / ADR 1241 G4 — `bundles.json` `stewardOnly`:
@@ -439,7 +495,38 @@ export function checkCoreSyncList({ coreDeltaPath = CORE_DELTA, upstreamCorePath
   return { errors, deltaSize: Object.keys(delta?.add ?? {}).length, coreSize: core.length, note: fork.note };
 }
 
-function loadManifest(name, { coreDeltaPath = CORE_DELTA } = {}) {
+/**
+ * #7146 review — in a FORK, a `proofOnly` manifest is never BUILT. `proofOnly` leaves
+ * adopter code out of both closures, which is right for upstream's proofs (they are
+ * about upstream code) and would be a bypass on a product build: a fork could mark
+ * its own manifest proofOnly and ship adopter code whose dependency was dropped.
+ * Upstream still builds its proofs (`npm run ci:distribution` builds slim-proof):
+ * there is no adopter code there to skip. Called by every BUILD path (the CLI's
+ * generate-and-write mode, which backend `build.mjs` and the frontend `prebuild`
+ * run, and `vite.config.ts`); never by `generate()`, which tests call on the proofs.
+ */
+export function refuseForkProofBuild(name, root = ROOT) {
+  if (name === 'default') return;
+  const p = join(root, 'distributions', `${name}.json`);
+  if (!existsSync(p)) return; // generate() reports the missing manifest
+  if (JSON.parse(readFileSync(p, 'utf8')).proofOnly !== true) return;
+  const evidence = forkSignal(root);
+  if (evidence.length === 0) return;
+  throw new Error(`distribution '${name}' is proofOnly, and this tree is a fork (${evidence.join(', ')}): a proof manifest leaves adopter code out of both closures, so a fork never builds one (#7146 review, ADR 1241 G4 fork overlay). Build the adopter's own manifest.`);
+}
+
+/** A manifest as the generator reads it. Only `default` takes the fork overlay
+ *  (ADR 1241 G4): its exclude list gains the overlay's ids. With no overlay, the
+ *  manifest object is returned untouched, so upstream is byte-identical. */
+function loadManifest(name, { coreDeltaPath = CORE_DELTA, forkDefaultExcludePath = FORK_DEFAULT_EXCLUDE } = {}) {
+  const m = loadManifestFile(name, { coreDeltaPath });
+  if (name !== 'default') return m;
+  const overlay = loadForkDefaultExcludes(forkDefaultExcludePath);
+  if (overlay === null) return m;
+  return { ...m, exclude: [...new Set([...m.exclude, ...Object.keys(overlay.exclude)])].sort() };
+}
+
+function loadManifestFile(name, { coreDeltaPath }) {
   const p = manifestPath(name);
   if (!existsSync(p)) throw new Error(`no such distribution manifest: ${p}`);
   const m = JSON.parse(readFileSync(p, 'utf8'));
@@ -872,15 +959,18 @@ export function checkCoreReachabilityList({ ledgerPath = CORE_REACHABILITY_LEDGE
 /** `backend: true` = this generates the registry a SLIMMED BACKEND image builds
  *  (build.mjs passes `--backend`): the ADR 1241 Q5 shipped-feature rules are
  *  enforced and retained erasers are appended to the backend registry. */
-export function generate(name, { write = true, recording = false, backend = false, importClosureAllowlist = IMPORT_CLOSURE_ALLOWLIST, coreDeltaPath = CORE_DELTA } = {}) {
-  const manifest = loadManifest(name, { coreDeltaPath });
+export function generate(name, { write = true, recording = false, backend = false, importClosureAllowlist = IMPORT_CLOSURE_ALLOWLIST, coreDeltaPath = CORE_DELTA, forkDefaultExcludePath = FORK_DEFAULT_EXCLUDE } = {}) {
+  const manifest = loadManifest(name, { coreDeltaPath, forkDefaultExcludePath });
   const excluded = new Set(manifest.exclude);
   // ADR 0630 P3 / ADR 1241 G4 — before the empty-exclude early return below: an
   // adopter manifest that excludes nothing still must not ship steward-only code.
   const catalogForSteward = loadBundles();
   const stewardShipped = stewardOnlyShipped({ name, excluded, stewardOnly: catalogForSteward.stewardOnly, core: catalogForSteward.core ?? [], fork: forkSignal(ROOT).length > 0 });
   if (stewardShipped.length > 0) {
-    throw new Error(`distribution '${name}' ships steward-only feature(s) ${stewardShipped.map((f) => `'${f}'`).join(', ')} (ADR 0630 P3: nothing steward-only is reachable from an adopter's build). Exclude them.`);
+    const how = name === 'default'
+      ? ` A fork's default: list them in ${DEFAULT_EXCLUDE_OVERLAY} as { "exclude": { "<id>": "<why>" } } (ADR 1241 G4 fork overlay; never edit upstream's default.json).`
+      : '';
+    throw new Error(`distribution '${name}' ships steward-only feature(s) ${stewardShipped.map((f) => `'${f}'`).join(', ')} (ADR 0630 P3: nothing steward-only is reachable from an adopter's build). Exclude them.${how}`);
   }
   // ADR 1031 P3 — a `proofOnly` manifest is an upstream PROOF fixture (slim-proof),
   // never an adopter's product build. An adopter's features ship in every build of
@@ -888,6 +978,12 @@ export function generate(name, { write = true, recording = false, backend = fals
   // kicktodo-commerce on commerce) would red the adopter's gate over a build nobody
   // makes there. Such a manifest skips the ADOPTER half of the closure only; the
   // first-party half still holds.
+  // CORRECTED 2026-12-20 (ADR 1241 G4 fork overlay): "the adopter half" is BOTH
+  // closures. Skipping only dependsOn left the import closure scanning
+  // `src/adopter/**`, so KickTodo's kicktodo-commerce → commerce import still
+  // reddened slim-proof. Adopter code is the fork's responsibility, checked by the
+  // fork's own manifests; it is never upstream's proof. In openwop-app there is no
+  // adopter code, so this changes nothing upstream.
   if (manifest.proofOnly !== undefined && manifest.proofOnly !== true) {
     throw new Error(`distribution '${name}': proofOnly must be true or absent`);
   }
@@ -915,7 +1011,7 @@ export function generate(name, { write = true, recording = false, backend = fals
   // ADR 1106 D4 — the import closure. Runs after the dependsOn closure, whose
   // guarantee it relies on (an edge along a declared dependency cannot break).
   const importClosure = checkImportClosure({
-    edges: treeEdges(),
+    edges: manifest.proofOnly === true ? treeEdges().filter((e) => !e.adopter) : treeEdges(),
     excluded,
     declared: declaredDependency(backendDependsOn()),
     allowlist: loadImportClosureAllowlist(importClosureAllowlist, ROOT),
@@ -1174,8 +1270,7 @@ if (isMain) {
       if (catErrors.length > 0) throw new Error(`bundle catalog invalid:\n  ${catErrors.join('\n  ')}`);
       console.log('✓ bundle catalog: core dependsOn-closed, always-on ⊆ core unless no boot entry reaches it and it is not sold (ADR 1241 U1), no overlap, all ids resolve (sub-toggles ride their parent)');
       const derivedBackend = backendBuildDistribution();
-      for (const f of readdirSync(join(ROOT, 'distributions')).filter((f) => f.endsWith('.json') && !f.startsWith('__test') && f !== 'bundles.json')) {
-        const dist = f.replace(/\.json$/, '');
+      for (const dist of committedManifestNames()) {
         // ADR 1241 Q5 — the shipped-feature rules bind only the distribution the
         // backend image builds slimmed (every ledgered one when that is unknown).
         const r = generate(dist, { write: false, backend: backendIsSlimmed(dist, derivedBackend) && existsSync(ledgerPathFor(manifestPath(dist))) });
@@ -1213,6 +1308,7 @@ if (isMain) {
       console.log(`✓ core reachability (ADR 1241 D6 / U1): a core-only build compiles ${s.total} non-core feature package(s) — ${s.host} imported by host code (${Object.entries(s.hostByLayer).map(([l, n]) => `${l} ${n}`).join(', ')}; ${s.hostSites} host module(s)), ${s.coreFeature} only by core features, ${s.transitive} only transitively; ${cr.unreachableCount} core id(s) reached from no boot entry; both lists exact (${cr.ceilingBase})`);
     } else {
       const name = process.env.OPENWOP_DISTRIBUTION ?? 'default';
+      refuseForkProofBuild(name);
       // `--backend` (build.mjs): this registry is what a backend image builds, so
       // the ADR 1241 Q5 rules are enforced and retained erasers are appended.
       const r = generate(name, { backend: process.argv.includes('--backend') });

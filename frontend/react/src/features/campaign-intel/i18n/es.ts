@@ -136,6 +136,7 @@ export const messages = {
   // ADR 0956 D6 — reconciliation + AdMap.
   reconTitle: "Lo que reportan las plataformas frente a lo medido",
   reconHint: "Las conversiones y el ROAS que reporta cada plataforma de anuncios junto a las conversiones que el sitio midió de los visitantes de esa plataforma ({{model}}). Se superponen, así que nunca se suman. Una plataforma se marca cuando sus cifras superan {{threshold}}× lo medido durante {{days}} días seguidos.",
+  reconCoverage: "de {{count}} registros de gasto",
   reconColPlatform: "Plataforma",
   reconColReported: "Conv. reportadas",
   reconColMeasured: "Conv. medidas",

@@ -18,6 +18,7 @@ import { campaignStopReason, type CampaignStopReason } from '../../host/autonomy
 import { smsBodyProblem } from '../../host/smsText.js';
 import { stripSourceMarkers } from '../../host/contentRules/sourceMarkers.js';
 import { listContacts, type Contact, type ContactStage } from '../crm/contactsService.js';
+import { applyOrgAudience, orgAudience } from '../crm/contactAudience.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
@@ -119,7 +120,9 @@ export interface CampaignReview {
   decidedAt?: string;
   note?: string;
 }
-export interface CampaignStats { sent: number; failed: number; skipped: number }
+/** `unconfirmed` (ADR 1266 D2): the provider timed out, so nobody knows whether these went
+ *  out. Never resent automatically; absent when zero. */
+export interface CampaignStats { sent: number; failed: number; skipped: number; unconfirmed?: number }
 export interface Campaign {
   campaignId: string; tenantId: string; orgId: string;
   templateId: string;
@@ -178,15 +181,28 @@ export function templateContentHash(t: { subject: string; body: string; format?:
   return createHash('sha256').update(JSON.stringify([t.subject, t.body, t.format ?? 'text'])).digest('hex');
 }
 
-export type SendStatus = 'sent' | 'failed' | 'skipped';
-export interface SendLog { sendId: string; tenantId: string; campaignId: string; contactId: string; status: SendStatus; error?: string; ts: string   /** R2 review F2 — which send generation wrote this row (absent = 0). */
+/** `unknown` (ADR 1266 D2): the provider did not answer in time. */
+export type SendStatus = 'sent' | 'failed' | 'skipped' | 'unknown';
+export interface SendLog { sendId: string; tenantId: string; campaignId: string; contactId: string; status: SendStatus; error?: string; ts: string
+  /** ADR 1266 D3 — set when a provider event, not the send call, decided this row. */
+  basis?: 'provider_event';   /** R2 review F2 — which send generation wrote this row (absent = 0). */
   generation?: number;
   /** CRM-5 — set when a CRM contact merge moved this row from that contactId onto
    *  the current one. Additive; absent on every row written by a send. It is what
    *  makes the move REVERSIBLE: an unmerge returns exactly the rows it moved,
    *  never the survivor's own pre-merge deliveries. */
   mergedFrom?: string;
+  /** ADR 1257 P2 — a `recipient-local` scheduled send: which zone this person's local
+   *  time was read in, and why that one (`schedule_at` = no zone known, sent at the
+   *  schedule's own time). Absent on every other send. */
+  localBasis?: LocalSendBasis;
+  localZone?: string;
 }
+
+/** ADR 1257 P2 — where a recipient-local send read the recipient's wall clock. */
+export type LocalSendBasis = 'contact_timezone' | 'client_default' | 'phone_country' | 'schedule_at';
+/** ADR 1257 P2 — a recipient-local pass: is this person due now, and in which zone. */
+export interface RecipientTiming { due: boolean; localBasis?: LocalSendBasis; localZone?: string }
 
 // ADR 0848 D1 — both arm the TENANT SECONDARY INDEX (`tenantOf`), so the list reads
 // below are a bounded scan of one tenant instead of `list()`'s sweep of every tenant.
@@ -219,6 +235,141 @@ declareCollection('email:campaign', { // ADR 1169 P2
 // — never a cross-tenant scan)", and it was doing exactly the forbidden thing on
 // the merge hot path.
 const sendLogs = new DurableCollection<SendLog>('email:sendlog', (s) => s.sendId, undefined, (s) => s.tenantId);
+
+/**
+ * ADR 1266 — the campaign send a ledger key names (`<tenant>:cmp:<campaign>:g<gen>:<contact>`),
+ * when that campaign exists in this tenant and its latest row for the person is still
+ * `unknown`. Anything else (a chain-lane key, another tenant's, a settled row) is null.
+ */
+async function unconfirmedCampaignSendOf(tenantId: string, ledgerKey: string): Promise<{ campaignId: string; contactId: string; generation: number; latest: SendLog; campaign: Campaign } | null> {
+  const prefix = `${tenantId}:cmp:`;
+  if (!ledgerKey.startsWith(prefix)) return null;
+  const m = /^(.+?):g(\d+):(.+)$/.exec(ledgerKey.slice(prefix.length));
+  if (!m) return null;
+  const [, campaignId, gen, contactId] = m as unknown as [string, string, string, string];
+  const generation = Number(gen);
+  const campaign = await getCampaignInTenant(tenantId, campaignId);
+  if (!campaign) return null;
+  const rows = (await listSends(tenantId, campaignId)).filter((r) => r.contactId === contactId && (r.generation ?? 0) === generation);
+  const latest = rows.reduce<SendLog | null>((a, r) => (!a || r.ts > a.ts ? r : a), null);
+  if (!latest || latest.status !== 'unknown') return null;
+  return { campaignId, contactId, generation, latest, campaign };
+}
+
+/** The org of the campaign a ledger key names, for a provider read on its connection. */
+export async function campaignOrgOfLedgerKey(tenantId: string, ledgerKey: string): Promise<string | undefined> {
+  return (await unconfirmedCampaignSendOf(tenantId, ledgerKey))?.campaign.orgId;
+}
+
+/**
+ * ADR 1266 D5 step 3 — the sweep released this person's unconfirmed send for its one
+ * retry. Their latest row becomes a retryable `failed` (`email_unconfirmed_retry`), so
+ * the next pass sends to them, and a campaign already `sent` goes back to `sending`,
+ * which shows "Continue sending". A scheduled campaign still running picks them up on
+ * its next batch; one that already finished has left the due list, so a person
+ * continues it like any other.
+ */
+export async function reopenCampaignSendForRetry(tenantId: string, ledgerKey: string): Promise<boolean> {
+  const send = await unconfirmedCampaignSendOf(tenantId, ledgerKey);
+  if (!send) return false;
+  const { campaignId, contactId, generation, latest } = send;
+  await sendLogs.put({
+    sendId: `snd:${randomUUID()}`, tenantId, campaignId, contactId, status: 'failed', error: RETRY_RELEASE,
+    ts: new Date(Math.max(Date.now(), Date.parse(latest.ts) + 1)).toISOString(), ...(generation ? { generation } : {}),
+  });
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const cur = await getCampaignInTenant(tenantId, campaignId);
+    if (!cur || (cur.sendGeneration ?? 0) !== generation) break;
+    const stats = await deriveCampaignStats(tenantId, campaignId, generation);
+    const status = cur.status === 'sent' ? 'sending' : cur.status;
+    if (await campaigns.compareAndSwap(cur, { ...cur, status, stats, updatedAt: new Date().toISOString() })) break;
+  }
+  return true;
+}
+
+/** ADR 1266 D5 step 4 — the sweep held this person's send for a person to decide. The
+ *  row stays unconfirmed (counted as not confirmed), now marked held. */
+export async function markCampaignSendHeld(tenantId: string, ledgerKey: string): Promise<{ campaignId: string; orgId: string; createdBy: string; firstHeld: boolean } | null> {
+  const send = await unconfirmedCampaignSendOf(tenantId, ledgerKey);
+  if (!send) return null;
+  const info = { campaignId: send.campaignId, orgId: send.campaign.orgId, createdBy: send.campaign.createdBy };
+  if (send.latest.error === UNCONFIRMED_HELD) return { ...info, firstHeld: false };
+  // P4 — the org's admins are told once per campaign generation, on its first hold.
+  const firstHeld = !(await listSends(tenantId, send.campaignId)).some((r) => (r.generation ?? 0) === send.generation && r.error === UNCONFIRMED_HELD);
+  await sendLogs.put({
+    sendId: `snd:${randomUUID()}`, tenantId, campaignId: send.campaignId, contactId: send.contactId, status: 'unknown', error: UNCONFIRMED_HELD,
+    ts: new Date(Math.max(Date.now(), Date.parse(send.latest.ts) + 1)).toISOString(), ...(send.generation ? { generation: send.generation } : {}),
+  });
+  return { ...info, firstHeld };
+}
+
+/** ADR 1266 P4 — a person dropped this held send: their latest row becomes `failed`
+ *  (`email_unconfirmed_dropped`). A later pass never tries them: their `unknown` row
+ *  stays final, because no release follows it (`terminalContacts`). */
+export async function markCampaignSendDropped(tenantId: string, ledgerKey: string): Promise<boolean> {
+  const send = await unconfirmedCampaignSendOf(tenantId, ledgerKey);
+  if (!send) return false;
+  await sendLogs.put({
+    sendId: `snd:${randomUUID()}`, tenantId, campaignId: send.campaignId, contactId: send.contactId, status: 'failed', error: UNCONFIRMED_DROPPED,
+    ts: new Date(Math.max(Date.now(), Date.parse(send.latest.ts) + 1)).toISOString(), ...(send.generation ? { generation: send.generation } : {}),
+  });
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const cur = await getCampaignInTenant(tenantId, send.campaignId);
+    if (!cur || (cur.sendGeneration ?? 0) !== send.generation) break;
+    const stats = await deriveCampaignStats(tenantId, send.campaignId, send.generation);
+    if (await campaigns.compareAndSwap(cur, { ...cur, stats, updatedAt: new Date().toISOString() })) break;
+  }
+  return true;
+}
+
+/** ADR 1266 P4 — where each person of a campaign's current send stands, when the provider
+ *  did not confirm their email: still waiting on the sweep, released and ready to retry,
+ *  or held for a person. A key the routes can act on rides along. */
+export interface UnconfirmedPerson { contactId: string; state: 'waiting' | 'ready_to_retry' | 'held'; since: string; ledgerKey: string }
+export async function listUnconfirmedPeople(tenantId: string, orgId: string, campaignId: string): Promise<UnconfirmedPerson[] | null> {
+  const campaign = await getCampaign(tenantId, orgId, campaignId);
+  if (!campaign) return null;
+  const generation = campaign.sendGeneration ?? 0;
+  const latest = new Map<string, SendLog>();
+  for (const r of await listSends(tenantId, campaignId)) {
+    if ((r.generation ?? 0) !== generation) continue;
+    const prev = latest.get(r.contactId);
+    if (!prev || r.ts > prev.ts) latest.set(r.contactId, r);
+  }
+  const out: UnconfirmedPerson[] = [];
+  for (const r of latest.values()) {
+    const state = r.status === 'unknown' ? (r.error === UNCONFIRMED_HELD ? 'held' : 'waiting')
+      : r.status === 'failed' && r.error === RETRY_RELEASE ? 'ready_to_retry' : null;
+    if (state) out.push({ contactId: r.contactId, state, since: r.ts, ledgerKey: `${tenantId}:cmp:${campaignId}:g${generation}:${r.contactId}` });
+  }
+  return out.sort((a, b) => a.since.localeCompare(b.since));
+}
+
+/** ADR 1266 D3 — a verified provider event settled the send-ledger row `ledgerKey`
+ *  (the caller already did). When that key is a campaign send's
+ *  (`<tenant>:cmp:<campaign>:g<generation>:<contact>`, the key `sendCampaign`
+ *  gives the adapter), log the outcome for that person with
+ *  `basis: 'provider_event'` and refresh the campaign's stats while it is still on
+ *  that generation. Nothing is written unless the campaign exists in this tenant
+ *  and its latest row for that person is still `unknown`, so a key that is not a
+ *  campaign send's (a chain-lane send), or one parsed wrongly, is a no-op. */
+export async function settleCampaignSendFromProvider(tenantId: string, ledgerKey: string, as: 'sent' | 'bounced'): Promise<boolean> {
+  const send = await unconfirmedCampaignSendOf(tenantId, ledgerKey);
+  if (!send) return false;
+  const { campaignId, contactId, generation, latest } = send;
+  await sendLogs.put({
+    sendId: `snd:${randomUUID()}`, tenantId, campaignId, contactId,
+    status: as === 'sent' ? 'sent' : 'failed', ...(as === 'bounced' ? { error: 'email_bounced' } : {}),
+    ts: new Date(Math.max(Date.now(), Date.parse(latest.ts) + 1)).toISOString(), ...(generation ? { generation } : {}), basis: 'provider_event',
+  });
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const cur = await getCampaignInTenant(tenantId, campaignId);
+    if (!cur || (cur.sendGeneration ?? 0) !== generation) break;
+    const stats = await deriveCampaignStats(tenantId, campaignId, generation);
+    if (await campaigns.compareAndSwap(cur, { ...cur, stats, updatedAt: new Date().toISOString() })) break;
+  }
+  return true;
+}
 declareCollection('email:sendlog', { // ADR 1169 P2
   owner: 'email', description: 'One send attempt of a campaign to one CRM contact: status, error, generation and merge provenance', tenantKey: 'indexed', pii: ['contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' },
 });
@@ -852,6 +1003,13 @@ export async function invalidateSendReviews(tenantId: string, orgId: string, mat
   return n;
 }
 
+/** ADR 1257 D2 — told when a reviewed campaign returns to draft (its pin moved), so a
+ *  schedule that has not started is cancelled. Registered by `scheduledSends.ts`
+ *  (a setter, so this module does not import it back). Never fails the move. */
+type DraftReturnHook = (tenantId: string, orgId: string, campaignId: string, why: string) => Promise<void>;
+const draftReturnHooks: DraftReturnHook[] = [];
+export function registerDraftReturnHook(fn: DraftReturnHook): void { if (!draftReturnHooks.includes(fn)) draftReturnHooks.push(fn); }
+
 /** Move one reviewed campaign back to `draft` (outcome `closed`) and close its row. */
 export async function returnToDraft(tenantId: string, orgId: string, campaignId: string, approvalId: string, note: string, expectedReview?: CampaignReview): Promise<boolean> {
   const moved = await updateCampaignRow(tenantId, orgId, campaignId, (cur) =>
@@ -861,6 +1019,11 @@ export async function returnToDraft(tenantId: string, orgId: string, campaignId:
       : null);
   const changed = !!moved && moved.before !== moved.after;
   if (changed) await closeReviewRow(approvalId, note);
+  if (changed) {
+    for (const hook of draftReturnHooks) {
+      try { await hook(tenantId, orgId, campaignId, note); } catch (e) { svcLog.warn('email_draft_return_hook_failed', { tenantId, campaignId, error: e instanceof Error ? e.message : String(e) }); }
+    }
+  }
   return changed;
 }
 
@@ -1085,9 +1248,26 @@ export async function sendTestEmail(
   });
 }
 
+export interface SendCampaignOptions {
+  resend?: boolean; provider?: EmailProvider; limit?: number;
+  /** Post-merge review of #7109 — the approved pin an unattended send was authorised
+   *  against (a scheduled send). With the approval gate OFF the gate returns no pin, and
+   *  the pass used to pin the LIVE template; with this it pins the approved version row,
+   *  so the bytes that go out are the bytes that were approved. It must still be the
+   *  campaign's approved review pin, or the send is refused (`approval_stale`). */
+  approvedPin?: CampaignApprovalPin;
+  /** Called with every send-log row this pass writes, so a caller can count its OWN rows
+   *  (another instance's pass of the same campaign writes rows at the same time). */
+  onSendLog?: (row: SendLog) => void;
+  /** ADR 1257 P2 — a recipient-local scheduled send. A person this says is not due is
+   *  left out of the pass (no row: a later pass sends them), and the campaign stays
+   *  `sending` while anyone is left out. The basis it gives is stamped on the row. */
+  recipientTiming?: (contact: Contact) => RecipientTiming;
+}
+
 export async function sendCampaign(
   tenantId: string, orgId: string, campaignId: string,
-  opts: { resend?: boolean; provider?: EmailProvider; limit?: number } = {},
+  opts: SendCampaignOptions = {},
 ): Promise<Campaign | null> {
   return withSendLock(`${tenantId}::${campaignId}`, () => sendCampaignSerialized(tenantId, orgId, campaignId, opts));
 }
@@ -1116,7 +1296,7 @@ export async function marketingCampaignStop(campaign: Campaign): Promise<Campaig
 
 async function sendCampaignSerialized(
   tenantId: string, orgId: string, campaignId: string,
-  opts: { resend?: boolean; provider?: EmailProvider; limit?: number } = {},
+  opts: SendCampaignOptions = {},
 ): Promise<Campaign | null> {
   const campaign = await getCampaign(tenantId, orgId, campaignId);
   if (!campaign) return null;
@@ -1126,7 +1306,15 @@ async function sendCampaignSerialized(
   if (campaign.status === 'sent' && !opts.resend) {
     throw new OpenwopError('conflict', 'Campaign already sent — pass `resend: true` to send it again.', 409, { campaignId, status: campaign.status });
   }
-  const { resend, generation, approvedPin } = await assertSendAllowed(tenantId, orgId, campaign, opts.resend === true);
+  const allowed = await assertSendAllowed(tenantId, orgId, campaign, opts.resend === true);
+  const { resend, generation } = allowed;
+  let approvedPin = allowed.approvedPin;
+  if (!approvedPin && opts.approvedPin && !(campaign.status === 'sending' && campaign.sendPin?.generation === generation)) {
+    if (campaign.status !== 'approved' || campaign.review?.outcome !== 'approved' || !samePin(campaign.review.pin, opts.approvedPin)) {
+      throw new OpenwopError('conflict', 'The email changed after it was approved; nothing was sent.', 409, { reason: 'approval_stale', campaignId });
+    }
+    approvedPin = opts.approvedPin;
+  }
   // ADR 0905 D2 — a pin for THIS generation already exists on a continuation; only a
   // first pass (or a resend, or a legacy `sending` row from before pins) reads the live
   // template, and it is pinned below before anything is dispatched.
@@ -1208,24 +1396,7 @@ async function sendCampaignSerialized(
     throw new OpenwopError('conflict', `This sender is warming up (day ${warmup.day + 1}: ${warmup.cap} emails a day) and has reached today's ceiling. Sending continues tomorrow; nothing was dropped.`, 409, { campaignId, reason: 'warmup_deferred', resumeAt: warmup.resumeAt, cap: warmup.cap });
   }
 
-  let audience: Contact[];
-  if (campaign.audience.segmentId) {
-    try {
-      audience = await resolveSegmentMembers(tenantId, campaign.audience.segmentId);
-    } catch (e) {
-      // A segment deleted between campaign-create and send must fail the send
-      // honestly (ADR 0211 §2) rather than silently resolving to nobody — the
-      // evaluator's own `not_found` (404, "the id doesn't exist") is recast as a
-      // `409 conflict` here ("it existed, now it doesn't" — a send-time state
-      // conflict, not a bad request).
-      if (e instanceof OpenwopError && e.code === 'not_found') {
-        throw new OpenwopError('validation_error', 'Campaign segment no longer exists.', 409, { campaignId, segmentId: campaign.audience.segmentId });
-      }
-      throw e;
-    }
-  } else {
-    audience = (await listContacts(tenantId)).filter((c) => !campaign.audience.stage || c.stage === campaign.audience.stage);
-  }
+  const audience = await resolveCampaignAudience(tenantId, campaign);
   // The sendLogs ledger: contacts this campaign has TERMINALLY handled. On a
   // resend, prior logs are ignored (explicit full re-dispatch).
   // R2 EM-SP-1/2 — 'skipped' is terminal by design (the completion comment
@@ -1244,10 +1415,14 @@ async function sendCampaignSerialized(
   // pending and declared the campaign 'sent').
   const priorTerminal = resend
     ? new Set<string>()
-    : new Set((await listSends(tenantId, campaignId))
-        .filter((s) => (s.generation ?? 0) === generation && (s.status === 'sent' || s.status === 'skipped'))
-        .map((s) => s.contactId));
+    // ADR 1266 D2 — an unconfirmed person is not sent again by a later pass, until the
+    // reconcile sweep releases them (D5).
+    : terminalContacts((await listSends(tenantId, campaignId)).filter((s) => (s.generation ?? 0) === generation));
   const pending = audience.filter((c) => !priorTerminal.has(c.contactId));
+  // ADR 1257 P2 — a recipient-local pass sends only the people whose local time has come.
+  const timing = new Map<string, RecipientTiming>();
+  if (opts.recipientTiming) for (const c of pending) timing.set(c.contactId, opts.recipientTiming(c));
+  const due = opts.recipientTiming ? pending.filter((c) => timing.get(c.contactId)!.due) : pending;
 
   // ADR 0905 D2 — pin BEFORE the first dispatch and AFTER every refusal above, so a
   // refused send leaves the campaign a `draft` rather than a `sending` that sent nothing.
@@ -1257,7 +1432,7 @@ async function sendCampaignSerialized(
   const pin = await pinSend(tenantId, orgId, campaign, generation, liveTemplate, approvedPin);
   const template = { name: pin.templateName, subject: pin.subject, body: pin.body, format: pin.format };
   const limit = Math.min(Math.max(1, Math.floor(opts.limit ?? SEND_BATCH_DEFAULT)), warmup ? warmup.remaining : Number.POSITIVE_INFINITY);
-  const batch = pending.slice(0, limit);
+  const batch = due.slice(0, limit);
 
   // R2 EM-SP-1 — stats are DERIVED from the ledger at pass end (per-contact
   // latest status), never accumulated: accumulation re-counted every re-skip
@@ -1276,7 +1451,12 @@ async function sendCampaignSerialized(
     // ADR 0942 — the campaign can be paused while a batch runs. The rest of the batch gets
     // no ledger row, so the email stays `sending` and "Continue sending" picks them up.
     if (await marketingCampaignStop(campaign)) { heldMidPass = true; break; }
-    const log = (status: SendStatus, error?: string): SendLog => ({ sendId: `snd:${randomUUID()}`, tenantId, campaignId, contactId: contact.contactId, status, ts: new Date().toISOString(), ...(generation ? { generation } : {}), ...(error ? { error } : {}) });
+    const log = (status: SendStatus, error?: string): SendLog => {
+      const local = timing.get(contact.contactId);
+      const row: SendLog = { sendId: `snd:${randomUUID()}`, tenantId, campaignId, contactId: contact.contactId, status, ts: new Date().toISOString(), ...(generation ? { generation } : {}), ...(error ? { error } : {}), ...(local?.localBasis ? { localBasis: local.localBasis } : {}), ...(local?.localZone ? { localZone: local.localZone } : {}) };
+      opts.onSendLog?.(row);
+      return row;
+    };
     if (!contact.email) { stats.skipped += 1; await sendLogs.put(log('skipped', 'no_email')); continue; }
     // ADR 0955 D2 — the ONE per-channel check the journeys use too (`crm/channelEligibility`),
     // so a broadcast and a journey refuse the same recipient for the same reason. It composes,
@@ -1361,6 +1541,19 @@ async function sendCampaignSerialized(
       stats.sent += 1; await sendLogs.put(log('sent'));
       await appendEmailActivity(tenantId, campaign.orgId, campaignId, template.name, contact.contactId);
     } catch (e) {
+      // ADR 1266 D2 — a timed-out send may have gone out: recorded as `unknown`, never
+      // retried by the next pass, and it does not hold the campaign in `sending`.
+      if (e instanceof Error && e.message === 'email_unconfirmed') {
+        await sendLogs.put(log('unknown', 'email_unconfirmed'));
+        continue;
+      }
+      // Post-merge review of #7105 — a provider event already settled this person's send as
+      // bounced. It is final: logged failed (it did not arrive), never retried, and it does
+      // not hold the campaign in `sending`.
+      if (e instanceof Error && e.message === 'email_bounced') {
+        stats.failed += 1; await sendLogs.put(log('failed', 'email_bounced'));
+        continue;
+      }
       passFailed += 1;
       stats.failed += 1; await sendLogs.put(log('failed', e instanceof Error ? e.message : 'send_failed'));
     }
@@ -1376,28 +1569,7 @@ async function sendCampaignSerialized(
   if (stats.sent > 0) await noteFirstSend(tenantId, campaign.orgId).catch(() => undefined);
   if (stats.sent > 0) await recordSends(tenantId, campaign.orgId, stats.sent).catch((e) => svcLog.warn('sender_health_send_count_failed', { campaignId, error: e instanceof Error ? e.message : String(e) }));
   const exhausted = batch.length === pending.length && passFailed === 0 && !heldMidPass;
-  // Derive honest stats: each contact counts ONCE, by its latest ledger row
-  // (a retried failure that eventually sends is 'sent', not 'failed'+'sent').
-  const latestByContact = new Map<string, SendLog>();
-  // Review F1 — ms-resolution timestamps TIE (a failed row and its retry's
-  // sent row can share a millisecond), and `>=` then let storage iteration
-  // order pick the winner — observed publishing status:'sent' beside
-  // failed:1. On a tie a TERMINAL state wins ('sent'/'skipped' rows are never
-  // retried, so they are always the later truth); 'failed' loses ties.
-  const rank = (st: SendStatus): number => (st === 'failed' ? 0 : 1);
-  for (const row of await listSends(tenantId, campaignId)) {
-    if ((row.generation ?? 0) !== generation) continue; // prior generation (review F2)
-    const prev = latestByContact.get(row.contactId);
-    if (!prev || row.ts > prev.ts || (row.ts === prev.ts && rank(row.status) >= rank(prev.status))) {
-      latestByContact.set(row.contactId, row);
-    }
-  }
-  const derived: CampaignStats = { sent: 0, failed: 0, skipped: 0 };
-  for (const row of latestByContact.values()) {
-    if (row.status === 'sent') derived.sent += 1;
-    else if (row.status === 'skipped') derived.skipped += 1;
-    else derived.failed += 1;
-  }
+  const derived = await deriveCampaignStats(tenantId, campaignId, generation);
   // ADR 0848 M6 — a CAS onto the CURRENT row, not a blind put of the copy read at the
   // start of the pass: a campaign deleted mid-send was resurrected by that put. A lost
   // race re-reads and re-applies only what this pass owns (status, stats, generation);
@@ -1423,6 +1595,124 @@ async function sendCampaignSerialized(
     throw new OpenwopError('conflict', 'The campaign was deleted while it was sending; the emails already dispatched in this pass were sent.', 409, { campaignId, reason: 'deleted_during_send' });
   }
   throw new OpenwopError('conflict', 'Could not record the send result (too many concurrent writes); re-run to continue.', 409, { campaignId });
+}
+
+/** A send-log row that ends a person's part in a send generation: a later pass does not
+ *  try them again. `failed` is retryable, except a bounce a provider event settled. */
+function isTerminalSendRow(s: SendLog): boolean {
+  return s.status === 'sent' || s.status === 'skipped' || s.status === 'unknown'
+    || (s.status === 'failed' && s.error === 'email_bounced');
+}
+
+/** ADR 1266 D5 — the row the reconcile sweep writes when it releases an unconfirmed person
+ *  for their one retry. It reopens an EARLIER `unknown` row, and nothing else. */
+const RETRY_RELEASE = 'email_unconfirmed_retry';
+const UNCONFIRMED_HELD = 'email_unconfirmed_held';
+const UNCONFIRMED_DROPPED = 'email_unconfirmed_dropped';
+
+/** The people one generation's rows have finished. Any terminal row counts (two passes
+ *  racing must not resend a person one of them sent), except an `unknown` row that a later
+ *  retry release reopened. */
+function terminalContacts(rows: readonly SendLog[]): Set<string> {
+  const released = new Map<string, string>();
+  for (const r of rows) {
+    if (r.status === 'failed' && r.error === RETRY_RELEASE && (released.get(r.contactId) ?? '') < r.ts) released.set(r.contactId, r.ts);
+  }
+  const out = new Set<string>();
+  for (const r of rows) {
+    if (!isTerminalSendRow(r)) continue;
+    const rel = released.get(r.contactId);
+    if (r.status === 'unknown' && rel !== undefined && r.ts < rel) continue;
+    out.add(r.contactId);
+  }
+  return out;
+}
+
+/** The contacts a campaign is addressed to: its segment, else its stage filter,
+ *  narrowed by the org's audience rule (ADR 1256 P4). */
+async function resolveCampaignAudience(tenantId: string, campaign: Campaign): Promise<Contact[]> {
+  return (await campaignAudienceDetail(tenantId, campaign)).reached;
+}
+
+/**
+ * ADR 1256 P4 (Q2, user decision 2026-12-20) — who this campaign reaches, and how
+ * many not-assigned contacts the org's audience rule left out
+ * (`crm/contactAudience.ts`): a client's campaign reaches only that client's
+ * contacts; any other org's reaches its own plus the not-assigned ones. The send,
+ * the scheduled sweep, the review's estimate and label and the email page's
+ * audience read all go through here, so they agree on who is reached.
+ */
+export async function campaignAudienceDetail(tenantId: string, campaign: Campaign): Promise<{ reached: Contact[]; leftOutNotAssigned: number }> {
+  return applyOrgAudience(await orgAudience(tenantId, campaign.orgId), await campaignCandidates(tenantId, campaign));
+}
+
+/** The segment's or stage's members, before the org's audience rule. */
+async function campaignCandidates(tenantId: string, campaign: Campaign): Promise<Contact[]> {
+  if (campaign.audience.segmentId) {
+    try {
+      return await resolveSegmentMembers(tenantId, campaign.audience.segmentId);
+    } catch (e) {
+      // A segment deleted between campaign-create and send must fail the send
+      // honestly (ADR 0211 §2) rather than silently resolving to nobody — the
+      // evaluator's own `not_found` (404, "the id doesn't exist") is recast as a
+      // `409 conflict` here ("it existed, now it doesn't" — a send-time state
+      // conflict, not a bad request).
+      if (e instanceof OpenwopError && e.code === 'not_found') {
+        throw new OpenwopError('validation_error', 'Campaign segment no longer exists.', 409, { campaignId: campaign.campaignId, segmentId: campaign.audience.segmentId });
+      }
+      throw e;
+    }
+  }
+  return (await listContacts(tenantId)).filter((c) => !campaign.audience.stage || c.stage === campaign.audience.stage);
+}
+
+/** Post-merge review of #7109 — everyone the campaign's current send generation has not
+ *  finished with, each with their latest send-log row (absent when none was written: the
+ *  pass never reached them, or skipped them without a row, such as an unreadable consent
+ *  store). The scheduled sweep reads it before calling a send finished. */
+export async function pendingCampaignRecipients(tenantId: string, orgId: string, campaignId: string): Promise<Array<{ contactId: string; contact: Contact; latest?: SendLog }> | null> {
+  const campaign = await getCampaign(tenantId, orgId, campaignId);
+  if (!campaign) return null;
+  const generation = campaign.sendGeneration ?? 0;
+  const latest = new Map<string, SendLog>();
+  const rows = (await listSends(tenantId, campaignId)).filter((row) => (row.generation ?? 0) === generation);
+  const terminal = terminalContacts(rows); // exactly as the send pass reads it
+  for (const row of rows) {
+    const prev = latest.get(row.contactId);
+    if (!prev || row.ts > prev.ts || (row.ts === prev.ts && row.status !== 'failed')) latest.set(row.contactId, row);
+  }
+  return (await resolveCampaignAudience(tenantId, campaign))
+    .filter((c) => !terminal.has(c.contactId))
+    .map((c) => { const l = latest.get(c.contactId); return l ? { contactId: c.contactId, contact: c, latest: l } : { contactId: c.contactId, contact: c }; });
+}
+
+/** Honest stats for one send generation: each contact counts ONCE, by its latest
+ *  send-log row. Shared by the send pass and a provider settlement (ADR 1266 D3). */
+async function deriveCampaignStats(tenantId: string, campaignId: string, generation: number): Promise<CampaignStats> {
+  // Derive honest stats: each contact counts ONCE, by its latest ledger row
+  // (a retried failure that eventually sends is 'sent', not 'failed'+'sent').
+  const latestByContact = new Map<string, SendLog>();
+  // Review F1 — ms-resolution timestamps TIE (a failed row and its retry's
+  // sent row can share a millisecond), and `>=` then let storage iteration
+  // order pick the winner — observed publishing status:'sent' beside
+  // failed:1. On a tie a TERMINAL state wins ('sent'/'skipped' rows are never
+  // retried, so they are always the later truth); 'failed' loses ties.
+  const rank = (st: SendStatus): number => (st === 'failed' ? 0 : 1);
+  for (const row of await listSends(tenantId, campaignId)) {
+    if ((row.generation ?? 0) !== generation) continue; // prior generation (review F2)
+    const prev = latestByContact.get(row.contactId);
+    if (!prev || row.ts > prev.ts || (row.ts === prev.ts && rank(row.status) >= rank(prev.status))) {
+      latestByContact.set(row.contactId, row);
+    }
+  }
+  const derived: CampaignStats = { sent: 0, failed: 0, skipped: 0 };
+  for (const row of latestByContact.values()) {
+    if (row.status === 'sent') derived.sent += 1;
+    else if (row.status === 'skipped') derived.skipped += 1;
+    else if (row.status === 'unknown') derived.unconfirmed = (derived.unconfirmed ?? 0) + 1;
+    else derived.failed += 1;
+  }
+  return derived;
 }
 
 /**

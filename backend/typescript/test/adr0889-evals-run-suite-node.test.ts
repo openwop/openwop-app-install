@@ -29,7 +29,7 @@ import type { Server } from 'node:http';
 import { createApp } from '../src/index.js';
 import { getChain, expandChain, findUnfilledExpansionParams } from '../src/host/workflowChainPackLoader.js';
 import { registerWorkflow } from '../src/host/workflowsRegistry.js';
-import { SCRIPTED_AGENT_ID } from '../src/host/evals/fixtureSuites.js';
+import { SCRIPTED_AGENT_ID, registerScriptedEvalAgent } from '../src/host/evals/fixtureSuites.js';
 import { buildFeatureSurfaces } from '../src/host/featureSurfaces.js';
 import { bareRunId } from './support/bareRunId.js';
 import { getSetCookies } from './headerCookies.js';
@@ -138,6 +138,12 @@ describe('agents.eval-regression-gate chain (real executor, ctx.features.evals)'
     process.env.OPENWOP_TEST_AUTH_ENABLED = 'true';
     delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
     process.env.OPENWOP_ENABLE_CONFORMANCE_NODES = 'true';
+    // The scripted agent is registered once, when src/host/index.ts is first
+    // evaluated (loadEvalSuiteFixtures), not by createApp. In a warm worker an
+    // earlier file may have cleared the agent registry since; put it back the
+    // way that module does (idempotent, posture-gated) so this file starts from
+    // the state a fresh process has (ADR 1237 P2).
+    registerScriptedEvalAgent();
     const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
     server = await new Promise<Server>((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

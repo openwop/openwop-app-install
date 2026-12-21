@@ -242,8 +242,11 @@ fi
 if [ -f "$ROOT/scripts/lib/broker-observe.sh" ]; then . "$ROOT/scripts/lib/broker-observe.sh"; broker_observe deploy 2 "deploy $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)"; fi
 
 FE_BUILD_PID=""; FE_BUILD_LOG=""; CERT_BUILD_PID=""
+PREBUILT_MADE=0   # ADR 1253 D4: 1 once this deploy has written prebuilt/
 cancel_owned_builds() {
   local pid
+  # A deploy killed mid-upload must not leave prebuilt/ for a later build to find.
+  if [ "$PREBUILT_MADE" -eq 1 ]; then rm -rf "$ROOT/prebuilt" "$ROOT/prebuilt.building"; fi
   for pid in "$FE_BUILD_PID" "$CERT_BUILD_PID"; do
     [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
   done
@@ -557,15 +560,41 @@ if [ "$DO_BACKEND" -eq 1 ]; then
   MIGRATION_STATE="$(mktemp "${TMPDIR:-/tmp}/owp-migration-state.XXXXXX")"
   echo '{"ran":false}' > "$MIGRATION_STATE"
   RB_MIGRATION_STATE="$MIGRATION_STATE"   # rollback_run prints its restore command (never runs it)
+  # ADR 1169 F6 (decision 2026-12-20) — expand now, contract later. The serving
+  # revision's OPENWOP_PG_CONTRACT_GRANT tells the guard where ITS boot stopped (a
+  # deferred contract is still new to this deploy); the guard's answer is stamped
+  # on the new revision below, and the boot runner applies no contract above it.
+  # Unset on the serving revision = 'all' (every revision before the decision).
+  # It is read by rollback_record in the SAME describe as PREV_COMMIT. A describe
+  # or JSON that failed is NOT 'all': refuse, because reading it as 'all' would
+  # make a deferred contract look applied and stamp a grant that runs it.
+  PREV_CONTRACT_GRANT=""; PREV_GRANT_STATE="$RB_PREV_GRANT_STATE"; PREV_GRANT_VALUE="$RB_PREV_CONTRACT_GRANT"
+  if [ "$DO_MIGRATION_GUARD" -eq 1 ] && [ -n "$PREV_REVISION" ]; then
+    if ! PREV_CONTRACT_GRANT=$(rollback_prev_contract_grant); then
+      echo "deploy: could not read $PREV_REVISION's OPENWOP_PG_CONTRACT_GRANT (gcloud describe or its JSON failed) — refusing:" >&2
+      echo "        an unreadable grant is not 'all'. Nothing was deployed; deploy again." >&2
+      exit 1
+    fi
+  fi
   if [ "$DO_MIGRATION_GUARD" -eq 1 ]; then
-    if ! node "$ROOT/scripts/migration-guard.mjs" preflight --base "$PREV_COMMIT" --sha "$SHA" --state-file "$MIGRATION_STATE"; then
+    if ! node "$ROOT/scripts/migration-guard.mjs" preflight --base "$PREV_COMMIT" --sha "$SHA" --state-file "$MIGRATION_STATE" --base-grant "$PREV_CONTRACT_GRANT"; then
       echo "deploy: held by the migration guard (ADR 1169 F6) — nothing was deployed or shifted." >&2
+      exit 1
+    fi
+    CONTRACT_GRANT=$(node -e 'try{const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(s.contractGrant!==undefined)process.stdout.write(String(s.contractGrant))}catch{}' "$MIGRATION_STATE")
+    SCHEMA_BASE=$(node -e 'try{const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(s.schemaBase!==undefined)process.stdout.write(String(s.schemaBase))}catch{}' "$MIGRATION_STATE")
+    if [ -z "$CONTRACT_GRANT" ] || [ -n "${CONTRACT_GRANT//[0-9]/}" ]; then
+      echo "deploy: the migration guard passed but named no contract grant ('$CONTRACT_GRANT') — refusing to guess one. Nothing was deployed." >&2
       exit 1
     fi
   else
     echo
     echo "▶ migration guard: SKIPPED (--no-migration-guard) — any new migration runs at boot with NO verified backup and NO rehearsal"
+    # Skipping the guard means what it always meant: every migration runs, contracts too.
+    CONTRACT_GRANT=all; SCHEMA_BASE=""
   fi
+  # For the deploy ledger (deploy-canary.mjs): the version this revision reaches.
+  export OPENWOP_DEPLOY_PG_GRANT="$CONTRACT_GRANT" OPENWOP_DEPLOY_PG_BASE="$SCHEMA_BASE"
   # ── ADR 0802 — do not BOOT near the top of an hour ──────────────────────────
   # The hourly scheduled jobs queue the 4-connection pool for ~10 minutes
   # (MEASURED 2026-10-02 18:00Z: 449 queued callers, 0.5 s reads on one idle
@@ -620,12 +649,32 @@ if [ "$DO_BACKEND" -eq 1 ]; then
   # The backend is read a SECOND time: the hour hold and the cut lock can sit
   # between the first read and here, and the migration guard judged THAT commit.
   rollback_record backend || exit 1
-  if [ "$RB_PREV_REVISION" != "$PREV_REVISION" ] || [ "$RB_PREV_BACKEND_COMMIT" != "$PREV_COMMIT" ]; then
-    echo "deploy: the serving revision changed while this deploy waited (${PREV_REVISION:-none}@${PREV_COMMIT:-?} → ${RB_PREV_REVISION:-none}@${RB_PREV_BACKEND_COMMIT:-?})." >&2
+  if [ "$RB_PREV_REVISION" != "$PREV_REVISION" ] || [ "$RB_PREV_BACKEND_COMMIT" != "$PREV_COMMIT" ] \
+     || [ "$RB_PREV_GRANT_STATE" != "$PREV_GRANT_STATE" ] || [ "$RB_PREV_CONTRACT_GRANT" != "$PREV_GRANT_VALUE" ]; then
+    echo "deploy: the serving revision changed while this deploy waited (${PREV_REVISION:-none}@${PREV_COMMIT:-?} grant ${PREV_GRANT_STATE}:${PREV_GRANT_VALUE} → ${RB_PREV_REVISION:-none}@${RB_PREV_BACKEND_COMMIT:-?} grant ${RB_PREV_GRANT_STATE}:${RB_PREV_CONTRACT_GRANT}), or one read of it failed." >&2
     echo "        The migration guard and the rollback target were read for the old one. Nothing was built; deploy again." >&2
     exit 1
   fi
   if [ "$DO_FRONTEND" -eq 1 ]; then rollback_record frontend || exit 1; fi
+  # ── ADR 1253 D4 — build the image's two bundles HERE, once (opt-in) ─────────
+  # MEASURED 2026-12-18: ~180 s of a ~300 s image build installs dev dependencies
+  # and build tools to run ~10 s of bundling. With OPENWOP_DEPLOY_PREBUILT=1 the
+  # two bundles are built on this host, in a staging tree shaped like the image
+  # stages, and uploaded in prebuilt/; the Dockerfile verifies them against this
+  # commit and skips its own install and build. A pack that fails is NOT a failed
+  # deploy: the directory is removed and the image builds everything, as before.
+  # A leftover prebuilt/ is always removed first, whatever the switch says: the
+  # Dockerfile uses one whenever it is present.
+  rm -rf "$ROOT/prebuilt" "$ROOT/prebuilt.building"
+  if [ "${OPENWOP_DEPLOY_PREBUILT:-0}" = 1 ] && [ -f "$ROOT/scripts/prebuilt-image.mjs" ]; then
+    echo
+    echo "▶ prebuilt: the backend bundle and the site runtime, built once on this host (ADR 1253 D4)"
+    PREBUILT_MADE=1
+    if ! node "$ROOT/scripts/prebuilt-image.mjs" pack --root "$ROOT"; then
+      echo "deploy: WARN the prebuilt pack failed — the image will build both bundles itself (slower, same result)." >&2
+      rm -rf "$ROOT/prebuilt" "$ROOT/prebuilt.building"
+    fi
+  fi
   echo
   echo "▶ backend → Cloud Run ($OPENWOP_DEPLOY_SERVICE)"
   # --update-env-vars MERGES. Never --set-env-vars: that replaces the whole map
@@ -635,13 +684,15 @@ if [ "$DO_BACKEND" -eq 1 ]; then
       --region "$OPENWOP_DEPLOY_REGION" \
       --project "$OPENWOP_DEPLOY_PROJECT" \
       --account "$OPENWOP_DEPLOY_ACCOUNT" \
-      --update-env-vars "OPENWOP_BUILD_COMMIT=$SHA,OPENWOP_BUILD_DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      --update-env-vars "OPENWOP_BUILD_COMMIT=$SHA,OPENWOP_BUILD_DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ),OPENWOP_PG_CONTRACT_GRANT=$CONTRACT_GRANT" \
       --quiet; then
+    rm -rf "$ROOT/prebuilt"
     echo "deploy: backend FAILED — not deploying the frontend." >&2
     # Hard stop. A new SPA against an un-updated backend is the exact skew that
     # took production down on 2026-08-03.
     exit 1
   fi
+  rm -rf "$ROOT/prebuilt"   # ADR 1253 D4: made for this one upload
   # ── ADR 0631 / MEASURED 2026-09-05 — "deployed, serving 100%" can be a lie ──
   # `gcloud run deploy` built, created revision 00668-224, and printed
   # "revision [00691-hay] has been deployed and is serving 100 percent" —

@@ -30,8 +30,11 @@ import {
   NOTEBOOKS_SEARCH_TOOL_ID, NOTEBOOKS_ASK_TOOL_ID, NOTEBOOKS_WRITE_TRANSFORMATION_TOOL_ID,
 } from '../src/features/notebooks/agentTools.js';
 import {
-  PODCASTS_LIST_TOOL_ID, PODCASTS_PRODUCE_TOOL_ID,
+  PODCASTS_LIST_TOOL_ID, PODCASTS_PRODUCE_TOOL_ID, PODCASTS_INGEST_TOOL_ID,
 } from '../src/features/podcasts/agentTools.js';
+import { storeMediaAsset } from '../src/host/inMemorySurfaces.js';
+import { getChainBackedWorkflow } from '../src/host/chainBackedWorkflows.js';
+import type { Storage } from '../src/storage/storage.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createOrg, createMember } from '../src/host/accessControlService.js';
@@ -47,10 +50,12 @@ const OTHER = 'u-other';
 const OTHER_ORG = 'org-other';
 
 let server: http.Server;
+let storage: Storage;
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_AUTH_DISABLE_COOKIES = 'true';
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  storage = app.locals.storage as Storage;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { void (server.address() as AddressInfo); res(); }); });
   await createOrg({ tenantId: TENANT, createdBy: USER, name: 'Acme', ownerSubject: USER, orgId: ORG });
   // A SECOND org in the same tenant that USER is not a member of — the home of a
@@ -82,9 +87,9 @@ describe('CFP-1 — pack allowlists are exactly the registered tool ids', () => 
       [NOTEBOOKS_SEARCH_TOOL_ID, NOTEBOOKS_ASK_TOOL_ID, NOTEBOOKS_WRITE_TRANSFORMATION_TOOL_ID].sort(),
     );
   });
-  it('podcasts producer allowlist = the two registered ids', () => {
+  it('podcasts producer allowlist = the three registered ids', () => {
     const allow = readPack('vendor.openwop-app.podcasts.agents').agents[0]!.toolAllowlist;
-    expect([...allow].sort()).toEqual([PODCASTS_LIST_TOOL_ID, PODCASTS_PRODUCE_TOOL_ID].sort());
+    expect([...allow].sort()).toEqual([PODCASTS_LIST_TOOL_ID, PODCASTS_PRODUCE_TOOL_ID, PODCASTS_INGEST_TOOL_ID].sort());
   });
   /**
    * ADR 0602 — the `topK` DEFAULT a model is told must equal the one retrieval
@@ -115,7 +120,7 @@ describe('CFP-1 — pack allowlists are exactly the registered tool ids', () => 
 
   it('all five ids register into the builtin surface', () => {
     const ids = builtinAgentToolIds();
-    for (const id of [NOTEBOOKS_SEARCH_TOOL_ID, NOTEBOOKS_ASK_TOOL_ID, NOTEBOOKS_WRITE_TRANSFORMATION_TOOL_ID, PODCASTS_LIST_TOOL_ID, PODCASTS_PRODUCE_TOOL_ID]) {
+    for (const id of [NOTEBOOKS_SEARCH_TOOL_ID, NOTEBOOKS_ASK_TOOL_ID, NOTEBOOKS_WRITE_TRANSFORMATION_TOOL_ID, PODCASTS_LIST_TOOL_ID, PODCASTS_PRODUCE_TOOL_ID, PODCASTS_INGEST_TOOL_ID]) {
       expect(ids).toContain(id);
     }
   });
@@ -358,5 +363,81 @@ describe('podcasts.produce gates + ignites the real generation run', () => {
     // and no orphan episode row was minted (createEpisode is behind the claim).
     const after = parse((await p.executeTool({ name: PODCASTS_LIST_TOOL_ID, input: { orgId: ORG } })).content);
     expect((after.episodes as unknown[]).length).toBe((before.episodes as unknown[]).length);
+  });
+});
+
+// ADR 0562 P3b — bring a recorded episode in from UPLOADED audio. Uploads only: the
+// tool takes a host asset of this tenant, never an outside link, and starts the
+// `podcasts.ingest` chain, whose approval gate stands between the draft and the episode.
+describe('podcasts.ingest gates + starts the ingest chain on the user\'s own upload', () => {
+  const INGEST = 'podcasts-ai-ingest';
+  const audio = (tenantId = TENANT, contentType = 'audio/mpeg', orgId = ORG) => storeMediaAsset(tenantId, { owner: { orgId }, contentBase64: Buffer.from('ID3 fake mp3').toString('base64'), contentType });
+  const ingest = (input: Record<string, unknown>, actingUserId: string | null = USER) =>
+    provider(actingUserId ? { actingUserId } : {}).executeTool({ name: PODCASTS_INGEST_TOOL_ID, input });
+
+  it('is OFF by default: the tool refuses and creates nothing', async () => {
+    const project = await createProject(TENANT, ORG, { name: 'Ingest off' }, USER);
+    const a = await audio();
+    const out = await ingest({ audioUrl: a.url, notebookId: project.id, orgId: ORG });
+    expect(parse(out.content)).toMatchObject({ error: 'feature_disabled' });
+  });
+
+  it('refuses an outside link, another tenant\'s or another org\'s upload, a non-audio file, and another org\'s project', async () => {
+    await setToggle(INGEST, 'on');
+    try {
+      const project = await createProject(TENANT, ORG, { name: 'Ingest refusals' }, USER);
+      const theirs = await createProject(TENANT, OTHER_ORG, { name: 'Not yours' }, OTHER);
+      const mine = await audio();
+      for (const audioUrl of [
+        'https://example.com/episode.mp3',
+        (await audio('org:someone-else')).url,
+        (await audio(TENANT, 'audio/mpeg', OTHER_ORG)).url,
+        (await audio(TENANT, 'image/png')).url,
+        '/host/openwop-app/assets/no-such-token',
+        // A foreign host whose tail names a REAL token of this tenant (model-controlled input).
+        `https://attacker.example${mine.url}`,
+      ]) {
+        expect(parse((await ingest({ audioUrl, notebookId: project.id, orgId: ORG })).content), audioUrl).toMatchObject({ error: 'audio_not_found' });
+      }
+      expect(parse((await ingest({ audioUrl: mine.url, notebookId: theirs.id, orgId: ORG })).content)).toMatchObject({ error: 'not_found' });
+      expect(parse((await ingest({ audioUrl: mine.url, notebookId: project.id, orgId: ORG }, null)).content)).toMatchObject({ error: 'acting_user_required' });
+    } finally { await setToggle(INGEST, 'off'); }
+  });
+
+  it('starts podcasts.ingest for the caller, with the upload as the episode\'s audio, claimed before the start', async () => {
+    await setToggle(INGEST, 'on');
+    try {
+      const project = await createProject(TENANT, ORG, { name: 'Ingest ok' }, USER);
+      const a = await audio();
+      // The model's string is never what is stored: a versioned spelling of the same
+      // asset is stored as the canonical serve path rebuilt from the token.
+      const res = parse((await ingest({ audioUrl: a.url.replace('/host/', '/v2/host/'), notebookId: project.id, title: 'Field recording', orgId: ORG })).content);
+      expect(res.status).toBe('queued');
+      const row = await getEpisode(TENANT, res.episodeId as string);
+      expect(a.url).toMatch(/^\/host\/openwop-app\/assets\/[A-Za-z0-9_-]+$/); // floor: the canonical serve path
+      expect(row).toMatchObject({ source: 'ingest', notebookId: project.id, episodeProfileId: '', title: 'Field recording', audioMediaRef: a.url, runId: res.runId });
+      expect(row?.clips.map((c) => c.url)).toEqual([a.url]);
+      const run = await storage.getRun(res.runId as string);
+      expect(run?.workflowId).toBe('podcasts.ingest');
+      expect((run?.metadata as { actingUserId?: string } | undefined)?.actingUserId).toBe(USER);
+      // A duplicate inside the window reuses the run and mints no second episode.
+      const dup = parse((await ingest({ audioUrl: a.url.replace('/host/', '/v2/host/'), notebookId: project.id, title: 'Field recording', orgId: ORG })).content);
+      expect([dup.ignited, dup.runId]).toEqual([false, res.runId]);
+    } finally { await setToggle(INGEST, 'off'); }
+  });
+
+  it('the chain is transcribe → draft → apply, and nothing but apply (whose own review gates the write) touches the episode', () => {
+    const def = getChainBackedWorkflow('podcasts.ingest');
+    expect(def?.workflowId, 'podcasts.ingest resolves by id from the chain pack').toBe('podcasts.ingest');
+    const types = def!.nodes.map((n) => n.typeId).sort();
+    expect(types).toEqual(['feature.podcasts.nodes.ingest-apply', 'feature.podcasts.nodes.ingest-draft', 'feature.podcasts.nodes.ingest-transcribe']);
+    const byType = (t: string) => def!.nodes.find((n) => n.typeId === t)!;
+    const apply = byType('feature.podcasts.nodes.ingest-apply');
+    const into = (n: { nodeId: string }) => (def!.edges ?? []).filter((e) => e.targetNodeId === n.nodeId).map((e) => `${def!.nodes.find((x) => x.nodeId === e.sourceNodeId)!.typeId}>${e.targetInput ?? ''}`).sort();
+    expect(into(apply)).toEqual([
+      'feature.podcasts.nodes.ingest-draft>draft',
+      'feature.podcasts.nodes.ingest-transcribe>transcript',
+    ]);
+    expect(apply.outputRole).toBe('primary');
   });
 });

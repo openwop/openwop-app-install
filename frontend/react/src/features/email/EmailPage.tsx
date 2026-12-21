@@ -27,11 +27,13 @@ import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
 import { getProviderStatus, type ProviderStatus } from './emailClient.js';
 import { toast } from '../../ui/toast.js';
 import { SequencePlan } from './SequencePlan.js';
+import { CampaignSchedule, scheduleActive } from './CampaignSchedule.js';
+import { UnconfirmedPeople } from './UnconfirmedPeople.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { GlobeIcon, LockIcon, PlusIcon, SaveIcon, SendIcon, TrashIcon, SparklesIcon } from '../../ui/icons/index.js';
 import {
   createCampaign, createTemplate, deleteCampaign, listCampaigns, listOrgs, listSegments,
-  listSends, listTemplates, sendCampaign, sendTestEmail, TestSendRateLimitedError, getEmailSettings, putEmailSettings, getSegmentEstimate, getEngagement, CONTACT_STAGES, CAMPAIGN_STATUSES, submitCampaignReview, withdrawCampaignReview, listTopics, type EmailTopic, type EmailBodyFormat, smsSegments,
+  listSends, listTemplates, sendCampaign, sendTestEmail, TestSendRateLimitedError, getEmailSettings, putEmailSettings, getCampaignAudience, getEngagement, CONTACT_STAGES, CAMPAIGN_STATUSES, submitCampaignReview, withdrawCampaignReview, listTopics, type EmailTopic, type EmailBodyFormat, smsSegments,
   type Campaign, type ContactStage, type EmailSegment, type EmailTemplate, type Org, type SendLog,
 } from './emailClient.js';
 import { TemplateCard, TemplateRow } from './EmailTemplateViews.js';
@@ -45,7 +47,7 @@ const SKIP_REASONS = new Set(['no_email', 'consent', 'suppressed', 'frequency'])
 
 /** ADR 0994 — the providers with a display name in `providerName_*`; any other id renders as-is. */
 const KNOWN_EMAIL_PROVIDERS: readonly string[] = ['postmark', 'smtp', 'sendgrid'];
-const sendChip = (s: SendLog['status']): string => (s === 'sent' ? 'chip chip--success' : s === 'failed' ? 'chip chip--danger' : 'chip chip--muted');
+const sendChip = (s: SendLog['status']): string => (s === 'sent' ? 'chip chip--success' : s === 'failed' ? 'chip chip--danger' : s === 'unknown' ? 'chip chip--warning' : 'chip chip--muted');
 
 export function EmailPage(): JSX.Element {
   const { t } = useTranslation('email');
@@ -310,21 +312,21 @@ export function EmailPage(): JSX.Element {
     // campaign is a resumption of a send already authorized, so it goes
     // straight through — asking again would train people to click past it.)
     if (c.status !== 'sending') {
-      // R2 EM-G2 (promoted) — a SEGMENT audience gets a live size read at
-      // confirm-open, shown as a labelled ESTIMATE (the market convention;
-      // never a guaranteed count). A failed read degrades to the countless
-      // copy — a fabricated or stale number would be worse than none. Stage
-      // audiences have no cheap size read; deferred with that reason.
+      // R2 EM-G2 (promoted) — a live size read at confirm-open, shown as a
+      // labelled ESTIMATE (the market convention; never a guaranteed count). A
+      // failed read degrades to the countless copy — a fabricated or stale
+      // number would be worse than none. ADR 1256 P4: the read is the send's own
+      // audience rule, for stage and segment audiences alike, and says how many
+      // not-assigned contacts that rule leaves out.
       // Review F11 — the estimate fetch opens a double-click window; occupy
       // sendingId for the whole confirm sequence so the buttons disable.
       setSendingId(c.campaignId);
       let body = t('sendConfirmBody', { template: tplName(c.templateId), audience: audienceLabel(c) });
-      if (c.audience.segmentId) {
-        try {
-          const est = await getSegmentEstimate(c.audience.segmentId);
-          body = t('sendConfirmBodyWithCount', { template: tplName(c.templateId), audience: audienceLabel(c), count: formatNumber(est.size) });
-        } catch { /* countless copy stands */ }
-      }
+      try {
+        const est = await getCampaignAudience(orgId, c.campaignId);
+        body = t('sendConfirmBodyWithCount', { template: tplName(c.templateId), audience: audienceLabel(c), count: formatNumber(est.reached) });
+        if (est.leftOutNotAssigned > 0) body = `${body} ${t('sendConfirmLeftOut', { count: est.leftOutNotAssigned, n: formatNumber(est.leftOutNotAssigned) })}`;
+      } catch { /* countless copy stands */ }
       // EM-UX-13 — `danger`: sending is the one IRREVERSIBLE act on this page
       // (`ui/confirm.tsx`: "reserve for irreversible actions"), while the
       // recoverable delete already carried it. EM-UX-21 — the re-send dialog is
@@ -751,13 +753,15 @@ export function EmailPage(): JSX.Element {
                   {c.campaignId.startsWith('cmp:agent:') ? <span className="chip chip--muted"><SparklesIcon size={12} /> {t('agentDraftedChip')}</span> : null}
                   <span className="muted u-fs-12">{formatRelativeTime(c.createdAt)}</span>
                   {c.stats ? <span className="u-label-sm">{t('campaignStats', { sent: formatNumber(c.stats.sent), skipped: formatNumber(c.stats.skipped), failed: formatNumber(c.stats.failed) })}</span> : null}
+                  {/* ADR 1266 — people the provider timed out on: maybe sent, never resent automatically. */}
+                  {c.stats?.unconfirmed ? <span className="chip chip--warning" title={t('unconfirmedHint')}>{t('campaignUnconfirmed', { n: formatNumber(c.stats.unconfirmed) })}</span> : null}
                   <div className="action-bar">
                     {c.status === 'draft' || c.status === 'sent' ? (
                       <Button variant="quiet" disabled={reviewBusy !== ''} onClick={() => void submitReview(c)}>{t('submitForReview')}</Button>
                     ) : c.status === 'in_review' || c.status === 'approved' ? (
                       <Button variant="quiet" disabled={reviewBusy !== ''} onClick={() => void withdrawReview(c)}>{t('withdrawReview')}</Button>
                     ) : null}
-                    <Button variant="quiet" disabled={sendingId !== '' || (approvalGate && c.status !== 'approved' && c.status !== 'sending')}
+                    <Button variant="quiet" disabled={sendingId !== '' || scheduleActive(c) || (approvalGate && c.status !== 'approved' && c.status !== 'sending')}
                       {...(approvalGate && c.status !== 'approved' && c.status !== 'sending' ? { 'aria-describedby': `campaign-gate-${c.campaignId}` } : {})}
                       aria-label={c.status === 'sent' ? t('resend') : c.status === 'sending' ? t('continueSending') : t('campaignSend')} onClick={() => void send(c)}><SendIcon /> {sendingId === c.campaignId ? t('common:loading') : c.status === 'sent' ? t('resend') : c.status === 'sending' ? t('continueSending') : t('campaignSend')}</Button>
                     <Button variant="quiet" onClick={() => setTestSendFor(c)} aria-label={t('testSendLabel', { name: tplName(c.templateId) })}>{t('testSend')}</Button>
@@ -787,6 +791,10 @@ export function EmailPage(): JSX.Element {
                 </div>
                 {/* LIF-14 — what the drafted sequence planned for this email. */}
                 <SequencePlan orgId={orgId} campaign={c} template={templateList.find((tpl) => tpl.templateId === c.templateId)} onChanged={() => load(orgId)} />
+                {/* ADR 1257 (LIF-02) — its schedule: when, Cancel / Stop the rest / Resume, and why it stopped. */}
+                <CampaignSchedule orgId={orgId} campaign={c} onChanged={() => load(orgId)} />
+                {/* ADR 1266 P4 (LIF-06) — who the provider never confirmed; Send again / Drop for a held one. */}
+                <UnconfirmedPeople orgId={orgId} campaign={c} onChanged={() => load(orgId)} />
                 {/* ADR 0905 D3 — where the send review stands, and what it covers. */}
                 {c.review && (c.status === 'in_review' || c.status === 'approved') ? (
                   <p className="muted u-fs-12 u-m-0">{t(c.status === 'approved' ? 'reviewApprovedLine' : 'reviewPendingLine', { version: formatNumber(c.review.pin.templateVersion) })}</p>
@@ -867,7 +875,7 @@ export function EmailPage(): JSX.Element {
                         {/* R2 EM-SP-10 — skip reasons rendered as raw codes
                             (`no_email`) untranslated; a known code localizes,
                             an unknown provider error stays verbatim. */}
-                        <span className={sendChip(s.status)}>{t(`sendStatus_${s.status}`)}{s.error ? `: ${SKIP_REASONS.has(s.error) ? t(`skipReason_${s.error}`) : s.error}` : ''}</span>
+                        <span className={sendChip(s.status)}>{t(`sendStatus_${s.status}`)}{s.error && s.status !== 'unknown' ? `: ${SKIP_REASONS.has(s.error) ? t(`skipReason_${s.error}`) : s.error}` : ''}</span>
                         <span className="muted u-fs-12">{formatRelativeTime(s.ts)}</span>
                       </div>
                     ))}

@@ -4,7 +4,7 @@
     "community.openwop.artifact-viewer": {
       "version": "1.0.0",
       "files": 4,
-      "digest": "c3e0ba0e5f2eb30ff06c06b3116b84545b09e16cb65ff85332c77ec4a96bc5f9"
+      "digest": "b2c944859c67e6dfd367faf7a3a3867bb32df23dbb6e136b192388f677aa7d17"
     },
     "community.openwop.canvas-checklist": {
       "version": "1.0.0",
@@ -14,7 +14,7 @@
     "community.openwop.checklist-preview": {
       "version": "1.0.0",
       "files": 2,
-      "digest": "e07e960ea60a149e46a513e27d1842e4f22bbf2a85f7d2025560d68650b23d7e"
+      "digest": "512e9540bb322d23580bcb09e5013bd3f355cd9fd50877c319ca580f8707c11b"
     },
     "core.openwop.a2a": {
       "version": "1.1.1",
@@ -327,19 +327,19 @@
       "digest": "3f3dcee36f596797314bf9a514d1663016d992051e7d38d3f7893bb795fc9410"
     },
     "feature.campaign-brief.nodes": {
-      "version": "1.7.3",
+      "version": "1.8.0",
       "files": 2,
-      "digest": "3a90d72b68aa6e8c82b849e7a6215eab7031afdde8f0febe59e176d816dc1b64"
+      "digest": "207ac34fd2d52a116042182be5667eb7310305c1c32f549700a067def4f15cf5"
     },
     "feature.campaign-channels.nodes": {
-      "version": "1.23.0",
+      "version": "1.25.0",
       "files": 5,
-      "digest": "7b047c9477d9b83c49be59f4222eb6f9fbfa88b125d464ae5c965351fdc16105"
+      "digest": "b8f270cbcfeaa888915a6112e625361c78f051d7f26c420bc80f159ebb14feb2"
     },
     "feature.campaign-connectors.nodes": {
-      "version": "1.7.1",
+      "version": "1.8.0",
       "files": 2,
-      "digest": "41f715776dd1982f3cb5c27aad53b8a6f71f5bb8c83a7dc26726f2d8436ffa6a"
+      "digest": "87271cbf181635a45905ef44c528500272eedb50c94d412667d05846e606f356"
     },
     "feature.campaign-intel.nodes": {
       "version": "1.8.0",
@@ -347,9 +347,9 @@
       "digest": "a3f0e320d7d5be74c5c5db5cf1b37fbacae3192ef034b779a8a7e2c3ff9cfdfe"
     },
     "feature.campaign-journeys.nodes": {
-      "version": "1.11.0",
+      "version": "1.12.0",
       "files": 3,
-      "digest": "7d971db6fe2eac7c5d9f7135962870dfe690739c2d9382ed7721ef9e46ec09d3"
+      "digest": "0f9671d7dcce3a83e3f61586a7edd8de8a0940960f3039f7390692e1fa5dcb98"
     },
     "feature.campaign-ops.nodes": {
       "version": "1.5.0",
@@ -357,9 +357,9 @@
       "digest": "28f9a46ba32d091ff93fa1e22a671f75d40e4725b3bc4d7d2979f70f66fed64d"
     },
     "feature.campaign-orchestration.nodes": {
-      "version": "1.9.0",
+      "version": "1.10.0",
       "files": 2,
-      "digest": "eb801efabae9a13f0e9ab728f917b331f760839cf5b721aa2dbeb08c7b44fb78"
+      "digest": "da20780bee009491a51975182c6c9b842cbd09d444caf7db27751961e63e2d84"
     },
     "feature.campaign-playbooks.nodes": {
       "version": "1.0.0",
@@ -442,9 +442,9 @@
       "digest": "aa47cd0493101d46c33e385ca8f5c3720617e0e5c97afab0dd872b641ec97e35"
     },
     "feature.destination-sync.nodes": {
-      "version": "1.1.0",
+      "version": "1.2.0",
       "files": 2,
-      "digest": "689a12bb8160b23b50384dfb104a60a1f49edc7dacfe3fd011c2c5a66a685bfd"
+      "digest": "18ff836968600effab5b19fb0821bbce3f13a913acd89247389578393a74bc91"
     },
     "feature.discovery.nodes": {
       "version": "1.0.2",
@@ -467,9 +467,9 @@
       "digest": "6bb08d7d6a0cb612ba3ed21aa0bb90782c927565ba7d960191b9e9a46b7e449f"
     },
     "feature.email.nodes": {
-      "version": "1.3.0",
+      "version": "1.4.0",
       "files": 2,
-      "digest": "ce50b552a1d47ba637d3801da5bf82380a3601d3627421e5bc53e1ce9208276f"
+      "digest": "9144f990d9714fd285da2a16965ea54ca20d8b83e62294be520f789b1a3bebd6"
     },
     "feature.entities.nodes": {
       "version": "1.1.1",
@@ -482,9 +482,9 @@
       "digest": "16fdc5b0f2569a237aa3670467cf550e051972bd3fcf0001196e17458eddcbec"
     },
     "feature.experiments.nodes": {
-      "version": "1.5.0",
+      "version": "1.5.1",
       "files": 2,
-      "digest": "85f49a21716420ef11fc17ee1ed16d70b83bbe3035b8c90ac9198b8d3e10be09"
+      "digest": "1f27b7e523d1318d012e4c289ffad0e52ddafe7a9aa26d61d29a4c45754c4910"
     },
     "feature.forms.nodes": {
       "version": "1.2.1",
@@ -547,9 +547,9 @@
       "digest": "3e7a5c01c1b007cd21afc0a320891b77a80cafce1f9442bcbf3855fc4a5ccb65"
     },
     "feature.podcasts.nodes": {
-      "version": "1.3.0",
+      "version": "1.5.0",
       "files": 3,
-      "digest": "c4202a960b9a6e62083e0a2019107cc6f9aff963f88e5078143480ccd1783a3a"
+      "digest": "e22c4c8bb1a36849c0f0ee7adcfa40aee8e6ace608c90e80181f13cbf37b55fa"
     },
     "feature.priority-matrix.nodes": {
       "version": "1.5.1",
@@ -857,9 +857,9 @@
       "digest": "744c68d48b3dc2fa77abc838eb984d145f6cc50837b23eb9b71eaac681d53449"
     },
     "vendor.openwop-app.campaign-brief.agents": {
-      "version": "1.3.4",
+      "version": "1.5.0",
       "files": 2,
-      "digest": "940cbdc5b8ce2678923706cae2b521286fe2e6f128dd751e3f94ff2b5cd58df9"
+      "digest": "e2b0b97ce7b92a0f98a3f37c65c196592e9d197b01b4cce973335f21dfcdf122"
     },
     "vendor.openwop-app.campaign-channels.agents": {
       "version": "1.2.2",
@@ -867,19 +867,19 @@
       "digest": "719af3f11006a3bf7d08fa5f7f0fa867207d826e347c9633a483a9d0adf64ad0"
     },
     "vendor.openwop-app.campaign-intel.agents": {
-      "version": "1.4.0",
+      "version": "1.4.1",
       "files": 3,
-      "digest": "65f045f3087f0084468842a6fb4ef3b472fcee4d5979be5b57c32fff7cd66df2"
+      "digest": "54abf71b4969491c55d3a9a8691a8fa2f3ee5cb3ec65e90f3d0961a7c598982b"
     },
     "vendor.openwop-app.campaign-orchestration.agents": {
-      "version": "1.4.3",
+      "version": "1.4.4",
       "files": 3,
-      "digest": "a104b0d0ddd9d76dad2efa02ca267b42ca62a68094dc7c3436ed9d595676b8c7"
+      "digest": "2994fe8edf0d73a5eda70ef2f82b91bcb0005267241c988a708caa327891fca4"
     },
     "vendor.openwop-app.campaign-studio.agents": {
-      "version": "1.2.1",
+      "version": "1.2.3",
       "files": 18,
-      "digest": "31c91e3648a291d7cc7c736d7d9ab18562a094114b5d821d0e6beeaecfb543f1"
+      "digest": "5fc877b819efb29d6e91a42fcec34f8d6f872ba7bd7facef4ba234dddc6716da"
     },
     "vendor.openwop-app.career-agent.agents": {
       "version": "1.0.2",
@@ -952,9 +952,9 @@
       "digest": "07c7397f1b3d33aa5b6bcf770912de983b2fe0f1b3d99a345dbba0ff6a877d4e"
     },
     "vendor.openwop-app.email.agents": {
-      "version": "1.1.0",
+      "version": "1.1.1",
       "files": 2,
-      "digest": "3ec6a8ade631e75b3f969e1f2242897c80ea22f9bed0f3498f19393c5a5ab857"
+      "digest": "cc35178b489160696eed48bf2f998502ae42260a6d60c9552d0234373d6ddd7f"
     },
     "vendor.openwop-app.forms.agents": {
       "version": "1.1.2",
@@ -997,9 +997,9 @@
       "digest": "d0681a616bdc4f122180e01fab07dfa4d9ef07f4f60374d5e7df55d6608fe79e"
     },
     "vendor.openwop-app.podcasts.agents": {
-      "version": "1.0.3",
+      "version": "1.0.4",
       "files": 2,
-      "digest": "88b1af501a9a08675820ab29f0499509e05cab0566dd8832cc19af13c095b119"
+      "digest": "07abbfd99d05d1ca349a0b70182a3c762b290d8ab643cd9e23e995e826bc752b"
     },
     "vendor.openwop-app.priority-matrix.agents": {
       "version": "1.0.2",
@@ -1079,7 +1079,7 @@
     "vendor.openwop.trusted-demo": {
       "version": "1.0.0",
       "files": 6,
-      "digest": "228068d593aee04560337fac102311aa97015932d17119131910553daa5c8ddc"
+      "digest": "a47f19a77a7d8b843188d5f5401b352a097ddd8fb7d0d933c69e786a7845d614"
     }
   }
 }

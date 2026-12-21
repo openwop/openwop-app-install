@@ -41,6 +41,7 @@ const listContacts = vi.fn<CrmApi['listContacts']>();
 const listSegments = vi.fn<CrmApi['listSegments']>();
 vi.mock('../crmClient.js', async (importOriginal) => ({
   ...(await importOriginal<CrmApi>()),
+  getContactAccess: async () => ({ canAssign: true, canAddUnassigned: true, clients: [], writableClients: null }),
   listContacts: (...a: Parameters<CrmApi['listContacts']>) => listContacts(...a),
   listSegments: (...a: Parameters<CrmApi['listSegments']>) => listSegments(...a),
   // CRM-UX-7 — ContactsTab reads the contact field DEFS on mount. Stubbed for

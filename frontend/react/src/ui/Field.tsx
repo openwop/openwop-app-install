@@ -22,6 +22,12 @@ export interface FieldProps {
   /** Inline style for the field wrapper — for bespoke layouts (e.g. a flex row
    *  of fields) the primitive shouldn't hard-code. */
   containerStyle?: React.CSSProperties | undefined;
+  /** ADR 1267 (D5 reversal) — where the label sits in the signed-in app.
+   *  `'notch'` (default): in the gap of the outlined field's top border when the
+   *  control is a text input, select, textarea or Combobox. `'above'`: the old
+   *  stacked label (adds `field--label-above`), for a control the notch does
+   *  not suit. The label stays the control's real <label> either way. */
+  labelPlacement?: 'notch' | 'above' | undefined;
   /** Render the control; receives the wiring props to spread onto it. */
   children: (wiring: {
     id: string;
@@ -31,15 +37,19 @@ export interface FieldProps {
   }) => React.ReactNode;
 }
 
-export function Field({ label, help, error, required, className, containerStyle, children }: FieldProps): JSX.Element {
+export function Field({ label, help, error, required, className, containerStyle, labelPlacement, children }: FieldProps): JSX.Element {
   const id = useId();
   const helpId = help ? `${id}-help` : undefined;
   const errorId = error ? `${id}-error` : undefined;
   const describedBy = [helpId, errorId].filter(Boolean).join(' ') || undefined;
+  const classes = ['field', labelPlacement === 'above' ? 'field--label-above' : '', className ?? ''].filter(Boolean).join(' ');
+  // A notched label truncates at the field's width; the full text stays in the
+  // DOM for assistive tech, and a plain-text label also gets it as a tooltip.
+  const fullText = typeof label === 'string' || typeof label === 'number' ? String(label) : undefined;
 
   return (
-    <div className={className ? `field ${className}` : 'field'} {...(containerStyle ? { style: containerStyle } : {})}>
-      <label className="field-label" htmlFor={id}>
+    <div className={classes} {...(containerStyle ? { style: containerStyle } : {})}>
+      <label className="field-label" htmlFor={id} {...(fullText ? { title: fullText } : {})}>
         {label}
         {required ? <span className="field-required" aria-hidden="true">*</span> : null}
       </label>
@@ -55,12 +65,12 @@ export function Field({ label, help, error, required, className, containerStyle,
   );
 }
 
-type FieldShell = Pick<FieldProps, 'label' | 'help' | 'error' | 'required' | 'className' | 'containerStyle'>;
+type FieldShell = Pick<FieldProps, 'label' | 'help' | 'error' | 'required' | 'className' | 'containerStyle' | 'labelPlacement'>;
 
 export const TextField = forwardRef<HTMLInputElement, FieldShell & React.InputHTMLAttributes<HTMLInputElement>>(
-  function TextField({ label, help, error, required, className, containerStyle, ...input }, ref) {
+  function TextField({ label, help, error, required, className, containerStyle, labelPlacement, ...input }, ref) {
     return (
-      <Field label={label} help={help} error={error} required={required} className={className} containerStyle={containerStyle}>
+      <Field label={label} help={help} error={error} required={required} className={className} containerStyle={containerStyle} labelPlacement={labelPlacement}>
         {(w) => <input {...w} {...input} ref={ref} />}
       </Field>
     );
@@ -68,9 +78,9 @@ export const TextField = forwardRef<HTMLInputElement, FieldShell & React.InputHT
 );
 
 export const TextareaField = forwardRef<HTMLTextAreaElement, FieldShell & React.TextareaHTMLAttributes<HTMLTextAreaElement>>(
-  function TextareaField({ label, help, error, required, className, containerStyle, ...textarea }, ref) {
+  function TextareaField({ label, help, error, required, className, containerStyle, labelPlacement, ...textarea }, ref) {
     return (
-      <Field label={label} help={help} error={error} required={required} className={className} containerStyle={containerStyle}>
+      <Field label={label} help={help} error={error} required={required} className={className} containerStyle={containerStyle} labelPlacement={labelPlacement}>
         {(w) => <textarea {...w} {...textarea} ref={ref} />}
       </Field>
     );
@@ -78,9 +88,9 @@ export const TextareaField = forwardRef<HTMLTextAreaElement, FieldShell & React.
 );
 
 export const SelectField = forwardRef<HTMLSelectElement, FieldShell & React.SelectHTMLAttributes<HTMLSelectElement>>(
-  function SelectField({ label, help, error, required, className, containerStyle, children, ...select }, ref) {
+  function SelectField({ label, help, error, required, className, containerStyle, labelPlacement, children, ...select }, ref) {
     return (
-      <Field label={label} help={help} error={error} required={required} className={className} containerStyle={containerStyle}>
+      <Field label={label} help={help} error={error} required={required} className={className} containerStyle={containerStyle} labelPlacement={labelPlacement}>
         {(w) => <select {...w} {...select} ref={ref}>{children}</select>}
       </Field>
     );
@@ -93,7 +103,7 @@ export const SelectField = forwardRef<HTMLSelectElement, FieldShell & React.Sele
  * association + the shared `field-help` / `field-error` wiring, so it reads as
  * one product with the other form primitives (DESIGN.md §5.1).
  */
-export const CheckboxField = forwardRef<HTMLInputElement, FieldShell & React.InputHTMLAttributes<HTMLInputElement>>(
+export const CheckboxField = forwardRef<HTMLInputElement, Omit<FieldShell, 'labelPlacement'> & React.InputHTMLAttributes<HTMLInputElement>>(
   function CheckboxField({ label, help, error, required, className, containerStyle, ...input }, ref) {
     const id = useId();
     const helpId = help ? `${id}-help` : undefined;

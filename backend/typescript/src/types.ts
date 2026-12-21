@@ -936,6 +936,8 @@ export type OpenwopErrorCode =
   // ADR 0305 grade pass — the canvas optimistic-concurrency conflict (409), so the
   // editor's stale-save path is a typed envelope, never a 500 internal_error.
   | 'canvas_version_conflict'
+  // ADR 1268 — a paused destination sync refused at prepare/advance (409, host-ext).
+  | 'sync_disabled'
   // ADR 0359 Phase 6 — an external write to a live `canvas.document` room (409):
   // no generic apply path for an XmlFragment, so the veto is typed + honest.
   | 'canvas_room_live'

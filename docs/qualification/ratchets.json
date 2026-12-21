@@ -1427,6 +1427,37 @@
       "confidence": "high",
       "seed": "header",
       "open": "pending-run"
+    },
+    {
+      "id": "adr1215-upgrade-fixtures",
+      "test": "backend/typescript/test/adr1215-upgrade-fixtures.test.ts",
+      "case": "upgrades and meets all six D6 conditions",
+      "adr": "1215",
+      "planTask": "WL-4",
+      "lane": "gate",
+      "guards": [
+        "backend/typescript/src/host/backfill/backfillRunner.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1215-upgrade-fixtures.patch",
+      "why": "runBackfillPass skips the kv-namespace-stamp conversion (the P5 sabotage ADR 1215 records as witnessed 2026-12-18), so the boot loop ends with that job never run and check 4 (`job.remaining()` is 0) fails on the 0.23.0 and 0.23.0-50t fixtures.",
+      "confidence": "high",
+      "seed": "scan"
+    },
+    {
+      "id": "adr1215-upgrade-fixtures-postgres-live",
+      "test": "backend/typescript/test/adr1215-upgrade-fixtures-postgres-live.test.ts",
+      "case": "0.23.0-50t upgrades and meets all six D6 conditions",
+      "adr": "1215",
+      "planTask": "WL-4",
+      "lane": "pg-live",
+      "guards": [
+        "backend/typescript/src/host/backfill/backfillRunner.ts"
+      ],
+      "sabotage": "docs/qualification/sabotage/adr1215-upgrade-fixtures-postgres-live.patch",
+      "why": "The same skip as the SQLite row on real Postgres: kv-namespace-stamp never runs, so check 4 fails on 0.23.0-50t (ADR 1215 P5 recorded `1493 rows left`).",
+      "confidence": "high",
+      "seed": "scan",
+      "open": "pending-run"
     }
   ],
   "excluded": [
@@ -1593,6 +1624,14 @@
     {
       "test": "backend/typescript/test/run-retention-sweep.test.ts",
       "reason": "Landed beside #6654 (2026-12-16), after its inventory was taken. Not yet reviewed for a break-it row: a row with a sabotage patch is still owed (ADR 1216 P2)."
+    },
+    {
+      "test": "backend/typescript/test/account-delete.test.ts",
+      "reason": "The account hard-delete route test (P3.6.5). It entered the scan when #7128 (ADR 1170 P3) named ADR 1170 in its sabotage header for the storedExportsFailed leg; it asserts behaviour of one route and pins no ceiling or list, so it is not a ratchet."
+    },
+    {
+      "test": "backend/typescript/test/adr1163-migration-lock.test.ts",
+      "reason": "Behaviour test of the migration runner (ADR 1163 lock, ADR 1169 F6 contract grant, #7165). Its 'sabotage witness' line names an in-file case, not a no-growth ratchet."
     }
   ]
 }

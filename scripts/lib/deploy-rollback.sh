@@ -61,6 +61,12 @@
 # migration-guard state file, for the restore command rb_notify prints).
 
 RB_PREV_REVISION=""; RB_PREV_BACKEND_COMMIT=""
+# ADR 1169 F6 (decision 2026-12-20): the serving revision's OPENWOP_PG_CONTRACT_GRANT,
+# read in the SAME describe call as its commit stamp. RB_PREV_GRANT_STATE is
+# set (the variable is on the revision), unset (the revision was read and has no
+# such variable: 'all', every revision before the decision) or unread (the
+# describe or its JSON failed: nobody knows where that boot stopped).
+RB_PREV_CONTRACT_GRANT=""; RB_PREV_GRANT_STATE="unread"
 RB_HOSTING_SITE=""; RB_PREV_HOSTING_VERSION=""; RB_PREV_FRONTEND_COMMIT=""
 RB_RECORDED_BACKEND=0; RB_RECORDED_FRONTEND=0
 # What THIS run shipped (set after each half ships). A rollback only touches a
@@ -122,6 +128,29 @@ rb_live_frontend_commit() { rb_field "$(curl -fsS --connect-timeout 5 --max-time
 # a and b name the same commit (either may be abbreviated)
 rb_same_commit() { [ -n "$1" ] && [ -n "$2" ] && { [ "${1#"$2"}" != "$1" ] || [ "${2#"$1"}" != "$2" ]; }; }
 
+# rb_revision_stamps <revision> — ONE `gcloud run revisions describe`, printed as
+# "<commit>|<set|unset>|<grant>". Returns 1 when the describe fails or its JSON
+# has no container env to read, so a caller can tell "no grant variable" (unset,
+# which means 'all') from "could not read" (which must never mean 'all').
+rb_revision_stamps() {
+  local json
+  json=$(gcloud run revisions describe "$1" --region "$OPENWOP_DEPLOY_REGION" \
+    --project "$OPENWOP_DEPLOY_PROJECT" --account "$OPENWOP_DEPLOY_ACCOUNT" --format=json 2>/dev/null) || return 1
+  node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{let c;try{c=JSON.parse(s).spec.containers[0]}catch{process.exit(1)}if(!c||typeof c!=="object")process.exit(1);const env=Array.isArray(c.env)?c.env:(c.env==null?[]:null);if(!env)process.exit(1);const get=(n)=>env.find(x=>x&&x.name===n);const b=get("OPENWOP_BUILD_COMMIT"),g=get("OPENWOP_PG_CONTRACT_GRANT");const clean=(v)=>String(v??"").replace(/[|\n]/g,"");process.stdout.write(clean(b&&b.value)+"|"+(g?"set":"unset")+"|"+clean(g&&g.value))})' <<<"$json"
+}
+
+# rollback_prev_contract_grant — the serving revision's grant as the migration
+# guard's --base-grant: its value, or empty when the revision has none ('all').
+# Returns 1 when rollback_record could not read the revision: the deploy must
+# refuse rather than guess (ADR 1169 F6, review of #7165).
+rollback_prev_contract_grant() {
+  case "$RB_PREV_GRANT_STATE" in
+    set) printf '%s' "$RB_PREV_CONTRACT_GRANT" ;;
+    unset) printf '' ;;
+    *) return 1 ;;
+  esac
+}
+
 # rollback_record backend|frontend — remember what serves NOW. Call immediately
 # before that half ships. Returns 1 only when auto-rollback is ON and the target
 # cannot be named (the caller must refuse to ship).
@@ -132,11 +161,17 @@ rollback_record() {
       RB_PREV_REVISION=$(gcloud run services describe "$OPENWOP_DEPLOY_SERVICE" --region "$OPENWOP_DEPLOY_REGION" \
         --project "$OPENWOP_DEPLOY_PROJECT" --account "$OPENWOP_DEPLOY_ACCOUNT" --format=json 2>/dev/null \
         | node "$ROOT/scripts/lib/deploy-timing.mjs" previous-serving "" 2>/dev/null || true)
+      RB_PREV_BACKEND_COMMIT=""; RB_PREV_CONTRACT_GRANT=""; RB_PREV_GRANT_STATE="unread"
       if [ -n "$RB_PREV_REVISION" ]; then
-        RB_PREV_BACKEND_COMMIT=$(gcloud run revisions describe "$RB_PREV_REVISION" --region "$OPENWOP_DEPLOY_REGION" \
-          --project "$OPENWOP_DEPLOY_PROJECT" --account "$OPENWOP_DEPLOY_ACCOUNT" --format=json 2>/dev/null \
-          | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const r=JSON.parse(s);const e=(r.spec.containers[0].env||[]).find(x=>x.name==="OPENWOP_BUILD_COMMIT");process.stdout.write((e&&e.value)||"")}catch{}})')
-        rb_log "record   backend  $RB_PREV_REVISION (commit ${RB_PREV_BACKEND_COMMIT:-unstamped})"
+        # ONE describe for the commit stamp AND the contract grant: two reads could
+        # disagree (one transient failure between them would read the grant as
+        # unset, i.e. 'all', and make a deferred contract look applied).
+        local stamps
+        if stamps=$(rb_revision_stamps "$RB_PREV_REVISION"); then
+          RB_PREV_BACKEND_COMMIT="${stamps%%|*}"; stamps="${stamps#*|}"
+          RB_PREV_GRANT_STATE="${stamps%%|*}"; RB_PREV_CONTRACT_GRANT="${stamps#*|}"
+        fi
+        rb_log "record   backend  $RB_PREV_REVISION (commit ${RB_PREV_BACKEND_COMMIT:-unstamped}; contract grant ${RB_PREV_GRANT_STATE}${RB_PREV_CONTRACT_GRANT:+ $RB_PREV_CONTRACT_GRANT})"
       else
         rb_log "record   backend  NONE — traffic is not exactly one untagged revision at 100%, or the service is unreadable"
         if rb_on; then

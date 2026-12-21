@@ -7,6 +7,7 @@
  * for a real implementation.
  */
 
+import { toolAdmissionAdvertised } from '../host/toolAdmission.js';
 import { llmCacheKeyRecipe2Enabled, RECIPE_2 } from '../providers/llmCacheKey2.js';
 import { v2TelemetryFamily } from '../observability/telemetryFamily.js';
 import { oauthAdvertisementSnapshot, refreshOAuthAdvertisement } from '../features/connections/oauthAdvertisement.js';
@@ -197,6 +198,8 @@ function v2AiProvidersFamily(): Record<string, unknown> {
       // the request's `retry` policy is honoured. Both are unconditional in
       // `aiProvidersHost.ts`, so both flags are unconditionally true.
       callAccounting: { attempts: true, retryPolicy: true },
+      // RFC 0256 §A–§C — only once both admission scenarios pass here (G6).
+      ...(toolAdmissionAdvertised() ? { toolAdmission: true } : {}),
       // RFC 0255 §A — moved here from the deleted `envelopes` family, same shapes.
       reasoning: { promptDirective: getEnvelopeReasoningConfig().promptDirective },
       tierOneSubsetCompliance: TIER_ONE_SUBSET_COMPLIANCE,

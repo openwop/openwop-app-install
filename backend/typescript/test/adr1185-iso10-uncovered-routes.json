@@ -674,6 +674,7 @@
     "GET /host/openwop-app/public/:orgId/podcasts",
     "GET /host/openwop-app/public/:orgId/podcasts/:showSlug",
     "GET /host/openwop-app/public/:orgId/podcasts/:showSlug/:episodeSlug",
+    "GET /host/openwop-app/public/:orgId/podcasts/:showSlug/:episodeSlug/:file(transcript[.]vtt|transcript[.]json|chapters[.]json)",
     "GET /host/openwop-app/public/:orgId/podcasts/:showSlug/feed.xml",
     "GET /host/openwop-app/public/:orgId/podcasts/:showSlug/prerender",
     "GET /host/openwop-app/public/:orgId/podcasts/:showSlug/prerender/:episodeSlug",

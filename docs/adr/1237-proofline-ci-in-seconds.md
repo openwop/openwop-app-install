@@ -21,6 +21,83 @@ test depended on:
 Safety: no tree merges unproven; a full uncached run at least daily; 5–20% random
 audit of reused proofs; a miss is a P0 recorder bug; every kit rule has a sabotage witness.
 
+> **ADDED 2026-12-19 (P2 leak sweep, branch `tests/fast-boot`): every warm-eligible
+> backend file has now run warm, and every leak found is fixed or routed cold.**
+> Method: warm runs with only the FILE order shuffled (`--sequence.shuffle.files`),
+> then a cold, unshuffled re-run of each failing file alone. A first sample also
+> shuffled the cases inside each file, which exposed six case-order bugs that are not
+> warm leaks (they fail cold under the same seed); those were fixed in their tests too.
+> Coverage: a 400-file sample, a second 410-file sample, then six batches over every
+> remaining warm-eligible file: 3,165 files and 27,373 tests warm in all.
+>
+> | Warm leaks found | Fixed in the test (existing helper) | Victim routed cold (`cold-files.txt`) | Product change | Cured by routing its polluters cold |
+> | --- | --- | --- | --- | --- |
+> | 15 | 4: form-content-packs, adr1215-upgrade-fixtures, adr1242-alerting-check, adr0889-evals-run-suite-node | 9: files that assert what is registered or booted in THIS process (core-shrink-w4, core-shrink-w2-w2b3, adr1238-dispatch-floor, sharing-resolver-registry, account-delete, q5-shipped-eraser-retention, dashboard-layout-route, adr1223-lock-fence-teardown, job-search-data-integrity) | 1: order-concurrent-writes. `registerSubjectEraser` now replaces an inline eraser re-created by a second boot (same name and source) instead of appending it; every registration site is a single function, none from a factory | 1: sharing-erasure-retention |
+>
+> Separately, 6 case-order bugs (not warm leaks) were fixed in their tests: action-queue-owner-seam, issue5897-deferred-ai-config, adr0962-p2-budget-change, sharing-erasure-retention, adr1036-job-search-surface-floor, adr1154-p1-campaign-records.
+>
+> The 15 polluters are the test files that call `__resetSubjectErasers()` or
+> `__resetRetentionPurgers()`. Modules fill those registries once, at first import;
+> in a warm worker they never import again, so every later file in the worker ran
+> without them. Routing the emptiers cold closes the class instead of chasing its
+> victims. No assertion was changed or removed; each fix was seen red, then green.
+>
+> **MEASURED, same 300 random files, 3 workers, back to back on MacBook-Pro-4
+> (load ~8):** cold 544 s, warm 190 s (2.9x), 300/300 passed both ways. This is the
+> Level 1 figure the plan above predicted (2.5–3x). Level 2 (boot-warm) is still
+> what ≥ 5x needs.
+>
+> **What this does NOT change:** every gate lane is still forced cold (`ci.sh`), and
+> the A/B stays in report mode. Two things stand between this and a warm gate:
+> (1) the nightly A/B must show a FULL warm lane with no P0 at origin/main (this
+> sweep ran one shuffle seed per file, on a branch); (2) the user decision behind
+> "cold is the default" (B, 2026-12-09) has to be reversed by the user: it was a
+> decision, not only a leak count. Warm footprints are NOT a blocker. *(CORRECTED the
+> same day, before merge: the first draft of this note said they were unsound. They
+> are a superset by design: `tracegate-recorder.mjs` folds everything earlier files in
+> the worker loaded, ran and read into each warm file's footprint (`st.cum`), and
+> stops recording for the rest of the worker when an earlier file did not finish
+> (`cumBroken`); landed with #6690.)*
+>
+> **DECIDED 2026-12-19 (user, reversing B for the gate): the gate's backend lanes run
+> WARM, right away, in the same PR as the leak fixes (#7110).** Asked whether to wait
+> for a clean nightly A/B on main first, the user chose "Yes, right away". So the train
+> that lands #7110 is itself the first full warm lane. `scripts/ci.sh` forces the pool
+> (warm by default, cold only when the A/B runs in the gate, which needs a cold
+> baseline). The daemon's nightly A/B (cold then warm, report mode) stays as the
+> standing guard. `vitest.config.ts` still defaults to cold, so local runs are
+> unchanged. Not yet measured: the gate's own wall time. A warm worker turns on the
+> start-up phase recording (`phasesByDefault`, the user's 2026-12-08 condition, about
+> +12.5 %), and the 2.9x above was measured without recording.
+>
+> **UPDATED 2026-12-20 (polluter hunt, user decision "keep warm, hunt polluters").**
+> The first full warm run at `main` after #7110 found 16 more files that fail only
+> warm. #7173 routed them cold the same day. The user chose to keep the gate warm and
+> fix them at the source. For each victim the polluter was found by running candidate
+> files and then the victim in one warm worker (`--maxWorkers=1`, files ordered by
+> `test/setup/prioritySequencer.ts`), seen red, fixed, then seen green.
+> Branch `tests/warm-polluters`.
+>
+> | Leak | Polluter | Victims | Fix |
+> | --- | --- | --- | --- |
+> | Rate limiter per-IP windows | any file writing as `x-forwarded-for: 10.1.0.1` | adr0924-p2c-verified-links | `warmReset.ts` calls `_resetRateLimitState()` |
+> | SPA shell cache (`host/siteShell.ts`) | adr0391-blog-crawler-door | adr0384-prerender-routes | `warmReset.ts` calls `__resetShellCacheForTests()` |
+> | Managed-provider decrypt cache, keyed by ref, not by store | mmxc1-managed-cache-scope | readiness | `warmReset.ts` calls `_clearManagedCacheForTests()` |
+> | BYOK secret resolver plaintext caches, keyed by ref, not by store | adr0875-commerce-trust-live | commerce-route, commerce-ucp-route | `warmReset.ts` calls `clearCache()` |
+> | Exporter registry emptied | adr1170-exporters-batch13a | adr1170-exporters-batch8, -batch11, cat11-subject-erasure, adr1169-cat9-cat10-erasure | polluter routed cold |
+> | Index-adoption registry emptied | hostext-tenant-index-adoption | kanban-card-index-adoption | polluter routed cold |
+> | Grant-audience registry emptied | adr1099-p2-audience | adr1099-p1-project-grant | polluter routed cold |
+> | Registries an earlier boot fills | any `createApp` | core-shrink-s1-exchange-observers, adr0915-feature-public-paths | each resets in `beforeEach`, not only `afterEach` |
+> | `host.mcp` advertised by an earlier boot | tool-catalog-sorted, steward/agrade-wire-blocked-residue | workflow-author-service | the file states `host.mcp` unsupported and restores it |
+> | Closed-run fast path outlived its store (`executor/eventLog.ts`) | dispatch-outbox (its run `dup`) | dispatch-outbox-observability | **product:** `setEventLogBackend` clears the cache when the store changes. New case in `rfc0194-run-log-closed`, red with the fix reverted |
+>
+> Still cold, with the reason in `cold-files.txt`: adr1227-business-export-coverage.
+> 13 test files declare collections owned by `test`, the catalog cannot forget a
+> declaration, and filtering `test` out would loosen a ratchet over every owner.
+> The two caches keyed by ref and not by store (managed keys, BYOK secrets) are the
+> same shape as the event-log one. In production each store is installed once, at
+> boot, so only tests can see them.
+
 ## Phases
 
 | Phase | What | Exit | Status |
@@ -29,7 +106,7 @@ audit of reused proofs; a miss is a P0 recorder bug; every kit rule has a sabota
 | E2 | Warm-image spike (snapshot or warm worker) | < 100 ms per file start | done (see E2 results) |
 | E3 | Manifest + 3 kit checks with sabotage witnesses | same verdicts on 20 commits | done (see E3 results) |
 | P1 | Recorder split in tracegate-ci | E1's number live, miss ≤ 0.5% | — |
-| P2 | Warm-image vitest pool | backend lane ≥ 5x faster | — |
+| P2 | Warm-image vitest pool | backend lane ≥ 5x faster | Level 1 leak sweep done 2026-12-19 (2.9x measured); gate backend lanes warm from #7110 (user decision); see the note above this table |
 | P3 | Shared proof store | adopter train inherits ≥ 90% | — |
 | P3b | Per-package proof key in place of the lockfile hash (content rule) | an adopter lockfile that differs only in unreachable packages reuses; every reach the static scan cannot bound is keyless | in review (#6709, see P3b) |
 | P4 | Speculative prover | p50 train gate < 2 min | — |

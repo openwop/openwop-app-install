@@ -78,26 +78,49 @@ async function requireAgencyAdmin(req: Request): Promise<void> {
   }
 }
 
+/**
+ * The ONE client-access predicate (ADR 0921 D2): an agency admin, or `scope` on
+ * the exact client org row. Every client route decides through it (via
+ * `authorizeClient`), and so does the Campaign Studio home's client-request read
+ * (`campaignAttention.ts`), so the home can never show a request its route would
+ * refuse. Returns a checker so a read over many clients asks "agency admin?" once.
+ */
+export async function clientScopeChecker(req: Request): Promise<(orgId: string, scope: Scope) => Promise<boolean>> {
+  const admin = await isAgencyAdmin(req);
+  let subject: string | null | undefined;
+  return async (orgId, scope) => {
+    if (admin) return true;
+    try {
+      if (subject === undefined) subject = await callerUserId(req).catch(() => null);
+      if (!subject) return false;
+      await assertOrgScope(tenantOf(req), subject, orgId, scope);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
+
 /** The client of `req.params.orgId`, authorized for `scope`; 404 when it is not a client. */
 export async function authorizeClient(req: Request, scope: Scope): Promise<{ client: ClientAccount; tenantId: string; userId: string }> {
   await requireFeatureEnabled(req, CAMPAIGN_OPS_TOGGLE, LABEL);
   const tenantId = tenantOf(req);
   const orgId = req.params.orgId;
-  let userId: string;
-  if (await isAgencyAdmin(req)) {
-    userId = await callerUserId(req);
-  } else {
+  if (!(await (await clientScopeChecker(req))(orgId, scope))) {
+    // Refused. The org-scope guard is asked again only to shape the refusal: a
+    // missing scope on a client the caller CAN read is its 403; everything else
+    // (no read, no such org, a guard that now passes) is the same fail-closed 404.
     try {
-      userId = (await requireOrgScope(req, scope)).user.userId;
+      await requireOrgScope(req, scope);
     } catch (err) {
-      // A client the caller cannot even read is indistinguishable from none.
       if (err instanceof OpenwopError && err.code === 'forbidden_scope' && scope !== 'workspace:read') {
         const canRead = (await resolveEffectiveAccess(tenantId, { subject: await callerUserId(req), orgId })).scopes.includes('workspace:read');
         if (canRead) throw err;
       }
-      throw new OpenwopError('not_found', 'Client not found.', 404, { orgId });
     }
+    throw new OpenwopError('not_found', 'Client not found.', 404, { orgId });
   }
+  const userId = await callerUserId(req);
   const client = await getClient(tenantId, orgId);
   if (!client) throw new OpenwopError('not_found', 'Client not found.', 404, { orgId });
   return { client, tenantId, userId };

@@ -45,7 +45,10 @@ export function buildCampaignConnectorsSurface(scope: BundleScope): FeatureSurfa
     // read of the whole tenant's performance.
     kpiSummary: async (args) => ({ ...(await kpiSummary(tenantId, str(args.orgId), optStr(args.campaignId))) }),
     // C3 (ADR 0217) — suppression-safe, consent-checked, hashed audience build.
-    buildAudienceUpload: async (args) => ({ ...(await buildAudienceUpload(tenantId, str(args.segmentId))) }),
+    // ADR 1256 P4 — always one org's audience (the rule in `crm/contactAudience.ts`).
+    // An org-less call means the workspace's own org, and is refused once the workspace
+    // has clients (`audienceService.ts`): never a tenant-wide upload (ADR 0832 D1).
+    buildAudienceUpload: async (args) => ({ ...(await buildAudienceUpload(tenantId, str(args.segmentId), str(args.orgId))) }),
     // C2 — the sync node's persist path (cooldown + dedup owned by syncService).
     // SYNC-1: claimSync ATOMICALLY reserves the cooldown window (compare-and-swap),
     // so two concurrent chain runs can't both pass the gate and double-hit the

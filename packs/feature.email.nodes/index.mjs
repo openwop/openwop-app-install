@@ -69,11 +69,33 @@ export async function submitForReview(ctx) {
   return { status: 'success', outputs: out };
 }
 
+/** ADR 1257 P3 — schedule an approved campaign. A side effect (it writes the schedule
+ *  the minute sweep sends from), so it is classified `side-effect`: a replay fork serves
+ *  the recorded outcome. Every guard is the host's (`ctx.features.email.schedule` calls
+ *  the same service as the Email page); this node only passes the inputs through. */
+export async function schedule(ctx) {
+  const email = ensureEmail(ctx);
+  if (typeof email.schedule !== 'function') {
+    throw Object.assign(new Error('host does not expose ctx.features.email.schedule (ADR 1257)'), { code: 'host_capability_missing', capability: 'host.sample.email' });
+  }
+  const a = argsOf(ctx);
+  const out = await email.schedule({
+    orgId: strOf(a.orgId),
+    campaignId: strOf(a.campaignId),
+    ...(a.kind !== undefined ? { kind: a.kind } : {}),
+    ...(a.at !== undefined ? { at: a.at } : {}),
+    ...(a.localDate !== undefined ? { localDate: a.localDate } : {}),
+    ...(a.localTime !== undefined ? { localTime: a.localTime } : {}),
+  });
+  return { status: 'success', outputs: out };
+}
+
 export const nodes = {
   'feature.email.nodes.list-templates': listTemplates,
   'feature.email.nodes.get-template': getTemplate,
   'feature.email.nodes.render': render,
   'feature.email.nodes.submit-for-review': submitForReview,
+  'feature.email.nodes.schedule': schedule,
 };
 
 export default nodes;

@@ -173,7 +173,9 @@ describe('D2 — affiliate ref capture + payout export', () => {
 describe('D3 — explainable lead score', () => {
   it('computes from identity-linked funnel events + paid orders with visible weights', async () => {
     const { owner, tenantId, orgId } = await shop();
-    const contact = await createContact({ tenantId, name: 'Lead Lucy', email: `lucy-${n++}@x.test` });
+    // ADR 1256 P3 — the store's checkout files its order under the store's client's
+    // contact, so the lead whose score this client reads is that client's contact.
+    const contact = await createContact({ tenantId, orgId, name: 'Lead Lucy', email: `lucy-${n++}@x.test` });
     await linkSession(tenantId, 'lucy-session', contact.contactId, 'form-submit');
 
     // 2 views + 1 completion from her session; 1 unrelated visitor event

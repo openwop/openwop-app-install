@@ -24,6 +24,7 @@ import {
   advanceCursor,
   updateDestinationSync,
 } from './destinationSyncService.js';
+import { RUN_RECORDS_TOGGLE, isSyncDisabled, listSyncRuns, recordSyncRun, runRecordsEnabled } from './syncRunRecords.js';
 
 const TOGGLE_ID = 'destination-sync';
 const tenantOf = (req: Request): string => req.tenantId ?? 'default';
@@ -45,6 +46,18 @@ async function requireRead(req: Request): Promise<void> {
 async function requireWrite(req: Request): Promise<void> {
   await requireEnabled(req);
   await requireTenantScope(req, 'workspace:write');
+}
+
+/** ADR 1268 — the run-history sub-flag. Off ⇒ the same 404 shape as the parent toggle. */
+async function requireRunRecords(req: Request): Promise<void> {
+  if (!(await runRecordsEnabled(tenantOf(req)))) {
+    throw new OpenwopError('not_found', 'Destination sync run history is not enabled for this tenant.', 404, { feature: RUN_RECORDS_TOGGLE });
+  }
+}
+
+/** ADR 1268 — a paused sync refuses to prepare or advance (409), and stays editable. */
+function syncDisabled(syncId: string): OpenwopError {
+  return new OpenwopError('sync_disabled', 'This sync is paused. Turn it back on before running it.', 409, { syncId });
 }
 
 export function registerDestinationSyncRoutes({ app }: RouteDeps): void {
@@ -92,11 +105,18 @@ export function registerDestinationSyncRoutes({ app }: RouteDeps): void {
     try {
       await requireWrite(req);
       const b = (req.body ?? {}) as Record<string, unknown>;
-      const patch: { name?: string; fieldMap?: unknown; syncMode?: unknown; cursorField?: string } = {};
+      const patch: { name?: string; fieldMap?: unknown; syncMode?: unknown; cursorField?: string; enabled?: boolean } = {};
       if (typeof b.name === 'string') patch.name = b.name;
       if (b.fieldMap !== undefined) patch.fieldMap = b.fieldMap;
       if (b.syncMode !== undefined) patch.syncMode = b.syncMode;
       if (typeof b.cursorField === 'string') patch.cursorField = b.cursorField;
+      // ADR 1268 — the pause switch exists only while the sub-flag is on, so a stored `false`
+      // can never be set before the tenant can see it.
+      if (b.enabled !== undefined) {
+        if (typeof b.enabled !== 'boolean') throw new OpenwopError('validation_error', '`enabled` must be a boolean.', 400, { field: 'enabled' });
+        await requireRunRecords(req);
+        patch.enabled = b.enabled;
+      }
       const updated = await updateDestinationSync(tenantOf(req), req.params.id, patch);
       if (!updated) throw new OpenwopError('not_found', 'Sync not found.', 404, { syncId: req.params.id });
       res.json(updated);
@@ -136,6 +156,7 @@ export function registerDestinationSyncRoutes({ app }: RouteDeps): void {
       await requireWrite(req);
       const sync = await getDestinationSync(tenantOf(req), req.params.id);
       if (!sync) throw new OpenwopError('not_found', 'Sync not found.', 404, { syncId: req.params.id });
+      if (await isSyncDisabled(sync)) throw syncDisabled(sync.syncId);
       const records = ((req.body ?? {}) as { records?: unknown }).records;
       if (!Array.isArray(records)) throw new OpenwopError('validation_error', '`records` must be an array of objects.', 400, {});
       res.json(await prepareSyncBatch(sync, records as Record<string, unknown>[]));
@@ -148,9 +169,28 @@ export function registerDestinationSyncRoutes({ app }: RouteDeps): void {
     try {
       await requireWrite(req);
       const cursor = requireString((req.body as { cursor?: unknown })?.cursor, 'cursor');
+      const sync = await getDestinationSync(tenantOf(req), req.params.id);
+      if (!sync) throw new OpenwopError('not_found', 'Sync not found.', 404, { syncId: req.params.id });
+      if (await isSyncDisabled(sync)) throw syncDisabled(sync.syncId);
       const updated = await advanceCursor(tenantOf(req), req.params.id, cursor);
       if (!updated) throw new OpenwopError('not_found', 'Sync not found.', 404, { syncId: req.params.id });
+      // ADR 1268 Q6 — an operator's own webhook/CRM/ESP send is recorded here, at advance.
+      await recordSyncRun(tenantOf(req), sync.syncId, { source: 'advance', status: 'advanced', finished: true, ...(updated.cursor !== undefined ? { cursor: updated.cursor } : {}) });
       res.json({ cursor: updated.cursor });
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1268 — a sync's run history, newest first. The same read predicate as every other
+  // read here (toggle + ADR 0419 entitlement + workspace:read), then the sub-flag; a sync of
+  // another tenant is the same 404 as a missing one.
+  app.get(`${base}/:id/runs`, async (req, res, next) => {
+    try {
+      await requireRead(req);
+      await requireRunRecords(req);
+      const sync = await getDestinationSync(tenantOf(req), req.params.id);
+      if (!sync) throw new OpenwopError('not_found', 'Sync not found.', 404, { syncId: req.params.id });
+      const raw = Number((req.query as { limit?: unknown }).limit);
+      res.json({ runs: await listSyncRuns(tenantOf(req), sync.syncId, Number.isFinite(raw) ? raw : 20) });
     } catch (err) { next(err); }
   });
 }

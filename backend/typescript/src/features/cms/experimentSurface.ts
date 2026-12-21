@@ -39,8 +39,8 @@ export function registerCmsExperimentSurface(): void {
       await stopExperiment(e.tenantId, e.orgId, e.surface.ref, e.experimentId, actor, { managed: true });
       return stored(e);
     },
-    finalize: (e, winner, actor) => finalizePagePromotion(e.tenantId, e.orgId, e.surface.ref, e.arms.find((a) => a.key === winner)?.ref ?? null, actor, e.name, e.experimentId),
-    restoreBaseline: (e, baselineRef, actor) => restorePageBaseline(e.tenantId, e.orgId, e.surface.ref, baselineRef, actor, e.name, e.experimentId, e.arms.find((arm) => arm.key === e.promotion?.winner)?.ref ?? null),
+    finalize: (e, winner, actor, exemption) => finalizePagePromotion(e.tenantId, e.orgId, e.surface.ref, e.arms.find((a) => a.key === winner)?.ref ?? null, actor, e.name, e.experimentId, exemption),
+    restoreBaseline: (e, baselineRef, actor, exemption) => restorePageBaseline(e.tenantId, e.orgId, e.surface.ref, baselineRef, actor, e.name, e.experimentId, e.arms.find((arm) => arm.key === e.promotion?.winner)?.ref ?? null, exemption),
     checkPromotable: (e, armKey) => checkArmPromotable(e.tenantId, e.orgId, e.surface.ref, e.arms.find((a) => a.key === armKey)?.ref ?? null, armKey),
     async observe(e) {
       const events = await listEventsForExperiment(e.tenantId, e.orgId, e.experimentId);

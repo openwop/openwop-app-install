@@ -30,6 +30,8 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createContentApproval, getApproval, type PendingApproval } from '../src/host/approvalService.js';
 import type { Page } from '../src/features/cms/cmsService.js';
 import { AUDIT_KIND_GOVERNANCE_DECISION, listChain } from '../src/host/auditChainService.js';
+import { bindClientPresetIfAbsent, savePolicy } from '../src/host/autonomyPolicy/store.js';
+import { clientPolicyGatesPublish } from '../src/features/cms/contentApproval.js';
 
 let BASE: string;
 let server: http.Server;
@@ -335,3 +337,76 @@ describe('cms editorial approval — ONE decision path (submit always queues)', 
     expect(await pendingFor(owner, pageId)).toBeUndefined(); // closed, not wedged
   });
 });
+
+// Campaign Studio GOV-02 (user decision 2026-12-19) — the gate is also in force for
+// one CLIENT whose own autonomy policy says publishing needs approval. Everyone else
+// keeps today's behaviour: no policy of their own, or the autonomy feature off.
+describe("GOV-02 — a client's autonomy policy gates publishing that client's pages", () => {
+  const setAutonomy = async (status: 'on' | 'off'): Promise<void> => {
+    for (const id of ['campaign-orchestration', 'campaign-orchestration.autonomy']) {
+      const d = getToggleDefault(id);
+      expect(d, `${id} toggle must be declared`).toBeTruthy();
+      if (d) await saveConfig({ ...d, status }, 'test');
+    }
+  };
+  const secondOrg = async (owner: Client): Promise<string> => {
+    const org = await owner.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Own site' });
+    expect(org.status, JSON.stringify(org.body)).toBe(201);
+    return org.body.orgId;
+  };
+
+  it('review-everything on the client: direct and scheduled publish 409 there, and only there', async () => {
+    await setGate('off');
+    await setAutonomy('on');
+    try {
+      const { owner, orgId, tenantId } = await ownerWithMember('viewer');
+      const ownOrg = await secondOrg(owner);
+      expect(await bindClientPresetIfAbsent(tenantId, orgId, 'review-everything@1', 'test')).toBe(true);
+      const pageId = await draft(owner, orgId);
+      const pub = await owner.post(u(orgId, `/pages/${pageId}/publish`));
+      expect(pub.status, JSON.stringify(pub.body)).toBe(409);
+      expect(pub.body.details?.gate).toBe('cms-approval-gate');
+      const sched = await owner.post(u(orgId, `/pages/${pageId}/schedule`), { at: new Date(Date.now() + 3_600_000).toISOString() });
+      expect(sched.status, JSON.stringify(sched.body)).toBe(409);
+      expect(await status(owner, orgId, pageId)).toBe('draft');
+      // The review path stays open: submit, then approve, publishes the exact version.
+      expect((await owner.post(u(orgId, `/pages/${pageId}/submit`))).status).toBe(200);
+      expect(await pendingFor(owner, pageId)).toBeTruthy();
+      // The same person's org with no policy of its own publishes directly, as today.
+      const ownPage = await draft(owner, ownOrg);
+      const ownPub = await owner.post(u(ownOrg, `/pages/${ownPage}/publish`));
+      expect(ownPub.status, JSON.stringify(ownPub.body)).toBe(200);
+      expect(ownPub.body.status).toBe('published');
+    } finally {
+      await setAutonomy('off');
+    }
+  });
+
+  it("only the client's own rule counts: guarded and autopilot (notify-after) do not gate; a blocked rule does; autonomy off does not", async () => {
+    await setGate('off');
+    await setAutonomy('on');
+    try {
+      const { owner, orgId, tenantId } = await ownerWithMember('viewer');
+      expect(await bindClientPresetIfAbsent(tenantId, orgId, 'guarded@1', 'test')).toBe(true);
+      expect(await clientPolicyGatesPublish(tenantId, orgId), 'guarded: content.publish is notify-after').toBe(false);
+      const pageId = await draft(owner, orgId);
+      expect((await owner.post(u(orgId, `/pages/${pageId}/publish`))).status).toBe(200);
+
+      const other = await secondOrg(owner);
+      expect(await clientPolicyGatesPublish(tenantId, other), 'no policy of its own: the fallback preset does not gate').toBe(false);
+      await savePolicy({
+        tenantId, orgId: other, actor: 'test', expected: null,
+        input: { kind: 'custom', name: 'No agent publishing', basePreset: 'autopilot@1', rules: [{ actionClass: 'content.publish', default: { outcome: 'blocked', reason: 'people publish' } }] },
+      });
+      expect(await clientPolicyGatesPublish(tenantId, other), 'blocked for agents: a person goes through review').toBe(true);
+
+      await setAutonomy('off');
+      expect(await clientPolicyGatesPublish(tenantId, other), 'the policy applies only while autonomy is on').toBe(false);
+      const p2 = await draft(owner, other);
+      expect((await owner.post(u(other, `/pages/${p2}/publish`))).status).toBe(200);
+    } finally {
+      await setAutonomy('off');
+    }
+  });
+});
+

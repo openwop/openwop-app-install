@@ -141,3 +141,13 @@ __pycache__/
 
 # ADR 1234 cost sentinel: the real config names other products
 scripts/cost-sentinel/config.json
+
+# ADR 1215 P6a: upgrade-fixture Postgres dumps are release assets, fetched by hash
+backend/typescript/test/fixtures/upgrade/*/postgres.sql.gz
+
+# ADR 1253 D4: the image's two bundles, built on the deploy host by
+# scripts/prebuilt-image.mjs for ONE deploy and removed after it. Ignored so the
+# deploy's clean-tree check holds; `.gcloudignore` re-includes it for the upload.
+# `/**`, not the directory: a negation cannot re-include under an ignored directory.
+prebuilt/**
+prebuilt.building/

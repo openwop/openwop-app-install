@@ -384,7 +384,7 @@ describe('ADR 0954 D7 — the widget cannot write a grade', () => {
       holdGrantedWrite: async () => { held += 1; return { status: 'held' }; },
     });
     expect(held).toBe(1);
-    expect(await findContactByEmail(TENANT, email)).toBeNull();
+    expect(await findContactByEmail(TENANT, email, {})).toBeNull();
   });
 
   it('is hold-only: an auto-run grant is refused, and an auto-run surface still holds the call (no attach to an existing contact)', async () => {

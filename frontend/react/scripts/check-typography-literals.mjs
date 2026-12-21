@@ -14,7 +14,8 @@
  * expressed via keywords (`normal`, `bold`) — the migration target is the
  * TOKEN scale, and `em` sizes are relative (they follow the scale).
  */
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { firstPartyFiles } from './lib/firstPartyFiles.mjs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { readGateBaseline } from './gateBaseline.mjs';
@@ -26,14 +27,8 @@ const SRC = join(__dirname, '..', 'src');
 const SIZE_BASELINE = readGateBaseline('check-typography-literals', 'OPENWOP_FONTSIZE_BASELINE', 455);
 const WEIGHT_BASELINE = readGateBaseline('check-typography-literals', 'OPENWOP_FONTWEIGHT_BASELINE', 0);
 
-const walkCss = (dir, acc = []) => {
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    const p = join(dir, e.name);
-    if (e.isDirectory()) walkCss(p, acc);
-    else if (e.name.endsWith('.css')) acc.push(p);
-  }
-  return acc;
-};
+// ADR 1031 P3: firstPartyFiles skips a fork's top-level src/adopter/ (upstream's ratchet, upstream's code).
+const walkCss = (dir) => firstPartyFiles(dir, { src: SRC, file: (_, name) => name.endsWith('.css') });
 const css = walkCss(SRC).map((f) => readFileSync(f, 'utf8')).join('\n');
 
 const sizes = [...css.matchAll(/font-size\s*:\s*([^;}]+)/g)]

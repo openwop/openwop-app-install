@@ -1,17 +1,21 @@
 /**
- * Project Card + Row — the two cells of the §4.5 collection-view canon (rule 11)
- * for the Projects page. The Card fills a `.card-grid`; the Row fills a
- * `.surface-card.list-view`. Both derive their status chips + sub-line from the
- * SAME helpers below, so the grid and list views never diverge (the
- * `primaryAction`/`subLine` precedent on `/agents`). Composed from existing
- * primitives — no bespoke CSS.
+ * The Projects page's two views of the portfolio read (ADR 1094 / ADR 1271):
+ * the List is a `<DataTable>` (Project · Phase · Lead · Next), the Board a
+ * column of cards per phase. Both take their phase chip, second line, lead and
+ * next step from the SAME helpers below, so the two views never diverge (the
+ * `primaryAction`/`subLine` precedent on `/agents`). Every cell that opens a
+ * project is a `<Link>` (§4.5 rule 12).
  */
 
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Link } from 'react-router-dom';
-import { FolderIcon } from '../../ui/icons/index.js';
-import type { Project, ProjectStatus, ProjectHealth } from './projectsClient.js';
+import { Avatar } from '../../ui/Avatar.js';
+import type { DataColumn } from '../../ui/DataTable.js';
+import { ChevronRightIcon } from '../../ui/icons/index.js';
+import { formatDate } from '../../i18n/format.js';
+import type { PortfolioRow, ProjectStatus, ProjectHealth } from './projectsClient.js';
+import type { PhaseGroup, PhaseGrouping } from './projectPhases.js';
 
 // Status/health are project lifecycle markers, not run-states — but the §5.3
 // chip families read naturally here (text label + tone, so colour is never the
@@ -28,13 +32,6 @@ export const STATUS_CHIP: Record<ProjectStatus, string> = {
   done: 'chip--muted',
   archived: 'chip--muted',
 };
-const STATUS_KEY: Record<ProjectStatus, string> = {
-  planning: 'statusPlanning',
-  active: 'statusActive',
-  paused: 'statusPaused',
-  done: 'statusDone',
-  archived: 'statusArchived',
-};
 export const HEALTH_CHIP: Record<ProjectHealth, string> = {
   'on-track': 'chip--success',
   'at-risk': 'chip--warning',
@@ -46,75 +43,95 @@ const HEALTH_KEY: Record<ProjectHealth, string> = {
   'off-track': 'healthOffTrack',
 };
 
-/** The contextual one-liner from REAL fields — the charter goal/brief, else a
- *  no-charter fallback. Shared by Card + Row. */
-function projectSubLine(p: Project, t: TFunction): string {
-  return p.charter?.goal || p.charter?.brief || t('subNoCharter');
+const hrefOf = (r: PortfolioRow): string => `/projects/${encodeURIComponent(r.id)}`;
+
+/** The muted second line: the provider's subtitle (e.g. the client), else the goal. */
+function secondLine(r: PortfolioRow): string | undefined {
+  return r.subtitle || r.goal || undefined;
 }
 
-function ProjectChips({ p, t }: { p: Project; t: TFunction }): JSX.Element {
-  const status = p.charter?.status;
-  const health = p.charter?.health;
+/** The next step as one line: the text, then its date when it has one. */
+export function nextLine(r: PortfolioRow): string | undefined {
+  if (!r.next) return undefined;
+  return r.next.dueDate ? `${r.next.text} · ${formatDate(r.next.dueDate)}` : r.next.text;
+}
+
+/** The health a row shows: a provider's computed level, else the person's own. */
+function healthOf(r: PortfolioRow): ProjectHealth | null {
+  return r.health.computed?.level ?? r.health.manual;
+}
+
+/** The phase as a tonal chip. Built-in statuses keep their §5.3 tone. */
+export function PhaseChip({ row, grouping, groups }: { row: PortfolioRow; grouping: PhaseGrouping; groups: PhaseGroup[] }): JSX.Element {
+  const id = grouping.keyOf(row);
+  const label = groups.find((g) => g.id === id)?.label ?? id;
+  const tone = grouping.byProvider ? 'chip--accent' : STATUS_CHIP[row.status];
+  return <span className={`chip ${tone}`}>{label}</span>;
+}
+
+function RowChips({ r, t }: { r: PortfolioRow; t: TFunction }): JSX.Element | null {
+  const health = healthOf(r);
+  if (!health && r.visibility !== 'private' && r.facet !== 'feature' && r.facet !== 'campaign') return null;
   return (
-    <>
-      {status ? <span className={`chip ${STATUS_CHIP[status]}`}>{t(STATUS_KEY[status])}</span> : null}
+    <span className="u-flex u-gap-1 u-wrap u-items-center">
       {health ? <span className={`chip ${HEALTH_CHIP[health]}`}>{t(HEALTH_KEY[health])}</span> : null}
-      {p.visibility === 'private' ? <span className="chip chip--muted">{t('visibilityPrivate')}</span> : null}
+      {r.visibility === 'private' ? <span className="chip chip--muted">{t('visibilityPrivate')}</span> : null}
       {/* ADR 0852 — a feature is a project with a label; a campaign's project says whose it is. */}
-      {p.facet === 'feature' ? <span className="chip chip--accent">{t('facetFeature')}</span> : null}
-      {p.facet === 'campaign' ? <span className="chip chip--muted">{t('facetCampaign')}</span> : null}
-    </>
+      {r.facet === 'feature' ? <span className="chip chip--accent">{t('facetFeature')}</span> : null}
+      {r.facet === 'campaign' ? <span className="chip chip--muted">{t('facetCampaign')}</span> : null}
+    </span>
   );
 }
 
-function ProjectCounts({ p, t }: { p: Project; t: TFunction }): JSX.Element {
+function LeadCell({ r, t }: { r: PortfolioRow; t: TFunction }): JSX.Element {
+  if (!r.lead) return <span className="muted">{t('noLead')}</span>;
   return (
-    <>
-      <span>{t('workflowCount', { count: p.workflows.length })}</span>
-      {p.members && p.members.length > 0 ? <span>{t('memberCount', { count: p.members.length })}</span> : null}
-    </>
+    <span className="u-flex u-items-center u-gap-2">
+      <Avatar name={r.lead.name} hueKey={r.lead.ref} size={24} />
+      <span>{r.lead.name}</span>
+    </span>
   );
 }
 
-export function ProjectCard({ project: p }: { project: Project }): JSX.Element {
-  const { t } = useTranslation('projects');
-  return (
-    <Link to={`/projects/${encodeURIComponent(p.id)}`} className="surface-card u-flex u-flex-col u-gap-2">
-      <span className="u-flex u-items-center u-gap-2">
-        <FolderIcon size={16} aria-hidden /> <strong className="u-fs-14">{p.name}</strong>
-      </span>
-      <span className="muted u-fs-13">{projectSubLine(p, t)}</span>
-      <div className="u-flex u-gap-2 u-wrap u-items-center">
-        <ProjectChips p={p} t={t} />
-      </div>
-      <span className="muted u-fs-12 u-flex u-gap-3 u-wrap">
-        <ProjectCounts p={p} t={t} />
-      </span>
-    </Link>
-  );
-}
-
-export function ProjectRow({ project: p }: { project: Project }): JSX.Element {
-  const { t } = useTranslation('projects');
-  const href = `/projects/${encodeURIComponent(p.id)}`;
-  return (
-    <div className="list-row">
-      <Link to={href} className="list-row-id" title={t('openProject', { name: p.name })}>
-        <FolderIcon size={18} aria-hidden />
-        <span className="list-row-name-wrap">
-          <span className="list-row-name-line">
-            <span className="list-row-name">{p.name}</span>
+/** The List view's columns. The Project cell is the row header and the link. */
+export function projectColumns(t: TFunction, grouping: PhaseGrouping, groups: PhaseGroup[]): DataColumn<PortfolioRow>[] {
+  const orderOf = (r: PortfolioRow): number => groups.find((g) => g.id === grouping.keyOf(r))?.order ?? Number.MAX_SAFE_INTEGER;
+  return [
+    {
+      key: 'project', header: t('colProject'), rowHeader: true,
+      sortValue: (r) => r.name.toLowerCase(),
+      render: (r) => (
+        <span className="u-flex u-flex-col u-gap-1">
+          <span className="u-flex u-items-center u-gap-2 u-wrap">
+            <Link to={hrefOf(r)}><strong>{r.name}</strong></Link>
+            <RowChips r={r} t={t} />
           </span>
-          <span className="list-row-sub">{projectSubLine(p, t)}</span>
+          {secondLine(r) ? <span className="muted u-fs-13">{secondLine(r)}</span> : null}
         </span>
-      </Link>
-      <div className="list-row-meta">
-        <ProjectChips p={p} t={t} />
-        <ProjectCounts p={p} t={t} />
-      </div>
-      <div className="list-row-actions action-bar">
-        <Link to={href} className="btn secondary btn-sm">{t('openProjectAction')}</Link>
-      </div>
-    </div>
+      ),
+    },
+    { key: 'phase', header: t('colPhase'), sortValue: orderOf, render: (r) => <PhaseChip row={r} grouping={grouping} groups={groups} /> },
+    { key: 'lead', header: t('colLead'), sortValue: (r) => r.lead?.name.toLowerCase() ?? null, render: (r) => <LeadCell r={r} t={t} /> },
+    { key: 'next', header: t('colNext'), sortValue: (r) => r.next?.dueDate ?? null, render: (r) => <span className="muted">{nextLine(r) ?? t('noNext')}</span> },
+    {
+      key: 'open', header: <span className="sr-only">{t('openProjectAction')}</span>, align: 'right',
+      // The row's second way in, for a pointer; the name is its keyboard link.
+      render: (r) => <Link to={hrefOf(r)} tabIndex={-1} aria-hidden className="projects-row-open"><ChevronRightIcon size={18} aria-hidden /></Link>,
+    },
+  ];
+}
+
+/** One card in a Board column. The whole card is the link (§4.5 rule 12). */
+export function ProjectBoardCard({ row: r }: { row: PortfolioRow }): JSX.Element {
+  const { t } = useTranslation('projects');
+  const next = nextLine(r);
+  return (
+    <Link to={hrefOf(r)} className="surface-card u-flex u-flex-col u-gap-2" title={t('openProject', { name: r.name })}>
+      <strong className="u-fs-14">{r.name}</strong>
+      {secondLine(r) ? <span className="muted u-fs-13">{secondLine(r)}</span> : null}
+      <RowChips r={r} t={t} />
+      {r.lead ? <LeadCell r={r} t={t} /> : null}
+      {next ? <span className="muted u-fs-12">{next}</span> : null}
+    </Link>
   );
 }

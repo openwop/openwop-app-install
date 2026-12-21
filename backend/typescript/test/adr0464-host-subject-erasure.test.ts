@@ -28,7 +28,7 @@ import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
-import { eraseSubject, registerSubjectEraser, registerSubjectKeyResolver, __resetSubjectErasers, __resetSubjectKeyResolvers } from '../src/host/subjectErasure.js';
+import { eraseSubject, registerSubjectEraser, registerSubjectKeyResolver, registeredSubjectEraserIds, __resetSubjectErasers, __resetSubjectKeyResolvers } from '../src/host/subjectErasure.js';
 import { ERASED, ERASED_USER_REF } from '../src/host/subjectErasureRedaction.js';
 import { registerHostSubjectErasers } from '../src/host/hostSubjectErasers.js';
 
@@ -486,11 +486,13 @@ describe('ADR 0464 — host fan-out wiring (eraseSubject reaches host stores)', 
     // pack deny store's (registerPackEnablementErasure), both moved to host when their
     // features left core, and core-shrink Wave 4 (ADR 1241 U13) the intent-ledger
     // store's eraser (registerIntentLedgerErasure → eraseIntentLedgerSubject), moved to
-    // host with its store when the product half left for chat-extras: exactly 45 erasers
+    // host with its store when the product half left for chat-extras, and ADR 1170 P3
+    // the stored access exports' eraser (registerSubjectExportLinkErasure →
+    // eraseSubjectExportLinks): exactly 46 erasers
     // `registerHostSubjectErasers` registers (host/hostSubjectErasers.ts).
     // Adding or removing one there must update this number — a dropped eraser is
     // no longer silently tolerated.
-    expect(res.total).toBe(45);
+    expect(res.total).toBe(46);
     expect(res.failed).toBe(0);
 
     expect((await kanban.getCard(card.id))?.assigneeId).toBe(ERASED);
@@ -524,3 +526,29 @@ describe('R2 CN-SP-1 — a throwing subject-key RESOLVER makes the erasure incom
   });
 });
 
+describe('ADR 1237 P2 — a second boot re-registers an inline eraser; it must run once, not twice', () => {
+  beforeEach(() => { __resetSubjectErasers(); __resetSubjectKeyResolvers(); });
+
+  // Sabotage-witnessed: red when registerSubjectEraser appends a re-created inline
+  // eraser instead of replacing it (the eraser runs twice and is listed twice).
+  it('the same inline eraser registered by two boots is registered, run and reported once', async () => {
+    const erased: string[] = [];
+    // A feature's register() builds its eraser inline, so each boot makes a new function object.
+    const boot = (): void => registerSubjectEraser(async function eraseInlineFeature(_t, key) { erased.push(key); });
+    boot();
+    boot();
+    expect(registeredSubjectEraserIds().filter((id) => id === 'eraseInlineFeature')).toHaveLength(1);
+    const r = await eraseSubject('tBoot2', 'user:gamma');
+    expect(erased).toEqual(['user:gamma']);
+    expect(r.failed).toBe(0);
+  });
+
+  it('two erasers that share a name but not a body are both kept (the dedupe never drops a different eraser)', async () => {
+    const erased: string[] = [];
+    registerSubjectEraser(async function eraseSameName(_t, key) { erased.push(`a:${key}`); });
+    registerSubjectEraser(async function eraseSameName(_t, key) { erased.push(`b:${key}`); });
+    expect(registeredSubjectEraserIds().filter((id) => id === 'eraseSameName')).toHaveLength(2);
+    await eraseSubject('tBoot2', 'user:delta');
+    expect(erased.sort()).toEqual(['a:user:delta', 'b:user:delta']);
+  });
+});

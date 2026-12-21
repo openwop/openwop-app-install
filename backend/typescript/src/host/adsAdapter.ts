@@ -538,9 +538,17 @@ export function dispatchBelongsToOrg(row: Pick<DispatchLedgerRow, 'campaignId' |
 /** ADR 1022 D5 (M1) — the org a cap check asks about. The ledger's stamped org
  *  wins: the chain lane builds the adapter with `orgId: run.tenantId`, which
  *  is not the client org of the campaign it touches. An unledgered campaign
- *  falls back to the adapter's org, as before. */
-async function capTargetOrg(deps: BrokeredEgressDeps, platform: AdPlatform, campaignId: string): Promise<{ orgId?: string; orgVerified?: true }> {
-  const row = (await listTenantDispatchRecords(deps.tenantId)).find((r) => r.platform === platform && r.platformCampaignId === campaignId && r.orgId !== undefined);
+ *  falls back to the adapter's org, as before.
+ *
+ *  Only a row on the WRITTEN ad account counts (ADR 0571 review follow-up),
+ *  matched the way `orgOwnsAdCampaign` matches: a platform campaign id is
+ *  unique per account, not per tenant, so another client's row for the same id
+ *  on another account must never name the org (and earn `orgVerified`). A
+ *  tombstoned row with no account id cannot vouch for one, so it never matches. */
+async function capTargetOrg(deps: BrokeredEgressDeps, platform: AdPlatform, adAccountId: string, campaignId: string): Promise<{ orgId?: string; orgVerified?: true }> {
+  const acct = (a: string): string => a.replace(/^act_/, '').replace(/[^0-9]/g, '');
+  const account = acct(adAccountId);
+  const row = (await listTenantDispatchRecords(deps.tenantId)).find((r) => r.platform === platform && r.platformCampaignId === campaignId && r.adAccountId !== undefined && acct(r.adAccountId) === account && r.orgId !== undefined);
   if (row?.orgId) return { orgId: row.orgId, orgVerified: true };
   return deps.orgId ? { orgId: deps.orgId } : {};
 }
@@ -551,12 +559,20 @@ async function capTargetOrg(deps: BrokeredEgressDeps, platform: AdPlatform, camp
  *  else the one org every ledger row for this campaign names (the chain lane
  *  builds the adapter with `orgId: run.tenantId`); else, for an unledgered
  *  campaign, the acting org. '' = ambiguous or unknown, and the stamp is
- *  skipped rather than written under a guessed org. */
-async function deliveryRequestOrg(deps: BrokeredEgressDeps, platform: AdPlatform, campaignId: string): Promise<string> {
+ *  skipped rather than written under a guessed org.
+ *
+ *  Only ledger rows on the WRITTEN ad account count (review follow-up to PR
+ *  7080), the way `orgOwnsAdCampaign` matches: a platform campaign id is unique
+ *  per account, not per tenant, so another client's row for the same id on a
+ *  different account must never decide this stamp's org. A tombstoned row with
+ *  no account id cannot vouch for one, so it never matches. */
+const normAdAccount = (a: string): string => a.replace(/^act_/, '').replace(/[^0-9]/g, '');
+async function deliveryRequestOrg(deps: BrokeredEgressDeps, platform: AdPlatform, adAccountId: string, campaignId: string): Promise<string> {
   const acting = await adsActingOrg(deps).catch(() => ({ refused: 'forbidden_scope' as const }));
   const actingOrg = 'orgId' in acting ? acting.orgId : undefined;
+  const account = normAdAccount(adAccountId);
   const orgs = new Set((await listTenantDispatchRecords(deps.tenantId).catch(() => []))
-    .filter((r) => r.platform === platform && r.platformCampaignId === campaignId && r.orgId !== undefined)
+    .filter((r) => r.platform === platform && r.platformCampaignId === campaignId && r.adAccountId !== undefined && normAdAccount(r.adAccountId) === account && r.orgId !== undefined)
     .map((r) => r.orgId as string));
   if (actingOrg && orgs.has(actingOrg)) return actingOrg;
   if (orgs.size === 1) return [...orgs][0]!;
@@ -2513,7 +2529,7 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
       if (capIncreaseChecker) {
         let block: { capId: string; reason: string } | null;
         try {
-          block = await capIncreaseChecker(deps.tenantId, { platform: args.platform, adAccountId: args.adAccountId, campaignId: args.campaignId, ...(await capTargetOrg(deps, args.platform, args.campaignId)) }, args.dailyBudgetMinor);
+          block = await capIncreaseChecker(deps.tenantId, { platform: args.platform, adAccountId: args.adAccountId, campaignId: args.campaignId, ...(await capTargetOrg(deps, args.platform, args.adAccountId, args.campaignId)) }, args.dailyBudgetMinor);
         } catch { return { outcome: 'failed', error: 'cap_unreadable' }; }
         if (block) {
           // A cap stops increases only. A decrease needs the live budget to
@@ -2614,7 +2630,7 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
       if (current.status === 'removed') return { outcome: 'failed', error: 'campaign_removed' };
       if (current.status === args.status) {
         // ADR 0571 D4 — already in the asked state: still the status this app asked for.
-        await stampDeliveryRequest(deps.tenantId, await deliveryRequestOrg(deps, args.platform, args.campaignId), args.platform, args.campaignId, { status: args.status, by: args.reason.kind, at: new Date().toISOString() });
+        await stampDeliveryRequest(deps.tenantId, await deliveryRequestOrg(deps, args.platform, args.adAccountId, args.campaignId), args.platform, args.campaignId, { status: args.status, by: args.reason.kind, at: new Date().toISOString() });
         return { outcome: 'unchanged', platform: args.platform, status: args.status };
       }
 
@@ -2631,7 +2647,7 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
         if (capChecker) {
           let cap: AdsCapVerdict;
           try {
-            cap = await capChecker(deps.tenantId, { platform: args.platform, adAccountId: args.adAccountId, campaignId: args.campaignId, ...(await capTargetOrg(deps, args.platform, args.campaignId)) });
+            cap = await capChecker(deps.tenantId, { platform: args.platform, adAccountId: args.adAccountId, campaignId: args.campaignId, ...(await capTargetOrg(deps, args.platform, args.adAccountId, args.campaignId)) });
           } catch { return { outcome: 'refused', error: 'policy_unreadable' }; }
           if (cap.verdict !== 'ok') return { outcome: 'refused', error: cap.verdict, capId: cap.capId };
           launchCeiling = cap.ceiling;
@@ -2739,7 +2755,7 @@ export function makeAdsAdapter(deps: BrokeredEgressDeps): AdsAdapter {
       if (undone) return undone;
       // ADR 0571 D4 — the platform confirmed it: record what this app asked for.
       // (An undone late launch returned above; its own pause stamped `paused`.)
-      await stampDeliveryRequest(deps.tenantId, await deliveryRequestOrg(deps, args.platform, args.campaignId), args.platform, args.campaignId, { status: args.status, by: args.reason.kind, at: new Date().toISOString() });
+      await stampDeliveryRequest(deps.tenantId, await deliveryRequestOrg(deps, args.platform, args.adAccountId, args.campaignId), args.platform, args.campaignId, { status: args.status, by: args.reason.kind, at: new Date().toISOString() });
       return { outcome: 'updated', platform: args.platform, status: args.status, ...(ceilingNote ? { ceiling: ceilingNote } : {}) };
     },
     async getCampaignBudget(args) {

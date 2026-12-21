@@ -28,7 +28,9 @@ const { CampaignOpsError } = await import('../campaignOpsClient.js');
 const AT = '2026-12-01T00:00:00Z';
 const role = (roleId: string, name: string, scopes: string[]): Access.CustomRole => ({ roleId, orgId: 'org-1', tenantId: 't', name, scopes, createdAt: AT, updatedAt: AT });
 const APPROVER = role('r-approver', 'Approver', ['workspace:read', 'workspace:write', 'approvals:respond']);
-const READER = role('r-reader', 'Read and answer', ['workspace:read', 'approvals:respond']);
+// ADR 1258: answering approvals is enough to vote; a role that can only read cannot.
+const READER = role('r-reader', 'Read only', ['workspace:read']);
+const ANSWERER = role('r-answer', 'Read and answer', ['workspace:read', 'approvals:respond']);
 const client = (over: Partial<ClientAccount> = {}): ClientAccount => ({ tenantId: 't', orgId: 'org-1', displayName: 'Acme', status: 'active', mode: 'live', approvalPolicy: 'client_and_agency', createdAt: AT, updatedAt: AT, ...over });
 const onClientChanged = vi.fn();
 
@@ -49,11 +51,12 @@ describe('GOV-01 — name the roles that vote for the agency', () => {
     render(<AgencyApproverRoles client={client()} onClientChanged={onClientChanged} />);
     await openList();
     expect((screen.getByLabelText('Approver') as HTMLInputElement).disabled).toBe(false);
-    const reader = screen.getByLabelText(/^Read and answer/) as HTMLInputElement;
+    const reader = screen.getByLabelText(/^Read only/) as HTMLInputElement;
     expect(reader.disabled).toBe(true);
-    expect(screen.getByText(/Cannot vote: this role must be able to respond to approvals and to edit this client’s work/)).toBeTruthy();
+    expect(screen.getByText(/Cannot vote: this role must be able to respond to approvals\./)).toBeTruthy();
     expect(canVoteForAgency(APPROVER)).toBe(true);
     expect(canVoteForAgency(READER)).toBe(false);
+    expect(canVoteForAgency(ANSWERER), 'ADR 1258: no edit right needed').toBe(true);
     expect(canVoteForAgency(role('x', 'x', ['workspace:write']))).toBe(false);
   });
 

@@ -19,7 +19,8 @@ import { addContactIdentifier, createContact, getContact } from '../src/features
 import { mergeContacts } from '../src/features/crm/crmMergeService.js';
 import { listMergeEvents, type MergeEvent } from '../src/features/crm/crmMergeEventsService.js';
 import { resolveContactIdByIdentifier } from '../src/features/crm/contactIdentityService.js';
-import { CrmAmbiguousAddressError, ERASED_VALUE, eraseCrmSubject, exportCrmSubject } from '../src/features/crm/erasure.js';
+import { CrmAmbiguousAddressError, ERASED_VALUE, eraseCrmSubject, exportCrmSubject, unmergeAddressForErasure } from '../src/features/crm/erasure.js';
+import { createOrg } from '../src/host/accessControlService.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { registerSubjectEraser } from '../src/host/subjectErasure.js';
 import { exportSubject } from '../src/host/subjectExport.js';
@@ -51,7 +52,7 @@ describe('ADR 1245 D1/D2 — an address merged into the client erases only its o
     const spouse = await person(t, 'Bob');
     await mergeContacts(t, client, spouse);
     // Positive control: before the fix, this is the resolution that wiped the client.
-    expect(await resolveContactIdByIdentifier(t, 'email', mail(t, 'Bob'))).toBe(client);
+    expect(await resolveContactIdByIdentifier(t, 'email', mail(t, 'Bob'), {})).toBe(client);
 
     const out = await eraseSubject(t, mail(t, 'Bob'));
     expect(out.failed, JSON.stringify(out)).toBe(0);
@@ -70,8 +71,8 @@ describe('ADR 1245 D1/D2 — an address merged into the client erases only its o
 
     const ev = (await listMergeEvents(t)).find((e) => e.sourceId === spouse)!;
     expect(ev.unmergedAt, 'the merge event was consumed by the unmerge').toBeTruthy();
-    expect(await resolveContactIdByIdentifier(t, 'email', mail(t, 'Bob')), 'the address resolves to nobody now').toBeNull();
-    expect(await resolveContactIdByIdentifier(t, 'email', mail(t, 'Ann')), "the client's own address still resolves to the client").toBe(client);
+    expect(await resolveContactIdByIdentifier(t, 'email', mail(t, 'Bob'), {}), 'the address resolves to nobody now').toBeNull();
+    expect(await resolveContactIdByIdentifier(t, 'email', mail(t, 'Ann'), {}), "the client's own address still resolves to the client").toBe(client);
   });
 
   it('a multi-hop chain (C into B, then B into A): erasing c restores B and C and erases only C', async () => {
@@ -81,7 +82,7 @@ describe('ADR 1245 D1/D2 — an address merged into the client erases only its o
     const c = await person(t, 'Cyd');
     await mergeContacts(t, b, c);
     await mergeContacts(t, a, b);
-    expect(await resolveContactIdByIdentifier(t, 'email', mail(t, 'Cyd'))).toBe(a);
+    expect(await resolveContactIdByIdentifier(t, 'email', mail(t, 'Cyd'), {})).toBe(a);
 
     const out = await eraseSubject(t, mail(t, 'Cyd'));
     expect(out.failed, JSON.stringify(out)).toBe(0);
@@ -203,7 +204,7 @@ describe('ADR 1245 D5 — an address BOTH contacts held is ambiguous: CRM erases
     expect((await getContact(client))!.name).toBe('Ann');
     expect((await getContact(spouse))!.mergedInto).toBe(client);
     expect((await listMergeEvents(t)).find((e) => e.sourceId === spouse)!.unmergedAt).toBeUndefined();
-    expect(await resolveContactIdByIdentifier(t, 'phone', shared), 'the client keeps its own phone').toBe(client);
+    expect(await resolveContactIdByIdentifier(t, 'phone', shared, {}), 'the client keeps its own phone').toBe(client);
   });
 
   it('a phone only B held still unmerges and erases only B', async () => {
@@ -241,7 +242,7 @@ describe('ADR 1245 D5 — an address BOTH contacts held is ambiguous: CRM erases
     const a = (await getContact(client))!;
     expect(a.name).toBe('Ann');
     expect(a.identifiers?.map((i) => i.value), 'the unmerge leaves the client its own phone').toContain(shared);
-    expect(await resolveContactIdByIdentifier(t, 'phone', shared), 'and the phone still resolves to the client').toBe(client);
+    expect(await resolveContactIdByIdentifier(t, 'phone', shared, {}), 'and the phone still resolves to the client').toBe(client);
     const b = (await getContact(spouse))!;
     expect(b.mergedInto).toBeUndefined();
     expect(b.name).toBe(ERASED_VALUE);
@@ -495,6 +496,87 @@ describe('ADR 1245 D5 — an address BOTH contacts held is ambiguous: CRM erases
   });
 });
 
+// ADR 1256 P3 — one address is one contact PER CLIENT, and a merge never crosses clients,
+// so the same person can have a merge chain in each. An erasure is the person's across the
+// workspace (D6): every client's chain is walked and unmerged, never only the first.
+describe('ADR 1256 P3 — the same address in two clients, each with its own merge', () => {
+  async function twoClients(): Promise<{ t: string; email: string; a: { client: string; spouse: string }; b: { client: string; spouse: string } }> {
+    const t = tenant();
+    const orgA = (await createOrg({ tenantId: t, createdBy: t, name: 'Alpha' })).orgId;
+    const orgB = (await createOrg({ tenantId: t, createdBy: t, name: 'Bravo' })).orgId;
+    const email = mail(t, 'Bob');
+    const pair = async (orgId: string, tag: string): Promise<{ client: string; spouse: string }> => {
+      const client = (await createContact({ tenantId: t, orgId, name: `Ann ${tag}`, email: mail(t, `Ann${tag}`), address: `Ann ${tag} Street` })).contactId;
+      const spouse = (await createContact({ tenantId: t, orgId, name: `Bob ${tag}`, email, address: `Bob ${tag} Street` })).contactId;
+      await mergeContacts(t, client, spouse);
+      expect(await resolveContactIdByIdentifier(t, 'email', email, { orgId }), `precondition: ${tag}'s client holds the address`).toBe(client);
+      return { client, spouse };
+    };
+    return { t, email, a: await pair(orgA, 'A'), b: await pair(orgB, 'B') };
+  }
+
+  it('the access export resolves to both spouses and to neither client, and unmerges nothing', async () => {
+    const { t, email, a, b } = await twoClients();
+    const { keys } = await resolveLinkedSubjectKeys(t, email);
+    expect(keys.has(a.spouse) && keys.has(b.spouse), 'every client\'s copy of the person').toBe(true);
+    expect(keys.has(a.client) || keys.has(b.client), 'never a client the address was merged into').toBe(false);
+    expect((await getContact(b.spouse))!.mergedInto, 'an export is read only').toBe(b.client);
+  });
+
+  it('an erasure unmerges BOTH chains first, erases both spouses, and leaves both clients intact', async () => {
+    const { t, email, a, b } = await twoClients();
+    const out = await eraseSubject(t, email);
+    expect(out.failed, JSON.stringify(out)).toBe(0);
+    for (const { client, spouse } of [a, b]) {
+      const c = (await getContact(client))!;
+      expect([c.name.startsWith('Ann'), c.mergedInto], 'the client is not erased').toEqual([true, undefined]);
+      const s = (await getContact(spouse))!;
+      expect([s.mergedInto, s.name, s.email], 'the spouse was unmerged, then erased').toEqual([undefined, ERASED_VALUE, undefined]);
+    }
+    expect(await unmergeAddressForErasure(t, email), 'nothing left to unmerge').toBe(0);
+  });
+
+  it('a number two clients hold: erasing it reaches both clients\' contacts', async () => {
+    const t = tenant();
+    const orgA = (await createOrg({ tenantId: t, createdBy: t, name: 'Alpha' })).orgId;
+    const orgB = (await createOrg({ tenantId: t, createdBy: t, name: 'Bravo' })).orgId;
+    const phone = `+1555910${String(n).padStart(4, '0')}`;
+    const inA = (await createContact({ tenantId: t, orgId: orgA, name: 'Phil A', phone })).contactId;
+    const inB = (await createContact({ tenantId: t, orgId: orgB, name: 'Phil B', phone })).contactId;
+    const out = await eraseSubject(t, phone);
+    expect(out.failed, JSON.stringify(out)).toBe(0);
+    for (const id of [inA, inB]) expect((await getContact(id))!.name, id).toBe(ERASED_VALUE);
+  });
+
+  it('a client contact\'s own number is one of the keys a request by its email reaches', async () => {
+    const t = tenant();
+    const orgA = (await createOrg({ tenantId: t, createdBy: t, name: 'Alpha' })).orgId;
+    const phone = `+1555920${String(n).padStart(4, '0')}`;
+    const email = mail(t, 'Pat');
+    const id = (await createContact({ tenantId: t, orgId: orgA, name: 'Pat A', email, phone })).contactId;
+    const { keys } = await resolveLinkedSubjectKeys(t, email);
+    expect(keys.has(id)).toBe(true);
+    expect(keys.has(phone), 'the number is indexed to this contact in ITS client').toBe(true);
+  });
+
+  it('a client\'s claim on one of the subject\'s addresses, left by a contact that is gone, is removed', async () => {
+    const t = tenant();
+    const orgA = (await createOrg({ tenantId: t, createdBy: t, name: 'Alpha' })).orgId;
+    const email = mail(t, 'Gail');
+    const other = mail(t, 'Gail.work');
+    const id = (await createContact({ tenantId: t, orgId: orgA, name: 'Gail A', email })).contactId;
+    await addContactIdentifier(id, t, { type: 'email', value: other, source: 'manual' });
+    // The second address's claim in client A, held by a contact row that no longer exists.
+    const claims = new DurableCollection<{ claimId: string; tenantId: string; contactId: string; orgId?: string; claimedAt?: string }>('crm:contactkeyclaim', (c) => c.claimId, undefined, (c) => c.tenantId);
+    const claimId = `${t}::email::${other}::org::${orgA}`;
+    await claims.put({ claimId, tenantId: t, contactId: 'contact-that-is-gone', orgId: orgA, claimedAt: '2026-01-01T00:00:00.000Z' });
+    const out = await eraseSubject(t, email);
+    expect(out.failed, JSON.stringify(out)).toBe(0);
+    expect((await getContact(id))!.name).toBe(ERASED_VALUE);
+    expect(await claims.get(claimId), 'the claim key holds the address').toBeNull();
+  });
+});
+
 describe('ADR 1245 D4 — the access export by a merged address never returns the client', () => {
   it('exports the merged-away contact, resolves no key to the client, and unmerges nothing', async () => {
     const t = tenant();
@@ -522,7 +604,7 @@ describe('ADR 1245 with ADR 0464 §10: an address a merge brought, with no index
   /** The entry a process that died before its index write never made. */
   async function dropIndexEntry(t: string, email: string): Promise<void> {
     await new DurableCollection<{ key: string; tenantId: string }>('cdp:contact-ident', (r) => r.key, undefined, (r) => r.tenantId).delete(`${t}::email::${email}`);
-    expect(await resolveContactIdByIdentifier(t, 'email', email), 'unindexed, or this proves nothing').toBeNull();
+    expect(await resolveContactIdByIdentifier(t, 'email', email, {}), 'unindexed, or this proves nothing').toBeNull();
   }
   async function merged(): Promise<{ t: string; client: string; spouse: string; phone: string; x: string }> {
     const t = tenant();
@@ -548,7 +630,7 @@ describe('ADR 1245 with ADR 0464 §10: an address a merge brought, with no index
     const keys = recorded.filter((r) => r.tenantId === t).map((r) => r.key);
     expect(keys).toEqual(expect.arrayContaining([spouse, phone]));
     expect(keys, 'no eraser of any feature is handed the client').not.toContain(client);
-    expect(await resolveContactIdByIdentifier(t, 'email', mail(t, 'Ann'))).toBe(client);
+    expect(await resolveContactIdByIdentifier(t, 'email', mail(t, 'Ann'), {})).toBe(client);
   });
 
   it('walks a chain of merges to its end', async () => {

@@ -11,6 +11,7 @@
  */
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { MeasureLinks } from './MeasureLinks.js';
 import type { TFunction } from 'i18next';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '../../ui/Button.js';
@@ -25,6 +26,7 @@ import {
   getCampaignResults, syncPlatformNow, LIVE_SYNC_PLATFORMS,
   type CampaignResults, type LiveSyncPlatform, type PacingSection, type PerformanceSection, type ResultsSection, type TrackingSection,
 } from './resultsClient.js';
+import { ExperimentSuggestionCard } from './CampaignNextMoves.js';
 
 export const CAMPAIGN_ANALYST_AGENT = 'vendor.openwop-app.campaign-intel.agents.intelligence-analyst';
 const isLiveSync = (p: string): p is LiveSyncPlatform => (LIVE_SYNC_PLATFORMS as readonly string[]).includes(p);
@@ -98,6 +100,9 @@ export function CampaignResultsPanel({ campaign, intelVisible }: { campaign: Mar
           </Button>
         ) : null}
       </div>
+      {/* ADR 1154 P6 — Performance (import, live sync) and Intelligence (every
+          campaign's budget) for this client: the pages Measure is fed from. */}
+      <MeasureLinks orgId={campaign.orgId} />
 
       {s.performance?.status === 'unavailable' ? <Notice variant="info">{t('resultsConnectorsOff')}</Notice> : null}
       {perf && perf.recordCount === 0 ? <InlineState kind="empty" message={t('resultsEmpty')} /> : null}
@@ -126,6 +131,9 @@ export function CampaignResultsPanel({ campaign, intelVisible }: { campaign: Mar
           </ul>
         </div>
       ) : null}
+
+      {/* ADR 1246 D8 / P7 — the suggested experiment, from the same read. */}
+      <ExperimentSuggestionCard campaign={campaign} section={s.experiment} />
 
       {intelOff ? <div className="u-mt-3"><Notice variant="info">{t('resultsIntelOff')}</Notice></div> : null}
       {failedKeys.length > 0 ? (

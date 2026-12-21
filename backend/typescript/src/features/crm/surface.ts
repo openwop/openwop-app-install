@@ -26,6 +26,7 @@
  * The fork guard is the pack's `role:"side-effect"` classification (ADR 0627 D1).
  */
 
+import { canSeeContact, claimContactForClient, contactViewer, requireWritableContact } from './contactVisibility.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import type { HostEventOrigin } from '../../host/hostEventDispatcher.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface, type FeatureSurfaceOrgPolicy } from '../../host/featureSurfaces.js';
@@ -57,7 +58,9 @@ import {
   subjectErasureState,
   parseStage,
   recordContactTriageResult,
+  type Contact,
 } from './contactsService.js';
+import { resolveContactIdsByIdentifier } from './contactIdentityService.js';
 import { isWorkspaceMember } from '../../host/accessControlService.js';
 import { convertContact as svcConvertContact } from './convertService.js';
 import { gradeLeadForRun, modelAt } from './leadIntel/grading.js';
@@ -296,15 +299,17 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
   };
   const emit = { actor, origin } as const;
 
-  /** Tenant-guarded contact fetch (mirrors `routes.ts`'s inline guard before
-   *  every contact PATCH — `getContact` itself carries no tenant check).
-   *  Refuses a tombstoned (merged-away) contact — "guard tombstoned contacts". */
+  /** Tenant-guarded contact fetch for a WRITE (mirrors `routes.ts`'s
+   *  `writableContact` before every contact PATCH — `getContact` itself carries no
+   *  tenant check). Refuses a tombstoned (merged-away) contact — "guard tombstoned
+   *  contacts". ADR 1256 D2 (#7117 post-merge review): a run acting for a person
+   *  writes only the contacts that person may change — another client's contact is
+   *  the same 404 a missing one is, a read-only one 403. A run with no acting
+   *  person resolves as `SEES_ALL`, as every surface treats it. */
   async function loadOwnedContact(contactId: string) {
     const c = await ctGetContact(contactId);
-    if (!c || c.tenantId !== tenantId || c.mergedInto) {
-      throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId });
-    }
-    return c;
+    const owned = c && c.tenantId === tenantId && !c.mergedInto ? c : null;
+    return requireWritableContact(await contactViewer(tenantId, scope.actingUserId), owned, contactId);
   }
 
   /** Link validators bound to this scope's tenant(+org) — CRMGAP-11's shared
@@ -378,7 +383,9 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
     segmentVocabulary: async () => ({ ...segmentVocabulary() }),
     validateSegment: async (args) => ({ ...validateSegmentDraft(args.filters) }),
     listSegmentMembers: async (args) => {
-      const members = await resolveSegmentMembers(tenantId, requireStr(args.segmentId, 'segmentId'));
+      // ADR 1256 D2 — the acting person's visible contacts only (no person: all).
+      const v = await contactViewer(tenantId, scope.actingUserId);
+      const members = await resolveSegmentMembers(tenantId, requireStr(args.segmentId, 'segmentId'), v.all ? undefined : (c) => canSeeContact(v, c));
       return { members: members.map(project) };
     },
     // ADR 0265 / CDP-C — the segment-author copilot's PERSIST leg (the draft→
@@ -442,11 +449,13 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
     },
 
     /** ADR 0837 D7 — one contact, tenant-guarded; a merged-away contact is
-     *  `null` (the `crm-ops.triage` read). Contacts are the tenant rolodex, not
-     *  territory-scoped, so there is no visibility filter here. */
+     *  `null` (the `crm-ops.triage` read). ADR 1256 D2 — and `null` when the acting
+     *  person cannot see it (its client is not theirs, or it is not assigned and they
+     *  are not a workspace admin); a run with no acting person sees every contact. */
     getContact: async (args) => {
       const c = await ctGetContact(requireStr(args.contactId, 'contactId'));
-      return { contact: c && c.tenantId === tenantId && !c.mergedInto ? project(c) : null };
+      const ok = c && c.tenantId === tenantId && !c.mergedInto && canSeeContact(await contactViewer(tenantId, scope.actingUserId), c);
+      return { contact: ok ? project(c) : null };
     },
 
     /** ADR 0837 D7 — record a triage result for THIS run (`superseded` when the
@@ -612,6 +621,10 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
     convertContact: async (args) => {
       const orgId = requireStr(args.orgId, 'orgId');
       const contactId = requireStr(args.contactId, 'contactId');
+      // ADR 1256 D2 (#7117 post-merge review) — the SAME guard the HTTP convert
+      // runs: the acting person must be able to change the contact, another
+      // client's contact is refused, and a not-assigned one is assigned to `orgId`.
+      await claimContactForClient({ tenantId, orgId, contactId, viewer: await contactViewer(tenantId, scope.actingUserId), actor });
       const result = await svcConvertContact({
         tenantId,
         orgId,
@@ -947,12 +960,31 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
       return { success: true };
     },
 
-    /** Tenant-wide email → contact match (ADR 0252 §2 — never creates; no by-
-     *  email index exists, so this bounds to `listContacts` + an in-memory find). */
+    /** Tenant-wide email → contact match (ADR 0252 §2 — never creates).
+     *  ADR 1256 P3 — an address can be one contact per client, and this caller (the
+     *  Gmail sync, a workspace member's mailbox) names no client. It matches the
+     *  workspace's own (not-assigned) contact when there is one, else the contact of
+     *  the ONE client that holds the address. Held by several clients only, it
+     *  matches none: logging the mail on one of them would show that client's people
+     *  mail that may be about another client. */
     findContactByEmail: async (args) => {
       const email = requireStr(args.email, 'email');
-      const contact = await ctFindContactByEmail(tenantId, email);
-      return { contactId: contact ? contact.contactId : null };
+      // ADR 1256 D2 (#7117 post-merge review) — a run acting for a person matches
+      // only a contact that person can see; an unseen match is no match.
+      const visible = async (c: Contact | null): Promise<{ contactId: string | null }> => {
+        if (!c) return { contactId: null };
+        if (scope.actingUserId && !canSeeContact(await contactViewer(tenantId, scope.actingUserId), c)) return { contactId: null };
+        return { contactId: c.contactId };
+      };
+      const own = await ctFindContactByEmail(tenantId, email, {});
+      if (own) return visible(own);
+      const clients = new Set<string>();
+      for (const id of await resolveContactIdsByIdentifier(tenantId, 'email', email)) {
+        const holder = await ctGetContact(id);
+        if (holder?.tenantId === tenantId && holder.orgId) clients.add(holder.orgId);
+      }
+      if (clients.size !== 1) return { contactId: null };
+      return visible(await ctFindContactByEmail(tenantId, email, { orgId: [...clients][0]! }));
     },
 
     /** Append a metadata-only Gmail email activity (ADR 0252 §1) — idempotent

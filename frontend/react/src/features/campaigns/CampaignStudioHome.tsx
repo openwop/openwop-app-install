@@ -6,7 +6,9 @@
  *   - **Needs you**: campaigns with something waiting on a person, counted in
  *     the heading. Each item names its step (a chip), what to do and why, and
  *     opens that step. Only a waiting decision opens Review (ADR 1154 D5: a
- *     filtered view of the one inbox, never a second queue).
+ *     filtered view of the one inbox, never a second queue). Then the client
+ *     requests that wait on the agency (ADR 1154 P6: a question to answer, a
+ *     change to send for review), each opening the request in Operations.
  *   - **Campaigns**: filtered All / In progress / Live / Archived, with the
  *     server's count in each. A row shows the campaign and its goal ("Goal not
  *     set yet" when none is recorded), where it is ("<Step>, step N of 6"),
@@ -45,7 +47,7 @@ import { useOrgSelection } from '../../ui/useOrgSelection.js';
 import { formatRelativeTime } from '../../i18n/format.js';
 import { CAMPAIGN_STRATEGIST_AGENT, campaignForBrief, createCampaignWithBrief, listOrgs } from '../campaign-orchestration/campaignStudioClient.js';
 import {
-  CAMPAIGN_STEPS, HOME_VIEWS, campaignStepPath, getCampaignHome,
+  CAMPAIGN_STEPS, HOME_VIEWS, campaignStepPath, clientRequestPath, getCampaignHome,
   type CampaignHome, type CampaignStep, type HomeCampaign, type HomeView,
 } from '../campaign-orchestration/progressClient.js';
 import { useStepWhy } from '../campaign-orchestration/stepReason.js';
@@ -127,6 +129,10 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
   };
 
   const needsYou = home.campaigns.filter(needsYouOf);
+  // ADR 1154 P6 — absent from an older server, unavailable with campaign-ops off.
+  const clientSource = home.attention?.clientRequests;
+  const clientItems = clientSource?.status === 'ok' ? clientSource.items : [];
+  const needsCount = needsYou.length + clientItems.length;
   const shown: ListLoad = view === 'all' ? { kind: 'ready', home } : list;
   const nothingYet = view === 'all' && home.campaigns.length === 0 && home.briefsWithoutCampaign.length === 0 && home.sections.briefs === 'ok';
 
@@ -141,7 +147,7 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
       <section className="surface-card" aria-labelledby="cs-home-needs">
         <div className="action-bar u-mb-2">
           <h2 id="cs-home-needs" className="u-m-0 u-fs-16">
-            {t('homeNeedsYou')}{needsYou.length > 0 ? <> <span className="muted u-fw-400" data-testid="needs-count">{needsYou.length}</span></> : null}
+            {t('homeNeedsYou')}{needsCount > 0 ? <> <span className="muted u-fw-400" data-testid="needs-count">{needsCount}</span></> : null}
           </h2>
           <Link to="/inbox">{t('homeOpenInbox')}</Link>
         </div>
@@ -149,9 +155,13 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
           <InlineState kind="failed" message={t('homeWaitingUnknown')} announce={t('homeWaitingUnknown')} announcePolite
             action={<Button variant="link" size="sm" onClick={() => void load()}>{tc('retry')}</Button>} />
         ) : null}
-        {needsYou.length === 0 ? (
-          home.sections.waiting === 'unknown' ? null : <p className="muted u-m-0">{t('homeNeedsNone')}</p>
-        ) : (
+        {clientSource?.status === 'failed' ? (
+          <InlineState kind="failed" message={t('homeClientRequestsFailed')} announce={t('homeClientRequestsFailed')} announcePolite
+            action={<Button variant="link" size="sm" onClick={() => void load()}>{tc('retry')}</Button>} />
+        ) : null}
+        {needsCount === 0 ? (
+          home.sections.waiting === 'unknown' || clientSource?.status === 'failed' ? null : <p className="muted u-m-0">{t('homeNeedsNone')}</p>
+        ) : needsYou.length === 0 ? null : (
           <ul className="list-view u-list-none u-m-0">
             {needsYou.map((c) => {
               const step = needsStepOf(c);
@@ -174,6 +184,25 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
             })}
           </ul>
         )}
+        {clientItems.length > 0 ? (
+          <>
+            <h3 className="u-fs-14 u-mt-3 u-mb-1">{t('homeClientRequests')}</h3>
+            <ul className="list-view u-list-none u-m-0">
+              {clientItems.map((i) => (
+                <li key={`${i.orgId}:${i.requestId}`} className="list-row" data-testid="needs-client-request">
+                  <span className="chip chip--muted">{t(`homeClientReason_${i.reason}`)}</span>
+                  <span className="list-row-name-wrap">
+                    <span className="list-row-name u-fw-600">{i.text}</span>
+                    <span className="u-fs-13 muted">{i.clientName}</span>
+                  </span>
+                  <Link className="btn secondary btn-sm" to={clientRequestPath(i)} aria-label={`${t('homeOpenRequest')}: ${i.text}`}>
+                    {t('homeOpenRequest')}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
       </section>
 
       <section className="surface-card" aria-labelledby="cs-home-campaigns" data-walkthrough="home-campaigns">
@@ -240,27 +269,35 @@ export function CampaignStudioHome({ library }: { library: readonly HomeLibraryL
         ) : null}
       </section>
 
-      {library.length > 0 ? (
-        <nav className="surface-card" aria-labelledby="cs-home-library">
-          <h2 id="cs-home-library" className="u-mt-0 u-fs-16">{t('homeLibrary')}</h2>
-          <p className="muted u-fs-13 u-mt-0">{t('homeLibraryLede')}</p>
-          <ul className="card-grid u-list-none u-m-0 u-p-0">
-            {library.map((l) => (
-              <li key={l.to}>
-                <Link className="surface-card u-flex u-flex-col u-gap-1" to={l.to}>
-                  <span className="u-fw-600">{l.label}</span>
-                  {l.description ? <span className="muted u-fs-13">{l.description}</span> : null}
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </nav>
-      ) : null}
+      <HomeLibrary library={library} />
       {creating ? (
         <NewCampaignModal onClose={() => setCreating(false)}
           onCreated={(campaignId) => { setCreating(false); void navigate(campaignStepPath(campaignId, 'brief')); }} />
       ) : null}
     </div>
+  );
+}
+
+/** The Library: what is set up once per client. Also drawn on its own when the
+ *  home's read is not available (ADR 1154 P6 step 3, `CampaignStudioHubPage`). */
+export function HomeLibrary({ library }: { library: readonly HomeLibraryLink[] }): JSX.Element | null {
+  const { t } = useTranslation('campaigns');
+  if (library.length === 0) return null;
+  return (
+    <nav className="surface-card" aria-labelledby="cs-home-library">
+      <h2 id="cs-home-library" className="u-mt-0 u-fs-16">{t('homeLibrary')}</h2>
+      <p className="muted u-fs-13 u-mt-0">{t('homeLibraryLede')}</p>
+      <ul className="card-grid u-list-none u-m-0 u-p-0">
+        {library.map((l) => (
+          <li key={l.to}>
+            <Link className="surface-card u-flex u-flex-col u-gap-1" to={l.to}>
+              <span className="u-fw-600">{l.label}</span>
+              {l.description ? <span className="muted u-fs-13">{l.description}</span> : null}
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </nav>
   );
 }
 

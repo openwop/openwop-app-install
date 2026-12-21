@@ -147,6 +147,30 @@ Both actions use the existing endpoints; there is no new fork route and no wire
 change (ADR 0474's correction applies: `ForkRunResponse` is normative, so any
 cockpit-only data rides host metadata).
 
+> **ADDED 2026-12-19 (Campaign Studio AGT-04): the branch fork is offered.** The
+> precondition above is met: ADR 0942 P1 shipped D10.4, so a run with
+> `forkMode:'branch'` is attended and every external-effect class floors at
+> `approve` (`host/autonomyPolicy/frozen.ts` `runAutonomyOf`, `resolve.ts`
+> `floor:attended_fork`; witnessed by `adr0942-p1-run-stamp.test.ts` "a branch
+> fork is attended and re-asks before every effect"). The cockpit now offers:
+>
+> - **Resume from the failed step** on a FAILED run. It reads the run's log,
+>   finds the cut (`ReplayPanel.tsx` `resumePointOf`), confirms, and calls
+>   `:fork` with `mode:'branch'` there. The cut is the failed step's FIRST
+>   attempt: `:fork` folds the events before `fromSeq`, so cutting before a
+>   later retry would copy the earlier `node.failed` and restore the step as
+>   failed, never re-running it. A step that had already succeeded earlier in
+>   the run (a loop) has no safe cut, and the panel says so rather than
+>   guessing. With several failed steps the earliest cut wins.
+> - **Fork from a step**, as a link to the run's own page, which already offers
+>   a branch from any step with its effects-run-again confirm. The cockpit does
+>   not duplicate that step picker.
+>
+> Who may do it is unchanged: `:fork` checks `runs:create` on the source run,
+> as it does for the run page. Open question 3 (whether non-admins may branch a
+> campaign run at all) is still open; this does not decide it, and it grants
+> no permission the run page did not already give.
+
 ### D5 — Panels are projections that deep-link to their owner
 
 | Panel | Source | Deep link |

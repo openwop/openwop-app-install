@@ -67,8 +67,18 @@ upgrade is neither: list it in `breakingConfig`.
 
 ## Version log
 
+### v0.26.1 — 2026-12-20
+
+- **Required stop:** no. **Rolling-safe:** yes, from 0.26.0. **Install this, and skip v0.26.0.** An install on 0.24.x or 0.25.x jumps straight here; on Postgres it deploys twice (below).
+- **Schema:** sqlite 63 / postgres 61 · **App migrations:** 27 (unchanged). No migration beyond what the v0.26.0 code already carries.
+- **Background conversions:** none.
+- **Migration runner:** the Postgres boot defers a contract migration the revision was not granted (`OPENWOP_PG_CONTRACT_GRANT`; ADR 1169 F6, #7165).
+- **Added:** the Material 3 look for the signed-in app (ADR 1267), podcast transcripts, chapters and AI ingest (ADR 0562), approve without edit rights (GOV-01, ADR 1258), destination-sync run records, subject access export by expiring link (ADR 1170 P3–P4), and the rest of the Campaign Studio work since v0.26.0. **Fixed:** fork-aware core-shrink and distribution checks (ADR 1241 G4).
+- **Operator action:** from 0.24.x or 0.25.x on Postgres, first deploy with `OPENWOP_PG_CONTRACT_GRANT=60`, then, once the old revision is gone, deploy again with `61` or `all` (`deploy.sh`'s guard does this itself). Do 0.26.0's items too. See [CHANGELOG](./CHANGELOG.md#0261--2026-12-20).
+
 ### v0.26.0 — 2026-12-19
 
+- **Corrected 2026-12-20: skip this release; install v0.26.1.** The code also carries sqlite 62–63 and postgres 60–61 (pg 61 drops `envelope_correlations`, ADR 1008 P2), which the lines below missed. It is not rolling-safe from 0.24.x or 0.25.x and runs that DROP in one boot. `releases.json` records the correction (ADR 1235 E3).
 - **Required stop:** no. **Rolling-safe:** yes. **Install this.** It supersedes v0.25.1 (tagged, never published), so an install on v0.24.0 jumps straight here: do v0.25.0's and v0.25.1's items too (`node scripts/upgrade-plan.mjs 0.24.0` prints them all).
 - **Schema:** sqlite 61 / postgres 59 (unchanged) · **App migrations:** 27 (unchanged).
 - **Background conversions:** none.

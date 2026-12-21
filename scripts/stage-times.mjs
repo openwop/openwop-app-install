@@ -7,6 +7,10 @@
 //
 //   node scripts/stage-times.mjs [--days 7] [--mode full|quick] [--host <name>] [--dir <logs>] [--json]
 //
+// --mode prove | nightly reads the Tracegate daemon's rows (scripts/tracegate-daemon.sh):
+// a speculative proof of the next train's tree, or the nightly full run. Each has a
+// lane-total and a `files` row (test files run, not seconds) per lane.
+//
 // Read-only. Steps inside a background lane overlap the in-line steps, so the
 // rows do not sum to the run total; `share` is each stage's median against the
 // median run.
@@ -52,7 +56,8 @@ export function summarize(rows, { mode = 'full', sinceMs = 0 } = {}) {
     return { kind: g.kind, name: g.name, n: s.length, p50: quantile(s, 0.5), p90: quantile(s, 0.9), max: s[s.length - 1], reds: g.reds };
   });
   const total = stages.find((s) => s.kind === 'run-total');
-  for (const s of stages) s.share = total && total.p50 > 0 ? s.p50 / total.p50 : 0;
+  // A `files` row (the daemon's) counts test files, not seconds: it has no share of the run.
+  for (const s of stages) s.share = s.kind !== 'files' && total && total.p50 > 0 ? s.p50 / total.p50 : 0;
   stages.sort((a, b) => b.p50 - a.p50 || a.name.localeCompare(b.name));
   return { runs: complete.size, stages };
 }

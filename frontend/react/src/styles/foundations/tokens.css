@@ -365,6 +365,64 @@
   --app-focus-ring-width: initial;      /* unset = 2px; floored at 2px by every rule */
   --app-focus-ring-offset: initial;     /* unset = 2px */
   --app-control-height: initial;        /* unset = 36px; floored at 24px by every rule */
+
+  /* ── Material 3 app look (ADR 1267) — brand-facing, SET by default.
+   * Unlike the block above, these carry the stock values: the signed-in app
+   * draws Material 3 outlined fields, expansion-panel sections, pill buttons and
+   * tonal banners (styles/primitives/material3.css). The colours derive from the
+   * palette, so they follow the dark theme and a re-branded --clay with no
+   * per-theme copy. A brand overrides any of them on :root (brand.css or the
+   * runtime theme). The base tokens (the same name without `app-`) exist only
+   * in the shell scope (global.css), so the public site never reads them. */
+  --app-field-height: 48px;             /* min block size of a single-line field */
+  --app-field-radius: 4px;              /* outlined field corner */
+  --app-field-outline: var(--rule-control, color-mix(in oklab, var(--ink) 50%, var(--paper)));  /* ≥3:1 on paper in both themes (WCAG 1.4.11) */
+  --app-field-outline-hover: var(--ink);
+  --app-section-radius: 12px;           /* expansion panels and tonal banners */
+  --app-button-radius: var(--app-radius-pill);
+  --app-container: color-mix(in oklab, var(--clay) 18%, var(--paper));          /* tonal fill: primary container */
+  --app-on-container: color-mix(in oklab, var(--clay-text) 60%, var(--ink));    /* text on --app-container */
+  --app-container-2: color-mix(in oklab, var(--clay) 7%, var(--paper-2));       /* quieter tonal fill: secondary container */
+  --app-on-container-2: var(--ink);
+  --app-surface-low: color-mix(in oklab, var(--paper-2) 45%, var(--paper));     /* panel surface */
+  --app-surface-container: var(--paper-2);                                      /* menus, filled areas */
+  --app-state-hover: color-mix(in oklab, var(--ink) 8%, transparent);           /* hover state layer: M3 0.08 */
+
+  /* ── Material 3 wave 2 (ADR 1267): shape, elevation, state layers, surfaces,
+   * type, motion and layout. Set by default; derived from the palette so they
+   * follow the dark theme (only --app-scrim needs a dark value). Components
+   * read them in styles/primitives/material3-*.css. */
+  --app-shape-xs: 4px;
+  --app-shape-sm: 8px;
+  --app-shape-md: 12px;
+  --app-shape-lg: 16px;
+  --app-shape-xl: 28px;
+  --app-shape-full: 999px;
+  --app-elev-0: none;
+  --app-elev-1: 0 1px 2px var(--ink-shadow), 0 1px 3px 1px color-mix(in oklab, var(--ink-shadow) 50%, transparent);
+  --app-elev-2: 0 1px 2px var(--ink-shadow), 0 2px 6px 2px color-mix(in oklab, var(--ink-shadow) 50%, transparent);
+  --app-elev-3: 0 1px 3px var(--ink-shadow), 0 4px 8px 3px color-mix(in oklab, var(--ink-shadow) 50%, transparent);
+  --app-state-focus: color-mix(in oklab, var(--ink) 10%, transparent);
+  --app-state-pressed: color-mix(in oklab, var(--ink) 10%, transparent);
+  --app-state-dragged: color-mix(in oklab, var(--ink) 16%, transparent);
+  --app-surface-high: color-mix(in oklab, var(--ink) 4%, var(--paper-2));
+  --app-surface-highest: color-mix(in oklab, var(--ink) 8%, var(--paper-2));
+  --app-outline-variant: color-mix(in oklab, var(--ink) 16%, var(--paper));
+  --app-scrim: color-mix(in oklab, var(--ink) 32%, transparent);
+  --app-line-body: 1.5;
+  --app-line-title: 1.3;
+  --app-weight-title: 600;
+  --app-weight-label: 500;
+  --app-tracking-label: 0.01em;
+  --app-measure: 72ch;
+  --app-ease: cubic-bezier(0.2, 0, 0, 1);
+  --app-dur-short: 150ms;
+  --app-dur-medium: 250ms;
+  --app-nav-item-height: 48px;
+  --app-list-item-height: 56px;
+  --app-top-bar-height: 64px;
+  --app-dialog-radius: var(--app-shape-xl);
+  --app-card-radius: var(--app-shape-md);
 }
 
 /* ── Warm-dark mode (DESIGN.md §3, DESIGN.md §3 rule 2) ───────────────
@@ -411,6 +469,7 @@
     --avatar-wash-c: 0.06;
     --avatar-ink-l:  85%;
     --avatar-ink-c:  0.06;
+    --app-scrim: color-mix(in oklab, var(--paper) 64%, transparent); /* ADR 1267 wave 2: --ink is light in dark */
   }
 }
 :root.theme-dark {
@@ -446,5 +505,6 @@
   --avatar-wash-c: 0.06;
   --avatar-ink-l:  85%;
   --avatar-ink-c:  0.06;
+  --app-scrim: color-mix(in oklab, var(--paper) 64%, transparent); /* ADR 1267 wave 2: --ink is light in dark */
 }
 

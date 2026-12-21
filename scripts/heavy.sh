@@ -120,7 +120,9 @@
 # NESTING. The holder exports OPENWOP_HEAVY_HELD=<its pid> to the command. A
 # heavy.sh started under a live holder (by that variable, or because the holder
 # is one of its ancestors when an intermediate tool scrubbed the environment)
-# runs its command at once instead of queueing behind itself. So
+# runs its command at once instead of queueing behind itself, and exports
+# OPENWOP_HEAVY_HELD=<the holder's pid> to it, so a holder that did not export
+# it (heavy-priority.sh, a scrubbed env) still reads as held. So
 # drain/night-run -> heavy.sh -> merge-train.sh -> npm run ci -> ci.sh (which
 # takes the slot itself) acquires ONCE. ISOLATION: a test that points the slot
 # somewhere else must point ALL of it there (slot, queue, state, foreign
@@ -465,16 +467,19 @@ is_ancestor() { # is <pid> this process or one of its ancestors?
 }
 
 # Running under the live holder (or a live beside job)? By the exported pid, or
-# (when a tool between them scrubbed the environment) by ancestry.
+# (when a tool between them scrubbed the environment) by ancestry. Sets
+# NESTED_HOLDER to the holder's pid, which the nested run exports.
+NESTED_HOLDER=
 held_by_ancestor() {
   local owner bpid
+  NESTED_HOLDER=
   if [ -d "$SLOT_DIR" ]; then
     owner=$(owner_pid)
     case "$owner" in
       ''|*[!0-9]*) ;;
       *) if kill -0 "$owner" 2>/dev/null; then
-           [ "${OPENWOP_HEAVY_HELD:-}" = "$owner" ] && return 0
-           is_ancestor "$owner" && return 0
+           [ "${OPENWOP_HEAVY_HELD:-}" = "$owner" ] && { NESTED_HOLDER=$owner; return 0; }
+           is_ancestor "$owner" && { NESTED_HOLDER=$owner; return 0; }
          fi ;;
     esac
   fi
@@ -483,8 +488,8 @@ held_by_ancestor() {
     case "$bpid" in
       ''|*[!0-9]*) ;;
       *) if kill -0 "$bpid" 2>/dev/null; then
-           [ "${OPENWOP_HEAVY_HELD:-}" = "$bpid" ] && return 0
-           is_ancestor "$bpid" && return 0
+           [ "${OPENWOP_HEAVY_HELD:-}" = "$bpid" ] && { NESTED_HOLDER=$bpid; return 0; }
+           is_ancestor "$bpid" && { NESTED_HOLDER=$bpid; return 0; }
          fi ;;
     esac
   fi
@@ -653,6 +658,11 @@ check_isolation
 if held_by_ancestor; then
   say "already inside the slot held by $(owner_field owner | grep . || echo 'a beside job') (pid $(owner_pid | grep . || echo "${OPENWOP_HEAVY_HELD:-?}")): running $OWNER directly"
   history_row nested 0 "" "" 0 "" ""
+  # The holder found by ancestry may not have exported it (an outer hold taken
+  # by another slot script, or a scrubbed env), and a command that checks it
+  # (break-it.mjs --exec) then refused although it ran inside the slot. Export
+  # the holder that was found, so a nested command sees what a direct one sees.
+  export OPENWOP_HEAVY_HELD="$NESTED_HOLDER"
   exec "$@"
 fi
 if [ "$CLASS" = deploy ]; then

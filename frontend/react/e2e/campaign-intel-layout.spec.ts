@@ -231,8 +231,9 @@ test.describe('Owned local Campaign Intel containment', () => {
             expect(LONG_AUDIENCE.length).toBe(200); expect(SECOND_AUDIENCE.length).toBe(194);
             expect(LONG_AUDIENCE.split(' ')).toHaveLength(30); expect(SECOND_AUDIENCE.split(' ')).toHaveLength(30);
             await page.setViewportSize({ width: 1280, height: 720 });
-            await page.goto('/campaign-studio?tab=campaign-brief&view=intel&brief=' + briefId);
-            const hub = page.locator('[data-walkthrough="campaign-studio.page"]');
+            // ADR 1154 P6 step 3: the hub's tabs are retired; the brief page is its own page.
+            await page.goto('/campaign-brief?view=intel&brief=' + briefId);
+            const hub = page.getByTestId('campaign-brief-page');
             await expect(hub.getByText(LONG_AUDIENCE, { exact: true })).toBeVisible();
             // Dismiss the actual first-visit offer before testing unobstructed controls.
             const hint = page.locator('.tutorial-hint');
@@ -255,7 +256,7 @@ test.describe('Owned local Campaign Intel containment', () => {
           await test.step('Measure actual focus, filtering, prose, reload and persistence', async () => {
             if (!orgId || !briefId) throw new Error('Fixture admission: owned identity lost');
             const ownedOrgId = orgId, ownedBriefId = briefId;
-            const hub = page.locator('[data-walkthrough="campaign-studio.page"]');
+            const hub = page.getByTestId('campaign-brief-page');
             const intel = hub.locator('#brief-detail-panel[aria-labelledby="brief-detail-tab-intel"]');
             await expect(intel).toBeVisible();
             await expect(intel.getByText(SECOND_AUDIENCE, { exact: true })).toBeVisible();

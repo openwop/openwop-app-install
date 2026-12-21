@@ -97,6 +97,18 @@ export const messages = {
   // ── Shows & distribution (ADR 0390) ──
   showsTitle: 'Shows & distribution',
   readOnlyMember: 'You have read-only access here — publishing and editing need write access in this organization.',
+  // ADR 0562 P3b — bring in a recording (uploaded audio → the Producer in chat).
+  ingestTitle: "Bring in a recording",
+  ingestBody: "Upload an episode you recorded elsewhere. The Podcast Producer transcribes it and drafts a title, a description and chapters. Nothing is saved to the episode until you approve the draft in chat.",
+  ingestFileLabel: "Audio file",
+  ingestProjectLabel: "Project",
+  ingestProjectPlaceholder: "Choose a project",
+  ingestStart: "Upload and open the Producer",
+  ingestUploading: "Uploading…",
+  ingestUploadFailed: "Could not upload the audio.",
+  ingestTooLarge: "That file is too large. The most is {{mb}} MB.",
+  ingestNotAudio: "Choose an audio file (MP3, M4A, WAV, WebM or Ogg).",
+  ingestSeed: "Bring in my recording \"{{name}}\" as an episode in project {{notebookId}}. Audio: {{url}}",
   noShows: 'No shows yet — create a channel below to publish a subscribable podcast feed.',
   showCreated: 'Show created.',
   publishFailed: 'Could not change publish state.',

@@ -24,6 +24,7 @@ import { agentVisibleToTenant } from '../host/agentVisibility.js';
 import type { NodeContext, NodeModule, NodeOutcome } from '../executor/types.js';
 import { emitCost } from '../observability/costEmitter.js';
 import { createLogger } from '../observability/logger.js';
+import { registerToolTurnFixtureNode } from './conformanceToolTurnFixture.js';
 import { registerCallAiFixtureNode } from './conformanceCallAiFixture.js';
 import { registerWalkthroughNodes } from '../host/walkthroughNodes.js';
 import { DurableCollection, hostExtStorage } from '../host/hostExtPersistence.js';
@@ -4190,4 +4191,7 @@ function registerConformanceNodes(registry: ReturnType<typeof getNodeRegistry>):
   // `conformance-mcp-tool-roundtrip` fixture is rewritten onto at load
   // (`host/index.ts`). Self-gates the same way.
   registerConformanceMcpInvokeNode();
+  // RFC 0256 — the reserved tool-turn node (`conformance-tool-turn`): this host's
+  // production tool loop against the conformance mock. Self-gates the same way.
+  registerToolTurnFixtureNode();
 }

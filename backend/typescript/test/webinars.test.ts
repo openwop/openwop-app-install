@@ -237,7 +237,7 @@ describe('webinars — contact-delete activity unlink (grade-data WEB-1)', () =>
 
     // Direct helper behavior only; this is not the ADR 0627 contact lifecycle.
     // The real deleteContact witness below requires retained, unlinked rows.
-    const a = await findContactByEmail('t1', 'a@x.test');
+    const a = await findContactByEmail('t1', 'a@x.test', {});
     const removed = await deleteActivitiesForContactByPrefix('t1', a!.contactId, 'act:webinar:');
     expect(removed).toBe(1);
     expect((await computeEventCounts('t1', 'o1', '77')).registrantCount).toBe(1); // no dead-contact inflation
@@ -279,7 +279,7 @@ describe('webinars — the feature\'s REAL lifecycle consumers (booted app: regi
     await ingestWebinarEvent('t1', 'o1', undefined, { ...base, phase: 'registered', participantEmail: 'b@x.test' });
     expect((await computeEventCounts('t1', 'o1', 'C1')).registrantCount).toBe(2);
 
-    const a = await findContactByEmail('t1', 'a@x.test');
+    const a = await findContactByEmail('t1', 'a@x.test', {});
     await fireCrmRecordDeleted({ tenantId: 't1', entity: 'contact', recordId: a!.contactId });
     expect((await computeEventCounts('t1', 'o1', 'C1')).registrantCount).toBe(1);
     const rows = await listActivitiesByIdPrefix('t1', 'o1', 'act:webinar:C1:');
@@ -303,9 +303,9 @@ describe('webinars — the feature\'s REAL lifecycle consumers (booted app: regi
       await ingestWebinarEvent('t2', 'o1', undefined, { ...base, phase: 'registered', participantEmail: 'c@x.test' }),
     ];
     expect(outcomes, 'fixture: every real ingest must record its row').toEqual(['recorded', 'recorded', 'recorded', 'recorded', 'recorded']);
-    const a = await findContactByEmail('t1', 'a@x.test');
-    const b = await findContactByEmail('t1', 'b@x.test');
-    const c = await findContactByEmail('t2', 'c@x.test');
+    const a = await findContactByEmail('t1', 'a@x.test', {});
+    const b = await findContactByEmail('t1', 'b@x.test', {});
+    const c = await findContactByEmail('t2', 'c@x.test', {});
     expect(a, 'fixture: contact A exists').toMatchObject({ tenantId: 't1', email: 'a@x.test' });
     expect(b, 'fixture: contact B exists').toMatchObject({ tenantId: 't1', email: 'b@x.test' });
     expect(c, 'fixture: another tenant has its own live contact').toMatchObject({ tenantId: 't2', email: 'c@x.test' });
@@ -340,7 +340,7 @@ describe('webinars — the feature\'s REAL lifecycle consumers (booted app: regi
     expect(untouched, 'fixture: five unrelated or already-unlinked rows are covered').toHaveLength(5);
     expect(await deleteContact(a!.contactId), 'the real service deletes the parent').toBe(true);
     expect(await getContact(a!.contactId), 'the parent is actually gone').toBeNull();
-    expect(await findContactByEmail('t1', 'a@x.test')).toBeNull();
+    expect(await findContactByEmail('t1', 'a@x.test', {})).toBeNull();
     expect(await getContact(b!.contactId)).toEqual(b);
     expect(await getContact(c!.contactId)).toEqual(c);
 

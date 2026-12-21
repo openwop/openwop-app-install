@@ -61,7 +61,7 @@
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname, resolve, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { generate } from './gen-distribution.mjs';
+import { generate, committedManifestNames } from './gen-distribution.mjs';
 import { isEntryModule } from './lib/entry-module.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -147,10 +147,10 @@ function committedExclusions(root = ROOT) {
   const frontend = new Map();
   const backend = new Map();
   const add = (map, id, name) => { if (!map.has(id)) map.set(id, []); map.get(id).push(name); };
-  const dir = join(root, 'distributions');
-  for (const f of readdirSync(dir)) {
-    if (!f.endsWith('.json') || f.startsWith('__test') || f === 'bundles.json') continue;
-    const r = generate(f.replace(/\.json$/, ''), { write: false });
+  // committedManifestNames skips the data files a fork carries (upstream-core.json,
+  // core-delta.json), which this walk used to read as manifests (ADR 1241 G4 fork overlay).
+  for (const name of committedManifestNames(root)) {
+    const r = generate(name, { write: false });
     if (!r.generated) continue;
     for (const id of r.excludedFrontend) add(frontend, id, r.name);
     for (const id of r.excludedBackend) add(backend, id, r.name);

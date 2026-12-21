@@ -337,6 +337,14 @@ export function ExperimentDetailPage(): JSX.Element {
           </span>
         </Notice>
       ) : null}
+      {/* EXP-09 — the split was found broken and the client chose to be told only. */}
+      {exp.splitNotice && exp.status === 'running' ? (
+        <Notice variant="warning">
+          <span data-testid="experiment-split-notice">
+            {t('splitNoticeRunning', { when: fmt.dateTime(exp.splitNotice.at), counts: exp.arms.map((a) => t('autoStopArm', { arm: a.key, units: fmt.number(exp.splitNotice?.units[a.key] ?? 0), weight: fmt.number(a.weight) })).join(', ') })}
+          </span>
+        </Notice>
+      ) : null}
       {resultsError ? <Notice variant="error" announce={resultsError}>{resultsError}</Notice> : null}
       {!isOptimize && gates ? (
         <div className="surface-card u-p-4 u-grid u-gap-2">

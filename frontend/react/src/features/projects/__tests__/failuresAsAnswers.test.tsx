@@ -33,15 +33,15 @@
  * tab's strategy chips (another feature's read).
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, waitFor, act, fireEvent } from '@testing-library/react';
+import { render, screen, cleanup, waitFor, act, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import type { DeleteProjectReceipt, Org, Project, ProjectCharter } from '../projectsClient.js';
+import type { DeleteProjectReceipt, Org, PortfolioRow, Project, ProjectCharter } from '../projectsClient.js';
 import type { WorkflowSummaryDTO } from '../../../workflows/workflowsClient.js';
 import type { EffectiveAccess } from '../../../client/accessClient.js';
 
 // Typed against the real client signatures, so every fixture below is production-shaped.
 const listWorkflowSummaries = vi.fn<() => Promise<WorkflowSummaryDTO[]>>();
-const listProjects = vi.fn<() => Promise<Project[]>>();
+const listPortfolio = vi.fn<() => Promise<PortfolioRow[]>>();
 const listOrgs = vi.fn<() => Promise<Org[]>>();
 const getEffectiveAccess = vi.fn<() => Promise<EffectiveAccess>>();
 const getProject = vi.fn<(id: string) => Promise<Project>>();
@@ -56,7 +56,7 @@ vi.mock('../../../workflows/workflowsClient.js', async (orig) => ({
 }));
 vi.mock('../projectsClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
-  listProjects: () => listProjects(),
+  listPortfolio: () => listPortfolio(),
   listOrgs: () => listOrgs(),
   getProject: (id: string) => getProject(id),
   deleteProject: (id: string) => deleteProject(id),
@@ -85,13 +85,16 @@ const PROJECT: Project = {
   id: 'p1', tenantId: 't', orgId: 'org-1', name: 'Atlas', workflows: [], boardId: 'b1', canWrite: true,
 };
 
+/** The same project as the list page reads it (ADR 1094 portfolio row). */
+const ROW: PortfolioRow = { id: 'p1', orgId: 'org-1', name: 'Atlas', status: 'active', access: 'write', health: { manual: null }, memberCount: 0 };
+
 const settle = async (): Promise<void> => { await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
 
 beforeEach(() => {
-  for (const m of [listWorkflowSummaries, listProjects, listOrgs, getEffectiveAccess, getProject, deleteProject, updateCharter, createProject]) m.mockReset();
+  for (const m of [listWorkflowSummaries, listPortfolio, listOrgs, getEffectiveAccess, getProject, deleteProject, updateCharter, createProject]) m.mockReset();
   createProject.mockResolvedValue(PROJECT);
   listWorkflowSummaries.mockResolvedValue([{ workflowId: 'wf-mine', kind: 'workflow', name: 'My real workflow', nodeCount: 3, createdAt: '2026-06-01T00:00:00.000Z', updatedAt: '2026-06-02T00:00:00.000Z' }]);
-  listProjects.mockResolvedValue([]);
+  listPortfolio.mockResolvedValue([]);
   listOrgs.mockResolvedValue([{ orgId: 'org-1', name: 'Acme' }]);
   getEffectiveAccess.mockResolvedValue({ roles: [], scopes: ['workspace:write'], basis: 'member' });
   getProject.mockResolvedValue(PROJECT);
@@ -130,7 +133,7 @@ describe('issue 5921 — creating a project opens a dialog from the header', () 
     await openDialog();
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'org-2' } });
     fireEvent.change(screen.getByLabelText(/new project name/i), { target: { value: '  Launch Q3 ' } });
-    listProjects.mockResolvedValue([PROJECT]);
+    listPortfolio.mockResolvedValue([ROW]);
     expect(screen.queryAllByText('Atlas')).toHaveLength(0); // the list is empty before the create
     fireEvent.click(screen.getByRole('button', { name: /create project/i }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -308,5 +311,129 @@ describe('PRJ2-M5 — the charter editor refuses a save the server would silentl
     fireEvent.click(saveButton());
     await settle();
     expect(updateCharter).toHaveBeenCalledWith('p1', expect.objectContaining({ objectives: ['ship it', 'review it'] }));
+  });
+});
+
+//
+// ADR 1271 — the projects page on the portfolio read.
+// - the count line and one filter chip per phase, each with its count and
+// aria-pressed; a chip filters the list, and an empty phase says so;
+// - with no phase provider the chips are the charter statuses;
+// - with one, they are the provider's phases in `order`, plus "No phase";
+// - search matches the provider's subtitle;
+// - the Board puts each project in its phase's column; a stored 'grid'
+// choice opens the Board;
+// - `listPortfolio` follows `nextCursor` so the list is never cut at a page.
+//
+// Folded from projectPhases.test.tsx (test-file cap). The file-level mocks above
+// (listPortfolio, listOrgs, getEffectiveAccess) are the same ones it declared.
+describe('ADR 1271 — the projects page on the portfolio read', () => {
+
+  const settle = async (): Promise<void> => { await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
+  const row = (id: string, name: string, extra: Partial<PortfolioRow> = {}): PortfolioRow => ({
+    id, orgId: 'org-1', name, status: 'active', access: 'write', health: { manual: null }, memberCount: 1, ...extra,
+  });
+  const chip = (name: RegExp): HTMLElement => within(screen.getByRole('group', { name: 'Filter by phase' })).getByRole('button', { name });
+  const chipLabels = (): string[] => within(screen.getByRole('group', { name: 'Filter by phase' })).getAllByRole('button').map((b) => b.textContent ?? '');
+  const view = async (): Promise<void> => { render(<MemoryRouter><ProjectsPage /></MemoryRouter>); await settle(); };
+
+  beforeEach(() => { localStorage.clear(); });
+
+  describe('no phase provider — the statuses are the phases', () => {
+    beforeEach(() => {
+      listPortfolio.mockResolvedValue([
+        row('a', 'Atlas', { status: 'planning' }),
+        row('b', 'Birch', { lead: { ref: 'user:u1', name: 'Rae Lin' }, next: { text: 'Site visit', dueDate: '2027-03-01' } }),
+        row('c', 'Cedar', { status: 'done' }),
+      ]);
+    });
+
+    it('counts, chips with counts and aria-pressed, filtering, and the empty phase line', async () => {
+      await view();
+      expect(screen.getByText('3 projects · 2 open')).toBeTruthy();
+      expect(chipLabels()).toEqual(['All 3', 'Planning 1', 'Active 1', 'Paused 0', 'Done 1']);
+      expect(chip(/^All/).getAttribute('aria-pressed')).toBe('true');
+      // The List is a table: Phase chip, lead and next step in their columns.
+      const birch = screen.getByRole('rowheader', { name: /Birch/ }).closest('tr')!;
+      expect(within(birch).getByText('Active')).toBeTruthy();
+      expect(within(birch).getByText('Rae Lin')).toBeTruthy();
+      expect(within(birch).getByText(/^Site visit · /)).toBeTruthy();
+
+      fireEvent.click(chip(/^Planning/));
+      expect(chip(/^Planning/).getAttribute('aria-pressed')).toBe('true');
+      expect(chip(/^All/).getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByText('Atlas')).toBeTruthy();
+      expect(screen.queryByText('Birch')).toBeNull();
+
+      fireEvent.click(chip(/^Paused/));
+      expect(screen.getByText('No projects in this phase.')).toBeTruthy();
+    });
+  });
+
+  describe('a phase provider answered', () => {
+    beforeEach(() => {
+      listPortfolio.mockResolvedValue([
+        row('a', 'Atlas', { phase: { id: 'design', label: 'Design', order: 2, providerId: 'p' }, subtitle: 'Hale family' }),
+        row('b', 'Birch', { phase: { id: 'concept', label: 'Concept', order: 1, providerId: 'p' }, subtitle: 'Ortiz residence' }),
+        row('c', 'Cedar', { phase: { id: 'design', label: 'Design', order: 2, providerId: 'p' } }),
+        row('d', 'Dune'),
+      ]);
+    });
+
+    it("chips are the provider's phases in order, then No phase", async () => {
+      await view();
+      expect(chipLabels()).toEqual(['All 4', 'Concept 1', 'Design 2', 'No phase 1']);
+      expect(screen.getByText('Hale family')).toBeTruthy();
+      fireEvent.click(chip(/^Design/));
+      expect(screen.getByText('Atlas')).toBeTruthy();
+      expect(screen.getByText('Cedar')).toBeTruthy();
+      expect(screen.queryByText('Birch')).toBeNull();
+    });
+
+    it('search matches the subtitle, and the chip counts follow it', async () => {
+      await view();
+      fireEvent.change(screen.getByRole('searchbox', { name: /search projects/i }), { target: { value: 'ortiz' } });
+      expect(screen.getByText('Birch')).toBeTruthy();
+      expect(screen.queryByText('Atlas')).toBeNull();
+      expect(chipLabels()).toEqual(['All 1', 'Concept 1', 'Design 0', 'No phase 0']);
+    });
+
+    it('the Board puts each project in its phase column', async () => {
+      await view();
+      fireEvent.click(screen.getByRole('button', { name: 'Board' }));
+      const design = screen.getByRole('region', { name: 'Design' });
+      expect(within(design).getByText('Atlas')).toBeTruthy();
+      expect(within(design).getByText('Cedar')).toBeTruthy();
+      expect(within(design).queryByText('Birch')).toBeNull();
+      expect(within(screen.getByRole('region', { name: 'Concept' })).getByText('Birch')).toBeTruthy();
+      expect(within(screen.getByRole('region', { name: 'No phase' })).getByText('Dune')).toBeTruthy();
+    });
+
+    it("a stored 'grid' choice opens the Board", async () => {
+      localStorage.setItem('openwop:view:projects', 'grid');
+      await view();
+      expect(screen.getByRole('button', { name: 'Board' }).getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByRole('region', { name: 'Projects by phase' })).toBeTruthy();
+    });
+  });
+
+  describe('listPortfolio pages to the end', () => {
+    it('follows nextCursor', async () => {
+      const { listPortfolio: realList } = await vi.importActual<typeof import('../projectsClient.js')>('../projectsClient.js');
+      const pages: Record<string, unknown> = {
+        '': { rows: [row('a', 'A')], total: 2, nextCursor: '1' },
+        '1': { rows: [row('b', 'B')], total: 2 },
+      };
+      const fetchMock = vi.fn(async (url: string) => {
+        const cursor = new URL(url, 'http://x').searchParams.get('cursor') ?? '';
+        return new Response(JSON.stringify(pages[cursor]), { status: 200, headers: { 'content-type': 'application/json' } });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      try {
+        expect((await realList()).map((r) => r.id)).toEqual(['a', 'b']);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(String(fetchMock.mock.calls[0]![0])).toContain('/projects/portfolio?limit=100');
+      } finally { vi.unstubAllGlobals(); }
+    });
   });
 });

@@ -105,6 +105,10 @@ describe('strict fail-closed in the generation nodes', () => {
     const failed = await briefNodes['feature.campaign-brief.nodes.generate-kernel']({ features: mk('none'), callAI: OK_AI, inputs: { briefId: 'b1' } });
     expect(failed.status).toBe('failed');
     expect(failed.error?.code).toBe('grounding_insufficient');
+    // KNO-07 — one passage is thin, and strict refuses it too.
+    const thin = await briefNodes['feature.campaign-brief.nodes.generate-kernel']({ features: mk('thin'), callAI: OK_AI, inputs: { briefId: 'b1' } });
+    expect(thin).toMatchObject({ status: 'failed', error: { code: 'grounding_insufficient' } });
+    expect(thin.error?.message).toContain('coverage: thin');
 
     const ok = await briefNodes['feature.campaign-brief.nodes.generate-kernel']({ features: mk('ok'), callAI: OK_AI, inputs: { briefId: 'b1' } });
     expect(ok.status).toBe('success');
@@ -175,6 +179,12 @@ describe('strict fail-closed in the generation nodes', () => {
     const failed = await channelNodes['feature.campaign-channels.nodes.generate']({ features: mk('none'), callAI: CHANNEL_AI, inputs: { briefId: 'b1', channel: 'landing_page' } });
     expect(failed.status).toBe('failed');
     expect(failed.error?.code).toBe('grounding_insufficient');
+    // KNO-07 — one passage is thin, and strict refuses it too; best-effort still writes on it.
+    const thin = await channelNodes['feature.campaign-channels.nodes.generate']({ features: mk('thin'), callAI: CHANNEL_AI, inputs: { briefId: 'b1', channel: 'landing_page' } });
+    expect(thin).toMatchObject({ status: 'failed', error: { code: 'grounding_insufficient' } });
+    expect(thin.error?.message).toContain('coverage: thin');
+    const bestEffortThin = { ...mk('thin'), 'campaign-brief': briefFeature({ id: 'b1', orgId: 'o1', productName: 'X', kbCollectionId: 'kb1' }) };
+    expect((await channelNodes['feature.campaign-channels.nodes.generate']({ features: bestEffortThin, callAI: CHANNEL_AI, inputs: { briefId: 'b1', channel: 'landing_page' } })).status).toBe('success');
 
     const ok = await channelNodes['feature.campaign-channels.nodes.generate']({ features: mk('ok'), callAI: CHANNEL_AI, inputs: { briefId: 'b1', channel: 'landing_page' } });
     expect(ok.status).toBe('success');

@@ -25,6 +25,7 @@ import type { HostAdapterSuite } from '../host/index.js';
 import type { Storage } from '../storage/storage.js';
 import { resolveEffectiveAccess } from '../host/accessControlService.js';
 import { isSuperadmin } from '../host/superadmin.js';
+import { planExemptScopeOfRequest, planExemptStampOf } from '../host/operatorPlanExemption.js';
 import { isOwnPersonalWorkspace } from '../host/requestSubject.js';
 import { claimApproval, rejectApproval } from '../host/approvalDecision.js';
 import { getApprovalSlaPolicy, setApprovalSlaPolicy, startApprovalSlaSweep } from '../host/approvalSla.js';
@@ -250,7 +251,7 @@ export function registerApprovalRoutes(app: Express, deps: Deps): void {
     try {
       const result = await claimApproval(
         deps,
-        { tenantId: tenantOf(req), decidedBy: req.userId ?? req.principal?.principalId, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), decidedBySpellings: await callerSubjectSpellings(req), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
+        { tenantId: tenantOf(req), decidedBy: req.userId ?? req.principal?.principalId, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantOf(req)) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), decidedBySpellings: await callerSubjectSpellings(req), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
         req.params.approvalId,
       );
       res.status(200).json({
@@ -275,7 +276,7 @@ export function registerApprovalRoutes(app: Express, deps: Deps): void {
     try {
       const result = await rejectApproval(
         deps,
-        { tenantId: tenantOf(req), decidedBy: req.userId ?? req.principal?.principalId, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), decidedBySpellings: await callerSubjectSpellings(req), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
+        { tenantId: tenantOf(req), decidedBy: req.userId ?? req.principal?.principalId, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantOf(req)) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), decidedBySpellings: await callerSubjectSpellings(req), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
         req.params.approvalId,
       );
       res.status(200).json({

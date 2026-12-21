@@ -155,7 +155,9 @@ export function registerProjectsAgentTools(): void {
       description:
         'One page of the projects the current user can see, sorted by name, each with its status, your '
         + "access, its health (the value a person set, and the computed reading with its reason when a "
-        + 'feature provides one), its lead, member count and next open milestone. Filter by orgId, '
+        + 'feature provides one), its lead, member count and next open milestone. When the deployment '
+        + 'tracks its own stages, a row also has its phase (id, label, order), a subtitle such as the '
+        + 'client, and next (the next step, else the next milestone). Filter by orgId, '
         + 'lead ("me" or a subject) and status; archived projects are left out unless status is "archived". '
         + 'Page with cursor (the nextCursor of the previous page) and limit (1-100, default 25); total is '
         + 'the count across all pages. Read-only.',

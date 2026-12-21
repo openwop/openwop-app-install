@@ -57,6 +57,8 @@ export interface Experiment {
   /** EXP-09 — set when the split watch stopped this test because its traffic
    *  split no longer matched the plan, with the visitor counts it saw. */
   autoStop?: { reason: 'sample_ratio_mismatch'; at: string; chiSquare: number; pValue: number; units: Record<string, number> };
+  /** EXP-09 — the split was found broken, the client chose notice only, so the test runs on. */
+  splitNotice?: { reason: 'sample_ratio_mismatch'; at: string; chiSquare: number; pValue: number; units: Record<string, number> };
   /** A pre-engine CMS page or funnel step test: read-only here. */
   legacy?: true;
   createdAt: string; updatedAt: string; startedAt?: string; stoppedAt?: string;
@@ -92,6 +94,23 @@ export interface DecideResults {
 
 /** RTE-07 — whether this client is serving the default version of every public
  *  page and funnel (its tests and tag rules switched off), and when that changed. */
+/** EXP-09 — what the hourly split watch does for this client. */
+export type SplitWatchMode = 'stop' | 'notify';
+export interface SplitWatch { mode: SplitWatchMode; changedAt?: string }
+const splitWatchOf = (v: { splitWatch?: SplitWatch }): SplitWatch => {
+  const w = v.splitWatch;
+  if (!w || (w.mode !== 'stop' && w.mode !== 'notify')) throw new Error('split watch: unreadable answer');
+  return w;
+};
+export async function getSplitWatch(orgId: string): Promise<SplitWatch> {
+  const res = await fetch(`${base(orgId)}/split-watch`, { headers: authedHeaders(), ...fetchOpts() });
+  return splitWatchOf(await parse<{ splitWatch?: SplitWatch }>(res));
+}
+export async function setSplitWatch(orgId: string, mode: SplitWatchMode): Promise<SplitWatch> {
+  const res = await fetch(`${base(orgId)}/split-watch`, { method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ mode }), ...fetchOpts() });
+  return splitWatchOf(await parse<{ splitWatch?: SplitWatch }>(res));
+}
+
 export interface ServeDefaults { on: boolean; changedAt?: string }
 
 export async function getServeDefaults(orgId: string): Promise<ServeDefaults> {

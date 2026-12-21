@@ -43,6 +43,7 @@ import {
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { stripComments } from './helpers/stripComments.js';
+import { adopterFeatureIds } from '../../../scripts/gen-distribution.mjs';
 
 const BE = join(import.meta.dirname, '..');
 const SRC = join(BE, 'src');
@@ -93,6 +94,29 @@ function specifiers(file: string): string[] {
 const featureOf = (abs: string): string | undefined => /\/src\/features\/([^/]+)\//.exec(abs)?.[1];
 const toTs = (abs: string): string => abs.replace(/\.js$/, '.ts');
 
+/**
+ * ADR 1241 G4 fork overlay (2026-12-20): this file ships in the white-label bundle,
+ * and a fork's adopter features add their own seeders (KickTodo: `demo-kicktodo`).
+ * So the default composition is split three ways: upstream's ids in order, the
+ * extras an ADOPTER feature (`src/adopter/features/`) owns, and strays (an extra
+ * with any other owner). Upstream has no adopter features, so every extra is a
+ * stray and "upstream equals DEFAULT_ORDER, no strays" is exactly the old equality.
+ */
+function splitSeeders(ids: string[], ownerOf: ReadonlyMap<string, string>, adopter: ReadonlySet<string>): { upstream: string[]; adopterExtras: string[]; strays: string[] } {
+  const known = new Set(DEFAULT_ORDER);
+  const upstream: string[] = [];
+  const adopterExtras: string[] = [];
+  const strays: string[] = [];
+  for (const id of ids) {
+    if (known.has(id)) upstream.push(id);
+    else if (adopter.has(ownerOf.get(id) ?? '')) adopterExtras.push(id);
+    else strays.push(id);
+  }
+  return { upstream, adopterExtras, strays };
+}
+
+const ADOPTER = adopterFeatureIds();
+
 /** Restore the default composition after a case rewires it. */
 function restoreDefault(): void {
   clearFeatureDemoContributions();
@@ -102,8 +126,23 @@ afterAll(restoreDefault);
 
 describe('ADR 1241 S4 — example-data seeders composed from the features', () => {
   it('1. the default build seeds the same 33 steps in the same order as before the move (plus demo-consent, last)', () => {
-    expect(exampleDataSeeders().map((s) => s.id)).toEqual(DEFAULT_ORDER);
+    const ownerOf = new Map(featureDemoSeederOwners().map((o) => [o.seederId, o.featureId]));
+    const split = splitSeeders(exampleDataSeeders().map((s) => s.id), ownerOf, ADOPTER);
+    expect(split.upstream).toEqual(DEFAULT_ORDER);
+    expect(split.strays, 'an extra seeder not owned by an adopter feature').toEqual([]);
     expect(EXAMPLE_DATA_SEED_ORDER).toEqual(DEFAULT_ORDER);
+  });
+
+  it('1b. the split is upstream ⊆ actual: only an ADOPTER-owned extra passes (pure)', () => {
+    const owners = new Map([['demo-fork', 'fork-core'], ['demo-sneak', 'crm']]);
+    const ids = [...DEFAULT_ORDER.slice(0, 3), 'demo-fork', ...DEFAULT_ORDER.slice(3)];
+    expect(splitSeeders(ids, owners, new Set(['fork-core']))).toEqual({ upstream: DEFAULT_ORDER, adopterExtras: ['demo-fork'], strays: [] });
+    // Upstream (no adopter features) — the same extra is a stray, as the old equality had it.
+    expect(splitSeeders(ids, owners, new Set()).strays).toEqual(['demo-fork']);
+    // A first-party feature cannot add one past the pin, fork or not.
+    expect(splitSeeders([...DEFAULT_ORDER, 'demo-sneak'], owners, new Set(['fork-core'])).strays).toEqual(['demo-sneak']);
+    // A reordered upstream list still fails.
+    expect(splitSeeders([...DEFAULT_ORDER].reverse(), owners, new Set()).upstream).not.toEqual(DEFAULT_ORDER);
   });
 
   it('2. every seeder has the owner it was given, and only one', () => {
@@ -112,6 +151,8 @@ describe('ADR 1241 S4 — example-data seeders composed from the features', () =
       expect(owners[seederId], `seeder '${seederId}' declared twice`).toBeUndefined();
       owners[seederId] = featureId;
     }
+    // A fork's adopter-owned seeders are the fork's (ADR 1241 G4 fork overlay); none upstream.
+    for (const [seederId, featureId] of Object.entries(owners)) if (ADOPTER.has(featureId)) delete owners[seederId];
     expect(owners).toEqual(OWNERS);
   });
 

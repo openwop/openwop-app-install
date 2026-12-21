@@ -38,14 +38,14 @@
 import { useEffect } from 'react';
 import { announce as announceToScreenReader } from './announce.js';
 import { Button } from './Button.js';
-import { AlertIcon, CheckIcon, XIcon } from './icons/index.js';
+import { AlertIcon, CheckIcon, InfoIcon, XIcon } from './icons/index.js';
 
 export type NoticeVariant = 'success' | 'error' | 'info' | 'warning';
 
 function VariantIcon({ variant }: { variant: NoticeVariant }): JSX.Element | null {
-  if (variant === 'success') return <CheckIcon size={15} />;
-  if (variant === 'error' || variant === 'warning') return <AlertIcon size={15} />;
-  return null;
+  if (variant === 'success') return <CheckIcon size={16} />;
+  if (variant === 'error' || variant === 'warning') return <AlertIcon size={16} />;
+  return <InfoIcon size={16} />;
 }
 
 /**
@@ -58,6 +58,10 @@ function VariantIcon({ variant }: { variant: NoticeVariant }): JSX.Element | nul
  */
 type NoticeProps = {
   variant?: NoticeVariant;
+  /** A short bold first line (the Material 3 banner headline, ADR 1267). */
+  title?: React.ReactNode;
+  /** Next steps as buttons under the text, not links inside the sentence. */
+  actions?: React.ReactNode;
   children: React.ReactNode;
 } & (
   | { onDismiss?: undefined; dismissLabel?: never }
@@ -87,7 +91,7 @@ type NoticeProps = {
     }
 );
 
-export function Notice({ variant = 'info', children, id, announce, onDismiss, dismissLabel }: NoticeProps): JSX.Element {
+export function Notice({ variant = 'info', title, actions, children, id, announce, onDismiss, dismissLabel }: NoticeProps): JSX.Element {
   // An error is announced ASSERTIVELY — a failed action must not be missed behind
   // a polite queue; the other variants stay polite (A11Y-2).
   const assertive = variant === 'error';
@@ -107,7 +111,15 @@ export function Notice({ variant = 'info', children, id, announce, onDismiss, di
   const body = (
     <>
       <span className="notice-icon"><VariantIcon variant={variant} /></span>
-      <span>{children}</span>
+      {title || actions ? (
+        <div className="notice-body">
+          {title ? <strong className="notice-title">{title}</strong> : null}
+          <div>{children}</div>
+          {actions ? <div className="notice-actions">{actions}</div> : null}
+        </div>
+      ) : (
+        <span>{children}</span>
+      )}
     </>
   );
 

@@ -225,7 +225,7 @@ function distinctNamespaces(sites: Site[]): Map<string, Site> {
 const HOST_RESIDUAL_CLASSIFICATION: Record<string, { bucket: Bucket; reason: string }> = {
   'analytics:identity-link': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type IdentityLink carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'analytics:replay-meta': { bucket: 'EXEMPT', reason: 'ADR 0951 P2 review #2: host-global one-time migration sentinel ({id, at}); no tenant dimension, no subject data' },
-  'analytics:replay-toggle-writes': { bucket: 'EXEMPT', reason: 'ADR 0951 P2 review #1: pending replay toggle-write markers ({writeId, scope, rows, at}), mostly host-global; copies of toggle config rows, no subject data; every marker is deleted by the replay sweep once applied and past the settle window (≈1 h), so none outlives a tenant teardown by more than that' },
+  'analytics:replay-toggle-writes': { bucket: 'EXEMPT', reason: 'ADR 0951 P2 review #1: pending replay toggle-write markers ({writeId, scope, rows, at}), keyed by tenant or the global scope; the copied toggle rows carry beta-cohort principals and the saver (declared PII, erased by eraseReplayToggleWriteSubject, CHAN-F19 #12); every marker is deleted by the replay sweep once applied and past the settle window (≈1 h), so none outlives a tenant teardown by more than that' },
   'analytics:visitor-salt': { bucket: 'EXEMPT', reason: 'host-global per-UTC-day visitor-hashing salt (DailySalt {day,salt}); not tenant-scoped, no subject data' },
   'assistant:commitment:by-status': { bucket: 'REACHABLE_PURGE_HOOK', reason: 'swept by purgeTenantAssistantIndexes (ADR 0590 registerTenantPurgeHook, assistant/feature.ts) — listByPrefix(`${tenantId}:`) exact-scans the ixId=`${tenantId}:${status}:${commitmentId}` index (trailing colon prevents org:foo/org:foobar collision)' },
   'assistant:commitment:by-tenant': { bucket: 'REACHABLE_PURGE_HOOK', reason: 'swept by purgeTenantAssistantIndexes (ADR 0590 registerTenantPurgeHook, assistant/feature.ts) — listByPrefix(`${tenantId}:`) exact-scans the ixId=`${tenantId}:${commitmentId}` index; primary assistant:commitment has tenantOf' },
@@ -238,7 +238,8 @@ const HOST_RESIDUAL_CLASSIFICATION: Record<string, { bucket: Bucket; reason: str
   'campaign-intel:pacing': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type PacingMemo carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'campaign-journeys:enrollment': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type JourneyEnrollment carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'campaign-orchestration:campaignversion': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type CampaignVersion carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
-  'capability-firewall:platform-rules': { bucket: 'EXEMPT', reason: 'host-global singleton (key ()=>\'platform\'); no tenant dimension' },
+  'capability-firewall:platform-rules': { bucket: 'EXEMPT', reason: 'host-global singleton (key ()=>\'platform\'); no tenant dimension; updatedBy names the operator who saved it (declared PII, erasure tenant-only: a stated gap)' },
+  'cdp:destination-sync-run': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type SyncRunRecord carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows (ADR 1268)' },
   'cdp:warehouse-load-approval': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type WarehouseApprovalMapRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'chatwidget:anonautowrite:session': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type WidgetAnonAutoWriteSession carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'chatwidget:anonwrite:day': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type WidgetAnonWriteDay carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
@@ -248,7 +249,7 @@ const HOST_RESIDUAL_CLASSIFICATION: Record<string, { bucket: Bucket; reason: str
   'chatwidget:thread': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'ADR 1018 D2/D3: row type VisitorThread carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows; also deleted with its widget (deleteWidgetThreads) and aged out 7 days after its last message (registerKvAgeOut chatwidget:thread)' },
   'chatwidget:threadsum': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'ADR 1018 D3: row type ThreadSummaryRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows; deleted with its thread and widget, aged out with the thread (registerKvAgeOut chatwidget:threadsum)' },
   'chatwidget:tokenidx': { bucket: 'REACHABLE_PURGE_HOOK', reason: 'swept by the chat-widget tenant-purge hook (ADR 0590 registerTenantPurgeHook, chat-widget/feature.ts → purgeTenantWidgetTokens) — enumerates the tenant widgets via listByPrefix(`${tenantId}:`) and deletes each one\'s token-index entry; deleteWidget/rotateWidgetToken keep the index in step on the normal paths so only teardown-surviving widgets need it. KNOWN NARROW RESIDUE (pre-existing, not closed here): a token entry orphaned by a SWALLOWED storage error in rotate/delete (.catch(()=>undefined)) has no widget left to enumerate and no tenant on the row, so no tenant-scoped mechanism can reach it' },
-  'claude-code:pairing': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type PairingRecord carries a top-level tenantId field once approved (the only state that names a tenant) → jsonTenantId reaches it on purgeTenantRows; a still-pending row is pre-tenant, holds no subject data, and ages out in a day (registerKvAgeOut claude-code:pairing, ADR 0785)' },
+  'claude-code:pairing': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type PairingRecord carries a top-level tenantId field once approved (the only state that names a tenant) → jsonTenantId reaches it on purgeTenantRows; a still-pending row is pre-tenant: its requestedFrom address and label are declared PII, and it ages out in a day (registerKvAgeOut claude-code:pairing, ADR 0785)' },
   'claude-code:pairing-usercode': { bucket: 'EXEMPT', reason: 'host-global user-code → pairing-hash index; exists before any tenant is chosen, names no subject, and ages out in a day (registerKvAgeOut hostGlobal, ADR 0785)' },
   'cms:localegrant': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type CmsLocaleGrant carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'cms:page': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type Page carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
@@ -262,7 +263,7 @@ const HOST_RESIDUAL_CLASSIFICATION: Record<string, { bucket: Bucket; reason: str
   'connections:inbound': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type InboundConfig carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'connections:inbound-session': { bucket: 'REACHABLE_PURGE_HOOK', reason: 'swept by the connections tenant-purge hook (ADR 0590 registerTenantPurgeHook, connections/feature.ts) — enumerates the tenant connections and deletes each connectionId child; the connections-children revoke consumer deletes it on revoke so no orphan survives to teardown' },
   'connections:mcp-reach-pin': { bucket: 'EXEMPT', reason: 'host-global RFC 0199 §B.4 pin keyed by provider|resource (ADR 0753 D5): the verified (resource, issuer, authorize, token) tuple of a provider, identical for every tenant; public endpoint URLs only, no subject data' },
-  'connections:oauth-client': { bucket: 'EXEMPT', reason: 'host-global OAuth client registry keyed by provider; secret is BYOK-sealed EncryptedRecord, not subject PII' },
+  'connections:oauth-client': { bucket: 'EXEMPT', reason: 'host-global OAuth client registry keyed by provider; secret is BYOK-sealed EncryptedRecord; updatedBy names the operator who saved it (declared PII, erasure tenant-only: a stated gap)' },
   'connections:pairing': { bucket: 'REACHABLE_PURGE_HOOK', reason: 'swept by the connections tenant-purge hook (ADR 0590 registerTenantPurgeHook, connections/feature.ts) — enumerates the tenant connections and unpairs each connectionId; the connections-children revoke consumer unpairs it on revoke so no orphan survives to teardown' },
   'connections:pendingAuth': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type PendingAuth carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'crm:suppression': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type SuppressionEntry carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
@@ -280,8 +281,8 @@ const HOST_RESIDUAL_CLASSIFICATION: Record<string, { bucket: Bucket; reason: str
   // host-global {k, hour} lease with no tenant dimension.
   // Core-shrink W2c (ADR 1241): entity:count, entity:ref-idx and entity:term-idx followed, with the
   // entities service; each has a top-level tenantId (tenantTeardownClaim in the host gate).
-  'heartbeat-admin': { bucket: 'EXEMPT', reason: 'host-global singleton (HeartbeatAdminConfig id:\'default\'); operator fleet switch, no tenant/subject' },
-  'managed-tier': { bucket: 'EXEMPT', reason: 'host-global singleton (ManagedTierConfig id:\'default\', ADR 0990); the operator\'s free-tier provider choice, no tenant/subject' },
+  'heartbeat-admin': { bucket: 'EXEMPT', reason: 'host-global singleton (HeartbeatAdminConfig id:\'default\'); operator fleet switch, no tenant dimension; updatedBy names the operator who saved it (declared PII, erasure tenant-only: a stated gap)' },
+  'managed-tier': { bucket: 'EXEMPT', reason: 'host-global singleton (ManagedTierConfig id:\'default\', ADR 0990); the operator\'s free-tier provider choice, no tenant dimension; updatedBy names the operator who saved it (declared PII, erasure tenant-only: a stated gap)' },
   'kb:docrev': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type DocRevisionRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'kb:embedusage': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type EmbedUsageRow carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'kb:reindex': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type ReindexJob carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
@@ -363,6 +364,35 @@ describe('PROPC-ERASURE-RATCHET-BLINDSPOT — every feature DurableCollection is
   it('RECORDED_DEBT is shrink-only (un-reachable orphan gaps may only decrease)', () => {
     const debt = residual.filter((ns) => RESIDUAL_CLASSIFICATION[ns]?.bucket === 'RECORDED_DEBT');
     expect(debt.length, `teardown-orphan debt rose above the baseline; new gaps:\n${debt.join('\n')}`).toBeLessThanOrEqual(RECORDED_DEBT_BASELINE);
+  });
+});
+
+describe('ADR 1182 P4 (MAN-9) — every classification row agrees with the data catalog', () => {
+  // The rows above are hand-written; the catalog is declared beside each store and
+  // generated (docs/data-catalog.json, equal to the built one per adr1169-data-catalog).
+  // A row whose bucket or reason contradicts its store's declaration is a stale claim.
+  // Found on adding this: analytics:replay-toggle-writes was EXEMPT as "no subject data"
+  // while the catalog declares its rows PII with an eraser (CHAN-F19 #12).
+  type Decl = { tenantKey: string; pii: string[]; erasure: string; retention: { kind: string } };
+  const catalog = JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', '..', 'docs', 'data-catalog.json'), 'utf8')) as {
+    entries: { namespace: string; declaration?: Decl }[]; purgeHooks: { id: string; covers: string[] }[];
+  };
+  const decl = new Map(catalog.entries.map((e) => [e.namespace, e.declaration]));
+  const hookCovered = new Set(catalog.purgeHooks.flatMap((h) => h.covers));
+  const DENIES_PII = /no subject|not subject PII|no tenant\/subject/i;
+
+  it('each bucket is consistent with its declaration', () => {
+    const wrong: string[] = [];
+    for (const [ns, { bucket, reason }] of Object.entries(RESIDUAL_CLASSIFICATION)) {
+      const d = decl.get(ns);
+      if (!d) { wrong.push(`${ns}: not declared in the catalog`); continue; }
+      if (bucket === 'REACHABLE_ROW_TENANTID' && d.tenantKey === 'host-global') wrong.push(`${ns}: REACHABLE_ROW_TENANTID but declared host-global`);
+      if (bucket === 'REACHABLE_PURGE_HOOK' && !hookCovered.has(ns)) wrong.push(`${ns}: REACHABLE_PURGE_HOOK but no declared purge hook covers it`);
+      if (bucket === 'EXEMPT' && d.tenantKey !== 'host-global' && d.retention.kind !== 'scratch') wrong.push(`${ns}: EXEMPT but declared ${d.tenantKey} with ${d.retention.kind} retention (exempt needs host-global or scratch)`);
+      if (bucket === 'EXEMPT' && d.pii.length > 0 && d.erasure === 'not-subject-keyed') wrong.push(`${ns}: EXEMPT from teardown, declares PII ${d.pii.join(',')}, and no erasure`);
+      if (d.pii.length > 0 && DENIES_PII.test(reason)) wrong.push(`${ns}: the reason says it holds no subject data, but the catalog declares PII ${d.pii.join(',')}`);
+    }
+    expect(wrong, wrong.join('\n')).toEqual([]);
   });
 });
 

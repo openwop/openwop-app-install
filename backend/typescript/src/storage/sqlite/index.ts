@@ -50,7 +50,7 @@ import type {
   RelayDeviceRecord,
 } from '../../messaging/types.js';
 import { egressExtraJson, applyEgressExtra } from '../../messaging/types.js';
-import { ACTIVE_RUN_GROUPS_CAP, ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, kvMetaParams, type KvFencedResult, type KvWriteMeta, type Storage } from '../storage.js';
+import { ACTIVE_RUN_GROUPS_CAP, ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, kvMetaParams, kvExpiryClear, type KvFencedResult, type KvWriteMeta, type Storage } from '../storage.js';
 import { applyMigrations } from './schema.js';
 import { decodeRecord, foldConflictError, pageOf, planFoldCollisions, typedTableFoldPolicy, planCount, planDelete, planGet, planInsert, planDeleteIds, planPurgeSelect, planQuery, planSwap, planUpsert, SQLITE_TABLE_SEQ_BUMP, type TableDef } from '../typedTable.js';
 import { resolveTxScope } from '../tenantTxContext.js';
@@ -332,14 +332,15 @@ export function openSqliteStorage(dbPath: string): Storage {
 
   // ADR 1180 P2 — the one host_ext_kv upsert (kvSet + a successful CAS). The
   // database bumps `version` on every write; an omitted meta field binds NULL,
-  // which COALESCE reads as "keep the stored stamp".
+  // which COALESCE reads as "keep the stored stamp". ADR 1220 D4: the last
+  // parameter is the clear flag (`kvExpiryClear`), 1 = set `expires_at` NULL.
   const kvUpsert = db.prepare(`
     INSERT INTO host_ext_kv (k, v, updated_at, ns, tenant_id, expires_at, version)
     VALUES (?, ?, ?, ?, ?, ?, 1)
     ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at,
       ns = COALESCE(excluded.ns, host_ext_kv.ns),
       tenant_id = COALESCE(excluded.tenant_id, host_ext_kv.tenant_id),
-      expires_at = COALESCE(excluded.expires_at, host_ext_kv.expires_at),
+      expires_at = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(excluded.expires_at, host_ext_kv.expires_at) END,
       version = host_ext_kv.version + 1
   `);
   // ADR 1223 — the kv write statements, shared by the unfenced methods and
@@ -364,7 +365,7 @@ export function openSqliteStorage(dbPath: string): Storage {
     const actual = row?.v ?? null;
     if (actual !== expected) return { swapped: false, actual };
     if (expected !== null && expectedVersion !== undefined && Number(row?.version) !== expectedVersion) return { swapped: false, actual };
-    kvUpsert.run(key, next, new Date().toISOString(), ...kvMetaParams(meta));
+    kvUpsert.run(key, next, new Date().toISOString(), ...kvMetaParams(meta), kvExpiryClear(meta) ? 1 : 0);
     return { swapped: true, actual: next };
   }
 
@@ -4124,7 +4125,7 @@ export function openSqliteStorage(dbPath: string): Storage {
       return row.v;
     },
     async kvSet(key, value, meta) {
-      kvUpsert.run(key, value, new Date().toISOString(), ...kvMetaParams(meta));
+      kvUpsert.run(key, value, new Date().toISOString(), ...kvMetaParams(meta), kvExpiryClear(meta) ? 1 : 0);
     },
     async kvList(keyPrefix, onVersion) {
       const escaped = keyPrefix.replace(/[\\%_]/g, '\\$&');
@@ -4322,7 +4323,7 @@ export function openSqliteStorage(dbPath: string): Storage {
         if (fenceRow?.v !== fence.expected) return { fenced: true };
         switch (op.kind) {
           case 'set':
-            kvUpsert.run(op.key, op.value, new Date().toISOString(), ...kvMetaParams(op.meta));
+            kvUpsert.run(op.key, op.value, new Date().toISOString(), ...kvMetaParams(op.meta), kvExpiryClear(op.meta) ? 1 : 0);
             return { fenced: false, result: true };
           case 'delete':
             return { fenced: false, result: kvDeleteSync(op.key) };

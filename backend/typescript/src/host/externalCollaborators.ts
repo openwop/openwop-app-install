@@ -111,11 +111,11 @@ declarePiiFields('externalCollaborators.collaborator', ['email', 'displayName', 
 
 const collaborators = new DurableCollection<ExternalCollaborator>('extcollab:c', (c) => c.collaboratorId, undefined, (c) => c.tenantId);
 declareCollection('extcollab:c', { // ADR 1169 P2
-  owner: 'host', description: 'One outside collaborator (vendor, freelancer or client stakeholder) invited into a client org: email, name, company, status, mode, the bound user and who invited them', tenantKey: 'indexed', pii: ['email', 'displayName', 'company', 'boundUserId', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until erased or its org collaboration is purged' },
+  owner: 'host', description: 'One outside collaborator (vendor, freelancer or client stakeholder) invited into a client org: email, name, company, status, mode, the bound user and who invited them', tenantKey: 'indexed', pii: ['email', 'displayName', 'company', 'boundUserId', 'createdBy'], erasure: 'eraser', eraser: 'eraseExternalCollaboratorSubject', retention: { kind: 'permanent', reason: 'kept until erased or its org collaboration is purged' },
 });
 const grants = new DurableCollection<CollaboratorGrant>('extcollab:g', (g) => g.grantId, undefined, (g) => g.tenantId);
 declareCollection('extcollab:g', { // ADR 1169 P2
-  owner: 'host', description: 'One time-boxed grant giving an outside collaborator actions on one resource, with who granted, renewed or revoked it', tenantKey: 'indexed', pii: ['createdBy', 'revokedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept after expiry or revocation as the record of what was shared' }, references: [{ field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }],
+  owner: 'host', description: 'One time-boxed grant giving an outside collaborator actions on one resource, with who granted, renewed or revoked it', tenantKey: 'indexed', pii: ['createdBy', 'revokedBy'], erasure: 'eraser', eraser: 'eraseExternalCollaboratorSubject', retention: { kind: 'permanent', reason: 'kept after expiry or revocation as the record of what was shared' }, references: [{ field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }],
 });
 /** The cross-agency index by bound user: one row per binding, keyed
  *  `<boundUserId>::<collaboratorId>`, so a person's bindings are a bounded prefix
@@ -124,7 +124,7 @@ declareCollection('extcollab:g', { // ADR 1169 P2
 interface BoundIndexRow { key: string; boundUserId: string; collaboratorId: string; tenantId: string }
 const boundIndex = new DurableCollection<BoundIndexRow>('extcollab:bound', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('extcollab:bound', { // ADR 1169 P2
-  owner: 'host', description: 'The index from a bound user to each outside-collaborator record they hold, across agencies', tenantKey: 'indexed', pii: ['boundUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'derived from its collaborator row; deleted with the binding' }, references: [{ field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }],
+  owner: 'host', description: 'The index from a bound user to each outside-collaborator record they hold, across agencies', tenantKey: 'indexed', pii: ['boundUserId'], erasure: 'eraser', eraser: 'eraseExternalCollaboratorSubject', retention: { kind: 'permanent', reason: 'derived from its collaborator row; deleted with the binding' }, references: [{ field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }],
 });
 const boundKey = (userId: string, collaboratorId: string): string => `${userId}::${collaboratorId}`;
 

@@ -29,7 +29,7 @@
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -43,6 +43,7 @@ import { CONVERSATIONS_EXPORT_DOCUMENT_TOOL_ID } from '../src/features/chat-expo
 import { CHAT_EXPORT_LABEL } from '../src/features/chat-export/routes.js';
 import { CONVERSATIONS_SEARCH_TOOL_ID } from '../src/features/conversation-search/agentTools.js';
 import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
+import { expectStockDefault, firstPartySources, proofManifest } from './helpers/forkAware.js';
 
 const REPO = join(__dirname, '..', '..', '..');
 const GROUPING = 'chat-extras';
@@ -52,21 +53,13 @@ const PKG_DIR: Record<(typeof IDS)[number], string> = { 'chat-export': 'chat-exp
 interface RawFile { core: string[]; bundles: Record<string, { features: string[]; sellable?: unknown }> }
 const file = (): RawFile => JSON.parse(readFileSync(join(REPO, 'distributions/bundles.json'), 'utf8')) as RawFile;
 
-/** Every non-test source file under `dir`, recursively. */
-function sources(dir: string, out: string[] = []): string[] {
-  for (const e of readdirSync(dir)) {
-    if (e === '__tests__' || e === 'node_modules') continue;
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) sources(p, out);
-    else if (/\.(ts|tsx|mts|mjs)$/.test(e) && !/\.test\.(ts|tsx)$/.test(e)) out.push(p);
-  }
-  return out;
-}
+/** U1 importer scan: the shared first-party walk (skips generated *.distribution.ts(x) and a fork's src/adopter). */
+const sources = (dir: string): string[] => firstPartySources(dir);
 
 function generateInclude(manifest: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), 'w2a1-'));
   try {
-    writeFileSync(join(dir, 'm.json'), JSON.stringify(manifest), 'utf8');
+    writeFileSync(join(dir, 'm.json'), JSON.stringify(proofManifest(manifest)), 'utf8');
     return generate(relative(join(REPO, 'distributions'), join(dir, 'm')), { write: false });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -123,7 +116,7 @@ describe('build scope — a distribution without chat-extras ships neither packa
   });
 
   it('the default distribution generates nothing: the stock build keeps both', () => {
-    expect(generate('default', { write: false }).generated).toBe(false);
+    expectStockDefault(generate('default', { write: false }));
   });
 
   it('an include manifest without chat-extras drops both from the generated registry', () => {

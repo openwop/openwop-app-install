@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ADR 1237 P2 — the warm-pool verdict A/B runs OFF the gate in report mode
-# (2026-12-19), and nowhere does that change what a gate decides.
+# (2026-12-19), and nowhere does that change what a gate decides. Since the same day the
+# gate's backend lanes run WARM (user decision reversing B); only the in-gate A/B runs cold.
 #
 #   1. scripts/ci.sh's "proofline A/B setup" block, extracted and run for each
 #      Tracegate mode × OPENWOP_PROOFLINE_AB value: report (and unset) never sets up
@@ -28,25 +29,28 @@ else
   bad "ci.sh proofline A/B setup markers missing or repeated"
 fi
 BLOCK="$(awk '/^# >>> proofline A\/B setup/ { f = 1 } f { print } /^# <<< proofline A\/B setup/ { f = 0 }' "$CI")"
-setup() { # setup <tracegate mode> <OPENWOP_PROOFLINE_AB or -unset-> → "ingate=<0|1> verdicts=<0|1>"
-  ( export TMPDIR="$T"; BE_TG_MODE="$1"; BE_POOL_ENV=(OPENWOP_VITEST_POOL=cold)
+setup() { # setup <tracegate mode> <OPENWOP_PROOFLINE_AB or -unset-> → "ingate=<0|1> verdicts=<0|1> pool=<warm|cold>"
+  ( export TMPDIR="$T"; BE_TG_MODE="$1"; unset BE_POOL BE_POOL_ENV
     if [ "$2" = -unset- ]; then unset OPENWOP_PROOFLINE_AB; else export OPENWOP_PROOFLINE_AB="$2"; fi
     eval "$BLOCK" >/dev/null
     v=0; case " ${BE_POOL_ENV[*]} " in *OPENWOP_VITEST_VERDICTS=*) v=1 ;; esac
-    echo "ingate=$([ -n "$PROOFLINE_AB_DIR" ] && [ -d "$PROOFLINE_AB_DIR" ] && echo 1 || echo 0) verdicts=$v" )
+    p="${BE_POOL:-unset}"; case " ${BE_POOL_ENV[*]:-} " in *" OPENWOP_VITEST_POOL=$p "*) ;; *) p="mismatch:${BE_POOL:-unset}/${BE_POOL_ENV[*]:-}" ;; esac
+    echo "ingate=$([ -n "$PROOFLINE_AB_DIR" ] && [ -d "$PROOFLINE_AB_DIR" ] && echo 1 || echo 0) verdicts=$v pool=$p" )
 }
 expect_setup() { # expect_setup <tg mode> <ab> <want> <label>
   local got; got="$(setup "$1" "$2")"
   [ "$got" = "$3" ] && ok "$4 ($1, OPENWOP_PROOFLINE_AB=$2): $got" || bad "$4 ($1, OPENWOP_PROOFLINE_AB=$2): got '$got', want '$3'"
 }
-expect_setup shadow -unset- "ingate=0 verdicts=0" "report by default: no in-gate warm pass, no cold verdicts"
-expect_setup shadow report "ingate=0 verdicts=0" "report: off the gate"
-expect_setup off report "ingate=0 verdicts=0" "report with Tracegate off: off the gate"
-expect_setup shadow on "ingate=1 verdicts=1" "on: in the gate, enforcing, as before"
-expect_setup off on "ingate=1 verdicts=1" "on with Tracegate off: in the gate, as before"
-expect_setup shadow enforce "ingate=1 verdicts=1" "an unknown value is treated as on, never as report"
-expect_setup shadow off "ingate=1 verdicts=1" "off: the old path (the lane prints skipped)"
-expect_setup enforce on "ingate=0 verdicts=0" "enforce never ran the A/B"
+expect_setup shadow -unset- "ingate=0 verdicts=0 pool=warm" "report by default: no in-gate warm pass, no cold verdicts, the gate runs warm"
+expect_setup shadow report "ingate=0 verdicts=0 pool=warm" "report: off the gate, the gate runs warm"
+expect_setup off report "ingate=0 verdicts=0 pool=warm" "report with Tracegate off: off the gate, warm"
+expect_setup shadow on "ingate=1 verdicts=1 pool=cold" "on: in the gate, enforcing, as before; its baseline pass runs cold"
+expect_setup off on "ingate=1 verdicts=1 pool=cold" "on with Tracegate off: in the gate, as before, cold"
+expect_setup shadow enforce "ingate=1 verdicts=1 pool=cold" "an unknown value is treated as on, never as report"
+expect_setup shadow off "ingate=1 verdicts=1 pool=cold" "off: the old path (the lane prints skipped)"
+expect_setup enforce on "ingate=0 verdicts=0 pool=warm" "enforce never ran the A/B, and runs warm"
+# The pool the block chose is the one every lane and the red recheck inherit.
+grep -q '^export OPENWOP_VITEST_POOL="\$BE_POOL"$' "$CI" && ok "ci.sh exports the pool the setup block chose" || bad "ci.sh no longer exports OPENWOP_VITEST_POOL=\"\$BE_POOL\""
 # The verdict that follows is untouched: report forces the A/B's exit to 0, any other
 # value fails the gate on it. Read from ci.sh, so a change there reds this test.
 grep -q '^if \[ "\$ab_lane_rc" -ne 0 \] && \[ "\${OPENWOP_PROOFLINE_AB:-report}" = report \]; then' "$CI" \

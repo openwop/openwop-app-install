@@ -17,14 +17,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { generate, checkBundleCatalog, subToggleParents, toggleCatalog, featureDefinitionSource } from '../../../scripts/gen-distribution.mjs';
+import { expectStockDefault } from './helpers/forkAware.js';
 
 // These cases walk the whole source tree: seconds alone, past 15 s on a loaded machine.
 vi.setConfig({ testTimeout: 60_000 });
 
 describe('gen-distribution (ADR 0366 P1)', () => {
   it('default generates nothing — the checked-in registries are the build', () => {
-    const r = generate('default', { write: false });
-    expect(r.generated).toBe(false);
+    expectStockDefault(generate('default', { write: false }));
   });
 
   it('the slim-proof manifest validates and excludes from both registries', () => {
@@ -82,7 +82,7 @@ describe('gen-distribution (ADR 0366 P1)', () => {
     // distributions/ — the generator joins the name under that directory.
     const dir = mkdtempSync(join(tmpdir(), 'gen-dist-'));
     try {
-      writeFileSync(join(dir, 'unresolved.json'), JSON.stringify({ exclude: ['sales-mapz', 'manual-tests'] }) /* manual-tests: steward-only, every non-default manifest excludes it (ADR 1241 G4) */, 'utf8');
+      writeFileSync(join(dir, 'unresolved.json'), JSON.stringify({ proofOnly: true, exclude: ['sales-mapz', 'manual-tests'] }) /* manual-tests: steward-only, every non-default manifest excludes it (ADR 1241 G4) */, 'utf8');
       const name = relative(join(REPO, 'distributions'), join(dir, 'unresolved'));
       expect(() => generate(name, { write: false })).toThrowError(/excluded id\(s\) resolve in NEITHER registry \(typo or convention drift\): sales-mapz$/);
     } finally {
@@ -192,7 +192,8 @@ describe('collab leaves core (core-shrink Wave 1, ADR 0958)', () => {
   const tempManifest = (exclude: string[]): { name: string; cleanup: () => void } => {
     const dir = mkdtempSync(join(tmpdir(), 'gen-dist-collab-'));
     // manual-tests is steward-only: every non-default manifest must exclude it (ADR 1241 G4).
-    writeFileSync(join(dir, 'm.json'), JSON.stringify({ exclude: [...exclude, 'manual-tests'] }), 'utf8');
+    // proofOnly: an upstream proof, so a fork's own features stay out of both closures (ADR 1241 G4 fork overlay).
+    writeFileSync(join(dir, 'm.json'), JSON.stringify({ proofOnly: true, exclude: [...exclude, 'manual-tests'] }), 'utf8');
     return { name: relative(join(REPO, 'distributions'), join(dir, 'm')), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   };
 
@@ -201,7 +202,7 @@ describe('collab leaves core (core-shrink Wave 1, ADR 0958)', () => {
     expect(cat.core).not.toContain('collab');
     expect(Object.values(cat.bundles).flatMap((b) => b.features)).not.toContain('collab');
     // The stock build is unchanged: it generates nothing and keeps every registry entry.
-    expect(generate('default', { write: false }).generated).toBe(false);
+    expectStockDefault(generate('default', { write: false }));
     // An include-mode manifest that does not select it drops the frontend entry.
     expect(generate('no-sales', { write: false }).excludedFrontend).toContain('collab');
   });

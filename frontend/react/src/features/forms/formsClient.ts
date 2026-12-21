@@ -19,7 +19,9 @@ export type FieldAutocomplete = typeof FIELD_AUTOCOMPLETE_TOKENS[number];
 export interface FormField { key: string; label: string; type: FieldType; required: boolean; options?: string[]; /** UX_UPGRADE-forms F-G1 — optional per-field help text. */ description?: string; /** F9 — number-only authored constraints. */ min?: number; max?: number; step?: number; /** ADR 0808 — conditional visibility (edge-condition grammar over an earlier field). */ when?: { type: 'equals' | 'notEquals' | 'contains' | 'truthy' | 'falsy'; left: string; right?: unknown }; /** ADR 0951 D2 — a page carrying one is never session-recorded. */ sensitivity?: 'payment' | 'health' | 'credential' | undefined; /** Issue 6237 — HTML autofill token (server-validated closed list). */ autocomplete?: FieldAutocomplete | undefined }
 export type FormStatus = 'draft' | 'published';
 /** FRM-03 — what a visitor sees after submitting, chosen by an answer; first match wins. */
-export interface FormEnding { when: NonNullable<FormField['when']>; message: string; linkUrl?: string }
+/** `redirect`: send the visitor to `linkUrl` by itself. The server allows it only
+ *  for a live custom domain of the form's own client, and checks again at submit. */
+export interface FormEnding { when: NonNullable<FormField['when']>; message: string; linkUrl?: string; redirect?: boolean }
 
 /** ADR 0246 — routes this form's submissions to a priority-matrix intake list. */
 export interface IntakeBinding { listId: string; titleField: string; requesterField?: string; notesField?: string }

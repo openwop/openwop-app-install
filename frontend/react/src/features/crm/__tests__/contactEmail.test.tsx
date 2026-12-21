@@ -15,14 +15,22 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import { Toaster } from '../../../ui/toast.js';
 import type * as CrmClient from '../crmClient.js';
 import type { Contact } from '../crmClient.js';
 
 const listContacts = vi.fn<typeof CrmClient.listContacts>();
 const createContact = vi.fn<typeof CrmClient.createContact>();
 const updateContactFields = vi.fn<typeof CrmClient.updateContactFields>();
+const assignContacts = vi.fn<typeof CrmClient.assignContacts>();
+// ADR 1256 — who the screen thinks the caller is. Default: an admin of a workspace
+// with no clients yet (the shape every older case here assumes).
+const ADMIN_NO_CLIENTS: CrmClient.ContactAccess = { canAssign: true, canAddUnassigned: true, clients: [], writableClients: null };
+const access = { value: ADMIN_NO_CLIENTS };
 vi.mock('../crmClient.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
+  getContactAccess: async () => access.value,
+  assignContacts: (...a: Parameters<typeof CrmClient.assignContacts>) => assignContacts(...a),
   listContacts: (...a: Parameters<typeof CrmClient.listContacts>) => listContacts(...a),
   createContact: (...a: Parameters<typeof CrmClient.createContact>) => createContact(...a),
   updateContactFields: (...a: Parameters<typeof CrmClient.updateContactFields>) => updateContactFields(...a),
@@ -42,7 +50,7 @@ const contact = (id: string, name: string, over: Partial<Contact> = {}): Contact
 
 const renderTab = () => render(<MemoryRouter><ContactsTab /></MemoryRouter>);
 
-beforeEach(() => { vi.resetAllMocks(); });
+beforeEach(() => { vi.resetAllMocks(); access.value = ADMIN_NO_CLIENTS; });
 afterEach(cleanup);
 
 describe('CRM contacts — the email a human could not see or set (CC-SP-1)', () => {
@@ -122,5 +130,61 @@ describe('CRM contacts — the email a human could not see or set (CC-SP-1)', ()
     fireEvent.change(screen.getByLabelText(/search contacts/i), { target: { value: 'referral' } });
     await waitFor(() => expect(screen.queryByText('Ada')).toBeNull());
     expect(screen.getByText('Grace')).toBeTruthy();
+  });
+});
+
+describe('CRM contacts per client (ADR 1256 P1)', () => {
+  const clients = [{ orgId: 'org:a', name: 'Alpha' }, { orgId: 'org:b', name: 'Beta' }];
+
+  it('a client member sees each contact\'s client, and a new contact goes to their one client', async () => {
+    access.value = { canAssign: false, canAddUnassigned: false, clients, writableClients: ['org:a'] };
+    listContacts.mockResolvedValue([contact('c1', 'Ada Devine', { orgId: 'org:a' })]);
+    createContact.mockResolvedValue(contact('c2', 'New person', { orgId: 'org:a' }));
+    renderTab();
+    const row = (await screen.findByText('Ada Devine')).closest('tr')!;
+    expect(within(row).getByText('Alpha')).toBeTruthy();
+    expect(screen.queryByRole('checkbox', { name: /select/i }), 'no bulk assign for a member').toBeNull();
+    // One client they can add to: no picker, and the contact goes to it.
+    expect(screen.queryByLabelText(/^client$/i)).toBeNull();
+    fireEvent.change(screen.getByLabelText(/^name$/i), { target: { value: 'New person' } });
+    fireEvent.click(screen.getByRole('button', { name: /add contact/i }));
+    await waitFor(() => expect(createContact).toHaveBeenCalled());
+    expect(createContact.mock.calls[0]![0]).toMatchObject({ orgId: 'org:a', name: 'New person' });
+  });
+
+  it('an admin sees not-assigned contacts, may add one with no client, and assigns selected contacts to a client', async () => {
+    access.value = { canAssign: true, canAddUnassigned: true, clients, writableClients: null };
+    listContacts.mockResolvedValue([contact('c1', 'Ada Devine'), contact('c3', 'Bo Beta', { orgId: 'org:b' })]);
+    createContact.mockResolvedValue(contact('c2', 'Loose'));
+    assignContacts.mockResolvedValue([{ contactId: 'c1', outcome: 'assigned' }]);
+    renderTab();
+    const row = (await screen.findByText('Ada Devine')).closest('tr')!;
+    expect(within(row).getByText('Not assigned')).toBeTruthy();
+    // The picker offers "Not assigned" first, and that is the default.
+    const picker = await screen.findByLabelText(/^client$/i) as HTMLSelectElement;
+    expect([...picker.options].map((o) => o.textContent)).toEqual(['Not assigned', 'Alpha', 'Beta']);
+    fireEvent.change(screen.getByLabelText(/^name$/i), { target: { value: 'Loose' } });
+    fireEvent.click(screen.getByRole('button', { name: /add contact/i }));
+    await waitFor(() => expect(createContact).toHaveBeenCalled());
+    expect('orgId' in createContact.mock.calls[0]![0]).toBe(false);
+
+    fireEvent.click(within(row).getByRole('checkbox'));
+    const choose = await screen.findByRole('combobox', { name: /assign 1 contact to/i });
+    const assign = screen.getByRole('button', { name: /^assign$/i }) as HTMLButtonElement;
+    expect(assign.disabled, 'nothing to assign to until a client is chosen').toBe(true);
+    fireEvent.change(choose, { target: { value: 'org:a' } });
+    fireEvent.click(assign);
+    await waitFor(() => expect(assignContacts).toHaveBeenCalledWith(['c1'], 'org:a'));
+  });
+
+  it('ADR 1256 P3: a contact the client already holds at that email is reported as not assigned, with what to do', async () => {
+    access.value = { canAssign: true, canAddUnassigned: true, clients, writableClients: null };
+    listContacts.mockResolvedValue([contact('c1', 'Ada Devine'), contact('c4', 'Cy Devine')]);
+    assignContacts.mockResolvedValue([{ contactId: 'c1', outcome: 'assigned' }, { contactId: 'c4', outcome: 'conflict', existingContactId: 'c9' }]);
+    render(<MemoryRouter><ContactsTab /><Toaster /></MemoryRouter>);
+    for (const n of ['Ada Devine', 'Cy Devine']) fireEvent.click(within((await screen.findByText(n)).closest('tr')!).getByRole('checkbox'));
+    fireEvent.change(await screen.findByRole('combobox', { name: /assign 2 contacts to/i }), { target: { value: 'org:a' } });
+    fireEvent.click(screen.getByRole('button', { name: /^assign$/i }));
+    expect(await screen.findByText('1 contact assigned to Alpha. 1 was not assigned: Alpha already has a contact with the same email. Merge the two instead.')).toBeTruthy();
   });
 });

@@ -34,14 +34,17 @@ export const campaignsFeature: BackendFeature = {
     bucketUnit: 'tenant',
     salt: 'campaigns',
   },
-  // ADR 1154 D9 — the guided flow rides the console's toggle: readers check the
-  // parent (`campaigns`) and this id. The id is a literal so the distribution
-  // generator sees it.
+  // ADR 1154 D9 — the guided flow rode the console's toggle and this id.
+  // CORRECTED (ADR 1154 P6 step 3, 2026-12-20): the tabs it switched to are
+  // retired, so no reader checks this id any more; the guided flow follows
+  // `campaigns` alone. It stays declared until its removal is decided (removing
+  // it means adding it to RETIRED_TOGGLE_IDS, which deletes stored overrides at
+  // boot). The id is a literal so the distribution generator sees it.
   extraToggleDefaults: [{
     id: 'campaigns.guided',
-    label: 'Campaign Studio guided flow',
+    label: 'Campaign Studio guided flow (retired)',
     description:
-      'Shows each campaign as one path: Brief, Plan, Create, Review, Launch, Measure, with the next thing to do. Needs the Campaign Studio console. OFF shows the console as tabs.',
+      'Retired: the guided flow is always on with the Campaign Studio console, and this switch no longer changes anything.',
     category: 'Marketing',
     status: 'on',
     bucketUnit: 'tenant',

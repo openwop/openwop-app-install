@@ -1,27 +1,105 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <style>
-  /* Plugin-local styles only — the sandbox has no host tokens by design. */
-  body { margin: 0; padding: 12px; font: 14px/1.5 system-ui, sans-serif; color: #1f2430; background: #fbfaf7; }
-  h1 { font-size: 16px; margin: 0 0 8px; }
-  ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-  li { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid #d8d4c9; border-radius: 8px; background: #fff; }
-  li.done .text { text-decoration: line-through; opacity: 0.6; }
-  li.selected { outline: 3px solid #3b6ef6; outline-offset: 1px; }
-  .box { width: 16px; height: 16px; border: 2px solid #6b7280; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; }
-  li.done .box { background: #2f9e44; border-color: #2f9e44; color: #fff; }
-  .prio { margin-left: auto; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; padding: 1px 8px; border-radius: 999px; border: 1px solid #d8d4c9; }
-  .prio-high { background: #ffe3e3; border-color: #e03131; }
-  .prio-medium { background: #fff3bf; border-color: #f08c00; }
-  .prio-low { background: #e7f5ff; border-color: #4dabf7; }
-  .empty { opacity: 0.7; }
+    /* Inline only: the deny-egress CSP forbids remote stylesheets and fonts.
+       Material 3 look with this page's own neutral defaults. The --c-* names are
+       private to this page, not a contract. Light/dark follows the host's RFC 0117
+       `host.themeChanged` ({ theme }) when it arrives, else prefers-color-scheme. */
+    :root {
+      color-scheme: light;
+      --c-primary: #3d5f90; --c-on-primary: #ffffff;
+      --c-primary-container: #d5e3ff; --c-on-primary-container: #001b3c;
+      --c-secondary-container: #dae2f9; --c-on-secondary-container: #131c2b;
+      --c-tertiary-container: #ffdea8; --c-on-tertiary-container: #271900;
+      --c-success-container: #a3f5b5; --c-on-success-container: #00210c;
+      --c-error-container: #ffdad6; --c-on-error-container: #410002;
+      --c-surface: #f9f9ff; --c-on-surface: #191c20; --c-on-surface-variant: #44474e;
+      --c-surface-low: #f3f3fa; --c-surface-container: #ededf4; --c-surface-high: #e7e8ee;
+      --c-outline: #74777f; --c-outline-variant: #c4c6d0;
+      --c-hover: rgb(25 28 32 / 0.08);
+      --shape-sm: 8px; --shape-md: 12px; --shape-full: 999px;
+      --font: Roboto, "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --c-primary: #a7c8ff; --c-on-primary: #04305f;
+      --c-primary-container: #224777; --c-on-primary-container: #d5e3ff;
+      --c-secondary-container: #3e4759; --c-on-secondary-container: #dae2f9;
+      --c-tertiary-container: #5d4200; --c-on-tertiary-container: #ffdea8;
+      --c-success-container: #00522a; --c-on-success-container: #a3f5b5;
+      --c-error-container: #93000a; --c-on-error-container: #ffdad6;
+      --c-surface: #111318; --c-on-surface: #e1e2e8; --c-on-surface-variant: #c4c6d0;
+      --c-surface-low: #191c20; --c-surface-container: #1d2024; --c-surface-high: #282a2f;
+      --c-outline: #8e9099; --c-outline-variant: #44474e;
+      --c-hover: rgb(225 226 232 / 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        color-scheme: dark;
+        --c-primary: #a7c8ff; --c-on-primary: #04305f;
+        --c-primary-container: #224777; --c-on-primary-container: #d5e3ff;
+        --c-secondary-container: #3e4759; --c-on-secondary-container: #dae2f9;
+        --c-tertiary-container: #5d4200; --c-on-tertiary-container: #ffdea8;
+        --c-success-container: #00522a; --c-on-success-container: #a3f5b5;
+        --c-error-container: #93000a; --c-on-error-container: #ffdad6;
+        --c-surface: #111318; --c-on-surface: #e1e2e8; --c-on-surface-variant: #c4c6d0;
+        --c-surface-low: #191c20; --c-surface-container: #1d2024; --c-surface-high: #282a2f;
+        --c-outline: #8e9099; --c-outline-variant: #44474e;
+        --c-hover: rgb(225 226 232 / 0.08);
+      }
+    }
+    html { background: var(--c-surface); }
+    body {
+      margin: 0; padding: 16px;
+      font: 400 14px/20px var(--font); letter-spacing: 0.016em;
+      color: var(--c-on-surface); background: var(--c-surface);
+    }
+    code { font-family: var(--font-mono); font-size: 0.92em; }
+    .title { font: 400 22px/28px var(--font); letter-spacing: 0; margin: 0 0 4px; }
+    .overline { font: 500 12px/16px var(--font); letter-spacing: 0.04em; color: var(--c-on-surface-variant); margin: 0 0 12px; }
+    .card { background: var(--c-surface-low); border: 1px solid var(--c-outline-variant); border-radius: var(--shape-md); overflow: hidden; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 12px;
+      border-radius: var(--shape-sm); font: 500 12px/16px var(--font); letter-spacing: 0.04em;
+      background: var(--c-surface-high); color: var(--c-on-surface-variant);
+    }
+    .supporting { font: 400 12px/16px var(--font); letter-spacing: 0.03em; color: var(--c-on-surface-variant); max-width: 72ch; }
+
+    body { padding: 12px; }
+    .title { margin: 4px 4px 12px; }
+    ul { list-style: none; margin: 0; padding: 0; }
+    li {
+      display: flex; align-items: center; gap: 16px; min-height: 56px; padding: 8px 16px;
+      box-sizing: border-box; position: relative;
+    }
+    li + li { border-top: 1px solid var(--c-outline-variant); }
+    li.done .text { text-decoration: line-through; color: var(--c-on-surface-variant); }
+    li.selected { background: var(--c-secondary-container); color: var(--c-on-secondary-container); }
+    li.selected::before {
+      content: ""; position: absolute; inset: 0; border-radius: inherit;
+      box-shadow: inset 0 0 0 2px var(--c-primary); pointer-events: none;
+    }
+    .text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font: 400 16px/24px var(--font); letter-spacing: 0.031em; }
+    .box {
+      flex: 0 0 18px; width: 18px; height: 18px; box-sizing: border-box;
+      border: 2px solid var(--c-on-surface-variant); border-radius: 2px;
+      display: inline-flex; align-items: center; justify-content: center;
+      font: 700 12px/1 var(--font);
+    }
+    li.done .box { background: var(--c-primary); border-color: var(--c-primary); color: var(--c-on-primary); }
+    .prio { margin-left: auto; text-transform: capitalize; }
+    .prio-high { background: var(--c-error-container); color: var(--c-on-error-container); }
+    .prio-medium { background: var(--c-tertiary-container); color: var(--c-on-tertiary-container); }
+    .prio-low { background: var(--c-primary-container); color: var(--c-on-primary-container); }
+    .empty { color: var(--c-on-surface-variant); }
 </style>
 </head>
 <body>
-<h1 id="title"></h1>
-<ul id="list"></ul>
+<h1 id="title" class="title"></h1>
+<ul id="list" class="card"></ul>
 <script>
 (function () {
   'use strict';
@@ -50,6 +128,7 @@
       li.className = (done ? 'done' : '') + (i === selectedIndex ? ' selected' : '');
       var box = document.createElement('span');
       box.className = 'box';
+      box.setAttribute('aria-hidden', 'true');
       box.textContent = done ? '✓' : '';
       var text = document.createElement('span');
       text.className = 'text';
@@ -58,7 +137,7 @@
       li.appendChild(text);
       if (item && typeof item.priority === 'string') {
         var prio = document.createElement('span');
-        prio.className = 'prio prio-' + item.priority;
+        prio.className = 'chip prio prio-' + item.priority;
         prio.textContent = item.priority;
         li.appendChild(prio);
       }
@@ -78,7 +157,9 @@
 
   window.addEventListener('message', function (ev) {
     var m = ev.data;
-    if (!m || m.openwop !== PROTO) return;
+    // Only the host (the parent window) speaks ui-plugin/1 to this frame. Anything
+    // else that can post here (a window this page opened, another frame) is ignored.
+    if (ev.source !== parent || !m || m.openwop !== PROTO) return;
     if (m.type === 'event' && m.event === 'host.init') {
       post({ openwop: PROTO, id: reqId++, type: 'request', method: 'artifact.read', params: { artifactId: m.data && m.data.artifactId } });
       return;
@@ -101,6 +182,29 @@
         announce('Previewing: ' + (typeof it.text === 'string' ? it.text : 'item ' + (selectedIndex + 1)));
       }
       return;
+    }
+  });
+
+  // RFC 0117 host.themeChanged: { theme: 'light' | 'dark' }, from the host only.
+  // openwop-app also sends x-openwop-app.themeTokens (a host extension, ADR 1267) with
+  // its brand colour roles and shapes; another host never does, and this page keeps
+  // its own defaults. Only the roles below are applied.
+  var ROLES = ['primary', 'on-primary', 'primary-container', 'on-primary-container',
+    'secondary-container', 'on-secondary-container', 'surface', 'on-surface',
+    'on-surface-variant', 'surface-low', 'surface-container', 'surface-high',
+    'outline', 'outline-variant', 'hover'];
+  var SHAPES = ['shape-sm', 'shape-md', 'shape-full'];
+  window.addEventListener('message', function (ev) {
+    var m = ev.data;
+    if (ev.source !== parent || !m || m.openwop !== 'ui-plugin/1' || m.type !== 'event') return;
+    var root = document.documentElement;
+    if (m.event === 'host.themeChanged') {
+      var t = m.data && m.data.theme;
+      if (t === 'light' || t === 'dark') root.setAttribute('data-theme', t);
+    } else if (m.event === 'x-openwop-app.themeTokens') {
+      var tokens = (m.data && m.data.tokens) || {};
+      ROLES.forEach(function (r) { if (typeof tokens[r] === 'string') root.style.setProperty('--c-' + r, tokens[r]); });
+      SHAPES.forEach(function (r) { if (typeof tokens[r] === 'string') root.style.setProperty('--' + r, tokens[r]); });
     }
   });
 

@@ -22,7 +22,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { getSetCookies } from './headerCookies.js';
@@ -34,6 +34,7 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { isSellableBundleFeature } from '../src/host/featureBundles.js';
 import { __resetBilling, resolveEntitlements } from '../src/features/billing/billingService.js';
 import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
+import { expectStockDefault, firstPartySources, proofManifest } from './helpers/forkAware.js';
 
 const REPO = join(import.meta.dirname, '../../..');
 const ID = 'manual-tests';
@@ -41,20 +42,13 @@ const ID = 'manual-tests';
 interface RawFile { core: string[]; stewardOnly?: Record<string, { why?: string; inCore?: string }>; bundles: Record<string, { features: string[] }> }
 const file = (): RawFile => JSON.parse(readFileSync(join(REPO, 'distributions/bundles.json'), 'utf8')) as RawFile;
 
-function sources(dir: string, out: string[] = []): string[] {
-  for (const e of readdirSync(dir)) {
-    if (e === '__tests__' || e === 'node_modules') continue;
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) sources(p, out);
-    else if (/\.(ts|tsx|mts|mjs)$/.test(e) && !/\.test\.(ts|tsx)$/.test(e)) out.push(p);
-  }
-  return out;
-}
+/** U1 importer scan: the shared first-party walk (skips generated *.distribution.ts(x) and a fork's src/adopter). */
+const sources = (dir: string): string[] => firstPartySources(dir);
 
 function generateManifest(manifest: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), 'w1-manual-tests-'));
   try {
-    writeFileSync(join(dir, 'm.json'), JSON.stringify(manifest), 'utf8');
+    writeFileSync(join(dir, 'm.json'), JSON.stringify(proofManifest(manifest)), 'utf8');
     return generate(relative(join(REPO, 'distributions'), join(dir, 'm')), { write: false });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -96,7 +90,7 @@ describe('core-shrink W1 — manual-tests: catalog, toggle and build scope', () 
   });
 
   it('default generates nothing (the steward build keeps it); the committed non-default manifests leave it out', () => {
-    expect(generate('default', { write: false }).generated).toBe(false);
+    expectStockDefault(generate('default', { write: false }));
     for (const name of ['no-sales', 'slim-proof']) {
       const r = generate(name, { write: false });
       expect(r.excludedBackend, name).toContain(ID);

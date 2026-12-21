@@ -35,16 +35,16 @@
  * typeId is held back here, and current refusal/revocation admission precedes
  * serving. A `pure` declaration cannot lower any floor.
  *
- * Manifest census at generation time (777 distinct typeIds):
- *    324  side-effect
- *    274  action
+ * Manifest census at generation time (783 distinct typeIds):
+ *    327  side-effect
+ *    277  action
  *    114  pure
  *     39  read
  *     16  streaming-output
  *     10  gate
  *
- * Floor 401 = served 333 + held 68:
- *     34  held: ai-invocation-log
+ * Floor 405 = served 336 + held 69:
+ *     35  held: ai-invocation-log
  *      9  held: ai-opaque-not-logged
  *     24  held: deferred-role-semantics
  *      1  held: unresolved
@@ -297,6 +297,7 @@ export const MANIFEST_SIDE_EFFECT_FLOOR: ReadonlySet<string> = new Set([
   'feature.campaign-brief.nodes.build-targeting',
   'feature.campaign-brief.nodes.extract-voc',
   'feature.campaign-brief.nodes.generate-angles',
+  'feature.campaign-brief.nodes.generate-copy-bank',
   'feature.campaign-brief.nodes.promote-kernel',
   'feature.campaign-channels.nodes.create-creative-briefs',
   'feature.campaign-channels.nodes.publish-ad-variants',
@@ -326,6 +327,7 @@ export const MANIFEST_SIDE_EFFECT_FLOOR: ReadonlySet<string> = new Set([
   'feature.campaign-orchestration.nodes.autonomy-gate',
   'feature.campaign-orchestration.nodes.finalize',
   'feature.campaign-orchestration.nodes.start-channel',
+  'feature.campaign-orchestration.nodes.start-follow-up',
   'feature.cms.nodes.create-draft-page',
   'feature.cms.nodes.submit-page',
   'feature.cms.nodes.translate-section',
@@ -382,6 +384,7 @@ export const MANIFEST_SIDE_EFFECT_FLOOR: ReadonlySet<string> = new Set([
   'feature.documents.nodes.generate-from-template',
   'feature.documents.nodes.render',
   'feature.documents.nodes.save-document',
+  'feature.email.nodes.schedule',
   'feature.email.nodes.submit-for-review',
   'feature.evals.nodes.run-suite',
   'feature.experiments.nodes.apply-ramp',
@@ -408,6 +411,7 @@ export const MANIFEST_SIDE_EFFECT_FLOOR: ReadonlySet<string> = new Set([
   'feature.notebooks.nodes.write-transformation',
   'feature.orgs.nodes.invite',
   'feature.orgs.nodes.revoke-invitation',
+  'feature.podcasts.nodes.ingest-apply',
   'feature.podcasts.nodes.mix',
   'feature.podcasts.nodes.synthesize',
   'feature.priority-matrix.nodes.add-evidence',
@@ -687,6 +691,7 @@ export const MANIFEST_FAST_PATH_SERVED: ReadonlySet<string> = new Set([
   'feature.campaign-orchestration.nodes.autonomy-digest',
   'feature.campaign-orchestration.nodes.finalize',
   'feature.campaign-orchestration.nodes.start-channel',
+  'feature.campaign-orchestration.nodes.start-follow-up',
   'feature.cms.nodes.create-draft-page',
   'feature.cms.nodes.submit-page',
   'feature.cms.nodes.update-section-draft',
@@ -740,6 +745,7 @@ export const MANIFEST_FAST_PATH_SERVED: ReadonlySet<string> = new Set([
   'feature.discovery.nodes.merch-rule-upsert',
   'feature.documents.nodes.render',
   'feature.documents.nodes.save-document',
+  'feature.email.nodes.schedule',
   'feature.email.nodes.submit-for-review',
   'feature.evals.nodes.run-suite',
   'feature.experiments.nodes.apply-ramp',
@@ -766,6 +772,7 @@ export const MANIFEST_FAST_PATH_SERVED: ReadonlySet<string> = new Set([
   'feature.notebooks.nodes.write-transformation',
   'feature.orgs.nodes.invite',
   'feature.orgs.nodes.revoke-invitation',
+  'feature.podcasts.nodes.ingest-apply',
   'feature.podcasts.nodes.mix',
   'feature.podcasts.nodes.synthesize',
   'feature.priority-matrix.nodes.add-evidence',
@@ -1208,6 +1215,7 @@ export const MANIFEST_DECLARED_TYPE_IDS: ReadonlySet<string> = new Set([
   'feature.campaign-brief.nodes.extract-seeds',
   'feature.campaign-brief.nodes.extract-voc',
   'feature.campaign-brief.nodes.generate-angles',
+  'feature.campaign-brief.nodes.generate-copy-bank',
   'feature.campaign-brief.nodes.generate-kernel',
   'feature.campaign-brief.nodes.get-brief',
   'feature.campaign-brief.nodes.get-targeting-pack',
@@ -1280,6 +1288,7 @@ export const MANIFEST_DECLARED_TYPE_IDS: ReadonlySet<string> = new Set([
   'feature.campaign-orchestration.nodes.finalize',
   'feature.campaign-orchestration.nodes.setup-check',
   'feature.campaign-orchestration.nodes.start-channel',
+  'feature.campaign-orchestration.nodes.start-follow-up',
   'feature.campaign-playbooks.nodes.effective-config',
   'feature.campaign-playbooks.nodes.read-installation',
   'feature.campaign-studio.nodes.render',
@@ -1402,6 +1411,7 @@ export const MANIFEST_DECLARED_TYPE_IDS: ReadonlySet<string> = new Set([
   'feature.email.nodes.get-template',
   'feature.email.nodes.list-templates',
   'feature.email.nodes.render',
+  'feature.email.nodes.schedule',
   'feature.email.nodes.submit-for-review',
   'feature.entities.nodes.create',
   'feature.entities.nodes.delete',
@@ -1479,6 +1489,9 @@ export const MANIFEST_DECLARED_TYPE_IDS: ReadonlySet<string> = new Set([
   'feature.orgs.nodes.invite',
   'feature.orgs.nodes.list-invitations',
   'feature.orgs.nodes.revoke-invitation',
+  'feature.podcasts.nodes.ingest-apply',
+  'feature.podcasts.nodes.ingest-draft',
+  'feature.podcasts.nodes.ingest-transcribe',
   'feature.podcasts.nodes.mix',
   'feature.podcasts.nodes.outline',
   'feature.podcasts.nodes.select-content',

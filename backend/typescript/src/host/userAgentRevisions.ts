@@ -40,7 +40,7 @@ const revisions = new DurableCollection<RevisionRow>(
   'user-agent-revisions', (r) => `${r.tenantId}::${r.agentId}::${r.revision}`, undefined, (r) => r.tenantId,
 );
 declareCollection('user-agent-revisions', { // ADR 1169 P2
-  owner: 'host', description: 'One revision of a user-authored agent: the full agent record (persona, prompt, tools), its content key and who authored it', tenantKey: 'indexed', pii: ['record', 'authoredBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest ten and every revision a deployment names are kept; deleted with the agent' }, references: [{ field: 'agentId', target: 'sql:user_agents', onDelete: 'cascade' }],
+  owner: 'host', description: 'One revision of a user-authored agent: the full agent record (persona, prompt, tools), its content key and who authored it', tenantKey: 'indexed', pii: ['record', 'authoredBy'], erasure: 'eraser', eraser: 'eraseSubjectUserAgentRevisions', retention: { kind: 'permanent', reason: 'the newest ten and every revision a deployment names are kept; deleted with the agent' }, references: [{ field: 'agentId', target: 'sql:user_agents', onDelete: 'cascade' }],
 });
 const heads = new DurableCollection<HeadRow>(
   'user-agent-revision-heads', (h) => `${h.tenantId}::${h.agentId}`, undefined, (h) => h.tenantId,

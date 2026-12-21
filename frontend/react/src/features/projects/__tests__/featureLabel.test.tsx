@@ -14,11 +14,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, cleanup, act, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import type {
-  Project, listProjects as ListProjects, listOrgs as ListOrgs, getProject as GetProject, setProjectFacet as SetProjectFacet,
+  Project, PortfolioRow, listPortfolio as ListPortfolio, listOrgs as ListOrgs, getProject as GetProject, setProjectFacet as SetProjectFacet,
 } from '../projectsClient.js';
 import type { getEffectiveAccess as GetEffectiveAccess } from '../../../client/accessClient.js';
 
-const listProjects = vi.fn<typeof ListProjects>();
+const listPortfolio = vi.fn<typeof ListPortfolio>();
 const listOrgs = vi.fn<typeof ListOrgs>();
 const getEffectiveAccess = vi.fn<typeof GetEffectiveAccess>();
 const getProject = vi.fn<typeof GetProject>();
@@ -31,7 +31,7 @@ vi.mock('../../../workflows/workflowsClient.js', async (orig) => ({
 }));
 vi.mock('../projectsClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
-  listProjects: () => listProjects(),
+  listPortfolio: () => listPortfolio(),
   listOrgs: () => listOrgs(),
   getProject: (id: string) => getProject(id),
   setProjectFacet: (...a: Parameters<typeof SetProjectFacet>) => setProjectFacet(...a),
@@ -52,10 +52,12 @@ const SPRING: Project = { ...base, id: 'p2', name: 'Spring launch', facet: 'camp
 const PLAIN: Project = { ...base, id: 'p3', name: 'Plain one' };
 const ANOTHER: Project = { ...base, id: 'p4', name: 'Another plain' };
 const PROJECTS: Project[] = [CHECKOUT, SPRING, PLAIN, ANOTHER];
+/** The list page reads the portfolio (ADR 1094 / 1271); the same projects as rows. */
+const asRow = (p: Project): PortfolioRow => ({ id: p.id, orgId: p.orgId, name: p.name, status: 'active', access: 'write', health: { manual: null }, memberCount: 0, ...(p.facet ? { facet: p.facet } : {}) });
 
 beforeEach(() => {
-  for (const f of [listProjects, listOrgs, getEffectiveAccess, getProject, setProjectFacet]) f.mockReset();
-  listProjects.mockResolvedValue(PROJECTS);
+  for (const f of [listPortfolio, listOrgs, getEffectiveAccess, getProject, setProjectFacet]) f.mockReset();
+  listPortfolio.mockResolvedValue(PROJECTS.map(asRow));
   listOrgs.mockResolvedValue([{ orgId: 'org-1', name: 'Acme' }]);
   getEffectiveAccess.mockResolvedValue({ roles: [], scopes: ['workspace:write'], basis: 'member' });
 });
@@ -75,7 +77,7 @@ describe('feature label — the list', () => {
   });
 
   it('no feature anywhere ⇒ no "Features only" control', async () => {
-    listProjects.mockResolvedValue(PROJECTS.filter((p) => p.facet !== 'feature'));
+    listPortfolio.mockResolvedValue(PROJECTS.filter((p) => p.facet !== 'feature').map(asRow));
     render(<MemoryRouter><ProjectsPage /></MemoryRouter>);
     await settle();
     expect(screen.queryByLabelText('Features only')).toBeNull();

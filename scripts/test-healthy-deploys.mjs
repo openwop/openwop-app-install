@@ -19,6 +19,16 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+// The guard's policy knobs are read from the environment, and a deploy shell
+// exports them (the ADR 1008 plan ran with OPENWOP_CONTRACT_MIN_DAYS=0). This
+// file asserts the DEFAULTS, so it pins them, for the in-process calls here and
+// for every spawned script (envFor). A test that passes only under the
+// operator's shell, or fails only under it, proves nothing about the code.
+const PINNED_POLICY_ENV = { OPENWOP_CONTRACT_MIN_DAYS: '7' };
+const UNSET_DEPLOY_ENV = ['OPENWOP_DEPLOY_PG_GRANT', 'OPENWOP_DEPLOY_PG_BASE', 'OPENWOP_PG_CONTRACT_GRANT', 'MIGRATION_CONTRACT_GRANT'];
+Object.assign(process.env, PINNED_POLICY_ENV);
+for (const k of UNSET_DEPLOY_ENV) delete process.env[k];
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'healthy-deploys-')));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -76,6 +86,7 @@ function fake({ serving = NEW, prevCommitOnRev = prevCommit } = {}) {
 function envFor(f, extra = {}) {
   return {
     ...process.env,
+    ...PINNED_POLICY_ENV,
     PATH: `${bin}:${process.env.PATH}`,
     FAKE_DIR: f.dir,
     OPENWOP_DEPLOY_SERVICE: 'svc', OPENWOP_DEPLOY_REGION: 'r', OPENWOP_DEPLOY_PROJECT: 'fake-project', OPENWOP_DEPLOY_ACCOUNT: 'deployer@example.com',
@@ -269,21 +280,59 @@ test('classifier on the real corpus: pg 52 ADD COLUMN is expand, pg 37 RENAME is
 // ── F6: the 7-day contract rule ──────────────────────────────────────────────
 const contract = { family: 'postgres', version: 60, kind: 'contract', expands: { family: 'postgres', version: 58 }, reasons: [] };
 const at = (days) => new Date(Date.now() - days * 86_400_000).toISOString();
-test('a contract is refused without 7 days of live, healthy history for its expand', () => {
-  assert.match(guard.policy([contract], { ledger: [{ at: at(3), healthy: true, schema: { postgres: 58 } }] })[0], /only 3\.0 days/);
-  assert.match(guard.policy([contract], { ledger: null })[0], /UNKNOWN/, 'no ledger is unknown history, and unknown refuses');
+test('a contract may run only with 7 days of live, healthy history for its expand', () => {
+  assert.match(guard.contractWait(contract, { ledger: [{ at: at(3), healthy: true, schema: { postgres: 58 } }] }), /only 3\.0 days/);
+  assert.match(guard.contractWait(contract, { ledger: null }), /UNKNOWN/, 'no ledger is unknown history, and unknown never grants');
   assert.match(guard.policy([{ ...contract, expands: null }], { ledger: [] })[0], /names no expand/);
-  assert.match(guard.policy([contract], { ledger: [{ at: at(9), healthy: true, schema: { postgres: 58 } }, { at: at(2), healthy: false, schema: { postgres: 59 } }] })[0], /only 2\.0 days|UNKNOWN/,
+  assert.match(guard.contractWait(contract, { ledger: [{ at: at(9), healthy: true, schema: { postgres: 58 } }, { at: at(2), healthy: false, schema: { postgres: 59 } }] }), /only 2\.0 days|UNKNOWN/,
     'a rolled-back deploy after the expand restarts the clock');
-  assert.deepEqual(guard.policy([contract], { ledger: [{ at: at(8), healthy: true, schema: { postgres: 58 } }] }), [], '8 days healthy passes');
+  assert.equal(guard.contractWait(contract, { ledger: [{ at: at(8), healthy: true, schema: { postgres: 58 } }] }), null, '8 days healthy passes');
   assert.match(guard.policy([{ ...contract, kind: 'mixed' }], { ledger: [] })[0], /MIXED .* split it/);
+});
+
+// ── F6, decision 2026-12-20: expand now, contract later ─────────────────────
+const expand60 = { family: 'postgres', version: 60, kind: 'expand', expands: null, reasons: [] };
+const c61 = { family: 'postgres', version: 61, kind: 'contract', expands: { family: 'postgres', version: 60 }, reasons: [] };
+test('an ungranted postgres contract is DEFERRED, not refused: the grant stops below it and the expand still runs', () => {
+  const p = guard.plan([expand60, c61], { ledger: null, headLatest: 61 });
+  assert.deepEqual(p.refusals, []);
+  assert.equal(p.deferred?.id, 'postgres:61');
+  assert.equal(p.grant, 60);
+  assert.deepEqual(p.willRun.map((e) => e.version), [60], 'the contract will not run, so it is neither rehearsed nor backed up for');
+});
+test('the contract is granted ONLY when its policy passes', () => {
+  const young = guard.plan([c61], { ledger: [{ at: at(2), healthy: true, schema: { postgres: 60 } }], headLatest: 61 });
+  assert.equal(young.grant, 60, '2 days < 7: not granted');
+  const aged = guard.plan([c61], { ledger: [{ at: at(8), healthy: true, schema: { postgres: 60 } }], headLatest: 61 });
+  assert.equal(aged.deferred, null);
+  assert.equal(aged.grant, 61, '8 days healthy: granted');
+  assert.deepEqual(aged.willRun.map((e) => e.version), [61]);
+  const zero = guard.plan([c61], { ledger: [{ at: at(0.01), healthy: true, schema: { postgres: 60 } }], headLatest: 61, minDays: 0 });
+  assert.equal(zero.grant, 61, 'OPENWOP_CONTRACT_MIN_DAYS=0 grants once the expand has ANY healthy record');
+  const never = guard.plan([c61], { ledger: [], headLatest: 61, minDays: 0 });
+  assert.equal(never.grant, 60, 'but never on an expand that was never live, whatever the window');
+});
+test('a migration AFTER a deferred contract is refused (it would not run, and the code may need it)', () => {
+  const p = guard.plan([expand60, c61, { ...expand60, version: 62 }], { ledger: null, headLatest: 62 });
+  assert.equal(p.refusals.length, 1);
+  assert.match(p.refusals[0], /postgres:62 comes after postgres:61, which is deferred/);
+});
+test('an APP contract cannot be deferred, so an unaged one is still refused', () => {
+  const p = guard.plan([{ family: 'app', version: 30, kind: 'contract', expands: { family: 'app', version: 29 }, reasons: [] }], { ledger: null, headLatest: 61 });
+  assert.match(p.refusals[0] ?? '', /UNKNOWN.*cannot be deferred/);
+});
+test('no contract pending: the grant is the newest postgres version, so a normal deploy runs exactly what it ran before', () => {
+  const p = guard.plan([expand60], { ledger: null, headLatest: 60 });
+  assert.deepEqual(p.refusals, []);
+  assert.equal(p.deferred, null);
+  assert.equal(p.grant, 60);
 });
 
 // ── F6: preflight end to end, on a fixture repo ──────────────────────────────
 function fixtureRepo() {
   const dir = path.join(tmp, `repo-${++n}`);
   const w = (rel, text) => { fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); fs.writeFileSync(path.join(dir, rel), text); };
-  for (const rel of ['scripts/migration-guard.mjs', 'scripts/deploy-canary.mjs', 'scripts/lib/entry-module.mjs', 'scripts/lib/deploy-ledger.mjs', 'scripts/lib/cloud-monitoring.mjs', 'scripts/lib/release-bus.mjs', 'scripts/lib/gcloud-storage.mjs']) {
+  for (const rel of ['scripts/migration-guard.mjs', 'scripts/deploy-canary.mjs', 'scripts/lib/entry-module.mjs', 'scripts/lib/pg-contract-grant.mjs', 'scripts/lib/deploy-ledger.mjs', 'scripts/lib/cloud-monitoring.mjs', 'scripts/lib/release-bus.mjs', 'scripts/lib/gcloud-storage.mjs']) {
     w(rel, fs.readFileSync(path.join(root, rel), 'utf8'));
   }
   const schema = (entries) => `export const MIGRATIONS: Record<number, (c: Q) => Promise<void>> = {\n${entries}};\n\nexport const LATEST_SCHEMA_VERSION = Math.max(...Object.keys(MIGRATIONS).map(Number));\n`;
@@ -296,9 +345,13 @@ function fixtureRepo() {
   return {
     dir, base,
     add(sql, extra) { w('backend/typescript/src/storage/postgres/schema.ts', schema(pg('CREATE TABLE a (id INT);').replace('60:', '1:') + pg(sql, extra).replace('60:', '2:'))); },
-    preflight(f, extra) {
+    /** Steps 2.. as [sql, extra] pairs (decision 2026-12-20 cases). */
+    addMany(list) { w('backend/typescript/src/storage/postgres/schema.ts', schema(pg('CREATE TABLE a (id INT);').replace('60:', '1:') + list.map(([sql, extra], i) => pg(sql, extra).replace('60:', `${i + 2}:`)).join(''))); },
+    commit() { git('-c', 'user.email=t@e', '-c', 'user.name=t', 'commit', '-qam', 'step'); return git('rev-parse', 'HEAD').stdout.trim(); },
+    preflight(f, extra, { baseCommit = base, baseGrant } = {}) {
       const state = path.join(f.dir, `state-${++n}.json`);
-      const r = run(process.execPath, [path.join(dir, 'scripts/migration-guard.mjs'), 'preflight', '--base', base, '--sha', sha, '--state-file', state], envFor(f, { OPENWOP_CANARY_REPO: 'openwop-app', ...extra }), dir);
+      const grantArgs = baseGrant === undefined ? [] : ['--base-grant', baseGrant];
+      const r = run(process.execPath, [path.join(dir, 'scripts/migration-guard.mjs'), 'preflight', '--base', baseCommit, '--sha', sha, '--state-file', state, ...grantArgs], envFor(f, { OPENWOP_CANARY_REPO: 'openwop-app', ...extra }), dir);
       return { ...r, state: JSON.parse(fs.readFileSync(state, 'utf8')) };
     },
   };
@@ -335,11 +388,73 @@ test('a mixed migration is refused before any backup, with a fix request', () =>
   assert.match(f.bus().find((e) => e.kind === 'note')?.text ?? '', /migration guard: .*MIXED/);
 });
 
-test('a contract with no ledger history is refused end to end', () => {
+test('a contract with no ledger history never runs: it is deferred (grant below it), not run and not refused', () => {
+  // Before the 2026-12-20 decision this refused the whole deploy. The guarantee
+  // that matters is unchanged: the contract does not run without its policy.
   const repo = fixtureRepo(); const f = fake(); repo.add('ALTER TABLE a DROP COLUMN id;', '    // migration-kind: contract expands=pg:1\n');
-  const r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: okBackup, OPENWOP_MIGRATION_REHEARSAL_CMD: 'true' });
-  assert.equal(r.code, 1, r.out);
+  const r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: marker(f, 'backup-ran'), OPENWOP_MIGRATION_REHEARSAL_CMD: 'true' });
+  assert.equal(r.code, 0, r.out);
   assert.match(r.out, /UNKNOWN/);
+  assert.equal(r.state.contractGrant, 1, 'the boot stops at 1, before the contract');
+  assert.equal(r.state.ran, false);
+  assert.equal(fs.existsSync(path.join(f.dir, 'backup-ran')), false);
+});
+
+test('a contract with no ledger history is DEFERRED end to end: the expand runs, the grant stops below the contract, the rehearsal gets the grant', () => {
+  const repo = fixtureRepo(); const f = fake();
+  repo.addMany([['ALTER TABLE a ADD COLUMN note TEXT;'], ['ALTER TABLE a DROP COLUMN id;', '    // migration-kind: contract expands=pg:2\n']]);
+  const r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: okBackup, OPENWOP_MIGRATION_REHEARSAL_CMD: `echo "$MIGRATION_CONTRACT_GRANT/$OPENWOP_PG_CONTRACT_GRANT" > "${path.join(f.dir, 'rehearsal-grant')}"` });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /deferred +postgres:3/);
+  assert.equal(r.state.contractGrant, 2);
+  assert.equal(r.state.schemaBase, 1);
+  assert.deepEqual(r.state.migrations.map((m) => m.id), ['postgres:2'], 'only what the boot will run');
+  assert.equal(fs.readFileSync(path.join(f.dir, 'rehearsal-grant'), 'utf8').trim(), '2/2', 'the rehearsal applies the same subset as the boot');
+});
+
+test('two steps, concretely: the deferred contract is still NEW to the next deploy, and granted once its expand has aged', () => {
+  const repo = fixtureRepo(); const f = fake();
+  repo.addMany([['ALTER TABLE a ADD COLUMN note TEXT;'], ['ALTER TABLE a DROP COLUMN id;', '    // migration-kind: contract expands=pg:2\n']]);
+  const step1 = repo.commit();
+  const ledger = path.join(f.dir, 'ledger.jsonl');
+  // Step 2, too soon: the serving revision was granted 2, so it reached 2 and pg:3 is new again.
+  fs.writeFileSync(ledger, `${JSON.stringify({ at: at(1), healthy: true, schema: { postgres: 2 } })}\n`);
+  let r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: marker(f, 'backup-ran'), OPENWOP_MIGRATION_REHEARSAL_CMD: 'true' }, { baseCommit: step1, baseGrant: '2' });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.state.schemaBase, 2);
+  assert.equal(r.state.contractGrant, 2, 'still deferred');
+  assert.equal(fs.existsSync(path.join(f.dir, 'backup-ran')), false, 'nothing runs, so no backup is taken');
+  // Step 2, after the window: granted, backed up, rehearsed with the grant.
+  fs.writeFileSync(ledger, `${JSON.stringify({ at: at(8), healthy: true, schema: { postgres: 2 } })}\n`);
+  r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: okBackup, OPENWOP_MIGRATION_REHEARSAL_CMD: 'test "$MIGRATION_CONTRACT_GRANT" = 3' }, { baseCommit: step1, baseGrant: '2' });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.state.contractGrant, 3);
+  assert.deepEqual(r.state.migrations.map((m) => m.id), ['postgres:3']);
+  // Without the serving revision's grant (an old binary: 'all'), the guard sees nothing new — the behaviour before.
+  r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: marker(f, 'backup-ran'), OPENWOP_MIGRATION_REHEARSAL_CMD: 'true' }, { baseCommit: step1 });
+  assert.match(r.out, /none new/);
+  assert.equal(r.state.contractGrant, 3);
+});
+
+test('a normal deploy with no pending contract is unaffected: none new, no backup, and the grant is the newest version', () => {
+  const repo = fixtureRepo(); const f = fake();
+  const r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: marker(f, 'backup-ran'), OPENWOP_MIGRATION_REHEARSAL_CMD: marker(f, 'rehearsal-ran') }, { baseGrant: '' });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /none new/);
+  assert.equal(r.state.contractGrant, 1);
+  assert.equal(fs.existsSync(path.join(f.dir, 'backup-ran')), false);
+});
+
+test('the ledger records the version the boot REACHES under the grant, not the newest migration', async () => {
+  const canaryMod = await import(path.join(root, 'scripts/deploy-canary.mjs'));
+  const src = fs.readFileSync(path.join(root, 'backend/typescript/src/storage/postgres/schema.ts'), 'utf8');
+  const latest = Math.max(...guard.pgEntries(src).keys());
+  assert.equal(canaryMod.schemaNow({}).postgres, latest, 'no grant from deploy.sh: the newest migration, as before');
+  assert.equal(canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: 'all' }).postgres, latest);
+  const deferred = canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: '60', OPENWOP_DEPLOY_PG_BASE: '59' });
+  assert.equal(deferred.postgres, 60, 'ADR 1008: grant 60 stops before contract 61');
+  assert.equal(deferred.pgContractGrant, '60');
+  assert.equal(canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: '60', OPENWOP_DEPLOY_PG_BASE: '61' }).postgres, 61, 'a database already past the contract stays past it');
 });
 
 test('no backup means no migration: a failing hook, a FAILED Cloud SQL backup, and no backup configured all refuse', () => {

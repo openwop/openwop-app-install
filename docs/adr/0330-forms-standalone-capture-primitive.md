@@ -325,7 +325,38 @@ in), a message, and an optional link.
 - **Saving.** `endings` on create and PATCH; `null` or `[]` clears. A save that
   removes a question an ending depends on is refused (`field_missing`).
 
-Not built: automatic redirect after submit (a decision for the user, see the PR);
-more than one condition per ending or per question; an ending that depends on a
-score; endings on form templates in content packs.
+Not built: ~~automatic redirect after submit (a decision for the user, see the PR)~~
+(built, see below); more than one condition per ending or per question; an ending
+that depends on a score; endings on form templates in content packs.
+
+### Addition: an ending that sends the visitor on (FRM-03) — 2026-12-19
+
+> **CORRECTION to "It never navigates by itself" above.** User decision
+> 2026-12-19: an ending may send the visitor on by itself, **only to one of the
+> workspace's own verified domains**. Anywhere else it stays a link to click.
+> The reason is phishing: a public form on our domain must not forward visitors
+> to any address a tenant types (the reason both paid storefront listing lanes
+> need approval).
+
+- **Shape.** `FormEnding.redirect?: true`, beside `linkUrl`. A redirect with no
+  link is refused (`ending_redirect_no_link`).
+- **"Own domain" is narrower than the workspace.** It means a custom domain with
+  status `live` that belongs to **the form's own client** (`orgId`). Another
+  client's domain in the same workspace does not count: a client must not be
+  able to forward its visitors into another client's site.
+- **Checked twice.** On save, a redirecting ending whose host is not one of those
+  domains is refused (`ending_redirect_domain`, naming the host). **On every
+  submit, `redirectTarget` checks again.** A domain removed later, or one that
+  failed its re-check, makes the ending fall back to the link with no error.
+  The lead is stored before anything is decided.
+- **Both doors.** The server-rendered form on a custom domain answers `303` with
+  the address. The JSON submit adds `redirect: true` to the 201, and the hosted
+  form page follows it with `location.assign`, after the browser's own https
+  check. **Inside an embed the page never navigates.** The page that embeds the
+  form owns navigation, so the link stays.
+- **Witness.** `custom-domain-form.test.ts`: refused elsewhere, refused for
+  another client's live domain, 303 to a second live domain of the client, the
+  lead stored, a fall back to the link after the domain is removed.
+  `PublicFormRenderer.test.tsx` covers follows, link-only, bad address and embed.
+
 

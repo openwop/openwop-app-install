@@ -1,6 +1,6 @@
 {
   "name": "core.openwop.workflows.campaign-journeys",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "kind": "workflow-chain",
   "description": "Contact-level lifecycle journeys as RFC 0013 chains on the ONE engine (ADR 0222 / campaign gap plan C6) — NOT a journey engine. Trigger with an ADR 0208 host-event binding (e.g. host.crm.contact.created → Welcome Series), guard with the enrollment + eligibility verbs (one run per contact per journey; every send behind consent + suppression), wait with core.flow.wait, send with the existing email node, log with the CRM activity verb. Enrollment state is the run itself — monitor in Runs, reset re-enrollment via the campaign-journeys API.",
   "author": "openwop",
@@ -649,7 +649,7 @@
     },
     {
       "chainId": "campaign-journeys.segment-winback",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "label": "Segment Winback (per-member fan-out)",
       "description": "One quiet SEGMENT → resolve its members (capped) → a data-driven supervisor fans ONE re-engagement child workflow out over every member, each child receiving its OWN contactId (RFC 0126 per-item input on core.dispatch, ADR 0255). This is the segment-wide sweep the single-contact `re-engage-contact` chain deferred (its own description: 'Segment-wide sweeps are the recorded follow-on — they need per-member fan-out'). WIRING: install `campaign-journeys.re-engage-contact` FIRST in DEFERRED mode (`POST /workflows/from-chain {chainId, deferred:true}`) so each fanned child binds its own contactId + shared params per run rather than a frozen one, then pass that returned workflowId as `childWorkflowId`. Every per-member child still runs the full enroll-guard + consent/suppression + sign-off + send + follow-up-task path; idempotent by the child enroll-CAS, so a re-swept segment never double-sends. Bounded by the segment-members cap (5000) and the host fan-out cap. Run it with the `segmentId` parameter. Each child receives `senderEmail`, `subject`, `body` and `orgId` under the names re-engage-contact declares (ADR 1024 D6.4).",
       "parameters": {
@@ -697,7 +697,7 @@
         "nodes": [
           {
             "id": "segment",
-            "typeId": "feature.campaign-journeys.nodes.segment-members@1.0.0",
+            "typeId": "feature.campaign-journeys.nodes.segment-members@1.1.0",
             "name": "Resolve segment members",
             "position": {
               "x": 0,

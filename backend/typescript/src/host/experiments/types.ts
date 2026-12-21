@@ -119,6 +119,9 @@ export interface Experiment {
    *  because its traffic split no longer matched the plan. The numbers are the
    *  ones the check saw, so the reason can be read after the fact. */
   autoStop?: { reason: 'sample_ratio_mismatch'; at: string; chiSquare: number; pValue: number; units: Record<string, number> };
+  /** EXP-09 — set when the split watch found the split broken but the client chose
+   *  notice only, so the test was left running and its owner told (once). */
+  splitNotice?: { reason: 'sample_ratio_mismatch'; at: string; chiSquare: number; pValue: number; units: Record<string, number> };
   epochs: AllocationEpoch[];
   /** A pre-engine experiment migrated as-is (ADR 0949 D5): it keeps assigning
    *  byte-identically and its manual promote, and cannot enter ADR 0950 until it

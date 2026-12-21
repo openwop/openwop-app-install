@@ -22,7 +22,10 @@ vi.mock('../campaignConnectorsClient.js', async importOriginal => {
     getConversionHealth: vi.fn(async () => { throw new Error('No conversion health fixture requested'); }),
   };
 });
+vi.mock('../../dashboard/useDashboardOrg.js', () => ({ useDashboardOrg: () => ({ orgId: 'org-perf4', loading: false, error: false }) }));
 import { CampaignConnectorsPage } from '../CampaignConnectorsPage.js';
+import AdSpendRoasTile from '../tiles/AdSpendRoasTile.js';
+import { __resetSharedReads } from '../../dashboard/sharedRead.js';
 const tr = (key: string): string => i18n.t('campaign-connectors:' + key);
 function mixed(): KpiSummary {
   return {
@@ -54,7 +57,7 @@ async function page(): Promise<void> {
   render(<CampaignConnectorsPage />);
   await screen.findByRole('heading', { name: tr('byPlatformTitle') });
 }
-beforeEach(() => { api.getKpi.mockReset(); });
+beforeEach(() => { api.getKpi.mockReset(); __resetSharedReads(); });
 afterEach(cleanup);
 
 it('mixed reporting shows Meta Not reported and retains Google/total5x on a fresh page read', async () => {
@@ -275,4 +278,51 @@ it('Conversions does not mistake zero spend for unavailable reporting', async ()
   expect(within(totalConversionsCard()).getByText(formatNumber(2))).toBeTruthy();
   expect(platformConversions('meta').textContent).toContain(formatNumber(2));
   expect(screen.queryByText(tr('notReported'))).toBeNull();
+});
+
+// ANL-17 — the dashboard tile follows the same rule as the page, and says what
+// its figures cover.
+async function tile(): Promise<HTMLElement> {
+  const { container } = render(<AdSpendRoasTile compact={false} />);
+  await screen.findByText(i18n.t('campaign-connectors:adSpend'));
+  return container;
+}
+function tileValue(label: string): string {
+  const dt = screen.getByText(i18n.t('campaign-connectors:' + label));
+  return dt.parentElement?.querySelector('dd')?.textContent ?? '';
+}
+it('the ad spend tile shows ROAS and conversions as Not reported when no record reports them', async () => {
+  const data = mixed();
+  data.totals.reportedRevenueRecordCount = 0;
+  data.totals.reportedConversionRecordCount = 0;
+  data.totals.roas = 0; data.totals.conversions = 0;
+  api.getKpi.mockResolvedValue(data);
+  await tile();
+  expect(tileValue('adRoas')).toBe(tr('notReported'));
+  expect(tileValue('adConversions')).toBe(tr('notReported'));
+  expect(screen.getByText(new RegExp(i18n.t('campaign-connectors:dateRange', { start: '2026-10-02', end: '2026-10-02', count: 2 }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))).toBeTruthy();
+});
+it('the ad spend tile keeps reported figures, and says how many records its ROAS rests on', async () => {
+  const data = mixed();
+  data.totals.reportedConversionRecordCount = 2;
+  api.getKpi.mockResolvedValue(data);
+  await tile();
+  expect(tileValue('adRoas')).toBe(`${formatNumber(5, { maximumFractionDigits: 2 })}×`);
+  expect(tileValue('adConversions')).toBe(formatNumber(10));
+  expect(screen.getByText(new RegExp(i18n.t('campaign-connectors:tileRoasCoverage', { reported: 1, count: 2 })))).toBeTruthy();
+  // Every record reports revenue: no coverage note.
+  cleanup(); __resetSharedReads();
+  const full = mixed(); full.totals.reportedRevenueRecordCount = 2;
+  api.getKpi.mockResolvedValue(full);
+  await tile();
+  expect(screen.queryByText(/records that report revenue/)).toBeNull();
+});
+it('the ad spend tile keeps the legacy figures when an older server sends no counts', async () => {
+  const data = mixed();
+  delete data.totals.reportedRevenueRecordCount;
+  delete data.totals.reportedConversionRecordCount;
+  api.getKpi.mockResolvedValue(data);
+  await tile();
+  expect(tileValue('adRoas')).toBe(`${formatNumber(5, { maximumFractionDigits: 2 })}×`);
+  expect(screen.queryByText(/records that report revenue/)).toBeNull();
 });

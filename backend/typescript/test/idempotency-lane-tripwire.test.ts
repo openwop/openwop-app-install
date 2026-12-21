@@ -86,6 +86,13 @@ const HOST_MUTEX_ALLOWLIST = new Set<string>([
   // emits (machine-generated, never caller-supplied), so N handlers send one notice per
   // revoked connection. Same shape as `features/connections/expiryNotice.ts`.
   'features/campaign-connectors/revokedConnectionNotice.ts',
+  // Added 2026-12-20 (main reds after the 32-PR landing). ADR 1170 P4 (#7149) — the DSAR deadline notice, run on
+  // the hourly ADR 1178 watch. There is no claim helper to route it through: every
+  // daemon here calls `storage.claimOnce` directly, and this one is that shape. Its claim
+  // is `dsar-due-notice:<tenantId>:<requestId>:<urgency>` (all from the request-log
+  // row and the computed threshold, never caller-supplied), pruned by prefix after
+  // 400 days. Same shape as `features/connections/expiryNotice.ts`.
+  'host/dsarDueNotify.ts',
   // NOTE: the Storage interface and the two adapters are deliberately ABSENT.
   // They DECLARE and IMPLEMENT these methods (`async claimOnce(...)`) rather
   // than invoking them on a storage handle, so the call-site predicate does

@@ -668,7 +668,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       try {
         // ADR 0627 D2 — a guest checkout IS a new lead: `contact.created` fires
         // inside the seam for a NEW row (an existing contact emits nothing).
-        const contact = await ensureContact({ tenantId, email, name: optionalString(b.name) ?? email, actor: 'public:guest' });
+        const contact = await ensureContact({ tenantId, orgId: req.params.orgId, email, name: optionalString(b.name) ?? email, actor: 'public:guest' });
         contactId = contact?.contactId;
       } catch { /* best-effort — guest checkout must not depend on CRM */ }
 

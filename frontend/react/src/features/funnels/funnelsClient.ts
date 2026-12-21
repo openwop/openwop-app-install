@@ -58,6 +58,9 @@ export interface Funnel {
   completionCta?: { label: string; url: string };
   /** ADR 0948 P6a — a live custom domain of this org (links use it once funnels are served there). */
   primaryHostname?: string;
+  /** ADR 0559 — opted in to the visitor's "copy a link to continue on another device"
+   *  button. Absent = off (the default). */
+  resumeLinks?: true;
   /** FUN-06 — the routing mistakes of the funnel as saved. Read-only, and present only
    *  on `getFunnel` (the server works them out; they are never sent back). */
   structureProblems?: FunnelStructureProblem[];
@@ -111,6 +114,8 @@ export async function listFunnels(orgId: string): Promise<Funnel[]> {
 }
 
 export interface FunnelDraft { name: string; slug?: string; steps?: Array<Pick<FunnelStep, 'kind' | 'pageId'> & { stepId?: string; name?: string; routing?: StepRule[]; webinar?: { marketingEventId: string } | null; application?: { formId: string } | null }>; completionCta?: { label: string; url: string } | null; primaryHostname?: string | null;
+  /** ADR 0559 — true opts in, false opts out. */
+  resumeLinks?: boolean;
   /** ADR 1023 D8 — the `updatedAt` this editor loaded; a newer row refuses the edit (409 `funnel_changed`). */
   expectedUpdatedAt?: string }
 

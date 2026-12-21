@@ -159,7 +159,7 @@ export interface GovernancePolicy {
 
 const policies = new DurableCollection<GovernancePolicy>('governance:policy', (p) => p.tenantId);
 declareCollection('governance:policy', { // ADR 1169 P2
-  owner: 'host', description: 'The governance policy of one tenant: retention windows, spend caps, brand compliance, MFA requirement and the operator who last changed it', tenantKey: 'id-prefix', pii: ['updatedByUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place' },
+  owner: 'host', description: 'The governance policy of one tenant: retention windows, spend caps, brand compliance, MFA requirement and the operator who last changed it', tenantKey: 'id-prefix', pii: ['updatedByUserId'], erasure: 'eraser', eraser: 'eraseOperatorAttributionSubject', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place' },
 });
 
 export async function getGovernancePolicy(tenantId: string): Promise<GovernancePolicy | null> {

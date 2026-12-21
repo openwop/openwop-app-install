@@ -32,7 +32,7 @@
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -51,6 +51,7 @@ import {
   INTERACTIVE_ARTIFACTS_RENDER_TOOL_ID,
 } from '../src/features/interactive-artifacts/agentTools.js';
 import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
+import { expectStockDefault, firstPartySources, proofManifest } from './helpers/forkAware.js';
 
 const REPO = join(import.meta.dirname, '../../..');
 
@@ -66,15 +67,8 @@ function retiredToggleIds(): string[] {
   return ids;
 }
 
-function sources(dir: string, out: string[] = []): string[] {
-  for (const e of readdirSync(dir)) {
-    if (e === '__tests__' || e === 'node_modules') continue;
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) sources(p, out);
-    else if (/\.(ts|tsx|mts|mjs)$/.test(e) && !/\.test\.(ts|tsx)$/.test(e)) out.push(p);
-  }
-  return out;
-}
+/** U1 importer scan: the shared first-party walk (skips generated *.distribution.ts(x) and a fork's src/adopter). */
+const sources = (dir: string): string[] => firstPartySources(dir);
 
 /** Files outside `own` and `registries` that import `features/<id>/`. */
 function importersOf(id: string, own: string[], registries: string[]): string[] {
@@ -90,7 +84,7 @@ function importersOf(id: string, own: string[], registries: string[]): string[] 
 function generateInclude(manifest: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), 'w2b1-'));
   try {
-    writeFileSync(join(dir, 'm.json'), JSON.stringify(manifest), 'utf8');
+    writeFileSync(join(dir, 'm.json'), JSON.stringify(proofManifest(manifest)), 'utf8');
     return generate(relative(join(REPO, 'distributions'), join(dir, 'm')), { write: false });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -132,7 +126,7 @@ describe('w2b1 — interactive-artifacts: catalog and build scope', () => {
     const withIt = generateInclude({ bundles: ['crm', 'canvases'], features: ['consent'] });
     expect(withIt.excludedBackend).not.toContain(ID);
     expect(withIt.backendSource).toContain(`from './${ID}/feature.js'`);
-    expect(generate('default', { write: false }).generated).toBe(false);
+    expectStockDefault(generate('default', { write: false }));
   });
 
   it('the type registration is host code: the feature no longer registers the types', () => {

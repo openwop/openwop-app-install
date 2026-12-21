@@ -87,6 +87,18 @@ export const messages = {
   // ── Émissions et distribution (ADR 0390) ──
   showsTitle: 'Émissions et distribution',
   readOnlyMember: 'Vous avez un accès en lecture seule — publier et modifier nécessitent un accès en écriture dans cette organisation.',
+  // ADR 0562 P3b — bring in a recording (uploaded audio → the Producer in chat).
+  ingestTitle: "Importer un enregistrement",
+  ingestBody: "Importez un épisode enregistré ailleurs. Le Producteur de podcasts le transcrit et rédige un titre, une description et des chapitres. Rien n’est enregistré dans l’épisode tant que vous n’avez pas approuvé le brouillon dans le chat.",
+  ingestFileLabel: "Fichier audio",
+  ingestProjectLabel: "Projet",
+  ingestProjectPlaceholder: "Choisissez un projet",
+  ingestStart: "Importer et ouvrir le Producteur",
+  ingestUploading: "Import en cours…",
+  ingestUploadFailed: "Impossible d’importer l’audio.",
+  ingestTooLarge: "Ce fichier est trop volumineux. Le maximum est de {{mb}} Mo.",
+  ingestNotAudio: "Choisissez un fichier audio (MP3, M4A, WAV, WebM ou Ogg).",
+  ingestSeed: "Importe mon enregistrement « {{name}} » comme épisode dans le projet {{notebookId}}. Audio : {{url}}",
   noShows: 'Aucune émission pour l’instant — créez une chaîne ci-dessous pour publier un flux de podcast auquel s’abonner.',
   showCreated: 'Émission créée.',
   publishFailed: 'Impossible de changer l’état de publication.',

@@ -22,7 +22,8 @@
  * other way. Those are named below WITH the reason, because the skip is the
  * part a later well-meaning edit would undo.
  */
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { firstPartyFiles } from './lib/firstPartyFiles.mjs';
 import { join, relative, sep } from 'node:path';
 import { LEGACY_SILENT_READ_SITES } from './notice-announce-0598-cohort.mjs';
 import { declaredRows } from './featureGateDeclarations.mjs';
@@ -248,14 +249,8 @@ function tagExtent(src, i) {
   return src.slice(i);
 }
 
-function walk(dir, out = []) {
-  for (const e of readdirSync(dir)) {
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) walk(p, out);
-    else if (p.endsWith('.tsx')) out.push(p);
-  }
-  return out;
-}
+// ADR 1031 P3: firstPartyFiles skips a fork's top-level src/adopter/ (upstream's ratchet, upstream's code).
+const walk = (dir) => firstPartyFiles(dir, { src: SRC, file: (full) => full.endsWith('.tsx') });
 
 /**
  * The criterion EXACTLY as it stood before ADR 0598, kept executable rather than

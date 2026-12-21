@@ -20,7 +20,9 @@
  * Sabotage that turns it red (`account.ts`): the `startsWith('user:')` refusal
  * relaxed; `deleteAllTenantData(tenantId)` aimed elsewhere; the membership
  * cascade skipped; `if (soleOwned.length > 0)` / `if (hold)` disabled; the
- * response's or the audit payload's `vectorBackendsFailed` hard-coded `[]`.
+ * response's or the audit payload's `vectorBackendsFailed` hard-coded `[]`;
+ * ADR 1170 P3: a stored data export that could not be deleted missing from the
+ * reply or the audit (`storedExportsFailed`).
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -64,6 +66,8 @@ import {
   _resetVectorTenantPurgersForTest,
 } from '../src/host/vector/vectorTenantPurge.js';
 import type { Storage } from '../src/storage/storage.js';
+import { __setSubjectExportBlobForTest } from '../src/host/subjectExportLink.js';
+import type { HostBlobSurface } from '../src/host/inMemorySurfaces.js';
 import { OpenwopError } from '../src/types.js';
 
 function b64url(buf: Buffer | string): string {
@@ -406,6 +410,7 @@ describe('KB-2 R2 — the account-delete response + audit report the vector mirr
     vectorRows: number;
     vectorBackends: string[];
     vectorBackendsFailed: string[];
+    storedExportsFailed: number;
   }
 
   async function deleteAndRead(sub: string): Promise<{ body: VectorReport; audit: Record<string, unknown> }> {
@@ -433,6 +438,32 @@ describe('KB-2 R2 — the account-delete response + audit report the vector mirr
     expect(audit.vectorBackends).toEqual([]);
     expect(audit.vectorBackendsFailed).toEqual([]);
     expect(audit.vectorRows).toBe(0);
+    // ADR 1170 P3 — nothing stored, nothing failed: reported as 0, not left out.
+    expect(body.storedExportsFailed).toBe(0);
+    expect(audit.storedExportsFailed).toBe(0);
+  });
+
+  it('ADR 1170 P3 (review of #7128): a stored data export that cannot be deleted is reported in the reply AND the audit', async () => {
+    _resetVectorTenantPurgersForTest();
+    const sub = 'firebase-uid-export-fail';
+    const tenantId = await personalTenantOfSub(sub);
+    // A blob backend that lists one stored export under this tenant and refuses to delete it.
+    const key = `subject-export/${encodeURIComponent(tenantId)}/0123456789abcdef/${Date.now() + 3_600_000}.AAAAAAAAAAAAAAAAAAAAAAAA.zip`;
+    const failing = {
+      put: async () => ({ ok: true }), get: async () => ({ found: false }), presign: async () => ({ found: false }),
+      list: async ({ prefix }: { prefix?: string }) => ({ entries: key.startsWith(String(prefix ?? '')) ? [{ key, sizeBytes: 1 }] : [] }),
+      delete: async () => { throw new Error('bucket unavailable'); },
+    } as unknown as HostBlobSurface;
+    __setSubjectExportBlobForTest(failing);
+    try {
+      const { body, audit } = await deleteAndRead(sub);
+      // `deleted` stays true (the tenant's own rows are gone); the failure is named.
+      expect(body.deleted).toBe(true);
+      expect(body.storedExportsFailed).toBe(1);
+      expect(audit.storedExportsFailed).toBe(1);
+    } finally {
+      __setSubjectExportBlobForTest(null);
+    }
   });
 
   it('a backend that PURGES is counted in both the response and the audit payload', async () => {

@@ -10,20 +10,27 @@
  *   - A failed read is a failure with a retry.
  *   - Sync now syncs each live platform, then reads again.
  *   - No goal: "Goal not set yet".
+ *   - ADR 1246 P7: the suggested experiment opens the Experiments create form
+ *     prefilled with the step; an experiment already set up is shown instead; an
+ *     unavailable section draws nothing and a failed one is named. "Start a
+ *     follow-up campaign" opens the new campaign's Brief step; a refusal says why.
  *
  * Sabotage: drawing an `unavailable` section as zeros reds the intel-off case;
  * dropping the reload after Sync now reds the sync case.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import type { MarketingCampaign } from '../campaignStudioClient.js';
 import type { CampaignResults, PerformanceSection } from '../resultsClient.js';
 
-const h = vi.hoisted(() => ({ getCampaignResults: vi.fn(), syncNow: vi.fn() }));
+const h = vi.hoisted(() => ({ getCampaignResults: vi.fn(), syncNow: vi.fn(), startFollowUp: vi.fn() }));
 vi.mock('../resultsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getCampaignResults: h.getCampaignResults, syncPlatformNow: h.syncNow }));
+vi.mock('../campaignStudioClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), startFollowUp: h.startFollowUp }));
 
 import { CampaignResultsPanel } from '../CampaignResultsPanel.js';
+import { FollowUpCard } from '../CampaignNextMoves.js';
+import { FollowUpError } from '../campaignStudioClient.js';
 
 const CAMPAIGN: MarketingCampaign = {
   id: 'cmp_a', tenantId: 't1', orgId: 'org-a', briefId: 'b1', name: 'Spring push', status: 'active',
@@ -61,7 +68,7 @@ const draw = (campaign: MarketingCampaign = CAMPAIGN, intelVisible = false): voi
   render(<MemoryRouter><CampaignResultsPanel campaign={campaign} intelVisible={intelVisible} /></MemoryRouter>);
 };
 
-beforeEach(() => { h.getCampaignResults.mockReset(); h.syncNow.mockReset(); });
+beforeEach(() => { h.getCampaignResults.mockReset(); h.syncNow.mockReset(); h.startFollowUp.mockReset(); });
 afterEach(() => cleanup());
 
 describe('ADR 1246 P1b — CampaignResultsPanel', () => {
@@ -133,5 +140,71 @@ describe('ADR 1246 P1b — CampaignResultsPanel', () => {
     const { goal: _goal, ...noGoal } = CAMPAIGN;
     draw(noGoal);
     expect(await screen.findByText('Goal not set yet')).toBeTruthy();
+  });
+});
+
+function Where(): JSX.Element {
+  const loc = useLocation();
+  return <p data-testid="where">{`${loc.pathname}${loc.search}`}</p>;
+}
+const drawRouted = (el: JSX.Element): void => {
+  render(<MemoryRouter initialEntries={['/c']}><Routes><Route path="/c" element={el} /><Route path="*" element={<Where />} /></Routes></MemoryRouter>);
+};
+const TARGET = { funnelId: 'f1', funnelName: 'Spring funnel', stepId: 'land', stepName: null, stepKind: 'landing', ref: 'f1:land' };
+
+describe('ADR 1246 P7 — the suggested experiment', () => {
+  it('suggests the funnel\'s first page and opens the Experiments form prefilled with it', async () => {
+    h.getCampaignResults.mockResolvedValue(base({ experiment: { status: 'ok', data: { state: 'suggest', target: TARGET } } }));
+    drawRouted(<CampaignResultsPanel campaign={CAMPAIGN} intelVisible={false} />);
+    expect(await screen.findByText('Test your landing page')).toBeTruthy();
+    expect(screen.getByTestId('campaign-experiment').textContent).toContain('the landing page in Spring funnel');
+    fireEvent.click(screen.getByRole('button', { name: 'Set up the experiment' }));
+    expect(screen.getByTestId('where').textContent).toBe('/experiments?org=org-a&kind=funnel.step&target=f1%3Aland');
+  });
+
+  it('shows an experiment already set up instead of a second suggestion', async () => {
+    h.getCampaignResults.mockResolvedValue(base({ experiment: { status: 'ok', data: { state: 'active', target: TARGET, experiment: { experimentId: 'exp:1', name: 'Second headline', status: 'running' } } } }));
+    drawRouted(<CampaignResultsPanel campaign={CAMPAIGN} intelVisible={false} />);
+    expect(await screen.findByText('An experiment is set up')).toBeTruthy();
+    expect(screen.getByText('Second headline · Running')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Set up the experiment' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open the experiment' }));
+    expect(screen.getByTestId('where').textContent).toBe('/experiments/exp%3A1?org=org-a');
+  });
+
+  it('says why there is nothing to test; draws nothing when unavailable; names a failed section', async () => {
+    h.getCampaignResults.mockResolvedValue(base({ experiment: { status: 'ok', data: { state: 'none', reason: 'not_published' } } }));
+    draw();
+    expect(await screen.findByText(/funnel is not published yet/)).toBeTruthy();
+    cleanup();
+    h.getCampaignResults.mockResolvedValue(base({ experiment: OFF }));
+    draw();
+    expect(await screen.findByText('$180')).toBeTruthy();
+    expect(screen.queryByTestId('campaign-experiment')).toBeNull();
+    cleanup();
+    h.getCampaignResults.mockResolvedValue(base({ experiment: { status: 'failed', error: 'read_failed' } }));
+    draw();
+    expect(await screen.findByText('Some results could not be loaded: suggested experiment.')).toBeTruthy();
+    expect(screen.queryByTestId('campaign-experiment')).toBeNull();
+  });
+});
+
+describe('ADR 1246 P7 — the follow-up campaign', () => {
+  it('starts a follow-up named after this campaign and opens its Brief step', async () => {
+    h.startFollowUp.mockResolvedValue({ campaignId: 'cmp_b', briefId: 'b2', parentCampaignId: 'cmp_a' });
+    drawRouted(<FollowUpCard campaign={CAMPAIGN} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Start a follow-up campaign' }));
+    await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/campaign-studio/campaigns/cmp_b/brief'));
+    expect(h.startFollowUp).toHaveBeenCalledWith('cmp_a', 'Spring push (follow-up)');
+  });
+
+  it('a refusal says why and stays on the step', async () => {
+    h.startFollowUp.mockRejectedValueOnce(new FollowUpError('no', 403, 'forbidden_scope')).mockRejectedValueOnce(new FollowUpError('gone', 422, 'brief_missing'));
+    drawRouted(<FollowUpCard campaign={CAMPAIGN} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Start a follow-up campaign' }));
+    expect(await screen.findByText("You can't start campaigns for this client.")).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Start a follow-up campaign' }));
+    expect(await screen.findByText(/brief no longer exists/)).toBeTruthy();
+    expect(screen.queryByTestId('where')).toBeNull();
   });
 });

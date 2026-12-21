@@ -34,7 +34,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { generate, checkBundleCatalog } from '../../../scripts/gen-distribution.mjs';
@@ -51,6 +51,7 @@ import { RETIRED_CHAIN_ALIASES as FEATURE_ALIASES } from '../src/features/walkth
 import { walkthroughsFeature } from '../src/features/walkthroughs/feature.js';
 import type { RouteDeps } from '../src/routes/registerAllRoutes.js';
 import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
+import { expectStockDefault, firstPartySources, proofManifest } from './helpers/forkAware.js';
 
 const REPO = join(import.meta.dirname, '../../..');
 const ID = 'walkthroughs';
@@ -58,20 +59,13 @@ const ID = 'walkthroughs';
 interface RawFile { core: string[]; bundles: Record<string, { features: string[] }> }
 const file = (): RawFile => JSON.parse(readFileSync(join(REPO, 'distributions/bundles.json'), 'utf8')) as RawFile;
 
-function sources(dir: string, out: string[] = []): string[] {
-  for (const e of readdirSync(dir)) {
-    if (e === '__tests__' || e === 'node_modules') continue;
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) sources(p, out);
-    else if (/\.(ts|tsx|mts|mjs)$/.test(e) && !/\.test\.(ts|tsx)$/.test(e)) out.push(p);
-  }
-  return out;
-}
+/** U1 importer scan: the shared first-party walk (skips generated *.distribution.ts(x) and a fork's src/adopter). */
+const sources = (dir: string): string[] => firstPartySources(dir);
 
 function generateInclude(manifest: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), 'w4-walkthroughs-'));
   try {
-    writeFileSync(join(dir, 'm.json'), JSON.stringify(manifest), 'utf8');
+    writeFileSync(join(dir, 'm.json'), JSON.stringify(proofManifest(manifest)), 'utf8');
     return generate(relative(join(REPO, 'distributions'), join(dir, 'm')), { write: false });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -137,7 +131,7 @@ describe('core-shrink W4 U14 — walkthroughs: catalog and build scope', () => {
   });
 
   it('the default distribution generates nothing: the stock build keeps it', () => {
-    expect(generate('default', { write: false }).generated).toBe(false);
+    expectStockDefault(generate('default', { write: false }));
   }, CATALOG_WALK_TIMEOUT_MS);
 
   it('an include manifest that does not name it drops it from both registries', () => {

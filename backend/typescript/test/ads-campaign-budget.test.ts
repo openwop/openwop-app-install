@@ -15,7 +15,8 @@
  *  - ADR 1022 D5: every budget change asks the cap checker; a blocking cap refuses
  *    an increase and allows a decrease, and an unreadable budget or checker
  *    refuses. M1: the checker is told the ledger's org (verified), else the
- *    adapter's own (unverified).
+ *    adapter's own (unverified). Only a ledger row on the WRITTEN ad account
+ *    names the org: a colliding campaign id on another account never does.
  * Ownership is stubbed to "owned": the seam has its own witnesses
  * (adr1022-ads-ownership-seam).
  *
@@ -24,7 +25,8 @@
  * drop the approval status / tenant check or the spend-key mapping in
  * `authorizeBudgetOps`; drop the amount from the spend key; skip the cap checker,
  * treat every change as an increase, swallow a checker error, ignore an
- * unreadable budget; drop the ledger org in `capTargetOrg`.
+ * unreadable budget; drop the ledger org in `capTargetOrg`; drop the ad-account
+ * filter in `capTargetOrg`.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { answerCurrencyRead } from './adsCurrencyFixture.js';
@@ -227,6 +229,29 @@ describe('ADR 1022 D5 — updateBudget asks the cap checker', () => {
     expect(seen[0]).toMatchObject({ campaignId: '33', orgId: 'org-client-b', orgVerified: true });
     expect(seen[1]).toMatchObject({ campaignId: '31', orgId: T });
     expect(seen[1]!.orgVerified).toBeUndefined();
+  });
+
+  // ADR 0571 review follow-up — the ledger row must be on the WRITTEN ad account:
+  // a platform campaign id is unique per account, not per tenant.
+  it('a colliding campaign id on another client\'s ad account never names the cap check\'s org', async () => {
+    await setGovernancePolicy(T, { adSpend: { approvalThresholdMinor: 10_000_000 } }, 'test');
+    meta['35'] = '5000';
+    // Client A's row for campaign 35 is on act_9; the write is on act_1, where no row names an org.
+    await __putDispatchRecordForTests({ tenantId: T, platform: 'meta', platformCampaignId: '35', platformAdSetId: 's', platformAdId: 'a35-a', createdAt: '2026-07-01T00:00:00Z', campaignId: 'mc-35a', orgId: 'org-client-a', adAccountId: 'act_9' });
+    // Client A's row for 36 on act_9 is listed BEFORE client B's row for 36 on act_1.
+    meta['36'] = '5000';
+    await __putDispatchRecordForTests({ tenantId: T, platform: 'meta', platformCampaignId: '36', platformAdSetId: 's', platformAdId: 'a36-a', createdAt: '2026-07-01T00:00:00Z', campaignId: 'mc-36a', orgId: 'org-client-a', adAccountId: 'act_9' });
+    await __putDispatchRecordForTests({ tenantId: T, platform: 'meta', platformCampaignId: '36', platformAdSetId: 's', platformAdId: 'a36-b', createdAt: '2026-07-01T00:00:00Z', campaignId: 'mc-36b', orgId: 'org-client-b', adAccountId: 'act_1' });
+    const seen: Array<Record<string, unknown>> = [];
+    await withChecker(async (_t, target) => { seen.push({ ...target }); return null; }, async () => {
+      await adapter().updateBudget({ platform: 'meta', adAccountId: 'act_1', campaignId: '35', dailyBudgetMinor: 4000, dryRun: true });
+      await adapter().updateBudget({ platform: 'meta', adAccountId: 'act_1', campaignId: '36', dailyBudgetMinor: 4000, dryRun: true });
+    });
+    // 35: A's row on act_9 says nothing about act_1 — the adapter's org, unverified.
+    expect(seen[0]).toMatchObject({ campaignId: '35', orgId: T });
+    expect(seen[0]!.orgVerified).toBeUndefined();
+    // 36: the row on act_1 is B's, so B is the verified org — never A.
+    expect(seen[1]).toMatchObject({ campaignId: '36', orgId: 'org-client-b', orgVerified: true });
   });
 });
 

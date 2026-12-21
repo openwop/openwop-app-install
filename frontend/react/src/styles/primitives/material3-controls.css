@@ -1,0 +1,498 @@
+/* ── Material 3 controls (ADR 1267, wave 2) ──────────────────────────────────
+ * Tabs, segmented buttons, the step rail, text and icon buttons, chips, the
+ * extended FAB, and one state-layer mechanism for the whole button family.
+ * CSS and tokens only, except the optional `variant` of <IconButton>.
+ *
+ * Scope and weight follow material3.css: every selector starts with
+ * `:where(body:has(.app-shell, .app-gate))`, which adds no specificity, so the
+ * public site and the CMS preview keep their look. Wave-1 tokens are read by
+ * their shell-scope base names (`--container`, `--state-hover`, `--chip-radius`,
+ * `--button-radius`); wave-2 tokens by their `--app-*` names (ADR 1267 "Wave 2
+ * tokens").
+ *
+ * State layers. Material 3 paints hover, focus and pressed as a translucent
+ * layer over whatever fill the control has. Here that layer is an inset
+ * box-shadow as large as the box (`--m3-layer`), not a background: it sits over
+ * the fill and any background image, under the content, follows the corner
+ * radius, and survives the `background:` shorthand a component's own :hover
+ * rule declares. Disabled controls get none. */
+
+/* ── 0. The state layer ──────────────────────────────────────────────────── */
+:where(body:has(.app-shell, .app-gate)) {
+  --m3-layer-spread: 100vmax;
+}
+:where(body:has(.app-shell, .app-gate)) :where(
+  button:where(:not([class]), [class=""], [class^="u-"], [type="submit"]),
+  a.btn, button.secondary, .btn-accent, .btn-accent-solid,
+  .btn-ghost, .ghost, .icon-button, button.chip, a.chip, .tab,
+  .segmented > button, .step-rail__link, .chat-pocket-launcher
+):where(:not(:disabled, .is-disabled, [aria-disabled="true"])):hover { --m3-layer: var(--state-hover); }
+:where(body:has(.app-shell, .app-gate)) :where(
+  button:where(:not([class]), [class=""], [class^="u-"], [type="submit"]),
+  a.btn, button.secondary, .btn-accent, .btn-accent-solid,
+  .btn-ghost, .ghost, .icon-button, button.chip, a.chip, .tab,
+  .segmented > button, .step-rail__link, .chat-pocket-launcher
+):where(:not(:disabled, .is-disabled, [aria-disabled="true"])):focus-visible { --m3-layer: var(--app-state-focus); }
+:where(body:has(.app-shell, .app-gate)) :where(
+  button:where(:not([class]), [class=""], [class^="u-"], [type="submit"]),
+  a.btn, button.secondary, .btn-accent, .btn-accent-solid,
+  .btn-ghost, .ghost, .icon-button, button.chip, a.chip, .tab,
+  .segmented > button, .step-rail__link, .chat-pocket-launcher
+):where(:not(:disabled, .is-disabled, [aria-disabled="true"])):active { --m3-layer: var(--app-state-pressed); }
+/* Painted at zero weight: a component that draws its own box-shadow keeps it. */
+:where(body:has(.app-shell, .app-gate)) :where(
+  button:where(:not([class]), [class=""], [class^="u-"], [type="submit"]),
+  a.btn, button.secondary, .btn-accent, .btn-accent-solid,
+  .btn-ghost, .ghost, .icon-button, button.chip, a.chip, .tab,
+  .segmented > button, .step-rail__link, .chat-pocket-launcher
+):where(:not(:disabled, .is-disabled, [aria-disabled="true"])):where(:hover, :focus-visible, :active) {
+  box-shadow: inset 0 0 0 var(--m3-layer-spread) var(--m3-layer);
+}
+
+/* Element weight at most (0,0,1): a component's own transition still wins. */
+@media (prefers-reduced-motion: no-preference) {
+  :where(:root:not([data-reduce-motion="reduce"])) :where(body:has(.app-shell, .app-gate)) button,
+  :where(:root:not([data-reduce-motion="reduce"])) :where(body:has(.app-shell, .app-gate)) :where(a.btn, a.chip, a.btn-ghost, .step-rail__link) {
+    transition: background-color var(--app-dur-short) var(--app-ease),
+      border-color var(--app-dur-short) var(--app-ease),
+      box-shadow var(--app-dur-short) var(--app-ease),
+      color var(--app-dur-short) var(--app-ease);
+  }
+}
+
+/* The pills of material3.css keep their fill under the layer, instead of the
+ * stock hover's own mix (darker clay for filled, a second mix for tonal). */
+:where(body:has(.app-shell, .app-gate)) button:where(:not([class]), [class=""], [class^="u-"]):hover,
+:where(body:has(.app-shell, .app-gate)) a.btn:where(:not(.secondary, .btn-ghost, .ghost, .btn-accent)):hover,
+:where(body:has(.app-shell, .app-gate)) .btn-accent-solid:hover {
+  background-color: var(--clay-strong);
+  border-color: var(--clay-strong);
+}
+:where(body:has(.app-shell, .app-gate)) .btn-accent:hover { background-color: var(--container); }
+:where(body:has(.app-shell, .app-gate)) button.secondary:hover,
+:where(body:has(.app-shell, .app-gate)) a.btn.secondary:hover { background-color: transparent; }
+
+/* ── 1. Text button: .btn-ghost / .ghost ────────────────────────────────────
+ * Every ghost loses the stock clay wash and hairline on hover; the state layer
+ * is the hover. Only a ghost that is plainly a button (the class alone, with
+ * .btn-sm, or with utilities, as <Button variant="quiet"> writes it) takes the
+ * text-button shape and the accent label; a ghost that is a list row or a
+ * start-aligned row keeps its own shape and ink. */
+:where(body:has(.app-shell, .app-gate)) button.btn-ghost:where(:not(.is-active)):hover,
+:where(body:has(.app-shell, .app-gate)) .btn-ghost:where(:not(.is-active)):hover,
+:where(body:has(.app-shell, .app-gate)) button.ghost:where(:not(.is-active)):hover,
+:where(body:has(.app-shell, .app-gate)) .ghost:where(:not(.is-active)):hover {
+  background-color: transparent;
+  border-color: transparent;
+}
+/* Shape and size: element weight (0,0,1), so a `u-…` utility still applies. */
+:where(body:has(.app-shell, .app-gate)) :is(button, a, label):where(.btn-ghost, .ghost):where([class="btn-ghost"], [class="btn-ghost btn-sm"], [class^="btn-ghost u-"], [class^="btn-ghost btn-sm u-"], [class="ghost"], [class="ghost btn-sm"]):where(:not([class*="u-text-left"], [class*="u-justify-start"], [class*="u-w-full"], [class*="u-p-0"], [class*="u-pad-"])) {
+  justify-content: center;
+  min-block-size: 40px;
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-body);
+  font-weight: var(--weight-emphasis);
+  letter-spacing: var(--app-tracking-label);
+  border-radius: var(--button-radius);
+}
+:where(body:has(.app-shell, .app-gate)) :is(button, a, label):where(.btn-ghost, .ghost):where([class="btn-ghost btn-sm"], [class^="btn-ghost btn-sm u-"], [class="ghost btn-sm"]):where(:not([class*="u-text-left"], [class*="u-justify-start"], [class*="u-w-full"], [class*="u-p-0"], [class*="u-pad-"])) {
+  min-block-size: 32px;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--text-sm);
+}
+/* The accent label: class weight (0,1,1), over the stock ghost ink. */
+:where(body:has(.app-shell, .app-gate)) button.btn-ghost:where([class="btn-ghost"], [class="btn-ghost btn-sm"], [class^="btn-ghost u-"], [class^="btn-ghost btn-sm u-"]):where(:not([class*="u-text-left"], [class*="u-justify-start"], [class*="u-w-full"], [class*="u-p-0"], [class*="u-pad-"], [class*="u-text-"], .is-active)),
+:where(body:has(.app-shell, .app-gate)) a.btn-ghost:where([class="btn-ghost"], [class="btn-ghost btn-sm"], [class^="btn-ghost u-"], [class^="btn-ghost btn-sm u-"]):where(:not([class*="u-text-left"], [class*="u-justify-start"], [class*="u-w-full"], [class*="u-p-0"], [class*="u-pad-"], [class*="u-text-"], .is-active)),
+:where(body:has(.app-shell, .app-gate)) button.ghost:where([class="ghost"], [class="ghost btn-sm"]) {
+  color: var(--clay-text);
+}
+:where(body:has(.app-shell, .app-gate)) button.btn-ghost:where([class="btn-ghost"], [class="btn-ghost btn-sm"], [class^="btn-ghost u-"], [class^="btn-ghost btn-sm u-"]):where(:not([class*="u-text-left"], [class*="u-justify-start"], [class*="u-w-full"], [class*="u-p-0"], [class*="u-pad-"], [class*="u-text-"], .is-active)):hover,
+:where(body:has(.app-shell, .app-gate)) a.btn-ghost:where([class="btn-ghost"], [class="btn-ghost btn-sm"], [class^="btn-ghost u-"], [class^="btn-ghost btn-sm u-"]):where(:not([class*="u-text-left"], [class*="u-justify-start"], [class*="u-w-full"], [class*="u-p-0"], [class*="u-pad-"], [class*="u-text-"], .is-active)):hover,
+:where(body:has(.app-shell, .app-gate)) button.ghost:where([class="ghost"], [class="ghost btn-sm"]):hover {
+  color: var(--clay-text);
+}
+/* A selected quiet row: the tonal container, as the nav drawer marks its item. */
+:where(body:has(.app-shell, .app-gate)) .btn-ghost.is-active,
+:where(body:has(.app-shell, .app-gate)) button.btn-ghost.is-active:hover {
+  background: var(--container);
+  color: var(--on-container);
+}
+
+/* Text links drawn by a button (.btn-link, .linklike) stay inline text: only
+ * the focus ring takes the small corner. */
+:where(body:has(.app-shell, .app-gate)) :where(.btn-link, .linklike):focus-visible {
+  border-radius: var(--app-shape-xs);
+}
+
+/* ── 2. Icon buttons ────────────────────────────────────────────────────────
+ * 40px round, the icon in --ink-2. Standard is transparent; <IconButton
+ * variant> adds filled (the accent), tonal (--container) and outlined. Every
+ * <IconButton>, whatever class it was given (24 call sites pass `btn-ghost`),
+ * is recognised by its markup: an aria-label and one aria-hidden icon span. The
+ * kanban card's 24px edit/delete pair stays dense (its own rule). */
+:where(body:has(.app-shell, .app-gate)) .icon-button:where(:not(.kb-card-edit, .kb-card-delete)),
+:where(body:has(.app-shell, .app-gate)) button:where([aria-label]:has(> span.u-iflex[aria-hidden]:only-child)):where(.btn-ghost, .ghost) {
+  justify-content: center;
+  inline-size: 40px;
+  block-size: 40px;
+  min-block-size: 40px;
+  padding: 0;
+  border-radius: var(--app-shape-full);
+}
+:where(body:has(.app-shell, .app-gate)) .icon-button { color: var(--ink-2); }
+:where(body:has(.app-shell, .app-gate)) button.btn-ghost:where([aria-label]:has(> span.u-iflex[aria-hidden]:only-child)),
+:where(body:has(.app-shell, .app-gate)) button.ghost:where([aria-label]:has(> span.u-iflex[aria-hidden]:only-child)) { color: var(--ink-2); }
+:where(body:has(.app-shell, .app-gate)) button.btn-ghost:where([aria-label]:has(> span.u-iflex[aria-hidden]:only-child)):hover,
+:where(body:has(.app-shell, .app-gate)) button.ghost:where([aria-label]:has(> span.u-iflex[aria-hidden]:only-child)):hover { color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) .icon-button:hover {
+  color: var(--ink);
+  background-color: transparent;
+}
+:where(body:has(.app-shell, .app-gate)) .icon-button.u-text-danger,
+:where(body:has(.app-shell, .app-gate)) .icon-button.u-text-danger:hover { color: var(--color-danger-text); }
+:where(body:has(.app-shell, .app-gate)) .icon-button--filled,
+:where(body:has(.app-shell, .app-gate)) .icon-button--filled:hover {
+  background-color: var(--clay-strong);
+  color: var(--color-on-scrim);
+}
+:where(body:has(.app-shell, .app-gate)) .icon-button--tonal,
+:where(body:has(.app-shell, .app-gate)) .icon-button--tonal:hover {
+  background-color: var(--container);
+  color: var(--on-container);
+}
+:where(body:has(.app-shell, .app-gate)) .icon-button--outlined,
+:where(body:has(.app-shell, .app-gate)) .icon-button--outlined:hover {
+  border-color: var(--field-outline);
+  color: var(--ink-2);
+}
+/* A toggle icon button that is on reads as filled-tonal. */
+:where(body:has(.app-shell, .app-gate)) .icon-button[aria-pressed="true"] {
+  background-color: var(--container);
+  color: var(--on-container);
+}
+/* Material 3's 48px touch target on coarse pointers (the ADR 0510 ::after
+ * expansion, raised from --hit-target's 44px). */
+@media (pointer: coarse) {
+  :where(body:has(.app-shell, .app-gate)) .icon-button::after {
+    width: max(100%, 48px);
+    height: max(100%, 48px);
+  }
+}
+
+/* ── 3. Extended FAB: the chat launcher ──────────────────────────────────────
+ * 56px, the large corner, the primary container and the highest elevation; the
+ * layer adds to the shadow rather than replacing it. */
+:where(body:has(.app-shell, .app-gate)) .chat-pocket-launcher {
+  min-height: 56px;
+  padding: 0 var(--space-4) 0 var(--space-2);
+  border-radius: var(--app-shape-lg);
+  background: var(--container);
+  color: var(--on-container);
+  box-shadow: var(--app-elev-3);
+  font-weight: var(--weight-emphasis);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-pocket-launcher:hover {
+  background: var(--container);
+  color: var(--on-container);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-pocket-launcher:where(:hover, :focus-visible, :active) {
+  box-shadow: var(--app-elev-3), inset 0 0 0 var(--m3-layer-spread) var(--m3-layer, transparent);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-pocket-launcher__kbd { color: var(--on-container); opacity: 0.72; }
+:where(body:has(.app-shell, .app-gate)) .chat-pocket-launcher .chat-pocket__avatar { background: var(--paper); }
+
+/* ── 4. Chips ────────────────────────────────────────────────────────────────
+ * All chips: 8px corners (--app-chip-radius still wins when a brand sets it)
+ * and the label weight. A static chip (a span or li tag) stays the compact
+ * tonal label it is in tables and rows. An interactive chip (a button or a
+ * link) is a Material 3 assist / filter chip: 32px, outlined on a clear fill;
+ * the tone variants keep their tonal fill. Selected (aria-pressed / -checked /
+ * -selected, or .is-selected) is the primary container with a drawn check
+ * unless the chip already leads with an icon. A chip holding a .chip-remove is
+ * an input chip. */
+:where(body:has(.app-shell, .app-gate)) .chip {
+  font-family: var(--sans);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  border-radius: var(--chip-radius, var(--app-shape-sm));
+}
+:where(body:has(.app-shell, .app-gate)) :where(button, a).chip {
+  min-block-size: 32px;
+  padding: var(--space-1) var(--space-3);
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  border: 1px solid transparent;
+}
+:where(body:has(.app-shell, .app-gate)) :where(button, a).chip:where(:not([class*="chip--"])) {
+  background-color: transparent;
+  border-color: var(--field-outline);
+  color: var(--ink);
+}
+/* Hover keeps each chip's own fill; the layer is the hover. Stock hover
+ * repainted every interactive chip, tones included, in --paper. */
+:where(body:has(.app-shell, .app-gate)) :is(button, a).chip:hover { background-color: var(--m3-chip-fill, transparent); }
+:where(body:has(.app-shell, .app-gate)) :is(button, a).chip.chip--success { --m3-chip-fill: color-mix(in oklab, var(--color-success) 14%, transparent); }
+:where(body:has(.app-shell, .app-gate)) :is(button, a).chip.chip--warning { --m3-chip-fill: color-mix(in oklab, var(--color-warning) 16%, transparent); }
+:where(body:has(.app-shell, .app-gate)) :is(button, a).chip.chip--danger { --m3-chip-fill: color-mix(in oklab, var(--color-danger) 14%, transparent); }
+:where(body:has(.app-shell, .app-gate)) :is(button, a).chip.chip--accent { --m3-chip-fill: var(--clay-soft); }
+:where(body:has(.app-shell, .app-gate)) :is(button, a).chip.chip--ai { --m3-chip-fill: color-mix(in oklab, var(--color-ai) 12%, transparent); }
+:where(body:has(.app-shell, .app-gate)) :is(button, a).chip.chip--muted { --m3-chip-fill: var(--paper-2); }
+/* Selected filter chip. */
+:where(body:has(.app-shell, .app-gate)) .chip:is([aria-pressed="true"], [aria-checked="true"], [aria-selected="true"], .is-selected),
+:where(body:has(.app-shell, .app-gate)) :is(button, a).chip:is([aria-pressed="true"], [aria-checked="true"], [aria-selected="true"], .is-selected):hover {
+  --m3-chip-fill: var(--container);
+  background-color: var(--container);
+  border-color: transparent;
+  color: var(--on-container);
+  font-weight: var(--weight-emphasis);
+  box-shadow: none;
+}
+:where(body:has(.app-shell, .app-gate)) .chip:is([aria-pressed="true"], [aria-checked="true"], [aria-selected="true"], .is-selected):where(:hover, :focus-visible, :active) {
+  box-shadow: inset 0 0 0 var(--m3-layer-spread) var(--m3-layer, transparent);
+}
+:where(body:has(.app-shell, .app-gate)) .chip:is([aria-pressed="true"], [aria-checked="true"], [aria-selected="true"], .is-selected):where(:not(:has(> svg, > .chip-dot)))::before {
+  content: "";
+  flex: none;
+  inline-size: 0.3rem;
+  block-size: 0.6rem;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-15%) rotate(45deg);
+}
+/* Input chip: the remove control is a 24px round target with its own layer. */
+:where(body:has(.app-shell, .app-gate)) .chip:where(:has(> .chip-remove)) {
+  min-block-size: 32px;
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+  border: 1px solid var(--field-outline);
+}
+:where(body:has(.app-shell, .app-gate)) .chip:where(:not([class*="chip--"])):where(:has(> .chip-remove)) { background-color: transparent; }
+:where(body:has(.app-shell, .app-gate)) .chip-remove {
+  inline-size: 24px;
+  block-size: 24px;
+  justify-content: center;
+  margin-inline-start: 0;
+  border-radius: var(--app-shape-full);
+  opacity: 0.8;
+}
+:where(body:has(.app-shell, .app-gate)) .chip-remove:where(:hover, :focus-visible) {
+  opacity: 1;
+  background: var(--state-hover);
+}
+@media (pointer: coarse) {
+  :where(body:has(.app-shell, .app-gate)) .chip-remove { position: relative; }
+  :where(body:has(.app-shell, .app-gate)) .chip-remove::after {
+    content: "";
+    position: absolute;
+    inset: 50% auto auto 50%;
+    translate: -50% -50%;
+    width: var(--hit-target);
+    height: var(--hit-target);
+  }
+}
+
+/* ── 5. Tabs ─────────────────────────────────────────────────────────────────
+ * Primary tabs: 48px, the label in --ink-2 (the accent when selected), and a
+ * 3px indicator with rounded top corners under the label (the tab's inline
+ * padding wide). The indicator is a BORDER on a pseudo-element, so it survives
+ * forced colours like the stock underline it replaces. The row's divider is an
+ * inset shadow, painted under the tabs, so a scrolling row cannot clip the
+ * indicator (the stock -1px overlap needed a visible overflow). A tab row inside
+ * a tab panel is a secondary row: the indicator spans the tab, 2px, and the
+ * selected label stays in ink. */
+:where(body:has(.app-shell, .app-gate)) .tabs:where(:not(.tabs--vertical)) {
+  gap: 0;
+  border-bottom: 0;
+  box-shadow: inset 0 -1px 0 var(--app-outline-variant);
+}
+:where(body:has(.app-shell, .app-gate)) .tab {
+  position: relative;
+  justify-content: center;
+  min-block-size: 48px;
+  padding: var(--space-2) var(--space-4);
+  margin-bottom: 0;
+  border-bottom: 0;
+  font-size: var(--text-body);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  color: var(--ink-2);
+  border-radius: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .tab:hover { color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) .tab[aria-selected="true"] {
+  color: var(--clay-text);
+  font-weight: var(--weight-emphasis);
+}
+:where(body:has(.app-shell, .app-gate)) .tab:focus-visible {
+  border-radius: var(--app-shape-xs) var(--app-shape-xs) 0 0;
+}
+:where(body:has(.app-shell, .app-gate)) .tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset-inline: var(--space-4);
+  inset-block-end: 0;
+  border-top: 3px solid var(--clay);
+  border-radius: var(--app-shape-xs) var(--app-shape-xs) 0 0;
+  pointer-events: none;
+}
+/* Secondary row. */
+:where(body:has(.app-shell, .app-gate)) [role="tabpanel"] .tabs:where(:not(.tabs--vertical)) .tab[aria-selected="true"] { color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) [role="tabpanel"] .tabs:where(:not(.tabs--vertical)) .tab[aria-selected="true"]::after {
+  inset-inline: 0;
+  border-top-width: 2px;
+  border-radius: 0;
+}
+/* Phone: one scrolling row instead of a wrapped stack. */
+@media (max-width: 759px) {
+  :where(body:has(.app-shell, .app-gate)) .tabs:where(:not(.tabs--vertical)) {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  :where(body:has(.app-shell, .app-gate)) .tabs:where(:not(.tabs--vertical)) > .tab {
+    flex: none;
+    white-space: nowrap;
+  }
+}
+
+/* Vertical tabs (the Access Hub side menu): navigation-drawer items, 48px
+ * pills, the selected one on --container in --on-container. Group names read as
+ * quiet labels, not mono capitals. */
+:where(body:has(.app-shell, .app-gate)) .tabs--vertical { gap: 0; }
+:where(body:has(.app-shell, .app-gate)) .tabs--vertical .tab {
+  justify-content: flex-start;
+  align-items: center;
+  min-block-size: var(--app-nav-item-height);
+  padding: var(--space-2) var(--space-4);
+  border-inline-start: 0;
+  border-radius: var(--app-shape-full);
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .tabs--vertical .tab:hover { background-color: transparent; }
+:where(body:has(.app-shell, .app-gate)) .tabs--vertical .tab[aria-selected="true"] {
+  background: var(--container);
+  color: var(--on-container);
+}
+:where(body:has(.app-shell, .app-gate)) .tabs--vertical .tab[aria-selected="true"]::after { content: none; }
+:where(body:has(.app-shell, .app-gate)) .tabs--vertical .tab:focus-visible { border-radius: var(--app-shape-full); }
+:where(body:has(.app-shell, .app-gate)) .tabs__group {
+  font-family: var(--sans);
+  font-size: var(--text-sm);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  text-transform: none;
+  color: var(--ink-2);
+  padding: var(--space-4) var(--space-4) var(--space-2);
+}
+:where(body:has(.app-shell, .app-gate)) .tab__meta { font-family: var(--sans); }
+@media (forced-colors: active) {
+  :where(body:has(.app-shell, .app-gate)) .tabs--vertical .tab[aria-selected="true"] { outline: 2px solid CanvasText; outline-offset: -2px; }
+}
+/* The hub's narrow fallback is a primary row again. */
+@container (width < 760px) {
+  :where(body:has(.app-shell, .app-gate)) .hub-split .tabs--vertical {
+    gap: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    border-bottom: 0;
+    box-shadow: inset 0 -1px 0 var(--app-outline-variant);
+  }
+  :where(body:has(.app-shell, .app-gate)) .hub-split .tabs--vertical .tab {
+    flex: none;
+    white-space: nowrap;
+    justify-content: center;
+    border-bottom: 0;
+    margin-bottom: 0;
+    border-radius: 0;
+  }
+  :where(body:has(.app-shell, .app-gate)) .hub-split .tabs--vertical .tab[aria-selected="true"] {
+    background: none;
+    color: var(--clay-text);
+  }
+  :where(body:has(.app-shell, .app-gate)) .hub-split .tabs--vertical .tab[aria-selected="true"]::after { content: ""; }
+}
+
+/* ── 6. Segmented buttons ────────────────────────────────────────────────────
+ * A 40px outlined pill split by the same outline; the selected segment is the
+ * primary container with a drawn check. Used as a toggle group (aria-pressed), a tablist
+ * (aria-selected) and a radio group (aria-checked). */
+:where(body:has(.app-shell, .app-gate)) .segmented {
+  min-block-size: 40px;
+  border-color: var(--field-outline);
+  border-radius: var(--app-shape-full);
+  background: transparent;
+}
+:where(body:has(.app-shell, .app-gate)) .segmented > button {
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-4);
+  font-size: var(--text-sm);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) .segmented > button + button { border-inline-start-color: var(--field-outline); }
+:where(body:has(.app-shell, .app-gate)) .segmented > button:hover { background-color: transparent; color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) .segmented > button:is([aria-pressed="true"], [aria-selected="true"], [aria-checked="true"]),
+:where(body:has(.app-shell, .app-gate)) .segmented > button:is([aria-pressed="true"], [aria-selected="true"], [aria-checked="true"]):hover {
+  background-color: var(--container);
+  color: var(--on-container);
+  font-weight: var(--weight-emphasis);
+}
+/* The check takes the place of a leading icon when the segment also has a
+ * text label (<ViewToggle>); an icon-only segment (the theme switch) keeps its
+ * icon, which is its only name on screen. */
+:where(body:has(.app-shell, .app-gate)) .segmented > button:is([aria-pressed="true"], [aria-selected="true"], [aria-checked="true"]):where(:has(> svg:first-child + span)) > svg:first-child { display: none; }
+:where(body:has(.app-shell, .app-gate)) .segmented > button:is([aria-pressed="true"], [aria-selected="true"], [aria-checked="true"]):where(:not(:has(svg)), :has(> svg:first-child + span))::before {
+  content: "";
+  flex: none;
+  inline-size: 0.3rem;
+  block-size: 0.6rem;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-15%) rotate(45deg);
+}
+/* Shell chrome stays compact on a fine pointer (the sidebar's theme switch),
+ * as material3.css keeps the sidebar's fields. */
+:where(body:has(.app-shell, .app-gate)) :where(.app-sidebar, .admin-rail) .segmented { min-block-size: 0; }
+@media (pointer: coarse) {
+  :where(body:has(.app-shell, .app-gate)) .segmented,
+  :where(body:has(.app-shell, .app-gate)) :where(.app-sidebar, .admin-rail) .segmented { min-block-size: var(--hit-target); }
+}
+
+/* ── 7. Step rail ────────────────────────────────────────────────────────────
+ * Each step is an outlined card with a round step number; the current step is
+ * the primary container and its number the filled accent. */
+:where(body:has(.app-shell, .app-gate)) .step-rail__link {
+  padding: var(--space-3) var(--space-4);
+  border-color: var(--app-outline-variant);
+  border-radius: var(--app-card-radius);
+}
+:where(body:has(.app-shell, .app-gate)) .step-rail__link:hover { background: transparent; }
+:where(body:has(.app-shell, .app-gate)) .step-rail__link[aria-current="step"] {
+  background: var(--container);
+  border-color: transparent;
+  color: var(--on-container);
+}
+:where(body:has(.app-shell, .app-gate)) .step-rail__name { gap: var(--space-2); font-weight: var(--app-weight-label); }
+:where(body:has(.app-shell, .app-gate)) .step-rail__index {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  inline-size: 1.5rem;
+  block-size: 1.5rem;
+  border-radius: var(--app-shape-full);
+  background: var(--app-surface-highest);
+  font-family: var(--sans);
+  font-size: var(--text-eyebrow);
+  font-weight: var(--weight-emphasis);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .step-rail__link[aria-current="step"] .step-rail__index {
+  background: var(--clay-strong);
+  color: var(--color-on-scrim);
+}

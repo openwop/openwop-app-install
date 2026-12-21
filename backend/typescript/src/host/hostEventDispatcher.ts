@@ -101,7 +101,7 @@ export interface HostEventBinding {
 // slice, never a full cross-tenant scan.
 const bindings = new DurableCollection<HostEventBinding>('hostevent:binding', (b) => b.bindingId, undefined, (b) => b.tenantId);
 declareCollection('hostevent:binding', { // ADR 1169 P2
-  owner: 'host', description: 'One binding from a host event type to the workflow it starts, with who created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'tenant configuration, kept until the binding is deleted' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'keep' }],
+  owner: 'host', description: 'One binding from a host event type to the workflow it starts, with who created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseOperatorAttributionSubject', retention: { kind: 'permanent', reason: 'tenant configuration, kept until the binding is deleted' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'keep' }],
 });
 
 export const MAX_BINDINGS_PER_TENANT = 200;

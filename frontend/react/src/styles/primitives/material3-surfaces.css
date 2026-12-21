@@ -1,0 +1,431 @@
+/* ── Material 3 cards, lists, key figures and tables (ADR 1267, wave 3) ─────
+ * The surfaces-and-data part of the Material 3 app look: outlined, filled and
+ * elevated cards; 56/72px list items with state layers and quiet dividers; key
+ * figures as filled cards with label-case labels; data tables with a tonal
+ * sticky header, 52px rows, no vertical rules and stacked cards on a phone.
+ *
+ * Scope and weight follow material3.css: every selector starts with
+ * `:where(body:has(.app-shell, .app-gate))`, so the public site and the CMS
+ * preview keep their look and no rule gains specificity. Each rule weighs what
+ * the stock rule in global.css weighs and comes later, so it replaces it; a
+ * feature's heavier rule still wins.
+ *
+ * Two kinds of class would lose their look to a same-weight rule here, and
+ * are left out with zero-weight `:where(:not(…))` guards:
+ *  - the `u-bg-*`, `u-border*`, `u-radius*`, `u-gap-*`, `u-fs-*`, `u-fw-*`
+ *    utilities, which come earlier in global.css;
+ *  - the feature classes that ride `.surface-card`/`.card` but draw their own
+ *    fill or outline (overlays, tinted cards), listed in --m3-card-skip below.
+ *
+ * Tokens: wave 1 base tokens (`--surface-low`, `--container`, `--state-hover`,
+ * …, mapped in the shell scope of global.css) and the wave 2 `--app-*`
+ * tokens, read directly (they have no base copy; this file is app-scoped). */
+
+/* ── 1. Cards ──────────────────────────────────────────────────────────────
+ * Outlined card: the page surface, a 1px --app-outline-variant outline, the
+ * card radius, no gradient and no inset highlight. Interactive cards (a link,
+ * a button, --interactive) gain a hover state layer and elevation 1 instead of
+ * the old 2px lift and clay hairline. */
+:where(body:has(.app-shell, .app-gate)) .surface-card:where(:not(.hire-modal, .artifact-modal, .cad-assist-drawer, .pair-edge-popover, .board-menu-pop, .builder-canvas, .agentws-priority-card, .agentknowledge-inset, .mt-case, .fstore-credits, .launch-handoff, .kb-bulkbar, [class*="u-bg-"])),
+:where(body:has(.app-shell, .app-gate)) .card:where(:not(.audit-anomaly-card, .modelgrid-custom-card, .skeleton, [class*="u-bg-"])),
+:where(body:has(.app-shell, .app-gate)) .panel:where(:not([class*="u-bg-"])),
+:where(body:has(.app-shell, .app-gate)) .dash-tile {
+  background: var(--paper);
+  --field-notch-bg: var(--paper); /* a notched field label (#7166) sits on this surface */
+  box-shadow: var(--app-elev-0);
+}
+:where(body:has(.app-shell, .app-gate)) .surface-card:where(:not(.hire-modal, .artifact-modal, .cad-assist-drawer, .pair-edge-popover, .board-menu-pop, .builder-canvas, .agentws-priority-card, .agentknowledge-inset, .mt-case, .fstore-credits, .launch-handoff, .kb-bulkbar, [class*="u-border"])),
+:where(body:has(.app-shell, .app-gate)) .card:where(:not(.audit-anomaly-card, .modelgrid-custom-card, .skeleton, [class*="u-border"])),
+:where(body:has(.app-shell, .app-gate)) .panel:where(:not([class*="u-border"])),
+:where(body:has(.app-shell, .app-gate)) .dash-tile {
+  border: 1px solid var(--app-outline-variant);
+}
+:where(body:has(.app-shell, .app-gate)) .surface-card:where(:not(.hire-modal, .artifact-modal, .cad-assist-drawer, .pair-edge-popover, .board-menu-pop, .builder-canvas, [class*="u-radius"])),
+:where(body:has(.app-shell, .app-gate)) .card:where(:not([class*="u-radius"])),
+:where(body:has(.app-shell, .app-gate)) .panel:where(:not([class*="u-radius"])),
+:where(body:has(.app-shell, .app-gate)) .dash-tile {
+  border-radius: var(--app-card-radius);
+}
+/* The list canon rounds its end rows to the card (global.css "workflows-list"). */
+:where(body:has(.app-shell, .app-gate)) .workflows-list > .list-row:first-child {
+  border-top-left-radius: calc(var(--app-card-radius) - 1px);
+  border-top-right-radius: calc(var(--app-card-radius) - 1px);
+}
+:where(body:has(.app-shell, .app-gate)) .workflows-list > .list-row:last-child {
+  border-bottom-left-radius: calc(var(--app-card-radius) - 1px);
+  border-bottom-right-radius: calc(var(--app-card-radius) - 1px);
+}
+
+/* Interactive cards. `button.surface-card` and the hover rules weigh what the
+ * stock rules weigh (global.css "Card primitive"), so these replace them. */
+:where(body:has(.app-shell, .app-gate)) button.surface-card {
+  background: var(--paper);
+  --field-notch-bg: var(--paper); /* a notched field label (#7166) sits on this surface */
+  border-color: var(--app-outline-variant);
+}
+:where(body:has(.app-shell, .app-gate)) a.surface-card,
+:where(body:has(.app-shell, .app-gate)) .surface-card--interactive,
+:where(body:has(.app-shell, .app-gate)) button.surface-card {
+  transition: none;
+}
+:where(body:has(.app-shell, .app-gate)) a.surface-card:hover,
+:where(body:has(.app-shell, .app-gate)) .surface-card--interactive:hover,
+:where(body:has(.app-shell, .app-gate)) button.surface-card:hover {
+  background: linear-gradient(var(--state-hover), var(--state-hover)), var(--paper);
+  border-color: var(--app-outline-variant);
+  box-shadow: var(--app-elev-1);
+  color: var(--ink);
+  transform: none;
+}
+:where(body:has(.app-shell, .app-gate)) a.surface-card:active,
+:where(body:has(.app-shell, .app-gate)) .surface-card--interactive:active,
+:where(body:has(.app-shell, .app-gate)) button.surface-card:active {
+  background: linear-gradient(var(--app-state-pressed), var(--app-state-pressed)), var(--paper);
+  box-shadow: var(--app-elev-0);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="reduce"]) :where(body:has(.app-shell, .app-gate)) :is(a.surface-card, .surface-card--interactive, button.surface-card, button.figure-tile, .list-row, .roster-row, .data-table tbody tr) {
+    transition: background-color var(--app-dur-short) var(--app-ease), box-shadow var(--app-dur-short) var(--app-ease);
+  }
+}
+
+/* Filled card: the recessed panel. No outline: a tonal step marks it. */
+:where(body:has(.app-shell, .app-gate)) .surface-inset:where(:not([class*="u-bg-"])) { background: var(--surface-container); --field-notch-bg: var(--surface-container); }
+:where(body:has(.app-shell, .app-gate)) .surface-inset:where(:not([class*="u-border"])) { border-color: transparent; }
+:where(body:has(.app-shell, .app-gate)) .surface-inset:where(:not([class*="u-radius"])) { border-radius: var(--app-shape-sm); }
+
+/* No box in a box. A card inside a card becomes a filled card: no outline, one
+ * tonal step down; an inset inside that steps once more. Interactive nested
+ * cards keep their state layer over the fill. */
+:where(body:has(.app-shell, .app-gate)) :is(.surface-card, .card, .panel, .dash-tile) :is(.surface-card, .card, .panel):where(:not(.hire-modal, .artifact-modal, .cad-assist-drawer, .pair-edge-popover, .board-menu-pop, .builder-canvas, .agentws-priority-card, .agentknowledge-inset, .mt-case, .fstore-credits, .launch-handoff, .kb-bulkbar, .audit-anomaly-card, .modelgrid-custom-card, .skeleton, [class*="u-bg-"], [class*="u-border"])) {
+  background: var(--surface-low);
+  --field-notch-bg: var(--surface-low); /* a notched field label (#7166) sits on this surface */
+  border-color: transparent;
+}
+:where(body:has(.app-shell, .app-gate)) :is(.surface-card, .card, .panel, .dash-tile) :is(a.surface-card, .surface-card--interactive, button.surface-card):hover {
+  background: linear-gradient(var(--state-hover), var(--state-hover)), var(--surface-low);
+  border-color: transparent;
+}
+:where(body:has(.app-shell, .app-gate)) :is(.surface-card, .card, .panel) :is(.surface-card, .card, .panel) .surface-inset:where(:not([class*="u-bg-"])) {
+  background: var(--app-surface-high);
+  --field-notch-bg: var(--app-surface-high); /* a notched field label (#7166) sits on this surface */
+}
+/* A table that fills a card (no padding) is clipped to the card's corners. */
+:where(body:has(.app-shell, .app-gate)) :is(.surface-card, .card, .panel, .dash-tile) > .table-scroll:where(:first-child) { border-radius: calc(var(--app-card-radius) - 1px); }
+/* A list inside a card is the card's content, not a second frame. */
+:where(body:has(.app-shell, .app-gate)) :is(.surface-card, .card, .panel, .dash-tile) .list-view.surface-card { background: transparent; }
+
+:where(body:has(.app-shell, .app-gate)) .card-grid:where(:not([class*="u-gap"])) { gap: var(--space-4); }
+:where(body:has(.app-shell, .app-gate)) .panel-title:where(:not([class*="u-fs"])) { font-size: var(--text-body); }
+:where(body:has(.app-shell, .app-gate)) .panel-title { line-height: var(--app-line-title); }
+
+/* ── 2. Lists ──────────────────────────────────────────────────────────────
+ * The collection list (.list-row), the agent roster (.roster-row), the
+ * needs-you queue, the run ledger and the home tiles' rows: 56px items, 72px
+ * with a supporting line, --app-outline-variant dividers. */
+:where(body:has(.app-shell, .app-gate)) .list-row,
+:where(body:has(.app-shell, .app-gate)) .roster-row {
+  min-block-size: var(--app-list-item-height);
+}
+:where(body:has(.app-shell, .app-gate)) .list-row:has(.list-row-sub),
+:where(body:has(.app-shell, .app-gate)) .roster-row:has(.roster-role, .roster-subline) {
+  min-block-size: calc(var(--app-list-item-height) + var(--space-4));
+}
+:where(body:has(.app-shell, .app-gate)) .list-row + .list-row,
+:where(body:has(.app-shell, .app-gate)) .roster-row + .roster-row {
+  border-top-color: var(--app-outline-variant);
+}
+
+/* Headline + supporting text: 16px medium over 13px --ink-2 (M3 body-large /
+ * body-medium, on the app's scale). */
+:where(body:has(.app-shell, .app-gate)) :is(.list-row-name, .roster-name):where(:not([class*="u-fs"])) { font-size: var(--text-lg); }
+:where(body:has(.app-shell, .app-gate)) :is(.list-row-name, .roster-name):where(:not([class*="u-fw"])) { font-weight: var(--app-weight-label); }
+:where(body:has(.app-shell, .app-gate)) :is(.list-row-name, .roster-name) { line-height: var(--app-line-title); }
+
+/* Only a row that opens something is a target: the stock paper-2 hover on
+ * every row goes, and a row whose identity cell is a link or button gets the
+ * state layer. That cell stretches over the whole row (its ::after), so the
+ * row is the hit target; the row's other controls sit above it by DOM order
+ * (positioned, no z-index, so a row's menu still overlaps the next row). */
+:where(body:has(.app-shell, .app-gate)) .list-row:hover,
+:where(body:has(.app-shell, .app-gate)) .roster-row:hover { background: transparent; }
+:where(body:has(.app-shell, .app-gate)) .list-row:has(> :is(a, button).list-row-id),
+:where(body:has(.app-shell, .app-gate)) .roster-row:has(> button.roster-id) { position: relative; }
+:where(body:has(.app-shell, .app-gate)) .list-row > :is(a, button).list-row-id::after,
+:where(body:has(.app-shell, .app-gate)) .roster-row > button.roster-id::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .list-row:has(> :is(a, button).list-row-id) :is(a, button, input, select, textarea, summary, label):not(.list-row-id),
+:where(body:has(.app-shell, .app-gate)) .roster-row:has(> button.roster-id) :is(a, button, input, select, textarea, summary, label):not(.roster-id) {
+  position: relative;
+}
+:where(body:has(.app-shell, .app-gate)) .list-row:has(> :is(a, button).list-row-id):hover,
+:where(body:has(.app-shell, .app-gate)) .roster-row:has(> button.roster-id):hover { background: var(--state-hover); }
+:where(body:has(.app-shell, .app-gate)) .list-row:has(> :is(a, button).list-row-id:active),
+:where(body:has(.app-shell, .app-gate)) .roster-row:has(> button.roster-id:active) { background: var(--app-state-pressed); }
+/* The layer is the hover cue: the name no longer also turns clay. */
+:where(body:has(.app-shell, .app-gate)) .list-row-id:hover .list-row-name,
+:where(body:has(.app-shell, .app-gate)) .roster-id:hover .roster-name { color: var(--ink); }
+/* Keyboard focus rings the whole row, inside its edge. */
+:where(body:has(.app-shell, .app-gate)) .list-row > .list-row-id:focus-visible,
+:where(body:has(.app-shell, .app-gate)) .roster-row > .roster-id:focus-visible { outline: none; }
+:where(body:has(.app-shell, .app-gate)) .list-row:has(> .list-row-id:focus-visible),
+:where(body:has(.app-shell, .app-gate)) .roster-row:has(> .roster-id:focus-visible) {
+  background: var(--app-state-focus);
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+
+/* Needs-you queue: a tonal header on --container, 72px items. */
+:where(body:has(.app-shell, .app-gate)) .needs-head {
+  min-block-size: var(--app-list-item-height);
+  background: var(--container);
+  color: var(--on-container);
+  border-bottom: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .needs-title { color: var(--on-container); line-height: var(--app-line-title); }
+:where(body:has(.app-shell, .app-gate)) .needs-hint { color: var(--on-container); }
+:where(body:has(.app-shell, .app-gate)) .needs-item { min-block-size: calc(var(--app-list-item-height) + var(--space-4)); }
+:where(body:has(.app-shell, .app-gate)) .needs-item + .needs-item { border-top-color: var(--app-outline-variant); }
+
+/* Run ledger: 56px rows; the mono uppercase heading becomes a title. */
+:where(body:has(.app-shell, .app-gate)) .wf-ledger-row {
+  min-block-size: var(--app-list-item-height);
+  border-bottom-color: var(--app-outline-variant);
+}
+:where(body:has(.app-shell, .app-gate)) .wf-ledger-foot { border-top-color: var(--app-outline-variant); }
+:where(body:has(.app-shell, .app-gate)) .wf-ledger-title {
+  font-family: var(--sans);
+  font-size: var(--text-body);
+  font-weight: var(--app-weight-title);
+  letter-spacing: normal;
+  text-transform: none;
+  color: var(--ink);
+}
+
+/* Home tiles: an outlined card whose header is part of the card (no rule
+ * under it), and whose rows are list items. */
+:where(body:has(.app-shell, .app-gate)) .dash-tile__bar {
+  min-block-size: var(--app-list-item-height);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .dash-tile__title {
+  font-size: var(--text-lg);
+  font-weight: var(--app-weight-label);
+  line-height: var(--app-line-title);
+}
+:where(body:has(.app-shell, .app-gate)) .dash-tile__body { padding: 0 var(--space-4) var(--space-4); }
+:where(body:has(.app-shell, .app-gate)) .dash-needs__item,
+:where(body:has(.app-shell, .app-gate)) .dash-picker__row { border-top-color: var(--app-outline-variant); }
+:where(body:has(.app-shell, .app-gate)) .dash-needs__item { min-block-size: var(--app-list-item-height); }
+:where(body:has(.app-shell, .app-gate)) .dash-activity__row {
+  min-block-size: var(--app-list-item-height);
+  margin-inline: calc(-1 * var(--space-4));
+  padding-inline: var(--space-4);
+  border-top-color: var(--app-outline-variant);
+}
+:where(body:has(.app-shell, .app-gate)) a.dash-activity__row:hover { background: var(--state-hover); }
+:where(body:has(.app-shell, .app-gate)) a.dash-activity__row:active { background: var(--app-state-pressed); }
+:where(body:has(.app-shell, .app-gate)) a.dash-activity__row:hover .dash-activity__name { color: var(--ink); text-decoration: none; }
+:where(body:has(.app-shell, .app-gate)) a.dash-activity__row:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+/* Get-started steps: filled cards, not boxes in the tile. */
+:where(body:has(.app-shell, .app-gate)) .dash-start__step {
+  min-block-size: var(--app-list-item-height);
+  background: var(--surface-container);
+  --field-notch-bg: var(--surface-container); /* a notched field label (#7166) sits on this surface */
+  border-color: transparent;
+  border-radius: var(--app-shape-md);
+}
+:where(body:has(.app-shell, .app-gate)) .dash-start__step.is-done {
+  background: transparent;
+  border-color: var(--app-outline-variant);
+}
+
+/* ── 3. Key figures ────────────────────────────────────────────────────────
+ * Each figure is a filled card: --surface-container, no outline. As a filter
+ * (a button) it takes the hover state layer; selected, it sits on the quiet
+ * secondary container with the 2px muted-ink ring it had, so the state is a
+ * weight change as well as a tone (not colour alone). The mono uppercase
+ * label becomes a sentence-case label. */
+:where(body:has(.app-shell, .app-gate)) .figure-tile,
+:where(body:has(.app-shell, .app-gate)) .dash-health__kpi {
+  background: var(--surface-container);
+  --field-notch-bg: var(--surface-container); /* a notched field label (#7166) sits on this surface */
+  border-color: transparent;
+  border-radius: var(--app-card-radius);
+  box-shadow: var(--app-elev-0);
+}
+:where(body:has(.app-shell, .app-gate)) button.figure-tile:hover {
+  background: linear-gradient(var(--state-hover), var(--state-hover)), var(--surface-container);
+  border-color: transparent;
+}
+:where(body:has(.app-shell, .app-gate)) button.figure-tile:active {
+  background: linear-gradient(var(--app-state-pressed), var(--app-state-pressed)), var(--surface-container);
+}
+:where(body:has(.app-shell, .app-gate)) .figure-tile--active,
+:where(body:has(.app-shell, .app-gate)) button.figure-tile.figure-tile--active:hover {
+  background: var(--container-2);
+  color: var(--on-container-2);
+  border-color: var(--ink-3);
+  box-shadow: inset 0 0 0 1px var(--ink-3);
+}
+:where(body:has(.app-shell, .app-gate)) .figure-tile__label,
+:where(body:has(.app-shell, .app-gate)) .dash-health__label {
+  font-family: var(--sans);
+  font-size: var(--text-sm);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  text-transform: none;
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .dash-health__delta--good,
+:where(body:has(.app-shell, .app-gate)) .dash-health__delta--bad { background: var(--paper); --field-notch-bg: var(--paper); }
+
+/* ── 4. Tables ─────────────────────────────────────────────────────────────
+ * <DataTable>: a sticky header on --surface-container in sentence-case label
+ * type, 52px body rows (40px compact) in --ink, --app-outline-variant rules
+ * between rows only, a hover state layer on every row, tabular figures in
+ * end-aligned columns. */
+:where(body:has(.app-shell, .app-gate)) .data-table { font-size: var(--text-body); }
+:where(body:has(.app-shell, .app-gate)) .data-table thead th {
+  block-size: var(--app-list-item-height);
+  padding: var(--space-2) var(--space-4);
+  background: var(--surface-container);
+  --field-notch-bg: var(--surface-container); /* a notched field label (#7166) sits on this surface */
+  border-bottom: 1px solid var(--app-outline-variant);
+  font-family: var(--sans);
+  font-size: var(--text-sm);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  text-transform: none;
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .data-table thead th.data-th--sortable { padding: 0; }
+:where(body:has(.app-shell, .app-gate)) .data-table tbody td {
+  block-size: calc(var(--app-list-item-height) - var(--space-1));
+  padding: var(--space-2) var(--space-4);
+  border-bottom-color: var(--app-outline-variant);
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) .data-table tbody tr:hover { background: var(--state-hover); }
+:where(body:has(.app-shell, .app-gate)) .data-table tbody tr.data-row--clickable:hover { background: var(--state-hover); }
+:where(body:has(.app-shell, .app-gate)) .data-table tbody tr.data-row--clickable:active { background: var(--app-state-pressed); }
+:where(body:has(.app-shell, .app-gate)) .data-table tbody tr.is-selected { background: var(--container-2); }
+:where(body:has(.app-shell, .app-gate)) .data-table tbody tr.is-selected:hover {
+  background: linear-gradient(var(--state-hover), var(--state-hover)), var(--container-2);
+}
+:where(body:has(.app-shell, .app-gate)) .data-table :is(td, th).data-col--right { font-variant-numeric: tabular-nums; }
+
+/* Compact density. */
+:where(body:has(.app-shell, .app-gate)) .data-table--compact { font-size: var(--text-sm); }
+:where(body:has(.app-shell, .app-gate)) .data-table--compact thead th { block-size: calc(var(--app-list-item-height) - var(--space-4)); padding: var(--space-1-5) var(--space-3); }
+:where(body:has(.app-shell, .app-gate)) .data-table--compact thead th.data-th--sortable { padding: 0; }
+:where(body:has(.app-shell, .app-gate)) .data-table--compact tbody td { block-size: calc(var(--app-list-item-height) - var(--space-4)); padding: var(--space-1-5) var(--space-3); }
+
+/* Sortable header: the button is the whole cell, in the header's label type,
+ * with a state layer. */
+:where(body:has(.app-shell, .app-gate)) .data-sort-btn {
+  min-block-size: var(--app-list-item-height);
+  padding: var(--space-2) var(--space-4);
+  font-family: var(--sans);
+  font-size: var(--text-sm);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  text-transform: none;
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .data-table--compact .data-sort-btn {
+  min-block-size: calc(var(--app-list-item-height) - var(--space-4));
+  padding: var(--space-1-5) var(--space-3);
+}
+:where(body:has(.app-shell, .app-gate)) .data-sort-btn:hover { background: var(--state-hover); color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) .data-sort-btn:focus-visible {
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+:where(body:has(.app-shell, .app-gate)) .data-th--sortable.is-sorted .data-sort-btn { color: var(--ink); }
+
+/* Bulk-action bar: a tonal strip on --container. The clear action is a text
+ * button. */
+:where(body:has(.app-shell, .app-gate)) .data-bulkbar {
+  min-block-size: var(--app-list-item-height);
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+  background: var(--container);
+  color: var(--on-container);
+  border: 0;
+  border-radius: var(--app-shape-md);
+}
+:where(body:has(.app-shell, .app-gate)) .data-bulkbar-count {
+  font-family: var(--sans);
+  font-size: var(--text-body);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  color: var(--on-container);
+}
+:where(body:has(.app-shell, .app-gate)) .data-bulkbar-clear {
+  min-block-size: calc(var(--app-list-item-height) - var(--space-4)); /* 40px, the M3 button height */
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--app-shape-full);
+  font-size: var(--text-body);
+  font-weight: var(--app-weight-label);
+  color: var(--on-container);
+}
+:where(body:has(.app-shell, .app-gate)) .data-bulkbar-clear:hover {
+  background: color-mix(in oklab, var(--on-container) 8%, transparent);
+  color: var(--on-container);
+}
+
+/* Phone: the opt-in stacked table reads as a list of filled cards. */
+@media (max-width: 640px) {
+  :where(body:has(.app-shell, .app-gate)) .table--stack tbody {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+  :where(body:has(.app-shell, .app-gate)) .table--stack tbody tr,
+  :where(body:has(.app-shell, .app-gate)) .table--stack tbody tr:last-child {
+    padding: var(--space-2) var(--space-4);
+    background: var(--surface-container);
+    --field-notch-bg: var(--surface-container); /* a notched field label (#7166) sits on this surface */
+    border: 0;
+    border-radius: var(--app-shape-md);
+  }
+  :where(body:has(.app-shell, .app-gate)) .table--stack tbody tr:hover { background: linear-gradient(var(--state-hover), var(--state-hover)), var(--surface-container); }
+  :where(body:has(.app-shell, .app-gate)) .table--stack tbody tr.is-selected { background: var(--container-2); }
+  :where(body:has(.app-shell, .app-gate)) .table--stack tbody td {
+    block-size: auto;
+    min-block-size: calc(var(--app-list-item-height) - var(--space-3)); /* 44px touch row */
+    align-items: center;
+    padding: var(--space-1) 0;
+    border-bottom: 0; /* the stock DataTable row rule comes after the stock stack rule and won */
+  }
+  :where(body:has(.app-shell, .app-gate)) .table--stack tbody td .data-stack-label {
+    font-size: var(--text-sm);
+    font-weight: var(--app-weight-label);
+    color: var(--ink-2);
+  }
+}
+
+/* Rendered markdown (chat answers, <Markdown>): row rules only, a tonal
+ * header, the app's cell padding. */
+:where(body:has(.app-shell, .app-gate)) .chat-md th,
+:where(body:has(.app-shell, .app-gate)) .chat-md td {
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-bottom: 1px solid var(--app-outline-variant);
+}
+:where(body:has(.app-shell, .app-gate)) .chat-md th {
+  background: var(--surface-container);
+  --field-notch-bg: var(--surface-container); /* a notched field label (#7166) sits on this surface */
+  font-weight: var(--app-weight-label);
+}
+
+@media (forced-colors: active) {
+  :where(body:has(.app-shell, .app-gate)) :is(.figure-tile, .dash-health__kpi, .surface-inset, .dash-start__step, .data-bulkbar) { border: 1px solid CanvasText; }
+  :where(body:has(.app-shell, .app-gate)) .figure-tile--active { outline: 2px solid Highlight; }
+}

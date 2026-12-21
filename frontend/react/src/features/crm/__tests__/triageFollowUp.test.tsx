@@ -20,6 +20,7 @@ const triageContact = vi.fn<CrmApi['triageContact']>();
 const getCrmRunStatus = vi.fn<CrmApi['getCrmRunStatus']>();
 vi.mock('../crmClient.js', async (importOriginal) => ({
   ...(await importOriginal<CrmApi>()),
+  getContactAccess: async () => ({ canAssign: true, canAddUnassigned: true, clients: [], writableClients: null }),
   listContacts: (...a: Parameters<CrmApi['listContacts']>) => listContacts(...a),
   triageContact: (...a: Parameters<CrmApi['triageContact']>) => triageContact(...a),
   getCrmRunStatus: (...a: Parameters<CrmApi['getCrmRunStatus']>) => getCrmRunStatus(...a),

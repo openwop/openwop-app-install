@@ -47,7 +47,7 @@ export const operatorActivations = new DurableCollection<OperatorActivation>(
   (a) => a.workspaceId,
 );
 declareCollection('workspace-operator-activation', { // ADR 1169 P2
-  owner: 'host', description: 'The current operator-access activation of one person in one default workspace: the eligibility tenant, justification, expiry and any revocation', tenantKey: 'indexed', pii: ['subject', 'eligibilityTenant', 'justification', 'revokedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per workspace and person; a swept activation stays as a CAS marker until reactivation or erasure' },
+  owner: 'host', description: 'The current operator-access activation of one person in one default workspace: the eligibility tenant, justification, expiry and any revocation', tenantKey: 'indexed', pii: ['subject', 'eligibilityTenant', 'justification', 'revokedBy'], erasure: 'eraser', eraser: 'eraseSubjectOperatorActivations', retention: { kind: 'permanent', reason: 'one row per workspace and person; a swept activation stays as a CAS marker until reactivation or erasure' },
 });
 
 /** D4's exact liveness test, shared by the resolver and the self-approval predicate. */

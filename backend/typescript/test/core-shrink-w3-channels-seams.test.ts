@@ -22,7 +22,7 @@
  *
  * unique-kill: backend/typescript/src/host/channelAccess.ts — the channel access predicates moving back into the channels package, so code outside it imports channels again
  */
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -31,6 +31,7 @@ import { getAgentRegistry } from '../src/executor/agentRegistry.js';
 import { resolveSubjectDisplays } from '../src/host/subjectDisplay.js';
 import * as hostAccess from '../src/host/channelAccess.js';
 import * as service from '../src/features/channels/channelService.js';
+import { firstPartySources, proofManifest } from './helpers/forkAware.js';
 
 const REPO = join(__dirname, '..', '..', '..');
 const BE = join(REPO, 'backend/typescript/src');
@@ -38,20 +39,13 @@ const BE = join(REPO, 'backend/typescript/src');
 interface RawFile { core: string[]; bundles: Record<string, { features: string[]; sellable?: unknown; group?: string }> }
 const file = (): RawFile => JSON.parse(readFileSync(join(REPO, 'distributions/bundles.json'), 'utf8')) as RawFile;
 
-function sources(dir: string, out: string[] = []): string[] {
-  for (const e of readdirSync(dir)) {
-    if (e === '__tests__' || e === 'node_modules') continue;
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) sources(p, out);
-    else if (/\.(ts|tsx|mts|mjs)$/.test(e) && !/\.test\.(ts|tsx)$/.test(e)) out.push(p);
-  }
-  return out;
-}
+/** U1 importer scan: the shared first-party walk (skips generated *.distribution.ts(x) and a fork's src/adopter). */
+const sources = (dir: string): string[] => firstPartySources(dir);
 
 function generateInclude(manifest: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), 'w3ch-'));
   try {
-    writeFileSync(join(dir, 'm.json'), JSON.stringify(manifest), 'utf8');
+    writeFileSync(join(dir, 'm.json'), JSON.stringify(proofManifest(manifest)), 'utf8');
     return generate(relative(join(REPO, 'distributions'), join(dir, 'm')), { write: false });
   } finally {
     rmSync(dir, { recursive: true, force: true });

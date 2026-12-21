@@ -61,6 +61,7 @@ import {
   type Section,
 } from './cmsService.js';
 import { isApprovalGateOn, liveEditGateActive } from './contentApproval.js';
+import { planExemptScopeOfRequest } from '../../host/operatorPlanExemption.js';
 
 const SLUG_RE = /^[a-z][a-z0-9-]*$/;
 
@@ -279,7 +280,7 @@ export function registerContentProtocolRoutes(app: Express): void {
         // The editor's direct-publish rule, verbatim: admin tier, and never a
         // bypass of an org that gates publishing on review.
         await authorizeContent(req, 'host:members:manage');
-        if (await isApprovalGateOn(tenantId)) {
+        if (await isApprovalGateOn(tenantId, orgId, planExemptScopeOfRequest(req, tenantId))) {
           throw new OpenwopError('conflict', 'Publishing is gated on approval — create the page as a draft and submit it for review.', 409, { gate: 'cms-approval-gate' });
         }
       }
@@ -337,7 +338,7 @@ export function registerContentProtocolRoutes(app: Express): void {
         authorize: async (page) => {
           if (page.status === 'draft') return;
           await authorizeContent(req, 'host:members:manage');
-          if (page.status === 'published' && await liveEditGateActive(tenantId, orgId)) {
+          if (page.status === 'published' && await liveEditGateActive(tenantId, orgId, planExemptScopeOfRequest(req, tenantId))) {
             throw new OpenwopError('conflict', 'Publishing is gated on approval — unpublish this page before editing it, then submit it for review.', 409, { gate: 'cms-approval-gate', status: page.status });
           }
         },

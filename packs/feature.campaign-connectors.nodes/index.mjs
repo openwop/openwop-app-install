@@ -202,7 +202,9 @@ export async function audienceSync(ctx) {
   }
   // Build = segment members → consent check → suppression subtraction → SHA-256.
   // Raw addresses never reach this node; hashes only.
-  const upload = await cc.buildAudienceUpload({ segmentId });
+  // ADR 1256 P4 — `orgId` (the client) narrows the upload to that client's contacts.
+  const orgId = str(i.orgId);
+  const upload = await cc.buildAudienceUpload({ segmentId, ...(orgId ? { orgId } : {}) });
   if (!upload || upload.size === 0) {
     return { status: 'failed', error: { code: 'empty_audience', message: 'No eligible members after consent + suppression filtering.' } };
   }

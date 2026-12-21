@@ -147,6 +147,8 @@ export const messages = {
   crmHint: 'Contatos e triagem',
   cdpLabel: 'CDP',
   cdpHint: 'Identifique um cliente por qualquer identificador',
+  destinationSyncLabel: 'Sincronização de destinos',
+  destinationSyncHint: 'Mapeamento de campos e marcas d’água CDC das sincronizações',
   csmLabel: 'CSM',
   csmHint: 'Contas de sucesso do cliente',
   entitiesLabel: 'Entidades',

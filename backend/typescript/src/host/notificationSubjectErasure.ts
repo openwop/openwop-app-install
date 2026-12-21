@@ -93,10 +93,13 @@ export async function deleteSubjectNotifications(tenantId: string, subjectKey: s
  *  - DEDUPE. `registerSubjectEraser` is idempotent BY REFERENCE
  *    (`erasers.includes(fn)`). This is the half a named function EXPRESSION does
  *    NOT fix: `registerSubjectEraser(async function eraseX(){…})` still
- *    constructs a fresh closure on every call, so a second `installX()` appends a
- *    duplicate and inflates `total`. Only a stable module-level reference — the
+ *    constructs a fresh closure on every call, so a second `installX()` appended a
+ *    duplicate and inflated `total`. Only a stable module-level reference — the
  *    shape ~35 sibling registrations already use (`registerSubjectEraser(
- *    eraseSubjectCanvas)`) — makes the re-registration a genuine no-op.
+ *    eraseSubjectCanvas)`) — made the re-registration a genuine no-op.
+ *    CORRECTED 2026-12-20 (#7110, ADR 1237 P2): the registry now also replaces an
+ *    eraser with the same name AND the same source text in place, so a re-created
+ *    inline eraser no longer duplicates. A stable reference is still the clearer shape.
  */
 async function eraseNotificationSubject(tenantId: string, subjectKey: string): Promise<void> {
   const removed = await deleteSubjectNotifications(tenantId, subjectKey);

@@ -22,6 +22,8 @@ const listPersonas = vi.fn();
 const updatePersona = vi.fn();
 vi.mock('../campaignBriefClient.js', async (orig) => ({
   ...await orig<Record<string, unknown>>(),
+  // ADR 1272 — the editor's Start-from-a-source section reads the brief's last seeds run.
+  getBriefSeeds: async () => ({ lastRun: null, version: 1 }),
   listBriefs: (...args: unknown[]) => listBriefs(...args),
   updateBrief: (...args: unknown[]) => updateBrief(...args),
   createPersona: (...args: unknown[]) => createPersona(...args),

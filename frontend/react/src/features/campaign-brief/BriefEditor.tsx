@@ -23,6 +23,7 @@ import { scrollBehavior } from '../../ui/motion.js';
 import { Notice } from '../../ui/Notice.js';
 import { TextField, TextareaField, SelectField, CheckboxField } from '../../ui/Field.js';
 import { Tabs, TabPanel, useUrlTab } from '../../ui/Tabs.js';
+import { SeedsSection } from './SeedsSection.js';
 import { IntelWorkspace, type StrategistIntent } from './IntelWorkspace.js';
 import { BriefKnowledgeField } from './BriefKnowledgeField.js';
 import { toast } from '../../ui/toast.js';
@@ -34,6 +35,7 @@ import {
   type GroundingPolicy, type BriefInput, type BriefDraftFields,
 } from './campaignBriefClient.js';
 import { minorToMajorString, majorToMinor, isIsoCurrency } from './budgetUnits.js';
+import { OfferFields, offerToForm, formToOffer, offerFormInvalid, sameOffer, type OfferForm } from './OfferFields.js';
 import { formatCurrencyMinor, formatDateTime } from '../../i18n/format.js';
 
 // The chat is loaded only when the Strategist panel opens (ADR 0073 import note).
@@ -92,12 +94,15 @@ const SECTION_LABEL: Record<SectionId, string> = {
   product: 'secProduct', audience: 'secAudience', channels: 'secChannels', messaging: 'secMessaging', plan: 'secPlan', review: 'secCheckConfirm',
 };
 
-export function BriefEditor({ brief, brands, brandsState, personas, personasReadFailed, onBack, onChanged, onError, onOpenStrategist, onPersonaCreated, backLabel }: {
+export function BriefEditor({ brief, brands, brandsState, personas, personasReadFailed, onBack, onChanged, onError, onOpenStrategist, onPersonaCreated, onSeedsApplied, backLabel }: {
   brief: CampaignBrief; brands: BrandRef[]; brandsState: BrandCatalogState; personas: Persona[]; personasReadFailed: boolean;
   /** Back to where the editor was opened from; absent in the campaign's Brief step. */
   onBack?: () => void; onChanged: () => Promise<void>; onError: (m: string) => void; onOpenStrategist: (intent: StrategistIntent) => void;
   /** A persona added inline in the Audience section (the caller adds it to its list). */
   onPersonaCreated?: (p: Persona) => void;
+  /** ADR 1272 — proposals were applied: the caller re-opens the editor with the new
+   *  brief (its form is seeded once) and adds the created personas to its list. */
+  onSeedsApplied: (out: { brief: CampaignBrief; personas: Persona[] }) => Promise<void>;
   /** The Back control's label; the brief page's "Back to briefs" by default. */
   backLabel?: string;
 }): JSX.Element {
@@ -131,6 +136,8 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
   const [utmContent, setUtmContent] = useState(src.utm?.content ?? '');
   // R2 CB-SP-11 — toneOverride was preserved blind but invisible (agent-settable).
   const [toneOverride, setToneOverride] = useState(src.messaging.toneOverride ?? '');
+  // CMP-05 (ADR 1273) — the offer, one form value (OfferFields owns its fields).
+  const [offerForm, setOfferForm] = useState<OfferForm>(() => offerToForm(src.offer));
   // R2 CB-R2-2 — the handoff chip: which campaign this brief finalized into.
   const [linkedCampaign, setLinkedCampaign] = useState<{ id: string; name: string } | null>(null);
   // ADR 1020 D8 — a generated kernel saved only on approval: while one waits, say
@@ -164,7 +171,8 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
   // R2 review fold-in (m2) — an invalid total showed a field error but Save
   // proceeded, silently clearing totalMinor through the preserve branch.
   const budgetTotalInvalid = budgetTotal.trim() !== '' && !(Number.isFinite(Number(budgetTotal)) && Number(budgetTotal) >= 0);
-  const planInvalid = currencyInvalid || budgetTotalInvalid;
+  // CMP-05 — an invalid offer field blocks Save and autosave the same way.
+  const planInvalid = currencyInvalid || budgetTotalInvalid || offerFormInvalid(offerForm);
 
   // R3 CB-G3 — the un-renameable brief: `name` is create-modal-only and
   // save() never sends it, so an empty- or wrong-named brief had no control
@@ -218,6 +226,7 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
       messaging: { primaryValueProp: valueProp, proofPoints: splitLines(proofPoints), ctaStrategy, ...(toneOverride.trim() ? { toneOverride: toneOverride.trim() } : {}) },
       budget,
       utm: Object.keys(utmFields).length ? utmFields : null,
+      offer: formToOffer(offerForm),
     };
   };
 
@@ -323,7 +332,8 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
     || utmSource !== (brief.utm?.source ?? '') || utmMedium !== (brief.utm?.medium ?? '') || utmCampaign !== (brief.utm?.campaign ?? '')
     || utmTerm !== (brief.utm?.term ?? '') || utmContent !== (brief.utm?.content ?? '')
     || toneOverride !== (brief.messaging.toneOverride ?? '')
-  ), [objective, productName, productDescription, industryVertical, briefStage, groundingPolicy, kbCollectionId, brandId, competitors, valueProp, proofPoints, ctaStrategy, personaIds, channels, budgetTotal, currency, utmSource, utmMedium, utmCampaign, utmTerm, utmContent, toneOverride, brief]);
+    || !sameOffer(offerForm, brief.offer)
+  ), [offerForm, objective, productName, productDescription, industryVertical, briefStage, groundingPolicy, kbCollectionId, brandId, competitors, valueProp, proofPoints, ctaStrategy, personaIds, channels, budgetTotal, currency, utmSource, utmMedium, utmCampaign, utmTerm, utmContent, toneOverride, brief]);
 
   // ── ADR 1246 D7 — autosave writes a draft revision only ──────────────────
   // The draft goes to its own route, beside the brief: the brief's content,
@@ -365,6 +375,7 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
     setUtmCampaign(b.utm?.campaign ?? ''); setUtmTerm(b.utm?.term ?? ''); setUtmContent(b.utm?.content ?? '');
     setToneOverride(b.messaging.toneOverride ?? ''); setValueProp(b.messaging.primaryValueProp);
     setProofPoints(joinLines(b.messaging.proofPoints)); setCtaStrategy(b.messaging.ctaStrategy);
+    setOfferForm(offerToForm(b.offer));
   }, []);
   const loadStaleDraft = (): void => {
     if (!brief.draft) return;
@@ -436,7 +447,7 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
     audience: personaIds.length > 0,
     channels: channels.some((c) => c.enabled),
     messaging: valueProp.trim() !== '',
-    plan: !planInvalid && budgetTotal.trim() !== '' && currencyClean !== '',
+    plan: !currencyInvalid && !budgetTotalInvalid && budgetTotal.trim() !== '' && currencyClean !== '',
     review: brief.status === 'confirmed' && !dirty,
   };
   const [active, setActive] = useState<SectionId>('product');
@@ -537,6 +548,7 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
         </TabPanel>
       ) : (
       <TabPanel idBase="brief-detail" tabId="editor">
+      <SeedsSection briefId={brief.id} blocked={dirty} onError={onError} onApplied={onSeedsApplied} />
       <div className="brief-editor">
       {/* ADR 1246 D7 — the section nav: each stop marks done, the current one is aria-current. */}
       <nav className="brief-editor__nav" aria-label={t('sectionNavLabel')}>
@@ -704,6 +716,7 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
         <TextareaField label={t('fieldProofPoints')} help={t('fieldProofPointsHelp')} value={proofPoints} rows={3} onChange={(e) => setProofPoints(e.target.value)} />
         <TextField label={t('fieldCtaStrategy')} value={ctaStrategy} maxLength={MESSAGING_PROSE_MAX} onChange={(e) => setCtaStrategy(e.target.value)} />
         <TextField label={t('fieldToneOverride')} help={t('fieldToneOverrideHelp')} value={toneOverride} maxLength={MESSAGING_PROSE_MAX} onChange={(e) => setToneOverride(e.target.value)} />
+        <OfferFields value={offerForm} onChange={setOfferForm} />
       </section>
 
       <section className="surface-card u-mb-4" ref={sectionRefs.plan} tabIndex={-1} onFocus={() => setActive('plan')}>
@@ -742,6 +755,8 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
           {/* CS-UX-4: the policy enum maps to its localized label — never raw. */}
           <span className="chip chip--muted">{t('reviewGrounding', { policy: t(groundingPolicy === 'strict' ? 'groundingStrict' : groundingPolicy === 'off' ? 'groundingOff' : 'groundingBestEffort') })}</span>
           {competitors.trim() ? <span className="chip chip--muted">{t('reviewCompetitors', { count: competitors.split(',').filter((c) => c.trim()).length })}</span> : null}
+          {/* CMP-05 — generation states only the offer's terms; say whether there are any. */}
+          <span className={`chip ${formToOffer(offerForm) ? 'chip--success' : 'chip--muted'}`}>{formToOffer(offerForm) ? t('reviewOfferSet') : t('reviewOfferMissing')}</span>
         </div>
         <p className="u-label-sm u-m-0">{t('reviewHint')}</p>
       </section>

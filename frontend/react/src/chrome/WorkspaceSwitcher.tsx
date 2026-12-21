@@ -154,6 +154,10 @@ export function WorkspaceSwitcher(): JSX.Element {
     );
   }
 
+  // The drawer ellipsizes a long name; the full one stays on hover (the select's
+  // value already gives it to assistive tech).
+  const activeName = workspaces.find((w) => w.workspaceId === active)?.name;
+
   return (
     <>
     {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
@@ -165,6 +169,7 @@ export function WorkspaceSwitcher(): JSX.Element {
           <select
             className="app-workspace-select"
             aria-label={t('activeWorkspace')}
+            title={activeName}
             value={active}
             disabled={busy}
             onChange={(e) => onChange(e.target.value)}

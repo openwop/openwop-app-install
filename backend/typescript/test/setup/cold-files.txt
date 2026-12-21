@@ -113,3 +113,45 @@ test/whd7-v2-projection-parity.test.ts                     # observed warm: Asse
 test/workday-connector.test.ts                             # observed warm: AssertionError: expected undefined to be true // Object.is equality
 test/workflow-propose-tool.test.ts                         # observed warm: OpenwopError: Approving this workflow runs it, which needs edit access to the workspace. Ask an Editor or a workspace admin to review it.
 test/workload-identity-surface.test.ts                     # observed warm: AssertionError: the source run carries no recorded authority — this test would pass vacuously: expected undefined to deeply equal [ 'manifes
+# 2026-12-19: asserts the intent-ledger feature never booted in THIS process (its agent tools absent); an earlier boot registers them and no unregister exists.
+test/core-shrink-w4-intent-ledger-seam.test.ts             # traced: an earlier file's createApp → registerFeatureAgentTool(openwop:intent-ledger.get) (agentToolProvider.ts:757)
+# 2026-12-19: the dispatch floor is a module-evaluation-time env read; vi.stubEnv before import cannot reach an already-evaluated module.
+test/adr1238-dispatch-floor-timeout-phase.test.ts          # traced: DEFAULT_DISPATCH_TIMEOUT_MS reads OPENWOP_PROVIDER_DISPATCH_TIMEOUT_MS once (src/providers/dispatch.ts:178); an earlier file's import fixed it at 120000, so the 80 ms floor never fires
+# 2026-12-19: asserts that importing feature modules registers no share resolver in THIS process; an earlier boot registered the 13 feature-owned ones, and clearing them first would make the check pass vacuously.
+test/sharing-resolver-registry.test.ts                     # traced: an earlier file's createApp → registerDocumentsShareResolvers (src/features/documents/feature.ts:53) and 12 more → registerShareResolver (shareResolverRegistry.ts:100)
+# 2026-12-19: asserts as a precondition that no billing hook is wired into THIS process; an earlier boot registers billing's account-deletion hook. Clearing hooks first would make the precondition vacuous, so it runs cold.
+test/account-delete.test.ts                                # traced: an earlier createApp registers 'billing' (features/billing/accountDeletionHook.ts:18) and 'campaign-orchestration' hooks (src/host/accountDeletion.ts:59 list)
+# 2026-12-19: asserts that the territories eraser is NOT registered in THIS process before it registers it itself; an earlier boot registers it. __resetSubjectErasers() would mark the registry synthetic, which empties `excluded` and breaks the case's own `before.excluded` check, so it runs cold.
+test/q5-shipped-eraser-retention.test.ts                   # traced: an earlier file's createApp → registerSubjectEraser(eraseSubjectTerritories) (src/features/territories/erasure.ts:99)
+# 2026-12-19: case 1 simulates a build without the assistant and asserts no owner covers an assistant kind in THIS process; an earlier boot registered the assistant's owner. Unregistering it first would stop the case from catching a non-feature (core) registration, which is what core-shrink W2b3 pins.
+test/core-shrink-w2-w2b3.test.ts                           # traced: an earlier file's createApp → registerAssistantApprovalOwner (src/features/assistant/capability.ts:138) → registerActionApprovalOwner('assistant')
+# 2026-12-19: asserts erasure through the dashboard eraser registered at import in THIS process; an earlier file's __resetSubjectErasers() empties the registry and the cached module never re-registers it. No restore helper exists, and re-registering in the test would make "via the registered eraser" vacuous.
+test/dashboard-layout-route.test.ts                        # traced: consent-erasure-fanout's __resetSubjectErasers (src/host/subjectErasure.ts:570) drops eraseDashboard, registered once at import (src/features/dashboard/dashboardService.ts:142)
+# 2026-12-19: runs tenant teardown inside A's fenced lease with only the purge hooks THIS file imports; an earlier boot registered profiles' import-time purge hook, whose index backfill write is then refused by the fence. No unregister exists, and clearing the hooks would also drop the tenant-op-lock hook under test.
+test/adr1223-lock-fence-teardown.test.ts                   # traced: an earlier createApp imports profilesService → registerTenantPurgeHook('profiles:ws-share') (src/features/profiles/profilesService.ts:947) → listForTenantIndexed → ensureTenantIndex write (src/host/hostExtPersistence.ts:1358) fenced at tenantOpLock.ts:229
+# 2026-12-19: asserts the job-search retention purgers registered at import in THIS process; an earlier file's __resetRetentionPurgers() empties the registry and the cached modules never re-register. The purgers are module-private, so the file cannot restore them.
+test/job-search-data-integrity.test.ts                     # traced: retention-sweep's __resetRetentionPurgers (src/host/retentionPurger.ts:188) drops 'job-search:answer', registered once at import (src/features/job-search/autopilot/answerBank.ts:313)
+# 2026-12-19 (ADR 1237 P2, polluter side): these files EMPTY a registry that modules fill once, at first import (subject erasers, retention purgers). In a warm worker those modules never import again, so every later file in the worker silently loses them (dashboard-layout-route, job-search-data-integrity, sharing-erasure-retention all went red that way). Run them cold.
+test/adr0464-host-subject-erasure.test.ts                  # empties the import-time registry: __resetSubjectErasers()
+test/adr1237-eraser-probe-never-changes-erasure.test.ts    # empties the import-time registry: __resetSubjectErasers()
+test/adr1237-erasure-row-guard.test.ts                     # empties the import-time registry: __resetSubjectErasers()
+test/appbuilder-canvas-retention.test.ts                   # empties the import-time registry: __resetRetentionPurgers()
+test/consent-erasure-fanout.test.ts                        # empties the import-time registry: __resetSubjectErasers()
+test/consent-erasure-outcome.test.ts                       # empties the import-time registry: __resetSubjectErasers()
+test/consent-erasure-tombstone.test.ts                     # empties the import-time registry: __resetSubjectErasers()
+test/dsar-doubled-subject-ratchet.test.ts                  # empties the import-time registry: __resetSubjectErasers()
+test/priv2-subject-key-resolver.test.ts                    # empties the import-time registry: __resetSubjectErasers()
+test/retention-dry-run.test.ts                             # empties the import-time registry: __resetRetentionPurgers()
+test/retention-sweep-pg-concurrency.test.ts                # empties the import-time registry: __resetRetentionPurgers()
+test/retention-sweep.test.ts                               # empties the import-time registry: __resetRetentionPurgers()
+test/subject-erasure-fanout-adr0657.test.ts                # empties the import-time registry: __resetSubjectErasers()
+test/subject-erasure-log-redaction.test.ts                 # empties the import-time registry: __resetSubjectErasers()
+test/subject-erasure-store-lines.test.ts                   # empties the import-time registry: __resetSubjectErasers()
+# 2026-12-20 (ADR 1237 P2 polluter hunt, after the full warm run at main): the first line
+# stays cold by design (reason on the line). The other three are POLLUTERS found by
+# bisecting, routed cold for the same reason as the polluter-side block above; their
+# victims are back in the warm pool.
+test/adr1227-business-export-coverage.test.ts              # inventory over the whole data catalog: 13 test files declare collections owned by "test" and the catalog cannot forget a declaration; filtering "test" out would loosen it
+test/adr1170-exporters-batch13a.test.ts                    # empties the import-time registry: __resetSubjectExporters() (polluted batch8, batch11, cat11-subject-erasure, adr1169-cat9-cat10-erasure warm)
+test/hostext-tenant-index-adoption.test.ts                 # empties the import-time registry: __resetTenantIndexAdoptionRegistry() (polluted kanban-card-index-adoption warm)
+test/adr1099-p2-audience.test.ts                           # empties the import-time registry: __resetGrantAudiencesForTests() (polluted adr1099-p1-project-grant warm)

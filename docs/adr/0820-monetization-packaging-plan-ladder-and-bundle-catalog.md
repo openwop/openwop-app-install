@@ -604,6 +604,14 @@ normative change.
 > `test/adr0820-g6-run-start-gate.test.ts` (RED before: 2), `frontend/react/src/features/marketplace/__tests__/anonymousStore.test.tsx`
 > (RED before: 3), `frontend/react/src/features/billing/__tests__/{dataExport,dataExportClient}.test.ts(x)`.
 
+> **IMPLEMENTATION NOTE 2026-12-19 (§7 — the comments exporter, ADR 1157 P1, issue 6184).** `comments` was in
+> none of the three lists above (done, skipped, NOT done), and it is toggle-gated, so a workspace whose plan
+> stopped including it could not get its threads back. It now registers `exportCommentsData`
+> (`features/comments/dataExport.ts`): one `comments` section with every `comments:thread` row of the
+> workspace, internal and shared, every org, read through the tenant index rather than the member-filtered
+> `listThread` (the door is admin-class). Witness: the issue 6184 case in
+> `test/issue6109-internal-comments.test.ts`; ADR 1227's `EXPORT_DEBT` drops to 56.
+
 ## Open questions
 - [ ] Go-live date and account (strategy Q1).
 - [ ] Price bands, the plan ladder and the bundle composition (Q3, Q4, Q6).

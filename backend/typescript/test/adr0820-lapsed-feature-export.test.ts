@@ -146,7 +146,8 @@ describe('ADR 0820 §7 — a lapsed workspace can still EXPORT its CRM data', ()
     const body = await res.json() as ExportBody;
     expect(body.access).toBe('entitled');
     expect(body.sections.contacts.map((c) => c.email)).toEqual(['grace@entitled.test']);
-    expect((await post('/host/openwop-app/crm/contacts', cookie, { name: 'Lands Fine' })).status).toBe(201);
+    const wrote = await post('/host/openwop-app/crm/contacts', cookie, { name: 'Lands Fine' });
+    expect(wrote.status, await wrote.clone().text()).toBe(201);
   });
 
   it('a workspace never sees another workspace\'s rows', async () => {

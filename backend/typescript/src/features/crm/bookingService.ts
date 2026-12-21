@@ -444,7 +444,7 @@ async function claim(link: BookingLink, input: ClaimInput, replaces?: Booking): 
     // N3 — through the ONE find-or-create seam: a concurrent create at the same
     // address is ADOPTED (the 409 → survivor map), never swallowed by the
     // best-effort catch below with the booking's contactId lost.
-    const outcome = await ensureContactWithOutcome({ tenantId: link.tenantId, name: inviteeName, email: inviteeEmail, leadSource: 'booking', actor: 'system:crm-booking' });
+    const outcome = await ensureContactWithOutcome({ tenantId: link.tenantId, orgId: link.orgId, name: inviteeName, email: inviteeEmail, leadSource: 'booking', actor: 'system:crm-booking' });
     // ADR 0837 D4 — an erased subject is served (the booking stands) but no CRM
     // profile is rebuilt for them; nothing to log, it is the intended outcome.
     if (outcome.erased) throw SKIP_CONTACT;

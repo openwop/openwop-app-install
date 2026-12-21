@@ -38,14 +38,14 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openSqliteStorage } from '../src/storage/sqlite/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
-import { createBrief, deleteBrief, setKernel, __clearBriefs } from '../src/features/campaign-brief/briefService.js';
+import { createBrief, deleteBrief, setKernel, updateBrief, __clearBriefs } from '../src/features/campaign-brief/briefService.js';
 import { createPersona, __clearPersonas } from '../src/features/campaign-brief/personaService.js';
 import { listVocEvidence, persistVocEvidence, __resetVocStore, type VocEvidence } from '../src/features/campaign-brief/vocService.js';
 import { validateAngleCandidate, listAngles, __resetAngleStore, ANGLE_LIMITS } from '../src/features/campaign-brief/angleService.js';
-import { listHooks, promoteHook, deterministicHookId, __resetHookStore, HOOK_LIMITS } from '../src/features/campaign-brief/hookBankService.js';
+import { listHooks, listAllHooks, promoteHook, deterministicHookId, __resetHookStore, HOOK_LIMITS, COPY_BANK_FORMATS, COPY_BANK_MAX_CHARS, COPY_BANK_MAX_LINES } from '../src/features/campaign-brief/hookBankService.js';
 import { listTargetingPacks, __resetTargetingStore, TARGETING_PLATFORMS, TARGETING_LIMITS } from '../src/features/campaign-brief/targetingService.js';
 import { buildCampaignBriefSurface } from '../src/features/campaign-brief/surface.js';
-import { nodes as nodePack, defangAngleFence as packAngle, defangWordFence as packWord, fenceBlock as packFenceBlock, FENCE_PATTERNS as PACK_FENCE_PATTERNS } from '../../../packs/feature.campaign-brief.nodes/index.mjs';
+import { nodes as nodePack, COPY_BANK_FORMATS as PACK_COPY_FORMATS, COPY_BANK_MAX_CHARS as PACK_COPY_MAX, COPY_BANK_DEFAULT_COUNTS as PACK_COPY_DEFAULTS, COPY_BANK_MAX_PER_FORMAT as PACK_COPY_MAX_PER, defangAngleFence as packAngle, defangWordFence as packWord, fenceBlock as packFenceBlock, FENCE_PATTERNS as PACK_FENCE_PATTERNS } from '../../../packs/feature.campaign-brief.nodes/index.mjs';
 import { defangAngleFence, defangUntrustedFence, fenceUntrustedBlock, hasUntrustedFenceMarker, UNTRUSTED_FENCE_PATTERNS_FOR_PARITY } from '../src/host/untrustedContent.js';
 import type { MessagingKernel } from '../src/features/campaign-brief/types.js';
 import { shaped } from './helpers/shaped.js';
@@ -405,6 +405,169 @@ describe('brief-delete cascade — org hook bank survives', () => {
     expect(await listAngles(TENANT, briefId)).toHaveLength(0);
     expect(await listTargetingPacks(TENANT, briefId)).toHaveLength(0);
     expect(await listHooks(TENANT, ORG)).toHaveLength(1); // the bank outlives the brief
+  });
+});
+
+// ── ADR 1270 (GEN-01) — the copy bank ────────────────────────────────────────
+// Sabotage-witnessed: see the PR. The model is a deterministic stub; these pin
+// what the CODE does with its lines (counts, duplicates, limits, top-up, shortfall),
+// not that a real model writes good copy.
+describe('ADR 1270 — surface.persistCopyBank', () => {
+  const surface = () => buildCampaignBriefSurface({ tenantId: TENANT });
+  async function kernelBrief(): Promise<string> {
+    const brief = await createBrief(TENANT, ORG, 'u1', { name: 'CB', productName: 'FlashPick' });
+    await setKernel(TENANT, brief.id, KERNEL);
+    return brief.id;
+  }
+
+  it('lands each line as a candidate of its format pointing at the brief; refuses by index, never cuts', async () => {
+    const briefId = await kernelBrief();
+    const out = shaped<{ emitted: Array<{ format: string }>; alreadyInBank: unknown[]; refused: Array<{ index: number; reason: string }> }>(['emitted', 'alreadyInBank', 'refused'],
+      await surface().persistCopyBank({ briefId, lines: [
+        { text: 'Pick in half the time', format: 'headline' },
+        { text: 'Book a demo', format: 'cta' },
+        { text: 'x'.repeat(COPY_BANK_MAX_CHARS.cta + 1), format: 'cta' },
+        { text: 'Fine words', format: 'tagline' },
+        { text: '   ', format: 'subhead' },
+      ] }));
+    expect(out.emitted.map((l) => l.format)).toEqual(['headline', 'cta']);
+    expect(out.refused).toEqual([
+      { index: 2, format: 'cta', reason: 'too_long' },
+      { index: 3, format: 'tagline', reason: 'format' },
+      { index: 4, format: 'subhead', reason: 'empty' },
+    ]);
+    const bank = await listAllHooks(TENANT, ORG);
+    expect(bank).toHaveLength(2);
+    expect(bank.every((h) => h.status === 'candidate' && h.briefId === briefId && h.angleId === undefined)).toBe(true);
+  });
+
+  it('a line already in the bank is reported with the format asked for, not re-added or demoted', async () => {
+    const briefId = await kernelBrief();
+    await surface().persistCopyBank({ briefId, lines: [{ text: 'Pick in half the time', format: 'headline' }] });
+    const [h] = await listHooks(TENANT, ORG);
+    await promoteHook(TENANT, ORG, h!.id, 'tested');
+    const again = shaped<{ emitted: unknown[]; alreadyInBank: Array<{ id: string; format: string }> }>(['emitted', 'alreadyInBank'],
+      await surface().persistCopyBank({ briefId, lines: [{ text: 'pick  in half the time', format: 'subhead' }] }));
+    expect(again.emitted).toHaveLength(0);
+    expect(again.alreadyInBank).toEqual([{ id: h!.id, text: 'pick in half the time', format: 'subhead' }]);
+    expect((await listHooks(TENANT, ORG))[0]!.status).toBe('tested');
+  });
+
+  it(`more than ${COPY_BANK_MAX_LINES} lines in one write is a typed 422; a brief of another org is not found`, async () => {
+    const briefId = await kernelBrief();
+    const many = Array.from({ length: COPY_BANK_MAX_LINES + 1 }, (_, n) => ({ text: `Line ${n}`, format: 'headline' }));
+    await expect(surface().persistCopyBank({ briefId, lines: many })).rejects.toMatchObject({ code: 'validation_error' });
+    await expect(surface().persistCopyBank({ briefId, orgId: 'org-other', lines: [{ text: 'A', format: 'cta' }] })).rejects.toMatchObject({ code: 'not_found' });
+    expect(await listAllHooks(TENANT, ORG)).toHaveLength(0);
+  });
+});
+
+describe('ADR 1270 — generate-copy-bank node', () => {
+  const NODE = 'feature.campaign-brief.nodes.generate-copy-bank';
+  function ctx(callAI: unknown, inputs: Record<string, unknown>) {
+    return { features: { 'campaign-brief': buildCampaignBriefSurface({ tenantId: TENANT }) }, callAI, inputs };
+  }
+  async function kernelBrief(): Promise<string> {
+    const brief = await createBrief(TENANT, ORG, 'u1', { name: 'CB', productName: 'FlashPick' });
+    await setKernel(TENANT, brief.id, KERNEL);
+    return brief.id;
+  }
+  const lines = (prefix: string, n: number) => Array.from({ length: n }, (_, k) => `${prefix} ${k + 1}`);
+  type Out = { status: string; outputs: { requested: Record<string, number>; added: Record<string, number>; alreadyInBank: Record<string, number>; complete: boolean; topUp: boolean; shortfall: Array<{ format: string; requested: number; got: number; dropped: Record<string, number> }>; lines: Array<{ format: string; text: string }> } };
+  const prompt = (call: unknown[]) => JSON.stringify((call[0] as { messages: unknown }).messages);
+
+  it('asks for the defaults (20, 10, 10) and, with every line usable, makes ONE call and is complete', async () => {
+    const briefId = await kernelBrief();
+    const callAI = vi.fn(async () => ({ data: { headlines: lines('Headline', 20), subheads: lines('Subhead', 10), ctas: lines('Act now', 10) } }));
+    const out = shaped<Out>(['status', 'outputs'], await nodePack[NODE](ctx(callAI, { briefId })));
+    expect(out.status).toBe('success');
+    expect(out.outputs.requested).toEqual({ headline: 20, subhead: 10, cta: 10 });
+    expect(out.outputs.added).toEqual({ headline: 20, subhead: 10, cta: 10 });
+    expect(out.outputs).toMatchObject({ complete: true, topUp: false, shortfall: [] });
+    expect(callAI).toHaveBeenCalledTimes(1);
+    expect(prompt(callAI.mock.calls[0]!)).toContain('Write exactly 20 headlines, 10 subheads and 10 calls to action.');
+    expect(await listAllHooks(TENANT, ORG)).toHaveLength(40);
+  });
+
+  it('a duplicate by letters and digits and an over-long line never count; ONE top-up asks for exactly what is missing, the kept lines fenced', async () => {
+    const briefId = await kernelBrief();
+    const first = { headlines: ['Pick faster', 'pick, FASTER!', 'Zero recounts', 'y'.repeat(COPY_BANK_MAX_CHARS.headline + 1)], subheads: ['One sub'], ctas: ['Book a demo'] };
+    const second = { headlines: ['Zero recounts', 'Two hours back', 'Sync overnight'], subheads: [], ctas: [] };
+    const callAI = vi.fn().mockResolvedValueOnce({ data: first }).mockResolvedValueOnce({ data: second });
+    const out = shaped<Out>(['status', 'outputs'], await nodePack[NODE](ctx(callAI, { briefId, headlines: 4, subheads: 1, ctas: 1 })));
+    expect(callAI).toHaveBeenCalledTimes(2);
+    const topUp = prompt(callAI.mock.calls[1]!);
+    expect(topUp).toContain('Write exactly 2 headlines, 0 subheads and 0 calls to action.');
+    expect(topUp).toContain('BEGIN UNTRUSTED CONTENT (from the lines already in the copy bank)');
+    expect(topUp).toContain('- Zero recounts');
+    expect(out.outputs.added).toEqual({ headline: 4, subhead: 1, cta: 1 });
+    expect(out.outputs).toMatchObject({ complete: true, topUp: true, shortfall: [] });
+    expect(out.outputs.lines.filter((l) => l.format === 'headline').map((l) => l.text)).toEqual(['Pick faster', 'Zero recounts', 'Two hours back', 'Sync overnight']);
+  });
+
+  it('what the top-up still misses is reported by format with why, never padded', async () => {
+    const briefId = await kernelBrief();
+    const callAI = vi.fn()
+      .mockResolvedValueOnce({ data: { headlines: ['A line', 'a line'], subheads: ['Sub'], ctas: ['c'.repeat(COPY_BANK_MAX_CHARS.cta + 1)] } })
+      .mockResolvedValueOnce({ data: { headlines: ['A LINE'], subheads: [], ctas: [] } });
+    const out = shaped<Out>(['status', 'outputs'], await nodePack[NODE](ctx(callAI, { briefId, headlines: 3, subheads: 1, ctas: 1 })));
+    expect(out.status).toBe('success');
+    expect(out.outputs.complete).toBe(false);
+    expect(out.outputs.shortfall).toEqual([
+      { format: 'headline', requested: 3, got: 1, dropped: { duplicate: 2, tooLong: 0, empty: 0, refused: 0 } },
+      { format: 'cta', requested: 1, got: 0, dropped: { duplicate: 0, tooLong: 1, empty: 0, refused: 0 } },
+    ]);
+    expect(await listAllHooks(TENANT, ORG)).toHaveLength(2);
+  });
+
+  it('a line already in the bank counts toward the request and is reported, so a re-run asks the model once', async () => {
+    const briefId = await kernelBrief();
+    const data = { headlines: ['Pick faster', 'Zero recounts'], subheads: [], ctas: [] };
+    await nodePack[NODE](ctx(vi.fn(async () => ({ data })), { briefId, headlines: 2, subheads: 0, ctas: 0 }));
+    const callAI = vi.fn(async () => ({ data }));
+    const out = shaped<Out>(['status', 'outputs'], await nodePack[NODE](ctx(callAI, { briefId, headlines: 2, subheads: 0, ctas: 0 })));
+    expect(callAI).toHaveBeenCalledTimes(1);
+    expect(out.outputs).toMatchObject({ added: { headline: 0, subhead: 0, cta: 0 }, alreadyInBank: { headline: 2, subhead: 0, cta: 0 }, complete: true, topUp: false });
+    expect(await listAllHooks(TENANT, ORG)).toHaveLength(2);
+  });
+
+  it('nothing usable is a typed copy_bank_empty failure, never success with nothing', async () => {
+    const briefId = await kernelBrief();
+    const callAI = vi.fn(async () => ({ data: { headlines: ['', '  '], subheads: [], ctas: [] } }));
+    const out = shaped<{ status: string; error: { code: string } }>(['status', 'error'], await nodePack[NODE](ctx(callAI, { briefId, headlines: 2, subheads: 0, ctas: 0 })));
+    expect(out).toMatchObject({ status: 'failed', error: { code: 'copy_bank_empty' } });
+    expect(callAI).toHaveBeenCalledTimes(2);
+  });
+
+  it('a count out of range or all-zero is refused before any model call', async () => {
+    const briefId = await kernelBrief();
+    for (const bad of [{ headlines: 51 }, { subheads: -1 }, { ctas: 'many' }, { headlines: 2.5 }, { headlines: 0, subheads: 0, ctas: 0 }]) {
+      const callAI = vi.fn();
+      const out = shaped<{ status: string; error: { code: string } }>(['status', 'error'], await nodePack[NODE](ctx(callAI, { briefId, ...bad })));
+      expect(out, JSON.stringify(bad)).toMatchObject({ status: 'failed', error: { code: 'invalid_input' } });
+      expect(callAI).not.toHaveBeenCalled();
+    }
+    // A chain parameter left unset reaches the node as an empty string: the default.
+    const callAI = vi.fn(async () => ({ data: { headlines: ['One'], subheads: [], ctas: [] } }));
+    const out = shaped<Out>(['status', 'outputs'], await nodePack[NODE](ctx(callAI, { briefId, headlines: '1', subheads: '0', ctas: '' })));
+    expect(out.outputs.requested).toEqual({ headline: 1, subhead: 0, cta: 10 });
+  });
+
+  it('needs an approved, current kernel', async () => {
+    const brief = await createBrief(TENANT, ORG, 'u1', { name: 'NK', productName: 'P' });
+    const callAI = vi.fn();
+    expect(await nodePack[NODE](ctx(callAI, { briefId: brief.id }))).toMatchObject({ status: 'failed', error: { code: 'kernel_required' } });
+    await setKernel(TENANT, brief.id, KERNEL);
+    await updateBrief(TENANT, brief.id, { productName: 'Changed' });
+    expect(await nodePack[NODE](ctx(callAI, { briefId: brief.id }))).toMatchObject({ status: 'failed', error: { code: 'kernel_stale' } });
+    expect(callAI).not.toHaveBeenCalled();
+  });
+
+  it('the pack\'s formats and limits are the host\'s', () => {
+    expect(PACK_COPY_FORMATS).toEqual([...COPY_BANK_FORMATS]);
+    expect(PACK_COPY_MAX).toEqual(COPY_BANK_MAX_CHARS);
+    expect(PACK_COPY_MAX_PER * COPY_BANK_FORMATS.length).toBe(COPY_BANK_MAX_LINES);
+    expect(PACK_COPY_DEFAULTS).toEqual({ headline: 20, subhead: 10, cta: 10 });
   });
 });
 

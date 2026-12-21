@@ -13,6 +13,7 @@ import { normalizeLabel, isNoOnwardUse, reEmitLabel } from '../cdp/purposeLabels
 import { COLLECTED_IDENTITY_KEYS, collectedIdentityForms } from '../cdp/collectedEventIdentity.js';
 import { isErasureTombstoned } from '../consent/consentService.js';
 import { looksLikePiiName } from '../../host/dataClassification.js';
+import { deleteSyncRuns } from './syncRunRecords.js';
 
 export type SyncMode = 'batch' | 'event' | 'cdc';
 export const SYNC_MODES: readonly SyncMode[] = ['batch', 'event', 'cdc'];
@@ -57,6 +58,11 @@ export interface DestinationSync {
   dataset?: string;
   table?: string;
   warehouseKeyField?: string;
+  /** ADR 1268 — `false` pauses the sync: prepare, advance, the warehouse load, prepare-onward
+   *  and the chat run tool refuse it (`sync_disabled`); it can still be edited, dry-run and read.
+   *  Absent means enabled, so existing rows keep running. Honoured only while the
+   *  `destination-sync.run-records` sub-flag is on (`isSyncDisabled`). */
+  enabled?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -182,6 +188,18 @@ async function erasedForms(tenantId: string, forms: readonly string[]): Promise<
     chunk.forEach((f, j) => { if (hits[j]) erased.add(f); });
   }
   return erased;
+}
+
+/**
+ * ADR 1268 (review finding on #7151) — does any record name a subject that is
+ * erasure-tombstoned NOW? The run-start guard asks it for a branch fork or redrive
+ * of a sync run, whose recorded egress body was built before a later erasure. Same
+ * identity forms and tombstone reads as the egress drop ({@link selectEligible}).
+ */
+export async function anySubjectErased(tenantId: string, records: readonly Record<string, unknown>[]): Promise<boolean> {
+  const forms = [...new Set(records.flatMap(recordForms))];
+  if (forms.length === 0) return false;
+  return (await erasedForms(tenantId, forms)).size > 0;
 }
 
 /**
@@ -409,7 +427,7 @@ export async function createDestinationSync(input: {
 }
 
 export async function updateDestinationSync(
-  tenantId: string, syncId: string, patch: { name?: string; fieldMap?: unknown; syncMode?: unknown; cursorField?: string },
+  tenantId: string, syncId: string, patch: { name?: string; fieldMap?: unknown; syncMode?: unknown; cursorField?: string; enabled?: boolean },
 ): Promise<DestinationSync | null> {
   const s = await getDestinationSync(tenantId, syncId);
   if (!s) return null;
@@ -418,6 +436,7 @@ export async function updateDestinationSync(
   if (patch.fieldMap !== undefined) next.fieldMap = validateFieldMap(patch.fieldMap);
   if (patch.syncMode !== undefined && SYNC_MODES.includes(patch.syncMode as SyncMode)) next.syncMode = patch.syncMode as SyncMode;
   if (patch.cursorField !== undefined) next.cursorField = patch.cursorField;
+  if (patch.enabled !== undefined) next.enabled = patch.enabled;
   await store.put(next);
   return next;
 }
@@ -435,5 +454,8 @@ export async function advanceCursor(tenantId: string, syncId: string, newCursor:
 export async function deleteDestinationSync(tenantId: string, syncId: string): Promise<boolean> {
   const s = await getDestinationSync(tenantId, syncId);
   if (!s) return false;
-  return store.delete(syncId);
+  const removed = await store.delete(syncId);
+  // ADR 1268 — a sync's run rows go with it (declared `onDelete: 'cascade'`).
+  if (removed) await deleteSyncRuns(tenantId, syncId).catch(() => 0);
+  return removed;
 }

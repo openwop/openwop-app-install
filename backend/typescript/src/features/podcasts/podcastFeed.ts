@@ -35,6 +35,13 @@ export interface FeedItemInput {
   link: string;
   /** Best-effort duration in whole seconds (`<itunes:duration>`), if known. */
   durationSeconds?: number;
+  /** ADR 0562 P1 — absolute URLs of the episode's TIMED transcript files. The
+   *  route sets this only when the transcript aligns to the measured clips; no
+   *  data, no `<podcast:transcript>` tag (the XP-R2-4 honesty rule). */
+  transcript?: { vttUrl: string; jsonUrl: string };
+  /** ADR 0562 P2 — absolute URL of the episode's chapters.json, set only when the
+   *  chapters line up; no data, no `<podcast:chapters>` tag. */
+  chaptersUrl?: string;
 }
 
 export interface FeedInput {
@@ -97,7 +104,7 @@ function channelHead(input: FeedInput): string {
   return lines.join('\n');
 }
 
-function itemXml(it: FeedItemInput): string {
+function itemXml(it: FeedItemInput, languageCode: string): string {
   const { episode } = it;
   const explicit = episode.explicitOverride;
   const description = episode.descriptionOverride ?? episode.title;
@@ -114,6 +121,12 @@ function itemXml(it: FeedItemInput): string {
     lines.push(`      <itunes:duration>${escapeXml(formatDuration(it.durationSeconds))}</itunes:duration>`);
   }
   if (typeof explicit === 'boolean') lines.push(`      <itunes:explicit>${yesNo(explicit)}</itunes:explicit>`);
+  if (it.transcript) {
+    const lang = escapeXml(languageCode);
+    lines.push(`      <podcast:transcript url="${escapeXml(it.transcript.vttUrl)}" type="text/vtt" language="${lang}" rel="captions"/>`);
+    lines.push(`      <podcast:transcript url="${escapeXml(it.transcript.jsonUrl)}" type="application/json" language="${lang}"/>`);
+  }
+  if (it.chaptersUrl) lines.push(`      <podcast:chapters url="${escapeXml(it.chaptersUrl)}" type="application/json+chapters"/>`);
   lines.push(`      <description>${escapeXml(description)}</description>`);
   lines.push('    </item>');
   return lines.join('\n');
@@ -121,7 +134,8 @@ function itemXml(it: FeedItemInput): string {
 
 /** Build the complete iTunes RSS document for one show. */
 export function buildPodcastFeed(input: FeedInput): string {
-  const items = input.items.slice(0, MAX_FEED_ITEMS).map(itemXml).join('\n');
+  const lang = input.show.languageCode || 'en';
+  const items = input.items.slice(0, MAX_FEED_ITEMS).map((it) => itemXml(it, lang)).join('\n');
   return (
     `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<rss version="2.0" xmlns:itunes="${ITUNES_NS}" xmlns:podcast="${PODCAST_NS}" xmlns:atom="http://www.w3.org/2005/Atom">\n` +

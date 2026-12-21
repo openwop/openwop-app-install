@@ -47,7 +47,13 @@ const adopter = generateAdopterFeatures({ pkgRoot });
 if (adopter.features.length > 0) console.log(`adopter features: ${adopter.features.join(', ')}`);
 
 const GENERATED = resolve(pkgRoot, 'src/features/index.distribution.ts');
-const useDistribution = distribution !== 'default';
+// ADR 1241 G4 fork overlay (2026-12-20): a FORK's default drops the steward-only ids
+// listed in `distributions/adopter/default-exclude.json` (scripts/lib/fork-signal.mjs
+// DEFAULT_EXCLUDE_OVERLAY; spelled out here because the Docker context has no
+// scripts/), and the generator above just wrote that registry. Upstream never has
+// the file, and neither does a build context without the repo root.
+const forkDefaultOverlay = distribution === 'default' && existsSync(join(repoRoot, 'distributions/adopter/default-exclude.json'));
+const useDistribution = distribution !== 'default' || forkDefaultOverlay;
 if (useDistribution && !existsSync(GENERATED)) {
   console.error(`OPENWOP_DISTRIBUTION=${distribution} but ${GENERATED} was not generated — refusing to build the full registry silently.`);
   process.exit(1);

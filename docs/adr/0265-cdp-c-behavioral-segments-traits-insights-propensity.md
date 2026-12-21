@@ -3,6 +3,8 @@
 **Status:** implemented (decided 2026-12-19). The ADR 0262 graduation of CDP-C starts now
 
 > **DECIDED 2026-12-19 (user, release manager session 76):** implemented as shipped: traits and numeric ops, propensity, audience insights, event-based engagement traits and the NL segment-author copilot, all behind the OFF `cdp` toggle. Follow-up: start the ADR 0262 graduation for CDP-C now. Clear Gate 0 first, then plan the default-on rollout.
+
+> **CORRECTION 2026-12-19 (docs agent for release manager session 76):** the graduation plan is **[ADR 1263](1263-cdp-c-graduation-gate-0-and-rollout.md)** (Accepted; it enables nothing by itself). Measured on main while writing it: CDP-C is **not** "behind the OFF `cdp` toggle" as the prior Status line below says. Segments, insights and the segment-author tools are gated by the **`crm`** toggle (`crm/routes.ts:93-97`, `crm/agentTools.ts:151-152`), which is also default OFF (ADR 0892); only the watched-segment daemon reads `cdp`. Also, `persist-segment`'s human confirm is enforced only by the prompt, not by the server. ADR 1263 G0-3 fixes that, and its OQ-1 asks the user which switch should own CDP-C.
 >
 > Prior Status line, kept for the record: in-progress (traits/numeric-ops + propensity + audience-insights + event-based engagement traits shipped; **NL segment-author copilot SHIPPED 2026-07-18** — the `segment-author` persona + `persist-segment` node complete the draft→validate→persist trio over the closed-world grounding; behind the OFF `cdp` toggle, the prepared CDP-C graduation vehicle)
 

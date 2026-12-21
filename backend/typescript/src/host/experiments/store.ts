@@ -41,6 +41,24 @@ export async function listTenantExperimentRows(tenantId: string): Promise<Experi
   return (await experiments.listForTenantIndexed(tenantId)).filter((e) => e.tenantId === tenantId);
 }
 
+/** EXP-09 — every client with a running Decide experiment, across tenants, for the
+ *  hourly split watch only. Paged, so one pass never holds the whole store; the
+ *  rows' own tenant and org are returned, never a key's text. */
+export async function listRunningDecideClients(pageSize = 200): Promise<Array<{ tenantId: string; orgId: string }>> {
+  const seen = new Map<string, { tenantId: string; orgId: string }>();
+  let afterId: string | undefined;
+  for (;;) {
+    const page = await experiments.listByPrefixPage('', { ...(afterId !== undefined ? { afterId } : {}), limit: pageSize });
+    for (const e of page.items) {
+      if (e.status !== 'running' || e.mode !== 'decide' || e.legacy === true || !e.plan) continue;
+      seen.set(`${e.tenantId}\u0000${e.orgId}`, { tenantId: e.tenantId, orgId: e.orgId });
+    }
+    if (page.lastId === undefined) break;
+    afterId = page.lastId;
+  }
+  return [...seen.values()];
+}
+
 export async function putExperimentRow(e: Experiment): Promise<void> {
   await experiments.put(e);
 }

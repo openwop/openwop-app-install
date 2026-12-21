@@ -1,0 +1,658 @@
+/* ── Material 3 navigation (ADR 1267, wave 3: navigation) ──────────────────
+ * The app sidebar as a Material 3 navigation drawer (rail when collapsed, a
+ * modal drawer with a scrim on a phone), the admin rail, the phone navigation
+ * bar, the chat header as a 64px top app bar, and the admin back link.
+ *
+ * Scope and weight follow material3.css: every selector starts with
+ * `:where(body:has(.app-shell, .app-gate))`, which adds no specificity, so
+ * each rule weighs what its global.css / chrome/admin.css twin weighs and wins
+ * by coming later. Tokens only: the wave-1 and wave-2 `--app-*` tokens
+ * (foundations/tokens.css), which a brand re-sets on :root.
+ *
+ * The `nav-rail-*` classes come from chrome/NavRailPrimitives.tsx, shared by
+ * the sidebar and the admin rail; this file is where they get their look. */
+
+/* ── 1. The drawer surface ─────────────────────────────────────────────── */
+:where(body:has(.app-shell, .app-gate)) .app-sidebar {
+  background: var(--app-surface-low);
+  border-inline-end-color: var(--app-outline-variant);
+}
+/* Motion only when the user has not asked for less (the OS setting or the
+ * app's own preference); global.css animated the rail unconditionally. */
+:where(body:has(.app-shell, .app-gate)) .app-sidebar { transition: none; }
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="reduce"]) :where(body:has(.app-shell, .app-gate)) .app-sidebar {
+    transition: flex-basis var(--app-dur-medium) var(--app-ease), width var(--app-dur-medium) var(--app-ease), transform var(--app-dur-medium) var(--app-ease);
+  }
+}
+
+/* The context block (brand + workspace) no longer needs a rule under it: the
+ * search field below it is its own filled shape. */
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-context {
+  margin-bottom: var(--space-2);
+  border-bottom: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-head {
+  min-height: var(--app-top-bar-height);
+  padding-inline: var(--space-4) var(--space-3);
+}
+
+/* Icon buttons in the chrome: 40px circles with a state layer. */
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-collapse,
+:where(body:has(.app-shell, .app-gate)) .admin-rail-toggle {
+  inline-size: calc(var(--app-nav-item-height) - var(--space-2));
+  block-size: calc(var(--app-nav-item-height) - var(--space-2));
+  border: 0;
+  border-radius: var(--app-shape-full);
+  background: transparent;
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-collapse:hover,
+:where(body:has(.app-shell, .app-gate)) .admin-rail-toggle:hover {
+  background: var(--app-state-hover);
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-collapse:active,
+:where(body:has(.app-shell, .app-gate)) .admin-rail-toggle:active { background: var(--app-state-pressed); }
+
+/* ── 2. Workspace switcher: a filled card at the drawer's head ─────────── */
+/* The name column gets every pixel the card can spare: 8px gaps, a 32px
+ * avatar, and the trailing settings button (a 40px circle with its own state
+ * layer) sitting 4px from the edge. */
+:where(body:has(.app-shell, .app-gate)) .app-workspace-switcher {
+  gap: var(--space-2);
+  min-block-size: calc(var(--app-list-item-height) + var(--space-2));
+  margin: 0 var(--space-3);
+  padding: var(--space-2) var(--space-1) var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--app-shape-lg);
+  background: var(--app-surface-container);
+}
+:where(body:has(.app-shell, .app-gate)) .app-workspace-switcher:hover,
+:where(body:has(.app-shell, .app-gate)) .app-workspace-switcher:focus-within {
+  background: linear-gradient(var(--app-state-hover), var(--app-state-hover)), var(--app-surface-container);
+}
+:where(body:has(.app-shell, .app-gate)) a.app-workspace-switcher:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+:where(body:has(.app-shell, .app-gate)) .app-workspace-icon {
+  flex-basis: calc(var(--app-nav-item-height) - var(--space-4));
+  inline-size: calc(var(--app-nav-item-height) - var(--space-4));
+  block-size: calc(var(--app-nav-item-height) - var(--space-4));
+  border-radius: var(--app-shape-md);
+  background: var(--app-container);
+  color: var(--app-on-container);
+}
+:where(body:has(.app-shell, .app-gate)) .app-workspace-eyebrow {
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .app-workspace-name,
+:where(body:has(.app-shell, .app-gate)) .app-workspace-select { font-weight: var(--app-weight-title); }
+/* The switcher's native select stays borderless inside the card: the
+ * material3.css field outline is for form fields, not this inline picker.
+ * Its arrow sits at the end edge with a small room, not a field's 16px inset
+ * and ~42px room, so the name gets the column's width and ellipsizes only
+ * when it is truly longer (the full name is the select's title). */
+:where(body:has(.app-shell, .app-gate)) .app-sidebar select.app-workspace-select {
+  --select-arrow-room: calc(var(--space-1) + 0.7em);
+  min-block-size: 0;
+  padding-block: 0;
+  padding-inline-start: 0;
+  padding-inline-end: var(--select-arrow-room);
+  border: 0;
+  background-color: transparent;
+  /* A form field's text is body-large (16px, material3.css); this picker is a
+   * nav label, so it keeps body size and the name keeps its room. */
+  font-size: var(--text-body);
+  line-height: var(--app-line-title);
+  background-position: calc(100% - 0.35em) 50%, 100% 50%;
+  text-overflow: ellipsis;
+}
+[dir="rtl"] :where(body:has(.app-shell, .app-gate)) .app-sidebar select.app-workspace-select {
+  background-position: 0 50%, 0.35em 50%;
+}
+:where(body:has(.app-shell, .app-gate)) .app-workspace-manage {
+  flex-basis: calc(var(--app-nav-item-height) - var(--space-2));
+  inline-size: calc(var(--app-nav-item-height) - var(--space-2));
+  block-size: calc(var(--app-nav-item-height) - var(--space-2));
+  border-radius: var(--app-shape-full);
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .app-workspace-manage:hover { background: var(--app-state-hover); color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) .app-workspace-create {
+  margin-inline: var(--space-3);
+  border-radius: var(--app-shape-xs);
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-workspace-switcher {
+  margin: 0 var(--space-1);
+  padding: var(--space-1);
+  min-block-size: 0;
+  background: transparent;
+}
+
+/* ── 3. Search: a Material 3 search bar (pill, filled, no outline) ─────── */
+:where(body:has(.app-shell, .app-gate)) .app-cmdk-trigger {
+  gap: var(--space-3);
+  min-block-size: var(--app-nav-item-height);
+  margin: 0 var(--space-3) var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border: 0;
+  border-radius: var(--app-shape-full);
+  background: var(--app-surface-high);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+:where(body:has(.app-shell, .app-gate)) .app-cmdk-trigger:hover {
+  border-color: transparent;
+  background: linear-gradient(var(--app-state-hover), var(--app-state-hover)), var(--app-surface-high);
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) .app-cmdk-trigger:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+:where(body:has(.app-shell, .app-gate)) .app-cmdk-kbd {
+  font-family: var(--sans);
+  font-weight: var(--app-weight-label);
+  color: var(--ink-2);
+  border-color: var(--app-outline-variant);
+  border-radius: var(--app-shape-xs);
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-cmdk-trigger {
+  inline-size: var(--app-nav-item-height);
+  margin-inline: auto;
+  padding: 0;
+}
+
+/* ── 4. Grouped nav: 48px items, full-pill active indicator, 12px inset ── */
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-nav { padding: 0 var(--space-3) var(--space-3); }
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-nav ul { gap: 0; }
+:where(body:has(.app-shell, .app-gate)) .app-nav-group + .app-nav-group,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-group + .admin-nav-group { margin-top: var(--space-1); }
+:where(body:has(.app-shell, .app-gate)) .admin-rail nav ul { gap: 0; }
+
+/* Section headings are quiet labels, not mono capitals: 14px title-small in
+ * --ink-2, sentence case (a brand's --label-case still wins). The heading is
+ * the group's toggle, so it gets the item's height and a state layer. */
+:where(body:has(.app-shell, .app-gate)) .app-nav-group-label,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-group-label {
+  font-family: var(--label-font, var(--sans));
+  font-size: var(--text-sm);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  text-transform: var(--label-case, none);
+  color: var(--ink-2);
+  line-height: var(--app-line-title);
+}
+:where(body:has(.app-shell, .app-gate)) .nav-rail-group-toggle {
+  min-block-size: calc(var(--app-nav-item-height) - var(--space-2));
+  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4);
+  border-radius: var(--app-shape-full);
+}
+:where(body:has(.app-shell, .app-gate)) .app-nav-group-toggle:hover,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-group-toggle:hover {
+  background: var(--app-state-hover);
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) .nav-rail-group-toggle:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+/* The chevron turns a quarter: down when open, pointing at the label (end
+ * side) when closed. */
+:where(body:has(.app-shell, .app-gate)) .app-nav-group-chevron,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-group-chevron,
+:where(body:has(.app-shell, .app-gate)) .app-nav-chevron {
+  display: inline-flex;
+  color: var(--ink-2);
+  transition: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="reduce"]) :where(body:has(.app-shell, .app-gate)) :is(.app-nav-group-chevron, .admin-nav-group-chevron, .app-nav-chevron) {
+    transition: transform var(--app-dur-short) var(--app-ease);
+  }
+}
+
+/* The destination item (both rails). */
+:where(body:has(.app-shell, .app-gate)) .app-nav-link,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-link {
+  gap: var(--space-3);
+  min-block-size: var(--app-nav-item-height);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--app-shape-full);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  line-height: var(--app-line-title);
+}
+:where(body:has(.app-shell, .app-gate)) .app-nav-link:hover,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-link:hover {
+  background: var(--app-state-hover);
+  color: var(--ink);
+}
+:where(body:has(.app-shell, .app-gate)) .app-nav-link:active,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-link:active { background: var(--app-state-pressed); }
+:where(body:has(.app-shell, .app-gate)) .app-nav-link.is-active,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-link.is-active,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-link.is-active:visited {
+  background: var(--app-container);
+  color: var(--app-on-container);
+  font-weight: var(--app-weight-title);
+}
+:where(body:has(.app-shell, .app-gate)) .app-nav-link.is-active:hover,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-link.is-active:hover {
+  background: linear-gradient(var(--app-state-hover), var(--app-state-hover)), var(--app-container);
+  color: var(--app-on-container);
+}
+:where(body:has(.app-shell, .app-gate)) .app-nav-link:focus-visible,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-link:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+:where(body:has(.app-shell, .app-gate)) .nav-rail-item-icon { color: var(--ink-2); }
+:where(body:has(.app-shell, .app-gate)) .nav-rail-item-label { flex: 1 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:where(body:has(.app-shell, .app-gate)) .app-nav-link:hover .app-nav-icon,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-link:hover .admin-nav-icon { color: var(--ink); }
+/* The active icon takes the indicator's ink and a heavier stroke, the
+ * outline-icon set's stand-in for Material's filled active icon. */
+:where(body:has(.app-shell, .app-gate)) .app-nav-link.is-active .app-nav-icon,
+:where(body:has(.app-shell, .app-gate)) .admin-nav-link.is-active .admin-nav-icon { color: var(--app-on-container); }
+:where(body:has(.app-shell, .app-gate)) :is(.app-nav-link, .admin-nav-link).is-active .nav-rail-item-icon svg { stroke-width: 2.25; }
+:where(body:has(.app-shell, .app-gate)) .app-nav-lock { color: var(--ink-2); }
+
+/* The single Admin entry under the workspace groups. */
+:where(body:has(.app-shell, .app-gate)) .app-nav-group--admin {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top-color: var(--app-outline-variant);
+}
+
+/* The Agents row and its pinned-agents sub-menu (ADR 0023). */
+:where(body:has(.app-shell, .app-gate)) .app-nav-row { gap: 0; }
+:where(body:has(.app-shell, .app-gate)) .app-nav-subtoggle {
+  flex-basis: calc(var(--app-nav-item-height) - var(--space-2));
+  inline-size: calc(var(--app-nav-item-height) - var(--space-2));
+  block-size: calc(var(--app-nav-item-height) - var(--space-2));
+  align-self: center;
+  border-radius: var(--app-shape-full);
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .app-nav-subtoggle:hover { background: var(--app-state-hover); color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) .app-nav-subtoggle:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-nav .app-nav-subitems {
+  margin-inline-start: calc(var(--space-4) + var(--space-2));
+  border-inline-start-color: var(--app-outline-variant);
+  gap: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .app-nav-subitem {
+  min-block-size: calc(var(--app-nav-item-height) - var(--space-2));
+  padding-block: var(--space-1);
+  padding-inline: var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .app-nav-subitem:hover { background: var(--app-state-hover); color: var(--ink); }
+/* A pinned child is subordinate: the quieter secondary container, not the
+ * parent's primary one. The guide-rail bar (global.css) stays. */
+:where(body:has(.app-shell, .app-gate)) .app-nav-link.app-nav-subitem.is-active {
+  background: var(--app-container-2);
+  color: var(--app-on-container-2);
+  font-weight: var(--app-weight-label);
+}
+:where(body:has(.app-shell, .app-gate)) .app-nav-subitem .app-nav-icon { color: var(--ink-2); }
+:where(body:has(.app-shell, .app-gate)) .app-nav-subitem.is-active .app-nav-icon { color: var(--app-on-container-2); }
+:where(body:has(.app-shell, .app-gate)) .app-nav-subitem.is-active::before { background: var(--app-on-container-2); }
+
+/* ── 5. Collapsed: a Material 3 navigation rail (desktop) ────────────────
+ * Items stay 48px rows (labels are sr-only), and the indicator is a 56×32
+ * pill around the icon rather than a filled row. "not all and (max-width:
+ * 860px)" is the desktop side of the drawer breakpoint (the vocabulary gate
+ * holds 861px to its old uses). */
+@media not all and (max-width: 860px) {
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-sidebar-nav { padding-inline: var(--space-1); }
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-nav-link,
+  :where(body:has(.app-shell, .app-gate)) .admin-shell.is-collapsed .admin-nav-link {
+    justify-content: center;
+    padding: var(--space-2) 0;
+    background: transparent;
+  }
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-nav-link .app-nav-icon,
+  :where(body:has(.app-shell, .app-gate)) .admin-shell.is-collapsed .admin-nav-link .admin-nav-icon {
+    justify-content: center;
+    inline-size: calc(var(--app-nav-item-height) + var(--space-2));
+    block-size: var(--space-6);
+    border-radius: var(--app-shape-full);
+  }
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-nav-link:hover .app-nav-icon,
+  :where(body:has(.app-shell, .app-gate)) .admin-shell.is-collapsed .admin-nav-link:hover .admin-nav-icon { background: var(--app-state-hover); }
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-nav-link.is-active .app-nav-icon,
+  :where(body:has(.app-shell, .app-gate)) .admin-shell.is-collapsed .admin-nav-link.is-active .admin-nav-icon { background: var(--app-container); }
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-nav-group + .app-nav-group {
+    margin-top: var(--space-2);
+    padding-top: var(--space-2);
+    border-top-color: var(--app-outline-variant);
+  }
+  /* The admin icon strip widens from 44px to fit the 56px indicator. */
+  :where(body:has(.app-shell, .app-gate)) .admin-shell.is-collapsed {
+    grid-template-columns: calc(var(--app-nav-item-height) + var(--space-2)) minmax(0, 1fr);
+  }
+}
+
+/* ── 6. The admin rail ─────────────────────────────────────────────────── */
+:where(body:has(.app-shell, .app-gate)) .admin-rail-head { padding: 0 var(--space-1) var(--space-2) var(--space-4); }
+:where(body:has(.app-shell, .app-gate)) .admin-rail-title {
+  font-size: var(--text-lg);
+  font-weight: var(--app-weight-title);
+  letter-spacing: normal;
+  text-transform: none;
+  color: var(--ink);
+  line-height: var(--app-line-title);
+}
+:where(body:has(.app-shell, .app-gate)) .admin-content { border-inline-start-color: var(--app-outline-variant); }
+:where(body:has(.app-shell, .app-gate)) .admin-rail-toggle:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+@media (max-width: 860px) {
+  :where(body:has(.app-shell, .app-gate)) .admin-rail { border-bottom-color: var(--app-outline-variant); }
+  /* The phone disclosure row is a filled tonal card, 56px. */
+  :where(body:has(.app-shell, .app-gate)) .admin-rail-mobile-toggle {
+    min-block-size: var(--app-list-item-height);
+    padding: var(--space-2) var(--space-4);
+    border: 0;
+    border-radius: var(--app-shape-lg);
+    background: var(--app-surface-container);
+    color: var(--ink);
+    font-size: var(--text-sm);
+  }
+  :where(body:has(.app-shell, .app-gate)) .admin-rail-mobile-toggle:hover {
+    background: linear-gradient(var(--app-state-hover), var(--app-state-hover)), var(--app-surface-container);
+    color: var(--ink);
+  }
+  :where(body:has(.app-shell, .app-gate)) .admin-rail-mobile-toggle:focus-visible {
+    outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+    outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+  }
+}
+
+/* ── 7. Drawer footer: theme segmented button and account row ──────────── */
+/* One grid: the theme switch spans the row; the a11y button and language
+ * picker (shown when no account menu holds them) share the next row. The
+ * account row spans the last when it holds an account menu or the sign-in
+ * button; when it holds only the bell, the bell joins the a11y + language row
+ * at its end, so the footer is two rows, not a lone bell under them. */
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-top-color: var(--app-outline-variant);
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot > :where(.app-sidebar-net, .theme-toggle, .app-sidebar-account-row) { grid-column: 1 / -1; }
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .language-switcher { gap: var(--space-2); color: var(--ink-2); }
+/* The picker is a filled pill here, not an outlined form field. */
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .language-switcher select {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  min-block-size: calc(var(--app-nav-item-height) - var(--space-2));
+  border-color: transparent;
+  border-radius: var(--app-shape-full);
+  background-color: var(--app-surface-high);
+  color: var(--ink);
+  font-size: var(--text-sm);
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .language-switcher select:hover { border-color: var(--app-field-outline); }
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .icon-button {
+  inline-size: calc(var(--app-nav-item-height) - var(--space-2));
+  block-size: calc(var(--app-nav-item-height) - var(--space-2));
+  border-radius: var(--app-shape-full);
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .icon-button:hover { background: var(--app-state-hover); color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-account-row { gap: var(--space-1); }
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot:has(> .language-switcher) > .app-sidebar-account-row:not(:has(.signin-trigger, .account-menu)) { grid-column: 3; }
+@media not all and (max-width: 860px) {
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-sidebar-foot { grid-template-columns: minmax(0, 1fr); justify-items: center; }
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-collapsed .app-sidebar-foot > .app-sidebar-account-row:not(:has(.signin-trigger, .account-menu)) { grid-column: 1 / -1; }
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .theme-toggle {
+  border-color: var(--app-field-outline);
+  border-radius: var(--app-shape-full);
+  background: transparent;
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .theme-toggle > button {
+  min-block-size: calc(var(--app-nav-item-height) - var(--space-2));
+  border-radius: 0;
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .theme-toggle > button + button { border-inline-start-color: var(--app-field-outline); }
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .theme-toggle > button:hover { background: var(--app-state-hover); color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .theme-toggle > button[aria-pressed="true"] {
+  background: var(--app-container-2);
+  color: var(--app-on-container-2);
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar-foot .theme-toggle > button:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+
+/* The bell is an outlined button elsewhere; in the drawer it is a standard
+ * icon button, a 40px circle that fits the 64px rail. */
+:where(body:has(.app-shell, .app-gate)) .app-sidebar .notifbell-btn {
+  justify-content: center;
+  inline-size: calc(var(--app-nav-item-height) - var(--space-2));
+  min-inline-size: 0;
+  min-block-size: calc(var(--app-nav-item-height) - var(--space-2));
+  padding: 0;
+  border-color: transparent;
+  border-radius: var(--app-shape-full);
+  background: transparent;
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .app-sidebar .notifbell-btn:hover {
+  border-color: transparent;
+  background: var(--app-state-hover);
+  color: var(--ink);
+}
+
+/* ── 8. Phone: Material 3 navigation bar and modal drawer ──────────────── */
+@media (max-width: 860px) {
+  :where(body:has(.app-shell, .app-gate)) .app-mobile-nav {
+    border-top: 0;
+    background: var(--app-surface-container);
+    backdrop-filter: none;
+    box-shadow: var(--app-elev-2);
+  }
+  /* The item is the whole tap target (56px); the active indicator is a pill
+   * around the icon, the label under it. */
+  :where(body:has(.app-shell, .app-gate)) .app-mobile-nav__item,
+  :where(body:has(.app-shell, .app-gate)) button.app-mobile-nav__item {
+    gap: var(--space-1);
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink-2);
+    font-weight: var(--app-weight-label);
+    letter-spacing: var(--app-tracking-label);
+  }
+  :where(body:has(.app-shell, .app-gate)) .app-mobile-nav__item > svg {
+    box-sizing: content-box;
+    padding: var(--space-1) var(--space-5);
+    border-radius: var(--app-shape-full);
+  }
+  :where(body:has(.app-shell, .app-gate)) .app-mobile-nav__item:hover,
+  :where(body:has(.app-shell, .app-gate)) button.app-mobile-nav__item:hover { background: transparent; color: var(--ink); }
+  :where(body:has(.app-shell, .app-gate)) .app-mobile-nav__item:hover > svg { background: var(--app-state-hover); }
+  :where(body:has(.app-shell, .app-gate)) .app-mobile-nav__item.is-active,
+  :where(body:has(.app-shell, .app-gate)) button.app-mobile-nav__item.is-active {
+    background: transparent;
+    color: var(--ink);
+    font-weight: var(--app-weight-title);
+  }
+  :where(body:has(.app-shell, .app-gate)) .app-mobile-nav__item.is-active > svg {
+    background: var(--app-container-2);
+    color: var(--app-on-container-2);
+  }
+  :where(body:has(.app-shell, .app-gate)) .app-mobile-nav__item:focus-visible {
+    outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+    outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+    border-radius: var(--app-shape-md);
+  }
+  /* The modal drawer: rounded end corners, a raised surface, the M3 scrim. */
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar {
+    background: var(--app-surface-low);
+    /* The hairline keeps the edge readable in dark, where the scrim darkens
+     * the page toward the drawer's own surface. */
+    border-inline-end: 1px solid var(--app-outline-variant);
+    border-start-end-radius: var(--app-shape-lg);
+    border-end-end-radius: var(--app-shape-lg);
+  }
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar.is-open { box-shadow: var(--app-elev-1); }
+  :where(body:has(.app-shell, .app-gate)) .app-sidebar-scrim { background: var(--app-scrim); }
+}
+/* ── 9. Top app bar: the chat header ───────────────────────────────────── */
+:where(body:has(.app-shell, .app-gate)) .chathdr {
+  min-block-size: var(--app-top-bar-height);
+  padding: var(--space-2) var(--space-4);
+  border-bottom-color: var(--app-outline-variant);
+}
+
+/* The chrome banner above the main column (in-memory host, rate limit, nav
+ * telemetry): a Material 3 banner in the body face, not a mono strip. */
+:where(body:has(.app-shell, .app-gate)) .demo-host-banner {
+  gap: var(--space-3);
+  min-block-size: var(--app-nav-item-height);
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+  background: var(--app-container-2);
+  border-bottom-color: var(--app-outline-variant);
+  font-family: var(--sans);
+  font-size: var(--text-sm);
+  letter-spacing: normal;
+  color: var(--app-on-container-2);
+}
+:where(body:has(.app-shell, .app-gate)) .demo-host-banner-icon { display: inline-flex; color: var(--app-on-container-2); }
+:where(body:has(.app-shell, .app-gate)) .demo-host-banner-text { line-height: var(--app-line-body); max-inline-size: var(--app-measure); }
+:where(body:has(.app-shell, .app-gate)) .demo-host-banner-text code { font-size: var(--text-sm); border-radius: var(--app-shape-xs); }
+:where(body:has(.app-shell, .app-gate)) .demo-host-banner-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: calc(var(--app-nav-item-height) - var(--space-2));
+  block-size: calc(var(--app-nav-item-height) - var(--space-2));
+  margin-inline-start: auto;
+  padding: 0;
+  border-radius: var(--app-shape-full);
+  color: var(--app-on-container-2);
+}
+:where(body:has(.app-shell, .app-gate)) .demo-host-banner-close:hover { background: var(--app-state-hover); color: var(--app-on-container-2); }
+:where(body:has(.app-shell, .app-gate)) .demo-host-banner-close:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+@media (max-width: 860px) {
+  :where(body:has(.app-shell, .app-gate)) .demo-host-banner { padding-inline-start: var(--launcher-safe-inline); }
+}
+
+/* ── 10. Admin back link: a text button, not an underlined crumb ───────── */
+:where(body:has(.app-shell, .app-gate)) .page-header__breadcrumb {
+  margin-bottom: var(--space-1);
+  font-size: var(--text-sm);
+}
+:where(body:has(.app-shell, .app-gate)) .page-header__back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-block-size: calc(var(--app-nav-item-height) - var(--space-2));
+  margin-inline-start: calc(-1 * var(--space-3));
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--app-shape-full);
+  color: var(--ink-2);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  text-decoration: none;
+}
+:where(body:has(.app-shell, .app-gate)) .page-header__back:hover { background: var(--app-state-hover); color: var(--ink); }
+:where(body:has(.app-shell, .app-gate)) .page-header__back:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+
+/* ── 11. Phone: the page header as a small top app bar ──────────────────
+ * On a phone a page whose header leads with ONE back link (PageHeader's
+ * `breadcrumb`: AdminPageHeader's parent link, or an adopter's "Back to …")
+ * reads as a Material 3 small top app bar: the link becomes a 48px back-arrow
+ * icon button beside the title (title-large), the eyebrow a quiet line over
+ * the title, the lede and actions below. The link keeps its text, so its
+ * accessible name is unchanged; only its look moves. A breadcrumb trail (a
+ * <nav>, or several links) is left as it is. */
+@media (max-width: 600px) {
+  :where(body:has(.app-shell, .app-gate)) .page-header__lead:has(> .page-header__breadcrumb > a:only-child) {
+    display: grid;
+    grid-template-columns: var(--app-nav-item-height) minmax(0, 1fr);
+    grid-template-areas: "back eyebrow" "back title" "lede lede";
+    align-items: center;
+    column-gap: var(--space-1);
+    min-block-size: var(--app-top-bar-height);
+    min-inline-size: 0;
+  }
+  :where(body:has(.app-shell, .app-gate)) .page-header__lead:has(> .page-header__breadcrumb > a:only-child) > .page-header__breadcrumb {
+    grid-area: back;
+    margin: 0 0 0 calc(-1 * var(--space-2));
+  }
+  :where(body:has(.app-shell, .app-gate)) .page-header__lead:has(> .page-header__breadcrumb > a:only-child) > .page-header__eyebrow {
+    grid-area: eyebrow;
+    align-self: end;
+    margin: 0;
+  }
+  :where(body:has(.app-shell, .app-gate)) .page-header__lead:has(> .page-header__breadcrumb > a:only-child) > .page-header__title {
+    grid-area: title;
+    font-size: var(--text-title);
+    line-height: var(--app-line-title);
+    overflow-wrap: anywhere;
+  }
+  :where(body:has(.app-shell, .app-gate)) .page-header__lead:has(> .page-header__breadcrumb > a:only-child) > .page-header__lede { grid-area: lede; }
+  /* The back link as a standard icon button: the arrow is drawn, the link's
+   * own words move out of view (still its accessible name). */
+  :where(body:has(.app-shell, .app-gate)) .page-header__breadcrumb > a:only-child {
+    position: relative;
+    display: block;
+    inline-size: var(--app-nav-item-height);
+    block-size: var(--app-nav-item-height);
+    min-block-size: 0;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    border-radius: var(--app-shape-full);
+    color: var(--ink);
+    text-decoration: none;
+    text-indent: 100%;
+    white-space: nowrap;
+  }
+  :where(body:has(.app-shell, .app-gate)) .page-header__breadcrumb > a:only-child::before {
+    content: "\2190" / "";
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    font-size: var(--text-title);
+    text-indent: 0;
+  }
+  :where(body:has(.app-shell, .app-gate)) .page-header__breadcrumb > a:only-child:hover { background: var(--app-state-hover); color: var(--ink); }
+  :where(body:has(.app-shell, .app-gate)) .page-header__breadcrumb > a:only-child:active { background: var(--app-state-pressed); }
+  :where(body:has(.app-shell, .app-gate)) .page-header__breadcrumb > a:only-child:focus-visible {
+    outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+    outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+  }
+}
+
+@media (forced-colors: active) {
+  :where(body:has(.app-shell, .app-gate)) :is(.app-nav-link, .admin-nav-link).is-active { outline: 2px solid CanvasText; outline-offset: -2px; }
+  :where(body:has(.app-shell, .app-gate)) .app-mobile-nav__item.is-active > svg { outline: 2px solid CanvasText; }
+}

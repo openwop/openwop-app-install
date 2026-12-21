@@ -20,7 +20,7 @@ import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { makeEmailAdapter, type EmailSendArgs, type EmailSendResult } from '../src/host/emailAdapter.js';
 import { sendGroup } from '../src/host/marketingGroupSend.js';
-import { priorSend, recordSend } from '../src/host/emailSentLedger.js';
+import { holdUnconfirmed, listUnconfirmedTags, priorSend, recordSend, releaseUnconfirmedForRetry } from '../src/host/emailSentLedger.js';
 import { marketingRecipients, recipientSendKey, registerMarketingUnsubscribeMinter } from '../src/host/marketingUnsubscribe.js';
 import { registerEmailUnsubscribeMinter } from '../src/features/email/marketingUnsubscribeMinter.js';
 import { createSecretConnection } from '../src/features/connections/connectionsService.js';
@@ -131,6 +131,18 @@ describe('every marketing send carries a working opt-out', () => {
     expect(part(sent[0]!, 'text/plain')).toContain(`\nPreferences: ${PUBLIC}/host/openwop-app/public-email/p/`);
     expect((await follow(linkOf(sent[0]!))).status).toBe(200);
     expect((await getConsent(T, c.contactId))?.categories).toMatchObject({ marketing: false, 'marketing.email': false });
+  });
+
+  it('ADR 1256 P3: an address that is a contact in two clients gets no preferences page, and the opt-out stops every client', async () => {
+    const { createOrg } = await import('../src/host/accessControlService.js');
+    const orgId = (await createOrg({ tenantId: T, createdBy: T, name: 'Client A' })).orgId;
+    await createContact({ tenantId: T, name: 'Lee', email: 'lee@x.test', stage: 'lead' });
+    await createContact({ tenantId: T, orgId, name: 'Lee A', email: 'lee@x.test', stage: 'lead' });
+    expect((await adapter('chain').send(msg('lee@x.test'))).sent).toBe(true);
+    // The send names no client, so the link names no contact: no preferences page to pick from.
+    expect(part(sent[0]!, 'text/plain')).not.toContain('Preferences:');
+    expect((await follow(linkOf(sent[0]!))).status).toBe(200);
+    expect(await adapter('chain').send(msg('lee@x.test'))).toMatchObject({ sent: false, error: 'email_recipient_suppressed' });
   });
 
   it('the campaign test send lane (marketing, no link supplied) gets one too', async () => {
@@ -297,14 +309,45 @@ describe('the group loop stops when going on is pointless, and a retry picks up 
     expect(sent.flatMap(toOf)).toEqual(['a10@x.test', 'b10@x.test']);
   });
 
+  // Post-merge review of #7105 — the provider read the request before the connection dropped,
+  // so the first person is UNCONFIRMED (never resent), not released. A retry still reaches
+  // everyone after them, and the message never reports "sent" while one is unconfirmed.
   it('on a failure of the connection, after one attempt rather than one per person', async () => {
     const m = msg(['a11@x.test', 'b11@x.test', 'c11@x.test'], { idempotencyKey: 'k-drop' });
     drop = true;
-    expect(await adapter('chain').send(m)).toMatchObject({ sent: false, error: 'email_request_failed' });
+    expect(await adapter('chain').send(m)).toMatchObject({ sent: false, error: 'email_unconfirmed' });
     expect(attempts).toBe(1);
     drop = false;
-    expect((await adapter('chain').send(m)).sent).toBe(true);
-    expect(sent.flatMap(toOf)).toEqual(['a11@x.test', 'b11@x.test', 'c11@x.test']);
+    expect(await adapter('chain').send(m)).toMatchObject({ sent: false, error: 'email_unconfirmed' });
+    expect(sent.flatMap(toOf), 'the unconfirmed person is not sent again; the rest are reached').toEqual(['b11@x.test', 'c11@x.test']);
+    expect(attempts, 'one provider call per person, ever').toBe(3);
+  });
+
+  // ADR 1266 D5 — the reconcile sweep may release an unconfirmed send ONCE. The adapter
+  // then sends it again, and a second timeout leaves it unconfirmed and marked retried,
+  // so the sweep holds it rather than releasing it again.
+  it('a send the sweep released goes out once more; a second timeout is never released again', async () => {
+    const m = msg(['a12@x.test'], { idempotencyKey: 'k-retry' });
+    drop = true;
+    expect(await adapter('chain').send(m)).toMatchObject({ sent: false, error: 'email_unconfirmed' });
+    const row = (await listUnconfirmedTags()).find((r) => r.tenantId === T && r.key.includes('k-retry'));
+    expect(row, 'the timed-out send is on the sweep\'s work list').toBeDefined();
+    expect((await priorSend(row!.key))?.state).toBe('unknown');
+    expect(await adapter('chain').send(m), 'never resent before the sweep decides').toMatchObject({ error: 'email_unconfirmed' });
+    expect(attempts).toBe(1);
+
+    expect(await releaseUnconfirmedForRetry(row!.key)).toBe(true);
+    expect(await releaseUnconfirmedForRetry(row!.key), 'one release only').toBe(false);
+    // It times out again on its retry.
+    expect(await adapter('chain').send(m)).toMatchObject({ sent: false, error: 'email_unconfirmed' });
+    expect(attempts, 'the retry reached the provider').toBe(2);
+    const again = await priorSend(row!.key);
+    expect(again).toMatchObject({ state: 'unknown', retried: true });
+    expect(await releaseUnconfirmedForRetry(row!.key), 'a retried send is never released twice').toBe(false);
+    expect(await holdUnconfirmed(row!.key)).toBe(true);
+    drop = false;
+    expect(await adapter('chain').send(m), 'a held send is not sent').toMatchObject({ error: 'email_unconfirmed' });
+    expect(attempts).toBe(2);
   });
 
   it('but not on a rejection of one SMTP recipient, which has the same code as a lost connection', async () => {

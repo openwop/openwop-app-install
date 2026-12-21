@@ -16,9 +16,13 @@
  *  - Writes are platform-native: Meta `status: PAUSED|ACTIVE`; Google
  *    `campaigns:mutate` `status: PAUSED|ENABLED`, `updateMask: status`.
  *  - A successful write emits host.campaign.ads.paused / .activated.
+ *  - ADR 0571 D4: a confirmed write stamps what was asked under the client org
+ *    the WRITTEN ad account's ledger rows name; another client's row for the
+ *    same platform campaign id on another account never decides it.
  *
  * Sabotage that turns it red: gate the pause path; drop the pre-write claim;
- * skip the read-first no-op check; drop the writer-verified gate.
+ * skip the read-first no-op check; drop the writer-verified gate; drop the
+ * ad-account filter in `deliveryRequestOrg`.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { answerCurrencyRead, fixtureCurrency } from './adsCurrencyFixture.js';
@@ -44,7 +48,7 @@ vi.mock('../src/host/governanceService.js', async (orig) => {
 
 import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
-import { makeAdsAdapter, setAdsCampaignOwnershipChecker, setAdsCapChecker, type SetDeliveryStatusArgs } from '../src/host/adsAdapter.js';
+import { makeAdsAdapter, setAdsCampaignOwnershipChecker, setAdsCapChecker, __putDispatchRecordForTests, type SetDeliveryStatusArgs } from '../src/host/adsAdapter.js';
 import { checkLaunchAgainstCaps } from '../src/features/campaign-intel/spendCaps.js';
 import { setGovernancePolicy } from '../src/host/governanceService.js';
 import { getApproval, resolveApproval } from '../src/host/approvalService.js';
@@ -189,6 +193,37 @@ describe('ADR 0952 P0 — setDeliveryStatus', () => {
     expect((await getDeliveryRequests('other-tenant', T, [{ platform: 'meta', platformCampaignId: '104' }])).size).toBe(0);
     // Nor another client org of the same tenant.
     expect((await getDeliveryRequests(T, 'other-org', [{ platform: 'meta', platformCampaignId: '104' }])).size).toBe(0);
+  });
+
+  it('ADR 0571 D4 — the stamp\'s org comes from ledger rows on the WRITTEN ad account only: a colliding campaign id on another client\'s account never decides it', async () => {
+    const ledger = (platformCampaignId: string, adAccountId: string, orgId: string | undefined, tag: string) => __putDispatchRecordForTests({
+      tenantId: T, platform: 'meta', platformCampaignId, platformAdSetId: `${platformCampaignId}-as-${tag}`, platformAdId: `${platformCampaignId}-ad-${tag}`,
+      createdAt: '2026-12-19T00:00:00.000Z', adAccountId, ...(orgId ? { orgId, campaignId: `mc-${tag}` } : { briefId: `brief-${tag}` }),
+      idemKey: `ads:test-0571-${platformCampaignId}-${tag}`,
+    });
+    const ref = (id: string) => [{ platform: 'meta', platformCampaignId: id }];
+
+    // 1. Client A's row names org-a on act_9. Client B's row for the SAME platform
+    //    campaign id is a legacy one on act_1 (no org). B pauses its campaign on
+    //    act_1: the stamp is B's (the acting org), never A's.
+    await ledger('130', 'act_9', 'org-a', 'a');
+    await ledger('130', 'act_1', undefined, 'b');
+    state['130'] = 'ACTIVE';
+    const asB = makeAdsAdapter({ storage, tenantId: T, runId: 'deliv-run', actingUserId: 'u1', orgId: 'org-b' });
+    expect((await asB.setDeliveryStatus(meta('130', 'paused'))).outcome).toBe('updated');
+    expect((await getDeliveryRequests(T, 'org-b', ref('130'))).get('meta:130')).toMatchObject({ status: 'paused', by: 'operator' });
+    expect((await getDeliveryRequests(T, 'org-a', ref('130'))).size).toBe(0);
+
+    // 2. Both rows name their org (A on act_9, B on act_1); the chain lane acts
+    //    as the tenant. The written account (act_1) names only org-b, so the
+    //    stamp is B's: not ambiguous, and never A's.
+    await ledger('131', 'act_9', 'org-a', 'a2');
+    await ledger('131', 'act_1', 'org-b', 'b2');
+    state['131'] = 'ACTIVE';
+    expect((await adapter().setDeliveryStatus(meta('131', 'paused'))).outcome).toBe('updated');
+    expect((await getDeliveryRequests(T, 'org-b', ref('131'))).get('meta:131')).toMatchObject({ status: 'paused', by: 'operator' });
+    expect((await getDeliveryRequests(T, 'org-a', ref('131'))).size).toBe(0);
+    expect((await getDeliveryRequests(T, T, ref('131'))).size).toBe(0);
   });
 
   it('activate is a LAUNCH: requires approval, proceeds once approved, then CONSUMES the approval so a re-launch asks again', async () => {

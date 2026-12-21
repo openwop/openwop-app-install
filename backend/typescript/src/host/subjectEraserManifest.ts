@@ -508,6 +508,7 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   'eraseSharingRecipientSubject', // ADR 1141 D4 — a recipient-bound share link's recipient
   'eraseSubjectAccessControl',
   'eraseSubjectDsarRequests', // ADR 1178 — DSAR request log (subject key dropped, row kept as proof)
+  'eraseSubjectExportLinks', // ADR 1170 P3 — stored subject access exports (objects deleted)
   // ADR 0910 — `workspace-operator-activation` (host/operatorAccess.ts).
   'eraseSubjectOperatorActivations',
   'eraseSubjectAgentTwinLinks',
@@ -622,6 +623,12 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   // ADR 0464 (2026-12-01, user decision) — the last actor-attributed debt: a chat
   // widget's creator, re-attributed to ERASED_USER_REF with the widget kept serving.
   'eraseChatWidgetConfigSubject',
+  // ADR 1257 P1 (#7109, LIF-02) — scheduled email sends: `scheduledBy` and `sendAs`
+  // on `email:schedule` become the erased-user tombstone (the row is the org's and
+  // stays); the member's `email:test-send` records are deleted. Registered in
+  // features/email/scheduledSends.ts; #7109 landed without this entry, which
+  // reddened this file's LAYER 1 and LAYER 2 on main 0f9b92f7a.
+  'eraseScheduleSubject',
 ]);
 
 /** ADR 1031 P2 — the host manifest plus every composed feature's declared

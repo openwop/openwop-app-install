@@ -19,7 +19,9 @@ import { createApp } from '../src/index.js';
 import {
   parseSendgridEvents, parsePostmarkEvents, verifyPostmarkBasic,
   setWebhookConfig, ingestBounceWebhook, __resetBounceWebhookStore,
+  sendgridSettlements, postmarkSettlements, sesSettlements, webhookLastEventAt,
 } from '../src/features/email/bounceWebhooks.js';
+import { reserveSend, recordSend, markSendUnconfirmed, priorSend, sendTag, __resetUnconfirmedTagsForTest } from '../src/host/emailSentLedger.js';
 import { isSuppressed, listSuppressions, __clearSuppressions } from '../src/features/crm/suppressionService.js';
 
 let BASE: string;
@@ -203,5 +205,87 @@ describe('ADR 0249 — soft-bounce escalation', () => {
     const r = await send(cfg.webhookId, [{ email: 'mix@ex.com', event: 'delivered' }, soft('mix@ex.com')]);
     expect(r.escalated).toBe(0);
     expect(await isSuppressed(T, 'mix@ex.com')).toBe(false);
+  });
+});
+
+// ADR 1266 D3 — a verified provider event that carries our send tag settles the
+// unconfirmed ledger row it names, in the verifying webhook's tenant only.
+describe('ADR 1266 D3 — provider events settle an unconfirmed send', () => {
+  const TAG = sendTag('x');
+  beforeEach(async () => { await __resetUnconfirmedTagsForTest(); });
+
+  it('reads the tag from each provider and only from events that say it went out', () => {
+    expect(sendgridSettlements([
+      { event: 'processed', owp_send: TAG, sg_message_id: 'sg-1' },
+      { event: 'delivered', owp_send: TAG },
+      { event: 'bounce', owp_send: TAG },
+      { event: 'open', owp_send: TAG },
+      { event: 'processed', owp_send: 'tenant:raw-key' },
+      { event: 'processed' },
+    ])).toEqual([{ tag: TAG, as: 'sent', messageId: 'sg-1' }, { tag: TAG, as: 'sent' }, { tag: TAG, as: 'bounced' }]);
+    expect(postmarkSettlements({ RecordType: 'Delivery', MessageID: 'pm-1', Metadata: { owp_send: TAG } })).toEqual([{ tag: TAG, as: 'sent', messageId: 'pm-1' }]);
+    expect(postmarkSettlements([{ RecordType: 'Bounce', Metadata: { owp_send: TAG } }, { RecordType: 'Open', Metadata: { owp_send: TAG } }])).toEqual([{ tag: TAG, as: 'bounced' }]);
+    expect(sesSettlements({ eventType: 'Send', mail: { messageId: 'ses-1', tags: { owp_send: [TAG] } } })).toEqual([{ tag: TAG, as: 'sent', messageId: 'ses-1' }]);
+    expect(sesSettlements({ notificationType: 'Delivery', mail: { tags: { owp_send: [TAG] } } })).toEqual([{ tag: TAG, as: 'sent' }]);
+    expect(sesSettlements({ eventType: 'Bounce', mail: { tags: { owp_send: [TAG] } } })).toEqual([{ tag: TAG, as: 'bounced' }]);
+    expect(sesSettlements({ eventType: 'Open', mail: { tags: { owp_send: [TAG] } } })).toEqual([]);
+    expect(sesSettlements({ eventType: 'Send', mail: { tags: { owp_send: ['nope'] } } })).toEqual([]);
+  });
+
+  const userPass = 'pm-user:pm-pass';
+  const basic = `Basic ${Buffer.from(userPass).toString('base64')}`;
+  const unknownRow = async (tenantId: string, k: string): Promise<string> => {
+    const key = `${tenantId}:${k}`;
+    expect(await reserveSend({ key, tenantId, provider: 'postmark', messageId: '', createdAt: new Date().toISOString() })).toBe('reserved');
+    expect(await markSendUnconfirmed(key)).toBe(true);
+    return key;
+  };
+  const deliver = (webhookId: string, body: unknown, auth = basic) =>
+    ingestBounceWebhook({ webhookId, rawBody: JSON.stringify(body), body, headers: { authorization: auth }, now: Date.now() });
+
+  it('a Postmark Delivery naming the tag settles the row as sent, once, and marks the webhook live', async () => {
+    const cfg = await setWebhookConfig({ tenantId: T, orgId: 'o1', provider: 'postmark', verificationSecret: userPass });
+    expect(await webhookLastEventAt(T, 'postmark')).toBeNull();
+    const key = await unknownRow(T, 'k-settle');
+    const out = await deliver(cfg.webhookId, { RecordType: 'Delivery', Recipient: 'a@ex.com', MessageID: 'pm-77', Metadata: { owp_send: sendTag(key) } });
+    expect(out).toMatchObject({ status: 'ok', failed: 0, settled: 1 });
+    const row = await priorSend(key);
+    expect(row).toMatchObject({ messageId: 'pm-77', settledBy: 'provider_event', settledAs: 'sent' });
+    expect(row?.state).toBeUndefined();
+    expect(await webhookLastEventAt(T, 'postmark')).not.toBeNull();
+    // A redelivery settles nothing new and is not an error.
+    const again = await deliver(cfg.webhookId, { RecordType: 'Delivery', Recipient: 'a@ex.com', MessageID: 'pm-77', Metadata: { owp_send: sendTag(key) } });
+    expect(again).toMatchObject({ status: 'ok', failed: 0 });
+    expect((again as { settled?: number }).settled).toBeUndefined();
+  });
+
+  it('a Bounce settles it as bounced; an unverified event or another workspace\'s webhook settles nothing', async () => {
+    const cfg = await setWebhookConfig({ tenantId: T, orgId: 'o1', provider: 'postmark', verificationSecret: userPass });
+    const other = await setWebhookConfig({ tenantId: 'bounce-tenant-2', orgId: 'o2', provider: 'postmark', verificationSecret: userPass });
+    const key = await unknownRow(T, 'k-cross');
+    const ev = { RecordType: 'Delivery', Recipient: 'b@ex.com', Metadata: { owp_send: sendTag(key) } };
+    expect((await deliver(cfg.webhookId, ev, 'Basic AAAA')).status).toBe('unauthorized');
+    expect((await deliver(other.webhookId, ev))).toMatchObject({ status: 'ok', failed: 0 });
+    expect((await priorSend(key))?.state, 'another workspace cannot settle this one').toBe('unknown');
+    await deliver(cfg.webhookId, { RecordType: 'Bounce', Type: 'SoftBounce', Email: 'b@ex.com', Metadata: { owp_send: sendTag(key) } });
+    expect(await priorSend(key)).toMatchObject({ settledAs: 'bounced', messageId: 'event:postmark' });
+  });
+
+  it('an event never settles a send that is not unconfirmed', async () => {
+    const cfg = await setWebhookConfig({ tenantId: T, orgId: 'o1', provider: 'postmark', verificationSecret: userPass });
+    const key = `${T}:k-accepted`;
+    await reserveSend({ key, tenantId: T, provider: 'postmark', messageId: 'pm-orig', createdAt: new Date().toISOString() });
+    await deliver(cfg.webhookId, { RecordType: 'Delivery', Recipient: 'c@ex.com', MessageID: 'pm-other', Metadata: { owp_send: sendTag(key) } });
+    expect(await priorSend(key)).toMatchObject({ messageId: 'pm-orig' });
+    expect((await priorSend(key))?.settledBy).toBeUndefined();
+  });
+
+  it('a row that was unconfirmed and has since been accepted is left alone by a late event', async () => {
+    const cfg = await setWebhookConfig({ tenantId: T, orgId: 'o1', provider: 'postmark', verificationSecret: userPass });
+    const key = await unknownRow(T, 'k-late');
+    await recordSend({ key, tenantId: T, provider: 'postmark', messageId: 'pm-resent', createdAt: new Date().toISOString(), tag: sendTag(key) });
+    await deliver(cfg.webhookId, { RecordType: 'Bounce', Email: 'd@ex.com', Metadata: { owp_send: sendTag(key) } });
+    expect(await priorSend(key)).toMatchObject({ messageId: 'pm-resent' });
+    expect((await priorSend(key))?.settledAs).toBeUndefined();
   });
 });

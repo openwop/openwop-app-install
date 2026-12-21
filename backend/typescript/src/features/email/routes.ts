@@ -7,6 +7,7 @@
  * 2026-09-11 — EM-26: this header said "NO public surface" while registering them.)
  */
 
+import { cancelSchedule, clientDefaultZone, getSchedule, holdSchedule, recordTestSend, resumeSchedule, scheduleCampaign, scheduleReadiness, scheduledSendsOn, schedulesForOrg, summarize } from './scheduledSends.js';
 import express, { type Request, type Response } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
@@ -14,7 +15,8 @@ import { authorizeOrgScope, requireString, optionalString } from '../featureRout
 import { getSenderHealth, resumeSender, warmupRemaining } from '../crm/senderHealth.js';
 import { VENDOR_ROOT } from '../../middleware/protocolVersion.js';
 import { checkEntitlement } from '../../host/entitlementSeam.js';
-import { CONTACT_STAGES, resolveContactSurvivor, type ContactStage } from '../crm/contactsService.js';
+import { CONTACT_STAGES, getContact, resolveContactSurvivor, type ContactStage } from '../crm/contactsService.js';
+import { dropHeld, sendHeldAgain } from './unconfirmedSends.js';
 import { getConsent, mergeConsentCategories, fullMarketingOptOut, isErasureTombstoned, assertNotErased } from '../consent/consentService.js';
 
 /** The channels the EMAIL preference-center page manages. Deliberately NOT the
@@ -28,10 +30,10 @@ import {
   listTemplates, getTemplate, createTemplate, updateTemplate, deleteTemplate, type EmailBodyFormat,
   listTemplateVersions, getTemplateVersion, restoreTemplateVersion, templateVersionOf, emailApprovalGateOn, emailWarmupOn, setEmailApprovers, assertSendAllowed,
   listTopics, createTopic, updateTopic, deleteTopic, MAX_TOPICS_PER_ORG,
-  listCampaigns, getCampaign, createCampaign, deleteCampaign, listSends, sendCampaign, sendTestEmail,
+  listCampaigns, getCampaign, createCampaign, deleteCampaign, listSends, listUnconfirmedPeople, sendCampaign, sendTestEmail, campaignAudienceDetail,
   getEmailSettings, setEmailSender,
 } from './emailService.js';
-import { recordClick, recordOpen, recordUnsubscribe, resolveUnsubscribeToken, siblingPreferencesToken, resolvePreferencesToken, engagementStats, listEngagement } from './engagementService.js';
+import { recordClick, recordOpen, recordUnsubscribe, unsubscribeClientOf, resolveUnsubscribeToken, siblingPreferencesToken, resolvePreferencesToken, engagementStats, listEngagement } from './engagementService.js';
 import { renderMarkdownPreview } from './safeMarkdown.js';
 import { diffText } from '../../host/textDiff.js';
 import { resolveEligibleApprovers } from '../../host/approverResolution.js';
@@ -418,7 +420,19 @@ export function registerEmailRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
   app.get(`${ORG}/campaigns`, async (req, res, next) => {
-    try { const { orgId, tenantId } = await authz(req, 'workspace:read'); res.json({ campaigns: await listCampaigns(tenantId, orgId) }); }
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      // ADR 1257 D5 — each campaign carries its schedule, so the page needs no read per row.
+      const scheduled = await schedulesForOrg(tenantId, orgId);
+      // `canSchedule`: the sub-toggle is on and the campaign is approved, so the page
+      // offers "Schedule…" (what else it needs is read when the dialog opens).
+      const on = await scheduledSendsOn(tenantId);
+      res.json({ campaigns: (await listCampaigns(tenantId, orgId)).map((c) => ({
+        ...c,
+        ...(scheduled.has(c.campaignId) ? { schedule: scheduled.get(c.campaignId) } : {}),
+        ...(on && c.status === 'approved' ? { canSchedule: true } : {}),
+      })) });
+    }
     catch (err) { next(err); }
   });
   app.delete(`${ORG}/campaigns/:campaignId`, async (req, res, next) => {
@@ -481,6 +495,14 @@ export function registerEmailRoutes(deps: RouteDeps): void {
       const resend = (req.body ?? {} as Record<string, unknown>).resend === true;
       // ADR 0905 D4 — "approval required" is the answer before any provider question.
       const pre = await getCampaign(tenantId, orgId, req.params.campaignId);
+      // ADR 1257 — a scheduled campaign is sent by its schedule; a manual send would
+      // race the sweep. Cancel or stop the schedule first.
+      const sched = pre ? await getSchedule(tenantId, orgId, pre.campaignId) : null;
+      if (sched && (sched.state === 'scheduled' || sched.state === 'sending' || sched.state === 'held')) {
+        throw new OpenwopError('conflict', sched.state === 'scheduled'
+          ? 'This campaign is scheduled. Cancel the schedule to send it now.'
+          : 'This campaign is being sent by its schedule. Resume or stop the schedule instead.', 409, { reason: 'campaign_scheduled', campaignId: pre!.campaignId, state: sched.state });
+      }
       if (pre && !(pre.status === 'sent' && !resend)) await assertSendAllowed(tenantId, orgId, pre, resend);
       // Order of honest failures: sender address unconfigured → 501
       // capability_not_provided (checked in sendCampaign, before the provider is
@@ -514,11 +536,69 @@ export function registerEmailRoutes(deps: RouteDeps): void {
         ? await makeBrokeredCampaignProvider({ storage, tenantId, orgId, actingUserId: user.userId, purpose: 'marketing' })
         : undefined;
       await sendTestEmail(tenantId, orgId, req.params.campaignId, to, provider ? { provider } : {});
+      // ADR 1257 D2 guard 3 — which version this member has now seen as a test.
+      await recordTestSend(tenantId, orgId, req.params.campaignId, user.userId);
       res.status(204).end();
     } catch (err) { next(err); }
   });
 
+  // ADR 1257 (Campaign Studio LIF-02) — scheduled sends. GET returns the schedule and
+  // what scheduling still needs (D5); the writes need the org's write floor.
+  app.get(`${ORG}/campaigns/:campaignId/schedule`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await authz(req, 'workspace:read');
+      const campaign = await getCampaign(tenantId, orgId, req.params.campaignId);
+      if (!campaign) throw new OpenwopError('not_found', 'Campaign not found.', 404, { campaignId: req.params.campaignId });
+      const schedule = await getSchedule(tenantId, orgId, campaign.campaignId);
+      // ADR 1257 P2 — the client's default zone: the dialog says recipients with no known
+      // zone get a recipient-local send at that zone's time.
+      const clientZone = await clientDefaultZone(tenantId, orgId).catch(() => undefined);
+      res.json({ schedule: schedule ? summarize(schedule, clientZone) : null, readiness: await scheduleReadiness(tenantId, orgId, campaign, user.userId), ...(clientZone ? { clientZone } : {}) });
+    } catch (err) { next(err); }
+  });
+  app.post(`${ORG}/campaigns/:campaignId/schedule`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await authz(req, 'workspace:write');
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const extra = Object.keys(body).filter((k) => !['at', 'kind', 'localDate', 'localTime'].includes(k));
+      if (extra.length) throw new OpenwopError('validation_error', `Unknown field(s): ${extra.join(', ')}.`, 400, { fields: extra });
+      const row = await scheduleCampaign(tenantId, orgId, req.params.campaignId, user.userId, { kind: body.kind, at: body.at, localDate: body.localDate, localTime: body.localTime });
+      res.status(201).json({ schedule: summarize(row, row.kind === 'recipient-local' ? await clientDefaultZone(tenantId, orgId).catch(() => undefined) : undefined) });
+    } catch (err) { next(err); }
+  });
+  app.delete(`${ORG}/campaigns/:campaignId/schedule`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await authz(req, 'workspace:write');
+      res.json({ schedule: summarize(await cancelSchedule(tenantId, orgId, req.params.campaignId, user.userId)) });
+    } catch (err) { next(err); }
+  });
+  app.post(`${ORG}/campaigns/:campaignId/schedule/hold`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await authz(req, 'workspace:write');
+      res.json({ schedule: summarize(await holdSchedule(tenantId, orgId, req.params.campaignId, user.userId)) });
+    } catch (err) { next(err); }
+  });
+  app.post(`${ORG}/campaigns/:campaignId/schedule/resume`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await authz(req, 'workspace:write');
+      res.json({ schedule: summarize(await resumeSchedule(tenantId, orgId, req.params.campaignId, user.userId)) });
+    } catch (err) { next(err); }
+  });
+
   // C4 (ADR 0218) — engagement read: clicks + unsubscribes for one campaign.
+  // ADR 1256 P4 — who this campaign would reach now, by the same rule the send
+  // uses (`campaignAudienceDetail`), and how many not-assigned contacts that
+  // rule leaves out. A COUNT only: the page shows it in the send confirmation.
+  app.get(`${ORG}/campaigns/:campaignId/audience`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      const campaign = await getCampaign(tenantId, orgId, req.params.campaignId);
+      if (!campaign) throw new OpenwopError('not_found', 'Campaign not found.', 404, { campaignId: req.params.campaignId });
+      const a = await campaignAudienceDetail(tenantId, campaign);
+      res.json({ reached: a.reached.length, leftOutNotAssigned: a.leftOutNotAssigned });
+    } catch (err) { next(err); }
+  });
+
   app.get(`${ORG}/campaigns/:campaignId/engagement`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authz(req, 'workspace:read');
@@ -529,6 +609,37 @@ export function registerEmailRoutes(deps: RouteDeps): void {
       const stats = await engagementStats(tenantId, req.params.campaignId);
       const events = await listEngagement(tenantId, req.params.campaignId);
       res.json({ stats, events: events.slice(0, 200) });
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1266 P4 — who the provider never confirmed in the current send, and what a
+  // person can do about a held one. Names and addresses come from the CRM row, only
+  // for contacts in this tenant (a contact from elsewhere is listed by id alone).
+  app.get(`${ORG}/campaigns/:campaignId/unconfirmed`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      const people = await listUnconfirmedPeople(tenantId, orgId, req.params.campaignId);
+      if (!people) throw new OpenwopError('not_found', 'Campaign not found.', 404, { campaignId: req.params.campaignId });
+      const rows = await Promise.all(people.map(async (p) => {
+        const c = await getContact(p.contactId).catch(() => null);
+        const mine = c && c.tenantId === tenantId;
+        return { contactId: p.contactId, state: p.state, since: p.since, ...(mine && c.name ? { name: c.name } : {}), ...(mine && c.email ? { email: c.email } : {}) };
+      }));
+      res.json({ people: rows });
+    } catch (err) { next(err); }
+  });
+  app.post(`${ORG}/campaigns/:campaignId/unconfirmed/:contactId/send-again`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await authz(req, 'workspace:write');
+      await sendHeldAgain(tenantId, orgId, req.params.campaignId, req.params.contactId, user.userId);
+      res.json({ ok: true, campaign: await getCampaign(tenantId, orgId, req.params.campaignId) });
+    } catch (err) { next(err); }
+  });
+  app.post(`${ORG}/campaigns/:campaignId/unconfirmed/:contactId/drop`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await authz(req, 'workspace:write');
+      await dropHeld(tenantId, orgId, req.params.campaignId, req.params.contactId, user.userId);
+      res.json({ ok: true, campaign: await getCampaign(tenantId, orgId, req.params.campaignId) });
     } catch (err) { next(err); }
   });
 
@@ -621,7 +732,9 @@ export function registerEmailRoutes(deps: RouteDeps): void {
       // CMPUX-16: localize from the recipient's Accept-Language (their browser).
       const locale = resolvePublicLocale(req.headers['accept-language']);
       if (!row) { log.info('public token refused', { kind: 'unsubscribe' }); sendPublicError(res, 404, 'unknownUnsubscribeLink', locale); return; }
-      res.status(200).type('html').send(renderUnsubscribePage(req.params.token, 'prompt', publicPageBundle(locale), locale, row.prefsToken));
+      // ADR 1256 P5 — a client's email offers "this client" first and "all senders" second.
+      const client = await unsubscribeClientOf(req.params.token);
+      res.status(200).type('html').send(renderUnsubscribePage(req.params.token, 'prompt', publicPageBundle(locale), locale, row.prefsToken, client?.name));
     } catch (err) { next(err); }
   });
   app.post(`${PUB}/u/:token`, urlencoded, async (req, res, next) => {
@@ -633,7 +746,11 @@ export function registerEmailRoutes(deps: RouteDeps): void {
       // EM-UX-2: read the sibling BEFORE the mutation — `recordUnsubscribe`
       // resolves the row internally and does not hand it back.
       const prefsToken = await siblingPreferencesToken(req.params.token);
-      const outcome = await recordUnsubscribe(req.params.token);
+      // ADR 1256 P5 — `scope=all` is the page's second button. Anything else, including
+      // an RFC 8058 one-click POST (`List-Unsubscribe=One-Click`), stops only the client
+      // whose email carried the link, when it names one.
+      const scope = (req.body as Record<string, unknown> | undefined)?.scope === 'all' ? 'all' : 'client';
+      const outcome = await recordUnsubscribe(req.params.token, { scope });
       if (outcome.status === 'unknown') { log.info('public token refused', { kind: 'unsubscribe' }); sendPublicError(res, 404, 'unknownUnsubscribeLink', locale); return; }
       // EM-2/EM-UX-1: a failed durable write MUST NOT render the done page. On
       // 'partial' the recipient is still on the list, so we render the honest
@@ -656,7 +773,8 @@ export function registerEmailRoutes(deps: RouteDeps): void {
       // idempotent, so re-submitting completes the opt-out.
       const done = outcome.status === 'revoked';
       res.status(done ? 200 : 503).type('html')
-        .send(renderUnsubscribePage(req.params.token, done ? 'done' : 'failed', publicPageBundle(locale), locale, prefsToken ?? undefined));
+        .send(renderUnsubscribePage(req.params.token, done ? 'done' : 'failed', publicPageBundle(locale), locale, prefsToken ?? undefined,
+          done ? outcome.client?.name : (scope === 'client' ? (await unsubscribeClientOf(req.params.token))?.name : undefined), scope));
     } catch (err) { next(err); }
   });
 
@@ -908,7 +1026,9 @@ ${PUBLIC_PAGE_STYLE}
  *  under the old always-success page the only offered affordance was a link.
  *  Self-contained, same posture as the preference page. */
 type UnsubscribePageState = 'prompt' | 'done' | 'failed';
-function renderUnsubscribePage(token: string, state: UnsubscribePageState, t: PublicPageT, locale: string, prefsToken?: string): string {
+function renderUnsubscribePage(token: string, state: UnsubscribePageState, t: PublicPageT, locale: string, prefsToken?: string, clientName?: string, retryScope: 'client' | 'all' = 'client'): string {
+  // ADR 1256 P5 — `{{client}}` filled in before escaping, so the whole line is escaped once.
+  const tc = (key: PublicPageKey): string => escapeHtml(t(key).split('{{client}}').join(clientName ?? ''));
   const action = `${VENDOR_ROOT}/public-email/u/${escapeHtml(encodeURIComponent(token))}`;
   // EM-UX-2: the link is built from the SIBLING preferences token, never from
   // the unsubscribe token this page was reached by — `/p/:token` rejects any
@@ -919,20 +1039,26 @@ function renderUnsubscribePage(token: string, state: UnsubscribePageState, t: Pu
   const prefs = prefsToken
     ? `${VENDOR_ROOT}/public-email/p/${escapeHtml(encodeURIComponent(prefsToken))}`
     : '';
-  const submit = (label: PublicPageKey): string =>
-    `<form method="post" action="${action}">
-      <button type="submit" style="padding:11px 16px;border:0;border-radius:8px;background:#1c1c1c;color:#ffffff;font-size:0.95rem;cursor:pointer">${escapeHtml(t(label))}</button>
+  const submit = (label: PublicPageKey, scope?: 'all', secondary = false): string =>
+    `<form method="post" action="${action}"${secondary ? ' style="margin-top:12px"' : ''}>${scope ? `
+      <input type="hidden" name="scope" value="${scope}">` : ''}
+      <button type="submit" style="padding:11px 16px;border:${secondary ? '1px solid #1c1c1c' : '0'};border-radius:8px;background:${secondary ? '#ffffff' : '#1c1c1c'};color:${secondary ? '#1c1c1c' : '#ffffff'};font-size:0.95rem;cursor:pointer">${tc(label)}</button>
     </form>`;
   let body: string;
   if (state === 'done') {
-    body = `<p role="status" style="margin:0 0 8px;padding:10px 12px;border-radius:8px;background:#eef6ee;border:1px solid #bcd9bc;color:#1e4620;font-size:0.925rem">${escapeHtml(t('unsubscribedStatus'))}</p>`
+    body = `<p role="status" style="margin:0 0 8px;padding:10px 12px;border-radius:8px;background:#eef6ee;border:1px solid #bcd9bc;color:#1e4620;font-size:0.925rem">${clientName ? tc('unsubscribedClientStatus') : escapeHtml(t('unsubscribedStatus'))}</p>`
       + (prefs ? `
     <p style="margin:0;color:#555;font-size:0.9rem">${escapeHtml(t('changedYourMind'))} <a href="${prefs}">${escapeHtml(t('managePreferences'))}</a>.</p>` : '');
   } else if (state === 'failed') {
     // role="alert" (not "status"): this is inserted on a fresh page load and
     // must be announced — the recipient believes they just left the list.
     body = `<p role="alert" style="margin:0 0 14px;padding:10px 12px;border-radius:8px;background:#fdecea;border:1px solid #f2b8b5;color:#7a1c17;font-size:0.925rem">${escapeHtml(t('unsubscribeFailedStatus'))}</p>
-    ${submit('unsubscribeRetryButton')}`;
+    ${submit('unsubscribeRetryButton', retryScope === 'all' ? 'all' : undefined)}`;
+  } else if (clientName) {
+    body = `<p style="margin:0 0 18px;color:#555;font-size:0.925rem">${tc('unsubscribeClientPrompt')}</p>
+    ${submit('unsubscribeClientButton')}
+    ${submit('unsubscribeAllButton', 'all', true)}${prefs ? `
+    <p style="margin:16px 0 0;color:#555;font-size:0.9rem"><a href="${prefs}">${escapeHtml(t('managePreferences'))}</a></p>` : ''}`;
   } else {
     const lede = prefs
       ? `${escapeHtml(t('unsubscribePrompt'))} <a href="${prefs}">${escapeHtml(t('chooseMessages'))}</a> ${escapeHtml(t('insteadSuffix'))}`

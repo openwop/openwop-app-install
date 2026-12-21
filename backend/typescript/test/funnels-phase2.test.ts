@@ -32,6 +32,7 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { resolveNextStepIx } from '../src/features/funnels/funnelRouting.js';
+import { funnelPublishDigest, type Funnel } from '../src/features/funnels/funnelsService.js';
 
 let BASE: string; let server: http.Server; let n = 0;
 
@@ -68,6 +69,7 @@ function client() {
   return {
     get: <T = unknown>(p: string) => call<T>('GET', p),
     post: <T = unknown>(p: string, b?: unknown) => call<T>('POST', p, b),
+    patch: <T = unknown>(p: string, b?: unknown) => call<T>('PATCH', p, b),
   };
 }
 const anon = () => client(); // no login — the public surface
@@ -284,5 +286,93 @@ describe('funnels Phase 2 — public serving over HTTP', () => {
     expect(offerView).toMatchObject({ visitor: vk, funnelSlug: 'live-path' });
     expect(offerView).not.toHaveProperty('utm');
     expect(find('funnel.step_completed', 'st-landing')).toMatchObject({ visitor: vk, funnelSlug: 'live-path', outcome: 'accepted' });
+  });
+});
+
+/*
+ * ADR 0559 (A1, decided 2026-12-19) — the per-funnel resume-link opt-in. Off by
+ * default; the public reads carry `funnel.resumeLinks: true` only for an opted-in
+ * funnel; the PATCH accepts only true/false/null; a funnel that has not opted in
+ * keeps the publish digest it had before the field existed. The link itself is
+ * the plain `?step=N` URL: no token is minted and nothing is stored for a visitor.
+ * Sabotage witnesses: always returning `resumeLinks: true` from `publicFunnelHead`
+ * reds "off by default"; storing any truthy value reds the 400 case; adding
+ * `resumeLinks: f.resumeLinks ?? null` to the digest reds the digest case.
+ */
+interface ResumePublicBody { funnel: { slug: string; name: string; resumeLinks?: unknown } }
+async function resumeFunnel() {
+  const user = client();
+  const login = await user.post('/host/openwop-app/test/login', { email: `a0559-${Date.now()}-${n++}@acme.test` });
+  expect(login.status).toBe(201);
+  const org = await user.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Resume Co' });
+  expect(org.status).toBe(201);
+  const orgId = org.body.orgId;
+  const pageIds: string[] = [];
+  for (const title of ['Entry 0559', 'Middle 0559']) {
+    const page = await user.post<{ pageId: string }>(`/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages`, { title });
+    expect(page.status).toBe(201);
+    expect((await user.post(`/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${page.body.pageId}/publish`)).status).toBe(200);
+    pageIds.push(page.body.pageId);
+  }
+  const created = await user.post<{ funnel: { funnelId: string; resumeLinks?: unknown } }>(authed(orgId), {
+    name: 'Resume', slug: 'resume',
+    steps: [{ stepId: 'a', kind: 'landing', pageId: pageIds[0] }, { stepId: 'b', kind: 'landing', pageId: pageIds[1] }],
+  });
+  expect(created.status).toBe(201);
+  const funnelId = created.body.funnel.funnelId;
+  expect((await user.post(authed(orgId, `/${funnelId}/publish`))).status).toBe(200);
+  return { user, orgId, funnelId, created: created.body.funnel };
+}
+
+describe('ADR 0559 — the per-funnel resume-link opt-in', () => {
+  it('is off by default: a new funnel stores no flag and its public reads carry none', async () => {
+    const { orgId, created } = await resumeFunnel();
+    expect('resumeLinks' in created).toBe(false);
+    const anon = client();
+    const entry = await anon.get<ResumePublicBody>(pub(orgId, '/resume'));
+    expect(entry.status).toBe(200);
+    expect(entry.body.funnel).toEqual({ slug: 'resume', name: 'Resume' });
+    const deep = await anon.get<ResumePublicBody>(pub(orgId, '/resume/steps/1'));
+    expect(deep.status).toBe(200);
+    expect('resumeLinks' in deep.body.funnel).toBe(false);
+  });
+
+  it('opting in puts the flag on every public read; opting out removes it', async () => {
+    const { user, orgId, funnelId } = await resumeFunnel();
+    const on = await user.patch<{ funnel: { resumeLinks?: unknown } }>(authed(orgId, `/${funnelId}`), { resumeLinks: true });
+    expect(on.status).toBe(200);
+    expect(on.body.funnel.resumeLinks).toBe(true);
+    const anon = client();
+    for (const path of ['/resume', '/resume/steps/1', '/resume/next?from=a']) {
+      const r = await anon.get<ResumePublicBody>(pub(orgId, path));
+      expect(r.status).toBe(200);
+      expect(r.body.funnel).toEqual({ slug: 'resume', name: 'Resume', resumeLinks: true });
+    }
+    // An edit that does not name the field keeps it.
+    expect((await user.patch<{ funnel: { resumeLinks?: unknown } }>(authed(orgId, `/${funnelId}`), { name: 'Resume' })).body.funnel.resumeLinks).toBe(true);
+    const off = await user.patch<{ funnel: { resumeLinks?: unknown } }>(authed(orgId, `/${funnelId}`), { resumeLinks: false });
+    expect(off.status).toBe(200);
+    expect('resumeLinks' in off.body.funnel).toBe(false);
+    expect('resumeLinks' in (await anon.get<ResumePublicBody>(pub(orgId, '/resume'))).body.funnel).toBe(false);
+  });
+
+  it.each([['a string', 'yes'], ['a number', 1], ['an object', { on: true }]])('refuses %s and keeps the stored value', async (_n, value) => {
+    const { user, orgId, funnelId } = await resumeFunnel();
+    const bad = await user.patch<{ error: string; details?: { field?: string } }>(authed(orgId, `/${funnelId}`), { resumeLinks: value });
+    expect(bad.status).toBe(400);
+    const read = await user.get<{ funnel: { resumeLinks?: unknown } }>(authed(orgId, `/${funnelId}`));
+    expect('resumeLinks' in read.body.funnel).toBe(false);
+  });
+
+  it('a funnel that has not opted in keeps the publish digest it had before the field existed', () => {
+    const base: Funnel = {
+      funnelId: 'f', tenantId: 't', orgId: 'o', name: 'N', slug: 's', status: 'draft',
+      steps: [{ stepId: 'a', kind: 'landing', pageId: 'p' }], createdBy: 'u', createdAt: '', updatedAt: '',
+    };
+    // The pre-0559 shape, hashed as it was (no resumeLinks key at all).
+    const legacy = funnelPublishDigest(base);
+    expect(funnelPublishDigest({ ...base, resumeLinks: undefined })).toBe(legacy);
+    // Opting in is a visitor-visible change, so it changes what an approver approved.
+    expect(funnelPublishDigest({ ...base, resumeLinks: true })).not.toBe(legacy);
   });
 });

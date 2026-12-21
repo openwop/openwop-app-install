@@ -380,7 +380,7 @@ describe('ADR 1054 D4 — only webinars the client tracks are ingested from webh
     await onVerifiedWebinarWebhook({ tenantId: f.tenantId, connectionId: conn.connectionId, body: regBody(id, email), now: Date.now() });
     expect(await getMarketingEvent(f.tenantId, f.orgA, `${f.tenantId}:zoom:${id}`)).toBeNull();
     expect(await listActivitiesByIdPrefix(f.tenantId, f.orgA, `act:webinar:${id}:`)).toEqual([]);
-    expect(await findContactByEmail(f.tenantId, email)).toBeFalsy();
+    expect(await findContactByEmail(f.tenantId, email, {})).toBeFalsy();
   });
 
   it('a webhook from a second connection of the same client never re-pins the tracked event', async () => {
@@ -400,7 +400,7 @@ describe('ADR 1054 D4 — only webinars the client tracks are ingested from webh
     await onVerifiedWebinarWebhook({ tenantId: f.tenantId, connectionId: bConn.connectionId, body: regBody(providerEventId, email), now: Date.now() });
     expect(await listActivitiesByIdPrefix(f.tenantId, f.orgB, `act:webinar:${providerEventId}:`)).toEqual([]);
     expect(await listActivitiesByIdPrefix(f.tenantId, f.orgA, `act:webinar:${providerEventId}:`)).toEqual([]);
-    expect(await findContactByEmail(f.tenantId, email)).toBeFalsy();
+    expect(await findContactByEmail(f.tenantId, email, {})).toBeFalsy();
   });
 
   it('control: a tracked webinar\'s registration is recorded', async () => {
@@ -529,8 +529,8 @@ describe('ADR 1054 review — the form sink, the queue order, the queue list, th
       for (const e of emails) expect(l).not.toContain(e);
       expect(l).not.toContain('Int Ernal');
     }
-    expect(await findContactByEmail(f.tenantId, emails[0]!)).toBeFalsy();
-    expect(await findContactByEmail(f.tenantId, emails[1]!)).toBeFalsy();
+    expect(await findContactByEmail(f.tenantId, emails[0]!, {})).toBeFalsy();
+    expect(await findContactByEmail(f.tenantId, emails[1]!, {})).toBeFalsy();
   });
 
   it('WEB-21: an unbind whose first event-row patch loses a race still clears the form pointer', async () => {

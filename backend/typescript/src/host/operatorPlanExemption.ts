@@ -47,6 +47,20 @@ export function planExemptStampOf(req: Request): true | undefined {
   return isListedSuperadmin(req) ? true : undefined;
 }
 
+/** CC-GATE-3 (post-merge review of #7143) — the same req-less scope, built from a
+ *  REQUEST, for a route that calls a helper which takes a {@link PlanExemptScope}
+ *  (e.g. the cms approval gate's `autonomyToggleOn`). `planExempt` only for the
+ *  listed operator in person (`isListedSuperadmin`), and re-checked downstream by
+ *  {@link operatorPlanExempt} like any other scope. */
+export function planExemptScopeOfRequest(req: Request, tenantId: string): PlanExemptScope {
+  return {
+    tenantId,
+    ...(req.principal?.principalId ? { actingUserId: req.principal.principalId } : {}),
+    ...(req.personalTenant ? { personalTenant: req.personalTenant } : {}),
+    ...(planExemptStampOf(req) ? { planExempt: true } : {}),
+  };
+}
+
 /** The stamp as read back off a run row (anything but `true` is no stamp). */
 export function planExemptOfRunMetadata(metadata: Record<string, unknown> | undefined): true | undefined {
   return metadata?.[PLAN_EXEMPT_METADATA_KEY] === true ? true : undefined;

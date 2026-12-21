@@ -17,6 +17,7 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getOrder } from '../src/features/commerce/commerceService.js';
+import { getContact } from '../src/features/crm/contactsService.js';
 import { publishedFunnel } from './helpers/publishedFunnel.js';
 
 let BASE: string; let server: http.Server; let n = 0;
@@ -89,6 +90,9 @@ describe('ADR 0296 P1 — order bumps in the public checkout', () => {
     expect(order?.items.find((i) => i.productId === mainId)?.origin).toBeUndefined();
     expect(order?.funnelRef).toEqual(ref);
     expect(order?.total).toBe(120); // the persisted ONE charge, not just the response
+    // ADR 1256 D4 — the guest becomes a contact of the storefront's client.
+    expect(order?.contactId).toMatch(/^crm:/);
+    expect((await getContact(order!.contactId!))?.orgId).toBe(orgId);
   });
 
   it('never trusts client-marked line origins and caps bumps at 5', async () => {

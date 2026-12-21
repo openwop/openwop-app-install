@@ -175,6 +175,28 @@ phase.
 
 - Replace the hand-kept eraser manifest and teardown classification with catalog
   checks (needs most namespaces declared first).
+
+  > **UPDATED 2026-12-19 (P4a):** the teardown table is not replaced but checked: every
+  > row must agree with its store's declaration (declared; `REACHABLE_ROW_TENANTID` not
+  > host-global; a purge-hook row covered by a declared purge hook; `EXEMPT` host-global
+  > or scratch; an exempt store with PII has an erasure; no reason denies declared PII).
+  > Replacing it outright would lose the per-row reasons, which the catalog does not
+  > carry. The check found five stale reasons that denied PII the catalog declares
+  > (`analytics:replay-toggle-writes`, `claude-code:pairing`, `connections:oauth-client`,
+  > `heartbeat-admin`, `managed-tier`); they are corrected. Witness: the new case over
+  > `main`'s rows lists all five. The eraser manifest (P4b) cannot be checked yet: a
+  > catalog entry says `erasure: 'eraser'` but not which eraser.
+
+  > **UPDATED 2026-12-20 (P4b, step one):** a declaration may now name its eraser
+  > (`eraser: '<id>'`, allowed only with `erasure: 'eraser'`, and only an identifier).
+  > 37 do, each taken from an existing store-to-eraser map in the erasure tests or read
+  > in the eraser's source. `subject-eraser-manifest.test.ts` checks that every named
+  > eraser is one the booted app registers, and holds the count of unnamed `eraser`
+  > declarations at a ceiling (292) that may only go down. Naming them showed one wrong
+  > declaration: `feature-toggle` said it held no personal data, but its rows carry the
+  > beta-cohort member ids and the last editor's id, which `eraseFeatureToggleSubject`
+  > strips; it now declares both. Deriving `EXPECTED_SUBJECT_ERASERS` from the catalog
+  > waits until the ceiling reaches 0.
 - Act on `retention` (WS9) or `pii` for subject export (WS8). Both will read the
   declaration.
 
@@ -219,6 +241,8 @@ to their facts (2); re-declaration rules (3); malformed declarations refused (4)
 | P2+ | Declare features in batches; lower the ceiling each time | Wave 2 — batch 1 (11 host and core stores, 603 → 592): the PR after this one |
 | P3 | Admin catalog page: `GET /host/openwop-app/data-catalog` (superadmin) and Settings → Deployment → Data catalog | Wave 2 — the PR after batch 1 |
 | P4 | Catalog-driven checks replace the hand-kept eraser and teardown lists | Wave 2 |
+| P4a | The teardown classification table is checked against the catalog, row by row (`teardown-reachability-coverage.test.ts`, "ADR 1182 P4 (MAN-9)") | implemented 2026-12-19 |
+| P4b | The eraser manifest: each `erasure: 'eraser'` declaration names its eraser id, and `EXPECTED_SUBJECT_ERASERS` is derived from the catalog | step one implemented 2026-12-20 (37 named, ceiling 292); derivation open |
 | P5 | Row `schema` on the declaration, checked on write (warn by default, enforce under the test runner), reads log; Data Health `collection-schemas`; schemaless ratchet 607; `workflow:ownership` and `workflow:revision` declared (D6, plan DOC-7) | `feat/data-w3-collection-schemas-warn` — implemented |
 
 > **CORRECTED 2026-12-03 (stale-text audit):** rows P2+ and P3: both are done. The ceiling

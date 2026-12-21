@@ -2116,17 +2116,30 @@ When the deploy adds entries to the postgres `MIGRATIONS` map or `APP_MIGRATIONS
    contract statements an expand. `node scripts/migration-guard.mjs classify
    --base <commit>` (or `--all`) prints the verdicts.
 2. **Refuses** mixed (split it), unknown (declare it) and mismatched entries.
-3. **Allows a contract** only when it names its expand and the deploy ledger shows
+3. **Grants a contract** only when it names its expand and the deploy ledger shows
    that expand live in healthy deploys for `OPENWOP_CONTRACT_MIN_DAYS` (7) days
-   with no unhealthy deploy since. No ledger record is unknown history: refused.
+   with no unhealthy deploy since. No ledger record is unknown history: not granted.
+   A Postgres contract that is not granted is **deferred**, not refused (ADR 1169
+   F6, decision 2026-12-20): the guard's grant stops below it, `deploy.sh` stamps
+   that grant on the new revision as `OPENWOP_PG_CONTRACT_GRANT=<n>`, and the boot
+   runner stops before the contract. The next deploy reads the serving revision's
+   grant, sees the contract as new again, and grants it once its expand has aged.
+   So a release that carries an expand AND its contract (a fork syncing upstream)
+   ships in two deploys of the same commit: the first runs the expand, the second
+   (after the window) runs the contract. Still refused: a migration AFTER a
+   deferred contract (it would not run, and the code may need it), and an app
+   contract that has not aged (the app runner cannot defer). Unset or `all`
+   applies every contract, which is what a deploy without the guard does.
 4. **Takes a backup** and verifies it: `OPENWOP_MIGRATION_BACKUP_CMD` (exit 0 and
    print the backup id as its last line), else `gcloud sql backups create
    --instance=$OPENWOP_DEPLOY_SQL_INSTANCE`, then `gcloud sql backups list` polled
    until that backup (matched by its description) is `SUCCESSFUL`. No verified
    backup, no migration.
 5. **Rehearses**: `OPENWOP_MIGRATION_REHEARSAL_CMD` runs with `MIGRATION_BACKUP_ID`,
-   `MIGRATION_SHA`, `MIGRATION_ROOT`, `MIGRATION_BUDGET_S` and
-   `MIGRATION_SCRATCH_FILE` (the hook writes the scratch copy's name there). It must
+   `MIGRATION_SHA`, `MIGRATION_ROOT`, `MIGRATION_BUDGET_S`,
+   `MIGRATION_CONTRACT_GRANT` (also as `OPENWOP_PG_CONTRACT_GRANT`: apply only what
+   the boot will) and `MIGRATION_SCRATCH_FILE` (the hook writes the scratch copy's
+   name there). Backup and rehearsal are skipped when nothing will run. It must
    exit 0 within `OPENWOP_MIGRATION_REHEARSAL_BUDGET_S` (900); over budget, the
    process group is killed. Unset is refused.
 

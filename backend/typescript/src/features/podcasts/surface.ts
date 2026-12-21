@@ -38,10 +38,11 @@ import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { resolveMediaAsset, storeMediaAsset } from '../../host/inMemorySurfaces.js';
 import { type FeatureSurface, surfaceStr, surfaceOptStr } from '../../host/featureSurfaces.js';
 import {
-  getSpeakerProfile, getEpisodeProfile, getEpisode, listEpisodes, recordEpisodeResult,
+  getSpeakerProfile, getEpisodeProfile, getEpisode, listEpisodes, recordEpisodeResult, applyIngestDraft,
   type EpisodeClip, type EpisodeResultWrite, type PodcastEpisode,
 } from './podcastsService.js';
-import { episodeAccess, filterReadableEpisodes, generateTargetAccess, orgAllows } from './podcastsAccess.js';
+import { aiIngestEnabled, episodeAccess, filterReadableEpisodes, generateTargetAccess, ingestAudioAccess, orgAllows } from './podcastsAccess.js';
+import { getProject } from '../projects/projectsService.js';
 import { muxAudioClips, type AudioPart } from './audioMux.js';
 
 /** ADR 1115 D2 — the closed set of run-lane refusal codes. The nodes fail with them. */
@@ -53,7 +54,11 @@ export type PodcastRunRefusal =
   | 'podcast_notebook_unavailable'
   | 'podcast_notebook_has_no_sources'
   | 'podcast_run_not_claimed'
-  | 'podcast_episode_published';
+  | 'podcast_episode_published'
+  // ADR 0562 P3 — the AI ingest lane.
+  | 'podcast_ingest_disabled'
+  | 'podcast_not_ingest'
+  | 'podcast_ingest_audio_missing';
 
 const REFUSAL_MESSAGE: Record<PodcastRunRefusal, string> = {
   podcast_run_needs_person: 'Only a run started by a person can generate a podcast episode.',
@@ -64,6 +69,9 @@ const REFUSAL_MESSAGE: Record<PodcastRunRefusal, string> = {
   podcast_notebook_has_no_sources: "The episode's project has no sources yet; add a source, then generate again.",
   podcast_run_not_claimed: 'This run is not the generation the episode is waiting for (it was started outside the Studio, replaced by a newer retry, or forked from an old run).',
   podcast_episode_published: 'The episode is published; a run never replaces its public audio. Unpublish it, then generate again.',
+  podcast_ingest_disabled: 'Bringing in recorded audio is turned off for this workspace.',
+  podcast_not_ingest: 'This episode was generated, not brought in from recorded audio.',
+  podcast_ingest_audio_missing: "The episode's uploaded audio is gone, or it is not this workspace's audio.",
 };
 
 const refusal = (code: PodcastRunRefusal): { error: { code: PodcastRunRefusal; message: string } } => ({
@@ -135,6 +143,66 @@ export function buildPodcastsSurface(scope: BundleScope): FeatureSurface {
       return { episode, episodeProfile, speakerProfile };
     },
 
+    /**
+     * ADR 0562 P3 — the FIRST call of an ingest run (`ingest-transcribe`), so a run that
+     * may not ingest fails before the paid transcription. Every check the generation
+     * gate makes for writing (the run's person may write the episode; it is the claimed
+     * run; the episode is unpublished), plus: the `podcasts-ai-ingest` toggle is on for
+     * the run (the `podcasts` toggle wraps this whole surface); the episode came in as
+     * uploaded audio; its notebook still exists (the Documents are owned by it); and
+     * its one clip passes `ingestAudioAccess` (this tenant, this org or the root, and a
+     * project-owned upload only from the episode's own project, which the person may write). Uploads only: the clip is a host asset,
+     * which `ctx.callTranscriber` resolves from tenant storage, never a fetch.
+     * Answers `{ episode, audio: { url, mimeType } }` or a typed `{ error }`.
+     */
+    authorizeIngest: async (args) => {
+      if (!scope.actingUserId) return refusal('podcast_run_needs_person');
+      if (!(await aiIngestEnabled(scope))) return refusal('podcast_ingest_disabled');
+      const r = await resolveForRun(scope, surfaceStr(args.episodeId), 'write');
+      if ('refused' in r) return refusal(r.refused);
+      const { episode } = r;
+      if (episode.source !== 'ingest') return refusal('podcast_not_ingest');
+      const project = await getProject(tenantId, episode.notebookId);
+      if (!project || project.orgId !== episode.orgId) return refusal('podcast_notebook_unavailable');
+      // The SAME rule the chat tool applies (`ingestAudioAccess`, ADR 1211 D5.3): this
+      // tenant's audio, in the episode's org or the root, and a project-owned upload only
+      // from the episode's own project, which the run's person may write.
+      const clip = episode.clips.length === 1 ? episode.clips[0] : undefined;
+      const audio = clip ? await ingestAudioAccess(tenantId, episode.orgId, scope.actingUserId, clip.url, episode.notebookId) : null;
+      if (!audio) return refusal('podcast_ingest_audio_missing');
+      return { episode, audio };
+    },
+
+    /**
+     * ADR 0562 P3 — write an APPROVED ingest draft (title, description, and the
+     * transcript and outline Document refs the node just wrote). The node calls it only
+     * after the person's approval (inside `ingest-apply`) and re-validates the draft first. The same write gate as
+     * `recordEpisodeResult`, plus the toggle and the ingest-only check, so a generated
+     * episode's title is never rewritten by this lane. `{ applied: true }` or
+     * `{ applied: false, refused }`.
+     */
+    applyIngestDraft: async (args) => {
+      if (!scope.actingUserId) return { applied: false, refused: 'podcast_run_needs_person' };
+      if (!(await aiIngestEnabled(scope))) return { applied: false, refused: 'podcast_ingest_disabled' };
+      const r = await resolveForRun(scope, surfaceStr(args.episodeId), 'write');
+      if ('refused' in r) return { applied: false, refused: r.refused };
+      if (r.episode.source !== 'ingest') return { applied: false, refused: 'podcast_not_ingest' };
+      let out;
+      try {
+        out = await applyIngestDraft(tenantId, r.episode.id, {
+          title: surfaceStr(args.title),
+          description: typeof args.description === 'string' ? args.description : '',
+          ...(surfaceOptStr(args.transcriptDocRef) ? { transcriptDocRef: surfaceOptStr(args.transcriptDocRef)! } : {}),
+          ...(surfaceOptStr(args.outlineDocRef) ? { outlineDocRef: surfaceOptStr(args.outlineDocRef)! } : {}),
+        });
+      } catch {
+        // `cleanContent` refuses credential-shaped text: a typed refusal, never a crash.
+        return { applied: false, refused: 'podcast_draft_invalid' };
+      }
+      if (out.applied) return { applied: true };
+      return { applied: false, refused: out.reason === 'not_found' ? 'podcast_episode_not_found' : out.reason === 'not_ingest' ? 'podcast_not_ingest' : 'podcast_draft_invalid' };
+    },
+
     /** ADR 1115 D2 (`PODCD93-7`) — "may this run still write this episode?", asked by
      *  each node immediately before its paid step (model or TTS), so a membership
      *  revoked, an episode published, or a claim lost mid-run stops the NEXT paid call
@@ -194,6 +262,9 @@ export function buildPodcastsSurface(scope: BundleScope): FeatureSurface {
               voiceId: o.voiceId,
               url: o.url,
               mimeType: typeof o.mimeType === 'string' ? o.mimeType : 'audio/mpeg',
+              // ADR 0562 P2 — the turn's outline segment; anything but a small
+              // non-negative integer is dropped (no chapters), never stored.
+              ...(Number.isInteger(o.segmentIndex) && (o.segmentIndex as number) >= 0 && (o.segmentIndex as number) < 1000 ? { segmentIndex: o.segmentIndex as number } : {}),
             } satisfies EpisodeClip];
           })
         : undefined;

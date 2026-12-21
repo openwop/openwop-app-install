@@ -776,7 +776,11 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
       if (dedupeBy) {
         const existing = entityType === 'company'
           ? (await listCompanies(ctx.tenantId, ctx.orgId)).map((cmp) => fieldOf(cmp, dedupeBy))
-          : (await listContacts(ctx.tenantId)).map((ct) => fieldOf(ct, dedupeBy));
+          // ADR 1256 P3 (#7117 post-merge review) — only the contacts of the client
+          // imported into (the root: the not-assigned ones), the same rule the
+          // preview's duplicate check uses. Counting every client's contacts made a
+          // dry run show which addresses other clients hold, and dropped the row.
+          : (await listContacts(ctx.tenantId)).filter((ct) => (ct.orgId ?? ctx.tenantId) === ctx.orgId).map((ct) => fieldOf(ct, dedupeBy));
         for (const v of existing) if (typeof v === 'string' && v) seen.add(v.toLowerCase());
       }
 
@@ -835,12 +839,15 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
                 const earlier = previewEmails.get(key);
                 if (earlier !== undefined) { errors.push({ index: i, message: `This email is also on row ${earlier + 1} of this file.` }); continue; }
                 previewEmails.set(key, i);
-                if (await findContactByEmail(ctx.tenantId, email)) { errors.push({ index: i, message: 'A contact with this email already exists.' }); continue; }
+                // ADR 1256 P3 — a duplicate is one in the client imported into (the root: not assigned).
+                if (await findContactByEmail(ctx.tenantId, email, { orgId: ctx.orgId !== ctx.tenantId ? ctx.orgId : undefined })) { errors.push({ index: i, message: 'A contact with this email already exists.' }); continue; }
               }
               created++;
               continue;
             }
-            await createContact({ tenantId: ctx.tenantId, name: row.name, ...(typeof row.email === 'string' ? { email: row.email } : {}), ...(typeof row.company === 'string' ? { company: row.company } : {}), ...(customFields ? { customFields } : {}), silent: true });
+            // ADR 1256 D4 — a contact imported into a client belongs to it (the
+            // workspace root is not a client: there it stays not assigned).
+            await createContact({ tenantId: ctx.tenantId, ...(ctx.orgId !== ctx.tenantId ? { orgId: ctx.orgId } : {}), name: row.name, ...(typeof row.email === 'string' ? { email: row.email } : {}), ...(typeof row.company === 'string' ? { company: row.company } : {}), ...(customFields ? { customFields } : {}), silent: true });
           }
           created++;
         } catch (e) {

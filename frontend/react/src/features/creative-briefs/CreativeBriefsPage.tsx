@@ -663,12 +663,10 @@ function BriefDetail({ t, orgId, brief, onBack, onChanged, onDelete, active = tr
           {brief.status === 'draft' ? <Button variant="secondary" size="sm" disabled={busy} onClick={() => void transition('review')}>{dirty ? t('saveAndSendToReview') : t('sendToReview')}</Button> : null}
           {brief.status === 'review' ? <Button variant="secondary" size="sm" disabled={busy} onClick={() => void transition('approved')}>{dirty ? t('saveAndApprove') : t('approve')}</Button> : null}
           {brief.status !== 'draft' ? <Button variant="quiet" size="sm" disabled={busy} onClick={() => void transition('draft')}>{t('backToDraft')}</Button> : null}
-          <label className="u-flex u-gap-1 u-items-center">
-            <span className="visually-hidden">{t('pdfAudienceLabel')}</span>
-            <select value={pdfAudience} disabled={exporting} onChange={(e) => { const a = BRIEF_PDF_AUDIENCES.find((x) => x === e.target.value); if (a) setPdfAudience(a); }}>
-              {BRIEF_PDF_AUDIENCES.map((a) => <option key={a} value={a}>{t(`pdfAudience_${a}`)}</option>)}
-            </select>
-          </label>
+          {/* A toolbar picker, named by aria-label rather than a hand-rolled label element (fieldMigrationRatchet). */}
+          <select aria-label={t('pdfAudienceLabel')} value={pdfAudience} disabled={exporting} onChange={(e) => { const a = BRIEF_PDF_AUDIENCES.find((x) => x === e.target.value); if (a) setPdfAudience(a); }}>
+            {BRIEF_PDF_AUDIENCES.map((a) => <option key={a} value={a}>{t(`pdfAudience_${a}`)}</option>)}
+          </select>
           {pdfAudience !== 'internal' ? <span className="u-label-sm muted" data-testid="pdf-audience-note">{t(brief.status === 'approved' ? `pdfAudienceNote_${pdfAudience}` : 'pdfAudienceNotApproved')}</span> : null}
           <Button variant="quiet" size="sm" disabled={busy || exporting} onClick={() => void exportPdf()}><FileTextIcon size={14} aria-hidden /> {exporting ? t('exporting') : t('exportPdf')}</Button>
         </div>

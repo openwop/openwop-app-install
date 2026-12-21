@@ -136,6 +136,7 @@ export const messages = {
   // ADR 0956 D6 — reconciliation + AdMap.
   reconTitle: "Déclaré par les plateformes ou mesuré",
   reconHint: "Les conversions et le ROAS déclarés par chaque plateforme publicitaire, à côté des conversions mesurées par le site pour les visiteurs venus de cette plateforme ({{model}}). Ils se recoupent, donc ne sont jamais additionnés. Une plateforme est signalée quand ses chiffres restent au-dessus de {{threshold}}× la mesure pendant {{days}} jours d'affilée.",
+  reconCoverage: "sur {{count}} enregistrements de dépenses",
   reconColPlatform: "Plateforme",
   reconColReported: "Conv. déclarées",
   reconColMeasured: "Conv. mesurées",

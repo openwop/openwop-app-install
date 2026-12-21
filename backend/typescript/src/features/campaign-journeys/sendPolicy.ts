@@ -17,6 +17,8 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { isValidTimeZone, localClock, parseClockTime } from '../../host/localClock.js';
+import { registerClientDefaultZoneReader } from '../../host/clientDefaultZone.js';
+import { isWorkspaceRootPair } from '../../host/accessControlService.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
@@ -109,31 +111,10 @@ export async function setSendPolicy(input: { tenantId: string; orgId: string; de
   return row;
 }
 
-/** Countries whose numbers map to a known set of zones. Several zones ⇒ intersect. */
-const COUNTRY_ZONES: ReadonlyArray<readonly [string, readonly string[]]> = [
-  ['+1', ['America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'America/Anchorage', 'Pacific/Honolulu']],
-  ['+44', ['Europe/London']], ['+353', ['Europe/Dublin']], ['+33', ['Europe/Paris']], ['+49', ['Europe/Berlin']],
-  ['+34', ['Europe/Madrid']], ['+39', ['Europe/Rome']], ['+31', ['Europe/Amsterdam']], ['+32', ['Europe/Brussels']],
-  ['+41', ['Europe/Zurich']], ['+46', ['Europe/Stockholm']], ['+47', ['Europe/Oslo']], ['+45', ['Europe/Copenhagen']],
-  ['+351', ['Europe/Lisbon']], ['+48', ['Europe/Warsaw']], ['+91', ['Asia/Kolkata']], ['+81', ['Asia/Tokyo']],
-  ['+65', ['Asia/Singapore']], ['+64', ['Pacific/Auckland']],
-  ['+61', ['Australia/Perth', 'Australia/Adelaide', 'Australia/Sydney']],
-  ['+55', ['America/Manaus', 'America/Sao_Paulo']],
-  ['+52', ['America/Tijuana', 'America/Mexico_City', 'America/Cancun']],
-];
-
-export interface ZoneResolution { zones: string[]; basis: 'contact_timezone' | 'client_default' | 'phone_country' | 'unknown' }
-
-/** Which zones a recipient may be in, by the D4 order. */
-export function zonesFor(input: { contactTimezone?: unknown; defaultTimezone?: string; phone?: string }): ZoneResolution {
-  if (isValidTimeZone(input.contactTimezone)) return { zones: [input.contactTimezone], basis: 'contact_timezone' };
-  if (input.defaultTimezone && isValidTimeZone(input.defaultTimezone)) return { zones: [input.defaultTimezone], basis: 'client_default' };
-  if (input.phone) {
-    const match = [...COUNTRY_ZONES].sort((a, b) => b[0].length - a[0].length).find(([prefix]) => input.phone!.startsWith(prefix));
-    if (match) return { zones: [...match[1]], basis: 'phone_country' };
-  }
-  return { zones: [], basis: 'unknown' };
-}
+// ADR 1257 P2 — `zonesFor` and its country table moved to `host/localClock.ts`, so the
+// email feature's recipient-local sends read the SAME order without importing this
+// (excludable) feature. Re-exported here for the journey callers.
+export { zonesFor, type ZoneResolution } from '../../host/localClock.js';
 
 const STEP_MS = 5 * 60_000;
 const HORIZON_MS = 72 * 3_600_000;
@@ -183,3 +164,12 @@ export async function eraseSendPolicyEditors(tenantId: string, forms: ReadonlySe
   }
   return n;
 }
+
+/** ADR 1257 P2 — the client's default zone, for the email feature's recipient-local sends,
+ *  through a host seam (email must not import this excludable feature). The workspace
+ *  root's policy is stored under the empty org, as the journeys read it. */
+registerClientDefaultZoneReader(async (tenantId, orgId) => {
+  const own = await getSendPolicy(tenantId, orgId);
+  if (own.stored || !isWorkspaceRootPair(orgId, tenantId)) return own.defaultTimezone;
+  return (await getSendPolicy(tenantId, '')).defaultTimezone;
+});

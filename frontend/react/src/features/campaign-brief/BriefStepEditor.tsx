@@ -34,6 +34,8 @@ export function BriefStepEditor({ briefId, onChanged }: {
   const [personas, setPersonas] = useState<Persona[]>([]);
   const [personasReadFailed, setPersonasReadFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // ADR 1272 — the editor's form is seeded once: re-open it after proposals are applied.
+  const [editorEpoch, setEditorEpoch] = useState(0);
   const brandsState: BrandCatalogState = brandsFailed ? 'failed' : brands === null ? 'loading' : 'ready';
 
   const load = useCallback(async (): Promise<void> => {
@@ -71,8 +73,10 @@ export function BriefStepEditor({ briefId, onChanged }: {
     <div>
       {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
       <BriefEditor
+        key={`${brief.id}:${editorEpoch}`}
         brief={brief} brands={brands ?? []} brandsState={brandsState} personas={personas} personasReadFailed={personasReadFailed}
         onChanged={changed} onError={setError}
+        onSeedsApplied={async (out) => { setPersonas((prev) => [...prev, ...out.personas]); setBrief(out.brief); await changed(); setEditorEpoch((e) => e + 1); }}
         onPersonaCreated={(p) => setPersonas((prev) => [...prev, p])}
         onOpenStrategist={(intent) => {
           // The same hand-off the brief page makes: the ONE chat, with a draft naming this brief.

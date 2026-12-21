@@ -35,6 +35,7 @@ import {
 } from '../src/host/subjectErasure.js';
 import { BUILD_EXCLUDED_SUBJECT_ERASERS } from '../src/host/subjectEraserExclusions.js';
 import { stripComments } from './helpers/stripComments.js';
+import { buildDataCatalog } from '../src/host/dataCatalog.js';
 
 
 const SRC = join(__dirname, '..', 'src');
@@ -158,6 +159,35 @@ describe('WF-CONS-2 — LAYER 2: a real boot registers every expected eraser', (
     const expected = expectedSubjectErasers();
     const unexpected = registeredSubjectEraserIds().filter((id) => !expected.has(id));
     expect(unexpected).toEqual([]);
+  });
+});
+
+/**
+ * ADR 1182 P4b (MAN-9) — a catalog declaration that says `erasure: 'eraser'`
+ * names WHICH eraser, and that eraser is registered at this boot. Before this,
+ * `erasure: 'eraser'` was a claim no test could check against the manifest.
+ * Most declarations do not name one yet: their count only goes down, and each
+ * one named must come from evidence (an ERASED entry in an erasure coverage
+ * test, or the eraser's own source), never from the owner's feature folder.
+ * Red when: a declaration names an eraser that is not registered at boot, or
+ * the count of `eraser` declarations with no name rises.
+ */
+const UNNAMED_ERASER_CEILING = 292;
+
+describe('ADR 1182 P4b — catalog declarations name a registered eraser', () => {
+  it('every eraser a declaration names is registered at boot', () => {
+    expect(__isSyntheticEraserRegistry(), 'this suite must assert against the REAL boot registry').toBe(false);
+    const live = new Set(registeredSubjectEraserIds());
+    const named = buildDataCatalog().entries.flatMap((e) => (e.declaration?.eraser ? [[e.namespace, e.declaration.eraser] as const] : []));
+    // NON-VACUITY: the 37 named in P4b's first step, among them the corrected toggle store.
+    expect(named.length).toBeGreaterThanOrEqual(37);
+    expect(named).toContainEqual(['feature-toggle', 'eraseFeatureToggleSubject']);
+    expect(named.filter(([, id]) => !live.has(id)).map(([ns, id]) => `${ns}: ${id}`), 'a declaration names an eraser this boot never registered').toEqual([]);
+  });
+
+  it('the number of eraser declarations that name no eraser only goes down', () => {
+    const unnamed = buildDataCatalog().entries.filter((e) => e.declaration?.erasure === 'eraser' && !e.declaration.eraser).length;
+    expect(unnamed, `lower UNNAMED_ERASER_CEILING to ${unnamed}`).toBeLessThanOrEqual(UNNAMED_ERASER_CEILING);
   });
 });
 

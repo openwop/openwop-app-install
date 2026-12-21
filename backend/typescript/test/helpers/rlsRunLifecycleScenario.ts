@@ -22,7 +22,10 @@
  *     → the executor's setRunDispatchLease, then renewRunDispatchLeaseIfOwner;
  *  6. `DELETE /runs/:runId` as the owner → deleteRun;
  *  7. a retention pass under the daemon's job → clearRunRemoval (a waiting run)
- *     and deleteRun (a completed one).
+ *     and deleteRun (a completed one);
+ *  8. a SIGNED trigger delivery (RFC 0230), posted with no OpenWOP credential →
+ *     the ingest route's insertRunWithStartContext + getRun, which must run as
+ *     the subscription's tenant (ADR 1185 D2a resolve-then-rescope).
  *
  * Daemon passes run inside `runUnderWorkerContract(fn, { job })` with the job
  * name the daemon's own timer uses; seeds that call storage directly run inside
@@ -40,7 +43,7 @@
  * host-declared reads before it (listRunsPastRemoval,
  * listRunIdsWithLiveDependents) carry their own scope and do not need it.
  */
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { sweepDispatchOutbox, sweepOrphanedRuns, type RunSweeperDeps } from '../../src/host/runDispatchSweeper.js';
 import { __runRetentionSweepOnce } from '../../src/host/runRetentionSweeper.js';
@@ -53,6 +56,8 @@ import type { Call } from '../adr1185-iso10-cross-tenant-routes.test.js';
 import { bareRunId } from '../support/bareRunId.js';
 
 export interface RunLifecycleHarness {
+  /** The app's origin, for a post that carries no OpenWOP credential (step 8). */
+  base: string;
   bravo: Call;
   tenantId: string;
   storage: Storage;
@@ -218,6 +223,37 @@ export function registerRunLifecycleScenario(getHarness: () => RunLifecycleHarne
       expect(c.swept).toBeGreaterThanOrEqual(1);
       expect(await one(`SELECT removal_at FROM runs WHERE run_id = $1`, [gateRun]), 'clearRunRemoval did not clear the waiting run').toEqual({ removal_at: null });
       expect(await count(`SELECT count(*)::int AS n FROM runs WHERE run_id = $1`, [done]), 'the sweeper\'s deleteRun did not remove the run').toBe(0);
+    }, 60_000);
+
+    // Found by the 2026-12-19 certify cut: `runs` has been enforced in production
+    // since 2026-12-10, and every signed delivery answered 409
+    // subscription_not_active. The route looked the subscription up but never
+    // rescoped to its tenant, so the run insert was refused scope-missing, and
+    // deliver() swallowed the refusal, retried, and dead-lettered.
+    it('8. a signed trigger delivery with no credential starts its run as the subscription\'s tenant (insertRunWithStartContext, getRun)', async () => {
+      const saved = process.env.OPENWOP_TRIGGER_INBOUND_SIGNING;
+      process.env.OPENWOP_TRIGGER_INBOUND_SIGNING = 'true';
+      try {
+        const reg = await h.bravo('POST', '/trigger-subscriptions', { source: 'webhook', workflowId: 'openwop-app.uppercase', verification: { mode: 'none' } });
+        expect(reg.status, reg.text).toBe(201);
+        const binding = reg.json?.binding as { ingestUrl: string; signingSecret: string };
+        const body = '{"text":"rls"}';
+        const id = `msg_${randomBytes(12).toString('hex')}`;
+        const ts = String(Math.floor(Date.now() / 1000));
+        const key = Buffer.from(binding.signingSecret.slice('whsec_'.length), 'base64');
+        const sig = `v1,${createHmac('sha256', key).update(`${id}.${ts}.${body}`).digest('base64')}`;
+        const r = await fetch(`${h.base}${binding.ingestUrl}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'webhook-id': id, 'webhook-timestamp': ts, 'webhook-signature': sig },
+          body,
+        });
+        const text = await r.text();
+        expect(r.status, text).toBe(202);
+        const runId = bareRunId(String((JSON.parse(text) as { runId?: string }).runId));
+        expect(await one(`SELECT tenant_id FROM runs WHERE run_id = $1`, [runId]), 'the run did not land as Bravo').toEqual({ tenant_id: h.tenantId });
+      } finally {
+        if (saved === undefined) delete process.env.OPENWOP_TRIGGER_INBOUND_SIGNING; else process.env.OPENWOP_TRIGGER_INBOUND_SIGNING = saved;
+      }
     }, 60_000);
   });
 }

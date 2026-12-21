@@ -28,7 +28,7 @@ const listTemplates = vi.fn<typeof EC.listTemplates>();
 const listSegments = vi.fn<typeof EC.listSegments>();
 const getEmailSettings = vi.fn<typeof EC.getEmailSettings>();
 const putEmailSettings = vi.fn<typeof EC.putEmailSettings>();
-const getSegmentEstimate = vi.fn<typeof EC.getSegmentEstimate>();
+const getCampaignAudience = vi.fn<typeof EC.getCampaignAudience>();
 const sendCampaign = vi.fn<typeof EC.sendCampaign>();
 const sendTestEmail = vi.fn<typeof EC.sendTestEmail>();
 const listSends = vi.fn<typeof EC.listSends>(async () => []);
@@ -46,7 +46,7 @@ vi.mock('../emailClient.js', async (importOriginal) => ({
   listTopics: async () => ({ topics: [], max: 20 }),
   getEmailSettings: (...a: Parameters<typeof EC.getEmailSettings>) => getEmailSettings(...a),
   putEmailSettings: (...a: Parameters<typeof EC.putEmailSettings>) => putEmailSettings(...a),
-  getSegmentEstimate: (...a: Parameters<typeof EC.getSegmentEstimate>) => getSegmentEstimate(...a),
+  getCampaignAudience: (...a: Parameters<typeof EC.getCampaignAudience>) => getCampaignAudience(...a),
   sendCampaign: (...a: Parameters<typeof EC.sendCampaign>) => sendCampaign(...a),
   sendTestEmail: (...a: Parameters<typeof EC.sendTestEmail>) => sendTestEmail(...a),
   listSends: (...a: Parameters<typeof EC.listSends>) => listSends(...a),
@@ -82,7 +82,7 @@ beforeEach(() => {
   // mockReset, not clearAllMocks alone: clearAllMocks KEEPS implementations, so a
   // rejection set by one case (estimate / engagement / test send) leaked into the next.
   vi.clearAllMocks();
-  getSegmentEstimate.mockReset();
+  getCampaignAudience.mockReset();
   getEngagement.mockReset();
   sendTestEmail.mockReset();
   listTemplates.mockResolvedValue([{ templateId: 'tpl1', orgId: 'org:1', name: 'Welcome', subject: 's', body: 'b', createdAt: '', updatedAt: '' }]);
@@ -176,24 +176,37 @@ describe('ADR 0848 D4 — the sender is an admin setting: an editor sees it read
   });
 });
 
-describe('EM-G2 — the confirm carries a labelled estimate for segment audiences', () => {
+describe('EM-G2 — the confirm carries a labelled estimate, by the send\'s own audience rule (ADR 1256 P4)', () => {
   it('fetches the estimate at confirm-open and includes the count', async () => {
     listCampaigns.mockResolvedValue([campaign({ audience: { segmentId: 'seg1' } })]);
     listSegments.mockResolvedValue([{ segmentId: 'seg1', name: 'VIPs' }]);
-    getSegmentEstimate.mockResolvedValue({ size: 42 });
+    getCampaignAudience.mockResolvedValue({ reached: 42, leftOutNotAssigned: 0 });
     confirmFn.mockResolvedValue(false); // decline — we only inspect the copy
     renderPage();
     fireEvent.click(await screen.findByRole('button', { name: /^send$/i }));
     await waitFor(() => expect(confirmFn).toHaveBeenCalled());
-    expect(getSegmentEstimate).toHaveBeenCalledWith('seg1');
+    expect(getCampaignAudience).toHaveBeenCalledWith(campaign().orgId, campaign().campaignId);
     const arg = confirmFn.mock.calls[0]![0] as { body: string };
     expect(arg.body).toMatch(/estimated recipients: 42/i);
+    expect(arg.body).not.toMatch(/not yet assigned/i);
+  });
+
+  it('says how many not-assigned contacts the rule leaves out, and where to assign them', async () => {
+    listCampaigns.mockResolvedValue([campaign()]);
+    getCampaignAudience.mockResolvedValue({ reached: 7, leftOutNotAssigned: 3 });
+    confirmFn.mockResolvedValue(false);
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: /^send$/i }));
+    await waitFor(() => expect(confirmFn).toHaveBeenCalled());
+    const arg = confirmFn.mock.calls[0]![0] as { body: string };
+    expect(arg.body).toMatch(/estimated recipients: 7/i);
+    expect(arg.body).toContain('3 contacts not yet assigned to a client are left out. Assign them on the Contacts page to include them.');
   });
 
   it('a FAILED estimate degrades to the countless copy — never a fabricated number', async () => {
     listCampaigns.mockResolvedValue([campaign({ audience: { segmentId: 'seg1' } })]);
     listSegments.mockResolvedValue([{ segmentId: 'seg1', name: 'VIPs' }]);
-    getSegmentEstimate.mockRejectedValue(new Error('boom'));
+    getCampaignAudience.mockRejectedValue(new Error('boom'));
     confirmFn.mockResolvedValue(false);
     renderPage();
     fireEvent.click(await screen.findByRole('button', { name: /^send$/i }));
@@ -203,13 +216,15 @@ describe('EM-G2 — the confirm carries a labelled estimate for segment audience
     expect(arg.body).toMatch(/VIPs/);
   });
 
-  it('a STAGE audience asks without a count (no cheap read exists — deferred with reason)', async () => {
+  it('a STAGE audience gets a count too (the audience read covers every audience)', async () => {
     listCampaigns.mockResolvedValue([campaign()]);
+    getCampaignAudience.mockResolvedValue({ reached: 5, leftOutNotAssigned: 0 });
     confirmFn.mockResolvedValue(false);
     renderPage();
     fireEvent.click(await screen.findByRole('button', { name: /^send$/i }));
     await waitFor(() => expect(confirmFn).toHaveBeenCalled());
-    expect(getSegmentEstimate).not.toHaveBeenCalled();
+    const arg = confirmFn.mock.calls[0]![0] as { body: string };
+    expect(arg.body).toMatch(/estimated recipients: 5/i);
   });
 });
 

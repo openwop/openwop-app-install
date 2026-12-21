@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { formatDateTime, formatNumber } from '../../i18n/format.js';
 import { Notice } from '../../ui/Notice.js';
+import { TableScroll } from '../../ui/DataTable.js';
 import { listAdChanges, type AdChange, type AdChangeHistory as History } from './campaignStudioClient.js';
 
 type Read = { state: 'loading' } | { state: 'failed' } | { state: 'ok'; campaignId: string; value: History };
@@ -36,7 +37,7 @@ export function AdChangeHistory({ campaignId }: { campaignId: string }) {
           <>
             {shown.value.truncated ? <Notice variant="warning">{t('adChangesTruncated')}</Notice> : null}
             {shown.value.campaignsNotRead > 0 ? <Notice variant="warning">{t('adChangesNotRead', { count: shown.value.campaignsNotRead })}</Notice> : null}
-            <div className="u-overflow-x-auto">
+            <TableScroll label={t('adChangesTitle')}>
               <table className="data-table">
                 <thead>
                   <tr>
@@ -52,7 +53,7 @@ export function AdChangeHistory({ campaignId }: { campaignId: string }) {
                   {shown.value.changes.map((c, i) => <Row key={`${c.at}:${c.platform}:${c.platformCampaignId}:${c.kind}:${i}`} c={c} />)}
                 </tbody>
               </table>
-            </div>
+            </TableScroll>
           </>
         )}
     </section>

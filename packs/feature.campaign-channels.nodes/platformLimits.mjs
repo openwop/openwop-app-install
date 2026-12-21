@@ -485,6 +485,42 @@ function judgeClaims(claimTexts, contexts) {
   return out;
 }
 
+/**
+ * KNO-07 (ADR 0355 correction 2026-12-19) — the claim SENTENCES strict grounding
+ * refuses, each with why and what evidence would let it stand. The same verdicts
+ * as `strictClaimFailures`; `sentence` is the exact sentence `withoutSentences`
+ * removes.
+ */
+export function strictClaimVerdicts(claimTexts, contexts) {
+  const NUMBER = /(?<!\d)\d+(?:\.\d+)?(?:%|x\b)/gi;
+  return judgeClaims(claimTexts, contexts)
+    .filter((j) => j.verdict === 'unsupported' || (j.verdict === 'uncited' && statesFact(j.sentence)))
+    .map((j) => {
+      const figures = [...new Set((stripSourceMarkers(j.sentence).match(NUMBER) ?? []).map((f) => f.toLowerCase()))];
+      const evidenceNeeded = j.verdict === 'uncited'
+        ? 'A [src_N] citation to a retrieved knowledge-base passage that states it.'
+        : figures.length > 0
+          ? `A knowledge-base passage that states ${figures.map((f) => `"${f}"`).join(', ')}.`
+          : 'A knowledge-base passage that supports this ranking or superlative.';
+      return { sentence: j.sentence, claim: j.claim, reason: j.verdict, evidenceNeeded };
+    });
+}
+
+/** The sentences of `text`, as claim checking splits them. */
+export function sentencesOf(text) {
+  return claimSentences(String(text ?? ''));
+}
+
+/** `text` without the given sentences (as `sentencesOf` splits it). A text that
+ *  keeps every sentence is returned unchanged, so an untouched field is never
+ *  re-spaced. */
+export function withoutSentences(text, sentences) {
+  const drop = new Set(sentences);
+  const all = sentencesOf(text);
+  if (!all.some((s) => drop.has(s))) return String(text ?? '');
+  return all.filter((s) => !drop.has(s)).join(' ').trim();
+}
+
 /** The named iteration ops (ADR 0355 P3) — prompt transforms for a refine pass. */
 export const ITERATION_OPS = {
   'more-like-this': 'Produce more variants in the same style and voice as the existing draft.',

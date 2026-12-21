@@ -63,7 +63,7 @@ const crm = vi.hoisted(() => ({
 }));
 vi.mock('../crmClient.js', async (orig) => {
   const actual = await orig<Record<string, unknown>>();
-  return { ...actual, ...crm };
+  return { ...actual, ...crm, getContactAccess: async () => ({ canAssign: true, canAddUnassigned: true, clients: [], writableClients: null }) };
 });
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async () => {
   const { makeFeatureAccess } = await import('../../../featureToggles/__testing__/makeFeatureAccess.js');

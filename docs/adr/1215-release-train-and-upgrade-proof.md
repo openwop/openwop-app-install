@@ -356,6 +356,9 @@ test that reads it.
 | P3 | `ladderProblem` (`LATEST(sqlite) − LATEST(postgres) == 2`) in `validateReleases` for entries newer than 0.23.0 and in `check-migration-integrity.mjs`; the gate takes `--root` for its test | `test/adr1215-migration-ladder.test.ts`, `test/upgrade-plan.test.ts` |
 | P4 | `scripts/build-upgrade-fixture.sh` + `scripts/upgrade-fixture/seed-fixture.mts` (D5 builder); fixtures `0.22.0`, `0.23.0`, `0.24.0` and `0.23.0-50t` under `backend/typescript/test/fixtures/upgrade/` | `test/adr1215-upgrade-fixture-set.test.ts`. Sabotage witnessed 2026-12-09: with `0.22.0/` removed, the set case is red (`- "0.22.0"`); restored from a copy, 8/8 green |
 | P5 | `test/adr1215-upgrade-fixtures.test.ts` (SQLite, in `npm run ci`) and `test/adr1215-upgrade-fixtures-postgres-live.test.ts` (ADR 1200 lane); `test/fixtures/upgrade/schema-allowlist.json`, empty | Sabotage witnessed 2026-12-18 on both backends: skipping `kv-namespace-stamp` in `runBackfillPass` reds check 4 on 0.23.0 and 0.23.0-50t (`1337` / `1493 rows left`); dropping one index after the upgrade reds check 2 on all four fixtures. Restored by copy; SQLite 6/6, Postgres 5/5 on PostgreSQL 15 |
+| P6a | Postgres dumps moved to the `upgrade-fixtures` release, fetched by manifest hash (`scripts/upgrade-fixture/pg-dumps.mjs`); set test, live test, `qualify-compose.sh` and the builder updated | 2026-12-19: four assets uploaded; a fetch into an empty copy reproduced all four hashes; a manifest hash set to zeros is refused and leaves no file |
+| P7 | `test/support/migrationCrashProcess.ts` (a child that upgrades and SIGKILLs itself at a seeded point: after a step's commit, inside a step before its commit, or after the n-th app migration); D7 cases in `test/adr1215-upgrade-fixtures.test.ts` (SQLite, 3 seeds in `npm run ci`) and `test/adr1215-upgrade-fixtures-postgres-live.test.ts` (20 seeds; 25% of schema kills have a second process queued on the lock). `OPENWOP_CRASH_SEEDS` / `OPENWOP_CRASH_SEED` set or replay seeds | 2026-12-19, local Postgres 15: 20 seeds green. Sabotage, stamp `__schema_version` in its own commit before the step: seed 153443 (`before-commit:56`) red. Sabotage, `applyMigrationsLocked` without the lock: first stayed green (the queued process ran beside the first and the migrations tolerated the rerun), so the case now asserts the queued process starts no step before the first exits; seeds 153442 and 842865 then red, green with the lock restored |
+| P8 | `scripts/check-whitelabel-build.sh` runs the set, fixture and release-manifest tests (and the Postgres live file when `OPENWOP_PG_TEST_DSN` is set) inside the stripped bundle, with `OPENWOP_CRASH_SEEDS=1`, and fails the smoke on red; `cut-app-release` skill notes that a cut made with `OPENWOP_SKIP_WHITELABEL_SMOKE=1` is not rehearsed | Pending: the smoke builds the full bundle, which runs on the release machine, not this one. Witness to run there: remove `test/fixtures/upgrade/0.25.1/` from the unpacked bundle and the smoke must fail |
 
 Commit and PR: recorded on merge.
 
@@ -465,6 +468,20 @@ Commit and PR: recorded on merge.
 > line.** Four more pairs at ~0.9 MB each makes ~7.5 MB, and the size case in the
 > set test goes red then. That is D5's own trigger for moving the Postgres dumps
 > to a release asset fetched by hash. It is P6's to resolve, not P4's.
+>
+> > **RESOLVED 2026-12-19 (P6a):** at the v0.26.0 cut the four fixtures held
+> > 4,470,371 bytes, so even one P6 pair would have reddened the size case. The
+> > Postgres dumps now live on the GitHub release `upgrade-fixtures` of this
+> > (private) repository, one asset per fixture named `<fixture>.postgres.sql.gz`,
+> > and git ignores them. `scripts/upgrade-fixture/pg-dumps.mjs fetch` downloads
+> > one with `gh` (or copies it from `OPENWOP_UPGRADE_FIXTURE_PG_DIR`) and keeps it
+> > only when its bytes and sha256 equal `manifest.files`; a fetch that cannot
+> > produce that file throws, so the live test reds instead of skipping. `push`
+> > uploads a new fixture's dump and never replaces one. The size case now counts
+> > only the committed files (manifest and SQLite file). The SQLite files stay in
+> > git, because the gate and the white-label smoke (D8) read them offline; the
+> > bundle no longer carries Postgres dumps, which only the opt-in live lane and
+> > `qualify-compose.sh` read.
 >
 > **Build cost.** All four builds ran in one `heavy.sh` job, one after another,
 > in 3,272 s. That includes 2,956 s waiting for the slot. Each build took 1–2

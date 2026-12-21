@@ -50,7 +50,7 @@ export interface RelayActivationRow {
 
 const activations = new DurableCollection<RelayActivationRow>('messaging:relay-activation', (r) => r.relayId, undefined, (r) => r.tenantId);
 declareCollection('messaging:relay-activation', { // ADR 1169 P2
-  owner: 'host', description: 'The registration of one relay device not activated yet: who registered it, the account id they gave and the wrong activation codes per caller', tenantKey: 'indexed', pii: ['registeredBy', 'accountId'], erasure: 'eraser', retention: { kind: 'scratch', hours: 24 },
+  owner: 'host', description: 'The registration of one relay device not activated yet: who registered it, the account id they gave and the wrong activation codes per caller', tenantKey: 'indexed', pii: ['registeredBy', 'accountId'], erasure: 'eraser', eraser: 'eraseRelayOwnerSubject', retention: { kind: 'scratch', hours: 24 },
 });
 
 export async function recordRegistration(input: { relayId: string; tenantId: string; registeredBy?: string; accountId?: string }): Promise<void> {

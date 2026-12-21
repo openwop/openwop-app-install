@@ -1,6 +1,6 @@
 # ADR 1011 — tool-turn admission and recovery
 
-Status: Accepted; P1 implemented. P2 not built: a separate decision, to be designed from the shadow in its plan
+Status: Accepted; P1 implemented; RFC 0256 phase 2a (the conformance tool-turn fixture) implemented, unadvertised. P2 not built: a separate decision, to be designed from the shadow in its plan
 
 ## Context
 
@@ -48,6 +48,26 @@ Not built. P2 ships in shadow first: on a re-entry at the same attempt, log what
 - A result over the size limit is recorded as a digest with a truncation marker, and reads as a miss. Today nothing is recorded.
 - Advertise `toolHooks.turnReplay` only once both §D rows pass on a production tool loop.
 
+### RFC 0256 phase 2a — the conformance tool-turn fixture (2026-12-20)
+
+**DECIDED 2026-12-20 (user, release manager session 76): finish RFC 0256 with openwop-app.** The spec side is published (suite 2.51.0). Phase 2a is the host's first half of G6:
+
+- The suite pin moves to 2.51.0, with `schemas/v2` and `conformance-fixtures` re-vendored from tag `v2.51.0` (adds `conformance-tool-turn`).
+- The conformance mock serves the fixture's script kinds (`providers/dispatchMock.ts` `toolTurnProgram`): `tool`, `tool-truncated` (a `length` round with a marked, unparseable call), `tool-invalid`, `tool-unknown`, `refusal` (a `safety` round), `text`, `clarify` (a call to `openwop:ask-user`), `provider-tool` and `final`, one per model round, the last repeating. The mock's tools round can now stop on `length` or `safety` with calls in it; before this it always reported `tool_use`. A `provider-tool` round makes one POST through `guardedEgressFetch`, behind `assertEffectAllowed('network-egress', …)`, the guard ADR 1012 put on a real provider-executed search.
+- `conformance.callai.tool-loop` (`bootstrap/conformanceToolTurnFixture.ts`, conformance nodes only) runs `runToolLoop` → `runChatToolLoop` with the agent runner's own wiring: the run-lane firewall, the ADR 1002 replay guard, the ADR 1009 mark before each tool, and `runClarifyingDispatch`. The agent manifest it runs as is synthetic and never registered.
+- `runChatToolLoop` gained `onAdmission`, called once per emission with the RFC 0256 outcome at the point the loop decides it. It is observation only, and the P1 event mapping above is unchanged.
+- `aiProviders.toolAdmission` and the fixture stay **unadvertised** (`host/toolAdmission.ts`). The trust scenario cannot pass yet; see `conformance.md` § RFC 0256 for each scenario's local result.
+
+**Next (phase 2b), in order:**
+1. The run lane holds a write after an untrusted read, and the held write suspends on an approval interrupt on the node, bound to the run's creator, and runs exactly once when that person approves. MEASURED 2026-12-20: with no tenant firewall rules (`defaultCapabilityRules()` is empty), the write is not held at all, and the run completes. Where a call IS held, the turn ends `escalated` (ADR 0150), and no interrupt is minted. ADR 1009 P2's named-person binding is part of the same leg.
+2. Then advertise `aiProviders.toolAdmission`, once `v2-tool-admission-order` and `v2-turn-trust-approver` both pass.
+3. `toolHooks.turnReplay`: mock tool rounds are not recorded (see `callAIWithTools`), so a replay fork re-dispatches them. Plus P2 below, `tool_outcome_unknown`, and `replayPolicy` on the tool descriptors (RFC 0256 G3).
+4. The `crashAfterDispatch` seam (seams profile), for `v2-tool-turn-recovery`.
+5. The chat node's bound-workflow loop still skips the trust and permission gates (RFC 0256 G6).
+6. `providerExecuted: true` on the provider-executed seam row, for `v2-provider-tool-suppressed`.
+
+**Upstream (openwop), found 2026-12-20:** suite 2.51.0 `lib/tool-turn-witness.ts` reads the v1 names `agent.toolCalled` and `agent.toolReturned` from a major-2 run log, which carries `agent.tool-called` and `agent.tool-returned`. So `v2-tool-clarification` cannot pass against this host, and the "no tool call" halves of two admission-order legs are vacuous. The suite needs to map the names through `PROFILE.eventType`; the host needs no change.
+
 ## Alternatives
 
 - **Run the calls in a truncated round that parse.** Rejected. A complete-looking last call may still be missing arguments.
@@ -69,4 +89,5 @@ Not built. P2 ships in shadow first: on a re-entry at the same attempt, log what
 | Phase | Commit | Result | Witness |
 | --- | --- | --- | --- |
 | P1 | 85383b17a, 353fab36d, merged 172b071c9 (#5464) | `host/agentDispatch.ts`, `host/conversationToolLoop.ts`, `providers/dispatchProviderTools.ts`, `providers/dispatchMiniMaxTools.ts`, `providers/managedProvider.ts`, `aiProviders/aiProvidersHost.ts`, `features/chat-widget/publicGateway.ts`, `features/chat-widget/widgetCredential.ts` | `test/adr1011-tool-admission-order.test.ts`, `test/adr1011-managed-chat-signals.test.ts`, `test/managed-tools-round-workflow-adapter.test.ts`, `test/managed-provider.test.ts`, `test/adr1018-d8-widget-credential.test.ts`, each site sabotage-witnessed. The `publicGateway.ts` closure has a source ratchet, not a gateway drive |
+| RFC 0256 P2a | this PR | `providers/dispatchMock.ts`, `aiProviders/aiProvidersHost.ts`, `host/agentDispatch.ts` (`onAdmission`), `bootstrap/conformanceToolTurnFixture.ts`, `host/toolAdmission.ts`; suite pin 2.51.0 | `test/adr1011-tool-admission-order.test.ts` (the RFC 0256 block), sabotage-witnessed; scenario results in `conformance.md` § RFC 0256 |
 | P2 | | not built | |

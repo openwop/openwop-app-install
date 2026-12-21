@@ -6,7 +6,7 @@ export const messages = {
   title: 'Desempenho de Campanha',
   lede: 'Importe os CSVs exportados das suas plataformas de anúncios para um esquema de métricas unificado e veja os KPIs por plataforma. A sincronização OAuth ao vivo (Google / Meta / LinkedIn Ads) conecta quando configurada.',
   notEnabledTitle: 'Desempenho de Campanha não está ativado',
-  notEnabledBody: 'Peça a um administrador do workspace para ativar a feature Campaign Connectors.',
+  notEnabledBody: 'Peça a um administrador do espaço de trabalho para ativar o recurso Campaign Connectors.',
 
   importCsv: 'Importar CSV',
   importedSummary: 'Importadas {{imported}} novas linhas · {{deduped}} atualizadas · {{invalid}} ignoradas.',
@@ -28,6 +28,7 @@ export const messages = {
   byPlatformTitle: 'Por plataforma',
   colPlatform: 'Plataforma',
   dateRange: '{{count}} registros · {{start}} → {{end}}',
+  tileRoasCoverage: "ROAS dos {{reported}} de {{count}} registros que informam receita",
 
   importHint: "Escolha o CSV exportado pela sua plataforma de anúncios ou cole-o. Verifique o arquivo para ver o que seria importado antes de salvar qualquer coisa.",
   importFile: "Arquivo",

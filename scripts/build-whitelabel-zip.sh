@@ -82,7 +82,13 @@ mkdir -p "$OUT_DIR"
 # ADR 1208 D3 — adopter film scene/transition descriptors live under contracts/adopter/.
 # ADR 1241 Q18 (core-shrink G5) — `distributions/core-delta.json` is the fork's
 # own addition to upstream core; an upstream copy would add core ids in every fork.
-ADOPTER_PATHS=(frontend/react/src/adopter backend/typescript/src/adopter backend/typescript/test/adopter contracts/adopter packs/.adopter-manifest.json scripts/adopter-check.sh distributions/core-delta.json)
+# ADR 1241 G4 fork overlay (2026-12-20) — `distributions/adopter/` holds the fork's
+# own distribution data (`default-exclude.json`: the steward-only ids its default
+# drops); an upstream copy would decide every fork's default build.
+# ADR 1210 D1 (2026-12-20) — `frontend/react/e2e/brand-snapshots/` holds the fork's
+# own visual baselines and their lock (`pinned-baselines.lock.json`); an upstream
+# copy would replace every fork's baselines on sync.
+ADOPTER_PATHS=(frontend/react/src/adopter backend/typescript/src/adopter backend/typescript/test/adopter contracts/adopter packs/.adopter-manifest.json scripts/adopter-check.sh distributions/core-delta.json distributions/adopter frontend/react/e2e/brand-snapshots)
 ADOPTER_TRACKED="$(git -C "$ROOT" ls-tree -r --name-only HEAD -- "${ADOPTER_PATHS[@]}")"
 if [[ -n "$ADOPTER_TRACKED" ]]; then
   echo "[whitelabel-zip] FAIL: openwop-app tracks files under an adopter-owned path (ADR 1031):" >&2

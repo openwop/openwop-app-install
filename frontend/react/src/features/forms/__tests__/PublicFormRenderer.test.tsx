@@ -216,6 +216,44 @@ describe('FRM-03: the ending the answers reached', () => {
     expect(screen.queryByTestId('form-ending-link')).toBeNull();
   });
 
+  it('FRM-03: follows a redirect the server allowed, never inside an embed and never to a bad address', async () => {
+    const orig = window.location;
+    const assign = vi.fn();
+    Object.defineProperty(window, 'location', { value: { ...orig, assign }, writable: true, configurable: true });
+    try {
+      let reply: Record<string, unknown> = { ok: true, submissionId: 'sub:1', message: 'Off you go.', linkUrl: 'https://client.example/booked', redirect: true };
+      mockFetch({ get: () => ok(SCHEMA), post: () => ok(reply, 201) });
+      const first = render(<PublicFormRenderer formId="form:1" />);
+      await fill();
+      await screen.findByText('Off you go.');
+      expect(assign).toHaveBeenCalledWith('https://client.example/booked');
+      expect(screen.getByTestId('form-ending-link').getAttribute('href'), 'the link stays in case navigation is blocked').toBe('https://client.example/booked');
+      first.unmount(); assign.mockClear();
+      // Not asked to redirect: only the link.
+      reply = { ok: true, submissionId: 'sub:2', message: 'Link only.', linkUrl: 'https://client.example/booked' };
+      const second = render(<PublicFormRenderer formId="form:1" />);
+      await fill();
+      await screen.findByText('Link only.');
+      expect(assign).not.toHaveBeenCalled();
+      second.unmount();
+      // A bad address is never followed, even when the reply says redirect.
+      reply = { ok: true, submissionId: 'sub:3', message: 'Bad.', linkUrl: 'javascript:alert(1)', redirect: true };
+      const third = render(<PublicFormRenderer formId="form:1" />);
+      await fill();
+      await screen.findByText('Bad.');
+      expect(assign).not.toHaveBeenCalled();
+      third.unmount();
+      // Inside an embed the host page owns navigation.
+      reply = { ok: true, submissionId: 'sub:4', message: 'Embedded.', linkUrl: 'https://client.example/booked', redirect: true };
+      render(<FormEmbedProvider value={{ context: {} }}><PublicFormRenderer formId="form:1" /></FormEmbedProvider>);
+      await fill();
+      await screen.findByText('Embedded.');
+      expect(assign).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, 'location', { value: orig, writable: true, configurable: true });
+    }
+  });
+
   it.each(['http://example.com/', 'javascript:alert(1)', '/thanks', 'https://user:pw@example.com/', 42])('never renders a link that is not a plain https address (%s)', async (linkUrl) => {
     mockFetch({ get: () => ok(SCHEMA), post: () => ok({ ok: true, submissionId: 'sub:1', message: 'Done.', linkUrl }, 201) });
     render(<PublicFormRenderer formId="form:1" />);

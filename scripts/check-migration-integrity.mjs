@@ -16,6 +16,11 @@
  *    (ADR 1215 D9). A schema change adds a step to both; a backend that needs
  *    nothing adds a commented no-op.
  *
+ *  - WARNS (never fails) when this project's newest recorded restore drill in
+ *    `docs/qualification/restore-drills/` is over 100 days old, did not PASS,
+ *    or is missing (ADR 1218 D6, REC-8). Nothing may hold a release, so this is
+ *    a printed `WARN restore-drill:` line and the exit code is unchanged.
+ *    `OPENWOP_DRILL_AGE_NOW` (an ISO time) pins "now" for the gate's own test.
  *  - the cut carried the fragment: the release entry above the fragment's
  *    `after`, as it was BEFORE this change, holds every id and action that
  *    fragment held (ADR 1215 D3). "Before" is `--before-fragment <file>`, else
@@ -28,7 +33,7 @@
  *
  * No deps; parses the sources textually (cheap + CI-safe).
  */
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -127,6 +132,31 @@ if (beforeArg !== -1 && process.argv[beforeArg + 1]) {
   }
 }
 if (beforeFragment) for (const e of fragmentMergeProblems(manifest, beforeFragment)) fail.push(`${e} (before = ${beforeFrom})`);
+
+// ADR 1218 D6 (REC-8): this project drills every quarter. Warn, never fail.
+const DRILL_DIR = 'docs/qualification/restore-drills';
+const DRILL_OVERDUE_DAYS = 100;
+{
+  let newest = null;
+  try {
+    for (const f of readdirSync(join(ROOT, DRILL_DIR))) {
+      if (!f.endsWith('.json')) continue;
+      let r;
+      try { r = JSON.parse(read(`${DRILL_DIR}/${f}`)); } catch { continue; }
+      const at = Date.parse(r.at ?? '');
+      if (Number.isFinite(at) && (!newest || at > newest.at)) newest = { at, file: f, verdict: r.verdict };
+    }
+  } catch { /* no directory: reported below */ }
+  const now = process.env.OPENWOP_DRILL_AGE_NOW ? Date.parse(process.env.OPENWOP_DRILL_AGE_NOW) : Date.now();
+  if (!newest) {
+    console.log(`  WARN restore-drill: no drill recorded in ${DRILL_DIR}; run one (deploy/RESTORE.md) and record it with --record`);
+  } else {
+    const days = Math.floor((now - newest.at) / 86_400_000);
+    if (days > DRILL_OVERDUE_DAYS) console.log(`  WARN restore-drill: the newest drill (${newest.file}) is ${days} days old, over ${DRILL_OVERDUE_DAYS}; run the quarterly drill (ADR 1218 D6)`);
+    else if (newest.verdict !== 'PASS') console.log(`  WARN restore-drill: the newest drill (${newest.file}) did not pass (verdict ${newest.verdict ?? 'missing'})`);
+    else console.log(`  restore-drill: newest drill ${newest.file} passed, ${days} days old`);
+  }
+}
 
 if (fail.length) {
   console.error('✗ migration-integrity: FAILED\n  - ' + fail.join('\n  - '));

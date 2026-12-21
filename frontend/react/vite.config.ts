@@ -5,7 +5,8 @@ import { existsSync, readFileSync } from 'node:fs';
 // The repo-root generator. `tsconfig.json` includes only `src/**` and `e2e/**`,
 // so this config file is transformed by esbuild and never type-checked — no
 // suppression is needed or wanted here.
-import { generate } from '../../scripts/gen-distribution.mjs';
+import { generate, refuseForkProofBuild } from '../../scripts/gen-distribution.mjs';
+import { DEFAULT_EXCLUDE_OVERLAY } from '../../scripts/lib/fork-signal.mjs';
 import {
   DEFAULT_PRECACHE_MAX_KB,
   buildOfflineTable,
@@ -64,7 +65,10 @@ const canonicalTileRegistry = resolve(__dirname, 'src/features/dashboardTiles.re
 // declarations from. Set by distributionPlugin below.
 let composedRegistrySource: string | null = null;
 const distributionPlugin = (() => {
-  if (distributionName === 'default') return [];
+  // ADR 1241 G4 fork overlay (2026-12-20): a FORK's default drops the steward-only
+  // ids its adopter lists in distributions/adopter/default-exclude.json, so its
+  // default build is generated too. Upstream never has that file: no change there.
+  if (distributionName === 'default' && !existsSync(resolve(__dirname, '../..', DEFAULT_EXCLUDE_OVERLAY))) return [];
   const canonical = canonicalRegistry;
   // GENERATE HERE rather than reading `registry.distribution.ts` off disk.
   //
@@ -82,6 +86,7 @@ const distributionPlugin = (() => {
   // `npm run build` can no longer disagree. The backend wrapper already runs
   // the generator itself (backend/typescript/scripts/build.mjs) — this closes
   // the same hole on the frontend side.
+  refuseForkProofBuild(distributionName); // #7146 review: a fork never builds a proofOnly manifest
   const { generated, frontendSource, frontendTilesSource } = generate(distributionName, { write: false });
   if (!generated || !frontendSource) return [];
   composedRegistrySource = frontendSource;

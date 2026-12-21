@@ -13,6 +13,7 @@
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AngleMatrixSection } from './AngleMatrix.js';
+import { CopyBankSection } from './CopyBankSection.js';
 import { useTranslation } from 'react-i18next';
 import { Notice } from '../../ui/Notice.js';
 import { StateCard } from '../../ui/StateCard.js';
@@ -48,12 +49,16 @@ export function IntelWorkspace({ brief, onError, onOpenStrategist }: {
   // GEN-10 — the matrix is re-read after an angle is deleted or a hook changes status.
   const [matrixKey, setMatrixKey] = useState(0);
   const bumpMatrix = useCallback(() => setMatrixKey((k) => k + 1), []);
+  // ADR 1270 P2 — new copy-bank lines re-read the hook bank (they land there) and the matrix.
+  const [bankKey, setBankKey] = useState(0);
+  const onCopyLines = useCallback(() => { setBankKey((k) => k + 1); bumpMatrix(); }, [bumpMatrix]);
   return (
     <div>
       <EvidenceSection t={t} briefId={brief.id} onError={onError} onOpenStrategist={onOpenStrategist} />
       <AnglesSection t={t} briefId={brief.id} onError={onError} onChanged={bumpMatrix} />
       <AngleMatrixSection briefId={brief.id} orgId={brief.orgId} refreshKey={matrixKey} />
-      <HookBankSection t={t} orgId={brief.orgId} onError={onError} onChanged={bumpMatrix} />
+      <CopyBankSection briefId={brief.id} onError={onError} onLinesChanged={onCopyLines} />
+      <HookBankSection key={bankKey} t={t} orgId={brief.orgId} onError={onError} onChanged={bumpMatrix} />
       <TargetingSection t={t} briefId={brief.id} onError={onError} />
     </div>
   );

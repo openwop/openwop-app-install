@@ -19,6 +19,7 @@
  * across instances + restart-durable, like the roster/kanban surfaces.
  */
 
+import type { PlanExemptScope } from './operatorPlanExemption.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
@@ -1673,7 +1674,7 @@ export type ContentApprovalHandler = (
   outcome: 'approved' | 'rejected',
   /** `isSuperadmin`: computed at the HTTP boundary (`decidedBySuperadmin`). The
    *  handler honours it ONLY for the reserved system-site org (MyndHyve B2). */
-  opts: { decidedByUserId?: string; note?: string; isSuperadmin?: boolean },
+  opts: { decidedByUserId?: string; note?: string; isSuperadmin?: boolean; exemption?: PlanExemptScope },
 ) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
 
 let contentApprovalHandler: ContentApprovalHandler | null = null;
@@ -2197,6 +2198,9 @@ export async function createChangeSetApprovalOnce(input: {
   proposedBy: string;
   proposal: string;
   policy?: ApprovalPolicy;
+  /** ADR 1154 P6 — the request's campaign (checked to be of this org when the
+   *  request was made), so the review shows in that campaign's Review step. */
+  campaignId?: string;
 }): Promise<{ approval: PendingApproval; created: boolean }> {
   const approval: PendingApproval = {
     approvalId: input.approvalId,
@@ -2213,6 +2217,7 @@ export async function createChangeSetApprovalOnce(input: {
     changeSetSourceVersions: input.sourceVersions,
     changeSetProposedBy: input.proposedBy,
     proposal: input.proposal,
+    ...(input.campaignId ? { campaignId: input.campaignId } : {}),
     ...(input.policy ? { policy: input.policy } : {}),
     status: 'pending',
     createdAt: nowIso(),

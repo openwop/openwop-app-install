@@ -9,7 +9,7 @@
  */
 
 import { toGeminiFunctionDeclaration } from './geminiSchema.js';
-import type { ContentPart } from './dispatch.js';
+import { googleThinkingConfig, googleThinkingPlan, rememberGoogleThinkingShape, type ContentPart, type GoogleThinkingShape } from './dispatch.js';
 import type { ToolDef, ToolsRoundRequest, ToolsRoundResult } from './dispatchAnthropicTools.js';
 import { createLogger } from '../observability/logger.js';
 import { googleHostToolCallId, type GoogleNativeContent } from './googleToolRoundSession.js';
@@ -271,7 +271,14 @@ export async function dispatchGoogleToolsRound(req: ToolsRoundRequest, native?: 
     throw new Error('google_native_continuation_invalid');
   }
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(req.model)}:generateContent`;
-  const res = await fetch(url, {
+  // C6 (2026-12-20) — the same thinking ladder as the chat lane (`dispatchGoogle`):
+  // thinking off by default, walking budget 0 → level minimal → no config on a 400
+  // INVALID_ARGUMENT. Before, a tool round sent no thinkingConfig, so a Gemini 3.x
+  // model thought at its own default on every round.
+  const plan = googleThinkingPlan(req.model, false);
+  let rung = plan.start;
+  const startedAt = Date.now();
+  const send = (shape: GoogleThinkingShape): Promise<Response> => fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': req.apiKey },
     body: JSON.stringify({
@@ -294,18 +301,36 @@ export async function dispatchGoogleToolsRound(req: ToolsRoundRequest, native?: 
         // with functionDeclarations; the grounded answer returns as text.
         ...(req.webSearch ? [{ googleSearch: {} }] : []),
       ],
-      generationConfig: { maxOutputTokens: req.maxTokens ?? 4096 },
+      generationConfig: {
+        // As the chat lane: with no thinkingConfig a reasoning model may spend the cap on thought.
+        maxOutputTokens: req.maxTokens ?? (shape === 'none' && plan.isReasoningModel ? 8192 : 4096),
+        ...(googleThinkingConfig(shape) ? { thinkingConfig: googleThinkingConfig(shape) } : {}),
+      },
     }),
     ...(req.signal ? { signal: req.signal } : {}),
   });
+  let res = await send(plan.ladder[rung]!);
+  let errBody: string | undefined;
+  while (!res.ok && res.status === 400 && plan.ladder[rung] !== 'none') {
+    // Read only to classify. A native request may be echoed back, so the text is
+    // never logged or thrown (see below).
+    errBody = await res.text().catch(() => '');
+    if (!/INVALID_ARGUMENT/.test(errBody) || rung + 1 >= plan.ladder.length) break;
+    rung += 1;
+    errBody = undefined;
+    log.warn('google_thinking_config_rejected_trying_next_shape', { model: req.model, next: plan.ladder[rung], lane: 'tools' });
+    res = await send(plan.ladder[rung]!);
+  }
+  const fetchMs = Date.now() - startedAt;
+  if (res.ok && rung > 0) rememberGoogleThinkingShape(plan.memoKey, plan.ladder[rung]!);
   if (!res.ok) {
     if (native) {
       // A provider may echo a rejected signed request. Never put opaque native
       // contents into public errors, logs or invocation failure envelopes.
-      try { await res.body?.cancel(); } catch { /* preserve original status */ }
+      if (errBody === undefined) { try { await res.body?.cancel(); } catch { /* preserve original status */ } }
       throw new Error(`google_${res.status}: native request failed`);
     }
-    const body = await res.text();
+    const body = errBody ?? await res.text();
     throw new Error(`google_${res.status}: ${body.slice(0, 300)}`);
   }
   const data = (await res.json()) as {
@@ -315,7 +340,7 @@ export async function dispatchGoogleToolsRound(req: ToolsRoundRequest, native?: 
       // Native Google Search grounding sources (ADR 0101 Phase 2).
       groundingMetadata?: { groundingChunks?: Array<{ web?: { uri?: string; title?: string } }> };
     }>;
-    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
   };
   const refused = ['safety', 'content_filter', 'refusal'].includes((data.candidates?.[0]?.finishReason ?? '').toLowerCase());
   // Validate and stage bounded native parts BEFORE text joining / call projection.
@@ -341,6 +366,11 @@ export async function dispatchGoogleToolsRound(req: ToolsRoundRequest, native?: 
     finishReason: data.candidates?.[0]?.finishReason ?? null,
     maxTokens: req.maxTokens ?? 4096,
     outputTokens: data.usageMetadata?.candidatesTokenCount ?? null,
+    // C6 — where a slow round's time goes: hidden thought, a large prompt, or the wait.
+    thoughtTokens: data.usageMetadata?.thoughtsTokenCount ?? null,
+    promptTokens: data.usageMetadata?.promptTokenCount ?? null,
+    thinkingShape: plan.ladder[rung],
+    fetchMs,
     structuredToolCalls: toolUses.length,
     visibleChars: text.length,
     citations: citations.length,

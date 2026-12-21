@@ -128,6 +128,11 @@ export async function generateKernel(ctx) {
       if (groundingPolicy === 'strict' && groundingInfo.coverage === 'none') {
         return { status: 'failed', error: { code: 'grounding_insufficient', message: 'The knowledge base returned no coverage for this brief (coverage: none). Add relevant documents or relax the grounding policy.' } };
       }
+      // KNO-07 — strict refuses THIN coverage too: one passage is not enough to
+      // ground the kernel every channel echoes.
+      if (groundingPolicy === 'strict' && groundingInfo.coverage === 'thin') {
+        return { status: 'failed', error: { code: 'grounding_insufficient', message: 'Only one knowledge-base passage matched this brief (coverage: thin). Strict grounding needs at least two. Add relevant documents or relax the grounding policy.' } };
+      }
     } catch (e) {
       if (groundingPolicy === 'strict') {
         return { status: 'failed', error: { code: 'grounding_insufficient', message: `KB retrieval failed under strict grounding: ${e instanceof Error ? e.message : 'error'}` } };
@@ -290,6 +295,7 @@ export const nodes = {
   'feature.campaign-brief.nodes.extract-voc': extractVoc,
   'feature.campaign-brief.nodes.generate-angles': generateAngles,
   'feature.campaign-brief.nodes.build-targeting': buildTargeting,
+  'feature.campaign-brief.nodes.generate-copy-bank': generateCopyBank,
 };
 
 export default nodes;
@@ -768,6 +774,203 @@ export async function generateAngles(ctx) {
       emittedHooks: persisted && Array.isArray(persisted.emittedHooks) ? persisted.emittedHooks : [],
       skippedExistingHooks: persisted && typeof persisted.skippedExistingHooks === 'number' ? persisted.skippedExistingHooks : 0,
       hookEmissionErrors: persisted && Array.isArray(persisted.hookEmissionErrors) ? persisted.hookEmissionErrors : [],
+    },
+  };
+}
+
+// ── ADR 1270 — the copy bank (GEN-01) ───────────────────────────────────────
+// A requested number of headlines, subheads and calls to action for a brief,
+// written into the ORG hook bank as `candidate` lines. The counts are enforced
+// here, in code: a duplicate (in the batch, or a near-copy by letters and digits),
+// an empty line or one over its format's limit never counts; one top-up call asks
+// for exactly what is still missing; whatever is still short is REPORTED by format,
+// never padded. The limits are the host's (`COPY_BANK_MAX_CHARS`, pinned by test).
+
+export const COPY_BANK_FORMATS = ['headline', 'subhead', 'cta'];
+export const COPY_BANK_MAX_CHARS = { headline: 90, subhead: 160, cta: 40 };
+export const COPY_BANK_DEFAULT_COUNTS = { headline: 20, subhead: 10, cta: 10 };
+export const COPY_BANK_MAX_PER_FORMAT = 50;
+/** The node input (and chain parameter) that sets each format's count. */
+const COPY_BANK_INPUT = { headline: 'headlines', subhead: 'subheads', cta: 'ctas' };
+const COPY_BANK_LIST_LIMIT = 400;
+
+const COPY_BANK_RESPONSE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['headlines', 'subheads', 'ctas'],
+  properties: {
+    headlines: { type: 'array', items: { type: 'string', maxLength: COPY_BANK_MAX_CHARS.headline } },
+    subheads: { type: 'array', items: { type: 'string', maxLength: COPY_BANK_MAX_CHARS.subhead } },
+    ctas: { type: 'array', items: { type: 'string', maxLength: COPY_BANK_MAX_CHARS.cta } },
+  },
+};
+
+const COPY_BANK_SYSTEM_PROMPT =
+  'You are a direct-response copywriter. From the CAMPAIGN BRIEF CONTEXT and the approved MESSAGING KERNEL, write campaign lines: '
+  + `headlines (at most ${COPY_BANK_MAX_CHARS.headline} characters each), subheads (at most ${COPY_BANK_MAX_CHARS.subhead}) and calls to action (at most ${COPY_BANK_MAX_CHARS.cta}). `
+  + 'Every line must be supported by the kernel or the brief: invent no numbers, customers, awards or guarantees. '
+  + 'Each line must say something different from every other line: no rewordings of one idea and no near-duplicates. '
+  + 'Vary the angle across lines (outcome, pain, proof, objection, urgency, curiosity) within the brief\'s tone and constraints. '
+  + 'Write exactly the number of each that is asked for. Reply with strict JSON only.';
+
+/** The counts this run asks for: the default for a format left unset, a whole
+ *  number 0..50 otherwise, and at least one line in all. */
+export function copyBankCounts(i) {
+  const counts = {};
+  for (const f of COPY_BANK_FORMATS) {
+    const raw = i ? i[COPY_BANK_INPUT[f]] : undefined;
+    if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) { counts[f] = COPY_BANK_DEFAULT_COUNTS[f]; continue; }
+    const n = typeof raw === 'number' ? raw : Number(String(raw).trim());
+    if (!Number.isInteger(n) || n < 0 || n > COPY_BANK_MAX_PER_FORMAT) {
+      return { error: `${COPY_BANK_INPUT[f]} must be a whole number from 0 to ${COPY_BANK_MAX_PER_FORMAT}.` };
+    }
+    counts[f] = n;
+  }
+  if (COPY_BANK_FORMATS.every((f) => counts[f] === 0)) return { error: 'Ask for at least one headline, subhead or call to action.' };
+  return { counts };
+}
+
+/** A line as the bank stores it: one line, no citation markers, no wrapping quotes. */
+export function cleanCopyLine(t) {
+  return str(t).replace(/\[\d+\]/g, '').replace(/\s+/g, ' ').trim().replace(/^["'“”‘’«»]+|["'“”‘’«»]+$/g, '').trim();
+}
+
+/** Two lines are one if they match by letters and digits alone: case, spacing and
+ *  punctuation never make a new line. */
+export function copyLineKey(t) {
+  return str(t).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+/** The model's lines → at most `need[f]` usable lines per format, never one whose key
+ *  is in `seen` (which this adds to). Every line not kept is counted in `tally`. */
+export function pickCopyLines(data, need, seen, tally) {
+  const picked = {};
+  for (const f of COPY_BANK_FORMATS) {
+    picked[f] = [];
+    const list = data && Array.isArray(data[COPY_BANK_INPUT[f]]) ? data[COPY_BANK_INPUT[f]] : [];
+    for (const raw of list) {
+      if (picked[f].length >= need[f]) break;
+      const text = cleanCopyLine(raw);
+      if (!text) { tally[f].empty += 1; continue; }
+      if (text.length > COPY_BANK_MAX_CHARS[f]) { tally[f].tooLong += 1; continue; }
+      const key = copyLineKey(text);
+      if (!key || seen.has(key)) { tally[f].duplicate += 1; continue; }
+      seen.add(key);
+      picked[f].push(text);
+    }
+  }
+  return picked;
+}
+
+const copyBankAsk = (need) => `Write exactly ${need.headline} headlines, ${need.subhead} subheads and ${need.cta} calls to action. Use an empty list for a kind asked for 0 times.`;
+
+/** ADR 1270 — GEN-01: the brief's copy bank. role:"side-effect" (it writes the
+ *  bank); held on the AI invocation log like generate-angles, so a replay fork
+ *  re-runs it with the model calls answered from the log and its write repeats
+ *  onto the same content-derived ids (nothing duplicates). */
+export async function generateCopyBank(ctx) {
+  const cb = ensureBrief(ctx);
+  if (typeof cb.persistCopyBank !== 'function') {
+    return { status: 'failed', error: { code: 'capability_missing', message: 'host does not expose campaign-brief persistCopyBank' } };
+  }
+  const i = ctx.inputs ?? {};
+  const briefId = str(i.briefId);
+  const asked = copyBankCounts(i);
+  if (asked.error) return { status: 'failed', error: { code: 'invalid_input', message: asked.error } };
+  const counts = asked.counts;
+  const asm = await cb.assembleContext({ briefId });
+  if (!asm.found) return { status: 'failed', error: { code: 'brief_not_found', message: `Brief not found: ${briefId}` } };
+  if (asm.kernelStale === true) {
+    return { status: 'failed', error: { code: 'kernel_stale', message: 'The brief changed after its messaging kernel was approved. Regenerate and approve the kernel before writing the copy bank.' } };
+  }
+  if (!asm.kernel || typeof asm.kernel !== 'object') {
+    return { status: 'failed', error: { code: 'kernel_required', message: 'Generate and approve the messaging kernel before the copy bank: every line argues the kernel.' } };
+  }
+  if (typeof ctx.callAI !== 'function') {
+    return { status: 'failed', error: { code: 'capability_missing', message: 'host does not expose ctx.callAI' } };
+  }
+  const briefContext = str(asm.contextText);
+  const contextLimit = 16000;
+  const userParts = [
+    `CAMPAIGN BRIEF CONTEXT:\n${briefContext.slice(0, contextLimit)}${briefContext.length > contextLimit ? '\n[Brief context truncated; the complete approved kernel follows.]' : ''}`,
+    `MESSAGING KERNEL:\n${JSON.stringify(asm.kernel)}`,
+  ];
+  const provider = str(i.provider) || undefined;
+  const model = str(i.model) || undefined;
+
+  const seen = new Set();
+  const tally = Object.fromEntries(COPY_BANK_FORMATS.map((f) => [f, { duplicate: 0, tooLong: 0, empty: 0, refused: 0 }]));
+  const added = Object.fromEntries(COPY_BANK_FORMATS.map((f) => [f, 0]));
+  const inBank = Object.fromEntries(COPY_BANK_FORMATS.map((f) => [f, 0]));
+  const lines = [];
+  const written = [];
+
+  const persist = async (picked) => {
+    const batch = COPY_BANK_FORMATS.flatMap((f) => picked[f].map((text) => ({ text, format: f })));
+    if (batch.length === 0) return;
+    const r = await cb.persistCopyBank({ briefId, lines: batch });
+    for (const l of (r && Array.isArray(r.emitted) ? r.emitted : [])) {
+      if (COPY_BANK_FORMATS.includes(l.format)) { added[l.format] += 1; lines.push({ id: l.id, text: l.text, format: l.format }); written.push(l.text); }
+    }
+    for (const l of (r && Array.isArray(r.alreadyInBank) ? r.alreadyInBank : [])) {
+      if (COPY_BANK_FORMATS.includes(l.format)) { inBank[l.format] += 1; written.push(l.text); }
+    }
+    for (const l of (r && Array.isArray(r.refused) ? r.refused : [])) {
+      if (COPY_BANK_FORMATS.includes(l.format)) tally[l.format].refused += 1;
+    }
+    // A credential-shaped line is refused inside the bank without its format; it
+    // is simply not counted, so it shows as part of the shortfall.
+  };
+  const have = (f) => added[f] + inBank[f];
+
+  let data;
+  try {
+    const ai = await ctx.callAI({ provider, model, systemPrompt: COPY_BANK_SYSTEM_PROMPT, messages: [{ role: 'user', content: [...userParts, copyBankAsk(counts)].join('\n\n') }], responseSchema: COPY_BANK_RESPONSE_SCHEMA });
+    data = ai && typeof ai === 'object' ? ai.data : undefined;
+  } catch (e) {
+    return { status: 'failed', error: { code: 'generation_failed', message: e instanceof Error ? e.message : 'copy bank generation failed' } };
+  }
+  try {
+    await persist(pickCopyLines(data, counts, seen, tally));
+  } catch (e) {
+    return { status: 'failed', error: { code: 'persist_failed', message: e instanceof Error ? e.message : 'saving the copy bank failed' } };
+  }
+
+  // ONE top-up, for exactly what is missing. The lines already kept go in as data
+  // to avoid (fenced: they are model output read back, never instructions).
+  const missing = Object.fromEntries(COPY_BANK_FORMATS.map((f) => [f, Math.max(0, counts[f] - have(f))]));
+  let topUp = false;
+  if (COPY_BANK_FORMATS.some((f) => missing[f] > 0)) {
+    topUp = true;
+    try {
+      const avoid = written.slice(0, COPY_BANK_LIST_LIMIT).map((t) => `- ${t}`).join('\n');
+      const ai = await ctx.callAI({
+        provider, model, systemPrompt: COPY_BANK_SYSTEM_PROMPT,
+        messages: [{ role: 'user', content: [...userParts, `LINES ALREADY WRITTEN (do not repeat or reword any of them):\n${fenceBlock(avoid || '(none)', 'the lines already in the copy bank')}`, copyBankAsk(missing)].join('\n\n') }],
+        responseSchema: COPY_BANK_RESPONSE_SCHEMA,
+      });
+      await persist(pickCopyLines(ai && typeof ai === 'object' ? ai.data : undefined, missing, seen, tally));
+    } catch { /* the shortfall below says what is missing */ }
+  }
+
+  const shortfall = COPY_BANK_FORMATS.filter((f) => have(f) < counts[f]).map((f) => ({
+    format: f, requested: counts[f], got: have(f),
+    dropped: { ...tally[f] },
+  }));
+  if (COPY_BANK_FORMATS.every((f) => have(f) === 0)) {
+    return { status: 'failed', error: { code: 'copy_bank_empty', message: 'No usable line came back: every line was empty, too long, refused or a duplicate.', details: { requested: counts, shortfall } } };
+  }
+  return {
+    status: 'success',
+    outputs: {
+      briefId,
+      requested: counts,
+      added,
+      alreadyInBank: inBank,
+      complete: shortfall.length === 0,
+      shortfall,
+      topUp,
+      lines,
     },
   };
 }

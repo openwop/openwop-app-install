@@ -147,6 +147,8 @@ export const messages = {
   crmHint: 'Contacts + triage',
   cdpLabel: 'CDP',
   cdpHint: 'Resolve a customer by any identifier',
+  destinationSyncLabel: 'Destination Sync',
+  destinationSyncHint: 'Field mapping and CDC watermarks for downstream syncs',
   csmLabel: 'CSM',
   csmHint: 'Customer-success accounts',
   entitiesLabel: 'Entities',

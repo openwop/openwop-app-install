@@ -6,7 +6,7 @@
  */
 import { beforeEach, expect, it } from 'vitest';
 import type { Storage } from '../src/storage/storage.js';
-import { DurableCollection, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import { DurableCollection, initHostExtPersistence, registerExpiresOf, setNamespaceRetentionWindow } from '../src/host/hostExtPersistence.js';
 
 export interface RawKvRow {
   ns: string | null;
@@ -41,6 +41,7 @@ export function defineKvColumnsSpec(lane: KvColumnsLane): void {
   const used = [
     key('a'), key('b'), `hostextidx:${name}:tA:a`, `hostextidx:${name}:tB:b`,
     `hostext:${lane.ns}:plain:a`, `${lane.ns}:raw:new`,
+    `hostext:${lane.ns}:cls:a`, `hostextidx:${lane.ns}:cls:tA:a`, `hostext:${lane.ns}:own:a`,
   ];
   beforeEach(async () => {
     initHostExtPersistence(lane.storage());
@@ -116,5 +117,62 @@ export function defineKvColumnsSpec(lane: KvColumnsLane): void {
     await c.put({ id: 'a', tenantId: 'tA', n: 1 });
     expect(await c.get('a')).toEqual({ id: 'a', tenantId: 'tA', n: 1 });
     expect(await lane.storage().kvGet(key('a'))).toBe(JSON.stringify({ id: 'a', tenantId: 'tA', n: 1 }));
+  });
+
+  // ADR 1220 D4 (RET-3) — `expires_at` is written at the write seam.
+  const DAY = 86_400_000;
+  const near = (iso: string | null | undefined, target: number): boolean =>
+    typeof iso === 'string' && Math.abs(Date.parse(iso) - target) < 60_000;
+
+  it('ADR 1220 D4: a class namespace stamps expires_at = write + window on put and CAS, and a later write refreshes it', async () => {
+    const ns = `${lane.ns}:cls`;
+    setNamespaceRetentionWindow(ns, 30 * DAY);
+    try {
+      const c = new DurableCollection<Row>(ns, (r) => r.id, undefined, (r) => r.tenantId);
+      await c.put({ id: 'a', tenantId: 'tA', n: 1 });
+      const first = await lane.raw(`hostext:${ns}:a`);
+      expect(near(first?.expires_at, Date.now() + 30 * DAY)).toBe(true);
+      // The index marker is scaffolding: it never carries an expiry.
+      expect((await lane.raw(`hostextidx:${ns}:tA:a`))?.expires_at ?? null).toBeNull();
+      await lane.storage().kvSet(`hostext:${ns}:a`, JSON.stringify({ id: 'a', tenantId: 'tA', n: 1 }), { expiresAt: '2000-01-01T00:00:00.000Z' });
+      const cur = await c.get('a');
+      expect(await c.compareAndSwap(cur, { id: 'a', tenantId: 'tA', n: 2 })).toBe(true);
+      expect(near((await lane.raw(`hostext:${ns}:a`))?.expires_at, Date.now() + 30 * DAY)).toBe(true);
+    } finally {
+      setNamespaceRetentionWindow(ns, null);
+    }
+  });
+
+  it('ADR 1220 D4: expiresOf wins over the class; null CLEARS the stamp, undefined keeps it', async () => {
+    const ns = `${lane.ns}:own`;
+    interface Own { id: string; exp?: string | null }
+    setNamespaceRetentionWindow(ns, 30 * DAY);
+    registerExpiresOf<Own>(ns, (r) => r.exp);
+    try {
+      const c = new DurableCollection<Own>(ns, (r) => r.id);
+      await c.put({ id: 'a', exp: '2031-02-03T04:05:06.000Z' });
+      expect((await lane.raw(`hostext:${ns}:a`))?.expires_at).toBe('2031-02-03T04:05:06.000Z');
+      await c.put({ id: 'a' }); // undefined: keep
+      expect((await lane.raw(`hostext:${ns}:a`))?.expires_at).toBe('2031-02-03T04:05:06.000Z');
+      await c.put({ id: 'a', exp: null }); // null: clear
+      expect((await lane.raw(`hostext:${ns}:a`))?.expires_at ?? null).toBeNull();
+    } finally {
+      registerExpiresOf<Own>(ns, () => undefined);
+      setNamespaceRetentionWindow(ns, null);
+    }
+  });
+
+  it('ADR 1220 D4: a raw write clears expires_at with null (kvSet and CAS) and keeps it when absent', async () => {
+    const k = `${lane.ns}:raw:new`;
+    await lane.storage().kvSet(k, 'x', { expiresAt: '2030-01-01T00:00:00.000Z' });
+    await lane.storage().kvSet(k, 'y');
+    expect((await lane.raw(k))?.expires_at).toBe('2030-01-01T00:00:00.000Z');
+    await lane.storage().kvSet(k, 'z', { expiresAt: null });
+    expect((await lane.raw(k))?.expires_at ?? null).toBeNull();
+    await lane.storage().kvSet(k, 'z', { expiresAt: '2030-01-01T00:00:00.000Z' });
+    const res = await lane.storage().kvCompareAndSwap(k, 'z', 'w', { expiresAt: null });
+    expect(res.swapped).toBe(true);
+    expect((await lane.raw(k))?.expires_at ?? null).toBeNull();
+    await lane.storage().kvDelete(k);
   });
 }

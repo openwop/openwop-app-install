@@ -52,6 +52,7 @@ import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { CALLER_AI_DEFAULT_KEYS, CALLER_LINKAGE_KEYS } from './runLinkage.js';
+import { ANON_ACTOR_KEYS } from './runDispatch.js';
 
 const log = createLogger('scheduleDaemon');
 
@@ -233,7 +234,8 @@ export async function fireJob(
           // the scheduler route stripped it must not plant cards on each fire).
           // Nor the run's AI key: a job saved before the route refused it must not
           // choose which stored secret pays for every run it fires (runLinkage.ts).
-          Object.entries(job.metadata ?? {}).filter(([k]) => k !== 'heartbeat' && k !== 'kanban' && k !== 'approval' && k !== 'schedule' && !(CALLER_LINKAGE_KEYS as readonly string[]).includes(k) && !(CALLER_AI_DEFAULT_KEYS as readonly string[]).includes(k)),
+          // Nor the anon-actor markers (RFC 0132): a fired run is never a visitor's turn.
+          Object.entries(job.metadata ?? {}).filter(([k]) => k !== 'heartbeat' && k !== 'kanban' && k !== 'approval' && k !== 'schedule' && !(CALLER_LINKAGE_KEYS as readonly string[]).includes(k) && !(CALLER_AI_DEFAULT_KEYS as readonly string[]).includes(k) && !(ANON_ACTOR_KEYS as readonly string[]).includes(k)),
         ),
         schedule: {
           jobId: job.jobId,

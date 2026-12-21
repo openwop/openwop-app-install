@@ -1,6 +1,6 @@
 # ADR 1220 — Feature store: declared indexes, the value cap, row expiry, and the query budget
 
-Status: Proposed
+Status: Accepted. P3 (the D4 writer) implemented 2026-12-20, without its index; see the P3 record below
 Date: 2026-12-03
 Plan tasks: DOC-6, DOC-10, DOC-11, RET-3 (the writer), CON-4
 
@@ -298,6 +298,28 @@ es, fr, pt-BR.
 
 P8 on Postgres is **blocked on** `kv-json-copy` and the verification sweep
 finishing on the install. The fallback runs meanwhile.
+
+### P3 record (2026-12-20)
+
+**Built.** `KvWriteMeta.expiresAt` is `string | null | undefined`. Both adapters
+bind one clear flag (`kvExpiryClear`) beside the COALESCE, in the kv upsert and
+the CAS update; the fenced path shares those statements. `DurableCollection`'s
+`writeMeta` stamps from `namespaceExpiresAt` (`hostExtPersistence.ts`):
+`registerExpiresOf` first, else the class window `declareCollection` set with
+`setNamespaceRetentionWindow`, else nothing. Markers carry no meta, so no expiry.
+The map lives in `hostExtPersistence.ts` because `dataCatalog.ts` imports it.
+
+**Tests.** Cases in `_adr1180KvColumnsSpec.ts`, run on SQLite, pg-mem and live
+Postgres: stamped on put and CAS, refreshed by the next write, marker unstamped,
+`expiresOf` wins, `null` clears and absent keeps (collection and raw kvSet and
+CAS). The fold case in `adr1180-kv-columns.test.ts` checks the stamp moves
+unchanged. Sabotage: the clear flag dropped.
+
+> **CORRECTED 2026-12-20 (P3 as built): the index is NOT in P3.** The plan put
+> `host_ext_kv_ns_expires` in P3's migration pair. Its only reader is ADR 1221's
+> sweep (P2/P3, not started), and a migration pair is a release-gated schema
+> step with its own review. It ships with the sweep's first PR instead. Until
+> then the stamps are written and read by nothing: no row is deleted by them.
 
 ## A+ exit test
 

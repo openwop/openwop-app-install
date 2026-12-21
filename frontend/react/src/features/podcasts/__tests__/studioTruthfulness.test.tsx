@@ -45,9 +45,23 @@ vi.mock('../../../ui/announce.js', () => ({ announce: announceSpy }));
 vi.mock('../../../ui/confirm.js', () => ({ confirm: confirmSpy }));
 const { toastError } = vi.hoisted(() => ({ toastError: vi.fn() }));
 vi.mock('../../../ui/toast.js', () => ({ toast: { success: vi.fn(), error: toastError, info: vi.fn() } }));
+// ADR 0562 P3b — the ingest sub-toggle is OFF unless a case turns it on.
+const ingest = vi.hoisted(() => ({ on: false }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
   ...(await orig<typeof import('../../../featureToggles/FeatureAccessContext.js')>()),
-  useFeatureAccess: () => makeFeatureAccess(),
+  useFeatureAccess: (id: string) => id === 'podcasts-ai-ingest'
+    ? makeFeatureAccess(ingest.on ? {} : { enabled: false, status: 'off' })
+    : makeFeatureAccess(),
+}));
+const { uploadMediaAsset, stageComposerDraft, navigateSpy } = vi.hoisted(() => ({ uploadMediaAsset: vi.fn(), stageComposerDraft: vi.fn(), navigateSpy: vi.fn() }));
+vi.mock('../../../client/mediaClient.js', async (orig) => ({
+  ...(await orig<typeof import('../../../client/mediaClient.js')>()),
+  uploadMediaAsset,
+}));
+vi.mock('../../../chat/composerSeed.js', () => ({ stageComposerDraft }));
+vi.mock('react-router-dom', async (orig) => ({
+  ...(await orig<typeof import('react-router-dom')>()),
+  useNavigate: () => navigateSpy,
 }));
 
 import { PodcastStudioPage } from '../PodcastStudioPage.js';
@@ -85,7 +99,7 @@ async function mount(): Promise<void> {
 
 const episodeItem = (): HTMLElement => screen.getByText('Episode One').closest('li') as HTMLElement;
 
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); ingest.on = false; });
 beforeEach(() => vi.clearAllMocks());
 
 describe('ADR 1115 D10 — failure copy', () => {
@@ -222,5 +236,48 @@ describe('ADR 1115 D10 — regrade fixes', () => {
     await act(async () => {});
     expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(setShowPublished).not.toHaveBeenCalled();
+  });
+});
+
+describe('ADR 0562 P3b — bring in a recording', () => {
+  it('is not offered with the ingest toggle off, nor to a read-only member', async () => {
+    arm(() => [EPISODE()]);
+    await mount();
+    expect(screen.queryByText('Bring in a recording')).toBeNull();
+    cleanup();
+    ingest.on = true;
+    arm(() => [EPISODE()], { canWrite: false });
+    await mount();
+    expect(screen.queryByText('Bring in a recording')).toBeNull();
+  });
+
+  it('uploads the audio owned by the project, then opens the Producer in the one chat with the link staged', async () => {
+    ingest.on = true;
+    uploadMediaAsset.mockResolvedValue('/host/openwop-app/assets/tok123');
+    arm(() => [EPISODE()]);
+    await mount();
+    const card = screen.getByText('Bring in a recording').closest('.surface-card') as HTMLElement;
+    fireEvent.change(within(card).getByLabelText('Project'), { target: { value: 'nb1' } });
+    const file = new File([new Uint8Array([1, 2, 3])], 'interview.m4a', { type: 'audio/x-m4a' });
+    fireEvent.change(card.querySelector('input[type="file"]') as HTMLInputElement, { target: { files: [file] } });
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: /Upload and open the Producer/ })); });
+    await act(async () => { await Promise.resolve(); });
+    expect(uploadMediaAsset).toHaveBeenCalledWith(expect.any(String), 'audio/mp4', 'interview.m4a', { orgId: 'o1', ownerSubject: { kind: 'project', id: 'nb1' } });
+    expect(stageComposerDraft).toHaveBeenCalledWith(expect.stringContaining('/host/openwop-app/assets/tok123'));
+    expect(stageComposerDraft.mock.calls[0]![0]).toContain('nb1');
+    expect(navigateSpy).toHaveBeenCalledWith('/?agent=vendor.openwop-app.podcasts.agents.producer');
+  });
+
+  it('refuses a non-audio file before uploading anything', async () => {
+    ingest.on = true;
+    arm(() => [EPISODE()]);
+    await mount();
+    const card = screen.getByText('Bring in a recording').closest('.surface-card') as HTMLElement;
+    fireEvent.change(within(card).getByLabelText('Project'), { target: { value: 'nb1' } });
+    fireEvent.change(card.querySelector('input[type="file"]') as HTMLInputElement, { target: { files: [new File(['x'], 'notes.pdf', { type: 'application/pdf' })] } });
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: /Upload and open the Producer/ })); });
+    expect(uploadMediaAsset).not.toHaveBeenCalled();
+    expect(navigateSpy).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledWith(expect.stringContaining('audio file'));
   });
 });

@@ -5,7 +5,8 @@
 #
 # Writes backend/typescript/test/fixtures/upgrade/<version>[-<variant>]/:
 #   sqlite.db.gz      the release's SQLite file (VACUUM INTO, gzip -9 -n)
-#   postgres.sql.gz   a plain pg_dump of the release's Postgres database
+#   postgres.sql.gz   a plain pg_dump of the release's Postgres database; NOT committed:
+#                     upload it with scripts/upgrade-fixture/pg-dumps.mjs push (P6a)
 #   manifest.json     version, tag commit, schema versions, PostgreSQL major,
 #                     row counts per table per backend, what was seeded, file hashes
 #
@@ -201,3 +202,6 @@ writeFileSync(`${e.FX_OUT}/manifest.json`, JSON.stringify(manifest, null, 2) + "
 '
 echo "== wrote $OUT"
 ls -l "$OUT"
+# The Postgres dump is not committed (git ignores it): it lives on the
+# upgrade-fixtures release, fetched by the hash in manifest.json (ADR 1215 P6a).
+echo "next: node scripts/upgrade-fixture/pg-dumps.mjs push $NAME   (then commit manifest.json and sqlite.db.gz)"

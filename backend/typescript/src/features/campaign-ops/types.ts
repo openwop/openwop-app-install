@@ -272,6 +272,11 @@ export interface ChangeSet {
   /** ADR 0924 Q2 (P2b) — set when the CLIENT rejected: they asked for changes,
    *  with a comment (the portal requires one). */
   rejectedAs?: 'changes_requested';
+  /** ADR 1258 — set as it is approved: `voter` when the approving member (or, on a
+   *  client-only policy, the link sender) could edit the client and writes it;
+   *  `author` when they could not, so it is written as the member who sent it for
+   *  review. Holds no person: `writerOf` reads the person from the approval. */
+  writtenAs?: 'voter' | 'author';
   /** Campaign Studio GOV-05 — when the person who sent this for review asked
    *  for it back. Set once, as review opens; it drives that review's reminder
    *  and escalation (`approval.ts` `reviewDueLadder`). */

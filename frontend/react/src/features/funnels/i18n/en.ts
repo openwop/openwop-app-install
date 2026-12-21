@@ -174,6 +174,12 @@ export const messages = {
   saveCompletionCta: 'Save completion',
   completionCtaSaved: 'Completion call-to-action saved.',
   completionCtaCleared: 'Completion call-to-action cleared.',
+  // ADR 0559 (A1) — the per-funnel resume-link opt-in.
+  resumeLinksHeading: "Resume links",
+  resumeLinksLabel: "Let visitors copy a link to continue on another device",
+  resumeLinksLede: "When a visitor comes back to this funnel, they can copy a link to the step they left and open it on another device. The link only names the step: it holds no answers and no personal data, and it does not expire.",
+  resumeLinksOnSaved: "Resume links turned on.",
+  resumeLinksOffSaved: "Resume links turned off.",
   colDropOff: 'Drop-off',
   statsLoadFailed: 'Couldn’t load analytics.',
   revenueMixedNote: 'Revenue mixes more than one currency — the total is shown without a symbol; per-step figures show their own currency when it is single.',
@@ -228,6 +234,8 @@ export const messages = {
   viewerResumeBody: "You were on step {{n}} of {{total}} last time.",
   viewerResumeContinue: "Continue from step {{n}}",
   viewerResumeRestart: "Start again",
+  viewerResumeCopyLink: "Copy a link to continue on another device",
+  viewerResumeLinkCopied: "Link copied. Open it on your other device to go on from this step.",
   viewerRetry: 'Try again',
   viewerAdvanceFailed: 'We couldn’t move you to the next step. Your answers are still here — try again.',
   // ADR 0584 (FORM-UX-4) — a step whose form is deleted, unpublished or

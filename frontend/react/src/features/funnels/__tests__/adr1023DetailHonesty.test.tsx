@@ -239,3 +239,42 @@ describe('ANL-04 — typical time per step', () => {
   });
 });
 
+
+/**
+ * ADR 0559 (A1) — the per-funnel resume-link opt-in in the editor. Red when: the box
+ * starts ticked on a funnel that never opted in; ticking it does not save
+ * `resumeLinks: true` (with the loaded `updatedAt`); unticking does not save `false`;
+ * a Viewer can change it.
+ */
+describe('ADR 0559 — the resume-link opt-in', () => {
+  const box = async (): Promise<HTMLInputElement> => (await screen.findByTestId('funnel-resume-links-toggle')) as HTMLInputElement;
+
+  it('is off by default, and ticking it saves the flag', async () => {
+    view();
+    const toggle = await box();
+    expect(toggle.checked).toBe(false);
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    api.getFunnel.mockResolvedValue({ ...FUNNEL, resumeLinks: true });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(api.updateFunnel).toHaveBeenCalledWith('o1', 'f1', { resumeLinks: true, expectedUpdatedAt: FUNNEL.updatedAt }));
+    await waitFor(() => expect(toasts.success).toHaveBeenCalledWith('Resume links turned on.'));
+    await waitFor(() => expect((screen.getByTestId('funnel-resume-links-toggle') as HTMLInputElement).checked).toBe(true));
+  });
+
+  it('unticking an opted-in funnel saves `false`', async () => {
+    api.getFunnel.mockResolvedValue({ ...FUNNEL, resumeLinks: true });
+    view();
+    const toggle = await box();
+    await waitFor(() => expect(toggle.checked).toBe(true));
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    fireEvent.click(toggle);
+    await waitFor(() => expect(api.updateFunnel).toHaveBeenCalledWith('o1', 'f1', { resumeLinks: false, expectedUpdatedAt: FUNNEL.updatedAt }));
+  });
+
+  it('a Viewer cannot change it', async () => {
+    who.scopes = ['workspace:read'];
+    view();
+    expect(await screen.findByText(/funnels are read-only for you/i)).toBeTruthy();
+    expect((await box()).disabled).toBe(true);
+  });
+});

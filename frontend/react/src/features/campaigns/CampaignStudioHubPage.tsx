@@ -1,62 +1,70 @@
 /**
- * Campaign Studio console (ADR 0200 Phase 2) — one destination for the campaign
- * chain: Briefs → Campaigns → Performance → Intelligence.
+ * Campaign Studio (ADR 0200 Phase 2; ADR 1154 D9) — one destination for the
+ * campaign chain.
  *
- * PROJECTS its tabs from the `FEATURES` manifest
- * (`visibleHubRoutes(FEATURES, isVisible, 'campaigns')`) — no second registry, the
- * same single-source gating the nav rail uses. A flat console: no scope pill (the
- * Access Hub's Workspace·Personal axis has no meaning here). Each tab is gated by
- * its own `featureId`, so the console shows only the sub-features enabled for the
- * caller — and a designed empty-state when none are (the admin opted into the
- * console via the `campaigns` toggle but hasn't enabled a sub-feature yet).
+ * ADR 1154 P6 step 3 retired the six tabs. `/campaign-studio` is the guided home:
+ * what needs you, every campaign on its six steps, and the Library. Each old tab's
+ * page keeps its own path (ADR 0200: saved menu overrides keep working), and each
+ * has a way in from the home: Briefs and Campaigns are the home itself, Playbooks,
+ * Operations, Performance and Intelligence are Library cards and links where
+ * their work is (the D9 correction, 2026-12-19).
  *
- * Reading `FEATURES` here is safe: the page is lazy-imported (`routes.tsx`), so by
- * render time the manifest is fully composed (the ModelsHubPage precedent).
- * `routes.tsx` itself must NOT import FEATURES.
+ * An old `?tab=<id>` link (bookmarks, the brief page's own deep links) goes to
+ * that tab's page, carrying the rest of its query. The embedded brief page kept
+ * its own tab in `section` (CC-HUB-1); standalone it is `tab` again.
  *
- * @see docs/adr/0200-feature-chain-consolidation.md §Phase 2
+ * The home is one read under `campaign-orchestration`. With that feature off the
+ * page draws no campaign list; it says why and lists every campaign page that is
+ * on, so none of them is left without a way in.
+ *
+ * The Library and the old-tab redirect PROJECT from the `FEATURES` manifest
+ * (`visibleHubRoutes(FEATURES, isVisible, 'campaigns')`): no second registry, the
+ * same gating the nav rail uses. Reading `FEATURES` here is safe: the page is
+ * lazy-imported (`routes.tsx`). `routes.tsx` itself must NOT import FEATURES.
+ *
+ * @see docs/adr/1154-campaign-studio-guided-flow.md §D9, P6
  */
-import { Suspense, useMemo } from 'react';
-import { ErrorBoundary } from '../../ui/index.js';
+import { useMemo } from 'react';
+import { Navigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { FEATURES } from '../../chrome/features.js';
-import { HubProvider } from '../../chrome/hubContext.js';
 import { useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 import { useEffectiveAccess, isAdminCaller } from '../../client/useEffectiveAccess.js';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { StateCard } from '../../ui/StateCard.js';
-import { Tabs, TabPanel, useUrlTab, type TabItem } from '../../ui/Tabs.js';
 import { tabIdOf, visibleHubRoutes } from '../../chrome/hubProjection.js';
-import { navLabel } from '../../chrome/navText.js';
-import { CampaignStudioHome, type HomeLibraryLink } from './CampaignStudioHome.js';
+import { navHint, navLabel } from '../../chrome/navText.js';
+import { CampaignStudioHome, HomeLibrary, type HomeLibraryLink } from './CampaignStudioHome.js';
+
+/** Where an old `?tab=` link goes: the tab's own page, with the rest of the query. */
+export function oldTabTarget(path: string, search: URLSearchParams): string {
+  const rest = new URLSearchParams(search);
+  rest.delete('tab');
+  const section = rest.get('section');
+  if (section) { rest.delete('section'); rest.set('tab', section); }
+  const q = rest.toString();
+  return q ? `${path}?${q}` : path;
+}
 
 export function CampaignStudioHubPage(): JSX.Element {
   const { t } = useTranslation('campaigns');
   const isVisible = useFeatureVisible();
-  const isAdmin = isAdminCaller(useEffectiveAccess()); // AHC-1/MHC-1/CDC-1/CSCC-1 — gate admin-tier tabs
+  const isAdmin = isAdminCaller(useEffectiveAccess()); // AHC-1/MHC-1/CDC-1/CSCC-1 — admin-tier pages
+  const [search] = useSearchParams();
 
   const routes = useMemo(() => visibleHubRoutes(FEATURES, isVisible, isAdmin, 'campaigns'), [isVisible, isAdmin]);
-  const ids = routes.map(tabIdOf);
-  const [active, setActive] = useUrlTab('tab', ids, ids[0] ?? '');
 
-  const labels: string[] = routes.map((r) => {
-    const id = tabIdOf(r);
-    return t(`tab_${id}`, { defaultValue: (r.nav ? navLabel(r.nav) : '') || id });
-  });
-  const items: TabItem[] = routes.map((r, i) => ({ id: tabIdOf(r), label: labels[i] ?? tabIdOf(r) }));
-  const activeRoute = routes.find((r) => tabIdOf(r) === active);
+  const oldTab = search.get('tab');
+  const oldTabRoute = oldTab ? routes.find((r) => tabIdOf(r) === oldTab) : undefined;
+  if (oldTabRoute) return <Navigate replace to={oldTabTarget(oldTabRoute.path, search)} />;
 
-  // ADR 1154 D9 — with the guided flow on, this page is the home, not six tabs.
-  // The home is one read under the campaign-orchestration toggle, so it needs
-  // that feature too.
-  //
-  // ADR 1246 D7 (P4) — the Library is five described cards for what is set up
-  // once per client. The old hub pages (briefs, campaigns, performance, …) are
-  // NOT repeated: the guided flow replaces them, and each keeps its own path.
-  // A card whose page is a hub route shows only while that route is visible
-  // (the same projection the tabs use, no second registry); Brand, the team
-  // and Connections are always-on pages.
-  const guided = isVisible('campaigns.guided') && isVisible('campaign-orchestration');
+  // ADR 1246 D7 (P4) — the Library is described cards for what is set up once per
+  // client. The briefs and campaigns pages are NOT repeated: the home replaces
+  // them, and each keeps its own path. CORRECTED (ADR 1154 P6, user decision
+  // 2026-12-19): Operations, Performance and Intelligence had no other way in, so
+  // each has a card. A card whose page is a campaign page shows only while that
+  // page is on (the same projection as the nav rail); Brand, the team and
+  // Connections are always-on pages.
   const hubHas = (path: string): boolean => routes.some((r) => r.path === path);
   const library: HomeLibraryLink[] = [
     { to: '/brand', label: t('libraryBrand'), description: t('libraryBrandDesc') },
@@ -65,62 +73,38 @@ export function CampaignStudioHubPage(): JSX.Element {
     ...(hubHas('/campaign-playbooks') ? [{ to: '/campaign-playbooks', label: t('libraryPlaybooks'), description: t('libraryPlaybooksDesc') }] : []),
     { to: '/team', label: t('libraryTeam'), description: t('libraryTeamDesc') },
     { to: '/connections', label: t('libraryConnections'), description: t('libraryConnectionsDesc') },
+    ...(hubHas('/campaign-ops') ? [{ to: '/campaign-ops', label: t('libraryClientRequests'), description: t('libraryClientRequestsDesc') }] : []),
+    ...(hubHas('/campaign-performance') ? [{ to: '/campaign-performance', label: t('libraryResults'), description: t('libraryResultsDesc') }] : []),
+    ...(hubHas('/campaign-intelligence') ? [{ to: '/campaign-intelligence', label: t('libraryIntelligence'), description: t('libraryIntelligenceDesc') }] : []),
   ];
-  if (guided) {
+
+  if (isVisible('campaign-orchestration')) {
     return (
       <section className="u-grid u-gap-4" data-walkthrough="campaign-studio.page">
         <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('homeLede')} />
-        {/* No panel boundary here: the home has no tabs and is not lazy, so a render
-            throw reaches the page boundary, which keys on the pathname. Every link
-            on the home changes the pathname, so that boundary recovers (ADR 0715). */}
+        {/* No panel boundary: the home is not lazy, so a render throw reaches the
+            page boundary, which keys on the pathname. Every link on the home changes
+            the pathname, so that boundary recovers (ADR 0715). */}
         <CampaignStudioHome library={library} />
       </section>
     );
   }
 
+  // Without campaign-orchestration there is no campaign list. Every campaign
+  // page that is on is listed, first, so the briefs page (which the home would
+  // otherwise stand for) still has a way in.
+  const pages: HomeLibraryLink[] = routes
+    .filter((r) => !library.some((l) => l.to === r.path)) // the Personas card is a tab of the brief page, not the page
+    .map((r) => ({
+      to: r.path,
+      label: t(`tab_${tabIdOf(r)}`, { defaultValue: (r.nav ? navLabel(r.nav) : '') || tabIdOf(r) }),
+      ...(r.nav ? { description: navHint(r.nav) } : {}),
+    }));
   return (
-    <section className="campaign-studio-hub u-grid u-gap-4" data-walkthrough="campaign-studio.page">
+    <section className="u-grid u-gap-4" data-walkthrough="campaign-studio.page">
       <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} />
-
-      {routes.length === 0 ? (
-        <StateCard title={t('emptyTitle')} body={t('emptyBody')} />
-      ) : (
-        <>
-          <Tabs
-            items={items}
-            value={active}
-            onChange={setActive}
-            label={t('tablistLabel')}
-            idBase="campaigns"
-            className="u-wrap"
-          />
-          <TabPanel idBase="campaigns" tabId={active}>
-            {/*
-              PANEL-level Suspense AND ErrorBoundary — two different failure modes (ADR 0715).
-              `<Suspense>` catches SUSPENSION while a lazy pane loads. It does NOT catch
-              FAILURE: a rejected dynamic import is an error, so without a boundary here it
-              unwinds to the page boundary (`App.tsx` / `SiteShell.tsx`) and replaces the WHOLE
-              console — header and tab strip included. Worse, those boundaries key on
-              `resetKey={location.pathname}` while hub tabs are a QUERY PARAM (`useUrlTab` ->
-              `useSearchParams`), so the pathname never changes, the boundary never resets, and
-              one broken tab wedges the page until a full reload. Hence `resetKey={active}`: a
-              failed pane stays scoped to its own tab and clears when the user moves to a
-              healthy one. Not hypothetical here — CLAUDE.md records that a frontend deploy
-              PRUNES old assets while a stale shell is still served, which is exactly this.
-              (This comment previously cited `settings-shell/SettingsPage.tsx:54` as already
-              doing it "correctly". Wrong twice: the path is stale — it is
-              `features/settings-shell/` — and that page had Suspense and ZERO ErrorBoundary,
-              modelling only the suspension half. Four consoles were made to "agree" with it,
-              which is how the error lane stayed open.)
-            */}
-            <ErrorBoundary resetKey={active} label={`campaigns hub panel ${active}`}>
-              <Suspense fallback={<StateCard loading title={t('common:loading')} />}>
-                {activeRoute ? <HubProvider>{activeRoute.element}</HubProvider> : null}
-              </Suspense>
-            </ErrorBoundary>
-          </TabPanel>
-        </>
-      )}
+      <StateCard title={t('noHomeTitle')} body={t('noHomeBody')} />
+      <HomeLibrary library={[...pages, ...library]} />
     </section>
   );
 }

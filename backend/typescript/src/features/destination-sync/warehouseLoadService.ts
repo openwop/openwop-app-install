@@ -37,6 +37,7 @@ import { canonicalize } from '../../host/canonicalJson.js';
 import { emitReviewUpdatedSignal } from '../../notifications/notify.js';
 import { stampConnectionUse } from '../../host/connectionInjection.js';
 import { getDestinationSync, buildWarehouseRows, type WarehouseRow } from './destinationSyncService.js';
+import { isSyncDisabled, recordSyncRun, safeErrorCode, type SyncRunEntry } from './syncRunRecords.js';
 
 const log = createLogger('cdp.warehouse-load');
 
@@ -250,7 +251,9 @@ async function insertRows(
 export type WarehouseLoadResult =
   | { status: 'sync_not_found' }
   | { status: 'not_configured'; error: string }
-  | { status: 'disabled' }
+  // `reason: 'sync_disabled'` (ADR 1268): the sync itself is paused; absent: the
+  // `warehouse.load` action policy is disabled.
+  | { status: 'disabled'; reason?: 'sync_disabled' }
   | { status: 'no_connection' }
   | { status: 'failed'; error: string }
   // draft-only preview: the rows that WOULD load — nothing inserted (loaded:0). The
@@ -275,10 +278,39 @@ export async function warehouseLoad(
 ): Promise<WarehouseLoadResult> {
   const sync = await getDestinationSync(deps.tenantId, args.syncId);
   if (!sync) return { status: 'sync_not_found' };
+  const result = await governedLoad(deps, sync, args.records);
+  // ADR 1268 — one run row per load, from here so the chat tool and the node path both
+  // record (the chat tool does not record a second time). Counts and codes only.
+  await recordSyncRun(deps.tenantId, sync.syncId, runEntryOf(result, deps.runId));
+  return result;
+}
+
+/** ADR 1268 — the run row a load result becomes. Never a row body, never a provider message. */
+function runEntryOf(r: Exclude<WarehouseLoadResult, { status: 'sync_not_found' }>, runId: string): SyncRunEntry {
+  const link = runId ? { workflowRunId: runId } : {};
+  const base = { source: 'warehouse-load' as const, finished: true, ...link };
+  switch (r.status) {
+    case 'loaded': return { ...base, status: 'loaded', counts: { prepared: r.loaded + r.failed, loaded: r.loaded, failed: r.failed } };
+    case 'requires_approval': return { ...base, status: 'requires_approval', approvalId: r.approvalId, ...(r.approvalStatus === 'rejected' ? { errorCode: 'approval_rejected' } : {}) };
+    case 'dry_run': return { ...base, status: 'dry_run', counts: { prepared: r.wouldLoad, loaded: 0 } };
+    case 'disabled': return { ...base, status: 'refused', errorCode: r.reason ?? 'policy_disabled' };
+    case 'no_connection': return { ...base, status: 'no_connection', errorCode: 'no_connection' };
+    case 'not_configured': return { ...base, status: 'not_configured', errorCode: safeErrorCode(r.error) ?? 'not_configured' };
+    case 'failed': return { ...base, status: 'failed', errorCode: safeErrorCode(r.error) ?? 'failed' };
+  }
+}
+
+async function governedLoad(
+  deps: BrokeredEgressDeps,
+  sync: NonNullable<Awaited<ReturnType<typeof getDestinationSync>>>,
+  records: readonly Record<string, unknown>[],
+): Promise<Exclude<WarehouseLoadResult, { status: 'sync_not_found' }>> {
   if (sync.destinationKind !== 'warehouse') return { status: 'not_configured', error: 'not_a_warehouse_sync' };
   if (!sync.project || !sync.dataset || !sync.table) return { status: 'not_configured', error: 'missing_warehouse_target' };
+  // ADR 1268 — a paused sync is refused before the gate: no approval is minted for it.
+  if (await isSyncDisabled(sync)) return { status: 'disabled', reason: 'sync_disabled' };
 
-  const built = await buildWarehouseRows(sync, args.records);
+  const built = await buildWarehouseRows(sync, records);
   const nextCursor = built.nextCursor;
   // Nothing to load (empty batch / all filtered by the CDC watermark) — a no-op success, no
   // gate, no insert. Advancing the (unchanged) cursor is harmless and the workflow's job.

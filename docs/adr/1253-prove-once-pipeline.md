@@ -253,12 +253,12 @@ if p90 must-run does not fall well below 58–62%. Known risk: the worst hubs
 
 | Phase | What ships | Exit criterion | Status |
 | --- | --- | --- | --- |
-| P0 | Per-stage timing written by every gate | one week of baseline on the gate host, warm pool included | writer on main (#6980, 2026-12-19); the baseline starts with the first gate after it |
+| P0 | Per-stage timing written by every gate | one week of baseline on the gate host, warm pool included | writer on main (#6980, 2026-12-19); the daemon writes rows too (#7148, 2026-12-20): see the 2026-12-20 status note |
 | P1 | D1 in shadow, then reuse; D5's slot order and duplicate removal | a single-side PR runs no stage of the other side; `pre-pr` wait below its run time | P1a in review: stage keys and the shadow replay (`scripts/stage-verdicts.mjs`, `scripts/stage-inputs.json`). Nothing is reused yet. Every narrowed scope is a `candidate`: no read trace, no witness. On main since 2026-12-19 (#6980), with D5's beside-shadow measurement (#6983). Whole-gate repeat log reviewed, measurement only (#7035). Not started: read tracing, per-stage reuse, D5 admission. |
-| P2 | D4 | blocking deploy p50 under 6 min; rollback proven by a forced bad revision | first step drafted (#6997, opt-in, no Docker build yet) |
+| P2 | D4 | blocking deploy p50 under 6 min; rollback proven by a forced bad revision | prebuilt bundles on main and switched on at the deploy host (#6997, 2026-12-20); first prebuilt Cloud Build 2 min 01 s against 4 min 09-17 s, every deploy since 23:27Z took it (1 min 36 s to 2 min 15 s); deploy p50 and the forced rollback not yet measured |
 | P3 | D2 | backend median must-run ≤ 20% of files, zero untriaged misses over 14 days | per-package key in shadow on the diff rule (#6986) |
 | P4 | D3 | ~~replay over the recorded red packets~~ forward scoring (see D3's correction) names one culprit with no gate in ≥ 80%; p50 train gate under 5 min | advisory blame on main (#6990); no red train scored yet |
-| P5 | D6 | no stall over 15 min unalerted; skill under 300 lines | watchdog on main (#6984); store and role retirement not started |
+| P5 | D6 | no stall over 15 min unalerted; skill under 300 lines | watchdog installed on the gate host; role retired, skill 298 lines (#7048); store = the read-only `release-state.mjs` (#7043) |
 | E4 | early-cutoff replay | p90 must-run well below 58%, or dropped | dropped 2026-12-19 (see E4) |
 
 The thresholds are targets, to be reset against P0's baseline. They are not
@@ -304,6 +304,70 @@ measurements.
 >   PR opened → merged median 8.8 h (p90 16.9 h); commit on main → live median
 >   23 min (p90 92 min). 150 merges fell in 9 clock hours. The wait is before the
 >   merge, not in the deploy, so D4 attacks the smaller number.
+
+> **STATUS 2026-12-20, recorded beside the table rather than in it.**
+> - **P0, why no baseline formed:** openwop-app is commented out of
+>   `~/.config/openwop/night-repos` on the gate host (a session's pause "run trains
+>   deliberately until the drain checks review status"), so `drain-backlog.sh` trains
+>   nothing, and every landing is a hand-run `land: …` PR on `ci:quick`. No full gate
+>   ran, so no full-gate row exists anywhere. The full suites run only in the
+>   Tracegate daemon (speculative proofs and the nightly), which now writes its own
+>   rows, modes `prove` and `nightly` (#7148, landed 2026-12-20 in #7167); read them
+>   with `node scripts/stage-times.mjs --mode prove`. The heartbeat uploads each
+>   host's log hourly (#7075). The drain has checked `local/review` since ADR 1169 F4,
+>   so the pause's reason is gone; **user decision 2026-12-20: lift it.** The gate
+>   host's session must hear that from the user directly (approvals never travel on
+>   the bus).
+> - **P2:** #6997 landed 2026-12-20 (in #7167, the 32-PR landing). Its second
+>   approved Docker build ran WITH the prebuilt files: 336 s against 542 s without,
+>   and all 15 outputs byte-identical both ways (arm64, Colima). **The first Cloud
+>   Build (amd64) after it, build `4f65b932`, took the default path and passed:**
+>   `COPY Dockerfile prebuil[t]` matched only the Dockerfile and the image printed
+>   "prebuilt: none in the build context, building in the image". The prebuilt path
+>   is opt-in (`OPENWOP_DEPLOY_PREBUILT=1` in `deploy.env`) and has not run on amd64.
+> - **P5:** the stall watchdog is installed on the gate host (`dev.openwop.watchdog`,
+>   every 5 min, bus notes on; confirmed on the bus 2026-12-20). The role is retired
+>   (#7048). Its exit criterion ("no stall over 15 min unalerted") is now measurable.
+>
+> **UPDATE 2026-12-20 21:15Z, both user decisions applied on the gate host.**
+> - **P0:** openwop-app is back in the drain (the gate host's session, on the user's
+>   word there). The drain has been training openwop-app since 20:50Z, so full gates
+>   run again and write full-mode rows.
+> - **P2:** `OPENWOP_DEPLOY_PREBUILT=1` is in the gate host's `deploy.env`. The next
+>   deploy, build `b9b0e38f` (19:08Z), still took the default path: its source upload
+>   held no `prebuilt/` files, so `deploy.sh` did not pack (cause not confirmed;
+>   likely the switch reached the deploy worktree after it started). **The one after,
+>   build `56bf6f0d` for `a19684c2f` (21:09Z), took the prebuilt path on amd64:**
+>   "prebuilt: verified 15 files for commit a19684c2f…", then build tools, dev
+>   dependencies and frontend dependencies "not needed". The image build took
+>   **2 min 01 s**; the three default-path builds before it took 4 min 09 s to
+>   4 min 17 s. Both halves served `a19684c2f` afterwards. P2's exit criterion is a
+>   blocking-deploy p50, which needs several deploys, and a forced-rollback proof,
+>   which has not been run.
+> - **P2, not yet consistent (22:51Z):** the next two openwop-app deploys on the same
+>   host, `04132289b` (build `4d869882`, deploy 21:55–22:29Z) and build `1b46165c`
+>   (22:41Z), took the default path again (3 min 54 s and 3 min 48 s). So one of four
+>   deploys since the switch read it. Some deploy path on the gate host reads a
+>   `deploy.env` without it; asked on the bus to set it in every copy. Whole deploys
+>   took 34–38 min start to end, of which the canary window is 15 min, so the image
+>   build is a small share of the blocking time.
+> - **P2, consistent since 23:27Z:** after `c815edb3` (23:13Z, default path, 3 min
+>   12 s), the next two deploys both took the prebuilt path: `16f2ac88` for
+>   `b1a083f14` (23:27Z, 1 min 36 s) and `4cf3e1b1` for `1e58a28db` (00:07Z,
+>   2 min 15 s). Prebuilt image builds so far: 2 min 01 s, 1 min 36 s, 2 min 15 s;
+>   default path 3 min 12 s to 4 min 17 s.
+> - **P0, first full-gate rows (read 2026-12-21 01:35Z** with `stage-times-share.mjs
+>   pull` and `stage-times.mjs --mode full --dir <git-common-dir>/shared-logs`):
+>   the drain's first two openwop-app gates on the gate host, both red.
+>   - Run `20261220T205827Z`: 6,275 s (1 h 45 min). Run `20261220T224700Z`: 4,626 s
+>     (1 h 17 min). Quick gates the same day: 445 s and 512 s.
+>   - Backend vitest: 3,705 s, 59% of the first run. The serial load-sensitive lane
+>     added 608 s, the selftests lane 956 s and 789 s, frontend vitest 719 s and
+>     796 s, the frontend static lane 462 s and 274 s.
+>   - Both reds were in the selftests lane and frontend vitest, not backend vitest.
+>   Two runs are not a baseline; the exit bar stays a week of rows. They already
+>   say where the time is: the backend suite, at three times the 14–21 min this
+>   repo's notes cite.
 
 ## Open decisions
 

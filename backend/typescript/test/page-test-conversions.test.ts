@@ -208,7 +208,7 @@ describe('page test conversions', () => {
     expect((await onHost('POST', action.pathname + action.search, host, posted.toString())).status).toBe(200); // a double click
     wakeSinkRetryBy(0);
     expect(await sweepSinkRetries(Date.now() + 61_000)).toBe(1);
-    expect(await findContactByEmail(s.tenantId, email)).toBeTruthy();
+    expect(await findContactByEmail(s.tenantId, email, { orgId: s.orgId })).toBeTruthy();
 
     const rows = await listConversions(s.tenantId, s.orgId);
     expect(rows.map((e) => [e.name, e.sessionKey, e.utm])).toEqual([['form.submitted', v.sessionKey, { campaign: 'aug' }]]);

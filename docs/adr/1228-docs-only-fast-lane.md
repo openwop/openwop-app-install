@@ -124,6 +124,12 @@ lane passes it (a self-test asserts that).
 > helper, `createApp`) list that entry or directory; `node-pack-cold-process-workflow` lists
 > all of `backend/typescript/src/`, so it runs whenever backend source changed. A self-test
 > asserts every real row lists each script its test names.
+>
+> *CORRECTED 2026-12-20 (grade-tests, PRN-H8): `node-pack-cold-process-workflow` was deleted
+> and its row removed. Re-probed at main, both breaks it caught (the replace guard in
+> `nodePackImportLifetime.ts`, the restart-error translation in `installLane.ts`) also turn
+> `node-pack-import-lifetime`, `node-pack-import-lifetime-io-errors` and
+> `node-pack-import-http-policy` red.*
 
 - `adr-status-not-stale` is `always`: it reads every commit SUBJECT, which any merge changes,
   not only `docs/adr/`.

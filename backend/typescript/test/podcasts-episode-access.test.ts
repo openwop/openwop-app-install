@@ -32,11 +32,16 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { setProjectVisibility } from '../src/features/projects/projectsService.js';
 import { storeMediaAsset } from '../src/host/inMemorySurfaces.js';
 import { buildPodcastsSurface } from '../src/features/podcasts/surface.js';
+import { ingestAudioAccess } from '../src/features/podcasts/podcastsAccess.js';
 import {
   createEpisode, getEpisode, recordEpisodeResult, createShow, getShow, setEpisodePublish,
   createSpeakerProfile, createEpisodeProfile, claimEpisodeGeneration, isLiveRunStatus,
-  erasePodcastsSubject,
+  erasePodcastsSubject, exportPodcastsSubject, createIngestEpisode, applyIngestDraft,
 } from '../src/features/podcasts/podcastsService.js';
+import { ingestTranscribe } from '../../../packs/feature.podcasts.nodes/index.mjs';
+// proofline-kit: createHostAdapterSuite only builds the provider policy resolver I2 hands the real transcriber; this file asserts episode-access behaviour over HTTP and the run lane, and reads no registry.
+import { createHostAdapterSuite } from '../src/host/index.js';
+import { createAiProvidersAdapter } from '../src/aiProviders/aiProvidersHost.js';
 
 let BASE: string;
 let server: http.Server;
@@ -394,5 +399,185 @@ describe('ADR 1115 D8 — erasure scrubs the person, keeps the show', () => {
     expect([kept?.ownerEmail, kept?.createdBy]).toEqual(['sam@acme.test', f.editorId]);
     // Idempotent.
     expect((await erasePodcastsSubject(f.tenantId, 'pat@acme.test')).rowsTouched).toBe(0);
+  });
+});
+
+describe('ADR 0562 P3 — the ingest lane: uploads only, the run lane\'s rule, a person\'s approval', () => {
+  const INGEST = 'podcasts-ai-ingest';
+  const setIngest = async (status: 'on' | 'off') => { const d = getToggleDefault(INGEST); expect(d, 'the toggle is registered').toBeTruthy(); await saveConfig({ ...d!, status }, 'test'); };
+  /** A short audio upload of `tenantId` (the bytes are only read, never decoded). */
+  const upload = (tenantId: string) => storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: Buffer.from('ID3 fake mp3 bytes').toString('base64'), contentType: 'audio/mpeg' });
+
+  it('I0 the toggle is registered OFF by default', () => {
+    expect(getToggleDefault(INGEST)?.status).toBe('off');
+  });
+
+  it('I1 authorizeIngest gives the doors\' answer and binds the audio to the tenant', async () => {
+    const f = await fixture();
+    const audio = await upload(f.tenantId);
+    const mine = await createIngestEpisode(f.tenantId, f.orgA, { notebookId: f.a.notebookId, title: 'Recorded', audio: { url: audio.url, mimeType: 'audio/mpeg' } });
+    const theirs = await createIngestEpisode(f.tenantId, f.orgB, { notebookId: f.b.notebookId, title: 'Recorded B', audio: { url: audio.url, mimeType: 'audio/mpeg' } });
+    await setIngest('off');
+    expect(as<Refusal>(await asActor(f.tenantId, f.ownerId).authorizeIngest({ episodeId: mine.id })).error?.code, 'default OFF refuses').toBe('podcast_ingest_disabled');
+    await setIngest('on');
+    try {
+      const owner = asActor(f.tenantId, f.ownerId);
+      const ok = as<{ episode?: { id: string }; audio?: { url: string; mimeType: string } }>(await owner.authorizeIngest({ episodeId: mine.id }));
+      expect([ok.episode?.id, ok.audio]).toEqual([mine.id, { url: audio.url, mimeType: 'audio/mpeg' }]);
+      expect(as<Refusal>(await asActor(f.tenantId, f.editorId).authorizeIngest({ episodeId: theirs.id })).error?.code, 'another org').toBe('podcast_episode_not_found');
+      expect(as<Refusal>(await asActor(f.tenantId, f.viewerId).authorizeIngest({ episodeId: mine.id })).error?.code, 'read-only').toBe('podcast_write_forbidden');
+      expect(as<Refusal>(await asActor(f.tenantId).authorizeIngest({ episodeId: mine.id })).error?.code, 'no person').toBe('podcast_run_needs_person');
+      expect(as<Refusal>(await owner.authorizeIngest({ episodeId: f.a.episodeId })).error?.code, 'a generated episode').toBe('podcast_not_ingest');
+      // ANOTHER TENANT's upload on this tenant's episode: refused before any paid call.
+      const foreign = await upload(`org:pod-ingest-other-${n++}`);
+      const stolen = await createIngestEpisode(f.tenantId, f.orgA, { notebookId: f.a.notebookId, title: 'Stolen', audio: { url: foreign.url, mimeType: 'audio/mpeg' } });
+      expect(as<Refusal>(await owner.authorizeIngest({ episodeId: stolen.id })).error?.code).toBe('podcast_ingest_audio_missing');
+      // …even when that tenant's row is stamped with THIS episode's org id: the tenant
+      // check stands on its own, not only behind the org check.
+      const sameOrgId = await storeMediaAsset(`org:pod-ingest-other-${n++}`, { owner: { orgId: f.orgA }, contentBase64: Buffer.from('ID3 fake mp3 bytes').toString('base64'), contentType: 'audio/mpeg' });
+      const stolen2 = await createIngestEpisode(f.tenantId, f.orgA, { notebookId: f.a.notebookId, title: 'Stolen 2', audio: { url: sameOrgId.url, mimeType: 'audio/mpeg' } });
+      expect(as<Refusal>(await owner.authorizeIngest({ episodeId: stolen2.id })).error?.code, 'another tenant, same org id').toBe('podcast_ingest_audio_missing');
+    } finally { await setIngest('off'); }
+  });
+
+  it('I1b the audio must be in the episode\'s org (or the root), and a project\'s upload only from the episode\'s own project, which the person may write', async () => {
+    const f = await fixture();
+    const audioOf = (owner: { orgId: string; ownerSubject?: { kind: 'project'; id: string } }) =>
+      storeMediaAsset(f.tenantId, { owner, contentBase64: Buffer.from('ID3 fake mp3 bytes').toString('base64'), contentType: 'audio/mpeg' });
+    const episodeWith = async (url: string) => (await createIngestEpisode(f.tenantId, f.orgA, { notebookId: f.a.notebookId, title: 'Recorded', audio: { url, mimeType: 'audio/mpeg' } })).id;
+    // A private project in the SAME org that the editor is not a member of.
+    const priv = await f.owner.post(`${H}/notebooks`, { orgId: f.orgA, name: 'Board minutes' });
+    expect(priv.status, JSON.stringify(priv.body)).toBe(201);
+    const privId = (priv.body.notebook as { id: string }).id;
+    await setProjectVisibility(f.tenantId, privId, 'private');
+    await setIngest('on');
+    try {
+      const owner = asActor(f.tenantId, f.ownerId);
+      const editor = asActor(f.tenantId, f.editorId);
+      const code = async (s: ReturnType<typeof asActor>, id: string) => as<Refusal>(await s.authorizeIngest({ episodeId: id })).error?.code;
+      // Cross-org: org B's upload on an org-A episode, refused even for the workspace owner.
+      const orgB = await episodeWith((await audioOf({ orgId: f.orgB })).url);
+      expect(await code(owner, orgB), 'another org\'s upload').toBe('podcast_ingest_audio_missing');
+      // Cross-project: a private project's upload, refused for an org writer outside it…
+      const privEp = await episodeWith((await audioOf({ orgId: f.orgA, ownerSubject: { kind: 'project', id: privId } })).url);
+      expect(await code(editor, privEp), 'a private project the person cannot read').toBe('podcast_ingest_audio_missing');
+      // …and for a person who CAN read it: only the episode's own project is accepted
+      // (ADR 1211 D5.3, as media's copy verb), because the public episode routes check
+      // only the tenant and would otherwise publish project B's audio from A.
+      expect(await code(owner, privEp), 'another project, even one the person can read').toBe('podcast_ingest_audio_missing');
+      const home = await episodeWith((await audioOf({ orgId: f.orgA, ownerSubject: { kind: 'project', id: f.a.notebookId } })).url);
+      expect(await code(editor, home), 'the episode\'s own project').toBeUndefined();
+      // The inherited-project WRITE check (media's helper): the home project's upload,
+      // for a person who can read that project but not write it, or for no person.
+      const homeUrl = (await audioOf({ orgId: f.orgA, ownerSubject: { kind: 'project', id: f.a.notebookId } })).url;
+      expect(await ingestAudioAccess(f.tenantId, f.orgA, f.editorId, homeUrl, f.a.notebookId), 'a writer of the home project').not.toBeNull();
+      expect(await ingestAudioAccess(f.tenantId, f.orgA, f.viewerId, homeUrl, f.a.notebookId), 'a reader of the home project').toBeNull();
+      expect(await ingestAudioAccess(f.tenantId, f.orgA, undefined, homeUrl, f.a.notebookId), 'no person').toBeNull();
+      // Root-stamped and org-A-stamped uploads are fine.
+      expect(await code(editor, await episodeWith((await audioOf({ orgId: f.orgA })).url))).toBeUndefined();
+    } finally { await setIngest('off'); }
+  });
+
+  it('I1c only a host serve path, returned canonical: a foreign host with a real token is refused, and never stored', async () => {
+    const f = await fixture();
+    const audio = await upload(f.tenantId);
+    const token = audio.url.split('/').pop()!;
+    expect(await ingestAudioAccess(f.tenantId, f.orgA, f.ownerId, audio.url, f.a.notebookId)).toEqual({ url: `/host/openwop-app/assets/${token}`, mimeType: 'audio/mpeg' });
+    expect(await ingestAudioAccess(f.tenantId, f.orgA, f.ownerId, `/v2/host/openwop-app/assets/${token}`, f.a.notebookId), 'a versioned path comes back canonical')
+      .toEqual({ url: `/host/openwop-app/assets/${token}`, mimeType: 'audio/mpeg' });
+    for (const url of [`https://attacker.example/host/openwop-app/assets/${token}`, `//attacker.example/host/openwop-app/assets/${token}`, `https://attacker.example/assets/${token}`, `/host/openwop-app/assets/${token}?x=1`]) {
+      expect(await ingestAudioAccess(f.tenantId, f.orgA, f.ownerId, url, f.a.notebookId), url).toBeNull();
+    }
+    await expect(createIngestEpisode(f.tenantId, f.orgA, { notebookId: f.a.notebookId, title: 'x', audio: { url: `https://attacker.example/host/openwop-app/assets/${token}`, mimeType: 'audio/mpeg' } }))
+      .rejects.toThrow(/serve path/);
+  });
+
+  it('I2 ingest-transcribe hands the REAL transcriber the tenant\'s asset, and nothing is written', async () => {
+    const f = await fixture();
+    const audio = await upload(f.tenantId);
+    const ep = await createIngestEpisode(f.tenantId, f.orgA, { notebookId: f.a.notebookId, title: 'Recorded', audio: { url: audio.url, mimeType: 'audio/mpeg' } });
+    const transcriber = createAiProvidersAdapter({
+      runId: 'run-ingest', nodeId: 'transcribe', tenantId: f.tenantId, attempt: 1, secrets: {},
+      policyResolver: createHostAdapterSuite({ storage }).providerPolicyResolver,
+    });
+    const seen: unknown[] = [];
+    const ctx = (tenantId: string) => ({
+      inputs: { episodeId: ep.id },
+      features: { podcasts: asActor(tenantId, f.ownerId) },
+      callTranscriber: async (req: { audio: { url?: string } }) => { seen.push(req); return transcriber.callTranscriber(req); },
+    });
+    const saved = process.env.OPENWOP_VOICE_MOCK;
+    process.env.OPENWOP_VOICE_MOCK = 'true';
+    await setIngest('on');
+    try {
+      const out = as<{ status: string; outputs?: { transcript: string } }>(await ingestTranscribe(ctx(f.tenantId)));
+      // The mock transcriber reports the bytes it read from TENANT STORAGE: the upload's.
+      expect(out).toEqual({ status: 'success', outputs: { transcript: `live transcript (${Buffer.from('ID3 fake mp3 bytes').length} bytes)` } });
+      expect(seen).toEqual([{ audio: { url: audio.url }, interimResults: false }]);
+      const row = await getEpisode(f.tenantId, ep.id);
+      expect([row?.transcriptDocRef, row?.title, row?.error], 'output only: nothing durable before the approval').toEqual([undefined, 'Recorded', undefined]);
+      // The real transcriber refuses anything that is not a host asset (no fetch lane).
+      await expect(transcriber.callTranscriber({ audio: { url: 'https://example.com/episode.mp3' } })).rejects.toMatchObject({ code: 'invalid_request' });
+    } finally {
+      await setIngest('off');
+      if (saved === undefined) delete process.env.OPENWOP_VOICE_MOCK; else process.env.OPENWOP_VOICE_MOCK = saved;
+    }
+  });
+
+  it('I3 applyIngestDraft writes only an ingest episode, only with the lane on', async () => {
+    const f = await fixture();
+    const audio = await upload(f.tenantId);
+    const ep = await createIngestEpisode(f.tenantId, f.orgA, { notebookId: f.a.notebookId, title: 'Recorded', audio: { url: audio.url, mimeType: 'audio/mpeg' } });
+    const owner = asActor(f.tenantId, f.ownerId);
+    const draft = { episodeId: ep.id, title: 'Why soil matters', description: 'Two growers on cover crops.', transcriptDocRef: 'doc:podcast-transcript:t', outlineDocRef: 'doc:podcast-outline:o' };
+    expect(as<{ applied: boolean; refused?: string }>(await owner.applyIngestDraft(draft)).refused).toBe('podcast_ingest_disabled');
+    await setIngest('on');
+    try {
+      expect(as<{ applied: boolean; refused?: string }>(await owner.applyIngestDraft({ ...draft, episodeId: f.a.episodeId })).refused).toBe('podcast_not_ingest');
+      expect((await getEpisode(f.tenantId, f.a.episodeId))?.title, 'a generated title is never rewritten').toBe('Handbook episode');
+      expect(as<{ applied: boolean; refused?: string }>(await asActor(f.tenantId, f.viewerId).applyIngestDraft(draft)).refused).toBe('podcast_write_forbidden');
+      expect(as<{ applied: boolean }>(await owner.applyIngestDraft(draft))).toEqual({ applied: true });
+      const row = await getEpisode(f.tenantId, ep.id);
+      expect([row?.title, row?.descriptionOverride, row?.transcriptDocRef, row?.outlineDocRef, row?.audioMediaRef]).toEqual([
+        'Why soil matters', 'Two growers on cover crops.', 'doc:podcast-transcript:t', 'doc:podcast-outline:o', audio.url,
+      ]);
+    } finally { await setIngest('off'); }
+  });
+
+  it('I5 retry of an ingested episode re-runs the INGEST chain, and only with the lane on', async () => {
+    const f = await fixture();
+    const audio = await upload(f.tenantId);
+    const ep = await createIngestEpisode(f.tenantId, f.orgA, { notebookId: f.a.notebookId, title: 'Recorded', audio: { url: audio.url, mimeType: 'audio/mpeg' } });
+    const off = await f.owner.post(`${P}/episodes/${ep.id}/retry`);
+    expect(off.status, JSON.stringify(off.body)).toBe(409);
+    expect(JSON.stringify(off.body)).toContain('ingest_disabled');
+    await setIngest('on');
+    try {
+      const on = await f.owner.post(`${P}/episodes/${ep.id}/retry`);
+      expect(on.status, JSON.stringify(on.body)).toBe(202);
+      const runId = (on.body.episode as { runId: string }).runId;
+      expect((await storage.getRun(runId))?.workflowId).toBe('podcasts.ingest');
+    } finally { await setIngest('off'); }
+  });
+
+  it('I4 erasure and export reach an ingested episode\'s drafted title and description, in this tenant only', async () => {
+    const f = await fixture();
+    const other = await fixture();
+    const audio = await upload(f.tenantId);
+    const mk = async (tenantId: string, orgId: string, notebookId: string) => {
+      const ep = await createIngestEpisode(tenantId, orgId, { notebookId, title: 'Recorded', audio: { url: audio.url, mimeType: 'audio/mpeg' } });
+      await applyIngestDraft(tenantId, ep.id, { title: 'Talking with jo@guest.test', description: 'Our guest jo@guest.test on soil.' });
+      return ep.id;
+    };
+    const mine = await mk(f.tenantId, f.orgA, f.a.notebookId);
+    const theirs = await mk(other.tenantId, other.orgA, other.a.notebookId);
+    const exported = await exportPodcastsSubject(f.tenantId, 'jo@guest.test');
+    expect(exported.podcastTextMentions).toEqual([expect.objectContaining({ kind: 'episode', id: mine, title: 'Talking with jo@guest.test', description: 'Our guest jo@guest.test on soil.' })]);
+    expect((await erasePodcastsSubject(f.tenantId, 'jo@guest.test')).rowsTouched).toBe(1);
+    const row = await getEpisode(f.tenantId, mine);
+    expect([row?.title, row?.descriptionOverride]).toEqual(['[erased]', '[erased]']);
+    const kept = await getEpisode(other.tenantId, theirs);
+    expect(kept?.title, 'another tenant\'s row is untouched').toBe('Talking with jo@guest.test');
+    expect((await getEpisode(f.tenantId, f.a.episodeId))?.title, 'a row naming no one is untouched').toBe('Handbook episode');
   });
 });

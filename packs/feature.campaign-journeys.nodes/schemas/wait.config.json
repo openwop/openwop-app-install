@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://packs.openwop.dev/feature.campaign-journeys.nodes/1.11.0/wait.config.json",
+  "$id": "https://packs.openwop.dev/feature.campaign-journeys.nodes/1.12.0/wait.config.json",
   "title": "JourneyWaitConfig",
   "description": "ADR 1254 D2 — the journey wait. `duration` waits `seconds` (60 seconds to 365 days); `until` waits for `timestamp`, or for the `until` input an edge delivers (a personalised delay). A past `until` does not wait.",
   "type": "object",

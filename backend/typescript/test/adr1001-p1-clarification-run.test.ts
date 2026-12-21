@@ -57,10 +57,21 @@ import { __clearAgentIdentityCache } from '../src/host/agentIdentity.js';
 import { programMock, lastReceivedMessages, resetMockPrograms } from '../src/providers/dispatchMock.js';
 import { ASK_USER_TOOL } from '../src/host/clarificationLift.js';
 import { bareRunId } from './support/bareRunId.js';
+import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
+import { insertRunWithStartContext } from '../src/host/runInsert.js';
+import { executeRun } from '../src/executor/executor.js';
+import { getEventLog } from '../src/executor/eventLog.js';
+import { toWireRunId } from '../src/host/v2Ids.js';
+import { resolveLaunchWorkflow } from '../src/host/resolveLaunchDefinition.js';
+import type { Storage } from '../src/storage/storage.js';
+import type { HostAdapterSuite } from '../src/host/index.js';
+import type { RunRecord } from '../src/types.js';
 
 let BASE = '';
 let server: http.Server;
 let n = 0;
+let storage: Storage;
+let hostSuite: HostAdapterSuite;
 const AGENT = 'probe.clarify.aide';
 const TOOL = 'openwop:schema.lookup';
 
@@ -71,6 +82,8 @@ beforeAll(async () => {
   process.env.OPENWOP_TEST_SEAM_ENABLED = 'true'; // gates the `mock` provider
   delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  storage = app.locals.storage as Storage;
+  hostSuite = app.locals.hostSuite as HostAdapterSuite;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
   getAgentRegistry().register({
     agentId: AGENT, persona: 'Clarify Aide', modelClass: 'chat',
@@ -111,10 +124,11 @@ function client() {
 }
 type Client = ReturnType<typeof client>;
 
-async function login(): Promise<{ c: Client; userId: string }> {
+async function login(): Promise<{ c: Client; userId: string; tenantId: string }> {
   const c = client();
-  const r = await c.post<{ user: { userId: string } }>('/host/openwop-app/test/login', { email: `clarify-${Date.now()}-${n++}@acme.test`, tenantId: `org:clarify-${Date.now()}-${n++}` });
-  return { c, userId: r.body.user.userId };
+  const tenantId = `org:clarify-${Date.now()}-${n++}`;
+  const r = await c.post<{ user: { userId: string } }>('/host/openwop-app/test/login', { email: `clarify-${Date.now()}-${n++}@acme.test`, tenantId });
+  return { c, userId: r.body.user.userId, tenantId };
 }
 
 const ask = (questions: unknown[]): { toolCalls: Array<{ name: string; input: Record<string, unknown> }> } =>
@@ -277,6 +291,55 @@ describe('ADR 1001 P1 — an agent asks, a person answers, the run continues', (
     expect(JSON.stringify(viaToken.body)).toContain('clarification_requires_session');
     expect((await answer(c, runId, { answers: [{ id: 'region', answer: 'APAC' }] })).status).toBeLessThan(300);
     expect(await waitStatus(c, runId, terminal)).toBe('completed');
+  });
+
+  // ADR 1009 correction 2026-12-20 (D4): on a run with NO acting person — a
+  // trigger-started run, built here the way `triggerIngestionService` builds one
+  // (no `actingUserId`, `trustBoundary: 'untrusted'`) — the question carries
+  // `untrustedContext` and no `approverRefs`. The vote lane then admits any
+  // voter and the approval check skips a clarification, so D4 is the only guard,
+  // and it keyed on `capabilityToken` alone, which an `owk_` key never sets.
+  it('on a run with no acting person, an untrusted question is refused to an owk_ key and a person in the app still answers', async () => {
+    await toggle(true);
+    resetMockPrograms();
+    programMock('run', [
+      { toolCalls: [{ name: TOOL, input: { kind: 'node' } }] },
+      ask([REGION]),
+      { content: 'DONE' },
+    ]);
+    const { c, userId, tenantId } = await login();
+    const wf = await resolveLaunchWorkflow(hostSuite.workflowCatalog, tenantId, 'openwop-app.agent-mention');
+    if (!wf) throw new Error('agent-mention is not launchable');
+    const now = new Date().toISOString();
+    const run: RunRecord = {
+      runId: `run-d4-${Date.now()}-${n++}`, workflowId: 'openwop-app.agent-mention', tenantId, status: 'pending',
+      inputs: { agentId: AGENT, task: 'prepare the quarterly report', provider: 'mock', model: 'mock-1', offerTools: [TOOL] },
+      metadata: { launchResolved: wf.launchResolved, trustBoundary: 'untrusted' },
+      configurable: {}, createdAt: now, updatedAt: now,
+    };
+    await insertRunWithStartContext(storage, run, { definition: wf.definition, admission: { plan: 'exempt:test-fixture' } });
+    const started = await executeRun(storage, (await storage.getRun(run.runId))!, wf.definition, { policyResolver: hostSuite.providerPolicyResolver });
+    const why = (await getEventLog().list(run.runId)).filter((e) => /fail|error/.test(e.type)).map((e) => ({ type: e.type, payload: e.payload }));
+    expect(started.status, JSON.stringify(why).slice(0, 2000)).toMatch(/^waiting/);
+    const [open] = await storage.listOpenInterrupts(run.runId);
+    expect(open?.data, 'the precondition: an untrusted question').toMatchObject({ profile: 'openwop-agent-clarification', untrustedContext: true });
+    expect((open?.data as { approverRefs?: unknown }).approverRefs, 'the precondition: no acting person to bind it').toBeUndefined();
+
+    const { token } = await issueApiKey({ tenantId, name: 'adr1001-d4-key', createdBy: userId, scopes: ['runs:read', 'approvals:respond'] });
+    const wireId = toWireRunId(run.runId, tenantId);
+    const res = await fetch(`${BASE}/runs/${encodeURIComponent(wireId)}/interrupts/run`, {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ resumeValue: { answers: [{ id: 'region', answer: 'APAC' }] } }),
+    });
+    const body = await res.json().catch(() => undefined);
+    expect(res.status, JSON.stringify(body)).toBe(403);
+    expect(body, JSON.stringify(body)).toMatchObject({ error: 'forbidden', details: { reason: 'clarification_requires_session' } });
+    expect(await storage.listOpenInterrupts(run.runId), 'the refused key consumed the question').toHaveLength(1);
+
+    // Control: a person on a session lane answers it.
+    const inApp = await answer(c, wireId, { answers: [{ id: 'region', answer: 'APAC' }] });
+    expect(inApp.status, JSON.stringify(inApp.body)).toBeLessThan(300);
+    expect(await waitStatus(c, wireId, terminal)).toBe('completed');
   });
 
   it('with the toggle off the tool is not offered, and a forced call is forbidden and raises nothing', async () => {

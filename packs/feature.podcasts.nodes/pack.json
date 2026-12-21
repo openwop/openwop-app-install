@@ -1,7 +1,7 @@
 {
   "name": "feature.podcasts.nodes",
-  "version": "1.3.0",
-  "description": "Multi-speaker podcast generation pipeline — workflow nodes that compose existing seams into the `podcasts.generate` built-in workflow. `select-content` grounds on a notebook's sources via ctx.features.notebooks; `outline` and `transcript` draft the script with ctx.callAI and persist versioned Documents (ctx.features.documents); `synthesize` voices each dialogue turn via ctx.callSpeechSynthesizer into per-turn audio clips; `mix` assembles the ordered clip list onto the episode (ctx.features.podcasts.recordEpisodeResult). The only run input is episodeId — each node resolves the episode/episodeProfile/speakerProfile config authoritatively from ctx.features.podcasts. Replay posture (ADR 0679, corrected): `mix` and `synthesize` declare `side-effectful` and ARE replay-served. `outline`/`transcript` reach ctx.callAI, so they are held out of the served set by design (their model call is discharged by the invocation log) and their Documents are minted at a content-derived deterministic id instead. `role:\"action\"` on…",
+  "version": "1.5.0",
+  "description": "Multi-speaker podcast generation pipeline — workflow nodes that compose existing seams into the `podcasts.generate` built-in workflow. `select-content` grounds on a notebook's sources via ctx.features.notebooks; `outline` and `transcript` draft the script with ctx.callAI and persist versioned Documents (ctx.features.documents); `synthesize` voices each dialogue turn via ctx.callSpeechSynthesizer into per-turn audio clips; `mix` assembles the ordered clip list onto the episode (ctx.features.podcasts.recordEpisodeResult). The only run input is episodeId — each node resolves the episode/episodeProfile/speakerProfile config authoritatively from ctx.features.podcasts. Replay posture (ADR 0679, corrected): `mix` and `synthesize` declare `side-effectful` and ARE replay-served. `outline`/`transcript` reach ctx.callAI, so they are held out of the served set by design (their model call is discharged by the invocation log) and their Documents are minted at a content-derived deterministic id instead. `role:\"action\"` on… ADR 0562 P3 adds the ingest lane for UPLOADED audio: `ingest-transcribe` (ctx.callTranscriber on the tenant's own asset) and `ingest-draft` (structured title/description/chapters) only output; `ingest-apply` asks a person (approval bound to the exact draft) and only then writes the Documents and the title/description.",
   "author": "OpenWOP App",
   "license": "Apache-2.0",
   "keywords": [
@@ -36,18 +36,18 @@
     },
     {
       "typeId": "feature.podcasts.nodes.transcript",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "label": "Podcast Transcript",
-      "description": "Scripts a multi-speaker dialogue (1–4 speakers, each with persona + voice) via ctx.callAI (transcriptModel) as a JSON array of turns, and persists a readable transcript Document. Inputs: { episodeId } + { outline } (edge). Output: { turns } — [{speaker,text}] fed to synthesize. Records transcriptDocRef. Unparseable output, or output naming no cast member, gets ONE bounded error-fed repair carrying the specific reason, then FAILS TYPED with `podcast_transcript_unusable` — never `success` with zero turns. Speaker labels are matched after normalizing whitespace/case/a trailing colon (NOT fuzzily), and turns are stored under the canonical cast spelling. A write the episode store refuses fails the node with the store's code (ADR 1115). Failure codes: `podcast_episode_not_found`, `podcast_transcript_unusable`, plus the ADR 1115 refusals.",
+      "description": "Scripts a multi-speaker dialogue (1–4 speakers, each with persona + voice) via ctx.callAI (transcriptModel) as a JSON array of turns, and persists a readable transcript Document. Inputs: { episodeId } + { outline } (edge). Output: { turns } — [{speaker,text,segment?}] fed to synthesize. ADR 0562 P2: when the outline parses into two or more top-level bullet segments, the model is shown them numbered and each turn carries a 1-based `segment` (responseSchema); the node keeps it 0-based only if every turn has one, in range, never going backwards, and covering every segment, else strips it from every turn (no chapters, never a failure). Records transcriptDocRef. Unparseable output, or output naming no cast member, gets ONE bounded error-fed repair carrying the specific reason, then FAILS TYPED with `podcast_transcript_unusable` — never `success` with zero turns. Speaker labels are matched after normalizing whitespace/case/a trailing colon (NOT fuzzily), and turns are stored under the canonical cast spelling. A write the episode store refuses fails the node with the store's code (ADR 1115). Failure codes: `podcast_episode_not_found`, `podcast_transcript_unusable`, plus the ADR 1115 refusals.",
       "category": "integration",
       "role": "action",
       "capabilities": []
     },
     {
       "typeId": "feature.podcasts.nodes.synthesize",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "label": "Podcast Synthesize (TTS)",
-      "description": "Voices each dialogue turn via ctx.callSpeechSynthesizer (RFC 0105), one call per turn carrying that speaker's opaque voiceId. Inputs: { episodeId } + { turns } (edge). Output: { clips } — ordered [{speaker,voiceId,url,mimeType}] (each turn's bytes are already stored as a tenant-scoped Media asset by the synth host impl). When there were turns to voice and NO audio resulted, FAILS TYPED: `podcast_no_cast_voice` (the episode's speaker/cast profile is missing or has no voiceId) or `podcast_synthesis_returned_no_audio` (the synthesizer returned nothing). Failure codes also include `podcast_episode_not_found`.",
+      "description": "Voices each dialogue turn via ctx.callSpeechSynthesizer (RFC 0105), one call per turn carrying that speaker's opaque voiceId. Inputs: { episodeId } + { turns } (edge). Output: { clips } — ordered [{speaker,voiceId,url,mimeType,segmentIndex?}] (ADR 0562 P2: segmentIndex is the turn's outline segment, when it has one) (each turn's bytes are already stored as a tenant-scoped Media asset by the synth host impl). When there were turns to voice and NO audio resulted, FAILS TYPED: `podcast_no_cast_voice` (the episode's speaker/cast profile is missing or has no voiceId) or `podcast_synthesis_returned_no_audio` (the synthesizer returned nothing). Failure codes also include `podcast_episode_not_found`.",
       "category": "integration",
       "role": "action",
       "capabilities": [
@@ -59,6 +59,35 @@
       "version": "1.4.0",
       "label": "Podcast Mix",
       "description": "Assembles the ordered clip list onto the episode tracking record via ctx.features.podcasts.recordEpisodeResult (the Studio player plays the clips sequentially — the v1 mix; a single-file server-side mux is the deferred render option, ADR 0086 OQ-1). Inputs: { episodeId } + { clips } (edge). Output: { clipCount, audioMediaRef }. An EMPTY clip list FAILS TYPED with `podcast_mix_no_clips` and never writes — an empty write used to ERASE the episode's recorded clips while leaving the previous audioMediaRef in place (PODC-1). A list the episode store only PARTIALLY accepted (the per-clip validation drops any clip lacking a string url/voiceId) FAILS TYPED with `podcast_mix_clips_rejected` and publishes no audio — a mux must match what is stored, and the write's own report is what says so (clipsRecorded), never the length the node hoped to write. ADR 1115: the single-file mux is ctx.features.podcasts.mixClips({ episodeId }) over the episode's STORED clips (never node-supplied URLs); a refused write or mix fails typed with the store's code, distinct from the codec degrade. Every typed failure is also written to the episode's `error` and `errorCode` fields, which the Studio renders.",
+      "category": "integration",
+      "role": "action",
+      "capabilities": [
+        "side-effectful"
+      ]
+    },
+    {
+      "typeId": "feature.podcasts.nodes.ingest-transcribe",
+      "version": "1.0.0",
+      "label": "Podcast Ingest: Transcribe",
+      "description": "ADR 0562 P3 — transcribes an ingest episode's UPLOADED audio via ctx.callTranscriber (the host asset is resolved from tenant storage; no outside URL is fetched). Authorizes first through ctx.features.podcasts.authorizeIngest (the `podcasts-ai-ingest` toggle, the person's write, the claimed run, an ingest episode, a tenant-owned audio asset). Inputs: { episodeId }. Output: { transcript }. Writes nothing to the episode but a failure. Failure codes: `podcast_ingest_disabled`, `podcast_not_ingest`, `podcast_ingest_audio_missing`, `podcast_transcription_failed`, `podcast_transcript_empty`, `podcast_transcript_too_long`, plus the ADR 1115 refusals.",
+      "category": "integration",
+      "role": "action",
+      "capabilities": []
+    },
+    {
+      "typeId": "feature.podcasts.nodes.ingest-draft",
+      "version": "1.0.0",
+      "label": "Podcast Ingest: Draft",
+      "description": "ADR 0562 P3 — drafts an ingest episode's title, description and chapters from its transcript: one ctx.callAI with responseSchema (INGEST_DRAFT_SCHEMA, also printed into the prompt), checked closed-world, ONE error-fed repair, then a typed `podcast_draft_invalid`. The transcript is marked as data, not instructions. Inputs: { episodeId, transcript }. Output: { draft }. Writes nothing: an approval gate comes next.",
+      "category": "integration",
+      "role": "action",
+      "capabilities": []
+    },
+    {
+      "typeId": "feature.podcasts.nodes.ingest-apply",
+      "version": "1.0.0",
+      "label": "Podcast Ingest: Apply",
+      "description": "ADR 0562 P3 — asks a person to review the draft (its own ctx.suspend approval, keyed by a hash of the exact draft and transcript, so an approval never carries over to a different draft), and only on approval stores the transcript and the chapters as the episode's transcript and outline Documents (owned by its notebook) and writes the title and description through ctx.features.podcasts.applyIngestDraft. A rejection writes nothing (`podcast_ingest_not_approved`); the draft is re-validated. Inputs: { episodeId, transcript, draft }. Output: { title, chapterCount, transcriptDocRef, outlineDocRef }. Failure codes: `podcast_ingest_not_approved`, `podcast_draft_invalid`, `podcast_transcript_empty`, `podcast_documents_unavailable`, plus the surface refusals. Declares `side-effectful` (it reaches no AI capability), so a replay fork serves its recorded outcome instead of writing again.",
       "category": "integration",
       "role": "action",
       "capabilities": [

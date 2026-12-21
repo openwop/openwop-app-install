@@ -120,6 +120,29 @@ afterwards.
   > (4 cases).
 - Ask the requester to verify their identity before an emailed request is
   answered. That is a process step today.
+- ~~An in-app alert. The watch only logs `dsar_request_due`; nobody in the app
+  is told.~~
+
+  > **Done 2026-12-19 (ADR 1170 P4, user decision).** The same hourly watch now
+  > also sends a workspace's admins an in-app notification
+  > (`openwop-app.dsar.request-due`, `host/dsarDueNotify.ts`) when a request
+  > reaches `due-soon` (day 20) and again when it is `overdue` (day 30): once per
+  > request per threshold, fleet-wide, through `storage.claimOnce`
+  > (`dsar-due-notice:<tenant>:<request>:<threshold>`, claims pruned after 400
+  > days). No new daemon and no egress: it rides the existing notification
+  > emitter, so ADR 0566 retention and erasure apply to the rows. The
+  > `dsar_request_due` log line is unchanged.
+  > - **Who.** `recipientRole: 'admin'` in a shared workspace (owners see it too);
+  >   a personal workspace's notice is its owner's broadcast. A custom role that
+  >   holds `host:members:manage` without the `admin` role is not addressed.
+  > - **Gate.** The watch itself stays ungated (an obligation runs on every
+  >   install, above). The notice is sent only while the workspace's `consent`
+  >   toggle is on, because its link opens the consent page, which that toggle
+  >   hides. With consent off there is no notice; the log line still fires.
+  > - **What it says.** The kind and the due date, in English (notifications are
+  >   rendered server-side). Never the subject's key or hash; the console shows
+  >   the request.
+  > - **Test:** case 6 of the test file below.
 
 ## White-label and existing installs
 
@@ -128,7 +151,7 @@ Operators can alert on `dsar_request_due`.
 
 ## Tests
 
-`backend/typescript/test/adr1178-dsar-request-log.test.ts` (5 cases):
+`backend/typescript/test/adr1178-dsar-request-log.test.ts` (cases 1–6):
 
 | Case | What it pins |
 |---|---|
@@ -137,6 +160,7 @@ Operators can alert on `dsar_request_due`.
 | 3 | completion of a logged request, key dropped; an unlogged answer recorded |
 | 4 | the eraser keeps the row |
 | 5 | the console routes: email request logged, answered by export, listed complete; future dates, bad kinds and strangers refused |
+| 6 | ADR 1170 P4: a due request notifies admins once per threshold (due-soon, then overdue at high priority), only while `consent` is on, a personal workspace by broadcast, never with the subject's key or hash, and not once answered |
 
 The store-classification test, the host eraser count (now 39) and the
 expected-erasers manifest are updated.

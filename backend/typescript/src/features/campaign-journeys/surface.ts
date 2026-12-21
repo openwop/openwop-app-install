@@ -174,7 +174,12 @@ export function buildCampaignJourneysSurface(scope: BundleScope): FeatureSurface
     // ADR 0243 — journey-depth read verbs (tenant from the surface scope, never a node input).
     checkEngagement: async (args) => ({ ...(await checkEngagement(tenantId, str(args.contactId), optStr(args.campaignId))) }),
     checkFrequency: async (args) => ({ ...(await checkFrequency(tenantId, str(args.contactId), num(args.windowDays, 30), num(args.maxSends, 1))) }),
-    resolveSegment: async (args) => ({ ...(await resolveSegment(tenantId, str(args.segmentId))) }),
+    // ADR 1256 P4 — bound to the run's client like every other org-scoped verb.
+    resolveSegment: async (args) => {
+      const orgId = journeyOrgOf(args.orgId);
+      await bindJourneyOrg(scope, orgId);
+      return { ...(await resolveSegment(tenantId, str(args.segmentId), 5000, orgId || undefined)) };
+    },
     // ADR 0267 / CDP-E — journey experiment/holdout split (deterministic, replay-stable).
     // ADR 0949 P3b (D5) — an engine experiment (`exp:` id, `experiments` ON)
     // assigns through the engine at the run's frozen instant; any other id keeps

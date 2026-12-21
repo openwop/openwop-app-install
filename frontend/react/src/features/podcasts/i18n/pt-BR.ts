@@ -87,6 +87,18 @@ export const messages = {
   // ── Programas e distribuição (ADR 0390) ──
   showsTitle: 'Programas e distribuição',
   readOnlyMember: 'Você tem acesso somente leitura — publicar e editar exigem acesso de escrita nesta organização.',
+  // ADR 0562 P3b — bring in a recording (uploaded audio → the Producer in chat).
+  ingestTitle: "Trazer uma gravação",
+  ingestBody: "Envie um episódio que você gravou em outro lugar. O Produtor de podcasts transcreve o áudio e escreve um rascunho de título, descrição e capítulos. Nada é salvo no episódio até você aprovar o rascunho no chat.",
+  ingestFileLabel: "Arquivo de áudio",
+  ingestProjectLabel: "Projeto",
+  ingestProjectPlaceholder: "Escolha um projeto",
+  ingestStart: "Enviar e abrir o Produtor",
+  ingestUploading: "Enviando…",
+  ingestUploadFailed: "Não foi possível enviar o áudio.",
+  ingestTooLarge: "O arquivo é grande demais. O máximo é {{mb}} MB.",
+  ingestNotAudio: "Escolha um arquivo de áudio (MP3, M4A, WAV, WebM ou Ogg).",
+  ingestSeed: "Traga minha gravação \"{{name}}\" como episódio no projeto {{notebookId}}. Áudio: {{url}}",
   noShows: 'Ainda não há programas — crie um canal abaixo para publicar um feed de podcast assinável.',
   showCreated: 'Programa criado.',
   publishFailed: 'Não foi possível alterar o estado de publicação.',

@@ -150,7 +150,7 @@ export function registerCampaignConnectorsRoutes(deps: RouteDeps): void {
       await requireTenantScope(req, 'workspace:write');
       const platform = body.platform === 'meta' || body.platform === 'google' ? body.platform : undefined;
       if (!platform) throw new OpenwopError('validation_error', "platform must be 'meta' or 'google'.", 400, { platform: body.platform });
-      const upload = await buildAudienceUpload(tenantOf(req), segmentId);
+      const upload = await buildAudienceUpload(tenantOf(req), segmentId, orgId);
       if (upload.size === 0) {
         res.status(200).json({ outcome: 'empty_audience', excluded: upload.excluded });
         return;

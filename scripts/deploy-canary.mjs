@@ -37,6 +37,7 @@ import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isEntryModule } from './lib/entry-module.mjs';
+import { parseContractGrant, pgReached } from './lib/pg-contract-grant.mjs';
 import { judgeCanary, monitoringClientFromEnv, thresholdsFromEnv } from './lib/cloud-monitoring.mjs';
 import { appendLedger, deployTarget, ledgerPath } from './lib/deploy-ledger.mjs';
 
@@ -110,18 +111,27 @@ function readMigrationState(file) {
   try { const s = JSON.parse(readFileSync(file, 'utf8')); return s && s.ran ? s : null; } catch { return null; }
 }
 
-function schemaNow() {
+/**
+ * The schema this deploy's revision REACHES, for the ledger the migration guard
+ * times contracts by. Postgres: the newest migration, unless deploy.sh says the
+ * revision was granted fewer contracts (ADR 1169 F6, decision 2026-12-20). Then
+ * it is where the boot runner stops: from the serving revision's version
+ * (OPENWOP_DEPLOY_PG_BASE), up to just below the first ungranted contract
+ * (OPENWOP_DEPLOY_PG_GRANT). Recording the newest migration there would start a
+ * contract's clock on an expand that never ran, or claim a contract that did not.
+ */
+export function schemaNow(env_ = env) {
   try {
     const pg = readFileSync(join(ROOT, 'backend/typescript/src/storage/postgres/schema.ts'), 'utf8');
     const app = readFileSync(join(ROOT, 'backend/typescript/src/host/appMigrations.ts'), 'utf8');
-    // Search for the end marker AFTER the table: `LATEST_SCHEMA_VERSION` is also
-    // named near the top of schema.ts, and slicing to that first hit gave an empty
-    // body, so every ledger record said postgres 0 and no contract could ever pass.
-    const pgStart = pg.indexOf('MIGRATIONS');
-    const pgBody = pg.slice(pgStart, pg.indexOf('LATEST_SCHEMA_VERSION', pgStart));
-    const pgMax = Math.max(0, ...[...pgBody.matchAll(/^\s+(\d+):\s*(?:async\s*)?\(/gm)].map((m) => Number(m[1])));
+    // pgEntries searches for the end marker AFTER the table: `LATEST_SCHEMA_VERSION`
+    // is also named near the top of schema.ts, and slicing to that first hit gave an
+    // empty body, so every ledger record said postgres 0 and no contract could pass.
+    const grant = env_.OPENWOP_DEPLOY_PG_GRANT;
+    const base = Number(env_.OPENWOP_DEPLOY_PG_BASE);
+    const { reached } = pgReached(pg, grant === undefined ? 'all' : parseContractGrant(grant).grant, Number.isFinite(base) && base > 0 ? base : 0);
     const appMax = Math.max(0, ...[...app.slice(app.indexOf('APP_MIGRATIONS')).matchAll(/version:\s*(\d+)/g)].map((m) => Number(m[1])));
-    return { postgres: pgMax, app: appMax };
+    return { postgres: reached, app: appMax, ...(grant !== undefined ? { pgContractGrant: String(grant) } : {}) };
   } catch { return null; }
 }
 
@@ -158,7 +168,7 @@ function printMigrationRecovery(m, outcome) {
 }
 
 export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
-  const client = monitoringClientFromEnv();
+  const client = monitoringClientFromEnv(process.env, { newRev, prevRev });
   const thresholds = thresholdsFromEnv();
   const windowMin = Number(env.OPENWOP_CANARY_MIN ?? 15);
   const pollS = Number(env.OPENWOP_CANARY_POLL_S ?? 60);

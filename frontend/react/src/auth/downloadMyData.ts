@@ -5,6 +5,12 @@
  * the caller's own data in their personal workspace and every shared workspace
  * they belong to. This saves it as a file. The backend allows one export a
  * minute per person and answers 429 with `Retry-After` inside that window.
+ *
+ * ADR 1170 P3: when the operator stores exports behind a link
+ * (`OPENWOP_SUBJECT_EXPORT_DELIVERY`), the answer is a small `{ delivery: 'link' }`
+ * body instead. This then asks for the link's short-lived signed URL and opens it,
+ * which downloads a zip holding the same JSON document. Opening it is a
+ * navigation, not a fetch, so the storage host never needs to be in the CSP.
  */
 import { config, authedHeaders, fetchOpts } from '../client/config.js';
 
@@ -25,10 +31,13 @@ export async function downloadMyData(): Promise<DownloadMyDataResult> {
   const blob = await res.blob();
   // The body says whether every store answered; a partial export still saves.
   let complete = true;
+  let link: string | null = null;
   try {
-    const parsed = JSON.parse(await blob.text()) as { ok?: unknown };
+    const parsed = JSON.parse(await blob.text()) as { ok?: unknown; delivery?: unknown; download?: unknown };
     complete = parsed.ok === true;
+    if (parsed.delivery === 'link' && typeof parsed.download === 'string') link = parsed.download;
   } catch { /* the file is saved as sent either way */ }
+  if (link !== null) return openStoredExport(link, complete);
   const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? 'data-export.json';
   const url = URL.createObjectURL(blob);
   try {
@@ -44,4 +53,35 @@ export async function downloadMyData(): Promise<DownloadMyDataResult> {
     setTimeout(() => URL.revokeObjectURL(url), 0);
   }
   return { ok: true, complete };
+}
+
+/** ADR 1170 P3 — fetch a stored export's signed URL (only its owner gets one) and
+ *  open it. The browser saves the zip under the storage host's name. */
+async function openStoredExport(download: string, complete: boolean): Promise<DownloadMyDataResult> {
+  if (!download.startsWith('/host/openwop-app/account/data-export?link=')) return { ok: false, reason: 'failed', status: 0 };
+  const r = await followStoredExportLink(download);
+  return r.ok ? { ok: true, complete } : { ok: false, reason: 'failed', status: r.status };
+}
+
+/**
+ * ADR 1170 P3/P3b — the shared second step for both doors: ask the API for the
+ * stored copy's short-lived signed URL and open it as a navigation (so the
+ * storage host never needs to be in the CSP). The CALLER checks `download` is
+ * its own door's same-origin path before calling. Accepts only an `https://`
+ * URL or a same-origin path (never `//host`); a path gets the API base.
+ */
+export async function followStoredExportLink(download: string): Promise<{ ok: true } | { ok: false; status: number }> {
+  const res = await fetch(`${config.baseUrl}${download}`, fetchOpts({ headers: authedHeaders({ accept: 'application/json' }) }));
+  if (!res.ok) return { ok: false, status: res.status };
+  const body = (await res.json().catch(() => null)) as { url?: unknown } | null;
+  if (!body || typeof body.url !== 'string' || !/^(https:\/\/|\/(?!\/))/.test(body.url)) return { ok: false, status: res.status };
+  const a = document.createElement('a');
+  // A real backend signs an absolute storage URL; the memory backend answers an
+  // API path, which needs the API base (`/api` behind Hosting) like any call.
+  a.href = body.url.startsWith('/') ? `${config.baseUrl}${body.url}` : body.url;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  return { ok: true };
 }

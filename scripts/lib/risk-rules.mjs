@@ -44,7 +44,9 @@ export const RULES = [
   },
   {
     id: 'gate', label: 'the gate or deploy itself', lanes: ['batch', 'review'],
-    pattern: /^(scripts\/(ci|merge-train|batch|review-lane|preflight-[a-z-]+|deploy[a-z-]*|tracegate[a-z-]*)\.(sh|mjs)|scripts\/lib\/|scripts\/vendor\/|Dockerfile|\.github\/)/,
+    // 2026-12-20: the machine-wide heavy slot (heavy.sh, heavy-priority.sh, any heavy-*)
+    // decides what runs at once and what reads as held; it rated low risk (#7199).
+    pattern: /^(scripts\/(ci|merge-train|batch|review-lane|preflight-[a-z-]+|deploy[a-z-]*|tracegate[a-z-]*|heavy(-[a-z-]+)?|check-heavy-canonical)\.(sh|mjs)|scripts\/lib\/|scripts\/vendor\/|Dockerfile|\.github\/)/,
     docs: ['0880', '0976', '1169'],
   },
   {
@@ -84,18 +86,39 @@ export const RULES = [
       + 'host/(approv(al|er)[A-Za-z]*|runApprovalGrant|laneFirewall|toolHooks|agentDispatch|agentToolPermissions|agentToolAllowlistService'
       + '|conversationToolLoop|conversationToolScope|scopedToolTurn|interruptVoterBinding|interruptToken)\\.ts$'
       + '|host/(conversationTools|autonomyPolicy)/|features/(capability-firewall|conversation-tools)/'
-      + '|routes/(interrupts|approvals|approvalDelegations|conversationTools)\\.ts$|executor/approvalGateTimeout\\.ts$)'),
+      + '|routes/(interrupts|approvals|approvalDelegations|conversationTools)\\.ts$|executor/approvalGateTimeout\\.ts$'
+      // 2026-12-20: a feature's own approve/decide handler (campaign-ops/approval.ts,
+      // cms/contentApproval.ts, crm/contactMergeApproval.ts, …) rated low risk.
+      + '|features/[a-z0-9-]+/(approval(Policy|Binding)?|[a-z][A-Za-z]*Approval)\\.ts$)'),
     docs: ['0834'],
   },
   {
     id: 'auth', label: 'authentication or access control', lanes: ['review'], source: true,
-    pattern: new RegExp(`^${SRC}/(middleware/(auth|authChallenge|cookieSession|csrf|oidcVerifier|apiKeyTenants|envKeyPrincipal|workloadIdentity|v2Identity|keyVendorGate)\\.ts$|host/auth/|host/[A-Za-z]*(Access|Authority|Authorization)[A-Za-z]*\\.ts$|host/accessControlService\\.ts$|features/featureSecurity\\.ts$|features/(access-hub|connections|developer-keys|orgs|users)/|host/(credentialGate|credentialRefRegistry|runCredentials|outsiderTurnCredential|a2aPushCredential|connection[A-Z][A-Za-z]*)\\.ts$)|^frontend/react/src/auth/`),
-    docs: ['0002', '0088'],
+    pattern: new RegExp(`^${SRC}/(middleware/(auth|authChallenge|cookieSession|csrf|oidcVerifier|apiKeyTenants|envKeyPrincipal|workloadIdentity|v2Identity|keyVendorGate)\\.ts$|host/auth/|host/[A-Za-z]*(Access|Authority|Authorization)[A-Za-z]*\\.ts$|host/accessControlService\\.ts$|features/featureSecurity\\.ts$|features/(access-hub|connections|developer-keys|orgs|users)/|host/(credentialGate|credentialRefRegistry|runCredentials|outsiderTurnCredential|a2aPushCredential|connection[A-Z][A-Za-z]*)\\.ts$`
+      // 2026-12-20: these all rated low risk.
+      //  - MCP (ADR 0557 anonymous MCP): the route, the host MCP server/client and the
+      //    per-IP limiter that is the anonymous caller's only budget;
+      //  - the access-control and operator-access routes, the operator plan exemption;
+      //  - a feature's own access predicate (features/x/access.ts, xAccess.ts) and
+      //    host/evals/access.ts (never "accessibility");
+      //  - the chat-lane org RBAC gate, `resolveOrgScope`, which these agentTools.ts
+      //    files each carry (it proves the acting user's org access for a tool call).
+      + '|routes/(mcp|mcpInvokeSeam|accessControl|operatorAccess)\\.ts$|host/mcp[A-Z][A-Za-z]*\\.ts$|middleware/rateLimit\\.ts$|host/operatorPlanExemption\\.ts$'
+      + '|(features/[a-z0-9-]+|host/[a-z]+)/(access|[a-z][A-Za-z]*Access)\\.ts$'
+      + '|features/(app-builder|cad|campaign-studio|cms|drawings|email|funnels|podcasts|production|slides)/agentTools\\.ts$'
+      + ')|^frontend/react/src/auth/'),
+    docs: ['0002', '0088', '0557'],
   },
   {
     id: 'erasure-tenant', label: 'erasure or tenant data', lanes: ['review'], source: true,
-    pattern: new RegExp(`^${SRC}/(.*([Ee]rasure|[Ee]raser)[A-Za-z]*\\.ts$|host/tenant[A-Z][A-Za-z]*\\.ts$|features/(consent|portability)/|storage/)`),
-    docs: ['0381'],
+    pattern: new RegExp(`^${SRC}/(.*([Ee]rasure|[Ee]raser)[A-Za-z]*\\.ts$|host/tenant[A-Z][A-Za-z]*\\.ts$|features/(consent|portability)/|storage/`
+      // 2026-12-20: who may read or write a CLIENT org's data rated low risk: the CRM
+      // visibility predicates, every CRM route and the run surface, the capability-link
+      // resolver, the re-tenant fold, and the host's client-org floor and collaborators.
+      + '|features/crm/((leadIntel/)?[A-Za-z]*[Rr]outes|surface|[a-z]*Visibility|shareResolver|orgScopeRetenant)\\.ts$'
+      + '|host/(clientOrgGate|runClientOrg|externalCollaborators)\\.ts$'
+      + ')'),
+    docs: ['0381', '0837', '1121'],
   },
   {
     id: 'payments', label: 'payments (Stripe, commerce-connect)', lanes: ['review'], source: true,

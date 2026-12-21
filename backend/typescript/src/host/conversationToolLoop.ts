@@ -211,7 +211,8 @@ export function turnToolAllowlist(
 export interface AgentToolTurnParams {
   run: RunRecord;
   /** ADR 1238 — true once this turn's deadline fired; the adapter then records
-   *  no late invocation result (a replay must refuse, not serve it). */
+   *  no late invocation result (a replay must refuse, not serve it), and the tool
+   *  loop starts no further round. */
   turnAbandoned?: () => boolean;
   /** ADR 1195 D1 — the content of the user turn this tool turn answers (the
    *  stored turn's text or parts). Becomes `scope.userTurn` only when the caller
@@ -918,6 +919,7 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
       // The host runs the approved calls once, in the first attempt (which always finishes
       // them before its model is asked); a fallback reads their results.
       ...(carried ? { carried } : approvedCalls.length ? { approvedCalls } : {}),
+      ...(params.turnAbandoned ? { turnAbandoned: params.turnAbandoned } : {}),
       onCallReturned: (key, event) => { returned.set(key, event); },
       ...(onEvent ? { onEvent } : {}),
     },

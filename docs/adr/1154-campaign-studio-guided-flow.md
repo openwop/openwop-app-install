@@ -1,6 +1,6 @@
 # ADR 1154 — Campaign Studio guided flow
 
-Status: Accepted (P1 backend records and P2 progress reads built 2026-11-21, with one P1 part still owed, the D4 channel chain step; P3, the step rail on the campaign page, and P4, the home, built 2026-11-22 behind `campaigns.guided`, default OFF; the P5 step panels built 2026-11-27, D8 still owed; the nav entry rule moved to P6)
+Status: Accepted (P1 backend records and P2 progress reads built 2026-11-21, with one P1 part still owed, the D4 channel chain step; P3, the step rail on the campaign page, and P4, the home, built 2026-11-22 behind `campaigns.guided`, default OFF; the P5 step panels built 2026-11-27, D8 still owed; the nav entry rule moved to P6; P6 step 3, the tabs retired, built 2026-12-20, with the nav entry rule and the two toggles left to a product decision, see the open questions)
 
 Date: 2026-11-20. Extends `campaigns` (ADR 0200) and `campaign-orchestration`
 (ADRs 0158, 0941, 0960). Source: an in-conversation design, drawn at
@@ -237,6 +237,35 @@ publish (ADR 0953); the step says they are handed to the user.
 - The Library (Brand, Personas, Playbooks, Clients and team, Connections) links
   to the existing pages. Operations and Playbooks are client-scoped, not
   campaign-scoped, so they live there and not on the path.
+  > **CORRECTED 2026-12-19 (ADR 1154 P6, user decision "Both"):** Operations was
+  > never given that Library link, and neither were Performance and
+  > Intelligence. With `campaigns` and `campaigns.guided` on (the production
+  > default since 2026-12-01) the hub shows the home instead of the tabs and the
+  > standalone nav entries are hidden, so all three pages could be reached only
+  > by typing their URL. The audit for P6 step 3 found this and stopped the tab
+  > retirement. Each now has a way in where its work is and a Library card:
+  > - **Operations:** client requests that wait on the agency (the planner asked
+  >   a question, or a change is ready to send) are listed in the home's "Needs
+  >   you" and in the campaign's Review step, each opening the request in
+  >   Operations (`/campaign-ops?org=&request=`). A change already sent for review
+  >   is one of the Review step's own cards: its approval row now carries the
+  >   request's campaign (D5). Library card "Client requests".
+  > - **Performance:** Measure links "Import results" and "Connect a platform"
+  >   (`/campaign-performance?org=&open=import|sync`). Library card "Import and
+  >   sync results".
+  > - **Intelligence:** Measure links "Budget across all campaigns"
+  >   (`/campaign-intelligence?org=`). Library card "Cross-campaign intelligence".
+  >
+  > The client-request items come through a new keyed seam,
+  > `host/campaignAttention.ts` (the sibling of ADR 1246's `campaignResults.ts`),
+  > so orchestration imports nothing from campaign-ops. campaign-ops registers the
+  > source and decides access with its own predicate (`clientScopeChecker`, which
+  > every client route now decides through) at `workspace:write`, the scope
+  > answering and sending need: "Needs you" lists what the caller can act on. A
+  > source that is off is `unavailable` and one that failed is `failed`; neither
+  > reads as "nothing waiting". Each card shows only while its hub route is
+  > visible, so the page's toggle stays the gate. Tab retirement (P6 step 3)
+  > follows once this is live.
 - The six legacy paths stay reachable (ADR 0200), so saved menu overrides
   (ADR 0139) keep working.
 - The Campaign Studio nav entry is shown whenever any campaign feature is on,
@@ -526,6 +555,37 @@ Two gaps:
 | 7 | After **Launch campaign**, the page kept "Draft" and Launch "Not started" until a reload, though the server already read the campaign active | `GoLiveSection`'s `onStarted` re-read progress once, when the run *started* | While a launch run is settling, the page re-reads progress every 3 s (at most 2 min) and stops once Launch is done or waits on a person; the existing status re-read then fixes the header. Test: the two launch cases in `campaignGuidedFlow.test.tsx`. |
 | 8 | Measure on a live campaign showed only the team ledger | The step's results panel is the reallocation plans list, which needs `campaign-intel` (off in production); and no panel shows the campaign's results at all, though D7's filtered reads exist | **Open, decided 2026-12-10 not to block P6** (the user chose to record it). See the open question below. |
 
+#### P6 step 3 — the tabs retired (2026-12-20)
+
+Once every tab's work had a way in from the guided flow (the D9 correction, #7160
+and #7159, live 2026-12-20), the six tabs were retired:
+
+| Part | Where | Test |
+|---|---|---|
+| `/campaign-studio` is always the home when `campaign-orchestration` is on; no tabs, no lazy panel | `features/campaigns/CampaignStudioHubPage.tsx` | `campaignStudioHome.test.tsx` (the orchestration-on case) |
+| With `campaign-orchestration` off there is no campaign list: the page says why and lists every campaign page that is on, ahead of the Library, so the briefs page still has a way in | same; `HomeLibrary` extracted from `CampaignStudioHome.tsx` | the orchestration-off case |
+| An old `?tab=<id>` link opens that tab's own page with the rest of its query; the embedded brief page's `section` becomes its standalone `tab` (CC-HUB-1) | `oldTabTarget` in the hub page | the old-link case |
+| The campaign page's guided flow follows `campaigns` alone; `campaigns.guided` is read nowhere | `CampaignDetailPage.tsx` | `campaignGuidedFlow.test.tsx` (the console-toggle case) |
+| The hub left the ADR 0715 panel-boundary population, with a case that it renders no lazy panel | `hubPanelErrorBoundary.test.tsx` | same |
+| The e2e hub boundary spec no longer lists the campaigns hub | `e2e/hub-suspense.spec.ts` | — |
+
+Each old tab's page keeps its path (the D9 rule, ADR 0200). Briefs and Campaigns
+are the home itself; Playbooks, Operations, Performance and Intelligence are
+Library cards and links where their work is.
+
+**Not done here, and why (open questions below):**
+
+- **The nav entry rule.** D9 says the Campaign Studio entry shows whenever any
+  campaign feature is on, and the P4 correction moved that rule, with retiring the
+  standalone entries, to P6. Doing it leaves the `campaigns` toggle with nothing to
+  decide, and `campaigns` is a feature of the sellable Marketing bundle
+  (`distributions/bundles.json`). Retiring it, or keeping "console off ⇒ one menu
+  entry per campaign page" as an operator choice, is a product decision, so the
+  standalone entries (shown only with `campaigns` off) stay for now.
+- **`campaigns.guided` itself.** It decides nothing now; its label says "retired".
+  Removing it means adding it to `RETIRED_TOGGLE_IDS`, which deletes every stored
+  override of it at boot. Left for that decision.
+
 ## Risks
 
 - **Pinned tests.** `adr0200-campaign-hub.test.ts`, `adr0145-rehoming.test.ts`,
@@ -549,8 +609,13 @@ Two gaps:
 
 - [ ] Should a campaign-less brief get its row eagerly on first home load, or
       only when opened (D3 says when opened)?
-- [ ] Does the Review step need its own filter for client approvals from
-      `campaign-ops`, whose `campaignId` is optional?
+- [x] Does the Review step need its own filter for client approvals from
+      `campaign-ops`, whose `campaignId` is optional? **SETTLED 2026-12-19 (P6,
+      user decision "Both"):** no second filter. A change sent for review stamps
+      its request's campaign on the approval row, so the existing
+      `campaignId` filter lists it; requests waiting on the agency come through
+      the attention seam (see the D9 correction). A request with no campaign shows
+      in the home's "Needs you" only.
 - [ ] `GET /pacing` and `/forecast`: whether they already filter by campaign was
       not read. Check in P1.
 - [ ] Measure (gap 8 of the P6 walk): turn `campaign-intel` on wherever the
@@ -562,6 +627,12 @@ Two gaps:
       tracking health) always shows. Intel sections (pacing, anomalies, budget
       moves, funnel) show when `campaign-intel` is on. Both use one aggregation.
 - [x] Which agent keeps the "Campaign Strategist" label (D10). The orchestrator; see the note under D10.
+- [ ] (P6 step 3, 2026-12-20) The nav entry rule and the `campaigns` toggle: show
+      the one Campaign Studio entry whenever any campaign feature is on and retire
+      the standalone entries (D9 as written), which leaves `campaigns`, a Marketing
+      bundle feature, deciding nothing; or keep `campaigns` off ⇒ one menu entry
+      per campaign page as an operator choice. Then remove `campaigns.guided`
+      (`RETIRED_TOGGLE_IDS`) or keep it. This ADR is implemented once that is done.
 
 ## Correction — launch and a paused campaign (2026-12-15)
 

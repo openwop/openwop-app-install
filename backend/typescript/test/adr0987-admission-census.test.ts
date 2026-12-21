@@ -134,12 +134,19 @@ describe('ADR 0987 — the run-admission lane census (as of P2)', () => {
     ]);
   });
 
-  it('startWorkflowRun has 36 code call sites in 32 files (the monthly check, no per-day or concurrency check)', () => {
+  it('startWorkflowRun has 39 code call sites in 34 files (the monthly check, no per-day or concurrency check)', () => {
     const m = callSites(/startWorkflowRun\(/, /export async function startWorkflowRun/);
     // 39 / 32 until the KickTodo packages left (ADR 1031 P3). 37 → 34 when the four
     // notebooks route starts folded into one `startAsCaller` (ADR 1103 D3); same file.
     // 34 / 30 → 35 / 31: the campaign launch run (ADR 1154 D8, campaign-autopilot/golive.ts).
     // 35 / 31 → 36 / 32: the scheduled launch fires the same launch run at its time (ADR 1246 P2, campaign-autopilot/scheduledLaunch.ts).
-    expect({ sites: total(m), files: m.size }).toEqual({ sites: 36, files: 32 });
+    // 36 / 32 → 37 / 32: the Producer's ingest tool starts `podcasts.ingest` (ADR 0562 P3b, podcasts/agentTools.ts,
+    // the file's second site beside the generate tool). Same `startWorkflowRun`, so the same monthly check, with the
+    // operator exemption forwarded exactly as the generate tool does; no per-day or concurrency bypass.
+    // 37 / 32 → 38 / 33: the copy-bank start runs the brief's copy-bank workflow (ADR 1270 P2,
+    // campaign-brief/copyBankStart.ts). Same `startWorkflowRun`, so the same monthly check.
+    // 38 / 33 → 39 / 34: a brief started from chat, a web page or a document runs the seeds
+    // workflow (ADR 1272, campaign-brief/briefSeeds.ts). Same `startWorkflowRun`, same monthly check.
+    expect({ sites: total(m), files: m.size }).toEqual({ sites: 39, files: 34 });
   });
 });

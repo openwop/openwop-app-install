@@ -29,8 +29,13 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getOrg } from '../src/host/accessControlService.js';
 import { storeMediaAsset } from '../src/host/inMemorySurfaces.js';
-import { createEpisode, recordEpisodeResult, PUBLIC_TRANSCRIPT_MAX } from '../src/features/podcasts/podcastsService.js';
-import { createDocument, addVersion } from '../src/features/documents/documentsService.js';
+import { createEpisode, getEpisode, recordEpisodeResult, PUBLIC_TRANSCRIPT_MAX } from '../src/features/podcasts/podcastsService.js';
+import { createDocument, addVersion, deleteDocument } from '../src/features/documents/documentsService.js';
+import { muxAudioClips } from '../src/features/podcasts/audioMux.js';
+import {
+  parseTranscriptTurns, alignTranscriptTimings, buildWebVtt, buildTranscriptJson,
+  buildChapters, buildChaptersJson,
+} from '../src/features/podcasts/podcastTranscriptFormats.js';
 
 let BASE: string; let PORT = 0; let server: http.Server; let n = 0;
 
@@ -78,8 +83,27 @@ const PUB = (orgId: string): string => `/host/openwop-app/public/${encodeURIComp
 
 const TRANSCRIPT = '**Host:** Welcome to the show.\n\n**Guest:** Glad to be here.';
 
-/** Publish a show + episode; attach a transcript Document when `transcript` is given. */
-async function publish(transcript: string | null): Promise<{ orgId: string; showSlug: string; episodeSlug: string; tenantId: string; episodeId: string }> {
+/** A canonical 44-byte-header WAV of `seconds` silence (16 kHz, 16-bit mono):
+ *  exactly measurable, and muxable by `muxAudioClips` (header strip + rewrap). */
+function wav(seconds: number): Buffer {
+  const byteRate = 32_000;
+  const dataSize = Math.round(seconds * byteRate);
+  const b = Buffer.alloc(44 + dataSize);
+  b.write('RIFF', 0, 'latin1'); b.writeUInt32LE(36 + dataSize, 4); b.write('WAVE', 8, 'latin1');
+  b.write('fmt ', 12, 'latin1'); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(16_000, 24); b.writeUInt32LE(byteRate, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34);
+  b.write('data', 36, 'latin1'); b.writeUInt32LE(dataSize, 40);
+  return b;
+}
+
+/** One synthesized clip per voiced turn, as the pipeline stores them. */
+interface ClipSpec { speaker: string; seconds: number; tenant?: string; segment?: number }
+
+/** Publish a show + episode; attach a transcript Document when `transcript` is given.
+ *  With `clips`, the episode's audio is those WAV clips muxed (what the `mix` node
+ *  stores), so publish measures real per-clip durations (ADR 0562 P1). A clip's
+ *  `tenant: 'other'` stores its bytes under ANOTHER tenant. */
+async function publish(transcript: string | null, clips?: ClipSpec[], opts: { outline?: string; outlineKind?: string; unreadableEnclosure?: boolean } = {}): Promise<{ orgId: string; showSlug: string; episodeSlug: string; tenantId: string; episodeId: string }> {
   const c = client();
   await c.post('/host/openwop-app/test/login', { email: `pt-${Date.now()}-${n++}@acme.test` });
   const org = await c.post<OrgBody>('/host/openwop-app/orgs', { name: 'Acme Media' });
@@ -93,9 +117,25 @@ async function publish(transcript: string | null): Promise<{ orgId: string; show
   const showId = created.body.show.id;
   expect((await c.post(`${P}/shows/${showId}/publish`)).status).toBe(200);
 
-  const asset = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: Buffer.alloc(256, 7).toString('base64'), contentType: 'audio/mpeg' });
   const ep = await createEpisode(tenantId, orgId, { notebookId: 'nb-1', episodeProfileId: 'ep-1', title: 'Episode One' });
-  await recordEpisodeResult(tenantId, ep.id, { audioMediaRef: asset.url });
+  if (clips) {
+    const parts = clips.map((c) => ({ contentBase64: wav(c.seconds).toString('base64'), contentType: 'audio/wav' }));
+    const stored = await Promise.all(clips.map((c, i) => {
+      const owner = c.tenant === 'other' ? 'tenant-elsewhere' : tenantId;
+      return storeMediaAsset(owner, { owner: { orgId: owner }, contentBase64: parts[i]!.contentBase64, contentType: 'audio/wav' });
+    }));
+    const mixed = muxAudioClips(parts)!;
+    const audio = opts.unreadableEnclosure
+      ? await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: Buffer.alloc(256, 7).toString('base64'), contentType: 'audio/mpeg' })
+      : await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: mixed.contentBase64, contentType: mixed.contentType });
+    await recordEpisodeResult(tenantId, ep.id, {
+      clips: clips.map((c, i) => ({ speaker: c.speaker, voiceId: `v-${c.speaker}`, url: stored[i]!.url, mimeType: 'audio/wav', ...(c.segment !== undefined ? { segmentIndex: c.segment } : {}) })),
+      audioMediaRef: audio.url,
+    });
+  } else {
+    const asset = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: Buffer.alloc(256, 7).toString('base64'), contentType: 'audio/mpeg' });
+    await recordEpisodeResult(tenantId, ep.id, { audioMediaRef: asset.url });
+  }
   if (transcript !== null) {
     // What the `transcript` node does: an ADR 0053 Document, then the ref recorded
     // onto the episode. (`ownerSubject` is omitted — the node binds the notebook
@@ -108,6 +148,16 @@ async function publish(transcript: string | null): Promise<{ orgId: string; show
     });
     await addVersion(tenantId, orgId, doc.documentId, { content: transcript, producedBy: { kind: 'run', id: 'run-pt' } });
     await recordEpisodeResult(tenantId, ep.id, { transcriptDocRef: doc.documentId });
+  }
+  if (opts.outline !== undefined) {
+    // What the `outline` node does (ADR 0562 P2 reads its segment bullets as chapter titles).
+    const doc = await createDocument({
+      tenantId, orgId, title: 'Episode One — outline', kind: opts.outlineKind ?? 'podcast-outline',
+      format: 'markdown', createdBy: 'run',
+      provenance: { producedBy: { kind: 'run', id: 'run-pt' } },
+    });
+    await addVersion(tenantId, orgId, doc.documentId, { content: opts.outline, producedBy: { kind: 'run', id: 'run-pt' } });
+    await recordEpisodeResult(tenantId, ep.id, { outlineDocRef: doc.documentId });
   }
   const pub = await c.post<EpisodePublishBody>(`${P}/episodes/${ep.id}/publish`, { showId, descriptionOverride: 'A fine first episode.' });
   expect(pub.status, JSON.stringify(pub.body)).toBe(200);
@@ -225,5 +275,281 @@ describe('PODU-1 — the public episode carries its transcript (WCAG 2.1 SC 1.2.
     expect(res.body).not.toContain('<script>alert(1)</script>');
     expect(res.body).toContain('&lt;script&gt;');
     expect(res.body).toContain('second para'); // floor: the escaping did not eat the content
+  });
+});
+
+// ── ADR 0562 P1 — timed transcripts: transcript.vtt / transcript.json + <podcast:transcript> ──
+//
+// Sabotage witnesses: alignment that ignores a count or speaker mismatch, an
+// unmeasured clip, or a clip total that disagrees with the enclosure; VTT that does
+// not escape `<`/`>` (a `-->` in model prose then splits a cue); the routes skipping
+// the published / org gates; the feed emitting the tag without alignment; the
+// publish measurement dropping its tenant check (another tenant's clip bytes then
+// time this tenant's transcript); the routes reading the Document directly instead
+// of through `getPublicEpisodeTranscript` (documents OFF or a deleted Document then
+// still serves).
+
+describe('ADR 0562 P1 — timed transcript formats (pure)', () => {
+  const turns = [{ speaker: 'Host', text: 'Hi.' }, { speaker: 'Guest', text: 'Hello.' }];
+
+  it('parses the transcript node render, and refuses any block in another shape', () => {
+    expect(parseTranscriptTurns(TRANSCRIPT)).toEqual([
+      { speaker: 'Host', text: 'Welcome to the show.' }, { speaker: 'Guest', text: 'Glad to be here.' },
+    ]);
+    expect(parseTranscriptTurns(`${TRANSCRIPT}\n\nAn operator's free paragraph.`)).toBeNull();
+    expect(parseTranscriptTurns('')).toBeNull();
+  });
+
+  it('aligns cumulatively, and refuses every way the turns and clips can disagree', () => {
+    const clips = [{ speaker: 'host', durationSeconds: 1.5 }, { speaker: 'Guest', durationSeconds: 2.25 }];
+    expect(alignTranscriptTimings(turns, clips, 4)).toEqual([
+      { speaker: 'Host', startTime: 0, endTime: 1.5, body: 'Hi.' },
+      { speaker: 'Guest', startTime: 1.5, endTime: 3.75, body: 'Hello.' },
+    ]);
+    expect(alignTranscriptTimings(turns, clips.slice(0, 1)), 'count mismatch').toBeNull();
+    expect(alignTranscriptTimings(turns, [clips[1]!, clips[0]!]), 'speaker mismatch').toBeNull();
+    expect(alignTranscriptTimings(turns, [clips[0]!, { speaker: 'Guest' }]), 'unmeasured clip').toBeNull();
+    expect(alignTranscriptTimings(turns, clips, 60), 'clip total disagrees with the enclosure').toBeNull();
+    expect(alignTranscriptTimings(turns, clips), 'no measured enclosure length: nothing anchors the times').toBeNull();
+    expect(alignTranscriptTimings(turns, clips, 0), 'a zero length is not a measurement').toBeNull();
+  });
+
+  it('WebVTT: hh:mm:ss.ttt cues with voice tags, and model prose cannot inject markup or a cue break', () => {
+    const vtt = buildWebVtt([
+      { speaker: 'Host', startTime: 0, endTime: 1.5, body: 'a <b>bold</b> --> claim & more' },
+      { speaker: 'Guest', startTime: 3661.25, endTime: 3662, body: 'later' },
+    ]);
+    expect(vtt.startsWith('WEBVTT\n\n')).toBe(true);
+    expect(vtt).toContain('00:00:00.000 --> 00:00:01.500\n<v Host>a &lt;b&gt;bold&lt;/b&gt; --&gt; claim &amp; more');
+    expect(vtt).toContain('01:01:01.250 --> 01:01:02.000\n<v Guest>later');
+    expect(vtt.match(/-->/g)).toHaveLength(2); // only the two cue timings
+    expect(buildTranscriptJson([{ speaker: 'Host', startTime: 0, endTime: 1.5, body: 'x' }]))
+      .toEqual({ version: '1.0.0', segments: [{ speaker: 'Host', startTime: 0, endTime: 1.5, body: 'x' }] });
+  });
+});
+
+describe('ADR 0562 P1 — public transcript.vtt / transcript.json + the feed tag', () => {
+  const CAST: ClipSpec[] = [{ speaker: 'Host', seconds: 1.5 }, { speaker: 'Guest', seconds: 2.25 }];
+  const files = (orgId: string, showSlug: string, episodeSlug: string): { vtt: string; json: string } => ({
+    vtt: `${PUB(orgId)}/${showSlug}/${episodeSlug}/transcript.vtt`,
+    json: `${PUB(orgId)}/${showSlug}/${episodeSlug}/transcript.json`,
+  });
+
+  it('an aligned episode serves both files with publish-measured times, and the feed points at them', async () => {
+    const { orgId, showSlug, episodeSlug } = await publish(TRANSCRIPT, CAST);
+    const f = files(orgId, showSlug, episodeSlug);
+    const vtt = await fetch(`${BASE}${f.vtt}`);
+    expect(vtt.status).toBe(200);
+    expect(vtt.headers.get('content-type')).toContain('text/vtt');
+    expect(vtt.headers.get('cache-control')).toBe('public, max-age=600');
+    expect(vtt.headers.get('x-content-type-options')).toBe('nosniff');
+    const body = await vtt.text();
+    expect(body).toContain('00:00:00.000 --> 00:00:01.500\n<v Host>Welcome to the show.');
+    expect(body).toContain('00:00:01.500 --> 00:00:03.750\n<v Guest>Glad to be here.');
+
+    const json = await client().get<{ version: string; segments: Array<{ speaker: string; startTime: number; endTime: number }> }>(f.json);
+    expect(json.status).toBe(200);
+    expect(json.body.version).toBe('1.0.0');
+    expect(json.body.segments.map((x) => [x.speaker, x.startTime, x.endTime])).toEqual([['Host', 0, 1.5], ['Guest', 1.5, 3.75]]);
+
+    const feed = await rawGet(`${PUB(orgId)}/${showSlug}/feed.xml`);
+    expect(feed.status).toBe(200);
+    expect(feed.body).toContain(`${f.vtt}" type="text/vtt" language="en" rel="captions"/>`);
+    expect(feed.body).toContain(`${f.json}" type="application/json" language="en"/>`);
+    expect(JSON.stringify(feed.body)).not.toContain('transcriptDocRef');
+  });
+
+  it('a transcript that does not line up with its clips is a 404 and NO feed tag (never guessed times)', async () => {
+    // Three turns, two clips: the shape a turn skipped for having no voice leaves.
+    const { orgId, showSlug, episodeSlug } = await publish(`${TRANSCRIPT}\n\n**Host:** Bye.`, CAST);
+    const f = files(orgId, showSlug, episodeSlug);
+    expect((await rawGet(f.vtt)).status).toBe(404);
+    expect((await rawGet(f.json)).status).toBe(404);
+    const feed = await rawGet(`${PUB(orgId)}/${showSlug}/feed.xml`);
+    expect(feed.body).toContain('<enclosure'); // floor: the item is in the feed
+    expect(feed.body).not.toContain('podcast:transcript');
+    // The untimed text still rides the episode JSON (PODU-1) — absence is only of TIMES.
+    const ep = await client().get<PublicEpisodeBody>(`${PUB(orgId)}/${showSlug}/${episodeSlug}`);
+    expect(ep.body.episode.transcript).toContain('Bye.');
+  });
+
+  it('an episode without measured clips (the legacy shape), an unknown org and an unknown format are uniform 404s', async () => {
+    const legacy = await publish(TRANSCRIPT);
+    expect((await rawGet(files(legacy.orgId, legacy.showSlug, legacy.episodeSlug).vtt)).status).toBe(404);
+    const ok = await publish(TRANSCRIPT, CAST);
+    expect((await rawGet(files(ok.orgId, ok.showSlug, ok.episodeSlug).vtt)).status).toBe(200); // floor
+    expect((await rawGet(files('org-does-not-exist', ok.showSlug, ok.episodeSlug).vtt)).status).toBe(404);
+    expect((await rawGet(`${PUB(ok.orgId)}/${ok.showSlug}/${ok.episodeSlug}/transcript.srt`)).status, 'only vtt and json').toBe(404);
+  });
+
+  it('replaced audio on a published episode drops the times: no timed transcript until a re-publish measures again', async () => {
+    const { orgId, showSlug, episodeSlug, tenantId, episodeId } = await publish(TRANSCRIPT, CAST);
+    const f = files(orgId, showSlug, episodeSlug);
+    expect((await rawGet(f.vtt)).status).toBe(200); // floor
+    const other = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: wav(9).toString('base64'), contentType: 'audio/wav' });
+    const measured = (await getEpisode(tenantId, episodeId))!.clips.map((c) => c.durationSeconds);
+    expect(measured.every((d) => typeof d === 'number' && d > 0), 'floor: publish measured the clips').toBe(true);
+    await recordEpisodeResult(tenantId, episodeId, { audioMediaRef: other.url });
+    expect((await getEpisode(tenantId, episodeId))!.clips.map((c) => c.durationSeconds), 'new audio drops the old clip times').toEqual([undefined, undefined]);
+    expect((await rawGet(f.vtt)).status).toBe(404);
+    expect((await rawGet(f.json)).status).toBe(404);
+    expect((await rawGet(`${PUB(orgId)}/${showSlug}/feed.xml`)).body).not.toContain('podcast:transcript');
+  });
+
+  it('a new transcript on a published episode drops the clips\' measured times too', async () => {
+    const { tenantId, episodeId } = await publish(TRANSCRIPT, CAST);
+    expect((await getEpisode(tenantId, episodeId))!.clips.every((c) => typeof c.durationSeconds === 'number'), 'floor').toBe(true);
+    await recordEpisodeResult(tenantId, episodeId, { transcriptDocRef: 'doc-replaced' });
+    expect((await getEpisode(tenantId, episodeId))!.clips.map((c) => c.durationSeconds)).toEqual([undefined, undefined]);
+  });
+
+  it('an enclosure whose length could not be measured gets no timed transcript, even with measured clips', async () => {
+    const { orgId, showSlug, episodeSlug } = await publish(TRANSCRIPT, CAST, { unreadableEnclosure: true });
+    const f = files(orgId, showSlug, episodeSlug);
+    expect((await rawGet(f.vtt)).status).toBe(404);
+    expect((await rawGet(f.json)).status).toBe(404);
+    const feed = await rawGet(`${PUB(orgId)}/${showSlug}/feed.xml`);
+    expect(feed.body).toContain('<enclosure'); // floor: the item is in the feed
+    expect(feed.body).not.toContain('podcast:transcript');
+  });
+
+  it('an UNPUBLISHED episode 404s on both files', async () => {
+    const { orgId, showSlug, episodeSlug, episodeId } = await publish(TRANSCRIPT, CAST);
+    const f = files(orgId, showSlug, episodeSlug);
+    expect((await rawGet(f.vtt)).status).toBe(200); // floor
+    const { setEpisodePublish } = await import('../src/features/podcasts/podcastsService.js');
+    const tenantId = (await getOrg(orgId))!.tenantId;
+    await setEpisodePublish(tenantId, episodeId, { published: false });
+    expect((await rawGet(f.vtt)).status).toBe(404);
+    expect((await rawGet(f.json)).status).toBe(404);
+  });
+
+  it('erasure reaches the files: documents OFF, then the Document deleted, each 404s and drops the tag', async () => {
+    const { orgId, showSlug, episodeSlug, tenantId, episodeId } = await publish(TRANSCRIPT, CAST);
+    const f = files(orgId, showSlug, episodeSlug);
+    expect((await rawGet(f.vtt)).status).toBe(200); // floor
+    const d = getToggleDefault('documents')!;
+    try {
+      await saveConfig({ ...d, status: 'off' }, 'test');
+      expect((await rawGet(f.vtt)).status).toBe(404);
+      expect((await rawGet(`${PUB(orgId)}/${showSlug}/feed.xml`)).body).not.toContain('podcast:transcript');
+    } finally {
+      await saveConfig({ ...d, status: 'on' }, 'test');
+    }
+    expect((await rawGet(f.json)).status).toBe(200); // floor: back on, served again
+    const { getEpisode } = await import('../src/features/podcasts/podcastsService.js');
+    const ep = (await getEpisode(tenantId, episodeId))!;
+    expect(await deleteDocument(tenantId, orgId, ep.transcriptDocRef!)).toBe(true);
+    expect((await rawGet(f.vtt)).status).toBe(404);
+    expect((await rawGet(f.json)).status).toBe(404);
+    expect((await rawGet(`${PUB(orgId)}/${showSlug}/feed.xml`)).body).not.toContain('podcast:transcript');
+  });
+
+  it('publish never measures another tenant\'s clip bytes (bytes never cross tenants)', async () => {
+    const { orgId, showSlug, episodeSlug, tenantId, episodeId } = await publish(TRANSCRIPT, [CAST[0]!, { ...CAST[1]!, tenant: 'other' }]);
+    const { getEpisode } = await import('../src/features/podcasts/podcastsService.js');
+    const clips = (await getEpisode(tenantId, episodeId))!.clips;
+    expect(clips[0]!.durationSeconds).toBe(1.5); // floor: own clip measured
+    expect(clips[1]!.durationSeconds).toBeUndefined();
+    expect((await rawGet(files(orgId, showSlug, episodeSlug).vtt)).status).toBe(404);
+  });
+});
+
+// ── ADR 0562 P2 — chapters.json + <podcast:chapters> ──────────────────────────
+//
+// Sabotage witnesses: buildChapters accepting a skipped segment, a backwards
+// number, an unmeasured or unnumbered clip, or a total that disagrees with the
+// enclosure; the route or feed serving chapters without them lining up; the
+// outline read skipping the documents toggle or the document KIND (any document
+// in the org would then title public chapters).
+
+describe('ADR 0562 P2 — chapters (pure)', () => {
+  const T = ['Intro', 'Main', 'Close'];
+  /** `null` = the field is absent (a default parameter would swallow `undefined`). */
+  const c = (segmentIndex: number | null, durationSeconds: number | null = 1): { segmentIndex?: number; durationSeconds?: number } => ({
+    ...(segmentIndex !== null ? { segmentIndex } : {}), ...(durationSeconds !== null ? { durationSeconds } : {}),
+  });
+  it('starts each chapter at its segment\'s first clip', () => {
+    expect(buildChapters(T, [c(0, 1.5), c(0, 1), c(1, 2.25), c(2, 3)], 8)).toEqual([
+      { startTime: 0, title: 'Intro' }, { startTime: 2.5, title: 'Main' }, { startTime: 4.75, title: 'Close' },
+    ]);
+    expect(buildChaptersJson([{ startTime: 0, title: 'x' }])).toEqual({ version: '1.2.0', chapters: [{ startTime: 0, title: 'x' }] });
+  });
+  it('refuses every way the clips and the outline can disagree', () => {
+    expect(buildChapters(T, [c(0), c(2)], 2), 'a skipped segment').toBeNull();
+    expect(buildChapters(T, [c(0), c(1), c(2), c(1)], 4), 'backwards').toBeNull();
+    expect(buildChapters(T, [c(1), c(2)], 2), 'does not start at 0').toBeNull();
+    expect(buildChapters(T, [c(0), c(1)], 2), 'a segment never reached').toBeNull();
+    expect(buildChapters(T, [c(0), c(null), c(2)], 3), 'an unnumbered clip').toBeNull();
+    expect(buildChapters(T, [c(0), c(1, null), c(2)], 2), 'an unmeasured clip').toBeNull();
+    expect(buildChapters(T, [c(0), c(1), c(2)], 60), 'the total disagrees with the enclosure').toBeNull();
+    expect(buildChapters(T, [c(0), c(1), c(2)], 3), 'floor: the same clips with their measured enclosure').not.toBeNull();
+    expect(buildChapters(T, [c(0), c(1), c(2)]), 'no measured enclosure length: nothing anchors the times').toBeNull();
+    expect(buildChapters(['Only'], [c(0)], 1), 'one segment is not a chapter list').toBeNull();
+  });
+});
+
+describe('ADR 0562 P2 — public chapters.json + the feed tag', () => {
+  const CAST: ClipSpec[] = [{ speaker: 'Host', seconds: 1.5, segment: 0 }, { speaker: 'Guest', seconds: 2.25, segment: 1 }];
+  const OUTLINE = '- Intro\n- The main story';
+  const chaptersPath = (h: { orgId: string; showSlug: string; episodeSlug: string }): string => `${PUB(h.orgId)}/${h.showSlug}/${h.episodeSlug}/chapters.json`;
+
+  it('a lined-up episode serves chapters.json, and the feed points at it beside the transcript tags', async () => {
+    const h = await publish(TRANSCRIPT, CAST, { outline: OUTLINE });
+    const res = await fetch(`${BASE}${chaptersPath(h)}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('application/json+chapters');
+    expect(res.headers.get('cache-control')).toBe('public, max-age=600');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(await res.json()).toEqual({ version: '1.2.0', chapters: [{ startTime: 0, title: 'Intro' }, { startTime: 1.5, title: 'The main story' }] });
+    const feed = await rawGet(`${PUB(h.orgId)}/${h.showSlug}/feed.xml`);
+    expect(feed.body).toContain(`${chaptersPath(h)}" type="application/json+chapters"/>`);
+    expect(feed.body).toContain('type="text/vtt"'); // the same route still serves the transcript files
+    expect((await rawGet(`${PUB(h.orgId)}/${h.showSlug}/${h.episodeSlug}/transcript.vtt`)).status).toBe(200);
+  });
+
+  it('chapters that do not line up are a 404 and NO feed tag (never a guessed chapter)', async () => {
+    const h = await publish(TRANSCRIPT, CAST, { outline: `${OUTLINE}\n- A third segment no clip reached` });
+    expect((await rawGet(chaptersPath(h))).status).toBe(404);
+    const feed = await rawGet(`${PUB(h.orgId)}/${h.showSlug}/feed.xml`);
+    expect(feed.body).toContain('podcast:transcript'); // floor: the transcript still lines up
+    expect(feed.body).not.toContain('podcast:chapters');
+    const unnumbered = await publish(TRANSCRIPT, [{ speaker: 'Host', seconds: 1.5 }, { speaker: 'Guest', seconds: 2.25 }], { outline: OUTLINE });
+    expect((await rawGet(chaptersPath(unnumbered))).status, 'clips from before P2 carry no segment').toBe(404);
+  });
+
+  it('`L5` for the outline — only a podcast-outline Document titles public chapters', async () => {
+    const h = await publish(TRANSCRIPT, CAST, { outline: '- CONFIDENTIAL board item\n- Another', outlineKind: 'strategy-decision' });
+    const res = await rawGet(chaptersPath(h));
+    expect(res.status).toBe(404);
+    expect(res.body).not.toContain('CONFIDENTIAL');
+  });
+
+  it('erasure reaches chapters: documents OFF, then the outline deleted, each 404s and drops the tag', async () => {
+    const h = await publish(TRANSCRIPT, CAST, { outline: OUTLINE });
+    expect((await rawGet(chaptersPath(h))).status).toBe(200); // floor
+    const d = getToggleDefault('documents')!;
+    try {
+      await saveConfig({ ...d, status: 'off' }, 'test');
+      expect((await rawGet(chaptersPath(h))).status).toBe(404);
+      expect((await rawGet(`${PUB(h.orgId)}/${h.showSlug}/feed.xml`)).body).not.toContain('podcast:chapters');
+    } finally {
+      await saveConfig({ ...d, status: 'on' }, 'test');
+    }
+    expect((await rawGet(chaptersPath(h))).status).toBe(200); // floor: back on
+    const { getEpisode } = await import('../src/features/podcasts/podcastsService.js');
+    const ep = (await getEpisode(h.tenantId, h.episodeId))!;
+    expect(await deleteDocument(h.tenantId, h.orgId, ep.outlineDocRef!)).toBe(true);
+    expect((await rawGet(chaptersPath(h))).status).toBe(404);
+    expect((await rawGet(`${PUB(h.orgId)}/${h.showSlug}/feed.xml`)).body).not.toContain('podcast:chapters');
+  });
+
+  it('an UNPUBLISHED episode and an unknown org 404 on chapters.json', async () => {
+    const h = await publish(TRANSCRIPT, CAST, { outline: OUTLINE });
+    expect((await rawGet(chaptersPath(h))).status).toBe(200); // floor
+    expect((await rawGet(chaptersPath({ ...h, orgId: 'org-does-not-exist' }))).status).toBe(404);
+    const { setEpisodePublish } = await import('../src/features/podcasts/podcastsService.js');
+    await setEpisodePublish(h.tenantId, h.episodeId, { published: false });
+    expect((await rawGet(chaptersPath(h))).status).toBe(404);
   });
 });

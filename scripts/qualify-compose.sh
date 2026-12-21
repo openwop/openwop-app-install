@@ -79,6 +79,8 @@ case ",$STEPS," in *,drill,*)
 ;; esac
 FIXTURE_DIR="$ROOT/backend/typescript/test/fixtures/upgrade/$FIXTURE"
 case ",$STEPS," in *,upgrade,*)
+  # The Postgres dump is a release asset fetched by its manifest hash (ADR 1215 P6a).
+  [ -f "$FIXTURE_DIR/manifest.json" ] && node "$ROOT/scripts/upgrade-fixture/pg-dumps.mjs" fetch "$FIXTURE" >/dev/null || die "could not fetch the Postgres dump of upgrade fixture $FIXTURE (see the error above)"
   [ -f "$FIXTURE_DIR/postgres.sql.gz" ] || die "no upgrade fixture $FIXTURE (ADR 1215 D5; v0.1.0 is ADR 1215 P6). Built: $(ls "$ROOT/backend/typescript/test/fixtures/upgrade" | tr '\n' ' ')"
 ;; esac
 

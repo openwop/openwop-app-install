@@ -30,7 +30,9 @@
 //   node scripts/tracegate.mjs export  --to <dir|gs://bucket/prefix> [--lane l] [--max-age-h 72]
 //   node scripts/tracegate.mjs import  --from <dir|gs://bucket/prefix> [--lane l] [--origin name]
 //     (ADR 1237 P3: the shared proof store — footprints with content proofs, the
-//      blobs and owner digests they need, and tombstones; see lib/tracegate-proof.mjs)
+//      blobs and owner digests they need, and tombstones; see lib/tracegate-proof.mjs.
+//      Since 2026-12-19 also this host's full-<host>.tsv rows, so another Mac's
+//      gate can count our green full lanes under lib/tracegate-full.mjs's rule)
 //   node scripts/tracegate.mjs triage  --lane <l> --file <path> --verdict flake|hole
 //
 // The ledger lives in `$(git rev-parse --git-common-dir)/tracegate/`, so every
@@ -52,6 +54,7 @@ import { AGGREGATORS, RESOURCES, changedMessageKeys, i18nHit, importsOf, tableOf
 import * as quarantine from './lib/quarantine.mjs';
 import { makeProof, platformMismatch } from './lib/tracegate-proof.mjs';
 import { makeRemote } from './lib/tracegate-remote.mjs';
+import { foldName, formatFull, fullRuns, lastFullHours as lastTrustedFullHours, ownSealOk, sealOwn } from './lib/tracegate-full.mjs';
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // OPENWOP_TRACEGATE_ROOT points the tool at another checkout (the self-test's
@@ -1287,9 +1290,10 @@ export function entryBar(laneName, rule = 'lane') {
 // COMPLETE full run (`full-<host>.tsv`, written only after those checks passed)
 // is older than this runs full (shadow) in the gate that finds it so.
 export const FULL_RUN_MAX_HOURS = 24;
+// A full row synced in from ANOTHER host counts only when its run was on a tree in
+// this checkout's history (ADR 0880 D8 note 2026-12-19; lib/tracegate-full.mjs).
 export function lastFullHours(laneName) {
-  const at = readTsv('full-').filter((r) => r.lane === laneName).map((r) => Date.parse(r.at)).filter(Number.isFinite);
-  return at.length ? (Date.now() - Math.max(...at)) / 3_600_000 : Infinity;
+  return lastTrustedFullHours(LEDGER, laneName, { root: ROOT, against: 'HEAD', host: HOST });
 }
 export function modeDecision(laneName) {
   const want = (process.env[`OPENWOP_TRACEGATE_${laneName.toUpperCase()}`] || process.env.OPENWOP_TRACEGATE || 'auto').toLowerCase();
@@ -1324,8 +1328,27 @@ export function fullDone(o) {
   const ln = lane(o);
   fs.mkdirSync(LEDGER, { recursive: true });
   const f = path.join(LEDGER, `full-${HOST}.tsv`);
-  if (!fs.existsSync(f)) fs.writeFileSync(f, 'at\tlane\thead\n');
-  fs.appendFileSync(f, [new Date().toISOString(), ln.name, head().slice(0, 12)].join('\t') + '\n');
+  // The tree too (2026-12-19): a train's gated merge commit is never pushed, but
+  // its tree lands on main, so another host can trust this row by tree.
+  const HDR = 'at\tlane\thead\ttree';
+  // An unsealed log, or one changed outside full-done, is not ours to seal as it
+  // stands (lib/tracegate-full.mjs): keep only the rows that count anyway under the
+  // foreign rule (a run on our own history), so sealing never blesses a forged row.
+  if (fs.existsSync(f) && !ownSealOk(LEDGER, HOST)) {
+    const own = `full-${HOST}.tsv`;
+    const all = fullRuns(LEDGER, { root: ROOT, against: 'HEAD', host: HOST }).filter((r) => r.file === own);
+    const keep = all.filter((r) => r.trusted);
+    if (keep.length < all.length) console.log(`tracegate (${ln.name}): full-${HOST}.tsv was unsealed or changed outside full-done — kept ${keep.length} of ${all.length} row(s), the ones on this checkout's history.`);
+    const tmp = `${f}.${process.pid}.tmp`; fs.writeFileSync(tmp, formatFull(keep)); fs.renameSync(tmp, f);
+  }
+  if (!fs.existsSync(f)) fs.writeFileSync(f, HDR + '\n');
+  else {
+    const text = fs.readFileSync(f, 'utf8');
+    if (!text.startsWith(HDR + '\n')) { const tmp = `${f}.${process.pid}.tmp`; fs.writeFileSync(tmp, text.replace(/^[^\n]*\n?/, HDR + '\n')); fs.renameSync(tmp, f); }
+  }
+  let tree = ''; try { tree = git('rev-parse', 'HEAD^{tree}').trim(); } catch { /* recorded without */ }
+  fs.appendFileSync(f, [new Date().toISOString(), ln.name, head().slice(0, 12), tree].join('\t') + '\n');
+  try { sealOwn(LEDGER, HOST); } catch { /* unsealed: the log keeps its pre-seal meaning */ }
   console.log(`tracegate (${ln.name}): full run recorded — the next gate may enforce for ${FULL_RUN_MAX_HOURS}h.`);
 }
 
@@ -1621,9 +1644,29 @@ export function sync(o) {
     ok = rs('--ignore-existing', `${LEDGER}/${d}/`, `${r}/${d}/`) && ok; // ours → theirs
     ok = rs('--ignore-existing', `${r}/${d}/`, `${LEDGER}/${d}/`) && ok; // theirs → ours
   }
-  // Their logs (never our own name), then ours to them.
-  ok = rs(`--exclude=shadow-${HOST}.tsv`, `--exclude=misses-${HOST}.tsv`, `--exclude=triage-${HOST}.tsv`, `--exclude=reasons-${HOST}.tsv`, `--exclude=escalations-${HOST}.tsv`, '--include=shadow-*.tsv', '--include=misses-*.tsv', '--include=triage-*.tsv', '--include=reasons-*.tsv', '--include=escalations-*.tsv', '--exclude=*', `${r}/`, `${LEDGER}/`) && ok;
-  const mine = [`shadow-${HOST}.tsv`, `misses-${HOST}.tsv`, `triage-${HOST}.tsv`, `reasons-${HOST}.tsv`, `escalations-${HOST}.tsv`].map((f) => path.join(LEDGER, f)).filter((f) => fs.existsSync(f));
+  // Their logs (never our own name), then ours to them. `full-` travels since
+  // 2026-12-19 (ADR 0880 D8 note): another host's complete full run may reset this
+  // lane's 24 h backstop, but only when its tree is in our history (lastFullHours).
+  const LOGS = ['shadow', 'misses', 'triage', 'reasons', 'escalations', 'full'];
+  // Through a STAGING directory, never straight into the ledger (reviews of #7091):
+  // on APFS a peer's `full-davids-air.tsv`, or `full-davidſ-air.tsv` (U+017F), IS our
+  // `full-Davids-Air.tsv`, and no rsync pattern models APFS folding. A staged file
+  // moves in only when its name is ASCII `<kind>-<host>.tsv` and its host is not
+  // ours case-folded (for ASCII names, APFS folding is exactly ASCII case).
+  const LOG_RE = new RegExp(`^(${LOGS.join('|')})-([A-Za-z0-9_-]+)\\.tsv$`);
+  const stage = path.join(LEDGER, `sync-staging-${process.pid}`);
+  fs.rmSync(stage, { recursive: true, force: true }); fs.mkdirSync(stage, { recursive: true });
+  try {
+    ok = rs(...LOGS.map((l) => `--include=${l}-*.tsv`), '--exclude=*', `${r}/`, `${stage}/`) && ok;
+    const skipped = [];
+    for (const n of fs.readdirSync(stage)) {
+      const m = LOG_RE.exec(n);
+      if (!m || foldName(m[2]) === foldName(HOST)) { skipped.push(n); continue; }
+      fs.renameSync(path.join(stage, n), path.join(LEDGER, n));
+    }
+    if (skipped.length) console.log(`tracegate sync: not taken from ${remote} (our own name, or not an ASCII <log>-<host>.tsv): ${skipped.join(', ')}`);
+  } finally { fs.rmSync(stage, { recursive: true, force: true }); }
+  const mine = LOGS.map((l) => path.join(LEDGER, `${l}-${HOST}.tsv`)).filter((f) => fs.existsSync(f));
   if (mine.length) ok = rs(...mine, `${r}/`) && ok;
   console.log(`tracegate sync: ${ok ? 'ledger exchanged with' : 'PARTIAL exchange with'} ${remote}`);
   if (!ok) process.exitCode = 1;

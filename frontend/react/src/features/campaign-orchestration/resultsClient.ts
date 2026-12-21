@@ -66,6 +66,13 @@ export interface DeliverySection {
   lastDeliveryAttempt?: Record<string, { at: string; outcome: 'ok' | 'failed' }>;
 }
 
+/** ADR 1246 D8 / P7 — the suggested experiment (funnels × the experiments engine). */
+export interface ExperimentTarget { funnelId: string; funnelName: string; stepId: string; stepName: string | null; stepKind: string; ref: string }
+export type ExperimentSuggestion =
+  | { state: 'suggest'; target: ExperimentTarget }
+  | { state: 'active'; target: ExperimentTarget | null; experiment: { experimentId: string; name: string; status: string } | null }
+  | { state: 'none'; reason: 'no_funnel' | 'not_published' };
+
 export interface CampaignResults {
   campaignId: string;
   sections: {
@@ -76,6 +83,7 @@ export interface CampaignResults {
     reallocations?: ResultsSection<{ plans: unknown[] }>;
     delivery?: ResultsSection<DeliverySection>;
     funnel?: ResultsSection<{ funnel: Array<{ platform: string; impressions: number; clicks: number; conversions: number }> }>;
+    experiment?: ResultsSection<ExperimentSuggestion>;
   };
 }
 

@@ -24,7 +24,7 @@ import { createLogger } from '../../observability/logger.js';
 import {
   listFunnels, getFunnel, createFunnel, cloneFunnel, updateFunnel, deleteFunnel,
   publishFunnel, unpublishFunnel, archiveFunnel,
-  getPublishedFunnelBySlug, publicFunnelStep, setStepExperiment, stopStepExperiment, SERVER_OUTCOME_KINDS, funnelPublicUrl,
+  getPublishedFunnelBySlug, publicFunnelStep, setStepExperiment, stopStepExperiment, SERVER_OUTCOME_KINDS, funnelPublicUrl, publicFunnelHead,
   type Funnel, type PublicFunnelStep,
 } from './funnelsService.js';
 import { stepExperimentResults, FUNNEL_STATS_PERIOD_DAYS, funnelStatsInPeriod, funnelStatsSince, type FunnelStatsPeriodDays } from './funnelStats.js';
@@ -176,7 +176,7 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
     try {
       const { orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'workspace:write');
       const b = req.body ?? {};
-      const funnel = await updateFunnel(tenantId, orgId, req.params.funnelId, { name: b.name, slug: b.slug, steps: b.steps, completionCta: b.completionCta, campaignId: b.campaignId, primaryHostname: b.primaryHostname, ...(b.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: b.expectedUpdatedAt } : {}) });
+      const funnel = await updateFunnel(tenantId, orgId, req.params.funnelId, { name: b.name, slug: b.slug, steps: b.steps, completionCta: b.completionCta, campaignId: b.campaignId, primaryHostname: b.primaryHostname, resumeLinks: b.resumeLinks, ...(b.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: b.expectedUpdatedAt } : {}) });
       if (!funnel) throw new OpenwopError('not_found', 'Funnel not found.', 404, {});
       res.json({ funnel });
     } catch (err) { next(err); }
@@ -378,7 +378,7 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
       const step = await publicFunnelStep(tenantId, orgId, funnel, 0, vk);
       if (!step) throw new OpenwopError('not_found', 'Funnel not found.', 404, {});
       await emitStepEvent(tenantId, orgId, funnel, 'funnel.step_viewed', step, vk, utm);
-      res.json({ funnel: { slug: funnel.slug, name: funnel.name }, stepCount: funnel.steps.length, step });
+      res.json({ funnel: publicFunnelHead(funnel), stepCount: funnel.steps.length, step });
     } catch (err) { next(err); }
   });
 
@@ -393,7 +393,7 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
       const step = await publicFunnelStep(tenantId, orgId, funnel, ix, vk);
       if (!step) throw new OpenwopError('not_found', 'Funnel not found.', 404, {});
       await emitStepEvent(tenantId, orgId, funnel, 'funnel.step_viewed', step, vk, utm);
-      res.json({ funnel: { slug: funnel.slug, name: funnel.name }, stepCount: funnel.steps.length, step });
+      res.json({ funnel: publicFunnelHead(funnel), stepCount: funnel.steps.length, step });
     } catch (err) { next(err); }
   });
 
@@ -460,13 +460,13 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
       if ('complete' in resolved) {
         // VP-R2-3 — the operator-authored next step rides the complete payload
         // (already validated/bounded at write time).
-        res.json({ funnel: { slug: funnel.slug, name: funnel.name }, stepCount: funnel.steps.length, complete: true, ...(funnel.completionCta ? { completionCta: funnel.completionCta } : {}) });
+        res.json({ funnel: publicFunnelHead(funnel), stepCount: funnel.steps.length, complete: true, ...(funnel.completionCta ? { completionCta: funnel.completionCta } : {}) });
         return;
       }
       const step = await publicFunnelStep(tenantId, orgId, funnel, resolved.ix, vk);
       if (!step) throw new OpenwopError('not_found', 'Funnel not found.', 404, {});
       await emitStepEvent(tenantId, orgId, funnel, 'funnel.step_viewed', step, vk, utm);
-      res.json({ funnel: { slug: funnel.slug, name: funnel.name }, stepCount: funnel.steps.length, step });
+      res.json({ funnel: publicFunnelHead(funnel), stepCount: funnel.steps.length, step });
     } catch (err) { next(err); }
   });
 }

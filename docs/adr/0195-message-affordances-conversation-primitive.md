@@ -132,6 +132,8 @@ headers gain a cross-reference.
 
 ### D4. Threads = Comments in channels
 
+> **AMENDED 2026-12-19 by [ADR 1259](1259-channel-reply-threads.md)** (the user decided in-channel reply threads, release manager session 76): in a `type:'channel'` conversation a reply thread is now a chat message with a `threadRootId`, so it gets live delivery, agent replies, mentions and read state. Comments keep content annotation and the `chat_message` resource for 1:1 and group chats. ADR 1259 hides the Comment action on channel messages only while its `channel-threads` toggle is on, and leaves the fate of existing channel comments as its OQ-1. The text below is kept as the record of the original ruling.
+
 `MessageFeed`'s existing `MessageComments` mount needs `orgId`; channels are
 tenant-scoped, not org-bound, so the channel surface passes the caller's workspace
 org (the same resolution the chat page already uses for `commentsContext` —

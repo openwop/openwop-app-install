@@ -34,11 +34,20 @@ import { builtinAgentToolIds } from '../src/host/agentToolProvider.js';
 import { recordNav, navReport, isoWeekEnd, isoWeek } from '../src/features/analytics/navTelemetryService.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { eraseSubject, registeredSubjectKeyResolverNames } from '../src/host/subjectErasure.js';
-import { findContactByEmail } from '../src/features/crm/contactsService.js';
+import { findContactByEmail, getContact } from '../src/features/crm/contactsService.js';
+import { resolveContactIdsByIdentifier } from '../src/features/crm/contactIdentityService.js';
 import { setPolicy, writeErasureTombstone } from '../src/features/consent/consentService.js';
 import { instrumentBody } from '../src/features/email/engagementService.js';
 import { purgeRetained } from '../src/host/retentionPurger.js';
 import { declaredIdTable } from './helpers/featureRatchetTables.js';
+
+/** ADR 1256 P3 — a public form's contact lives in the FORM's client: find the address
+ *  in whichever client holds it (the not-assigned namespace first). */
+async function capturedContact(tenantId: string, email: string): ReturnType<typeof findContactByEmail> {
+  const [id] = await resolveContactIdsByIdentifier(tenantId, 'email', email);
+  const holder = id ? await getContact(id) : null;
+  return findContactByEmail(tenantId, email, { orgId: holder?.orgId });
+}
 
 let BASE: string;
 let server: http.Server;
@@ -123,7 +132,7 @@ describe('ADR 0857 D1 — a session key is its own keyspace', () => {
     const formId = await publishedForm(FT);
     // Bob exists as a contact.
     expect((await pub.post(`/host/openwop-app/public-forms/${formId}/submit`, { values: { name: 'Bob', email: 'bob-0857@example.com' } })).status).toBe(201);
-    const bob = await findContactByEmail(FT, 'bob-0857@example.com');
+    const bob = await capturedContact(FT, 'bob-0857@example.com');
     expect(bob).toBeTruthy();
     // The attacker submits Bob's address with Alice's email as the "session key".
     const atk = await pub.post(`/host/openwop-app/public-forms/${formId}/submit`, {
@@ -144,7 +153,7 @@ describe('ADR 0857 D1 — a session key is its own keyspace', () => {
       values: { name: 'Carol', email: 'carol-0857@example.com' }, sessionKey: 'alice-0857@example.com',
     });
     expect(fresh.status).toBe(201);
-    expect(await findContactByEmail(FT, 'carol-0857@example.com'), 'precondition: the submit created a contact').toBeTruthy();
+    expect(await capturedContact(FT, 'carol-0857@example.com'), 'precondition: the submit created a contact').toBeTruthy();
     expect(await raw.get(`${FT}::alice-0857@example.com`), 'the WRITE grammar refused the link').toBeNull();
   });
 
@@ -152,13 +161,13 @@ describe('ADR 0857 D1 — a session key is its own keyspace', () => {
     const FT = 'user:adr0857-d1-legacy';
     const formId = await publishedForm(FT);
     expect((await pub.post(`/host/openwop-app/public-forms/${formId}/submit`, { values: { name: 'Bob', email: 'bob-legacy@example.com' } })).status).toBe(201);
-    const bob = await findContactByEmail(FT, 'bob-legacy@example.com');
+    const bob = await capturedContact(FT, 'bob-legacy@example.com');
     expect(bob).toBeTruthy();
     // A row the pre-0857 writer COULD produce (planted directly — the writer no longer can).
     const raw = new DurableCollection<{ key: string; tenantId: string; sessionKey: string; contactId: string; source: string; at: string }>('analytics:identity-link', (l) => l.key);
     await raw.put({ key: `${FT}::alice-legacy@example.com`, tenantId: FT, sessionKey: 'alice-legacy@example.com', contactId: bob!.contactId, source: 'form-submit', at: new Date().toISOString() });
     await eraseSubject(FT, 'alice-legacy@example.com');
-    expect(await findContactByEmail(FT, 'bob-legacy@example.com'), "erasing Alice must not erase Bob's contact").toBeTruthy();
+    expect(await capturedContact(FT, 'bob-legacy@example.com'), "erasing Alice must not erase Bob's contact").toBeTruthy();
   });
 
   it('a legal 40+ char key (a hex SDK session id) links and resolves — the grammar and the store see ONE string (review H1)', async () => {

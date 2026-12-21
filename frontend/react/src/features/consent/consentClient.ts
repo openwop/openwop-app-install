@@ -3,6 +3,7 @@
  * data-subject (GDPR) lookup/delete under /host/openwop-app/consent/orgs/:orgId.
  */
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
+import { followStoredExportLink } from '../../auth/downloadMyData.js';
 
 export interface Org { orgId: string; name: string }
 export type DefaultMode = 'opt-in' | 'opt-out';
@@ -225,10 +226,21 @@ export async function exportSubjectData(orgId: string, subjectKey: string): Prom
   if (!res.ok) throw await asError(res, 'exportSubjectData');
   const blob = await res.blob();
   let outcome: SubjectExportOutcome = { complete: false, rowCount: 0, failed: 0 };
+  let link: string | null = null;
   try {
-    const body = JSON.parse(await blob.text()) as { ok?: unknown; rowCount?: unknown; failed?: unknown };
+    const body = JSON.parse(await blob.text()) as { ok?: unknown; rowCount?: unknown; failed?: unknown; delivery?: unknown; download?: unknown };
     outcome = { complete: body.ok === true, rowCount: typeof body.rowCount === 'number' ? body.rowCount : 0, failed: typeof body.failed === 'number' ? body.failed : 0 };
+    if (body.delivery === 'link' && typeof body.download === 'string') link = body.download;
   } catch { /* saved as sent; reported as not complete */ }
+  // ADR 1170 P3b — the operator stores admin exports behind a link: open this
+  // door's own signed URL (and only this door's: the path is checked first).
+  if (link !== null) {
+    const own = `/host/openwop-app/consent/orgs/${encodeURIComponent(orgId)}/subjects/${encodeURIComponent(subjectKey)}/export?link=`;
+    if (!link.startsWith(own)) throw new Error('exportSubjectData: unexpected download link');
+    const r = await followStoredExportLink(link);
+    if (!r.ok) throw new Error(`exportSubjectData: stored export link failed (${r.status})`);
+    return outcome;
+  }
   const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? 'subject-export.json';
   const url = URL.createObjectURL(blob);
   try {

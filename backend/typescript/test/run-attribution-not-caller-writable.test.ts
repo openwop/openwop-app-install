@@ -21,6 +21,8 @@ import type { Storage } from '../src/storage/storage.js';
 import { extractRunAttribution } from '../src/host/agentRunActivityIndex.js';
 import { fromWireRunId } from '../src/host/v2Ids.js';
 import { getJob } from '../src/host/schedulingService.js';
+import { runOwner } from '../src/host/runOwner.js';
+import { anonRunOwner } from '../src/host/anonymousActor.js';
 
 describe('run attribution is not caller-writable (POST /runs)', () => {
   let server: http.Server;
@@ -75,6 +77,46 @@ describe('run attribution is not caller-writable (POST /runs)', () => {
     const md = (await storage.getRun(id.runId))!.metadata as Record<string, unknown>;
     expect(md.approverOrgId).toBeUndefined();
     expect(md.note).toBe('mine');
+  });
+
+  // RFC 0132 §A — `anonPrincipal` / `principalKind` are the anon lane's markers.
+  // `statedAnswers` takes them as proof of a real visitor turn, the `runOwner`
+  // fallback takes `anonPrincipal` as the owner, and ADR 1264 D5 refuses a fork on
+  // them. A caller must not be able to make an ordinary run look like a visitor's.
+  it('a caller-supplied anonPrincipal / principalKind is stripped on POST /runs; other metadata survives', async () => {
+    const forged = 'anon:sess-0123456789abcdef';
+    const res = await fetch(`${BASE}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer dev-token' },
+      body: JSON.stringify({ workflowId, inputs: {}, metadata: { anonPrincipal: forged, principalKind: 'anonymous', note: 'mine' } }),
+    });
+    const body = await res.json() as { runId: string };
+    expect(res.status, JSON.stringify(body)).toBe(201);
+    const id = fromWireRunId(body.runId, 'default');
+    if (!id.ok) throw new Error(`unexpected tenant segment in ${body.runId}`);
+    const run = await storage.getRun(id.runId);
+    expect(run, 'the run was not stored — the leg would be vacuous').not.toBeNull();
+    const md = run!.metadata as Record<string, unknown>;
+    expect(md.anonPrincipal).toBeUndefined();
+    expect(md.principalKind).toBeUndefined();
+    expect(md.note).toBe('mine');
+    expect(anonRunOwner(run!), 'not projected as an anonymous visitor\'s run').toBeUndefined();
+    expect(runOwner(run!)?.principal).not.toBe(forged);
+  });
+
+  it('a caller-supplied anonPrincipal / principalKind is stripped from a scheduled job\'s metadata', async () => {
+    const res = await fetch(`${BASE}/host/openwop-app/scheduler/jobs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer dev-token' },
+      body: JSON.stringify({ cronExpr: '0 9 * * *', workflowId, enabled: false, metadata: { anonPrincipal: 'anon:sess-0123456789abcdef', principalKind: 'anonymous', note: 'mine' } }),
+    });
+    const body = await res.json() as { jobId?: string; job?: { jobId?: string } };
+    expect([200, 201], JSON.stringify(body)).toContain(res.status);
+    const job = await getJob((body.jobId ?? body.job?.jobId)!);
+    expect(job, 'the job was not stored — the leg would be vacuous').toBeTruthy();
+    expect((job!.metadata ?? {}).anonPrincipal).toBeUndefined();
+    expect((job!.metadata ?? {}).principalKind).toBeUndefined();
+    expect((job!.metadata ?? {}).note).toBe('mine');
   });
 
   it('a caller-supplied approverOrgId is stripped from a scheduled job\'s metadata (it would ride every run the job starts)', async () => {

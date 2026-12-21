@@ -69,7 +69,8 @@ export function CampaignBriefPage(): JSX.Element {
   const onDisabled = useCallback(() => setDisabled(true), []);
 
   return (
-    <div>
+    // `campaign-brief-page` carries the Intel containment (global.css, ADR 0891).
+    <div className="campaign-brief-page" data-testid="campaign-brief-page">
       <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} />
       {error ? <Notice variant="error">{error}</Notice> : null}
       {disabled ? (
@@ -126,6 +127,9 @@ function BriefsTab({ t, orgs, orgsFailed, brands, brandsState, onDisabled, onErr
   }, [setSearchParams]);
   const [createOpen, setCreateOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<CampaignBrief | null>(null);
+  // ADR 1272 — bumped after proposals are applied: the editor's form is seeded once,
+  // so it is re-opened with the applied brief rather than left holding the old one.
+  const [editorEpoch, setEditorEpoch] = useState(0);
 
   const refresh = useCallback(async () => {
     onError(''); // CBC-5: a later success clears the sticky banner
@@ -164,8 +168,10 @@ function BriefsTab({ t, orgs, orgsFailed, brands, brandsState, onDisabled, onErr
   if (current) {
     return (
       <BriefEditor
+        key={`${current.id}:${editorEpoch}`}
         brief={current} brands={brands} brandsState={brandsState} personas={personas} personasReadFailed={personasReadFailed}
         onPersonaCreated={(p) => setPersonas((prev) => [...prev, p])}
+        onSeedsApplied={async (out) => { setPersonas((prev) => [...prev, ...out.personas]); await refresh(); setEditorEpoch((e) => e + 1); }}
         onBack={() => { setSelected(null); void refresh(); }}
         onChanged={refresh} onError={onError}
         onOpenStrategist={(intent) => {

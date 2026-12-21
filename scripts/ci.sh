@@ -799,6 +799,8 @@ run_selftests() {
   echo "▶ merge-train: a flaky red lands as GREEN-WITH-FLAKY, critical and wrong-value reds never do; adaptive batches, one-sided bisect, delta re-gate (ADR 1229)"
   bash "$ROOT/scripts/test-merge-train-flaky.sh"
   echo
+  echo "▶ prebuilt image outputs: packed on the host, verified in the image (ADR 1253 D4)"
+  node --test "$ROOT/scripts/test-prebuilt-image.mjs"
   echo "▶ train blame: which PR a red train points at, advisory (ADR 1253 D3)"
   node --test "$ROOT/scripts/test-train-blame.mjs"
   echo "▶ release state: merged, live, cleaned — read-only (ADR 1253 D6)"
@@ -1367,8 +1369,16 @@ BE_TG_MODE="$TG_MODE"
 # environment), so a caller's exported OPENWOP_VITEST_POOL=warm cannot make a gate
 # record warm footprints before warm recording is reviewed. Only the A/B's warm pass
 # (proofline-ab-lane.sh) opts in, and it records no footprints.
-export OPENWOP_VITEST_POOL=cold
-BE_POOL_ENV=(OPENWOP_VITEST_POOL=cold)
+# CORRECTED 2026-12-19 (user decision, reversing B): the gate's backend lanes run
+# WARM. #7110 fixed every leak a full warm sweep found (3,165 files, shuffled file
+# order); the same 300 files took 544 s cold and 190 s warm with identical verdicts.
+# Warm recording was reviewed then: a warm file's footprint is a superset of everything
+# its worker loaded, ran and read (tracegate-recorder.mjs `st.cum`, `cumBroken`). The
+# pool is still forced by the gate, never taken from the caller, and the block below
+# sets it. Only the IN-GATE A/B (OPENWOP_PROOFLINE_AB other than report) runs cold,
+# because it compares a cold pass against a warm one; the daemon nightly's A/B stays
+# cold-then-warm and is the standing guard. vitest.config.ts still defaults to cold,
+# so a local `npm test` is unchanged.
 # 2026-12-19 (ADR 1237 P2, OFF THE GATE): in REPORT mode (the default) the A/B
 # decides nothing — its exit is forced to 0 below — yet it ran a second full backend
 # suite inside every FULL gate (MEASURED: 3,039 s on 12-19 00:44Z). So in report mode
@@ -1379,15 +1389,20 @@ BE_POOL_ENV=(OPENWOP_VITEST_POOL=cold)
 # treated as `on`, never as report. `off` takes the old path, which prints "skipped".
 # scripts/test-proofline-ab-offgate.sh extracts this block.
 # >>> proofline A/B setup
+BE_POOL=warm
+BE_POOL_ENV=(OPENWOP_VITEST_POOL=warm)
 PROOFLINE_AB_DIR=""
 if [ "$BE_TG_MODE" != enforce ] && [ "${OPENWOP_PROOFLINE_AB:-report}" = report ]; then
   echo "proofline: FULL backend lane — the warm-pool A/B is in report mode and decides nothing, so it runs off the gate, in the Tracegate daemon's nightly (ADR 1237 P2; OPENWOP_PROOFLINE_AB=on runs and enforces it here)."
 elif [ "$BE_TG_MODE" != enforce ]; then
   PROOFLINE_AB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/owp-proofline-ab.XXXXXX")"
+  BE_POOL=cold
   BE_POOL_ENV=(OPENWOP_VITEST_POOL=cold OPENWOP_VITEST_VERDICTS="$PROOFLINE_AB_DIR/cold.jsonl")
   echo "proofline: FULL backend lane — running cold (one process per file), recording verdicts for the warm A/B (ADR 1237 P2)."
 fi
 # <<< proofline A/B setup
+# The red recheck and every lane inherit this, so they run in the same pool.
+export OPENWOP_VITEST_POOL="$BE_POOL"
 . "$ROOT/scripts/lib/proofline-ab-lane.sh" # proofline_ab_lane
 # The FULL lane's A/B (see below): the warm pass excludes what the cold PARALLEL
 # run excluded (the serial and quarantine lanes).

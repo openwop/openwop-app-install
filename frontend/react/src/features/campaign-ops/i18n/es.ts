@@ -544,7 +544,7 @@ export const messages = {
   agencyRolesLoadFailed: "No se pudieron cargar los roles. No se cambió nada.",
   agencyRolesRetry: "Reintentar",
   agencyRolesNoCustom: "Este cliente no tiene roles personalizados. Crea uno primero en los roles de la organización.",
-  agencyRolesCannot: "No puede votar: este rol debe poder responder a aprobaciones y editar el trabajo de este cliente, porque un cambio aprobado se escribe a nombre de quien vota.",
+  agencyRolesCannot: "No puede votar: este rol debe poder responder a aprobaciones. Un rol que no puede editar el trabajo de este cliente puede votar igualmente; el cambio se escribe entonces a nombre de quien lo envió a revisión.",
   agencyRolesGone: "Un rol que ya no existe",
   agencyRolesClosesReviews: "Al guardar se cierran las revisiones abiertas de este cliente. Cada cambio debe enviarse a revisión de nuevo.",
   agencyRolesSave: "Guardar roles",

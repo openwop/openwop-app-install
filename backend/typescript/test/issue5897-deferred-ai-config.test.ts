@@ -128,11 +128,17 @@ describe('issue #5897 — deferred copies bind provider/model per run', () => {
       ...def,
       variables: (def.variables ?? []).map((v) => (v.name === modelVar ? { ...v, defaultValue: 'changed-default' } : v)),
     });
-    const fork = await api<{ runId: string }>(`/runs/${src}:fork`, { method: 'POST', body: JSON.stringify({ fromSeq: 0, mode: 'branch' }) });
-    expect(fork.status, JSON.stringify(fork.body)).toBe(201);
-    expect((await configSeenBy(fork.body.runId)).model).toBe('claude-haiku-5-5');
-    // A fresh run on the edited copy does see the new default.
-    expect((await configSeenBy(await startRun())).model).toBe('changed-default');
+    try {
+      const fork = await api<{ runId: string }>(`/runs/${src}:fork`, { method: 'POST', body: JSON.stringify({ fromSeq: 0, mode: 'branch' }) });
+      expect(fork.status, JSON.stringify(fork.body)).toBe(201);
+      expect((await configSeenBy(fork.body.runId)).model).toBe('claude-haiku-5-5');
+      // A fresh run on the edited copy does see the new default.
+      expect((await configSeenBy(await startRun())).model).toBe('changed-default');
+    } finally {
+      // Put the copy back, so a case that runs after this one (a shuffled order)
+      // still sees the copy's own default.
+      await registerWorkflowDurable(def);
+    }
   });
 });
 

@@ -11,6 +11,7 @@
 
 import { FORMALITY_LABELS } from '../brand/types.js';
 import type { CampaignBrief, Persona } from './types.js';
+import { offerSection } from './offer.js';
 
 const BUYER_STAGE_GUIDANCE: Record<string, string> = {
   unaware: 'The audience is unaware of the problem — lead with the pain, not the product.',
@@ -67,6 +68,10 @@ export function assembleBriefContextText(brief: CampaignBrief, personas: Persona
   if (m.proofPoints.length) messaging.push(`Proof points to include: ${m.proofPoints.join('; ')}`);
   if (m.ctaStrategy) messaging.push(`CTA strategy: ${m.ctaStrategy}`);
   if (messaging.length > 1) parts.push(messaging.join('\n'));
+
+  // CMP-05 (ADR 1273) — the offer, with the rule that only these terms may be stated.
+  const offer = offerSection(brief.offer);
+  if (offer) parts.push(offer);
 
   return parts.join('\n\n');
 }

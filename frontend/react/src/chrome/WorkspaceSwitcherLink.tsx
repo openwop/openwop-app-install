@@ -17,7 +17,7 @@ export function WorkspaceSwitcherLink(): JSX.Element {
       <span className="app-workspace-icon" aria-hidden><BuildingIcon size={16} /></span>
       <span className="app-workspace-meta">
         <span className="app-workspace-eyebrow">{t('workspace')}</span>
-        <span className="app-workspace-name">{brand.instanceName}</span>
+        <span className="app-workspace-name" title={brand.instanceName}>{brand.instanceName}</span>
       </span>
       <span className="app-workspace-caret" aria-hidden><ChevronRightIcon size={14} /></span>
     </Link>

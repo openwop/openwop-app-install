@@ -11,6 +11,8 @@ Status: Superseded by ADR 1170 (decided 2026-12-19)
 > - **Audit:** 1170 records a governance access decision with a pseudonymous hash. This ADR had audit-chain events.
 > - **Not adopted:** this ADR's P1 comments workspace exporter on the ADR 0820 seam.
 >
+>   > **UPDATED 2026-12-19:** adopted after all, by the follow-up below: P1 shipped (see the implementation record). P2–P5 stay superseded by ADR 1170.
+>
 > Follow-up: build ADR 1170 P3 (zip to object storage behind a signed, expiring link) and P4 (the DSAR request log with a deadline alert). Alongside them, ship this ADR's P1: the comments workspace exporter (`registerFeatureDataExporter` in `features/comments`), which closes issue #6184.
 >
 > Prior Status line, kept for the record: Proposed (2026-11-23)
@@ -144,7 +146,7 @@ erased in a workspace, and nothing gives that same data back to them.
 
 | Phase | Commit | Witness test |
 |---|---|---|
-| P1 | | |
+| P1 | Shipped 2026-12-19 (user decision, session 76), the only phase of this ADR that did: `features/comments/dataExport.ts` + `listWorkspaceComments`, registered in `features/comments/feature.ts`; `comments` left `EXPORT_DEBT` (57 → 56). Closes issue 6184. | `test/issue6109-internal-comments.test.ts` (issue 6184 case); `test/adr1227-business-export-coverage.test.ts` |
 | P2 | | |
 | P3 | | |
 | P4 | | |

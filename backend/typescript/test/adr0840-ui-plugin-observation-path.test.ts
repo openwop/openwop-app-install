@@ -19,7 +19,9 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -197,5 +199,75 @@ describe('ADR 0840 — the facet gates both operations', () => {
     } finally {
       delete process.env.OPENWOP_PRESENTATION_UIPLUGINS;
     }
+  });
+});
+
+// ── Post-merge review of #7120 (ADR 1267) ────────────────────────────────────
+// The two reference ui-plugin packs had an OLDER `message` listener (the
+// ui-plugin/1 client) that did not check who sent the message, while the newer
+// theme listener did. Authors copy these pages, so every listener in them takes
+// ui-plugin/1 traffic from the host (`parent`) only. Behavioural, not a grep: each
+// page's inline script runs in a vm with a minimal DOM stand-in.
+// Sabotage: drop `ev.source !== parent ||` from either page's ui-plugin/1 listener
+// and its "another window" case reds (the page sends artifact.read).
+const REFERENCE_PACKS = fileURLToPath(new URL('../../../packs/', import.meta.url));
+const PAGES = [
+  'community.openwop.artifact-viewer/entry.html',
+  'community.openwop.checklist-preview/ui/preview.html',
+];
+
+interface Sent { openwop?: string; type?: string; method?: string; event?: string }
+
+function boot(page: string) {
+  const html = readFileSync(REFERENCE_PACKS + page, 'utf8');
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
+  expect(scripts.length, `${page} has an inline script`).toBeGreaterThan(0);
+  const sent: Sent[] = [];
+  const listeners: Array<(ev: { source: unknown; data: unknown }) => void> = [];
+  const el = () => ({ textContent: '', className: '', hidden: true, appendChild() {}, setAttribute() {}, style: { setProperty() {} } });
+  const parent = { postMessage: (m: Sent) => { sent.push(m); } };
+  const ctx: Record<string, unknown> = {
+    parent,
+    location: { origin: 'null' },
+    origin: 'null',
+    console,
+    JSON,
+    Promise,
+    setTimeout: () => 0,
+    fetch: () => new Promise(() => {}),
+    document: {
+      getElementById: el,
+      createElement: el,
+      documentElement: { setAttribute() {}, style: { setProperty() {} } },
+      addEventListener() {},
+    },
+    addEventListener: (type: string, fn: (ev: { source: unknown; data: unknown }) => void) => { if (type === 'message') listeners.push(fn); },
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  for (const s of scripts) vm.runInContext(s, ctx);
+  const deliver = (source: unknown, data: unknown) => { for (const fn of listeners) fn({ source, data }); };
+  return { sent, deliver, parent };
+}
+
+const HOST_INIT = { openwop: 'ui-plugin/1', type: 'event', event: 'host.init', data: { artifactId: 'a1' } };
+const requests = (sent: Sent[]) => sent.filter((m) => m.type === 'request');
+
+describe.each(PAGES)('%s takes ui-plugin/1 messages from the host only', (page) => {
+  it('announces plugin.ready to the host on load', () => {
+    const { sent } = boot(page);
+    expect(sent.some((m) => m.event === 'plugin.ready')).toBe(true);
+  });
+
+  it('a host.init from another window is ignored', () => {
+    const { sent, deliver } = boot(page);
+    deliver({ postMessage() {} }, HOST_INIT);
+    expect(requests(sent)).toEqual([]);
+  });
+
+  it('the same host.init from the parent makes it read the artifact', () => {
+    const { sent, deliver, parent } = boot(page);
+    deliver(parent, HOST_INIT);
+    expect(requests(sent).map((m) => m.method)).toContain('artifact.read');
   });
 });

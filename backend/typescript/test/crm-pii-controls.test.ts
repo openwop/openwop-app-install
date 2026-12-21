@@ -67,8 +67,8 @@ describe('CRM-3 — the retention purger goes through deleteContact', () => {
 
     // Precondition — WITHOUT this the assertions below could pass vacuously on an
     // index that was never written in the first place.
-    expect(await resolveContactIdByIdentifier(T, 'email', email)).toBe(contact.contactId);
-    expect(await resolveContactIdByIdentifier(T, 'phone', '+15550102030')).toBe(contact.contactId);
+    expect(await resolveContactIdByIdentifier(T, 'email', email, {})).toBe(contact.contactId);
+    expect(await resolveContactIdByIdentifier(T, 'phone', '+15550102030', {})).toBe(contact.contactId);
 
     const results = await purgeRetained(T, 'confidential-pii', FUTURE);
     const crm = results.find((r) => r.feature === 'crm');
@@ -79,10 +79,10 @@ describe('CRM-3 — the retention purger goes through deleteContact', () => {
     // contact row and left the identifier index — whose key IS the address —
     // permanently behind.
     expect(
-      await resolveContactIdByIdentifier(T, 'email', email),
+      await resolveContactIdByIdentifier(T, 'email', email, {}),
       'the identifier index must not outlive the contact it indexed',
     ).toBeNull();
-    expect(await resolveContactIdByIdentifier(T, 'phone', '+15550102030')).toBeNull();
+    expect(await resolveContactIdByIdentifier(T, 'phone', '+15550102030', {})).toBeNull();
   });
 
   it('purging fires the CRM record-lifecycle cascade, so consumers drop their soft refs', async () => {
@@ -103,7 +103,7 @@ describe('CRM-3 — the retention purger goes through deleteContact', () => {
     const contact = await createContact({ tenantId: T, name: 'Too New', stage: 'lead', email: 'toonew@acme.test' });
     const results = await purgeRetained(T, 'confidential-pii', PAST);
     expect(results.find((r) => r.feature === 'crm')?.deleted).toBe(0);
-    expect(await resolveContactIdByIdentifier(T, 'email', 'toonew@acme.test')).toBe(contact.contactId);
+    expect(await resolveContactIdByIdentifier(T, 'email', 'toonew@acme.test', {})).toBe(contact.contactId);
   });
 
   it('a non-PII classification is a no-op (fail-closed on the classification, unchanged)', async () => {
@@ -115,7 +115,7 @@ describe('CRM-3 — the retention purger goes through deleteContact', () => {
   it('deleteContact itself is unchanged — the direct path already did this', async () => {
     const contact = await createContact({ tenantId: T, name: 'Direct', stage: 'lead', email: 'direct@acme.test' });
     expect(await deleteContact(contact.contactId)).toBe(true);
-    expect(await resolveContactIdByIdentifier(T, 'email', 'direct@acme.test')).toBeNull();
+    expect(await resolveContactIdByIdentifier(T, 'email', 'direct@acme.test', {})).toBeNull();
   });
 });
 

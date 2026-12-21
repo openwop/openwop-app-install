@@ -13,6 +13,7 @@
 import type { Arm, Experiment, UnitKind } from './types.js';
 import type { UnitObservation } from './rollup.js';
 import type { ContentCheck } from './gates.js';
+import type { PlanExemptScope } from '../operatorPlanExemption.js';
 
 export interface ExperimentObservation {
   units: UnitObservation[];
@@ -48,9 +49,9 @@ export interface ExperimentSurfaceAdapter {
    *  winner version becomes the page; funnel: the winner page becomes the step)
    *  and return what it replaced, so a rollback can put it back. `pendingApproval`
    *  when the surface's own gate queued it (CMS `cms-approval-gate`). */
-  finalize?(experiment: Experiment, winner: string, actor: string): Promise<{ baselineRef: string | null; pendingApproval?: boolean }>;
+  finalize?(experiment: Experiment, winner: string, actor: string, exemption?: PlanExemptScope): Promise<{ baselineRef: string | null; pendingApproval?: boolean }>;
   /** ADR 0950 P1 — put the recorded baseline back. */
-  restoreBaseline?(experiment: Experiment, baselineRef: string | null, actor: string): Promise<void>;
+  restoreBaseline?(experiment: Experiment, baselineRef: string | null, actor: string, exemption?: PlanExemptScope): Promise<void>;
   /** Campaign Studio EXP-05 — how many NEW units reached the target in
    *  `[sinceIso, untilIso)`, each counted once, and when the first did. Read-only,
    *  and independent of the experiment's own exposures (it is asked before launch).

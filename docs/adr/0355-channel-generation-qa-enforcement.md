@@ -138,6 +138,30 @@ dedup pairs, and regen outcomes are node outputs; per-persona fan-out merges det
 > `draft.limitsNotChecked` and warned about (`limits_not_checked`). The social prompt's
 > limits are generated from the table, and the post composer's `TEXT_LIMITS` reads it too.
 
+> **Correction 2026-12-19 (Campaign Studio KNO-07): withhold, not fail.** After the one
+> repair, strict used to fail the whole draft on any claim that still failed, so one bad
+> sentence threw away a page of good copy, and the reviewer never saw the rest. Now each
+> such claim is **withheld**:
+> - it is taken out of its field, sentence by sentence (`withoutSentences`);
+> - it is listed on the draft as `withheldClaims: [{ field, claim, reason, evidenceNeeded }]`.
+>   `reason` is `unsupported` or `uncited`. `evidenceNeeded` names what would let the claim
+>   stand: a passage stating the figure, or a `[src_N]` citation;
+> - the quality report gains a `factCheck` warning (`claims_withheld`, each claim as an item, so
+>   the campaign page's claims check shows them) and loses 10 points. A warning, not an error:
+>   the draft the reviewer sees no longer holds them.
+>
+> The draft then goes to the approval gate as usual. The verdicts in the report are taken on
+> the draft the reviewer sees, so nothing left in it fails. The draft still **fails closed**
+> when leaving a claim out would leave a field the draft needs with no words (an ad headline,
+> a section body, an email body, a subject line, a post, a brief's message), and the error
+> names those fields (`details.emptied`). An optional field (an email's preview text, a
+> page's meta description) is dropped instead.
+>
+> The fields walked (`strictClaimFields`) are pinned to the fields checked
+> (`claimTextsOf(…, true)`) for every channel. Best-effort and off never withhold.
+> Witnesses: cases (j), (k) and (l) and the field-parity case in
+> `campaign-generation-qa.test.ts`.
+
 > **Correction 2026-12-15 (strict grounding).** Decision 2 let an `uncited` claim pass
 > strict with a warning, so leaving the citation out was the way past the check. Under
 > `strict`, a claim with no source now fails like an unsupported one, and the error names

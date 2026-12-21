@@ -26,7 +26,8 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { assembleBriefContextText } from '../src/features/campaign-brief/briefContext.js';
-import { getBrief } from '../src/features/campaign-brief/briefService.js';
+import { getBrief, setKernel } from '../src/features/campaign-brief/briefService.js';
+import { emitCopyBankLines } from '../src/features/campaign-brief/hookBankService.js';
 import type { CampaignBrief, Persona } from '../src/features/campaign-brief/types.js';
 
 let BASE: string; let server: http.Server; let n = 0;
@@ -156,5 +157,75 @@ describe('CMP-02: a buying stage on the brief', () => {
     const before = versions.find((v) => v.version === v0);
     expect(before, JSON.stringify(versions.map((v) => v.version))).toBeDefined();
     expect(before?.snapshot.buyerStage).toBe('problem_aware');
+  });
+});
+
+// ADR 1270 P2 — the brief page's copy bank: the read (its lines, the last run, the
+// kernel state) and the start, which shares the chat tool's checks.
+describe('ADR 1270 P2: the brief\'s copy bank routes', () => {
+  const KERNEL = { headline: 'Pick faster', supportingStatement: 'Save hours', proofPoints: ['40%'], primaryCta: 'Demo', secondaryCta: '', tone: 'direct', channelTones: {}, sourceDocIds: [], generatedAt: '2026-10-31T00:00:00Z' };
+  const json = (r: { text: string }): Record<string, unknown> => { try { return JSON.parse(r.text) as Record<string, unknown>; } catch { return {}; } };
+  const cb = (briefId: string): string => `${B}/${briefId}/copy-bank`;
+
+  it('reads the brief\'s own lines and kernel state, and starts a run only with an approved, current kernel', async () => {
+    const s = await setup();
+    const brief = (await s.user.post(B, { orgId: s.orgId, name: 'Copy bank', productName: 'Acme' })).body.brief!;
+    const other = (await s.user.post(B, { orgId: s.orgId, name: 'Another', productName: 'Acme' })).body.brief!;
+    // No kernel yet: the read says so, and a start is refused before any run.
+    expect(json(await s.user.get(cb(brief.id)))).toEqual({ lines: [], lastRun: null, kernel: { approved: false, stale: false }, maxPerFormat: 50 });
+    const noKernel = await s.user.post(cb(brief.id), { headlines: 3 });
+    expect(noKernel.status, noKernel.text).toBe(409);
+    // The closed host error vocabulary carries the specific refusal in details.reason.
+    expect(json(noKernel)).toMatchObject({ error: 'conflict', details: { reason: 'kernel_required' } });
+
+    await setKernel(s.tenantId, brief.id, KERNEL);
+    await emitCopyBankLines(s.tenantId, s.orgId, brief.id, [{ text: 'Pick in half the time', format: 'headline' }, { text: 'Book a demo', format: 'cta' }], 'u');
+    await emitCopyBankLines(s.tenantId, s.orgId, other.id, [{ text: 'Not this brief', format: 'headline' }], 'u');
+    const read = json(await s.user.get(cb(brief.id)));
+    expect((read.lines as Array<{ text: string; format: string; status: string; briefId: string }>).map((l) => [l.format, l.text, l.status, l.briefId]).sort()).toEqual([
+      ['cta', 'Book a demo', 'candidate', brief.id],
+      ['headline', 'Pick in half the time', 'candidate', brief.id],
+    ]);
+    expect(read.kernel).toEqual({ approved: true, stale: false });
+
+    for (const bad of [{ headlines: 51 }, { subheads: -1 }, { ctas: '2' }, { headlines: 0, subheads: 0, ctas: 0 }]) {
+      const r = await s.user.post(cb(brief.id), bad);
+      expect(r.status, JSON.stringify(bad)).toBe(400);
+      expect(json(r), JSON.stringify(bad)).toMatchObject({ error: 'validation_error' });
+    }
+    const started = await s.user.post(cb(brief.id), { headlines: 3, ctas: 1, ignored: 9 });
+    expect(started.status, started.text).toBe(202);
+    const runId = json(started).runId as string;
+    expect(runId).toBeTruthy();
+    expect(json(started).reused).toBe(false);
+    // The same ask again moments later is the same run (the chat tool's duplicate guard).
+    expect(json(await s.user.post(cb(brief.id), { headlines: 3, ctas: 1 }))).toEqual({ runId, reused: true });
+    expect((json(await s.user.get(cb(brief.id))).lastRun as { runId?: string } | null)?.runId).toBe(runId);
+    expect(json(await s.user.get(cb(other.id))).lastRun, "another brief's run is not this brief's").toBeNull();
+
+    // A brief edited after its kernel was approved: stale, so no new run.
+    expect((await s.user.patch(`${B}/${brief.id}`, { productName: 'Changed' })).status).toBe(200);
+    expect(json(await s.user.get(cb(brief.id))).kernel).toEqual({ approved: true, stale: true });
+    const stale = await s.user.post(cb(brief.id), { headlines: 4 });
+    expect(stale.status, stale.text).toBe(409);
+    expect(json(stale)).toMatchObject({ error: 'conflict', details: { reason: 'kernel_stale' } });
+  });
+
+  it('a viewer reads but cannot start; another workspace gets a 404 for both', async () => {
+    const s = await setup();
+    const brief = (await s.user.post(B, { orgId: s.orgId, name: 'Viewer', productName: 'Acme' })).body.brief!;
+    await setKernel(s.tenantId, brief.id, KERNEL);
+    const viewer = client();
+    const login = await viewer.post('/host/openwop-app/test/login', { email: `viewer-${n++}@acme.test`, tenantId: s.tenantId });
+    expect(login.status, login.text).toBe(201);
+    const subject = (json(login).user as { userId?: string } | undefined)?.userId ?? '';
+    const joined = await s.user.post(`/host/openwop-app/test/orgs/${encodeURIComponent(s.orgId)}/members`, { displayName: 'Viewer', subject, roles: ['viewer'] });
+    expect(joined.status, joined.text).toBeLessThan(300);
+    expect((await viewer.get(cb(brief.id))).status).toBe(200);
+    const refused = await viewer.post(cb(brief.id), { headlines: 2 });
+    expect(refused.status, refused.text).toBe(403);
+    const outsider = (await setup()).user;
+    expect((await outsider.get(cb(brief.id))).status).toBe(404);
+    expect((await outsider.post(cb(brief.id), { headlines: 2 })).status).toBe(404);
   });
 });

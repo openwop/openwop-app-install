@@ -1,6 +1,6 @@
 {
   "name": "feature.campaign-orchestration.nodes",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "kind": "node",
   "description": "Campaign Studio orchestration node pack \u2014 the post-generation pipeline: `consistency-check` (scores generated channel drafts against the messaging kernel, \u226580 advisory) and `finalize` (creates the MarketingCampaign from a confirmed brief over ctx.features['campaign-orchestration']). `campaign-context` reads the run's own campaign for downstream nodes (ADR 0941 P5). Used by the parent orchestration workflow + the Campaign Strategist.",
   "author": "OpenWOP App",
@@ -77,7 +77,16 @@
       "typeId": "feature.campaign-orchestration.nodes.start-channel",
       "version": "1.0.0",
       "label": "Campaign: Start channel",
-      "description": "Generates one channel of the run's campaign that has not started (ADR 1246 D3): starts that channel's existing chain from the brief with the campaign's run tag, as finalize does, so its draft still waits in Review and ads still start paused. The campaign comes only from the run's tag. Config: { channel? }. Inputs: { channel? } (landing_page, ad_variants, email_sequence, creative_briefs, social_posts). Needs an acting person with workspace:write and runs:create on the client. Output: { runId, campaignId, channel, resumed }. Fails typed: already_started, channel_not_in_campaign, campaign_closed, brief_missing, outcomes_unknown. A re-entered node resolves the same run; a replay starts nothing.",
+      "description": "Generates one channel of the run's campaign that has not started (ADR 1246 D3): starts that channel's existing chain from the brief with the campaign's run tag, as finalize does, so its draft still waits in Review and ads still start paused. The campaign comes only from the run's tag. Config: { channel? }. Inputs: { channel? } (landing_page, ad_variants, email_sequence, creative_briefs, social_posts). Needs an acting person with workspace:write and runs:create on the client. Output: { runId, campaignId, channel, resumed }. Fails typed: already_started, start_in_progress (a re-entered node whose first start has not finished; retry it), channel_not_in_campaign, campaign_closed, brief_missing, outcomes_unknown. A re-entered node resolves the same run once it exists; a replay starts nothing.",
+      "category": "integration",
+      "role": "side-effect",
+      "capabilities": []
+    },
+    {
+      "typeId": "feature.campaign-orchestration.nodes.start-follow-up",
+      "version": "1.0.0",
+      "label": "Campaign: Start follow-up",
+      "description": "Starts a follow-up of the run's campaign (ADR 1246 D8): copies its brief as a draft, keeping the audience, messaging and approved core message, makes the brief's draft campaign and links it under this one. Nothing is generated, launched or spent; the follow-up waits on its Brief step. The campaign comes only from the run's tag. Config: { name? }. Inputs: { name? }. Needs an acting person with workspace:write on the client. Output: { campaignId, briefId, parentCampaignId, resumed }. Fails typed: no_acting_user, not_a_campaign_run, campaign_not_found, wrong_client, feature_disabled, brief_missing, follow_up_conflict. A re-entered node resolves the same follow-up and answers resumed only once it exists; a replay starts nothing.",
       "category": "integration",
       "role": "side-effect",
       "capabilities": []

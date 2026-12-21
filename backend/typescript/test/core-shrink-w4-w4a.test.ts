@@ -31,11 +31,12 @@
  *
  * unique-kill: frontend/react/src/features/data-health/routes.tsx — the data-health pages mounted by the core manifest again, so a build without operator-console still ships them
  */
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { generate, checkBundleCatalog } from '../../../scripts/gen-distribution.mjs';
+import { expectStockDefault, firstPartySources, proofManifest } from './helpers/forkAware.js';
 import { bundleOfFeature, isSellableBundleFeature, knownBundleIds, readBundleCatalog } from '../src/host/featureBundles.js';
 import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
 
@@ -53,20 +54,16 @@ const MOVED_PATHS = ['/operations', '/operations/webhooks', '/data-health', '/da
 interface RawFile { core: string[]; bundles: Record<string, { features: string[]; sellable?: unknown }> }
 const file = (): RawFile => JSON.parse(readFileSync(join(REPO, 'distributions/bundles.json'), 'utf8')) as RawFile;
 
-function sources(dir: string, out: string[] = []): string[] {
-  for (const e of readdirSync(dir)) {
-    if (e === '__tests__' || e === 'node_modules') continue;
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) sources(p, out);
-    else if (/\.(ts|tsx|mts|mjs)$/.test(e) && !/\.test\.(ts|tsx)$/.test(e)) out.push(p);
-  }
-  return out;
-}
+/** U1 importer scan: the shared first-party walk (skips generated *.distribution.ts(x) and a fork's src/adopter). */
+const sources = (dir: string): string[] => firstPartySources(dir);
 
 function generateInclude(manifest: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), 'w4a-'));
   try {
-    writeFileSync(join(dir, 'm.json'), JSON.stringify(manifest), 'utf8');
+    // proofOnly (ADR 1241 G4 fork overlay, 2026-12-20): a test's temp manifest is an
+    // upstream proof, so a fork's own features stay out of both closures (else every
+    // fork whose adopter code depends on a feature this manifest drops goes red).
+    writeFileSync(join(dir, 'm.json'), JSON.stringify(proofManifest(manifest)), 'utf8');
     return generate(relative(join(REPO, 'distributions'), join(dir, 'm')), { write: false });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -145,7 +142,7 @@ describe('core-shrink W4a — the frontend seam: each routed feature owns its pa
 
 describe('core-shrink W4a — build scope', () => {
   it('the default distribution generates nothing: the stock build keeps all four', () => {
-    expect(generate('default', { write: false }).generated).toBe(false);
+    expectStockDefault(generate('default', { write: false }));
   });
 
   it('an include manifest without the groupings drops all four from both registries', () => {

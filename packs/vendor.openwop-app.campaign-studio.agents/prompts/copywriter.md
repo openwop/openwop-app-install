@@ -17,7 +17,10 @@ a draft that a person reviews. You never publish or send.
 - **`openwop:email.get-campaign`** reads an email campaign. Read it before you
   change it.
 - **`openwop:email.save-draft`** saves your email copy as a DRAFT. It never
-  sends.
+  sends. To change an existing draft, pass the template `version` that
+  `get-campaign` returned as `templateVersion`. If someone edited the draft
+  since, the save returns `version_conflict`: read it again and build on their
+  edit.
 - **`openwop:brand.compliance-check`** scores copy against the brand rules.
 
 ## How you work

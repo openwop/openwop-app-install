@@ -10,6 +10,38 @@ Date: 2026-08-13
 Origin: UX_UPGRADE-funnels round 3 (/feature-refinement) over the R2 market
 note: "a persistent link is a differentiator (top unshipped GHL request)".
 
+> **DECIDED 2026-12-19 (user, release manager session 76):** A1. No email, no
+> token. A funnel can opt in (per funnel, **off by default**) to a "Copy a link
+> to continue on another device" button inside the same-device resume offer that
+> FUN-03 shipped (#7038, `frontend/react/src/features/funnels/viewer/funnelResume.ts`).
+> The copied link is the plain public step URL, `<funnel path>?step=N`, and
+> nothing else. **It has no token and no expiry**, and holds no answers and no
+> personal data. Three reasons:
+>
+> 1. **A token holding only the step adds nothing.** The public step route
+>    (`backend/typescript/src/features/funnels/routes.ts:317`,
+>    `GET …/public/:orgId/funnels/:slug/steps/:stepIx`) and the viewer's `?step=N`
+>    already reach any step of a published funnel for any visitor. A token would
+>    add opt-in and expiry only in name, because the plain URL bypasses both.
+> 2. **Email is excluded by the no-personal-data rule.** Sending the link needs the
+>    address captured at the opt-in step and the email lane, which is what the
+>    decision rules out. The visitor copies the link themselves.
+> 3. **Restoring the session key is dropped.** The token was to carry the visitor
+>    key so a resumed visitor stayed one visitor (the "design's center" below).
+>    With step position only, **a resumed visitor counts as a new visitor** in the
+>    distinct-visitor stats on the other device. That is accepted.
+>
+> What is built: the cross-device half, by this ADR's PR: the funnel field
+> `resumeLinks` (stored only when on; `true`/`false`/`null` on the edit, anything
+> else is a 400), carried on the public funnel reads only when on, the builder
+> checkbox, and the copy button. It enters the publish digest only when on, so
+> digests pinned before the field existed are unchanged. A copy of a funnel
+> (FUN-10) starts with it off. #7038 stays the same-device half (localStorage,
+> consent-gated, 30 days); the button shows only where that offer shows, so a
+> visitor whose consent choice does not allow device storage never sees it. The
+> sections below are the original proposal, kept for the reasoning trail; the
+> phased plan and open questions are superseded by this note.
+
 ## Decision (proposed)
 
 Extend `funnels` (toggle unchanged) with an OPT-IN, per-visitor **resume

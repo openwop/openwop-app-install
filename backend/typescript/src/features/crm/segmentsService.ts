@@ -283,10 +283,14 @@ function matchesFilter(contact: Contact, filter: SegmentFilter, engagement?: Eng
 /** Evaluated at READ (ADR 0211 §2) — filters the live tenant rolodex
  *  (tombstoned contacts already excluded by `listContacts`). AND semantics
  *  across filters; no filters ⇒ every contact matches. */
-export async function resolveSegmentMembers(tenantId: string, segmentId: string): Promise<Contact[]> {
+/** `visible` (ADR 1256 D2): the caller's contact-visibility predicate; members it
+ *  rejects are left out of the list AND of every count built on it. */
+export type ContactFilter = (c: Contact) => boolean;
+
+export async function resolveSegmentMembers(tenantId: string, segmentId: string, visible?: ContactFilter): Promise<Contact[]> {
   const segment = await getSegment(tenantId, segmentId);
   if (!segment) throw new OpenwopError('not_found', 'Segment not found.', 404, { segmentId });
-  const contacts = await listContacts(tenantId);
+  const contacts = visible ? (await listContacts(tenantId)).filter(visible) : await listContacts(tenantId);
   if (segment.filters.length === 0) return contacts;
   // ADR 0265 — only pay the engagement-store read when a filter references an
   // event-based trait; attribute-only segments stay a pure in-memory scan.
@@ -314,8 +318,8 @@ async function buildEngagementCounts(tenantId: string): Promise<EngagementCounts
 //    read-projection precedent). ────────────────────────────────────────────
 
 /** Estimated size of a segment (count before activation). */
-export async function segmentEstimate(tenantId: string, segmentId: string): Promise<{ size: number }> {
-  return { size: (await resolveSegmentMembers(tenantId, segmentId)).length };
+export async function segmentEstimate(tenantId: string, segmentId: string, visible?: ContactFilter): Promise<{ size: number }> {
+  return { size: (await resolveSegmentMembers(tenantId, segmentId, visible)).length };
 }
 
 export interface SegmentInsights {
@@ -327,8 +331,8 @@ export interface SegmentInsights {
 }
 
 /** Per-segment audience insights (size, stage mix, reachability, avg propensity). */
-export async function segmentInsights(tenantId: string, segmentId: string): Promise<SegmentInsights> {
-  const members = await resolveSegmentMembers(tenantId, segmentId);
+export async function segmentInsights(tenantId: string, segmentId: string, visible?: ContactFilter): Promise<SegmentInsights> {
+  const members = await resolveSegmentMembers(tenantId, segmentId, visible);
   const byStage: Record<string, number> = {};
   let withEmail = 0;
   let withIdentifiers = 0;
@@ -349,9 +353,9 @@ export async function segmentInsights(tenantId: string, segmentId: string): Prom
 }
 
 /** Overlap between two segments — the intersection size + each segment's size. */
-export async function segmentOverlap(tenantId: string, aId: string, bId: string): Promise<{ sizeA: number; sizeB: number; intersection: number }> {
-  const a = new Set((await resolveSegmentMembers(tenantId, aId)).map((c) => c.contactId));
-  const b = await resolveSegmentMembers(tenantId, bId);
+export async function segmentOverlap(tenantId: string, aId: string, bId: string, visible?: ContactFilter): Promise<{ sizeA: number; sizeB: number; intersection: number }> {
+  const a = new Set((await resolveSegmentMembers(tenantId, aId, visible)).map((c) => c.contactId));
+  const b = await resolveSegmentMembers(tenantId, bId, visible);
   let intersection = 0;
   for (const c of b) if (a.has(c.contactId)) intersection += 1;
   return { sizeA: a.size, sizeB: b.length, intersection };

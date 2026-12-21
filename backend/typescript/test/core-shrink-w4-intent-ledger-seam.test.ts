@@ -43,6 +43,7 @@ import { deleteConversationCompletely } from '../src/host/conversationCascade.js
 import { builtinAgentTool } from '../src/host/agentToolProvider.js';
 import { getLedger, newLedgerId, saveLedger } from '../src/host/intentLedger/store.js';
 import type { IntentLedger, IntentLedgerStatus } from '../src/host/intentLedger/types.js';
+import { firstPartySources } from './helpers/forkAware.js';
 
 const SRC = join(import.meta.dirname, '../src');
 const FEATURE_DIR = join(SRC, 'features/intent-ledger');
@@ -50,14 +51,8 @@ const T = 'tenant-w4b';
 const T2 = 'tenant-w4b-other';
 const CEILING = ['tool.read', 'tool.write', 'tool.send', 'tool.delete'];
 
-function sources(dir: string, out: string[] = []): string[] {
-  for (const e of readdirSync(dir)) {
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) sources(p, out);
-    else if (/\.(ts|mts|mjs)$/.test(e) && !/\.d\.ts$/.test(e)) out.push(p);
-  }
-  return out;
-}
+/** U1 importer scan: the shared first-party walk (skips generated *.distribution.ts(x) and a fork's src/adopter). */
+const sources = (dir: string): string[] => firstPartySources(dir, { file: (n) => /\.(ts|mts|mjs)$/.test(n) && !/\.d\.ts$/.test(n), skipDirs: [] });
 
 /** Relative specifiers of `src` (static and dynamic), resolved against `file`. */
 function resolvedImports(file: string, src: string): string[] {

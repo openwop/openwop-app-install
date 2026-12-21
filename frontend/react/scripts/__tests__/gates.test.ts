@@ -14,8 +14,8 @@
  * directory and is unset in every normal invocation.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, cpSync, renameSync, symlinkSync, constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -453,6 +453,15 @@ describe('check-unwrapped-buttons — the DSYS-2 AST counter', () => {
     expect(r.out).toContain('3 raw <button> sites still carry the VARIANT');
   });
 
+  it('skips a fork\'s src/adopter/ (ADR 1031 P3), but not a nested dir that happens to be named adopter', () => {
+    const r = runButtons({
+      'adopter/features/kt/Page.tsx': `export const A = () => <button className="chip">x</button>;\n`,
+      'features/x/adopter/Page.tsx': `export const B = () => <button className="chip">y</button>;\n`,
+    }, { OPENWOP_UNWRAPPED_BUTTONS_BASELINE: '1', OPENWOP_VARIANT_BUTTONS_BASELINE: '0' });
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('1 raw <button>');
+  });
+
   it('bespoke classNames pass the variant ratchet', () => {
     const r = runButtons({
       'ok.tsx': `export const A = () => <button className="msgbubble-action-btn">x</button>;\n`,
@@ -565,4 +574,93 @@ describe('check-i18n — the ADR 0602 parser-backed comment stripper', () => {
     expect(live.out).toContain('liveTypoAfterClass');
     expect(live.out).not.toContain('alsoNotARealKey');
   });
+});
+
+/**
+ * ADR 1031 P3 — upstream's count ratchets count UPSTREAM's code (2026-12-20). A fork's
+ * own `src/adopter/` reddened its sync one ratchet at a time (KickTodo: unwrapped
+ * buttons 258 vs 250, then failed-read sentinels 41 vs 37). Every count ratchet walks
+ * through `scripts/lib/firstPartyFiles.mjs`, which skips only the top-level
+ * `src/adopter`; whole-build correctness gates keep reading it and are listed below.
+ *
+ * Sabotage (witnessed in the PR): make `isAdopterRoot` return false → the fake fork's
+ * adopter copy changes the ratchets' counts and the fake-fork case goes red.
+ */
+const FIRST_PARTY_RATCHETS = [
+  'check-breakpoints.mjs', 'check-failed-read-sentinels.mjs', 'check-failure-card-announce.mjs',
+  'check-failure-card-recovery.mjs', 'check-inline-styles.mjs', 'check-live-regions.mjs',
+  'check-notice-announce.mjs', 'check-silent-write-failures.mjs', 'check-spacing-literals.mjs',
+  'check-typography-literals.mjs', 'check-unwrapped-buttons.mjs',
+];
+/** Gates that walk src/ and MUST read adopter code: each holds the whole build to an
+ *  invariant at zero (no count, no baseline), or resolves references across the tree. */
+const WHOLE_BUILD_GATES: Record<string, string> = {
+  'check-aria-prohibited.mjs': 'zero: a prohibited ARIA attribute breaks assistive tech in any shipped code',
+  'check-classnames.mjs': 'zero: a className with no CSS rule renders unstyled wherever it ships',
+  'check-color-mix-space.mjs': 'zero: color-mix without a colour space is invalid CSS in any file',
+  'check-css-tokens.mjs': 'zero: an undefined var(--token) breaks the real build',
+  'check-i18n.mjs': 'zero: a missing catalog key renders a raw key in any shipped code',
+  'check-inert-mocks.mjs': 'zero by design (its header): an inert override has no legitimate use',
+  'check-legacy-aliases.mjs': 'zero: a retired --color-*/--font-* alias resolves to nothing at runtime',
+  'check-nav-destination-orphans.mjs': 'reference scan: an adopter reference keeps a nav key alive; skipping it would invent orphans',
+  'check-orphan-classes.mjs': 'reference scan: an adopter use keeps a class alive; skipping it would invent orphans',
+  'check-tsx-color-literals.mjs': 'zero: a raw colour literal bypasses the theme in any shipped code',
+};
+
+describe('first-party walk — adopter code never lands on an upstream ratchet (ADR 1031 P3)', () => {
+  it('firstPartyFiles skips only the top-level src/adopter, not a nested dir named adopter', async () => {
+    const { firstPartyFiles } = await import('../lib/firstPartyFiles.mjs');
+    const src = mkdtempSync(join(root, 'fp-'));
+    for (const rel of ['a.tsx', 'adopter/features/kt/b.tsx', 'features/x/adopter/c.tsx']) {
+      mkdirSync(dirname(join(src, rel)), { recursive: true });
+      writeFileSync(join(src, rel), 'x');
+    }
+    expect(firstPartyFiles(src).map((f) => f.slice(src.length + 1)).sort()).toEqual(['a.tsx', 'features/x/adopter/c.tsx']);
+    // A subtree walk still knows where src/adopter is.
+    expect(firstPartyFiles(join(src, 'features'), { src }).map((f) => f.slice(src.length + 1))).toEqual(['features/x/adopter/c.tsx']);
+  });
+
+  it('every check-*.mjs that walks src/ uses the helper, or is a listed whole-build gate', () => {
+    const checks = readdirSync(SCRIPTS).filter((f) => /^check-.*\.mjs$/.test(f)).sort();
+    const walksSrc = (text: string): boolean => /readdirSync|readdir\(|firstPartyFiles/.test(text)
+      && /'\.\.\/src\/?'|'src'|join\([^)]*'src'\)|OPENWOP_GATE_SRC/.test(text);
+    const usesHelper = (text: string): boolean => text.includes("from './lib/firstPartyFiles.mjs'");
+    const offenders: string[] = [];
+    const counted: string[] = [];
+    for (const f of checks) {
+      const text = readFileSync(join(SCRIPTS, f), 'utf8');
+      if (!walksSrc(text)) continue;
+      if (usesHelper(text)) { counted.push(f); continue; }
+      if (!Object.hasOwn(WHOLE_BUILD_GATES, f)) offenders.push(f);
+      // A listed whole-build gate must stay a zero gate: a committed baseline makes it a count ratchet.
+      else if (/readGateBaseline/.test(text)) offenders.push(`${f} (listed as whole-build, but reads a baseline: use the helper)`);
+    }
+    expect(offenders, 'walk src/ through scripts/lib/firstPartyFiles.mjs, or list the gate in WHOLE_BUILD_GATES with why it must read adopter code').toEqual([]);
+    expect(counted).toEqual(FIRST_PARTY_RATCHETS);
+    for (const f of Object.keys(WHOLE_BUILD_GATES)) expect(checks, `${f} is listed but gone`).toContain(f);
+  });
+
+  it('a fake fork: a copy of upstream code under src/adopter changes no ratchet count; at any other path it does', () => {
+    const fe = mkdtempSync(join(root, 'fork-fe-'));
+    cpSync(SCRIPTS, join(fe, 'scripts'), { recursive: true, filter: (p) => !p.includes('__tests__') });
+    cpSync(join(SCRIPTS, '..', 'src'), join(fe, 'src'), { recursive: true, mode: constants.COPYFILE_FICLONE });
+    rmSync(join(fe, 'src', 'adopter'), { recursive: true, force: true }); // this file runs in forks too: start from upstream code
+    symlinkSync(join(SCRIPTS, '..', 'node_modules'), join(fe, 'node_modules'), 'dir');
+    const env = { ...process.env };
+    delete env.OPENWOP_GATE_SRC;
+    const verdicts = (): Record<string, string> => Object.fromEntries(FIRST_PARTY_RATCHETS.map((g) => {
+      const r = spawnSync('node', [join(fe, 'scripts', g)], { cwd: fe, env, encoding: 'utf8', timeout: 120_000 });
+      const line = `${r.stdout}${r.stderr}`.split('\n').find((l) => /^[✓✗]/.test(l)) ?? `(no verdict, exit ${r.status})`;
+      return [g, `${r.status} ${line}`];
+    }));
+    const upstream = verdicts();
+    for (const [g, v] of Object.entries(upstream)) expect(v, g).toMatch(/^0 ✓/);
+    cpSync(join(fe, 'src', 'features'), join(fe, 'src', 'adopter', 'features'), { recursive: true, mode: constants.COPYFILE_FICLONE });
+    expect(verdicts(), 'a fork\'s src/adopter must not move an upstream count').toEqual(upstream);
+    // Non-vacuity: the same code anywhere else IS counted, so the equality above is the skip at work.
+    renameSync(join(fe, 'src', 'adopter'), join(fe, 'src', 'zz-first-party'));
+    const moved = verdicts();
+    const changed = FIRST_PARTY_RATCHETS.filter((g) => moved[g] !== upstream[g]);
+    expect(changed.length, `changed: ${changed.join(', ')}`).toBeGreaterThanOrEqual(8);
+  }, 600_000);
 });

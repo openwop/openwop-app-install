@@ -16,7 +16,7 @@ import Database from 'better-sqlite3';
 import { openStorage } from '../src/storage/index.js';
 import { applyMigrations, MIGRATIONS } from '../src/storage/sqlite/schema.js';
 import type { Storage } from '../src/storage/storage.js';
-import { DurableCollection, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import { DurableCollection, initHostExtPersistence, setNamespaceRetentionWindow } from '../src/host/hostExtPersistence.js';
 import { legacyDbAtVersion } from './_legacyDbFixture.js';
 import { defineKvColumnsSpec, type RawKvRow } from './_adr1180KvColumnsSpec.js';
 
@@ -46,12 +46,17 @@ describe('ADR 1180 P2 — sqlite file', () => {
 
   it('the tenant fold moves a tenant_id stamp with the row and bumps version', async () => {
     initHostExtPersistence(storage);
+    // ADR 1220 D4: the row's expires_at stamp is carried by the fold, unchanged.
+    setNamespaceRetentionWindow('adr1180:fold', 7 * 86_400_000);
     const c = new DurableCollection<{ id: string; tenantId: string }>('adr1180:fold', (r) => r.id, undefined, (r) => r.tenantId);
     await c.put({ id: 'f1', tenantId: 'anon:fold-src' });
+    setNamespaceRetentionWindow('adr1180:fold', null);
+    const stamped = (raw.prepare(`SELECT expires_at FROM host_ext_kv WHERE k = 'hostext:adr1180:fold:f1'`).get() as { expires_at: string | null }).expires_at;
+    expect(stamped).toMatch(/^\d{4}-\d\d-\d\dT/);
     await storage.reassignTenant('anon:fold-src', 'fold-dst');
     expect(await c.get('f1')).toEqual({ id: 'f1', tenantId: 'fold-dst' });
-    expect(raw.prepare(`SELECT ns, tenant_id, version FROM host_ext_kv WHERE k = 'hostext:adr1180:fold:f1'`).get())
-      .toEqual({ ns: 'adr1180:fold', tenant_id: 'fold-dst', version: 2 });
+    expect(raw.prepare(`SELECT ns, tenant_id, version, expires_at FROM host_ext_kv WHERE k = 'hostext:adr1180:fold:f1'`).get())
+      .toEqual({ ns: 'adr1180:fold', tenant_id: 'fold-dst', version: 2, expires_at: stamped });
   });
 
   it('host_ext_kv is NOT a tenant table to the introspected bulk ops (fold layer 1, teardown)', async () => {

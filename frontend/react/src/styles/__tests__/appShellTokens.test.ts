@@ -16,6 +16,8 @@
  *     (the base ring, `label`, `.chip`, `.inline-link`, …) at its old value.
  *  4. Floors: a brand ring never drops below 2px (3px under the bold pref), and a
  *     brand control height never below 24px (WCAG 2.5.8).
+ *  6. (ADR 1267) The Material 3 aliases are SET on :root, mapped in the shell scope and
+ *     read only by primitives/material3.css, whose every rule is app-scoped.
  *  5. Font scale: the documented alias form `calc(<px> * var(--font-scale, 1))`
  *     follows the user's font-scale pref; a bare px literal does not (why DESIGN.md
  *     requires the form).
@@ -36,12 +38,26 @@
  */
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const read = (rel: string): string => readFileSync(resolve(here, rel), 'utf8');
+
+/** ADR 1267 — the Material 3 sheets load as one run right after `material3.css`
+ *  (each follows the wave-1 rules and precedes the feature sheets and the brand).
+ *  True when `file` is inside that run. The siblings each claimed the slot
+ *  directly after material3.css, which only one of them can hold. */
+const inMaterial3Run = (file: string): boolean => {
+  const imports = [...read('../index.css').matchAll(/@import '([^']+)'/g)].map((m) => m[1]);
+  const at = imports.indexOf('./primitives/material3.css');
+  if (at < 0) return false;
+  for (let i = at + 1; i < imports.length && /^\.\/primitives\/material3-[\w-]+\.css$/.test(imports[i] ?? ''); i++) {
+    if (imports[i] === `./primitives/${file}`) return true;
+  }
+  return false;
+};
 const tokensCss = read('../foundations/tokens.css');
 const globalCss = read('../global.css');
 const adminCss = read('../chrome/admin.css');
@@ -153,6 +169,10 @@ const LOUD = (alias: string): Scope => ({
 });
 /** Built, not written out: a literal `var(` + `--app-` prefix in this file reads as a reference to check-css-tokens. */
 const ALIAS = ['-', '-app-'].join('');
+/** ADR 1267 — the Material 3 look: set by default on :root, mapped in the shell scope, read by material3.css. */
+const M3 = ['field-height', 'field-radius', 'field-outline', 'field-outline-hover', 'section-radius', 'button-radius', 'container', 'on-container', 'container-2', 'on-container-2', 'surface-low', 'surface-container', 'state-hover'];
+const m3Css = read('../primitives/material3.css');
+const m3SurfacesCss = read('../primitives/material3-surfaces.css');
 const SHARED = ['serif', 'sans', 'mono', 'text-display', 'text-title', 'text-subtitle', 'text-lg', 'text-body', 'text-sm', 'text-eyebrow', 'radius', 'radius-lg', 'radius-pill'];
 
 const BASE_FOCUS = 'button:focus-visible,';
@@ -210,7 +230,47 @@ describe('app shell tokens (ADR 1107 D4)', () => {
       expect(shellScope[`--${t}`], `--${t} in the shell scope`).toBe(`var(${ALIAS}${t})`);
     }
     // The shell scope maps exactly these, nothing else.
-    expect(Object.keys(shellScope).sort()).toEqual([...SHARED, ...SHELL].map((t) => `--${t}`).sort());
+    expect(Object.keys(shellScope).sort()).toEqual([...SHARED, ...SHELL, ...M3].map((t) => `--${t}`).sort());
+  });
+
+  it('ADR 1267: the Material 3 aliases carry stock values on :root, and their base tokens exist only in the shell scope and are read', () => {
+    for (const t of M3) {
+      const stock = root[`${ALIAS}${t}`];
+      expect(stock, `${ALIAS}${t}`).toBeDefined();
+      expect(stock, `${ALIAS}${t} is set, not initial`).not.toBe('initial');
+      expect(root[`--${t}`], `--${t} must not be on :root`).toBeUndefined();
+      expect(shellScope[`--${t}`], `--${t} in the shell scope`).toBe(`var(${ALIAS}${t})`);
+      expect(m3Css, t).toContain(`var(--${t})`);
+    }
+    // The stock values resolve in the app and are absent on the public site.
+    expect(computed('var(--field-height)', 'app')).toBe('48px');
+    expect(computed('var(--field-radius)', 'app')).toBe('4px');
+    expect(computed('var(--section-radius)', 'app')).toBe('12px');
+    expect(computed('var(--button-radius)', 'app')).toBe('24px');
+    expect(computed('var(--field-height)', 'public')).toBeUndefined();
+    // A brand value moves the app.
+    expect(computed('var(--button-radius)', 'app', { [`${ALIAS}button-radius`]: '8px' })).toBe('8px');
+    // Every material3.css rule is app-scoped (the leading shell scope adds no weight)
+    // or is the shell-scope block itself, or a Notice slot class.
+    // The component waves (material3-<area>.css) are held to the same scope.
+    const selectors = [m3Css, m3SurfacesCss].join('\n').replace(/\/\*[\s\S]*?\*\//g, '').match(/[^{}]+(?=\{)/g) ?? [];
+    for (const raw of selectors) {
+      const sel = raw.trim();
+      if (sel.startsWith('@') || /^(from|to|\d+%)$/.test(sel)) continue;
+      const parts: string[] = [];
+      let depth = 0; let cur = '';
+      for (const ch of sel) {
+        if (ch === '(') depth++;
+        if (ch === ')') depth--;
+        if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; } else cur += ch;
+      }
+      parts.push(cur);
+      for (const part of parts) {
+        const p = part.trim();
+        const scoped = p.includes(':where(body:has(.app-shell, .app-gate))') || p === 'body:has(.app-shell, .app-gate)';
+        expect(scoped || /^\.notice-(body|title|actions)$/.test(p), p).toBe(true);
+      }
+    }
   });
 
   it('check-css-tokens resolves every reference, the new tokens included', () => {
@@ -309,3 +369,476 @@ describe('app shell tokens (ADR 1107 D4)', () => {
     expect(computed(app, 'app', { [`${ALIAS}text-body`]: '16px' }, scaled)).toBe('16px');
   });
 });
+
+// ── Folded from src/styles/__tests__/material3Controls.test.ts (test-file cap) ──
+{
+/**
+ * ADR 1267 wave 2 — primitives/material3-controls.css (tabs, segmented buttons,
+ * text and icon buttons, chips, the FAB, state layers).
+ *
+ * The file must stay app-scoped (so the public site and the CMS preview keep
+ * their look), read only tokens that exist on :root or in the shell scope, and
+ * carry no colour literal (every colour is a token or a mix of tokens). It is
+ * imported straight after material3.css, so its zero-weight scope lands after
+ * the wave-1 rules it extends.
+ */
+
+const here = dirname(fileURLToPath(import.meta.url));
+const read = (rel: string): string => readFileSync(resolve(here, rel), 'utf8');
+const css = read('../primitives/material3-controls.css');
+const bare = css.replace(/\/\*[\s\S]*?\*\//g, '');
+const SCOPE = ':where(body:has(.app-shell, .app-gate))';
+
+function topLevelParts(selector: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let cur = '';
+  for (const ch of selector) {
+    if (ch === '(') depth++;
+    if (ch === ')') depth--;
+    if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; } else cur += ch;
+  }
+  parts.push(cur);
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+
+describe('material3-controls.css (ADR 1267 wave 2)', () => {
+  it('scopes every selector to the signed-in app', () => {
+    const selectors = bare.match(/[^{}]+(?=\{)/g) ?? [];
+    expect(selectors.length).toBeGreaterThan(40);
+    for (const raw of selectors) {
+      const sel = raw.trim();
+      if (sel.startsWith('@')) continue;
+      for (const part of topLevelParts(sel)) {
+        expect(part.includes(SCOPE), part).toBe(true);
+      }
+    }
+  });
+
+  it('draws colours only from tokens', () => {
+    expect(bare).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+    expect(bare).not.toMatch(/\b(rgb|rgba|hsl|hsla|oklch)\(/);
+  });
+
+  it('reads the wave-2 tokens by their --app-* names, each one set on :root', () => {
+    const tokens = read('../foundations/tokens.css');
+    const used = new Set([...bare.matchAll(/var\((--app-[a-z0-9-]+)/g)].map((m) => m[1]));
+    expect(used.size).toBeGreaterThan(8);
+    for (const t of used) expect(tokens, t).toMatch(new RegExp(`\\n\\s*${t}:`));
+  });
+
+  it('is imported right after material3.css', () => {
+    expect(inMaterial3Run('material3-controls.css')).toBe(true);
+  });
+});
+}
+
+// ── Folded from src/styles/__tests__/material3FeatureBlocks.test.ts (test-file cap) ──
+{
+/**
+ * ADR 1267 wave 3 — the feature blocks of global.css that the shared Material 3
+ * layers cannot reach: chat, agents, the workflows dashboard, the BYOK wizard,
+ * boards and the dashboard tiles. They were edited in place.
+ * Claims:
+ *  1. Shapes come from the M3 shape scale: every border-radius in these blocks
+ *     reads an `--app-shape-*` / `--app-card-radius` / `--app-field-radius` /
+ *     `--app-dialog-radius` token (or is 0 or 50%), never a px literal or the
+ *     pre-M3 `--radius*` tokens.
+ *  2. Elevation comes from `--app-elev-*`: a box-shadow is a token, an inset
+ *     accent rail, or a ring, never a literal drop shadow.
+ *  3. Labels are quiet: no `text-transform: uppercase` (the brand seam
+ *     `--label-case` is the only way to bring capitals back).
+ *  4. A feature button that is a <Button variant="secondary"> keeps its own
+ *     size and shape: a (0,2,0) compound overrides the wave-1 outlined pill
+ *     (material3.css `button.secondary`, 0,1,1), which otherwise makes a
+ *     provider tile, a model card or a rail header button a 40px pill.
+ *
+ * Sabotage that turns it red: writing `border-radius: 8px` or
+ * `var(--radius-lg)` on e.g. `.kb-col`, a literal `0 2px 10px` shadow on
+ * `.msgfeed-jump`, `text-transform: uppercase` on `.agenthealth-group`, or
+ * deleting `.byok-tile-btn.secondary`.
+ */
+
+const css = readFileSync(join(__dirname, '..', 'global.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+
+// The class families this wave restyled. Every rule whose selector starts with
+// one of them is checked.
+const FAMILIES = [
+  'workflow-card', 'workflows-', 'byok-', 'agent-drawer-', 'hire-', 'board-pill', 'board-head', 'board-menu', 'kb-',
+  'wfprog-', 'steplist-', 'agentevt-', 'msgrender-', 'sesshist-', 'chanpicker-', 'chathdr', 'msgbubble-', 'msgfeed-',
+  'chanempty-', 'wfcomplete-', 'run-artifact', 'chatinput-', 'composer-modifier', 'needs-you-', 'workbench-',
+  'turn-receipt-', 'slash-inputs', 'activeagents-', 'convrail-', 'convlineup-', 'thoughts-', 'welcome-firstrun',
+  'slashac-', 'mentionac-', 'leftrail-', 'wfrunbubble-', 'artifact-text-pre', 'artifact-json-pre',
+  'agentdetail-', 'createwiz-', 'agentws-', 'agenthealth', 'agentnew-', 'agentintg-', 'agentinstr-', 'roster-card',
+  'agentdash-concept', 'dash-tile', 'dash-ask', 'dash-needs', 'dash-health', 'dash-start', 'dash-picker',
+];
+
+// Owned by other layers: the menu popover and the dialog shell are the overlays
+// layer's (material3-overlays.css); the skeleton is the text layer's.
+// The list view (.workflows-list > .list-row) is the surfaces layer's.
+const OTHER_OWNERS = /^\.(workflow-card-menu-popover|hire-modal|hire-scrim|msgfeed-skel|workflows-list)/;
+
+interface Rule { selector: string; body: string }
+const rules: Rule[] = [...css.matchAll(/([^{};]+)\{([^{}]*)\}/g)]
+  .map((m) => ({ selector: (m[1] ?? '').trim(), body: m[2] ?? '' }))
+  .filter((r) => !OTHER_OWNERS.test(r.selector))
+  .filter((r) => r.selector.split(',').every((s) => {
+    const first = s.trim().match(/^\.([a-z][a-z0-9_-]*)/);
+    return first !== null && FAMILIES.some((f) => (first[1] ?? '').startsWith(f));
+  }));
+
+const decls = (body: string, prop: string): string[] =>
+  [...body.matchAll(new RegExp(`(?:^|[;\\s])${prop}\\s*:\\s*([^;]+)`, 'g'))].map((m) => (m[1] ?? '').trim());
+
+describe('Material 3 feature blocks in global.css (ADR 1267)', () => {
+  it('finds the restyled families', () => {
+    expect(rules.length).toBeGreaterThan(300);
+  });
+
+  it('draws every corner from the M3 shape scale', () => {
+    const bad: string[] = [];
+    for (const r of rules) {
+      for (const prop of ['border-radius', 'border-top-left-radius', 'border-top-right-radius']) {
+        for (const v of decls(r.body, prop)) {
+          const parts = v.match(/(?:calc|var)\((?:[^()]|\([^()]*\))*\)|\S+/g) ?? [];
+          const ok = parts.every((p) => p === '0' || /^calc\(var\(--app-card-radius\) - 1px\)$/.test(p) || p === '50%' || /^var\(--app-(shape-(xs|sm|md|lg|xl|full)|card-radius|field-radius|dialog-radius)\)$/.test(p));
+          if (!ok) bad.push(`${r.selector} { ${prop}: ${v} }`);
+        }
+      }
+    }
+    expect(bad).toEqual([]);
+  });
+
+  it('takes drop shadows from the elevation tokens', () => {
+    const bad: string[] = [];
+    for (const r of rules) {
+      for (const v of decls(r.body, 'box-shadow')) {
+        const ok = /^var\(--app-elev-[0-3]\)$/.test(v) || v === 'none'
+          || /^inset\b/.test(v) // accent rails and inner rings
+          || /^0 0 0 [\d.]+px /.test(v); // focus/halo rings
+        if (!ok) bad.push(`${r.selector} { box-shadow: ${v} }`);
+      }
+    }
+    expect(bad).toEqual([]);
+  });
+
+  it('never shouts a label in capitals', () => {
+    const bad = rules.filter((r) => /text-transform\s*:\s*uppercase/.test(r.body)).map((r) => r.selector);
+    expect(bad).toEqual([]);
+  });
+
+  it('keeps feature secondary buttons out of the wave-1 pill with a (0,2,0) compound', () => {
+    for (const cls of ['byok-tile-btn', 'modelgrid-model-btn', 'run-artifact-card', 'sesshist-mini-btn', 'sesshist-action-btn', 'chathdr-rail-btn', 'chathdr-more-btn', 'configprov-change', 'workflow-card-menu-btn', 'workflows-sort-dir', 'msgrender-copy-btn', 'modelpicker-list-btn']) {
+      expect(css, cls).toMatch(new RegExp(`(^|\\n)\\.${cls}\\.secondary\\s*\\{[^}]*min-block-size|(^|\\n)\\.${cls}\\.secondary\\s*\\{[^}]*border-radius`));
+    }
+    // and the filled send buttons keep their icon: no wave-1 padding on a circle.
+    expect(css).toMatch(/\.chatinput-send-btn\.btn-accent-solid\s*\{[^}]*padding:\s*0/);
+    expect(css).toMatch(/\.dash-ask__send\.btn-accent-solid\s*\{[^}]*padding:\s*0/);
+  });
+});
+}
+
+// ── Folded from src/styles/__tests__/material3Nav.test.ts (test-file cap) ──
+{
+/**
+ * ADR 1267 (navigation wave) — styles/primitives/material3-nav.css.
+ *
+ * Why this exists: the navigation layer must stay app-scoped (the public site
+ * keeps its look), must load after the rules it replaces, must animate only
+ * when the user has not asked for reduced motion, and must give the shared
+ * NavRailPrimitives `nav-rail-*` classes a rule (they had none before).
+ */
+
+const here = dirname(fileURLToPath(import.meta.url));
+const read = (rel: string): string => readFileSync(resolve(here, rel), 'utf8');
+const css = read('../primitives/material3-nav.css');
+const bare = css.replace(/\/\*[\s\S]*?\*\//g, '');
+const SCOPE = ':where(body:has(.app-shell, .app-gate))';
+
+/** Top-level comma parts of every selector in the sheet (at-rule preludes skipped). */
+function selectorParts(src: string): string[] {
+  const out: string[] = [];
+  for (const raw of src.match(/[^{}]+(?=\{)/g) ?? []) {
+    const sel = raw.trim();
+    if (sel.startsWith('@')) continue;
+    let depth = 0; let cur = '';
+    for (const ch of sel) {
+      if (ch === '(') depth++;
+      if (ch === ')') depth--;
+      if (ch === ',' && depth === 0) { out.push(cur.trim()); cur = ''; } else cur += ch;
+    }
+    out.push(cur.trim());
+  }
+  return out;
+}
+
+describe('material3-nav.css', () => {
+  it('scopes every selector to the signed-in shell', () => {
+    const parts = selectorParts(bare);
+    expect(parts.length).toBeGreaterThan(50);
+    for (const p of parts) expect(p.includes(SCOPE), p).toBe(true);
+  });
+
+  it('loads after material3.css and the admin chrome it overrides', () => {
+    const entry = read('../index.css');
+    const at = (s: string) => entry.indexOf(`@import './${s}';`);
+    expect(at('primitives/material3-nav.css')).toBeGreaterThan(at('primitives/material3.css'));
+    expect(at('primitives/material3.css')).toBeGreaterThan(at('chrome/admin.css'));
+    expect(at('chrome/admin.css')).toBeGreaterThan(at('global.css'));
+  });
+
+  it('animates only under prefers-reduced-motion: no-preference and the app preference', () => {
+    // Split into top-level blocks; any non-`none` transition must sit in a
+    // no-preference media block whose rule excludes [data-reduce-motion="reduce"].
+    let depth = 0; let start = 0; const blocks: string[] = [];
+    for (let i = 0; i < bare.length; i++) {
+      if (bare[i] === '{') depth++;
+      if (bare[i] === '}') { depth--; if (depth === 0) { blocks.push(bare.slice(start, i + 1)); start = i + 1; } }
+    }
+    const moving = blocks.filter((b) => /transition:(?!\s*none)[^;]+;/.test(b));
+    expect(moving.length).toBeGreaterThan(0);
+    for (const b of moving) {
+      expect(b.trim().startsWith('@media (prefers-reduced-motion: no-preference)'), b.slice(0, 80)).toBe(true);
+      expect(b).toContain(':root:not([data-reduce-motion="reduce"])');
+    }
+  });
+
+  it('styles every nav-rail-* class NavRailPrimitives renders', () => {
+    const tsx = read('../../chrome/NavRailPrimitives.tsx');
+    const used = new Set(tsx.match(/nav-rail-[a-z-]+/g));
+    expect(used.size).toBeGreaterThan(0);
+    for (const cls of used) {
+      if (cls === 'nav-rail-group') continue; // a structural hook only; its children carry the look
+      expect(bare, cls).toMatch(new RegExp(`\\.${cls}\\b`));
+    }
+  });
+
+  it('reads only tokens for colour, shape and shadow', () => {
+    expect(bare).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+    expect(bare).not.toMatch(/\b(rgb|rgba|hsl|hsla|oklch)\(/);
+    expect(bare).not.toMatch(/border-radius:\s*[1-9]/);
+    expect(bare).not.toMatch(/box-shadow:\s*[1-9]/);
+  });
+});
+}
+
+// ── Folded from src/styles/__tests__/material3Overlays.test.ts (test-file cap) ──
+{
+/**
+ * ADR 1267 wave 3 — the Material 3 overlay layer (primitives/material3-overlays.css).
+ * Claims:
+ *  1. It is loaded right after material3.css, so it follows the wave-1 rules it
+ *     builds on and precedes the feature sheets and the brand.
+ *  2. Every rule is app-scoped (`:where(body:has(.app-shell, .app-gate))`), so the
+ *     public site and the CMS preview never draw it.
+ *  3. Every animation is declared inside `prefers-reduced-motion: no-preference`
+ *     and skips the app's own Reduce motion preference.
+ *  4. Token-only: no raw colour and no raw shadow.
+ *
+ * Sabotage that turns it red: dropping the scope from any selector, moving an
+ * `animation:` out of the motion block, writing a hex colour or a literal
+ * box-shadow, or moving the @import below showcase.css.
+ */
+
+const dir = join(__dirname, '..');
+const css = readFileSync(join(dir, 'primitives/material3-overlays.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+const SCOPE = ':where(body:has(.app-shell, .app-gate))';
+
+/** Top-level comma split that ignores commas inside parentheses. */
+function splitSelectors(sel: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let cur = '';
+  for (const ch of sel) {
+    if (ch === '(') depth++;
+    if (ch === ')') depth--;
+    if (ch === ',' && depth === 0) { out.push(cur); cur = ''; } else cur += ch;
+  }
+  out.push(cur);
+  return out.map((s) => s.trim());
+}
+
+describe('Material 3 overlays layer (ADR 1267)', () => {
+  it('is imported directly after material3.css', () => {
+    expect(inMaterial3Run('material3-overlays.css')).toBe(true);
+  });
+
+  it('scopes every selector to the signed-in app', () => {
+    const selectors = css.match(/[^{}]+(?=\{)/g) ?? [];
+    expect(selectors.length).toBeGreaterThan(50);
+    for (const raw of selectors) {
+      const sel = raw.trim();
+      if (sel.startsWith('@') || /^(from|to|\d+%)$/.test(sel)) continue;
+      for (const part of splitSelectors(sel)) expect(part.includes(SCOPE), part).toBe(true);
+    }
+  });
+
+  it('animates only under prefers-reduced-motion: no-preference, and not when the app pref says reduce', () => {
+    const block = /@media \(prefers-reduced-motion: no-preference\) \{([\s\S]*?)\n\}/.exec(css)?.[1] ?? '';
+    const outside = css.replace(block, '');
+    expect(block).toMatch(/animation:/);
+    expect(outside).not.toMatch(/animation(-name)?:/);
+    for (const rule of block.match(/[^{}]+(?=\{)/g) ?? []) {
+      for (const part of splitSelectors(rule.trim())) expect(part, part).toMatch(/^:root(\[dir="rtl"\])?:not\(\[data-reduce-motion="reduce"\]\)/);
+    }
+  });
+
+  it('reads tokens only: no raw colours or shadows', () => {
+    expect(css).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+    expect(css).not.toMatch(/\b(rgb|rgba|hsl|hsla|oklch)\(/);
+    for (const m of css.matchAll(/box-shadow:\s*([^;]+);/g)) expect(m[1], m[0]).toMatch(/^(var\(--app-elev-\d\)|inset 0 -2px 0 var\(--focus-ring-color, var\(--clay-text\)\))$/);
+  });
+});
+}
+
+// ── Folded from src/styles/__tests__/material3Selection.test.ts (test-file cap) ──
+{
+/**
+ * ADR 1267 wave 2 — the Material 3 selection controls (primitives/material3-selection.css).
+ *
+ * Why this exists: the sheet restyles native checkboxes, radios, switches, file
+ * inputs and search fields by element, so a selector that lost its shell scope
+ * would repaint the public site and the CMS try-it switches. These checks pin
+ * the scope, the load order after material3.css, the exclusions that keep the
+ * public and visually hidden inputs as they were, and that it reads only
+ * declared wave-1/wave-2 tokens for its colours.
+ */
+
+const here = dirname(fileURLToPath(import.meta.url));
+const read = (rel: string): string => readFileSync(resolve(here, rel), 'utf8');
+const css = read('../primitives/material3-selection.css');
+const index = read('../index.css');
+const tokens = read('../foundations/tokens.css');
+const SCOPE = ':where(body:has(.app-shell, .app-gate))';
+
+/** Top-level selector-list parts of every rule (comments and at-rule preludes dropped). */
+function selectorParts(text: string): string[] {
+  const selectors = text.replace(/\/\*[\s\S]*?\*\//g, '').match(/[^{}]+(?=\{)/g) ?? [];
+  const out: string[] = [];
+  for (const raw of selectors) {
+    const sel = raw.trim();
+    if (sel.startsWith('@')) continue;
+    let depth = 0; let cur = '';
+    for (const ch of sel) {
+      if (ch === '(') depth++;
+      if (ch === ')') depth--;
+      if (ch === ',' && depth === 0) { out.push(cur.trim()); cur = ''; } else cur += ch;
+    }
+    out.push(cur.trim());
+  }
+  return out;
+}
+
+describe('Material 3 selection controls (ADR 1267 wave 2)', () => {
+  it('is imported right after material3.css', () => {
+    const base = index.indexOf("@import './primitives/material3.css';");
+    const mine = index.indexOf("@import './primitives/material3-selection.css';");
+    expect(base).toBeGreaterThan(-1);
+    expect(mine).toBeGreaterThan(base);
+  });
+
+  it('scopes every rule to the signed-in app', () => {
+    const parts = selectorParts(css);
+    expect(parts.length).toBeGreaterThan(40);
+    for (const p of parts) expect(p.includes(SCOPE), p).toBe(true);
+  });
+
+  it('leaves public fp-* controls, visually hidden inputs and the canvas preview input alone', () => {
+    const HIDDEN = '[class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"]';
+    expect(css).toContain(`input[type="checkbox"]:where(:not([role="switch"], ${HIDDEN})),`);
+    expect(css).toContain(`input[type="radio"]:where(:not(${HIDDEN})) {`);
+    expect(css).toContain(`input[type="checkbox"][role="switch"]:where(:not(${HIDDEN}, .canvas-ab__toggle > input)) {`);
+    expect(css).toContain(`input[type="file"]:where(:not([class*="fp-"], [class*="fp-"] *, [class*="dropzone"] *, .sr-only, .u-hidden, [hidden], [class*="visually-hidden"])) {`);
+  });
+
+  it('reads only tokens that exist, and no raw colours', () => {
+    const refs = [...css.matchAll(/var\((--[a-z0-9-]+)/g)].map((m) => m[1] ?? '');
+    const wave2 = refs.filter((r) => r.startsWith('--app-'));
+    expect(wave2.length).toBeGreaterThan(10);
+    for (const r of new Set(wave2)) expect(tokens, r).toContain(`${r}:`);
+    expect(css.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(|\b(white|black)\b/i);
+  });
+
+  it('honours reduced motion and forced colours', () => {
+    expect(css).toMatch(/@media \(prefers-reduced-motion: no-preference\)[\s\S]*transition:/);
+    expect(css).toMatch(/@media \(forced-colors: active\)[\s\S]*appearance: auto/);
+  });
+});
+}
+
+// ── Folded from src/styles/__tests__/material3Text.test.ts (test-file cap) ──
+{
+/**
+ * ADR 1267 wave 2 — the Material 3 text blocks (`primitives/material3-text.css`).
+ * Claims:
+ *
+ *  1. Every selector is app-scoped by the zero-weight `:where(body:has(.app-shell,
+ *     .app-gate))` prefix, so the public site and the CMS preview keep the stock
+ *     page headers, state cards and prose.
+ *  2. The file loads right after `material3.css`, so a rule here outranks the
+ *     global.css rule of the same weight.
+ *  3. Every `--app-*` token it reads is declared on `:root` in foundations/tokens.css.
+ *  4. The state card's dark dot grid is a custom property in global.css, not a
+ *     `background-image` at (0,3,0), so the app rule (0,1,0, later) can drop it,
+ *     while the public card keeps its grid.
+ *  5. The label seams stay honoured: every `text-transform` / label `font-family`
+ *     here reads `--label-case` / `--label-font` first.
+ *
+ * Sabotage that turns it red (witnessed 2026-12-19): dropping the prefix from one
+ * selector (claim 1); moving the import above `material3.css` (claim 2); restoring
+ * the dark `background-image` rule in global.css (claim 4); writing
+ * `text-transform: none` without the seam (claim 5).
+ */
+
+const here = dirname(fileURLToPath(import.meta.url));
+const read = (rel: string): string => readFileSync(resolve(here, rel), 'utf8');
+const css = read('../primitives/material3-text.css').replace(/\/\*[\s\S]*?\*\//g, '');
+const SCOPE = ':where(body:has(.app-shell, .app-gate))';
+
+/** Split a selector list on top-level commas. */
+function parts(sel: string): string[] {
+  const out: string[] = [];
+  let depth = 0; let cur = '';
+  for (const ch of sel) {
+    if (ch === '(') depth++;
+    if (ch === ')') depth--;
+    if (ch === ',' && depth === 0) { out.push(cur.trim()); cur = ''; } else cur += ch;
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+describe('material3-text.css (ADR 1267 wave 2)', () => {
+  it('scopes every selector to the signed-in app', () => {
+    const selectors = (css.match(/[^{}]+(?=\{)/g) ?? []).map((s) => s.trim()).filter((s) => !s.startsWith('@'));
+    expect(selectors.length).toBeGreaterThan(40);
+    for (const sel of selectors) for (const p of parts(sel)) expect(p.startsWith(SCOPE), p).toBe(true);
+  });
+
+  it('loads right after material3.css', () => {
+    expect(inMaterial3Run('material3-text.css')).toBe(true);
+  });
+
+  it('reads only --app-* tokens that tokens.css declares', () => {
+    const tokens = read('../foundations/tokens.css');
+    const used = new Set([...css.matchAll(/var\((--app-[\w-]+)/g)].map((m) => m[1]!));
+    expect(used.size).toBeGreaterThan(8);
+    for (const t of used) expect(tokens, t).toMatch(new RegExp(`\\n\\s*${t}:`));
+  });
+
+  it('drops the state card dot grid in the app, not on the public site', () => {
+    const global = read('../global.css');
+    expect(global).toContain('background-image: var(--state-card-grid, radial-gradient(var(--rule-2) 0.6px, transparent 0.6px));');
+    expect(global).not.toMatch(/\.state-card \{ background-image:/);
+    expect(global).toMatch(/:root\.theme-dark \.state-card \{ --state-card-grid:/);
+    expect(css).toMatch(/\.state-card \{[^}]*background-image: none;/);
+  });
+
+  it('keeps the brand label seams', () => {
+    for (const m of css.matchAll(/text-transform:\s*([^;]+);/g)) expect(m[1]).toBe('var(--label-case, none)');
+    const labelRules = [...css.matchAll(/([^{}]+)\{([^}]*text-transform[^}]*)\}/g)];
+    expect(labelRules.length).toBeGreaterThan(2);
+    for (const [, sel, body] of labelRules) expect(body, sel!.trim()).toContain('font-family: var(--label-font, var(--sans));');
+  });
+});
+}

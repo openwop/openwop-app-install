@@ -48,7 +48,8 @@
  * kept here because it is WHY the gate now parses instead of stripping.
  * Verified count-identical at cutover (250 raw / 0 variant-bearing).
  */
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { firstPartyFiles } from './lib/firstPartyFiles.mjs';
 import { join, relative } from 'node:path';
 import ts from 'typescript';
 import { readGateBaseline } from './gateBaseline.mjs';
@@ -94,14 +95,10 @@ const VARIANT_TOKENS = new Set(['secondary', 'ghost', 'btn-ghost', 'btn-sm', 'bt
   'btn-accent', 'btn-accent-solid', 'btn', 'btn-primary', 'primary', 'u-text-danger']);
 const EXEMPT = new Set(['ui/Button.tsx', 'ui/IconButton.tsx']);
 
-const walk = (dir, acc = []) => {
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    const p = join(dir, e.name);
-    if (e.isDirectory()) { if (e.name !== '__tests__') walk(p, acc); }
-    else if (e.name.endsWith('.tsx') && !e.name.includes('.test.')) acc.push(p);
-  }
-  return acc;
-};
+// ADR 1031 P3: adopter code (`src/adopter/**`, a white-label fork's own features)
+// never lands on an upstream ratchet (KickTodo, 2026-12-20: 258 = 250 upstream + 8
+// adopter). The shared walk skips only the top-level `src/adopter`.
+const walk = (dir) => firstPartyFiles(dir, { src: SRC, dir: (_, name) => name !== '__tests__', file: (_, name) => name.endsWith('.tsx') && !name.includes('.test.') });
 
 /** Every literal class token reachable inside a className initializer:
  *  string literals, and the LITERAL text chunks of template literals (the

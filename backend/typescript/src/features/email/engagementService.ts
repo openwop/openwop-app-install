@@ -59,6 +59,8 @@ import { declarePiiFields } from '../../host/dataClassification.js';
 import { createLogger } from '../../observability/logger.js';
 import { mergeConsentCategories, fullMarketingOptOut } from '../consent/consentService.js';
 import { addSuppression } from '../crm/suppressionService.js';
+import { getContact } from '../crm/contactsService.js';
+import { campaignClientOf } from '../../host/campaignClients.js';
 import { vendorPublicBase } from '../featureRoute.js';
 
 const log = createLogger('email.engagement');
@@ -537,6 +539,8 @@ export interface UnsubscribeOutcome {
   status: 'unknown' | 'revoked' | 'partial';
   /** Which gates failed to persist. Empty on `'unknown'`/`'revoked'`. */
   unenforced: UnsubscribeGate[];
+  /** ADR 1256 P5 — present when only this client was unsubscribed. */
+  client?: { orgId: string; name: string };
 }
 
 /** EM-6 (review LOW-1) — set equality over the gate names. Order-insensitive so a
@@ -569,10 +573,44 @@ function sameGates(a: readonly UnsubscribeGate[] | undefined, b: readonly Unsubs
  * write is also no longer able to abort the opt-out — previously an `events.put`
  * throw escaped before either gate write was attempted.
  */
-export async function recordUnsubscribe(token: string): Promise<UnsubscribeOutcome> {
+/**
+ * ADR 1256 P5 (D7) — the client an unsubscribe link can stop on its own: the
+ * client whose email carried it, when the link names a contact of that client.
+ * `null` means the link can only unsubscribe from everything (the workspace's own
+ * email, a run's email, an address the CRM does not know, or a contact the read
+ * could not place, the safe direction).
+ */
+export async function unsubscribeClientOf(token: string): Promise<{ orgId: string; name: string } | null> {
+  const row = await tokens.get(token).catch(() => undefined);
+  if (!row || row.kind !== 'unsubscribe') return null;
+  return unsubscribeClientOfRow(row);
+}
+
+async function unsubscribeClientOfRow(row: EngagementToken): Promise<{ orgId: string; name: string } | null> {
+  if (!row.orgId || !row.contactId) return null;
+  try {
+    const client = await campaignClientOf(row.tenantId, row.orgId);
+    if (!client) return null;
+    const contact = await getContact(row.contactId);
+    if (!contact || contact.tenantId !== row.tenantId || contact.orgId !== row.orgId) return null;
+    return { orgId: row.orgId, name: client.name };
+  } catch { return null; }
+}
+
+/**
+ * ADR 1256 P5 (D7, user decision 2026-12-19) — `scope: 'client'` (the default, and
+ * what an RFC 8058 one-click POST gets) stops only the client whose email carried
+ * the link: that client's contact is opted out, and NO workspace-wide suppression
+ * row is written, so the person's other clients are untouched. `scope: 'all'`, or
+ * a link that names no client (`unsubscribeClientOf` is null), is the
+ * workspace-wide unsubscribe it always was: the contact opted out AND the address
+ * suppressed for every sender.
+ */
+export async function recordUnsubscribe(token: string, opts: { scope?: 'client' | 'all' } = {}): Promise<UnsubscribeOutcome> {
   const row = await tokens.get(token).catch(() => undefined);
   if (!row || row.kind !== 'unsubscribe') return { status: 'unknown', unenforced: [] };
   const unenforced: UnsubscribeGate[] = [];
+  const client = opts.scope === 'all' ? null : await unsubscribeClientOfRow(row);
 
   // No contact on the token = an address the CRM does not know: there is no consent record
   // to revoke (inapplicable, not a failed write), and suppression below is the gate.
@@ -608,8 +646,11 @@ export async function recordUnsubscribe(token: string): Promise<UnsubscribeOutco
   // A token with no address predates/skipped the address stamp, so there is no
   // suppression row to write — that is inapplicable, NOT a failed write. Consent
   // is keyed by contactId and remains the gate the send loop reads.
+  // ADR 1256 P5 — a client's unsubscribe writes a row scoped to that client's sender
+  // (ADR 0955 D2's scoped suppression), so it holds even with the consent feature off
+  // and stops only that client; every other unsubscribe is the workspace-wide row.
   if (row.email) {
-    try { await addSuppression(row.tenantId, row.email, 'unsubscribed', row.contactId ? `contact:${row.contactId}` : 'recipient', `campaign:${row.campaignId}`); }
+    try { await addSuppression(row.tenantId, row.email, 'unsubscribed', row.contactId ? `contact:${row.contactId}` : 'recipient', `campaign:${row.campaignId}`, client ? { senderOrgId: client.orgId } : {}); }
     catch (e) {
       unenforced.push('suppression');
       log.warn('unsubscribe suppression failed', { error: e instanceof Error ? e.message : String(e) });
@@ -643,7 +684,8 @@ export async function recordUnsubscribe(token: string): Promise<UnsubscribeOutco
     log.warn('unsubscribe engagement row failed', { error: e instanceof Error ? e.message : String(e) });
   }
 
-  return unenforced.length ? { status: 'partial', unenforced } : { status: 'revoked', unenforced: [] };
+  const scoped = client ? { client } : {};
+  return unenforced.length ? { status: 'partial', unenforced, ...scoped } : { status: 'revoked', unenforced: [], ...scoped };
 }
 
 /**

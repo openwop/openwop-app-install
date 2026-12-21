@@ -35,7 +35,8 @@
  *    here (`environmentsFailedReads.test.tsx` — and note the first version of
  *    THAT test passed against a fix which announced nothing at all).
  */
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { firstPartyFiles } from './lib/firstPartyFiles.mjs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative } from 'node:path';
 import { readGateBaseline } from './gateBaseline.mjs';
@@ -99,15 +100,8 @@ const isExpectedSilent = (rel, el) =>
 
 const isSkipped = (p) => p.includes('__tests__') || p.endsWith('.test.ts') || p.endsWith('.test.tsx');
 
-function walk(dir, out = []) {
-  for (const name of readdirSync(dir)) {
-    const full = join(dir, name);
-    const st = statSync(full);
-    if (st.isDirectory()) walk(full, out);
-    else if (/\.tsx$/.test(full) && !isSkipped(full)) out.push(full);
-  }
-  return out;
-}
+// ADR 1031 P3: firstPartyFiles skips a fork's top-level src/adopter/ (upstream's ratchet, upstream's code).
+const walk = (dir) => firstPartyFiles(dir, { src: SRC, file: (full) => /\.tsx$/.test(full) && !isSkipped(full) });
 
 const files = walk(SRC);
 

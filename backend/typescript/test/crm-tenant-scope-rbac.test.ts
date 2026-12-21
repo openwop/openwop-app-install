@@ -297,7 +297,10 @@ describe('ADR 0627 D3 — the 16 tenant-lane mutators require workspace:write', 
     const registered = [...src.matchAll(/app\.(post|patch|put|delete)\(\s*'(?:\/v1)?\/host\/openwop-app\/crm(\/[^']*)'/g)]
       .map((m) => `${m[1]!.toUpperCase()} ${m[2]}`)
       // `convert` rides `authorizeOrgScope` (already gated before ADR 0627 D3).
-      .filter((r) => !r.endsWith('/convert'))
+      // ADR 1256 D5 — `assign` is stricter than this table's editor-2xx shape: a
+      // workspace admin only, so an editor is refused too (`crm-org-route.test.ts`,
+      // "only an admin assigns").
+      .filter((r) => !r.endsWith('/convert') && r !== 'POST /contacts/assign')
       .sort();
     const tabled = rows.map((r) => r.name.replace(/\s*\(.*\)$/, '')).sort();
     expect(registered, 'a mutator registered in crm/routes.ts has no viewer-403/editor-2xx row here').toEqual(tabled);

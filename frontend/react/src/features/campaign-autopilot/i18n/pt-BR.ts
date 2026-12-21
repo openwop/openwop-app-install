@@ -26,7 +26,7 @@ export const messages = {
   launch: "Lançar piloto automático",
   launching: "Lançando…",
   recheck: "Verificar novamente",
-  launched: "O piloto automático está em execução. As revisões do kernel e de cada canal aparecerão nas suas aprovações.",
+  launched: "O piloto automático está em execução. As revisões da mensagem central e de cada canal aparecerão nas suas aprovações.",
   launchedReused: "O piloto automático já foi lançado há instantes, então essa execução continua. As novas opções de IA selecionadas não foram aplicadas.",
   launchOptionsHelp: "Você pode escolher uma chave de IA salva para esta execução. Sem seleção, a opção existente do espaço ou do serviço gerenciado é mantida. Uma execução existente mantém sua escolha registrada.",
   launchAiFailed: "Não foi possível usar a chave de IA, o provedor ou o modelo selecionado. Confira sua chave salva e tente novamente.",

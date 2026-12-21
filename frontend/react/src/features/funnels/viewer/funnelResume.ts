@@ -57,3 +57,18 @@ export function readPlace(orgId: string, slug: string, now: number): FunnelPlace
 export function clearPlace(orgId: string, slug: string): void {
   try { store()?.removeItem(KEY(orgId, slug)); } catch { /* nothing stored */ }
 }
+
+/**
+ * ADR 0559 (A1) — the link a visitor copies to continue on another device: the
+ * funnel's own page path with `?step=N` and nothing else. It is the same public
+ * step link the viewer already puts in the address bar, so it carries no token and
+ * does not expire. Every other query parameter (campaign tags, a registration
+ * or payment return) is dropped, and nothing the visitor typed is ever in it.
+ */
+export function resumeLinkUrl(origin: string, pathname: string, ix: number): string {
+  const url = new URL(pathname, origin);
+  url.search = '';
+  url.hash = '';
+  url.searchParams.set('step', String(Math.max(0, Math.trunc(ix))));
+  return url.toString();
+}

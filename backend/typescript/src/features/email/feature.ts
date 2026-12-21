@@ -8,6 +8,8 @@
  * not required: with it off the marketing consent gate is permissive (EM-20).
  */
 
+import { startScheduledSendSweep } from './scheduledSendSweep.js';
+import { startUnconfirmedSendSweep } from './unconfirmedSendSweep.js';
 import type { BackendFeature } from '../types.js';
 import { registerEmailRoutes } from './routes.js';
 import { registerEmailEgressGuard } from './egressGuard.js';
@@ -29,6 +31,12 @@ export const emailFeature: BackendFeature = {
   registerRoutes: (deps) => {
     registerEmailPlaybookContent(); // ADR 0959 D5 — this feature owns its playbook content kind
     registerEmailRoutes(deps);
+    // ADR 1257 D4 — the minute sweep that sends scheduled campaigns. Started for
+    // every boot; each run re-checks the toggle per workspace.
+    startScheduledSendSweep();
+    // ADR 1266 D5 — the minute sweep that settles, retries once, or holds an email
+    // whose provider did not answer in time. Toggle-independent: it only ever narrows.
+    startUnconfirmedSendSweep();
     // ADR 0655 D1 — arm the recipient egress guard on the host seam. Toggle-
     // independent: a refusal floor for every lane, not a feature capability.
     registerEmailEgressGuard();
@@ -71,7 +79,7 @@ export const emailFeature: BackendFeature = {
   // ADR 0848 D2 — `createDraftCampaign` WRITES a template + a campaign; its HTTP twin is
   // `workspace:write`, so the ADR 0832 floor holds a run to the same tier. The three
   // reads keep the default `workspace:read`.
-  surface: { id: 'email', build: buildEmailSurface, orgPolicy: { methodScopes: { createDraftCampaign: 'workspace:write', submitForReview: 'workspace:write' } } },
+  surface: { id: 'email', build: buildEmailSurface, orgPolicy: { methodScopes: { createDraftCampaign: 'workspace:write', submitForReview: 'workspace:write', schedule: 'workspace:write' } } },
   toggleDefault: {
     id: 'email',
     label: 'Email Marketing',
@@ -113,6 +121,17 @@ export const emailFeature: BackendFeature = {
     status: 'off',
     bucketUnit: 'tenant',
     salt: 'email.warmup',
+  }, {
+    // ADR 1257 D2 (Campaign Studio LIF-02) — a CAPABILITY sub-toggle: on lets an approved
+    // campaign be scheduled to send unattended. Default OFF; turning it on for a
+    // production workspace needs the user's yes after seeing a sample email (rollout).
+    id: 'email.scheduled-sends',
+    label: 'Scheduled email sends',
+    description: 'Let an approved email campaign be scheduled to send at a set time. The campaign must be approved, unchanged since, and test-sent by the person scheduling it. Sending stops and waits for a person if the email provider fails.',
+    category: 'Marketing',
+    status: 'off',
+    bucketUnit: 'tenant',
+    salt: 'email.scheduled-sends',
   }],
   requiredPacks: [
     'feature.email.nodes',

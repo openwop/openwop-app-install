@@ -333,8 +333,11 @@ describe('crm lifecycle — pipeline report', () => {
     const wonStage = pipeline.stages.find((s: { name: string }) => s.name === 'Won');
     const lostStage = pipeline.stages.find((s: { name: string }) => s.name === 'Lost');
 
-    await owner.post('/host/openwop-app/crm/contacts', { name: 'Lead1', stage: 'lead' });
-    await owner.post('/host/openwop-app/crm/contacts', { name: 'Cust1', stage: 'customer' });
+    // ADR 1256 D2 — a client's funnel counts that client's contacts; a contact
+    // with no client is not counted in it.
+    await owner.post('/host/openwop-app/crm/contacts', { name: 'Lead1', stage: 'lead', orgId });
+    await owner.post('/host/openwop-app/crm/contacts', { name: 'Cust1', stage: 'customer', orgId });
+    await owner.post('/host/openwop-app/crm/contacts', { name: 'Loose1', stage: 'lead' });
 
     const openDeal = (await owner.post(c(orgId, '/deals'), { title: 'Open', amount: 1000 })).body;
     // R2 CC-SP-3 — two more OPEN deals in the first stage with mixed/cased
@@ -347,7 +350,8 @@ describe('crm lifecycle — pipeline report', () => {
 
     const report = await owner.get(c(orgId, `/reports/pipeline?pipelineId=${pipeline.pipelineId}`));
     expect(report.status, JSON.stringify(report.body)).toBe(200);
-    expect(report.body.funnel.find((f) => f.stage === 'lead')?.count).toBeGreaterThanOrEqual(1);
+    expect(report.body.funnel.find((f) => f.stage === 'lead')?.count).toBe(1);
+    expect(report.body.funnel.find((f) => f.stage === 'customer')?.count).toBe(1);
     const firstStage = report.body.perStage.find((s: { stageId: string }) => s.stageId === pipeline.stages[0].stageId);
     expect(firstStage!.sum).toBe(2100); // the compat figure stays (blind)
     // R2 CC-SP-3 — the currency-grouped sums: unitless / EUR / USD, with the

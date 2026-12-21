@@ -3,6 +3,7 @@
  *
  *   DELETE /v1/host/openwop-app/account   — hard delete the caller's data
  *   GET    /host/openwop-app/account/data-export — a copy of the caller's own data (ADR 1170)
+ *          `?link=<id>` — a stored export's short-lived download URL (ADR 1170 P3)
  *
  * Hard delete wipes:
  *   - every row owned by the caller's user:* tenant (runs, events,
@@ -63,6 +64,7 @@ import { clearActiveWorkspace } from '../host/activeWorkspacePref.js';
 import { callerSubject, personalTenantOf } from '../host/requestSubject.js';
 import { getRetentionHold } from '../host/retentionHold.js';
 import { exportSubject, type SubjectExportResult } from '../host/subjectExport.js';
+import { purgeTenantSubjectExports, purgeTenantSubjectExportsOf, resolveSubjectExportLink, storeSubjectExport, subjectExportDelivery } from '../host/subjectExportLink.js';
 import { takeShared } from '../host/sharedRateLimit.js';
 import { completeDsarRequest } from '../host/dsarRequestLog.js';
 import { recordGovernanceDecision } from '../host/governanceDecisionLog.js';
@@ -104,6 +106,20 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
       if (!personal || !personal.startsWith('user:') || !subject) {
         throw new OpenwopError('unauthenticated', 'A data export needs a signed-in user.', 401);
       }
+      // ADR 1170 P3 — `?link=<id>`: hand the signed-in owner a short-lived signed
+      // URL for an export stored a moment ago. The object's prefix is derived from
+      // THIS session (personal tenant + subject), so another person's id is a 404.
+      // It runs no export, so it spends no throttle unit; served in any delivery
+      // mode, so a link minted before a switch back to `stream` still works.
+      if (req.query.link !== undefined) {
+        const linkId = typeof req.query.link === 'string' ? req.query.link : '';
+        const found = await resolveSubjectExportLink({ tenantId: personal, subjectKey: subject, linkId });
+        res.setHeader('Cache-Control', 'no-store');
+        if (found.status === 'expired') throw new OpenwopError('not_found', 'This download link has expired. Export your data again.', 410, { reason: 'link_expired' });
+        if (found.status !== 'ok') throw new OpenwopError('not_found', 'No such data export.', 404, {});
+        res.status(200).json({ url: found.url, expiresAt: found.expiresAt });
+        return;
+      }
       const now = Date.now();
       const take = await takeShared({ scope: 'account.data-export', key: subject, limit: 1, windowS: SELF_EXPORT_WINDOW_S, failure: 'closed' });
       if (!take.allowed) {
@@ -127,9 +143,28 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
         });
       }
       const failed = workspaces.reduce((n, w) => n + w.export.failed, 0) + skipped.length;
-      res.setHeader('Content-Disposition', `attachment; filename="openwop-data-export-${new Date(now).toISOString().slice(0, 10)}.json"`);
+      const filename = `openwop-data-export-${new Date(now).toISOString().slice(0, 10)}.json`;
+      const document = { version: 1, generatedAt: new Date(now).toISOString(), ok: failed === 0, failed, workspaces, ...(skipped.length ? { skippedWorkspaces: skipped } : {}) };
       res.setHeader('Cache-Control', 'no-store');
-      res.status(200).json({ version: 1, generatedAt: new Date(now).toISOString(), ok: failed === 0, failed, workspaces, ...(skipped.length ? { skippedWorkspaces: skipped } : {}) });
+      // ADR 1170 P3 — behind a link only when the operator turned it on
+      // (`OPENWOP_SUBJECT_EXPORT_DELIVERY`, default `stream`). The zip holds this
+      // same document. If the store fails, the document is streamed instead: the
+      // person asked for their data and gets it either way.
+      if (subjectExportDelivery() === 'link') {
+        try {
+          const stored = await storeSubjectExport({ tenantId: personal, subjectKey: subject, document, filename, now });
+          res.status(200).json({
+            version: 1, delivery: 'link', generatedAt: document.generatedAt, ok: document.ok, failed,
+            linkId: stored.linkId, expiresAt: stored.expiresAt,
+            download: `/host/openwop-app/account/data-export?link=${encodeURIComponent(stored.linkId)}`,
+          });
+          return;
+        } catch (err) {
+          log.warn('subject_export_store_failed', { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.status(200).json(document);
     } catch (err) { next(err); }
   });
 
@@ -347,6 +382,26 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
       // fail-closes on the membership re-check), but it is still the deleted
       // user's data and must not persist.
       if (subject) await clearActiveWorkspace(subject);
+      // ADR 1170 P3 (review of #7128) — a stored access export is a full copy of
+      // the person's data in the blob backend, outside every tenant walk above.
+      // Delete every one under this personal tenant now, not at its expiry.
+      const storedExports = await purgeTenantSubjectExports(tenantId);
+      // ADR 1170 P3b (review of #7145) — and in every shared workspace they belong
+      // to: the admin exports they made there hold other people's data. A workspace
+      // under legal hold keeps them (the sweep's rule), and that is logged.
+      let storedExportsHeld = 0;
+      if (subject) {
+        for (const ws of new Set(memberships.map((m) => m.tenantId).filter((t) => t !== tenantId))) {
+          const r = await purgeTenantSubjectExportsOf(ws, subject);
+          storedExports.deleted += r.deleted;
+          storedExports.failed += r.failed;
+          storedExportsHeld += r.held;
+          if (r.held) log.warn('account-delete: stored data exports kept in a workspace under legal hold', { tenantId, workspace: ws, kept: r.held });
+        }
+      }
+      if (storedExports.failed > 0) {
+        log.error('account-delete: stored data exports not fully deleted', { tenantId, failed: storedExports.failed });
+      }
       await progress.step('active-workspace');
 
       // ADR 0292 — strip this tenant's per-tenant feature-toggle overrides. Those
@@ -390,7 +445,7 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
         // failing backend only in a server log made "named, never folded into the success
         // count" true inside the process and false at the API boundary: the caller was
         // told `{deleted:true}` either way.
-        payload: { ...counts, hostExtRows: hostExt.deleted, hostExtGhostRows: hostExt.ghostRows, hostExtCollections: hostExt.collections, membershipsRemoved, vectorRows: vectors.purged, vectorBackends: vectors.backends, vectorBackendsFailed: vectors.failed, stripeSubscriptionsCanceled: billing.canceled, stripeSubscriptionsAlreadyEnded: billing.alreadyEnded, stripeSubscriptionsUnknown: billing.unknown },
+        payload: { ...counts, hostExtRows: hostExt.deleted, hostExtGhostRows: hostExt.ghostRows, hostExtCollections: hostExt.collections, membershipsRemoved, vectorRows: vectors.purged, vectorBackends: vectors.backends, vectorBackendsFailed: vectors.failed, storedExportsFailed: storedExports.failed, storedExportsHeld, stripeSubscriptionsCanceled: billing.canceled, stripeSubscriptionsAlreadyEnded: billing.alreadyEnded, stripeSubscriptionsUnknown: billing.unknown },
       });
 
       // ADR 1191 — the teardown finished: drop its progress record, then compare
@@ -426,6 +481,14 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
         vectorRows: vectors.purged,
         vectorBackends: vectors.backends,
         vectorBackendsFailed: vectors.failed,
+        // ADR 1170 P3 (review of #7128) — the same rule for stored access exports:
+        // a count above 0 means a copy of the person's data may still be in the blob
+        // backend, so the reply and the audit say so instead of a bare success.
+        storedExportsFailed: storedExports.failed,
+        // ADR 1170 P3b — copies KEPT because their workspace is under legal hold
+        // (counted, never named: no workspace id leaves in the reply). Not a
+        // failure; the hourly sweep deletes them once the hold is lifted.
+        storedExportsHeld,
       });
     } catch (err) {
       // Review of #5001 (M1): a failure anywhere after step (2) — revocation or

@@ -1,6 +1,6 @@
 {
   "name": "feature.campaign-journeys.nodes",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "kind": "node",
   "description": "Campaign Journeys guard verbs — `enroll` (idempotent one-run-per-journey-per-contact guard; a re-fired trigger fails with already_enrolled instead of double-sending) and `eligibility` (the consent + suppression + has-email composite every send step passes first; outputs the contact's email for the downstream send). `channel-eligibility` (ADR 0955: the one per-channel check — email or SMS, a client's sender, consent + topic opt-out + channel- and sender-scoped suppression). `next-send-window` (ADR 0955 D4: waits, as a durable timer, for the client's send window in every zone the recipient may be in) and `send-sms` (one journey text from the client's own number, typed failures, never sent outside the window or to someone who replied STOP). journey-depth read verbs: `engagement` (opened/clicked → EdgeCondition branching), `frequency-gate` (per-contact send-count cap over the ledger), `segment-members` (capped segment fan-out source for core.dispatch). `wait` (ADR 1254: a durable journey wait of up to 365 days, a duration or until a date, frozen in a timer a fork inherits). Over ctx.features['campaign-journeys']; contact resolves from inputs or the triggering event payload.",
   "author": "openwop",
@@ -95,10 +95,10 @@
     {
       "typeId": "feature.campaign-journeys.nodes.segment-members",
       "category": "data",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "role": "read",
       "label": "Journey Segment Members",
-      "description": "ADR 0243 — capped segment fan-out source. Outputs { contactIds, total, truncated } for a downstream core.dispatch (RFC 0118) node to fan out over (each → a per-member journey child run). Capped at 5000 (truncated surfaces the drop). Inputs: { segmentId }.",
+      "description": "ADR 0243 — capped segment fan-out source. Outputs { contactIds, total, truncated } for a downstream core.dispatch (RFC 0118) node to fan out over (each → a per-member journey child run). Capped at 5000 (truncated surfaces the drop). Inputs: { segmentId, orgId (the client; required once the workspace has clients) }. ADR 1256 P4: a client's fan-out reaches only that client's contacts; leftOutNotAssigned counts the not-assigned contacts left out.",
       "x-paletteCategory": "journey",
       "x-summary": "Members of segment {{inputs.segmentId}}"
     },

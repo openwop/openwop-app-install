@@ -37,7 +37,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { generate, checkBundleCatalog, featureBuildDeps } from '../../../scripts/gen-distribution.mjs';
@@ -53,6 +53,7 @@ import { disablePack, enablePack } from '../src/host/packEnablementStore.js';
 import { __resetDisabledPacksResolver, resolveDisabledPacks } from '../src/host/packVisibility.js';
 import { isPackRevoked } from '../src/host/packRevocations.js';
 import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
+import { expectStockDefault, firstPartySources, proofManifest } from './helpers/forkAware.js';
 
 const REPO = join(import.meta.dirname, '../../..');
 const ID = 'marketplace';
@@ -62,20 +63,13 @@ const OPERATOR = { authorization: 'Bearer dev-token' };
 interface RawFile { core: string[]; bundles: Record<string, { features: string[] }> }
 const file = (): RawFile => JSON.parse(readFileSync(join(REPO, 'distributions/bundles.json'), 'utf8')) as RawFile;
 
-function sources(dir: string, out: string[] = []): string[] {
-  for (const e of readdirSync(dir)) {
-    if (e === '__tests__' || e === 'node_modules') continue;
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) sources(p, out);
-    else if (/\.(ts|tsx|mts|mjs)$/.test(e) && !/\.test\.(ts|tsx)$/.test(e)) out.push(p);
-  }
-  return out;
-}
+/** U1 importer scan: the shared first-party walk (skips generated *.distribution.ts(x) and a fork's src/adopter). */
+const sources = (dir: string): string[] => firstPartySources(dir);
 
 function generateInclude(manifest: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), 'w2b2-marketplace-'));
   try {
-    writeFileSync(join(dir, 'm.json'), JSON.stringify(manifest), 'utf8');
+    writeFileSync(join(dir, 'm.json'), JSON.stringify(proofManifest(manifest)), 'utf8');
     return generate(relative(join(REPO, 'distributions'), join(dir, 'm')), { write: false });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -150,7 +144,7 @@ describe('core-shrink W2 w2b2 — marketplace: catalog and build scope', () => {
   });
 
   it('the default distribution generates nothing: the stock build keeps it', () => {
-    expect(generate('default', { write: false }).generated).toBe(false);
+    expectStockDefault(generate('default', { write: false }));
   });
 
   it('a manifest that keeps commerce-connect but not the marketplace is refused (build closure)', () => {

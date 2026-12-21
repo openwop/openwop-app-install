@@ -1,6 +1,6 @@
 # ADR 0560 — Snapshot-vs-live as a mint-time choice on share links
 
-Status: Superseded (decided 2026-12-19) by a new ADR, still to be written: mint-time live disclosure, and a cms_page pin to a published version
+Status: Superseded by [ADR 1262](1262-share-links-live-disclosure-and-cms-version-pin.md) (decided 2026-12-19): mint-time live disclosure, and a cms_page pin to a published version
 
 > **DECIDED 2026-12-19 (user, release manager session 76):** the architect decided and the user delegated the call: do not build this ADR as written. A NEW ADR replaces it, written with its build:
 >
@@ -10,6 +10,13 @@ Status: Superseded (decided 2026-12-19) by a new ADR, still to be written: mint-
 > No per-link stored copies. The market reading here was wrong: leaders default to live and freeze by publish point or version, never by a per-link copy. The stored-copy design is also rejected for its erasure keying (its own correction 3) and its retention cost.
 >
 > Prior Status line, kept for the record: Proposed
+
+> **CORRECTION 2026-12-19 (docs agent for release manager session 76):** the replacing ADR is now written, **[ADR 1262](1262-share-links-live-disclosure-and-cms-version-pin.md)**, and the Status line above names it (it read "by a new ADR, still to be written"). What this ADR got wrong, for the record:
+> - **The market reading.** Leaders default to live and freeze by a publish point or a named version (Google Docs' republish checkbox, Figma version links), never by a per-link copy. "The leaders offer the CHOICE" misread a version pin as a copy.
+> - **The measured gap is on the minting side.** The viewer already sees "Live view" or "Snapshot from"; the person minting the link is told nothing.
+> - **Only `cms_page`** has both a draft-leak risk and a reusable publish history (`PageVersion`). Documents, briefs and prompts already serve published versions only.
+> - **No in-run mint exists**, so the replay problem this ADR designed for is hypothetical today.
+> - **The stored copy** is rejected for its erasure keying (this ADR's own correction 3: system-minted links outlive their subject) and its retention cascade.
 
 Date: 2026-08-13
 Origin: UX_UPGRADE-sharing round 3 (/feature-refinement) over SH-R2-4, which

@@ -87,6 +87,18 @@ export const messages = {
   // ── Programas y distribución (ADR 0390) ──
   showsTitle: 'Programas y distribución',
   readOnlyMember: 'Tienes acceso de solo lectura — publicar y editar requieren acceso de escritura en esta organización.',
+  // ADR 0562 P3b — bring in a recording (uploaded audio → the Producer in chat).
+  ingestTitle: "Traer una grabación",
+  ingestBody: "Sube un episodio que grabaste en otro lugar. El Productor de pódcasts lo transcribe y redacta un título, una descripción y capítulos. No se guarda nada en el episodio hasta que apruebes el borrador en el chat.",
+  ingestFileLabel: "Archivo de audio",
+  ingestProjectLabel: "Proyecto",
+  ingestProjectPlaceholder: "Elige un proyecto",
+  ingestStart: "Subir y abrir el Productor",
+  ingestUploading: "Subiendo…",
+  ingestUploadFailed: "No se pudo subir el audio.",
+  ingestTooLarge: "El archivo es demasiado grande. El máximo es {{mb}} MB.",
+  ingestNotAudio: "Elige un archivo de audio (MP3, M4A, WAV, WebM u Ogg).",
+  ingestSeed: "Trae mi grabación \"{{name}}\" como episodio en el proyecto {{notebookId}}. Audio: {{url}}",
   noShows: 'Aún no hay programas: crea un canal abajo para publicar un feed de pódcast al que suscribirse.',
   showCreated: 'Programa creado.',
   publishFailed: 'No se pudo cambiar el estado de publicación.',

@@ -47,7 +47,7 @@ describe('CRM-2 — contact title/address/leadSource + derived phone', () => {
     const raw = await rawStore().get(c.contactId);
     expect(raw!.phone).toBeUndefined(); // NEVER a stored scalar
     expect(raw!.identifiers?.some((i) => i.type === 'phone')).toBe(true);
-    const resolved = await resolveContactIdByIdentifier(T, 'phone', '+1 (555) 123-4567');
+    const resolved = await resolveContactIdByIdentifier(T, 'phone', '+1 (555) 123-4567', {});
     expect(resolved).toBe(c.contactId); // identity resolution works off the identifier
   });
 
@@ -56,9 +56,9 @@ describe('CRM-2 — contact title/address/leadSource + derived phone', () => {
     await updateContact(c.contactId, { title: 'AE', phone: '5559998888' });
     const got = await getContact(c.contactId);
     expect(got).toMatchObject({ title: 'AE', phone: '5559998888' });
-    expect(await resolveContactIdByIdentifier(T, 'phone', '5559998888')).toBe(c.contactId);
+    expect(await resolveContactIdByIdentifier(T, 'phone', '5559998888', {})).toBe(c.contactId);
     // the OLD phone no longer resolves (identifier re-pointed, not duplicated)
-    expect(await resolveContactIdByIdentifier(T, 'phone', '5551110000')).toBeNull();
+    expect(await resolveContactIdByIdentifier(T, 'phone', '5551110000', {})).toBeNull();
     // clear the strings (null and '' both clear) + the phone
     await updateContact(c.contactId, { title: null, address: '', leadSource: null, phone: '' });
     const cleared = await getContact(c.contactId);

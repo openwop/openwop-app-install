@@ -114,8 +114,8 @@ async function freshClient(name: string): Promise<string> {
   return orgId;
 }
 
-const newContact = async (name: string): Promise<string> =>
-  (await createContact({ tenantId: TENANT, name, email: `${name.toLowerCase()}-${randomBytes(3).toString('hex')}@example.test`, stage: 'lead' })).contactId;
+const newContact = async (name: string, orgId?: string): Promise<string> =>
+  (await createContact({ tenantId: TENANT, ...(orgId ? { orgId } : {}), name, email: `${name.toLowerCase()}-${randomBytes(3).toString('hex')}@example.test`, stage: 'lead' })).contactId;
 
 async function waitForGrade(orgId: string, contactId: string, runId: string): Promise<void> {
   for (let i = 0; i < 300; i += 1) {
@@ -130,7 +130,9 @@ async function waitForGrade(orgId: string, contactId: string, runId: string): Pr
 describe('ADR 0954 P1 — leads per client', () => {
   it('the real chain grades a bound lead; the B-only operator gets 404 on every A route', async () => {
     const client = await freshClient('Client Avery');
-    const contactId = await newContact('Avery');
+    // ADR 1256 D2 (#7117 post-merge) — binding takes the contact as the client's own,
+    // so it must be one the operator may change: here, the client's own contact.
+    const contactId = await newContact('Avery', client);
     const bound = await call('opA', 'POST', `/${client}/leads`, { contactId, source: 'form' });
     expect(bound.status, bound.raw).toBe(201);
     const started = await call<{ runId: string; modelId: string; modelVersion: number }>('opA', 'POST', `/${client}/leads/${contactId}/grade`);
@@ -152,11 +154,15 @@ describe('ADR 0954 P1 — leads per client', () => {
   });
 
   it('a contact belongs to one client', async () => {
-    const contactId = await newContact('Blake');
+    const contactId = await newContact('Blake', orgA);
     expect((await call('opA', 'POST', `/${orgA}/leads`, { contactId })).status).toBe(201);
     expect((await call('opA', 'POST', `/${orgA}/leads`, { contactId })).status).toBe(200); // idempotent
-    const other = await call('opB', 'POST', `/${orgB}/leads`, { contactId });
-    expect(other.status).toBe(409);
+    // ADR 1256 D2 — client B's operator cannot see client A's contact at all (404), and
+    // an admin who can is refused binding it to another client (409).
+    expect((await call('opB', 'POST', `/${orgB}/leads`, { contactId })).status).toBe(404);
+    await createMember({ tenantId: TENANT, orgId: orgB, subject: admin, displayName: 'Admin', roles: ['admin'] });
+    const other = await call('admin', 'POST', `/${orgB}/leads`, { contactId });
+    expect(other.status, other.raw).toBe(409);
   });
 
   it('an older run cannot overwrite a newer grade', async () => {

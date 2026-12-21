@@ -369,13 +369,16 @@ export async function frequencyGate(ctx) {
 
 /** ADR 0243 — segment fan-out source: outputs {contactIds, total, truncated} for
  *  a downstream `core.dispatch` node to fan out over (each → a per-member journey
- *  child run). Capped — never a silent 50k fan-out. */
+ *  child run). Capped — never a silent 50k fan-out. ADR 1256 P4: `orgId` (the
+ *  client) narrows it to that client's contacts; `leftOutNotAssigned` counts the
+ *  not-assigned contacts that left out. */
 export async function segmentMembers(ctx) {
   const cj = ensureJourneys(ctx);
   const i = ctx.inputs ?? {};
   const segmentId = str(i.segmentId);
   if (!segmentId) return { status: 'failed', error: { code: 'validation_error', message: 'segmentId is required.' } };
-  const r = await cj.resolveSegment({ segmentId });
+  const orgId = str(i.orgId);
+  const r = await cj.resolveSegment({ segmentId, ...(orgId ? { orgId } : {}) });
   return { status: 'success', outputs: { ...r } };
 }
 

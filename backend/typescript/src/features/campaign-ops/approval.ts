@@ -36,6 +36,7 @@ import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { getCustomRole, hasDistinctScopeHolder, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import { selfApprovalBlockedCore } from '../../host/approvalSelfCheck.js';
+import { isEligibleApprover } from '../../host/approverResolution.js';
 import { registerApprovalVoteHooks, type ApprovalDecisionCtx, type VoteLane } from '../../host/approvalDecision.js';
 import { clearDecisions, eraseReviewDecisionsForSubject, listGateDecisions, type ReviewDecision } from '../../host/reviewDecisionLedger.js';
 import { compileApproverSpec } from '../../host/autonomyPolicy/compile.js';
@@ -158,10 +159,10 @@ export function changeSetRowPolicy(mode: ApprovalPolicyMode, namedRoles: readonl
 
 /** GOV-01 — how many custom roles one client may name as agency approvers. */
 export const MAX_AGENCY_APPROVER_ROLES = 10;
-/** What a named role must carry: the right to answer approvals, and the right to
- *  edit the client's work, because an approved change is written under the agency
- *  voter (the P2b `cannot_write` rule). */
-export const AGENCY_APPROVER_ROLE_SCOPES: readonly string[] = ['approvals:respond', 'workspace:write'];
+/** What a named role must carry: the right to answer approvals. ADR 1258 dropped
+ *  `workspace:write` (user decision 2026-12-19): a voter who cannot edit the
+ *  client's work may approve, and the change is then written as its author. */
+export const AGENCY_APPROVER_ROLE_SCOPES: readonly string[] = ['approvals:respond'];
 
 export type NamedRoleProblem = 'not_found' | 'built_in' | 'missing_scope';
 /**
@@ -283,6 +284,7 @@ export async function requestChangeSetApproval(tenantId: string, orgId: string, 
     sourceVersions: Object.fromEntries(cs.entries.map((e) => [e.assetId, { version: e.sourceVersion, contentHash: e.sourceContentHash }])),
     proposedBy: by,
     proposal: `Approve the change for ${client.displayName}: ${req.text.slice(0, 200)} (${labels})`,
+    ...(req.campaignId ? { campaignId: req.campaignId } : {}),
     ...(policy ? { policy } : {}),
   });
   if (created && policy) await trackApprovalSla(approval);
@@ -349,6 +351,17 @@ async function agencySelfVote(tenantId: string, approval: PendingApproval, decid
   return req?.via?.protocol === 'mcp' ? 'separation-of-duties' : 'sole';
 }
 
+/** ADR 1258 — the change's author: the member who sent it for review (the one
+ *  route that opens a review needs `workspace:write`). `null` on a row from before
+ *  the field (D5), which keeps the ADR 0924 rule with no fallback, and `null` when
+ *  the author was erased (`[erased]` is no member, so nobody can be written as;
+ *  the voter then needs edit rights up front, as on a D5 row — post-merge review
+ *  of #7098). */
+export function changeSetAuthorOf(approval: PendingApproval): string | null {
+  const a = approval.changeSetProposedBy;
+  return typeof a === 'string' && a !== '' && a !== ERASED_SUBJECT_SENTINEL ? a : null;
+}
+
 /**
  * ADR 0924 D5 (security review 2026-10-19) — the agency member a client decision
  * rests on. The member who sends the link holds it, so a client approval must
@@ -362,7 +375,9 @@ export async function agencyStandInRefusal(
 ): Promise<'not_an_approver' | 'cannot_write' | 'separation-of-duties' | null> {
   const access = await resolveEffectiveAccess(tenantId, { subject, orgId });
   if (!access.scopes.includes('approvals:respond')) return 'not_an_approver';
-  if (!access.scopes.includes('workspace:write')) return 'cannot_write';
+  // ADR 1258 D3 — a sender who cannot edit no longer kills the link: the change
+  // is then written as its author. A row with no recorded author keeps the rule.
+  if (!changeSetAuthorOf(approval) && !access.scopes.includes('workspace:write')) return 'cannot_write';
   if (await selfApprovalBlocked(tenantId, approval, subject)) return 'separation-of-duties';
   return null;
 }
@@ -401,6 +416,14 @@ export async function eraseClientDecisionApprover(tenantId: string, collaborator
 /** The member an approved change is written under: the agency approver, or for a
  *  client approval the member who sent the link (recorded at the decision). */
 export async function writerOf(approval: PendingApproval): Promise<string | null> {
+  // ADR 1258 — written as its author when the approver could not edit it (flag
+  // set at the decision, on the change set; the person is the approval's own field).
+  if (approval.changeSetId && approval.orgId) {
+    const cs = await getChangeSet(approval.tenantId, approval.orgId, approval.changeSetId);
+    // The raw field, not `changeSetAuthorOf`: an author erased AFTER the change
+    // was written still reads `[erased]` here, like an erased decider below.
+    if (cs?.writtenAs === 'author') return approval.changeSetProposedBy || null;
+  }
   const by = approval.decidedBy ?? '';
   // Census wave E — an erased decider reads `[erased]`. A client decision still has its
   // recorded writer, so look it up; an erased MEMBER decider has none and stays `[erased]`.
@@ -468,13 +491,28 @@ async function checkChangeSetVote(approval: PendingApproval, ctx: ApprovalDecisi
     if (!access.scopes.includes('approvals:respond')) {
       throw new OpenwopError('forbidden_scope', 'Missing required scope: approvals:respond', 403, { requiredScope: 'approvals:respond' });
     }
+    // ADR 1258 decision (user, 2026-12-20) — on an agency-only review the voter
+    // must hold a role the client names as an agency approver, the GOV-01 rule a
+    // two-party row already freezes into its policy. With no named roles, the
+    // built-in voters (owner, admin, editor). Same resolver as the two-party gate
+    // (role holders on the client org, no delegation). A single-decision row
+    // records no policy, so the live client's names are read here, on every vote.
+    if (!twoParty && liveClient?.approvalPolicy === 'agency') {
+      const allowed = [...new Set([...AGENCY_APPROVER_ROLES, ...(await usableNamedRoles(tenantId, orgId, liveClient.agencyApproverRoles))])];
+      const { eligible } = await isEligibleApprover(decidedBy, { approverRoleRefs: allowed, allowDelegation: false }, { tenantId, orgId });
+      if (!eligible) {
+        throw new OpenwopError('forbidden', 'Only a role this client names as an agency approver can vote on its changes.', 403, { reason: 'not_a_named_approver' });
+      }
+    }
     // D4 `client` policy: only the client approves. An agency member may still reject.
     if (outcome === 'approved' && liveClient?.approvalPolicy === 'client') {
       throw new OpenwopError('forbidden', 'This client approves its own changes. Send them the approval link.', 403, { reason: 'client_approval_required' });
     }
     // ADR 0924 P2b — on a two-party row the agency voter is who the change is
     // written under, so their approve needs `workspace:write` on the client org too.
-    if (outcome === 'approved' && twoParty && !access.scopes.includes('workspace:write')) {
+    // ADR 1258 D2 — unless the row records its author: a voter who cannot edit may
+    // approve, and the change is then written as the author.
+    if (outcome === 'approved' && twoParty && !changeSetAuthorOf(approval) && !access.scopes.includes('workspace:write')) {
       throw new OpenwopError('forbidden_scope', 'Approving for the agency here also needs permission to edit this client’s work.', 403, { reason: 'cannot_write', requiredScope: 'workspace:write' });
     }
   } else {
@@ -557,7 +595,8 @@ async function staleChangeSetVotes(approval: PendingApproval, votes: ReviewDecis
     const access = await resolveEffectiveAccess(tenantId, { subject: vote.reviewerRef, orgId }).catch(() => null);
     if (!access || !access.scopes.includes('approvals:respond')) { out.push({ vote, reason: 'not_an_approver' }); continue; }
     // ADR 0924 P2b — the agency voter of a two-party row writes the change.
-    if (isTwoPartyRow(approval) && !access.scopes.includes('workspace:write')) { out.push({ vote, reason: 'cannot_write' }); continue; }
+    // ADR 1258 D2 — with a recorded author, a voter who cannot edit still counts.
+    if (isTwoPartyRow(approval) && !changeSetAuthorOf(approval) && !access.scopes.includes('workspace:write')) { out.push({ vote, reason: 'cannot_write' }); continue; }
     if ((await agencySelfVote(tenantId, approval, vote.reviewerRef)) === 'separation-of-duties') out.push({ vote, reason: 'separation-of-duties' });
   }
   return out;
@@ -591,16 +630,39 @@ async function finalizeChangeSet(
   }
   // ADR 0924 P2b (review § 3.1) — on a two-party row the change is written under
   // the AGENCY voter, whichever party voted last; the link's sender is never the
-  // writer. Re-checked here: the writer still holds `workspace:write`.
-  if (outcome === 'approved' && isTwoPartyRow(approval)) {
-    if (opts.clientVoter) {
-      const agencyVote = (await listGateDecisions(approvalId)).find((d) => d.party === 'agency' && d.outcome === 'approved');
-      if (!agencyVote) throw new OpenwopError('conflict', 'The agency has not approved this change yet.', 409, { reason: 'agency_vote_missing' });
-      writesAs = agencyVote.reviewerRef;
-    }
-    const access = await resolveEffectiveAccess(tenantId, { subject: writesAs, orgId }).catch(() => null);
-    if (!access || !access.scopes.includes('workspace:write')) {
-      throw new OpenwopError('conflict', 'The agency approver can no longer edit this client’s work. Someone who can will need to approve it.', 409, { reason: 'writer_unavailable' });
+  // writer.
+  if (outcome === 'approved' && isTwoPartyRow(approval) && opts.clientVoter) {
+    const agencyVote = (await listGateDecisions(approvalId)).find((d) => d.party === 'agency' && d.outcome === 'approved');
+    if (!agencyVote) throw new OpenwopError('conflict', 'The agency has not approved this change yet.', 409, { reason: 'agency_vote_missing' });
+    writesAs = agencyVote.reviewerRef;
+  }
+  // ADR 1258 — the candidate writes it if they can still edit the client's work.
+  // If not, and the row records its author, the change is written as the author,
+  // who must still be able to edit it. Re-checked here, at apply.
+  let writtenAs: 'voter' | 'author' = 'voter';
+  if (outcome === 'approved') {
+    const canWrite = async (subject: string): Promise<boolean> => {
+      const access = await resolveEffectiveAccess(tenantId, { subject, orgId }).catch(() => null);
+      return access !== null && access.scopes.includes('workspace:write');
+    };
+    // ADR 0924 D5 — a single-party member approve was never write-checked here;
+    // the destination write checks its writer. ADR 1258 adds the fallback only.
+    // Keyed on the author FIELD, not on `changeSetAuthorOf`: an erased author
+    // (`[erased]`) is no one to write as, but the row still had an author, so the
+    // check still runs and refuses `writer_unavailable` before anything is
+    // recorded (#7179 review: keying on the resolved author skipped it).
+    const recordedAuthor = typeof approval.changeSetProposedBy === 'string' && approval.changeSetProposedBy !== '';
+    const mustCheck = isTwoPartyRow(approval) || opts.clientVoter !== undefined || recordedAuthor;
+    if (mustCheck && !(await canWrite(writesAs))) {
+      const author = changeSetAuthorOf(approval);
+      if (author && await canWrite(author)) {
+        writesAs = author;
+        writtenAs = 'author';
+      } else {
+        throw new OpenwopError('conflict', author
+          ? 'Neither the approver nor the person who sent this for review can edit this client’s work now. Someone who can will need to send it for review again.'
+          : 'The agency approver can no longer edit this client’s work. Someone who can will need to approve it.', 409, { reason: 'writer_unavailable' });
+      }
     }
   }
   // ADR 0924 Q2 (user decision 2026-11-19) — a client's reject is "request changes".
@@ -623,12 +685,13 @@ async function finalizeChangeSet(
     return { approval: lock.approval, changed: true };
   }
   try {
-    if (!(await transitionChangeSet(tenantId, orgId, changeSetId, ['in_review'], 'approved'))) {
+    if (!(await transitionChangeSet(tenantId, orgId, changeSetId, ['in_review'], 'approved', { writtenAs }))) {
       throw new OpenwopError('conflict', 'The change set changed while it was being approved. Try again.', 409, { reason: 'change_set_changed' });
     }
     if (!startExecution) throw new OpenwopError('conflict', 'Campaign operations cannot start the change on this host.', 409, { reason: 'execution_unavailable' });
     const runId = await startExecution({ tenantId, orgId, approvalId, changeSetId, changeSetHash: cs.hash, approvedBy: writesAs });
-    auditOps(tenantId, 'approval.approved', { orgId, changeSetId, changeSetHash: cs.hash, approvalId, by: decidedBy, ...(opts.clientVoter ? { writesAs } : {}), runId });
+    // ADR 1258 D4 — who approved, who it is written as, and by which rule.
+    auditOps(tenantId, 'approval.approved', { orgId, changeSetId, changeSetHash: cs.hash, approvalId, by: decidedBy, writesAs, writtenAs, runId });
     return { approval: { ...lock.approval, runId }, changed: true };
   } catch (err) {
     await transitionChangeSet(tenantId, orgId, changeSetId, ['approved'], 'in_review');

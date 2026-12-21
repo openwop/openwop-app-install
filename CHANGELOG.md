@@ -18,7 +18,126 @@ Commits by the `/cut-app-release` skill; required upgrade stops are tracked in
 
 ## [Unreleased]
 
+## [0.26.1] — 2026-12-20
+
+> **Skip v0.26.0: upgrade to 0.26.1 instead.** v0.26.0 is not rolling-safe from 0.24.x or 0.25.x
+> and runs the Postgres `envelope_correlations` DROP (pg 61) in the same boot as its expand (pg 60);
+> its notes said it had no migrations. 0.26.1 can apply the two in separate deploys. An install
+> already on 0.26.0 needs nothing: its code no longer uses the table.
+
+A PATCH release under ADR 0052: no migration beyond what the v0.26.0 code already carries
+(sqlite 63, postgres 61, app migrations 27). It adds the gated two-step for Postgres contract
+migrations (ADR 1169 F6), fork fixes for the core-shrink and distribution checks, and the work
+merged since v0.26.0. No route, env var or config key is removed or renamed.
+
 ### Added
+
+- **Not confirmed, on the campaign (Campaign Studio LIF-06, ADR 1266 P4).** A campaign with
+  unconfirmed emails has a "Review not confirmed" panel: who is still being checked with the
+  provider, who is ready to send again, and who is held. A held person has **Send again** (sent
+  on the next "Continue sending") and **Drop** (recorded as not sent), both needing write access
+  to the client and both audited. The campaign's author and the org's admins are told once per
+  send, when the first person is held.
+- **A timed-out email is settled, retried once, or held (Campaign Studio LIF-06, ADR 1266 P3).**
+  A new minute sweep decides each email whose provider did not answer in time, once it is 15
+  minutes old. On Postmark it searches for the message by its send tag; a hit marks it sent.
+  If Postmark answered and has no such message, or a SendGrid, Postmark or SES webhook for the
+  workspace delivered a verified event in the last 7 days, the email is released for ONE retry
+  and its campaign goes back to sending ("Continue sending", or a running schedule's next
+  batch, sends it). Otherwise (SMTP, no live webhook, or a second timeout) it is held for a
+  person, still counted as not confirmed. A released person is now sent by the next pass;
+  before this, any unconfirmed row kept them out for good.
+
+- **A campaign brief can hold its offer** (ADR 1273, Campaign Studio CMP-05): the promise,
+  price, bonuses, guarantee, a deadline or other reason to act now, and the risk reversal.
+  Every draft is written from it and states only its terms. The quality report names any
+  price, discount, push to act now or guarantee in the copy that the offer does not hold.
+  Changing the offer marks an approved core message out of date.
+
+
+- **Start a campaign brief from chat, a web page or a document (ADR 1272, Campaign
+  Studio CMP-03).** The Brief Strategist can create a draft brief from a chat
+  request (`create-brief`) and read a web page into a brief (`seeds.run`, which asks
+  first in safe mode). On the brief page, **Start from a source** takes a web page or
+  a document and proposes personas, a product summary and competitors, with the
+  passages they came from. Nothing reaches the brief until a person ticks what to
+  keep and applies it; the server re-reads the proposals from the run.
+
+- **Dashboard campaign figures no longer show 0 for numbers nobody reported (Campaign Studio ANL-17).**
+  The Ad spend tile shows ROAS and conversions as "Not reported" when no imported record reports
+  them, and says what period its figures cover and, when only some records report revenue, how
+  many the ROAS rests on. The Campaign KPIs tile does the same for conversions. The platform-claims
+  table on Campaign Intel now says how fresh its data is and how many spend records it covers.
+  API: each row of the campaign funnel (`/host/openwop-app/campaign-intel/overview`) gains
+  `conversionsReported`.
+- **Resume a failed campaign run from the step that failed (Campaign Studio AGT-04).** On the
+  campaign's Command tab, a failed run now offers "Resume from the failed step". It starts a new
+  run that keeps every step that finished and runs the failed step and what follows again. Every
+  send, publish or spend asks for approval again. "Fork from a step" now opens the run's page,
+  where any step can be picked; before, it was a disabled button.
+- **Strict grounding leaves out a bad claim instead of throwing away the draft (Campaign Studio KNO-07).**
+  Under a brief's strict grounding, a claim the knowledge base does not support, or one with no source,
+  is now taken out of the draft and listed on it with the evidence it would need ("a passage that states
+  '99%'"). The reviewer gets the rest of the draft at the approval gate. The draft is still refused when
+  leaving the claim out would empty a headline, a section or an email body. Strict grounding also now
+  refuses a brief whose knowledge base matched only one passage.
+- **Contacts per client (Campaign Studio, ADR 1256 P1).** A contact now belongs to one client or
+  to none. A client's own people see only that client's contacts; the workspace's own members also
+  see contacts that belong to no client; a workspace admin sees all of them and can assign or move
+  them in bulk from the Contacts tab. A client's people must choose their client when they add a
+  contact. Lists, by-id reads, edits, exports, segment counts, duplicate and match lists, customer
+  lookups (including the agent tool) and a client's pipeline funnel all follow the same rule; a
+  contact you cannot see answers like a missing one. Two clients' contacts are never merged.
+  **Existing contacts start with no client**, so a client's pipeline funnel reads zero until an
+  admin assigns them.
+
+- **One contact per address per client (Campaign Studio, ADR 1256 P2–P3).** A form, booking,
+  webinar or store checkout now files its lead under its own client, and the same email can be one
+  contact in each client. A capture under a client finds only that client's contact. What belongs
+  to the person still reaches every copy: an erasure or data request, an unsubscribe link, an SMS
+  STOP and the marketing email consent check (each client's contact must allow the send). Assigning
+  a contact to a client that already has that address reports a conflict for that contact and
+  changes nothing; a workspace admin can merge the workspace's own copy into the client's. A
+  customer lookup for an address held by several clients asks which client; the service desk links
+  a ticket to its own client's contact.
+- **A form ending can send the visitor on by itself, to the client's own domain only (FRM-03).**
+  In the form editor, tick "Send visitors to this link automatically" on an ending. It is saved only
+  when the link is on one of that client's own verified domains. Any other address stays a Continue
+  link. If the domain is later removed, visitors get the link again. An embedded form never
+  navigates by itself (ADR 0330 addition).
+- **A timed-out email is never sent twice (Campaign Studio LIF-06, ADR 1266 P1).** When the email
+  provider does not answer in time, the email may still have gone out. It is now marked "not
+  confirmed" instead of "failed". The campaign shows how many are not confirmed, and no later pass,
+  retry or fork sends it again. A connect, greeting or TLS timeout sent nothing and stays an
+  ordinary failure. Every send now carries a tag the provider echoes back (SendGrid custom args,
+  Postmark metadata, an SMTP header, and an SES message tag), so a later phase can settle each one
+  from the provider's own record.
+- **A client whose policy requires approval now has its pages approved before they go live
+  (Campaign Studio GOV-02, ADR 0942 addition).** When a client's autonomy policy says page publishing
+  needs approval (for example the "Review everything" preset), a person can no longer publish or
+  schedule that client's page directly: it goes through review, approved as the exact version. Pages
+  of workspaces without such a client policy publish as before, and the workspace-wide approval
+  switch still works.
+- **An agent no longer overwrites an email draft someone just edited (Campaign Studio AGT-07, ADR 1269).**
+  To change an existing draft's copy, an agent must now name the version it read. If a person edited
+  the draft after that, the agent's save is refused and it reads the new copy first, so the edit is
+  never lost. An agent also can no longer change a template that a sent campaign used.
+- **A copy bank per brief (Campaign Studio GEN-01, ADR 1270 P1).** Ask the Brief Strategist for a
+  copy bank and it writes a number of headlines, subheads and calls to action (20, 10 and 10 unless
+  you say otherwise; up to 50 each) from the approved messaging kernel into the hook bank, as
+  candidates you promote. The numbers are checked in code: near-duplicates and over-long lines never
+  count, one follow-up asks for exactly what is missing, and anything still short is reported by kind
+  instead of padded. The brief page has its own Copy bank panel too (P2): choose how many of each
+  kind, write them, and see the brief's lines by kind with their status, plus what the last run could
+  not fill and why. It starts runs through the same checks as the chat, so a missing or out-of-date
+  kernel, a bad count or a second start of the same run are refused the same way.
+- **Scheduled email sends (Campaign Studio LIF-02, ADR 1257 P1).** An approved campaign can be
+  scheduled 10 minutes to 30 days ahead by someone who has sent themselves a test of that exact
+  version in the last 24 hours. It needs a sender address and the workspace's postal address. A
+  one-minute sweep sends it in batches through that person's own email connection. Cancel works
+  until the first batch, and "Stop the rest" and "Resume" work after it. A provider failure stops it
+  for a person and never retries by itself. An edit after approval cancels it and says so. Off by
+  default (`email.scheduled-sends`).
 
 - **Ad copy as files to upload by hand (Campaign Studio ADS-14, part).** Once a campaign's ad copy is
   approved, its card offers a Google Ads Editor file and a Meta Ads Manager file. Enter the landing
@@ -26,6 +145,130 @@ Commits by the `/cut-app-release` skill; required upgrade stops are tracked in
   left out and counted, unmapped Meta buttons are named, and cells a spreadsheet would run as formulas
   are neutralised. **Neither format has been checked against a real import yet; the panel says so**
   (ADR 0952 addition).
+- **The broken-split check runs hourly for every client and tells the test's owner
+  (Campaign Studio EXP-09).** Before this it ran only where someone scheduled it. A
+  running test whose traffic split no longer matches its plan is stopped and its owner
+  notified. A client can choose "only tell the owner" on the Experiments page, and the
+  test then keeps running with a note on its page (ADR 0949 correction).
+
+- **A funnel visitor can copy a link to continue on another device (ADR 0559).** A funnel can now opt in, in the funnel editor, to a "Copy a link to continue on another device" button in the returning-visitor offer. The link is the funnel's own step link (`?step=N`) and nothing else: no token, no expiry, no answers and no personal data. It is off by default, and a visitor who continues on another device is counted there as a new visitor.
+- **A Material 3 look for the signed-in app (ADR 1267).** Fields, sections, buttons, cards, lists,
+  tables, dialogs, menus, tabs, chips, navigation and the builder, chat and admin pages take one
+  app-scoped layer. Its thirteen `--app-*` tokens are set by default and mix from the brand's
+  `--clay`, `--paper` and `--ink`, so a re-branded install follows its own colours; a fork can set
+  its own values. The public site and CMS preview keep the stock look (#7104, #7113–#7116, #7118,
+  #7120, #7122, #7125, #7127, #7135, #7147, #7166).
+- **Podcasts: timed public transcripts and chapters (ADR 0562 P1–P2),** plus an AI ingest lane for
+  uploaded audio with a Producer chat tool and a Studio upload, behind `podcasts-ai-ingest`
+  (P3a–P3b; #7107, #7112, #7132, #7133).
+- **Approve without edit rights (Campaign Studio GOV-01, ADR 1258).** An agency approver who cannot
+  edit a client's work can approve its changes; the change is written by the voter if they can edit,
+  else by its author. Agency-only reviews now take votes only from the client's named approver roles
+  (403 `not_a_named_approver` otherwise; #7098, #7179, #7203).
+- **Follow-up campaign and suggested experiment from the Measure step (ADR 1246 P7),** guided-flow
+  names and a Live status (P8), and ways into Operations, Performance and Intelligence with client
+  requests in Needs you and the Review step (ADR 1154 P6; #7119, #7123, #7126, #7159, #7160).
+- **Destination sync: an admin page over the existing routes, run records and per-sync pause**
+  (ADR 0266 follow-up, ADR 1268 P0–P4; run records behind a default-off sub-flag; #7121, #7151, #7153).
+- **Subject access export behind a signed, expiring link (ADR 1170 P3–P4),** for a person's own
+  export and the admin export, with stored exports under a legal hold reported, and in-app notice
+  to a workspace's admins when a data request nears or passes its deadline. Off until an operator
+  sets `OPENWOP_SUBJECT_EXPORT_DELIVERY` (`auto` or `link`; default `stream`, unchanged) (#7128,
+  #7145, #7149, #7155). The comments feature gains a workspace data exporter (ADR 1157 P1, #7124).
+- **Scheduled email sends in each recipient's own time zone (ADR 1257 P2),** and chains can
+  schedule an email through `ctx.features.email.schedule` (P3; #7205, #7210).
+- **Project phase providers and a Material 3 projects page (ADR 1271, #7230).**
+
+### Changed
+
+- **Campaign Studio has no tabs any more (ADR 1154 P6 step 3).** `/campaign-studio` is
+  always the guided home: what needs you, every campaign on its six steps, and the
+  Library. Each old tab's page keeps its own address, and an old `?tab=` link opens
+  that page. With Campaigns (`campaign-orchestration`) off, the page says so and lists
+  the campaign pages that are on. The `campaigns.guided` switch no longer changes
+  anything; turning the `campaigns` console off still gives each campaign page its
+  own menu entry.
+- **The Postgres boot defers a contract migration it was not granted (ADR 1169 F6, #7165).** A
+  migration declared `migration-kind: contract` runs only when `OPENWOP_PG_CONTRACT_GRANT` allows it
+  (unset or `all`: every contract, as before; `N`: contracts at versions ≤ N; anything else: none).
+  The boot stops before the first one it may not run and logs `pg_schema_contract_deferred`.
+  `deploy.sh`'s migration guard now defers an un-aged contract instead of refusing the deploy, and
+  stamps the grant on the new revision. This is what makes the two-deploy upgrade below possible.
+- **Deploy tooling (no runtime change):** the image's two bundles can be built once on the deploy
+  host (opt-in, ADR 1253 D4, #6997); Tracegate full-run records sync between machines and through
+  the proof store (ADR 0880 D8, #7086, #7091, #7148); the release tooling warns when the newest
+  restore drill is overdue or failed (ADR 1218 D6, #7207).
+
+### Fixed
+
+- **Unsubscribing from a client's email stops only that client (ADR 1256 P5).** The unsubscribe
+  page names the client and offers two choices: stop this client's email, or stop every sender on
+  the account. A mail app's one-click unsubscribe stops only the client whose email it came from.
+  A client can no longer email an address on the strength of another client's consent.
+- **A client's email reaches only that client's contacts (contacts per client, ADR 1256 P4).**
+  An email campaign, a journey fanning out over a segment, and an ad audience upload in a client
+  now reach only that client's contacts. In a workspace's own business (not a client) they reach
+  its contacts plus the ones not yet assigned to a client, as before. Contacts not yet assigned are
+  never emailed by a client's campaign. The send confirmation now shows an estimated count for every
+  audience, and both it and the approval review say how many not-assigned contacts were left out, so
+  an admin can assign them.
+
+- **Signed inbound webhooks start their runs again.** Since row-level security was enforced on
+  `runs` (production, 2026-12-10), every signed delivery to a trigger subscription (RFC 0230)
+  answered `409 subscription_not_active` and started no run. The ingest route carries no OpenWOP
+  credential, so it now runs the delivery as the subscription's tenant (ADR 1185 D2a). A failed
+  delivery attempt is now logged (`trigger_delivery_attempt_failed`) instead of vanishing. Found by
+  the 2026-12-19 certification cut.
+- **Forks: the core-shrink and distribution checks read the fork's overlay** (ADR 1241 G4), so a
+  fork that excludes or adds features no longer reds them after a sync, and every count ratchet uses
+  one first-party walk (ADR 1031 P3; #7146, #7163, #7164, #7175).
+- Contacts per client: three cross-client contact paths closed (ADR 1256, #7185); a form ending
+  redirect never answers 500 after a saved lead (#7176); campaign spend-cap and delivery-request
+  stamps match the written ad account's org (ADR 0571, #7090, #7108); funnel in-page Back loads the
+  earlier step (#7162); a re-entered campaign start resolves only once its run exists (#7106); an
+  abandoned chat turn starts no further tool round (#7196); Google tool rounds use the chat lane's
+  thinking ladder and log where a slow round's time goes (#7195).
+
+### Security
+
+- **Anonymous visitor runs: a caller can no longer set the anon-actor markers** (`metadata.anonPrincipal`,
+  `metadata.principalKind`) on `POST /runs` or a scheduled job, which other code took as proof of a
+  visitor turn and as the run's owner (RFC 0132, #7152); and `:fork`, `:pause` and `:resume` of an
+  anonymous visitor's run are refused (ADR 1264 D5, #7150). Reference ui-plugin pages take
+  `ui-plugin/1` messages from the host only (#7177).
+- **An `owk_` API key can no longer decide an approval in an untrusted-context run, or answer an
+  untrusted clarification on a run with no acting person** (ADR 1009 correction, ADR 1001 D4;
+  #7193, #7209).
+
+#### Upgrading from 0.26.0 (or 0.24.x / 0.25.x — skip 0.26.0)
+
+`node scripts/upgrade-plan.mjs <your version>` prints the plan. From 0.26.0: one step, rolling-safe,
+no migration runs. From 0.25.x or 0.24.x it says to stop every old instance first, because the
+0.26.0 entry is now marked not rolling-safe (corrected 2026-12-20). The two-deploy path below is the
+rolling alternative on Postgres. Do the 0.26.0 items first if you are coming from 0.24.x or 0.25.x
+(postal address, channels in narrowed plans, include-mode forks); the plan lists them.
+
+- **Postgres, from 0.24.x or 0.25.x: deploy twice.** Those binaries still delete from
+  `envelope_correlations` when a run is deleted, so the pg 61 DROP must wait until no old revision
+  serves.
+  1. First deploy with `OPENWOP_PG_CONTRACT_GRANT=60`. The boot applies pg 60 and stops before 61,
+     logging `pg_schema_contract_deferred`; `/readiness` reports `version` 0.26.1.
+  2. When the old revision has stopped serving (`deploy.sh`'s guard waits
+     `OPENWOP_CONTRACT_MIN_DAYS`, default 7 days, of healthy deploys), deploy again with
+     `OPENWOP_PG_CONTRACT_GRANT=61` (or `all`). The boot applies pg 61.
+
+  With `deploy.sh`'s migration guard you set nothing: it defers 61 on the first deploy, stamps the
+  grant on the revision, and grants 61 on a later deploy of the same commit once pg 60 has aged.
+  **Unset means `all`**: a plain deploy runs the DROP in its first boot, so stop every old instance
+  first if you go that way.
+- **SQLite** has no contract deferral; it drops the table in sqlite 62. A single-process install
+  has no old revision serving, so nothing is needed.
+- **From 0.26.0:** Postgres is already at 61. With the guard, the first 0.26.1 deploy stamps
+  `OPENWOP_PG_CONTRACT_GRANT=61` and applies nothing.
+- **Behaviour notes:** the signed-in app takes the Material 3 look by default (ADR 1267; set the
+  `--app-*` tokens to re-brand it). Agency-only campaign reviews accept votes only from the
+  client's named approver roles.
+- **After upgrading:** `/readiness` reports `version` `0.26.1`.
 
 ## [0.26.0] — 2026-12-19
 
@@ -36,6 +279,13 @@ Studio build-out (about 100 PRs), core-shrink Wave 3 (core 29 → 28), journey m
 the builder (ADR 1254) and a required postal address on marketing email (ADR 1249).
 **No schema or app migrations** (sqlite 61, postgres 59, app migrations 27, all
 unchanged). No route, env var or config key is removed or renamed.
+
+> **Correction (2026-12-20, at the v0.26.1 cut): the paragraph above is wrong about migrations.**
+> The tagged v0.26.0 code (99682a61f1) also carries sqlite 62–63 and postgres 60–61; pg 61 drops
+> `envelope_correlations` (ADR 1008 P2). It is not rolling-safe from 0.24.x or 0.25.x, and it runs
+> that DROP in one boot. **Skip it: upgrade to 0.26.1.** `releases.json` records the correction
+> (ADR 1235 E3). The sections below also carry entries for PRs batched in after the cut; their
+> repeated headings were folded at the same time, with no entry changed.
 
 ### Added
 
@@ -141,65 +391,6 @@ unchanged). No route, env var or config key is removed or renamed.
   by goal (collect leads, sell, event sign-up, waitlist) and industry. Each shows its
   sections in order; using one creates a draft with placeholder text in brackets.
   Templates hold no invented quotes, figures or logos. Template text is in English.
-
-### Fixed
-
-- **A generated landing page keeps its search description (GEN-02, part).** The description written with a landing page draft was dropped when the draft page was created. It is now stored on the page's search settings, only when the page is still a draft with no settings of its own, so a rerun never replaces a person's edit.
-- **Posts for X count links the way X does (SOC-01, part).** X counts every link as 23 characters. A post with short links could pass the length check and still be too long on X, and one with a long link could be cut when it fitted. The check, the quality report and the last-resort cut now use X's count, and a cut never leaves part of a link.
-
-- **Platform limits count hashtags and button text (Campaign Studio GEN-03, part).**
-  A generated social post is now measured as it is published: its text plus the
-  hashtag line under it. A post that is over only because of its hashtags loses
-  tags from the end and keeps its text; the text is cut only when no tag is left.
-  An ad's button text is capped at 30 characters on every platform set, including
-  platforms the app has no other limits for. Both follow the existing rule:
-  regenerate once, then fit and flag on the draft.
-- **A draft written without the brand says so (Campaign Studio BRD-04, part).** When a
-  brief names a brand and a channel draft is generated without its voice (the Brand
-  feature is off, the brand is not found for that client, or loading it failed), or
-  the finished draft could not be checked against the brand's rules, the draft and
-  its quality report now carry a warning with the reason. Before, the copy was
-  written without the brand and nothing was shown.
-- **Competitor names and tested hooks reach the channel prompt as data (Campaign
-  Studio AGT-14, part).** Both were written straight into the instructions a model
-  reads when it drafts channel copy, so a competitor "name" could carry a command.
-  They now sit inside the same untrusted-content fence as knowledge and customer
-  quotes, with forged fence markers neutralised. A persona id that is not an id is
-  refused before any model call.
-### Changed
-
-- **The dead `envelope_correlations` table is retired (ADR 1008 P1).** Nothing has written it since the AI envelope was deleted (ADR 1007). Its storage methods and run-deletion cascades are gone. SQLite schema 62 drops the table. Postgres schema 60 is a marker, and Postgres schema 61 drops the table; the deploy's migration guard runs 61 only after 60 has been live and healthy for a week (SQLite 63 is its lockstep no-op). No operator action.
-- **A budget plan gives a likely range, and its confidence no longer adds days across platforms (INT-04, part).** The goal planner shows what the same split would produce at each platform's worst and best recorded week. Confidence now rests on each platform's own days of history weighted by budget, so a plan across several thin platforms can read lower than before (ADR 0357 addition).
-- **Older page and funnel tests show no verdict while running (EXP-07).** The "significant" label and z-score on page tests and funnel step tests are valid only when read once, at the end. They are now hidden while a test runs and appear when it is stopped. Visitors, conversions and rates are still shown throughout.
-- **The gate reports every failed static check in one run (ADR 1252).** It used to stop
-  at the first one, so a batch with four such problems took four restarts. It now runs
-  them all, lists every failure, and stops before the suites
-  (`OPENWOP_CI_STATICS_KEEP_GOING=0` restores the old behaviour). Under the gate, the test
-  files a change touched run first, so a real failure shows early; only the order
-  changes, not which tests run or what counts as green. The merge train now
-  gives the app's own packs a new version when two PRs in it claimed the same one. Authors
-  still bump every pack they change. A red backend suite no longer hides the frontend
-  suite: the gate runs it anyway and prints its result (`OPENWOP_CI_SUITES_KEEP_GOING=0`
-  restores the old stop).
-- **The visitor consent banner names heat maps, and the consent settings page says whether regions are applied (PLT-10).** The banner's analytics description now says that, on some pages, where people click and how far they scroll is counted (four locales). The settings page says when the server is not told a visitor's country, in which case every visitor is asked whatever the region list says. No consent rule changed.
-
-- **A heat map is no longer drawn from a handful of visits (Campaign Studio BEH-18,
-  part).** A page with fewer than 30 page views in the chosen period and device used
-  to get a full click, scroll and attention map, so one visitor's clicks read as
-  "where people click". The map is now held back until there are 30: the screen says
-  how many page views there are and how many a map needs, and the API returns the
-  counts without the click squares, scroll reach or attention.
-### Changed
-
-- **A visual brief needs two creative directions, each with a reason, before it can
-  be approved (Campaign Studio CRV-02, part).** A brief could be approved, and so
-  shared outside the workspace, with one direction or none, and a missing direction
-  was only a suggestion. Approval is now refused until there are at least two and
-  each has a reason; the refusal names what is missing, and the editor says so while
-  you type. Briefs already approved stay approved. A brief in review with fewer than
-  two reasoned directions cannot be approved until they are added.
-
-### Added
 
 - **A custom domain serves its own sitemap and robots file (Campaign Studio
   PAG-09, part).** `/sitemap.xml` and `/robots.txt` were a 404 on a bound customer
@@ -503,6 +694,36 @@ unchanged). No route, env var or config key is removed or renamed.
 
 ### Changed
 
+- **The dead `envelope_correlations` table is retired (ADR 1008 P1).** Nothing has written it since the AI envelope was deleted (ADR 1007). Its storage methods and run-deletion cascades are gone. SQLite schema 62 drops the table. Postgres schema 60 is a marker, and Postgres schema 61 drops the table; the deploy's migration guard runs 61 only after 60 has been live and healthy for a week (SQLite 63 is its lockstep no-op). No operator action.
+- **A budget plan gives a likely range, and its confidence no longer adds days across platforms (INT-04, part).** The goal planner shows what the same split would produce at each platform's worst and best recorded week. Confidence now rests on each platform's own days of history weighted by budget, so a plan across several thin platforms can read lower than before (ADR 0357 addition).
+- **Older page and funnel tests show no verdict while running (EXP-07).** The "significant" label and z-score on page tests and funnel step tests are valid only when read once, at the end. They are now hidden while a test runs and appear when it is stopped. Visitors, conversions and rates are still shown throughout.
+- **The gate reports every failed static check in one run (ADR 1252).** It used to stop
+  at the first one, so a batch with four such problems took four restarts. It now runs
+  them all, lists every failure, and stops before the suites
+  (`OPENWOP_CI_STATICS_KEEP_GOING=0` restores the old behaviour). Under the gate, the test
+  files a change touched run first, so a real failure shows early; only the order
+  changes, not which tests run or what counts as green. The merge train now
+  gives the app's own packs a new version when two PRs in it claimed the same one. Authors
+  still bump every pack they change. A red backend suite no longer hides the frontend
+  suite: the gate runs it anyway and prints its result (`OPENWOP_CI_SUITES_KEEP_GOING=0`
+  restores the old stop).
+- **The visitor consent banner names heat maps, and the consent settings page says whether regions are applied (PLT-10).** The banner's analytics description now says that, on some pages, where people click and how far they scroll is counted (four locales). The settings page says when the server is not told a visitor's country, in which case every visitor is asked whatever the region list says. No consent rule changed.
+
+- **A heat map is no longer drawn from a handful of visits (Campaign Studio BEH-18,
+  part).** A page with fewer than 30 page views in the chosen period and device used
+  to get a full click, scroll and attention map, so one visitor's clicks read as
+  "where people click". The map is now held back until there are 30: the screen says
+  how many page views there are and how many a map needs, and the API returns the
+  counts without the click squares, scroll reach or attention.
+
+- **A visual brief needs two creative directions, each with a reason, before it can
+  be approved (Campaign Studio CRV-02, part).** A brief could be approved, and so
+  shared outside the workspace, with one direction or none, and a missing direction
+  was only a suggestion. Approval is now refused until there are at least two and
+  each has a reason; the refusal names what is missing, and the editor says so while
+  you type. Briefs already approved stay approved. A brief in review with fewer than
+  two reasoned directions cannot be approved until they are added.
+
 - **Core shrinks 29 → 28 features (core-shrink Wave 3, ADR 1241 P5).** `channels`
   leaves core for a new sellable `team-collaboration` bundle ("Collaboration")
   (#6960). The default distribution still composes it. See "Upgrading".
@@ -561,6 +782,29 @@ unchanged). No route, env var or config key is removed or renamed.
   one can read the address. Transactional email is unchanged.
 
 ### Fixed
+
+- **A generated landing page keeps its search description (GEN-02, part).** The description written with a landing page draft was dropped when the draft page was created. It is now stored on the page's search settings, only when the page is still a draft with no settings of its own, so a rerun never replaces a person's edit.
+- **Posts for X count links the way X does (SOC-01, part).** X counts every link as 23 characters. A post with short links could pass the length check and still be too long on X, and one with a long link could be cut when it fitted. The check, the quality report and the last-resort cut now use X's count, and a cut never leaves part of a link.
+
+- **Platform limits count hashtags and button text (Campaign Studio GEN-03, part).**
+  A generated social post is now measured as it is published: its text plus the
+  hashtag line under it. A post that is over only because of its hashtags loses
+  tags from the end and keeps its text; the text is cut only when no tag is left.
+  An ad's button text is capped at 30 characters on every platform set, including
+  platforms the app has no other limits for. Both follow the existing rule:
+  regenerate once, then fit and flag on the draft.
+- **A draft written without the brand says so (Campaign Studio BRD-04, part).** When a
+  brief names a brand and a channel draft is generated without its voice (the Brand
+  feature is off, the brand is not found for that client, or loading it failed), or
+  the finished draft could not be checked against the brand's rules, the draft and
+  its quality report now carry a warning with the reason. Before, the copy was
+  written without the brand and nothing was shown.
+- **Competitor names and tested hooks reach the channel prompt as data (Campaign
+  Studio AGT-14, part).** Both were written straight into the instructions a model
+  reads when it drafts channel copy, so a competitor "name" could carry a command.
+  They now sit inside the same untrusted-content fence as knowledge and customer
+  quotes, with forged fence markers neutralised. A persona id that is not an id is
+  refused before any model call.
 
 - **A revision that was ever published is never pruned (ADR 1254 §3.0).** A run
   pinned to a superseded published revision, such as one in a multi-day journey wait,

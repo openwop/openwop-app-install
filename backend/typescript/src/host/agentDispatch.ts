@@ -458,6 +458,8 @@ export interface LiveDispatchDeps {
   /** ADR 1009 — the turn's first message carries untrusted recall or a handoff.
    *  The run lane stamps the run; absent elsewhere. */
   onUntrustedContext?: () => Promise<void>;
+  /** RFC 0256 §B — passed to the loop's `onAdmission` (observation only). */
+  onAdmission?: (admission: ToolAdmission) => void;
   /** Provider/model resolution hints. Defaults to `preferManaged: true` so an
    *  agent can take a real turn with no BYOK setup. */
   modelOptions?: ResolveModelOptions;
@@ -1067,7 +1069,7 @@ export async function runAgentDispatchLive(
   return base('completed', { provider: resolved.provider, model: resolved.model, confidence, events, result });
 }
 
-interface ToolLoopCtx {
+export interface ToolLoopCtx {
   provider: string;
   model: string;
   credentialRef: string;
@@ -1099,10 +1101,20 @@ export interface ToolLoopCarry {
   };
 }
 
+/** RFC 0256 §B — what the loop did with one tool emission. Every call a model
+ *  round returns gets exactly one. ADR 1011 maps these onto the existing events;
+ *  this is the same decision, reported where it is made instead of re-read from them. */
+export type ToolAdmissionOutcome = 'executed' | 'refused' | 'held' | 'suppressed-repeat' | 'ended-turn' | 'invalid';
+export interface ToolAdmission { tool: string; outcome: ToolAdmissionOutcome }
+
 /** Inputs to the shared observe→act core (`runChatToolLoop`). */
 export interface ChatToolLoopOpts {
   /** The turn's earlier attempt, when this one continues it on a fallback model. */
   carried?: ToolLoopCarry;
+  /** ADR 1238 D3 — true once the chat turn's deadline has fired. Checked before each
+   *  round, so no model call or tool starts for a turn that already failed. Absent ⇒
+   *  never abandoned (every non-chat caller). */
+  turnAbandoned?: () => boolean;
   /** Each call's result event with its private occurrence key (the `callKey` the approval
    *  gates got), because the event's own `callId` can repeat within a turn. */
   onCallReturned?: (occurrenceKey: string, event: AgentEvent) => void;
@@ -1193,6 +1205,10 @@ export interface ChatToolLoopOpts {
    *  `openwop:ask-user` (see `AgentDispatchRequest.clarification`). Absent ⇒ a
    *  call to it is refused like any tool off the allowlist. */
   clarification?: { roundsUsed: number; cap: number; runId: string; nodeId: string; untrusted: boolean };
+  /** RFC 0256 §B — observe each call's admission outcome (the conformance tool-turn
+   *  fixture reports them). Observation only: a throw is swallowed, and nothing the
+   *  loop decides reads it. */
+  onAdmission?: (admission: ToolAdmission) => void;
 }
 
 /** ADR 1001 D1 — a turn that stopped to ask the person something. */
@@ -1415,6 +1431,9 @@ export async function runChatToolLoop(
   // detect risky COMBINATIONS (read-then-egress). Accumulated across this turn's rounds.
   const firewallSeen: string[] = [...(opts.carried?.toolsRun ?? [])];
   const events: AgentEvent[] = [];
+  const admit = (tool: string, outcome: ToolAdmissionOutcome): void => {
+    if (opts.onAdmission) { try { opts.onAdmission({ tool, outcome }); } catch { /* observation only */ } }
+  };
   const emit = async (e: AgentEvent): Promise<void> => {
     events.push(e);
     if (occurrenceKey !== undefined && e.type === 'agent.toolReturned') opts.onCallReturned?.(occurrenceKey, e);
@@ -1481,6 +1500,21 @@ export async function runChatToolLoop(
     await emit({ type: 'agent.reasoned', agentId, reasoning: `${persona} ran ${approvedCalls.length} call(s) the person approved before replying.` });
   }
   for (let round = 0; round < roundBudget; round += 1) {
+    // ADR 1238 D3 — the deadline has already written this turn's failure and nothing
+    // the loop does now is recorded, so another round only spends a provider call
+    // (prod 2026-12-20: 2 of 5 Gemini calls started after the deadline). The
+    // approved-calls round is exempt: it calls no model, and its approvals are
+    // already spent, so skipping it would settle their cards "refused" (ADR 1156).
+    // Held calls are kept, as every other early stop keeps them, so the person is
+    // still asked about them (ADR 0834 D6).
+    if (!(round === 0 && approvedCalls) && opts.turnAbandoned?.()) {
+      log.warn('tool_loop_stopped_abandoned', { agentId, provider, model, round: priorRounds + round + 1, reasonCode: 'turn_deadline_exceeded' });
+      return {
+        finalText: lastText, finalData: lastData, events, rounds,
+        error: { code: 'turn_abandoned', message: 'The turn passed its deadline, so no further round was started.' },
+        ...(pendingApprovals.length ? { pendingApprovals } : {}),
+      };
+    }
     rounds = priorRounds + round + 1;
     let out: AiToolCallResult;
     if (round === 0 && approvedCalls) {
@@ -1507,7 +1541,7 @@ export async function runChatToolLoop(
     // ADR 1011 (RFC 0256 §B) — completion is read before anything in the round is
     // used. A safety stop is not retried, and its text may echo the prompt.
     if (calls.length > 0 && out.finishReason === 'content-filter') {
-      for (const call of calls) await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'error', error: { code: TOOL_CALL_REFUSED, message: 'The provider stopped this round; the tool did not run.' } });
+      for (const call of calls) { admit(call.name, 'refused'); await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'error', error: { code: TOOL_CALL_REFUSED, message: 'The provider stopped this round; the tool did not run.' } }); }
       return {
         finalText: lastText, finalData: lastData, events, rounds,
         error: { code: TOOL_CALL_REFUSED, message: `${provider} refused the round that asked for ${calls.length} tool call(s).` },
@@ -1516,7 +1550,7 @@ export async function runChatToolLoop(
     }
     // Which call the limit cut cannot be told, so none of the round's calls run.
     if (calls.length > 0 && out.finishReason === 'length') {
-      for (const call of calls) await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'error', error: { code: TOOL_CALL_TRUNCATED, message: 'The output limit cut this round; the tool did not run.' } });
+      for (const call of calls) { admit(call.name, 'invalid'); await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'error', error: { code: TOOL_CALL_TRUNCATED, message: 'The output limit cut this round; the tool did not run.' } }); }
       if (truncationRepaired || round >= roundBudget - 1) {
         return {
           finalText: lastText, finalData: lastData, events, rounds,
@@ -1584,6 +1618,7 @@ export async function runChatToolLoop(
       // ADR 1001 D7 — the turn already ended on an earlier call this round: the
       // rest are recorded as not performed, never run behind the person's back.
       if (endTurnText !== undefined) {
+        admit(call.name, 'ended-turn');
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'turn_ended', message: 'The turn ended on a question before this call ran.' } });
         // A run continues after the answer, so the model must not assume it ran.
         appendOutcome(call.id, `Tool "${call.name}" was not run: your turn ended on your question. Call it again if you still need it.`);
@@ -1599,6 +1634,7 @@ export async function runChatToolLoop(
         const c = opts.clarification;
         const askRound = c.roundsUsed + 1;
         if (c.roundsUsed >= c.cap) {
+          admit(call.name, 'refused');
           await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'clarification_cap', message: `Clarification cap (${c.cap}) reached.` } });
           await emit({ type: 'agent.reasoned', agentId, reasoning: `${persona} asked a clarification beyond the cap of ${c.cap} for this step.` });
           return {
@@ -1610,6 +1646,7 @@ export async function runChatToolLoop(
         const lifted = liftClarification(call.input);
         if (!lifted.ok) {
           const message = scrubSecretShaped(lifted.reason);
+          admit(call.name, 'invalid');
           await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'error', error: { code: 'ask_invalid', message } });
           // The authoring-path rule: ONE error-fed repair, then a typed failure.
           if (clarifyRepaired) {
@@ -1623,6 +1660,7 @@ export async function runChatToolLoop(
           continue;
         }
         const argsHash = computeArgsHash(call.input);
+        admit(call.name, 'ended-turn');
         await emit({ type: 'agent.toolCalled', agentId, toolName: call.name, callId: call.id, argsHash, transport: 'native' });
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'ok', durationMs: 0 });
         await emit({ type: 'agent.reasoned', agentId, reasoning: `${persona} asked ${lifted.questions.length} clarification question(s) (round ${askRound} of ${c.cap}).` });
@@ -1638,6 +1676,7 @@ export async function runChatToolLoop(
       const compiled = tools.find((t) => t.def.name === call.name);
       // §A14 — a call to a tool not on the allowlist is refused, never executed.
       if (!compiled) {
+        admit(call.name, 'refused');
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'not_on_allowlist', message: 'This tool is not on the agent\'s allowlist.' } });
         appendOutcome(call.id, `Tool "${call.name}" is not permitted for this agent.`);
         continue;
@@ -1645,6 +1684,7 @@ export async function runChatToolLoop(
       {
         const refusedCode = refusedTools.get(call.name) ?? refusedCalls.get(`${call.name}\u0000${computeArgsHash(call.input)}`);
         if (refusedCode !== undefined) {
+          admit(call.name, 'refused');
           await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'repeated_refusal', message: `Already refused this turn (${refusedCode}).` } });
           log.info('tool_refusal_repeat_suppressed', { agentId, toolName: call.name, code: refusedCode, round });
           appendOutcome(call.id, repeatedRefusalNote(call.name, refusedCode));
@@ -1660,6 +1700,7 @@ export async function runChatToolLoop(
       // at resolution time, so it can never grant beyond the agent's permissions.
       // The forbidden verdict is recorded (RFC 0064) so replay reuses it verbatim.
       if (scopeEnabled && !scopeEnabled.has(call.name)) {
+        admit(call.name, 'refused');
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'not_in_conversation_scope', message: 'This tool is not enabled for this conversation.' } });
         appendOutcome(call.id, `Tool "${call.name}" is not enabled for this conversation.`);
         continue;
@@ -1668,6 +1709,7 @@ export async function runChatToolLoop(
       // person is never asked to approve a call that would then be refused.
       const v = call.argumentsInvalid ? { ok: false, errors: 'not a JSON object' } : compiled.validate(call.input);
       if (!v.ok) {
+        admit(call.name, 'invalid');
         // RFC 0064 §E — an argument-validation failure is a non-success where the
         // tool NEVER RAN and is NOT a gate case: it MUST carry `error` populated +
         // `status:'error'` (the old `status:'invalid_args'` was never a valid wire
@@ -1686,6 +1728,7 @@ export async function runChatToolLoop(
       // a person to approve a write that is then refused.
       const markerPath = opts.compaction?.mode === 'lossy' ? findCompactionMarkerPath(call.input) : undefined;
       if (markerPath) {
+        admit(call.name, 'invalid');
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'error', error: { code: COMPACTION_MARKER_IN_INPUT, message: scrubSecretShaped(`input contains a compaction marker at ${markerPath}`) } });
         appendOutcome(call.id, `Result of ${call.name}: ${compactionMarkerRefusal(call.name, markerPath)}`);
         continue;
@@ -1703,6 +1746,7 @@ export async function runChatToolLoop(
       // ADR 1156 D6 — the person declined exactly this call on its card: refuse it now
       // (asking again would raise no card; the decision for these arguments stands).
       if (opts.approvalGrant?.declined?.(call.name, call.input)) {
+        admit(call.name, 'refused');
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'approval_declined', message: 'The person declined this exact request.' } });
         appendOutcome(call.id, `Tool "${call.name}": the person declined this exact request. Do not retry it with the same arguments; ask what they would like instead.`);
         continue;
@@ -1713,6 +1757,7 @@ export async function runChatToolLoop(
           // it must not satisfy a later workspace/platform ask on the same tool.
           pendingApprovals.push({ toolName: call.name, callId: call.id, input: call.input, origin: 'baseline' });
         }
+        admit(call.name, 'held');
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'approval_required', message: 'This tool needs a person\'s approval in this conversation.' } });
         appendOutcome(call.id, `Tool "${call.name}" requires human approval for this conversation. The action was requested for review, not performed. Do not retry it; explain that it is awaiting approval.`);
         continue;
@@ -1731,6 +1776,7 @@ export async function runChatToolLoop(
           const enforcing = agentToolPermissionsEnabled();
           log.info('agent_tool_permission_denied', { agentId, toolName: call.name, reason: perm.reason, enforced: enforcing });
           if (enforcing) {
+            admit(call.name, 'refused');
             await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'agent_guardrail_denied', message: scrubSecretShaped(`Blocked by the agent's guardrails (${perm.reason}).`) } });
             appendOutcome(call.id, `Tool "${call.name}" is blocked by ${persona}'s guardrails (${perm.reason}).`);
             continue;
@@ -1751,6 +1797,7 @@ export async function runChatToolLoop(
           log.info('capability_firewall_blocked', { agentId, toolName: call.name, decision: 'deny', reason: fw.reason });
           // ADR 0397 Phase 1 — decision observability (best-effort, host records it).
           try { opts.onFirewallDecision?.({ toolName: call.name, decision: 'deny', ...(fw.reason ? { reason: fw.reason } : {}), ...(fw.ruleId ? { ruleId: fw.ruleId } : {}) }); } catch { /* observability never breaks the turn */ }
+          admit(call.name, 'refused');
           await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'capability_firewall_denied', message: scrubSecretShaped(fw.reason ?? 'risky combination') } });
           appendOutcome(call.id, `Tool "${call.name}" is blocked by the capability firewall: ${fw.reason ?? 'risky combination'}.`);
           continue;
@@ -1761,6 +1808,7 @@ export async function runChatToolLoop(
           const held = pendingApprovals.find((p) => p.toolName === call.name);
           if (!held) pendingApprovals.push({ toolName: call.name, callId: call.id, input: call.input, ...(fw.origin ? { origin: fw.origin } : {}) });
           else if (fw.origin === 'policy') held.origin = 'policy';
+          admit(call.name, 'held');
           await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'capability_firewall_approval_required', message: scrubSecretShaped(fw.reason ?? 'risky combination') } });
           appendOutcome(call.id, `Tool "${call.name}" requires approval (capability firewall: ${fw.reason ?? 'risky combination'}). Requested for review, not performed; do not retry — explain it is awaiting approval.`);
           continue;
@@ -1768,6 +1816,7 @@ export async function runChatToolLoop(
       }
       const callKey = `${call.name}\u0000${computeArgsHash(call.input)}`;
       if (ranAtGeneration.get(callKey) === writeGeneration) {
+        admit(call.name, 'suppressed-repeat');
         await emit({ type: 'agent.reasoned', agentId, reasoning: `${persona} repeated ${call.name} with the same arguments; the earlier result was kept, not re-run.` });
         log.info('tool_call_repeat_suppressed', { agentId, toolName: call.name, round });
         appendOutcome(call.id, repeatedCallNote(call.name));
@@ -1777,11 +1826,13 @@ export async function runChatToolLoop(
       // taken out of the ledger first, so two turns at once cannot both run on it.
       if (opts.approvalGrant && !(await opts.approvalGrant.claimForRun(approvalOccurrenceKey))) {
         log.info('tool_approval_claim_lost', { agentId, toolName: call.name, round });
+        admit(call.name, 'refused');
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'forbidden', error: { code: 'approval_no_longer_available', message: APPROVAL_GONE_MESSAGE } });
         appendOutcome(call.id, `Tool "${call.name}" did not run: ${APPROVAL_GONE_MESSAGE} Do not retry it in this reply; tell the person.`);
         continue;
       }
       firewallSeen.push(call.name); // ADR 0135 — this tool's classes now count toward later combinations this turn
+      admit(call.name, 'executed'); // dispatched: whatever the tool then returns, it ran
       await emit({ type: 'agent.toolCalled', agentId, toolName: call.name, callId: call.id, argsHash: computeArgsHash(call.input), transport: 'native' });
       const startedAt = Date.now();
       let execOut: Awaited<ReturnType<ExecuteAgentTool>>;
@@ -1825,8 +1876,12 @@ export async function runChatToolLoop(
         const refusal = refusalOf(code, execOut.content);
         if (refusal?.toolWide) refusedTools.set(call.name, refusal.code);
         else if (refusal) refusedCalls.set(callKey, refusal.code);
+        // C6 (2026-12-20) — an abandoned turn's events are never stored, so a log line is the
+        // only trace of what each round's call did. Ids and the code only.
+        log.info('tool_call_returned', { agentId, toolName: call.name, round, status: 'error', code });
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'error', error: { code, message: scrubSecretShaped(execOut.content) }, ...(toolRan ? { durationMs: Date.now() - startedAt } : {}) });
       } else {
+        log.info('tool_call_returned', { agentId, toolName: call.name, round, status: 'ok' });
         await emit({ type: 'agent.toolReturned', agentId, toolName: call.name, callId: call.id, status: 'ok', durationMs: Date.now() - startedAt });
         if (effectOf(call.name) === 'write') roundWrites.push(call.name);
       }
@@ -1961,7 +2016,7 @@ function withReturnContract(agent: ResolvedAgentManifest): string {
  * then it applies §F confidence escalation + §D return-schema validation exactly
  * like the single-shot path.
  */
-async function runToolLoop(
+export async function runToolLoop(
   agent: ResolvedAgentManifest,
   req: AgentDispatchRequest,
   deps: LiveDispatchDeps,
@@ -2018,6 +2073,7 @@ async function runToolLoop(
       // e.g. agentRunnerNode). A `deny` blocks the call; a `require-approval` is
       // collected as a pending approval (surfaced as an escalation below).
       ...(deps.firewall ? { firewall: deps.firewall } : {}),
+      ...(deps.onAdmission ? { onAdmission: deps.onAdmission } : {}),
     },
     { callAIWithTools: deps.callAIWithTools!, executeTool: deps.executeTool! },
   );

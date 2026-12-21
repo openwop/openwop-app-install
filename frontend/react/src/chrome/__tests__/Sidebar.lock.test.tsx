@@ -10,12 +10,14 @@
  * quick-access bar projects the effective Pinned group and wires More to the
  * focus-returning primary drawer.
  */
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, cleanup, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { BoxesIcon } from '../../ui/icons/index.js';
+import { BoxesIcon, FileTextIcon } from '../../ui/icons/index.js';
 
 let lockedId: string | null = 'crm';
+/** The phone-bar cases (ADR 1267) need a second, drawer-only group. */
+let phoneNav = false;
 const LOCKED_NAME = 'Locked — unlock in the feature store';
 // Chrome that fetches on mount is stubbed (no live network in this unit test).
 vi.mock('../WorkspaceSwitcher.js', () => ({ WorkspaceSwitcher: () => null }));
@@ -24,7 +26,12 @@ vi.mock('../../auth/SignInButton.js', () => ({ SignInButton: () => null }));
 
 vi.mock('../navConfig/NavConfigProvider.js', () => ({
   useResolvedNav: () => ({
-    workspace: [{ id: 'g', headerless: true, items: [{ to: '/crm', icon: BoxesIcon, label: 'CRM', featureId: 'crm' }] }],
+    workspace: phoneNav
+      ? [
+          { id: 'pinned', headerless: true, items: [{ to: '/crm', icon: BoxesIcon, label: 'CRM', featureId: 'crm' }] },
+          { id: 'more', title: 'Workspace', items: [{ to: '/documents', icon: FileTextIcon, label: 'Documents', featureId: 'documents' }] },
+        ]
+      : [{ id: 'g', headerless: true, items: [{ to: '/crm', icon: BoxesIcon, label: 'CRM', featureId: 'crm' }] }],
   }),
 }));
 vi.mock('../../featureToggles/FeatureAccessContext.js', async (importOriginal) => ({
@@ -50,7 +57,7 @@ import { Sidebar } from '../Sidebar.js';
 // Mount at /crm so the group holding it is revealed (sections auto-reveal the
 // group with the active route), rendering its items.
 const mount = () => render(<MemoryRouter initialEntries={['/crm']}><Sidebar netOpen={false} onToggleNet={() => {}} /></MemoryRouter>);
-afterEach(() => { lockedId = 'crm'; cleanup(); });
+afterEach(() => { lockedId = 'crm'; phoneNav = false; cleanup(); });
 
 describe('Sidebar — locked feature (ADR 0419)', () => {
   it('renders the resolved product identity as one unbroken wordmark', () => {
@@ -98,3 +105,47 @@ describe('Sidebar — locked feature (ADR 0419)', () => {
     expect(document.activeElement).toBe(more);
   });
 });
+
+// ── Folded from Sidebar.mobileCurrent.test.tsx (test-file cap) ──
+/**
+ * ADR 1267 (Material 3 navigation bar) — the phone bar always shows where the
+ * person is. A bar destination lights on its own page AND on every page under
+ * it (a record under its collection), with `aria-current="page"`, by the same
+ * rule the rail uses. When the current page belongs to a destination that only
+ * the drawer lists, More lights instead; More stays unlit when a bar item is
+ * current, and on a page no destination owns.
+ *
+ * Sabotage: make the bar compare `pathname === item.to` and the child-route case
+ * fails; drop `drawerHasCurrent` from More's class and the drawer case fails.
+ */
+{
+const bar = (path: string) => {
+  render(<MemoryRouter initialEntries={[path]}><Sidebar netOpen={false} onToggleNet={() => {}} /></MemoryRouter>);
+  const quick = screen.getByRole('navigation', { name: 'Workspace quick access' });
+  return { crm: within(quick).getByRole('link', { name: 'CRM' }), more: within(quick).getByRole('button', { name: 'More' }) };
+};
+
+describe('phone navigation bar — the current destination (ADR 1267)', () => {
+  beforeEach(() => { phoneNav = true; lockedId = null; });
+
+  it('lights a bar destination on a page under it, and leaves More unlit', () => {
+    const { crm, more } = bar('/crm/deals/42');
+    expect(crm.getAttribute('aria-current')).toBe('page');
+    expect(crm.classList.contains('is-active')).toBe(true);
+    expect(more.classList.contains('is-active')).toBe(false);
+  });
+
+  it('lights More when the current page belongs to a drawer-only destination', () => {
+    const { crm, more } = bar('/documents/abc');
+    expect(crm.getAttribute('aria-current')).toBeNull();
+    expect(more.classList.contains('is-active')).toBe(true);
+    expect(more.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('lights nothing on a page no destination owns', () => {
+    const { crm, more } = bar('/somewhere-else');
+    expect(crm.getAttribute('aria-current')).toBeNull();
+    expect(more.classList.contains('is-active')).toBe(false);
+  });
+});
+}

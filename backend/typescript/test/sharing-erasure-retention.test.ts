@@ -99,30 +99,32 @@ beforeAll(async () => {
 
 describe('SHARE-2 — erasing a subject REVOKES the links they minted', () => {
   it('revokes the live ones, anonymizes the attribution, and leaves other people’s links alone', async () => {
+    // A publisher of its own: other cases mint as alice, and cases may run in any order.
+    await createMember({ tenantId: T, orgId: ORG, subject: 'dana', displayName: 'dana', roles: ['editor'] });
     await seedConversation('conv-alice');
     await seedConversation('conv-bob');
-    const alice = await createLink(T, ORG, 'alice', { resourceType: 'conversation', resourceId: 'conv-alice' });
+    const dana = await createLink(T, ORG, 'dana', { resourceType: 'conversation', resourceId: 'conv-alice' });
     const bob = await createLink(T, ORG, 'bob', { resourceType: 'conversation', resourceId: 'conv-bob' });
 
     // Both work before erasure — otherwise the assertion below proves nothing.
-    expect((await resolveShared(alice.token)).resourceType).toBe('conversation');
+    expect((await resolveShared(dana.token)).resourceType).toBe('conversation');
     expect((await resolveShared(bob.token)).resourceType).toBe('conversation');
 
-    const out = await eraseSubjectSharing(T, 'alice');
+    const out = await eraseSubjectSharing(T, 'dana');
     expect(out).toMatchObject({ revoked: 1, anonymized: 1 });
 
-    // THE DECISION, asserted: alice's link is DEAD, not merely re-attributed.
+    // THE DECISION, asserted: dana's link is DEAD, not merely re-attributed.
     // An anonymized still-working public URL would be worse than a dead one.
-    await expect(resolveShared(alice.token)).rejects.toMatchObject({ code: 'not_found' });
+    await expect(resolveShared(dana.token)).rejects.toMatchObject({ code: 'not_found' });
     // bob's is untouched — erasure is subject-scoped, not a tenant-wide purge.
     expect((await resolveShared(bob.token)).resourceType).toBe('conversation');
 
     // The ROW survives (the audit fact: "this URL stopped working on <date>"),
     // with the attribution gone and a death stamp for the age-out lane.
-    const row = await getRow(alice.tokenHash);
+    const row = await getRow(dana.tokenHash);
     expect(row).toMatchObject({ revoked: true, createdBy: 'erased' });
     expect(row?.deadAt).toBeTruthy();
-    expect(row?.createdBy).not.toBe('alice');
+    expect(row?.createdBy).not.toBe('dana');
   });
 
   it('is idempotent — the SubjectEraser contract runs it once per linked key', async () => {

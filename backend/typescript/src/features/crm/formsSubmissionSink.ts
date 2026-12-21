@@ -28,7 +28,7 @@ import type { FormDef, Submission } from '../forms/formsService.js';
 import { createHash } from 'node:crypto';
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError } from '../../types.js';
-import { createContact, deleteContact, duplicateEmailContactIdOf, getContact, resolveContactSurvivor, subjectErasureState } from './contactsService.js';
+import { captureClient, createContact, deleteContact, duplicateEmailContactIdOf, getContact, resolveContactSurvivor, subjectErasureState } from './contactsService.js';
 import { createActivity } from './crmEntitiesService.js';
 import { suppressionBlocksSend } from './suppressionService.js';
 
@@ -166,7 +166,7 @@ export function registerCrmFormsSink(): void {
       try {
         // ADR 0627 D2 — `contact.created` fires inside `createContact` (this lane emitted nothing before).
         const actor = `system:forms:${form.formId}`;
-        const contact = await createContact({ contactId: contactIdOf(submission), tenantId: submission.tenantId, name: mapped.name, ...(mapped.email ? { email: mapped.email } : {}), ...(mapped.company ? { company: mapped.company } : {}), leadSource: leadSourceOf(form, submission.meta), actor });
+        const contact = await createContact({ contactId: contactIdOf(submission), tenantId: submission.tenantId, ...(await captureClient(submission.tenantId, form.orgId)), name: mapped.name, ...(mapped.email ? { email: mapped.email } : {}), ...(mapped.company ? { company: mapped.company } : {}), leadSource: leadSourceOf(form, submission.meta), actor });
         return { contactId: contact.contactId, contactCreated: true, undo: async () => { await deleteContact(contact.contactId, { actor }); } }; // ADR 0860 D7 — the ONLY branch that may link a session
       } catch (err) {
         // ADR 0627 D6 — a repeat submission from an address that already has a

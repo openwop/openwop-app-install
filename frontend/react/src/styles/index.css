@@ -7,6 +7,11 @@
  *   2. the legacy monolith — shrinking tranche by tranche
  *      2b. feature-owned stylesheets (ADR 1031 P2, generated import list)
  *   3. ADR 0510 primitives — post-monolith additions (styles/primitives/)
+ *      3b. the Material 3 app look (ADR 1267), app-scoped, zero added weight;
+ *          material3-<area>.css files follow material3.css
+ *      3b. the Material 3 app look (ADR 1267), app-scoped, zero added weight
+ *          (material3.css, then one file per component area)
+ *          one material3-<area>.css per component wave after it
  */
 @import './foundations/tokens.css';
 @import './global.css';
@@ -18,5 +23,12 @@
 @import './features/visitor-consent.css';
 @import './chrome/admin.css';
 @import './primitives/adr0510.css';
+@import './primitives/material3.css';
+@import './primitives/material3-surfaces.css';
+@import './primitives/material3-text.css';
+@import './primitives/material3-selection.css';
+@import './primitives/material3-overlays.css';
+@import './primitives/material3-controls.css';
+@import './primitives/material3-nav.css';
 @import './features/showcase.css';
 @import './features/claude-code.css';

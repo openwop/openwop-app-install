@@ -61,6 +61,7 @@ export async function prepare(ctx) {
   const records = Array.isArray(i.records) ? i.records : [];
   if (!syncId) return { status: 'failed', error: { code: 'validation_error', message: 'syncId is required.' } };
   const r = await ds.prepare({ syncId, records });
+  if (r && r.error === 'sync_disabled') return { status: 'failed', error: { code: 'sync_disabled', message: 'this destination sync is paused; turn it back on before running it.' } };
   if (r && r.error) return { status: 'failed', error: { code: 'not_found', message: 'destination sync not found.' } };
   return { status: 'success', outputs: r };
 }
@@ -90,6 +91,7 @@ export async function prepareOnward(ctx) {
       not_openwop_host: "destination sync is not an 'openwop-host' sync.",
       not_configured: 'this openwop-host sync has no peerIngestUrl configured.',
       destination_mismatch: "the run's peerIngestUrl is not this sync's configured peer ingest URL; egress only goes where the sync is configured to send.",
+      sync_disabled: 'this destination sync is paused; turn it back on before running it.',
     };
     return { status: 'failed', error: { code: r.error, message: messages[r.error] ?? 'onward preparation failed.' } };
   }
@@ -132,6 +134,7 @@ export async function warehouseLoad(ctx) {
     case 'dry_run':
       return { status: 'success', outputs: { status: 'draft_run', wouldLoad: r.wouldLoad, loaded: 0, rows: r.rows, ...(r.nextCursor !== undefined ? { nextCursor: r.nextCursor } : {}) } };
     case 'disabled':
+      if (r.reason === 'sync_disabled') return { status: 'failed', error: { code: 'sync_disabled', message: 'this destination sync is paused; turn it back on before running it.' } };
       return { status: 'failed', error: { code: 'policy_disabled', message: 'The warehouse.load action policy is disabled for this tenant.' } };
     case 'no_connection':
       return { status: 'failed', error: { code: 'no_connection', message: 'No bigquery-write connection for the acting user.' } };

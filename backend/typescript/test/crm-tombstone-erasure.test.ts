@@ -107,8 +107,8 @@ describe('ADR 0627 D4b — erasing the survivor reaches its tombstones', () => {
     expectAnonymized(tomb, 'source tombstone');
     expect(tomb!.mergedInto, 'it stays a tombstone (provenance)').toBe(survivor);
     // The absorbed address is not resolvable to anyone anymore.
-    expect(await resolveContactIdByIdentifier(T, 'email', 'dup@acme.test')).toBeNull();
-    expect(await resolveContactIdByIdentifier(T, 'email', 'keep@acme.test')).toBeNull();
+    expect(await resolveContactIdByIdentifier(T, 'email', 'dup@acme.test', {})).toBeNull();
+    expect(await resolveContactIdByIdentifier(T, 'email', 'keep@acme.test', {})).toBeNull();
     // And the merge-event snapshot (which held the source's email) is tombstoned too.
     const ev = (await listMergeEvents(T)).find((e) => e.sourceId === source)!;
     expect(ev.absorbedIdentifiers.length).toBeGreaterThan(0);

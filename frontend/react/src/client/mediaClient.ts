@@ -125,13 +125,29 @@ export async function fileToContentPart(file: File, owner?: UploadOwner): Promis
   }
 
   // Large file → upload to the durable host store, reference by URL.
+  let url: string;
+  try {
+    url = await uploadMediaAsset(dataBase64, mimeType, file.name, owner);
+  } catch (err) {
+    throw new Error(`Couldn't attach "${file.name}": ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return isImage
+    ? { type: 'image', mimeType, url, alt: file.name }
+    : { type: 'file', mimeType, url, name: file.name };
+}
+
+/** Store bytes in the durable host media store (`media/upload`) and return the
+ *  tenant-scoped asset URL. Throws with the server's message (or the status) on a
+ *  refusal. Shared by chat attachments and the Podcast Studio's recording upload
+ *  (ADR 0562 P3b), so there is one upload path. */
+export async function uploadMediaAsset(dataBase64: string, mimeType: string, name: string, owner?: UploadOwner): Promise<string> {
   const res = await fetch(
     `${config.baseUrl}/host/openwop-app/media/upload`,
     fetchOpts({
       method: 'POST',
       headers: { ...authedHeaders(), 'content-type': 'application/json' },
       body: JSON.stringify({
-        contentBase64: dataBase64, contentType: mimeType, name: file.name,
+        contentBase64: dataBase64, contentType: mimeType, name,
         ...(owner?.orgId ? { orgId: owner.orgId } : {}),
         ...(owner?.ownerSubject ? { ownerSubject: owner.ownerSubject } : {}),
       }),
@@ -143,10 +159,7 @@ export async function fileToContentPart(file: File, owner?: UploadOwner): Promis
       const body = (await res.json()) as { message?: string };
       if (body.message) msg = body.message;
     } catch { /* keep the status-derived message */ }
-    throw new Error(`Couldn't attach "${file.name}": ${msg}`);
+    throw new Error(msg);
   }
-  const json = (await res.json()) as { url: string };
-  return isImage
-    ? { type: 'image', mimeType, url: json.url, alt: file.name }
-    : { type: 'file', mimeType, url: json.url, name: file.name };
+  return ((await res.json()) as { url: string }).url;
 }

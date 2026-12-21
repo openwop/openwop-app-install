@@ -1,6 +1,6 @@
 {
   "name": "vendor.openwop-app.email.agents",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "kind": "node",
   "description": "Email feature agent pack — a copywriter agent that drafts/optimizes campaign subject + body (the baseline's email.generate / email.optimize). Tool-allowlisted to the registered openwop:email.* chat tools (get-campaign read, save-draft write, submit-for-review write); it drafts copy and may submit a draft for review, but it can never approve or send. Mirrors vendor.openwop-app.kb.agents.",
   "author": "OpenWOP App",

@@ -42,6 +42,13 @@ grounding honesty. Today:
    **fails closed** with a structured `grounding_insufficient` output (recorded as the node result —
    replay-safe), never a silent ungrounded draft. `kb.rag` gains `minScore` + returns
    `coverage: 'ok' | 'thin' | 'none'`.
+
+   > **Correction 2026-12-19 (Campaign Studio KNO-07).** Strict failed closed on `none` only, so
+   > one matching passage (`thin`) was enough to generate a kernel or a channel under it. The
+   > requirement is "refuse when coverage is thin", so under `strict` the kernel and channel
+   > nodes now refuse `thin` as well, with `grounding_insufficient` naming the coverage.
+   > `best-effort` still writes on one passage. Witness: `campaign-grounding-policy.test.ts`
+   > (both nodes' coverage cases).
 3. **Confidence surfaced (CSG-KB-7).** The `coverage` classification + per-citation scores ride the
    artifact payload; FE renders a confidence chip on kernel/draft cards (chip + label, never color
    alone).

@@ -35,7 +35,7 @@ declarePiiFields('intentLedger.entry', ['goal', 'sampleGoal']);
 
 const store = new DurableCollection<IntentLedger>('intent-ledger:ledgers', (l) => `${l.tenantId}:${l.conversationId}`);
 declareCollection('intent-ledger:ledgers', { // ADR 1169 P2
-  owner: 'intent-ledger', description: 'The one mission ledger of a conversation: model-summarized goal, allowed, forbidden and approval-gated tools, success criteria, TTL, status and the approving or rejecting user', tenantKey: 'id-prefix', pii: ['goal', 'approvedBy', 'rejectedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it that no longer govern' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+  owner: 'intent-ledger', description: 'The one mission ledger of a conversation: model-summarized goal, allowed, forbidden and approval-gated tools, success criteria, TTL, status and the approving or rejecting user', tenantKey: 'id-prefix', pii: ['goal', 'approvedBy', 'rejectedBy'], erasure: 'eraser', eraser: 'eraseIntentLedgerSubject', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it that no longer govern' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
 });
 const MAX_ITEMS = 50;
 

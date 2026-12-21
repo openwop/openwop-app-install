@@ -19,7 +19,7 @@ import { personalTenantOf } from '../../../host/requestSubject.js';
 import { checkEntitlement } from '../../../host/entitlementSeam.js';
 import { requireFeatureEnabled, requireOrgScope, tenantOf } from '../../featureRoute.js';
 import { resolveCallerUser } from '../../users/usersGuards.js';
-import { getContact } from '../contactsService.js';
+import { claimContactForClient, contactViewerForRequest } from '../contactVisibility.js';
 import { LEAD_INTEL_TOGGLE } from './constants.js';
 import { admitLeadDispatch } from './runAdmission.js';
 import { getAssessmentForRun } from './assessment.js';
@@ -98,10 +98,11 @@ export function registerLeadIntelRoutes(deps: RouteDeps): void {
       const { tenantId, orgId, userId } = await authorizeLeadClient(req, 'workspace:write');
       const body = (req.body ?? {}) as { contactId?: unknown; source?: unknown };
       const contactId = typeof body.contactId === 'string' ? body.contactId : '';
-      const contact = contactId ? await getContact(contactId) : null;
-      if (!contact || contact.tenantId !== tenantId || contact.mergedInto) {
-        throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId });
-      }
+      if (!contactId) throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId });
+      // ADR 1256 D2 (#7117 post-merge review) — the same guard as lead convert: the
+      // caller must be able to change the contact, another client's contact is
+      // refused, and a not-assigned one is assigned to this client as it binds.
+      await claimContactForClient({ tenantId, orgId, contactId, viewer: await contactViewerForRequest(req), actor: userId });
       const source = (LEAD_SOURCES as readonly string[]).includes(body.source as string) ? body.source as LeadSource : 'manual';
       const out = await bindLead({ tenantId, orgId, contactId, source, boundBy: userId });
       res.status(out.created ? 201 : 200).json(out);

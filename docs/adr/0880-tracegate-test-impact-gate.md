@@ -298,6 +298,82 @@ Full application gate and merge evidence are still required for this repair.
 blobs are immutable and content-addressed, so the union is always correct;
 each host owns its own log files.
 
+> **DECIDED 2026-12-19 (user, release manager session 76): another host's full
+> runs count here, but only on a tree in this checkout's history.** Gates on the
+> Air ran whole lanes because `lastFullHours` read only the Air's own
+> `full-<host>.tsv`, while MacBook-Pro-48 had green full runs the Air never saw:
+> `sync` did not carry `full-*.tsv`. It does now, in the same way as the other
+> logs: other hosts' files come in, ours goes out, and our own name is never
+> pulled over.
+>
+> A full row is a licence. It lets the next 24 h of gates enforce, which skips the
+> two STALE checks and the miss sweep a subset cannot make. So a foreign row must
+> be one this gate can trust. The rule (`scripts/lib/tracegate-full.mjs`, read by
+> both `modeDecision` and `lib/train-delta.mjs`, so the ADR 1229 D3 delta re-gate
+> applies it too):
+>
+> - **Our own rows count as before.** Nothing changes for one machine.
+> - **A foreign row counts** when its `head` resolves here to a commit that is an
+>   ancestor of (or equal to) the commit being gated, **or** its `tree` is the
+>   tree of one of that commit's last 1000 commits. The tree case exists because a
+>   merge train gates a merge commit it never pushes. GitHub lands a different
+>   commit with the same tree (`merge-train.sh` checks this), so the head alone
+>   would never resolve. `full-done` therefore records the full tree id as a
+>   fourth column, and it upgrades an old three-column log's header in place.
+> - **A foreign row is ignored** when its commit is unknown here and its tree is
+>   not in our history (an unmerged branch, a PR head), when it has no usable
+>   commit, or when it is dated more than 10 minutes in the future, which would
+>   hold the clock open. Any git failure means "not trusted".
+>
+> A foreign row never makes a gate run LESS than its own evidence allows on any
+> other axis: the entry bar, the miss policy and footprint reuse are unchanged,
+> and tombstones still travel and still win (ADR 1237 P3). Tests:
+> `scripts/test-tracegate.mjs` (the "Sync carries full-*.tsv" block) and the
+> train-delta cases in `scripts/test-merge-train-flaky.sh`.
+>
+> **The `gs://` transport the same decision asked for was NOT built.** MEASURED
+> on the Air's live ledger the same day: `fp/` 1.0 GB in 32,364 files, `blobs/`
+> 7.9 GB in 453,060 files, `mods/` 24 MB in 5,974 files, `tomb/` 1.2 MB in 300
+> files, so about 9 GB in about 491,700 objects. Even the last 72 h (all a
+> footprint can be reused for) is about 1.24 GB in about 52,700 objects. That is
+> past the bar set for a bucket sync (about 2 GB or about 200,000 objects), so the
+> build stopped there, as the decision said to. The full logs alone are a few KB.
+> The ADR 1237 proof store (`export --to gs://…` / `import --from gs://…`)
+> already shares the useful footprints through a bucket, age-bounded. The cheap
+> way to carry `full-*.tsv` through a bucket is to add it there, or a logs-only
+> `gs://` sync. Either is left to the user.
+>
+> > **DECIDED 2026-12-19 (user, release manager session 76): the proof store
+> > carries the full logs (#7091).** `export` writes only `full-<this host>.tsv`
+> > (rows within 72 h, hashed in `STORE.json`); `import` takes only the exporting
+> > host's file, never our own name and never a third host's, and the rule above
+> > still decides on read.
+> >
+> > **Host names compare case-folded (review of #7091).** On APFS, the default on
+> > both Macs, `full-davids-air.tsv` and `full-Davids-Air.tsv` are one file. A store
+> > or a sync peer naming a case-variant of our host wrote over our own log, whose
+> > rows count without the rule: the reviewer took `lastFullHours` from 76.5 h to
+> > 0.003 h with a row on a commit that does not exist. Import and sync now refuse
+> > our name in any case, and `full-done` seals our log (`full-<host>.seal`, a
+> > sha256 that never travels), so a log changed behind it is judged as foreign.
+> > **CORRECTED 2026-12-20 (second review of #7091): two holes remained, both
+> > reproduced.** The sync's any-case rsync patterns knew only ASCII case, and APFS
+> > also folds U+017F (long s) and the Kelvin sign, so `full-davidſ-air.tsv` still
+> > landed on our log. Sync now pulls peers' logs into a staging directory and moves
+> > in only ASCII `<log>-<host>.tsv` names whose host is not ours case-folded (for
+> > ASCII names APFS folding is exactly ASCII case); the store's importer requires
+> > an ASCII host too. And an UNSEALED log was trusted, while every log is unsealed
+> > when this lands: a forged row there reset the clock, so the full lane that would
+> > seal it never ran. An unsealed log is now judged as foreign (its rows still
+> > count on our own history), only a sealed log is exported, and `full-done` keeps
+> > only the rows that pass the foreign rule before it seals. Cost: at most one
+> > extra full lane per host.
+> >
+> > The edge this leaves: renaming a Mac in a way that changes only letter case
+> > makes its own log foreign to it (on APFS the file keeps its old spelling). Its
+> > rows then count only under the rule above, which a machine's own full runs on
+> > its own history meet; a row from an unpushed local branch no longer would.
+
 ## Soundness: what a footprint does NOT see (and what catches it)
 
 | Input | Seen? | Backstop |

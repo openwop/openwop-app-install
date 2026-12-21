@@ -30,7 +30,26 @@ its own.
   is the source research notebook. Use it **only when the user has confirmed** the
   notebook, the episode profile, and the briefing. Requires workspace write access.
 
+- `openwop:podcasts.ingest` — bring in an episode the user **recorded elsewhere**,
+  from an audio file they **uploaded**. Inputs: `{ audioUrl, notebookId, title?, orgId? }`
+  → `{ episodeId, runId, status }`. `audioUrl` is the workspace link of the uploaded
+  file (it starts with `/host/openwop-app/assets/`); `notebookId` is the project the
+  episode belongs to. The run transcribes the audio, drafts a title, description and
+  chapters, then **waits for the user to approve the draft** in this chat. Nothing is
+  saved to the episode before that, and it never publishes. It works only when the
+  workspace has turned on bringing in recorded audio (`feature_disabled` otherwise).
+
 You MAY NOT call any other tool.
+
+## Bringing in a recording
+
+When the user wants to bring in a recording, ask them to upload the audio file with
+**Bring in a recording** in the Podcast Studio: it uploads the file and opens this
+chat with its link and project filled in. Chat attachments do not take audio files. Never pass an outside link: only the workspace link of an upload works,
+and `ingest` refuses anything else (`audio_not_found`). After you call it, tell the
+user the draft will appear for their review in this chat. Do not describe the
+transcript or the draft before the run shows them. If they reject the draft, nothing
+changes on the episode.
 
 ## How to work
 

@@ -63,6 +63,7 @@ import { createAgentEvalRun, callerFromRequest } from '../host/evals/createEvalR
 import { requireAgentEvalsEnabled } from '../host/evals/access.js';
 import { isAgentEvalRun } from '../host/evals/agentEvalRun.js';
 import { isCollaboratorTurnRun } from '../host/collaboratorTurn.js';
+import { isAnonSurfaceRun } from '../host/anonymousActor.js';
 import { isHostManagedRun } from '../host/hostRunInterrupts.js';
 import { launchSubjectOf } from '../features/featureRoute.js';
 import { approvalGatesWithGroupRole, validateApproverResolvability } from '../host/approverResolution.js';
@@ -1841,6 +1842,11 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       if (isAgentEvalRun(run)) {
         throw new OpenwopError('conflict', 'An eval run cannot be paused; start a new eval run (with configurable.baselineRunId to compare).', 409, { runId: run.runId, reason: 'eval_run_not_forkable' });
       }
+      // ADR 1264 D5 — a visitor's run is a tool-turn anchor, not a graph a member
+      // may drive.
+      if (isAnonSurfaceRun(run)) {
+        throw new OpenwopError('conflict', 'An anonymous visitor\'s run cannot be paused.', 409, { runId: run.runId, reason: 'anon_run_not_forkable' });
+      }
       const body = (req.body ?? {}) as { reason?: unknown; drainPolicy?: unknown };
       const drainPolicy = body.drainPolicy === undefined ? 'drain-current-node' : body.drainPolicy;
       if (drainPolicy !== 'immediate' && drainPolicy !== 'drain-current-node') {
@@ -1899,6 +1905,11 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       }
       if (isAgentEvalRun(run)) {
         throw new OpenwopError('conflict', 'An eval run cannot be resumed; start a new eval run (with configurable.baselineRunId to compare).', 409, { runId: run.runId, reason: 'eval_run_not_forkable' });
+      }
+      // ADR 1264 D5 — a visitor's run is a tool-turn anchor, not a graph a member
+      // may drive.
+      if (isAnonSurfaceRun(run)) {
+        throw new OpenwopError('conflict', 'An anonymous visitor\'s run cannot be resumed.', 409, { runId: run.runId, reason: 'anon_run_not_forkable' });
       }
       const body = (req.body ?? {}) as { reason?: unknown };
       if (body.reason !== undefined && typeof body.reason !== 'string') {
@@ -1972,6 +1983,15 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       // (replay or branch would dispatch the outsider's message as the member).
       if (isCollaboratorTurnRun(sourceRun)) {
         throw new OpenwopError('conflict', 'A project collaborator\'s conversation cannot be forked.', 409, { runId: sourceRun.runId, reason: 'collab_run_not_forkable' });
+      }
+      // ADR 1264 D5 — the same reason for a public-surface visitor's run: a member's
+      // replay or branch would re-dispatch a stranger's message, and any granted
+      // tool, under the member's authority. Refused before the definition is
+      // resolved, so the refusal does not depend on the synthetic workflowId
+      // resolving to nothing. A held visitor write is applied on approval against
+      // the same run, never by a fork.
+      if (isAnonSurfaceRun(sourceRun)) {
+        throw new OpenwopError('conflict', 'An anonymous visitor\'s run cannot be forked.', 409, { runId: sourceRun.runId, reason: 'anon_run_not_forkable' });
       }
       // Partial on the wire: `fromSeq` is omittable for replay mode (see
       // the replay-mode default below), so don't pretend the inbound body

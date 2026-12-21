@@ -34,7 +34,8 @@
  *     count of observations and days, which both lanes passed long ago.)
  *
  * It reads the ledger's logs (full-, misses-, triage-, escalations-*.tsv)
- * read-only, and calls nothing in tracegate.mjs.
+ * read-only, and calls nothing in tracegate.mjs (its full-run rule is the shared
+ * lib/tracegate-full.mjs).
  *
  *   node scripts/lib/train-delta.mjs decide --old <commit> --new <commit> [--root <dir>]
  *
@@ -44,6 +45,7 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { lastFullHours as lastTrustedFullHours } from './tracegate-full.mjs';
 
 export const LANES = ['backend', 'frontend'];
 export const FULL_RUN_MAX_HOURS = 24;     // tracegate.mjs FULL_RUN_MAX_HOURS
@@ -73,9 +75,10 @@ export function readTsv(dir, prefix) {
   }
   return rows;
 }
-export function lastFullHours(dir, lane, now = Date.now()) {
-  const at = readTsv(dir, 'full-').filter((r) => r.lane === lane).map((r) => Date.parse(r.at)).filter(Number.isFinite);
-  return at.length ? (now - Math.max(...at)) / 3_600_000 : Infinity;
+// Same rule as the gate (lib/tracegate-full.mjs): another host's full run counts
+// only when its tree is in the rebuilt train's history (ADR 0880 D8 note 2026-12-19).
+export function lastFullHours(dir, lane, now = Date.now(), root = process.cwd(), against = 'HEAD') {
+  return lastTrustedFullHours(dir, lane, { root, against, now });
 }
 // A prediction error the lane has not cleared: the latest verdict per (lane,
 // file, head) decides, as in tracegate.mjs entryBar. A `hole` (triage or
@@ -112,7 +115,7 @@ export function decide({ root, oldRef, newRef, env = process.env, now = Date.now
   if (unsure.length) return { ...none(`main's new commits change what Tracegate cannot see or how every test runs: ${unsure.slice(0, 5).join(', ')}${unsure.length > 5 ? ` (+${unsure.length - 5})` : ''}`), paths: paths.length };
   const dir = ledgerDir(root);
   for (const l of LANES) {
-    const h = lastFullHours(dir, l, now);
+    const h = lastFullHours(dir, l, now, root, newRef);
     if (!(h < FULL_RUN_MAX_HOURS)) { why.push(`${l}: its last complete full run is ${Number.isFinite(h) ? `${Math.round(h)} h` : 'not recorded'} old (≥ ${FULL_RUN_MAX_HOURS} h), so it keeps its own mode and the daily full run happens`); continue; }
     const holes = recentHoles(dir, l, now);
     if (holes.length) { why.push(`${l}: ${holes.length} uncleared prediction error(s) in the last ${HOLE_WINDOW_DAYS} days (${holes[0].why}: ${holes[0].file} at ${holes[0].head}) keep selection suspended`); continue; }

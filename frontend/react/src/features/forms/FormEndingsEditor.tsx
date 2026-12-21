@@ -29,19 +29,20 @@ export function endingLinkOk(raw: string | undefined): boolean {
   try { const u = new URL(s); return u.protocol === 'https:' && !u.username && !u.password && s.length <= 2_000; } catch { return false; }
 }
 
-export type EndingProblem = 'controller' | 'operator' | 'option' | 'value' | 'message' | 'link';
+export type EndingProblem = 'controller' | 'operator' | 'option' | 'value' | 'message' | 'link' | 'redirect';
 /** Why this ending cannot be saved as it stands, or null. */
 export function endingProblem(fields: ReadonlyArray<EditorField>, ending: FormEnding): EndingProblem | null {
   // An ending may depend on any question, so it is judged as a field placed after all of them.
   const rule = whenProblem([...fields, { key: '__ending__', label: '__ending__', type: 'text', when: ending.when }], fields.length);
   if (rule) return rule;
   if (!ending.message.trim() || ending.message.length > ENDING_MESSAGE_MAX) return 'message';
-  return endingLinkOk(ending.linkUrl) ? null : 'link';
+  if (!endingLinkOk(ending.linkUrl)) return 'link';
+  return ending.redirect && !ending.linkUrl?.trim() ? 'redirect' : null;
 }
 
 /** Endings as the server stores them: trimmed, with an empty link left out. */
 export function endingsForSave(endings: ReadonlyArray<FormEnding>): FormEnding[] {
-  return endings.map((e) => ({ when: e.when, message: e.message.trim(), ...(e.linkUrl?.trim() ? { linkUrl: e.linkUrl.trim() } : {}) }));
+  return endings.map((e) => ({ when: e.when, message: e.message.trim(), ...(e.linkUrl?.trim() ? { linkUrl: e.linkUrl.trim() } : {}), ...(e.redirect && e.linkUrl?.trim() ? { redirect: true } : {}) }));
 }
 
 /** Endings after a question's key changed from `oldKey` to `newKey`. */
@@ -115,6 +116,11 @@ export function FormEndingsEditor({ fields, endings, onChange }: {
             <label className="u-label-sm">{t('endingLinkLabel')}
               <input type="url" inputMode="url" value={e.linkUrl ?? ''} onChange={(ev) => set(i, { linkUrl: ev.target.value })} placeholder="https://" aria-invalid={problem === 'link' || undefined} />
             </label>
+            <label className="u-label-sm">
+              <input type="checkbox" checked={e.redirect === true} onChange={(ev) => set(i, { redirect: ev.target.checked })} aria-describedby={`form-ending-redirect-hint-${i}`} data-testid="form-ending-redirect" />
+              {' '}{t('endingRedirectLabel')}
+            </label>
+            <p className="u-label-sm muted u-m-0" id={`form-ending-redirect-hint-${i}`}>{t('endingRedirectHint')}</p>
             {problem ? <p className="u-label-sm u-m-0" role="status" data-testid="form-ending-problem">{t(`endingProblem_${problem}`)}</p> : null}
           </div>
         );

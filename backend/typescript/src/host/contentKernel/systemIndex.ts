@@ -101,11 +101,11 @@ interface BuiltRow { k: string; tenantId: string; type: string; builtAt: string;
 const INDEX_SHAPE = { tenantKeyed: true, derived: true } as const;
 const markers = new DurableCollection<MarkerRow>('entity:sysidx', (r) => r.k, undefined, undefined, undefined, undefined, INDEX_SHAPE);
 declareCollection('entity:sysidx', { // ADR 1169 P2
-  owner: 'entities', description: 'One declared-index marker of a system or store row, with query dimensions in the key and a small projection; kanban markers carry the assignee user id', tenantKey: 'id-prefix', pii: ['k', 'p'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'derived from its row; rewritten or deleted with it' },
+  owner: 'entities', description: 'One declared-index marker of a system or store row, with query dimensions in the key and a small projection; kanban markers carry the assignee user id', tenantKey: 'id-prefix', pii: ['k', 'p'], erasure: 'eraser', eraser: 'eraseSubjectKanban', retention: { kind: 'permanent', reason: 'derived from its row; rewritten or deleted with it' },
 });
 const manifests = new DurableCollection<ManifestRow>('entity:sysidx-manifest', (r) => r.k, undefined, undefined, undefined, undefined, INDEX_SHAPE);
 declareCollection('entity:sysidx-manifest', { // ADR 1169 P2
-  owner: 'entities', description: 'The list of index marker keys one row currently has, with its projection hash and counted weight', tenantKey: 'id-prefix', pii: ['keys'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'derived from its row; rewritten or deleted with it' },
+  owner: 'entities', description: 'The list of index marker keys one row currently has, with its projection hash and counted weight', tenantKey: 'id-prefix', pii: ['keys'], erasure: 'eraser', eraser: 'eraseSubjectKanban', retention: { kind: 'permanent', reason: 'derived from its row; rewritten or deleted with it' },
 });
 const pending = new DurableCollection<PendRow>('entity:sysidx-pend', (r) => r.k, undefined, undefined, undefined, undefined, INDEX_SHAPE);
 declareCollection('entity:sysidx-pend', { // ADR 1169 P2

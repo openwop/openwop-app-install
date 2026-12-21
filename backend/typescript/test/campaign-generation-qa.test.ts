@@ -45,8 +45,9 @@ import {
   PLATFORM_LIMITS, AD_FIELD_SCHEMA_MAX, validateAdVariants, validateSocialPosts, truncateAt, truncateCited, strictClaimFailures, adPlatformOf, socialPlatformOf,
   findNearDuplicates, readabilityBand, findUnsupportedClaims, verifyClaims,
 } from '../../../packs/feature.campaign-channels.nodes/platformLimits.mjs';
-import { nodes as channelNodes, CHANNEL_SPEC } from '../../../packs/feature.campaign-channels.nodes/index.mjs';
+import { nodes as channelNodes, CHANNEL_SPEC, claimTextsOf, strictClaimFields, offerTermIssues } from '../../../packs/feature.campaign-channels.nodes/index.mjs';
 import { stripSourceMarkers } from '../src/host/contentRules/sourceMarkers.js';
+import { foldChannelChecks } from '../src/features/campaign-orchestration/channelChecks.js';
 import { findGenericPhrases, distinctTextCount, GENERIC_PHRASES } from '../src/host/contentRules/similarity.js';
 
 // ADR 1020 D3 — `enabledChannels` lists every channel. A chain that sets
@@ -648,6 +649,83 @@ describe('per-claim claim-verdict verification (ADR 0355 decision 2)', () => {
     expect(ok.status, JSON.stringify(ok.error)).toBe('success');
     expect((await run('40% faster picking')).status).toBe('failed');
   });
+
+  // KNO-07 (ADR 0355 correction 2026-12-19) — under strict grounding a claim that
+  // still fails after the one repair is WITHHELD: taken out of its field and listed
+  // on the draft with the evidence it needs. The draft fails only when leaving a
+  // claim out would empty a field the draft needs.
+  const strictRun = (channel: string, data: Record<string, unknown>, ai = vi.fn(async () => ({ data }))) => ({ ai, run: channelNodes['feature.campaign-channels.nodes.generate']({
+    features: { 'campaign-brief': briefFeature({ groundingPolicy: 'strict', kbCollectionId: 'kc1' }), kb: kbWith([{ text: 'Benchmarks show 2x throughput.' }]) },
+    callAI: ai, inputs: { briefId: 'b1', channel },
+  }) });
+
+  it('(j) a failing claim beside other words is withheld, named with the evidence it needs, and the reviewer still gets the draft', async () => {
+    const data = { title: 'Calm picking', sections: [
+      { type: 'hero', heading: 'Pick calmly', body: 'Teams pick without rushing. We are 99% faster [src_1]. Shifts end on time.' },
+      { type: 'features', heading: 'Throughput', body: 'Get 2x throughput [src_1]. Cut errors by 30%.' },
+    ] };
+    const { ai, run } = strictRun('landing_page', data);
+    const out = await run;
+    expect(out.status, JSON.stringify(out.error)).toBe('success');
+    expect(ai).toHaveBeenCalledTimes(2); // the one repair was tried first
+    const draft = out.outputs!.draft as { sections: Array<{ body: string }>; withheldClaims: unknown[] };
+    expect(draft.sections[0]!.body).toBe('Teams pick without rushing. Shifts end on time.');
+    expect(draft.sections[1]!.body).toBe('Get 2x throughput [src_1].');
+    expect(draft.withheldClaims).toEqual([
+      { field: 'sections[0].body', claim: 'We are 99% faster [src_1].', reason: 'unsupported', evidenceNeeded: 'A knowledge-base passage that states "99%".' },
+      { field: 'sections[1].body', claim: 'Cut errors by 30%.', reason: 'uncited', evidenceNeeded: 'A [src_N] citation to a retrieved knowledge-base passage that states it.' },
+    ]);
+    const report = out.outputs!.qualityReport as { issues: Array<{ dimension: string; severity: string; description: string }>; claimVerdicts: Array<{ verdict: string }> };
+    expect(report.issues).toContainEqual(expect.objectContaining({ dimension: 'factCheck', severity: 'warning', code: 'claims_withheld', description: expect.stringContaining('2 claim(s) left out'),
+      claims: ['We are 99% faster [src_1]. (A knowledge-base passage that states "99%".)', 'Cut errors by 30%. (A [src_N] citation to a retrieved knowledge-base passage that states it.)'] }));
+    // The verdicts are taken on the draft the reviewer sees: nothing left fails.
+    expect(report.claimVerdicts.filter((v) => v.verdict !== 'supported')).toEqual([]);
+    // The campaign page's claims check (GEN-05) warns, and lists each withheld claim.
+    const claims = foldChannelChecks('landing_page', out.outputs as Record<string, unknown>).checks.find((c) => c.name === 'claims')!;
+    expect(claims.state).toBe('warn');
+    expect(claims.findings.flatMap((f) => f.items ?? [])).toEqual([
+      'We are 99% faster [src_1]. (A knowledge-base passage that states "99%".)',
+      'Cut errors by 30%. (A [src_N] citation to a retrieved knowledge-base passage that states it.)',
+    ]);
+  });
+
+  it('(k) an optional field left with no words is dropped, never a failure; a needed one fails and names the field', async () => {
+    const email = { emails: [{ position: 1, subjectLines: ['Pick calmly'], previewText: 'We are 99% faster [src_1].', body: 'Teams pick without rushing.' }] };
+    const ok = await strictRun('email_sequence', email).run;
+    expect(ok.status, JSON.stringify(ok.error)).toBe('success');
+    const d = ok.outputs!.draft as { emails: Array<Record<string, unknown>>; withheldClaims: Array<{ field: string }> };
+    expect(d.emails[0]).not.toHaveProperty('previewText');
+    expect(d.withheldClaims.map((w) => w.field)).toEqual(['emails[0].previewText']);
+    const ad = { platformSets: [{ platform: 'google', variants: [{ headline: 'Now 99% faster [src_1]', description: 'ok' }] }] };
+    const bad = await strictRun('ad_variants', ad).run;
+    expect(bad).toMatchObject({ status: 'failed', error: { code: 'grounding_insufficient', details: { emptied: ['platformSets[0].variants[0].headline'] } } });
+    expect(bad.error?.message).toContain('Leaving them out would empty platformSets[0].variants[0].headline');
+  });
+
+  it('(l) best-effort never withholds: the claim stays, as a warning', async () => {
+    const data = { title: 'T', sections: [{ type: 'hero', heading: 'H', body: 'Calm. We are 99% faster [src_1].' }] };
+    const out = await channelNodes['feature.campaign-channels.nodes.generate']({
+      features: { 'campaign-brief': briefFeature({ kbCollectionId: 'kc1' }), kb: kbWith([{ text: 'Benchmarks show 2x throughput.' }]) },
+      callAI: async () => ({ data }), inputs: { briefId: 'b1', channel: 'landing_page' },
+    });
+    const draft = out.outputs!.draft as { sections: Array<{ body: string }>; withheldClaims?: unknown };
+    expect(draft.sections[0]!.body).toBe('Calm. We are 99% faster [src_1].');
+    expect(draft.withheldClaims).toBeUndefined();
+  });
+
+  it('the fields strict withholding walks are exactly the fields strict checking reads, for every channel', () => {
+    const drafts: Record<string, Record<string, unknown>> = {
+      ad_variants: { platformSets: [{ platform: 'g', variants: [{ headline: 'h1', description: 'd1' }, { headline: 'h2', description: '' }] }, { platform: 'm', variants: [{ headline: 'h3', description: 'd3' }] }] },
+      social_posts: { posts: [{ platform: 'x', content: 'c1' }, { platform: 'y', content: 'c2' }] },
+      email_sequence: { emails: [{ subjectLines: ['s1', 's2'], previewText: 'p1', body: 'b1' }, { subjectLines: [], body: 'b2' }] },
+      landing_page: { title: 't', metaDescription: 'm', sections: [{ heading: 'h', body: 'b' }, { heading: 'h2', body: '' }] },
+      creative_briefs: { briefs: [{ sceneDescription: 'scene', messagingContext: 'msg' }, { messagingContext: 'msg2' }] },
+    };
+    for (const [channel, draft] of Object.entries(drafts)) {
+      const walked = strictClaimFields(draft, channel).map((r: { obj: Record<string | number, unknown>; key: string | number }) => r.obj[r.key]);
+      expect(walked, channel).toEqual(claimTextsOf(draft, channel, true));
+    }
+  });
 });
 
 // Campaign Studio GEN-11 — stock phrases and the near-duplicate shortfall, on the
@@ -747,5 +825,32 @@ describe('GEN-11 — stock phrases and the variety shortfall', () => {
     const variety = r.issues.find((i) => i.dimension === 'variety')!;
     expect([variety.distinct, variety.total]).toEqual([2, 4]);
     expect(variety.description).toBe('3 near-duplicate variant pair(s): only 2 of 4 variants are distinct — regenerate for variety.');
+  });
+});
+
+// CMP-05 (ADR 1273) — offer terms. `offer` is the host's projection (presentOffer):
+// the amounts it allows are the presented major-unit strings, never a pack-side conversion.
+describe('CMP-05 — offer terms in the copy', () => {
+  const offer = {
+    promise: 'Twice as fast', guarantee: '', riskReversal: '', bonuses: [{ name: 'Kit' }],
+    price: { amountMinor: 12500, currency: 'KWD', note: 'Launch price, 20% off list; bundle total 15.000 KWD' },
+    pricePresentation: { currency: 'KWD', major: '12.500' }, bonusValuePresentation: [null],
+  };
+  const codes = (texts: string[], o: Record<string, unknown> = offer) =>
+    Object.fromEntries((offerTermIssues(texts, o) as Array<{ code: string; found: string[] }>).map((i) => [i.code, i.found]));
+
+  it('allows the presented price, an amount and a discount the offer itself states', () => {
+    expect(codes(['Only 12.500 KWD', 'Bundle 15.000 KWD', 'Launch price: 20% off'])).toEqual({});
+  });
+  it('names a price, a discount, a push and a guarantee the offer does not hold', () => {
+    expect(codes(['Was 19.000 KWD', 'Now 30% off', 'Hurry, only 3 left!', 'Risk-free for 30 days'])).toEqual({
+      offer_price_not_in_offer: ['19.000 KWD'],
+      offer_discount_not_in_offer: ['30% off'],
+      offer_urgency_not_in_offer: ['hurry', 'only 3 left'],
+      offer_guarantee_not_in_offer: ['risk-free'],
+    });
+  });
+  it('a push or a guarantee the offer sets is its own', () => {
+    expect(codes(['Hurry, ends tonight', 'Money-back guarantee'], { ...offer, urgency: { note: 'Ends Friday' }, guarantee: '30-day money-back' })).toEqual({});
   });
 });

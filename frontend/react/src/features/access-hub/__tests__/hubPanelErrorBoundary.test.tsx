@@ -94,7 +94,8 @@ describe('ADR 0715 D1 — the POPULATION: every console panel is guarded', () =>
     'features/access-hub/AccessHubPage.tsx',
     'features/models/ModelsHubPage.tsx',
     'features/chat-deployment/ChatDeploymentHubPage.tsx',
-    'features/campaigns/CampaignStudioHubPage.tsx',
+    // `features/campaigns/CampaignStudioHubPage.tsx` left 2026-12-20 (ADR 1154 P6
+    // step 3): it has no tabs and no lazy panel any more; the case below pins that.
     'features/settings-shell/SettingsPage.tsx',
     // 2026-10-06 — the Marketplace hub (path-routed; same panel contract).
     'features/marketplace/MarketplaceHub.tsx',
@@ -116,6 +117,13 @@ describe('ADR 0715 D1 — the POPULATION: every console panel is guarded', () =>
       const boundaries = (src.match(/<ErrorBoundary/g) ?? []).length;
       expect(boundaries, `${f}: ${suspense} <Suspense> site(s) but ${boundaries} <ErrorBoundary>`).toBeGreaterThanOrEqual(suspense);
     }
+  });
+
+  it('the Campaign Studio page left this list because it renders no lazy panel (ADR 1154 P6 step 3)', () => {
+    // If tabs (and a lazy panel) ever come back, it must rejoin PANEL_FILES.
+    const src = code(readFileSync(join(SRC, 'features/campaigns/CampaignStudioHubPage.tsx'), 'utf8'));
+    expect(src).not.toContain('<Suspense');
+    expect(src).not.toMatch(/\blazy\(/);
   });
 
   it('each boundary keys on the ACTIVE TAB, never on a pathname', () => {

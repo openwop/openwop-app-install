@@ -3,6 +3,8 @@
 Status: implemented — Phase 1 (decided 2026-12-19). Phase 2 left the repo with KickTodo (ADR 1031); claim entailment is rebuilt as a shared host capability in a new ADR
 
 > **DECIDED 2026-12-19 (user, release manager session 76):** Phase 1 (multi-vendor search) is implemented. Phase 2 (fetch plus entailment verdicts, #2642) lived in `features/kicktodo-creator`, which left this repo with ADR 1031, so the host no longer has it. Follow-up: a NEW ADR rebuilds claim entailment as a shared host capability, for Campaign Studio grounding and research. That ADR is written with its build, not here.
+
+> **CORRECTION 2026-12-19 (docs agent for release manager session 76):** the follow-up is now written: **[ADR 1261 — Claim entailment as a shared host capability](1261-claim-entailment-shared-host-capability.md)** (Accepted, not yet built). It keeps this ADR's P2b rules (cited pairs only, a targeted second opinion, a reported ceiling, fail to `unverifiable`) and adds a host-side span check. The P2 text below describes the KickTodo-era code, which is no longer in this repo.
 >
 > Prior Status line, kept for the record: **Phase 1 implemented · Phase 2 implemented** (P2a fetch+extract, P2b entailment verdicts)
 

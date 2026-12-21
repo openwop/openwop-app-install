@@ -20,13 +20,16 @@ import { rampLayout } from '../variantAssignment.js';
 import { experimentSurface } from './adapters.js';
 import { getExperimentRow, mutateExperimentRow } from './store.js';
 import type { AllocationEpoch, Experiment, PromotionAdmission } from './types.js';
+import type { PlanExemptScope } from '../operatorPlanExemption.js';
 
 function conflict(reason: string, message: string, extra: Record<string, unknown> = {}): never {
   throw new OpenwopError('conflict', message, 409, { reason, ...extra });
 }
 const notFound = (): never => { throw new OpenwopError('not_found', 'Experiment not found.', 404, {}); };
 
-export interface PromotionContext { actor: string; runId?: string; now: string }
+/** `exemption`: the promote run's ADR 1108 scope, so a surface's own approval gate
+ *  reads it (CC-GATE-3, #7180 review). Absent ⇒ the plan alone decides. */
+export interface PromotionContext { actor: string; runId?: string; now: string; exemption?: PlanExemptScope }
 
 /** D3 — the winner's share at each stage: 50, 90, then everything but the holdout. */
 export function stagePct(stage: number, holdoutPct: number): number {
@@ -204,7 +207,7 @@ export async function finalize(tenantId: string, orgId: string, experimentId: st
     // acknowledgement. Reconcile the same closed receipt, including on a retry
     // after restart; never claim completion or leave the unacknowledged winner.
     if (row.promotion?.finalizeRequestedAt && !row.promotion.finalizedAt) {
-      await adapter.restoreBaseline!(row, row.promotion.baselineRef ?? null, ctx.actor);
+      await adapter.restoreBaseline!(row, row.promotion.baselineRef ?? null, ctx.actor, ctx.exemption);
     }
     return conflict('not_running', `The promotion stopped while publishing (status: ${row.status}).`, { status: row.status });
   };
@@ -220,7 +223,7 @@ export async function finalize(tenantId: string, orgId: string, experimentId: st
   }) ?? notFound();
   if (admitted.promotion?.finalizedAt) return { experiment: admitted, outcome: 'existing', pendingApproval: admitted.promotion.pendingApproval === true };
   // Never infer "nothing shipped" from a throw, nor replace a durable baseline.
-  const shipped = await adapter!.finalize!(admitted, winner, ctx.actor);
+  const shipped = await adapter!.finalize!(admitted, winner, ctx.actor, ctx.exemption);
   const state = { applied: false };
   const next = await mutateExperimentRow(tenantId, orgId, experimentId, (row) => {
     state.applied = false;
@@ -258,7 +261,7 @@ export async function rollback(tenantId: string, orgId: string, experimentId: st
   if (!adapter?.restoreBaseline) conflict('surface_cannot_promote', 'The surface cannot confirm baseline restoration.');
   // The adapter owns the original baseline, including an in-flight finalize
   // whose acknowledgement never reached the engine. Null is not "skip restore".
-  await adapter!.restoreBaseline!(pending, pending.promotion?.baselineRef ?? null, ctx.actor);
+  await adapter!.restoreBaseline!(pending, pending.promotion?.baselineRef ?? null, ctx.actor, ctx.exemption);
   const state = { completed: false };
   const completed = await mutateExperimentRow(tenantId, orgId, experimentId, (row) => {
     state.completed = false;

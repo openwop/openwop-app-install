@@ -18,6 +18,11 @@
 #         run-total   first step to exit
 #
 # The caller sets ROOT, CI_T0 (epoch seconds at first step) and QUICK (0|1).
+#
+# scripts/tracegate-daemon.sh sources it too, for its own rows (mode `prove` for a
+# speculative proof, `nightly` for the nightly full run; kinds lane-total, files and
+# run-total). Since 2026-12-19 those runs are where the full suites run: landings
+# go through ci:quick, so no full gate writes rows (ADR 1253 P0 status note).
 
 STAGE_TIMES_FILE=/dev/null
 _st_dir="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
@@ -32,13 +37,16 @@ STAGE_SCOPE=step
 STAGE_NAME=""
 STAGE_T=0
 
+stage_row_as() { # stage_row_as <run> <head> <mode> <kind> <name> <start_s> <secs> <rc>
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3" \
+    "$4" "$(printf '%s' "$5" | tr '\t\n' '  ')" "$6" "$7" "$8" \
+    >> "$STAGE_TIMES_FILE" 2>/dev/null || true
+}
 stage_row() { # stage_row <kind> <name> <start_s> <secs> <rc>
   local mode=full
   [ "${QUICK:-0}" != 1 ] || mode=quick
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$STAGE_TIMES_RUN" "$STAGE_TIMES_HEAD" "$mode" \
-    "$1" "$(printf '%s' "$2" | tr '\t\n' '  ')" "$3" "$4" "$5" \
-    >> "$STAGE_TIMES_FILE" 2>/dev/null || true
+  stage_row_as "$STAGE_TIMES_RUN" "$STAGE_TIMES_HEAD" "$mode" "$1" "$2" "$3" "$4" "$5"
 }
 stage_open() { # stage_open <name> — closes the step before it
   stage_close 0

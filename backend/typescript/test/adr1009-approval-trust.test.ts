@@ -15,6 +15,12 @@
  * boundary case has its in-app control too. The tool case asserts the WRITER
  * (the bit on `run.metadata`), not the reader: dropping the reader's
  * `untrustedContext` arm reds the token cases, never the tool case, by design.
+ *
+ * 2026-12-20 (ADR 1009 correction): the `owk_` key cases. Red on 569a27d78f,
+ * before the fix (`expected 200 to be 403`): the lane check keyed on a
+ * `bearer:` id, which only an env key carries. Restoring that check
+ * (`capabilityToken` alone) reds the key refusal; the key control proves the
+ * key reaches a trusted run's gate at all.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -27,6 +33,7 @@ import { programMock, resetMockPrograms } from '../src/providers/dispatchMock.js
 import { markRunUntrustedContext, RUN_UNTRUSTED_CONTEXT_KEY, runHasUntrustedContext } from '../src/host/approvalTrust.js';
 import type { Storage } from '../src/storage/storage.js';
 import { bareRunId } from './support/bareRunId.js';
+import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
 
 let BASE = '';
 let server: http.Server;
@@ -74,10 +81,22 @@ function client() {
 }
 type Client = ReturnType<typeof client>;
 async function login(): Promise<Client> {
+  return (await loginAs()).c;
+}
+async function loginAs(): Promise<{ c: Client; userId: string; tenantId: string }> {
   const c = client();
   const stamp = `${Date.now()}-${n++}`;
-  await c.post('/host/openwop-app/test/login', { email: `trust-${stamp}@acme.test`, tenantId: `org:trust-${stamp}` });
-  return c;
+  const tenantId = `org:trust-${stamp}`;
+  const r = await c.post<{ user: { userId: string } }>('/host/openwop-app/test/login', { email: `trust-${stamp}@acme.test`, tenantId });
+  return { c, userId: r.body.user.userId, tenantId };
+}
+/** An `owk_` key the workspace owner minted, declaring the decide scope. */
+async function ownerKey(tenantId: string, createdBy: string): Promise<(p: string, b: unknown) => Promise<Res<Refusal>>> {
+  const { token } = await issueApiKey({ tenantId, name: 'adr1009-key', createdBy, scopes: ['runs:read', 'approvals:respond'] });
+  return async (p, b) => {
+    const res = await fetch(`${BASE}${p}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify(b) });
+    return { status: res.status, body: await res.json().catch(() => undefined) as Refusal };
+  };
 }
 /** Run settle: no hook to await, so poll the real condition (bounded; fails naming the state). */
 async function waitStatus(c: Client, runId: string, pred: (s: string) => boolean): Promise<string> {
@@ -136,6 +155,32 @@ describe('ADR 1009 — the token lane on a run that read untrusted content', () 
     await storage.mergeRunMetadata(bareRunId(runId), { trustBoundary: 'untrusted' });
     expectSessionOnly(await c.anon<Refusal>(`/interrupts/${open.token}`, accept));
     // The gate stays open to the person in the app.
+    const inApp = await c.post(`/runs/${encodeURIComponent(runId)}/interrupts/${open.nodeId}`, accept);
+    expect(inApp.status, JSON.stringify(inApp.body)).toBe(200);
+    expect(await waitStatus(c, runId, terminal)).toBe('completed');
+  });
+
+  // CORRECTED 2026-12-20: the lane check keyed on a `bearer:` principal id, which
+  // only an ENV key carries. An `owk_` key is `apikey:<keyId>`, so it decided a
+  // marked run's approval with no check at all.
+  it('control: an owk_ key holding approvals:respond decides an unmarked run', async () => {
+    const { c, userId, tenantId } = await loginAs();
+    const { runId, open } = await gate(c);
+    const viaKey = await (await ownerKey(tenantId, userId))(`/runs/${encodeURIComponent(runId)}/interrupts/${open.nodeId}`, accept);
+    expect(viaKey.status, JSON.stringify(viaKey.body)).toBe(200);
+    expect(await waitStatus(c, runId, terminal)).toBe('completed');
+  });
+
+  it('refuses an owk_ key on a marked run, on the node route and /reviews, and the person in the app can still decide', async () => {
+    const { c, userId, tenantId } = await loginAs();
+    const { runId, open } = await gate(c);
+    await markRunUntrustedContext(storage, bareRunId(runId));
+    const key = await ownerKey(tenantId, userId);
+    expectSessionOnly(await key(`/runs/${encodeURIComponent(runId)}/interrupts/${open.nodeId}`, accept));
+    const list = await c.get<{ interrupts: Array<Open & { interruptId: string }> }>(`/host/openwop-app/runs/${bareRunId(runId)}/interrupts`);
+    const interruptId = list.body.interrupts?.[0]?.interruptId;
+    expect(interruptId).toBeTruthy();
+    expectSessionOnly(await key(`/host/openwop-app/reviews/interrupt:${interruptId}/actions/approve`, {}));
     const inApp = await c.post(`/runs/${encodeURIComponent(runId)}/interrupts/${open.nodeId}`, accept);
     expect(inApp.status, JSON.stringify(inApp.body)).toBe(200);
     expect(await waitStatus(c, runId, terminal)).toBe('completed');

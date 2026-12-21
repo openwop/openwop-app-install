@@ -37,7 +37,7 @@ import { resolveToggle } from '../../host/featureToggles/service.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { createHash } from 'node:crypto';
 import {
-  listTemplates, getTemplate, createTemplate, updateTemplate,
+  listTemplates, getTemplate, createTemplate, updateTemplate, templateVersionOf,
   listCampaigns, getCampaign, createCampaign, draftRowId,
   type EmailBodyFormat, type EmailTemplate, type Campaign,
 } from './emailService.js';
@@ -96,7 +96,8 @@ const parseFormat = (v: unknown): EmailBodyFormat | undefined => (v === 'markdow
 
 /** Strip tenant-internal fields before the copy reaches the model. */
 function projectTemplate(t: EmailTemplate): Record<string, unknown> {
-  return { templateId: t.templateId, name: t.name, subject: t.subject, body: t.body, ...(t.format ? { format: t.format } : {}), updatedAt: t.updatedAt };
+  // AGT-07 — `version` is what save-draft must echo to change this copy (read before write).
+  return { templateId: t.templateId, name: t.name, subject: t.subject, body: t.body, ...(t.format ? { format: t.format } : {}), version: templateVersionOf(t), updatedAt: t.updatedAt };
 }
 function projectCampaign(c: Campaign): Record<string, unknown> {
   return { campaignId: c.campaignId, templateId: c.templateId, status: c.status, audience: c.audience, updatedAt: c.updatedAt };
@@ -164,7 +165,8 @@ export function registerEmailAgentTools(): void {
         'Persist the copy you drafted into a DRAFT email campaign the user can review and send. To CREATE a new '
         + 'draft, pass `subject` + `body` (+ optional `name`, `format` "markdown"|"text", and audience `stage`) — '
         + 'this writes a draft template + a draft campaign and returns { campaignId, templateId, created:true }. To '
-        + 'UPDATE the copy of an existing draft, also pass its `campaignId` (from get-campaign). Use '
+        + 'UPDATE the copy of an existing draft, first read it with get-campaign, then pass its `campaignId` and the template '
+        + '`version` you read as `templateVersion`: the save is refused if someone changed the draft since. Use '
         + '{{contact.name|email|company}} merge fields where personal. This NEVER sends — a human reviews and sends. '
         + 'On a validation error, fix the reported issues and call again.',
       inputSchema: {
@@ -176,6 +178,7 @@ export function registerEmailAgentTools(): void {
           format: { type: 'string', enum: ['text', 'markdown'], description: 'Body authoring mode (default text).' },
           stage: { type: 'string', enum: [...CONTACT_STAGES], description: 'Audience filter — the CRM contact stage this campaign targets (new drafts only).' },
           campaignId: { type: 'string', description: 'An existing DRAFT campaign to update the copy of (omit to create a new draft).' },
+          templateVersion: { type: 'integer', minimum: 0, description: 'Required with `campaignId`: the template `version` get-campaign (or your last save-draft) returned. A save over a newer version is refused.' },
           orgId: { type: 'string', description: 'Organization id — only needed when the workspace has more than one organization.' },
         },
         required: ['subject', 'body'],
@@ -211,9 +214,45 @@ export function registerEmailAgentTools(): void {
         const campaign = await getCampaign(scope.tenantId, gate.orgId, campaignId);
         if (!campaign) return untrustedToolError('not_found', 'That draft campaign (id below) was not found in this workspace.', campaignId);
         if (campaign.status !== 'draft') return untrustedToolError('campaign_not_draft', `That campaign (id below) is ${campaign.status}, not a draft — its copy can no longer be edited.`, campaignId);
-        const updated = await updateTemplate(scope.tenantId, gate.orgId, campaign.templateId, { subject, body, ...(str(input.name) ? { name: str(input.name)! } : {}), ...(format ? { format } : {}) });
+        // AGT-07 — read before write, enforced: the copy is replaced only over the version the
+        // agent read. A person's edit in between is a typed conflict the agent re-reads past,
+        // never an overwrite. The write is the template's own CAS (`expectedVersion`).
+        const expected = input.templateVersion;
+        if (typeof expected !== 'number' || !Number.isInteger(expected) || expected < 0) {
+          return toolError('read_required', 'To update an existing draft, read it first with get-campaign and pass the template `version` it returned as `templateVersion`.', { field: 'templateVersion' });
+        }
+        // Post-merge review of #7134 — a rename does not bump the template version (ADR 0905
+        // D1: the name is not delivered), so `templateVersion` cannot prove the agent read the
+        // CURRENT name: a rename here could silently overwrite a person's newer rename. The
+        // tool's contract already says `name` is for new drafts only, so a different name on
+        // an update is refused, never written.
+        const rename = str(input.name);
+        if (rename) {
+          const tplNow = await getTemplate(scope.tenantId, gate.orgId, campaign.templateId);
+          if (tplNow && rename !== tplNow.name) {
+            return toolError('validation_error', 'The draft was not saved — `name` can be set only when creating a new draft. Call save-draft again without `name`; the user can rename the campaign on the Email page.', { defects: ['`name` is for new drafts only; it cannot change an existing draft\'s name.'] });
+          }
+        }
+        let updated: Awaited<ReturnType<typeof updateTemplate>>;
+        try {
+          updated = await updateTemplate(scope.tenantId, gate.orgId, campaign.templateId, { subject, body, ...(format ? { format } : {}) },
+            { expectedVersion: expected, refuseIfSent: true, actor: scope.actingUserId ?? gate.actingUserId });
+        } catch (err) {
+          const reason = err instanceof OpenwopError ? (err.details as { reason?: unknown } | undefined)?.reason : undefined;
+          if (reason === 'version_conflict') {
+            return toolError('version_conflict', 'The draft changed after you read it. Call get-campaign again, apply your change to the current copy, and save with the new `templateVersion`.', { expectedVersion: expected });
+          }
+          if (reason === 'template_sent') {
+            return untrustedToolError('template_sent', 'Sending has started for this template (id below), so its copy can no longer change. Create a new draft instead.', campaign.templateId);
+          }
+          // Post-merge review of #7134 — a typed defect the agent can fix, not a raw throw.
+          if (reason === 'format_locked') {
+            return toolError('validation_error', 'The draft was not saved — this template\'s format cannot change between SMS and email. Keep the current format, or create a new draft.', { defects: ['`format` cannot switch between SMS and email on an existing template.'] });
+          }
+          throw err;
+        }
         if (!updated) return untrustedToolError('not_found', 'The template for that campaign (id below) is missing — cannot update its copy.', campaignId);
-        return { content: JSON.stringify({ campaignId: campaign.campaignId, templateId: updated.templateId, updated: true, note: 'Draft copy updated. Tell the user what changed and that they can review and send it.' }) };
+        return { content: JSON.stringify({ campaignId: campaign.campaignId, templateId: updated.templateId, templateVersion: templateVersionOf(updated), updated: true, note: 'Draft copy updated. Tell the user what changed and that they can review and send it.' }) };
       }
 
       // CREATE a new draft — one draft template + one draft campaign, through
@@ -229,7 +268,7 @@ export function registerEmailAgentTools(): void {
       const cmpId = await draftRowId('campaign', scope.tenantId, gate.orgId, 'cmp:agent:', base);
       const tpl = await createTemplate({ tenantId: scope.tenantId, orgId: gate.orgId, name, subject, body, createdBy, templateId: tplId, ...(format ? { format } : {}) });
       const cmp = await createCampaign({ tenantId: scope.tenantId, orgId: gate.orgId, templateId: tpl.templateId, createdBy, campaignId: cmpId, ...(stage ? { stage } : {}) });
-      return { content: JSON.stringify({ campaignId: cmp.campaignId, templateId: tpl.templateId, created: true, note: 'Draft campaign created (not sent). Tell the user the campaign name and that they can review and send it.' }) };
+      return { content: JSON.stringify({ campaignId: cmp.campaignId, templateId: tpl.templateId, templateVersion: templateVersionOf(tpl), created: true, note: 'Draft campaign created (not sent). Tell the user the campaign name and that they can review and send it.' }) };
     },
   });
 

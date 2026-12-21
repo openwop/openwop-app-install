@@ -160,7 +160,7 @@ export async function ingestWebinarEvent(tenantId: string, orgId: string, connec
     const email = normEmail(ev.participantEmail);
     // ADR 0449 P1 — the shared ensure seam (was hand-rolled find-or-create).
     // ADR 0627 D2 — silent per row; `imported` is the batch event (see above).
-    const { contact, created } = await ensureContactWithOutcome({ tenantId, email, name: ev.participantName || email, leadSource: 'webinar', actor: ACTOR, silent: true });
+    const { contact, created } = await ensureContactWithOutcome({ tenantId, orgId, email, name: ev.participantName || email, leadSource: 'webinar', actor: ACTOR, silent: true });
     if (!contact) return 'failed'; // no usable email, or an erased person — nothing to record
     if (created) {
       const batch = opts.batch ?? { contactsCreated: 0 };

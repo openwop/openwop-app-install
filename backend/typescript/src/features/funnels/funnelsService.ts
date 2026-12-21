@@ -151,6 +151,10 @@ export interface Funnel {
    *  will use once funnels are served on custom domains (P6b). `funnelPublicUrl`
    *  falls back to the platform URL until then, or whenever the domain stops serving. */
   primaryHostname?: string;
+  /** ADR 0559 (A1) — the operator opted this funnel in to the visitor's "copy a link
+   *  to continue on another device" button. Stored only when on; absent = off (the
+   *  default). The link is the plain public `?step=N` URL: no token, no expiry. */
+  resumeLinks?: true;
 }
 
 const funnels = new DurableCollection<Funnel>('funnels:funnel', (f) => f.funnelId, undefined, (f) => f.tenantId);
@@ -640,6 +644,8 @@ export async function cloneFunnel(tenantId: string, orgId: string, funnelId: str
 
 export interface FunnelUpdateInput {
   name?: unknown; slug?: unknown; steps?: unknown; completionCta?: unknown; campaignId?: unknown; primaryHostname?: unknown;
+  /** ADR 0559 (A1) — `true` opts in, `false`/`null` opts out; anything else is a 400. */
+  resumeLinks?: unknown;
   /** ADR 1023 D8 — the `updatedAt` the editor loaded. When given and not the stored
    *  row's, the edit is refused `funnel_changed` (409) instead of overwriting newer
    *  steps from a stale tab. Omitted (agent tools, old clients) keeps the old rule. */
@@ -736,6 +742,11 @@ export async function updateFunnel(tenantId: string, orgId: string, funnelId: st
       next.completionCta = cta;
     }
   }
+  if (input.resumeLinks !== undefined) {
+    if (input.resumeLinks === true) next.resumeLinks = true;
+    else if (input.resumeLinks === false || input.resumeLinks === null) delete next.resumeLinks;
+    else throw new OpenwopError('validation_error', 'resumeLinks must be true or false.', 400, { field: 'resumeLinks' });
+  }
   next.updatedAt = nowIso();
   await casFunnel(f, next);
   // ADR 0949 P1b — a step removed by this edit takes its experiment with it
@@ -784,8 +795,17 @@ export function funnelPublishDigest(f: Funnel): string {
     campaignId: f.campaignId ?? null,
     completionCta: f.completionCta ?? null,
     primaryHostname: f.primaryHostname ?? null,
+    // ADR 0559 — a visitor sees the copy-link button, so it is approved content. Added
+    // only when on, so every digest pinned before this field existed is unchanged.
+    ...(f.resumeLinks ? { resumeLinks: true } : {}),
   };
   return createHash('sha256').update(JSON.stringify(shape)).digest('hex');
+}
+
+/** The funnel head every public read returns. ADR 0559 — `resumeLinks` rides it
+ *  only when the operator opted in. */
+export function publicFunnelHead(f: Funnel): { slug: string; name: string; resumeLinks?: true } {
+  return { slug: f.slug, name: f.name, ...(f.resumeLinks ? { resumeLinks: true as const } : {}) };
 }
 
 /** Step pages that are not published (a funnel step serves its page publicly only

@@ -95,6 +95,7 @@ const listSegments = vi.hoisted(() => vi.fn<typeof CrmClient.listSegments>(async
 const listSegmentMembers = vi.hoisted(() => vi.fn(async (): Promise<ContactFixture[]> => []));
 const listContactFields = vi.hoisted(() => vi.fn<typeof CrmClient.listContactFields>(async () => []));
 vi.mock('../crmClient.js', () => ({
+  getContactAccess: async () => ({ canAssign: true, canAddUnassigned: true, clients: [], writableClients: null }),
   CONTACT_STAGES: ['lead', 'qualified', 'customer', 'churned'],
   listContacts,
   createContact: vi.fn(),

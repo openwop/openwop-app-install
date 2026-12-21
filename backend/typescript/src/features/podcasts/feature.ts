@@ -22,18 +22,19 @@
  */
 
 import type { BackendFeature } from '../types.js';
-import { podcastsBuiltinWorkflows } from './generateWorkflow.js';
+import { podcastsBuiltinWorkflows, podcastsIngestRoleMap, PODCASTS_INGEST_ID } from './generateWorkflow.js';
 import { registerWorkflowsFeature } from '../../host/workflowFeatureGate.js';
 import { registerPodcastsRoutes } from './routes.js';
 import { registerPodcastsAgentTools } from './agentTools.js';
 import { buildPodcastsSurface } from './surface.js';
+import { PODCASTS_AI_INGEST_TOGGLE } from './podcastsAccess.js';
 
 export const podcastsFeature: BackendFeature = {
   id: 'podcasts',
   registerRoutes: (deps) => {
     // ADR 0820 §7 / G6 — this feature OWNS its chain-backed workflows (registered
     // in `features/index.ts`): every launch resolves 'podcasts' (toggle + plan).
-    registerWorkflowsFeature(podcastsBuiltinWorkflows.map((w) => w.workflowId), 'podcasts');
+    registerWorkflowsFeature([...podcastsBuiltinWorkflows.map((w) => w.workflowId), PODCASTS_INGEST_ID], 'podcasts');
     // CFP-1 (blocker B1) — the Podcast Producer's real chat tools (list / produce),
     // the ADR 0308 D2 feature-registered-builtin seam: process-wide + inert until
     // the producer pack allowlists the ids; per-tenant toggle + org-access honesty
@@ -55,6 +56,22 @@ export const podcastsFeature: BackendFeature = {
     bucketUnit: 'tenant',
     salt: 'podcasts',
   },
+  // ADR 0562 P3 — the AI ingest lane (uploaded audio → transcript → drafted title,
+  // description and chapters → a person approves → the episode). A sub-capability,
+  // OFF until the user turns it on; the parent `podcasts` toggle is checked as well.
+  extraToggleDefaults: [{
+    id: PODCASTS_AI_INGEST_TOGGLE,
+    label: 'Podcasts: bring in recorded audio',
+    description:
+      'Bring an episode you recorded elsewhere into Podcasts by uploading its audio. A run transcribes it with your workspace\'s AI provider and drafts a title, a description and chapters; nothing is saved to the episode until a person approves the draft, and publishing stays a separate step. Uploads only: no audio is fetched from outside links. A sub-capability of Podcasts.',
+    category: 'Studio',
+    status: 'off',
+    bucketUnit: 'tenant',
+    salt: PODCASTS_AI_INGEST_TOGGLE,
+  }],
+  // ADR 0562 P3b — the ingest chain, resolved by its stable id from the chain pack
+  // (the pack is the whole definition; this restores output roles only, ADR 1020 D7).
+  chainBackedWorkflows: [podcastsIngestRoleMap],
   requiredPacks: [
     // The generation pipeline (outline / transcript / synthesize (RFC 0105) / mix /
     // select-content over ctx.features.{podcasts,notebooks,documents}).

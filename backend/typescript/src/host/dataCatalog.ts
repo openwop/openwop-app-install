@@ -19,7 +19,7 @@
  * one declaration — the WF-SHARE-1 shape). A second, DIFFERENT declaration for
  * the same namespace throws at import, so two owners cannot disagree quietly.
  */
-import { DurableCollection, registeredHostExtNamespaces, hostExtNamespaceIndexed } from './hostExtPersistence.js';
+import { DurableCollection, registeredHostExtNamespaces, hostExtNamespaceIndexed, setNamespaceRetentionWindow } from './hostExtPersistence.js';
 import { registerCollectionSchema, type CollectionSchema } from './hostExtSchema.js';
 import { recordEntry } from './tracegateEntry.js';
 
@@ -70,6 +70,11 @@ export interface CollectionDeclaration {
    *  person. `tenant-only`: the data is personal but reachable only by tenant
    *  teardown (a stated gap, not a pass). */
   erasure: 'eraser' | 'not-subject-keyed' | 'tenant-only';
+  /** ADR 1182 P4b — the id of the registered subject eraser that reaches this
+   *  data (an id in `EXPECTED_SUBJECT_ERASERS`). Only with `erasure: 'eraser'`.
+   *  Optional while the count of `eraser` declarations without one goes down
+   *  (`test/subject-eraser-manifest.test.ts`); the id must be registered at boot. */
+  eraser?: string;
   retention: RetentionClass;
   references?: readonly ReferenceDeclaration[];
   /** ADR 1181 — how a row's KEY is built from the entity id, for a collection
@@ -90,7 +95,7 @@ export interface CollectionDeclaration {
 const DECLARATIONS = new Map<string, CollectionDeclaration>();
 
 const canonical = (d: CollectionDeclaration): string => JSON.stringify({
-  owner: d.owner, description: d.description, tenantKey: d.tenantKey, pii: [...d.pii].sort(), erasure: d.erasure,
+  owner: d.owner, description: d.description, tenantKey: d.tenantKey, pii: [...d.pii].sort(), erasure: d.erasure, eraser: d.eraser ?? null,
   retention: d.retention, references: [...(d.references ?? [])].map((r) => `${r.field}>${r.target}:${r.onDelete}${r.valuePrefix !== undefined ? `@${r.valuePrefix}` : ''}`).sort(),
   rowKey: d.rowKey ?? null,
   schema: d.schema ?? null,
@@ -107,6 +112,8 @@ export function declareCollection(namespace: string, decl: CollectionDeclaration
   if (decl.pii.length > 0 && decl.erasure === 'not-subject-keyed') {
     throw new Error(`declareCollection(${namespace}): declares PII fields but says no row names a person`);
   }
+  if (decl.eraser !== undefined && decl.erasure !== 'eraser') throw new Error(`declareCollection(${namespace}): names eraser ${decl.eraser} but erasure is '${decl.erasure}'`);
+  if (decl.eraser !== undefined && !/^[A-Za-z_]\w*$/.test(decl.eraser)) throw new Error(`declareCollection(${namespace}): eraser "${decl.eraser}" is not an eraser id`);
   const r = decl.retention;
   if ((r.kind === 'operational' || r.kind === 'event') && !(Number.isInteger(r.days) && r.days > 0)) throw new Error(`declareCollection(${namespace}): retention days must be a positive integer`);
   if (r.kind === 'scratch' && !(Number.isInteger(r.hours) && r.hours > 0)) throw new Error(`declareCollection(${namespace}): retention hours must be a positive integer`);
@@ -122,6 +129,8 @@ export function declareCollection(namespace: string, decl: CollectionDeclaration
   // ADR 1182 P5 — compiled now, so a malformed schema fails at import.
   if (decl.schema) registerCollectionSchema(namespace, decl.schema);
   DECLARATIONS.set(namespace, decl);
+  // ADR 1220 D4 — a non-permanent class stamps `expires_at` = last write + window.
+  setNamespaceRetentionWindow(namespace, r.kind === 'permanent' ? null : r.kind === 'scratch' ? r.hours * 3_600_000 : r.days * 86_400_000);
 }
 
 export function collectionDeclaration(namespace: string): CollectionDeclaration | undefined {

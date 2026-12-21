@@ -19,13 +19,22 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { linkSession, contactForSession, eraseSubjectLinks, sessionsForContact } from '../src/features/analytics/identityLinkService.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
-import { findContactByEmail } from '../src/features/crm/contactsService.js';
+import { findContactByEmail, getContact } from '../src/features/crm/contactsService.js';
+import { resolveContactIdsByIdentifier } from '../src/features/crm/contactIdentityService.js';
 import { deleteSubject } from '../src/features/consent/consentService.js';
 import { instrumentBody, deleteSubjectEngagement, claimClickTokenForSession } from '../src/features/email/engagementService.js';
 import { recordEvent } from '../src/features/analytics/analyticsService.js';
 import { buildAttribution } from '../src/features/campaign-intel/attribution.js';
 import { createBrief, setKernel, updateBrief } from '../src/features/campaign-brief/briefService.js';
 import { finalizeFromBrief } from '../src/features/campaign-orchestration/campaignService.js';
+
+/** ADR 1256 P3 — a public form's contact lives in the FORM's client: find the address
+ *  in whichever client holds it (the not-assigned namespace first). */
+async function capturedContact(tenantId: string, email: string): ReturnType<typeof findContactByEmail> {
+  const [id] = await resolveContactIdsByIdentifier(tenantId, 'email', email);
+  const holder = id ? await getContact(id) : null;
+  return findContactByEmail(tenantId, email, { orgId: holder?.orgId });
+}
 
 let BASE: string;
 let server: http.Server;
@@ -171,7 +180,7 @@ describe('ADR 0226 — form-submit writer', () => {
     expect(sub.status, JSON.stringify(sub.body)).toBe(201);
     const contactId = await contactForSession(FT, 'sess-form-1');
     // The link names THE contact this submit created, not merely some contact.
-    const ada = await findContactByEmail(FT, 'ada-link@example.com');
+    const ada = await capturedContact(FT, 'ada-link@example.com');
     expect(ada, 'precondition: the submit created the contact').toBeTruthy();
     expect(contactId).toBe(ada!.contactId);
     // No sessionKey ⇒ no link (and no error) — purely additive.

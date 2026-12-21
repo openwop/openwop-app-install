@@ -171,7 +171,7 @@ describe('MapView interactivity (P5)', () => {
     fireEvent.mouseMove(pin, { clientX: 10, clientY: 10 });
     // Scope to the tooltip: the legend also says "Outlet", so a page-wide query cannot
     // see the KIND line go missing.
-    const tooltip = container.querySelector<HTMLElement>('[aria-hidden="true"][style*="position: absolute"]');
+    const tooltip = container.querySelector<HTMLElement>('.salesmap-tooltip[aria-hidden="true"]');
     expect(tooltip).not.toBeNull();
     expect([...tooltip!.children].map((c) => c.textContent)).toEqual(['LA Outlet', 'Outlet', '1 Main St']);
   });

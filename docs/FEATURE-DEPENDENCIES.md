@@ -10,7 +10,7 @@
 | Bucket | Count | Meaning |
 |---|---|---|
 | Declared (`dependsOn`) | 16 | real hard deps, disable-lock active |
-| Undeclared → always-on target | 118 | correctly undeclared — an always-on dep can never lock (ADR 0439) |
+| Undeclared → always-on target | 120 | correctly undeclared — an always-on dep can never lock (ADR 0439) |
 | **[1] Primitive** (undeclared → toggleable) | **0** | misfiled cross-cutting infra → **extract to a `host/` seam** |
 | **[2] Soft-read** (undeclared → toggleable) | **111** | domain read, target vacuous-when-off → **leave documented** (no lock) |
 | **[3] Hard-dep** (undeclared → toggleable) | **0** | target refuses when off → **declare `dependsOn`** |
@@ -88,9 +88,9 @@ _None._
 | `whatsapp` | `consent` | static | keywordLadder, consentService | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
 | `campaign-orchestration` | `creative-briefs` | static | creativeBriefsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `comments` | `creative-briefs` | static | creativeBriefsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
-| `campaign-connectors` | `crm` | static | segmentsService, suppressionService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `campaign-connectors` | `crm` | static | segmentsService, suppressionService, contactAudience | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-journeys` | `crm` | static | contactsService, suppressionService, channelEligibility, segmentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
-| `cdp` | `crm` | static | contactsService, contactIdentityService, crmMergeEventsService, segmentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `cdp` | `crm` | static | contactVisibility, contactsService, contactIdentityService, crmMergeEventsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `funnels` | `crm` | static | entities/activities | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `production` | `crm` | static | crmEntitiesService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `promotions` | `crm` | static | segmentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |

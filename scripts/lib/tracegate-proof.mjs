@@ -30,6 +30,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { FULL_NAME_RE, foldName, formatFull, ownSealOk, parseFull } from './tracegate-full.mjs';
 import { isLockfile, isPackageJson, keylessReason, lockDirsNeeded, packageKey, projectPackageJson, rootsFor } from './tracegate-pkgkey.mjs';
 
 // Bump when model()'s owner attribution changes: a digest made under one rule must
@@ -332,7 +333,7 @@ export function makeProof(c) {
 
   // ── the shared store: export / import ──────────────────────────────────────
   // A store is a directory (or a gs:// prefix staged through one) laid out like the
-  // ledger: fp/, blobs/, mods/, tomb/ and STORE.json. Everything in it is
+  // ledger: fp/, blobs/, mods/, tomb/, the exporter's full-<host>.tsv and STORE.json. Everything in it is
   // content-addressed or append-only, so stores union safely: nothing is ever
   // overwritten or deleted by an exchange.
   const fpBlobs = (fp) => [fp.loaded, fp.reads, fp.proof?.tree, fp.proof?.roots, fp.i18n?.keys, fp.boot?.only].filter(Boolean);
@@ -389,6 +390,22 @@ export function makeProof(c) {
       if (!((c.nowMs() - Date.parse(fp.recordedAt)) / 3_600_000 <= maxH) || Date.parse(fp.recordedAt) <= tombAt(lane, fp.testFile)) { if (isGs(to)) fs.rmSync(abs, { force: true }); continue; }
       listedFiles[rel] = sha256File(abs);
     }
+    // This host's complete FULL runs travel too (ADR 0880 D8; user decision
+    // 2026-12-19): only full-<this host>.tsv, which import never writes, so rows
+    // another host's import brought here are never re-exported as ours. Rows past
+    // the age limit stay home. The importer applies no trust: lib/tracegate-full.mjs
+    // judges each foreign row on read, exactly as for the SSH sync.
+    const fullName = `full-${c.host}.tsv`;
+    let fullRows = 0;
+    for (const n of safeDir(dest)) if (FULL_NAME_RE.test(n) && n !== fullName && isGs(to)) fs.rmSync(path.join(dest, n), { force: true });
+    {
+      // Only a SEALED log is ours to speak for (lib/tracegate-full.mjs): an unsealed
+      // or changed one may hold rows an import or sync put there.
+      let rows = []; try { if (ownSealOk(c.ledger, c.host)) rows = parseFull(fs.readFileSync(path.join(c.ledger, fullName), 'utf8')); } catch { /* no full run yet */ }
+      rows = rows.filter((r) => { const t = Date.parse(r.at); return Number.isFinite(t) && (c.nowMs() - t) / 3_600_000 <= maxH; });
+      if (rows.length) { writeAtomic(path.join(dest, fullName), formatFull(rows)); listedFiles[fullName] = sha256File(path.join(dest, fullName)); fullRows = rows.length; }
+      else fs.rmSync(path.join(dest, fullName), { force: true });
+    }
     const meta = { format: 1, modsVersion: MODS_VERSION, fpVersion: c.fpVersion, exportedAt: new Date(c.nowMs()).toISOString(), host: c.host, node: process.version, platform: process.platform, arch: process.arch, files: listedFiles };
     if (isGs(to)) {
       // gs:// publishes ATOMICALLY: the content first, STORE.json (the manifest)
@@ -400,8 +417,8 @@ export function makeProof(c) {
       gcloud(['storage', 'rsync', '-r', dest, base]);
       gcloud(['storage', 'cp', metaPath, `${base}/STORE.json`]);
     } else writeAtomic(path.join(dest, 'STORE.json'), JSON.stringify(meta, null, 1) + '\n');
-    console.log(`tracegate export: ${fps} footprint(s) to ${to} (${files} new file(s)); ${skipped} not exported (older than ${maxH} h, tombstoned, an old format, or no content proof).`);
-    return { fps, skipped, files };
+    console.log(`tracegate export: ${fps} footprint(s) to ${to} (${files} new file(s)); ${skipped} not exported (older than ${maxH} h, tombstoned, an old format, or no content proof); ${fullRows} full-run row(s).`);
+    return { fps, skipped, files, fullRows };
   }
 
   /**
@@ -426,7 +443,7 @@ export function makeProof(c) {
     for (const lane of safeDir(path.join(src, 'tomb'))) for (const td of safeDir(path.join(src, 'tomb', lane))) for (const n of safeDir(path.join(src, 'tomb', lane, td))) {
       tombs += copyIfAbsent(path.join(src, 'tomb', lane, td, n), path.join(c.ledger, 'tomb', lane, td, n));
     }
-    const refused = { age: 0, future: 0, tomb: 0, format: 0, proof: 0, blob: 0, present: 0, mods: 0, unlisted: 0, hash: 0, platform: 0 };
+    const refused = { age: 0, future: 0, tomb: 0, format: 0, proof: 0, blob: 0, present: 0, mods: 0, unlisted: 0, hash: 0, platform: 0, fullOwn: 0, fullHost: 0 };
     // `o.manifest` (the remote prover): take only the footprints it lists, each with
     // the hash it lists. Anything else is from a later, unfinished publish.
     // A store written since the manifest existed carries one in STORE.json itself.
@@ -468,9 +485,44 @@ export function makeProof(c) {
       const all = safeDir(d).filter((f) => f.endsWith('.json.gz')).map((f) => { try { return { f, t: Date.parse(ungz(path.join(d, f)).recordedAt) }; } catch { return { f, t: -Infinity }; } }).sort((a, b) => b.t - a.t);
       for (const x of all.slice(c.keepPerTest)) { try { fs.rmSync(path.join(d, x.f)); } catch { /* raced */ } }
     }
+    // The exporting host's complete FULL runs (ADR 0880 D8; user decision
+    // 2026-12-19). Taken only as full-<exporter>.tsv: never under our own name (our
+    // rows are trusted unconditionally, so a foreign row written there would skip
+    // the soundness rule), and never a third host's file (a store speaks only for
+    // the host that wrote it). Rows are unioned into that file; whether one may
+    // reset a lane's 24 h clock is decided on READ by lib/tracegate-full.mjs.
+    let fullRows = 0;
+    for (const n of safeDir(src)) {
+      if (!FULL_NAME_RE.test(n)) continue;
+      // Case-folded (review of #7091): on APFS a case-variant of our name IS our file.
+      if (foldName(n) === foldName(`full-${c.host}.tsv`) || foldName(meta.host) === foldName(c.host)) { refused.fullOwn++; continue; }
+      // ASCII only: APFS also folds non-ASCII letters (U+017F long s, the Kelvin
+      // sign) onto ASCII ones, which toLowerCase does not model.
+      if (!/^[A-Za-z0-9_-]+$/.test(meta.host ?? '') || foldName(n) !== foldName(`full-${meta.host}.tsv`)) { refused.fullHost++; continue; }
+      if (listed) {
+        if (!(n in listed)) { refused.unlisted++; continue; }
+        if (sha256File(path.join(src, n)) !== listed[n]) { refused.hash++; continue; }
+      }
+      let incoming = []; try { incoming = parseFull(fs.readFileSync(path.join(src, n), 'utf8')); } catch { refused.format++; continue; }
+      const dest = path.join(c.ledger, n); // n matched the ASCII FULL_NAME_RE
+      let have = []; try { have = parseFull(fs.readFileSync(dest, 'utf8')); } catch { /* first */ }
+      const key = (r) => `${r.at}\t${r.lane}\t${r.head}`;
+      const byKey = new Map(have.map((r) => [key(r), r]));
+      let added = 0;
+      for (const r of incoming) {
+        if (!Number.isFinite(Date.parse(r.at)) || !/^[a-z][a-z0-9_-]*$/.test(r.lane ?? '')) { refused.format++; continue; }
+        const was = byKey.get(key(r));
+        if (!was) { byKey.set(key(r), r); added++; } else if (!was.tree && r.tree) was.tree = r.tree;
+      }
+      const all = [...byKey.values()].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+      const text = formatFull(all);
+      let old = null; try { old = fs.readFileSync(dest, 'utf8'); } catch { /* first */ }
+      if (text !== old) writeAtomic(dest, text);
+      fullRows += added;
+    }
     const r = Object.entries(refused).filter(([, v]) => v).map(([k, v]) => `${v} ${k}`).join(', ');
-    console.log(`tracegate import: ${taken} footprint(s) from ${from} (origin ${origin}); ${tombs} tombstone(s)${r ? `; refused: ${r}` : ''}.`);
-    return { taken, tombs, refused, origin };
+    console.log(`tracegate import: ${taken} footprint(s) from ${from} (origin ${origin}); ${tombs} tombstone(s); ${fullRows} new full-run row(s)${r ? `; refused: ${r}` : ''}.`);
+    return { taken, tombs, refused, origin, fullRows };
   }
 
   /** The projected answers a footprint's reads had at the ingest tree (H101: the working tree IS H). */

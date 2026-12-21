@@ -122,6 +122,21 @@ export async function listCampaigns(orgId?: string): Promise<MarketingCampaign[]
 export async function createCampaignWithBrief(input: { orgId: string; name: string; productName?: string }): Promise<MarketingCampaign> {
   return (await asJson<{ campaign: MarketingCampaign }>(await fetch(`${base}/campaigns`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) })), 'createCampaign')).campaign;
 }
+/** ADR 1246 D8 / P7 — a follow-up campaign: the parent's brief copied as a draft
+ *  (audience, messaging and approved message carry over), its campaign linked
+ *  under the parent. Refusals keep their status and reason for the caller. */
+export interface FollowUpResult { campaignId: string; briefId: string; parentCampaignId: string; resumed?: boolean }
+export class FollowUpError extends Error {
+  constructor(message: string, readonly status: number, readonly reason?: string) { super(message); }
+}
+export async function startFollowUp(campaignId: string, name?: string): Promise<FollowUpResult> {
+  const res = await fetch(`${base}/campaigns/${encodeURIComponent(campaignId)}/follow-up`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(name ? { name } : {}) }));
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { message?: string; details?: { reason?: string } } | null;
+    throw new FollowUpError(body?.message || `startFollowUp returned ${res.status}`, res.status, body?.details?.reason);
+  }
+  return (await res.json()) as FollowUpResult;
+}
 /** ADR 1154 D3 — the campaign for a brief that has none yet (create-or-return). */
 export async function campaignForBrief(briefId: string): Promise<MarketingCampaign> {
   return (await asJson<{ campaign: MarketingCampaign }>(await fetch(`${base}/campaigns/for-brief`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ briefId }) })), 'campaignForBrief')).campaign;

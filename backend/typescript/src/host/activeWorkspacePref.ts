@@ -43,7 +43,7 @@ const store = new DurableCollection<ActiveWorkspacePref>(
   (p) => p.subject,
 );
 declareCollection('workspaces:active-pref', { // ADR 1169 P2
-  owner: 'host', description: 'The workspace a subject last switched into, keyed by the subject (not the tenant), honoured at session mint only while they are still a member', tenantKey: 'host-global', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the subject switches, leaves that workspace or deletes their account' },
+  owner: 'host', description: 'The workspace a subject last switched into, keyed by the subject (not the tenant), honoured at session mint only while they are still a member', tenantKey: 'host-global', pii: ['subject'], erasure: 'eraser', eraser: 'eraseOperatorAttributionSubject', retention: { kind: 'permanent', reason: 'kept until the subject switches, leaves that workspace or deletes their account' },
 });
 
 /** Record the subject's active workspace. Best-effort: a failure here must

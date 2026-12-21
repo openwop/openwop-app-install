@@ -68,12 +68,12 @@ describe('adopter wording overrides (ADR 1107 D3)', () => {
 
   it('interpolates the stock placeholders into the adopter text', async () => {
     const all = collectAdopterOverrides({
-      [PATH('en')]: { overrides: { projects: { projectCreated: 'Job {{name}} is ready.', workflowCount_one: '{{count}} routine' } } },
+      [PATH('en')]: { overrides: { projects: { projectCreated: 'Job {{name}} is ready.', agentCount_one: '{{count}} helper' } } },
     });
     const t = await tFor(all, { en: { projects: { ...projectsEn } } });
     expect(t('projects:projectCreated', { name: 'Kitchen' })).toBe('Job Kitchen is ready.');
-    expect(t('projects:workflowCount', { count: 1 })).toBe('1 routine');
-    expect(t('projects:workflowCount', { count: 2 })).toBe(projectsEn.workflowCount_other.replace('{{count}}', '2'));
+    expect(t('projects:agentCount', { count: 1 })).toBe('1 helper');
+    expect(t('projects:agentCount', { count: 2 })).toBe(projectsEn.agentCount_other.replace('{{count}}', '2'));
   });
 
   it('applies an override only to its own locale', async () => {

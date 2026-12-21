@@ -1,6 +1,6 @@
 {
   "_comment": "ADR 0052 \u00a7D2/\u00a7D7 \u2014 machine-readable release manifest and the single source of truth for REQUIRED UPGRADE STOPS. /cut-app-release PREPENDS each immutable vX.Y.Z release into `releases` (newest first) and sets `latest`. An upgrade tool reads `releases` to compute which required stops sit between a customer's current version and the target. `latest` names the newest stable (the moving alias the /install/ download points at). `requiredStop` (land on this version before going past it) and `rollingSafe` (the previous binary may keep running against this version's schema; false \u21d2 stop every old instance first, even when skipping past it) are separate constraints (ADR 0052 \u00a7D2a); `node scripts/upgrade-plan.mjs <from> [<to>]` computes the plan. The per-entry field shape is documented in `_releaseShape` \u2014 that is a SCHEMA EXAMPLE, never a real release; do not parse it as one.",
-  "latest": "0.26.0",
+  "latest": "0.26.1",
   "_releaseShape": {
     "version": "X.Y.Z",
     "date": "YYYY-MM-DD",
@@ -19,15 +19,35 @@
   },
   "releases": [
     {
-      "version": "0.26.0",
-      "date": "2026-12-19",
+      "version": "0.26.1",
+      "date": "2026-12-20",
       "requiredStop": false,
       "requiredStopReason": null,
       "rollingSafe": true,
       "rollingUnsafeReason": null,
       "schemaVersion": {
-        "sqlite": 61,
-        "postgres": 59
+        "sqlite": 63,
+        "postgres": 61
+      },
+      "appMigrationVersion": 27,
+      "breakingConfig": [],
+      "operatorActions": [
+        "Upgrading from 0.24.x or 0.25.x (skip 0.26.0) on Postgres: deploy twice. Without deploy.sh's migration guard, set OPENWOP_PG_CONTRACT_GRANT=60 on the first deploy: the boot applies pg 60 and stops before the pg 61 DROP (logged pg_schema_contract_deferred). After the old revision has stopped serving (the guard waits OPENWOP_CONTRACT_MIN_DAYS, 7 days), deploy again with OPENWOP_PG_CONTRACT_GRANT=61 or all. With the guard, deploy.sh stamps the grant itself, so it is two deploys of the same commit. Unset means all: the DROP runs in the first boot, and a 0.24/0.25 revision still serving fails on deleted runs (ADR 1169 F6, #7165)"
+      ],
+      "backfills": [],
+      "migrationRunnerChange": "ADR 1169 F6 (#7165): the Postgres boot stops before a contract migration the revision was not granted (OPENWOP_PG_CONTRACT_GRANT; unset or all = every contract), and deploy.sh's migration guard stamps that grant",
+      "notes": "CHANGELOG.md#0261--2026-12-20"
+    },
+    {
+      "version": "0.26.0",
+      "date": "2026-12-19",
+      "requiredStop": false,
+      "requiredStopReason": null,
+      "rollingSafe": false,
+      "rollingUnsafeReason": "The v0.26.0 code carries Postgres migrations 60 (expand) and 61 (contract: DROP TABLE envelope_correlations, ADR 1008 P2) and SQLite 62-63. The 0.24.x and 0.25.x binaries still delete from envelope_correlations when a run is deleted (0.25.1 also reads and inserts it), so an old revision still serving during a rolling upgrade fails on that table once 0.26.0 has booted. 0.26.0 has no contract deferral (ADR 1169 F6 arrived in 0.26.1)",
+      "schemaVersion": {
+        "sqlite": 63,
+        "postgres": 61
       },
       "appMigrationVersion": 27,
       "breakingConfig": [
@@ -36,11 +56,19 @@
       "operatorActions": [
         "Set a postal address for every organization that sends marketing email (Email page, beside the sender address; admins only). Until one is set, campaigns answer 501 with field postalAddress, and test sends, journeys and other workflow marketing emails fail with email_postal_address_missing. Every recipient can read the address. Transactional email is unchanged (ADR 1249)",
         "If you narrow OPENWOP_BILLING_PLAN_FEATURES: add channels, or bundle:team-collaboration, to every plan whose workspaces should keep channels before upgrading; channels left core for the new sellable team-collaboration bundle (core-shrink Wave 3, ADR 1241 P5, #6960). Without it those workspaces lose channels",
-        "Fork adopters with an include-mode distribution manifest: channels is no longer core (core 29 \u2192 28); select it or the team-collaboration bundle if your build needs it. The default distribution excludes nothing and is unchanged (ADR 1241 P5 Wave 3, #6960)"
+        "Fork adopters with an include-mode distribution manifest: channels is no longer core (core 29 \u2192 28); select it or the team-collaboration bundle if your build needs it. The default distribution excludes nothing and is unchanged (ADR 1241 P5 Wave 3, #6960)",
+        "Skip 0.26.0: upgrade to 0.26.1 instead. 0.26.0 is not rolling-safe from 0.24.x or 0.25.x and runs the Postgres envelope_correlations DROP (pg 61) in the same boot as its expand (pg 60). Its published notes said it had no migrations. If you are already on 0.26.0, nothing is needed: its own code no longer uses the table"
       ],
       "backfills": [],
       "migrationRunnerChange": null,
-      "notes": "CHANGELOG.md#0260--2026-12-19"
+      "notes": "CHANGELOG.md#0260--2026-12-19",
+      "corrections": [
+        {
+          "date": "2026-12-20",
+          "change": "schemaVersion 61/59 \u2192 63/61 (the schema its tag-built upgrade fixture records); rollingSafe true\u2192false with rollingUnsafeReason; added an operatorAction: skip 0.26.0",
+          "reason": "tightening: the v0.26.0 tag (99682a61f1) carried migrations merged after the notes were written at bba90ef223 (#7027): ADR 1008 P2 (pg 60-61, with the pg 61 DROP) and its SQLite mirror (62-63). The published entry said no migrations and rolling-safe. Recorded at the v0.26.1 cut under ADR 1235 E3 and its 2026-12-20 correction (schemaVersion may rise to the tag-built fixture's schema)"
+        }
+      ]
     },
     {
       "version": "0.25.1",

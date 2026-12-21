@@ -2187,6 +2187,60 @@ grep -qE '^if \[ -z "\$\{OPENWOP_DEPLOY_AUTO_ROLLBACK:-\}" \] && \[ "\$DO_CANARY
 if [ -n "$setprod_line" ] && [ "$setprod_line" -gt "$watch_line" ]; then
   ok "production is announced on the bus only after the canary"
 else bad "set-production (line ${setprod_line:-none}) is announced before the canary (line ${watch_line:-none})"; fi
+# ADR 1169 F6, decision 2026-12-20: the guard's contract grant reaches the NEW
+# revision (stamped on the build, like the commit), the serving revision's grant
+# reaches the guard, and a guard pass with no grant refuses rather than guessing.
+grant_stamp=$(dline 'update-env-vars "OPENWOP_BUILD_COMMIT=\$SHA,.*OPENWOP_PG_CONTRACT_GRANT=\$CONTRACT_GRANT"')
+if [ -n "$grant_stamp" ] && [ -n "$build_line" ] && [ "$grant_stamp" -gt "$build_line" ] && [ "$grant_stamp" -lt "$((build_line + 8))" ] \
+   && grep -qE 'migration-guard\.mjs" preflight .*--base-grant "\$PREV_CONTRACT_GRANT"' "$DSH" \
+   && grep -qE 'named no contract grant' "$DSH"; then
+  ok "the contract grant is stamped on the new revision's build, read from the serving one, and never guessed"
+else bad "the contract grant wiring is missing (stamp ${grant_stamp:-none}, build ${build_line:-none})"; fi
+# Review of #7165: the serving revision's grant and its commit come from ONE
+# describe, and a describe or JSON that fails is "unread" (deploy refuses), never
+# "unset" (= 'all', which would make a deferred contract look applied). Behaviour,
+# on the real library with a fake gcloud: FAKE_DESCRIBE picks the describe's answer.
+GR="$TMP/grant-read"; mkdir -p "$GR/bin"
+cat > "$GR/bin/gcloud" <<'FAKE'
+#!/usr/bin/env bash
+echo "$*" >> "$GR_LOG"
+case "$1 $2 $3" in
+  "run services describe") printf '{"status":{"traffic":[{"revisionName":"rev-old","percent":100}]}}\n' ;;
+  "run revisions describe")
+    case "$FAKE_DESCRIBE" in
+      fail) echo "ERROR: (gcloud.run.revisions.describe) transient" >&2; exit 1 ;;
+      garbage) echo "<html>502</html>" ;;
+      nocontainers) echo '{"spec":{}}' ;;
+      unset) echo '{"spec":{"containers":[{"env":[{"name":"OPENWOP_BUILD_COMMIT","value":"abc123"}]}]}}' ;;
+      set) echo '{"spec":{"containers":[{"env":[{"name":"OPENWOP_BUILD_COMMIT","value":"abc123"},{"name":"OPENWOP_PG_CONTRACT_GRANT","value":"60"}]}]}}' ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+FAKE
+chmod +x "$GR/bin/gcloud"
+grant_read() { # FAKE_DESCRIBE mode → "<rc> <state> <grant> <commit> <describes>"
+  : > "$GR/log"
+  ( export PATH="$GR/bin:$PATH" GR_LOG="$GR/log" FAKE_DESCRIBE="$1" ROOT="$ROOT" SHA=x DO_BACKEND=1 DO_FRONTEND=0 BASE= \
+      OPENWOP_DEPLOY_SERVICE=svc OPENWOP_DEPLOY_PROJECT=p OPENWOP_DEPLOY_REGION=r OPENWOP_DEPLOY_ACCOUNT=a OPENWOP_DEPLOY_AUTO_ROLLBACK=
+    release_bus() { :; }
+    . "$ROOT/scripts/lib/deploy-rollback.sh" >/dev/null 2>&1
+    rollback_record backend >/dev/null 2>&1
+    g=$(rollback_prev_contract_grant); rc=$?
+    printf '%s %s %s %s %s' "$rc" "$RB_PREV_GRANT_STATE" "${g:--}" "${RB_PREV_BACKEND_COMMIT:--}" "$(grep -c 'run revisions describe' "$GR/log")" )
+}
+check "grant read: a FAILED describe is unread and refuses (never 'all')" "1 unread - - 1" "$(grant_read fail)"
+check "grant read: a describe answering non-JSON is unread and refuses" "1 unread - - 1" "$(grant_read garbage)"
+check "grant read: JSON with no container is unread and refuses" "1 unread - - 1" "$(grant_read nocontainers)"
+check "grant read: a revision read OK with no grant variable is unset = 'all' (empty base grant)" "0 unset - abc123 1" "$(grant_read unset)"
+check "grant read: the grant and the commit come from the SAME single describe" "0 set 60 abc123 1" "$(grant_read set)"
+# And deploy.sh turns "unread" into a refusal before the guard runs, and re-reads
+# the grant with the commit right before the build.
+rl=$(dline 'if ! PREV_CONTRACT_GRANT=\$\(rollback_prev_contract_grant\); then')
+if [ -n "$rl" ] && [ -n "$guard_line" ] && [ "$rl" -lt "$guard_line" ] && sed -n "$((rl + 1)),$((rl + 4))p" "$DSH" | grep -q 'exit 1' \
+   && grep -qE '"\$RB_PREV_GRANT_STATE" != "\$PREV_GRANT_STATE"' "$DSH" \
+   && ! grep -nE '^[^#]*OPENWOP_PG_CONTRACT_GRANT"\)' "$DSH" >/dev/null; then
+  ok "deploy.sh refuses an unread serving grant before the guard, re-checks it before the build, and has no describe of its own"
+else bad "deploy.sh's serving-grant read is not the one-describe, refuse-on-unread wiring (line ${rl:-none})"; fi
 grep -qE -- '--no-canary\) DO_CANARY=0' "$DSH" && grep -qE -- '--no-migration-guard\) DO_MIGRATION_GUARD=0' "$DSH" \
   && ok "--no-canary and --no-migration-guard parse (the user's manual deploys)" || bad "--no-canary / --no-migration-guard are not parsed"
 restore_hits=$(grep -nE 'sql backups restore' "$DSH" "$ROOT/scripts/migration-guard.mjs" "$ROOT/scripts/deploy-canary.mjs" \

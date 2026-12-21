@@ -548,7 +548,7 @@ export const messages = {
   agencyRolesLoadFailed: "The roles could not be loaded. Nothing was changed.",
   agencyRolesRetry: "Try again",
   agencyRolesNoCustom: "This client has no custom roles. Create one in the organization’s roles first.",
-  agencyRolesCannot: "Cannot vote: this role must be able to respond to approvals and to edit this client’s work, because an approved change is written under the voter’s name.",
+  agencyRolesCannot: "Cannot vote: this role must be able to respond to approvals. A role that cannot edit this client’s work may still vote; the change is then written as the person who sent it for review.",
   agencyRolesGone: "A role that no longer exists",
   agencyRolesClosesReviews: "Saving closes this client’s open reviews. Each change has to be sent for review again.",
   agencyRolesSave: "Save roles",

@@ -22,6 +22,7 @@ import { eraseExperimentCreatorSubject, exportExperimentCreatorSubject } from '.
 import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { registerChainBackedWorkflow } from '../../host/chainBackedWorkflows.js';
 import { AUTO_PROMOTE_TOGGLE, PROMOTE_CHAIN_ID } from './promotionService.js';
+import { startSplitWatchSweep } from './splitWatchSweep.js';
 
 let wired = false;
 
@@ -43,6 +44,8 @@ export const experimentsFeature: BackendFeature = {
     // ADR 0950 P2 — the promotion chain, same id, owned by the sub-toggle: every
     // launch resolves `experiments.auto-promote`, and the chain is internal.
     registerChainBackedWorkflow(PROMOTE_CHAIN_ID, { featureId: AUTO_PROMOTE_TOGGLE });
+    // EXP-09 — the hourly split watch for every client (user decision 2026-12-19).
+    startSplitWatchSweep();
   },
   // ADR 0949 P2b — `ctx.features.experiments` (read, draft, lock, stop; no launch).
   surface: { id: 'experiments', build: buildExperimentsSurface },

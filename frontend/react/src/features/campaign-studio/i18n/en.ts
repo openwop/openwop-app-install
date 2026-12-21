@@ -83,7 +83,7 @@ export const messages = {
   planLinkSave: "Link plan",
   planLinkSaveFailed: "Couldn't link this plan. Try again.",
   planLinkStatus_draft: "Draft",
-  planLinkStatus_active: "Active",
+  planLinkStatus_active: "Live",
   planLinkStatus_paused: "Paused",
   planLinkStatus_completed: "Completed",
   planLinkStatus_archived: "Archived",

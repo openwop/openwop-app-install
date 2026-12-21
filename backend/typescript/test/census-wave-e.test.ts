@@ -162,7 +162,7 @@ describe('a DSAR by a contact\'s email reaches their WhatsApp rows', () => {
     const a = await createContact({ tenantId: t, name: 'Ann', email: `ann@${t}.test`, identifiers: [{ type: 'phone', value: '+15550004444', source: 'manual' }] });
     // Written second, so the last-writer-wins index points the number at Bob.
     const b = await createContact({ tenantId: t, name: 'Bob', email: `bob@${t}.test`, identifiers: [{ type: 'phone', value: '+15550004444', source: 'manual' }] });
-    expect(await resolveContactIdByIdentifier(t, 'phone', '+15550004444'), 'precondition: the index owner is Bob').toBe(b.contactId);
+    expect(await resolveContactIdByIdentifier(t, 'phone', '+15550004444', {}), 'precondition: the index owner is Bob').toBe(b.contactId);
     await recordInboundMessage(t, 'conn-wa', '+15550004444', new Date());
 
     expect(await resolveCrmSubjectKeys(t, `ann@${t}.test`)).toEqual([a.contactId]);

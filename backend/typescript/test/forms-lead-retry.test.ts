@@ -121,7 +121,7 @@ describe('a failed lead is retried', () => {
     const form = await publishedForm({ emailOptInField: 'news', createTicket: true });
     const id = await failedLead(form, { name: 'Ann', email: 'ann@lead.test', news: true });
     expect(await rowOf(form, id)).toMatchObject({ error: 'contact_create_failed', sinkRetry: { sinkId: 'crm-contact', attempts: 1 } });
-    expect(await findContactByEmail(ws, 'ann@lead.test')).toBeNull();
+    expect(await findContactByEmail(ws, 'ann@lead.test', {})).toBeNull();
 
     expect(await later(0)).toBe(0); // not due yet
     expect(await later(61_000)).toBe(1);
@@ -129,7 +129,7 @@ describe('a failed lead is retried', () => {
     expect(row).toMatchObject({ contactCreated: true });
     expect(row?.error).toBeUndefined();
     expect(row?.sinkRetry).toBeUndefined();
-    const contact = await findContactByEmail(ws, 'ann@lead.test');
+    const contact = await findContactByEmail(ws, 'ann@lead.test', {});
     expect(contact?.contactId).toBe(row?.contactId);
     // The consent sink had no contact to write to at capture.
     expect((await getConsent(ws, row!.contactId!))?.categories['marketing.email']).toBe(true);
@@ -188,7 +188,7 @@ describe('a failed lead is retried', () => {
     fault.name = '';
     expect((await listContacts(ws)).filter((c) => c.email === 'ida@lead.test')).toEqual([]);
     expect(await later(61_000)).toBe(1);
-    expect((await findContactByEmail(ws, 'ida@lead.test'))?.contactId).toBe((await rowOf(form, id))?.contactId);
+    expect((await findContactByEmail(ws, 'ida@lead.test', {}))?.contactId).toBe((await rowOf(form, id))?.contactId);
     expect(created()).toHaveLength(1);
   });
 
@@ -199,7 +199,7 @@ describe('a failed lead is retried', () => {
     fault.during = async () => { await createContact(input); fault.name = 'cdp:contact-ident'; };
     expect((await createContact(input)).contactId).toBe(input.contactId);
     fault.name = '';
-    expect((await findContactByEmail(ws, input.email))?.contactId).toBe(input.contactId);
+    expect((await findContactByEmail(ws, input.email, {}))?.contactId).toBe(input.contactId);
     expect(created()).toEqual([input.contactId]);
     await expect(createContact({ tenantId: ws, name: 'Copy', email: input.email })).rejects.toMatchObject({ httpStatus: 409 });
   });
@@ -210,7 +210,7 @@ describe('a failed lead is retried', () => {
     fault.during = async () => { await updateContact(input.contactId, { name: 'Pia Edited' }); throw new Error('store down'); };
     await expect(createContact(input)).rejects.toThrow('store down');
     expect((await getContact(input.contactId))?.name).toBe('Pia Edited');
-    expect((await findContactByEmail(ws, input.email))?.contactId).toBe(input.contactId);
+    expect((await findContactByEmail(ws, input.email, {}))?.contactId).toBe(input.contactId);
     await expect(createContact({ tenantId: ws, name: 'Copy', email: input.email })).rejects.toMatchObject({ httpStatus: 409 });
   });
 
@@ -244,7 +244,7 @@ describe('a retry never records a consent the visitor was not asked for', () => 
     expect((await updateForm(ws, ws, form.formId, { emailOptInField: 'news' }))?.emailOptInField).toBe('news');
     if (via === 'sweep') expect(await later(61_000)).toBe(1);
     else expect((await retry(form, id, editor)).body.delivered).toBe(true);
-    const contact = await findContactByEmail(ws, email);
+    const contact = await findContactByEmail(ws, email, {});
     expect(contact?.contactId).toBe((await rowOf(form, id))?.contactId);
     expect(contact).not.toBeNull();
     expect(await getConsent(ws, contact!.contactId)).toBeNull();
@@ -289,7 +289,7 @@ describe('after the last automatic attempt a person decides', () => {
 });
 
 describe('a process that died after the contact row and before its index entry', () => {
-  const indexed = (email: string): Promise<string | null> => resolveContactIdByIdentifier(ws, 'email', email);
+  const indexed = (email: string): Promise<string | null> => resolveContactIdByIdentifier(ws, 'email', email, {});
   /** Run `start` until its index write, which never returns: no cleanup code runs. */
   async function dieAtTheIndex(start: () => Promise<unknown>, email: string): Promise<string> {
     let died = false;
@@ -333,7 +333,7 @@ describe('a process that died after the contact row and before its index entry',
     await dieAtTheIndex(() => createContact(input), input.email);
     await createContact(input);
     expect(await indexed(input.email)).toBe(input.contactId);
-    expect(await resolveContactIdByIdentifier(ws, 'phone', input.phone)).toBe(other.contactId);
+    expect(await resolveContactIdByIdentifier(ws, 'phone', input.phone, {})).toBe(other.contactId);
   });
 
   it('erasing and exporting by email find the contact even when no retry ever ran', async () => {
@@ -398,8 +398,8 @@ describe('a lead that was deleted or erased does not come back', () => {
     await eraseFormsSubject(ws, 'eve@lead.test');
     expect((await rowOf(form, erased))?.sinkRetry).toBeUndefined();
     expect(await later(DAY)).toBe(0);
-    expect(await findContactByEmail(ws, 'dee@lead.test')).toBeNull();
-    expect(await findContactByEmail(ws, 'eve@lead.test')).toBeNull();
+    expect(await findContactByEmail(ws, 'dee@lead.test', {})).toBeNull();
+    expect(await findContactByEmail(ws, 'eve@lead.test', {})).toBeNull();
     expect((await retry(form, erased, editor)).body.details?.reason).toBe('submission_erased');
   });
 
@@ -413,7 +413,7 @@ describe('a lead that was deleted or erased does not come back', () => {
       fault.name = 'crm:contact';
       fault.during = async () => { await act(id); };
       await later(61_000);
-      expect(await findContactByEmail(ws, email), email).toBeNull();
+      expect(await findContactByEmail(ws, email, {}), email).toBeNull();
       expect((await listContacts(ws)).filter((c) => c.email === email), email).toEqual([]);
     }
   });

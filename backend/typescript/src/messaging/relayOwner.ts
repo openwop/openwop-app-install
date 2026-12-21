@@ -20,7 +20,7 @@ interface RelayOwner { relayId: string; tenantId: string; ownerUserId: string; o
 
 const owners = new DurableCollection<RelayOwner>('messaging:relay-owner', (o) => o.relayId, undefined, (o) => o.tenantId);
 declareCollection('messaging:relay-owner', { // ADR 1169 P2
-  owner: 'host', description: 'The person a relay device belongs to: the owner user, their personal workspace and their own account id on the channel', tenantKey: 'indexed', pii: ['ownerUserId', 'ownerAccountId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the device is revoked or its owner is erased' },
+  owner: 'host', description: 'The person a relay device belongs to: the owner user, their personal workspace and their own account id on the channel', tenantKey: 'indexed', pii: ['ownerUserId', 'ownerAccountId'], erasure: 'eraser', eraser: 'eraseRelayOwnerSubject', retention: { kind: 'permanent', reason: 'kept until the device is revoked or its owner is erased' },
 });
 
 export async function recordRelayOwner(relayId: string, tenantId: string, ownerUserId: string, ownerPersonalTenant?: string, ownerAccountId?: string): Promise<void> {

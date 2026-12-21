@@ -33,11 +33,10 @@ import { approvalRecipients } from '../../host/approvalAudience.js';
 import { canonicalDecider } from '../../host/delegatedSubject.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { createLogger } from '../../observability/logger.js';
-import { listContacts } from '../crm/contactsService.js';
-import { getSegment, resolveSegmentMembers } from '../crm/segmentsService.js';
+import { getSegment } from '../crm/segmentsService.js';
 import {
   assertSendAllowed, emailApprovalGateOn, getCampaign, getEmailSettings, getTemplate, getTemplateVersion, liveApprovalPin, returnToDraft,
-  marketingCampaignStop, samePin, sendCampaign, updateCampaignRow, type Campaign, type CampaignApprovalPin,
+  marketingCampaignStop, campaignAudienceDetail, samePin, sendCampaign, updateCampaignRow, type Campaign, type CampaignApprovalPin,
 } from './emailService.js';
 import { makeBrokeredCampaignProvider } from './brokeredProvider.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
@@ -62,16 +61,24 @@ export function sendReviewApprovalId(tenantId: string, campaign: Pick<Campaign, 
   return `appr:email:${h.slice(0, 40)}`;
 }
 
-async function estimateRecipients(tenantId: string, campaign: Campaign): Promise<number | undefined> {
+/** ADR 1256 P4 — the same audience the send will use (`campaignAudienceDetail`). */
+async function estimateAudience(tenantId: string, campaign: Campaign): Promise<{ reached: number; leftOutNotAssigned: number } | undefined> {
   try {
-    if (campaign.audience.segmentId) return (await resolveSegmentMembers(tenantId, campaign.audience.segmentId)).length;
-    return (await listContacts(tenantId)).filter((c) => !campaign.audience.stage || c.stage === campaign.audience.stage).length;
+    const a = await campaignAudienceDetail(tenantId, campaign);
+    return { reached: a.reached.length, leftOutNotAssigned: a.leftOutNotAssigned };
   } catch { return undefined; } // an estimate is decoration; never block a submit on it
 }
 
-async function audienceLabel(tenantId: string, campaign: Campaign): Promise<string> {
-  if (campaign.audience.segmentId) return `segment: ${(await getSegment(tenantId, campaign.audience.segmentId))?.name ?? campaign.audience.segmentId}`;
-  return campaign.audience.stage ? `stage: ${campaign.audience.stage}` : 'all contacts';
+/** The approver reads this label (it is in the review digest). ADR 1256 P4: it
+ *  also says when not-assigned contacts are left out, so the approver knows the
+ *  audience is narrower than the stage or segment alone. */
+async function audienceLabel(tenantId: string, campaign: Campaign, leftOutNotAssigned = 0): Promise<string> {
+  const base = campaign.audience.segmentId
+    ? `segment: ${(await getSegment(tenantId, campaign.audience.segmentId))?.name ?? campaign.audience.segmentId}`
+    : campaign.audience.stage ? `stage: ${campaign.audience.stage}` : 'all contacts';
+  return leftOutNotAssigned > 0
+    ? `${base} (this client's contacts only; ${leftOutNotAssigned} not-assigned contact${leftOutNotAssigned === 1 ? '' : 's'} left out)`
+    : base;
 }
 
 /**
@@ -98,13 +105,14 @@ export async function submitForReview(
   const tpl = await getTemplate(tenantId, orgId, campaign.templateId);
   if (!version || !tpl) throw new OpenwopError('validation_error', 'Campaign template not found.', 400, { templateId: campaign.templateId });
   const settings = await getEmailSettings(tenantId, orgId);
+  const estimate = await estimateAudience(tenantId, campaign);
   const emailSend: NonNullable<PendingApproval['emailSend']> = {
     campaignId, templateId: tpl.templateId, templateVersion: pin.templateVersion, contentHash: pin.contentHash,
-    senderAddress: pin.senderAddress, audienceHash: pin.audienceHash, audienceLabel: await audienceLabel(tenantId, campaign),
+    senderAddress: pin.senderAddress, audienceHash: pin.audienceHash, audienceLabel: await audienceLabel(tenantId, campaign, estimate?.leftOutNotAssigned),
     templateName: tpl.name, subject: version.subject, body: version.body, ...(version.format ? { format: version.format } : {}),
     ...(opts.sendOnApproval === true ? { sendOnApproval: true as const } : {}),
   };
-  const estimated = await estimateRecipients(tenantId, campaign);
+  const estimated = estimate?.reached;
   emailSend.reviewHash = emailSendReviewHash(emailSend);
   if (estimated !== undefined) emailSend.estimatedRecipients = estimated;
   const proposal = `Send email campaign "${tpl.name}" (${emailSend.audienceLabel}) from ${pin.senderAddress}${opts.sendOnApproval === true ? ' (approving sends it)' : ''}`;

@@ -39,6 +39,7 @@ import { attachCampaignAssets, getCampaign, getCampaignByBrief, listCampaigns, f
 import { CAMPAIGN_CHANNELS } from '../campaign-brief/types.js';
 import { readCampaignLinks } from './campaignLinks.js';
 import { channelRunDeps, startChannel } from './channelRetry.js';
+import { startFollowUp } from './followUp.js';
 import { CHANNEL_OUTCOME_STATES, stopOf, type CampaignChannel, type CampaignGoal, type ChannelOutcomeState, type MarketingCampaign } from './types.js';
 import { currentEffectContext } from '../../host/runEffectContext.js';
 import { autonomyToggleOn, CHOKEPOINT_CLASSES, closeVetoWindow, deliverAutonomyDigest, emitAutonomyNotice, markVetoNotified, openVetoWindow, vetoIdFor, decideGate, findRule, parseGateArgs, runAutonomyOf, type ResolveInput } from '../../host/autonomyPolicy/index.js';
@@ -311,6 +312,27 @@ export function buildCampaignStudioSurface(scope: BundleScope): FeatureSurface {
         ...forwardedPlanExemption(scope),
       });
       return { ...out };
+    },
+
+    /**
+     * ADR 1246 D8 / P7 — start a follow-up of THIS run's campaign
+     * (`followUp.ts` `startFollowUp`, the route's own function and access
+     * predicate). The parent comes only from the run's tag; a person must be
+     * behind the run (its acting user; a causing member is not enough) and hold
+     * `workspace:write` on the client. The follow-up's brief id is derived from
+     * (tenant, this run), so a re-entered node resolves the same follow-up;
+     * `resumed` only once it exists. A replay fork serves the node's recorded
+     * result (role `side-effect`).
+     */
+    startFollowUp: async (args) => {
+      const actingUserId = scope.actingUserId;
+      if (!actingUserId || !scope.runId) throw new OpenwopError('forbidden_scope', 'Starting a follow-up campaign needs a person behind the run.', 403, { reason: 'no_acting_user' });
+      const r = await taggedCampaign(scope);
+      if (!r.ok) throw new OpenwopError(r.code === 'campaign_not_found' ? 'not_found' : 'forbidden_scope', r.message, r.code === 'campaign_not_found' ? 404 : 403, { reason: r.code });
+      if (!(await enabled('campaign-brief'))) throw new OpenwopError('forbidden', 'A follow-up campaign needs Campaign Brief, which is off for this workspace.', 403, { reason: 'feature_disabled', feature: 'campaign-brief' });
+      const briefId = `follow-up-${createHash('sha256').update([tenantId, scope.runId].join('\u0000')).digest('hex').slice(0, 32)}`;
+      const name = optStr(args.name);
+      return { ...(await startFollowUp({ tenantId, parent: r.campaign, actingUserId, briefId, ...(name ? { name } : {}) })) };
     },
 
     /** Finalize a brief into its campaign (upsert by briefId). The node calls this. */

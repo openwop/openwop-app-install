@@ -26,7 +26,9 @@ import type { AddressInfo } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { createApp } from '../src/index.js';
+import { IS_FORK, expectAdvertCovers } from './helpers/forkAware.js';
 
 const FLAGS: Record<string, string> = {
   OPENWOP_AGENT_DEPLOYMENT: 'on',
@@ -77,15 +79,28 @@ async function served(): Promise<string> {
   return `${JSON.stringify(parsed, null, 2)}\n`;
 }
 
+/** ADR 1241 G4 fork overlay (2026-12-20): byte-identical on upstream. In a fork that runs
+ *  this file, the fork's own registrations (KickTodo's `kicktodo.*` artifact types) are
+ *  additions, so the strongest true claim there is upstream's advert ⊆ the fork's. */
+async function expectSnapshot(file: string): Promise<void> {
+  const body = await served();
+  if (!IS_FORK) {
+    await expect(body).toMatchFileSnapshot(file);
+    return;
+  }
+  const upstream = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), file), 'utf8')) as unknown;
+  expectAdvertCovers(upstream, JSON.parse(body));
+}
+
 describe('core-shrink S6 — /.well-known/openwop is byte-identical', () => {
   it('default distribution, seam-gated flags OFF', async () => {
-    await expect(await served()).toMatchFileSnapshot('./__snapshots__/core-shrink-s6-well-known.flags-off.json');
+    await expectSnapshot('./__snapshots__/core-shrink-s6-well-known.flags-off.json');
   });
 
   it('default distribution, all four seam-gated flags ON', async () => {
     for (const [k, v] of Object.entries(FLAGS)) process.env[k] = v;
     try {
-      await expect(await served()).toMatchFileSnapshot('./__snapshots__/core-shrink-s6-well-known.flags-on.json');
+      await expectSnapshot('./__snapshots__/core-shrink-s6-well-known.flags-on.json');
     } finally {
       for (const k of Object.keys(FLAGS)) delete process.env[k];
     }

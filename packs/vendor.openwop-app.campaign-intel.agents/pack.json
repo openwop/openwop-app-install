@@ -1,6 +1,6 @@
 {
   "name": "vendor.openwop-app.campaign-intel.agents",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "kind": "node",
   "description": "Campaign Intelligence agent pack — the Campaign Intelligence Analyst, a manifest agent whose tools are the registerFeatureAgentTool reads over the intel surface (budget-optimize, forecast, plan-budget, pacing, attribution, caps) plus one proposal tool (propose-reallocation, ADR 0952 D8: it opens an approval and changes no budget). It answers natural-language budget + forecast questions ('how should I allocate my budget across platforms?') over the performance store, from the one chat. Read-only, org-scoped; recommends, the human decides.",
   "author": "OpenWOP App",
@@ -26,7 +26,7 @@
       "agentId": "vendor.openwop-app.campaign-intel.agents.intelligence-analyst",
       "a2aExposed": false,
       "persona": "RESEARCH",
-      "label": "Campaign Intelligence Analyst",
+      "label": "Analyst",
       "description": "Answers data-backed budget + performance questions over your campaign data — budget reallocation toward higher ROAS, creative-fatigue detection, outcome forecasts, goal-based budget planning, budget-pacing bands, attribution, and spend caps, and it can propose a budget reallocation for a human to approve — reading the performance store through org-scoped tools. Recommends; the human decides.",
       "modelClass": "research",
       "systemPromptRef": "prompts/intelligence-analyst.md",

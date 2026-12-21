@@ -1,6 +1,6 @@
 {
   "name": "vendor.openwop-app.campaign-studio.agents",
-  "version": "1.2.1",
+  "version": "1.2.3",
   "kind": "node",
   "description": "Campaign Planner agent. Turns a marketing goal into a structured multi-channel campaign rendered in the EXISTING chat artifact workbench — composes the AI chat + the feature.campaign-studio.nodes pack; no new chat surface. Pure-agent pack.",
   "author": "OpenWOP App",
@@ -45,8 +45,8 @@
     },
     {
       "agentId": "vendor.openwop-app.campaign-studio.agents.creative-director",
-      "persona": "Campaign Creative Director",
-      "label": "Campaign Creative Director",
+      "persona": "Creative Director",
+      "label": "Creative Director",
       "description": "Gives creative direction from the brief, the brand voice and the client's real product images, and checks proposed copy against the brand rules. Never publishes, sends or spends.",
       "modelClass": "general",
       "systemPromptRef": "prompts/creative-director.md",

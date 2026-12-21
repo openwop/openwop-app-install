@@ -1,0 +1,392 @@
+/* ── Material 3 selection controls (ADR 1267, wave 2) ───────────────────────
+ * Checkboxes, radios, switches, sliders, date/time pickers, the search bar,
+ * the combobox menu and file drop areas for the signed-in app.
+ *
+ * Scope. Every selector starts with `:where(body:has(.app-shell, .app-gate))`
+ * (ADR 1267 D1), so the public site, the CMS preview and browsers without
+ * :has() keep the stock controls. Public `fp-*` controls (the CMS try-it
+ * switches) and visually hidden inputs are left alone wherever they render.
+ *
+ * Weight. The stock `input[type="checkbox"]` rule in global.css is (0,1,1);
+ * these rules match it and come later, so they replace it, while a feature's
+ * descendant rule (`.chat-md input[type="checkbox"]`, (0,2,1)) still wins.
+ * `position` sits in a (0,0,1) rule so a class that moves an input (`.sr-only`)
+ * keeps doing so.
+ *
+ * Colour. Selected = the filled-button colour (`--clay-strong`, with
+ * `--color-on-scrim` marks, AA in both themes); unselected outlines are
+ * `--ink-2` (3:1 or more on paper in both themes). Forced-colours mode gets
+ * the native controls back: their drawn marks are backgrounds, which it drops. */
+
+/* ── 1. Checkbox and radio ────────────────────────────────────────────── */
+:where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"], [type="radio"]):where(:not([class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"], .canvas-ab__toggle > input)) {
+  position: relative;
+}
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"]:where(:not([role="switch"], [class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"])),
+:where(body:has(.app-shell, .app-gate)) input[type="radio"]:where(:not([class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"])) {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  place-content: center;
+  flex: none;
+  inline-size: 18px;
+  block-size: 18px;
+  min-inline-size: 18px;
+  min-block-size: 18px;
+  padding: 0;
+  vertical-align: middle;
+  background: transparent;
+  color: var(--color-on-scrim);
+  border: 2px solid var(--ink-2);
+  border-radius: 2px;
+  cursor: pointer;
+}
+:where(body:has(.app-shell, .app-gate)) input[type="radio"]:where(:not([class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"])) {
+  inline-size: 20px;
+  block-size: 20px;
+  min-inline-size: 20px;
+  min-block-size: 20px;
+  border-radius: var(--app-shape-full);
+}
+
+/* The check and the indeterminate dash: a clipped square in the mark colour. */
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"]:where(:not([role="switch"], [class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"]))::before {
+  content: "";
+  inline-size: 12px;
+  block-size: 12px;
+  background: currentColor;
+  clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+  transform: scale(0);
+}
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"]:where(:not([role="switch"], [class*="fp-"], [class*="fp-"] *)):where(:checked, :indeterminate, [aria-checked="mixed"])::before {
+  transform: scale(1);
+}
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"]:where(:not([role="switch"], [class*="fp-"], [class*="fp-"] *)):where(:indeterminate, [aria-checked="mixed"])::before {
+  clip-path: inset(41% 8%);
+}
+
+/* Selected: the accent fill (checkbox) or the accent ring and dot (radio). */
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"]:where(:not([role="switch"], [class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"])):where(:checked, :indeterminate, [aria-checked="mixed"]) {
+  background: var(--clay-strong);
+  border-color: var(--clay-strong);
+}
+:where(body:has(.app-shell, .app-gate)) input[type="radio"]:where(:not([class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"])):checked {
+  border-color: var(--clay-strong);
+  background: radial-gradient(circle, var(--clay-strong) 0 4.5px, transparent 5px);
+}
+
+/* The 40px state layer: a circle behind the box. It does not take the pointer
+ * on a mouse (it would steal clicks from a neighbour); on touch it does, so
+ * the target is 44px (DESIGN.md §11). */
+:where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"]:not([role="switch"]), [type="radio"]):where(:not([class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"]))::after {
+  content: "";
+  position: absolute;
+  inset: -13px;
+  border-radius: var(--app-shape-full);
+  pointer-events: none;
+}
+:where(body:has(.app-shell, .app-gate)) input[type="radio"]:where(:not([class*="fp-"], [class*="fp-"] *))::after { inset: -12px; }
+:where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"]:not([role="switch"]), [type="radio"]):where(:not([class*="fp-"], [class*="fp-"] *)):where(:hover:not(:disabled))::after { background: var(--app-state-hover); }
+:where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"]:not([role="switch"]), [type="radio"]):where(:not([class*="fp-"], [class*="fp-"] *)):where(:focus-visible)::after { background: var(--app-state-focus); }
+:where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"]:not([role="switch"]), [type="radio"]):where(:not([class*="fp-"], [class*="fp-"] *)):where(:active:not(:disabled))::after { background: var(--app-state-pressed); }
+/* A selected control's layer takes the accent hue, as Material 3 does. */
+:where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"]:not([role="switch"]), [type="radio"]):where(:not([class*="fp-"], [class*="fp-"] *)):where(:checked:hover:not(:disabled), :checked:focus-visible)::after {
+  background: color-mix(in oklab, var(--clay-strong) 12%, transparent);
+}
+@media (pointer: coarse) {
+  :where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"]:not([role="switch"]), [type="radio"]):where(:not([class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"]))::after {
+    inset: -15px;
+    pointer-events: auto;
+  }
+}
+
+/* Error and disabled. */
+:where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"]:not([role="switch"]), [type="radio"])[aria-invalid="true"]:where(:not([class*="fp-"], [class*="fp-"] *)) {
+  border-color: var(--color-danger-text);
+}
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"][aria-invalid="true"]:where(:not([role="switch"], [class*="fp-"], [class*="fp-"] *)):where(:checked, :indeterminate) {
+  background-color: var(--color-danger-text);
+}
+:where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"], [type="radio"]):where(:not([class*="fp-"], [class*="fp-"] *)):disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+/* ── 2. Switch: every `input[type="checkbox"][role="switch"]` ─────────────
+ * A 52×32 track and a round thumb, both drawn on the input itself (the thumb
+ * is a background, so no wrapper or pseudo-element is needed). Off: an
+ * outlined track and a 16px thumb in the field outline colour (3:1). On: the accent track and a 24px
+ * thumb in the mark colour. Pressed: a 28px thumb. The canvas app preview's
+ * hidden input draws its own track (below). */
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where(:not([class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"], .canvas-ab__toggle > input)) {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  inline-size: 52px;
+  block-size: 32px;
+  min-inline-size: 52px;
+  min-block-size: 32px;
+  margin: 0;
+  padding: 0;
+  vertical-align: middle;
+  border: 2px solid var(--app-field-outline);
+  border-radius: var(--app-shape-full);
+  background-color: var(--app-surface-highest);
+  background-image: radial-gradient(circle closest-side, var(--app-field-outline) calc(100% - 1px), transparent 100%);
+  background-repeat: no-repeat;
+  background-size: 16px 16px;
+  background-position: left 6px center;
+  cursor: pointer;
+}
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where(:not([class*="fp-"], [class*="fp-"] *, .canvas-ab__toggle > input)):hover:where(:not(:disabled)) {
+  background-image: radial-gradient(circle closest-side, var(--ink-2) calc(100% - 1px), transparent 100%);
+}
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where(:not([class*="fp-"], [class*="fp-"] *, .canvas-ab__toggle > input)):checked {
+  border-color: var(--clay-strong);
+  background-color: var(--clay-strong);
+  background-image: radial-gradient(circle closest-side, var(--color-on-scrim) calc(100% - 1px), transparent 100%);
+  background-size: 24px 24px;
+  background-position: right 2px center;
+}
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where(:not([class*="fp-"], [class*="fp-"] *, .canvas-ab__toggle > input)):checked:hover:where(:not(:disabled)) {
+  background-image: radial-gradient(circle closest-side, var(--app-container) calc(100% - 1px), transparent 100%);
+}
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where(:not([class*="fp-"], [class*="fp-"] *, .canvas-ab__toggle > input)):active:where(:not(:disabled)) {
+  background-size: 28px 28px;
+  background-position: left 0 center;
+}
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where(:not([class*="fp-"], [class*="fp-"] *, .canvas-ab__toggle > input)):checked:active:where(:not(:disabled)) {
+  background-position: right 0 center;
+}
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where(:not([class*="fp-"], [class*="fp-"] *, .canvas-ab__toggle > input)):disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+/* A save in flight (`aria-busy`, the MCP and channel switches) or a held
+ * switch (`aria-disabled`): the pointer says so. */
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where([aria-busy="true"]) { cursor: progress; }
+:where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where([aria-disabled="true"]:not([aria-busy="true"])) { cursor: not-allowed; }
+[dir="rtl"] :where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where(:not([class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"], .canvas-ab__toggle > input)) { background-position: right 6px center; }
+[dir="rtl"] :where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where(:not([class*="fp-"], [class*="fp-"] *, .canvas-ab__toggle > input)):checked { background-position: left 2px center; }
+/* The touch target reaches 48px. */
+@media (pointer: coarse) {
+  :where(body:has(.app-shell, .app-gate)) input[type="checkbox"][role="switch"]:where(:not([class*="fp-"], [class*="fp-"] *, .sr-only, .u-hidden, [class*="visually-hidden"], .canvas-ab__toggle > input)) {
+    margin-block: var(--space-2);
+  }
+}
+
+/* The canvas app preview's switch (AppBuilderPreview): a hidden input and a
+ * drawn track, in the previewed app's own primary colour. */
+:where(body:has(.app-shell, .app-gate)) .canvas-ab__toggle-track {
+  inline-size: 2.25rem;
+  block-size: 1.375rem;
+  padding: 2px;
+  border: 2px solid var(--ink-2);
+  border-radius: var(--app-shape-full);
+  background: var(--app-surface-highest);
+}
+:where(body:has(.app-shell, .app-gate)) .canvas-ab__toggle-knob {
+  inline-size: 0.625rem;
+  block-size: 0.625rem;
+  margin-inline: 2px;
+  border: 0;
+  border-radius: var(--app-shape-full);
+  background: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .canvas-ab__toggle-track.is-on {
+  border-color: var(--canvas-ab-primary);
+  background: var(--canvas-ab-primary);
+}
+:where(body:has(.app-shell, .app-gate)) .canvas-ab__toggle-track.is-on .canvas-ab__toggle-knob {
+  inline-size: 0.875rem;
+  block-size: 0.875rem;
+  margin-inline: 0;
+  background: var(--canvas-ab-on-primary);
+}
+:where(body:has(.app-shell, .app-gate)) .canvas-ab__checkbox-box {
+  border: 2px solid var(--ink-2);
+  border-radius: 2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="reduce"]) :where(body:has(.app-shell, .app-gate)) input[type="checkbox"]:where(:not([role="switch"]))::before {
+    transition: transform var(--app-dur-short) var(--app-ease);
+  }
+  :root:not([data-reduce-motion="reduce"]) :where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"], [type="radio"]) {
+    transition: background-color var(--app-dur-short) var(--app-ease), border-color var(--app-dur-short) var(--app-ease), background-size var(--app-dur-short) var(--app-ease), background-position var(--app-dur-medium) var(--app-ease);
+  }
+}
+@media (forced-colors: active) {
+  :where(body:has(.app-shell, .app-gate)) input:where([type="checkbox"], [type="radio"]) {
+    appearance: auto;
+    -webkit-appearance: auto;
+  }
+}
+
+/* ── 3. Slider ─────────────────────────────────────────────────────────────
+ * The native range keeps its filled active track (only the native control
+ * can draw it without script) in the accent colour, with a 40px hit row
+ * (44px on touch). (0,0,1): a class that draws its own range wins. */
+:where(body:has(.app-shell, .app-gate)) input:where([type="range"]):where(:not([class*="fp-"], [class*="fp-"] *)) {
+  min-block-size: 40px;
+  accent-color: var(--clay-strong);
+  cursor: pointer;
+}
+:where(body:has(.app-shell, .app-gate)) input:where([type="range"]):disabled { cursor: default; }
+@media (pointer: coarse) {
+  :where(body:has(.app-shell, .app-gate)) input:where([type="range"]):where(:not([class*="fp-"], [class*="fp-"] *)) { min-block-size: 44px; }
+}
+
+/* ── 4. Date and time fields ───────────────────────────────────────────────
+ * The field is the wave-1 outlined field; the picker button becomes a round
+ * icon button with a state layer. */
+:where(body:has(.app-shell, .app-gate)) input:where([type="date"], [type="time"], [type="datetime-local"], [type="month"], [type="week"])::-webkit-calendar-picker-indicator {
+  margin-inline-end: calc(-1 * var(--space-2));
+  padding: var(--space-1-5);
+  border-radius: var(--app-shape-full);
+  cursor: pointer;
+}
+:where(body:has(.app-shell, .app-gate)) input:where([type="date"], [type="time"], [type="datetime-local"], [type="month"], [type="week"]):where(:not(:disabled))::-webkit-calendar-picker-indicator:hover {
+  background-color: var(--app-state-hover);
+}
+:where(body:has(.app-shell, .app-gate)) input:where([type="date"], [type="time"], [type="datetime-local"], [type="month"], [type="week"])::-webkit-datetime-edit-fields-wrapper {
+  padding: 0;
+}
+
+/* ── 5. Search bar ─────────────────────────────────────────────────────────
+ * The list search (`.filterbar-search`) and every plain search field: a 56px
+ * filled pill with a drawn magnifier at the start. A search with a class of
+ * its own (the canvas preview, pickers inside popovers) keeps its look. The
+ * magnifier is two background layers (ring and handle) in --ink-2, so it
+ * needs no markup and follows the theme. */
+:where(body:has(.app-shell, .app-gate)) input.filterbar-search:where(:not(.dash-picker__search)),
+:where(body:has(.app-shell, .app-gate)) input[type="search"]:where(.ui-input, :not([class])):where(:not(.builder-drop-picker__search, .dash-picker__search)) {
+  min-block-size: 56px;
+  padding-inline: calc(var(--space-4) + var(--space-5) + var(--space-3)) var(--space-4);
+  background-color: var(--app-surface-high);
+  background-image:
+    radial-gradient(circle closest-side, transparent 62%, var(--ink-2) 66% 90%, transparent 95%),
+    linear-gradient(45deg, transparent calc(50% - 1.2px), var(--ink-2) calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1.2px));
+  background-size: 13px 13px, 7px 7px;
+  background-position: left var(--space-4) top calc(50% - 2px), left calc(var(--space-4) + 10px) top calc(50% + 5px);
+  background-repeat: no-repeat;
+  border-color: transparent;
+  border-radius: var(--app-shape-full);
+}
+[dir="rtl"] :where(body:has(.app-shell, .app-gate)) input.filterbar-search:where(:not(.dash-picker__search)),
+[dir="rtl"] :where(body:has(.app-shell, .app-gate)) input[type="search"]:where(.ui-input, :not([class])):where(:not(.builder-drop-picker__search, .dash-picker__search)) {
+  background-position: right var(--space-4) top calc(50% - 2px), right calc(var(--space-4) - 4px) top calc(50% + 5px);
+}
+:where(body:has(.app-shell, .app-gate)) input.filterbar-search:where(:not(.dash-picker__search)):where(:hover:not(:disabled, :focus)),
+:where(body:has(.app-shell, .app-gate)) input[type="search"]:where(.ui-input, :not([class])):where(:not(.builder-drop-picker__search, .dash-picker__search)):where(:hover:not(:disabled, :focus)) {
+  background-color: var(--app-surface-highest);
+  border-color: transparent;
+}
+:where(body:has(.app-shell, .app-gate)) input.filterbar-search:where(:not(.dash-picker__search)):focus,
+:where(body:has(.app-shell, .app-gate)) input[type="search"]:where(.ui-input, :not([class])):where(:not(.builder-drop-picker__search, .dash-picker__search)):focus {
+  background-color: var(--paper);
+}
+:where(body:has(.app-shell, .app-gate)) input:where(.filterbar-search, [type="search"])::-webkit-search-cancel-button {
+  cursor: pointer;
+}
+@media (forced-colors: active) {
+  :where(body:has(.app-shell, .app-gate)) input:where(.filterbar-search, [type="search"]) { border-color: CanvasText; }
+}
+
+/* ── 6. Combobox ─────────────────────────────────────────────────────────
+ * Wave 1 made the popup a menu surface; this lifts it (elevation 2, the menu
+ * corner) and gives the selected option its tonal fill. */
+:where(body:has(.app-shell, .app-gate)) .ui-combobox__popup {
+  border-radius: var(--app-shape-xs);
+  background: var(--app-surface-container);
+  box-shadow: var(--app-elev-2);
+}
+:where(body:has(.app-shell, .app-gate)) .ui-combobox__option[aria-selected="true"]:where(:not(.is-active)) {
+  background: var(--app-container-2);
+  color: var(--app-on-container-2);
+}
+:where(body:has(.app-shell, .app-gate)) .ui-combobox__hint { color: var(--ink-2); }
+:where(body:has(.app-shell, .app-gate)) .ui-combobox__note { padding-inline: var(--space-4); }
+
+/* ── 7. File drop areas ──────────────────────────────────────────────────
+ * A visible file input is a dashed drop area (browsers accept a drop on it)
+ * with its button as a tonal pill. Hidden file inputs behind a custom button
+ * are untouched. The avatar drop zone and the canvas preview's drop zone get
+ * the same dashed outline and surface. */
+:where(body:has(.app-shell, .app-gate)) input[type="file"]:where(:not([class*="fp-"], [class*="fp-"] *, [class*="dropzone"] *, .sr-only, .u-hidden, [hidden], [class*="visually-hidden"])) {
+  inline-size: 100%;
+  min-block-size: 56px;
+  padding: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+  background: var(--app-surface-low);
+  border: 1px dashed var(--app-field-outline);
+  border-radius: var(--app-shape-md);
+  cursor: pointer;
+}
+:where(body:has(.app-shell, .app-gate)) input[type="file"]:where(:not([class*="fp-"], [class*="fp-"] *, [class*="dropzone"] *)):where(:hover:not(:disabled)) {
+  border-color: var(--ink);
+  background: var(--app-surface-container);
+}
+:where(body:has(.app-shell, .app-gate)) input[type="file"]:where(:not([class*="fp-"], [class*="fp-"] *, [class*="dropzone"] *)):disabled {
+  cursor: default;
+  border-color: var(--rule);
+  color: var(--ink-3);
+}
+:where(body:has(.app-shell, .app-gate)) input[type="file"]:where(:not([class*="fp-"], [class*="fp-"] *, [class*="dropzone"] *))::file-selector-button {
+  min-block-size: 40px;
+  margin-inline-end: var(--space-3);
+  padding: var(--space-2) var(--space-5);
+  font-family: var(--sans);
+  font-size: var(--text-body);
+  font-weight: var(--app-weight-label);
+  letter-spacing: var(--app-tracking-label);
+  color: var(--app-on-container);
+  background: var(--app-container);
+  border: 0;
+  border-radius: var(--app-shape-full);
+  cursor: pointer;
+}
+:where(body:has(.app-shell, .app-gate)) input[type="file"]:where(:not([class*="fp-"], [class*="fp-"] *, [class*="dropzone"] *)):where(:hover:not(:disabled))::file-selector-button {
+  background: color-mix(in oklab, var(--app-on-container) 8%, var(--app-container));
+}
+:where(body:has(.app-shell, .app-gate)) .avatared-dropzone {
+  border: 2px dashed var(--app-field-outline);
+  border-radius: var(--app-shape-lg);
+  background: var(--app-surface-low);
+  color: var(--ink-2);
+}
+:where(body:has(.app-shell, .app-gate)) .avatared-dropzone:hover { background: var(--app-surface-container); }
+:where(body:has(.app-shell, .app-gate)) .avatared-dropzone[data-dragover] {
+  border-color: var(--clay-text);
+  background: var(--app-container);
+  color: var(--app-on-container);
+}
+:where(body:has(.app-shell, .app-gate)) .avatared-dropzone:focus-within {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: var(--focus-ring-offset, 2px);
+}
+:where(body:has(.app-shell, .app-gate)) .canvas-ab__dropzone {
+  padding: var(--space-4);
+  border: 1px dashed var(--app-field-outline);
+  border-radius: var(--app-shape-md);
+  background: var(--app-surface-low);
+}
+
+/* The builder's drop picker (the menu that opens where a node is dropped on
+ * the canvas): a Material 3 menu with 48px rows. */
+:where(body:has(.app-shell, .app-gate)) .builder-drop-picker {
+  padding: var(--space-2);
+  background: var(--app-surface-container);
+  border-color: transparent;
+  border-radius: var(--app-shape-xs);
+  box-shadow: var(--app-elev-2);
+}
+:where(body:has(.app-shell, .app-gate)) .builder-drop-picker__list { gap: 0; }
+:where(body:has(.app-shell, .app-gate)) .builder-drop-picker__item {
+  min-block-size: 48px;
+  padding-inline: var(--space-3);
+  border-radius: var(--app-shape-xs);
+}
+:where(body:has(.app-shell, .app-gate)) .builder-drop-picker__item:hover { background: var(--app-state-hover); }
+:where(body:has(.app-shell, .app-gate)) .builder-drop-picker__item:focus-visible { background: var(--app-state-focus); }

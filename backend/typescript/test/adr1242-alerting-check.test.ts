@@ -17,6 +17,7 @@ import { evaluateAlerts, type AlertInputCheck } from '../src/features/data-healt
 import { alertCensusMs } from '../src/features/data-health/alertState.js';
 import { runInstallAlertPass, type AlertPassDeps } from '../src/features/data-health/alertPass.js';
 import type { AlertTransition } from '../src/features/data-health/alertState.js';
+import { __resetInstanceAlertStateForTest } from '../src/features/data-health/instanceAlertState.js';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -107,6 +108,10 @@ describe('ADR 1242 P1b — census cadence and report.alerts', () => {
 
   beforeEach(async () => {
     storage = await openStorage('memory://');
+    // ADR 1237 P2: the instance-scoped state is process memory, and an earlier
+    // app boot in a warm worker evaluated it on a request. Start each case from
+    // a fresh process, as the cold run does.
+    __resetInstanceAlertStateForTest();
     now = T0;
     emitted = [];
     censusRuns = 0;

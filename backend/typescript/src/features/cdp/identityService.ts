@@ -8,13 +8,15 @@
  * READS pattern (like `campaign-connectors` reading crm/consent/suppression).
  */
 
+import { canSeeContact, type ContactViewer } from '../crm/contactVisibility.js';
 import {
   findContactByEmail,
   resolveContactSurvivor,
   type Contact,
   type ContactIdentifier,
 } from '../crm/contactsService.js';
-import { resolveContactIdByIdentifier, isIdentifierType } from '../crm/contactIdentityService.js';
+import { resolveContactIdByIdentifier, resolveContactIdsByIdentifier, isIdentifierType } from '../crm/contactIdentityService.js';
+import { OpenwopError } from '../../types.js';
 import { contactForSession } from '../analytics/identityLinkService.js';
 import { maskPiiValue, maskRecordForRead } from '../../host/dataClassification.js';
 import { resolveRecordAccess } from '../../host/recordAccessPolicy.js';
@@ -82,8 +84,10 @@ export interface GoldenRecord {
  * unknown. Tenant-guarded. Follows a merge tombstone (`mergedInto`) to the live
  * survivor so a merged customer still resolves. (ADR 0263 §3)
  */
-export async function resolveIdentity(tenantId: string, type: string, value: string): Promise<GoldenRecord | null> {
+export async function resolveIdentity(tenantId: string, type: string, value: string, scope: { orgId?: string }): Promise<GoldenRecord | null> {
   if (!tenantId || !isIdentifierType(type)) return null;
+  // ADR 1256 D3 (P3) — one contact per identifier PER CLIENT: resolve in one namespace.
+  const ns = { orgId: scope.orgId && scope.orgId !== tenantId ? scope.orgId : undefined };
   let contact: Contact | null;
   /** The contact the IDENTIFIER is filed under, before any merge-follow. Null
    *  when unknowable (the legacy pre-index email scan), which is why a merge is
@@ -92,15 +96,15 @@ export async function resolveIdentity(tenantId: string, type: string, value: str
   if (type === 'email') {
     // Delegate to the crm owner: index lookup + self-healing scan for legacy
     // (pre-index) rows + tombstone-follow, all in one place (ADR 0263).
-    contact = await findContactByEmail(tenantId, value);
+    contact = await findContactByEmail(tenantId, value, ns);
     // CDP-G2 — the owner returns the survivor, so ask the index (an O(1) read)
     // what the identifier itself points at. A legacy row has no index entry ⇒
     // null ⇒ no merge claimed.
-    matchedId = contact ? await resolveContactIdByIdentifier(tenantId, 'email', value) : null;
+    matchedId = contact ? await resolveContactIdByIdentifier(tenantId, 'email', value, ns) : null;
   } else {
     // Non-email identifiers only exist post-ADR-0263, so a pure index lookup is
     // complete (no legacy rows to backfill).
-    let id = await resolveContactIdByIdentifier(tenantId, type, value);
+    let id = await resolveContactIdByIdentifier(tenantId, type, value, ns);
     // ADR 0263 P2 — anonymous→known: a `cookie` value is also the analytics
     // session key. Fall back to the identity-link (read-only compose — the
     // cleaner alternative to writing a cookie edge from analytics into crm; see
@@ -117,13 +121,32 @@ export async function resolveIdentity(tenantId: string, type: string, value: str
     // got the follow wrong. This was the third.
     contact = id ? await resolveContactSurvivor(tenantId, id) : null;
   }
-  if (!contact || contact.tenantId !== tenantId) return null;
+  // A session link names one contact, whichever client it is in: another namespace's is not this one's.
+  if (!contact || contact.tenantId !== tenantId || (contact.orgId || undefined) !== ns.orgId) return null;
   return {
     contact,
     identifiers: contact.identifiers ?? [],
     resolvedBy: { type, value },
     ...(matchedId && matchedId !== contact.contactId ? { mergedFrom: { contactId: matchedId } } : {}),
   };
+}
+
+/**
+ * ADR 1256 D3 (P3) — every live contact the identifier names, one per namespace at
+ * most (the not-assigned one first). Each index hit is followed to its survivor; the
+ * not-assigned namespace also goes through `resolveIdentity` so a legacy row with no
+ * index entry and a linked analytics session are found the way they always were.
+ */
+export async function identityCandidates(tenantId: string, type: string, value: string): Promise<Contact[]> {
+  if (!tenantId || !isIdentifierType(type)) return [];
+  const out = new Map<string, Contact>();
+  const unassigned = await resolveIdentity(tenantId, type, value, {});
+  if (unassigned) out.set(unassigned.contact.contactId, unassigned.contact);
+  for (const id of await resolveContactIdsByIdentifier(tenantId, type, value)) {
+    const c = await resolveContactSurvivor(tenantId, id);
+    if (c && c.tenantId === tenantId && !out.has(c.contactId)) out.set(c.contactId, c);
+  }
+  return [...out.values()];
 }
 
 /**
@@ -139,9 +162,27 @@ export async function resolveIdentityWithAccess(
   type: string,
   value: string,
   hasPiiGrant: boolean,
+  /** ADR 1256 D2 — who is asking: a contact they cannot see resolves to nothing,
+   *  exactly like an unknown identifier. */
+  viewer: ContactViewer,
+  /** ADR 1256 P3 — the client to resolve in (the workspace root: the not-assigned
+   *  contacts). Absent: the one contact the caller can see; several is a 409
+   *  `identity_in_several_clients` naming them, never a guess. */
+  orgId?: string,
 ): Promise<{ record: GoldenRecord; masked: boolean } | null> {
-  const record = await resolveIdentity(tenantId, type, value);
-  if (!record) return null;
+  let record: GoldenRecord | null;
+  if (orgId) {
+    record = await resolveIdentity(tenantId, type, value, { orgId });
+  } else {
+    const seen = (await identityCandidates(tenantId, type, value)).filter((c) => canSeeContact(viewer, c));
+    if (seen.length > 1) {
+      throw new OpenwopError('conflict', 'This identifier names a contact in more than one client. Name the client to resolve in (orgId).', 409, {
+        reason: 'identity_in_several_clients', orgIds: seen.map((c) => c.orgId ?? tenantId),
+      });
+    }
+    record = seen.length === 1 ? await resolveIdentity(tenantId, type, value, { orgId: seen[0]!.orgId }) : null;
+  }
+  if (!record || !canSeeContact(viewer, record.contact)) return null;
   const access = resolveRecordAccess('crm.contact', hasPiiGrant);
   if (access === 'masked') {
     void recordGovernanceDecision({ tenantId, kind: 'masking', outcome: 'allow', reason: 'pii-masked-for-scope-limited-caller', resource: 'crm.contact' });

@@ -127,7 +127,7 @@ export interface PendingAction {
 
 const pendingActions = new DurableCollection<PendingAction>('assistant:pending-action', (a) => a.actionId, undefined, (a) => a.tenantId);
 declareCollection('assistant:pending-action', { // ADR 1169 P2
-  owner: 'host', description: 'An outbound action the assistant drafted for approval: kind, payload, draft text, status, risk, reason, sources, recipient change, its approval and the users who edited or approved it', tenantKey: 'indexed', pii: ['payload', 'draft', 'recipientDiff', 'approvedByUserId', 'editedByUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept as the record of what was drafted and how it was decided; never deleted' },
+  owner: 'host', description: 'An outbound action the assistant drafted for approval: kind, payload, draft text, status, risk, reason, sources, recipient change, its approval and the users who edited or approved it', tenantKey: 'indexed', pii: ['payload', 'draft', 'recipientDiff', 'approvedByUserId', 'editedByUserId'], erasure: 'eraser', eraser: 'eraseActionQueueSubject', retention: { kind: 'permanent', reason: 'kept as the record of what was drafted and how it was decided; never deleted' },
 });
 
 // ─── Pending actions (drafts on the existing approval loop) ─────────────────

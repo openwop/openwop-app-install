@@ -167,6 +167,7 @@ This copy ships in 4 locales.
 - **OQ-2** Workflow agent nodes are not routed (unchanged since ADR 0130).
 - **OQ-3** Whether an admin agent may draft rules through the chat. Out of scope.
 - **OQ-4** A per-turn "routed by rule N" chip in the chat (ADR 0130 OQ-4). The turn already shows which model answered (ADR 0124). The reason would need a field on the attribution record. Filed.
+  > **Taken up 2026-12-19 by [ADR 1260](1260-llm-difficulty-judgment-recorded-per-turn.md)** (user decision, release manager session 76): a closed-enum `route` field on `chat:turn-model` and a "Routed to {model}" chip.
 
 ## Adversarial `/architect` pass (2026-10-31, before code)
 

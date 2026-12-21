@@ -30,6 +30,10 @@ export type PublicPageKey =
   | 'unsubscribeButton'
   | 'unsubscribeFailedStatus'
   | 'unsubscribeRetryButton'
+  | 'unsubscribeClientPrompt'
+  | 'unsubscribeClientButton'
+  | 'unsubscribeAllButton'
+  | 'unsubscribedClientStatus'
   | 'preferencesTitle'
   | 'preferencesLede'
   | 'preferencesSaved'
@@ -50,6 +54,30 @@ export type PublicPageKey =
 const PUBLIC_PAGE_LOCALES = ['en', 'es', 'fr', 'pt-BR'] as const;
 
 const STRINGS: Record<PublicPageKey, Record<string, string>> = {
+  // ADR 1256 P5 — a client's email: `{{client}}` is the client's name, filled in (and
+  // escaped) by the page. The first button stops only that client; the second stops
+  // every sender on the account.
+  unsubscribeClientPrompt: {
+    en: 'Stop marketing email from {{client}} to this address? Other senders on this account are not affected unless you choose to unsubscribe from all of them.',
+    es: '¿Dejar de recibir correos de marketing de {{client}} en esta dirección? Los demás remitentes de esta cuenta no se ven afectados, salvo que elijas cancelar la suscripción a todos.',
+    fr: 'Ne plus recevoir d’e-mails marketing de {{client}} à cette adresse ? Les autres expéditeurs de ce compte ne sont pas concernés, sauf si vous choisissez de vous désabonner de tous.',
+    'pt-BR': 'Parar de receber e-mails de marketing de {{client}} neste endereço? Os outros remetentes desta conta não são afetados, a menos que você cancele a inscrição de todos.',
+  },
+  unsubscribeClientButton: {
+    en: 'Unsubscribe from {{client}}', es: 'Cancelar suscripción a {{client}}', fr: 'Se désabonner de {{client}}', 'pt-BR': 'Cancelar inscrição de {{client}}',
+  },
+  unsubscribeAllButton: {
+    en: 'Unsubscribe from all senders on this account',
+    es: 'Cancelar la suscripción a todos los remitentes de esta cuenta',
+    fr: 'Se désabonner de tous les expéditeurs de ce compte',
+    'pt-BR': 'Cancelar a inscrição de todos os remetentes desta conta',
+  },
+  unsubscribedClientStatus: {
+    en: 'You are unsubscribed from {{client}}. No further marketing email from {{client}} will be sent to this address.',
+    es: 'Has cancelado la suscripción a {{client}}. {{client}} no enviará más correos de marketing a esta dirección.',
+    fr: 'Vous êtes désabonné de {{client}}. {{client}} n’enverra plus d’e-mails marketing à cette adresse.',
+    'pt-BR': 'Sua inscrição em {{client}} foi cancelada. {{client}} não enviará mais e-mails de marketing para este endereço.',
+  },
   unsubscribeTitle: {
     en: 'Unsubscribe', es: 'Cancelar suscripción', fr: 'Se désabonner', 'pt-BR': 'Cancelar inscrição',
   },

@@ -274,7 +274,9 @@ export interface KvStamp {
 export interface KvWriteMeta {
   ns?: string;
   tenantId?: string;
-  expiresAt?: string;
+  /** ADR 1220 D4 — tri-state: a string sets the row's expiry, `null` CLEARS it,
+   *  absent (undefined) keeps the stored value. */
+  expiresAt?: string | null;
 }
 
 /** ADR 1223 D2 — the fence a `kvFenced` write is conditional on. */
@@ -301,7 +303,14 @@ export type KvFencedResult =
  *  COALESCE reads as "keep the stored value": an empty stamp is never written. */
 export function kvMetaParams(meta?: KvWriteMeta): [string | null, string | null, string | null] {
   const v = (x: string | undefined): string | null => (typeof x === 'string' && x.length > 0 ? x : null);
-  return [v(meta?.ns), v(meta?.tenantId), v(meta?.expiresAt)];
+  return [v(meta?.ns), v(meta?.tenantId), v(meta?.expiresAt ?? undefined)];
+}
+
+/** ADR 1220 D4 — whether a write CLEARS `expires_at` (`meta.expiresAt === null`).
+ *  Both adapters bind it as one flag beside `kvMetaParams`: COALESCE alone cannot
+ *  tell "keep" from "clear", since both bind NULL there. */
+export function kvExpiryClear(meta?: KvWriteMeta): boolean {
+  return meta?.expiresAt === null;
 }
 
 /**

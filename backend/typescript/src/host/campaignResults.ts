@@ -43,6 +43,9 @@ export type CampaignResults = { [K in CampaignResultsKey]?: CampaignResultsSecti
 interface Registrant {
   /** The feature toggle whose OFF state makes this section `unavailable`. */
   featureId: string;
+  /** ADR 1246 P7 — further toggles the section reads through; any one OFF is
+   *  `unavailable` too (a section never reads a feature the caller has off). */
+  alsoRequires?: readonly string[];
   read: (ctx: CampaignResultsContext) => Promise<unknown>;
 }
 
@@ -54,7 +57,7 @@ export const SECTION_TIMEOUT_MS = 5_000;
 /** A feature registers (idempotently, keyed) one results section at boot. */
 export function registerCampaignResultsSection<K extends CampaignResultsKey>(
   key: K,
-  registrant: { featureId: string; read: (ctx: CampaignResultsContext) => Promise<CampaignResultsSectionMap[K]> },
+  registrant: { featureId: string; alsoRequires?: readonly string[]; read: (ctx: CampaignResultsContext) => Promise<CampaignResultsSectionMap[K]> },
 ): void {
   registrants.set(key, registrant);
 }
@@ -68,7 +71,9 @@ const TIMED_OUT = Symbol('timeout');
 
 async function readOne(key: string, r: Registrant, ctx: CampaignResultsContext, isEnabled: (featureId: string) => Promise<boolean>, timeoutMs: number): Promise<CampaignResultsSection<unknown>> {
   try {
-    if (!(await isEnabled(r.featureId))) return { status: 'unavailable', reason: 'feature_off' };
+    for (const featureId of [r.featureId, ...(r.alsoRequires ?? [])]) {
+      if (!(await isEnabled(featureId))) return { status: 'unavailable', reason: 'feature_off' };
+    }
   } catch {
     // The toggle could not be read: say so rather than guess either way.
     return { status: 'failed', error: 'read_failed' };

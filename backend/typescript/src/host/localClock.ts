@@ -40,3 +40,72 @@ export function parseClockTime(v: unknown): number | null {
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(v);
   return m ? Number(m[1]) * 60 + Number(m[2]) : null;
 }
+
+const fullFormatters = new Map<string, Intl.DateTimeFormat>();
+
+/** The zone's UTC offset at `ms`, in ms (local wall time read as UTC, minus `ms`). */
+function offsetAt(ms: number, timeZone: string): number | null {
+  let f = fullFormatters.get(timeZone);
+  if (!f) {
+    try { f = new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }); }
+    catch { return null; }
+    fullFormatters.set(timeZone, f);
+  }
+  const p: Record<string, number> = {};
+  for (const part of f.formatToParts(new Date(ms))) if (part.type !== 'literal') p[part.type] = Number(part.value);
+  const wall = Date.UTC(p.year!, p.month! - 1, p.day!, p.hour! % 24, p.minute!, p.second!);
+  return Number.isFinite(wall) ? wall - (ms - (ms % 1000 + 1000) % 1000) : null;
+}
+
+/**
+ * ADR 1257 P2 — the UTC instant of a local wall time (`YYYY-MM-DD`, `HH:MM`) in `timeZone`;
+ * null on a bad zone or date. Across a DST change it follows the usual "compatible" rule:
+ *  - a time that does not exist (the spring-forward gap, e.g. 02:30 when clocks jump from
+ *    02:00 to 03:00) is moved FORWARD by the gap (03:30 local);
+ *  - a time that happens twice (the fall-back repeat, e.g. 01:30) is the FIRST of the two.
+ * Pure: the same inputs give the same instant, whatever the clock says.
+ */
+export function zonedWallTimeToInstant(localDate: string, localTime: string, timeZone: string): number | null {
+  const d = /^(\d{4})-(\d{2})-(\d{2})$/.exec(localDate);
+  const minute = parseClockTime(localTime);
+  if (!d || minute === null) return null;
+  const wall = Date.UTC(Number(d[1]), Number(d[2]) - 1, Number(d[3]), Math.floor(minute / 60), minute % 60);
+  const back = new Date(wall);
+  if (!Number.isFinite(wall) || back.getUTCFullYear() !== Number(d[1]) || back.getUTCMonth() !== Number(d[2]) - 1 || back.getUTCDate() !== Number(d[3])) return null;
+  // Offsets a day either side bracket any single transition (no zone changes twice in 48 h).
+  const before = offsetAt(wall - 86_400_000, timeZone);
+  const after = offsetAt(wall + 86_400_000, timeZone);
+  if (before === null || after === null) return null;
+  const fits = (t: number): boolean => offsetAt(t, timeZone) === wall - t;
+  const candidates = [wall - before, wall - after].filter(fits);
+  if (candidates.length > 0) return Math.min(...candidates); // the repeat: the first of the two
+  return wall - before; // the gap: read with the offset in force before it, i.e. moved forward
+}
+
+// ADR 1257 P2 — moved here from `features/campaign-journeys/sendPolicy.ts` (which re-exports
+// it), so every feature reads a recipient's zones in the ADR 0955 D4 order from one place.
+/** Countries whose numbers map to a known set of zones. Several zones ⇒ intersect. */
+const COUNTRY_ZONES: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['+1', ['America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'America/Anchorage', 'Pacific/Honolulu']],
+  ['+44', ['Europe/London']], ['+353', ['Europe/Dublin']], ['+33', ['Europe/Paris']], ['+49', ['Europe/Berlin']],
+  ['+34', ['Europe/Madrid']], ['+39', ['Europe/Rome']], ['+31', ['Europe/Amsterdam']], ['+32', ['Europe/Brussels']],
+  ['+41', ['Europe/Zurich']], ['+46', ['Europe/Stockholm']], ['+47', ['Europe/Oslo']], ['+45', ['Europe/Copenhagen']],
+  ['+351', ['Europe/Lisbon']], ['+48', ['Europe/Warsaw']], ['+91', ['Asia/Kolkata']], ['+81', ['Asia/Tokyo']],
+  ['+65', ['Asia/Singapore']], ['+64', ['Pacific/Auckland']],
+  ['+61', ['Australia/Perth', 'Australia/Adelaide', 'Australia/Sydney']],
+  ['+55', ['America/Manaus', 'America/Sao_Paulo']],
+  ['+52', ['America/Tijuana', 'America/Mexico_City', 'America/Cancun']],
+];
+
+export interface ZoneResolution { zones: string[]; basis: 'contact_timezone' | 'client_default' | 'phone_country' | 'unknown' }
+
+/** Which zones a recipient may be in, by the D4 order. */
+export function zonesFor(input: { contactTimezone?: unknown; defaultTimezone?: string; phone?: string }): ZoneResolution {
+  if (isValidTimeZone(input.contactTimezone)) return { zones: [input.contactTimezone], basis: 'contact_timezone' };
+  if (input.defaultTimezone && isValidTimeZone(input.defaultTimezone)) return { zones: [input.defaultTimezone], basis: 'client_default' };
+  if (input.phone) {
+    const match = [...COUNTRY_ZONES].sort((a, b) => b[0].length - a[0].length).find(([prefix]) => input.phone!.startsWith(prefix));
+    if (match) return { zones: [...match[1]], basis: 'phone_country' };
+  }
+  return { zones: [], basis: 'unknown' };
+}

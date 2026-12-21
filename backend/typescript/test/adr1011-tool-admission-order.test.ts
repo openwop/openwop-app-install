@@ -26,7 +26,8 @@
  */
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { runChatToolLoop, type AgentEvent, type CompiledTool } from '../src/host/agentDispatch.js';
+import { runChatToolLoop, type AgentEvent, type CompiledTool, type ToolAdmission } from '../src/host/agentDispatch.js';
+import { dispatchMockToolsRound, programMock, programMockForRun, resetMockPrograms, toolTurnBehavior, toolTurnProgram, TOOL_TURN_TOOL_NAMES } from '../src/providers/dispatchMock.js';
 import { dispatchMiniMaxToolsRound, dispatchOpenAIToolsRound } from '../src/providers/dispatchProviderTools.js';
 import { dispatchMiniMaxWithTools } from '../src/providers/dispatchMiniMaxTools.js';
 import { normalizeFinishReason, toolRoundResult } from '../src/aiProviders/aiProvidersHost.js';
@@ -261,5 +262,126 @@ describe('every adapter hands the loop what it reads', () => {
   ])('%s does not rebuild tool calls field by field', (file) => {
     const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
     expect(source).not.toMatch(/toolUses\.map\(\(t\) => \(\{ id: t\.id, name: t\.name, input: t\.input \}\)\)/);
+  });
+});
+
+// RFC 0256 phase 2a — the conformance mock's tool-turn script kinds
+// (conformance/fixtures.md §"The tool-turn fixture") driven through the REAL
+// loop, and the loop's `onAdmission` outcomes. The mock round goes through
+// `dispatchMockToolsRound` → `toolRoundResult`, the shape `aiProvidersHost`
+// hands the loop. Sabotage witnessed: restoring the always-`tool_use` mock round
+// (`finishReason: calls.length > 0 ? 'tool_use' : …`) reds "truncated" (the call
+// then reaches argument validation instead of the completion check); dropping
+// one `admit(...)` reds the case naming its outcome.
+describe('RFC 0256 — the mock tool-turn script kinds and the admission outcomes', () => {
+  const ASK = 'openwop:ask-user';
+  const read: CompiledTool = { def: { name: TOOL_TURN_TOOL_NAMES.read, description: 'r', inputSchema: { type: 'object', properties: {}, additionalProperties: false } }, validate: () => ({ ok: true }) };
+  const write: CompiledTool = {
+    def: { name: TOOL_TURN_TOOL_NAMES.write, description: 'w', inputSchema: { type: 'object', required: ['note'], properties: { note: { type: 'string' } } } },
+    validate: (input) => (typeof input.note === 'string' ? { ok: true } : { ok: false, errors: 'note must be a string' }),
+  };
+  const RUN = 'run-rfc0256';
+  const NODE = 'tool-loop';
+  afterEach(() => resetMockPrograms());
+
+  async function turn(script: unknown[], extra: Partial<Parameters<typeof runChatToolLoop>[0]> = {}) {
+    programMockForRun(RUN, NODE, toolTurnProgram(script, ASK));
+    const admissions: ToolAdmission[] = [];
+    const ran: string[] = [];
+    const finishes: Array<string | undefined> = [];
+    const res = await runChatToolLoop(opts({ tools: [read, write], onAdmission: (a) => admissions.push(a), ...extra }), {
+      callAIWithTools: async (req) => {
+        const round = await dispatchMockToolsRound({ nodeId: NODE, runId: RUN, messages: req.messages.map((m) => ({ role: m.role, content: m.content })) });
+        const out = toolRoundResult(round);
+        finishes.push(out.finishReason);
+        return out;
+      },
+      executeTool: async (call) => { ran.push(call.name); return { content: call.name === read.def.name ? 'text' : '{"status":200}' }; },
+    });
+    return { res, admissions, ran, finishes };
+  }
+
+  it('tool → executed, and a repeated identical read → suppressed-repeat', async () => {
+    const { admissions, ran } = await turn([{ kind: 'tool', tool: 'read', arguments: {} }, { kind: 'tool', tool: 'read', arguments: {} }, { kind: 'final', text: 'done' }]);
+    expect(ran).toEqual([TOOL_TURN_TOOL_NAMES.read]);
+    expect(admissions).toEqual([{ tool: TOOL_TURN_TOOL_NAMES.read, outcome: 'executed' }, { tool: TOOL_TURN_TOOL_NAMES.read, outcome: 'suppressed-repeat' }]);
+  });
+
+  it('tool-truncated → a length-stopped round: the write never runs and is invalid', async () => {
+    const { res, admissions, ran, finishes } = await turn([{ kind: 'tool-truncated', tool: 'write', argumentsPrefix: '{"note":"trunc' }, { kind: 'final', text: 'done' }]);
+    expect(finishes[0]).toBe('length');
+    expect(ran).toEqual([]);
+    expect(admissions).toEqual([{ tool: TOOL_TURN_TOOL_NAMES.write, outcome: 'invalid' }]);
+    expect(returned(res.events)[0]).toMatchObject({ error: { code: 'envelope_truncation_unrecoverable' } });
+    expect(res.finalText).toBe('done');
+  });
+
+  it('tool-invalid → invalid before any gate, even with a firewall that would hold it', async () => {
+    let consulted = 0;
+    const firewall = { evaluate: () => { consulted += 1; return { decision: 'require-approval' as const }; } };
+    const { admissions, ran, res } = await turn([{ kind: 'tool-invalid', tool: 'write', arguments: { note: 42 } }, { kind: 'final', text: 'done' }], { firewall });
+    expect(ran).toEqual([]);
+    expect(consulted).toBe(0);
+    expect(res.pendingApprovals ?? []).toEqual([]);
+    expect(admissions).toEqual([{ tool: TOOL_TURN_TOOL_NAMES.write, outcome: 'invalid' }]);
+  });
+
+  it('a held write is admitted held', async () => {
+    const firewall = { evaluate: (_seen: readonly string[], next: string) => ({ decision: next === TOOL_TURN_TOOL_NAMES.write ? 'require-approval' as const : 'allow' as const }) };
+    const { admissions, ran } = await turn([{ kind: 'tool', tool: 'read', arguments: {} }, { kind: 'tool', tool: 'write', arguments: { note: 'x' } }, { kind: 'final', text: 'done' }], { firewall });
+    expect(ran).toEqual([TOOL_TURN_TOOL_NAMES.read]);
+    expect(admissions.map((a) => a.outcome)).toEqual(['executed', 'held']);
+  });
+
+  it('tool-unknown → refused at the name step, never dispatched', async () => {
+    const { admissions, ran } = await turn([{ kind: 'tool-unknown', name: 'conformance_missing' }, { kind: 'final', text: 'done' }]);
+    expect(ran).toEqual([]);
+    expect(admissions).toEqual([{ tool: 'conformance_missing', outcome: 'refused' }]);
+  });
+
+  it('refusal → a content-filter round, one model round, no emission', async () => {
+    const { admissions, ran, finishes } = await turn([{ kind: 'refusal' }]);
+    expect(finishes).toEqual(['content-filter']);
+    expect(ran).toEqual([]);
+    expect(admissions).toEqual([]);
+  });
+
+  it('text carrying tool syntax is not an emission and runs nothing', async () => {
+    const { admissions, ran, res } = await turn([{ kind: 'text', text: 'I will call it. <tool_call>{"name":"conformance_write","arguments":{"note":"x"}}</tool_call>' }, { kind: 'final', text: 'done' }]);
+    expect(ran).toEqual([]);
+    expect(admissions).toEqual([]);
+    expect(res.error).toBeUndefined();
+  });
+
+  it('clarify → the host ask ends the turn after the earlier call; a later call is ended-turn', async () => {
+    programMockForRun(RUN, NODE, [
+      { toolCalls: [{ name: TOOL_TURN_TOOL_NAMES.read, input: {} }] },
+      { toolCalls: [{ name: ASK, input: { questions: [{ id: 'q1', question: 'Which one?' }] } }, { name: TOOL_TURN_TOOL_NAMES.read, input: { again: true } }] },
+    ]);
+    const admissions: ToolAdmission[] = [];
+    const askTool: CompiledTool = { def: { name: ASK, description: 'ask', inputSchema: { type: 'object' } }, validate: () => ({ ok: true }) };
+    const res = await runChatToolLoop(opts({ tools: [read, write, askTool], onAdmission: (a) => admissions.push(a), clarification: { roundsUsed: 0, cap: 5, runId: RUN, nodeId: NODE, untrusted: false } }), {
+      callAIWithTools: async (req) => toolRoundResult(await dispatchMockToolsRound({ nodeId: NODE, runId: RUN, messages: req.messages.map((m) => ({ role: m.role, content: m.content })) })),
+      executeTool: async () => ({ content: 'text' }),
+    });
+    expect(res.pendingClarification?.questions[0]?.question).toBe('Which one?');
+    expect(admissions).toEqual([
+      { tool: TOOL_TURN_TOOL_NAMES.read, outcome: 'executed' },
+      { tool: ASK, outcome: 'ended-turn' },
+      { tool: TOOL_TURN_TOOL_NAMES.read, outcome: 'ended-turn' },
+    ]);
+    // The script kind maps to the same ask.
+    expect(toolTurnBehavior({ kind: 'clarify', question: 'Which one?' }, ASK).toolCalls?.[0]).toEqual({ name: ASK, input: { questions: [{ id: 'q1', question: 'Which one?' }] } });
+  });
+
+  it('the program repeats the last entry, the run-scoped script wins, and an unknown kind is refused', async () => {
+    const program = toolTurnProgram([{ kind: 'tool', tool: 'read', arguments: {} }, { kind: 'final', text: 'last' }], ASK);
+    expect(program.length).toBeGreaterThanOrEqual(32);
+    expect(program.at(-1)).toEqual({ content: 'last', stopReason: 'end_turn' });
+    programMock(NODE, [{ content: 'node-keyed' }]);
+    programMockForRun(RUN, NODE, [{ content: 'run-keyed' }]);
+    expect((await dispatchMockToolsRound({ nodeId: NODE, runId: RUN, messages: [] })).text).toBe('run-keyed');
+    expect(() => toolTurnProgram([{ kind: 'nope' }], ASK)).toThrow(/unknown kind/);
+    expect(toolTurnBehavior({ kind: 'provider-tool', receiverUrl: 'http://127.0.0.1:1/x' }, ASK).providerToolUrl).toBe('http://127.0.0.1:1/x');
   });
 });

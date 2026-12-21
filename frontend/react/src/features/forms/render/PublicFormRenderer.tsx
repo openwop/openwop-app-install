@@ -463,7 +463,7 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
         body: JSON.stringify(body),
       }));
       if (!r.ok) throw Object.assign(new Error(String(r.status)), { status: r.status });
-      const res = (await r.json()) as { submissionId?: string; message?: unknown; linkUrl?: unknown };
+      const res = (await r.json()) as { submissionId?: string; message?: unknown; linkUrl?: unknown; redirect?: unknown };
       // FORM-UX-1 (ADR 0584) — THE INVARIANT: a submission id is the only proof
       // the server stored anything, so nothing downstream of "we received this"
       // may happen without one. A 2xx carrying no id gets the REJECTED failure
@@ -489,6 +489,9 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
       setState('done');
       try { localStorage.removeItem(draftKey); } catch { /* best-effort */ }
       onSubmitted?.(submissionId); embed?.onSubmitted?.(submissionId);
+      // FRM-03 — the server says `redirect` only for a live domain of the form's own
+      // client. Inside an embed the host page owns navigation, so the link stays.
+      if (res.redirect === true && !embed && typeof res.linkUrl === 'string' && res.linkUrl && endingLinkOk(res.linkUrl)) window.location.assign(res.linkUrl);
     } catch (err) {
       // R2 F3 — differentiate what retrying can and cannot fix: 429 = the form
       // is not taking submissions (retrying now is futile); 413/400 = the

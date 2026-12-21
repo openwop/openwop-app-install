@@ -769,6 +769,35 @@ trailing 28-day traffic, launch returns `underpowered` (overridable, recorded).
 > Not built: notifying the experiment's owner (the stop is visible on the
 > experiment and in the run's output), scheduling it by default for every
 > client, and the same watch for legacy page and funnel tests.
+>
+> > **CORRECTED 2026-12-19 (user decision): hourly for every client, the owner
+> > told, notice only by choice.** The paragraph above weighed an always-on scan
+> > across tenants and did not build it. The user chose it: a broken split runs
+> > for as long as nobody scheduled the chain, and most clients never would.
+> >
+> > - **The pass** (`features/experiments/splitWatchSweep.ts`, started when the
+> >   experiments feature registers): once an hour, one instance wins a per-hour
+> >   `claimOnce`, pages through the experiment store 200 rows at a time
+> >   (`listRunningDecideClients`), and keeps only clients with a running Decide
+> >   experiment that has a plan. A workspace that may not use Experiments
+> >   (toggle and plan, `tenantFeatureCheck`) is skipped before any per-client
+> >   work. Each remaining client gets the same `stopBrokenSplits` the chain
+> >   runs; a failure on one client is logged and the rest are still checked.
+> >   `OPENWOP_EXPERIMENTS_SPLIT_WATCH_MS` tunes the interval (floor one minute).
+> >   The EVID-4 cost this was rejected for is one paged read of one collection
+> >   an hour. The per-client reads happen only where a test is running.
+> > - **The client's choice** (`experiments:split-watch`, `GET`/`PUT
+> >   …/experiments/orgs/:orgId/split-watch`, read floor / write floor): `stop`
+> >   (the default, also for a client that never chose) or `notify`. Under
+> >   `notify` the test keeps running, `splitNotice` is stamped on the row once,
+> >   and its owner is told once. The chain honours the same choice.
+> > - **The owner is told** (notification type `experiments.split-broken`, high
+> >   priority, a link to the test) when the watch stops a test or first finds
+> >   one under `notify`. Only an owner who can still read the client is told. A
+> >   failed notification is logged and never undoes the stop.
+> > - The node's description now says this (pack 1.5.1).
+> >
+> > Still not built: the same watch for legacy page and funnel tests.
 
 ## Alternatives weighed
 

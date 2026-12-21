@@ -43,6 +43,9 @@ export type RecipientEgressGuard = (input: {
   tenantId: string;
   address: string;
   purpose: EgressPurpose;
+  /** ADR 1256 P5 — the org whose sender sends, when the caller knows it. A client's
+   *  marketing send is judged on that client's consent alone. */
+  orgId?: string | undefined;
 }) => Promise<RecipientVerdict>;
 
 const guards = new Map<EgressChannel, RecipientEgressGuard>();
@@ -64,6 +67,7 @@ export async function consultRecipientEgressGuard(input: {
   tenantId: string;
   addresses: readonly string[];
   purpose: EgressPurpose;
+  orgId?: string | undefined;
 }): Promise<RecipientEgressVerdict> {
   const guard = guards.get(input.channel);
   if (!guard) {
@@ -78,7 +82,7 @@ export async function consultRecipientEgressGuard(input: {
   let refused = 0;
   for (const address of input.addresses) {
     let v: RecipientVerdict;
-    try { v = await guard({ tenantId: input.tenantId, address, purpose: input.purpose }); }
+    try { v = await guard({ tenantId: input.tenantId, address, purpose: input.purpose, ...(input.orgId ? { orgId: input.orgId } : {}) }); }
     catch (e) {
       log.error('egress guard threw; refusing', { channel: input.channel, tenantId: input.tenantId, error: e instanceof Error ? e.message : String(e) });
       v = { ok: false, code: 'email_suppression_unreadable' };

@@ -22,7 +22,7 @@
 
 import { Button } from '../../ui/Button.js';
 import { isOwnedWorkflow } from '../lib/workflowMentions.js';
-import { useMemo } from 'react';
+import { useMemo, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { runDetailPath, useCanOpenRunDetail } from '../runDetailAccess.js';
@@ -35,6 +35,10 @@ import { LeftRailPanelHeader } from '../leftRail/LeftRailPanelHeader.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { needsPersonInput } from '../interruptKinds.js';
 import { ReadableJsonContent } from '../reviews/ReadableJson.js';
+
+/** ADR 1267 wave 3 — the run status colour as a custom property; the dot, the
+ *  status pill and the progress fill read `--wfprog-status` in global.css. */
+const statusVar = (status: keyof typeof STATUS_COLORS): CSSProperties => ({ '--wfprog-status': STATUS_COLORS[status] } as CSSProperties);
 
 /** Render-time humanization for the pointer-chip copy. Maps the raw
  *  lowercase `kind` enum to its `chat` i18n key — translated at the
@@ -167,19 +171,8 @@ function RunSwitcher({
                 className="wfprog-run-btn"
                 // grade-ux CHATUX-14 — the focused run was marked only visually.
                 aria-current={isActive ? 'true' : undefined}
-                style={{
-                  background: isActive
-                    ? 'color-mix(in oklab, var(--clay-text) 18%, transparent)'
-                    : 'transparent',
-                  borderLeft: isActive
-                    ? '2px solid var(--clay-text)'
-                    : '2px solid transparent',
-                  fontWeight: isActive ? 600 : 400,
-                }}
               >
-                <span className="wfprog-run-dot" style={{
-                  background: STATUS_COLORS[run.status],
-                }} aria-hidden />
+                <span className="wfprog-run-dot" style={statusVar(run.status)} aria-hidden />
                 <span className="u-flex-1 u-truncate">
                   {run.workflowName}
                 </span>
@@ -228,10 +221,7 @@ function FocusedRunView({
           <span className="wfprog-run-name">
             {run.workflowName}
           </span>
-          <span className="wfprog-status-pill" style={{
-            color: STATUS_COLORS[run.status],
-            border: `1px solid ${STATUS_COLORS[run.status]}`,
-          }}>
+          <span className="wfprog-status-pill" style={statusVar(run.status)}>
             {t(STATUS_LABEL_KEYS[run.status])}
           </span>
           {canCancel && (
@@ -260,11 +250,10 @@ function FocusedRunView({
               aria-label={stepLabel}
               {...(total > 0 ? { 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': progressPct } : {})}
             >
-              <div className="wfprog-bar-fill" style={{
-                width: total > 0 ? `${progressPct}%` : '30%',
-                background: STATUS_COLORS[run.status],
-                animation: total === 0 ? 'openwop-pulse 1.2s ease-in-out infinite' : 'none',
-              }} />
+              <div
+                className={`wfprog-bar-fill${total > 0 ? '' : ' wfprog-bar-fill--indeterminate'}`}
+                style={{ ...statusVar(run.status), ...(total > 0 ? { width: `${progressPct}%` } : {}) }}
+              />
             </div>
           </>
         )}

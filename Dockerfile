@@ -28,16 +28,50 @@
 # Run locally (without docker build):
 #   cd backend/typescript && npm run dev
 
+# ── Prebuilt outputs (ADR 1253 D4, OPTIONAL) ─────────────────────────────
+# MEASURED 2026-12-18 on two production builds: the builder and site-runtime
+# stages spend ~180 s installing 1,400 dev packages and build tools in order to
+# run ~10 s of bundling. `scripts/prebuilt-image.mjs pack` (deploy.sh, with
+# OPENWOP_DEPLOY_PREBUILT=1) runs those two bundles on the deploy host, in a
+# staging tree laid out exactly like these stages, and puts the outputs in
+# `prebuilt/`. When that directory is in the build context, both stages copy the
+# outputs and skip their install and build. When it is NOT (every build that does
+# not opt in, and every adopter), each `if` below runs the same commands as before.
+#
+# `prebuil[t]` is a glob so the COPY succeeds without the directory. A COPY needs
+# one source that always exists; `Dockerfile` is that source and nothing reads the
+# copy. The directory's CONTENTS land in /prebuilt-in.
+#
+# A prebuilt directory is never trusted on its name. prebuilt-verify.sh fails the
+# build unless it was made for the commit this image is stamped with and holds
+# exactly the files its SHA256SUMS lists, each with that hash. The script and the
+# commit are copied to paths OUTSIDE /prebuilt-in, so nothing in the directory can
+# replace what it is checked with or against (review lane, #6997). A stale
+# directory left by an earlier deploy stops the build.
+#
+# Its own small stage, so neither build stage's cached layers depend on the
+# commit, and the two build stages do not wait on each other.
+FROM node:22-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS prebuilt
+COPY Dockerfile prebuil[t] /prebuilt-in/
+COPY scripts/prebuilt-verify.sh /prebuilt-verify.sh
+COPY build-meta /prebuilt-commit/
+RUN if [ -f /prebuilt-in/PREBUILT_COMMIT ]; then sh /prebuilt-verify.sh /prebuilt-in /prebuilt-commit/commit.txt; else echo "prebuilt: none in the build context, building in the image"; fi
+
 # ── Builder stage ────────────────────────────────────────────────────────
 FROM node:22-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS builder
 
 WORKDIR /app
 
+# The prebuilt outputs the `prebuilt` stage above already verified, or an
+# empty marker directory (ADR 1253 D4).
+COPY --from=prebuilt /prebuilt-in /prebuilt-in
+
 # better-sqlite3 needs build tools at install time. Removed from the
 # runtime stage below.
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends python3 build-essential \
-  && rm -rf /var/lib/apt/lists/*
+RUN if [ -f /prebuilt-in/PREBUILT_COMMIT ]; then echo "prebuilt: build tools not needed"; else \
+    apt-get update \
+    && apt-get install -y --no-install-recommends python3 build-essential \
+    && rm -rf /var/lib/apt/lists/*; fi
 
 # Build context is `apps/workflow-engine/`; pull only the backend
 # subtree for `npm install` + esbuild.
@@ -64,7 +98,7 @@ RUN apt-get update \
 # package-lock.json with the PRUNED resolution, and committing that would poison
 # this build for everyone — `npm ci` faithfully installs whatever the lockfile says.
 COPY backend/typescript/package.json backend/typescript/package-lock.json* ./
-RUN npm ci --include=dev
+RUN if [ -f /prebuilt-in/PREBUILT_COMMIT ]; then echo "prebuilt: dev dependencies not needed"; else npm ci --include=dev; fi
 
 COPY backend/typescript/tsconfig.json backend/typescript/vitest.config.ts ./
 COPY backend/typescript/src ./src
@@ -75,7 +109,8 @@ COPY contracts /contracts
 # needs the build script itself (a missing COPY here fails the image build).
 COPY backend/typescript/scripts ./scripts
 
-RUN npm run build
+RUN if [ -f /prebuilt-in/PREBUILT_COMMIT ]; then mkdir lib && cp -R /prebuilt-in/backend-lib/. lib/; else npm run build; fi \
+ && test -s lib/index.js
 
 # ── Site runtime stage (ADR 1015) ─────────────────────────────────────────
 # The tenant site visitor runtime: a small script the prerendered pages on a
@@ -88,11 +123,14 @@ RUN npm run build
 # no platform base URL (vite.site-runtime.config.ts pins it to '').
 FROM node:22-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS site-runtime
 WORKDIR /fe
+# The prebuilt outputs, verified in their own stage (ADR 1253 D4, top of file).
+COPY --from=prebuilt /prebuilt-in /prebuilt-in
 COPY frontend/react/package.json frontend/react/package-lock.json ./
-RUN npm ci --include=dev --ignore-scripts
+RUN if [ -f /prebuilt-in/PREBUILT_COMMIT ]; then echo "prebuilt: frontend dependencies not needed"; else npm ci --include=dev --ignore-scripts; fi
 COPY frontend/react/tsconfig.json frontend/react/vite.site-runtime.config.ts ./
 COPY frontend/react/src ./src
-RUN node node_modules/vite/bin/vite.js build -c vite.site-runtime.config.ts \
+RUN if [ -f /prebuilt-in/PREBUILT_COMMIT ]; then mkdir dist-site-runtime && cp -R /prebuilt-in/site-runtime/. dist-site-runtime/; \
+    else node node_modules/vite/bin/vite.js build -c vite.site-runtime.config.ts; fi \
  && test -s dist-site-runtime/manifest.json
 
 # ── Runtime stage ────────────────────────────────────────────────────────

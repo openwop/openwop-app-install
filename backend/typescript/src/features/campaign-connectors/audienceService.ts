@@ -12,12 +12,15 @@
  * an audience upload is PII-adjacent).
  */
 
+import { OpenwopError } from '../../types.js';
+import { campaignClientOf, workspaceHasCampaignClients } from '../../host/campaignClients.js';
 import { createHash } from 'node:crypto';
 // Cross-feature READS (the documented precedent): segment membership + consent
 // + suppression are each read through their owning service.
 import { resolveSegmentMembers } from '../crm/segmentsService.js';
-import { suppressionBlocksSend, normalizeEmail } from '../crm/suppressionService.js';
+import { suppressionCheck, normalizeEmail } from '../crm/suppressionService.js';
 import { isAllowed } from '../consent/consentService.js';
+import { applyOrgAudience, orgAudience } from '../crm/contactAudience.js';
 
 export interface AudienceUpload {
   segmentId: string;
@@ -37,12 +40,26 @@ export interface AudienceUpload {
      *  throw from `isAllowed` used to abort the whole batch; now it excludes ONE recipient,
      *  counted apart from `consent` so an outage is never reported as a refusal. */
     consentUnreadable: number;
+    /** ADR 1256 P4 — not-assigned contacts the org's audience rule left out (a
+     *  client's upload carries only that client's contacts). */
+    notAssigned?: number;
   };
 }
 
-export async function buildAudienceUpload(tenantId: string, segmentId: string): Promise<AudienceUpload> {
-  const members = await resolveSegmentMembers(tenantId, segmentId);
-  const excluded = { noEmail: 0, consent: 0, suppressed: 0, unreadable: 0, consentUnreadable: 0 };
+export async function buildAudienceUpload(tenantId: string, segmentId: string, orgId = ''): Promise<AudienceUpload> {
+  // ADR 1256 P4 — the same audience rule as an email send: a client's upload
+  // carries only that client's contacts, any other org's its own plus the
+  // not-assigned ones. Hashes of another client's leads never leave for an ad
+  // platform under this client's account. No org means the workspace's own, which
+  // is ambiguous once there are clients: then the caller must name one.
+  if (!orgId && (await workspaceHasCampaignClients(tenantId))) {
+    throw new OpenwopError('validation_error', 'Name the client this audience is for: this workspace has clients.', 400, { field: 'orgId', reason: 'org_required' });
+  }
+  const clientUpload = !!orgId && !!(await campaignClientOf(tenantId, orgId));
+  const candidates = await resolveSegmentMembers(tenantId, segmentId);
+  const narrowed = applyOrgAudience(await orgAudience(tenantId, orgId || tenantId), candidates);
+  const members = narrowed.reached;
+  const excluded: AudienceUpload['excluded'] = { noEmail: 0, consent: 0, suppressed: 0, unreadable: 0, consentUnreadable: 0, notAssigned: narrowed.leftOutNotAssigned };
   const hashes: string[] = [];
   for (const contact of members) {
     const email = contact.email ? normalizeEmail(contact.email) : '';
@@ -56,7 +73,14 @@ export async function buildAudienceUpload(tenantId: string, segmentId: string): 
     try { consented = await isAllowed(tenantId, contact.contactId, 'marketing'); }
     catch { excluded.consentUnreadable += 1; continue; } // D5 — per-recipient, never a batch abort
     if (!consented) { excluded.consent += 1; continue; }
-    const check = await suppressionBlocksSend(tenantId, email);
+    // ADR 1256 D7 (review of #7186) — an unsubscribe from one client is a row scoped to
+    // that client's sender, so a client's upload reads the workspace-wide rows AND its
+    // own. Any other upload (the workspace's own org) treats every row for the address
+    // as blocking: it is not that client, but it is not a different one either (D6).
+    const check = await suppressionCheck(tenantId, {
+      channel: 'email', address: email, purpose: 'marketing',
+      ...(clientUpload ? { senderOrgId: orgId } : { anySender: true }),
+    });
     if (check !== 'clear') { excluded[check === 'suppressed' ? 'suppressed' : 'unreadable'] += 1; continue; }
     hashes.push(createHash('sha256').update(email).digest('hex'));
   }

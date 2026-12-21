@@ -19,7 +19,7 @@ import type * as EC from '../experimentsClient.js';
 const access = vi.hoisted(() => ({ useFeatureAccess: vi.fn() }));
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({ useFeatureAccess: access.useFeatureAccess }));
-const api = vi.hoisted(() => ({ listExperiments: vi.fn<typeof EC.listExperiments>(), getServeDefaults: vi.fn(async () => ({ on: false })) }));
+const api = vi.hoisted(() => ({ listExperiments: vi.fn<typeof EC.listExperiments>(), getServeDefaults: vi.fn(async () => ({ on: false })), getSplitWatch: vi.fn(async () => ({ mode: 'stop' as const })) }));
 vi.mock('../experimentsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...api }));
 vi.mock('../../cms/cmsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Acme' }]), listPages: vi.fn(async () => []), listVersions: vi.fn(async () => []) }));
 vi.mock('../../funnels/funnelsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listFunnels: vi.fn(async () => []) }));

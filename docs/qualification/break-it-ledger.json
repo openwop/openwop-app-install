@@ -2960,6 +2960,38 @@
         "skipped": 0,
         "loadError": false
       }
+    },
+    {
+      "ratchet": "adr1215-upgrade-fixtures",
+      "patchSha256": "146141599ae29ff4cb3b555a5ff0392e139c3b2e748b7b98ca148eeff5ec21fe",
+      "commit": "d0188255a4d907a715a940545a7cd94cdbb465fa",
+      "date": "2026-12-20T20:20:47.221Z",
+      "runner": "openwop-app-76-maingreen",
+      "outcome": "red",
+      "case": "upgrades and meets all six D6 conditions",
+      "failingCases": [
+        "upgrades and meets all six D6 conditions",
+        "seed 21149: killed mid-upgrade, the next boot finishes it",
+        "seed 21150: killed mid-upgrade, the next boot finishes it",
+        "seed 21151: killed mid-upgrade, the next boot finishes it"
+      ],
+      "firstFailure": {
+        "case": "upgrades and meets all six D6 conditions",
+        "file": "backend/typescript/test/adr1215-upgrade-fixtures.test.ts",
+        "line": 218
+      },
+      "control": {
+        "result": "green",
+        "passed": 10,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 6,
+        "failed": 4,
+        "skipped": 0,
+        "loadError": false
+      }
     }
   ]
 }

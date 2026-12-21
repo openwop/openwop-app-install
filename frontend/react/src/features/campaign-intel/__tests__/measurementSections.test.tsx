@@ -9,18 +9,22 @@
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { act, render, screen } from '@testing-library/react';
-import '../../../i18n/index.js';
+import i18n from '../../../i18n/index.js';
 import type { AdMapReport, ReconciliationReport } from '../campaignIntelClient.js';
 
 const getReconciliation = vi.fn();
 const getAdMap = vi.fn();
+const getOverview = vi.fn();
+vi.mock('../../dashboard/useDashboardOrg.js', () => ({ useDashboardOrg: () => ({ orgId: 'o1', loading: false, error: false }) }));
 vi.mock('../campaignIntelClient.js', async (orig) => {
   const actual = await orig<Record<string, unknown>>();
-  return { ...actual, getReconciliation: (...a: unknown[]) => getReconciliation(...a), getAdMap: (...a: unknown[]) => getAdMap(...a) };
+  return { ...actual, getReconciliation: (...a: unknown[]) => getReconciliation(...a), getAdMap: (...a: unknown[]) => getAdMap(...a), getOverview: (...a: unknown[]) => getOverview(...a) };
 });
 
 import { ReconciliationSection } from '../ReconciliationSection.js';
 import { AdMapSection } from '../AdMapSection.js';
+import CampaignKpisTile from '../tiles/CampaignKpisTile.js';
+import { formatDate, formatNumber } from '../../../i18n/format.js';
 import { FeatureDisabledError } from '../campaignIntelClient.js';
 
 /** A macrotask: every promise settled. While off, nothing renders, so no signal exists. */
@@ -46,7 +50,7 @@ const admap: AdMapReport = {
   }],
 };
 
-beforeEach(() => { getReconciliation.mockReset(); getAdMap.mockReset(); });
+beforeEach(() => { getReconciliation.mockReset(); getAdMap.mockReset(); getOverview.mockReset(); });
 
 describe('ReconciliationSection', () => {
   it('shows the sustained-inflation flag and the overlap line', async () => {
@@ -55,6 +59,10 @@ describe('ReconciliationSection', () => {
     expect(await screen.findByRole('heading', { name: 'Platform claims vs measured' })).toBeTruthy();
     expect(screen.getByText(/3\.5× for 7 days/)).toBeTruthy();
     expect(screen.getByText(/platforms claim 3 conversions, the site measured 1 \(2 claimed more than once/)).toBeTruthy();
+    // ANL-17 — what the figures cover and how fresh they are.
+    const fresh = screen.getByText(/from 1 spend records/);
+    expect(fresh.textContent).toContain(i18n.t('campaign-intel:dataThrough', { date: formatDate('2026-10-19') }));
+    expect(fresh.textContent).toMatch(/Computed|computed/);
   });
   it('hides while the feature is off; a failed read is shown', async () => {
     getReconciliation.mockRejectedValueOnce(new FeatureDisabledError('not enabled'));
@@ -94,5 +102,31 @@ describe('AdMapSection', () => {
     getAdMap.mockRejectedValueOnce(new Error('boom'));
     render(<AdMapSection orgId="o2" />);
     expect(await screen.findByText('Could not load the AdMap.')).toBeTruthy();
+  });
+});
+
+// ANL-17 — the Campaign KPIs tile never shows 0 conversions that nobody reported.
+describe('CampaignKpisTile', () => {
+  const funnel = (rows: Array<{ conversions: number; conversionsReported?: boolean }>) => ({
+    funnel: rows.map((r, i) => ({ platform: `p${i}`, impressions: 100, clicks: 10, ...r })), performers: { top: [], bottom: [] },
+  });
+  const conversionsValue = (): string => screen.getByText('Conversions').parentElement?.querySelector('dd')?.textContent ?? '';
+  it('says Not reported when no platform reports conversions; a reported 0 stays 0', async () => {
+    getOverview.mockResolvedValue(funnel([{ conversions: 0, conversionsReported: false }, { conversions: 0, conversionsReported: false }]));
+    const first = render(<CampaignKpisTile compact={false} />);
+    expect(await screen.findByText('Not reported')).toBeTruthy();
+    first.unmount();
+    getOverview.mockResolvedValue(funnel([{ conversions: 0, conversionsReported: true }, { conversions: 0, conversionsReported: false }]));
+    const second = render(<CampaignKpisTile compact={false} />);
+    await screen.findByText('Conversions');
+    await settled();
+    expect(conversionsValue()).toBe(formatNumber(0));
+    second.unmount();
+    // An older server sends no flag: the figure shows as before.
+    getOverview.mockResolvedValue(funnel([{ conversions: 4 }]));
+    render(<CampaignKpisTile compact={false} />);
+    await screen.findByText('Conversions');
+    await settled();
+    expect(conversionsValue()).toBe(formatNumber(4));
   });
 });

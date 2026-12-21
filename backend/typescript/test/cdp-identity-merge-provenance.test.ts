@@ -207,7 +207,7 @@ describe('CDP golden record — merge provenance', () => {
     const b = await mk(c, { name: 'CycB', email: 'cyc-b@acme.test' });
     await addId(c, a.contactId, 'device', 'cyc-dev-1');
     // positive control: before the forged cycle, the identifier resolves to A
-    expect((await resolveIdentity(TENANT, 'device', 'cyc-dev-1'))?.contact.contactId).toBe(a.contactId);
+    expect((await resolveIdentity(TENANT, 'device', 'cyc-dev-1', {}))?.contact.contactId).toBe(a.contactId);
 
     // Forge A→B→A directly: the merge ROUTE refuses to build a cycle (it checks
     // the survivor's own tombstone), which is exactly why this has to bypass it.
@@ -219,7 +219,7 @@ describe('CDP golden record — merge provenance', () => {
 
     // The old hand-rolled loop exited after 8 hops still holding a tombstone and
     // returned it as the live golden record. Fail CLOSED: no record at all.
-    const rec = await resolveIdentity(TENANT, 'device', 'cyc-dev-1');
+    const rec = await resolveIdentity(TENANT, 'device', 'cyc-dev-1', {});
     expect(rec).toBeNull();
   });
 
@@ -235,7 +235,7 @@ describe('CDP golden record — merge provenance', () => {
     // ids[0] → ids[1] → … → ids[10]: a 10-hop chain, past the old bound.
     for (let i = 0; i < ids.length - 1; i++) await tombstoneContact(ids[i], TENANT, ids[i + 1]);
 
-    const rec = await resolveIdentity(TENANT, 'device', 'chain-dev-1');
+    const rec = await resolveIdentity(TENANT, 'device', 'chain-dev-1', {});
     expect(rec).not.toBeNull();
     // The LIVE end of the chain, not the tombstone the old loop ran out of hops on.
     expect(rec!.contact.contactId).toBe(ids[ids.length - 1]);

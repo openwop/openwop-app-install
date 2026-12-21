@@ -1,6 +1,6 @@
 # ADR 1258 — An approver who cannot edit: apply as the change's author
 
-Status: Proposed
+Status: implemented (P1; the change-set page line moved to P2, see the correction under Phases)
 
 Date: 2026-12-19
 
@@ -54,6 +54,32 @@ review.
 - The execution run starts with `approvedBy: writesAs` (the author), exactly as
   it did with the voter.
 
+> **CORRECTED 2026-12-20 (post-merge review of #7098):** as built, the writer is
+> NOT the author always. `finalizeChangeSet` keeps the voter (the agency voter on
+> a two-party row, the deciding member on an agency-only row) when that person
+> still holds `workspace:write` on the client, and falls back to the author only
+> when they do not (`writtenAs: 'voter' | 'author'` on the change set). If neither
+> can edit: 409 `writer_unavailable` with the text "Neither the approver nor the
+> person who sent this for review can edit this client's work now…". The rights
+> argument below holds either way: whoever is written as held edit rights at apply.
+> The fallback applies on the `agency` policy too, where any member whose role
+> grants `approvals:respond` on the client may vote (a custom role is not
+> required to be named there, unlike GOV-01 on two-party rows); pinned by
+> `adr0924-p2b-client-and-agency.test.ts` "agency-only policy". An erased author
+> (`[erased]`) counts as no author (`changeSetAuthorOf` returns null), so the
+> voter then needs edit rights up front, as on a D5 row.
+>
+> > **CORRECTED 2026-12-20 (#7179 review):** the sentence above was half wrong.
+> > `changeSetAuthorOf` does return null for `[erased]`, so nobody is written as an
+> > erased author. But the finalize write check is keyed on the row having RECORDED
+> > an author (`changeSetProposedBy` present, `[erased]` included), not on
+> > `changeSetAuthorOf`. So the check still runs: a voter who cannot edit is refused
+> > 409 `writer_unavailable`, the row stays pending, and nothing is recorded. The
+> > first fix keyed it on `changeSetAuthorOf`, which skipped the check on an
+> > agency-only row with an erased author. On two-party rows the voter is also
+> > refused up front (`cannot_write`, 403), as on a D5 row. Pinned by the "erased
+> > author on the agency-only policy" case.
+
 ### D2. The agency vote needs only `approvals:respond`
 
 The `workspace:write` checks on the agency voter go: the vote check
@@ -68,6 +94,20 @@ ADR 0924's per-vote hook stays:
 - **separation of duties.** The author can never approve their own change. This is
   what makes D1 safe: the author's rights apply only after someone else approved.
 
+> **DECIDED 2026-12-20 (user, release manager session 76):** agency-only
+> (`agency` policy) reviews require named voter roles, the same rule as two-party
+> rows (GOV-01): only the roles the client names as agency approvers may vote. A
+> client with no named roles falls back to the built-in voters (owner, admin,
+> editor). Built in `checkChangeSetVote` (agency lane, single-decision rows): the
+> voter must be a holder of one of those roles on the client org, resolved by the
+> same `isEligibleApprover` the two-party gate uses, with no delegation. Otherwise
+> it is refused 403 `not_a_named_approver` and nothing is recorded. A single-decision
+> row has no frozen policy, so the live client's names are read on each vote.
+> Before this, any role with `approvals:respond` could vote on an agency row and
+> get a change written as its author (the post-merge review of #7098).
+> Pinned by `adr0924-p2b-client-and-agency.test.ts` "agency-only reviews take votes
+> from named roles only".
+
 ### D3. The link sender
 
 The member who sends a client the approval link needs `approvals:respond` on the
@@ -81,6 +121,13 @@ the writer (D1).
 The audit entry `approval.approved` carries `by` (the deciding voter, as today)
 and now always `writesAs` (the author). The change set's page shows "Approved by
 … · written as …".
+
+> **CORRECTED 2026-12-20 (post-merge review of #7098):** `writesAs` is whoever
+> the change was written as (the voter when they could edit, else the author; see
+> the D1 correction), and the entry also carries `writtenAs` (`voter` | `author`),
+> the rule that applied. The change set's page line ("Approved by … · written as
+> …") was NOT built in P1: the change set carries `writtenAs`, but no screen shows
+> it. It is now P2 in the phase table.
 
 ### D5. Rows from before this ADR
 
@@ -112,7 +159,13 @@ hold `workspace:write`. The refusal says which rule applied.
 | Phase | What | Gate |
 |---|---|---|
 | P1 | D1 to D5 in `campaign-ops/approval.ts`; the change set page line; refusal text in four locales | **review lane** (the approval gate and route authz); sabotage witnesses: the author re-check, separation of duties, the D5 fallback, the vote without write |
+| P2 | The change set page line "Approved by … · written as …" (D4), from the change set's `writtenAs` and the approval's decider, in four locales | frontend build + a page test |
+
+> **CORRECTED 2026-12-20 (post-merge review of #7098):** P1 as merged did not
+> include the change set page line; it is split out as P2 above (not started).
 
 ## Implementation record
 
-Not started.
+| Phase | Commit | Test |
+| --- | --- | --- |
+| P1 | c52d2457c9 (#7098), landed 2026-12-20 with the 32-PR union | `campaign-ops` approval tests in #7098 |

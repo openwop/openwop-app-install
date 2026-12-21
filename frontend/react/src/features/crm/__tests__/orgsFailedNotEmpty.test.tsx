@@ -42,7 +42,7 @@ const crm = vi.hoisted(() => ({
   listSegments: vi.fn<CrmApi['listSegments']>(),
   listContactFields: vi.fn<CrmApi['listContactFields']>(),
 }));
-vi.mock('../crmClient.js', async (orig) => ({ ...(await orig<CrmApi>()), ...crm }));
+vi.mock('../crmClient.js', async (orig) => ({ ...(await orig<CrmApi>()), ...crm, getContactAccess: async () => ({ canAssign: true, canAddUnassigned: true, clients: [], writableClients: null }) }));
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 vi.mock('../crmOrgClient.js', async (orig) => ({
   ...(await orig<typeof import('../crmOrgClient.js')>()),

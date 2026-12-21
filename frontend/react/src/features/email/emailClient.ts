@@ -72,7 +72,8 @@ async function failWithReason(res: Response, ctx: string): Promise<never> {
   if (res.status === 409 && body.details?.reason === 'version_conflict') throw new TemplateVersionConflictError(body.details.currentVersion);
   throw new Error(body.message || `${ctx} returned ${res.status}`);
 }
-export interface CampaignStats { sent: number; failed: number; skipped: number }
+/** `unconfirmed` (ADR 1266): the provider timed out; never resent automatically. */
+export interface CampaignStats { sent: number; failed: number; skipped: number; unconfirmed?: number }
 /** ADR 0905 D3 — the campaign's send-review cycle (mirrors the approval row). */
 export interface CampaignReview {
   cycle: number; approvalId: string; fromStatus: 'draft' | 'sent';
@@ -86,8 +87,18 @@ export const CAMPAIGN_STATUSES: readonly CampaignStatus[] = ['draft', 'in_review
 export interface EmailTopic { topicId: string; orgId: string; name: string; description?: string; createdAt: string; updatedAt: string }
 /** Campaign Studio LIF-14 — what an AI-drafted sequence planned for one of its emails. */
 export interface CampaignSequenceStep { position: number; of: number; delayDays?: number; subjectLines?: string[]; previewText?: string; ctaText?: string }
-export interface Campaign { campaignId: string; orgId: string; templateId: string; audience: { stage?: ContactStage; segmentId?: string }; topicId?: string; status: CampaignStatus; stats?: CampaignStats; review?: CampaignReview; sequence?: CampaignSequenceStep; createdAt: string; updatedAt: string }
-export interface SendLog { sendId: string; campaignId: string; contactId: string; status: 'sent' | 'failed' | 'skipped'; error?: string; ts: string }
+/** ADR 1257 D5 — what the page sees of a campaign's schedule (never the pin or anyone's id). */
+export type ScheduleState = 'scheduled' | 'sending' | 'held' | 'done' | 'cancelled';
+export interface CampaignScheduleSummary { state: ScheduleState; at: string; scheduledAt: string;
+  /** ADR 1257 P2 — `recipient-local`: each recipient at `localTime` on `localDate`, on their
+   *  own clock; `clientZone` is the zone people with no known zone get it in. */
+  kind?: 'at' | 'recipient-local'; localDate?: string; localTime?: string; clientZone?: string; startedAt?: string; heldReason?: string; heldDetail?: string; finishedAt?: string }
+export interface Campaign { campaignId: string; orgId: string; templateId: string; audience: { stage?: ContactStage; segmentId?: string }; topicId?: string; status: CampaignStatus; stats?: CampaignStats; review?: CampaignReview; sequence?: CampaignSequenceStep; createdAt: string; updatedAt: string;
+  /** ADR 1257 — its schedule, when it has one. */
+  schedule?: CampaignScheduleSummary;
+  /** ADR 1257 — set when scheduled sends are on and the campaign is approved. */
+  canSchedule?: boolean }
+export interface SendLog { sendId: string; campaignId: string; contactId: string; status: 'sent' | 'failed' | 'skipped' | 'unknown'; error?: string; ts: string }
 
 /** Saved segments (ADR 0211 §2) — a minimal read-only shape for the campaign
  *  audience picker. No established cross-feature client-import precedent exists
@@ -215,9 +226,12 @@ export async function createCampaign(orgId: string, input: { templateId: string;
  *  audience-size read" no longer holds). Fetched at confirm-open and shown as
  *  a labelled ESTIMATE — the market convention (Klaviyo/Mailchimp), never a
  *  guaranteed-exact count. */
-export async function getSegmentEstimate(segmentId: string): Promise<{ size: number }> {
-  const res = await fetch(`${root}/crm/segments/${encodeURIComponent(segmentId)}/estimate`, fetchOpts({ headers: authedHeaders() }));
-  return asJson<{ size: number }>(res, 'getSegmentEstimate');
+/** ADR 1256 P4 — who this campaign would reach now, by the send's own audience
+ *  rule (a client's campaign: that client's contacts only), and how many
+ *  not-assigned contacts the rule leaves out. */
+export async function getCampaignAudience(orgId: string, campaignId: string): Promise<{ reached: number; leftOutNotAssigned: number }> {
+  const res = await fetch(`${base(orgId)}/campaigns/${encodeURIComponent(campaignId)}/audience`, fetchOpts({ headers: authedHeaders() }));
+  return asJson<{ reached: number; leftOutNotAssigned: number }>(res, 'getCampaignAudience');
 }
 
 export async function listSegments(): Promise<EmailSegment[]> {

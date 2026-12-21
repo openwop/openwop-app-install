@@ -663,6 +663,46 @@ export function __readVersionOf(item: unknown, key: string): number | undefined 
 }
 
 /**
+ * ADR 1220 D4 (RET-3) — the expiry a primary-row write stamps in
+ * `host_ext_kv.expires_at`, decided per namespace:
+ *  1. a registered `expiresOf(row)` → that instant (`null` clears it; media,
+ *     ADR 1219 D4);
+ *  2. else the namespace's declared retention class, when it is not
+ *     `permanent` → now + its window (`last write + window`, the age ADR 1177
+ *     reports; every write refreshes it);
+ *  3. else nothing: the stored value is kept.
+ * Marker rows (`hostextidx:`) are written without meta and never carry one.
+ *
+ * Nothing deletes by `expires_at` yet: ADR 1221's sweep is the reader, and it
+ * re-checks the current class and `updated_at` before it deletes, so a stale
+ * stamp can never delete early. The data catalog fills the class half from
+ * `declareCollection` (it imports this module, so the map lives here).
+ */
+const EXPIRY_WINDOW_MS = new Map<string, number>();
+const EXPIRES_OF = new Map<string, (row: unknown) => string | null | undefined>();
+
+/** Called by `declareCollection`: the namespace's retention window in ms, or
+ *  `null` for `permanent` (which stamps nothing). */
+export function setNamespaceRetentionWindow(ns: string, windowMs: number | null): void {
+  if (windowMs === null) EXPIRY_WINDOW_MS.delete(ns);
+  else EXPIRY_WINDOW_MS.set(ns, windowMs);
+}
+
+/** A namespace whose rows carry their own expiry (ADR 1219 D4). It wins over
+ *  the class window. Return `null` to clear, `undefined` to keep. */
+export function registerExpiresOf<T>(ns: string, expiresOf: (row: T) => string | null | undefined): void {
+  EXPIRES_OF.set(ns, expiresOf as (row: unknown) => string | null | undefined);
+}
+
+/** The `expiresAt` a primary-row write of `row` in `ns` carries (see above). */
+export function namespaceExpiresAt(ns: string, row: unknown, now: number = Date.now()): string | null | undefined {
+  const own = EXPIRES_OF.get(ns);
+  if (own) return own(row);
+  const windowMs = EXPIRY_WINDOW_MS.get(ns);
+  return windowMs === undefined ? undefined : new Date(now + windowMs).toISOString();
+}
+
+/**
  * A read-through, per-entity durable collection. `name` may contain `:` to
  * namespace sub-collections (e.g. `kanban:board`). `idOf` extracts an entity's
  * stable id (the row key suffix).
@@ -799,7 +839,10 @@ export class DurableCollection<T> {
    */
   private writeMeta(item: T): KvWriteMeta {
     const tenantId = this.tenantOf ? this.tenantOf(item) : undefined;
-    return typeof tenantId === 'string' && tenantId.length > 0 ? { ns: this.name, tenantId } : { ns: this.name };
+    const meta: KvWriteMeta = typeof tenantId === 'string' && tenantId.length > 0 ? { ns: this.name, tenantId } : { ns: this.name };
+    const expiresAt = namespaceExpiresAt(this.name, item);
+    if (expiresAt !== undefined) meta.expiresAt = expiresAt;
+    return meta;
   }
 
   /** ADR 1180 P3 — `tenantOf` of a stored value, or `null` when it cannot be

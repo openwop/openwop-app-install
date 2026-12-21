@@ -1,0 +1,10 @@
+{
+  "idTables": {
+    "safeMode.asks": {
+      "openwop:campaign-brief.seeds.run": "fetches a model-chosen web address off-host into the brief's sources (declared, ADR 1272)"
+    },
+    "safeMode.noAskWrites": {
+      "openwop:campaign-brief.create-brief": "writes a DRAFT brief inside this workspace in an org the acting user can write; nothing leaves the host (ADR 1272)"
+    }
+  }
+}

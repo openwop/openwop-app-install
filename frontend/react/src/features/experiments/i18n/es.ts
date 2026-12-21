@@ -254,4 +254,12 @@ export const messages = {
   defaultsChangeFailed: "El cambio no se guardó. No cambió nada.",
   autoStopNotice: "Esta prueba se detuvo automáticamente el {{when}} porque su reparto de tráfico no coincidía con el plan ({{counts}}). Los visitantes ven ahora el contenido propio de la página o del paso. Sus cifras no son fiables. Busca qué envía visitantes de forma desigual (una redirección, una caché o un filtro de bots), corrígelo e inicia una prueba nueva.",
   autoStopArm: "{{arm}}: {{units}} visitantes, previsto {{weight}} %",
+  splitWatchTitle: "Cuando el reparto de una prueba falla",
+  splitWatchBody: "Cada hora se compara cada prueba en curso con su reparto de tráfico previsto. Si el reparto falla, su resultado no es fiable.",
+  splitWatch_stop: "Detener la prueba y avisar a su responsable",
+  splitWatch_notify: "Solo avisar a su responsable y dejar la prueba en curso",
+  splitWatchLoading: "Cargando qué hace la comprobación del reparto…",
+  splitWatchLoadFailed: "No se pudo cargar qué hace la comprobación del reparto para este cliente.",
+  splitWatchChangeFailed: "No se cambió la opción. Inténtelo de nuevo.",
+  splitNoticeRunning: "El {{when}} el reparto de tráfico de esta prueba no coincidía con el plan ({{counts}}), así que su resultado no es fiable. Sigue en curso porque este cliente eligió que solo se le avisara. Deténgala si el reparto no se puede corregir.",
 };

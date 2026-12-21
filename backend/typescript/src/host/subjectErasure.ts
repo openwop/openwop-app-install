@@ -218,7 +218,8 @@ export function subjectEraserId(fn: SubjectEraser): string {
   return fn.name;
 }
 
-/** Register a per-feature subject-purge handler (idempotent by reference).
+/** Register a per-feature subject-purge handler (idempotent by reference, and
+ *  by name plus source for an inline eraser re-created by a second boot).
  *
  *  WF-CONS-2 — the handler MUST be a NAMED function. An anonymous one has
  *  `fn.name === ''`, which makes it unreportable in `failedFeatures` and
@@ -230,7 +231,17 @@ export function registerSubjectEraser(fn: SubjectEraser): void {
   if (!fn.name) {
     throw new Error('registerSubjectEraser requires a NAMED function — an anonymous eraser cannot be reported or manifest-checked (WF-CONS-2).');
   }
-  if (!erasers.includes(fn)) erasers.push(fn);
+  if (erasers.includes(fn)) return;
+  // ADR 1237 P2 — a feature that registers an INLINE eraser (commerce's
+  // `eraseCommerce` and a dozen others are closures built inside `register()`)
+  // makes a new function object on every boot. Production boots once, so this
+  // never fires there. A process that boots twice (a warm test worker) kept
+  // every boot's copy, ran the same eraser N times and reported it N times in
+  // `failedFeatures`. The same name AND the same source is the same eraser
+  // registered again: the newer copy replaces it in place, keeping its order.
+  const src = fn.toString();
+  const same = erasers.findIndex((e) => e.name === fn.name && e.toString() === src);
+  if (same >= 0) erasers[same] = fn; else erasers.push(fn);
 }
 
 /** The ids currently registered. */

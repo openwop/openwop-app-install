@@ -60,8 +60,8 @@ import { bookingLinksNaming, eraseBookingLinkSubject } from './entities/bookingL
 import { redactNamesInDealTitles, eraseStageHistoryActors } from './entities/deals.js';
 import { redactCompaniesNamedAfter } from './entities/companies.js';
 import { createLogger } from '../../observability/logger.js';
-import { resolveContactIdByIdentifier, normalizeIdentifierValue, type ContactIdentifier } from './contactIdentityService.js';
-import { resolveContactSurvivor, type Contact, type ContactKeyClaim } from './contactsService.js';
+import { resolveContactIdByIdentifier, resolveContactIdsByIdentifier, normalizeIdentifierValue, type ContactIdentifier } from './contactIdentityService.js';
+import { claimAddressOf, resolveContactSurvivor, type Contact, type ContactKeyClaim } from './contactsService.js';
 import type { Booking } from './entities/bookings.js';
 import type { SignRequest, SignatureRecord } from './entities/signRequests.js';
 import { listScopedSuppressions, type SuppressionEntry } from './suppressionService.js';
@@ -258,28 +258,53 @@ async function mergeThatBrought(
  * another live contact beside it, the address is two people's, so this throws.
  */
 async function contactIdsByAddress(tenantId: string, type: AddressKeyType, value: string): Promise<string[]> {
-  const indexed = await resolveContactIdByIdentifier(tenantId, type, value);
-  if (type === 'phone' || (indexed && await resolveContactSurvivor(tenantId, indexed))) return indexed ? [indexed] : [];
+  // ADR 1256 P3 — one address is one contact PER CLIENT, and an erasure is the person's
+  // across the workspace (D6): every client's index entry, the not-assigned one first.
+  const indexed = await resolveContactIdsByIdentifier(tenantId, type, value);
+  if (type === 'phone') return indexed;
+  const answered = new Set<string>(); // the namespaces whose index entry names a live contact
+  const live: string[] = [];
+  const dead: string[] = [];
+  for (const id of indexed) {
+    const survivor = await resolveContactSurvivor(tenantId, id);
+    if (survivor) { answered.add(survivor.orgId ?? ''); live.push(id); } else dead.push(id);
+  }
   const wanted = normalizeIdentifierValue('email', value);
   // A malformed row matches nothing and stops nothing (ADR 1237 P5).
   const isTheirs = (v: unknown): boolean => typeof v === 'string' && normalizeIdentifierValue('email', v) === wanted;
+  // The rows are read for every namespace the index did not answer for: a contact
+  // with no entry (a writer that died, a row older than the index) is still a person.
   const found = (await contacts.listForTenantIndexed(tenantId)).filter((c) => c.tenantId === tenantId && !c.mergedInto
+    && !answered.has(c.orgId ?? '')
     && (isTheirs(c.email) || (Array.isArray(c.identifiers) && c.identifiers.some((i) => i?.type === 'email' && isTheirs(i.value)))));
-  if (found.length > 1) {
-    for (const c of found) {
+  const byNamespace = new Map<string, Contact[]>();
+  for (const c of found) byNamespace.set(c.orgId ?? '', [...(byNamespace.get(c.orgId ?? '') ?? []), c]);
+  for (const group of byNamespace.values()) {
+    if (group.length < 2) continue;
+    for (const c of group) {
       const step = await mergeThatBrought(tenantId, c.contactId, 'email', wanted);
       if (step) throw new CrmAmbiguousAddressError(step.mergeEventId);
     }
   }
   // An index entry left on a merged-away contact whose survivor is gone still names a person.
-  return [...found.map((c) => c.contactId), ...(indexed ? [indexed] : [])];
+  return [...live, ...found.map((c) => c.contactId), ...dead];
 }
 
 /** The live contact an address-keyed subject resolves to today, or null. */
 async function addressHolder(tenantId: string, keyType: AddressKeyType, subjectKey: string): Promise<string | null> {
-  const [resolvedId] = await contactIdsByAddress(tenantId, keyType, subjectKey);
-  if (!resolvedId) return null;
-  return (await resolveContactSurvivor(tenantId, resolvedId))?.contactId ?? resolvedId;
+  return (await addressHolders(tenantId, keyType, subjectKey))[0] ?? null;
+}
+
+/** ADR 1256 P3 — every live contact an address-keyed subject resolves to today, at most
+ *  one per client (the not-assigned one first). A merge never crosses clients, so each
+ *  holder's merge chain is walked on its own. */
+async function addressHolders(tenantId: string, keyType: AddressKeyType, subjectKey: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const id of await contactIdsByAddress(tenantId, keyType, subjectKey)) {
+    const holder = (await resolveContactSurvivor(tenantId, id))?.contactId ?? id;
+    if (!out.includes(holder)) out.push(holder);
+  }
+  return out;
 }
 
 /**
@@ -289,8 +314,21 @@ async function addressHolder(tenantId: string, keyType: AddressKeyType, subjectK
  * (the answer is then the holder, as before) or no contact holds it.
  */
 async function mergedAddressOwner(tenantId: string, keyType: AddressKeyType, subjectKey: string): Promise<{ owner: string; shared: Set<string> } | null> {
+  const first = await addressHolder(tenantId, keyType, subjectKey);
+  return first ? walkToAddressOwner(tenantId, keyType, normalizeIdentifierValue(keyType, subjectKey), first) : null;
+}
+
+/** ADR 1256 P3 — `mergedAddressOwner` from EVERY holder: one per client the address
+ *  names. An ambiguous step on any of them throws, as it does for one. */
+async function mergedAddressOwners(tenantId: string, keyType: AddressKeyType, subjectKey: string): Promise<Array<{ holder: string; found: { owner: string; shared: Set<string> } | null }>> {
   const norm = normalizeIdentifierValue(keyType, subjectKey);
-  let holder = await addressHolder(tenantId, keyType, subjectKey);
+  const out: Array<{ holder: string; found: { owner: string; shared: Set<string> } | null }> = [];
+  for (const holder of await addressHolders(tenantId, keyType, subjectKey)) out.push({ holder, found: await walkToAddressOwner(tenantId, keyType, norm, holder) });
+  return out;
+}
+
+async function walkToAddressOwner(tenantId: string, keyType: AddressKeyType, norm: string, start: string): Promise<{ owner: string; shared: Set<string> } | null> {
+  let holder: string | null = start;
   let owner: string | null = null;
   // ADR 1245 D5 — the identifiers the survivors on the walked chain held too: the
   // owner's tombstone still lists them, but they are not this person's alone.
@@ -400,11 +438,16 @@ export async function unmergeAddressForErasure(tenantId: string, subjectKey: str
   const norm = normalizeIdentifierValue(keyType, subjectKey);
   // ADR 1245 D5 — walk the whole chain READ ONLY first: a shared address anywhere on
   // it throws CrmAmbiguousAddressError here, before the first unmerge writes anything.
-  if (!(await mergedAddressOwner(tenantId, keyType, subjectKey))) return 0;
+  // ADR 1256 P3 — every client's chain: the address is one contact per client.
+  const chains = await mergedAddressOwners(tenantId, keyType, subjectKey);
+  if (!chains.some((c) => c.found)) return 0;
   let unmerged = 0;
-  for (let hops = 0; hops < MAX_TOMBSTONE_HOPS; hops++) {
-    const holder = await addressHolder(tenantId, keyType, subjectKey);
-    const step = holder ? await mergeThatBrought(tenantId, holder, keyType, norm) : null;
+  for (let hops = 0; hops < MAX_TOMBSTONE_HOPS * chains.length; hops++) {
+    let step: Awaited<ReturnType<typeof mergeThatBrought>> = null;
+    for (const holder of await addressHolders(tenantId, keyType, subjectKey)) {
+      step = await mergeThatBrought(tenantId, holder, keyType, norm);
+      if (step) break;
+    }
     if (!step) {
       if (unmerged > 0) log.info('crm_erasure_unmerged_address', { tenantId, unmerged });
       return unmerged;
@@ -741,7 +784,7 @@ export async function eraseCrmSubject(tenantId: string, subjectKey: string): Pro
   for (const row of await keyClaims.listForTenantIndexed(tenantId)) {
     await guard.row(async () => {
       if (row.tenantId !== tenantId) return;
-      const addr = row.claimId.split('::').slice(2).join('::');
+      const addr = claimAddressOf(row); // ADR 1256 P3 — a client's claim ends in `::org::<orgId>`
       if (!chainIds.has(row.contactId)) {
         if (!values.has(addr)) return;
         const holder = await contacts.get(row.contactId);
@@ -821,18 +864,26 @@ export async function resolveCrmSubjectKeys(tenantId: string, subjectKey: string
     } else {
       // ADR 1245 D4 — read only (the access export): the address's real owner, never
       // the survivor it was merged into. D5 — never for a key CRM itself derived.
-      const found = isRequestedKey(subjectKey) ? await mergedAddressOwner(tenantId, type, subjectKey) : null;
-      if (found) {
-        out.push(found.owner);
-        for (const t of await tombstonesMergedInto(tenantId, found.owner)) out.push(t.contactId);
+      // ADR 1256 P3 — from every holder: one per client the address names.
+      const chains = isRequestedKey(subjectKey) ? await mergedAddressOwners(tenantId, type, subjectKey) : [];
+      for (const { found } of chains) {
+        if (!found) continue;
+        const ids = [found.owner, ...(await tombstonesMergedInto(tenantId, found.owner)).map((t) => t.contactId)];
+        out.push(...ids);
         // Eighth block — every contact on the owner's chain is asked for by its own
         // contact id too, so each carries the same shared set.
-        for (const id of out) recordSharedForOwner(id, found.shared);
-        markCrmDerived(out);
-        return out;
+        for (const id of ids) recordSharedForOwner(id, found.shared);
+      }
+      if (chains.some((c) => c.found)) {
+        if (chains.every((c) => c.found)) {
+          markCrmDerived(out);
+          return out;
+        }
+        // A holder in another client that was never merged takes the ordinary path below.
+        contactIds = chains.filter((c) => !c.found).map((c) => c.holder);
       }
     }
-    contactIds = await contactIdsByAddress(tenantId, type, subjectKey);
+    if (contactIds.length === 0) contactIds = await contactIdsByAddress(tenantId, type, subjectKey);
     out.push(...contactIds);
   } else {
     // A contact-id key: expand it only when it IS a live contact of this tenant (a
@@ -950,7 +1001,7 @@ async function contactPhoneKeys(tenantId: string, contactId: string): Promise<st
   for (const id of row.identifiers ?? []) {
     if (id.type !== 'phone') continue;
     const n = normalizeIdentifierValue('phone', id.value);
-    if (E164.test(n) && (await resolveContactIdByIdentifier(tenantId, 'phone', n)) === contactId) out.add(n);
+    if (E164.test(n) && (await resolveContactIdByIdentifier(tenantId, 'phone', n, { orgId: row.orgId })) === contactId) out.add(n);
   }
   return [...out];
 }

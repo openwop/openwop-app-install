@@ -43,6 +43,7 @@ import { runPreflight } from './preflight.js';
 import { foldProgress, readCampaignProgress, type ProgressInputs } from './progress.js';
 import { HOME_VIEWS, homeViewsOf, isHomeView, type HomeView } from './homeViews.js';
 import { CHANNEL_REFINE_OPS, campaignPersonas, retryChannel, startChannel } from './channelRetry.js';
+import { startFollowUp } from './followUp.js';
 import { personalTenantOf } from '../../host/requestSubject.js';
 import { planExemptStampOf } from '../../host/operatorPlanExemption.js';
 import { readChannelChecks, readChannelOutputs } from './channelChecks.js';
@@ -50,6 +51,7 @@ import { UPLOAD_PLATFORMS, buildUploadFile, parseDailyBudget, parseFinalUrl } fr
 import { readCampaignResults } from '../../host/campaignResults.js';
 import { getDeliveryRequests } from '../../host/adsDeliveryRequests.js';
 import { listReviews } from '../../host/reviewProjection.js';
+import { readCampaignAttention } from '../../host/campaignAttention.js';
 import { authCtx as reviewReadCtx } from '../../routes/reviews.js';
 
 const TOGGLE_ID = 'campaign-orchestration';
@@ -523,7 +525,13 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       const campaign = await loadCampaignScoped(req, 'workspace:read');
       const [brief, waiting] = await Promise.all([briefOf(req, campaign), waitingByCampaign(req)]);
       const isEnabled = (featureId: string): Promise<boolean> => requireFeatureEnabled(req, featureId, featureId).then(() => true, () => false);
-      res.json({ progress: await readCampaignProgress({ campaign, brief, waiting: waiting === 'unknown' ? 'unknown' : waiting.get(campaign.id) ?? 0 }, isEnabled) });
+      // ADR 1154 P6 — what sibling features say waits on a person for THIS
+      // campaign (client requests), each source ok / unavailable / failed.
+      const [progress, attention] = await Promise.all([
+        readCampaignProgress({ campaign, brief, waiting: waiting === 'unknown' ? 'unknown' : waiting.get(campaign.id) ?? 0 }, isEnabled),
+        readCampaignAttention({ req, tenantId: tenantOf(req), orgId: campaign.orgId, campaignId: campaign.id }, isEnabled),
+      ]);
+      res.json({ progress, attention });
     } catch (err) { next(err); }
   });
 
@@ -598,6 +606,26 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // ADR 1246 D8 / P7 — a follow-up campaign: the parent's brief copied as a draft
+  // (audience, messaging and approved core message carry over), its draft campaign
+  // made and linked under the parent. Both toggles gate it (it makes a brief), and
+  // the bar is `workspace:write` on the parent's client, through the one predicate
+  // the workflow surface also uses (`followUp.ts`). Nothing is generated or spent.
+  app.post(`${BASE}/campaigns/:campaignId/follow-up`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      await requireFeatureEnabled(req, 'campaign-brief', 'Campaign Brief');
+      const actingUserId = actingUserOf(req);
+      if (!actingUserId) throw new OpenwopError('unauthenticated', 'Sign in to start a follow-up campaign.', 401, {});
+      const parent = await loadCampaignScoped(req, 'workspace:write');
+      const body = isObj(req.body) ? req.body : {};
+      closed(body, ['name'], 'body');
+      if (body.name !== undefined && typeof body.name !== 'string') throw bad('name must be a string.', 'name');
+      const out = await startFollowUp({ tenantId: tenantOf(req), parent, actingUserId, ...(typeof body.name === 'string' && body.name.trim() ? { name: body.name } : {}) });
+      res.status(out.resumed ? 200 : 201).json(out);
+    } catch (err) { next(err); }
+  });
+
   // GEN-05 — the checks the channel's newest draft went through, by name. A read
   // of what the run recorded: nothing is re-run and nothing is written.
   // ADS-14 — a bulk-upload file for Google Ads Editor or Meta Ads Manager, built
@@ -646,8 +674,9 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
   // ADR 1154 — the Campaign Studio home, as ONE read: every campaign the caller
   // may read with its step, and briefs that have no campaign yet (they sit at
   // the Brief step; the row is created when one is opened, D3). Cost: one
-  // campaign list, one brief list and one approvals query. It never folds run
-  // events and never reads per-campaign detail.
+  // campaign list, one brief list and one approvals query, plus each attention
+  // source's own reads (client requests: three tenant-indexed lists). It never
+  // folds run events and never reads per-campaign detail.
   //
   // ADR 1246 D7 (P4) — `?view=` filters the list (`all` = every campaign that is
   // not archived, the default; `in-progress` = not launched; `live` = launched
@@ -669,7 +698,13 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
         if (ok === undefined) { ok = await hasOrgScope(req, id, 'workspace:read'); readable.set(id, ok); }
         return ok;
       };
-      const [all, waiting] = await Promise.all([listCampaigns(tenantId, orgId), waitingByCampaign(req)]);
+      const isEnabled = (featureId: string): Promise<boolean> => requireFeatureEnabled(req, featureId, featureId).then(() => true, () => false);
+      const [all, waiting, attention] = await Promise.all([
+        listCampaigns(tenantId, orgId), waitingByCampaign(req),
+        // ADR 1154 P6 — "Needs you" items owned by sibling features (client
+        // requests), read through each owner's own access predicate.
+        readCampaignAttention({ req, tenantId, ...(orgId ? { orgId } : {}) }, isEnabled),
+      ]);
       let briefs: Map<string, CampaignBrief> | 'unknown';
       try { briefs = new Map((await listBriefs(tenantId, orgId)).map((b) => [b.id, b])); } catch { briefs = 'unknown'; }
 
@@ -707,6 +742,7 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
           counts,
           // `unknown` is said, never shown as zero.
           sections: { briefs: briefs === 'unknown' ? 'unknown' : 'ok', waiting: waiting === 'unknown' ? 'unknown' : 'ok' },
+          attention,
         },
       });
     } catch (err) { next(err); }

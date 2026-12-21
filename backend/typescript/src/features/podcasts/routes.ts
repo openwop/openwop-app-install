@@ -38,10 +38,11 @@ import { type Scope } from '../../host/accessControlService.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { getProject } from '../projects/projectsService.js';
 import { startWorkflowRun } from '../../host/runStarter.js';
-import { PODCASTS_GENERATE_ID } from './generateWorkflow.js';
-import { episodeAccess, filterReadableEpisodes, generateTargetAccess, orgAllows } from './podcastsAccess.js';
+import { PODCASTS_GENERATE_ID, PODCASTS_INGEST_ID } from './generateWorkflow.js';
+import { episodeAccess, filterReadableEpisodes, generateTargetAccess, ingestTargetAccess, orgAllows, PODCASTS_AI_INGEST_TOGGLE } from './podcastsAccess.js';
 import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
 import { estimateAudioDurationSeconds } from './audioDuration.js';
+import { measureAudioDurationSeconds } from '../../util/audioDuration.js';
 import {
   createSpeakerProfile, listSpeakerProfiles, getSpeakerProfile, deleteSpeakerProfile,
   createEpisodeProfile, listEpisodeProfiles, getEpisodeProfile, deleteEpisodeProfile,
@@ -49,7 +50,7 @@ import {
   claimEpisodeGeneration, releaseEpisodeGeneration, isLiveRunStatus,
   createShow, listShows, getShow, updateShow, setShowPublished, deleteShow,
   setEpisodePublish,
-  type PodcastEpisode,
+  type PodcastEpisode, type EpisodeClip,
 } from './podcastsService.js';
 import { registerPublicPodcastRoutes } from './publicRoutes.js';
 
@@ -174,12 +175,14 @@ export function registerPodcastsRoutes(deps: RouteDeps): void {
       throw new OpenwopError('conflict', 'This episode is already being generated.', 409, { reason: 'generation_in_progress', id: episode.id });
     }
     let started: string | null = null;
+    // ADR 0562 P3b — an episode brought in from uploaded audio re-runs ITS chain.
+    const workflowId = episode.source === 'ingest' ? PODCASTS_INGEST_ID : PODCASTS_GENERATE_ID;
     try {
       started = await startWorkflowRun(
         { storage: deps.storage, hostSuite: deps.hostSuite },
         {
           tenantId: tenantOf(req),
-          workflowId: PODCASTS_GENERATE_ID,
+          workflowId,
           runId,
           inputs: { episodeId: episode.id },
           metadata: { actingUserId, podcastEpisode: { episodeId: episode.id, notebookId: episode.notebookId } },
@@ -190,7 +193,7 @@ export function registerPodcastsRoutes(deps: RouteDeps): void {
       if (!started) await releaseEpisodeGeneration(tenantOf(req), claimed, episode).catch(() => undefined);
     }
     if (!started) {
-      throw new OpenwopError('internal_error', 'Podcast generation workflow is unavailable.', 500, { workflowId: PODCASTS_GENERATE_ID });
+      throw new OpenwopError('internal_error', 'Podcast generation workflow is unavailable.', 500, { workflowId });
     }
     return claimed;
   }
@@ -350,9 +353,22 @@ export function registerPodcastsRoutes(deps: RouteDeps): void {
       if (live) {
         throw new OpenwopError('conflict', 'This episode is already being generated.', 409, { reason: 'generation_in_progress', id: episode.id, runId: live });
       }
-      // ADR 1115 D1 — an orphan (notebook deleted) or unprovisioned target is refused
-      // here, never enqueued to fail at `select-content`.
-      await requireGenerateTarget(req, episode.orgId, episode.notebookId, { existingEpisode: true });
+      if (episode.source === 'ingest') {
+        // ADR 0562 P3b — an ingested episode re-runs the ingest chain: its own toggle,
+        // and a project it can still live in (no sources needed; it owns the Documents).
+        if (!(await resolveOne(PODCASTS_AI_INGEST_TOGGLE, toggleSubjectOf(req)))?.enabled) {
+          throw new OpenwopError('conflict', 'Bringing in recorded audio is turned off for this workspace, so this episode cannot be processed again.', 409, { reason: 'ingest_disabled', id: episode.id });
+        }
+        const target = await ingestTargetAccess(tenantOf(req), episode.orgId, episode.notebookId, actingUserOf(req));
+        if ('refused' in target) {
+          if (target.refused === 'forbidden') throw new OpenwopError('forbidden_scope', 'Missing required scope: workspace:write', 403, { requiredScope: 'workspace:write', orgId: episode.orgId });
+          throw new OpenwopError('conflict', "This episode's project was deleted, so the episode cannot be processed again.", 409, { reason: 'notebook_unavailable', notebookId: episode.notebookId });
+        }
+      } else {
+        // ADR 1115 D1 — an orphan (notebook deleted) or unprovisioned target is refused
+        // here, never enqueued to fail at `select-content`.
+        await requireGenerateTarget(req, episode.orgId, episode.notebookId, { existingEpisode: true });
+      }
       const claimed = await enqueueGeneration(req, episode);
       log.info('podcast_episode_retried', { tenantId: tenantOf(req), id: episode.id, runId: claimed.runId });
       // PODC-3 — the claim cleared the stored `error`/`errorCode`; the echoed row is the
@@ -498,10 +514,18 @@ export function registerPodcastsRoutes(deps: RouteDeps): void {
           }
         } catch (e) { log.warn('podcast_duration_measure_failed', { id: req.params.id, err: e instanceof Error ? e.message : String(e) }); }
       }
+      // ADR 0562 P1 — measure each CLIP at the same choke point: the cumulative clip
+      // durations are the turn boundaries the timed transcript formats need.
+      // Best-effort exactly like the episode duration above.
+      let clipDurations: Array<number | undefined> | undefined;
+      try {
+        clipDurations = await measureClipDurations(tenantOf(req), episode.clips ?? []);
+      } catch (e) { log.warn('podcast_clip_duration_measure_failed', { id: req.params.id, err: e instanceof Error ? e.message : String(e) }); }
       const updated = await setEpisodePublish(tenantOf(req), req.params.id, {
         published: true,
         showId,
         ...(durationSeconds ? { durationSeconds } : {}),
+        ...(clipDurations ? { clipDurations } : {}),
         // Review F3 — null is an explicit CLEAR on both override fields.
         ...(body.descriptionOverride === null ? { descriptionOverride: null }
           : optionalString(body.descriptionOverride) !== undefined ? { descriptionOverride: optionalString(body.descriptionOverride)! } : {}),
@@ -527,4 +551,40 @@ export function registerPodcastsRoutes(deps: RouteDeps): void {
   registerPublicPodcastRoutes(deps);
 
   log.info('podcasts routes registered (/host/openwop-app/podcasts/*)');
+}
+
+/** ADR 0562 P1 — per-clip caps for the publish-time measurement: the same 64MB
+ *  per-asset bound as the episode measurement, and a total so a pathological clip
+ *  list cannot hold an unbounded series of decodes in one request. */
+const MAX_CLIP_MEASURE_BYTES = 64 * 1024 * 1024;
+const MAX_CLIPS_MEASURE_TOTAL_BYTES = 256 * 1024 * 1024;
+const MAX_CLIPS_MEASURED = 1000;
+
+/**
+ * Measure each clip's stored audio (seconds, unrounded), index-aligned to `clips`.
+ * Returns `undefined` when every clip already carries a duration (nothing to do)
+ * or the list is out of bounds. An entry is `undefined` when that clip's asset is
+ * missing, expired, another tenant's (bytes never cross tenants), over the cap, or
+ * unmeasurable: the timed transcript then stays absent rather than guessed.
+ */
+async function measureClipDurations(
+  tenantId: string,
+  clips: readonly EpisodeClip[],
+): Promise<Array<number | undefined> | undefined> {
+  if (clips.length === 0 || clips.length > MAX_CLIPS_MEASURED) return undefined;
+  if (clips.every((c) => typeof c.durationSeconds === 'number' && c.durationSeconds > 0)) return undefined;
+  const out: Array<number | undefined> = [];
+  let total = 0;
+  for (const c of clips) {
+    if (typeof c.durationSeconds === 'number' && c.durationSeconds > 0) { out.push(c.durationSeconds); continue; }
+    const token = c.url.split('/').pop();
+    const asset = token ? await resolveMediaAsset(token) : null;
+    if (!asset || asset.tenantId !== tenantId || asset.bytes > MAX_CLIP_MEASURE_BYTES || total + asset.bytes > MAX_CLIPS_MEASURE_TOTAL_BYTES) {
+      out.push(undefined);
+      continue;
+    }
+    total += asset.bytes;
+    out.push(measureAudioDurationSeconds(Buffer.from(asset.contentBase64, 'base64'), asset.contentType || c.mimeType || 'audio/mpeg') ?? undefined);
+  }
+  return out;
 }

@@ -254,4 +254,12 @@ export const messages = {
   defaultsChangeFailed: "A alteração não foi salva. Nada mudou.",
   autoStopNotice: "Este teste foi interrompido automaticamente em {{when}} porque a divisão de tráfego não correspondia ao plano ({{counts}}). Os visitantes agora veem o conteúdo próprio da página ou da etapa. Os números dele não são confiáveis. Descubra o que envia visitantes de forma desigual (um redirecionamento, um cache ou um filtro de bots), corrija e inicie um novo teste.",
   autoStopArm: "{{arm}}: {{units}} visitantes, previsto {{weight}}%",
+  splitWatchTitle: "Quando a divisão de um teste está quebrada",
+  splitWatchBody: "A cada hora, cada teste em andamento é comparado com a divisão de tráfego planejada. Uma divisão quebrada torna o resultado não confiável.",
+  splitWatch_stop: "Parar o teste e avisar o responsável",
+  splitWatch_notify: "Só avisar o responsável e manter o teste em andamento",
+  splitWatchLoading: "Carregando o que a verificação da divisão faz…",
+  splitWatchLoadFailed: "Não foi possível carregar o que a verificação da divisão faz para este cliente.",
+  splitWatchChangeFailed: "A escolha não foi alterada. Tente de novo.",
+  splitNoticeRunning: "Em {{when}} a divisão de tráfego deste teste não correspondia ao plano ({{counts}}), então o resultado não é confiável. Ele continua em andamento porque este cliente escolheu ser só avisado. Pare-o se a divisão não puder ser corrigida.",
 };

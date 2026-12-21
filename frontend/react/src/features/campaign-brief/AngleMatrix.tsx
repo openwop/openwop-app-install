@@ -15,6 +15,7 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { listAngles, listHooks, type AdAngle, type Hook } from './campaignBriefClient.js';
+import { TableScroll } from '../../ui/DataTable.js';
 
 export interface MatrixCell { written: number; tested: number; retired: number; gap: boolean }
 export interface AngleMatrixData {
@@ -69,7 +70,7 @@ export function AngleMatrix({ angles, hooks, bankUnread = false }: { angles: Rea
         {m.gaps === 0 ? t('matrixNoGaps') : t('matrixGaps', { count: m.gaps, pairs: m.pairs })}
       </p>
       {bankUnread ? <p className="u-label-sm muted u-mt-0" data-testid="angle-matrix-bank-unread">{t('matrixBankUnread')}</p> : null}
-      <div className="u-overflow-x-auto">
+      <TableScroll label={t('matrixCaption')}>
         <table className="data-table">
           <caption className="visually-hidden">{t('matrixCaption')}</caption>
           <thead>
@@ -97,7 +98,7 @@ export function AngleMatrix({ angles, hooks, bankUnread = false }: { angles: Rea
             ))}
           </tbody>
         </table>
-      </div>
+      </TableScroll>
     </section>
   );
 }

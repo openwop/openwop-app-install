@@ -17,7 +17,7 @@
  *     that is not its own (a fallback that widens is an attribution leak);
  *  4. a fallback is consulted while a real owner covers the kind.
  */
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
@@ -62,6 +62,11 @@ describe('the approval-owner seam', () => {
     beforeAll(() => {
       expect(__unregisterActionApprovalOwner('assistant'), 'the assistant registered itself as an owner').toBe(true);
     });
+    // Case order is not guaranteed (--sequence.shuffle): case 4 re-registers the
+    // assistant, so each case re-establishes "without the assistant" itself, and the
+    // block puts the assistant back for case 1 if that runs after it.
+    beforeEach(() => { __unregisterActionApprovalOwner('assistant'); });
+    afterAll(() => { registerActionApprovalOwner('assistant', (tenantId) => ensureAssistantAgent(tenantId)); });
 
     it('2. a support reply is still owned (by the service desk), drafted and decidable', async () => {
       expect(actionApprovalOwnerFor('servicedesk.reply')).toBe('service-desk');

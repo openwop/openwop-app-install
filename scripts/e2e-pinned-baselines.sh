@@ -7,7 +7,8 @@
 #
 #   scripts/e2e-pinned-baselines.sh [--record-version] [REVIEW_DIR]
 #
-# Writes e2e/*-snapshots/*-pinned.png and e2e/pinned-baselines.lock.json (checked by
+# Writes e2e/*-snapshots/*-pinned.png and e2e/pinned-baselines.lock.json (in a fork with
+# e2e/brand-snapshots/, that directory's own adopter-owned lock instead; checked by
 # scripts/check-pinned-baselines.mjs in every gate) in this checkout, and REVIEW_DIR/index.html,
 # a side-by-side sheet (darwin | pinned) for the review. -pinned is the standard the gate
 # compares (ADR 1210 D1); a -darwin twin is optional and shown when present. Needs Docker and a built

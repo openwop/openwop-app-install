@@ -206,6 +206,31 @@ describe('ADR 0422 P2 — intake', () => {
     expect(tickets[0]!.messages).toHaveLength(1);
   });
 
+  it('ADR 1256 P3: with no chain marker, the ticket links the contact in the FORM\'s client', async () => {
+    const { registerServiceDeskIntake, setIntakeConfig } = await import('../src/features/service-desk/intake.js');
+    const { clearSubmissionSinksForTest, runSubmissionSinks } = await import('../src/features/forms/submissionSinks.js');
+    const { createOrg } = await import('../src/host/accessControlService.js');
+    const { createContact } = await import('../src/features/crm/contactsService.js');
+    const t4 = 'tenant-sd-forms-client';
+    const orgId = (await createOrg({ tenantId: t4, createdBy: 'admin-1', name: 'Client F' })).orgId;
+    await setIntakeConfig(t4, orgId, 'admin-1');
+    clearSubmissionSinksForTest();
+    registerServiceDeskIntake();
+    await toggleOn('service-desk');
+    // One person, two contacts: the workspace's own and the client's (ADR 1256 D3).
+    await createContact({ tenantId: t4, name: 'Workspace copy', email: 'pat@client.test' });
+    const mine = await createContact({ tenantId: t4, orgId, name: 'Client copy', email: 'pat@client.test' });
+    const at = '2026-12-19T00:00:00.000Z';
+    const form: FormDef = {
+      formId: 'form-p3', tenantId: t4, orgId, title: 'Support', status: 'published', fields: [],
+      createToContact: false, createTicket: true, createdBy: 'admin-1', createdAt: at, updatedAt: at,
+    };
+    await runSubmissionSinks(form, { submissionId: 'sub-p3', tenantId: t4, orgId, formId: 'form-p3', values: { email: 'pat@client.test' }, meta: {}, createdAt: at });
+    const tickets = await listTickets(t4, orgId);
+    expect(tickets).toHaveLength(1);
+    expect(tickets[0]!.contactId, "the client's people can open the contact the ticket names").toBe(mine.contactId);
+  });
+
   it('the multi-observer seam runs BOTH registrants (window ledger + tickets coexist)', async () => {
     // PROTECTED-LOW (SD-OBS-SEAM-1) — kept by ruling, NOT a witness of its title.
     // The fan-out (`notifyInboundObserver`) is private to inboundWebhooks.ts and

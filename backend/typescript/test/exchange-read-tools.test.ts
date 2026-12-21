@@ -305,9 +305,21 @@ describe('cdp.identity.resolve (ALWAYS masked; toggle-in-run fail-closed)', () =
     expect(out.isError).toBe(true);
     expect(parse(out).error).toBe('feature_disabled');
   });
+  it('resolves nothing for a contact the acting person cannot see (ADR 1256 D2)', async () => {
+    await setToggle('cdp', 'on');
+    await createContact({ tenantId: TENANT, name: 'Hidden Person', email: 'hidden.person@example.com' });
+    const res = await run(CDP_IDENTITY_RESOLVE_TOOL_ID, { type: 'email', value: 'hidden.person@example.com' }, { actingUserId: 'u-cdp-outsider' });
+    expect(res.isError).toBe(true);
+    expect(parse(res).error).toBe('not_found');
+    expect(res.content).not.toContain('Hidden');
+  });
+
   it('never returns unmasked PII — the agent is a scope-limited caller by construction', async () => {
     await setToggle('cdp', 'on');
-    await createContact({ tenantId: TENANT, name: 'Ada Lovelace', email: 'ada.lovelace@example.com' });
+    // ADR 1256 D2 — the tool resolves as the acting person, so the contact belongs
+    // to a client that person can read (the owner of that client).
+    const org = await createOrg({ tenantId: TENANT, createdBy: 'u-cdp', name: 'CDP Org', ownerSubject: 'u-cdp' });
+    await createContact({ tenantId: TENANT, orgId: org.orgId, name: 'Ada Lovelace', email: 'ada.lovelace@example.com' });
     const res = await run(CDP_IDENTITY_RESOLVE_TOOL_ID, { type: 'email', value: 'ada.lovelace@example.com' }, { actingUserId: 'u-cdp' });
     const out = parse(res);
     expect(out.masked).toBe(true);

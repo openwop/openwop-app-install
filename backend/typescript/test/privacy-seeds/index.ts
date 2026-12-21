@@ -7,6 +7,7 @@ import { consentSeed, usersSeed } from './users-consent.js';
 import { SEEDS_A } from './batch-a.js';
 import { SEEDS_B, SUPERADMIN_SEEDS_B } from './batch-b.js';
 import { SEEDS_C } from './batch-c.js';
+import { emailScheduleSeed } from './email-schedule.js';
 
 export const PRIVACY_SEEDS: readonly PrivacySeed[] = [
   usersSeed,
@@ -20,6 +21,7 @@ export const PRIVACY_SEEDS: readonly PrivacySeed[] = [
   ...SEEDS_A,
   ...SEEDS_B,
   ...SEEDS_C,
+  emailScheduleSeed,
 ];
 
 /** Seeds for host-global stores, run from a superadmin workspace (D1 step 7b). */

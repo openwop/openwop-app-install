@@ -28,6 +28,18 @@
  * checked. The lock hashes each root in its own map (`darwin` top-level,
  * `brandDarwin` brand-snapshots/), so a fork's two same-named sets never collide. Tree-only and fast, so it runs in ci:quick.
  *
+ * ADOPTER-OWNED BRAND LOCK (2026-12-20, release manager 76; ADR 1241 G4 fork-overlay
+ * follow-up). The brand root's hashes live in `e2e/brand-snapshots/pinned-baselines.lock.json`
+ * (`{ "version": 1, "darwin": { "<dir>/<name>": "<sha256 of the -darwin image>" } }`),
+ * beside the images they describe, inside the adopter-owned directory. Keeping them
+ * in upstream's `e2e/pinned-baselines.lock.json` (`brandDarwin`) made every fork edit
+ * an upstream file and conflict on every sync. In brand mode `--write` writes ONLY the
+ * brand lock and leaves upstream's lock untouched (its `darwin` map still matches the
+ * synced top-level images, so a fork's older checker keeps passing). A fork with no
+ * brand lock yet is still read through upstream's lock (`brandDarwin`, then the first
+ * D1 cut's `darwin` keying), so nothing reddens on the day this lands; `--write`
+ * moves it. Upstream has no brand-snapshots/ root, so none of this runs there.
+ *
  *   node scripts/check-pinned-baselines.mjs [--root <repo>]                     check
  *   node scripts/check-pinned-baselines.mjs [--root <repo>] --write             rewrite the lock (the generator, after a clean recording)
  *   node scripts/check-pinned-baselines.mjs [--root <repo>] --list-visual-specs print the visual spec files, one per line
@@ -44,6 +56,8 @@ const WRITE = args.includes('--write');
 const E2E = join(ROOT, 'frontend/react/e2e');
 const LOCK = join(E2E, 'pinned-baselines.lock.json');
 const BRAND = join(E2E, 'brand-snapshots');
+const BRAND_LOCK = join(BRAND, 'pinned-baselines.lock.json');
+const BRAND_LOCK_LABEL = 'e2e/brand-snapshots/pinned-baselines.lock.json';
 const BASE = existsSync(BRAND) ? BRAND : E2E;
 const BASE_LABEL = BASE === BRAND ? 'e2e/brand-snapshots/' : 'e2e/';
 const RECORD = 'scripts/e2e-pinned-baselines.sh';
@@ -92,7 +106,12 @@ const hashes = (ps) => {
   return o;
 };
 const doc = existsSync(LOCK) ? JSON.parse(readFileSync(LOCK, 'utf8')) : { version: 1 };
-if (WRITE) {
+const BRAND_LOCK_NOTE = 'The sha256 of each adopter brand-snapshots/ -darwin baseline its -pinned twin was rendered beside (ADR 0863 D9, ADR 1210 D1). Adopter-owned: upstream never writes this file. Written by scripts/check-pinned-baselines.mjs --write after a clean recording; never edit by hand.';
+if (WRITE && BRAND_MODE) {
+  // Brand mode writes only the adopter-owned lock: upstream's lock is never edited in a fork.
+  writeFileSync(BRAND_LOCK, `${JSON.stringify({ version: 1, note: BRAND_LOCK_NOTE, darwin: hashes(pairs) }, null, 2)}\n`);
+  console.log(`  wrote ${Object.keys(hashes(pairs)).length} brand-snapshots/ pairs to ${BRAND_LOCK_LABEL}`);
+} else if (WRITE) {
   // Both maps come from the tree, so a lock this writes satisfies the old checker
   // (top-level `darwin`) and this one (`brandDarwin`) at once. It also migrates a
   // lock written by the first D1 cut, which put brand hashes under `darwin`.
@@ -102,13 +121,16 @@ if (WRITE) {
   console.log(`  wrote ${Object.keys(next.darwin).length} top-level`
     + `${BRAND_MODE ? ` and ${Object.keys(next.brandDarwin).length} brand-snapshots/` : ''} pairs to e2e/pinned-baselines.lock.json`);
 }
-const written = WRITE ? JSON.parse(readFileSync(LOCK, 'utf8')) : doc;
-const lock = written[LOCK_FIELD] ?? {};
+const written = WRITE && !BRAND_MODE ? JSON.parse(readFileSync(LOCK, 'utf8')) : doc;
+const brandLock = BRAND_MODE && existsSync(BRAND_LOCK) ? JSON.parse(readFileSync(BRAND_LOCK, 'utf8')) : null;
+const lock = brandLock ? brandLock.darwin ?? {} : written[LOCK_FIELD] ?? {};
+const LOCK_NAME = brandLock ? BRAND_LOCK_LABEL : 'pinned-baselines.lock.json';
+const LOCK_KEY = brandLock ? 'darwin' : LOCK_FIELD;
 // A brand pair with no `brandDarwin` entry may still be recorded under `darwin` by the
 // first D1 cut's keying. Accept it only when the hash matches the BRAND image; a
 // `darwin` hash is otherwise the top-level namesake's and says nothing about this one,
 // so it is "not recorded", never "changed".
-const legacy = BRAND_MODE ? written.darwin ?? {} : {};
+const legacy = BRAND_MODE && !brandLock ? written.darwin ?? {} : {};
 
 const problems = [];
 const notes = [];
@@ -128,12 +150,13 @@ for (const [key, p] of [...pairs].sort()) {
   if (!p.pinned) problems.push(`${BASE_LABEL}${key}-pinned.png: missing (its -darwin twin exists; -pinned is the standard)`);
   else if (!p.darwin) continue; // a -pinned image alone meets the contract
   else if (!lock[key]) {
-    if (legacy[key] === sha(p.darwin)) notes.push(`${BASE_LABEL}${key}: recorded under "darwin" (old keying); --write moves it to "${LOCK_FIELD}"`);
+    if (legacy[key] === sha(p.darwin)) notes.push(`${BASE_LABEL}${key}: recorded under "darwin" (old keying); --write moves it to ${BRAND_LOCK_LABEL}`);
+    else if (BRAND_MODE) problems.push(`${BASE_LABEL}${key}: not in ${BRAND_LOCK_LABEL} (the adopter-owned brand lock; record it with ${RECORD}, or --write)`);
     else problems.push(`${BASE_LABEL}${key}: not in pinned-baselines.lock.json "${LOCK_FIELD}" (record it with ${RECORD}, or --write)`);
   } else if (lock[key] !== sha(p.darwin)) problems.push(`${BASE_LABEL}${key}: the -darwin image changed after its -pinned twin was rendered`);
 }
 for (const key of Object.keys(lock).sort()) {
-  if (!pairs.get(key)?.darwin) notes.push(`${key}: stale "${LOCK_FIELD}" lock entry (no -darwin image); ${RECORD} or --write prunes it`);
+  if (!pairs.get(key)?.darwin) notes.push(`${key}: stale ${brandLock ? `${LOCK_NAME} "${LOCK_KEY}"` : `"${LOCK_FIELD}"`} lock entry (no -darwin image); ${RECORD} or --write prunes it`);
 }
 
 for (const n of notes) console.log(`  note: ${n}`);

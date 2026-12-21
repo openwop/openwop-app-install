@@ -10,7 +10,7 @@
 import type { SourceProjection } from '../../schema/sourceOutput.js';
 import { CATEGORY_LABEL_KEYS } from '../../palette/categoryLabels.js';
 import { Button } from '../../../ui/Button.js';
-import { memo, useEffect, useState, type ReactNode } from 'react';
+import { memo, useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { Handle, NodeToolbar, Position, useUpdateNodeInternals, type NodeProps } from '@xyflow/react';
 import { useTranslation } from 'react-i18next';
 import { catalogEntry } from '../../palette/catalogRegistry.js';
@@ -116,14 +116,19 @@ function PairNodeToolbar({ nodeId, name, runId }: { nodeId: string; name: string
   );
 }
 
-// Status → accent color + glyph for the live-execution overlay badge.
-// `labelKey` resolves to translated copy in the `builder` namespace.
-const RUN_STATUS_META: Record<NodeRunStatus, { color: string; labelKey: string; glyph: ReactNode }> = {
-  running: { color: 'var(--color-warning-text)', labelKey: 'runStatusRunning', glyph: <CircleIcon size={12} filled /> },
-  completed: { color: 'var(--color-success-text)', labelKey: 'runStatusCompleted', glyph: <CheckIcon size={12} /> },
-  failed: { color: 'var(--color-danger-text)', labelKey: 'runStatusFailed', glyph: <XIcon size={12} /> },
-  suspended: { color: 'var(--color-ai-text)', labelKey: 'runStatusSuspended', glyph: <PauseIcon size={12} /> },
+// Status → glyph for the live-execution overlay badge. The ring colour, the
+// badge fill and its motion come from the `builder-node-run-<status>` class in
+// global.css (ADR 1267 wave 3). `labelKey` resolves in the `builder` namespace.
+const RUN_STATUS_META: Record<NodeRunStatus, { labelKey: string; glyph: ReactNode }> = {
+  running: { labelKey: 'runStatusRunning', glyph: <CircleIcon size={12} filled /> },
+  completed: { labelKey: 'runStatusCompleted', glyph: <CheckIcon size={12} /> },
+  failed: { labelKey: 'runStatusFailed', glyph: <XIcon size={12} /> },
+  suspended: { labelKey: 'runStatusSuspended', glyph: <PauseIcon size={12} /> },
 };
+
+/** The category colour as a custom property: the badge and the port handles
+ *  read `--node-accent` (the sanctioned dynamic-inline path, ADR 1267). */
+const accentVar = (accent: string): CSSProperties => ({ '--node-accent': accent } as CSSProperties);
 
 function BaseNodeImpl({ id, data, selected }: NodeProps) {
   const { t } = useTranslation('builder');
@@ -182,12 +187,7 @@ function BaseNodeImpl({ id, data, selected }: NodeProps) {
         d.runStatus ? ` builder-node-run-${d.runStatus}` : ''
       }${showCapWarning ? ' builder-node-warn' : ''}${d.suggestRemove ? ' builder-node--suggest-remove' : ''}${
         d.suggestMarks && d.suggestMarks.length > 0 ? ' builder-node--suggested' : ''}`}
-      style={{
-        borderLeftColor: entry.accent,
-        ...(runMeta
-          ? { boxShadow: `0 0 0 2px ${runMeta.color}`, transition: 'box-shadow 150ms ease' }
-          : {}),
-      }}
+      style={accentVar(entry.accent)}
     >
       {showCapWarning && (
         <span
@@ -284,7 +284,7 @@ function BaseNodeImpl({ id, data, selected }: NodeProps) {
           aria-label={t('collabNodePeersAria', { names: d.peers.map((p) => p.name).join(', ') })}
         >
           {d.peers.slice(0, 3).map((p) => (
-            <span key={p.clientId} className="builder-node-peer-dot" style={{ background: p.color }} />
+            <span key={p.clientId} className="builder-node-peer-dot" style={{ '--peer-color': p.color } as CSSProperties} />
           ))}
           {/* ux-M1 — dots cap at 3; the remainder is said, not hidden. */}
           {d.peers.length > 3 && (
@@ -298,16 +298,6 @@ function BaseNodeImpl({ id, data, selected }: NodeProps) {
           className="builder-node-run-badge basenode-run-badge"
           title={runMetaLabel}
           aria-label={t('runStatusBadgeAria', { status: runMetaLabel })}
-          style={{
-            background: runMeta.color,
-            // running → live breathe; landed (completed/failed) → one-shot
-            // "stamp" press so the run visibly settles down the graph (§6).
-            animation: d.runStatus === 'running'
-              ? 'openwop-pulse 1.2s ease-in-out infinite'
-              : (d.runStatus === 'completed' || d.runStatus === 'failed')
-                ? 'openwop-stamp-in 280ms cubic-bezier(0.34, 1.56, 0.64, 1) 1'
-                : 'none',
-          }}
         >
           {runMeta.glyph}
         </span>
@@ -319,18 +309,18 @@ function BaseNodeImpl({ id, data, selected }: NodeProps) {
           beyond looks: a handle's id is its input field, and an edge dropped on
           it routes data into that field. */}
       {!handlesInRows && entry.inputs.map((p) => (
-        <Handle key={`in-${p.name}`} id={p.name} type="target" position={Position.Left} style={{ top: '50%', background: entry.accent }} />
+        <Handle key={`in-${p.name}`} id={p.name} type="target" position={Position.Left} />
       ))}
       {!handlesInRows && virtualOutputs.map(p => (
-        <Handle key={p.handleId} id={p.handleId} type="source" position={Position.Right} isConnectable={false} style={{ top: '50%', background: entry.accent }} />
+        <Handle key={p.handleId} id={p.handleId} type="source" position={Position.Right} isConnectable={false} />
       ))}
       {!handlesInRows && entry.outputs.map((p) => (
-        <Handle key={`out-${p.name}`} id={p.name} type="source" position={Position.Right} style={{ top: '50%', background: entry.accent }} />
+        <Handle key={`out-${p.name}`} id={p.name} type="source" position={Position.Right} />
       ))}
       <div className="builder-node-header">
         {/* grade-ux U-5 — the letter + fill are decorative; the category is
             otherwise conveyed by colour alone, so name it for screen readers. */}
-        <span className="builder-node-badge" style={{ background: entry.accent }} aria-hidden="true">
+        <span className="builder-node-badge" aria-hidden="true">
           {entry.badge}
         </span>
         <span className="sr-only">{t(CATEGORY_LABEL_KEYS[entry.category])}</span>
@@ -364,7 +354,7 @@ function BaseNodeImpl({ id, data, selected }: NodeProps) {
           {entry.inputs.map((p) => (
             <div key={p.name} className="builder-node-port">
               {handlesInRows && (
-                <Handle id={p.name} type="target" position={Position.Left} style={{ background: entry.accent }} />
+                <Handle id={p.name} type="target" position={Position.Left} />
               )}
               <span className="builder-node-port-label">{p.name}</span>
             </div>
@@ -373,14 +363,14 @@ function BaseNodeImpl({ id, data, selected }: NodeProps) {
         <div className="builder-node-ports-col builder-node-ports-col-right">
           {virtualOutputs.map(p => (
             <div key={p.handleId} className="builder-node-port builder-node-port-right" title={p.missing || p.named ? p.label : t('defaultSourceOutputHelp')}>
-              {handlesInRows && <Handle id={p.handleId} type="source" position={Position.Right} isConnectable={false} style={{ background: entry.accent }} />}
+              {handlesInRows && <Handle id={p.handleId} type="source" position={Position.Right} isConnectable={false} />}
               <span className="builder-node-port-label">{p.label}</span>
             </div>
           ))}
           {entry.outputs.map((p) => (
             <div key={p.name} className="builder-node-port builder-node-port-right">
               {handlesInRows && (
-                <Handle id={p.name} type="source" position={Position.Right} style={{ background: entry.accent }} />
+                <Handle id={p.name} type="source" position={Position.Right} />
               )}
               <span className="builder-node-port-label">{p.name}</span>
             </div>
@@ -409,7 +399,7 @@ function ClientOnlyNode({ nodeId, selected, accent, badge }: {
   return (
     <div
       className={`builder-node builder-node-client-only${selected ? ' builder-node-selected' : ''}`}
-      style={{ borderLeftColor: accent }}
+      style={accentVar(accent)}
     >
       <div className="builder-node-client-only__head">
         <span className="builder-node-client-only__badge">{badge}</span>

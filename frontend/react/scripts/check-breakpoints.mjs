@@ -17,7 +17,8 @@
  *   rail     900               — side-rail visibility
  *   canvas   1024              — editor chassis minimums
  */
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { firstPartyFiles } from './lib/firstPartyFiles.mjs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative } from 'node:path';
 
@@ -42,14 +43,8 @@ const EXCEPTIONS = new Map([
   ['1020px', 1],
 ]);
 
-const walkCss = (dir, acc = []) => {
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    const p = join(dir, e.name);
-    if (e.isDirectory()) walkCss(p, acc);
-    else if (e.name.endsWith('.css')) acc.push(p);
-  }
-  return acc;
-};
+// ADR 1031 P3: firstPartyFiles skips a fork's top-level src/adopter/ (upstream's ratchet, upstream's code).
+const walkCss = (dir) => firstPartyFiles(dir, { src: SRC, file: (_, name) => name.endsWith('.css') });
 
 const counts = new Map();
 const sites = [];

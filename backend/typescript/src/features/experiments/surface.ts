@@ -223,7 +223,7 @@ export function buildExperimentsSurface(scope: BundleScope): FeatureSurface {
       const e = await getExperiment(tenantId, o, required(experimentId, 'experimentId'));
       if (!e) throw new OpenwopError('not_found', 'Experiment not found.', 404, {});
       assertPromotionRun(e, scope.runId);
-      const r = await finalize(tenantId, o, e.experimentId, { actor: authorOf(scope), ...(scope.runId ? { runId: scope.runId } : {}), now: new Date().toISOString() });
+      const r = await finalize(tenantId, o, e.experimentId, { actor: authorOf(scope), ...(scope.runId ? { runId: scope.runId } : {}), now: new Date().toISOString(), exemption: scope });
       return { outcome: r.outcome, pendingApproval: r.pendingApproval, baselineRecorded: r.experiment.promotion?.baselineRef != null };
     },
     /** Never policy-gated (D4): it moves toward the recorded baseline. */
@@ -232,7 +232,7 @@ export function buildExperimentsSurface(scope: BundleScope): FeatureSurface {
       const e = await getExperiment(tenantId, o, required(experimentId, 'experimentId'));
       if (!e) throw new OpenwopError('not_found', 'Experiment not found.', 404, {});
       assertPromotionRun(e, scope.runId);
-      const r = await rollback(tenantId, o, e.experimentId, { actor: authorOf(scope), ...(scope.runId ? { runId: scope.runId } : {}), now: new Date().toISOString(), reason: str(reason) || 'breach' });
+      const r = await rollback(tenantId, o, e.experimentId, { actor: authorOf(scope), ...(scope.runId ? { runId: scope.runId } : {}), now: new Date().toISOString(), exemption: scope, reason: str(reason) || 'breach' });
       return { outcome: r.outcome, status: r.experiment.status };
     },
   };

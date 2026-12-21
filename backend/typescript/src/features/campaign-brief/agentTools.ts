@@ -26,6 +26,7 @@
  * pattern) since a chat-time tool scope carries no `storage`/`hostSuite`.
  */
 
+import { BUYER_STAGES, CAMPAIGN_CHANNELS } from './types.js';
 import { strictCurrencyExponent } from '../../host/currencyUnits.js';
 import type { BriefBudget } from './types.js';
 import { isTerminalRunStatus } from '@openwop/openwop';
@@ -34,31 +35,18 @@ import { startWorkflowRun, type StartRunDeps } from '../../host/runStarter.js';
 import { claimIgnition, recordIgnitionRun, releaseIgnition, ignitionKey, reclaimAfterFinishedRun } from '../../host/ignitionGuard.js';
 import { surfaceDispatchedRun, type TurnRunDispatchSink } from '../../host/turnRunDispatch.js';
 import { createLogger } from '../../observability/logger.js';
-import { orgScopeGranted } from './routes.js';
+import { createBriefChecked, orgScopeGranted } from './routes.js';
+import { startBriefSeedsRun } from './briefSeeds.js';
+import { OpenwopError } from '../../types.js';
 import { getBrief, validateBrief } from './briefService.js';
 import { isTargetingPlatform, TARGETING_PLATFORMS } from './targetingService.js';
-import { MARKET_INTEL_WORKFLOW_ID, KERNEL_WORKFLOW_ID } from './intelWorkflows.js';
+import { BRIEF_SEEDS_WORKFLOW_ID, COPY_BANK_WORKFLOW_ID, MARKET_INTEL_WORKFLOW_ID, KERNEL_WORKFLOW_ID } from './intelWorkflows.js';
+import { briefRunTag, startCopyBankRun, COPY_BANK_MAX_PER_FORMAT } from './copyBankStart.js';
 import { untrustedToolError, launchRefusalResult, resolveFeatureAccess, featureUnavailable } from '../../host/agentToolKit.js';
 import { forwardedPlanExemption } from '../../host/operatorPlanExemption.js';
-import { CAMPAIGN_RUN_TAG_KEY, campaignRunTagForBrief } from '../../host/campaignRefs.js';
+import { presentOffer } from './offer.js';
 
 const log = createLogger('campaign-brief.agent-tools');
-
-/**
- * ADR 1154 D3 — the run tag for a brief-step run, when the brief already has a
- * campaign. Composed by the campaign's owner through the host seam (this
- * feature never imports it). A brief with no campaign, or a failed lookup,
- * starts the run untagged, as before.
- */
-async function briefRunTag(tenantId: string, briefId: string): Promise<Record<string, unknown>> {
-  try {
-    const tag = await campaignRunTagForBrief(tenantId, briefId, { role: 'brief' });
-    return tag ? { [CAMPAIGN_RUN_TAG_KEY]: tag } : {};
-  } catch (err) {
-    log.warn('brief_run_tag_failed', { tenantId, briefId, error: err instanceof Error ? err.message : String(err) });
-    return {};
-  }
-}
 
 const TOGGLE_ID = 'campaign-brief';
 const STRATEGIST_AGENT_ID = 'vendor.openwop-app.campaign-brief.agents.brief-strategist';
@@ -67,6 +55,9 @@ export const CAMPAIGN_BRIEF_GET_TOOL_ID = 'openwop:campaign-brief.get-brief';
 export const CAMPAIGN_BRIEF_VALIDATE_TOOL_ID = 'openwop:campaign-brief.validate';
 export const CAMPAIGN_BRIEF_RESEARCH_RUN_TOOL_ID = 'openwop:campaign-brief.research.run';
 export const CAMPAIGN_BRIEF_GENERATE_KERNEL_TOOL_ID = 'openwop:campaign-brief.generate-kernel';
+export const CAMPAIGN_BRIEF_COPY_BANK_TOOL_ID = 'openwop:campaign-brief.copy-bank';
+export const CAMPAIGN_BRIEF_CREATE_TOOL_ID = 'openwop:campaign-brief.create-brief';
+export const CAMPAIGN_BRIEF_SEEDS_RUN_TOOL_ID = 'openwop:campaign-brief.seeds.run';
 
 /** The scope every conversational tool call carries (the ADR 0324 composer). */
 export interface ToolScope {
@@ -181,6 +172,8 @@ export async function runGetBriefTool(input: Record<string, unknown>, scope: Too
         groundingPolicy: b.groundingPolicy ?? null,
         competitors: b.competitors ?? [],
         budget: b.budget ?? null,
+        // CMP-05 (ADR 1273) — the offer, money as exact major-unit strings beside the minor units.
+        offer: presentOffer(b.offer),
         brandId: b.brandId ?? null,
         kbCollectionId: b.kbCollectionId ?? null,
         personaIds: b.personaIds,
@@ -353,7 +346,171 @@ export async function runGenerateKernelTool(deps: StartRunDeps, input: Record<st
   return { content: JSON.stringify({ runId, briefId: guard.briefId, note: 'Kernel generation started, grounded in the brief\'s knowledge base + brand voice. It stops at an approval gate — review the kernel before generating channel assets.' }) };
 }
 
+// ── ACTION: copy-bank (ADR 1270 — GEN-01) ───────────────────────────────────
+/** The three counts the copy bank takes, by tool input name. The node holds the
+ *  defaults (20, 10, 10) and re-checks the range; this refuses a bad count before
+ *  a run starts. */
+
+export async function runCopyBankTool(deps: StartRunDeps, input: Record<string, unknown>, scope: ToolScope): Promise<ToolResult> {
+  const guard = await guardBriefAction(input, scope);
+  if (!guard.ok) return guard.result;
+  const actingUserId = scope.actingUserId;
+  if (!actingUserId) return toolError('acting_user_required', 'This action can only run from a human-initiated turn.');
+  // ADR 1270 P2 — the same start the brief page's route uses (counts, kernel, duplicate guard).
+  const started = await startCopyBankRun(deps, {
+    tenantId: scope.tenantId,
+    briefId: guard.briefId,
+    actingUserId,
+    input,
+    runExtras: forwardedPlanExemption(scope),
+    ...(scope.conversationId ? { metadataExtras: { chatSessionId: scope.conversationId } } : {}),
+  });
+  if (!started.ok) {
+    if (started.code === 'start_failed') {
+      const refused = launchRefusalResult(started.error);
+      if (refused) return refused;
+      return toolError('dispatch_failed', 'The copy-bank workflow could not start.');
+    }
+    return toolError(started.code, started.message, started.field ? { field: started.field } : undefined);
+  }
+  if (started.reused) {
+    return { content: JSON.stringify({ runId: started.runId, ignited: false, note: 'an identical run was started moments ago — reusing it' }) };
+  }
+  const runId = started.runId;
+  const agentId = scope.agentProfileId ?? STRATEGIST_AGENT_ID;
+  await surfaceDispatchedRun(scope, deps.storage, { runId, agentId, workflowId: COPY_BANK_WORKFLOW_ID, workflowName: 'Copy bank' }, 'campaign-brief-agent-run');
+  return { content: JSON.stringify({ runId, briefId: guard.briefId, note: 'Copy bank started. The lines land in the hook bank as candidates for a person to promote; the run reports any format that came back short.' }) };
+}
+
+// ── ACTION: create-brief (ADR 1272 D1) ───────────────────────────────────────
+/** The brief fields the chat may set. Personas, budget, UTM and messaging are left
+ *  to the brief page: the chat starts a draft, it does not finish one. */
+const CREATE_FIELDS = ['name', 'objective', 'productName', 'productDescription', 'industryVertical', 'buyerStage', 'channels'] as const;
+
+export async function runCreateBriefTool(input: Record<string, unknown>, scope: ToolScope): Promise<ToolResult> {
+  const refused = await featureRefusal(scope);
+  if (refused) return refused;
+  const actingUserId = scope.actingUserId;
+  if (!actingUserId) return toolError('acting_user_required', 'This action can only run from a human-initiated turn.');
+  const orgId = typeof input.orgId === 'string' ? input.orgId.trim() : '';
+  if (!orgId) return toolError('validation_error', '`orgId` is required: the client the brief is for.');
+  // The create route's predicate: workspace:write in the org.
+  if (!(await orgScopeGranted(scope.tenantId, actingUserId, orgId, 'workspace:write'))) {
+    return toolError('forbidden', 'You need workspace:write in that organization to create a brief there.');
+  }
+  const body: Record<string, unknown> = {};
+  for (const k of CREATE_FIELDS) if (input[k] !== undefined && k !== 'channels') body[k] = input[k];
+  if (input.channels !== undefined) {
+    if (!Array.isArray(input.channels) || !input.channels.every((c) => typeof c === 'string' && (CAMPAIGN_CHANNELS as readonly string[]).includes(c))) {
+      return toolError('validation_error', `\`channels\` must list channels from: ${CAMPAIGN_CHANNELS.join(', ')}.`, { field: 'channels' });
+    }
+    body.channels = (input.channels as string[]).map((type) => ({ type, enabled: true }));
+  }
+  try {
+    const brief = await createBriefChecked(scope.tenantId, orgId, actingUserId, body);
+    return { content: JSON.stringify({ briefId: brief.id, orgId: brief.orgId, name: brief.name, status: brief.status, note: 'Draft brief created. Nothing was sent or published; validate it and fill what is missing on the brief page.' }) };
+  } catch (err) {
+    // The create's refusals name their field; the model gets a host sentence for it.
+    if (err instanceof OpenwopError && err.httpStatus < 500) {
+      const field = typeof err.details?.field === 'string' ? err.details.field : '';
+      return toolError('validation_error', field === 'buyerStage' ? `\`buyerStage\` must be one of: ${BUYER_STAGES.join(', ')}.`
+        : field === 'name' ? 'A brief name is required.'
+          : 'The brief could not be created from those fields.', field ? { field } : undefined);
+    }
+    throw err;
+  }
+}
+
+// ── ACTION: seeds.run (ADR 1272 D2) ──────────────────────────────────────────
+export async function runSeedsRunTool(deps: StartRunDeps, input: Record<string, unknown>, scope: ToolScope): Promise<ToolResult> {
+  const guard = await guardBriefAction(input, scope);
+  if (!guard.ok) return guard.result;
+  const actingUserId = scope.actingUserId!;
+  // The chat passes a web address; a file goes through the brief page.
+  const started = await startBriefSeedsRun(deps, {
+    tenantId: scope.tenantId,
+    briefId: guard.briefId,
+    actingUserId,
+    input: { url: input.url, title: input.title },
+    runExtras: forwardedPlanExemption(scope),
+    ...(scope.conversationId ? { metadataExtras: { chatSessionId: scope.conversationId } } : {}),
+  });
+  if (!started.ok) {
+    if (started.code === 'start_failed') {
+      const refused = launchRefusalResult(started.error);
+      if (refused) return refused;
+      return toolError('dispatch_failed', 'The workflow that reads the source could not start.');
+    }
+    if (started.code === 'ingest_failed') {
+      const e = started.error;
+      if (e instanceof OpenwopError && e.httpStatus < 500) return untrustedToolError('ingest_refused', 'The page could not be stored. The reason below is from the fetch.', e.message);
+      return toolError('ingest_failed', started.message);
+    }
+    return toolError(started.code, started.message, 'field' in started && started.field ? { field: started.field } : undefined);
+  }
+  if (started.reused) {
+    return { content: JSON.stringify({ runId: started.runId, ignited: false, note: 'the same source was started moments ago — reusing that run' }) };
+  }
+  const agentId = scope.agentProfileId ?? STRATEGIST_AGENT_ID;
+  await surfaceDispatchedRun(scope, deps.storage, { runId: started.runId, agentId, workflowId: BRIEF_SEEDS_WORKFLOW_ID, workflowName: 'Brief seeds' }, 'campaign-brief-agent-run');
+  return { content: JSON.stringify({ runId: started.runId, briefId: guard.briefId, note: 'Reading the page. Its proposed personas, product summary and competitors appear on the brief page under "Start from a source"; a person chooses what to apply. You do not apply them.' }) };
+}
+
 export function registerCampaignBriefAgentTools(deps: StartRunDeps): void {
+  registerFeatureAgentTool({
+    contentTrust: 'untrusted',
+    effect: 'write',
+    def: {
+      name: CAMPAIGN_BRIEF_CREATE_TOOL_ID,
+      description:
+        'Create a DRAFT campaign brief in a client org from what the person asked for. Set only what they said; leave '
+        + 'the rest out. Nothing is sent, scheduled or published. Needs workspace:write in the org. Returns the new `briefId`; '
+        + 'then read it with get-brief and validate it.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          orgId: { type: 'string', description: 'The org (client) the brief is for.' },
+          name: { type: 'string', description: 'A short name for the campaign.' },
+          objective: { type: 'string', description: 'What the campaign must achieve, in the person\'s words.' },
+          productName: { type: 'string', description: 'The product or offer.' },
+          productDescription: { type: 'string', description: 'What the product is and who it is for.' },
+          industryVertical: { type: 'string', description: 'The industry.' },
+          buyerStage: { type: 'string', enum: [...BUYER_STAGES], description: 'How aware the audience already is.' },
+          channels: { type: 'array', items: { type: 'string', enum: [...CAMPAIGN_CHANNELS] }, description: 'The channels to plan for; the rest start off.' },
+        },
+        required: ['orgId', 'name'],
+        additionalProperties: false,
+      },
+    },
+    run: (input, scope) => runCreateBriefTool(input, scope),
+  });
+
+  registerFeatureAgentTool({
+    contentTrust: 'untrusted',
+    effect: 'write',
+    // ADR 0834 D4 — fetches a model-chosen web address (off-host egress), like http.fetch.
+    safeModeApproval: true,
+    describeApproval: (input) => [`Read ${typeof input.url === 'string' ? input.url.slice(0, 300) : 'a web page'} into the brief's sources and propose seeds from it`],
+    def: {
+      name: CAMPAIGN_BRIEF_SEEDS_RUN_TOOL_ID,
+      description:
+        'Read a web page into a brief\'s sources and propose personas, a product summary and competitors from it, with the '
+        + 'passages they came from. The proposals are NOT applied: a person chooses what to keep on the brief page. Needs '
+        + 'workspace:write. Returns the started `runId`.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          briefId: { type: 'string', description: 'The campaign brief to seed.' },
+          url: { type: 'string', description: 'The web page to read (https:// or http://).' },
+          title: { type: 'string', description: 'A title for the page in the brief\'s sources (optional).' },
+        },
+        required: ['briefId', 'url'],
+        additionalProperties: false,
+      },
+    },
+    run: (input, scope) => runSeedsRunTool(deps, input, scope),
+  });
+
   registerFeatureAgentTool({
     contentTrust: 'untrusted',
     effect: 'read',
@@ -436,5 +593,31 @@ export function registerCampaignBriefAgentTools(deps: StartRunDeps): void {
       },
     },
     run: (input, scope) => runGenerateKernelTool(deps, input, scope),
+  });
+
+  registerFeatureAgentTool({
+    contentTrust: 'untrusted',
+    effect: 'write',
+    def: {
+      name: CAMPAIGN_BRIEF_COPY_BANK_TOOL_ID,
+      description:
+        'Write a copy bank for a brief: a requested number of headlines, subheads and calls to action, from its approved '
+        + 'messaging kernel, into the org hook bank as candidates (a person promotes them; you do not). Defaults: 20 headlines, '
+        + '10 subheads, 10 calls to action; each 0 to 50. Duplicates and over-long lines are dropped and replaced once; whatever '
+        + 'is still short is reported by format, never padded. Needs an approved, current kernel and workspace:write. '
+        + 'Returns the started `runId`.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          briefId: { type: 'string', description: 'The campaign brief to write the copy bank for.' },
+          headlines: { type: 'integer', minimum: 0, maximum: COPY_BANK_MAX_PER_FORMAT, description: 'How many headlines (default 20).' },
+          subheads: { type: 'integer', minimum: 0, maximum: COPY_BANK_MAX_PER_FORMAT, description: 'How many subheads (default 10).' },
+          ctas: { type: 'integer', minimum: 0, maximum: COPY_BANK_MAX_PER_FORMAT, description: 'How many calls to action (default 10).' },
+        },
+        required: ['briefId'],
+        additionalProperties: false,
+      },
+    },
+    run: (input, scope) => runCopyBankTool(deps, input, scope),
   });
 }

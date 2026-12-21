@@ -3,6 +3,8 @@
 **Status:** implemented (Phases 1–4 plus RFC 0110 presence; decided 2026-12-19). In-channel reply threads move to a new ADR
 
 > **DECIDED 2026-12-19 (user, release manager session 76):** implemented as shipped: channel model and membership, gated post and read, the frontend client, page and message view, and RFC 0110 presence. Follow-up: a NEW ADR for in-channel reply threads, to be built now. That ADR is written with its build, not here.
+
+> **CORRECTION 2026-12-19 (docs agent for release manager session 76):** the follow-up is now written: **[ADR 1259 — In-channel reply threads](1259-channel-reply-threads.md)** (Accepted, not yet built). It also amends ADR 0195 D4, which had made Comments the per-message thread in channels. This ADR's own record stays `implemented`.
 >
 > Prior Status line, kept for the record: in-progress — **Phase 1 implemented** (2026-06-24): channel model + membership. `type:'channel'` added to ConversationType + a `channel` descriptor on ConversationMeta (NOT a parallel store) + `setConversationChannel` mutator; `features/channels/` CRUD (create/list/get/rename/archive) + membership (add/remove via the existing `addParticipant`/`removeParticipant`), tenant-scoped + toggle-gated (`channels` OFF/tenant). v1 local-host, presence-free (presence/typing/receipts + cross-host stay RFC-gated, NOT shipped). **Phase 2 (membership-gated post + read) implemented** (2026-06-24): `postChannelMessage`/`listChannelMessages` + the `/channels/:id/messages` POST/GET routes. DEFAULT-DENY gate — a public channel admits any tenant member; a private channel admits only its participants (an undefined viewer on a private channel is denied). Phases 3–5 (presence/delivery — may need an RFC, frontend rail, threading) pending. **Date:** 2026-06-23
 

@@ -40,6 +40,11 @@ const subscribers = new Set<(event: EventRecord) => void>();
 const keyedSubscribers = new Map<string, (event: EventRecord) => void>();
 
 export function setEventLogBackend(storage: Storage): void {
+  // The closed-run fast path describes the store it was filled from. A different
+  // store has its own runs (one per test file in a warm worker, ADR 1237 P2), and a
+  // run id closed in the old one must not refuse the same id in the new one. The
+  // store stays the authority either way (storage/runLogClosure.ts).
+  if (storage !== backend) closedRuns.clear();
   backend = storage;
 }
 

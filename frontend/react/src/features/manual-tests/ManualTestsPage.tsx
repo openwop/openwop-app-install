@@ -250,7 +250,7 @@ function SuiteRunner({ suite, onBack }: { suite: TestSuite; onBack: () => void }
         </Notice>
       ) : null}
 
-      <div className="surface-card mt-summary" style={{ marginTop: 'var(--space-3)' }}>
+      <div className="surface-card mt-summary u-mt-3">
         <div className="mt-meter" role="img" aria-label={t('meterLabel', { pass: counts.pass, fail: counts.fail, blocked: counts.blocked, skip: counts.skip, untested: counts.untested })}>
           {(['pass', 'fail', 'blocked', 'skip'] as const).map((k) => counts[k]
             ? <span key={k} className={`mt-meter__seg mt-meter__seg--${k}`} style={{ width: `${(counts[k] / suite.cases.length) * 100}%` }} />
@@ -271,9 +271,9 @@ function SuiteRunner({ suite, onBack }: { suite: TestSuite; onBack: () => void }
       </div>
 
       {results === null ? (
-        <div style={{ marginTop: 'var(--space-3)' }}><Skeleton /></div>
+        <div className="u-mt-3"><Skeleton /></div>
       ) : (
-        <div className="u-flex u-flex-col u-gap-3" style={{ marginTop: 'var(--space-3)' }}>
+        <div className="u-flex u-flex-col u-gap-3 u-mt-3">
           {visible.map((tc) => {
             const r = results[tc.id] ?? { status: 'untested' as TestStatus, note: '', ts: '' };
             return (

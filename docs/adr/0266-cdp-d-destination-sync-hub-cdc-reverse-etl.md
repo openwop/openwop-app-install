@@ -6,6 +6,13 @@
 >
 > Prior Status line, kept for the record: in-progress (catalog + CDC watermark + field-map + prepare node/surface + bigquery-write provider shipped; warehouse LOAD is enabled via COMPOSITION — prepare -> authed core.openwop.http/openapi-call on the bigquery-write connection, no bespoke node per the reuse ruling)
 
+> **IMPLEMENTED 2026-12-19 — the admin UI follow-up (frontend only; coordinator decision "option A" in release manager session 76's ADR triage).** `/destination-sync` (`frontend/react/src/features/destination-sync/`) is built on the routes that already existed, with no backend change. It shows the configured syncs; a fixed list of destination kinds (`destinationKinds.ts`), labelled in the UI and in code as a fixed list, not a catalog, with an unlisted kind still displayed raw; the field mapping, with a dry-run of the saved map; and the CDC watermark (cursor field and current value, read-only). It offers edit (exactly what `PATCH` accepts: name, sync mode, cursor field, field map) and delete only to `workspace:write` holders, the scope the routes enforce (ADR 1024 D1); a viewer reads. The nav entry is hidden when the `destination-sync` toggle is off, and the page re-checks it. Editing a warehouse sync's map does not get around the ADR 0028 approval: a load's approval is keyed on a digest of the exact rows (`warehouseRowsDigest`), so a changed map asks again.
+>
+> **Still unbuilt, so the surface MUST NOT graduate on this UI alone:**
+> - **§5 per-sync run records.** No store or route holds a sync's runs, errors or rows sent. The page says so in a designed state ("Run history is not recorded yet"), never an empty table. Observability needs its own ADR/phase, **pending the user's decision**.
+> - **Enable/disable.** A sync has no enabled state on the server, so the UI has no such control.
+> - Also not in this UI: a create form (syncs are created through the API) and a real destination catalog (§2's `cdp:destination` catalog store was never built; `destinationKind` is a free string).
+
 **Date:** 2026-07-05
 **Depends on:** ADR 0262 (CDP program + rulings), ADR 0024 (Connections), ADR 0028 (connector-action governance), ADR 0037 (connector framework), ADR 0076 (BigQuery read-only — **loosened** here for the write variant), ADR 0020 (consent egress), the workflow executor + `core.openwop.http`/`adsAdapter`, RFC 0095 (connection packs), RFC 0099 (`TriggerEvent.source` — the streaming extension gate)
 **Part of:** CDP program (ADR 0262). CDP-D, Phase 1 (+ Phase 4 for streaming/warehouse).
@@ -44,6 +51,8 @@ A `cdp:destination` config store (destination kind + Connection credential ref +
 **field-mapping config UI** with **dry-run validation** (block publish on unmapped required fields).
 Egress rides `core.openwop.http`/`integration` nodes (idempotent, retry/backoff/429 already handled).
 
+> **Correction 2026-12-19 (admin UI):** the catalog store and the field-mapping UI's "block publish on unmapped required fields" were not built. There is no per-kind schema of required fields, so the shipped editor checks only what `validateFieldMap` checks (non-empty `from`/`to`, no duplicate `to`), and the kinds list in the UI is a fixed list, not a catalog.
+
 ### 3. CDC cursor (changed-records-only)
 
 Add a durable **sync-cursor** — a real high-watermark (`updatedAt`/changelog id) per
@@ -62,6 +71,8 @@ CDP-F `permittedPurposes` when that lands. Purpose-propagation *to the destinati
 
 Persist per-sync-run records → a runs table with per-record failure drill-down + a **replay/retry**
 action reusing the executor's replay machinery (not a new job system).
+
+> **Correction 2026-12-19:** §5 was never built. No per-sync run record exists, so the admin UI shipped 2026-12-19 states that run history is not recorded. ADR 1268 (Proposed, pending the user's decision) drafts the options for per-sync run records and an optional enabled/disabled sync state.
 
 ### 6. Reverse-ETL warehouse write (Phase 4 — governance-gated)
 

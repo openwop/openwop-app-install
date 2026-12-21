@@ -7,7 +7,11 @@
  * completed row keeps the subject key (3); an answer nobody logged first is not
  * recorded (3); the eraser deletes the proof instead of dropping the key (4); the
  * console routes skip the admin check, accept a future receipt date, or the
- * admin export does not complete the logged request (5).
+ * admin export does not complete the logged request (5); ADR 1170 P4: a due
+ * request does not notify the workspace's admins in the app, notifies while the
+ * consent feature (the console's page) is off, notifies again every hour instead
+ * of once per threshold, misses the overdue threshold, addresses a shared
+ * workspace's notice to anyone but its admins, or carries the subject key (6).
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -182,5 +186,62 @@ describe('ADR 1178 — the console routes', () => {
     await stranger.post('/host/openwop-app/test/login', { email: `dsar-stranger-${Date.now()}@acme.test` });
     expect([403, 404]).toContain((await stranger.get(`${base}/dsar-requests`)).status);
     expect([403, 404]).toContain((await stranger.post(`${base}/dsar-requests`, { kind: 'access', subjectKey })).status);
+  });
+
+  it('6. ADR 1170 P4: a due request notifies the admins once per threshold, only while the consent console is on, never naming the person', async () => {
+    const { hostExtStorage } = await import('../src/host/hostExtPersistence.js');
+    const { installDsarDueNotifier, DSAR_DUE_NOTICE_TYPE } = await import('../src/host/dsarDueNotify.js');
+    const { setDsarDueNotifier } = await import('../src/host/dsarRequestLog.js');
+    const { saveConfig } = await import('../src/host/featureToggles/service.js');
+    const { getToggleDefault } = await import('../src/host/featureToggles/registry.js');
+    const storage = hostExtStorage();
+    installDsarDueNotifier(storage);
+    const consent = getToggleDefault('consent')!;
+    try {
+      const T = `ws:t1170p4-${Date.now().toString(36)}`;
+      const P = `user:t1170p4-${Date.now().toString(36)}`;
+      const subjectKey = 'secret-person@example.test';
+      const received = new Date(Date.now() - 25 * DAY).toISOString();
+      const req = await openDsarRequest({ tenantId: T, kind: 'erasure', subjectKey, channel: 'email', receivedAt: received });
+      await openDsarRequest({ tenantId: P, kind: 'access', subjectKey, channel: 'email', receivedAt: received });
+      const notices = async (t: string) => (await storage.listNotifications({ tenantId: t, includeArchived: true })).filter((n) => n.type === DSAR_DUE_NOTICE_TYPE);
+
+      // The console is off (the default): the log line only, no notice.
+      await saveConfig({ ...consent, status: 'off' }, 'test');
+      expect(await checkDsarDeadlines()).toBeGreaterThanOrEqual(2);
+      expect(await notices(T)).toEqual([]);
+
+      // On: one `due-soon` notice, to the shared workspace's admins; the next hours add none.
+      await saveConfig({ ...consent, status: 'on' }, 'test');
+      await checkDsarDeadlines();
+      await checkDsarDeadlines();
+      let rows = await notices(T);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ recipientRole: 'admin', priority: 'normal', actionUrl: '/consent', metadata: { requestId: req.id, kind: 'erasure', threshold: 'due-soon' } });
+      expect(rows[0]!.recipientUserId).toBeUndefined();
+      // A personal workspace's notice goes to its owner (the personal broadcast).
+      const personal = await notices(P);
+      expect(personal).toHaveLength(1);
+      expect(personal[0]!.recipientRole).toBeUndefined();
+
+      // Past the due date: one `overdue` notice more, high priority; then none again.
+      const later = Date.parse(req.dueAt) + DAY;
+      await checkDsarDeadlines(later);
+      await checkDsarDeadlines(later + 3_600_000);
+      rows = await notices(T);
+      expect(rows.map((n) => (n.metadata as { threshold?: string }).threshold).sort()).toEqual(['due-soon', 'overdue']);
+      expect(rows.find((n) => (n.metadata as { threshold?: string }).threshold === 'overdue')?.priority).toBe('high');
+      // Nothing about the person: not in the title, the message or the metadata.
+      expect(JSON.stringify([...rows, ...personal])).not.toContain(subjectKey);
+      expect(JSON.stringify(rows)).not.toContain(req.subjectHash);
+
+      // An answered request is not announced.
+      await completeDsarRequest({ tenantId: T, kind: 'erasure', subjectKey, channel: 'admin', ok: true });
+      await checkDsarDeadlines(later + 2 * 3_600_000);
+      expect(await notices(T)).toHaveLength(2);
+    } finally {
+      setDsarDueNotifier(null);
+      await saveConfig({ ...consent }, 'test');
+    }
   });
 });

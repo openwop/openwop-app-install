@@ -1340,7 +1340,9 @@ export const MIGRATIONS: Record<number, (client: Queryable) => Promise<void>> = 
     // A CONTRACT: every binary before pg mig 60 still deletes from this table,
     // so this may run only once mig 60 has been live and healthy for the
     // contract window (ADR 1169 F6; `scripts/migration-guard.mjs` reads the
-    // declaration above and refuses the deploy until then). No binary from mig
+    // declaration above, and until then grants the revision only up to 60, so
+    // the boot stops before this step: decision 2026-12-20, `PG_CONTRACTS`
+    // below). No binary from mig
     // 60 on names the table (`adr1222-run-children` guards that). Production
     // held 0 rows, with 0 inserts and 0 deletes ever recorded (measured
     // read-only, 2026-12-19).
@@ -1362,6 +1364,45 @@ export const MIGRATIONS: Record<number, (client: Queryable) => Promise<void>> = 
 export const LATEST_SCHEMA_VERSION = Math.max(...Object.keys(MIGRATIONS).map(Number));
 
 /**
+ * The declared CONTRACT steps (ADR 1169 F6): version → the expand it completes.
+ * Every entry here carries `// migration-kind: contract expands=pg:N` in its body
+ * and vice versa (`adr1163-migration-lock.test.ts` (ADR 1169 F6 block)); the deploy scripts read the
+ * comments, this runner reads the map.
+ *
+ * Decision 2026-12-20 (ADR 1169 F6, "expand now, contract later"): the boot runner
+ * stops BEFORE the first contract the revision was not granted and boots at the
+ * version below it. A contract's CODE half therefore ships with (or before) its
+ * expand: a binary at the contract's version must run correctly on the schema one
+ * step below it. Code that needs the contract's effect (an `ON CONFLICT` on a new
+ * unique index, a dropped name reused) belongs in a release after the contract.
+ */
+export const PG_CONTRACTS: Readonly<Record<number, { readonly expands: number }>> = {
+  61: { expands: 60 },
+};
+
+/**
+ * Which contracts this boot may run: `'all'` (the behaviour before the decision)
+ * or a ceiling N (contracts at versions <= N). From `OPENWOP_PG_CONTRACT_GRANT`,
+ * which deploy.sh stamps on each revision from the migration guard's decision.
+ */
+export type ContractGrant = 'all' | number;
+
+/** Unset, '' or 'all' → 'all'; a non-negative integer → that ceiling; anything
+ *  else → 0 with `invalid` set: a typo must never widen the grant. Mirrors
+ *  `parseContractGrant` in scripts/lib/pg-contract-grant.mjs. */
+export function parseContractGrant(raw: string | undefined): { grant: ContractGrant; invalid?: string } {
+  const s = (raw ?? '').trim();
+  if (s === '' || s.toLowerCase() === 'all') return { grant: 'all' };
+  if (/^\d+$/.test(s)) return { grant: Number(s) };
+  return { grant: 0, invalid: s };
+}
+
+/** May the contract at `version` run under `grant`? */
+export function contractGranted(grant: ContractGrant, version: number): boolean {
+  return grant === 'all' || version <= grant;
+}
+
+/**
  * Apply every pending schema migration, ONE TRANSACTION PER STEP (ADR 1163).
  *
  * Each step runs inside `BEGIN … COMMIT` together with the write that stamps
@@ -1375,14 +1416,25 @@ export const LATEST_SCHEMA_VERSION = Math.max(...Object.keys(MIGRATIONS).map(Num
  * CONCURRENTLY`, `VACUUM`, `ALTER TYPE … ADD VALUE` on old servers). None does
  * today. If one ever must, give it its own runner path; do not weaken this one.
  *
+ * A declared CONTRACT (`PG_CONTRACTS`) runs only when `opts.contractGrant`
+ * allows it. The first one it does not allow STOPS the loop before it: that
+ * step and every later one stay pending, the database stays at the version
+ * below, and the result names it in `deferred`. Steps are strictly ordered, so a
+ * later step cannot run past a deferred one (the migration guard refuses such a
+ * release). The default grant is `'all'`, the behaviour before ADR 1169 F6's
+ * 2026-12-20 decision.
+ *
  * This function takes NO lock. Production boots go through
- * {@link applyMigrationsLocked}, which serialises instances. `migrations` is
- * injectable for tests only.
+ * {@link applyMigrationsLocked}, which serialises instances. `migrations` and
+ * `opts.contracts` are injectable for tests only.
  */
 export async function applyMigrations(
   client: Queryable,
   migrations: Record<number, (client: Queryable) => Promise<void>> = MIGRATIONS,
-): Promise<{ from: number; to: number; applied: number[] }> {
+  opts: { contractGrant?: ContractGrant; contracts?: Readonly<Record<number, { readonly expands: number }>> } = {},
+): Promise<{ from: number; to: number; applied: number[]; deferred: { version: number; expands: number } | null }> {
+  const grant = opts.contractGrant ?? 'all';
+  const contracts = opts.contracts ?? PG_CONTRACTS;
   await client.query(`
     CREATE TABLE IF NOT EXISTS __schema_version (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1397,10 +1449,16 @@ export async function applyMigrations(
   const latest = Math.max(...Object.keys(migrations).map(Number));
   let stamped = cur.rows.length > 0;
   const applied: number[] = [];
+  let deferred: { version: number; expands: number } | null = null;
 
   for (let v = current + 1; v <= latest; v++) {
     const migration = migrations[v];
     if (!migration) throw new Error(`Missing Postgres migration for schema version ${v}`);
+    const contract = contracts[v];
+    if (contract && !contractGranted(grant, v)) {
+      deferred = { version: v, expands: contract.expands };
+      break;
+    }
     await client.query('BEGIN');
     try {
       await migration(client);
@@ -1427,7 +1485,7 @@ export async function applyMigrations(
     stamped = true;
     applied.push(v);
   }
-  return { from: current, to: applied.length > 0 ? applied[applied.length - 1]! : current, applied };
+  return { from: current, to: applied.length > 0 ? applied[applied.length - 1]! : current, applied, deferred };
 }
 
 /** Advisory-lock key for schema + app migrations. Two int4 keys: the class is
@@ -1518,8 +1576,8 @@ export async function withAdvisoryLock<T>(
  */
 export async function applyMigrationsLocked(
   client: Queryable,
-  opts: { timeoutMs?: number; pollMs?: number; onWait?: (waitedMs: number) => void; onUnavailable?: (reason: string) => void } = {},
+  opts: { timeoutMs?: number; pollMs?: number; onWait?: (waitedMs: number) => void; onUnavailable?: (reason: string) => void; contractGrant?: ContractGrant } = {},
   migrations: Record<number, (client: Queryable) => Promise<void>> = MIGRATIONS,
-): Promise<{ from: number; to: number; applied: number[] }> {
-  return withAdvisoryLock(client, SCHEMA_MIGRATION_LOCK_ID, () => applyMigrations(client, migrations), opts);
+): Promise<{ from: number; to: number; applied: number[]; deferred: { version: number; expands: number } | null }> {
+  return withAdvisoryLock(client, SCHEMA_MIGRATION_LOCK_ID, () => applyMigrations(client, migrations, { contractGrant: opts.contractGrant ?? 'all' }), opts);
 }

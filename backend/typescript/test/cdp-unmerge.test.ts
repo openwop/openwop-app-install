@@ -38,7 +38,7 @@ describe('CDP-B unmerge round-trip', () => {
     expect(survMerged!.company).toBe('Acme');
     expect(survMerged!.identifiers?.some((i) => i.type === 'loyalty' && i.value === 'L9')).toBe(true); // absorbed
     expect((await getContact(source.contactId))!.mergedInto).toBe(survivor.contactId); // tombstoned
-    expect((await findContactByEmail(tenantId, 'src@x.test'))!.contactId).toBe(survivor.contactId); // resolves to survivor
+    expect((await findContactByEmail(tenantId, 'src@x.test', {}))!.contactId).toBe(survivor.contactId); // resolves to survivor
     expect((await getDeal(tenantId, orgId, deal.dealId))!.contactId).toBe(survivor.contactId);      // ref relinked
 
     // ── unmerge ──
@@ -53,7 +53,7 @@ describe('CDP-B unmerge round-trip', () => {
     expect(survFinal!.identifiers?.some((i) => i.type === 'loyalty')).toBeFalsy(); // absorbed removed
     const srcFinal = await getContact(source.contactId);
     expect(srcFinal!.mergedInto).toBeUndefined(); // un-tombstoned (live again)
-    expect((await findContactByEmail(tenantId, 'src@x.test'))!.contactId).toBe(source.contactId); // resolves to SOURCE now
+    expect((await findContactByEmail(tenantId, 'src@x.test', {}))!.contactId).toBe(source.contactId); // resolves to SOURCE now
     expect((await getDeal(tenantId, orgId, deal.dealId))!.contactId).toBe(source.contactId);       // ref restored
 
     // idempotent: a second unmerge is refused by the consumed-event guard — its OWN 409, not

@@ -254,4 +254,12 @@ export const messages = {
   defaultsChangeFailed: "The change was not saved. Nothing changed.",
   autoStopNotice: "This test was stopped automatically on {{when}} because its traffic split did not match the plan ({{counts}}). Visitors now see the page or step’s own content. Its numbers cannot be trusted. Find what is sending visitors unevenly (a redirect, a cache or a bot filter), fix it, and start a new test.",
   autoStopArm: "{{arm}}: {{units}} visitors, planned {{weight}}%",
+  splitWatchTitle: "When a test’s split is broken",
+  splitWatchBody: "Every hour, each running test is checked against its planned traffic split. A broken split means its result cannot be trusted.",
+  splitWatch_stop: "Stop the test and tell its owner",
+  splitWatch_notify: "Only tell its owner, and keep the test running",
+  splitWatchLoading: "Loading what the split check does…",
+  splitWatchLoadFailed: "Could not load what the split check does for this client.",
+  splitWatchChangeFailed: "The choice was not changed. Try again.",
+  splitNoticeRunning: "On {{when}} this test’s traffic split did not match the plan ({{counts}}), so its result cannot be trusted. It is still running because this client chose to be told only. Stop it if the split cannot be fixed.",
 };

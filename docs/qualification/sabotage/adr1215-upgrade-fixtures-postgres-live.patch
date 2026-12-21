@@ -1,0 +1,10 @@
+--- a/backend/typescript/src/host/backfill/backfillRunner.ts
++++ b/backend/typescript/src/host/backfill/backfillRunner.ts
+@@ -484,6 +484,7 @@ export function __backfillTimerModeForTests(): 'fast' | 'slow' | 'stopped' {
+ export async function runBackfillPass(storage: Storage, opts: BackfillOptions = {}): Promise<BackfillSliceOutcome[]> {
+   const outcomes: BackfillSliceOutcome[] = [];
+   for (const job of listRegisteredBackfills()) {
++    if (job.id === 'kv-namespace-stamp') continue;
+     try {
+       outcomes.push(await runBackfillSlice(storage, job, opts));
+     } catch (err) {

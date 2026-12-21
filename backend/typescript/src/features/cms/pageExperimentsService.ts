@@ -41,6 +41,7 @@ import { listEventsForExperiment } from '../analytics/analyticsService.js';
 import { registerExperimentStampResolver } from '../analytics/experimentStampResolver.js';
 import { goalOf, tallyExperiment } from './experimentConversions.js';
 import { isApprovalGateOn, liveEditGateActive, queueContentApproval } from './contentApproval.js';
+import type { PlanExemptScope } from '../../host/operatorPlanExemption.js';
 import { advancePagePromotion, preparePagePromotion, assertNoPublishBlockers, assertResolvedPageFits, recordPageUnpublishedByRestore, getPage, getVersion, restoreVersion, transitionPage, type Page } from './cmsService.js';
 
 const log = createLogger('feature.cms.experiments');
@@ -353,6 +354,7 @@ async function assertVariantSnapshotReviewed(
   orgId: string,
   variantKey: string,
   version: { versionId: string; version: number; origin?: 'publish' | 'submit' | 'seed'; promotionBaseline?: unknown },
+  exemption?: PlanExemptScope,
 ): Promise<void> {
   if (version.promotionBaseline) {
     throw new OpenwopError('conflict', 'An internal rollback capture cannot be an experiment arm.', 409,
@@ -375,7 +377,7 @@ async function assertVariantSnapshotReviewed(
   // exempt the reserved system site — whose rationale (no members, no
   // approvers, no route to one) applies here unchanged. Fail-safe, but it is
   // C1's own root cause recurring inside the PR that hoisted the one owner.
-  if (!(await liveEditGateActive(tenantId, orgId))) return;
+  if (!(await liveEditGateActive(tenantId, orgId, exemption))) return;
   throw new OpenwopError(
     'conflict',
     `Publishing is gated on approval — variant \`${variantKey}\` points at version ${version.version}, which was captured when the page was submitted for review and never approved. Point the variant at a published version, or use the holdout.`,
@@ -553,7 +555,7 @@ async function withStartLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 /** Start a draft/stopped experiment. ONE running experiment per page — two
  *  concurrent assignments over the same page would contaminate each other's
  *  measurement (serialized per page; see withStartLock). */
-export async function startExperiment(tenantId: string, orgId: string, pageId: string, experimentId: string, actor: string, opts: { managed?: boolean } = {}): Promise<PageExperiment | null> {
+export async function startExperiment(tenantId: string, orgId: string, pageId: string, experimentId: string, actor: string, opts: { managed?: boolean; exemption?: PlanExemptScope } = {}): Promise<PageExperiment | null> {
   return withStartLock(`${tenantId}::${orgId}::${pageId}`, async () => {
     const exp = await getExperiment(tenantId, orgId, pageId, experimentId);
     if (!exp) return null;
@@ -579,7 +581,7 @@ export async function startExperiment(tenantId: string, orgId: string, pageId: s
       if (!version) {
         throw new OpenwopError('conflict', `Variant \`${v.key}\` references a version that no longer exists.`, 409, { key: v.key, versionId: v.versionId });
       }
-      await assertVariantSnapshotReviewed(tenantId, orgId, v.key, version);
+      await assertVariantSnapshotReviewed(tenantId, orgId, v.key, version, opts.exemption);
       // ADR 0836 D9 — START serves the variant to visitors, so it meets the
       // publish blockers (a seed offer is a version row too, and may carry one).
       assertNoPublishBlockers({ pageId, sections: version.snapshot.sections });
@@ -641,6 +643,10 @@ export async function experimentGates(tenantId: string, orgId: string, pageId: s
 async function reconcilePagePromotion(
   tenantId: string, orgId: string, pageId: string, experimentId: string, winnerRef: string | null,
   actor: string, title: string, operation: 'finalize' | 'rollback',
+  // CC-GATE-3 (#7180 review) — the promote RUN's ADR 1108 exemption (the ADR 0950
+  // chain reaches this through the experiments surface, never a request), so the
+  // operator's promotion is gated as their own publish is.
+  exemption?: PlanExemptScope,
 ): Promise<{ baselineRef: string | null; pendingApproval: boolean }> {
   for (let attempt = 0; attempt < 12; attempt++) {
     try {
@@ -654,14 +660,14 @@ async function reconcilePagePromotion(
         if (receipt.phase === 'prepared' && winnerRef === null) {
           await advancePagePromotion(tenantId, orgId, pageId, guard('finalized', false));
         } else if (receipt.phase === 'prepared') {
-          const content = await checkArmPromotable(tenantId, orgId, pageId, winnerRef, 'winner');
+          const content = await checkArmPromotable(tenantId, orgId, pageId, winnerRef, 'winner', exemption);
           if (!content.ok) throw new OpenwopError('conflict', 'The winner cannot be published now.', 409, { reason: 'gate_failed', gates: ['G8'] });
-          const gated = await isApprovalGateOn(tenantId);
+          const gated = await isApprovalGateOn(tenantId, orgId, exemption);
           await restoreVersion(tenantId, orgId, pageId, winnerRef!, actor,
             `Closed automatically — superseded by the promotion of "${title}".`,
             { republishing: !gated, promotion: guard('restored') });
         } else if (receipt.phase === 'restored') {
-          const gated = await isApprovalGateOn(tenantId);
+          const gated = await isApprovalGateOn(tenantId, orgId, exemption);
           await transitionPage(tenantId, orgId, pageId, gated ? 'submit' : 'publish', actor,
             { promotion: guard(gated ? 'submitted' : 'finalized', gated) });
         } else if (receipt.phase === 'submitted') {
@@ -683,12 +689,12 @@ async function reconcilePagePromotion(
           // cannot commit its stale prepared/restored/submitted phase afterwards.
           await advancePagePromotion(tenantId, orgId, pageId, guard('rolling_back'));
         } else if (receipt.phase === 'rolling_back') {
-          const gated = receipt.baselinePublished && await isApprovalGateOn(tenantId);
+          const gated = receipt.baselinePublished && await isApprovalGateOn(tenantId, orgId, exemption);
           await restoreVersion(tenantId, orgId, pageId, receipt.restoreRef, actor,
             `Closed automatically — the promotion of "${title}" was rolled back.`,
             { republishing: receipt.baselinePublished && !gated, promotion: guard(receipt.baselinePublished ? 'rollback_restored' : 'rolled_back', false) });
         } else if (receipt.phase === 'rollback_restored') {
-          const gated = await isApprovalGateOn(tenantId);
+          const gated = await isApprovalGateOn(tenantId, orgId, exemption);
           await transitionPage(tenantId, orgId, pageId, gated ? 'submit' : 'publish', actor,
             { promotion: guard(gated ? 'rollback_submitted' : 'rolled_back', gated) });
         } else if (receipt.phase === 'rollback_submitted') {
@@ -709,12 +715,12 @@ async function reconcilePagePromotion(
   throw new OpenwopError('conflict', 'The page keeps changing. Retry the promotion.', 409, { reason: 'promotion_changed' });
 }
 
-export async function finalizePagePromotion(tenantId: string, orgId: string, pageId: string, versionId: string | null, actor: string, title: string, experimentId: string): Promise<{ baselineRef: string | null; pendingApproval: boolean }> {
-  return reconcilePagePromotion(tenantId, orgId, pageId, experimentId, versionId, actor, title, 'finalize');
+export async function finalizePagePromotion(tenantId: string, orgId: string, pageId: string, versionId: string | null, actor: string, title: string, experimentId: string, exemption?: PlanExemptScope): Promise<{ baselineRef: string | null; pendingApproval: boolean }> {
+  return reconcilePagePromotion(tenantId, orgId, pageId, experimentId, versionId, actor, title, 'finalize', exemption);
 }
 
-export async function restorePageBaseline(tenantId: string, orgId: string, pageId: string, _baselineVersionId: string | null, actor: string, title: string, experimentId: string, winnerRef: string | null): Promise<void> {
-  await reconcilePagePromotion(tenantId, orgId, pageId, experimentId, winnerRef, actor, title, 'rollback');
+export async function restorePageBaseline(tenantId: string, orgId: string, pageId: string, _baselineVersionId: string | null, actor: string, title: string, experimentId: string, winnerRef: string | null, exemption?: PlanExemptScope): Promise<void> {
+  await reconcilePagePromotion(tenantId, orgId, pageId, experimentId, winnerRef, actor, title, 'rollback', exemption);
 }
 
 /** ADR 0950 G8 — may this arm's content go live now? The live page (a null
@@ -728,12 +734,12 @@ async function assertVariantFits(tenantId: string, orgId: string, pageId: string
   if (page) await assertResolvedPageFits({ ...page, sections });
 }
 
-export async function checkArmPromotable(tenantId: string, orgId: string, pageId: string, versionId: string | null, armKey: string): Promise<{ ok: boolean; reason?: string }> {
+export async function checkArmPromotable(tenantId: string, orgId: string, pageId: string, versionId: string | null, armKey: string, exemption?: PlanExemptScope): Promise<{ ok: boolean; reason?: string }> {
   if (versionId === null) return { ok: true };
   const version = await getVersion(tenantId, orgId, pageId, versionId);
   if (!version) return { ok: false, reason: 'version_missing' };
   try {
-    await assertVariantSnapshotReviewed(tenantId, orgId, armKey, version);
+    await assertVariantSnapshotReviewed(tenantId, orgId, armKey, version, exemption);
     assertNoPublishBlockers({ pageId, sections: version.snapshot.sections });
     await assertVariantFits(tenantId, orgId, pageId, version.snapshot.sections);
     return { ok: true };
@@ -790,6 +796,7 @@ export interface PromoteResult {
  */
 async function publishVersionAsPage(
   tenantId: string, orgId: string, pageId: string, versionId: string, actor: string, restoreNote: string, approvalTitle: string,
+  exemption?: PlanExemptScope,
 ): Promise<{ page: Page | null; pendingApproval: boolean } | null> {
   let page: Page | null = null;
   let pendingApproval = false;
@@ -803,7 +810,7 @@ async function publishVersionAsPage(
   // (ADR 0836 D8 moved the ONE read above the restore: the ungated arm restores
   // and republishes in one operation, so the restore must not announce an
   // `unpublished` that would race the `published` into the docs KB.)
-  const gated = await isApprovalGateOn(tenantId);
+  const gated = await isApprovalGateOn(tenantId, orgId, exemption);
   page = await restoreVersion(
     tenantId, orgId, pageId, versionId, actor,
     restoreNote,
@@ -847,6 +854,8 @@ export async function promoteExperiment(
   experimentId: string,
   variantKey: string,
   actor: string,
+  // CC-GATE-3 (#7180 review) — the promoting person's request scope.
+  exemption?: PlanExemptScope,
 ): Promise<PromoteResult | null> {
   const exp = await getExperiment(tenantId, orgId, pageId, experimentId);
   if (!exp) return null;
@@ -876,7 +885,7 @@ export async function promoteExperiment(
     // down to draft and then refused to republish it.
     const shipped = await publishVersionAsPage(tenantId, orgId, pageId, variant.versionId, actor,
       `Closed automatically — superseded by promoting experiment winner "${variant.key}".`,
-      `Publish experiment winner "${variant.key}" of "${exp.name}"`);
+      `Publish experiment winner "${variant.key}" of "${exp.name}"`, exemption);
     if (!shipped) return null; // page deleted between read and restore
     page = shipped.page;
     pendingApproval = shipped.pendingApproval;

@@ -27,7 +27,8 @@ import { listEvents } from '../src/features/analytics/analyticsService.js';
 import { contactForSession, eraseSubjectLinks } from '../src/features/analytics/identityLinkService.js';
 import { isAllowed, setPolicy } from '../src/features/consent/consentService.js';
 import { regionIsRegulated, visitorRegionOf } from '../src/features/consent/visitorRegion.js';
-import { findContactByEmail } from '../src/features/crm/contactsService.js';
+import { findContactByEmail, getContact } from '../src/features/crm/contactsService.js';
+import { resolveContactIdsByIdentifier } from '../src/features/crm/contactIdentityService.js';
 import { listActivities } from '../src/features/crm/crmEntitiesService.js';
 import { instrumentBody } from '../src/features/email/engagementService.js';
 import { assignWeightedVariant, type AssignmentHash } from '../src/host/variantAssignment.js';
@@ -35,6 +36,14 @@ import { listCollectedEvents } from '../src/features/cdp/collectService.js';
 import { listSubmissions } from '../src/features/forms/formsService.js';
 import { createPage, setLocalePublishState, updateContentLanguageSettings } from '../src/features/cms/cmsService.js';
 import { getOrg } from '../src/host/accessControlService.js';
+
+/** ADR 1256 P3 — a public form's contact lives in the FORM's client: find the address
+ *  in whichever client holds it (the not-assigned namespace first). */
+async function capturedContact(tenantId: string, email: string): ReturnType<typeof findContactByEmail> {
+  const [id] = await resolveContactIdsByIdentifier(tenantId, 'email', email);
+  const holder = id ? await getContact(id) : null;
+  return findContactByEmail(tenantId, email, { orgId: holder?.orgId });
+}
 
 let BASE: string;
 let server: http.Server;
@@ -369,7 +378,7 @@ describe('ADR 0860 D7 — a form submit links a session only to a contact it cre
 
     // Bob already exists.
     expect((await pub.post(`/host/openwop-app/public-forms/${formId}/submit`, { values: { name: 'Bob', email: 'bob-0860@example.com' } })).status).toBe(201);
-    const bob = await findContactByEmail(T, 'bob-0860@example.com');
+    const bob = await capturedContact(T, 'bob-0860@example.com');
     expect(bob).toBeTruthy();
 
     // The spoof: someone else submits Bob's email with their own session, consented.
@@ -386,7 +395,7 @@ describe('ADR 0860 D7 — a form submit links a session only to a contact it cre
 
     // A submission that CREATES its contact still links its (consented) session.
     expect((await submit('carol-0860@example.com', 'vk-carol')).status).toBe(201);
-    const carol = await findContactByEmail(T, 'carol-0860@example.com');
+    const carol = await capturedContact(T, 'carol-0860@example.com');
     expect(await contactForSession(T, 'vk-carol')).toBe(carol!.contactId);
   });
 
@@ -476,7 +485,7 @@ describe('ADR 0860 D7 — a form submit links a session only to a contact it cre
     const T = 'user:adr0860-owx';
     const { formId, orgId } = await publishedForm(T);
     expect((await pub.post(`/host/openwop-app/public-forms/${formId}/submit`, { values: { name: 'Eve', email: 'eve-0860@example.com' } })).status).toBe(201);
-    const eve = await findContactByEmail(T, 'eve-0860@example.com');
+    const eve = await capturedContact(T, 'eve-0860@example.com');
     const body = await instrumentBody('Go https://dest.example/e now', BASE, { tenantId: T, campaignId: 'cmp-0860', contactId: eve!.contactId, email: 'eve-0860@example.com' });
     const clickUrl = body.match(/http:\/\/127\.0\.0\.1:\d+\/host\/openwop-app\/public-email\/c\/\S+/)?.[0];
     const owx = new URL((await fetch(clickUrl!, { redirect: 'manual' })).headers.get('location') ?? '').searchParams.get('owx');

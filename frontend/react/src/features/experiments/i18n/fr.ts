@@ -254,4 +254,12 @@ export const messages = {
   defaultsChangeFailed: "La modification n'a pas été enregistrée. Rien n'a changé.",
   autoStopNotice: "Ce test a été arrêté automatiquement le {{when}} parce que sa répartition du trafic ne correspondait pas au plan ({{counts}}). Les visiteurs voient maintenant le contenu propre de la page ou de l’étape. Ses chiffres ne sont pas fiables. Trouvez ce qui envoie les visiteurs de façon inégale (une redirection, un cache ou un filtre anti-robots), corrigez-le et lancez un nouveau test.",
   autoStopArm: "{{arm}} : {{units}} visiteurs, prévu {{weight}} %",
+  splitWatchTitle: "Quand la répartition d’un test est faussée",
+  splitWatchBody: "Toutes les heures, chaque test en cours est comparé à sa répartition du trafic prévue. Une répartition faussée rend son résultat peu fiable.",
+  splitWatch_stop: "Arrêter le test et prévenir son responsable",
+  splitWatch_notify: "Prévenir seulement son responsable et laisser le test en cours",
+  splitWatchLoading: "Chargement de ce que fait la vérification de la répartition…",
+  splitWatchLoadFailed: "Impossible de charger ce que fait la vérification de la répartition pour ce client.",
+  splitWatchChangeFailed: "Le choix n’a pas été modifié. Réessayez.",
+  splitNoticeRunning: "Le {{when}}, la répartition du trafic de ce test ne correspondait pas au plan ({{counts}}) : son résultat n’est donc pas fiable. Il est toujours en cours car ce client a choisi d’être seulement prévenu. Arrêtez-le si la répartition ne peut pas être corrigée.",
 };

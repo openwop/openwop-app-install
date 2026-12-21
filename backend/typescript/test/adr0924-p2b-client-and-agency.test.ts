@@ -47,6 +47,9 @@ import { AGENCY_APPROVER_ROLES, CHANGE_SET_REVIEW_EXPIRY_MS } from '../src/featu
 import { addApprover as addApproverRow } from '../src/features/campaign-ops/portal.js';
 import { ERASED_SUBJECT_SENTINEL, getApproval } from '../src/host/approvalService.js';
 import { listGateDecisions } from '../src/host/reviewDecisionLedger.js';
+import { listChain } from '../src/host/auditChainService.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import type { PendingApproval } from '../src/host/approvalService.js';
 import { eraseExternalCollaboratorSubject } from '../src/host/externalCollaborators.js';
 import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { __setShareCodeMailForTest } from '../src/features/sharing/shareCodeMail.js';
@@ -179,6 +182,9 @@ async function inReview(title: string, opts: { requestBy?: string; via?: { proto
   expect(r.status, r.raw).toBe(201);
   return { cs: out.changeSet, approvalId: r.body.approvalId };
 }
+
+/** ADR 1258 D5 — the host approval rows, to build a row from before the author was recorded. */
+const legacyApprovals = new DurableCollection<PendingApproval>('approval', (a) => a.approvalId);
 
 async function changeSet(changeSetId: string): Promise<ChangeSet | undefined> {
   return (await call<{ changeSet: ChangeSet }>(ck(adminCookie), 'GET', ops(`/change-sets/${changeSetId}`))).body.changeSet;
@@ -400,32 +406,231 @@ describe('ADR 0924 P2b — the 0942 required test (two parties)', () => {
     expect((await settledJob(approvalId)).actingUserId).toBe(admin2Id);
   });
 
-  it('the agency voter writes the change, so an approver who cannot edit the client’s work does not count', async () => {
+  it('ADR 1258: an approver who cannot edit counts, and the change is then written as its author', async () => {
     await freshClient();
     // Can answer approvals on this client org, cannot edit its work.
     const reviewer = await createCustomRole({ tenantId: TENANT, orgId: orgA, name: 'Approver only', scopes: ['workspace:read', 'approvals:respond'] });
+    // GOV-01 (#6972) — a custom role votes for the agency only when named on the client.
+    await updateClient(TENANT, orgA, { agencyApproverRoles: [reviewer.roleId] });
     const members = await listMembers(TENANT, orgA);
     const a2 = members.find((x) => x.subject === admin2Id)!;
     await updateMember(a2.memberId, { roles: [reviewer.roleId] });
-    const { cs, approvalId } = await inReview('Cannot write');
-    // At the vote.
+    // Sent for review by an admin: a live page needs admin-level rights to change
+    // (`cmsPage.ts`), so an Editor author's change would fail at the write instead.
+    const { cs, approvalId } = await inReview('Approve only', { reviewCookie: adminCookie });
+    const r = await approve(ck(admin2Cookie), approvalId, cs.hash);
+    expect(r.status, r.raw).toBe(200);
+    expect(r.body.status).toBe('pending');
+    expect((await listGateDecisions(approvalId)).map((v) => v.party)).toEqual(['agency']);
+    // Sending a link still needs edit rights (the route's own floor, unchanged by ADR 1258).
+    const links = await sendLinks(cs.changeSetId, editorCookie);
+    const b = await approverBrowser(linkFor(links, ann), ann.email);
+    const d = await b.decide(linkFor(links, ann), { action: 'approve', expectedChangeSetHash: cs.hash });
+    expect(d.status, d.raw).toBe(200);
+    expect(d.body.status).toBe('approved');
+    const job = await settledJob(approvalId);
+    expect(job.actingUserId, 'written as the author, not the approver').toBe(adminId);
+    expect(job.status).toBe('finished');
+    expect((await changeSet(cs.changeSetId))?.writtenAs).toBe('author');
+    // The audit write is fire-and-forget (`auditOps`), so wait for it.
+    const entry = await vi.waitFor(async () => {
+      const e = (await listChain(TENANT)).reverse().find((x) => x.kind === 'campaign-ops.approval.approved' && (x.payload as { approvalId?: string }).approvalId === approvalId);
+      if (!e) throw new Error('no approval.approved entry yet');
+      return e;
+    }, { timeout: 5_000, interval: 25 });
+    expect(entry.payload).toMatchObject({ by: `client-approver:${ann.approverId}`, writesAs: adminId, writtenAs: 'author' });
+
+    // The other order: the client first, the approve-only member last. The writer
+    // then comes from the change set's `writtenAs`, not from a client decision row.
+    const second = await inReview('Approve only, agency last', { reviewCookie: adminCookie });
+    const links2 = await sendLinks(second.cs.changeSetId, editorCookie);
+    const b2 = await approverBrowser(linkFor(links2, ann), ann.email);
+    expect((await b2.decide(linkFor(links2, ann), { action: 'approve', expectedChangeSetHash: second.cs.hash })).body.status).toBe('pending');
+    const last = await approve(ck(admin2Cookie), second.approvalId, second.cs.hash);
+    expect(last.status, last.raw).toBe(200);
+    expect(last.body.status).toBe('approved');
+    const job2 = await settledJob(second.approvalId);
+    expect([job2.actingUserId, job2.status]).toEqual([adminId, 'finished']);
+    expect((await changeSet(second.cs.changeSetId))?.writtenAs).toBe('author');
+    await updateMember(a2.memberId, { roles: ['admin'] });
+  });
+
+  it('ADR 1258: an approver who can edit still writes it; if neither can edit, nothing is written', async () => {
+    await freshClient();
+    const own = await inReview('Voter writes');
+    expect((await approve(ck(adminCookie), own.approvalId, own.cs.hash)).body.status).toBe('pending');
+    const l1 = await sendLinks(own.cs.changeSetId);
+    const b1 = await approverBrowser(linkFor(l1, ann), ann.email);
+    expect((await b1.decide(linkFor(l1, ann), { action: 'approve', expectedChangeSetHash: own.cs.hash })).body.status).toBe('approved');
+    expect((await settledJob(own.approvalId)).actingUserId).toBe(adminId);
+    expect((await changeSet(own.cs.changeSetId))?.writtenAs).toBe('voter');
+
+    // Neither: an approve-only voter, and an author who has since lost edit rights.
+    const reviewer = await createCustomRole({ tenantId: TENANT, orgId: orgA, name: 'Approver only 2', scopes: ['workspace:read', 'approvals:respond'] });
+    // GOV-01 (#6972) — a custom role votes for the agency only when named on the client.
+    await updateClient(TENANT, orgA, { agencyApproverRoles: [reviewer.roleId] });
+    const members = await listMembers(TENANT, orgA);
+    const a2 = members.find((x) => x.subject === admin2Id)!;
+    const ed = members.find((x) => x.subject === editorId)!;
+    await updateMember(a2.memberId, { roles: [reviewer.roleId] });
+    const { cs, approvalId } = await inReview('Neither writes');
+    expect((await approve(ck(admin2Cookie), approvalId, cs.hash)).body.status).toBe('pending');
+    const links = await sendLinks(cs.changeSetId, adminCookie);
+    await updateMember(ed.memberId, { roles: ['viewer'] });
+    const b = await approverBrowser(linkFor(links, ann), ann.email);
+    const d = await b.decide(linkFor(links, ann), { action: 'approve', expectedChangeSetHash: cs.hash });
+    // The portal shows the client the same "changed, a new link is coming" as any
+    // other agency-side refusal (`portal.ts`), never the internal reason.
+    expect(d.status, d.raw).toBe(409);
+    expect(d.body.details?.reason).toBe('package_stale');
+    expect((await getApproval(approvalId))?.status).toBe('pending');
+    expect((await changeSet(cs.changeSetId))?.status).toBe('in_review');
+    await updateMember(ed.memberId, { roles: ['editor'] });
+    await updateMember(a2.memberId, { roles: ['admin'] });
+  });
+
+  it('ADR 1258 D5: a row with no recorded author keeps the old rule, so an approver who cannot edit does not count', async () => {
+    await freshClient();
+    const reviewer = await createCustomRole({ tenantId: TENANT, orgId: orgA, name: 'Approver only 3', scopes: ['workspace:read', 'approvals:respond'] });
+    const members = await listMembers(TENANT, orgA);
+    const a2 = members.find((x) => x.subject === admin2Id)!;
+    await updateMember(a2.memberId, { roles: [reviewer.roleId] });
+    const { cs, approvalId } = await inReview('Legacy row');
+    const row = (await legacyApprovals.get(approvalId))!;
+    const { changeSetProposedBy: _dropped, ...legacy } = row;
+    await legacyApprovals.put(legacy as typeof row);
     const r = await approve(ck(admin2Cookie), approvalId, cs.hash);
     expect(r.status, r.raw).toBe(403);
     expect(r.body.details?.reason).toBe('cannot_write');
     expect(await listGateDecisions(approvalId)).toEqual([]);
-    // After the vote: an admin votes, then loses write but keeps approvals:respond.
-    const links = await sendLinks(cs.changeSetId, adminCookie);
-    expect((await approve(ck(adminCookie), approvalId, cs.hash)).body.status).toBe('pending');
-    const a1 = members.find((x) => x.subject === adminId)!;
-    await updateMember(a1.memberId, { roles: [reviewer.roleId] });
-    const b = await approverBrowser(linkFor(links, ann), ann.email);
-    const d = await b.decide(linkFor(links, ann), { action: 'approve', expectedChangeSetHash: cs.hash });
-    expect(d.status, d.raw).toBe(200);
-    expect(d.body.status).toBe('pending');
-    expect((await listGateDecisions(approvalId)).map((v) => v.party)).toEqual(['client']);
-    // Positive control: a writer completes it.
     await updateMember(a2.memberId, { roles: ['admin'] });
-    expect((await approve(ck(admin2Cookie), approvalId, cs.hash)).body.status).toBe('approved');
+  });
+});
+
+describe('ADR 1258 — post-merge review of #7098', () => {
+  it('an erased author is no author: an approver who cannot edit gets the up-front refusal, as on a row with no author', async () => {
+    await freshClient();
+    const reviewer = await createCustomRole({ tenantId: TENANT, orgId: orgA, name: 'Approver only (erased author)', scopes: ['workspace:read', 'approvals:respond'] });
+    await updateClient(TENANT, orgA, { agencyApproverRoles: [reviewer.roleId] });
+    const members = await listMembers(TENANT, orgA);
+    const a2 = members.find((x) => x.subject === admin2Id)!;
+    await updateMember(a2.memberId, { roles: [reviewer.roleId] });
+    try {
+      const { cs, approvalId } = await inReview('Erased author', { reviewCookie: adminCookie });
+      // The author's erasure redacts the row's `changeSetProposedBy` to the sentinel.
+      const row = (await legacyApprovals.get(approvalId))!;
+      await legacyApprovals.put({ ...row, changeSetProposedBy: ERASED_SUBJECT_SENTINEL });
+      const r = await approve(ck(admin2Cookie), approvalId, cs.hash);
+      expect(r.status, r.raw).toBe(403);
+      expect(r.body.details?.reason).toBe('cannot_write');
+      expect(await listGateDecisions(approvalId)).toEqual([]);
+    } finally { await updateMember(a2.memberId, { roles: ['admin'] }); }
+  });
+
+  it('agency-only policy: an approve-only voter\'s approval is written as the author, and refused when the author can no longer edit', async () => {
+    await freshClient();
+    expect((await call(ck(adminCookie), 'PATCH', ops(''), { approvalPolicy: 'agency' })).status).toBe(200);
+    const reviewer = await createCustomRole({ tenantId: TENANT, orgId: orgA, name: 'Approver only (agency)', scopes: ['workspace:read', 'approvals:respond'] });
+    await updateClient(TENANT, orgA, { agencyApproverRoles: [reviewer.roleId] });
+    const members = await listMembers(TENANT, orgA);
+    const a2 = members.find((x) => x.subject === admin2Id)!;
+    const ad = members.find((x) => x.subject === adminId)!;
+    await updateMember(a2.memberId, { roles: [reviewer.roleId] });
+    try {
+      // Sent for review by an admin (a live page needs admin-level rights to change).
+      const { cs, approvalId } = await inReview('Agency only, approve only', { reviewCookie: adminCookie });
+      const r = await approve(ck(admin2Cookie), approvalId, cs.hash);
+      expect(r.status, r.raw).toBe(200);
+      expect(r.body.status).toBe('approved');
+      const job = await settledJob(approvalId);
+      expect([job.actingUserId, job.status], 'written as the author, not the approver').toEqual([adminId, 'finished']);
+      expect((await changeSet(cs.changeSetId))?.writtenAs).toBe('author');
+
+      // The author loses edit rights before the vote: nothing is written, the row stays open.
+      const second = await inReview('Agency only, author lost rights', { reviewCookie: adminCookie });
+      await updateMember(ad.memberId, { roles: ['viewer'] });
+      const refused = await approve(ck(admin2Cookie), second.approvalId, second.cs.hash);
+      expect(refused.status, refused.raw).toBe(409);
+      expect(refused.body.details?.reason).toBe('writer_unavailable');
+      expect((await getApproval(second.approvalId))?.status).toBe('pending');
+      expect((await changeSet(second.cs.changeSetId))?.status).toBe('in_review');
+    } finally {
+      await updateMember(ad.memberId, { roles: ['admin'] });
+      await updateMember(a2.memberId, { roles: ['admin'] });
+    }
+  });
+});
+
+describe('ADR 1258 — an erased author on the agency-only policy (#7179 review)', () => {
+  it('an approve-only voter is refused writer_unavailable and nothing is recorded: the row stays pending', async () => {
+    await freshClient();
+    expect((await call(ck(adminCookie), 'PATCH', ops(''), { approvalPolicy: 'agency' })).status).toBe(200);
+    const reviewer = await createCustomRole({ tenantId: TENANT, orgId: orgA, name: 'Approver only (agency, erased author)', scopes: ['workspace:read', 'approvals:respond'] });
+    await updateClient(TENANT, orgA, { agencyApproverRoles: [reviewer.roleId] });
+    const a2 = (await listMembers(TENANT, orgA)).find((x) => x.subject === admin2Id)!;
+    await updateMember(a2.memberId, { roles: [reviewer.roleId] });
+    try {
+      const { cs, approvalId } = await inReview('Agency only, erased author', { reviewCookie: adminCookie });
+      const row = (await legacyApprovals.get(approvalId))!;
+      await legacyApprovals.put({ ...row, changeSetProposedBy: ERASED_SUBJECT_SENTINEL });
+      const r = await approve(ck(admin2Cookie), approvalId, cs.hash);
+      expect(r.status, r.raw).toBe(409);
+      expect(r.body.details?.reason).toBe('writer_unavailable');
+      expect((await getApproval(approvalId))?.status).toBe('pending');
+      expect((await changeSet(cs.changeSetId))?.status).toBe('in_review');
+    } finally { await updateMember(a2.memberId, { roles: ['admin'] }); }
+  });
+});
+
+// ADR 1258 decision (user, 2026-12-20): an agency-only review takes votes only
+// from the roles the client names (the GOV-01 rule of two-party rows); with no
+// names, from the built-in owner/admin/editor voters.
+// Sabotage: drop the named-role check in `checkChangeSetVote` and the unnamed
+// role's approve is 200 (the first case reds).
+describe('ADR 1258 — agency-only reviews take votes from named roles only', () => {
+  const approveOnlyMember = async (name: string): Promise<{ roleId: string; restore: () => Promise<void> }> => {
+    const role = await createCustomRole({ tenantId: TENANT, orgId: orgA, name, scopes: ['workspace:read', 'approvals:respond'] });
+    const a2 = (await listMembers(TENANT, orgA)).find((x) => x.subject === admin2Id)!;
+    await updateMember(a2.memberId, { roles: [role.roleId] });
+    return { roleId: role.roleId, restore: async () => { await updateMember(a2.memberId, { roles: ['admin'] }); } };
+  };
+  const agencyClient = async (): Promise<void> => {
+    await freshClient();
+    expect((await call(ck(adminCookie), 'PATCH', ops(''), { approvalPolicy: 'agency' })).status).toBe(200);
+  };
+
+  it('an unnamed custom approve-only role is refused, and nothing is recorded', async () => {
+    await agencyClient();
+    const m = await approveOnlyMember('Approver only (unnamed)');
+    try {
+      const { cs, approvalId } = await inReview('Agency, unnamed role', { reviewCookie: adminCookie });
+      const r = await approve(ck(admin2Cookie), approvalId, cs.hash);
+      expect(r.status, r.raw).toBe(403);
+      expect(r.body.details?.reason).toBe('not_a_named_approver');
+      expect((await getApproval(approvalId))?.status).toBe('pending');
+      expect((await changeSet(cs.changeSetId))?.status).toBe('in_review');
+    } finally { await m.restore(); }
+  });
+
+  it('the same role, once the client names it, may vote', async () => {
+    await agencyClient();
+    const m = await approveOnlyMember('Approver only (named)');
+    try {
+      await updateClient(TENANT, orgA, { agencyApproverRoles: [m.roleId] });
+      const { cs, approvalId } = await inReview('Agency, named role', { reviewCookie: adminCookie });
+      const r = await approve(ck(admin2Cookie), approvalId, cs.hash);
+      expect(r.status, r.raw).toBe(200);
+      expect(r.body.status).toBe('approved');
+    } finally { await m.restore(); }
+  });
+
+  it('a client with no named roles falls back to the built-in voters', async () => {
+    await agencyClient();
+    // admin2 keeps the built-in `admin` role; the client names nothing.
+    const { cs, approvalId } = await inReview('Agency, built-in voter', { reviewCookie: adminCookie });
+    const r = await approve(ck(admin2Cookie), approvalId, cs.hash);
+    expect(r.status, r.raw).toBe(200);
+    expect(r.body.status).toBe('approved');
   });
 });
 

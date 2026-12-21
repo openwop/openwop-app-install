@@ -53,7 +53,7 @@ const joins = new DurableCollection<WorkspaceJoinRecord>(
   'workspace-join:record', (r: WorkspaceJoinRecord) => r.id, undefined, (r: WorkspaceJoinRecord) => r.tenantId,
 );
 declareCollection('workspace-join:record', { // ADR 1169 P2
-  owner: 'host', description: 'The record that the auto-join action ran once for one subject and workspace, so an operator removal is not undone on the next sign-in', tenantKey: 'indexed', pii: ['subject', 'id'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'durable by design: removal stays removal until the record is cleared' }, references: [{ field: 'workspaceId', target: 'access-orgs', onDelete: 'keep' }],
+  owner: 'host', description: 'The record that the auto-join action ran once for one subject and workspace, so an operator removal is not undone on the next sign-in', tenantKey: 'indexed', pii: ['subject', 'id'], erasure: 'eraser', eraser: 'eraseSubjectWorkspaceJoins', retention: { kind: 'permanent', reason: 'durable by design: removal stays removal until the record is cleared' }, references: [{ field: 'workspaceId', target: 'access-orgs', onDelete: 'keep' }],
 });
 
 const keyFor = (subject: string, workspaceId: string): string => `${subject}::${workspaceId}`;

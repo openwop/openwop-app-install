@@ -40,6 +40,9 @@ import { declareCollection } from './dataCatalog.js';
 import { onWorkflowForked } from './workflowsRegistry.js';
 import { casRepoint } from './forkRepoint.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
+import { createLogger } from '../observability/logger.js';
+
+const log = createLogger('host.trigger-bridge');
 
 export type SubscriptionSource = 'webhook' | 'schedule' | 'queue' | 'email' | 'form' | 'stream' | 'change';
 export type SubscriptionState = 'active' | 'paused' | 'failed' | 'dead-lettered';
@@ -517,8 +520,16 @@ export async function deliver(input: {
       await deliveriesCol.put({ deliveryId, subscriptionId: sub.subscriptionId, tenantId: sub.tenantId, dedupKey: input.dedupKey, attempt, outcome: 'delivered', runId, at: nowIso() });
       if (sub.dedupEnabled) await dedupCol.put({ k: input.dedupKey, runId, at: nowMs() });
       return { outcome: 'delivered', deliveryId, runId, attempts: attempt };
-    } catch {
+    } catch (err) {
       const last = attempt === max;
+      // A failed attempt used to vanish here: a run start refused by row-level
+      // security dead-lettered every signed delivery for nine days with no log
+      // line. Ids, the attempt and the error's class and message only; never
+      // the inbound content.
+      log.warn('trigger_delivery_attempt_failed', {
+        subscriptionId: sub.subscriptionId, attempt, last,
+        error: err instanceof Error ? `${err.name}: ${err.message}`.slice(0, 300) : String(err).slice(0, 300),
+      });
       await deliveriesCol.put({
         deliveryId,
         subscriptionId: sub.subscriptionId,

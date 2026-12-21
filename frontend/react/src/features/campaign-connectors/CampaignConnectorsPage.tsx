@@ -56,6 +56,16 @@ export function CampaignConnectorsPage(): JSX.Element {
   const orgLabels = orgPickerLabels(orgs, (name) => t('orgWholeWorkspace', { name }));
   const [orgsFailed, setOrgsFailed] = useState(false);
   const [orgId, setOrgId] = useState('');
+  // ADR 1154 P6 — Measure links here with `?org=<client>&open=import|sync`: that
+  // client is selected (when the caller has it), then the CSV import opens or
+  // live sync is brought into view, once.
+  // Read once from the address, not through the router: the page's own tests
+  // render it outside one.
+  const linked = useRef((() => {
+    const q = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search);
+    return { org: q.get('org') ?? '', open: q.get('open') ?? '', done: false };
+  })());
+  const syncRef = useRef<HTMLDivElement>(null);
   const [kpi, setKpi] = useState<KpiSummary | null>(null);
   const [disabled, setDisabled] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -111,13 +121,28 @@ export function CampaignConnectorsPage(): JSX.Element {
 
   // CC-R2-1 — the noOrg claim below must never ride a failed orgs read
   // (the BRAND-R2-1 shape, fixed cluster-wide this round).
-  useEffect(() => { void listOrgs().then((o) => { setOrgs(o); setOrgsFailed(false); setOrgId((cur) => cur || o[0]?.orgId || ''); }).catch(() => setOrgsFailed(true)); }, []);
+  useEffect(() => { void listOrgs().then((o) => {
+    setOrgs(o); setOrgsFailed(false);
+    const want = linked.current.org;
+    setOrgId((cur) => cur || (want && o.some((x) => x.orgId === want) ? want : '') || o[0]?.orgId || '');
+  }).catch(() => setOrgsFailed(true)); }, []);
 
   // R2 CC-SP-11 — a failed KPI read left `kpi === null` forever = an eternal
   // "Loading…" beside the error notice. CC-SP-10 — a per-invocation guard (an
   // old org's slower read must not land under the new org) and a full reset so
   // the previous org's KPI/import/sync notices never present as the new org's.
   const [kpiFailed, setKpiFailed] = useState(false);
+  // ADR 1154 P6 — act on the Measure link once its client is the one shown.
+  useEffect(() => {
+    const l = linked.current;
+    if (l.done || !l.org || orgId !== l.org) return;
+    if (l.open === 'import') { l.done = true; setImportOpen(true); return; }
+    if (l.open === 'sync' && syncRef.current) {
+      l.done = true;
+      syncRef.current.scrollIntoView?.({ block: 'start' });
+      syncRef.current.focus({ preventScroll: true });
+    }
+  }, [orgId, kpi, kpiFailed]);
   // R2 CC-SP-13 — when each platform's live sync last landed (absent = never;
   // failure keeps it absent rather than claiming freshness).
   const [syncStatus, setSyncStatus] = useState<SyncStatus[]>([]);
@@ -274,7 +299,11 @@ export function CampaignConnectorsPage(): JSX.Element {
           {syncStatus.length > 0 ? <p className="u-fs-13 muted u-mt-1 u-mb-0">{t('lastSyncedLine', { platforms: syncStatus.map(freshness).join(' · ') })}</p> : null}
           {/* ADR 0907 D3 — outside the KPI branch: an org with no rows yet is
               exactly the one that needs to point the sync at its ad account. */}
-          {kpi !== null || kpiFailed ? <SyncSettingsCard orgId={orgId} platforms={livePlatforms} onSynced={() => void refresh(orgId)} /> : null}
+          {kpi !== null || kpiFailed ? (
+            <div ref={syncRef} tabIndex={-1} id="performance-sync">
+              <SyncSettingsCard orgId={orgId} platforms={livePlatforms} onSynced={() => void refresh(orgId)} />
+            </div>
+          ) : null}
           {/* ADR 0952 D6 — the product feed from the commerce catalog. */}
           {kpi !== null || kpiFailed ? <CatalogFeedCard orgId={orgId} /> : null}
         </>

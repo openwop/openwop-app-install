@@ -1,17 +1,19 @@
 /**
  * ADR 1154 D9 (P3) — the guided flow on the campaign page.
  *
- *   - with the guided toggle off, the page is the detail it was: no rail, no
+ *   - with the console toggle off, the page is the detail it was: no rail, no
  *     progress read, every section in one column, and a step in the URL changes
  *     nothing;
- *   - the guided flow needs BOTH toggles (`campaigns` and `campaigns.guided`);
+ *   - the console toggle (`campaigns`) decides; `campaigns.guided` was retired
+ *     with the tabs (ADR 1154 P6 step 3) and decides nothing on its own;
  *   - on, the rail shows the six steps with the server's states, and "Next"
  *     links to the server's current step;
  *   - a waiting decision sends "Next" to Review wherever the campaign stands;
  *   - a step URL shows that step's sections only, and marks it current;
  *   - a failed progress read is a failure with a retry, never a rail of guesses.
  *
- * Sabotage: reading only `campaigns.guided` reds the both-toggles case; showing
+ * Sabotage: reading `campaigns.guided` (alone or beside `campaigns`) reds the
+ * console-toggle case; showing
  * every section on a step URL reds the step case; drawing the rail from the
  * campaign row on a failed read reds the failure case; linking "Next" to
  * `current` when a decision waits reds the waiting case.
@@ -96,7 +98,8 @@ afterEach(cleanup);
 
 describe('ADR 1154 D9 — the guided flow on the campaign page', () => {
   it('off: no rail, no progress read, every section, and a step URL changes nothing', async () => {
-    h.visible.add('campaigns');
+    // Off is the console off (P6 step 3: `campaigns.guided` decides nothing).
+    h.visible.add('campaigns.guided');
     open('/campaign-studio/campaigns/cmp_a/review');
     expect(await screen.findByRole('heading', { name: 'Spring push' })).toBeTruthy();
     expect(screen.queryByRole('navigation', { name: 'Campaign steps' })).toBeNull();
@@ -121,7 +124,6 @@ describe('ADR 1154 D9 — the guided flow on the campaign page', () => {
   });
 
   it('the team ledger off (or left out of the build): no ledger section (core-shrink W2c)', async () => {
-    h.visible.add('campaigns');
     h.visible.delete('team-intent-ledger');
     open('/campaign-studio/campaigns/cmp_a/review');
     expect(await screen.findByRole('heading', { name: 'Spring push' })).toBeTruthy();
@@ -129,12 +131,17 @@ describe('ADR 1154 D9 — the guided flow on the campaign page', () => {
     expect(screen.queryByText('ledger-section')).toBeNull();
   });
 
-  it('needs both toggles: the guided toggle alone shows no rail', async () => {
+  it('the console toggle decides: the retired guided toggle alone shows no rail, the console alone does', async () => {
     h.visible.add('campaigns.guided');
     open();
     expect(await screen.findByRole('heading', { name: 'Spring push' })).toBeTruthy();
     expect(screen.queryByRole('navigation', { name: 'Campaign steps' })).toBeNull();
     expect(h.getCampaignProgress).not.toHaveBeenCalled();
+    cleanup();
+    h.visible.delete('campaigns.guided'); h.visible.add('campaigns');
+    open();
+    expect(await screen.findByRole('navigation', { name: 'Campaign steps' })).toBeTruthy();
+    expect(h.getCampaignProgress).toHaveBeenCalledWith('cmp_a');
   });
 
   it('on: the rail shows the six steps with the server states, and Next links to the current step', async () => {
@@ -160,7 +167,7 @@ describe('ADR 1154 D9 — the guided flow on the campaign page', () => {
     expect(crumb.textContent).toContain('Spring push');
     expect(screen.queryByRole('button', { name: 'Campaigns' })).toBeNull();
     cleanup();
-    h.visible.delete('campaigns.guided');
+    h.visible.delete('campaigns'); // the console off: each campaign page is its own menu entry
     open();
     expect(await screen.findByRole('button', { name: 'Campaigns' })).toBeTruthy();
     expect(screen.queryByRole('navigation', { name: 'Breadcrumb' })).toBeNull();
@@ -218,6 +225,19 @@ describe('ADR 1154 D9 — the guided flow on the campaign page', () => {
     await waitFor(() => expect(h.getCampaign).toHaveBeenCalledTimes(2));
     // The status menu (and the chip beside it) now hold the server's status.
     await waitFor(() => expect((screen.getByLabelText('Status') as HTMLSelectElement).value).toBe('active'));
+  });
+
+  it('an active campaign shows "Live" in the header and the status menu, and the stored value stays active (ADR 1246 D8 / P8)', async () => {
+    h.visible.add('campaigns'); h.visible.add('campaigns.guided');
+    h.getCampaign.mockResolvedValue({ ...CAMPAIGN, status: 'active' });
+    h.getCampaignProgress.mockResolvedValue(progress(['done', 'done', 'done', 'done', 'done', 'in-progress'], { status: 'active', current: 'measure', next: 'view-results' }));
+    open('/campaign-studio/campaigns/cmp_a/measure');
+    const menu = await screen.findByLabelText('Status') as HTMLSelectElement;
+    await waitFor(() => expect(menu.value).toBe('active'));
+    expect(menu.selectedOptions[0]?.textContent).toBe('Live');
+    expect(within(menu).queryByRole('option', { name: 'Active' })).toBeNull();
+    // The chip beside the menu says Live too.
+    expect(screen.getAllByText('Live').some((el) => el.classList.contains('chip'))).toBe(true);
   });
 
   it('after a launch starts, the rail and the status catch up when the run finishes, with no reload (prod walk, 2026-12-10)', async () => {

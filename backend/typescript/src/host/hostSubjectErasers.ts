@@ -21,6 +21,7 @@ import { registerCanvasErasure } from './canvasSurface.js';
 import { registerSchedulingErasure } from './schedulingService.js';
 import { registerTwinErasure } from './twinService.js';
 import { registerDsarRequestLogErasure } from './dsarRequestLog.js';
+import { registerSubjectExportLinkErasure } from './subjectExportLink.js';
 import { registerAccessControlErasure } from './accessControlService.js';
 import { registerOperatorAccessErasure } from './operatorAccess.js';
 import { registerWorkspaceJoinErasure } from './workspaceJoinLedger.js';
@@ -77,6 +78,7 @@ export function registerHostSubjectErasers(): void {
   registerSchedulingErasure();
   registerTwinErasure();
   registerDsarRequestLogErasure();
+  registerSubjectExportLinkErasure(); // ADR 1170 P3 — stored access exports (deleted)
   registerAccessControlErasure();
   registerOperatorAccessErasure(); // ADR 0910 — operator activation ledger
   // ADR 0684 §7 — the auto-join ledger is subject-keyed (ADR 0464 §2.1).

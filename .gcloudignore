@@ -59,3 +59,8 @@
 #   with    `!build-meta/**` → commit.txt, .gitkeep, corpus-suite.txt
 #   without                  → commit.txt, .gitkeep        (corpus-suite drops)
 !build-meta/**
+# ADR 1253 D4: `prebuilt/` is gitignored (see .gitignore) and must reach Cloud
+# Build when a deploy opts in, exactly like build-meta/ above. If it does not, the
+# image build FAILS in scripts/prebuilt-verify.sh (a missing file), it does not
+# silently build something else. Check with `gcloud meta list-files-for-upload`.
+!prebuilt/**

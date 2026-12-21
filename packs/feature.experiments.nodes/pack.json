@@ -1,6 +1,6 @@
 {
   "name": "feature.experiments.nodes",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "kind": "node",
   "description": "Experiments feature node pack (ADR 0949 P2b) — nodes over ctx.features.experiments. Reads: `list`, `get`, `results`, `split` (a contact's arm, ADR 0949 P3); `optimize-epoch` reallocates an Optimize experiment (ADR 0949 P4); `check-gates` reports the ADR 0950 promotion gates (the Decide verdict: confidence sequences, BH q-values, SRM, coverage and the minDays/sample gates) and `power-calc`. Writes: `create-draft`, `update-draft` and `lock-plan` author and pre-register a Decide experiment; `stop` ends a running one. There is deliberately NO launch node: launching changes what the public sees, and the policy that decides when an agent may do that is ADR 0942's. Until it lands, launch is a human act in the Experiments page. Every op checks the run's actor against the org (workspace:read / workspace:write).",
   "author": "OpenWOP App",
@@ -111,7 +111,7 @@
       "typeId": "feature.experiments.nodes.split-watch",
       "version": "1.0.0",
       "label": "Experiment Split Watch",
-      "description": "Stops every running Decide experiment of one client whose traffic split no longer matches its plan (the results page's `srm_halt` verdict), and records what the check saw on the experiment. Leaves Optimize, legacy, plan-less and promoting experiments alone and says so. Safe to run again. SIDE-EFFECTING. Inputs: orgId. Outputs: checked, stopped[], skipped[].",
+      "description": "Checks every running Decide experiment of one client whose traffic split no longer matches its plan (the results page's `srm_halt` verdict). By default it stops each one, records what the check saw and tells its owner; a client that chose notice only keeps it running and its owner is told once. Leaves Optimize, legacy, plan-less and promoting experiments alone and says so. Safe to run again. The same check also runs hourly for every client. SIDE-EFFECTING. Inputs: orgId. Outputs: mode, checked, stopped[], noticed[], notified, skipped[].",
       "category": "integration",
       "role": "side-effect",
       "capabilities": ["side-effectful"]

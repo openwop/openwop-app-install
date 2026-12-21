@@ -2068,6 +2068,7 @@ const SIGNAL_FREE_REVIEWED = new Map<string, string>([
   ['campaign-studio:plan-by-campaign', 'index row: tenant, campaign id and canvas id only'],
   ['campaign-studio:plan-link', 'link row: tenant, canvas id, campaign id, org, linked and cleared times'],
   ['cdp:destination-sync', 'sync config: operator label, destination kind, field map, cursor, connection id, target'],
+  ['cdp:destination-sync-run', 'ADR 1268: a sync run row: tenant, sync id, source, status, times, counts, workflow run or approval id, cursor, an error code; no record body, subject key or dropped count'],
   ['cdp:event-schema', 'an operator-authored JSON schema per event type and version'],
   ['cdp:purpose-vocab', 'per-tenant consent purpose codes added and removed, plus a strict flag'],
   ['cdp:retention-watermark', 'one row per tenant: the purge cutoff timestamp'],
@@ -2124,6 +2125,8 @@ const SIGNAL_FREE_REVIEWED = new Map<string, string>([
   ['documents:canvasmap', 'a mapping row keyed tenant:org:canvasId to a document id'],
   ['email:engagement-by-contact-mark', 'a per-tenant backfill-done marker, keyed by tenant alone, with a timestamp'],
   ['email:webhook-config', 'a bounce-webhook registration: provider and enabled flag; the secret lives in BYOK'],
+  ['email:webhook-liveness', 'ADR 1266 D5: when a tenant\'s provider webhook last delivered a verified event, keyed by tenant and provider; no person'],
+  ['email:scheduled', 'ADR 1257 D4: the due index of active schedules: tenant, org, campaign and due time; no person (who scheduled it lives on email:schedule, which its eraser covers)'],
   // Core-shrink W2c (ADR 1241): entity:count, entity:ref-idx, entity:relationship,
   // entity:taxonomy, entity:term and entity:term-idx moved to host/contentKernel with the
   // entities service, so their reviews moved to the host gate (REVIEWED_EXEMPT there).

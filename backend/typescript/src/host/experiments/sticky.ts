@@ -30,7 +30,7 @@ export interface FirstExposure { key: string; tenantId: string; experimentId: st
 
 const exposures = new DurableCollection<FirstExposure>('experiments:first-exposure', (r) => r.key);
 declareCollection('experiments:first-exposure', { // ADR 1169 P2
-  owner: 'host', description: 'The first exposure of one unit to an Optimize experiment, keyed by a hash of the experiment salt and the unit key: arm, epoch and time', tenantKey: 'id-prefix', pii: ['key'], erasure: 'eraser', retention: { kind: 'operational', days: 180 }, references: [{ field: 'experimentId', target: 'experiments:experiment', onDelete: 'cascade' }],
+  owner: 'host', description: 'The first exposure of one unit to an Optimize experiment, keyed by a hash of the experiment salt and the unit key: arm, epoch and time', tenantKey: 'id-prefix', pii: ['key'], erasure: 'eraser', eraser: 'eraseExperimentFirstExposures', retention: { kind: 'operational', days: 180 }, references: [{ field: 'experimentId', target: 'experiments:experiment', onDelete: 'cascade' }],
 });
 
 registerKvAgeOut({

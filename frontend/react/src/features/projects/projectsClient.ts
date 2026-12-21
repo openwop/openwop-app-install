@@ -90,6 +90,48 @@ export async function listProjects(): Promise<Project[]> {
   return (await asJson<{ projects: Project[] }>(await fetch(base, fetchOpts({ headers: authedHeaders() })), 'listProjects')).projects;
 }
 
+/** ADR 1094 / ADR 1271 — one row of the portfolio read. `phase`, `subtitle` and
+ *  `next` come from the deployment's phase provider (`next` falls back to the
+ *  next milestone); with no provider there is no `phase`. */
+export interface PortfolioRow {
+  id: string; name: string; orgId: string; status: ProjectStatus; access: 'read' | 'write';
+  health: { manual: ProjectHealth | null; computed?: ComputedProjectHealth };
+  lead?: { ref: string; name: string };
+  memberCount: number;
+  nextMilestone?: { title: string; dueDate: string };
+  phase?: { id: string; label: string; order: number; providerId: string };
+  subtitle?: string;
+  next?: { text: string; dueDate?: string };
+  goal?: string;
+  facet?: Project['facet'];
+  visibility?: 'private';
+}
+export interface PortfolioPage { rows: PortfolioRow[]; total: number; nextCursor?: string }
+
+export async function getPortfolioPage(opts: { cursor?: string; limit?: number } = {}): Promise<PortfolioPage> {
+  const q = new URLSearchParams();
+  if (opts.cursor) q.set('cursor', opts.cursor);
+  if (opts.limit) q.set('limit', String(opts.limit));
+  const qs = q.toString();
+  return asJson<PortfolioPage>(await fetch(`${base}/portfolio${qs ? `?${qs}` : ''}`, fetchOpts({ headers: authedHeaders() })), 'getProjectPortfolio');
+}
+
+/** The largest page the portfolio read serves (`PORTFOLIO_MAX_LIMIT`). */
+export const PORTFOLIO_PAGE_LIMIT = 100;
+/** Every portfolio row the caller can see: follows `nextCursor` to the end, so
+ *  the list is never silently cut at one page. A cursor that does not move on
+ *  ends the loop rather than spinning. */
+export async function listPortfolio(): Promise<PortfolioRow[]> {
+  const rows: PortfolioRow[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await getPortfolioPage({ ...(cursor ? { cursor } : {}), limit: PORTFOLIO_PAGE_LIMIT });
+    rows.push(...page.rows);
+    if (!page.nextCursor || page.nextCursor === cursor) return rows;
+    cursor = page.nextCursor;
+  }
+}
+
 export async function createProject(orgId: string, name: string): Promise<Project> {
   return asJson<Project>(await fetch(base, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, name }) })), 'createProject');
 }

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { StatusBadge } from '../StatusBadge.js';
+import { Notice } from '../Notice.js';
 import { Modal } from '../Modal.js';
 import { ErrorBoundary } from '../ErrorBoundary.js';
 
@@ -17,6 +18,36 @@ describe('StatusBadge', () => {
   it('maps an unknown status to the base (no tone) class', () => {
     render(<StatusBadge status="zonk" />);
     expect(screen.getByText('zonk').className.trim()).toBe('status-badge');
+  });
+
+  it('ADR 1267: a known tone carries a hidden icon beside its words, an unknown one none', () => {
+    render(<><StatusBadge status="done" label="Done" /><StatusBadge status="zonk" /></>);
+    const done = screen.getByText('Done');
+    const icon = done.querySelector('svg');
+    expect(icon).not.toBeNull();
+    expect(icon?.getAttribute('aria-hidden')).toBe('true');
+    expect(done.textContent).toBe('Done');
+    expect(screen.getByText('zonk').querySelector('svg')).toBeNull();
+  });
+});
+
+describe('Notice title and actions (ADR 1267)', () => {
+  it('renders a bold title line, the body, then the actions, inside the banner', () => {
+    render(<Notice variant="info" title="Setup is locked" actions={<button type="button">Open the budget</button>}>Rooms now change in the budget.</Notice>);
+    const box = screen.getByRole('status');
+    const title = screen.getByText('Setup is locked');
+    expect(title.tagName).toBe('STRONG');
+    const body = screen.getByText('Rooms now change in the budget.');
+    const action = screen.getByRole('button', { name: 'Open the budget' });
+    expect(box.contains(title) && box.contains(action)).toBe(true);
+    expect(title.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(body.compareDocumentPosition(action) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('control: without them the message is one span after the icon, as before', () => {
+    const { container } = render(<Notice variant="info">Plain</Notice>);
+    expect(container.querySelector('.notice-body')).toBeNull();
+    expect(screen.getByText('Plain').tagName).toBe('SPAN');
   });
 });
 

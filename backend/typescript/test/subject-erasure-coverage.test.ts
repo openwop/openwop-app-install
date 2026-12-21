@@ -194,6 +194,7 @@ type Exemption = { reason: string; tenantTeardownClaim?: true };
 const REVIEWED_EXEMPT = new Map<string, Exemption>([
   // RTE-07 — a client's serve-defaults switch: `{ tenantId, orgId, on, changedAt }`.
   ['experiments:serve-defaults', { reason: 'RTE-07 per-org serve-defaults switch — the tenant, the org, a boolean and when it changed; no subject, actor or content' }],
+  ['experiments:split-watch', { reason: 'EXP-09 per-org split-watch choice — the tenant, the org, stop or notify, and when it changed; no subject, actor or contact (who changed it goes to the audit chain)' }],
   // ADR 1123 D2 — the burned-lookup-token ledger: `{ jti, tenantId, expiresAt }`, a
   // random token id and its expiry, kept only until the token could no longer
   // verify (kvAgeOut 1 day). The token names a user; the LEDGER does not, so there
@@ -378,6 +379,11 @@ const REVIEWED_EXEMPT = new Map<string, Exemption>([
   // — and it is HOST-owned, so `features/email`'s eraser is structurally the
   // wrong place for it. Erasing it early would also un-dedup an in-flight
   // campaign generation and could DOUBLE-SEND to the person requesting erasure.
+  // ADR 1266 D3 — the tag index of an UNCONFIRMED email:sent row: it carries that
+  // row's key and lives no longer than it (deleted when the send settles, swept
+  // with it). Same reasoning as email:sent: erasing it early would un-dedup an
+  // in-flight send to the person asking to be erased.
+  ['email:unconfirmed-tag', { reason: 'ADR 1266 D3: the tag index of an unconfirmed email:sent row (its key, which can embed a contactId), deleted when the send settles; kept with its email:sent row for the same dedup reason, and goes with the workspace at teardown' }],
   ['email:sent', { reason: 'bounded-lifetime dispatch dedup: TTL-swept within OPENWOP_EMAIL_LEDGER_TTL_DAYS (default 30d) by sweepExpiredEmailSent; stores no name/address/body. The campaign-path KEY does embed a contactId (`<tenant>:cmp:<campaignId>:g<gen>:<contactId>`) — the previous "no recipient PII stored" reason was false for that branch and is corrected here — but early deletion would un-dedup a live send generation and risk double-delivery to the very subject requesting erasure, so the TTL is the right reclaim.' }],
   // ADR 0619 — the SMS/push sibling of email:sent, classified EXEMPT by the SAME
   // reasoning. Key is `<tenant>:<channel>:<idempotencyKey>` where idempotencyKey is

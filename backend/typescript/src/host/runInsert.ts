@@ -145,6 +145,37 @@ async function fireRunInsertedHooks(run: RunRecord, derivedFromRun: boolean): Pr
   }
 }
 
+/**
+ * ADR 1268 (review finding on #7151) — a run-start GUARD: a feature's chance to
+ * REFUSE a run that re-executes effects from recorded state, before its row is
+ * written. It runs for a BRANCH fork and a REDRIVE only (`kind`): a branch fork
+ * re-runs the nodes after its fork point against outputs the parent recorded, so
+ * a check that lives in an earlier node (a paused sync, an erasure drop) is not
+ * repeated and a fresh run id defeats the peer's idempotency dedupe. A replay
+ * fork re-issues recorded effects deterministically and is never guarded, nor is
+ * a fresh run or a sub-workflow child (their nodes run their own checks).
+ *
+ * Unlike a contributor or an inserted hook this is NOT fail-soft: a throw is the
+ * refusal, and it propagates to the caller (an `OpenwopError` answers the fork
+ * or redrive request with its own status). Keyed, so a repeated boot overwrites
+ * the slot. A guard MUST be read-only.
+ */
+export type RunStartGuard = (run: Readonly<RunRecord>, ctx: { kind: 'branch-fork' | 'redrive' }) => Promise<void>;
+
+const runStartGuards = new Map<string, RunStartGuard>();
+
+export function registerRunStartGuard(key: string, fn: RunStartGuard): void {
+  runStartGuards.set(key, fn);
+}
+
+/** Which guarded kind this insert is, if any (see {@link RunStartGuard}). */
+function guardedKindOf(run: RunRecord, derivedFromRun: boolean): 'branch-fork' | 'redrive' | null {
+  if (run.forkMode === 'branch') return 'branch-fork';
+  const redriveOf = (run.metadata as Record<string, unknown> | undefined)?.redriveOf;
+  if (derivedFromRun && !run.forkMode && typeof redriveOf === 'string' && redriveOf.length > 0) return 'redrive';
+  return null;
+}
+
 /** How deep D3 follows child definitions (`core.subWorkflow` / `core.dispatch`). */
 const PREFLIGHT_CHILD_DEPTH = 4;
 
@@ -262,6 +293,12 @@ export async function insertRunWithStartContext(
   if (runClientStamp(run.metadata as Record<string, unknown> | undefined) === undefined && isHostExtPersistenceInitialized()) {
     const clientOrgId = (await getOwned(run.tenantId, run.workflowId))?.clientOrgId;
     if (clientOrgId) run.metadata = { ...(run.metadata ?? {}), ...clientRunStamp(clientOrgId) };
+  }
+  // ADR 1268 — feature guards on a branch fork or redrive (see RunStartGuard).
+  // Before the preflight and the plan reservation: a refused run charges nothing.
+  const guardedKind = runStartGuards.size > 0 ? guardedKindOf(run, ctx.derivedFromRun === true) : null;
+  if (guardedKind) {
+    for (const guard of runStartGuards.values()) await guard(run, { kind: guardedKind });
   }
   // Run admission preflight D1/D2 (P0) + D3 (P1). Shadow by default (see
   // runPreflight.ts): the findings are recorded on the run and logged; only

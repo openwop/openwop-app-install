@@ -20,6 +20,8 @@ import {
   offeredVisitorChoices, hashSubjectKey,
 } from './consentService.js';
 import { exportSubject } from '../../host/subjectExport.js';
+import { resolveAdminSubjectExportLink, storeAdminSubjectExport, subjectExportDelivery } from '../../host/subjectExportLink.js';
+import { createLogger } from '../../observability/logger.js';
 import { completeDsarRequest, listDsarRequests, openDsarRequest, type DsarKind } from '../../host/dsarRequestLog.js';
 import { recordGovernanceDecision } from '../../host/governanceDecisionLog.js';
 import { callerSubject } from '../../host/requestSubject.js';
@@ -48,6 +50,7 @@ import {
 
 const FEATURE = { toggleId: 'consent', label: 'Consent' };
 const ORG = '/host/openwop-app/consent/orgs/:orgId';
+const log = createLogger('consent.routes');
 const PUB = '/host/openwop-app/public-consent';
 
 type Scope = 'workspace:read' | 'workspace:write';
@@ -368,6 +371,20 @@ export function registerConsentRoutes(deps: RouteDeps): void {
       const { tenantId } = await dsarAuthz(req, 'workspace:read');
       await requireRegimeAdmin(req, tenantId);
       const subjectKey = req.params.subjectKey;
+      const admin = callerSubject(req);
+      // ADR 1170 P3b — `?link=<id>`: a short-lived signed URL for a copy THIS admin
+      // stored a moment ago. The object's prefix is the session's admin subject in
+      // this tenant plus the subject in the path, so another admin's id is a 404.
+      // Same authority as the export itself (asked above); runs no export.
+      if (req.query.link !== undefined) {
+        const linkId = typeof req.query.link === 'string' ? req.query.link : '';
+        res.setHeader('Cache-Control', 'no-store');
+        const found = admin ? await resolveAdminSubjectExportLink({ tenantId, adminSubject: admin, subjectKey, linkId }) : { status: 'not_found' as const };
+        if (found.status === 'expired') throw new OpenwopError('not_found', 'This download link has expired. Export the data again.', 410, { reason: 'link_expired' });
+        if (found.status !== 'ok') throw new OpenwopError('not_found', 'No such data export.', 404, {});
+        res.status(200).json({ url: found.url, expiresAt: found.expiresAt });
+        return;
+      }
       const result = await exportSubject(tenantId, subjectKey);
       void recordGovernanceDecision({
         tenantId, kind: 'access', outcome: 'allow', reason: 'subject_export_admin',
@@ -376,9 +393,28 @@ export function registerConsentRoutes(deps: RouteDeps): void {
         detail: { rowCount: result.rowCount, failed: result.failed, failedExporters: result.failedExporters, total: result.total },
       });
       await completeDsarRequest({ tenantId, kind: 'access', subjectKey, channel: 'admin', ok: result.failed === 0, rows: result.rowCount, failed: result.failed });
-      res.setHeader('Content-Disposition', `attachment; filename="subject-export-${hashSubjectKey(tenantId, subjectKey)}.json"`);
+      const filename = `subject-export-${hashSubjectKey(tenantId, subjectKey)}.json`;
+      const document = { ok: result.failed === 0, ...result };
       res.setHeader('Cache-Control', 'no-store');
-      res.status(200).json({ ok: result.failed === 0, ...result });
+      // ADR 1170 P3b — behind a link only when the operator turned it on (the same
+      // `OPENWOP_SUBJECT_EXPORT_DELIVERY` as the self-serve door, default `stream`).
+      // The zip holds this same document. A caller with no subject, or a store that
+      // fails, gets the document streamed as before.
+      if (admin && subjectExportDelivery() === 'link') {
+        try {
+          const stored = await storeAdminSubjectExport({ tenantId, adminSubject: admin, subjectKey, document, filename });
+          res.status(200).json({
+            ok: document.ok, delivery: 'link', rowCount: result.rowCount, failed: result.failed,
+            linkId: stored.linkId, expiresAt: stored.expiresAt,
+            download: `/host/openwop-app/consent/orgs/${encodeURIComponent(req.params.orgId ?? '')}/subjects/${encodeURIComponent(subjectKey)}/export?link=${encodeURIComponent(stored.linkId)}`,
+          });
+          return;
+        } catch (err) {
+          log.warn('subject_export_store_failed', { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.status(200).json(document);
     } catch (err) { next(err); }
   });
 

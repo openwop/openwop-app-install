@@ -4,31 +4,100 @@
   <meta charset="utf-8" />
   <title>Artifact Viewer plugin</title>
   <style>
-    /* Inline only — the deny-egress CSP forbids remote stylesheets/fonts. */
-    :root { color-scheme: light dark; }
-    body { margin: 0; font: 13px/1.5 system-ui, sans-serif; padding: 16px; }
-    h1 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; margin: 0 0 12px; opacity: .7; }
-    .row { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6px; }
-    .k { min-width: 92px; opacity: .6; }
-    .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-weight: 600; font-size: 11px; }
-    .ok { background: #0a7d3320; color: #0a7d33; }
-    .blocked { background: #b4232320; color: #b42323; }
-    @media (prefers-color-scheme: dark) {
-      .ok { background: #3ddc7a26; color: #5fe08f; }
-      .blocked { background: #ff6b6b26; color: #ff8a8a; }
+    /* Inline only: the deny-egress CSP forbids remote stylesheets and fonts.
+       Material 3 look with this page's own neutral defaults. The --c-* names are
+       private to this page, not a contract. Light/dark follows the host's RFC 0117
+       `host.themeChanged` ({ theme }) when it arrives, else prefers-color-scheme. */
+    :root {
+      color-scheme: light;
+      --c-primary: #3d5f90; --c-on-primary: #ffffff;
+      --c-primary-container: #d5e3ff; --c-on-primary-container: #001b3c;
+      --c-secondary-container: #dae2f9; --c-on-secondary-container: #131c2b;
+      --c-tertiary-container: #ffdea8; --c-on-tertiary-container: #271900;
+      --c-success-container: #a3f5b5; --c-on-success-container: #00210c;
+      --c-error-container: #ffdad6; --c-on-error-container: #410002;
+      --c-surface: #f9f9ff; --c-on-surface: #191c20; --c-on-surface-variant: #44474e;
+      --c-surface-low: #f3f3fa; --c-surface-container: #ededf4; --c-surface-high: #e7e8ee;
+      --c-outline: #74777f; --c-outline-variant: #c4c6d0;
+      --c-hover: rgb(25 28 32 / 0.08);
+      --shape-sm: 8px; --shape-md: 12px; --shape-full: 999px;
+      --font: Roboto, "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     }
-    pre { margin: 8px 0 0; padding: 12px; border-radius: 8px; background: #8881; overflow: auto; max-height: 40vh; }
-    .muted { opacity: .55; font-size: 12px; margin-top: 12px; }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --c-primary: #a7c8ff; --c-on-primary: #04305f;
+      --c-primary-container: #224777; --c-on-primary-container: #d5e3ff;
+      --c-secondary-container: #3e4759; --c-on-secondary-container: #dae2f9;
+      --c-tertiary-container: #5d4200; --c-on-tertiary-container: #ffdea8;
+      --c-success-container: #00522a; --c-on-success-container: #a3f5b5;
+      --c-error-container: #93000a; --c-on-error-container: #ffdad6;
+      --c-surface: #111318; --c-on-surface: #e1e2e8; --c-on-surface-variant: #c4c6d0;
+      --c-surface-low: #191c20; --c-surface-container: #1d2024; --c-surface-high: #282a2f;
+      --c-outline: #8e9099; --c-outline-variant: #44474e;
+      --c-hover: rgb(225 226 232 / 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        color-scheme: dark;
+        --c-primary: #a7c8ff; --c-on-primary: #04305f;
+        --c-primary-container: #224777; --c-on-primary-container: #d5e3ff;
+        --c-secondary-container: #3e4759; --c-on-secondary-container: #dae2f9;
+        --c-tertiary-container: #5d4200; --c-on-tertiary-container: #ffdea8;
+        --c-success-container: #00522a; --c-on-success-container: #a3f5b5;
+        --c-error-container: #93000a; --c-on-error-container: #ffdad6;
+        --c-surface: #111318; --c-on-surface: #e1e2e8; --c-on-surface-variant: #c4c6d0;
+        --c-surface-low: #191c20; --c-surface-container: #1d2024; --c-surface-high: #282a2f;
+        --c-outline: #8e9099; --c-outline-variant: #44474e;
+        --c-hover: rgb(225 226 232 / 0.08);
+      }
+    }
+    html { background: var(--c-surface); }
+    body {
+      margin: 0; padding: 16px;
+      font: 400 14px/20px var(--font); letter-spacing: 0.016em;
+      color: var(--c-on-surface); background: var(--c-surface);
+    }
+    code { font-family: var(--font-mono); font-size: 0.92em; }
+    .title { font: 400 22px/28px var(--font); letter-spacing: 0; margin: 0 0 4px; }
+    .overline { font: 500 12px/16px var(--font); letter-spacing: 0.04em; color: var(--c-on-surface-variant); margin: 0 0 12px; }
+    .card { background: var(--c-surface-low); border: 1px solid var(--c-outline-variant); border-radius: var(--shape-md); overflow: hidden; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 12px;
+      border-radius: var(--shape-sm); font: 500 12px/16px var(--font); letter-spacing: 0.04em;
+      background: var(--c-surface-high); color: var(--c-on-surface-variant);
+    }
+    .supporting { font: 400 12px/16px var(--font); letter-spacing: 0.03em; color: var(--c-on-surface-variant); max-width: 72ch; }
+
+    .rows { list-style: none; margin: 0; padding: 0; }
+    .row {
+      display: flex; align-items: center; gap: 16px; min-height: 56px; padding: 8px 16px;
+      box-sizing: border-box;
+    }
+    .row + .row { border-top: 1px solid var(--c-outline-variant); }
+    .k { flex: 0 0 96px; font: 500 14px/20px var(--font); letter-spacing: 0.007em; color: var(--c-on-surface-variant); }
+    .v { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+    .badge.ok { background: var(--c-success-container); color: var(--c-on-success-container); }
+    .badge.blocked { background: var(--c-error-container); color: var(--c-on-error-container); }
+    pre {
+      margin: 12px 0 0; padding: 12px 16px; border-radius: var(--shape-md);
+      background: var(--c-surface-container); color: var(--c-on-surface);
+      font: 400 12px/18px var(--font-mono); overflow: auto; max-height: 40vh;
+    }
+    .supporting { margin: 16px 0 0; }
   </style>
 </head>
 <body>
-  <h1>community.openwop.artifact-viewer</h1>
-  <div class="row"><span class="k">Isolation</span><span id="origin"></span></div>
-  <div class="row"><span class="k">Requests</span><span id="egress" class="badge">testing…</span></div>
-  <div class="row"><span class="k">Artifact</span><span id="artifact-status">requesting…</span></div>
-  <div class="row"><span class="k">Allowlist</span><span id="allowlist" class="badge">probing…</span></div>
+  <h1 class="title">Artifact viewer</h1>
+  <p class="overline"><code>community.openwop.artifact-viewer</code></p>
+  <ul class="card rows">
+    <li class="row"><span class="k">Isolation</span><span class="v" id="origin"></span></li>
+    <li class="row"><span class="k">Requests</span><span class="v"><span id="egress" class="chip badge">testing…</span></span></li>
+    <li class="row"><span class="k">Artifact</span><span class="v" id="artifact-status">requesting…</span></li>
+    <li class="row"><span class="k">Allowlist</span><span class="v"><span id="allowlist" class="chip badge">probing…</span></span></li>
+  </ul>
   <pre id="payload" hidden></pre>
-  <p class="muted">
+  <p class="supporting">
     This is a downloaded, signed <code>kind:"frontend-plugin"</code> pack running in a
     cross-origin sandboxed iframe. It talks to the host ONLY over <code>ui-plugin/1</code>
     postMessage RPC, using its declared <code>hostApi:["artifact.read"]</code>. It holds no
@@ -39,6 +108,29 @@
   </p>
 
   <script>
+    // RFC 0117 host.themeChanged: { theme: 'light' | 'dark' }, from the host only.
+    // openwop-app also sends x-openwop-app.themeTokens (a host extension, ADR 1267) with
+    // its brand colour roles and shapes; another host never does, and this page keeps
+    // its own defaults. Only the roles below are applied.
+    var ROLES = ['primary', 'on-primary', 'primary-container', 'on-primary-container',
+      'secondary-container', 'on-secondary-container', 'surface', 'on-surface',
+      'on-surface-variant', 'surface-low', 'surface-container', 'surface-high',
+      'outline', 'outline-variant', 'hover'];
+    var SHAPES = ['shape-sm', 'shape-md', 'shape-full'];
+    window.addEventListener('message', function (ev) {
+      var m = ev.data;
+      if (ev.source !== parent || !m || m.openwop !== 'ui-plugin/1' || m.type !== 'event') return;
+      var root = document.documentElement;
+      if (m.event === 'host.themeChanged') {
+        var t = m.data && m.data.theme;
+        if (t === 'light' || t === 'dark') root.setAttribute('data-theme', t);
+      } else if (m.event === 'x-openwop-app.themeTokens') {
+        var tokens = (m.data && m.data.tokens) || {};
+        ROLES.forEach(function (r) { if (typeof tokens[r] === 'string') root.style.setProperty('--c-' + r, tokens[r]); });
+        SHAPES.forEach(function (r) { if (typeof tokens[r] === 'string') root.style.setProperty('--' + r, tokens[r]); });
+      }
+    });
+
     // --- Isolation self-witness: a null (opaque) origin proves no allow-same-origin. ---
     var originEl = document.getElementById('origin');
     var isOpaque = (window.origin === 'null' || window.origin === undefined || location.origin === 'null');
@@ -51,7 +143,7 @@
     (function () {
       var el = document.getElementById('egress');
       var done = false;
-      function show(text, cls) { if (!done) { done = true; el.textContent = text; el.className = 'badge ' + cls; } }
+      function show(text, cls) { if (!done) { done = true; el.textContent = text; el.className = 'chip badge ' + cls; } }
       document.addEventListener('securitypolicyviolation', function () { show('BLOCKED ✓', 'ok'); });
       try {
         fetch('https://example.com/exfil', { mode: 'no-cors' })
@@ -77,7 +169,9 @@
 
     window.addEventListener('message', function (ev) {
       var msg = ev.data;
-      if (!msg || msg.openwop !== PROTO) return;
+      // Only the host (the parent window) speaks ui-plugin/1 to this frame. Anything
+      // else that can post here (a window this page opened, another frame) is ignored.
+      if (ev.source !== parent || !msg || msg.openwop !== PROTO) return;
       if (msg.type === 'event' && msg.event === 'host.init') {
         var artifactId = (msg.data && msg.data.artifactId) || '';
         callHost('artifact.read', { artifactId: artifactId }).then(renderArtifact);
@@ -106,8 +200,8 @@
     function renderAllowlist(res) {
       var el = document.getElementById('allowlist');
       var denied = res && !res.ok && res.error && res.error.code === 'method_not_allowed';
-      if (denied) { el.textContent = 'artifact.write → method_not_allowed ✓'; el.className = 'badge ok'; }
-      else { el.textContent = 'artifact.write ALLOWED ✗'; el.className = 'badge blocked'; }
+      if (denied) { el.textContent = 'artifact.write → method_not_allowed ✓'; el.className = 'chip badge ok'; }
+      else { el.textContent = 'artifact.write ALLOWED ✗'; el.className = 'chip badge blocked'; }
     }
 
     // Announce readiness so the host knows when to send host.init.

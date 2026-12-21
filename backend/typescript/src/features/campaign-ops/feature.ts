@@ -17,6 +17,8 @@ import { OpenwopError } from '../../types.js';
 import { registerInheritedRunMetadataKey } from '../../host/inheritedRunMetadata.js';
 import { CAMPAIGN_OPS_RUN_STAMP, buildCampaignOpsSurface } from './surface.js';
 import { registerCampaignOpsErasure } from './erasure.js';
+import { registerCampaignClientDirectory } from '../../host/campaignClients.js';
+import { listClients } from './clientService.js';
 import { registerClientAutonomyStamp } from './autonomyStamp.js';
 import { clientReportPeriodContributor } from './reports/periodStamp.js';
 import { registerChainBackedWorkflow } from '../../host/chainBackedWorkflows.js';
@@ -41,6 +43,7 @@ import { setAutonomyClientResolver } from '../../host/autonomyPolicy/index.js';
 import { getClient } from './clientService.js';
 import { registerCampaignMcpReadTools } from './mcpTools.js';
 import { registerMcpChangeRequestStarter } from './externalRead.js';
+import { registerClientRequestAttention } from './campaignAttention.js';
 import { registerCollaborationRoutes, collabEnabledFor, EXTERNAL_COLLAB_TOGGLE } from './collaboration/routes.js';
 import { registerDefaultCollaborationSurface, registerGrantResourceKind } from '../../host/externalCollaborators.js';
 import { registerCampaignOpsShareResolvers } from './shareResolver.js';
@@ -53,6 +56,11 @@ export const campaignOpsFeature: BackendFeature = {
   registerRoutes: (deps) => {
     registerCampaignOpsShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerCampaignOpsErasure();
+    // ADR 1256 — crm and email ask the host which orgs are clients, never this feature.
+    registerCampaignClientDirectory({
+      clientOf: async (tenantId, orgId) => { const c = await getClient(tenantId, orgId); return c ? { orgId: c.orgId, name: c.displayName } : null; },
+      hasClients: async (tenantId) => (await listClients(tenantId)).length > 0,
+    });
     // Children inherit client scope, never approval/hash/request execution authority.
     registerInheritedRunMetadataKey(CAMPAIGN_OPS_RUN_STAMP, (raw) => {
       const orgId = raw && typeof raw === 'object' && !Array.isArray(raw)
@@ -83,6 +91,9 @@ export const campaignOpsFeature: BackendFeature = {
     registerRunContextProvider('campaign-client-context', clientContextProvider);
     registerRunClientKnowledge(clientKnowledgeForRun);
     registerCampaignOpsRoutes(deps);
+    // ADR 1154 P6 — client requests waiting on the agency, in the Campaign Studio
+    // home's "Needs you" and a campaign's Review step (host attention seam).
+    registerClientRequestAttention();
     // ADR 0957 P0 — report definitions and draft client reports.
     registerClientReportRoutes(deps);
     if (getChain(CLIENT_REPORT_CHAIN_ID)) {

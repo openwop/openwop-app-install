@@ -72,4 +72,31 @@ describe('ADR 0655 D4 — feature.email.nodes are honest reads', () => {
       await expect(fn!({ orgId: '', templateId: 't1' }), `${name}({orgId:''}) must refuse`).rejects.toMatchObject({ code: 'validation_error' });
     }
   });
+
+  // ADR 1257 P3 — the schedule node is a SIDE EFFECT (it writes the schedule the sweep
+  // sends from): declared side-effect, in the floor, served on a replay fork, and the node
+  // passes its inputs to ctx.features.email.schedule untouched (the guards are the host's).
+  it('ADR 1257 P3: feature.email.nodes.schedule is a served side effect and passes its inputs through', async () => {
+    const id = 'feature.email.nodes.schedule';
+    const node = PM.nodes.find((n) => n.typeId === id);
+    expect(node?.role).toBe('side-effect');
+    expect(node?.capabilities).toContain('side-effectful');
+    expect(MANIFEST_SIDE_EFFECT_FLOOR.has(id)).toBe(true);
+    expect(MANIFEST_FAST_PATH_SERVED.has(id), 'a replay fork must not schedule again').toBe(true);
+    expect(isSideEffectingNode(id)).toBe(true);
+    const mod = await import('../../../packs/feature.email.nodes/index.mjs');
+    const calls: unknown[] = [];
+    const email = { listTemplates: async () => ({}), schedule: async (a: unknown) => { calls.push(a); return { campaignId: 'c1', schedule: { state: 'scheduled' } }; } };
+    const out = await mod.nodes[id]!({ features: { email }, config: { orgId: 'o1' }, inputs: { campaignId: 'c1', kind: 'recipient-local', localDate: '2027-01-05', localTime: '09:00' } });
+    expect(out).toEqual({ status: 'success', outputs: { campaignId: 'c1', schedule: { state: 'scheduled' } } });
+    expect(calls).toEqual([{ orgId: 'o1', campaignId: 'c1', kind: 'recipient-local', localDate: '2027-01-05', localTime: '09:00' }]);
+    await mod.nodes[id]!({ features: { email }, inputs: { orgId: 'o1', campaignId: 'c1', at: '2027-01-05T14:00:00Z' } });
+    expect(calls[1]).toEqual({ orgId: 'o1', campaignId: 'c1', at: '2027-01-05T14:00:00Z' });
+    // A host without the method is a typed refusal, not a silent success.
+    await expect(mod.nodes[id]!({ features: { email: { listTemplates: async () => ({}) } }, inputs: { orgId: 'o1', campaignId: 'c1' } })).rejects.toMatchObject({ code: 'host_capability_missing' });
+    // The surface refuses a missing orgId or campaignId before anything is read.
+    const surface = buildEmailSurface({ tenantId: 'tEmailNodes', actingUserId: 'u-1' });
+    await expect(surface.schedule!({ campaignId: 'c1' })).rejects.toMatchObject({ code: 'validation_error' });
+    await expect(surface.schedule!({ orgId: 'o1' })).rejects.toMatchObject({ code: 'validation_error' });
+  });
 });

@@ -33,7 +33,7 @@ if node --test --test-concurrency=1 "$SRC/scripts/test-deploy-smoke.mjs"; then o
 
 # ── fixture root: the REAL libs, a fake verify-deploy.sh ─────────────────────
 FX="$TMP/root"; mkdir -p "$FX/scripts/lib" "$FX/frontend/react"
-for f in deploy-rollback.sh deploy-smoke.mjs deploy-timing.mjs entry-module.mjs cloud-monitoring.mjs deploy-ledger.mjs release-bus.mjs gcloud-storage.mjs; do cp "$SRC/scripts/lib/$f" "$FX/scripts/lib/$f"; done
+for f in deploy-rollback.sh deploy-smoke.mjs deploy-timing.mjs entry-module.mjs cloud-monitoring.mjs deploy-ledger.mjs release-bus.mjs gcloud-storage.mjs pg-contract-grant.mjs; do cp "$SRC/scripts/lib/$f" "$FX/scripts/lib/$f"; done
 # The ADR 1169 F5 canary judge + notifier: deploy_canary_gate and rollback_run call it.
 cp "$SRC/scripts/deploy-canary.mjs" "$FX/scripts/deploy-canary.mjs"
 export OPENWOP_DEPLOY_LEDGER="$TMP/ledger.jsonl"
@@ -182,6 +182,9 @@ canary_metrics() {
   case "$1" in
     healthy) printf '{"rev-old":{"requests":1000,"r5xx":3,"p95Ms":120,"errorLogs":2},"rev-new":{"requests":1000,"r5xx":4,"p95Ms":140,"errorLogs":2}}' > "$f" ;;
     breach)  printf '{"rev-old":{"requests":1000,"r5xx":2,"p95Ms":120,"errorLogs":1},"rev-new":{"requests":400,"r5xx":60,"p95Ms":130,"errorLogs":1}}' > "$f" ;;
+    # ADR 1253 P2 rollback drill: the same breach, keyed by placeholder, because a
+    # drill cannot know the name Cloud Run will give the new revision.
+    breach-placeholder) printf '{"previous":{"requests":1000,"r5xx":2,"p95Ms":120,"errorLogs":1},"new":{"requests":400,"r5xx":60,"p95Ms":130,"errorLogs":1}}' > "$f" ;;
   esac
   printf '%s' "$f"
 }
@@ -295,6 +298,12 @@ grep -qE '"reason":"canary breach[^"]*5xx rate 15\.00%' "$LOG" && ok "  ...the b
 grep -q '^bus set-production --commit OLDCOMMIT --revision rev-old' "$LOG" && ok "  ...production is announced as the PREVIOUS release" || bad "  ...no set-production for rev-old: $(grep '^bus' "$LOG")"
 case "$out" in *"fix-request openwop-app deploy NEWCOMMIT"*"rolled back: canary breach"*) ok "  ...a fix request went out" ;; *) bad "  ...no fix request: $out" ;; esac
 grep -q '"healthy":false' "$OPENWOP_DEPLOY_LEDGER" 2>/dev/null && ok "  ...the deploy ledger records it UNHEALTHY" || bad "  ...no unhealthy ledger record"
+
+reset_state
+out=$(run_gate CANARY_METRICS=1 OPENWOP_DEPLOY_AUTO_ROLLBACK=1 SHIP=good OPENWOP_CANARY_FAKE_METRICS="$(canary_metrics breach-placeholder)" "${CANARY_ENV[@]}"); rc=$?
+check "a breach keyed \"new\"/\"previous\" (the drill's fixture) → exit 3, rolled back" 3 "$rc"
+grep -q 'gcloud run services update-traffic svc --to-revisions rev-old=100 --region r1' "$LOG" \
+  && ok "  ...the placeholders resolved to the watched revisions, and traffic went back BY NAME" || bad "  ...no by-name shift to rev-old: $(grep update-traffic "$LOG")"
 
 echo "== a canary breach AFTER A MIGRATION never rolls the backend back =="
 reset_state; retag_new_with_migration

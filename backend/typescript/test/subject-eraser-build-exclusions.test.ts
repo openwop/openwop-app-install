@@ -41,6 +41,7 @@ import {
 } from '../scripts/lib/subject-eraser-exclusions.mjs';
 import { generate } from '../../../scripts/gen-distribution.mjs';
 import { EXPECTED_SUBJECT_ERASERS } from '../src/host/subjectEraserManifest.js';
+import { forkDefaultExcludeIds } from './helpers/forkAware.js';
 
 const PKG = join(__dirname, '..');
 const registrations = featureEraserRegistrations(PKG);
@@ -84,7 +85,11 @@ describe('subject-eraser build exclusions follow bundle reachability', () => {
 
   it('default: everything is bundled, nothing is excludable', async () => {
     const { excluded } = await measure('default');
-    expect(excluded).toEqual([]);
+    // ADR 1241 G4 fork overlay (2026-12-20): a fork's default drops its overlay's
+    // steward-only features, whose own erasers may then go. Upstream has no overlay,
+    // so this is `toEqual([])` there.
+    const overlay = new Set(forkDefaultExcludeIds());
+    expect(excluded.filter((id) => !registrations.some((r) => r.id === id && overlay.has(r.dir)))).toEqual([]);
   }, 180_000);
 
   it('slim-proof: no excludable eraser has a reachable module, commerce (still reached) is NOT excludable, territories (not reached) is', async () => {

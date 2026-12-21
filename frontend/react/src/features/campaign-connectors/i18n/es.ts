@@ -28,6 +28,7 @@ export const messages = {
   byPlatformTitle: 'Por plataforma',
   colPlatform: 'Plataforma',
   dateRange: '{{count}} registros · {{start}} → {{end}}',
+  tileRoasCoverage: "ROAS de los {{reported}} de {{count}} registros que informan ingresos",
 
   importHint: "Elige el CSV que exportó tu plataforma de anuncios o pégalo. Comprueba el archivo para ver qué se importaría antes de guardar nada.",
   importFile: "Archivo",

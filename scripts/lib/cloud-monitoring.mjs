@@ -20,6 +20,10 @@
  *   - the FAKE one (`OPENWOP_CANARY_FAKE_METRICS=<file.json>`) answers from a JSON
  *     file, `{"<revision>": {requests, r5xx, p95Ms, errorLogs}}`, or `{"<revision>":
  *     {"error": "…"}}` to simulate an unreadable read. Tests use only this.
+ *     Two placeholder keys, `"new"` and `"previous"`, stand for the revisions the
+ *     canary watches (its --new-rev and --prev-rev), resolved when it starts. A
+ *     drill can then force a verdict on a revision Cloud Run has not named yet
+ *     (ADR 1253 P2). A key naming the revision exactly wins over a placeholder.
  *
  * The decision itself (`judgeCanary`) is a pure function of two such stat
  * objects and the thresholds, so it is tested without either client.
@@ -282,11 +286,12 @@ export function createMonitoringClient({ project, service, account, fetchImpl = 
 }
 
 // ── the fake client ──────────────────────────────────────────────────────────
-export function createFakeMonitoringClient(data) {
+export function createFakeMonitoringClient(data, { newRev, prevRev } = {}) {
+  const placeholder = (revision) => (revision && revision === newRev ? data?.new : revision && revision === prevRev ? data?.previous : undefined);
   return {
     kind: 'fake',
     async revisionStats(revision) {
-      const d = data?.[revision];
+      const d = data?.[revision] ?? placeholder(revision);
       if (d === undefined) return null; // no data for that revision: an empty baseline
       if (d && typeof d === 'object' && d.error) throw new Error(String(d.error));
       return { requests: Number(d.requests) || 0, r5xx: Number(d.r5xx) || 0, p95Ms: d.p95Ms ?? null, errorLogs: Number(d.errorLogs) || 0 };
@@ -294,9 +299,9 @@ export function createFakeMonitoringClient(data) {
   };
 }
 
-export function monitoringClientFromEnv(env = process.env) {
+export function monitoringClientFromEnv(env = process.env, revisions = {}) {
   if (env.OPENWOP_CANARY_FAKE_METRICS) {
-    return createFakeMonitoringClient(JSON.parse(readFileSync(env.OPENWOP_CANARY_FAKE_METRICS, 'utf8')));
+    return createFakeMonitoringClient(JSON.parse(readFileSync(env.OPENWOP_CANARY_FAKE_METRICS, 'utf8')), revisions);
   }
   return createMonitoringClient({ project: env.OPENWOP_DEPLOY_PROJECT, service: env.OPENWOP_DEPLOY_SERVICE, account: env.OPENWOP_DEPLOY_ACCOUNT });
 }

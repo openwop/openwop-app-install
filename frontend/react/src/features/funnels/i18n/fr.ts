@@ -172,6 +172,12 @@ export const messages = {
   saveCompletionCta: 'Enregistrer la fin',
   completionCtaSaved: 'Appel à l’action de fin enregistré.',
   completionCtaCleared: 'Appel à l’action de fin supprimé.',
+  // ADR 0559 (A1) — the per-funnel resume-link opt-in.
+  resumeLinksHeading: "Liens de reprise",
+  resumeLinksLabel: "Permettre aux visiteurs de copier un lien pour continuer sur un autre appareil",
+  resumeLinksLede: "Quand un visiteur revient sur ce tunnel, il peut copier un lien vers l’étape où il s’était arrêté et l’ouvrir sur un autre appareil. Le lien indique seulement l’étape : il ne contient ni réponses ni données personnelles, et il n’expire pas.",
+  resumeLinksOnSaved: "Liens de reprise activés.",
+  resumeLinksOffSaved: "Liens de reprise désactivés.",
   colDropOff: 'Abandon',
   statsLoadFailed: 'Impossible de charger les statistiques.',
   revenueMixedNote: 'Les revenus mélangent plusieurs devises : le total s’affiche sans symbole ; les chiffres par étape affichent leur devise quand elle est unique.',
@@ -226,6 +232,8 @@ export const messages = {
   viewerResumeBody: "La dernière fois, vous étiez à l’étape {{n}} sur {{total}}.",
   viewerResumeContinue: "Reprendre à l’étape {{n}}",
   viewerResumeRestart: "Recommencer",
+  viewerResumeCopyLink: "Copier un lien pour continuer sur un autre appareil",
+  viewerResumeLinkCopied: "Lien copié. Ouvrez-le sur votre autre appareil pour reprendre à cette étape.",
   viewerRetry: 'Réessayer',
   viewerAdvanceFailed: 'Impossible de passer à l’étape suivante. Vos réponses sont toujours là — réessayez.',
   // ADR 0584 (FORM-UX-4)

@@ -24,6 +24,7 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import type * as EC from '../emailClient.js';
+import type * as UC from '../unconfirmedClient.js';
 import type { Campaign, CampaignSequenceStep, EmailSettings, EmailTemplate, ProviderStatus } from '../emailClient.js';
 
 const AT = '2026-12-18T00:00:00.000Z';
@@ -45,11 +46,23 @@ vi.mock('../emailClient.js', async (importOriginal) => ({
   getProviderStatus: async (): Promise<ProviderStatus> => ({ providers: [], defaultProvider: null, senderAddress: 'news@acme.test' }),
   listOrgs: async (): Promise<EC.Org[]> => [{ orgId: 'org:1', name: 'Acme' }],
 }));
+// ADR 1266 P4 — the Not confirmed panel's three calls.
+const listUnconfirmed = vi.fn<typeof UC.listUnconfirmed>();
+const sendUnconfirmedAgain = vi.fn<typeof UC.sendUnconfirmedAgain>();
+const dropUnconfirmed = vi.fn<typeof UC.dropUnconfirmed>();
+vi.mock('../unconfirmedClient.js', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  listUnconfirmed: (...a: Parameters<typeof UC.listUnconfirmed>) => listUnconfirmed(...a),
+  sendUnconfirmedAgain: (...a: Parameters<typeof UC.sendUnconfirmedAgain>) => sendUnconfirmedAgain(...a),
+  dropUnconfirmed: (...a: Parameters<typeof UC.dropUnconfirmed>) => dropUnconfirmed(...a),
+}));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
   useFeatureAccess: () => makeFeatureAccess({ enabled: true, loading: false }),
 }));
 
 const { SequencePlan } = await import('../SequencePlan.js');
+const { UnconfirmedPeople } = await import('../UnconfirmedPeople.js');
+const { UnconfirmedError } = await import('../unconfirmedClient.js');
 const { EmailPage } = await import('../EmailPage.js');
 const { TemplateVersionConflictError } = await import('../emailClient.js');
 
@@ -170,5 +183,79 @@ describe('LIF-14 — the drafted plan on a campaign row', () => {
     fireEvent.click(within(second).getByRole('button', { name: 'Use “One more thing” as the subject' }));
     await waitFor(() => expect(updateTemplate).toHaveBeenCalledWith('org:1', 'tpl2', { subject: 'One more thing', expectedVersion: 4 }));
     await waitFor(() => expect(listCampaigns.mock.calls.length).toBeGreaterThan(loads));
+  });
+});
+
+describe('ADR 1266 P4 — Not confirmed on a campaign row', () => {
+  beforeEach(() => { listUnconfirmed.mockReset(); sendUnconfirmedAgain.mockReset(); dropUnconfirmed.mockReset(); onChanged.mockReset(); });
+  afterEach(cleanup);
+  const withStats = (unconfirmed: number) => campaign(undefined, { status: 'sent', stats: { sent: 3, failed: 0, skipped: 0, unconfirmed } });
+  const people: UC.UnconfirmedPerson[] = [
+    { contactId: 'p1', state: 'held', since: AT, name: 'Ana', email: 'ana@x.test' },
+    { contactId: 'p2', state: 'waiting', since: AT, email: 'bo@x.test' },
+    { contactId: 'p3', state: 'ready_to_retry', since: AT, name: 'Cy' },
+  ];
+
+  it('shows nothing when everyone is confirmed, and reads the list only when opened', async () => {
+    render(<UnconfirmedPeople orgId="org:1" campaign={withStats(0)} onChanged={onChanged} />);
+    expect(screen.queryByRole('button', { name: /not confirmed/i })).toBeNull();
+    cleanup();
+    listUnconfirmed.mockResolvedValue(people);
+    render(<UnconfirmedPeople orgId="org:1" campaign={withStats(2)} onChanged={onChanged} />);
+    expect(listUnconfirmed, 'no request per row until opened').not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Review not confirmed' }));
+    await screen.findByText('Ana');
+    expect(listUnconfirmed).toHaveBeenCalledWith('org:1', 'c1');
+    expect(screen.getByText('Held')).toBeTruthy();
+    expect(screen.getByText('Checking with the provider')).toBeTruthy();
+    expect(screen.getByText('Ready to send again')).toBeTruthy();
+    // Only the held person has the two buttons.
+    expect(screen.getAllByRole('button', { name: /^Send the email to/ })).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Send the email to Ana again' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Drop the email to Ana' })).toBeTruthy();
+    expect(screen.getByText(/People ready to send again are sent on the next/)).toBeTruthy();
+  });
+
+  it('Send again and Drop call the server, say what happened, and reload', async () => {
+    listUnconfirmed.mockResolvedValueOnce(people).mockResolvedValue(people.filter((p) => p.contactId !== 'p1'));
+    sendUnconfirmedAgain.mockResolvedValue(null);
+    render(<UnconfirmedPeople orgId="org:1" campaign={withStats(2)} onChanged={onChanged} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Review not confirmed' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send the email to Ana again' }));
+    await screen.findByText('Ana will be sent the email on the next “Continue sending”.');
+    expect(sendUnconfirmedAgain).toHaveBeenCalledWith('org:1', 'c1', 'p1');
+    expect(onChanged).toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Drop the email to Ana' })).toBeNull());
+
+    cleanup();
+    listUnconfirmed.mockReset(); listUnconfirmed.mockResolvedValue(people);
+    dropUnconfirmed.mockResolvedValue(null);
+    render(<UnconfirmedPeople orgId="org:1" campaign={withStats(2)} onChanged={onChanged} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Review not confirmed' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Drop the email to Ana' }));
+    await screen.findByText('The email to Ana is recorded as not sent.');
+    expect(dropUnconfirmed).toHaveBeenCalledWith('org:1', 'c1', 'p1');
+  });
+
+  it('a refusal is worded by its reason', async () => {
+    listUnconfirmed.mockResolvedValue(people);
+    sendUnconfirmedAgain.mockRejectedValueOnce(new UnconfirmedError('unconfirmed_not_held', 409));
+    dropUnconfirmed.mockRejectedValueOnce(new UnconfirmedError('forbidden', 403));
+    render(<UnconfirmedPeople orgId="org:1" campaign={withStats(2)} onChanged={onChanged} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Review not confirmed' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send the email to Ana again' }));
+    await screen.findByText('That did not work: it is no longer held. The list has been refreshed.');
+    expect(listUnconfirmed, 'the list really was refreshed').toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Drop the email to Ana' }));
+    await screen.findByText("That did not work: you need permission to edit this client's email.");
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it('a failed read offers to try again', async () => {
+    listUnconfirmed.mockRejectedValueOnce(new Error('down')).mockResolvedValue([]);
+    render(<UnconfirmedPeople orgId="org:1" campaign={withStats(1)} onChanged={onChanged} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Review not confirmed' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+    await screen.findByText('Everyone in this send is now confirmed or decided.');
   });
 });

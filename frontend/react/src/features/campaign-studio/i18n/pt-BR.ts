@@ -83,7 +83,7 @@ export const messages = {
   planLinkSave: "Vincular plano",
   planLinkSaveFailed: "Não foi possível vincular este plano. Tente de novo.",
   planLinkStatus_draft: "Rascunho",
-  planLinkStatus_active: "Ativa",
+  planLinkStatus_active: "No ar",
   planLinkStatus_paused: "Pausada",
   planLinkStatus_completed: "Concluída",
   planLinkStatus_archived: "Arquivada",

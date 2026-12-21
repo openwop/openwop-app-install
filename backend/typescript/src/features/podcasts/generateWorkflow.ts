@@ -29,6 +29,7 @@
  */
 
 import type { WorkflowDefinition } from '../../executor/types.js';
+import type { ChainBackedRoleMap } from '../../host/chainBackedWorkflows.js';
 
 export const PODCASTS_GENERATE_ID = 'podcasts.generate';
 
@@ -60,3 +61,26 @@ const generateWorkflowDefinition: WorkflowDefinition = {
 };
 
 export const podcastsBuiltinWorkflows: readonly WorkflowDefinition[] = [generateWorkflowDefinition];
+
+/**
+ * ADR 0562 P3b — the AI ingest chain (`podcasts.ingest`), uploaded audio → transcript →
+ * draft → a person approves (inside apply) → the episode. The WHOLE definition is the chain pack
+ * (`examples/workflow-chain-packs/podcasts`, chain `podcasts.ingest`); this is only the
+ * id and the output-role map the chain-backed registry restores (ADR 1020 D7), never an
+ * in-tree definition.
+ *
+ *   transcribe (ingest-transcribe) ─ transcript ─┬─▶ draft (ingest-draft) ─ draft ─▶ apply
+ *                                                └──────────── transcript ──────────▶ apply
+ *   apply (ingest-apply) asks a person itself (ctx.suspend, keyed by a hash of the
+ *   exact draft and transcript) and writes only on their approval.
+ */
+export const PODCASTS_INGEST_ID = 'podcasts.ingest';
+
+export const podcastsIngestRoleMap: ChainBackedRoleMap = {
+  workflowId: PODCASTS_INGEST_ID,
+  nodes: [
+    { nodeId: 'transcribe', outputRole: 'secondary' },
+    { nodeId: 'draft', outputRole: 'secondary' },
+    { nodeId: 'apply', outputRole: 'primary' },
+  ],
+};

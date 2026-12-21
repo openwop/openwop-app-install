@@ -17,6 +17,8 @@ const reads = vi.hoisted(() => ({
 }));
 vi.mock('../campaignBriefClient.js', async (original) => ({
   ...await original<typeof import('../campaignBriefClient.js')>(),
+  // ADR 1272 — the editor's Start-from-a-source section reads the brief's last seeds run.
+  getBriefSeeds: async () => ({ lastRun: null, version: 1 }),
   listBrands: reads.brands, listBriefs: reads.briefs, listPersonas: reads.personas,
   updateBrief: reads.updateBrief, updatePersona: reads.updatePersona,
   listOrgs: vi.fn(async (): Promise<OrgRef[]> => [{ orgId: 'org-a', name: 'Client A' }]),

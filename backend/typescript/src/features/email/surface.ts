@@ -21,6 +21,7 @@ import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from 
 import { requireString } from '../featureRoute.js';
 import { listTemplates, getTemplate, getCampaign, renderTemplate, createTemplate, createCampaign, draftRowId, listSendsForMarketingCampaign, marketingCampaignStop } from './emailService.js';
 import { submitForReview } from './sendApproval.js';
+import { getSchedule, scheduleCampaign, summarize } from './scheduledSends.js';
 import { sequenceStepOf } from './sequencePlan.js';
 import { OpenwopError } from '../../types.js';
 import type { CampaignStopReason } from '../../host/autonomyPolicy/enforce.js';
@@ -119,6 +120,39 @@ export function buildEmailSurface(scope: BundleScope): FeatureSurface {
       const sendOnApproval = args.sendOnApproval === true;
       const { campaign, approval } = await submitForReview(tenantId, orgId, campaignId, scope.actingUserId, scope.actingUserId ? undefined : runOrgScopeSubject(scope), { sendOnApproval });
       return { campaignId: campaign.campaignId, status: campaign.status, approvalId: approval.approvalId, templateVersion: campaign.review?.pin.templateVersion ?? null };
+    },
+
+    // ADR 1257 P3 — a run may SCHEDULE an approved campaign, with every guard of the
+    // Email page's schedule button: the `email.scheduled-sends` sub-toggle, an approval
+    // whose pin is still live, a test send of THAT pin by the run's person in the last
+    // 24 hours, 10 minutes to 30 days ahead, a sender and the postal address (all in
+    // `scheduleCampaign`, the one service the route calls too). Consent, suppression,
+    // the warm-up cap and the provider stop apply when the sweep sends, as for the
+    // button. The person is the run's `actingUserId` and nobody else: the sweep sends
+    // on their own connection, so a run that acts for nobody (no person) is refused,
+    // never given someone else's. Idempotent: the same person asking for the same time
+    // again gets the schedule back, so a `branch` fork that re-runs the node converges;
+    // a `replay` fork serves the recorded outcome (the node is `side-effect`).
+    schedule: async (args) => {
+      const orgId = requireString(args.orgId, 'orgId');
+      const campaignId = requireString(args.campaignId, 'campaignId');
+      const member = scope.actingUserId;
+      if (!member) {
+        throw new OpenwopError('forbidden', 'A scheduled send goes out through a person’s own email connection, and this run acts for nobody. Run it as a person, or schedule it on the Email page.', 403, { reason: 'acting_user_required', campaignId });
+      }
+      const request = { kind: args.kind, at: args.at, localDate: args.localDate, localTime: args.localTime };
+      try {
+        const row = await scheduleCampaign(tenantId, orgId, campaignId, member, request);
+        return { campaignId, schedule: summarize(row) };
+      } catch (err) {
+        const reason = err instanceof OpenwopError ? (err.details as { reason?: string } | undefined)?.reason : undefined;
+        if (reason !== 'already_scheduled') throw err;
+        const cur = await getSchedule(tenantId, orgId, campaignId);
+        const same = cur && cur.state === 'scheduled' && cur.scheduledBy === member && cur.kind === (request.kind ?? 'at')
+          && (cur.kind === 'at' ? typeof request.at === 'string' && Date.parse(request.at) === Date.parse(cur.at) : cur.localDate === request.localDate && cur.localTime === request.localTime);
+        if (!same) throw err;
+        return { campaignId, schedule: summarize(cur), existing: true };
+      }
     },
 
     // ADR 1154 D8 — the email campaigns of the run's MarketingCampaign in `orgId`

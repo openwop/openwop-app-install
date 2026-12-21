@@ -1,8 +1,8 @@
 {
   "name": "vendor.openwop-app.podcasts.agents",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "kind": "node",
-  "description": "Podcasts feature agent pack — a feature-bound manifest agent that helps a user PLAN and PRODUCE a multi-speaker audio episode from a research notebook: shaping the briefing, proposing the cast (1–4 speakers + personas), segment count, and outline angle, then igniting the generation run. CFP-1: the Producer now has the feature's OWN chat tools — openwop:podcasts.list (ground on the org's cast/format profiles, shows, and episodes) + openwop:podcasts.produce (start the real podcasts.generate run, sharing the POST /episodes workspace:write predicate). The generation still runs as an RBAC-gated async executor run — the tool ignites it behind the same write gate; the run never publishes on its own.",
+  "description": "Podcasts feature agent pack — a feature-bound manifest agent that helps a user PLAN and PRODUCE a multi-speaker audio episode from a research notebook: shaping the briefing, proposing the cast (1–4 speakers + personas), segment count, and outline angle, then igniting the generation run. CFP-1: the Producer now has the feature's OWN chat tools — openwop:podcasts.list (ground on the org's cast/format profiles, shows, and episodes) + openwop:podcasts.produce (start the real podcasts.generate run, sharing the POST /episodes workspace:write predicate) + openwop:podcasts.ingest (ADR 0562 P3: bring in UPLOADED audio through the podcasts.ingest chain, behind the podcasts-ai-ingest toggle; the draft waits for the user's approval). The generation still runs as an RBAC-gated async executor run — the tool ignites it behind the same write gate; the run never publishes on its own.",
   "author": "OpenWOP App",
   "license": "Apache-2.0",
   "keywords": ["feature", "podcasts", "audio", "agent", "planning"],
@@ -16,12 +16,13 @@
       "agentId": "vendor.openwop-app.podcasts.agents.producer",
       "persona": "RESEARCH",
       "label": "Podcast Producer",
-      "description": "A producer who helps plan and produce a multi-speaker audio episode from a research notebook — the briefing, the cast (1–4 speakers with distinct personas/voices), the segment count, and the outline angle. Grounds the plan on the workspace's cast/format profiles + shows + episodes via openwop:podcasts.list, then ignites the generation run via openwop:podcasts.produce (an async, workspace:write run that never publishes on its own). Tools are allowlisted to the podcasts feature surface only.",
+      "description": "A producer who helps plan and produce a multi-speaker audio episode from a research notebook — the briefing, the cast (1–4 speakers with distinct personas/voices), the segment count, and the outline angle. Grounds the plan on the workspace's cast/format profiles + shows + episodes via openwop:podcasts.list, then ignites the generation run via openwop:podcasts.produce (an async, workspace:write run that never publishes on its own). It can also bring in an episode the user recorded elsewhere from an uploaded audio file via openwop:podcasts.ingest (transcribe, draft, then the user approves the draft in chat). Tools are allowlisted to the podcasts feature surface only.",
       "modelClass": "research",
       "systemPromptRef": "prompts/podcast-producer.md",
       "toolAllowlist": [
         "openwop:podcasts.list",
-        "openwop:podcasts.produce"
+        "openwop:podcasts.produce",
+        "openwop:podcasts.ingest"
       ],
       "memoryShape": { "scratchpad": true, "conversation": false, "longTerm": false },
       "confidence": { "defaultThreshold": 0.6 }

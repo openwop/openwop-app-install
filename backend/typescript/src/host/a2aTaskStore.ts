@@ -313,7 +313,7 @@ const tasks = new DurableCollection<A2aTaskRecord>(
   (t) => t.tenantId ?? UNBOUND_TENANT_SLICE,
 );
 declareCollection('a2a:task', { // ADR 1169 P2
-  owner: 'host', description: 'One durable A2A task bound 1:1 to its backing run: projected task state, status message, optional push config (sealed credential), tenant of record and the authenticated remote principal that opened it', tenantKey: 'indexed', pii: ['principalId'], erasure: 'eraser', retention: { kind: 'operational', days: 90 }, references: [{ field: 'runId', target: 'run', onDelete: 'keep' }],
+  owner: 'host', description: 'One durable A2A task bound 1:1 to its backing run: projected task state, status message, optional push config (sealed credential), tenant of record and the authenticated remote principal that opened it', tenantKey: 'indexed', pii: ['principalId'], erasure: 'eraser', eraser: 'eraseOperatorAttributionSubject', retention: { kind: 'operational', days: 90 }, references: [{ field: 'runId', target: 'run', onDelete: 'keep' }],
 });
 
 /** Read the persisted durable Task, or null when none exists (RFC 0100 §3 —

@@ -1,6 +1,6 @@
 {
   "_comment": "ADR 1215 D3 \u2014 the releases.json fields of the NEXT release, written while it is unreleased. `after` is the newest release at the time. /cut-app-release step 3 copies backfills, operatorActions, requiresBackfills and migrationRunnerChange into the new entry, then resets this file to after: <new version> with empty lists; `node scripts/upgrade-plan.mjs --check` and check-migration-integrity.mjs refuse a fragment whose `after` is not `latest`. backfills = every conversion id this release registers for the first time (backend/typescript/test/adr1215-release-manifest.test.ts is red when a registered id is missing, or a listed id is not registered); never the per-rotation byok-local-key-rewrap-to-<id>.",
-  "after": "0.26.0",
+  "after": "0.26.1",
   "backfills": [],
   "operatorActions": [],
   "requiresBackfills": [],

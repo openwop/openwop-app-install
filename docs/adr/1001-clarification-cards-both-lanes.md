@@ -924,6 +924,16 @@ Decided by the team lead, 2026-10-28:
       > `envelope-live-roundtrip.test.ts` ("cannot spin forever") caught that.
 - [x] O5. The token lane is refused for a restricted clarification (D4,
       ISWF-23). ISWF-23 is not fixed here.
+      > **CORRECTED 2026-12-20 (with ADR 1009's correction of the same date):**
+      > "the token lane" meant only a `capabilityToken` lane, which an `owk_`
+      > API key (`apikey:<keyId>`) never set. On a run with no acting person (a
+      > trigger-started run that read tool output) the question records
+      > `untrustedContext` and no `approverRefs`, so the vote lane admits any
+      > voter and the approval check skips a clarification: an `owk_` key holding
+      > `approvals:respond` answered it with `200`. The check now also refuses
+      > `sessionLane === false` (any non-session credential). Witness:
+      > `test/adr1001-p1-clarification-run.test.ts` ("on a run with no acting
+      > person …"), red before the fix (`expected 200 to be 403`).
 
 ## Residue (known, not fixed by this ADR)
 

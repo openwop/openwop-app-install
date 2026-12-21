@@ -8,13 +8,14 @@
  * or on the return from the payment page; they are kept on the device without consent;
  * the checkout goes out on another identity than the steps.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { Suspense } from 'react';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { __resetVisitorConsentForTests, loadPosture } from '../../../site/visitorConsent.js';
 import { __resetVisitorSignalForTests } from '../../../site/visitorSignal.js';
 import { FunnelViewerPage } from '../FunnelViewerPage.js';
-import { PLACE_MAX_AGE_MS, clearPlace, readPlace, savePlace } from '../funnelResume.js';
+import { PLACE_MAX_AGE_MS, clearPlace, readPlace, resumeLinkUrl, savePlace } from '../funnelResume.js';
 
 const ORG = 'org-tags';
 const FUNNEL = { slug: 'launch', name: 'Launch' };
@@ -127,7 +128,7 @@ describe('a tagged visit through a funnel', () => {
 describe('FUN-03 — a returning funnel visitor is offered the step they left', () => {
   const ORG = 'org-resume';
   const KEY = `funnel-place:${ORG}:launch`;
-  const FUNNEL = { slug: 'launch', name: 'Launch' };
+  let FUNNEL: { slug: string; name: string; resumeLinks?: boolean } = { slug: 'launch', name: 'Launch' };
   const KINDS = ['landing', 'landing', 'landing', 'upsell'];
   let stepCount = 4;
   const requested: string[] = [];
@@ -163,7 +164,7 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
   const offer = (): HTMLElement | null => screen.queryByTestId('funnel-resume');
 
   beforeEach(() => {
-    localStorage.clear(); sessionStorage.clear(); requested.length = 0; stepCount = 4;
+    localStorage.clear(); sessionStorage.clear(); requested.length = 0; stepCount = 4; FUNNEL = { slug: 'launch', name: 'Launch' };
     __resetVisitorConsentForTests(); __resetVisitorSignalForTests();
   });
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
@@ -207,6 +208,11 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
       expect(localStorage.getItem(KEY)).toBeNull();
     });
 
+    it('ADR 0559 — the resume link is the page path with `?step=N` and nothing else', () => {
+      expect(resumeLinkUrl('https://app.example', '/fn/org-resume/launch', 2)).toBe('https://app.example/fn/org-resume/launch?step=2');
+      expect(resumeLinkUrl('https://app.example', '/fn/o/s', 3.7)).toBe('https://app.example/fn/o/s?step=3');
+    });
+
     it('clearPlace removes only this funnel\'s place', () => {
       savePlace(ORG, 'launch', { ix: 2, stepCount: 4 }, NOW);
       savePlace(ORG, 'other', { ix: 1, stepCount: 3 }, NOW);
@@ -233,6 +239,49 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
       fireEvent.click(screen.getByRole('button', { name: 'Back' }));
       await screen.findByText('Page 0');
       expect(stored()).toMatchObject({ ix: 1 });
+    });
+
+    // The router moves the address in a React transition, so a step can be on screen
+    // a moment before `?step` says so (under load, or behind anything that suspends).
+    // A Back clicked in that moment writes the value the address already holds, which
+    // changed nothing, and the visitor stayed on the later step. This holds the
+    // address back deterministically and clicks Back inside the gap.
+    it('Back on a step whose address has not caught up yet still goes back, with one load', async () => {
+      stub('opt-out');
+      let hold: Promise<void> | null = null;
+      let release = (): void => {};
+      const addresses: string[] = [];
+      function HoldAddress(): null {
+        const { search } = useLocation();
+        if (hold && new URLSearchParams(search).get('step') === '2') throw hold;
+        addresses.push(search);
+        return null;
+      }
+      onTestFinished(() => release());
+      await act(async () => { await loadPosture(ORG); });
+      render(
+        <MemoryRouter initialEntries={['/fn/org-resume/launch']}>
+          <Suspense fallback={null}><FunnelViewerPage orgId={ORG} slug="launch" /><HoldAddress /></Suspense>
+        </MemoryRouter>,
+      );
+      await screen.findByText('Page 0');
+      await next('Page 1');
+      hold = new Promise<void>((r) => { release = r; });
+      await next('Page 2');
+      expect(addresses.at(-1)).toBe('?step=1'); // the gap: step 3 shows, the address says 2
+      requested.length = 0;
+      fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+      await screen.findByText('Page 1');
+      expect(screen.queryByText('Page 2')).toBeNull();
+      await waitFor(() => expect(addresses.at(-1)).toBe('?step=1'));
+      expect(requested).toEqual(['step:1']);
+      // An ordinary Back (address in step) still loads exactly once.
+      release();
+      requested.length = 0;
+      fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+      await screen.findByText('Page 0');
+      await waitFor(() => expect(addresses.at(-1)).toBe('?step=0'));
+      expect(requested).toEqual(['step:0']);
     });
 
     it('saves nothing while the visitor has not been asked or has not answered', async () => {
@@ -354,6 +403,47 @@ describe('FUN-03 — a returning funnel visitor is offered the step they left', 
       await open('/fn/org-resume/launch?utm_source=news');
       await screen.findByText('Page 0');
       expect(within(screen.getByTestId('funnel-resume')).getByText('You were on step 2 of 4 last time.')).toBeTruthy();
+    });
+
+    /*
+     * ADR 0559 (A1) — the "copy a link to continue on another device" button. Red
+     * when: it shows on a funnel the operator did not opt in; the copied link keeps
+     * a campaign tag, a registration id or anything else from the address, or is
+     * not the plain `?step=N` link to the saved step.
+     */
+    describe('ADR 0559 — copy a link to continue on another device', () => {
+      const copyButton = (): HTMLElement | null => screen.queryByTestId('funnel-resume-copy');
+
+      it('is not offered when the funnel has not opted in', async () => {
+        stub('opt-out');
+        comeBack(2);
+        await open();
+        await screen.findByText('Page 0');
+        expect(offer()).not.toBeNull();
+        expect(copyButton()).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Copy a link to continue on another device' })).toBeNull();
+      });
+
+      it('copies only the funnel path and the saved step, never anything else from the address', async () => {
+        FUNNEL = { slug: 'launch', name: 'Launch', resumeLinks: true };
+        const writeText = vi.fn(async (_s: string) => {});
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+        onTestFinished(() => { Reflect.deleteProperty(navigator, 'clipboard'); });
+        stub('opt-out');
+        comeBack(2);
+        await open('/fn/org-resume/launch?utm_source=news&utm_campaign=spring&vk=visitor-1#answers');
+        await screen.findByText('Page 0');
+        fireEvent.click(within(screen.getByTestId('funnel-resume')).getByRole('button', { name: 'Copy a link to continue on another device' }));
+        await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+        const copied = new URL(writeText.mock.calls[0]![0]);
+        expect(copied.origin).toBe(window.location.origin);
+        expect(copied.pathname).toBe('/fn/org-resume/launch');
+        expect([...copied.searchParams.entries()]).toEqual([['step', '2']]);
+        expect(copied.hash).toBe('');
+        // Copying is not continuing: the entry step stays on screen and nothing was fetched.
+        expect(screen.getByText('Page 0')).toBeTruthy();
+        expect(requested).toEqual(['entry']);
+      });
     });
 
     it('where visitors must opt in, one who has not said yes has the place removed and gets no offer; saying yes starts saving', async () => {

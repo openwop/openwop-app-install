@@ -43,11 +43,15 @@ import { ledgerRemovals, parseLedger, retentionPlan } from '../../../scripts/lib
 import {
   backendBundleOptions, bundledFiles, excludableErasers, featureEraserRegistrations,
 } from '../scripts/lib/subject-eraser-exclusions.mjs';
+import { forkSafeExclude } from './helpers/forkAware.js';
 
 const PKG = join(__dirname, '..');
 const REPO = join(PKG, '..', '..');
-// slim-proof's exclusion list, as a deployable (non-proofOnly) fork manifest.
-const EXCLUDE = ['manual-tests', 'territories', 'sales-commissions', 'dealers', 'sales-maps', 'commerce', 'commerce-ucp', 'commerce-ucp-buyer', 'recommendations', 'promotions', 'discovery'];
+// slim-proof's exclusion list, as a deployable (non-proofOnly) fork manifest. It cannot be
+// proofOnly (a proof never carries a shipped ledger), so in a fork that runs this file the
+// adopter's own features keep both closures: forkSafeExclude keeps whatever the fork's code
+// needs (KickTodo: commerce). Upstream has no adopter code, so the list is unchanged.
+const EXCLUDE = forkSafeExclude(['manual-tests', 'territories', 'sales-commissions', 'dealers', 'sales-maps', 'commerce', 'commerce-ucp', 'commerce-ucp-buyer', 'recommendations', 'promotions', 'discovery']);
 
 let dir: string;
 let name: string;

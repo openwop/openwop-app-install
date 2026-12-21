@@ -538,4 +538,24 @@ describe('campaign-studio — agent pack', () => {
       'openwop:campaign-orchestration.status',
     ]);
   });
+
+  it('the agents carry the guided-flow names, and exactly one agent is labelled "Analyst" (ADR 1246 D8 / P8)', async () => {
+    const { readdirSync, readFileSync, existsSync } = await import('node:fs');
+    const label = (pack: string, agentId: string) =>
+      loadAgentsFromManifest(join(REPO_ROOT, 'packs', pack)).find((a) => a.agentId === agentId)?.label;
+    expect(label('vendor.openwop-app.campaign-orchestration.agents', 'vendor.openwop-app.campaign-orchestration.agents.campaign-strategist')).toBe('Strategist');
+    expect(label('vendor.openwop-app.campaign-brief.agents', 'vendor.openwop-app.campaign-brief.agents.brief-strategist')).toBe('Brief Strategist');
+    expect(label('vendor.openwop-app.campaign-studio.agents', 'vendor.openwop-app.campaign-studio.agents.creative-director')).toBe('Creative Director');
+    expect(label('vendor.openwop-app.campaign-intel.agents', 'vendor.openwop-app.campaign-intel.agents.intelligence-analyst')).toBe('Analyst');
+    // The Measure step's "Ask the Analyst" scopes the chat to the intelligence
+    // analyst, so no other agent in any vendored pack may share the bare label.
+    const analysts: string[] = [];
+    for (const dir of readdirSync(join(REPO_ROOT, 'packs'))) {
+      const manifest = join(REPO_ROOT, 'packs', dir, 'pack.json');
+      if (!existsSync(manifest)) continue;
+      const agents = (JSON.parse(readFileSync(manifest, 'utf8')) as { agents?: Array<{ agentId?: string; label?: string }> }).agents ?? [];
+      for (const a of agents) if (a.label === 'Analyst') analysts.push(a.agentId ?? dir);
+    }
+    expect(analysts).toEqual(['vendor.openwop-app.campaign-intel.agents.intelligence-analyst']);
+  });
 });

@@ -1,6 +1,6 @@
 {
   "name": "core.openwop.workflows.campaign-brief",
-  "version": "1.2.1",
+  "version": "1.4.0",
   "kind": "workflow-chain",
   "description": "Campaign-brief messaging-kernel + market-intel workflows, migrated from the deprecated builtins (ADR 0472 P4). chainIds keep the original ids; outputRoles restored at registration.",
   "keywords": [
@@ -179,6 +179,120 @@
             "to": "approve"
           }
         ]
+      }
+    },
+    {
+      "chainId": "campaign-studio.copy-bank",
+      "version": "1.0.0",
+      "label": "Copy bank",
+      "description": "Write a requested number of headlines, subheads and calls to action for a brief into the hook bank, as candidates a person promotes.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "briefId"
+        ],
+        "properties": {
+          "briefId": {
+            "type": "string",
+            "description": "The campaign brief to write the copy bank for. It needs an approved, current messaging kernel."
+          },
+          "headlines": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50,
+            "description": "How many headlines to add (0 to 50). Leave unset for 20."
+          },
+          "subheads": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50,
+            "description": "How many subheads to add (0 to 50). Leave unset for 10."
+          },
+          "ctas": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50,
+            "description": "How many calls to action to add (0 to 50). Leave unset for 10."
+          },
+          "provider": {
+            "type": "string",
+            "description": "AI provider id for this chain's model-calling nodes (for example anthropic, openai, google). Fixed into those nodes when the workflow is created. Leave unset to keep the nodes' own default."
+          },
+          "model": {
+            "type": "string",
+            "description": "Model id for this chain's model-calling nodes. Must be offered by `provider` in the host catalog. Set it together with `provider`."
+          }
+        }
+      },
+      "dag": {
+        "nodes": [
+          {
+            "id": "generate_copy_bank",
+            "typeId": "feature.campaign-brief.nodes.generate-copy-bank@1.0.0",
+            "inputs": {
+              "briefId": "{{params.briefId}}",
+              "headlines": "{{params.headlines}}",
+              "subheads": "{{params.subheads}}",
+              "ctas": "{{params.ctas}}",
+              "provider": "{{params.provider}}",
+              "model": "{{params.model}}"
+            }
+          }
+        ],
+        "edges": []
+      }
+    },
+    {
+      "chainId": "campaign-studio.brief-seeds",
+      "version": "1.0.0",
+      "label": "Brief seeds",
+      "description": "Propose personas, a product summary and competitors for a brief from the web pages and documents it was started from, with sources. A person chooses what to apply.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "orgId",
+          "collectionId"
+        ],
+        "properties": {
+          "orgId": {
+            "type": "string",
+            "description": "The org (client) the brief belongs to."
+          },
+          "collectionId": {
+            "type": "string",
+            "description": "The knowledge collection holding the brief's sources."
+          },
+          "query": {
+            "type": "string",
+            "description": "What to look for in the sources. Leave unset for customers, roles, pain points, objections, competitors and positioning."
+          },
+          "provider": {
+            "type": "string",
+            "description": "AI provider id for this chain's model-calling nodes (for example anthropic, openai, google). Fixed into those nodes when the workflow is created. Leave unset to keep the nodes' own default."
+          },
+          "model": {
+            "type": "string",
+            "description": "Model id for this chain's model-calling nodes. Must be offered by `provider` in the host catalog. Set it together with `provider`."
+          }
+        }
+      },
+      "dag": {
+        "nodes": [
+          {
+            "id": "extract_seeds",
+            "typeId": "feature.campaign-brief.nodes.extract-seeds@1.1.0",
+            "inputs": {
+              "orgId": "{{params.orgId}}",
+              "collectionId": "{{params.collectionId}}",
+              "query": "{{params.query}}",
+              "provider": "{{params.provider}}",
+              "model": "{{params.model}}"
+            }
+          }
+        ],
+        "edges": []
       }
     }
   ]

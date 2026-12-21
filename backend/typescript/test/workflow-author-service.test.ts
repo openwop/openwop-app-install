@@ -32,6 +32,7 @@ import {
 } from '../src/features/workflow-author/workflowAuthorService.js';
 import { getRegisteredWorkflow } from '../src/host/workflowsRegistry.js';
 import { setCapabilityOverlay, resetCapabilityOverlay } from '../src/host/capabilityOverlay.js';
+import { getHostSurface, registerHostSurface, type HostSurfaceAdvertisement } from '../src/bootstrap/hostSurfaceRegistry.js';
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence, __resetHostExtPersistence } from '../src/host/hostExtPersistence.js';
 
@@ -42,10 +43,16 @@ const TENANT = 'ws-svc';
 const OFFMENU_PACK = 'vendor.test.wfau-offmenu';
 const OFFMENU_TYPE = 'core.openwop.mcp.wfau-offmenu-fixture';
 let offMenuDir = '';
+// The off-menu case needs `host.mcp` unsupported. An app boot with the MCP server on, earlier
+// in the same warm worker, leaves it registered as supported (ADR 1237 P2), so this file
+// states the precondition and restores whatever it found.
+let priorMcp: HostSurfaceAdvertisement | undefined;
 
 beforeAll(async () => {
   // Populate the in-process node registry so `core.noop` is a legal catalog typeId.
   ensureNodesRegistered();
+  priorMcp = getHostSurface('host.mcp');
+  if (priorMcp?.supported) registerHostSurface({ ...priorMcp, supported: false });
   // persist now records tenant ownership (ADR 0163) → needs a wired kv store.
   initHostExtPersistence(await openStorage('memory://'));
   offMenuDir = join(resolveDefaultPackDir(), OFFMENU_PACK);
@@ -57,6 +64,7 @@ beforeAll(async () => {
 });
 afterAll(() => {
   rmSync(offMenuDir, { recursive: true, force: true });
+  if (priorMcp?.supported) registerHostSurface(priorMcp);
   __resetHostExtPersistence();
 });
 afterEach(() => resetCapabilityOverlay());

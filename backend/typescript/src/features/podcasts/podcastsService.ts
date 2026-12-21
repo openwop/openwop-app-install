@@ -40,11 +40,13 @@ import { cleanContent, optionalCleanContent, optionalCleanString } from '../../h
 // `documents` gate this direct import would otherwise bypass (see
 // `getPublicEpisodeTranscript`).
 import { listVersions as listDocumentVersions, getDocument as getDocumentRecord } from '../documents/documentsService.js';
+import { parseTranscriptTurns, alignTranscriptTimings, parseOutlineSegments, buildChapters, type TimedSegment, type Chapter } from './podcastTranscriptFormats.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { registerSubjectEraser, subjectEraserRowGuard, type SubjectEraseReport, type SubjectEraserRowGuard } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms, mentionsSubject, ERASED, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
 import { rewriteRowsWithCas } from '../../host/subjectActorReattribution.js';
+import { isAssetServePath } from '../../host/assetServePath.js';
 
 /** One cast member — an opaque host-resolved `voiceId` (RFC 0105 does NOT enumerate
  *  voices) + persona text injected into the transcript prompt. */
@@ -94,6 +96,15 @@ export interface EpisodeClip {
   voiceId: string;
   url: string;
   mimeType: string;
+  /** ADR 0562 P1 — this clip's measured length in seconds (ms precision), set at
+   *  publish from the stored clip audio, never by a run (the run-lane surface
+   *  rebuilds clips without it). Feeds the timed transcript formats. Absent =
+   *  never measured or unmeasurable; a new clip list drops it with the clips. */
+  durationSeconds?: number;
+  /** ADR 0562 P2 — the 0-based outline segment of this clip's turn, when the
+   *  transcript node could number it (validated by the run-lane surface: an
+   *  integer 0–999). Feeds chapters. Absent = no chapters for this episode. */
+  segmentIndex?: number;
 }
 
 /** Tracks ONE generation run. The executor run is the source of truth for STATUS
@@ -134,6 +145,11 @@ export interface PodcastEpisode {
   publishedAt?: string;
   descriptionOverride?: string;
   explicitOverride?: boolean;
+  /** ADR 0562 P3 — `'ingest'`: the episode came in as uploaded audio through the AI
+   *  ingest lane, not from the generation pipeline. It has no show format
+   *  (`episodeProfileId` is `''`), one clip (the upload) and that upload as its
+   *  audio. Absent = generated. */
+  source?: 'ingest';
   createdAt: string;
   updatedAt: string;
 }
@@ -194,7 +210,7 @@ declareCollection('podcast-episode-profile', { // ADR 1169 P2
   owner: 'podcasts', description: 'A reusable podcast show format of an org: outline and transcript models, segment count, language, standing briefing and the cast it uses', tenantKey: 'id-prefix', pii: ['defaultBriefing'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the profile' }, references: [{ field: 'speakerProfileId', target: 'podcast-speaker-profile', onDelete: 'keep' }],
 });
 declareCollection('podcast-episode', { // ADR 1169 P2
-  owner: 'podcasts', description: 'One podcast episode generation: notebook, show format, title, briefing, run, outline, transcript and audio refs, clips, error, and its show, slug and publish state', tenantKey: 'id-prefix', pii: ['briefing'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the episode' }, references: [{ field: 'showId', target: 'podcasts:show', onDelete: 'unlink' }, { field: 'notebookId', target: 'projects:project', onDelete: 'keep' }, { field: 'episodeProfileId', target: 'podcast-episode-profile', onDelete: 'keep' }, { field: 'outlineDocRef', target: 'documents:doc', onDelete: 'keep' }, { field: 'transcriptDocRef', target: 'documents:doc', onDelete: 'keep' }, { field: 'audioMediaRef', target: 'media:asset', onDelete: 'keep' }],
+  owner: 'podcasts', description: 'One podcast episode, generated or brought in as uploaded audio: notebook, show format, title, briefing, description, run, outline, transcript and audio refs, clips (with their measured durations and outline segments), error, source, and its show, slug and publish state', tenantKey: 'id-prefix', pii: ['briefing', 'title', 'descriptionOverride'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the episode' }, references: [{ field: 'showId', target: 'podcasts:show', onDelete: 'unlink' }, { field: 'notebookId', target: 'projects:project', onDelete: 'keep' }, { field: 'episodeProfileId', target: 'podcast-episode-profile', onDelete: 'keep' }, { field: 'outlineDocRef', target: 'documents:doc', onDelete: 'keep' }, { field: 'transcriptDocRef', target: 'documents:doc', onDelete: 'keep' }, { field: 'audioMediaRef', target: 'media:asset', onDelete: 'keep' }],
 });
 declareCollection('podcasts:show', { // ADR 1169 P2
   owner: 'podcasts', description: 'A public podcast channel of an org: slug, title, author, description, language, image, category, owner name and email, directory links, feed guid, publish state and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'ownerEmail', 'ownerName', 'author'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the show; erasure scrubs the person and keeps the channel' }, references: [{ field: 'imageMediaRef', target: 'media:asset', onDelete: 'keep' }],
@@ -349,6 +365,76 @@ export async function createEpisode(
   return episode;
 }
 
+/**
+ * ADR 0562 P3 — the tracking record for an episode brought in as UPLOADED audio (the
+ * AI ingest lane; uploads only, so no fetch of any outside URL). The upload is the
+ * episode's one clip and its audio; the run transcribes it and drafts the title,
+ * description and chapters, and nothing of that reaches this row until a person
+ * approves the draft (`applyIngestDraft`). The caller has already checked that the
+ * asset is the tenant's own audio.
+ */
+export async function createIngestEpisode(
+  tenantId: string,
+  orgId: string,
+  input: { notebookId: string; title: string; audio: { url: string; mimeType: string } },
+): Promise<PodcastEpisode> {
+  // Only a root-relative host serve path is ever stored (it is rendered by the Studio
+  // player and the public feed): callers pass `ingestAudioAccess`'s canonical URL.
+  if (!isAssetServePath(input.audio.url)) throw new Error('createIngestEpisode: audio must be a host asset serve path');
+  const episode: PodcastEpisode = {
+    id: randomUUID(),
+    tenantId,
+    orgId,
+    notebookId: input.notebookId,
+    episodeProfileId: '',
+    title: cleanContent(input.title, TITLE_MAX, 'title', 'Untitled episode'),
+    clips: [{ speaker: '', voiceId: '', url: input.audio.url, mimeType: input.audio.mimeType }],
+    audioMediaRef: input.audio.url,
+    source: 'ingest',
+    createdAt: now(),
+    updatedAt: now(),
+  };
+  await episodes.put(episode);
+  return episode;
+}
+
+/** ADR 0562 P3 — what `applyIngestDraft` did. `not_ingest` = the row is a generated
+ *  episode (this write is only for the ingest lane); `invalid` = the title was empty
+ *  after cleaning. */
+export type IngestDraftWrite =
+  | { applied: true }
+  | { applied: false; reason: 'not_found' | 'not_ingest' | 'invalid' };
+
+/**
+ * ADR 0562 P3 — write an APPROVED ingest draft onto the episode: the title, the
+ * description (as `descriptionOverride`, what the feed and pages already read) and the
+ * transcript and outline Document refs. The run calls it only after the person's approval (inside `ingest-apply`),
+ * and the node re-validates the draft first; this re-bounds every string, so nothing
+ * longer than the fields the operator could type ever lands here.
+ */
+export async function applyIngestDraft(
+  tenantId: string,
+  id: string,
+  draft: { title: string; description: string; transcriptDocRef?: string; outlineDocRef?: string },
+): Promise<IngestDraftWrite> {
+  const e = await episodes.get(`${tenantId}:${id}`);
+  if (!e) return { applied: false, reason: 'not_found' };
+  if (e.source !== 'ingest') return { applied: false, reason: 'not_ingest' };
+  const title = cleanContent(draft.title, TITLE_MAX, 'title');
+  if (!title) return { applied: false, reason: 'invalid' };
+  const description = cleanContent(draft.description, TEXT_MAX, 'descriptionOverride');
+  const next: PodcastEpisode = {
+    ...e,
+    title,
+    ...(description ? { descriptionOverride: description } : {}),
+    ...(draft.transcriptDocRef ? { transcriptDocRef: draft.transcriptDocRef } : {}),
+    ...(draft.outlineDocRef ? { outlineDocRef: draft.outlineDocRef } : {}),
+    updatedAt: now(),
+  };
+  await episodes.put(next);
+  return { applied: true };
+}
+
 export async function getEpisode(tenantId: string, id: string): Promise<PodcastEpisode | null> {
   return (await episodes.get(`${tenantId}:${id}`)) ?? null;
 }
@@ -453,6 +539,16 @@ export async function recordEpisodeResult(
   // stale duration is a confidently wrong public claim. It re-measures on the
   // next publish flip.
   if (patch.audioMediaRef && patch.audioMediaRef !== e.audioMediaRef) delete next.durationSeconds;
+  // ADR 0562 P1 (review) — the clips' publish-measured durations are offsets into the
+  // audio they were measured against and line up with the transcript they were
+  // measured beside. New audio or a new transcript makes them stale, so they go
+  // with it: the timed transcript is then absent until the next publish re-measures,
+  // never old times served against new audio.
+  const audioChanged = Boolean(patch.audioMediaRef) && patch.audioMediaRef !== e.audioMediaRef;
+  const transcriptChanged = Boolean(patch.transcriptDocRef) && patch.transcriptDocRef !== e.transcriptDocRef;
+  if ((audioChanged || transcriptChanged) && next.clips.some((c) => c.durationSeconds !== undefined)) {
+    next.clips = next.clips.map(({ durationSeconds: _stale, ...c }) => c);
+  }
   // ADR 1115 D2 (audio provenance, architect finding 6) — new clips WITHOUT new audio
   // in the same patch mean the previous run's mix no longer matches what is stored. The
   // `mix` node writes clips, then the muxed audio; a mux that degrades (mixed codecs)
@@ -806,7 +902,18 @@ async function erasePodcastTextMentions(tenantId: string, forms: ReadonlySet<str
   let touched = 0;
   touched += await rewriteRowsWithCas(episodes, (r) => `${r.tenantId}:${r.id}`,
     (await episodes.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
-    (r) => (hits(r.briefing) ? { ...r, briefing: ERASED } : null), 'podcast-episode', guard);
+    (r) => {
+      // ADR 0562 P3 — an ingested episode's title and description are drafted from
+      // someone's recorded audio, so they are subject text like the briefing (a
+      // generated episode's are operator text, and the same rule is right for them).
+      if (!hits(r.briefing) && !hits(r.title) && !hits(r.descriptionOverride)) return null;
+      return {
+        ...r,
+        ...(hits(r.briefing) ? { briefing: ERASED } : {}),
+        ...(hits(r.title) ? { title: ERASED } : {}),
+        ...(hits(r.descriptionOverride) ? { descriptionOverride: ERASED } : {}),
+      };
+    }, 'podcast-episode', guard);
   touched += await rewriteRowsWithCas(episodeProfiles, (r) => `${r.tenantId}:${r.id}`,
     (await episodeProfiles.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
     (r) => (hits(r.defaultBriefing) ? { ...r, defaultBriefing: ERASED } : null), 'podcast-episode-profile', guard);
@@ -839,7 +946,7 @@ export async function setEpisodePublish(
   // description); `undefined` means "leave as stored". Without the null shape,
   // an unpublish→republish with "Inherit" selected silently kept the old
   // override while the UI claimed inheritance.
-  patch: { published: boolean; showId?: string; descriptionOverride?: string | null; explicitOverride?: boolean | null; durationSeconds?: number },
+  patch: { published: boolean; showId?: string; descriptionOverride?: string | null; explicitOverride?: boolean | null; durationSeconds?: number; clipDurations?: ReadonlyArray<number | undefined> },
 ): Promise<PodcastEpisode | null> {
   const e = await episodes.get(`${tenantId}:${id}`);
   if (!e) return null;
@@ -873,6 +980,16 @@ export async function setEpisodePublish(
   // Review F3 — null CLEARS: strip the field so inheritance genuinely resumes.
   if (patch.descriptionOverride === null) delete base.descriptionOverride;
   if (patch.explicitOverride === null) delete base.explicitOverride;
+  // ADR 0562 P1 — clip durations measured by the publish route, index-aligned to
+  // the clips it read. Applied only when the list still has that length (a run
+  // that replaced the clips mid-publish leaves the new clips unmeasured, which is
+  // honest), and only finite positive values.
+  if (patch.clipDurations && patch.clipDurations.length === e.clips.length) {
+    base.clips = e.clips.map((c, i) => {
+      const d = patch.clipDurations![i];
+      return typeof d === 'number' && Number.isFinite(d) && d > 0 ? { ...c, durationSeconds: Math.round(d * 1000) / 1000 } : c;
+    });
+  }
   const updated = base;
   await episodes.put(updated);
   return updated;
@@ -991,19 +1108,90 @@ export async function getPublicEpisodeTranscript(
   tenantId: string,
   episode: PodcastEpisode,
 ): Promise<{ text: string; truncated: boolean } | null> {
-  if (!episode.transcriptDocRef) return null;
+  return readPublicEpisodeDocument(tenantId, episode, episode.transcriptDocRef, PUBLIC_TRANSCRIPT_KIND);
+}
+
+/** The ONLY document kind the public chapter titles are read from — the kind
+ *  `feature.podcasts.nodes.outline` writes (ADR 0562 P2). */
+const PUBLIC_OUTLINE_KIND = 'podcast-outline';
+
+/**
+ * The one public read of an episode's Document (transcript or, ADR 0562 P2, the
+ * outline whose segment bullets title the chapters). The `M1` documents-toggle
+ * check, the `L5` kind check and the tenant + org re-check (both on the record and
+ * on `listVersions`) apply to every kind, so a deleted, erased or switched-off
+ * Document drops from every public lane at once. Bounded at PUBLIC_TRANSCRIPT_MAX.
+ */
+async function readPublicEpisodeDocument(
+  tenantId: string,
+  episode: PodcastEpisode,
+  ref: string | undefined,
+  kind: string,
+): Promise<{ text: string; truncated: boolean } | null> {
+  if (!ref) return null;
   // ADR 0819 §1 opt-out — a PUBLIC lane (tenant from the resource): ADR 0419 never paywalls a shopper/visitor on the operator's plan.
   const docsOn = await resolveToggle('documents', { tenantId });
   if (!docsOn?.enabled) return null;
-  const doc = await getDocumentRecord(tenantId, episode.orgId, episode.transcriptDocRef);
-  if (!doc || doc.kind !== PUBLIC_TRANSCRIPT_KIND) return null;
-  const list = await listDocumentVersions(tenantId, episode.orgId, episode.transcriptDocRef);
+  const doc = await getDocumentRecord(tenantId, episode.orgId, ref);
+  if (!doc || doc.kind !== kind) return null;
+  const list = await listDocumentVersions(tenantId, episode.orgId, ref);
   const latest = list[0]; // listVersions is newest-first
   const content = typeof latest?.content === 'string' ? latest.content.trim() : '';
   if (content.length === 0) return null;
   return content.length > PUBLIC_TRANSCRIPT_MAX
     ? { text: content.slice(0, PUBLIC_TRANSCRIPT_MAX), truncated: true }
     : { text: content, truncated: false };
+}
+
+/**
+ * ADR 0562 P2 — the public CHAPTERS (`chapters.json` + `<podcast:chapters>`).
+ * Titles are the outline Document's segment bullets, read only through
+ * `readPublicEpisodeDocument` (toggle, kind, tenant + org, erasure); start times
+ * are the cumulative measured durations of the clips, grouped by the segment the
+ * transcript node numbered each turn with. Null unless everything lines up
+ * (`buildChapters`); a truncated outline is never used. Requires the enclosure
+ * audio, since the times are offsets into it. Cheap preconditions first, so the
+ * feed reads no Document for an episode that could never have chapters.
+ */
+export async function getPublicEpisodeChapters(
+  tenantId: string,
+  episode: PodcastEpisode,
+): Promise<Chapter[] | null> {
+  if (!episode.outlineDocRef || !episode.audioMediaRef) return null;
+  if (!(typeof episode.durationSeconds === 'number' && episode.durationSeconds > 0)) return null;
+  const clips = episode.clips ?? [];
+  if (clips.length === 0 || clips.some((c) => typeof c.segmentIndex !== 'number' || !(typeof c.durationSeconds === 'number' && c.durationSeconds > 0))) return null;
+  const outline = await readPublicEpisodeDocument(tenantId, episode, episode.outlineDocRef, PUBLIC_OUTLINE_KIND);
+  if (!outline || outline.truncated) return null;
+  return buildChapters(parseOutlineSegments(outline.text), clips, episode.durationSeconds);
+}
+
+/**
+ * ADR 0562 P1 — the TIMED public transcript (`transcript.vtt` / `transcript.json`
+ * and the `<podcast:transcript>` feed tag). Reads the text ONLY through
+ * `getPublicEpisodeTranscript` (documents toggle, document kind, tenant + org,
+ * erasure all inherited), then aligns it to the clips measured at publish. Null
+ * unless everything lines up exactly (`alignTranscriptTimings`); a truncated
+ * transcript is never timed. Requires the episode's enclosure audio: the times
+ * are offsets into it.
+ *
+ * The cheap preconditions run first, so the feed's per-item call reads no
+ * Document for an episode that could never align.
+ */
+export async function getPublicEpisodeTimedTranscript(
+  tenantId: string,
+  episode: PodcastEpisode,
+): Promise<TimedSegment[] | null> {
+  if (!episode.transcriptDocRef || !episode.audioMediaRef) return null;
+  // The enclosure's own measured length is what anchors the clips' times to it.
+  if (!(typeof episode.durationSeconds === 'number' && episode.durationSeconds > 0)) return null;
+  const clips = episode.clips ?? [];
+  if (clips.length === 0 || clips.some((c) => !(typeof c.durationSeconds === 'number' && c.durationSeconds > 0))) return null;
+  const transcript = await getPublicEpisodeTranscript(tenantId, episode);
+  if (!transcript || transcript.truncated) return null;
+  const turns = parseTranscriptTurns(transcript.text);
+  if (!turns) return null;
+  return alignTranscriptTimings(turns, clips, episode.durationSeconds);
 }
 
 /** The public episode slug ↔ derived fallback (used when a legacy episode has no
@@ -1064,7 +1252,14 @@ export async function exportPodcastsSubject(tenantId: string, subjectKey: string
   const mentions: unknown[] = [];
   if (mention.length > 0) {
     for (const r of await episodes.listByPrefix(`${tenantId}:`)) {
-      if (r.tenantId === tenantId && hits(r.briefing)) mentions.push({ kind: 'episode', id: r.id, orgId: r.orgId, title: r.title, briefing: r.briefing });
+      // ADR 0562 P3 — the title and description too (the eraser blanks them).
+      if (r.tenantId === tenantId && (hits(r.briefing) || hits(r.title) || hits(r.descriptionOverride))) {
+        mentions.push({
+          kind: 'episode', id: r.id, orgId: r.orgId, title: r.title,
+          ...(r.briefing ? { briefing: r.briefing } : {}),
+          ...(r.descriptionOverride ? { description: r.descriptionOverride } : {}),
+        });
+      }
     }
     for (const r of await episodeProfiles.listByPrefix(`${tenantId}:`)) {
       if (r.tenantId === tenantId && hits(r.defaultBriefing)) mentions.push({ kind: 'episode-profile', id: r.id, orgId: r.orgId, name: r.name, defaultBriefing: r.defaultBriefing });

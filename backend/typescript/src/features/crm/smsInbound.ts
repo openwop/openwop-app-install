@@ -32,7 +32,7 @@ import { createLogger } from '../../observability/logger.js';
 import { applyKeywordConsent, classifyKeyword, type KeywordKind } from '../consent/keywordLadder.js';
 import { getConsent, recordClientChannelConsent } from '../consent/consentService.js';
 import { addSuppression, normalizeChannelAddress, removeSuppressionIf } from './suppressionService.js';
-import { resolveContactIdByIdentifier } from './contactIdentityService.js';
+import { resolveContactIdsByIdentifier } from './contactIdentityService.js';
 import { getSmsSender } from './smsSenders.js';
 
 const log = createLogger('features.crm.sms-inbound');
@@ -76,8 +76,9 @@ async function applyClaimed(tenantId: string, kind: KeywordKind, number: string,
   const binding = await getSmsSender(tenantId, to);
   const orgId = binding?.orgId;
   const scope = orgId ? { channel: 'sms' as const, senderOrgId: orgId } : { channel: 'sms' as const };
-  const contactId = await resolveContactIdByIdentifier(tenantId, 'phone', number);
-  const subjects = [number, ...(contactId ? [contactId] : [])];
+  // ADR 1256 P3 — a number can be a contact in several clients: a keyword reaches every
+  // one of them (a STOP or a refusal is the person's, D6; START checks them all).
+  const subjects = [number, ...await resolveContactIdsByIdentifier(tenantId, 'phone', number)];
   if (kind === 'opt-out') {
     await addSuppression(tenantId, number, 'unsubscribed', SMS_STOP_ACTOR, orgId ? `stop:${orgId}` : 'stop', scope);
     // ADR 0955 Q7 — a STOP to a client's number withdraws THAT client's grant too.

@@ -20,7 +20,7 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   loadFormContentPacks,
   reloadFormContentPacks,
@@ -45,6 +45,9 @@ const validTemplate = (over: Record<string, unknown> = {}) => ({
 });
 const manifest = (templates: unknown[]) => ({ name: 'test.forms', version: '1.0.0', kind: 'form-content', templates });
 
+// The catalog is process-global and an app boot fills it from the real packs: start
+// every case from the empty catalog a fresh process has (warm pool, ADR 1237 P2).
+beforeEach(() => { _resetFormContentRegistryForTest(); });
 afterEach(() => {
   _resetFormContentRegistryForTest();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });

@@ -25,7 +25,7 @@ import { listUnsubscribeHeaders } from './emailAdapter.js'; // ADR 0848 D7 — c
 import { assertSmtpDialAllowed } from './smtpEgress.js';
 import { resolveConnectionCredential } from '../features/connections/connectionsService.js';
 import { stampConnectionUse } from './connectionInjection.js';
-import { recordSend } from './emailSentLedger.js';
+import { recordSend, sendTag } from './emailSentLedger.js';
 import { createLogger } from '../observability/logger.js';
 import { OpenwopError } from '../types.js';
 
@@ -109,13 +109,33 @@ export type SmtpFailureClass = 'auth' | 'connect' | 'timeout' | 'rejected' | 'ot
 
 // nodemailer's `err.code` values (dist/cjs/errors.js), plus the raw Node socket
 // codes a dial can surface before nodemailer wraps them.
+//
+// Post-merge review of #7105 — ESOCKET, ECONNECTION and a raw ECONNRESET are NOT `connect`
+// on their own: nodemailer raises them for a connection that drops at ANY point, after
+// DATA included (`_onSocketError`, "Server closed the connection"), when the server may
+// already have queued the message. They are `connect` only when the socket error under
+// them is a failed dial (`originalCode`, see `DIAL_CODES`); otherwise they are `other`,
+// and `smtpFailureMayHaveDelivered` sends `other` down the unconfirmed path.
 const FAILURE_BY_CODE: Readonly<Record<string, SmtpFailureClass>> = {
   EAUTH: 'auth', ENOAUTH: 'auth', EOAUTH2: 'auth',
-  ECONNECTION: 'connect', ESOCKET: 'connect', EDNS: 'connect', ETLS: 'connect', EPROXY: 'connect',
-  ECONNREFUSED: 'connect', ECONNRESET: 'connect', ENOTFOUND: 'connect', EHOSTUNREACH: 'connect', ENETUNREACH: 'connect',
+  EDNS: 'connect', ETLS: 'connect', EPROXY: 'connect',
+  ECONNREFUSED: 'connect', ENOTFOUND: 'connect', EAI_AGAIN: 'connect', EHOSTUNREACH: 'connect', ENETUNREACH: 'connect',
   ETIMEDOUT: 'timeout',
   EENVELOPE: 'rejected', EMESSAGE: 'rejected', EMAXRECIPIENTS: 'rejected', EREQUIRETLS: 'rejected',
 };
+
+/** The socket codes of a dial that never connected: nothing was sent. */
+const DIAL_CODES: ReadonlySet<string> = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH']);
+/** nodemailer's wrappers for a socket that failed or closed, at any point of the conversation. */
+const SOCKET_WRAPPER_CODES: ReadonlySet<string> = new Set(['ESOCKET', 'ECONNECTION']);
+
+/** ADR 1266 D2 — nodemailer names which timeout fired (`err.timeoutType`). Only a
+ *  socket timeout can come after the message was handed over; the connect, greeting
+ *  and TLS-upgrade timeouts fire before anything is sent. */
+export function smtpTimeoutAfterConnect(err: unknown): boolean {
+  const t = err && typeof err === 'object' ? (err as { timeoutType?: unknown }).timeoutType : undefined;
+  return t !== 'CONNECT_TIMEOUT' && t !== 'GREETING_TIMEOUT' && t !== 'UPGRADE_TIMEOUT';
+}
 
 /** The server's SMTP reply code when nodemailer recorded one, else undefined. */
 function smtpResponseCode(err: unknown): number | undefined {
@@ -134,7 +154,22 @@ export function classifySmtpFailure(err: unknown): SmtpFailureClass {
   const rc = smtpResponseCode(err);
   if (rc === 530 || rc === 534 || rc === 535 || rc === 454) return 'auth';
   if (rc !== undefined && rc >= 400) return 'rejected';
+  if (typeof code === 'string' && SOCKET_WRAPPER_CODES.has(code)) {
+    const original = (err as { originalCode?: unknown }).originalCode;
+    if (typeof original === 'string' && DIAL_CODES.has(original)) return 'connect';
+  }
   return 'other';
+}
+
+/** Post-merge review of #7105 — may the server have queued the message before this error?
+ *  Only a failure that provably came before the message (a failed dial, DNS, TLS, auth, a
+ *  server refusal with a reply code, or a connect/greeting/upgrade timeout) is a plain
+ *  failure that may be retried. A socket timeout, a dropped connection and anything
+ *  unrecognised may have delivered it, so the send is unconfirmed and never sent again. */
+export function smtpFailureMayHaveDelivered(err: unknown): boolean {
+  const failure = classifySmtpFailure(err);
+  if (failure === 'timeout') return smtpTimeoutAfterConnect(err);
+  return failure === 'other';
 }
 
 /**
@@ -205,7 +240,13 @@ export async function sendViaSmtp(
     ...(args.text !== undefined ? { text: args.text } : {}),
     ...(args.html !== undefined ? { html: args.html } : {}),
     ...(args.replyTo ? { replyTo: args.replyTo } : {}),
-    ...(lu ? { headers: lu } : {}),
+    // ADR 1266 D1 — the send tag, on every SMTP message (and as an SES message tag,
+    // which SES event publishing echoes when the connection uses a configuration set).
+    headers: {
+      ...(lu ?? {}),
+      'X-OpenWOP-Send': sendTag(ledgerKey),
+      ...(/\.amazonaws\.com$/i.test(cfg.host) ? { 'X-SES-MESSAGE-TAGS': `owp_send=${sendTag(ledgerKey)}` } : {}),
+    },
   };
   let info: { messageId?: string };
   try {
@@ -224,6 +265,10 @@ export async function sendViaSmtp(
       reasonCode: `smtp_${failure}`,
       ...(responseCode !== undefined ? { responseCode } : {}),
     });
+    // ADR 1266 D2 — a socket timeout can strike after DATA, when the server may already
+    // have queued the message. A connect, greeting or TLS timeout sent nothing.
+    // Post-merge review of #7105 — and so can a connection that drops after the greeting.
+    if (smtpFailureMayHaveDelivered(err)) return { sent: false, provider, error: 'email_unconfirmed' };
     return { sent: false, provider, error: 'email_request_failed', ...(failure === 'rejected' ? { rejected: true as const } : {}) };
   }
 

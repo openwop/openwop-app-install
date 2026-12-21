@@ -189,7 +189,8 @@ describe('ADR 0922 D5 — preview and write', () => {
     const original = (await getTemplate(TENANT, orgA, templateId))!;
     const campaign = await createCampaign({ tenantId: TENANT, orgId: orgA, templateId, createdBy: editor });
     await setEmailSender(TENANT, orgA, { senderAddress: 'news@client.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, editor);
-    const contact = await createContact({ tenantId: TENANT, name: 'Recipient', email: 'recipient@client.test', stage: 'lead' });
+    // ADR 1256 P4 — a client's campaign reaches only that client's contacts.
+    const contact = await createContact({ tenantId: TENANT, orgId: orgA, name: 'Recipient', email: 'recipient@client.test', stage: 'lead' });
     await recordConsent({ tenantId: TENANT, subjectKey: contact.contactId, categories: { marketing: true, 'marketing.email': true }, source: 'test' });
     const priorLinkBase = process.env.OPENWOP_EMAIL_LINK_BASE_URL;
     process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';

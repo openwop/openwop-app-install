@@ -19,6 +19,7 @@
 import { OpenwopError } from '../types.js';
 import type { HostAdapterSuite } from './index.js';
 import type { Storage } from '../storage/storage.js';
+import type { PlanExemptScope } from './operatorPlanExemption.js';
 import { getRosterEntry } from './rosterService.js';
 import { applyBoardCommand, getBoard, moveCard, setCardLastRun, notifyBoardChanged, todoColumnOf, workingColumnOf } from './kanbanService.js';
 import { startWorkflowRun } from './runStarter.js';
@@ -78,6 +79,11 @@ export interface ApprovalDecisionCtx {
    *  from `(tenantId, decidedBy)` alone (commerce-listing-publish). Ignored by
    *  every tenant-scoped kind. */
   decidedBySuperadmin?: boolean;
+  /** CC-GATE-3 (#7180 review) — the decider's ADR 1108 plan exemption, built at the
+   *  HTTP boundary (`planExemptScopeOfRequest`) only for the listed operator, so a
+   *  kind whose gate is an access read (the cms approval gate) reads the same answer
+   *  the decider's own publish did. Re-checked downstream (`operatorPlanExempt`). */
+  decidedByPlanExemption?: PlanExemptScope;
   /** ADR 0878 D6 — every spelling of the decider (`callerSubjectSpellings`), so an
    *  org-scoped decision matches the member row however it is keyed. Absent ⇒
    *  `[decidedBy]`. */
@@ -427,7 +433,7 @@ export type FeatureApprovalHandler = (
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string; isSuperadmin?: boolean; expectedDefinitionHash?: string; expectedChangeSetHash?: string; expectedContentHash?: string; clientVoter?: { approverId: string; sentBy: string } },
+  opts: { decidedByUserId?: string; note?: string; isSuperadmin?: boolean; expectedDefinitionHash?: string; expectedChangeSetHash?: string; expectedContentHash?: string; clientVoter?: { approverId: string; sentBy: string }; exemption?: PlanExemptScope },
 ) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
 
 /** One feature kind's decision recipe — everything the shared dispatcher needs to
@@ -442,7 +448,7 @@ export interface FeatureKindDispatch {
   /** Extra handler opts derived from the decision context —
    *  commerce-listing-publish threads `isSuperadmin`; composed-workflow
    *  threads `expectedDefinitionHash` (ADR 0473). */
-  handlerOpts?: (ctx: DispatchCtx) => { isSuperadmin?: boolean; expectedDefinitionHash?: string; expectedChangeSetHash?: string; expectedContentHash?: string; clientVoter?: { approverId: string; sentBy: string } };
+  handlerOpts?: (ctx: DispatchCtx) => { isSuperadmin?: boolean; expectedDefinitionHash?: string; expectedChangeSetHash?: string; expectedContentHash?: string; clientVoter?: { approverId: string; sentBy: string }; exemption?: PlanExemptScope };
   /** Extra result fields echoed to the caller (pageId / strategyId / the
    *  composed-workflow runId). Receives the DECIDED row (post-handler), so
    *  fields the handler attaches (`runId`) are visible. */
@@ -475,7 +481,8 @@ const KIND_DISPATCH = {
     result: (a) => ({ pageId: a.pageId }),
     // MyndHyve B2 — the handler lets a superadmin decide on the reserved system
     // site only (ADR 0027 authority); every real org still needs the org scope.
-    handlerOpts: (ctx) => (ctx.decidedBySuperadmin ? { isSuperadmin: true } : {}),
+    // CC-GATE-3 — the decider's exemption, for the self-approval gate read.
+    handlerOpts: (ctx) => ({ ...(ctx.decidedBySuperadmin ? { isSuperadmin: true } : {}), ...(ctx.decidedByPlanExemption ? { exemption: ctx.decidedByPlanExemption } : {}) }),
   },
   // ADR 0905 D3 — email-campaign-send: the email handler moves the campaign to
   // `approved` (approve) or back to a draft with the reviewer's note (reject).

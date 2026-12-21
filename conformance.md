@@ -510,3 +510,91 @@ runs end to end, including a replay fork.
 - `drop-max-tokens` → `params-in-key`;
 - `nonce` → `key-stable`;
 - `model` → `key-portable`.
+
+## RFC 0256 — tool-turn contract (phase 2a, 2026-12-20)
+
+**Status: NOT advertised.** `aiProviders.toolAdmission` is absent from
+discovery, and the `conformance-tool-turn` fixture is withheld from
+`conformanceFixtures` (`host/toolAdmission.ts`). fixtures.md forbids listing
+the fixture without the flag. Phase 2b turns both on together.
+
+**Fixture node.** `conformance.callai.tool-loop` registers only with the
+conformance nodes (`bootstrap/conformanceToolTurnFixture.ts`). It runs the
+production loop (`runToolLoop` → `runChatToolLoop`) against the conformance
+mock, with the agent runner's wiring:
+- the run-lane capability firewall;
+- the replay guard;
+- the ADR 1009 untrusted mark before every tool;
+- `runClarifyingDispatch`.
+
+The mock serves the fixture's script one entry per model round, and the last
+entry repeats. `provider-tool` makes one POST through `guardedEgressFetch`,
+behind the ADR 1012 `network-egress` guard. The node outputs
+`admissions[] {channel, outcome, tool}` from an observation-only hook in the loop.
+
+**Admission order (§B, Amendment 1).** Completion, name and arguments come
+before every gate, as RFC 0256 requires. After them this host checks, in order:
+
+1. **completion:** a round that stopped on length or a content filter
+   dispatches nothing (`invalid` / `refused`);
+2. **name:** the allowlist, the repeated-refusal cap, then the conversation
+   tool scope (`refused`);
+3. **arguments:** schema validation, then the compaction-marker check
+   (`invalid`);
+4. a per-call decline (`refused`);
+5. the ADR 0132 conversation scope-approval gate (`held`);
+6. the ADR 0102 permission guardrail (`refused` when enforcing);
+7. the capability firewall: the trust and combination gate (`refused` /
+   `held`);
+8. the repeat guard (`suppressed-repeat`);
+9. the single-use approval claim (`refused` if lost);
+10. dispatch, recorded as `executed`.
+
+A clarification ask that is accepted ends the turn (`ended-turn`).
+
+**Trust (§C).** The untrusted bit is coarse: after any tool output, the run is
+marked untrusted (ADR 1009). Content-level `contentTrust` claims are not read,
+so a forged claim cannot lift it.
+
+**Local results** (suite 2.51.0, advert flipped on for the measurement only,
+one leg per run):
+
+| Scenario / leg | Result |
+|---|---|
+| admission-order · truncated | pass |
+| admission-order · inline-text | pass |
+| admission-order · args-first | pass |
+| admission-order · unknown-name | pass |
+| admission-order · refusal | pass |
+| trust-approver · held after an untrusted read | **FAIL**: the run completed and the write executed |
+| trust-approver · second principal | blocked (no `OPENWOP_TEST_SECOND_PRINCIPAL_API_KEY`) |
+| trust-approver · token path | blocked (depends on the held leg) |
+| trust-approver · bound person releases | blocked (depends on the held leg) |
+| tool-clarification · ask after the earlier call returns | **FAIL**: suite bug, see below |
+| tool-turn-replay, tool-turn-recovery, provider-tool-suppressed | inapplicable (`turnReplay` and a `providerExecuted` seam are not advertised) |
+
+**Why trust-approver fails.**
+- With no tenant firewall rules (`defaultCapabilityRules()` is empty;
+  default-allow), the run lane does not hold a write after an untrusted read.
+- Where a run-lane call IS held, the turn ends `escalated` (ADR 0150). It does
+  not suspend on a creator-bound approval interrupt that can resume.
+- Binding the approver to a named person is ADR 1009 P2.
+
+These are host seams and need no spec change. Tracked in ADR 1011
+§"RFC 0256 phase 2a".
+
+**Suite mismatch, reported upstream.** In suite 2.51.0,
+`lib/tool-turn-witness.ts` filters the run log for the v1 type names
+`agent.toolCalled` and `agent.toolReturned` (`observe`, and `judgeClarification`).
+A major-2 log carries the codemap's `agent.tool-called` and
+`agent.tool-returned`. Other scenarios map the name through
+`PROFILE.eventType` (for example `v2-budget-accounting`).
+- Against this host, `calls[]` is therefore always empty, and the
+  clarification leg cannot pass.
+- The "no `agent.toolCalled`" halves of the inline-text and unknown-name legs
+  pass vacuously. Their admission halves are real.
+
+**Lane note.** One full `--filter "RFC 0256"` run sees `EADDRINUSE` on the
+pinned receiver port from the second receiver-using leg on. The lane pins
+`OPENWOP_WEBHOOK_RECEIVER_PORT`, and the scenario holds each leg's receiver
+until `afterAll`. Each leg passes when run alone.

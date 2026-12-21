@@ -13,7 +13,7 @@
 
 import { registerCampaignBriefErasure } from './erasure.js';
 import type { BackendFeature } from '../types.js';
-import { KERNEL_WORKFLOWS, MARKET_INTEL_WORKFLOWS } from './intelWorkflows.js';
+import { BRIEF_SEEDS_WORKFLOWS, COPY_BANK_WORKFLOWS, KERNEL_WORKFLOWS, MARKET_INTEL_WORKFLOWS } from './intelWorkflows.js';
 import { registerWorkflowsFeature } from '../../host/workflowFeatureGate.js';
 import { registerCampaignBriefRoutes } from './routes.js';
 import { registerCampaignBriefAgentTools } from './agentTools.js';
@@ -26,12 +26,14 @@ import { exportCampaignBriefData } from './dataExport.js';
 
 export const campaignBriefFeature: BackendFeature = {
   id: 'campaign-brief',
+  // ADR 1270 — the copy-bank chain, registered by the feature that owns it (ADR 1031 P2).
+  chainBackedWorkflows: [...COPY_BANK_WORKFLOWS, ...BRIEF_SEEDS_WORKFLOWS],
   registerRoutes: (deps) => {
     registerFeatureDataExporter('campaign-brief', exportCampaignBriefData); // ADR 0820 §7 — read-only export, served after a plan lapse
     registerCampaignBriefErasure(); // Data A+ / ADR 0464 census wave F — tombstone the author, keep the org's rows
     // ADR 0820 §7 / G6 — this feature OWNS its chain-backed workflows (registered
     // in `features/index.ts`): every launch resolves 'campaign-brief' (toggle + plan).
-    registerWorkflowsFeature([...KERNEL_WORKFLOWS, ...MARKET_INTEL_WORKFLOWS].map((w) => w.workflowId), 'campaign-brief');
+    registerWorkflowsFeature([...KERNEL_WORKFLOWS, ...MARKET_INTEL_WORKFLOWS, ...COPY_BANK_WORKFLOWS, ...BRIEF_SEEDS_WORKFLOWS].map((w) => w.workflowId), 'campaign-brief');
     registerCampaignBriefRoutes(deps);
     // CFP-1 — the Campaign Brief Strategist's chat tools: reads (get-brief,
     // validate) + the two pipeline igniters (research.run → market-intel,
@@ -60,7 +62,7 @@ export const campaignBriefFeature: BackendFeature = {
   },
   // The writes a run makes on a brief need the bar their routes set; reads stay at
   // membership. Rows named by id are scoped inside the surface (`mayUseOrg`).
-  surface: { id: 'campaign-brief', build: buildCampaignBriefSurface, orgPolicy: { methodScopes: { setKernel: 'workspace:write', markKernelReview: 'workspace:write', persistVoc: 'workspace:write', persistAngles: 'workspace:write', persistTargeting: 'workspace:write' } } },
+  surface: { id: 'campaign-brief', build: buildCampaignBriefSurface, orgPolicy: { methodScopes: { setKernel: 'workspace:write', markKernelReview: 'workspace:write', persistVoc: 'workspace:write', persistAngles: 'workspace:write', persistTargeting: 'workspace:write', persistCopyBank: 'workspace:write' } } },
   requiredPacks: [
     'feature.campaign-brief.nodes',
     'vendor.openwop-app.campaign-brief.agents',

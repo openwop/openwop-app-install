@@ -85,6 +85,12 @@ const HOST_OWNED_OPERANDS: Record<string, Record<string, string>> = {
     'result.message': 'the campaign render core — its literal repair sentences and the surface\'s own OpenwopError text; 14\'s decision 2026-10-28: host repair text stays outside the fence',
   },
   'features/email/agentTools.ts': { 'campaign.status': 'a stored email campaign status — the closed campaign-status union' },
+  // ADR 1270 P2 (#7167 landing) — the copy-bank tool forwards the shared start's refusal.
+  'features/campaign-brief/agentTools.ts': {
+    // ADR 1272 — the seeds tool forwards the shared start's refusal the same way.
+    'runSeedsRunTool#started.message': '`startBriefSeedsRun` (briefSeeds.ts) `BriefSeedsRefusal.message` and the ingest_failed/start_failed messages: literal sentences only, no interpolation; the KB\'s own refusal text goes through `untrustedToolError`',
+    'runCopyBankTool#started.message': '`startCopyBankRun` (copyBankStart.ts) `CopyBankRefusal.message`: literal sentences, interpolating only a `COPY_BANK_COUNT_INPUTS` key and the `COPY_BANK_MAX_PER_FORMAT` constant, never the model\'s value',
+  },
 };
 /** ADR 1031 P2 — plus each feature package's reviewed operands (`ratchetTables.json`, `toc2cd11.hostOperands`). */
 const HOST_OPERANDS: Record<string, Record<string, string>> = { ...HOST_OWNED_OPERANDS, ...declaredPathTable<Record<string, string>>('toc2cd11.hostOperands') };

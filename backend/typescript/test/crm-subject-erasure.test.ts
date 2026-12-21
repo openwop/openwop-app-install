@@ -115,14 +115,14 @@ describe('CRM-2 — the contact record itself', () => {
 
   it('the cdp:contact-ident index — whose KEY is the address — is gone', async () => {
     const contactId = await seedContact();
-    expect(await resolveContactIdByIdentifier(T, 'email', EMAIL), 'precondition').toBe(contactId);
+    expect(await resolveContactIdByIdentifier(T, 'email', EMAIL, {}), 'precondition').toBe(contactId);
 
     await eraseCrmSubject(T, contactId);
     expect(
-      await resolveContactIdByIdentifier(T, 'email', EMAIL),
+      await resolveContactIdByIdentifier(T, 'email', EMAIL, {}),
       'the erased person must not stay resolvable by the address they asked to have removed',
     ).toBeNull();
-    expect(await resolveContactIdByIdentifier(T, 'phone', '+15550109999')).toBeNull();
+    expect(await resolveContactIdByIdentifier(T, 'phone', '+15550109999', {})).toBeNull();
   });
 
   it("another tenant's contact with the SAME address is untouched", async () => {
@@ -132,7 +132,7 @@ describe('CRM-2 — the contact record itself', () => {
 
     const other = await getContact(theirs);
     expect(other!.email, 'erasure is tenant-scoped').toBe(EMAIL);
-    expect(await resolveContactIdByIdentifier(OTHER, 'email', EMAIL)).toBe(theirs);
+    expect(await resolveContactIdByIdentifier(OTHER, 'email', EMAIL, {})).toBe(theirs);
   });
 
   it('a subject key from another identity space matches nothing (a harmless no-op)', async () => {
@@ -425,7 +425,7 @@ describe('CRM-2 / B2 — a RETRY after a partial failure must still erase', () =
 
     // And the contact + its identifier index are finished too.
     expect((await getContact(contactId))!.name).toBe(ERASED_VALUE);
-    expect(await resolveContactIdByIdentifier(T, 'email', EMAIL)).toBeNull();
+    expect(await resolveContactIdByIdentifier(T, 'email', EMAIL, {})).toBeNull();
   });
 
   it('a run that reports COMPLETE leaves no row still matching the address', async () => {

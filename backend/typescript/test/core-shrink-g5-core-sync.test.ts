@@ -29,6 +29,7 @@ import { checkCoreSync, checkCoreSyncList, checkForkCore, loadCoreDelta, generat
 import { upstreamCoreStamp, verifyStamp, coreDigest } from '../../../scripts/lib/stamp-upstream-core.mjs';
 import { forkSignal } from '../../../scripts/lib/fork-signal.mjs';
 import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
+import { IS_FORK, expectReadsAsUpstreamOrNamedFork } from './helpers/forkAware.js';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
@@ -148,8 +149,12 @@ describe('fork detection and the fork check (fixture repos)', () => {
 
 describe("this tree's files", () => {
   it('openwop-app reads as upstream and is green', () => {
-    expect(forkSignal(REPO)).toEqual([]);
-    const r = checkCoreSyncList({ coreDeltaPath: join(tmp, 'absent.json'), upstreamCorePath: join(tmp, 'absent-stamp.json') });
+    expectReadsAsUpstreamOrNamedFork(REPO);
+    // ADR 1241 G4 fork overlay (2026-12-20): in a fork that runs this file, the fork's
+    // OWN stamp and delta must pass G5 (upstream has neither, so it reads absent paths).
+    const r = IS_FORK
+      ? checkCoreSyncList()
+      : checkCoreSyncList({ coreDeltaPath: join(tmp, 'absent.json'), upstreamCorePath: join(tmp, 'absent-stamp.json') });
     expect(r.errors).toEqual([]);
   });
 

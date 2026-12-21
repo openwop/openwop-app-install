@@ -13,15 +13,30 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { addDomain, verifyDomain, invalidateHostCache, __resetCustomDomains } from '../src/host/customDomains.js';
+import { addDomain, verifyDomain, removeDomain, invalidateHostCache, getDomain, listDomains, __resetCustomDomains } from '../src/host/customDomains.js';
+import type { EdgeCertificateProvider } from '../src/host/edgeCertificates/port.js';
 import { __resetCustomDomainRateLimitsForTests } from '../src/middleware/customDomain.js';
-import { createForm, listSubmissions, setFormStatus, updateForm, type FormDef } from '../src/features/forms/formsService.js';
+import { createForm, listSubmissions, redirectTarget, setFormStatus, updateForm, type FormDef } from '../src/features/forms/formsService.js';
 import { getContact } from '../src/features/crm/contactsService.js';
 import { hostExtStorage } from '../src/host/hostExtPersistence.js';
+
+// #7111 review — `failDomainReads.on` makes `listDomains` throw, to show a failed
+// read after the lead is stored gives the link, not a 500. Off, it is the real one.
+const failDomainReads = vi.hoisted(() => ({ on: false }));
+vi.mock('../src/host/customDomains.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/host/customDomains.js')>();
+  return {
+    ...real,
+    listDomains: async (...args: Parameters<typeof real.listDomains>) => {
+      if (failDomainReads.on) throw new Error('storage blip');
+      return real.listDomains(...args);
+    },
+  };
+});
 
 let BASE = ''; let PORT = 0; let server: http.Server;
 const prevBase = process.env.OPENWOP_PUBLIC_BASE_URL;
@@ -346,6 +361,48 @@ describe('a published form on a custom domain', () => {
     expect(help.body).toContain('Default thanks.');
     expect(help.body).not.toContain('data-owp-form-ending-link');
   });
+
+  it('FRM-03: an ending sends the visitor on by itself only to a live domain of this client, checked again at each submit', async () => {
+    const s = await site();
+    const sales = { when: { type: 'equals', left: 'fields.topic', right: 'Sales' }, message: 'Booking you in.' } as const;
+    // Saving: another address, or one with no link, is refused in words.
+    const elsewhere = await updateForm(s.tenantId, s.orgId, s.form.formId, { endings: [{ ...sales, linkUrl: 'https://example.com/book', redirect: true }] }).catch((e: unknown) => e as { details?: { reason?: string; hostname?: string } });
+    expect(elsewhere).toMatchObject({ details: { reason: 'ending_redirect_domain', hostname: 'example.com' } });
+    await expect(updateForm(s.tenantId, s.orgId, s.form.formId, { endings: [{ ...sales, redirect: true }] })).rejects.toMatchObject({ details: { reason: 'ending_redirect_no_link' } });
+    // Another client's live domain, in the same workspace, is not this client's.
+    const otherHost = `other-${seq}.acme.test`;
+    const otherAdded = await addDomain({ tenantId: s.tenantId, orgId: `${s.orgId}-other`, createdBy: 'u', hostname: otherHost });
+    await verifyDomain(s.tenantId, `${s.orgId}-other`, otherHost, async () => [[otherAdded.verificationToken]]);
+    await expect(updateForm(s.tenantId, s.orgId, s.form.formId, { endings: [{ ...sales, linkUrl: `https://${otherHost}/x`, redirect: true }] })).rejects.toMatchObject({ details: { reason: 'ending_redirect_domain' } });
+    // A domain of this client that is not verified yet is not one either.
+    const pendingHost = `pending-${seq}.acme.test`;
+    await addDomain({ tenantId: s.tenantId, orgId: s.orgId, createdBy: 'u', hostname: pendingHost });
+    await expect(updateForm(s.tenantId, s.orgId, s.form.formId, { endings: [{ ...sales, linkUrl: `https://${pendingHost}/x`, redirect: true }] })).rejects.toMatchObject({ details: { reason: 'ending_redirect_domain' } });
+    // The same check runs when a form is first created.
+    await expect(createForm({ tenantId: s.tenantId, orgId: s.orgId, title: 'New', fields: FIELDS, createdBy: 'u', endings: [{ ...sales, linkUrl: 'https://example.com/book', redirect: true }] })).rejects.toMatchObject({ details: { reason: 'ending_redirect_domain' } });
+    // A second live domain of this client: allowed.
+    const thanks = `thanks-${seq}.acme.test`;
+    const added = await addDomain({ tenantId: s.tenantId, orgId: s.orgId, createdBy: 'u', hostname: thanks });
+    await verifyDomain(s.tenantId, s.orgId, thanks, async () => [[added.verificationToken]]);
+    invalidateHostCache();
+    const target = `https://${thanks}/booked?from=form`;
+    await updateForm(s.tenantId, s.orgId, s.form.formId, { endings: [{ ...sales, linkUrl: target, redirect: true }] });
+    const page = await raw('GET', PAGE, s.host);
+    const sent = await post(s.host, PAGE, readForm(page.body), { f_name: 'Ed', f_email: 'ed@lead.test', f_topic: 'Sales', f_company: 'Acme' });
+    expect(sent.status, sent.body.slice(0, 300)).toBe(303);
+    expect(sent.headers.location).toBe(target);
+    expect((await rows(s)).length, 'the lead is stored before the visitor is sent on').toBe(1);
+    // An answer that reaches no redirecting ending gets the page as before.
+    const help = await post(s.host, PAGE, readForm(page.body), { f_name: 'Flo', f_email: 'flo@lead.test', f_topic: 'Help' });
+    expect(help.status).toBe(200);
+    // The domain is removed after the ending was saved: the visitor gets the link to click instead.
+    expect(await removeDomain(s.tenantId, s.orgId, thanks, null)).toBe('deleted');
+    invalidateHostCache();
+    const later = await post(s.host, PAGE, readForm((await raw('GET', PAGE, s.host)).body), { f_name: 'Gus', f_email: 'gus@lead.test', f_topic: 'Sales', f_company: 'Acme' });
+    expect(later.status).toBe(200);
+    expect(later.headers.location).toBeUndefined();
+    expect(later.body).toContain(`<a href="${target.replace('&', '&amp;')}" rel="noopener" data-owp-form-ending-link>`);
+  });
 });
 
 // ADR 0558 — a multi-page form with no script: every step is a named
@@ -423,5 +480,51 @@ describe('the post reaches only this page\'s own form', () => {
     expect(bot.body).not.toContain('<form');
     expect(bot.headers['cache-control']).toMatch(/^public/);
     expect(await rows(s)).toEqual([]);
+  });
+});
+
+// Fix-forward for the post-merge review of #7111. `redirectTarget` uses the ONE
+// shared serving predicate (`isServingDomain`, ADR 0948 P6a): a domain being
+// removed whose edge certificate is still releasing keeps `status: 'live'` but no
+// longer serves. And it runs after the lead is stored, so a failed domain read is
+// the link to click (null), never a thrown error.
+// Sabotage: put `.filter((d) => d.status === 'live')` back in `liveHostsOf` and
+// the releasing case reds; drop the try/catch in `redirectTarget` and the failed
+// read case rejects.
+describe('FRM-03 redirectTarget — the serving predicate and a failed read', () => {
+  const provider = (releaseOk: boolean): EdgeCertificateProvider => ({
+    id: 'gcp-certificate-manager',
+    async prepare(h) { return { done: true, value: { handle: { dnsAuthName: `auth:${h}` }, dnsRecords: [] } }; },
+    async issue(h, handle) { return { done: true, value: { ...handle, certName: `cert:${h}`, mapEntryName: `entry:${h}` } }; },
+    async status() { return { tls: 'awaiting_dns' }; },
+    async release() { return releaseOk ? 'released' : 'partial'; },
+  });
+  const liveWithEdge = async (tenantId: string, orgId: string, host: string): Promise<void> => {
+    await addDomain({ tenantId, orgId, createdBy: 'u', hostname: host });
+    const [row] = (await listDomains(tenantId, orgId)).filter((d) => d.hostname === host);
+    await verifyDomain(tenantId, orgId, host, async () => [[row!.verificationToken]], provider(true));
+  };
+
+  it('a live domain is a target; one being removed, still releasing its certificate, is not, though its status reads live', async () => {
+    const form = { tenantId: 't-frm-serving', orgId: `o-frm-${seq++}` };
+    const host = `releasing-${seq}.frm.test`;
+    const ending = { linkUrl: `https://${host}/booked`, redirect: true as const };
+    await liveWithEdge(form.tenantId, form.orgId, host);
+    expect(await redirectTarget(form, ending)).toBe(ending.linkUrl);
+    expect(await removeDomain(form.tenantId, form.orgId, host, provider(false))).toBe('releasing');
+    const row = await getDomain(form.tenantId, form.orgId, host);
+    expect([row?.status, row?.edge?.tls], 'only the edge state tells').toEqual(['live', 'releasing']);
+    expect(await redirectTarget(form, ending)).toBeNull();
+  });
+
+  it('a failed domain read gives the link to click, never a thrown error', async () => {
+    const form = { tenantId: 't-frm-serving', orgId: `o-frm-${seq++}` };
+    const host = `blip-${seq}.frm.test`;
+    const ending = { linkUrl: `https://${host}/booked`, redirect: true as const };
+    await liveWithEdge(form.tenantId, form.orgId, host);
+    failDomainReads.on = true;
+    try {
+      expect(await redirectTarget(form, ending)).toBeNull();
+    } finally { failDomainReads.on = false; }
   });
 });

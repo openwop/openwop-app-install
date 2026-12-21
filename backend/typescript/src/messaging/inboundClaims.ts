@@ -23,7 +23,7 @@ interface RelayInboundClaim { key: string; relayId: string; tenantId: string; cl
 
 const claims = new DurableCollection<RelayInboundClaim>('messaging:inbound-claim', (c) => c.key, undefined, (c) => c.tenantId);
 declareCollection('messaging:inbound-claim', { // ADR 1169 P2
-  owner: 'host', description: 'The dedup claim of one inbound relay message, keyed by device, conversation (the external contact id) and platform message id', tenantKey: 'indexed', pii: ['key'], erasure: 'eraser', retention: { kind: 'operational', days: 7 },
+  owner: 'host', description: 'The dedup claim of one inbound relay message, keyed by device, conversation (the external contact id) and platform message id', tenantKey: 'indexed', pii: ['key'], erasure: 'eraser', eraser: 'eraseRelayOwnerSubject', retention: { kind: 'operational', days: 7 },
 });
 
 const DAY_MS = 24 * 60 * 60 * 1000;

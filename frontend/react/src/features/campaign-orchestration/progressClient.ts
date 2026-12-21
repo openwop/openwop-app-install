@@ -65,6 +65,9 @@ export interface CampaignProgress {
      *  `null` is unknown, never 0. Absent from a server that predates the read. */
     estimate?: Detail<{ channels: Array<{ channel: string; aiSteps: number | null; floorUsd: number | null }>; floorUsd: number | null; model: string | null; tokensPerStep: { input: number; output: number } }>;
   };
+  /** ADR 1154 P6 — what waits on a person for this campaign beyond its reviews
+   *  (client requests). Rides beside the fold in the same response. */
+  attention?: CampaignAttention;
 }
 
 const base = `${config.baseUrl}/host/openwop-app/campaign-orchestration`;
@@ -83,8 +86,29 @@ export async function getCampaignProgress(campaignId: string): Promise<CampaignP
     if (res.status === 404 && /not enabled/i.test(detail)) throw new FeatureDisabledError(detail);
     throw new Error(detail || `getCampaignProgress returned ${res.status}`);
   }
-  return ((await res.json()) as { progress: CampaignProgress }).progress;
+  const body = (await res.json()) as { progress: CampaignProgress; attention?: CampaignAttention };
+  return body.attention ? { ...body.progress, attention: body.attention } : body.progress;
 }
+
+/** ADR 1154 P6 — a client change request that waits on the agency: the planner
+ *  asked a question, or a change is ready to send for review. */
+export interface ClientRequestAttention {
+  orgId: string; clientName: string; requestId: string; campaignId?: string;
+  reason: 'needs_facts' | 'ready_to_send';
+  text: string; updatedAt: string;
+}
+/** One attention source: `unavailable` (its feature is off) and `failed` are
+ *  said, never drawn as "nothing waiting". */
+export type AttentionSection<T> =
+  | { status: 'ok'; items: T[] }
+  | { status: 'unavailable'; reason: 'feature_off' }
+  | { status: 'failed'; error: 'read_failed' | 'timeout' };
+/** ADR 1154 P6 — what sibling features say waits on a person (absent from an older server). */
+export interface CampaignAttention { clientRequests?: AttentionSection<ClientRequestAttention> }
+
+/** The request's place in Operations: its client selected, the request in view. */
+export const clientRequestPath = (i: Pick<ClientRequestAttention, 'orgId' | 'requestId'>): string =>
+  `/campaign-ops?org=${encodeURIComponent(i.orgId)}&request=${encodeURIComponent(i.requestId)}`;
 
 /** AGT-03 — why the server refused a channel retry; `reason` is the server's own code. */
 export class ChannelRetryError extends Error {
@@ -225,6 +249,8 @@ export interface CampaignHome {
    *  readable campaign (absent from an older server). */
   view?: HomeView;
   counts?: Record<HomeView, number>;
+  /** ADR 1154 P6 — "Needs you" items owned by sibling features. */
+  attention?: CampaignAttention;
 }
 
 /** ADR 1154 P4 — the home, as one read (`GET …/home`). */

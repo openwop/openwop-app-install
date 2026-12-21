@@ -177,6 +177,16 @@
       "date": "2026-12-19",
       "count": 299,
       "why": "ADR 1246 P6 (#7071): the campaign's Brief step renders campaign-brief's shared BriefEditor, so CampaignDetailPage x campaign-brief is a new edge, guarded on useFeatureVisible('campaign-brief'). Measured 298 -> 299 (on top of batch 7)."
+    },
+    {
+      "date": "2026-12-19",
+      "count": 300,
+      "why": "ADR 1246 P7: the follow-up campaign (campaign-orchestration followUp.ts) copies the parent's brief through campaign-brief's followUpBrief. Backlog, not guarded: the route and the surface both refuse first when Campaign Brief is off (404 / feature_disabled), so nothing is copied without it. Measured 299 -> 300."
+    },
+    {
+      "date": "2026-12-20",
+      "count": 302,
+      "why": "ADR 1256 (#7117, contacts per client): cdp's agent tools and surface read crm's contactViewer, so a CDP read shows only the contacts the caller's client may see. Backlog, not guarded. Measured 300 -> 302."
     }
   ],
   "auditCore": {
@@ -263,6 +273,7 @@
         "backend/typescript/src/features/campaign-orchestration/agentTools.ts",
         "backend/typescript/src/features/campaign-orchestration/campaignShowcaseSeed.ts",
         "backend/typescript/src/features/campaign-orchestration/channelRetry.ts",
+        "backend/typescript/src/features/campaign-orchestration/followUp.ts",
         "backend/typescript/src/features/campaign-orchestration/preflight.ts",
         "backend/typescript/src/features/campaign-orchestration/progress.ts",
         "backend/typescript/src/features/campaign-orchestration/routes.ts",
@@ -488,10 +499,12 @@
         "backend/typescript/src/features/campaign-journeys/journeyService.ts",
         "backend/typescript/src/features/campaign-journeys/sendTime.ts",
         "backend/typescript/src/features/campaign-journeys/smsSend.ts",
+        "backend/typescript/src/features/cdp/agentTools.ts",
         "backend/typescript/src/features/cdp/demoCdpSeed.ts",
         "backend/typescript/src/features/cdp/identityService.ts",
         "backend/typescript/src/features/cdp/routes.ts",
         "backend/typescript/src/features/cdp/segmentEntryDaemon.ts",
+        "backend/typescript/src/features/cdp/surface.ts",
         "backend/typescript/src/features/dealers/entities/dealer.ts",
         "backend/typescript/src/features/funnels/stepOutcome.ts",
         "backend/typescript/src/features/production/routes.ts",

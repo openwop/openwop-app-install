@@ -57,7 +57,7 @@ export interface CustomDomain {
 
 const domains = new DurableCollection<CustomDomain>('custom-domains:domain', (d) => d.hostname, undefined, (d) => d.tenantId);
 declareCollection('custom-domains:domain', { // ADR 1169 P2
-  owner: 'host', description: 'One custom hostname an org claimed: verification token, ownership status, edge certificate state and who added it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until removed; an unverified claim is released after 14 days' },
+  owner: 'host', description: 'One custom hostname an org claimed: verification token, ownership status, edge certificate state and who added it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseOperatorAttributionSubject', retention: { kind: 'permanent', reason: 'kept until removed; an unverified claim is released after 14 days' },
 });
 
 // GC-CD-1 (grade-code) — cross-instance cache coherence: every mutation bumps a

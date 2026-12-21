@@ -28,7 +28,7 @@
 
 import { isInternalHref } from '../../../lib/internalHref.js';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { config, fetchOpts } from '../../../client/config.js';
 import { Notice } from '../../../ui/Notice.js';
@@ -44,7 +44,8 @@ import { useVisitorConsent } from '../../site/useVisitorConsent.js';
 import { VisitorConsentBanner } from '../../site/VisitorConsentBanner.js';
 import { FormEmbedProvider } from '../../forms/render/embedContext.js';
 import { FunnelCheckoutPanel, FunnelOneClickPanel, waitForPaid, type Purchase, type StepOffer } from './FunnelOfferPanel.js';
-import { clearPlace, readPlace, savePlace } from './funnelResume.js';
+import { clearPlace, readPlace, resumeLinkUrl, savePlace } from './funnelResume.js';
+import { copyToClipboard } from '../../../ui/copyToClipboard.js';
 
 interface ViewStep {
   ix: number;
@@ -57,7 +58,8 @@ interface ViewStep {
   offer?: StepOffer;
 }
 interface ViewPayload {
-  funnel: { slug: string; name: string };
+  /** ADR 0559 — `resumeLinks` is present only when the operator opted this funnel in. */
+  funnel: { slug: string; name: string; resumeLinks?: boolean };
   stepCount: number;
   step?: ViewStep;
   complete?: boolean;
@@ -153,6 +155,8 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
   const [payReturn, setPayReturn] = useState<'waiting' | 'slow' | 'canceled' | null>(() =>
     searchParams.get('paid') === '1' ? 'waiting' : searchParams.get('canceled') === '1' ? 'canceled' : null);
   const stepRef = useRef<HTMLDivElement | null>(null);
+  // ADR 0559 — the router's path (the funnel page), the base of the resume link.
+  const location = useLocation();
   // FUN-03 — a returning visitor's place. Offered once per page load, and only on a
   // plain entry link: a link that names a step, a registration or a payment return
   // already says where the visitor is going.
@@ -302,12 +306,24 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
    *  view-pointer move: it re-serves an EARLIER step and never completes one,
    *  so nothing the visitor already did is undone. REPLACES rather than pushes
    *  (FN-R2-8): pushing made browser-Back move you FORWARD after an in-page
-   *  Back, and grew history one entry per hop. */
+   *  Back, and grew history one entry per hop.
+   *
+   *  The router moves the address in a React TRANSITION, so a step advance()
+   *  rendered can be on screen while `?step` still names the step before it.
+   *  A Back clicked then writes the value the address already holds: no change,
+   *  so the URL effect never runs and the visitor stays on the later step (the
+   *  replace still overwrites the pending push, so the address ends right). In
+   *  that case the load is asked for directly. Otherwise the address change
+   *  loads it, so the normal Back still loads once. A pending advance stamp
+   *  must never swallow Back's own move either. */
   const goBack = useCallback((toIx: number): void => {
     navGen.current += 1; // an in-flight advance must not yank us forward
+    skipParamLoad.current = null;
     setAdvanceFailed(false);
-    setSearchParams((prev) => { const nxt = new URLSearchParams(prev); nxt.set('step', String(toIx)); return nxt; }, { replace: true });
-  }, [setSearchParams]);
+    const to = String(toIx);
+    setSearchParams((prev) => { const nxt = new URLSearchParams(prev); nxt.set('step', to); return nxt; }, { replace: true });
+    if (stepParam === to) setLoadAttempt((n) => n + 1);
+  }, [setSearchParams, stepParam]);
 
   // ADR 0948 P2c — after payment, wait for the webhook to mark the purchase paid,
   // then move on; the server routes to the first offer. The return flags leave the
@@ -454,6 +470,16 @@ export function FunnelViewerPage({ orgId, slug }: { orgId: string; slug: string 
             <button type="button" className="fp-btn fp-btn--ghost u-w-auto" onClick={() => { clearPlace(orgId, slug); setResumeIx(null); }}>
               {t('viewerResumeRestart')}
             </button>
+            {/* ADR 0559 (A1) — only on a funnel the operator opted in. The link is the
+                plain step URL: no token, no expiry, nothing from the visitor's answers. */}
+            {payload.funnel.resumeLinks === true ? (
+              <button
+                type="button" className="fp-btn fp-btn--ghost u-w-auto" data-testid="funnel-resume-copy"
+                onClick={() => { void copyToClipboard(resumeLinkUrl(window.location.origin, location.pathname, resumeIx), t('viewerResumeLinkCopied')); }}
+              >
+                {t('viewerResumeCopyLink')}
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}

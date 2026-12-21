@@ -25,7 +25,10 @@ export interface PublicFormPlacement {
 }
 
 /** What a post produced: the HTML that replaces the form, and the page's status. */
-export interface PublicFormOutcome { status: number; html: string }
+/** `redirect` (FRM-03): after a clean submit, send the visitor here with a 303
+ *  instead of the thank-you page. Only ever one of the form's own client's live
+ *  custom domains (`redirectTarget`). */
+export interface PublicFormOutcome { status: number; html: string; redirect?: string }
 
 export interface PublicFormPort {
   /** The form as escaped HTML, or an honest "not available" notice. Never throws. */

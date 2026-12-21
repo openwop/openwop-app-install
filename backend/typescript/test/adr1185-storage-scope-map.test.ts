@@ -31,6 +31,8 @@ const HOST_SCOPE_SITES: string[] = [
   // ADR 1238 / 1189: the async chat turn outlives its request; it rebinds the run's own tenant (C6 smoke 2026-12-14).
   'host/conversationExchange.ts: withTenantScope(…)',
   // ADR 1185 D2a (review MEDIUM-6): the demo showcase reads the showcase tenant's runs, rescoped to it.
+  // ADR 1185 D2a: the signed trigger ingest (RFC 0230) has no credential; it rescopes to the subscription's tenant to start the run (certify cut 2026-12-19).
+  'routes/triggerBridge.ts: withTenantScope(…)',
   'routes/workforces.ts: withTenantScope(…)',
 ];
 const REPO = join(__dirname, '..', '..', '..');

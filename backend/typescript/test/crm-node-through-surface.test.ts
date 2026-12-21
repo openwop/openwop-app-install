@@ -102,6 +102,10 @@ beforeAll(async () => {
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', res); });
   const crm = getToggleDefault('crm');
   if (crm) await saveConfig({ ...crm, status: 'on' }, 'test');
+  // ADR 1256 D2 — convert-contact assigns a not-assigned contact to the client it
+  // converts into (the route's rule, now the surface's too), so ORG is a real client.
+  const { createOrg } = await import('../src/host/accessControlService.js');
+  await createOrg({ tenantId: T, createdBy: 'seed', name: 'Org 1', orgId: ORG });
   const mod = (await import(pathToFileURL(join(PACK_DIR, manifest.runtime.entry)).href)) as { nodes: Record<string, NodeFn> };
   nodes = mod.nodes;
 }, 120_000);
@@ -358,6 +362,19 @@ describe('feature.crm.nodes through the REAL ctx.features.crm surface (CRMWF-5)'
     const again = await run('feature.crm.nodes.gmail-sync', {}, { config: { gmailSyncId: sync.syncId }, connectors });
     expect(again.outputs).toEqual({ scanned: 1, matched: 0, truncated: false });
     expect((await getGmailSync(T, sync.syncId))!.cursor).toBe(new Date(internalDate - 1000).toISOString());
+  });
+
+  it('ADR 1256 P3: the surface email match takes the workspace contact, else the one client, else none', async () => {
+    const { createOrg } = await import('../src/host/accessControlService.js');
+    const a = (await createOrg({ tenantId: T, createdBy: 'seed', name: 'Match A' })).orgId;
+    const b = (await createOrg({ tenantId: T, createdBy: 'seed', name: 'Match B' })).orgId;
+    const crm = buildHostSurfaceBundle({ tenantId: T, runId: RUN }).features.crm as unknown as { findContactByEmail(args: { email: string }): Promise<{ contactId: string | null }> };
+    const inA = await createContact({ tenantId: T, orgId: a, name: 'Only A', email: 'only-a@surface.test' });
+    expect((await crm.findContactByEmail({ email: 'only-a@surface.test' })).contactId, 'one client holds it').toBe(inA.contactId);
+    await createContact({ tenantId: T, orgId: b, name: 'Only A in B', email: 'only-a@surface.test' });
+    expect((await crm.findContactByEmail({ email: 'only-a@surface.test' })).contactId, 'two clients: no guess').toBeNull();
+    const own = await createContact({ tenantId: T, name: 'Workspace', email: 'only-a@surface.test' });
+    expect((await crm.findContactByEmail({ email: 'only-a@surface.test' })).contactId, "the workspace's own contact wins").toBe(own.contactId);
   });
 
   it('the terminal routing projection preserves the recorded result without another host operation', async () => {

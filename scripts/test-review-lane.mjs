@@ -155,7 +155,63 @@ test('classification: the batch lane is byte-identical to batch.sh\'s old greps;
     'backend/typescript/src/host/agentToolPermissions.ts', 'backend/typescript/src/host/agentToolAllowlistService.ts', 'backend/typescript/src/host/autonomyPolicy/selfApproval.ts', 'backend/typescript/src/executor/approvalGateTimeout.ts']) assert.deepEqual(areaOf(f), ['approvals'], `${f} is approvals`);
   for (const f of ['backend/typescript/test/adr0834-turn-occurrences.test.ts', 'frontend/react/src/test/__tests__/tracegatePackageKeys.test.ts', 'backend/typescript/src/host/conversationTitle.ts']) assert.deepEqual(areaOf(f), [], `${f} stays low risk`);
   assert.equal(classify(['backend/typescript/test/setup/tracegateRecorder.ts', 'backend/typescript/src/host/agentDispatch.ts'], { lane: 'batch' }).reasons.length, 0, 'neither area is in the batch lane (batch.sh merge); batch.sh auto reads the review lane');
-  assert.deepEqual(areaOf('backend/typescript/src/features/crm/routes.ts'), [], 'an ordinary feature route stays low risk');
+  assert.deepEqual(areaOf('backend/typescript/src/features/tutorials/routes.ts'), [], 'an ordinary feature route stays low risk');
+});
+
+// 2026-12-20: security surfaces the rules rated low risk, so --gate-only would have
+// auto-passed them. One pin per path; each names the area it must land in.
+const SRC_ = 'backend/typescript/src/';
+const UNDER_RATED = {
+  auth: [
+    // ADR 0557 anonymous MCP: the route, the host MCP files, the per-IP limiter.
+    'routes/mcp.ts', 'routes/mcpInvokeSeam.ts', 'host/mcpAnonymousTools.ts', 'host/mcpExposure.ts', 'host/mcpServerRouter.ts',
+    'host/mcpOperatorServer.ts', 'host/mcpCaller.ts', 'host/mcpClient.ts', 'middleware/rateLimit.ts',
+    'routes/accessControl.ts', 'routes/operatorAccess.ts', 'host/operatorPlanExemption.ts',
+    // a feature's own access predicate
+    'features/assistant/access.ts', 'features/goals/access.ts', 'features/proposals/access.ts', 'features/team-intent-ledger/access.ts',
+    'features/tutorials/access.ts', 'features/podcasts/podcastsAccess.ts', 'features/knowledge-sync/knowledgeSyncAccess.ts',
+    'features/priority-matrix/listAccess.ts', 'features/entities/namespaceAccess.ts', 'features/campaign-orchestration/autonomyAccess.ts',
+    'host/evals/access.ts',
+    // the chat-lane org RBAC gate (resolveOrgScope)
+    'features/app-builder/agentTools.ts', 'features/cad/agentTools.ts', 'features/campaign-studio/agentTools.ts', 'features/cms/agentTools.ts',
+    'features/drawings/agentTools.ts', 'features/email/agentTools.ts', 'features/funnels/agentTools.ts', 'features/podcasts/agentTools.ts',
+    'features/production/agentTools.ts', 'features/slides/agentTools.ts',
+  ],
+  'erasure-tenant': [
+    'features/crm/contactVisibility.ts', 'features/crm/linkedVisibility.ts', 'features/crm/routes.ts', 'features/crm/orgRoutes.ts',
+    'features/crm/surface.ts', 'features/crm/leadIntel/routes.ts', 'features/crm/bookingRoutes.ts', 'features/crm/signRoutes.ts',
+    'features/crm/shareResolver.ts', 'features/crm/orgScopeRetenant.ts',
+    'host/clientOrgGate.ts', 'host/runClientOrg.ts', 'host/externalCollaborators.ts',
+  ],
+  approvals: [
+    'features/campaign-ops/approval.ts', 'features/cms/contentApproval.ts', 'features/crm/contactMergeApproval.ts',
+    'features/email/sendApproval.ts', 'features/funnels/funnelPublishApproval.ts', 'features/environments/promotionApproval.ts',
+    'features/claude-code/approvalPolicy.ts', 'features/computer-use/approvalBinding.ts',
+  ],
+};
+for (const [area, paths] of Object.entries(UNDER_RATED)) {
+  for (const p of paths) {
+    test(`under-rated 2026-12-20: ${p} is ${area}`, () => {
+      assert.deepEqual(classify([SRC_ + p], { lane: 'review' }).areas, [area]);
+    });
+  }
+}
+
+for (const p of ['scripts/heavy.sh', 'scripts/heavy-priority.sh', 'scripts/heavy-queue.sh', 'scripts/check-heavy-canonical.sh', 'scripts/lib/heavy-lease.sh']) {
+  test(`under-rated 2026-12-20: ${p} is gate`, () => {
+    assert.deepEqual(classify([p], { lane: 'review' }).areas, ['gate']);
+  });
+}
+
+test('under-rated 2026-12-20: the new rules stay narrow', () => {
+  const areaOf = (f) => classify([SRC_ + f], { lane: 'review' }).areas;
+  for (const f of ['host/contentRules/creative/accessibility.ts', 'features/crm/contactsService.ts', 'features/crm/demoCrmSeed.ts',
+    'features/campaign-ops/approvalLinkMail.ts', 'features/kanban/agentTools.ts', 'features/tutorials/routes.ts']) {
+    assert.deepEqual(areaOf(f), [], `${f} stays low risk`);
+  }
+  assert.deepEqual(classify(['scripts/heavyweight.sh', 'scripts/test-heavy.sh'], { lane: 'review' }).areas, [], 'only the slot scripts, not every name with heavy in it');
+  assert.deepEqual(classify(['backend/typescript/test/routes-mcp.test.ts', SRC_ + 'features/crm/__tests__/routes.test.ts'], { lane: 'review' }).areas, [], 'tests of these files are not the files');
+  assert.equal(classify([SRC_ + 'routes/mcp.ts', SRC_ + 'features/crm/routes.ts'], { lane: 'batch' }).reasons.length, 0, 'review lane only');
 });
 
 test('ADR 1235 B2: an RLS diff needs a local/pg-live run on its head; the agent cannot pass it without one', () => {

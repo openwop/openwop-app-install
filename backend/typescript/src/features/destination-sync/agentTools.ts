@@ -41,6 +41,7 @@ import { ONWARD_SYNC_WORKFLOW_ID } from './onwardSyncWorkflow.js';
 import { applyFieldMap, getDestinationSync, listDestinationSyncs } from './destinationSyncService.js';
 import { warehouseLoad, warehouseLoadDeps } from './warehouseLoadService.js';
 import { forwardedPlanExemption } from '../../host/operatorPlanExemption.js';
+import { isSyncDisabled, recordSyncRun, runRecordsEnabled, workflowRunKey } from './syncRunRecords.js';
 
 const log = createLogger('destination-sync.agent-tools');
 
@@ -87,7 +88,7 @@ async function toolGate(scope: BundleScope, needed: 'workspace:read' | 'workspac
 
 /** A compact, model-facing sync projection — enough to choose one to run without
  *  leaking the credential/peer coordinates the config row carries. */
-function projectSync(s: Awaited<ReturnType<typeof listDestinationSyncs>>[number]): Record<string, unknown> {
+function projectSync(s: Awaited<ReturnType<typeof listDestinationSyncs>>[number], showEnabled: boolean): Record<string, unknown> {
   return {
     syncId: s.syncId,
     name: s.name,
@@ -99,6 +100,8 @@ function projectSync(s: Awaited<ReturnType<typeof listDestinationSyncs>>[number]
     fieldCount: s.fieldMap.length,
     // The chat-drivable egress owners; anything else rides operator http nodes.
     ignitable: s.destinationKind === 'openwop-host' || s.destinationKind === 'warehouse',
+    // ADR 1268 — the pause state, shown only while the sub-flag that honours it is on.
+    ...(showEnabled ? { enabled: s.enabled !== false } : {}),
   };
 }
 
@@ -114,7 +117,8 @@ const recordsOf = (v: unknown): Record<string, unknown>[] =>
 export async function runListTool(_input: Record<string, unknown>, scope: BundleScope): Promise<ToolResult> {
   if (await toolGate(scope, 'workspace:read')) return { content: JSON.stringify({ syncs: [] }) };
   const syncs = await listDestinationSyncs(scope.tenantId);
-  return { content: JSON.stringify({ syncs: syncs.map(projectSync) }) };
+  const showEnabled = await runRecordsEnabled(scope.tenantId);
+  return { content: JSON.stringify({ syncs: syncs.map((s) => projectSync(s, showEnabled)) }) };
 }
 
 /**
@@ -164,6 +168,10 @@ export async function runRunTool(deps: StartRunDeps, input: Record<string, unkno
   if (!syncId) return toolError('validation_error', '`syncId` is required (get one from `list`).');
   const sync = await getDestinationSync(scope.tenantId, syncId);
   if (!sync) return toolError('not_found', 'Sync not found.', { syncId });
+  // ADR 1268 — a paused sync does not run from chat; it can still be listed and previewed.
+  if (await isSyncDisabled(sync)) {
+    return toolError('sync_disabled', 'This sync is paused. Tell the user to turn it back on (Destination Sync page) before running it.', { syncId });
+  }
   const records = recordsOf(input.records);
 
   if (sync.destinationKind === 'openwop-host') {
@@ -201,6 +209,8 @@ export async function runRunTool(deps: StartRunDeps, input: Record<string, unkno
       return toolError('dispatch_failed', 'The onward-sync workflow could not start.');
     }
     await recordIgnitionRun(scope.tenantId, key, runId);
+    // ADR 1268 — the run's row; prepare-onward and the terminal hook update it by run id.
+    await recordSyncRun(scope.tenantId, syncId, { source: 'chat', status: 'started', workflowRunId: runId, upsertKey: workflowRunKey(runId) });
     log.info('destination_sync_onward_dispatched', { tenantId: scope.tenantId, syncId, runId });
     return { content: JSON.stringify({ runId, syncId, destinationKind: sync.destinationKind, ignited: true }) };
   }

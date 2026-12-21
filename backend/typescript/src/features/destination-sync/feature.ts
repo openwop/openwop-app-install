@@ -12,6 +12,12 @@ import { buildDestinationSyncSurface } from './surface.js';
 import { registerDestinationSyncAgentTools } from './agentTools.js';
 import { registerWarehouseLoadEligibility } from './approvalEligibility.js';
 import { setWarehouseLoadStorage } from './warehouseLoadService.js';
+import { onAnyRunTerminal } from '../../executor/runLifecycle.js';
+import { getDestinationSync } from './destinationSyncService.js';
+import { ONWARD_SYNC_WORKFLOW_ID } from './onwardSyncWorkflow.js';
+import { RUN_RECORDS_TOGGLE, recordTerminalSyncRun } from './syncRunRecords.js';
+import { registerRunStartGuard } from '../../host/runInsert.js';
+import { destinationSyncRunStartGuard } from './runStartGuard.js';
 
 export const destinationSyncFeature: BackendFeature = {
   id: 'destination-sync',
@@ -32,8 +38,30 @@ export const destinationSyncFeature: BackendFeature = {
     // CHAT-FIRST-PORT-AUDIT D7 — register the chat lane that ignites the onward
     // egress (openwop-host workflow + governed warehouse load) from the one chat.
     registerDestinationSyncAgentTools({ storage: deps.storage, hostSuite: deps.hostSuite });
+    // ADR 1268 Q3 — the onward workflow's terminal write onto its run row (keyed: a repeated
+    // boot overwrites the slot). A no-op while the run-records sub-flag is off.
+    onAnyRunTerminal('destination-sync-run-records', (runId, status) => recordTerminalSyncRun(
+      deps.storage, ONWARD_SYNC_WORKFLOW_ID,
+      async (tenantId, syncId) => (await getDestinationSync(tenantId, syncId)) !== null,
+      runId, status,
+    ));
+    // ADR 1268 (review finding on #7151) — a branch fork or redrive of a sync run re-checks
+    // the sync's current state (paused, or a subject erased since) before its row is
+    // written. Registered regardless of the toggle, like the eligibility above: a run
+    // recorded while the feature was on can be forked after it is switched off.
+    registerRunStartGuard('destination-sync', destinationSyncRunStartGuard);
   },
   surface: { id: 'destination-sync', build: buildDestinationSyncSurface },
+  // ADR 1268 — run history and the per-sync pause switch, OFF until switched on per workspace.
+  extraToggleDefaults: [{
+    id: RUN_RECORDS_TOGGLE,
+    label: 'Destination sync run history',
+    description: 'Records each run of a destination sync (counts, status, the linked workflow run) and adds a switch to pause one sync. While off, nothing is recorded and a sync cannot be paused. A sub-capability of Destination Sync.',
+    category: 'Customer Data Platform',
+    status: 'off',
+    bucketUnit: 'tenant',
+    salt: 'destination-sync-run-records',
+  }],
   toggleDefault: {
     id: 'destination-sync',
     label: 'Destination Sync',

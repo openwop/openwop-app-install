@@ -380,6 +380,11 @@ describe('FRM-03 — endings chosen by answer', () => {
     expect(['example.com', 'javascript:alert(1)', 'https://u:p@example.com', `https://example.com/${'a'.repeat(2_000)}`].map(endingLinkOk)).toEqual([false, false, false, false]);
     expect(endingsForSave([{ ...large, message: ' Hi ', linkUrl: '  ' }, { ...large, linkUrl: ' https://example.com ' }]))
       .toEqual([{ when: large.when, message: 'Hi' }, { when: large.when, message: 'Sales will call.', linkUrl: 'https://example.com' }]);
+    // FRM-03 redirect: needs a link; sent only with one; never sent as false.
+    expect(endingProblem(FIELDS, { ...large, redirect: true })).toBe('redirect');
+    expect(endingProblem(FIELDS, { ...large, redirect: true, linkUrl: 'https://client.example/x' })).toBeNull();
+    expect(endingsForSave([{ ...large, redirect: true, linkUrl: ' https://client.example/x ' }, { ...large, redirect: false, linkUrl: 'https://client.example/y' }, { ...large, redirect: true, linkUrl: ' ' }]))
+      .toEqual([{ when: large.when, message: 'Sales will call.', linkUrl: 'https://client.example/x', redirect: true }, { when: large.when, message: 'Sales will call.', linkUrl: 'https://client.example/y' }, { when: large.when, message: 'Sales will call.' }]);
     expect(followRename([large, { ...large, when: { type: 'truthy', left: 'fields.agree' } }], 'size', 'team')[0]!.when.left).toBe('fields.team');
     expect(followRename([large, { ...large, when: { type: 'truthy', left: 'fields.agree' } }], 'size', 'team')[1]!.when.left).toBe('fields.agree');
   });

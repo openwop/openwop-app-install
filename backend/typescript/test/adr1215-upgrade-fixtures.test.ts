@@ -22,6 +22,7 @@
  * unique-kill: backend/typescript/src/host/backfill/backfillRunner.ts — the pass loop skips one conversion on a restored SQLite release database
  */
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -31,7 +32,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type Database from 'better-sqlite3';
 import { openSqliteStorage, __sqliteHandleOf } from '../src/storage/sqlite/index.js';
 import type { Storage } from '../src/storage/storage.js';
-import { runAppMigrations, APP_MIGRATION_KEY } from '../src/host/appMigrations.js';
+import { runAppMigrations, APP_MIGRATION_KEY, APP_MIGRATIONS } from '../src/host/appMigrations.js';
+import { LATEST_SCHEMA_VERSION } from '../src/storage/sqlite/schema.js';
 import { listRegisteredBackfills, runBackfillPass, __resetBackfillsForTests } from '../src/host/backfill/backfillRunner.js';
 import { registerTenantKeyBackfills } from '../src/host/backfill/tenantKeyBackfills.js';
 import { registerMediaBytesBackfill, registerMediaLegacyRowsBackfill } from '../src/host/backfill/mediaBytesBackfill.js';
@@ -40,6 +42,7 @@ import { registerKvJsonCopyBackfill } from '../src/host/backfill/kvJsonCopyBackf
 import { registerLocalKeyRewrapBackfill } from '../src/byok/localKeyRewrap.js';
 import { registerSecretEnvelopeBackfill } from '../src/byok/secretEnvelopeMigration.js';
 import { configureSecretResolver } from '../src/byok/secretResolver.js';
+import { resetCachedMasterKey } from '../src/byok/encryption.js';
 import { initHostExtPersistence, __resetHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { listProjects } from '../src/features/projects/projectsService.js';
 import { listWorkspacesForSubject } from '../src/host/accessControlService.js';
@@ -79,9 +82,14 @@ beforeAll(() => {
   for (const k of ['OPENWOP_BYOK_ENCRYPTION_KEY', 'OPENWOP_BYOK_EPHEMERAL']) savedEnv[k] = process.env[k];
   process.env.OPENWOP_BYOK_ENCRYPTION_KEY = FIXTURE_BYOK_KEY;
   process.env.OPENWOP_BYOK_EPHEMERAL = 'false';
+  // The local keyring is memoised per process: in a warm worker an earlier
+  // file's boot loaded it under another key, and the fixture's v1 rows then
+  // fail to open. Re-load it under the fixture key (ADR 1237 P2).
+  resetCachedMasterKey();
 });
 afterAll(() => {
   for (const [k, v] of Object.entries(savedEnv)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  resetCachedMasterKey(); // do not leave the fixture key cached for the next file
   rmSync(tmp, { recursive: true, force: true });
 });
 afterEach(() => {
@@ -233,4 +241,89 @@ describe('ADR 1215 D6 — upgrade fixtures (SQLite)', () => {
       await second.storage.close();
     }, 300_000);
   });
+});
+
+/**
+ * ADR 1215 D7 (P7, MIG-6) — a crash during the upgrade. A child process
+ * (`test/support/migrationCrashProcess.ts`) upgrades the 0.23.0-50t fixture
+ * with the real runners and kills itself (`SIGKILL`) at a point chosen from a
+ * seed: right after a schema step is stamped, inside a step after its first
+ * statement, or right after an app migration's counter write. The parent then
+ * boots normally and applies D6's checks 2, 4 and 6. SQLite steps have no
+ * transaction (ADR 1163 D4), so the in-step kill leaves a step half applied and
+ * the resumed boot must re-run it. A step that cannot is made re-runnable; this
+ * test is not narrowed. Seeds: `OPENWOP_CRASH_SEEDS` (default 3 here; the
+ * Postgres file runs 20), `OPENWOP_CRASH_SEED` to replay one.
+ */
+const CRASH_FIXTURE = '0.23.0-50t';
+const CRASH_SEEDS = Number(process.env.OPENWOP_CRASH_SEEDS ?? 3);
+const BASE_SEED = Number(process.env.OPENWOP_CRASH_SEED ?? (Date.now() % 1_000_000));
+const CHILD = join(dirname(fileURLToPath(import.meta.url)), 'support', 'migrationCrashProcess.ts');
+
+/** The kill point for one seed (mulberry32, so a printed seed replays). */
+function crashPoint(seed: number, from: number, to: number, appFrom: number): string {
+  let t = seed >>> 0;
+  const rnd = (): number => {
+    t = (t + 0x6d2b79f5) >>> 0;
+    let x = Math.imul(t ^ (t >>> 15), 1 | t);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+  const apps = APP_MIGRATIONS.filter((m) => m.version > appFrom).length;
+  const kinds = ['after-commit', 'before-commit', ...(apps > 0 ? ['after-app'] : [])];
+  const kind = kinds[Math.floor(rnd() * kinds.length)]!;
+  if (kind === 'after-app') return `after-app:${1 + Math.floor(rnd() * apps)}`;
+  return `${kind}:${from + 1 + Math.floor(rnd() * (to - from))}`;
+}
+
+describe.skipIf(!fixtures.includes(CRASH_FIXTURE))('ADR 1215 D7 — a crash during the upgrade (SQLite)', () => {
+  const manifest = JSON.parse(readFileSync(join(DIR, CRASH_FIXTURE, 'manifest.json'), 'utf8')) as FixtureManifest & {
+    schemaVersion: { sqlite: number }; appMeta?: { sqlite?: Record<string, string> };
+  };
+  const from = manifest.schemaVersion.sqlite;
+  const appFrom = Number(manifest.appMeta?.sqlite?.[APP_MIGRATION_KEY] ?? 0);
+
+  it('the fixture has schema steps left to crash in', () => {
+    expect(LATEST_SCHEMA_VERSION).toBeGreaterThan(from);
+  });
+
+  it.each(Array.from({ length: CRASH_SEEDS }, (_, i) => BASE_SEED + i))('seed %i: killed mid-upgrade, the next boot finishes it', async (seed) => {
+    const kill = crashPoint(seed, from, LATEST_SCHEMA_VERSION, appFrom);
+    process.stderr.write(`[adr1215 D7 sqlite] seed ${seed} → ${kill} (replay: OPENWOP_CRASH_SEED=${seed} OPENWOP_CRASH_SEEDS=1)\n`);
+    const path = join(tmp, `crash-${seed}.db`);
+    writeFileSync(path, gunzipSync(readFileSync(join(DIR, CRASH_FIXTURE, 'sqlite.db.gz'))));
+    const child = spawnSync(process.execPath, ['--import', 'tsx', CHILD], {
+      cwd: join(dirname(fileURLToPath(import.meta.url)), '..'),
+      encoding: 'utf8',
+      timeout: 240_000,
+      env: { ...process.env, CRASH_BACKEND: 'sqlite', CRASH_DB: path, CRASH_DATA_DIR: join(tmp, 'data'), CRASH_KILL: kill, OPENWOP_LOG_LEVEL: 'error', NODE_ENV: 'test' },
+    });
+    expect(child.stdout, `the child finished without reaching ${kill}`).not.toContain('survived');
+    expect(child.signal, `the child was not killed at ${kill}: status ${child.status}, ${child.stderr.slice(-800)}`).toBe('SIGKILL');
+
+    const expectedSchema = await fresh();
+    const first = await boot(path);
+    // 2. Schema equality (no allowlist entry covers a crash).
+    const got = schemaOf(handle(first.storage));
+    const missing = [...expectedSchema].filter((x) => !got.has(x));
+    const extra = [...got].filter((x) => !expectedSchema.has(x));
+    expect({ missing, extra }, `after ${kill}, the resumed schema differs from a fresh install`).toEqual({ missing: [], extra: [] });
+    // 4. Everything converted.
+    for (const job of listRegisteredBackfills()) {
+      if (!job.remaining) continue;
+      if (job.applies && !(await job.applies(first.storage))) continue;
+      expect(await job.remaining(first.storage), `after ${kill}, ${job.id} has rows left`).toBe(0);
+    }
+    const counts = rowCounts(handle(first.storage));
+    const appVersion = await first.storage.getAppMeta(APP_MIGRATION_KEY);
+    expect(Number(appVersion)).toBe(Math.max(...APP_MIGRATIONS.map((m) => m.version)));
+    await first.storage.close();
+    __resetBackfillsForTests();
+    __resetHostExtPersistence();
+    // 6. Twice is the same.
+    const second = await boot(path);
+    expect(second.appliedApp).toEqual([]);
+    expect(rowCounts(handle(second.storage))).toEqual(counts);
+    await second.storage.close();
+  }, 300_000);
 });

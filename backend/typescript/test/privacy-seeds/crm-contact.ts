@@ -39,7 +39,7 @@ export async function subjectContact(ctx: SeedContext): Promise<Contact> {
       validateIdentifier({ type: 'external', value: ctx.canary('cdp:contact-ident'), source: 'manual' }),
     ],
   });
-  const resolved = await resolveContactIdByIdentifier(tenantId, 'email', email);
+  const resolved = await resolveContactIdByIdentifier(tenantId, 'email', email, {});
   if (resolved !== c.contactId) throw new Error(`seed crm contact: the email resolves to ${String(resolved)}, not ${c.contactId}`);
   return c;
 }

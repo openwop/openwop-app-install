@@ -9,11 +9,18 @@ import type { ButtonHTMLAttributes, ReactNode } from 'react';
  * the hover `title`. The icon is presentational (`aria-hidden` wrapper).
  * Styling rides the existing button classes — pass `className` as usual
  * (defaults to the borderless `icon-button` chrome below).
+ *
+ * `variant` picks a Material 3 icon-button treatment (ADR 1267): `standard`
+ * (the default, no extra class), `filled`, `tonal` or `outlined`, added as an
+ * `icon-button--<variant>` class beside `className`.
  */
+export type IconButtonVariant = 'standard' | 'filled' | 'tonal' | 'outlined';
+
 export function IconButton({
   label,
   icon,
   className = 'icon-button',
+  variant = 'standard',
   title,
   type = 'button',
   ...rest
@@ -21,13 +28,15 @@ export function IconButton({
   /** The accessible name — what a screen reader announces. Required. */
   label: string;
   icon: ReactNode;
+  /** Material 3 treatment; `standard` adds no class. */
+  variant?: IconButtonVariant;
 } & Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'aria-label' | 'children'>): JSX.Element {
   return (
     <button
       type={type}
       aria-label={label}
       title={title ?? label}
-      className={className}
+      className={variant === 'standard' ? className : `${className} icon-button--${variant}`}
       {...rest}
     >
       <span aria-hidden className="u-iflex">{icon}</span>

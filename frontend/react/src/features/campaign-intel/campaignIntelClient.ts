@@ -228,7 +228,7 @@ export async function planBudget(orgId: string, goal: { totalBudgetMinor: number
 }
 
 /** ADR 0357 P4 — funnel + top/bottom performers. */
-export async function getOverview(orgId: string, campaignId?: string): Promise<{ funnel: Array<{ platform: string; impressions: number; clicks: number; conversions: number }>; performers: { top: Array<{ campaignName: string; platform: string; spend: number; roas: number }>; bottom: Array<{ campaignName: string; platform: string; spend: number; roas: number }> } }> {
+export async function getOverview(orgId: string, campaignId?: string): Promise<{ funnel: Array<{ platform: string; impressions: number; clicks: number; conversions: number; conversionsReported?: boolean }>; performers: { top: Array<{ campaignName: string; platform: string; spend: number; roas: number }>; bottom: Array<{ campaignName: string; platform: string; spend: number; roas: number }> } }> {
   const res = await fetch(`${base}/overview?orgId=${encodeURIComponent(orgId)}${campaignQ(campaignId)}`, fetchOpts({ headers: authedHeaders() }));
   return asJson(res, 'getOverview');
 }

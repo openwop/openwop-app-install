@@ -19,11 +19,12 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import type * as EC from '../experimentsClient.js';
 import '../../../i18n/index.js';
 
-const api = vi.hoisted(() => ({ getServeDefaults: vi.fn<typeof EC.getServeDefaults>(), setServeDefaults: vi.fn<typeof EC.setServeDefaults>() }));
+const api = vi.hoisted(() => ({ getServeDefaults: vi.fn<typeof EC.getServeDefaults>(), setServeDefaults: vi.fn<typeof EC.setServeDefaults>(), getSplitWatch: vi.fn<typeof EC.getSplitWatch>(), setSplitWatch: vi.fn<typeof EC.setSplitWatch>() }));
 vi.mock('../experimentsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...api }));
 const { ServeDefaultsSwitch } = await import('../ServeDefaultsSwitch.js');
+const { SplitWatchChoice } = await import('../SplitWatchChoice.js');
 
-beforeEach(() => { api.getServeDefaults.mockReset(); api.setServeDefaults.mockReset(); });
+beforeEach(() => { api.getServeDefaults.mockReset(); api.setServeDefaults.mockReset(); api.getSplitWatch.mockReset(); api.setSplitWatch.mockReset(); });
 afterEach(cleanup);
 
 describe('RTE-07 — serve default versions', () => {
@@ -89,3 +90,41 @@ describe('RTE-07 — serve default versions', () => {
     expect(screen.getByText(/applying as set/)).toBeTruthy();
   });
 });
+
+// EXP-09 — the client's split watch choice, beside the serve-defaults switch.
+// Red when: a failed read shows the default; the choice is taken from the click
+// rather than the server's answer; a refused change moves the choice; picking the
+// current choice sends anything.
+describe('EXP-09 — what the hourly split watch does for this client', () => {
+  const radio = (name: RegExp): HTMLInputElement => screen.getByRole('radio', { name }) as HTMLInputElement;
+  it('shows the stored choice, sends a change, and shows what the server kept', async () => {
+    api.getSplitWatch.mockResolvedValue({ mode: 'stop' });
+    api.setSplitWatch.mockResolvedValue({ mode: 'notify', changedAt: '2026-12-19T10:00:00.000Z' });
+    render(<SplitWatchChoice orgId="o1" />);
+    expect((await screen.findByRole('radio', { name: /Stop the test and tell its owner/ }) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(radio(/Stop the test/));
+    expect(api.setSplitWatch).not.toHaveBeenCalled();
+    fireEvent.click(radio(/Only tell its owner/));
+    await waitFor(() => expect(api.setSplitWatch).toHaveBeenCalledWith('o1', 'notify'));
+    await waitFor(() => expect(radio(/Only tell its owner/).checked).toBe(true));
+  });
+
+  it('a refused change keeps the old choice and says why; a failed read never looks like the default', async () => {
+    api.getSplitWatch.mockResolvedValue({ mode: 'notify' });
+    api.setSplitWatch.mockRejectedValue(new Error('You cannot change this client.'));
+    render(<SplitWatchChoice orgId="o1" />);
+    await screen.findByRole('radio', { name: /Only tell its owner/ });
+    fireEvent.click(radio(/Stop the test/));
+    expect(await screen.findByText('You cannot change this client.')).toBeTruthy();
+    expect(radio(/Only tell its owner/).checked).toBe(true);
+    cleanup();
+    api.getSplitWatch.mockReset();
+    api.getSplitWatch.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce({ mode: 'stop' });
+    render(<SplitWatchChoice orgId="o1" />);
+    expect(await screen.findByText('Could not load what the split check does for this client.')).toBeTruthy();
+    expect(screen.queryByRole('radio')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    expect((await screen.findByRole('radio', { name: /Stop the test/ }) as HTMLInputElement).checked).toBe(true);
+  });
+});
+

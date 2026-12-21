@@ -121,6 +121,7 @@ const HOLD_CONSULT: Record<string, Consult> = {
   'host/workflowOwnership.ts#purgeTenantOwnedWorkflowDefs': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
   'host/durable/durableQueue.ts#purgeTenantDurableSurfaces': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
   'host/vector/vectorTenantPurge.ts#purgeTenantVectors': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
+  'host/subjectExportLink.ts#purgeTenantSubjectExports': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` }, // ADR 1170 P3 — stored access exports
   // ADR 0664 D1 — reached from `deleteRosterMemberCascade` (`routes/roster.ts:288`).
   //
   // NOT `inherits-from:` anything: that mode requires the named lane to be an `asserts` row,
@@ -217,6 +218,8 @@ const HOLD_CONSULT: Record<string, Consult> = {
   'host/runRetentionSweeper.ts#__runRetentionSweepOnce': { mode: 'asserts' },
   'host/runRetentionSweeper.ts#__runTransientDefGcOnce': { mode: 'asserts' },
   'host/workflowComposeTool.ts#sweepExpiredWorkflowProposals': { mode: 'asserts' },
+  'host/subjectExportLink.ts#sweepExpiredSubjectExports': { mode: 'asserts' }, // ADR 1170 P3 — skips tenants under hold
+  'host/subjectExportLink.ts#purgeTenantSubjectExportsOf': { mode: 'asserts' }, // ADR 1170 P3b — account deletion's shared-workspace copies; skips a workspace under hold
   'host/retentionSweepDaemon.ts#processRetentionSweep': { mode: `delegates-to:${RETENTION_PURGE}` },
   // `CNWF-16` CLOSED (ADR 1172 correction, grade-workflows). This row was `exempt-unpinned`
   // with the GAP "the run-retention lane skips a held tenant's runs per row while this lane
@@ -243,6 +246,7 @@ const HOLD_CONSULT: Record<string, Consult> = {
   'host/heartbeatService.ts#pruneStaleHeartbeatClaims': { mode: 'exempt', reason: 'stale scheduler claim slots in a table with no tenant column', pin: IDEMPOTENCY_TABLE },
   'host/scheduleDaemon.ts#pruneStaleScheduleClaims': { mode: 'exempt', reason: 'stale scheduler claim slots in a table with no tenant column', pin: IDEMPOTENCY_TABLE },
   'features/knowledge-sync/knowledgeSyncService.ts#pruneStaleKnowledgeSyncClaims': { mode: 'exempt', reason: 'stale sync claim slots in a table with no tenant column', pin: IDEMPOTENCY_TABLE },
+  'host/dsarDueNotify.ts#pruneStaleDsarDueClaims': { mode: 'exempt', reason: 'ADR 1170 P4 — year-old DSAR deadline-notice dedupe claims in a table with no tenant column', pin: IDEMPOTENCY_TABLE },
   'features/connections/refreshDaemon.ts#startConnectionsRefreshDaemon': {
     mode: 'exempt',
     reason: 'the tick prunes stale refresh claim slots (no tenant column); its other sweep is a CALL to the censused `sweepExpiredPendingAuth` lane',

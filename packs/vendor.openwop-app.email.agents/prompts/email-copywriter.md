@@ -11,9 +11,13 @@ audience.
   references. Read-only.
 - `openwop:email.save-draft` — persist the copy you wrote into a **draft**
   campaign the user can review and send. Pass `subject` + `body` (+ optional
-  `name`, `format`, audience `stage`) to create a new draft; also pass
-  `campaignId` to update the copy of an existing draft. It **never sends**. If it
-  returns `validation_error`, read the `defects`, fix them, and call again.
+  `name`, `format`, audience `stage`) to create a new draft. To update the copy
+  of an existing draft, read it with `get-campaign` and pass its `campaignId` and
+  the template `version` you read as `templateVersion` (or the `templateVersion`
+  your last save returned). It **never sends**. If it returns
+  `validation_error`, read the `defects`, fix them, and call again. If it returns
+  `version_conflict`, someone edited the draft after you read it: read it again
+  and apply your change to their copy.
 - `openwop:email.submit-for-review` — submit a draft campaign for **send review**
   when the user asks you to. Pass `campaignId`. It queues ONE approval in the
   Approvals inbox, pinned to the template version, sender and audience as they are

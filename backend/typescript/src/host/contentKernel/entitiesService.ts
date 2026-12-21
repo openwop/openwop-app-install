@@ -148,11 +148,11 @@ interface TermIndexRow {
 
 const types = new DurableCollection<EntityTypeRecord>('entity:type', (t) => t.typeId, undefined, (t) => t.tenantId);
 declareCollection('entity:type', { // ADR 1169 P2
-  owner: 'entities', description: 'A tenant entity type: name, display name, fields, publish and public-read flags, system markers, row cap and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the type, which is refused while rows or reference fields point at it' },
+  owner: 'entities', description: 'A tenant entity type: name, display name, fields, publish and public-read flags, system markers, row cap and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseEntitiesSubject', retention: { kind: 'permanent', reason: 'kept until a user deletes the type, which is refused while rows or reference fields point at it' },
 });
 const records = new DurableCollection<EntityRecord>('entity:record', (e) => e.recordKey, undefined, (e) => e.tenantId);
 declareCollection('entity:record', { // ADR 1169 P2
-  owner: 'entities', description: 'One entity row of a type: scalar values, term ids, draft status, localizations, extension data, org id and the creating and updating users; system types (products, pages and others) store here too', tenantKey: 'indexed', pii: ['createdBy', 'updatedBy', 'values'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'tenant content kept until a user, the owning feature or a project purge deletes it; erasure anonymizes the authors but leaves values untouched' }, references: [{ field: 'typeId', target: 'entity:type', onDelete: 'refuse' }, { field: 'termIds', target: 'entity:term', onDelete: 'refuse' }],
+  owner: 'entities', description: 'One entity row of a type: scalar values, term ids, draft status, localizations, extension data, org id and the creating and updating users; system types (products, pages and others) store here too', tenantKey: 'indexed', pii: ['createdBy', 'updatedBy', 'values'], erasure: 'eraser', eraser: 'eraseEntitiesSubject', retention: { kind: 'permanent', reason: 'tenant content kept until a user, the owning feature or a project purge deletes it; erasure anonymizes the authors but leaves values untouched' }, references: [{ field: 'typeId', target: 'entity:type', onDelete: 'refuse' }, { field: 'termIds', target: 'entity:term', onDelete: 'refuse' }],
 });
 const counts = new DurableCollection<TypeCountRow>('entity:count', (c) => c.typeId);
 declareCollection('entity:count', { // ADR 1169 P2

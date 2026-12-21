@@ -107,7 +107,18 @@
 /* The rest of the MapView legend/controls chrome — surfaced by the corrected
    DSYS-2 classifier (a var() property no longer exempts the static literals
    beside it). */
-.salesmap-controls { position: absolute; top: var(--space-2); right: var(--space-2); gap: var(--space-1); background: var(--paper); border: 1px solid var(--rule); border-radius: var(--radius); padding: var(--space-1); }
+/* ADR 1267 wave 3 — the zoom cluster is a tonal floating toolbar. */
+.salesmap-controls { position: absolute; top: var(--space-2); right: var(--space-2); gap: var(--space-1); background: var(--app-surface-container); border: 0; border-radius: var(--app-shape-lg); box-shadow: var(--app-elev-2); padding: var(--space-1); }
+/* The map itself and its states (were inline): grab only while zoomed. */
+.salesmap-svg { display: block; width: 100%; height: auto; background: var(--app-surface-container); cursor: default; touch-action: auto; }
+.salesmap-svg[data-zoomed] { cursor: grab; touch-action: none; }
+.salesmap-svg[data-panning] { cursor: grabbing; }
+/* The hover tooltip: an M3 plain tooltip (surface-high, small shape, elevation 2);
+   its position stays inline (it follows the pointer). */
+.salesmap-tooltip { position: absolute; z-index: 1; max-width: 18rem; padding: var(--space-1-5) var(--space-2-5); transform: translate(0.75rem, 0.75rem); pointer-events: none; background: var(--app-surface-high); color: var(--ink); border-radius: var(--app-shape-sm); box-shadow: var(--app-elev-2); }
+.salesmap-tooltip--flip { transform: translate(calc(-100% - 0.75rem), 0.75rem); }
+/* The hovered / focused row of the region and pin tables. */
+.salesmap-table tr[aria-current="true"] { background: var(--app-container-2); }
 .salesmap-legend-presence { display: inline-block; width: 0.9rem; height: 0.6rem; background: var(--clay-text); opacity: 0.45; }
 .salesmap-legend-dot { display: inline-block; width: 0.6rem; height: 0.6rem; border-radius: 50%; background: var(--clay-text); }
 .salesmap-legend-dot--outlet { background: var(--color-success); }

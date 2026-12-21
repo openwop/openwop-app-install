@@ -299,9 +299,12 @@ export function detectAnomalies(records: CampaignPerformanceRecord[]): Anomaly[]
 /** ADR 1246 D2.5 — the per-platform sums come from the ONE aggregation
  *  (`summarizePerformance`), never a private loop, so the funnel and the KPI
  *  summary cannot disagree. Conversions are the REPORTED ones (ADR 0907 D3). */
-export function funnelByPlatform(records: CampaignPerformanceRecord[]): Array<{ platform: string; impressions: number; clicks: number; conversions: number }> {
+export function funnelByPlatform(records: CampaignPerformanceRecord[]): Array<{ platform: string; impressions: number; clicks: number; conversions: number; conversionsReported: boolean }> {
+  // ANL-17 — `conversions` sums the rows that REPORTED conversions (ADR 0907 D3),
+  // so a platform that reports none shows 0. `conversionsReported` says which it
+  // is, so a reader can show "not reported" instead of a 0 nobody measured.
   return summarizePerformance(records).byPlatform
-    .map(({ platform, impressions, clicks, conversions }) => ({ platform, impressions, clicks, conversions }))
+    .map(({ platform, impressions, clicks, conversions, reportedConversionRecordCount }) => ({ platform, impressions, clicks, conversions, conversionsReported: (reportedConversionRecordCount ?? 0) > 0 }))
     .sort((a, b) => b.impressions - a.impressions);
 }
 

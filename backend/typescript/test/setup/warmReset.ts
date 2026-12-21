@@ -28,6 +28,26 @@
  *     it; warm, every later file in the worker did (commerce-route and three
  *     others crashed in crmDependentToggles). So the first file in a warm worker
  *     loads the registry first, the production order, and fails loudly on a hole.
+ *  5. the rate limiter's in-process windows (per IP, per key, per principal). Tests
+ *     send `x-forwarded-for` addresses that many files share (10.1.0.1), so an earlier
+ *     file's writes used up a later file's per-IP budget: adr0924-p2c-verified-links
+ *     got 429 on 10 of 10 cases after 70 writes from one earlier file (2026-12-20).
+ *     Cleared with `_resetRateLimitState()`, imported late so the registry still
+ *     loads first (class 4).
+ *  6. the SPA shell cache (host/siteShell.ts). A file that serves its own shell from
+ *     OPENWOP_SPA_SHELL_FILE leaves it cached for the process: after
+ *     adr0391-blog-crawler-door, adr0384-prerender-routes got 200 where it expects
+ *     404 (2026-12-20). Cleared with `__resetShellCacheForTests()`.
+ *  7. the managed-provider decrypt cache (providers/managedProvider.ts), keyed by ref
+ *     name, not by store. mmxc1-managed-cache-scope seeds a MiniMax key into its own
+ *     store; a later readiness.test.ts then read that cached key and reported the
+ *     managed tier ready (200 where it expects 503, 2026-12-20). Cleared with
+ *     `_clearManagedCacheForTests()`.
+ *  8. the BYOK secret resolver's plaintext caches (byok/secretResolver.ts), keyed by
+ *     ref, not by store. adr0875-commerce-trust-live stores billing:stripe-key; a later
+ *     commerce-route resolved the cached key, tried to verify `pi_ext_123` with Stripe,
+ *     and failed 3 cases (2026-12-20). Cleared with `clearCache()`, the resolver's own
+ *     test affordance (it touches no storage).
  *
  * It also reports this worker's RSS after each file, which the recycling pool
  * reads to retire a worker that grew past its limit.
@@ -71,6 +91,10 @@ if (!g.__openwopWarmBaseline) {
   __resetFeatureDependencies();
   __resetFeaturePacks();
   __clearFeatureSurfaces();
+  (await import('../../src/middleware/rateLimit.js'))._resetRateLimitState();
+  (await import('../../src/host/siteShell.js')).__resetShellCacheForTests();
+  (await import('../../src/providers/managedProvider.js'))._clearManagedCacheForTests();
+  (await import('../../src/byok/secretResolver.js')).clearCache();
 }
 
 afterAll(() => {

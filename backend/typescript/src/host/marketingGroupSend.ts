@@ -32,24 +32,30 @@ export interface GroupPlan {
   skipped: RecipientSkip[];
   /** A message id already delivered to someone in this group, when a retry finds one. */
   deliveredId?: string;
+  /** People whose send is unconfirmed (ADR 1266 D2): never sent again, and the group cannot
+   *  report "sent" while any remain. They do not block the people after them. */
+  unconfirmed?: number;
   verdict: RecipientEgressVerdict;
 }
 
 /** Who still has to get this message. `key` is the whole message's ledger key. */
-export async function planGroup(tenantId: string, key: string, people: readonly string[]): Promise<GroupPlan> {
+export async function planGroup(tenantId: string, key: string, people: readonly string[], orgId?: string): Promise<GroupPlan> {
   const plan: GroupPlan = { pending: [], skipped: [], verdict: { ok: true } };
   for (const [i, address] of people.entries()) {
     const person = { address, position: i + 1 };
     const prior = await priorSend(recipientSendKey(key, address));
     if (prior && prior.messageId !== '') { plan.deliveredId ??= prior.messageId; continue; }
-    const v = await consultRecipientEgressGuard({ channel: 'email', tenantId, addresses: [address.toLowerCase()], purpose: 'marketing' });
+    // Post-merge review of #7105 — a dropped connection now leaves a person unconfirmed. A
+    // retry must reach everyone after them, not stop again at the same person.
+    if (prior?.state === 'unknown') { plan.unconfirmed = (plan.unconfirmed ?? 0) + 1; continue; }
+    const v = await consultRecipientEgressGuard({ channel: 'email', tenantId, addresses: [address.toLowerCase()], purpose: 'marketing', ...(orgId ? { orgId } : {}) });
     if (v.ok) { plan.pending.push(person); continue; }
     const reason = personalReason(v.code);
     if (!reason) return { ...plan, verdict: v };
     plan.skipped.push({ position: person.position, reason });
   }
   const first = plan.skipped[0];
-  if (first && plan.pending.length === 0 && plan.deliveredId === undefined) {
+  if (first && plan.pending.length === 0 && plan.deliveredId === undefined && !plan.unconfirmed) {
     plan.verdict = { ok: false, code: first.reason, refused: plan.skipped.length };
   }
   return plan;
@@ -99,6 +105,7 @@ export async function sendGroup(input: {
     log.info('email_recipients_skipped', { tenantId, skipped: skipped.length, reasons: [...new Set(skipped.map((s) => s.reason))] });
   }
   const report = skipped.length > 0 ? { skipped } : {};
+  if (error === undefined && (plan.unconfirmed ?? 0) > 0) error = 'email_unconfirmed';
   if (error !== undefined) return { sent: false, provider, error, ...report };
   if (messageId === undefined) return { sent: false, provider, error: skipped[0]?.reason ?? 'email_send_failed', ...report };
   // An empty id means "in flight" in the ledger, and SendGrid may accept without one.

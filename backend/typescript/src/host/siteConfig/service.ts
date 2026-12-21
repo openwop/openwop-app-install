@@ -26,7 +26,7 @@ export interface SiteConfig {
 const SINGLETON = 'site';
 const store = new DurableCollection<SiteConfig>('site-config', (c) => c.id);
 declareCollection('site-config', { // ADR 1169 P2
-  owner: 'host', description: 'The singleton switch for whether the public front page is served at / to anonymous visitors, and the super admin who last set it', tenantKey: 'host-global', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'host configuration singleton' },
+  owner: 'host', description: 'The singleton switch for whether the public front page is served at / to anonymous visitors, and the super admin who last set it', tenantKey: 'host-global', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseOperatorAttributionSubject', retention: { kind: 'permanent', reason: 'host configuration singleton' },
 });
 
 /** Whether the front page is ON when nothing has been configured yet. ON by

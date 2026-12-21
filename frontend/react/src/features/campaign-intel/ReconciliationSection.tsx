@@ -8,7 +8,7 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Notice } from '../../ui/Notice.js';
 import { AlertIcon } from '../../ui/icons/index.js';
-import { formatCurrency, formatNumber } from '../../i18n/format.js';
+import { formatCurrency, formatDate, formatDateTime, formatNumber } from '../../i18n/format.js';
 import { FeatureDisabledError, getReconciliation, type ReconciliationReport, type ReconciliationRow } from './campaignIntelClient.js';
 import { TableScroll } from '../../ui/DataTable.js';
 
@@ -47,6 +47,12 @@ export function ReconciliationSection({ orgId }: { orgId: string }): JSX.Element
     <section className="surface-card u-mb-4" aria-labelledby="recon-title">
       <h2 id="recon-title" className="u-mt-0 u-fs-15">{t('reconTitle')}</h2>
       <p className="muted u-fs-13 u-mt-0">{t('reconHint', { model: t(`model_${report.model}`), threshold: num(report.threshold), days: report.sustainDays })}</p>
+      {/* ANL-17 — what the figures cover and how fresh they are: the spend comes
+          from the daily sync or a CSV, so "computed now" can be days-old data. */}
+      <p className="muted u-fs-13 u-mt-0">
+        {report.lineage.latestSpendDate ? <>{t('dataThrough', { date: formatDate(report.lineage.latestSpendDate) })} · </> : null}
+        {t('reconCoverage', { count: report.lineage.spendRows })} · {t('computedAtLabel', { when: formatDateTime(report.computedAt) })}
+      </p>
       {report.overlap.some((o) => o.overlap > 0) ? (
         <ul className="u-list-none u-m-0 u-p-0 u-mb-3">
           {report.overlap.filter((o) => o.overlap > 0).map((o) => (

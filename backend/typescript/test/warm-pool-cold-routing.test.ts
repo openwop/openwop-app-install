@@ -17,6 +17,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { MODULE_SWAP, coldTestFiles, handColdFiles, listTestFiles } from './setup/warmPool.js';
+import { HAS_STEWARD_LANE } from './helpers/forkAware.js';
 
 const laneDir = join(import.meta.dirname, '..');
 
@@ -29,7 +30,11 @@ describe('ADR 1237 P2 — warm/cold routing', () => {
     expect(swapping.length).toBeGreaterThan(100);
     expect(swapping.filter((f) => !cold.has(f))).toEqual([]);
     const known = new Set(all);
-    expect(handColdFiles(laneDir).filter((f) => !known.has(f))).toEqual([]);
+    // A hand-listed steward-lane file is absent from a white-label bundle (the zip strips
+    // test/steward/; KickTodo 9c546ec67), so only there may it be missing. Upstream has the
+    // lane, so every entry must still name a real file.
+    const stripped = (f: string): boolean => !HAS_STEWARD_LANE && f.startsWith('test/steward/');
+    expect(handColdFiles(laneDir).filter((f) => !known.has(f) && !stripped(f))).toEqual([]);
   });
 
   it('2. the scan recognises every module-swapping API, and not a bare mention', () => {
@@ -51,26 +56,31 @@ describe('ADR 1237 P2 — warm/cold routing', () => {
     expect(cfg).toMatch(/name: 'cold', include: coldFiles, isolate: true/);
   });
 
-  it('4. COLD is the default; warm runs only when OPENWOP_VITEST_POOL=warm asks (user decision B, 2026-12-09)', () => {
-    // Every gate lane (partial or FULL) runs vitest without OPENWOP_VITEST_POOL=warm,
-    // so a warm leak cannot reach a gate verdict; only the A/B's warm pass opts in.
+  it('4. the gate forces its pool: WARM, and cold only for the in-gate A/B; the config default stays cold (user decision 2026-12-19, reversing B)', () => {
+    // A local `npm test` is unchanged: only OPENWOP_VITEST_POOL=warm opts in.
     const cfg = readFileSync(join(laneDir, 'vitest.config.ts'), 'utf8');
     expect(cfg).toMatch(/const coldPool = process\.env\.OPENWOP_VITEST_POOL !== 'warm';/);
     expect(cfg).toMatch(/export default coldPool\s*\? defineConfig\(base\)/);
     const ci = readFileSync(join(laneDir, '../../scripts/ci.sh'), 'utf8');
     const ciCode = ci.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
-    expect(ciCode).not.toMatch(/OPENWOP_VITEST_POOL=warm/);
-    // #6690 review: cold is FORCED in every recording lane, enforce included, not
-    // merely left as the config default (an exported =warm from the caller would win).
-    expect(ciCode).toMatch(/^export OPENWOP_VITEST_POOL=cold$/m);
-    expect(ciCode).toMatch(/^BE_POOL_ENV=\(OPENWOP_VITEST_POOL=cold\)$/m);
-    expect(ciCode).not.toMatch(/^BE_POOL_ENV=\(\)$/m);
-    const exportAt = ciCode.search(/^export OPENWOP_VITEST_POOL=cold$/m);
+    // #6690 review, still true: the gate FORCES the pool in every recording lane,
+    // enforce included, so a caller's exported OPENWOP_VITEST_POOL never decides it.
+    const exports = [...ciCode.matchAll(/^\s*export OPENWOP_VITEST_POOL=(.*)$/gm)].map((m) => m[1]);
+    expect(exports).toEqual(['"$BE_POOL"']);
+    // The default is warm, and the only other value is cold (the in-gate A/B's baseline).
+    const pools = [...ciCode.matchAll(/^\s*BE_POOL=(.*)$/gm)].map((m) => m[1]);
+    expect(pools).toEqual(['warm', 'cold']);
+    // Every BE_POOL_ENV passes the same pool the block chose, never an empty env.
+    const envs = [...ciCode.matchAll(/^\s*BE_POOL_ENV=\((.*)\)$/gm)].map((m) => m[1].split(' ')[0]);
+    expect(envs).toEqual(['OPENWOP_VITEST_POOL=warm', 'OPENWOP_VITEST_POOL=cold']);
+    const exportAt = ciCode.search(/^export OPENWOP_VITEST_POOL=/m);
     const lanesAt = ciCode.search(/^be_vitest_lanes /m);
     expect(exportAt).toBeGreaterThan(-1);
     expect(lanesAt).toBeGreaterThan(exportAt); // set before the backend lanes (and their recheck) run
-    // Every BE_POOL_ENV assignment keeps cold first.
-    for (const m of ciCode.matchAll(/^\s*BE_POOL_ENV=\((.*)\)$/gm)) expect(m[1]).toMatch(/^OPENWOP_VITEST_POOL=cold\b/);
+    // ...and after the block that chooses the pool: an export above it would read an unset
+    // BE_POOL, and the config's cold default would silently win (#7110 review).
+    const lastPoolAt = Math.max(...[...ciCode.matchAll(/^\s*BE_POOL=/gm)].map((m) => m.index ?? -1));
+    expect(exportAt).toBeGreaterThan(lastPoolAt);
     const lane = readFileSync(join(laneDir, '../../scripts/lib/proofline-ab-lane.sh'), 'utf8');
     expect(lane).toMatch(/OPENWOP_VITEST_POOL=warm OPENWOP_VITEST_EXCLUDE_LIST=/);
   });

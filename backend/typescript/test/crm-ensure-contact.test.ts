@@ -67,7 +67,7 @@ describe('ensureContact (ADR 0449 P1)', () => {
     const resolved = await ensureContact({ tenantId: T, email: 'dup@x.test', name: 'X' });
     expect(resolved?.contactId).toBe(survivor.contactId);
     // And findContactByEmail agrees (ensureContact adds no divergence).
-    expect((await findContactByEmail(T, 'dup@x.test'))?.contactId).toBe(survivor.contactId);
+    expect((await findContactByEmail(T, 'dup@x.test', {}))?.contactId).toBe(survivor.contactId);
   });
 
   it('is tenant-scoped — a same-email contact in another tenant is never returned', async () => {
@@ -78,7 +78,7 @@ describe('ensureContact (ADR 0449 P1)', () => {
     // Each tenant's identity index still names its own row — T's ensure did not
     // re-point tOther's address (a tenant-blind index key did, while the fresh-row
     // assertions above stayed green behind the survivor tenant check).
-    expect(await resolveContactIdByIdentifier('tOther', 'email', 'shared@x.test')).toBe(other?.contactId);
-    expect(await resolveContactIdByIdentifier(T, 'email', 'shared@x.test')).toBe(mine?.contactId);
+    expect(await resolveContactIdByIdentifier('tOther', 'email', 'shared@x.test', {})).toBe(other?.contactId);
+    expect(await resolveContactIdByIdentifier(T, 'email', 'shared@x.test', {})).toBe(mine?.contactId);
   });
 });

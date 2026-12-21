@@ -222,7 +222,7 @@ describe('generate-kernel over the REAL kb surface (citation shape, KB-CODE-1 se
       for (const m of src.matchAll(/(?<![.\w-])brief\.([A-Za-z_$][\w$]*)/g)) reads.add(m[1]!);
     }
     // Guard against regex rot: the known reads must actually be seen.
-    expect([...reads]).toEqual(expect.arrayContaining(['competitors', 'personaIds', 'groundingPolicy', 'kbCollectionId', 'productName']));
+    expect([...reads]).toEqual(expect.arrayContaining(['offer', 'competitors', 'personaIds', 'groundingPolicy', 'kbCollectionId', 'productName']));
     for (const field of reads) {
       expect(projectionKeys.has(field), `a pack reads brief.${field} but the assembleContext projection omits it`).toBe(true);
     }
@@ -279,6 +279,51 @@ describe('generate-kernel over the REAL kb surface (citation shape, KB-CODE-1 se
     // AGT-14: the names sit inside the untrusted fence, under the instruction line.
     expect(prompt).toContain('COMPETITORS: differentiate against the competitors named below');
     expect(prompt).toMatch(/BEGIN UNTRUSTED CONTENT \(from the brief's competitor list\)[^\n]*\nAcmePick, RoboGrab\nEND UNTRUSTED CONTENT/);
+  });
+
+  // CMP-05 (ADR 1273) — the offer reaches generation as the "## Offer" block of the
+  // campaign context, and the draft's offer terms are checked against the stored offer.
+  it('CMP-05: the stored offer reaches the channel prompt, and copy that invents terms is named on the report', async () => {
+    const brief = await createBrief(TENANT, ORG, 'u1', {
+      name: 'Offer launch',
+      productName: 'FlashPick',
+      messaging: { primaryValueProp: 'v' },
+      channels: [{ type: 'ad_variants', enabled: true }],
+      offer: {
+        promise: 'Pick orders twice as fast in 30 days',
+        price: { amountMinor: 49900, currency: 'USD', note: 'per site, per month' },
+        bonuses: [{ name: 'Setup workshop', valueMinor: 120000 }],
+        guarantee: '',
+        riskReversal: '',
+      },
+    });
+    await setKernel(TENANT, brief.id, {
+      headline: 'H', supportingStatement: 'S', proofPoints: ['P'], primaryCta: 'C', secondaryCta: 'C2',
+      tone: 't', channelTones: {}, sourceDocIds: [], generatedAt: new Date().toISOString(),
+    });
+    let prompt = '';
+    const out = await channelNodes['feature.campaign-channels.nodes.generate']({
+      features: { 'campaign-brief': buildCampaignBriefSurface({ tenantId: TENANT }) },
+      callAI: async (req: { messages: Array<{ content: string }> }) => {
+        prompt = req.messages[0]!.content;
+        return { data: { platformSets: [{ platform: 'google', variants: [
+          { headline: 'FlashPick for $499 a month', description: 'Setup workshop worth $1,200 included' },
+          { headline: 'Now $399, today only', description: 'Money-back if you are not faster' },
+        ] }] } };
+      },
+      inputs: { briefId: brief.id, channel: 'ad_variants' },
+    });
+    expect(out.status, JSON.stringify(out)).toBe('success');
+    expect(prompt).toContain('## Offer\nPromise: Pick orders twice as fast in 30 days\nPrice: 499.00 USD (per site, per month)\nBonuses:\n- Setup workshop (value 1200.00 USD)');
+    expect(prompt).toContain('State only these offer terms.');
+    const report = (out.outputs as { qualityReport: { issues: Array<{ code?: string; found?: string[] }> } }).qualityReport;
+    const codes = Object.fromEntries(report.issues.filter((i) => i.code?.startsWith('offer_')).map((i) => [i.code, i.found]));
+    // $499 and $1,200 are the offer's own; $399, the push and the guarantee are not.
+    expect(codes).toEqual({
+      offer_price_not_in_offer: ['$399'],
+      offer_urgency_not_in_offer: ['today only'],
+      offer_guarantee_not_in_offer: ['money-back'],
+    });
   });
 
   it('ADR 0403 P4: a TESTED hook reaches the channel-generation prompt through the REAL surface — a candidate does not', async () => {

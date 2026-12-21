@@ -20,6 +20,7 @@ import { resolveOne } from '../../host/featureToggles/service.js';
 import { rejectPendingApprovalForPage, findPendingContentApprovalForPage, findLatestContentApprovalForPage } from '../../host/approvalService.js';
 import { claimApproval, rejectApproval } from '../../host/approvalDecision.js';
 import { isSuperadmin } from '../../host/superadmin.js';
+import { planExemptScopeOfRequest, planExemptStampOf, type PlanExemptScope } from '../../host/operatorPlanExemption.js';
 import { blockingLiveEditPages, isApprovalGateOn, liveEditGateActive, liveEditRefusal, queueContentApproval, refuseLiveEdit, selfApprovalBlocked } from './contentApproval.js';
 import { LOCALE_RE } from '../../host/i18n/index.js';
 import { autoTranslateMissingOverlays, translateSectionData } from './translate.js';
@@ -80,8 +81,8 @@ function resolveAuthorAlias(raw: unknown, callerUserId: string): unknown {
  *  `liveEditGateActive` carries the system-site exemption). ONE copy, shared by
  *  PATCH and confirm-source (ADR 0861 D6, grade-code CMSL2CD-2), so the two edit
  *  lanes cannot drift; `in_review` is left to the approval's version pin. */
-async function refusePublishedEditUnderGate(tenantId: string, orgId: string, current: Page): Promise<void> {
-  if (current.status === 'published' && await liveEditGateActive(tenantId, orgId)) {
+async function refusePublishedEditUnderGate(tenantId: string, orgId: string, current: Page, exemption: PlanExemptScope): Promise<void> {
+  if (current.status === 'published' && await liveEditGateActive(tenantId, orgId, exemption)) {
     throw new OpenwopError(
       'conflict',
       'Publishing is gated on approval — unpublish this page before editing it, then submit it for review.',
@@ -287,7 +288,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
         keepSchedule: () => isAdmin(),
         authorize: async (current) => {
           if (current.status !== 'draft' && !(await isAdmin())) await requireLiveTier(req);
-          await refusePublishedEditUnderGate(tenantId, orgId, current);
+          await refusePublishedEditUnderGate(tenantId, orgId, current, planExemptScopeOfRequest(req, tenantId));
         },
       });
       if (!updated) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
@@ -380,7 +381,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // The `published`-only STATE arm is deliberately NOT `isGatedLiveEditState` here, and
       // the reasoning is at `:196-199`: this lane bumps `page.version`, so an `in_review`
       // page is caught by the approval's version pin rather than by this refusal.
-      const gateRefusal = (current: Page): Promise<void> => refusePublishedEditUnderGate(tenantId, orgId, current);
+      const gateRefusal = (current: Page): Promise<void> => refusePublishedEditUnderGate(tenantId, orgId, current, planExemptScopeOfRequest(req, tenantId));
       const body = (req.body ?? {}) as { title?: unknown; slug?: unknown; sections?: unknown; tags?: unknown; kind?: unknown; authorId?: unknown; category?: unknown; siteNav?: unknown; expectedVersion?: unknown };
       assertPatchFields(body, PAGE_PATCH_FIELDS, ['expectedVersion']);
       assertStringFields(body, ['title', 'slug', 'docsNav']);
@@ -700,6 +701,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
           ...(user.userId ? { decidedBy: user.userId } : {}),
           ...(note !== undefined ? { note } : {}),
           ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}),
+          ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantId) } : {}),
         };
         if (verb === 'approve') await claimApproval(decisionDeps, decideCtx, appr.approvalId);
         else await rejectApproval(decisionDeps, decideCtx, appr.approvalId);
@@ -739,7 +741,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // distinct-holder probe is a member scan, and for an editor the answer is moot).
       const awaitingAnotherApprover = a && a.orgId === orgId && a.status === 'pending' && user.userId
         && (await holdsCmsScope(req, 'host:members:manage'))
-        ? await selfApprovalBlocked(tenantId, orgId, user.userId, a)
+        ? await selfApprovalBlocked(tenantId, orgId, user.userId, a, planExemptScopeOfRequest(req, tenantId))
         : false;
       res.json({
         review: a && a.orgId === orgId
@@ -792,7 +794,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/pages/:pageId/publish`, async (req, res, next) => {
     try {
       const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
-      if (await approvalGateOn(tenantId)) {
+      if (await approvalGateOn(tenantId, orgId, planExemptScopeOfRequest(req, tenantId))) {
         throw new OpenwopError(
           'conflict',
           'Publishing is gated on approval — publish this page from the Approvals inbox.',
@@ -816,7 +818,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/pages/:pageId/schedule`, async (req, res, next) => {
     try {
       const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
-      if (await approvalGateOn(tenantId)) {
+      if (await approvalGateOn(tenantId, orgId, planExemptScopeOfRequest(req, tenantId))) {
         throw new OpenwopError(
           'conflict',
           'Publishing is gated on approval — a scheduled publish would bypass the inbox.',
@@ -939,7 +941,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
     // ADR 0836 D6 — the live TIER first (gate ON or OFF): an editor rewriting a
     // section a live or scheduled page renders is editing that page's live copy.
     if (using.some(isLiveTierPage)) await requireLiveTier(req);
-    const blocking = await blockingLiveEditPages(tenantId, orgId, using);
+    const blocking = await blockingLiveEditPages(tenantId, orgId, using, planExemptScopeOfRequest(req, tenantId));
     if (blocking.length === 0) return;
     throw liveEditRefusal('this shared section', blocking, {
       sharedSectionId,
@@ -1071,7 +1073,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // overlay onto a now-live page with the inbox empty.
       const updated = await setLocalePublishState(tenantId, orgId, req.params.pageId, req.params.locale, 'published', user.userId, {
         authorize: async (target) => {
-          if (await refuseLiveEdit(tenantId, orgId, target.status)) {
+          if (await refuseLiveEdit(tenantId, orgId, target.status, planExemptScopeOfRequest(req, tenantId))) {
             throw liveEditRefusal(
               `the ${req.params.locale} translation of this page`,
               [{ pageId: target.pageId, title: target.title, status: target.status }],
@@ -1274,7 +1276,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
               candidates.push({ pageId: p.pageId, title: p.title, status: p.status, locales: releasing });
             }
           }
-          const blocking = await blockingLiveEditPages(tenantId, orgId, candidates);
+          const blocking = await blockingLiveEditPages(tenantId, orgId, candidates, planExemptScopeOfRequest(req, tenantId));
           if (blocking.length > 0) {
             const matched = [...new Set(blocking.flatMap((b) => b.locales))];
             const addedNow = nextSupported.filter((l) => !cur.supportedLocales.includes(l));

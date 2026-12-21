@@ -45,6 +45,9 @@ export interface Hook {
   format: string;
   /** The angle whose variant first emitted this hook (advisory back-pointer). */
   angleId?: string;
+  /** ADR 1270 — the brief whose copy bank first emitted this line (advisory
+   *  back-pointer; a copy-bank line has no angle). */
+  briefId?: string;
   status: HookStatus;
   /** Advisory pointer at a campaign-intel performance artifact — an opaque
    *  bounded string, never validated cross-feature (architect ruling). */
@@ -63,7 +66,7 @@ declarePiiFields('campaign-brief.hook', ['text']);
 const hookKey = (h: Hook): string => `${h.tenantId}::${h.orgId}::${h.id}`;
 const hooks = new DurableCollection<Hook>('campaign-brief:hook', (h) => `${h.tenantId}::${h.orgId}::${h.id}`);
 declareCollection('campaign-brief:hook', { // ADR 1169 P2
-  owner: 'campaign-brief', description: 'An org hook bank entry: hook text, format, optional source angle, status, metric ref and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted; a hook is retired by status and survives the deletion of its brief and angle' }, references: [{ field: 'angleId', target: 'campaign-brief:ad-angle', onDelete: 'keep' }],
+  owner: 'campaign-brief', description: 'An org hook bank entry: hook text, format, optional source angle or brief, status, metric ref and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted; a hook is retired by status and survives the deletion of its brief and angle' }, references: [{ field: 'angleId', target: 'campaign-brief:ad-angle', onDelete: 'keep' }, { field: 'briefId', target: 'campaign-brief:brief', onDelete: 'keep' }],
 });
 
 /** Census wave F — subject erasure keeps the hook and tombstones its author. */
@@ -104,6 +107,64 @@ export async function emitCandidateHooks(
   variants: readonly HookVariant[],
   createdBy: string,
 ): Promise<HookEmissionResult> {
+  return emitCandidates(tenantId, orgId, { angleId }, variants, createdBy);
+}
+
+/** ADR 1270 — the three copy-bank formats, and the longest line each may be.
+ *  A line over its limit is refused, never cut: a cut headline is a different line. */
+export const COPY_BANK_FORMATS = ['headline', 'subhead', 'cta'] as const;
+export type CopyBankFormat = (typeof COPY_BANK_FORMATS)[number];
+export const COPY_BANK_MAX_CHARS: Readonly<Record<CopyBankFormat, number>> = { headline: 90, subhead: 160, cta: 40 };
+/** The most lines one copy-bank write may carry (50 per format, three formats). */
+export const COPY_BANK_MAX_LINES = 150;
+
+export interface CopyBankLineInput { text: unknown; format: unknown }
+
+export interface CopyBankEmissionResult extends HookEmissionResult {
+  /** The lines that were already in the bank, with the format this write asked for. */
+  alreadyInBank: Array<{ id: string; text: string; format: string }>;
+  /** Lines refused before the bank (unknown format, too long, credential-shaped). */
+  refused: Array<{ index: number; format: string; reason: 'format' | 'too_long' | 'empty' | 'refused' }>;
+}
+
+/** ADR 1270 D3 — a brief's copy-bank lines into the org bank as `candidate` hooks.
+ *  Closed-world: the format is one of COPY_BANK_FORMATS and the text fits that
+ *  format's limit, or the line is refused by index. Same idempotency as an angle's
+ *  hooks: a line already in the bank (any format, any status) is reported, never
+ *  re-added or demoted. */
+export async function emitCopyBankLines(
+  tenantId: string,
+  orgId: string,
+  briefId: string,
+  lines: readonly CopyBankLineInput[],
+  createdBy: string,
+): Promise<CopyBankEmissionResult> {
+  if (lines.length > COPY_BANK_MAX_LINES) {
+    throw new OpenwopError('validation_error', `A copy-bank write carries at most ${COPY_BANK_MAX_LINES} lines.`, 422, { field: 'lines' });
+  }
+  const refused: CopyBankEmissionResult['refused'] = [];
+  const accepted: HookVariant[] = [];
+  lines.forEach((l, index) => {
+    const format = typeof l?.format === 'string' ? l.format : '';
+    if (!(COPY_BANK_FORMATS as readonly string[]).includes(format)) { refused.push({ index, format: format.slice(0, FORMAT_MAX), reason: 'format' }); return; }
+    const text = typeof l.text === 'string' ? l.text.replace(/\s+/g, ' ').trim() : '';
+    if (!text) { refused.push({ index, format, reason: 'empty' }); return; }
+    if (text.length > COPY_BANK_MAX_CHARS[format as CopyBankFormat]) { refused.push({ index, format, reason: 'too_long' }); return; }
+    accepted.push({ text, format });
+  });
+  const alreadyInBank: CopyBankEmissionResult['alreadyInBank'] = [];
+  const out = await emitCandidates(tenantId, orgId, { briefId }, accepted, createdBy, (id, v) => alreadyInBank.push({ id, text: v.text, format: v.format }));
+  return { ...out, alreadyInBank, refused };
+}
+
+async function emitCandidates(
+  tenantId: string,
+  orgId: string,
+  origin: { angleId: string } | { briefId: string },
+  variants: readonly HookVariant[],
+  createdBy: string,
+  onExisting?: (id: string, variant: HookVariant) => void,
+): Promise<HookEmissionResult> {
   const out: HookEmissionResult = { emitted: [], skippedExisting: [], errors: [] };
   const now = new Date().toISOString();
   for (const v of variants) {
@@ -120,11 +181,11 @@ export async function emitCandidateHooks(
     const id = deterministicHookId(tenantId, orgId, text);
     try {
       const existing = await hooks.get(`${tenantId}::${orgId}::${id}`);
-      if (existing) { out.skippedExisting.push(id); continue; }
+      if (existing) { out.skippedExisting.push(id); onExisting?.(id, v); continue; }
       const hook: Hook = {
         id, tenantId, orgId, text,
         format: cleanString(v.format, FORMAT_MAX) || 'unspecified',
-        angleId, status: 'candidate', createdBy, createdAt: now, updatedAt: now,
+        ...origin, status: 'candidate', createdBy, createdAt: now, updatedAt: now,
       };
       await hooks.put(hook);
       out.emitted.push(hook);

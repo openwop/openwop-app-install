@@ -113,25 +113,34 @@ old_check() { node "$T/old-check.mjs" "$1" >"$T/old" 2>&1; }
 R="$T/fork"; mkrepo "$R"
 for s in vis-one vis-two; do
   png "$R/frontend/react/e2e/$s.spec.ts-snapshots/x-chromium-darwin.png" upstream-d; png "$R/frontend/react/e2e/$s.spec.ts-snapshots/x-chromium-pinned.png" upstream-p
-  png "$R/frontend/react/e2e/brand-snapshots/$s.spec.ts-snapshots/x-chromium-darwin.png" brand-d; png "$R/frontend/react/e2e/brand-snapshots/$s.spec.ts-snapshots/x-chromium-pinned.png" brand-p
 done
 LOCKF="$R/frontend/react/e2e/pinned-baselines.lock.json"
+BLOCKF="$R/frontend/react/e2e/brand-snapshots/pinned-baselines.lock.json"
+node "$CHECK" --root "$R" --write >/dev/null 2>&1 || true   # upstream's lock, as synced into the fork
+cp "$LOCKF" "$T/upstream-lock"
+for s in vis-one vis-two; do
+  png "$R/frontend/react/e2e/brand-snapshots/$s.spec.ts-snapshots/x-chromium-darwin.png" brand-d; png "$R/frontend/react/e2e/brand-snapshots/$s.spec.ts-snapshots/x-chromium-pinned.png" brand-p
+done
+# 2026-12-20: the brand root's hashes live in the ADOPTER-OWNED brand lock, so a fork
+# never edits upstream's lock (a 5th sync edit and a conflict on every sync, KickTodo fcee35934).
+expect "fork with no brand lock yet: brand pairs are \"not recorded\" in the adopter-owned lock, never \"changed\"" \
+  '! run_check "$R" && grep -q "x-chromium: not in e2e/brand-snapshots/pinned-baselines.lock.json" "$T/out" && ! grep -q "changed after" "$T/out"'
 node "$CHECK" --root "$R" --write >/dev/null 2>&1 || true
-expect "fork, same names / different bytes: a --write lock satisfies this ratchet" 'run_check "$R"'
-expect "  … AND the fork's older top-level checker (no brand key leaks into \"darwin\")" 'old_check "$R"'
-expect "  … because each root has its own map" \
-  'node -e "const l=require(process.argv[1]);process.exit(Object.keys(l.darwin).length===2&&Object.keys(l.brandDarwin).length===2&&l.darwin[\"vis-one.spec.ts-snapshots/x-chromium\"]!==l.brandDarwin[\"vis-one.spec.ts-snapshots/x-chromium\"]?0:1)" "$LOCKF"'
-# The first D1 cut's lock: brand hashes under "darwin".
+expect "fork, same names / different bytes: --write writes e2e/brand-snapshots/pinned-baselines.lock.json and the ratchet passes" 'run_check "$R" && [ -f "$BLOCKF" ]'
+expect "  … and leaves upstream's lock byte-identical (no sync conflict)" 'cmp -s "$LOCKF" "$T/upstream-lock"'
+expect "  … so the fork's older top-level checker still passes" 'old_check "$R"'
+expect "  … the brand lock holds only the brand hashes, under \"darwin\"" \
+  'node -e "const b=require(process.argv[1]),u=require(process.argv[2]);process.exit(Object.keys(b.darwin).length===2&&b.darwin[\"vis-one.spec.ts-snapshots/x-chromium\"]!==u.darwin[\"vis-one.spec.ts-snapshots/x-chromium\"]&&!u.brandDarwin?0:1)" "$BLOCKF" "$LOCKF"'
+# Compatibility: a fork whose brand hashes are still in upstream's lock (brandDarwin, or
+# the first D1 cut's "darwin" keying) passes until --write moves them.
+rm "$BLOCKF"
+node -e "const f=process.argv[1],l=require(f),b={};const c=require('crypto'),fs=require('fs');for(const s of ['vis-one','vis-two'])b[s+'.spec.ts-snapshots/x-chromium']=c.createHash('sha256').update(fs.readFileSync(process.argv[2]+'/'+s+'.spec.ts-snapshots/x-chromium-darwin.png')).digest('hex');l.brandDarwin=b;fs.writeFileSync(f,JSON.stringify(l))" "$LOCKF" "$R/frontend/react/e2e/brand-snapshots"
+expect "a fork still on upstream's lock (\"brandDarwin\") is read until it moves" 'run_check "$R"'
 node -e "const f=process.argv[1],l=require(f);l.darwin=l.brandDarwin;delete l.brandDarwin;require('fs').writeFileSync(f,JSON.stringify(l))" "$LOCKF"
 expect "an old-keyed lock (brand hashes under \"darwin\") is read, with a note, not a \"changed\" report" \
   'run_check "$R" && grep -q "recorded under \"darwin\" (old keying)" "$T/out" && ! grep -q "changed after" "$T/out"'
 node "$CHECK" --root "$R" --write >/dev/null 2>&1 || true
-expect "  … and --write migrates it so the older checker passes again" 'old_check "$R" && run_check "$R" && ! grep -q "old keying" "$T/out"'
-# The older checker's own lock: top-level hashes under "darwin", no brandDarwin.
-node -e "const f=process.argv[1],l=require(f);delete l.brandDarwin;require('fs').writeFileSync(f,JSON.stringify(l))" "$LOCKF"
-expect "a lock holding only the top-level namesakes' hashes: brand pairs are \"not recorded\", never \"changed\"" \
-  '! run_check "$R" && grep -q "x-chromium: not in pinned-baselines.lock.json \"brandDarwin\"" "$T/out" && ! grep -q "changed after" "$T/out"'
-node "$CHECK" --root "$R" --write >/dev/null 2>&1 || true
+expect "  … and --write moves it into the brand lock" '[ -f "$BLOCKF" ] && run_check "$R" && ! grep -q "old keying" "$T/out"'
 png "$R/frontend/react/e2e/brand-snapshots/vis-one.spec.ts-snapshots/x-chromium-darwin.png" brand-d2
 expect "a brand -darwin re-recorded without its -pinned twin still fails as changed" '! run_check "$R" && grep -q "brand-snapshots/vis-one.spec.ts-snapshots/x-chromium: the -darwin image changed" "$T/out"'
 

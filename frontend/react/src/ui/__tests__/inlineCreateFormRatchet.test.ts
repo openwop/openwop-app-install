@@ -25,7 +25,7 @@ const BASELINE: Record<string, number> = {
   'features/advisory-board/AdvisoryBoardPage.tsx': 1,
   'features/agent-knowledge/AgentKnowledgePanel.tsx': 4,
   'features/brand/BrandPage.tsx': 1,
-  'features/campaign-brief/CampaignBriefPage.tsx': 3,
+  'features/campaign-brief/CampaignBriefPage.tsx': 2, // ADR 1246 P6 moved one into the shared BriefEditor
   'features/campaign-connectors/CampaignConnectorsPage.tsx': 1,
   'features/campaign-intel/CampaignIntelPage.tsx': 1,
   'features/campaign-intel/SpendCapsPanel.tsx': 2,

@@ -54,7 +54,7 @@ describe('resolveContactSurvivor (KT-PORT-7b)', () => {
     const identKey = `hostext:cdp:contact-ident:${T}::email::chain@s.test`;
     const row = JSON.parse((await hostExtStorage().kvGet(identKey))!) as { contactId: string };
     await hostExtStorage().kvSet(identKey, JSON.stringify({ ...row, contactId: a.contactId }));
-    const found = await findContactByEmail(T, 'chain@s.test');
+    const found = await findContactByEmail(T, 'chain@s.test', {});
     expect(found).not.toBeNull();
     expect(found!.contactId).toBe(c.contactId); // the live end of the chain
     expect(found!.mergedInto).toBeUndefined(); // never a tombstone

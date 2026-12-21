@@ -4,7 +4,7 @@
  * DRAFT: its plan, lock and launch happen on its own page. Legacy CMS page and
  * funnel step tests are listed too, read-only here. Gated by `experiments`.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Button } from '../../ui/Button.js';
@@ -23,6 +23,7 @@ import { listFunnels, type Funnel } from '../funnels/funnelsClient.js';
 import { createExperiment, listExperiments, type Experiment, type SurfaceKind } from './experimentsClient.js';
 import { ExperimentStatusChip } from './ExperimentStatusChip.js';
 import { ServeDefaultsSwitch } from './ServeDefaultsSwitch.js';
+import { SplitWatchChoice } from './SplitWatchChoice.js';
 
 const SKELETON = ['40%', '20%', '15%', '15%'];
 
@@ -56,6 +57,15 @@ export function ExperimentsPage(): JSX.Element {
   const access = useFeatureAccess('experiments');
   const [searchParams] = useSearchParams();
   const [deepLinkOrg] = useState(() => searchParams.get('org'));
+  // ADR 1246 P7 — a deep link may prefill the create form's target (the Measure
+  // step's "Set up the experiment": `kind=funnel.step&target=<funnelId>:<stepId>`).
+  // Applied once, for the linked workspace only; the person still names it and picks variant B.
+  const [deepTarget] = useState(() => {
+    const k = searchParams.get('kind');
+    const ref = searchParams.get('target');
+    return (k === 'cms.page' || k === 'funnel.step') && ref ? { kind: k as SurfaceKind, ref } : null;
+  });
+  const deepTargetApplied = useRef(false);
   const { orgs, orgId, setOrgId, orgsFailed, retry: retryOrgs } = useOrgSelection<Org>(listOrgs, access.enabled, deepLinkOrg ?? '');
 
   const [rows, setRows] = useState<Experiment[] | null>(null);
@@ -90,7 +100,12 @@ export function ExperimentsPage(): JSX.Element {
     setTarget(''); setVariantRef(''); setPickerFailed(false);
     void listPages(orgId).then(setPages, () => setPickerFailed(true));
     void listFunnels(orgId).then(setFunnels, () => setPickerFailed(true));
-  }, [orgId]);
+    if (deepTarget && !deepTargetApplied.current && orgId === deepLinkOrg) {
+      deepTargetApplied.current = true;
+      setKind(deepTarget.kind);
+      setTarget(deepTarget.ref);
+    }
+  }, [orgId, deepTarget, deepLinkOrg]);
   useEffect(() => {
     setVariantRef(''); setVersions([]);
     if (kind === 'cms.page' && orgId && target) void listVersions(orgId, target).then(setVersions, () => setPickerFailed(true));
@@ -149,6 +164,7 @@ export function ExperimentsPage(): JSX.Element {
       <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs} emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')}>
         {pickerFailed ? <Notice variant="error" announce={t('pickerFailed')}>{t('pickerFailed')}</Notice> : null}
         <ServeDefaultsSwitch orgId={orgId} />
+        <SplitWatchChoice orgId={orgId} />
         <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }} aria-label={t('createFormLabel')}>
           <label className="u-grid u-gap-1">
             <span className="u-label-sm">{t('ui:orgPickerLabel')}</span>

@@ -58,7 +58,7 @@ export async function processScheduledPublishes(nowMs: number = Date.now()): Pro
       }
       // ADR 0593 (CMSA-D1) — the ONE gate predicate, shared with the routes and
       // the experiment promote lane (four independent read sites is how CMSA-4 drifted).
-      if (await isApprovalGateOn(page.tenantId)) {
+      if (await isApprovalGateOn(page.tenantId, page.orgId)) {
         // Gate turned ON after scheduling — fail closed: never publish around
         // the inbox. Clear the schedule and audit the skip.
         await clearScheduledPublish(page.tenantId, page.orgId, page.pageId, SCHEDULED_PUBLISH_ACTOR, 'approval-gate-on');

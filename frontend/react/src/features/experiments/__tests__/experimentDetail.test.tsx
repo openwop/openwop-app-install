@@ -147,6 +147,23 @@ describe('ADR 0949 P2b — experiment page', () => {
     expect(note.textContent).toMatch(/2026|Oct/);
   });
 
+  it('EXP-09: a broken split the client chose to be told about says so while the test runs, and not once it is stopped', async () => {
+    const notice = { reason: 'sample_ratio_mismatch' as const, at: '2026-10-05T09:00:00.000Z', chiSquare: 100, pValue: 0.0000001, units: { control: 300, b: 100 } };
+    const plan = { ...PLAN, minSamplePerArm: 7438, lockedAt: '2026-10-02T00:00:00.000Z', planHash: 'h' };
+    api.getExperiment.mockResolvedValue(EXP({ status: 'running', startedAt: '2026-10-02T00:00:00.000Z', plan, splitNotice: notice }));
+    api.getResults.mockResolvedValue(RESULTS());
+    view();
+    const note = await screen.findByTestId('experiment-split-notice');
+    expect(note.textContent).toMatch(/still running because this client chose to be told only/);
+    expect(note.textContent).toContain('control: 300 visitors, planned 50%');
+    expect(screen.queryByTestId('experiment-auto-stop')).toBeNull();
+    cleanup();
+    api.getExperiment.mockResolvedValue(EXP({ status: 'stopped', startedAt: '2026-10-02T00:00:00.000Z', stoppedAt: '2026-10-06T00:00:00.000Z', plan, splitNotice: notice }));
+    view();
+    await screen.findByText(t('experiments:verdict_srm_halt'));
+    expect(screen.queryByTestId('experiment-split-notice')).toBeNull();
+  });
+
   it('EXP-09: a test a person stopped shows no such notice', async () => {
     api.getExperiment.mockResolvedValue(EXP({ status: 'stopped', startedAt: '2026-10-02T00:00:00.000Z', stoppedAt: '2026-10-05T09:00:00.000Z', plan: { ...PLAN, minSamplePerArm: 7438, lockedAt: '2026-10-02T00:00:00.000Z', planHash: 'h' } }));
     api.getResults.mockResolvedValue(RESULTS());

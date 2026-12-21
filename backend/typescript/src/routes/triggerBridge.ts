@@ -44,6 +44,7 @@ import { signStandardWebhooks } from '../host/webhookSignature.js';
 import { fromWireRunId, toWireRunId } from '../host/v2Ids.js';
 import { looksProjected, unprojectBoundId } from '../host/boundIdProjection.js';
 import { createLogger } from '../observability/logger.js';
+import { withTenantScope } from '../storage/eventEraAdapter.js';
 import { assertWorkflowClientAccess } from '../host/workflowClientAccess.js';
 
 const log = createLogger('routes.triggerIngestSigned');
@@ -344,14 +345,21 @@ export function registerTriggerBridgeRoutes(app: Express, deps?: Deps): void {
         // best-effort / none still need an identity to dedup on (§C Identity).
         throw new OpenwopError('validation_error', 'Header `webhook-id` MUST match ^[A-Za-z0-9_-]{16,128}$.', 400, { field: 'webhook-id' });
       }
-      const result = await ingestExternalEvent(deps, sub.subscriptionId, {
+      // ADR 1185 D2a resolve-then-rescope. This route carries no OpenWOP
+      // credential, so its request has no tenant: the subscription is the
+      // owner, and the run it starts is that tenant's. Without this, the run
+      // insert on an enforced `runs` table is refused scope-missing, deliver()
+      // retries and dead-letters, and every signed delivery answers 409
+      // (production since `runs` was enforced on 2026-12-10; found by the
+      // 2026-12-19 certify cut).
+      const result = await withTenantScope(sub.tenantId, () => ingestExternalEvent(deps, sub.subscriptionId, {
         source: 'webhook',
         method: 'POST',
         headers: req.headers as Record<string, unknown>,
         rawBody,
         externalDeliveryId: webhookId,
         preVerified: verified,
-      });
+      }));
       if (result.outcome === 'delivered' && result.runId) {
         res.status(202).json({ outcome: 'delivered', runId: toWireRunId(result.runId, sub.tenantId) });
         return;

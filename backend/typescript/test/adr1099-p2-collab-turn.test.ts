@@ -34,6 +34,8 @@ import { getOrg } from '../src/host/accessControlService.js';
 import { registerGrantResourceKind, type CollaboratorGrant } from '../src/host/externalCollaborators.js';
 import { registerClientProjectTool, type ClientToolScope } from '../src/host/clientProjectTools.js';
 import { COLLAB_TURN_WORKFLOW_ID, __resetCollabTurnCapsForTests, __setCollabTurnModelForTests } from '../src/host/collaboratorTurn.js';
+import { ANON_SURFACE_WORKFLOW_ID, buildRunRecord, mintAnonPrincipal } from '../src/host/anonymousActor.js';
+import { anonOwnerStamp } from '../src/host/runOwner.js';
 import { PROJECTS_CLIENT_PORTAL_TOGGLE, PROJECT_OVERVIEW_TOOL } from '../src/features/projects/clientPortal.js';
 
 const PROBE = 'openwop:client.project.probe';
@@ -214,6 +216,34 @@ describe('ADR 1099 P2 — the collaborator turn', () => {
       const f = await s.admin.postV2<{ details?: { reason?: string } }>(`/runs/${encodeURIComponent(`${s.tenantId}/${run!.runId}`)}:fork`, { mode, fromSeq: 0 });
       expect(f.status, f.raw).toBe(409);
       expect(f.body.details?.reason).toBe('collab_run_not_forkable');
+    }
+  });
+
+  // ADR 1264 D5 — the same refusal for a public-surface visitor's run, keyed on the
+  // synthetic workflowId OR the minted `anon:sess-…` principal (either alone is
+  // enough), never on bare principalKind (an `anon:` app user forks its own runs:
+  // adr0760-anon-tenant-bound-http).
+  it('a member cannot fork, replay, pause or resume an anonymous visitor\'s run', async () => {
+    const s = await setup();
+    const principal = mintAnonPrincipal(`adr1264:${s.tenantId}`);
+    const marked = [
+      buildRunRecord({ workflowId: ANON_SURFACE_WORKFLOW_ID, tenantId: s.tenantId, metadata: { principalKind: 'anonymous', anonPrincipal: principal }, owner: anonOwnerStamp(principal) }),
+      buildRunRecord({ workflowId: ANON_SURFACE_WORKFLOW_ID, tenantId: s.tenantId }),
+      buildRunRecord({ workflowId: 'conformance-noop', tenantId: s.tenantId, metadata: { principalKind: 'anonymous', anonPrincipal: principal }, owner: anonOwnerStamp(principal) }),
+    ];
+    for (const run of marked) {
+      await storage.insertRun(run);
+      const id = encodeURIComponent(`${s.tenantId}/${run.runId}`);
+      for (const mode of ['replay', 'branch']) {
+        const f = await s.admin.postV2<{ details?: { reason?: string } }>(`/runs/${id}:fork`, { mode, fromSeq: 0 });
+        expect(f.status, `${run.workflowId} ${mode}: ${f.raw}`).toBe(409);
+        expect(f.body.details?.reason).toBe('anon_run_not_forkable');
+      }
+      for (const op of ['pause', 'resume']) {
+        const r = await s.admin.postV2<{ details?: { reason?: string } }>(`/runs/${id}:${op}`, {});
+        expect(r.status, `${run.workflowId} ${op}: ${r.raw}`).toBe(409);
+        expect(r.body.details?.reason).toBe('anon_run_not_forkable');
+      }
     }
   });
 

@@ -189,6 +189,21 @@ export function FunnelDetailPage(): JSX.Element {
     finally { setBusy(false); }
   }, [funnel, orgId, ctaLabel, ctaUrl, reload, t]);
 
+  // ADR 0559 — the per-funnel resume-link opt-in (off by default), saved on change.
+  const saveResumeLinks = useCallback(async (on: boolean) => {
+    if (!funnel) return;
+    setBusy(true);
+    try {
+      await updateFunnel(orgId, funnel.funnelId, { resumeLinks: on, expectedUpdatedAt: funnel.updatedAt });
+      toast.success(t(on ? 'resumeLinksOnSaved' : 'resumeLinksOffSaved'));
+      await reload();
+    } catch (e) {
+      toast.error(funnelsErrorText(e, t, 'updateFailed'));
+      if (isStaleEdit(e)) await reload();
+    }
+    finally { setBusy(false); }
+  }, [funnel, orgId, reload, t]);
+
 
   useEffect(() => {
     // The toggle gates this read too, and the render branch alone does NOT cover
@@ -673,6 +688,22 @@ export function FunnelDetailPage(): JSX.Element {
           </label>
           <Button variant="secondary" disabled={busy || locked || (Boolean(ctaLabel.trim()) !== Boolean(ctaUrl.trim()))} onClick={() => void saveCta()}>{t('saveCompletionCta')}</Button>
         </div>
+      </section>
+
+      {/* ADR 0559 (A1) — opt this funnel in to the visitor's "copy a link to
+          continue on another device" button. Off by default. */}
+      <section className="u-grid u-gap-2">
+        <h3 className="u-m-0">{t('resumeLinksHeading')}</h3>
+        <label className="u-flex u-gap-2 u-items-center">
+          <input
+            type="checkbox" data-testid="funnel-resume-links-toggle"
+            checked={funnel.resumeLinks === true}
+            disabled={busy || locked}
+            onChange={(e) => void saveResumeLinks(e.target.checked)}
+          />
+          {t('resumeLinksLabel')}
+        </label>
+        <p className="u-label-sm muted u-m-0">{t('resumeLinksLede')}</p>
       </section>
 
       {/* ADR 0948 P6a — the primary domain. Honest: funnel links keep the platform

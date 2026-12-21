@@ -2187,6 +2187,24 @@ function mediaBlob(): HostBlobSurface {
   return resolveSurface<HostBlobSurface>('blob', (s) => createBlob(_blobState, s), { tenantId: MEDIA_BLOB_ROOT });
 }
 
+/** ADR 1170 P3 — the blob-surface root a stored subject access export lives
+ *  under. Never a real tenant id, like `MEDIA_BLOB_ROOT`; no run scope can carry it. */
+export const SUBJECT_EXPORT_BLOB_ROOT = '__openwop_subject_exports__';
+
+/** ADR 1170 P3 — the install's existing blob adapter at the subject-export root
+ *  (no new client, no new credentials). Host-internal: never placed in a run
+ *  bundle. On the `memory` backend it is this process's in-memory store. */
+export function subjectExportBlob(): HostBlobSurface {
+  return resolveSurface<HostBlobSurface>('blob', (s) => createBlob(_blobState, s), { tenantId: SUBJECT_EXPORT_BLOB_ROOT });
+}
+
+/** True when a DURABLE blob backend is selected (`OPENWOP_SURFACE_BLOB=gcs|s3|…`
+ *  with its adapter registered). The process-local `memory` blob never counts. */
+export function durableBlobSelected(): boolean {
+  const backend = resolveBackendId('blob');
+  return backend !== MEMORY_BACKEND && hasAdapter('blob', backend);
+}
+
 /**
  * Where NEW media bytes go. `OPENWOP_MEDIA_BYTES`:
  *   - `inline` (THIS RELEASE'S DEFAULT): always the row, as before ADR 1168.

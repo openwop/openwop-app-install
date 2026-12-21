@@ -43,7 +43,9 @@ describe('ADR 0679 D1 — the servable writers are served', () => {
   });
 
   it('leg 2: every node declares a capabilities array — absence must be a decision', () => {
-    expect(PACK.nodes.length).toBe(5);
+    // 5 → 8: ADR 0562 P3a's ingest-transcribe, ingest-draft and ingest-apply (apply is
+    // `side-effectful`: it writes the approved draft; the other two write nothing).
+    expect(PACK.nodes.length).toBe(8);
     for (const n of PACK.nodes) expect(Array.isArray(n.capabilities), n.typeId).toBe(true);
   });
 });

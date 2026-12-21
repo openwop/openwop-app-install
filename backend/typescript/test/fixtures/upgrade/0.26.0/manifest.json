@@ -1,0 +1,311 @@
+{
+  "adr": "ADR 1215 D5",
+  "fixture": "0.26.0",
+  "version": "0.26.0",
+  "variant": "standard",
+  "tag": "v0.26.0",
+  "commit": "99682a61f109c1acbb23717a2ae9c971c80675af",
+  "built": true,
+  "builtOn": "2026-12-20",
+  "builder": "scripts/build-upgrade-fixture.sh",
+  "toolchain": {
+    "node": "v22.23.4",
+    "npm": "10.9.8"
+  },
+  "schemaVersion": {
+    "sqlite": 63,
+    "postgres": 61
+  },
+  "appMeta": {
+    "sqlite": {
+      "app_backfill:audit-tenant-column": "{\"id\":\"audit-tenant-column\",\"status\":\"done\",\"cursor\":null,\"processed\":0,\"batches\":1,\"startedAt\":\"2026-12-20T23:19:12.037Z\",\"updatedAt\":\"2026-12-20T23:19:12.037Z\",\"finishedAt\":\"2026-12-20T23:19:12.037Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{}}",
+      "app_backfill:kv-json-copy": "{\"id\":\"kv-json-copy\",\"status\":\"not-applicable\",\"cursor\":null,\"processed\":0,\"batches\":0,\"startedAt\":null,\"updatedAt\":\"2026-12-20T23:19:13.057Z\",\"finishedAt\":null,\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{},\"notApplicableReason\":\"This database has no JSONB copy column (only Postgres does).\"}",
+      "app_backfill:kv-namespace-stamp": "{\"id\":\"kv-namespace-stamp\",\"status\":\"done\",\"cursor\":null,\"processed\":220,\"batches\":2,\"startedAt\":\"2026-12-20T23:19:12.797Z\",\"updatedAt\":\"2026-12-20T23:19:13.054Z\",\"finishedAt\":\"2026-12-20T23:19:13.054Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{\"stamped\":0,\"withTenant\":0,\"tenantOnly\":0,\"noTenant\":0,\"unmatched\":0,\"nonCollection\":220,\"deferred\":0,\"oversize\":0}}",
+      "app_backfill:media-bytes-to-object-storage": "{\"id\":\"media-bytes-to-object-storage\",\"status\":\"not-applicable\",\"cursor\":null,\"processed\":0,\"batches\":0,\"startedAt\":null,\"updatedAt\":\"2026-12-20T23:19:12.797Z\",\"finishedAt\":null,\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{},\"notApplicableReason\":\"New media bytes are stored in the database here (no object storage selected), so there is nowhere to move them.\"}",
+      "app_backfill:media-legacy-asset-rows": "{\"id\":\"media-legacy-asset-rows\",\"status\":\"done\",\"cursor\":null,\"processed\":0,\"batches\":1,\"startedAt\":\"2026-12-20T23:19:12.797Z\",\"updatedAt\":\"2026-12-20T23:19:12.797Z\",\"finishedAt\":\"2026-12-20T23:19:12.797Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{}}",
+      "app_backfill:parent-tenant-columns": "{\"id\":\"parent-tenant-columns\",\"status\":\"done\",\"cursor\":null,\"processed\":0,\"batches\":4,\"startedAt\":\"2026-12-20T23:19:12.038Z\",\"updatedAt\":\"2026-12-20T23:19:12.796Z\",\"finishedAt\":\"2026-12-20T23:19:12.796Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{}}",
+      "app_backfill:run-children-tenant-column": "{\"id\":\"run-children-tenant-column\",\"status\":\"done\",\"cursor\":null,\"processed\":0,\"batches\":1,\"startedAt\":\"2026-12-20T23:19:12.038Z\",\"updatedAt\":\"2026-12-20T23:19:12.038Z\",\"finishedAt\":\"2026-12-20T23:19:12.038Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{}}",
+      "app_backfill:secret-envelope": "{\"id\":\"secret-envelope\",\"status\":\"done\",\"cursor\":null,\"processed\":0,\"batches\":1,\"startedAt\":\"2026-12-20T23:19:12.036Z\",\"updatedAt\":\"2026-12-20T23:19:12.037Z\",\"finishedAt\":\"2026-12-20T23:19:12.037Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{}}",
+      "app_bg_job:clear-frozen-legacy-default-typography": "done",
+      "app_bg_job:internal-seed-retract": "done",
+      "app_bg_job:retire-conversation-requests": "done",
+      "app_bg_job:retired-alias-seed-retract": "done",
+      "app_first_install_version": "0.26.0",
+      "app_migration_version": "27",
+      "app_version": "0.26.0"
+    },
+    "postgres": {
+      "app_backfill:audit-tenant-column": "{\"id\":\"audit-tenant-column\",\"status\":\"done\",\"cursor\":null,\"processed\":0,\"batches\":1,\"startedAt\":\"2026-12-20T23:19:55.700Z\",\"updatedAt\":\"2026-12-20T23:19:55.701Z\",\"finishedAt\":\"2026-12-20T23:19:55.701Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{}}",
+      "app_backfill:kv-json-copy": "{\"id\":\"kv-json-copy\",\"status\":\"done\",\"cursor\":null,\"processed\":191,\"batches\":1,\"startedAt\":\"2026-12-20T23:19:56.820Z\",\"updatedAt\":\"2026-12-20T23:19:56.823Z\",\"finishedAt\":\"2026-12-20T23:19:56.823Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{\"copied\":0,\"notJson\":191,\"tooLarge\":0,\"skipped\":0}}",
+      "app_backfill:kv-namespace-stamp": "{\"id\":\"kv-namespace-stamp\",\"status\":\"done\",\"cursor\":null,\"processed\":220,\"batches\":2,\"startedAt\":\"2026-12-20T23:19:56.509Z\",\"updatedAt\":\"2026-12-20T23:19:56.796Z\",\"finishedAt\":\"2026-12-20T23:19:56.796Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{\"stamped\":0,\"withTenant\":0,\"tenantOnly\":0,\"noTenant\":0,\"unmatched\":0,\"nonCollection\":220,\"deferred\":0,\"oversize\":0}}",
+      "app_backfill:media-bytes-to-object-storage": "{\"id\":\"media-bytes-to-object-storage\",\"status\":\"not-applicable\",\"cursor\":null,\"processed\":0,\"batches\":0,\"startedAt\":null,\"updatedAt\":\"2026-12-20T23:19:56.500Z\",\"finishedAt\":null,\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{},\"notApplicableReason\":\"New media bytes are stored in the database here (no object storage selected), so there is nowhere to move them.\"}",
+      "app_backfill:media-legacy-asset-rows": "{\"id\":\"media-legacy-asset-rows\",\"status\":\"done\",\"cursor\":null,\"processed\":0,\"batches\":1,\"startedAt\":\"2026-12-20T23:19:56.504Z\",\"updatedAt\":\"2026-12-20T23:19:56.506Z\",\"finishedAt\":\"2026-12-20T23:19:56.506Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{}}",
+      "app_backfill:parent-tenant-columns": "{\"id\":\"parent-tenant-columns\",\"status\":\"done\",\"cursor\":null,\"processed\":0,\"batches\":4,\"startedAt\":\"2026-12-20T23:19:55.719Z\",\"updatedAt\":\"2026-12-20T23:19:56.488Z\",\"finishedAt\":\"2026-12-20T23:19:56.488Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{}}",
+      "app_backfill:run-children-tenant-column": "{\"id\":\"run-children-tenant-column\",\"status\":\"done\",\"cursor\":null,\"processed\":0,\"batches\":1,\"startedAt\":\"2026-12-20T23:19:55.711Z\",\"updatedAt\":\"2026-12-20T23:19:55.712Z\",\"finishedAt\":\"2026-12-20T23:19:55.712Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{}}",
+      "app_backfill:secret-envelope": "{\"id\":\"secret-envelope\",\"status\":\"done\",\"cursor\":null,\"processed\":0,\"batches\":1,\"startedAt\":\"2026-12-20T23:19:55.681Z\",\"updatedAt\":\"2026-12-20T23:19:55.695Z\",\"finishedAt\":\"2026-12-20T23:19:55.695Z\",\"lastError\":null,\"consecutiveErrors\":0,\"rechecks\":0,\"counters\":{}}",
+      "app_bg_job:clear-frozen-legacy-default-typography": "done",
+      "app_bg_job:internal-seed-retract": "done",
+      "app_bg_job:retire-conversation-requests": "done",
+      "app_bg_job:retired-alias-seed-retract": "done",
+      "app_first_install_version": "0.26.0",
+      "app_migration_version": "27",
+      "app_version": "0.26.0"
+    }
+  },
+  "postgres": {
+    "major": 15,
+    "server": "15.19 (Homebrew)",
+    "pgDump": "pg_dump (PostgreSQL) 15.19 (Homebrew)"
+  },
+  "config": {
+    "note": "Synthetic, public values. They protect nothing; a test derives them again to read the fixture.",
+    "byokEncryptionKey": "sha256 hex of the string openwop-upgrade-fixture-byok (OPENWOP_BYOK_ENCRYPTION_KEY)",
+    "byokEphemeral": false,
+    "oidcIssuer": "https://issuer.upgrade-fixture.invalid"
+  },
+  "seeded": {
+    "sqlite": {
+      "variant": "standard",
+      "oidcIssuer": "https://issuer.upgrade-fixture.invalid",
+      "owner": {
+        "subject": "oidc:fixture-user-owner",
+        "userId": "user:c42ab7b54bd80368b8ddb33aa2bb585e",
+        "email": "fixture-user-owner@upgrade-fixture.invalid",
+        "personalTenant": "user:912d4bcf8e99ce28f33092b9266bc5f5"
+      },
+      "workspaces": [
+        {
+          "workspaceId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "kind": "personal"
+        },
+        {
+          "workspaceId": "ws:94b010ba-fa90-43a8-b16a-68f29f265c8c",
+          "kind": "shared",
+          "name": "Fixture shared workspace"
+        }
+      ],
+      "projects": [
+        {
+          "projectId": "project-4b89bedc-cb9",
+          "tenantId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "name": "Fixture project A"
+        },
+        {
+          "projectId": "project-6504ebb4-0ea",
+          "tenantId": "ws:94b010ba-fa90-43a8-b16a-68f29f265c8c",
+          "name": "Fixture project B"
+        }
+      ],
+      "ownerSteps": [
+        "demo-people",
+        "demo-media",
+        "agents",
+        "demo-crm"
+      ],
+      "workforceHistory": {
+        "runsPerWorkforce": 3,
+        "workforces": 5,
+        "runs": 15
+      },
+      "lightSteps": [],
+      "tenants": [
+        {
+          "tenantId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "kind": "owner",
+          "userId": "user:c42ab7b54bd80368b8ddb33aa2bb585e",
+          "seed": {
+            "steps": "demo-people,demo-media,agents,demo-crm",
+            "created": 4,
+            "skipped": 0,
+            "errors": 0,
+            "failed": []
+          }
+        }
+      ],
+      "secrets": [
+        {
+          "ref": "fixture-tenant-key",
+          "scope": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "written": false,
+          "error": "signed-in tenant cannot set secret: KMS not configured"
+        },
+        {
+          "ref": "fixture-host-key",
+          "scope": "host-global",
+          "written": true
+        }
+      ]
+    },
+    "postgres": {
+      "variant": "standard",
+      "oidcIssuer": "https://issuer.upgrade-fixture.invalid",
+      "owner": {
+        "subject": "oidc:fixture-user-owner",
+        "userId": "user:c42ab7b54bd80368b8ddb33aa2bb585e",
+        "email": "fixture-user-owner@upgrade-fixture.invalid",
+        "personalTenant": "user:912d4bcf8e99ce28f33092b9266bc5f5"
+      },
+      "workspaces": [
+        {
+          "workspaceId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "kind": "personal"
+        },
+        {
+          "workspaceId": "ws:71579bf1-5e16-40e4-bc6d-b7a273242818",
+          "kind": "shared",
+          "name": "Fixture shared workspace"
+        }
+      ],
+      "projects": [
+        {
+          "projectId": "project-834caa57-a4d",
+          "tenantId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "name": "Fixture project A"
+        },
+        {
+          "projectId": "project-856f2b93-4ef",
+          "tenantId": "ws:71579bf1-5e16-40e4-bc6d-b7a273242818",
+          "name": "Fixture project B"
+        }
+      ],
+      "ownerSteps": [
+        "demo-people",
+        "demo-media",
+        "agents",
+        "demo-crm"
+      ],
+      "workforceHistory": {
+        "runsPerWorkforce": 3,
+        "workforces": 5,
+        "runs": 15
+      },
+      "lightSteps": [],
+      "tenants": [
+        {
+          "tenantId": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "kind": "owner",
+          "userId": "user:c42ab7b54bd80368b8ddb33aa2bb585e",
+          "seed": {
+            "steps": "demo-people,demo-media,agents,demo-crm",
+            "created": 4,
+            "skipped": 0,
+            "errors": 0,
+            "failed": []
+          }
+        }
+      ],
+      "secrets": [
+        {
+          "ref": "fixture-tenant-key",
+          "scope": "user:912d4bcf8e99ce28f33092b9266bc5f5",
+          "written": false,
+          "error": "signed-in tenant cannot set secret: KMS not configured"
+        },
+        {
+          "ref": "fixture-host-key",
+          "scope": "host-global",
+          "written": true
+        }
+      ]
+    }
+  },
+  "rowCounts": {
+    "sqlite": {
+      "__app_meta": 15,
+      "__schema_version": 1,
+      "agent_run_activity": 0,
+      "analytics_event_outbox": 0,
+      "annotations": 0,
+      "audit_log": 51,
+      "byok_chat_usage": 0,
+      "byok_secrets": 1,
+      "byok_tenant_secrets": 0,
+      "chat_messages": 0,
+      "chat_sessions": 0,
+      "dispatch_outbox": 0,
+      "effect_escape_ledger": 0,
+      "events": 135,
+      "host_ext_kv": 2256,
+      "idempotency": 0,
+      "idempotent_response": 0,
+      "interrupts": 0,
+      "invocation_claim": 0,
+      "invocation_log": 0,
+      "managed_provider_usage": 0,
+      "media_provider_usage": 0,
+      "messaging_allowlist": 0,
+      "messaging_connectors": 0,
+      "messaging_delivery_log": 0,
+      "messaging_identities": 0,
+      "messaging_pairings": 0,
+      "messaging_policies": 0,
+      "messaging_routing_rules": 0,
+      "messaging_sessions": 0,
+      "messaging_turns": 0,
+      "notifications": 0,
+      "push_subscriptions": 0,
+      "relay_devices": 0,
+      "relay_outbound": 0,
+      "run_budget": 0,
+      "runs": 15,
+      "user_agents": 10,
+      "webhook_deliveries": 0,
+      "webhooks": 0,
+      "workflows": 0,
+      "workspace_files": 0
+    },
+    "postgres": {
+      "__app_meta": 15,
+      "__schema_version": 1,
+      "agent_run_activity": 0,
+      "analytics_event_outbox": 0,
+      "annotations": 0,
+      "audit_log": 51,
+      "byok_chat_usage": 0,
+      "byok_secrets": 1,
+      "chat_messages": 0,
+      "chat_sessions": 0,
+      "dispatch_outbox": 0,
+      "effect_escape_ledger": 0,
+      "events": 135,
+      "host_ext_kv": 2256,
+      "idempotency": 0,
+      "idempotent_response": 0,
+      "interrupts": 0,
+      "invocation_claim": 0,
+      "invocation_log": 0,
+      "managed_provider_usage": 0,
+      "media_provider_usage": 0,
+      "messaging_allowlist": 0,
+      "messaging_connectors": 0,
+      "messaging_delivery_log": 0,
+      "messaging_identities": 0,
+      "messaging_pairings": 0,
+      "messaging_policies": 0,
+      "messaging_routing_rules": 0,
+      "messaging_sessions": 0,
+      "messaging_turns": 0,
+      "notifications": 0,
+      "push_subscriptions": 0,
+      "relay_devices": 0,
+      "relay_outbound": 0,
+      "run_budget": 0,
+      "runs": 15,
+      "user_agents": 10,
+      "webhook_deliveries": 0,
+      "webhooks": 0,
+      "workflows": 0,
+      "workspace_files": 0
+    }
+  },
+  "files": {
+    "sqlite.db.gz": {
+      "bytes": 481981,
+      "sha256": "4c079da6ae5cedbde4dc08b2a961c9a6ee5f5aa1eb21f5febd485ea00de52215"
+    },
+    "postgres.sql.gz": {
+      "bytes": 635959,
+      "sha256": "4d7d85192c99dc4768d99129fdb468ac5483c2b334708fdb77932bcc0451dd39"
+    }
+  }
+}

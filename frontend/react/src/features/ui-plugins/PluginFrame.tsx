@@ -37,8 +37,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { callHostRpc, frameUrl, type ServedPlugin } from './pluginClient.js';
 import { PLUGIN_SANDBOX } from './pluginSandbox.js';
-
-const UI_PLUGIN_PROTOCOL = 'ui-plugin/1';
+import { UI_PLUGIN_PROTOCOL, themeMessages, useAppColorScheme } from './pluginTheme.js';
 
 export { PLUGIN_SANDBOX };
 
@@ -136,6 +135,12 @@ export function PluginFrame({ plugin, artifactId, title, loadingLabel, errorLabe
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const url = useMemo(() => frameUrl(plugin), [plugin]);
+  // RFC 0117 §3 `host.themeChanged` (advisory): the app's light/dark mode, followed by
+  // the host-namespaced `x-openwop-app.themeTokens` with the brand roles — see
+  // pluginTheme.ts for why the tokens do not ride on the core event (ADR 1267).
+  const scheme = useAppColorScheme();
+  const schemeRef = useRef(scheme);
+  schemeRef.current = scheme;
 
   // ADR 0840 — the plugin is mounted ONLY from the host's frame document (RFC 0238
   // §B.5), by `src`, so the policy it runs under is the one in the response header:
@@ -183,6 +188,7 @@ export function PluginFrame({ plugin, artifactId, title, loadingLabel, errorLabe
       // When the plugin announces readiness, hand it the artifact to read (host.init).
       if (data.type === 'event' && data.event === 'plugin.ready') {
         post({ openwop: UI_PLUGIN_PROTOCOL, type: 'event', event: 'host.init', data: { artifactId } });
+        for (const m of themeMessages(schemeRef.current)) post(m);
         return;
       }
       void handle(ev.data);
@@ -190,6 +196,20 @@ export function PluginFrame({ plugin, artifactId, title, loadingLabel, errorLabe
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [plugin, artifactId, onAnnounce, ready]);
+
+  // A theme switch while mounted posts the new mode. The first value goes on the
+  // frame's `load` (for plugins that never send plugin.ready) and after host.init.
+  useEffect(() => {
+    const win = iframeRef.current?.contentWindow;
+    for (const m of themeMessages(scheme)) win?.postMessage(m, '*');
+  }, [scheme]);
+  useEffect(() => {
+    const frame = iframeRef.current;
+    if (!frame) return;
+    const onLoad = (): void => { for (const m of themeMessages(schemeRef.current)) frame.contentWindow?.postMessage(m, '*'); };
+    frame.addEventListener('load', onLoad);
+    return () => frame.removeEventListener('load', onLoad);
+  }, [ready]);
 
   // RFC 0130 (canvas-preview): push live editor state into the frame as events.
   // Prop changes ARE the debounce boundary — the chassis batches via its own

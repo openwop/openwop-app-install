@@ -29,6 +29,7 @@ export const messages = {
   byPlatformTitle: 'By platform',
   colPlatform: 'Platform',
   dateRange: '{{count}} records · {{start}} → {{end}}',
+  tileRoasCoverage: "ROAS from the {{reported}} of {{count}} records that report revenue",
 
   importHint: "Choose the CSV your ad platform exported, or paste it. Check the file to see what would be imported before anything is saved.",
   importFile: "File",

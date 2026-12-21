@@ -54,7 +54,7 @@ describe('ADR 0470 P1 — the anon write tier lands a REAL write (§N3 closed)',
       autoWriteUnderCap: async () => ({ allowed: true }), // operator opted into capped auto-run
     });
     // The write LANDED — a real Contact now exists, sourced as an anon-widget lead.
-    const contact = await findContactByEmail(TENANT, 'jane@example.com');
+    const contact = await findContactByEmail(TENANT, 'jane@example.com', {});
     expect(contact).toBeTruthy();
     expect(contact?.leadSource).toBe('anon-widget');
     expect(contact?.name).toBe('Jane Doe');
@@ -81,7 +81,7 @@ describe('ADR 0470 P1 — the anon write tier lands a REAL write (§N3 closed)',
     // The format check's own message, not the later "a valid email is required"
     // fallback that shares the code.
     expect(JSON.stringify(captured.round2)).toContain('Ask the visitor for a valid email address');
-    expect(await findContactByEmail(TENANT, 'not-an-email')).toBeNull();
+    expect(await findContactByEmail(TENANT, 'not-an-email', {})).toBeNull();
   });
 });
 
@@ -92,7 +92,7 @@ describe('ADR 0470 P1 — anon-EXCLUSIVE boundary (authenticated → governed wr
     expect(res.isError).toBe(true);
     expect(res.content).toContain('use_governed_write');
     // NOT created via this tool from an authenticated turn.
-    expect(await findContactByEmail(TENANT, 'bob@example.com')).toBeNull();
+    expect(await findContactByEmail(TENANT, 'bob@example.com', {})).toBeNull();
   });
 });
 

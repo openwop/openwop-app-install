@@ -972,6 +972,17 @@ export async function exportCommentsSubject(tenantId: string, subjectKey: string
 }
 registerSubjectExporter(exportCommentsSubject, { mirrors: ['commentsEraser'] });
 
+/**
+ * ADR 0820 §7 / ADR 1157 P1 (issue 6184) — every comment row of one workspace, for
+ * the portability door's read-only workspace export (`dataExport.ts`). It reads
+ * the store through the tenant index, NOT through `listThread`: the door is
+ * admin-class and workspace-wide, so internal threads (ADR 0947 D2) and every org's
+ * rows come back. Oldest first, so a paged export is stable. Read only.
+ */
+export async function listWorkspaceComments(tenantId: string): Promise<Comment[]> {
+  return (await rowsForTenant(tenantId)).sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.commentId < b.commentId ? -1 : 1));
+}
+
 /** Test-only: every comment row of one tenant (a cascade check cannot go through a
  *  thread read, which resolves the deleted target to null). */
 export async function __commentsForTenant(tenantId: string): Promise<Comment[]> { return rowsForTenant(tenantId); }

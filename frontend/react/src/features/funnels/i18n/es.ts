@@ -172,6 +172,12 @@ export const messages = {
   saveCompletionCta: 'Guardar finalización',
   completionCtaSaved: 'Llamada a la acción de finalización guardada.',
   completionCtaCleared: 'Llamada a la acción de finalización eliminada.',
+  // ADR 0559 (A1) — the per-funnel resume-link opt-in.
+  resumeLinksHeading: "Enlaces para continuar",
+  resumeLinksLabel: "Permitir que los visitantes copien un enlace para seguir en otro dispositivo",
+  resumeLinksLede: "Cuando un visitante vuelve a este embudo, puede copiar un enlace al paso donde lo dejó y abrirlo en otro dispositivo. El enlace solo indica el paso: no guarda respuestas ni datos personales, y no caduca.",
+  resumeLinksOnSaved: "Enlaces para continuar activados.",
+  resumeLinksOffSaved: "Enlaces para continuar desactivados.",
   colDropOff: 'Abandono',
   statsLoadFailed: 'No se pudieron cargar las analíticas.',
   revenueMixedNote: 'Los ingresos mezclan más de una moneda: el total se muestra sin símbolo; las cifras por paso muestran su moneda cuando es única.',
@@ -226,6 +232,8 @@ export const messages = {
   viewerResumeBody: "La última vez estabas en el paso {{n}} de {{total}}.",
   viewerResumeContinue: "Continuar desde el paso {{n}}",
   viewerResumeRestart: "Empezar de nuevo",
+  viewerResumeCopyLink: "Copiar un enlace para seguir en otro dispositivo",
+  viewerResumeLinkCopied: "Enlace copiado. Ábrelo en tu otro dispositivo para seguir desde este paso.",
   viewerRetry: 'Reintentar',
   viewerAdvanceFailed: 'No pudimos avanzar al siguiente paso. Tus respuestas siguen aquí — inténtalo de nuevo.',
   // ADR 0584 (FORM-UX-4)

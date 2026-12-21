@@ -169,7 +169,8 @@ export async function seedDemoCdp(tenantId: string): Promise<{ created: number; 
 
   // 5) Journey — enroll a segment's contacts with a 20% holdout (control).
   if (journeyOn) {
-    const { contactIds } = await resolveSegment(tenantId, demoCrmSegmentId(tenantId, 'cafe-accounts'));
+    // ADR 1256 P4 — the fan-out names the same root org as the enroll below.
+    const { contactIds } = await resolveSegment(tenantId, demoCrmSegmentId(tenantId, 'cafe-accounts'), 5000, tenantId);
     for (const contactId of contactIds) {
       if (holdoutArm(contactId, JOURNEY_ID, 20).arm === 'control') continue; // holdout
       // ADR 0955 D1 — the demo journey is the workspace's own (its house account): named as

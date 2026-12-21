@@ -24,6 +24,7 @@ import type { Storage } from '../storage/storage.js';
 import { requireKeyDeclaredScope, requireProtocolScope } from '../host/protocolAuthorization.js';
 import { approvalKindOwnsDecideAuthority, getApproval } from '../host/approvalService.js';
 import { isSuperadmin } from '../host/superadmin.js';
+import { planExemptScopeOfRequest, planExemptStampOf } from '../host/operatorPlanExemption.js';
 import { isOwnPersonalWorkspace } from '../host/requestSubject.js';
 import { listReviews, getReview, type ReviewStatus, type ReviewAuthCtx } from '../host/reviewProjection.js';
 import { claimApproval, rejectApproval } from '../host/approvalDecision.js';
@@ -141,7 +142,7 @@ export function registerReviewRoutes(app: Express, deps: Deps): void {
         // ADR 0862 D1 — the assistant-action sibling (a different hash over a different object).
         const contentHash = (req.body as { expectedContentHash?: unknown } | undefined)?.expectedContentHash;
         const changeSetHash = (req.body as { expectedChangeSetHash?: unknown } | undefined)?.expectedChangeSetHash;
-        const decideCtx = { tenantId: ctx.tenantId, ...(ctx.subjectRef ? { decidedBy: ctx.subjectRef } : {}), ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(typeof bodyHash === 'string' && bodyHash.trim().length > 0 ? { expectedDefinitionHash: bodyHash.trim() } : {}), ...(typeof contentHash === 'string' && contentHash.trim().length > 0 ? { expectedContentHash: contentHash.trim() } : {}), ...(typeof changeSetHash === 'string' && changeSetHash.trim().length > 0 ? { expectedChangeSetHash: changeSetHash.trim() } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), decidedBySpellings: await callerSubjectSpellings(req), ...(isHumanSignInSubject(requestSubjectV2(req, ctx.tenantId)) ? { decidedByHumanSession: true } : {}) };
+        const decideCtx = { tenantId: ctx.tenantId, ...(ctx.subjectRef ? { decidedBy: ctx.subjectRef } : {}), ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(typeof bodyHash === 'string' && bodyHash.trim().length > 0 ? { expectedDefinitionHash: bodyHash.trim() } : {}), ...(typeof contentHash === 'string' && contentHash.trim().length > 0 ? { expectedContentHash: contentHash.trim() } : {}), ...(typeof changeSetHash === 'string' && changeSetHash.trim().length > 0 ? { expectedChangeSetHash: changeSetHash.trim() } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, ctx.tenantId) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), decidedBySpellings: await callerSubjectSpellings(req), ...(isHumanSignInSubject(requestSubjectV2(req, ctx.tenantId)) ? { decidedByHumanSession: true } : {}) };
         const result = action === 'approve'
           ? await claimApproval(deps, decideCtx, review.approvalId)
           : await rejectApproval(deps, decideCtx, review.approvalId);

@@ -12,6 +12,13 @@
  *    `contracts/adopter`, `packs/.adopter-manifest.json`,
  *    `scripts/adopter-check.sh`;
  *  - `distributions/core-delta.json` (ADR 1241 Q18, adopter-owned);
+ *  - `distributions/adopter/` (ADR 1241 G4 fork overlay, 2026-12-20): the
+ *    adopter's own distribution data, today `default-exclude.json`, which lets a
+ *    fork's `default` drop steward-only features without editing upstream's
+ *    `default.json` (`DEFAULT_EXCLUDE_OVERLAY` below);
+ *  - `frontend/react/e2e/brand-snapshots` (ADR 1210 D1; adopter-owned since
+ *    `e2e/snapshotPaths.ts`): the adopter's own visual baselines, and since
+ *    2026-12-20 their own lock, `pinned-baselines.lock.json` beside them;
  *  - a `<dir>/upstream.json` one level below the root that records the synced
  *    install commit (`distributionCommit`), the convention CasaVoga, Book AI and
  *    MyndHyve use (MEASURED 2026-12-11).
@@ -31,7 +38,16 @@ export const ADOPTER_SIGNAL_PATHS = [
   'packs/.adopter-manifest.json',
   'scripts/adopter-check.sh',
   'distributions/core-delta.json',
+  'distributions/adopter',
+  'frontend/react/e2e/brand-snapshots',
 ];
+
+/** ADR 1241 G4 fork overlay (2026-12-20): the adopter-owned list of steward-only
+ *  ids a FORK's `default` build excludes, `{ exclude: { <id>: <why> } }`. Under
+ *  `distributions/adopter/`, which upstream never writes (`build-whitelabel-zip.sh`
+ *  ADOPTER_PATHS refuses it), so a sync never overwrites it and upstream's own
+ *  `default.json` stays `exclude: []`. Read by `gen-distribution.mjs`. */
+export const DEFAULT_EXCLUDE_OVERLAY = 'distributions/adopter/default-exclude.json';
 
 /** The pins `<dir>/upstream.json` records: [{ file, commit }] (only entries
  *  with a `distributionCommit`, the commit a fork merged from the install repo). */

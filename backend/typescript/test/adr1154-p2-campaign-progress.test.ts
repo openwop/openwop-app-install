@@ -15,6 +15,14 @@
  *           workspace read gives, and a brief that has no campaign yet.
  *   Chat.   The Strategist's status tool returns the same fold for a campaign,
  *           and nothing without an acting user.
+ *   Client requests (ADR 1154 P6). The home's "Needs you" and a campaign's Review
+ *           step list the client requests that wait on the agency (questions to
+ *           answer, a change ready to send), only those the caller may act on;
+ *           with campaign-ops off they are `unavailable`, never "nothing waiting";
+ *           a change sent for review counts in its campaign's waiting number.
+ *           Sabotage: reading every client in the attention source (dropping the
+ *           `mayAct` check) reds the editor case; not stamping the request's
+ *           campaign on the change-set approval reds the waiting case.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -36,6 +44,11 @@ import { runStatusTool } from '../src/features/campaign-orchestration/agentTools
 import type { MarketingCampaign } from '../src/features/campaign-orchestration/types.js';
 import { insertRunWithStartContext } from '../src/host/runInsert.js';
 import type { InterruptRecord, RunRecord } from '../src/types.js';
+import { createClient } from '../src/features/campaign-ops/clientService.js';
+import { addAsset } from '../src/features/campaign-ops/assetService.js';
+import { createRequest, recordInterpretation } from '../src/features/campaign-ops/requestService.js';
+import { proposeChangeSet } from '../src/features/campaign-ops/changeSetService.js';
+import { createPage, transitionPage } from '../src/features/cms/cmsService.js';
 
 let BASE: string;
 let server: http.Server;
@@ -515,5 +528,108 @@ describe('ADR 1154 D10 — the status tool returns the same read', () => {
     const a = await campaignIn(orgA);
     expect(await tool({ campaignId: a.campaign.id })).toEqual({ campaigns: [], brief: null });
     expect(await tool({ campaignId: 'nope' }, adminUser)).toEqual({ campaigns: [], brief: null });
+  });
+});
+
+describe('ADR 1154 P6 — client requests in Needs you and the Review step', () => {
+  interface Item { orgId: string; clientName: string; requestId: string; campaignId?: string; reason: string; text: string }
+  type Section = { status: 'ok'; items: Item[] } | { status: string; reason?: string };
+  const itemsOf = (s: Section | undefined): Item[] => (s && s.status === 'ok' && 'items' in s ? s.items : []);
+  const getAs = async <T,>(cookie: string, path: string): Promise<{ status: number; body: T }> => {
+    const res = await fetch(`${BASE}${path}`, { headers: { cookie } });
+    return { status: res.status, body: (await res.json()) as T };
+  };
+  let editorCookie = '';
+  let cA: MarketingCampaign;
+  const ids = { needsFacts: '', ready: '', other: '', readyCs: '' };
+
+  beforeAll(async () => {
+    await setToggle('campaign-ops', true);
+    const cms = getToggleDefault('cms'); // CMS has no toggle on every build; on when it does.
+    if (cms) await saveConfig({ ...cms, status: 'on' }, 'test');
+    for (const o of [orgA, orgB]) await createClient({ tenantId: TENANT, orgId: o, name: o === orgA ? 'Client A' : 'Client B', createdBy: 'seed' });
+    // An editor of client A who can only read client B, and is not an agency admin.
+    const ed = await upsertFromPrincipal({ tenantId: TENANT, principalId: 'oidc:gf2-p6-editor', source: 'oidc' });
+    await createMember({ tenantId: TENANT, orgId: TENANT, subject: ed.userId, displayName: 'Editor', roles: ['viewer'] });
+    await createMember({ tenantId: TENANT, orgId: orgA, subject: ed.userId, displayName: 'Editor', roles: ['editor'] });
+    await createMember({ tenantId: TENANT, orgId: orgB, subject: ed.userId, displayName: 'Editor', roles: ['viewer'] });
+    editorCookie = cookieFor(ed.userId, 'ws:home-gf2-p6-editor');
+
+    cA = (await campaignIn(orgA)).campaign;
+    // A live page asset per client: every request names 1–10 assets.
+    const pageAsset = async (orgId: string, title: string): Promise<{ assetId: string; field: string }> => {
+      const page = await createPage({ tenantId: TENANT, orgId, title, createdBy: 'seed', sections: [{ type: 'hero', data: { heading: `${title} — Tuesday, Nov 3` } }] });
+      await transitionPage(TENANT, orgId, page.pageId, 'publish', 'seed');
+      const field = `sections[${page.sections[0].sectionId}].data.heading`;
+      const asset = await addAsset({ tenantId: TENANT, orgId, destination: 'openwop.cms.page', locator: { pageId: page.pageId }, label: title, editableFields: [field], createdBy: 'seed' });
+      return { assetId: asset.assetId, field };
+    };
+    const a = await pageAsset(orgA, 'Webinar');
+    const b0 = await pageAsset(orgB, 'Hero');
+    // Client A, on campaign cA: the planner asked a question.
+    const q = await createRequest({ tenantId: TENANT, orgId: orgA, text: 'Move   the webinar\n to Thursday', assetIds: [a.assetId], campaignId: cA.id, createdBy: adminUser });
+    await recordInterpretation(TENANT, orgA, q.requestId, 1, { intents: [], questions: [{ id: 'q1', slot: 'date', prompt: 'Which Thursday?' }] });
+    ids.needsFacts = q.requestId;
+    // Client A, on campaign cA: a change is prepared and not yet sent.
+    const r = await createRequest({ tenantId: TENANT, orgId: orgA, text: 'Change the webinar date', assetIds: [a.assetId], campaignId: cA.id, createdBy: adminUser });
+    await recordInterpretation(TENANT, orgA, r.requestId, 1, { intents: [{ kind: 'replace_text', find: 'Tuesday, Nov 3', replace: 'Thursday, Nov 5', evidence: 'date' }], questions: [] });
+    const out = await proposeChangeSet({
+      tenantId: TENANT, orgId: orgA, requestId: r.requestId, version: 1, idempotencyKey: `t:${r.requestId}`, createdBy: adminUser,
+      proposal: { assets: [{ assetId: a.assetId, edits: [{ field: a.field, find: 'Tuesday, Nov 3', replace: 'Thursday, Nov 5' }] }] },
+    });
+    if (out.kind !== 'created') throw new Error(JSON.stringify(out));
+    ids.ready = r.requestId; ids.readyCs = out.changeSet.changeSetId;
+    // Client B, no campaign: a question too.
+    const b = await createRequest({ tenantId: TENANT, orgId: orgB, text: 'Swap the hero image', assetIds: [b0.assetId], createdBy: adminUser });
+    await recordInterpretation(TENANT, orgB, b.requestId, 1, { intents: [], questions: [{ id: 'q1', slot: 'image', prompt: 'Which one?' }] });
+    ids.other = b.requestId;
+  });
+
+  it('the home lists every request waiting on the agency, for an agency admin', async () => {
+    const home = (await get<{ home: { attention: { clientRequests: Section } } }>(`${ORCH}/home`)).body.home;
+    const items = itemsOf(home.attention.clientRequests);
+    expect(home.attention.clientRequests.status).toBe('ok');
+    expect(items.find((i) => i.requestId === ids.needsFacts)).toMatchObject({ orgId: orgA, clientName: 'Client A', campaignId: cA.id, reason: 'needs_facts', text: 'Move the webinar to Thursday' });
+    expect(items.find((i) => i.requestId === ids.ready)).toMatchObject({ orgId: orgA, campaignId: cA.id, reason: 'ready_to_send' });
+    expect(items.find((i) => i.requestId === ids.other)).toMatchObject({ orgId: orgB, reason: 'needs_facts' });
+    expect(items.find((i) => i.requestId === ids.other)?.campaignId).toBeUndefined();
+    // ?orgId= keeps one client here too.
+    const onlyB = itemsOf((await get<{ home: { attention: { clientRequests: Section } } }>(`${ORCH}/home?orgId=${orgB}`)).body.home.attention.clientRequests);
+    expect(onlyB.map((i) => i.requestId)).toEqual([ids.other]);
+  });
+
+  it('an editor of one client sees only the requests they can act on; a campaign lists only its own', async () => {
+    const home = await getAs<{ home: { attention: { clientRequests: Section } } }>(editorCookie, `${ORCH}/home`);
+    expect(home.status).toBe(200);
+    const mine = itemsOf(home.body.home.attention.clientRequests).map((i) => i.requestId).sort();
+    expect(mine).toEqual([ids.needsFacts, ids.ready].sort()); // client B is read-only for them
+    const p = await getAs<{ attention: { clientRequests: Section } }>(editorCookie, `${ORCH}/campaigns/${cA.id}/progress`);
+    expect(p.status).toBe(200);
+    expect(itemsOf(p.body.attention.clientRequests).map((i) => i.requestId).sort()).toEqual([ids.needsFacts, ids.ready].sort());
+    const other = (await campaignIn(orgA)).campaign;
+    const none = (await get<{ attention: { clientRequests: Section } }>(`${ORCH}/campaigns/${other.id}/progress`)).body.attention.clientRequests;
+    expect(none).toEqual({ status: 'ok', items: [] });
+  });
+
+  it('with campaign-ops off the source is unavailable, never an empty list', async () => {
+    await setToggle('campaign-ops', false);
+    try {
+      const home = (await get<{ home: { attention: { clientRequests: Section } } }>(`${ORCH}/home`)).body.home;
+      expect(home.attention.clientRequests).toEqual({ status: 'unavailable', reason: 'feature_off' });
+      const p = (await get<{ attention: { clientRequests: Section } }>(`${ORCH}/campaigns/${cA.id}/progress`)).body.attention;
+      expect(p.clientRequests).toEqual({ status: 'unavailable', reason: 'feature_off' });
+    } finally {
+      await setToggle('campaign-ops', true);
+    }
+  });
+
+  it('a change sent for review leaves Needs you and counts in its campaign\'s waiting number', async () => {
+    const before = (await get<{ progress: CampaignProgress }>(`${ORCH}/campaigns/${cA.id}/progress`)).body.progress;
+    const waitingBefore = before.steps.find((s) => s.step === 'review')?.waiting ?? 0;
+    const sent = await fetch(`${BASE}/host/openwop-app/campaign-ops/clients/${orgA}/change-sets/${ids.readyCs}/request-approval`, { method: 'POST', headers: { cookie: adminCookie } });
+    expect(sent.status, await sent.text()).toBe(201);
+    const after = (await get<{ progress: CampaignProgress; attention: { clientRequests: Section } }>(`${ORCH}/campaigns/${cA.id}/progress`)).body;
+    expect(after.progress.steps.find((s) => s.step === 'review')?.waiting).toBe(waitingBefore + 1);
+    expect(itemsOf(after.attention.clientRequests).map((i) => i.requestId)).toEqual([ids.needsFacts]);
   });
 });

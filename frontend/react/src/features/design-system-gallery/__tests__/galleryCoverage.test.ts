@@ -72,7 +72,6 @@ const UNCAPTURED_BASELINE: readonly string[] = [
   'RunInputsForm',
   'TemplateGallery',
   'ThemeToggle',
-  'ViewToggle',
   'layout',
 ];
 

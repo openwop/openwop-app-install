@@ -1,0 +1,447 @@
+/* ── Material 3 app look (ADR 1267) ─────────────────────────────────────────
+ * Outlined fields, expansion-panel sections, pill buttons, tonal banners and
+ * tonal status chips for the signed-in app. CSS and tokens only: no markup
+ * class is new except the optional Notice title/actions slots.
+ *
+ * Scope. Every selector starts with `:where(body:has(.app-shell, .app-gate))`,
+ * the shell scope of ADR 1107 D4, so the public site and the CMS preview keep
+ * their look, and the prefix adds NO specificity: each rule weighs what its
+ * unscoped selector weighs. Element rules here are (0,0,1), equal to the stock
+ * `input`/`button` rules in global.css and later in the cascade, so they
+ * replace them; a feature's class rule (0,1,0) still beats them, which keeps
+ * the bespoke controls (the chat composer, the command palette input, canvas
+ * editors) as they were. Browsers without :has() draw the stock look.
+ *
+ * Tokens. Rules read the base tokens (`--field-height`, `--container`, …) that
+ * the shell-scope block in global.css maps from the `--app-*` aliases in
+ * foundations/tokens.css. A brand sets the `--app-*` name on :root. */
+
+/* Re-derived for the taller field, so the inline form rows (global.css
+ * "Inline form rows") still line a button up with the controls. These are
+ * computed where declared, so a :root copy would not follow the new sizes. */
+body:has(.app-shell, .app-gate) {
+  --field-label-size: var(--text-sm);
+  --field-label-leading: 1.4;
+  /* The notched label (D5 reversal) overhangs the field's top edge by half
+   * its line, so an inline row moves its buttons down by that much only. */
+  --field-notch-size: calc(var(--text-sm) - 1px);        /* 12px, follows the font-scale pref */
+  --field-notch-line: calc(var(--field-notch-size) * 4 / 3); /* M3 body-small: 12/16 */
+  --field-label-block: calc(var(--field-notch-line) / 2);
+  --control-block: max(24px, var(--field-height));
+  /* The two halves of the notch: the surface the field sits on (above the
+   * outline) and the field's own fill (below it). A surface that paints its
+   * own background sets --field-notch-bg; see "Notch surfaces" below. */
+  --field-notch-bg: var(--paper);
+  --field-notch-fill: var(--paper);
+}
+
+/* ── 1. Fields: Material 3 outlined ─────────────────────────────────────── */
+:where(body:has(.app-shell, .app-gate)) input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"])),
+:where(body:has(.app-shell, .app-gate)) select,
+:where(body:has(.app-shell, .app-gate)) textarea,
+:where(body:has(.app-shell, .app-gate)) .ui-input {
+  min-block-size: max(24px, var(--field-height));
+  padding: var(--space-2) var(--space-4);
+  font-family: var(--sans);
+  font-size: var(--text-lg);   /* M3 body-large: 16/24 in a text field */
+  line-height: 1.5;
+  background-color: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--field-outline);
+  border-radius: var(--field-radius);
+}
+/* Chrome stays compact: the sidebar's workspace and language pickers keep the
+ * shell control height (ADR 1107 `--control-height`). */
+:where(body:has(.app-shell, .app-gate)) :where(.app-sidebar, .admin-rail) input,
+:where(body:has(.app-shell, .app-gate)) :where(.app-sidebar, .admin-rail) select {
+  min-block-size: max(24px, var(--control-height, 36px));
+  padding-block: var(--space-1);
+}
+/* Long text reads in the body face; a code field keeps the mono it asks for. */
+:where(body:has(.app-shell, .app-gate)) textarea { line-height: var(--leading); }
+:where(body:has(.app-shell, .app-gate)) textarea:where([spellcheck="false"], [class*="code"], [class*="json"], [class*="mono"], [class*="yaml"]) { font-family: var(--mono); font-size: var(--text-sm); }
+/* The drawn arrow sits a field's padding from the end (global.css #5883).
+ * Same weight as that rule and later, so these win; no `background` shorthand
+ * and no inline-end padding here (selectArrowRatchet). */
+:where(body:has(.app-shell, .app-gate)) select:not([multiple]):not([size]) {
+  --select-arrow-room: calc(var(--space-4) * 2 + 0.7em);
+  background-position: calc(100% - var(--space-4) - 0.35em) 50%, calc(100% - var(--space-4)) 50%;
+}
+[dir="rtl"] :where(body:has(.app-shell, .app-gate)) select:not([multiple]):not([size]) {
+  background-position: var(--space-4) 50%, calc(var(--space-4) + 0.35em) 50%;
+}
+
+/* Hover darkens the outline. Zero-weight state, so a class's own border wins. */
+:where(body:has(.app-shell, .app-gate)) input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"]):hover:not(:disabled, :focus)),
+:where(body:has(.app-shell, .app-gate)) select:where(:hover:not(:disabled, :focus)),
+:where(body:has(.app-shell, .app-gate)) textarea:where(:hover:not(:disabled, :focus)) {
+  border-color: var(--field-outline-hover);
+}
+
+/* Focus: a 2px accent outline drawn over the border, inside the box, so the
+ * layout does not move and a scrolling parent cannot clip it. The colour is
+ * the brand focus seam (ADR 1107). (0,1,1): replaces the stock clay-rule
+ * border and the 2px-offset global ring for fields. */
+:where(body:has(.app-shell, .app-gate)) input:focus,
+:where(body:has(.app-shell, .app-gate)) select:focus,
+:where(body:has(.app-shell, .app-gate)) textarea:focus {
+  border-color: var(--focus-ring-color, var(--clay-text));
+}
+:where(body:has(.app-shell, .app-gate)) input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"])):focus-visible,
+:where(body:has(.app-shell, .app-gate)) select:focus-visible,
+:where(body:has(.app-shell, .app-gate)) textarea:focus-visible {
+  outline: max(2px, var(--focus-ring-width, 2px)) solid var(--focus-ring-color, var(--clay-text));
+  outline-offset: calc(-1 * max(2px, var(--focus-ring-width, 2px)));
+}
+/* A select opened with the pointer is focused but not :focus-visible. */
+:where(body:has(.app-shell, .app-gate)) select:where(:focus:not(:focus-visible)) {
+  box-shadow: inset 0 0 0 1px var(--focus-ring-color, var(--clay-text));
+}
+
+/* Error: the danger colour and a 1px inner ring (2px in all). */
+:where(body:has(.app-shell, .app-gate)) :where(input, select, textarea, .ui-input)[aria-invalid="true"] {
+  border-color: var(--color-danger-text);
+  box-shadow: inset 0 0 0 1px var(--color-danger-text);
+}
+:where(body:has(.app-shell, .app-gate)) :where(input, select, textarea)[aria-invalid="true"]:focus-visible {
+  outline-color: var(--color-danger-text);
+}
+
+/* Disabled: a quiet surface and outline instead of a whole-control fade. */
+:where(body:has(.app-shell, .app-gate)) :where(input:not([type="checkbox"], [type="radio"]), select, textarea):disabled {
+  opacity: 1;
+  background-color: var(--surface-low);
+  border-color: var(--rule);
+  color: var(--ink-3);
+}
+
+/* A label that is not notched (a group legend, a custom control, a raw
+ * pattern the notch cannot reach, `.field--label-above`) sits ABOVE the field:
+ * 13px medium in --ink-2, sentence case. --label-font / --label-case stay the
+ * brand seams (ADR 1107); unset, the app reads the sans, not the mono. */
+:where(body:has(.app-shell, .app-gate)) label,
+:where(body:has(.app-shell, .app-gate)) legend.field-label {
+  margin-bottom: var(--space-1-5);
+  font-family: var(--label-font, var(--sans));
+  font-weight: var(--weight-emphasis);
+  letter-spacing: normal;
+  text-transform: var(--label-case, none);
+  color: var(--ink-2);
+}
+/* Helper and error text: 12px under the field, indented to the field's text. */
+:where(body:has(.app-shell, .app-gate)) .field-help,
+:where(body:has(.app-shell, .app-gate)) .field-error {
+  margin-top: var(--space-1);
+  padding-inline: var(--space-4);
+  font-size: calc(var(--text-sm) - 1px); /* 12px, and it follows the font-scale pref */
+  line-height: calc(4 / 3);              /* M3 body-small: 12/16 */
+}
+:where(body:has(.app-shell, .app-gate)) .field-help { color: var(--ink-2); }
+:where(body:has(.app-shell, .app-gate)) .field-error { color: var(--color-danger-text); font-weight: var(--weight-emphasis); }
+
+/* ── 1b. Notched labels (D5 reversal, 2026-12-20) ──────────────────────────
+ * The label sits in a gap in the field's top outline, as a Material 3
+ * outlined text field draws it, and it stays there whether or not the field
+ * has a value (always floated): placeholders and hints keep working and no
+ * script tracks "has a value". It is the real <label> (or the caption span of
+ * a wrapping <label>), so the accessible name does not change; it is only
+ * placed. In flow, not absolutely positioned: the label is fit-content wide,
+ * starts 12px in (+4px padding, so its text lines up with the field's), and a
+ * negative bottom margin of half its line pulls the field's outline up to the
+ * label's middle; `position: relative` paints it over the outline (and over
+ * the focus outline, which therefore breaks at the notch too). Its background
+ * is two halves: --field-notch-bg (the surface above the outline) over
+ * --field-notch-fill (the field's fill below it), so the notch is exact on any
+ * surface that declares itself.
+ *
+ * Which labels: the one directly before a text control (an input that is not
+ * a checkbox/radio/range/colour/file/search/button, a select, a textarea, or
+ * the <Combobox> wrap), in
+ *   A. a `.field` (ui/Field and hand-built `.field` wrappers),
+ *   B. a wrapper holding only that label and the control,
+ *   C. the same plus one help or error line after it,
+ *   D. a wrapping <label> whose first child is a caption <span>.
+ * Not: visually hidden labels, `.field--label-above` (the opt-out), and labels
+ * in a horizontal row (a filter or sort bar). Checkboxes, radios, switches,
+ * sliders, file inputs, segmented controls and search pills keep their own
+ * placement because they are not in the control list. Long labels truncate
+ * with an ellipsis at the field's width less the side insets; the DOM text
+ * stays whole for assistive tech and <Field> adds a `title` with the full text.
+ * Weight: `:has(+ control)` puts these at (0,1,2) or more, so they replace a
+ * feature's own label class (`.field-label`, `.hire-label`, `.u-label-sm`). */
+:where(body:has(.app-shell, .app-gate)) :is(
+  .field > label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap)),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap):last-child),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap) + :is(.field-help, .field-error, [class*="help"], [class*="error"], [class*="hint"]):last-child),
+  label:not(:where(.sr-only, .visually-hidden, .field--label-above, .u-flex:not(.u-flex-col), .u-iflex, .u-items-center)) > span:first-child:not(:where(.sr-only, .visually-hidden)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap))
+) {
+  position: relative;
+  z-index: 1;
+  display: block;
+  inline-size: fit-content;
+  max-inline-size: calc(100% - 2 * var(--space-3));
+  margin: 0 0 calc(var(--field-notch-line) / -2);
+  margin-inline-start: var(--space-3);
+  padding: 0 var(--space-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--label-font, var(--sans));
+  font-size: var(--field-notch-size);
+  font-weight: var(--weight-body);
+  line-height: var(--field-notch-line);
+  letter-spacing: normal;
+  text-transform: var(--label-case, none);
+  color: var(--ink-2);
+  background: linear-gradient(to bottom, var(--field-notch-bg) 50%, var(--field-notch-fill) 50%);
+}
+/* The wrapper's own row gap would push the field off the label: none, and
+ * its rows pack at the top. Help and error lines keep their own top margin. */
+:where(body:has(.app-shell, .app-gate)) :is(
+  .field:has(> label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)) + :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap)),
+  :where(*):has(> label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)) + :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap):last-child),
+  :where(*):has(> label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)) + :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap) + :is(.field-help, .field-error, [class*="help"], [class*="error"], [class*="hint"]):last-child),
+  label:not(:where(.sr-only, .visually-hidden, .field--label-above, .u-flex:not(.u-flex-col), .u-iflex, .u-items-center)):has(> span:first-child:not(:where(.sr-only, .visually-hidden)) + :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap))
+) {
+  row-gap: 0;
+  align-content: start; /* a grid wrapper stretched by its row must not spread label and field apart */
+}
+/* States follow the control after the label: focus takes the focus colour
+ * (the outline's), an error the danger colour whether focused or not, and a
+ * disabled field quieter text over the disabled fill. */
+:where(body:has(.app-shell, .app-gate)) :is(
+  .field > label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap)),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap):last-child),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap) + :is(.field-help, .field-error, [class*="help"], [class*="error"], [class*="hint"]):last-child),
+  label:not(:where(.sr-only, .visually-hidden, .field--label-above, .u-flex:not(.u-flex-col), .u-iflex, .u-items-center)) > span:first-child:not(:where(.sr-only, .visually-hidden)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap))
+):has(+ :focus-within) { color: var(--focus-ring-color, var(--clay-text)); }
+:where(body:has(.app-shell, .app-gate)) :is(
+  .field > label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap)),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap):last-child),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap) + :is(.field-help, .field-error, [class*="help"], [class*="error"], [class*="hint"]):last-child),
+  label:not(:where(.sr-only, .visually-hidden, .field--label-above, .u-flex:not(.u-flex-col), .u-iflex, .u-items-center)) > span:first-child:not(:where(.sr-only, .visually-hidden)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap))
+):has(+ [aria-invalid="true"]),
+:where(body:has(.app-shell, .app-gate)) :is(
+  .field > label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap)),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap):last-child),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap) + :is(.field-help, .field-error, [class*="help"], [class*="error"], [class*="hint"]):last-child),
+  label:not(:where(.sr-only, .visually-hidden, .field--label-above, .u-flex:not(.u-flex-col), .u-iflex, .u-items-center)) > span:first-child:not(:where(.sr-only, .visually-hidden)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap))
+):has(+ * [aria-invalid="true"]) { color: var(--color-danger-text); }
+:where(body:has(.app-shell, .app-gate)) :is(
+  .field > label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap)),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap):last-child),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap) + :is(.field-help, .field-error, [class*="help"], [class*="error"], [class*="hint"]):last-child),
+  label:not(:where(.sr-only, .visually-hidden, .field--label-above, .u-flex:not(.u-flex-col), .u-iflex, .u-items-center)) > span:first-child:not(:where(.sr-only, .visually-hidden)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap))
+):has(+ :disabled) { color: var(--ink-3); --field-notch-fill: var(--surface-low); }
+@media (forced-colors: active) {
+  :where(body:has(.app-shell, .app-gate)) :is(
+  .field > label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap)),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap):last-child),
+  label:first-child:not(:where(.sr-only, .visually-hidden, .field--label-above > *, :is(.u-flex:not(.u-flex-col), .u-iflex, .u-row, .u-items-center, .u-items-baseline, [class*="sort"], [class*="toolbar"]) > *)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap) + :is(.field-help, .field-error, [class*="help"], [class*="error"], [class*="hint"]):last-child),
+  label:not(:where(.sr-only, .visually-hidden, .field--label-above, .u-flex:not(.u-flex-col), .u-iflex, .u-items-center)) > span:first-child:not(:where(.sr-only, .visually-hidden)):has(+ :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"], [type="search"]), select, textarea, .ui-combobox__wrap))
+) { background: Canvas; }
+}
+/* Notch surfaces. Each surface that paints its own background names it here,
+ * so the upper half of the notch matches; an adopter surface does the same
+ * (`--field-notch-bg: <its background token>`). Cards and dialogs are on
+ * --paper, the recessed panel on --paper-2, an expansion panel on
+ * --surface-low. */
+:where(body:has(.app-shell, .app-gate)) :where(.surface-card, .card, .panel, .dash-tile, .modal, .hire-modal, [role="dialog"]) { --field-notch-bg: var(--paper); }
+:where(body:has(.app-shell, .app-gate)) .surface-inset { --field-notch-bg: var(--paper-2); }
+:where(body:has(.app-shell, .app-gate)) details:where(:not(.pin-menu, [class*="menu"], [class*="fp-"], .reasoning-disclosure, .backend-resting-detail, .rundetail-raw, .errcard-tech, .review-card__trace, .review-card__reasoning, .canvas-ab__accordion, .cv-viewer__diag, .launch-step-list, .mt-cat, .turn-receipt-details, .surface-card, .surface-inset)):where(:has(> summary:not([class*="__"], [class*="-summary"], [class*="fp-"]))) { --field-notch-bg: var(--surface-low); }
+
+/* Combobox menu: a Material 3 menu surface with 48px rows. */
+:where(body:has(.app-shell, .app-gate)) .ui-combobox__popup {
+  padding: var(--space-2) 0;
+  background: var(--surface-container);
+  border-color: transparent;
+  border-radius: var(--field-radius);
+}
+:where(body:has(.app-shell, .app-gate)) .ui-combobox__option {
+  min-height: 48px;
+  justify-content: center;
+  padding: var(--space-1-5) var(--space-4);
+  border-radius: 0;
+  border-inline-start: 0;
+}
+:where(body:has(.app-shell, .app-gate)) .ui-combobox__option:hover { background: var(--state-hover); }
+:where(body:has(.app-shell, .app-gate)) .ui-combobox__option.is-active { background: var(--container); color: var(--on-container); }
+
+/* ── 2. Sections: every plain <details> is a Material 3 expansion panel ──
+ * Left alone: details that are menus or carry their own chrome (the classes
+ * below, each styled in global.css or a feature sheet), public `.fp-*` ones,
+ * and any whose <summary> has a component class (`__`, `-summary`). A
+ * `.surface-card`/`.surface-inset` details keeps its card and gets only the
+ * summary treatment. */
+:where(body:has(.app-shell, .app-gate)) details:where(:not(.pin-menu, [class*="menu"], [class*="fp-"], .reasoning-disclosure, .backend-resting-detail, .rundetail-raw, .errcard-tech, .review-card__trace, .review-card__reasoning, .canvas-ab__accordion, .cv-viewer__diag, .launch-step-list, .mt-cat, .turn-receipt-details, .surface-card, .surface-inset)):where(:has(> summary:not([class*="__"], [class*="-summary"], [class*="fp-"]))) {
+  padding: 0 var(--space-4);
+  background: var(--surface-low);
+  border: 1px solid var(--rule);
+  border-radius: var(--section-radius);
+}
+:where(body:has(.app-shell, .app-gate)) details:where(:not(.pin-menu, [class*="menu"], [class*="fp-"], .reasoning-disclosure, .backend-resting-detail, .rundetail-raw, .errcard-tech, .review-card__trace, .review-card__reasoning, .canvas-ab__accordion, .cv-viewer__diag, .launch-step-list, .mt-cat, .turn-receipt-details, .surface-card, .surface-inset)):where(:has(> summary:not([class*="__"], [class*="-summary"], [class*="fp-"])))[open] {
+  padding-bottom: var(--space-4);
+}
+/* Consecutive panels stack with a small gap. */
+:where(body:has(.app-shell, .app-gate)) details:where(:not(.pin-menu, [class*="menu"], [class*="fp-"], .surface-card, .surface-inset)) + details:where(:not(.pin-menu, [class*="menu"], [class*="fp-"], .surface-card, .surface-inset)) {
+  margin-top: var(--space-2);
+}
+/* The summary row: 56px, a hover state layer edge to edge (it runs into the
+ * panel's padding), and the chevron at the end. */
+:where(body:has(.app-shell, .app-gate)) details:where(:not(.pin-menu, [class*="menu"], [class*="fp-"], .reasoning-disclosure, .backend-resting-detail, .rundetail-raw, .errcard-tech, .review-card__trace, .review-card__reasoning, .canvas-ab__accordion, .cv-viewer__diag, .launch-step-list, .mt-cat, .turn-receipt-details)) > summary:where(:not([class*="__"], [class*="-summary"], [class*="fp-"])) {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 56px;
+  list-style: none;
+  cursor: pointer;
+  font-weight: var(--weight-emphasis);
+  color: var(--ink);
+  border-radius: var(--section-radius);
+}
+:where(body:has(.app-shell, .app-gate)) details:where(:not(.pin-menu, [class*="menu"], [class*="fp-"], .reasoning-disclosure, .backend-resting-detail, .rundetail-raw, .errcard-tech, .review-card__trace, .review-card__reasoning, .canvas-ab__accordion, .cv-viewer__diag, .launch-step-list, .mt-cat, .turn-receipt-details, .surface-card, .surface-inset)) > summary:where(:not([class*="__"], [class*="-summary"], [class*="fp-"])) {
+  margin-inline: calc(-1 * var(--space-4));
+  padding: var(--space-2) var(--space-4);
+}
+:where(body:has(.app-shell, .app-gate)) details:where([open]:not(.pin-menu, [class*="menu"], [class*="fp-"])) > summary:where(:not([class*="__"], [class*="-summary"], [class*="fp-"])) {
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+}
+:where(body:has(.app-shell, .app-gate)) details:where(:not(.pin-menu, [class*="menu"], [class*="fp-"], .reasoning-disclosure, .backend-resting-detail, .rundetail-raw, .errcard-tech, .review-card__trace, .review-card__reasoning, .canvas-ab__accordion, .cv-viewer__diag, .launch-step-list, .mt-cat, .turn-receipt-details)) > summary:where(:not([class*="__"], [class*="-summary"], [class*="fp-"])):hover {
+  background: var(--state-hover);
+}
+:where(body:has(.app-shell, .app-gate)) details:where(:not(.pin-menu, [class*="menu"], [class*="fp-"], .reasoning-disclosure, .backend-resting-detail, .rundetail-raw, .errcard-tech, .review-card__trace, .review-card__reasoning, .canvas-ab__accordion, .cv-viewer__diag, .launch-step-list, .mt-cat, .turn-receipt-details)) > summary:where(:not([class*="__"], [class*="-summary"], [class*="fp-"]))::-webkit-details-marker {
+  display: none;
+}
+/* The chevron: two borders of a turned square in --ink-2, pointing down when
+ * closed and up when open (a 180° turn). Drawn, not an icon font or a data URI. */
+:where(body:has(.app-shell, .app-gate)) details:where(:not(.pin-menu, [class*="menu"], [class*="fp-"], .reasoning-disclosure, .backend-resting-detail, .rundetail-raw, .errcard-tech, .review-card__trace, .review-card__reasoning, .canvas-ab__accordion, .cv-viewer__diag, .launch-step-list, .mt-cat, .turn-receipt-details)) > summary:where(:not([class*="__"], [class*="-summary"], [class*="fp-"]))::after {
+  content: "";
+  flex: none;
+  inline-size: 0.5rem;
+  block-size: 0.5rem;
+  margin-inline: auto var(--space-1);
+  border: solid var(--ink-2);
+  border-width: 0 2px 2px 0;
+  transform: translateY(-25%) rotate(45deg);
+}
+:where(body:has(.app-shell, .app-gate)) details:where([open]:not(.pin-menu, [class*="menu"], [class*="fp-"], .reasoning-disclosure, .backend-resting-detail, .rundetail-raw, .errcard-tech, .review-card__trace, .review-card__reasoning, .canvas-ab__accordion, .cv-viewer__diag, .launch-step-list, .mt-cat, .turn-receipt-details)) > summary:where(:not([class*="__"], [class*="-summary"], [class*="fp-"]))::after {
+  transform: translateY(25%) rotate(225deg);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="reduce"]) :where(body:has(.app-shell, .app-gate)) details > summary:where(:not([class*="__"], [class*="-summary"], [class*="fp-"]))::after {
+    transition: transform var(--dur-ui) var(--ease-standard);
+  }
+}
+@media (forced-colors: active) {
+  :where(body:has(.app-shell, .app-gate)) details > summary::after { border-color: CanvasText; }
+}
+
+/* ── 3. Buttons: Material 3 shapes ──────────────────────────────────────
+ * filled = the bare <button> / <Button variant="primary"> / .btn-accent-solid
+ * tonal = .btn-accent · outlined = .secondary · text = .btn-ghost (unchanged:
+ * it also draws list rows and icon buttons, whose shapes are their own).
+ * 40px high and pill-shaped (--button-radius). Only buttons that are plainly
+ * one of those treatments take the size: a bare button, one whose classes are
+ * all utilities (`u-…`), a submit, and the variant classes. A component's own
+ * class (0,1,0) keeps its shape. */
+:where(body:has(.app-shell, .app-gate)) button:where(:not([class]), [class=""], [class^="u-"], [type="submit"]:not(.btn-link, .linklike, .btn-ghost, .ghost, .chip, .tab, .u-button-bare)),
+:where(body:has(.app-shell, .app-gate)) a.btn,
+:where(body:has(.app-shell, .app-gate)) button.secondary,
+:where(body:has(.app-shell, .app-gate)) .btn-accent,
+:where(body:has(.app-shell, .app-gate)) .btn-accent-solid {
+  justify-content: center;
+  min-block-size: 40px;
+  padding: var(--space-2) var(--space-5);
+  font-size: var(--text-body);
+  font-weight: var(--weight-emphasis);
+  letter-spacing: 0.01em;
+  border-radius: var(--button-radius);
+}
+:where(body:has(.app-shell, .app-gate)) button.btn-sm:where(:not(.btn-ghost, .ghost, .btn-link, .linklike, .chip, .tab)),
+:where(body:has(.app-shell, .app-gate)) a.btn.btn-sm,
+:where(body:has(.app-shell, .app-gate)) a.btn-accent.btn-sm,
+:where(body:has(.app-shell, .app-gate)) a.btn-accent-solid.btn-sm {
+  min-block-size: 32px;
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+  border-radius: var(--button-radius);
+}
+/* Tonal. */
+:where(body:has(.app-shell, .app-gate)) .btn-accent {
+  background: var(--container);
+  color: var(--on-container);
+  border-color: transparent;
+}
+:where(body:has(.app-shell, .app-gate)) .btn-accent:hover {
+  background: color-mix(in oklab, var(--on-container) 8%, var(--container));
+  color: var(--on-container);
+  border-color: transparent;
+}
+/* Outlined: the accent label on a transparent fill. */
+:where(body:has(.app-shell, .app-gate)) button.secondary,
+:where(body:has(.app-shell, .app-gate)) a.btn.secondary {
+  background: transparent;
+  color: var(--clay-text);
+  border-color: var(--field-outline);
+}
+:where(body:has(.app-shell, .app-gate)) button.secondary:hover,
+:where(body:has(.app-shell, .app-gate)) a.btn.secondary:hover {
+  background: var(--state-hover);
+  color: var(--clay-text);
+  border-color: var(--field-outline);
+}
+/* The destructive outlined button keeps its danger label (global.css). */
+:where(body:has(.app-shell, .app-gate)) button.secondary.u-text-danger,
+:where(body:has(.app-shell, .app-gate)) button.secondary.u-text-danger:hover { color: var(--color-danger-text); }
+
+/* ── 4. Text blocks: tonal banners and status chips ─────────────────────── */
+/* Toasts and the chat's system lines keep their own chrome. No font-size or
+ * margin here: the `u-fs-*`/`u-m*` utilities on a banner (same weight,
+ * earlier) must still apply. */
+:where(body:has(.app-shell, .app-gate)) .alert:where(:not(.toast, .msgbubble-system)) {
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 0;
+  border-radius: var(--section-radius);
+  line-height: var(--leading-prose);
+  color: var(--ink);
+}
+/* A banner with no tone: the quieter secondary container. */
+:where(body:has(.app-shell, .app-gate)) .alert:where(:not(.info, .success, .warning, .error, .toast, .msgbubble-system)) { background: var(--container-2); color: var(--on-container-2); }
+:where(body:has(.app-shell, .app-gate)) .alert.info:where(:not(.toast, .msgbubble-system)) { border: 0; background: var(--container); color: var(--on-container); }
+:where(body:has(.app-shell, .app-gate)) .alert.success:where(:not(.toast, .msgbubble-system)) { border: 0; background: color-mix(in oklab, var(--color-success) 16%, var(--paper)); }
+:where(body:has(.app-shell, .app-gate)) .alert.warning:where(:not(.toast, .msgbubble-system)) { border: 0; background: color-mix(in oklab, var(--color-warning) 20%, var(--paper)); }
+:where(body:has(.app-shell, .app-gate)) .alert.error:where(:not(.toast, .msgbubble-system)) { border: 0; background: color-mix(in oklab, var(--color-danger) 14%, var(--paper)); }
+:where(body:has(.app-shell, .app-gate)) .alert .notice-icon { margin-top: 0.2em; }
+:where(body:has(.app-shell, .app-gate)) .alert.info .notice-icon { color: var(--on-container); }
+:where(body:has(.app-shell, .app-gate)) .alert.success .notice-icon { color: var(--color-success-text); }
+:where(body:has(.app-shell, .app-gate)) .alert.warning .notice-icon { color: var(--color-warning-text); }
+:where(body:has(.app-shell, .app-gate)) .alert.error .notice-icon { color: var(--color-danger-text); }
+/* A comfortable measure for the words; the banner itself still spans. */
+:where(body:has(.app-shell, .app-gate)) .alert :where(.notice-icon + span, .notice-body) { max-inline-size: 72ch; }
+/* <Notice title actions> (ui/Notice.tsx). */
+.notice-body { display: grid; gap: var(--space-1); min-width: 0; }
+.notice-title { font-weight: var(--weight-head); }
+.notice-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
+/* A tonal action on the info banner (itself on --container) sits on paper. */
+:where(body:has(.app-shell, .app-gate)) .alert.info .notice-actions .btn-accent { background: var(--paper); }
+
+/* Status chips: 8px corners, a tonal fill from the chip's own colour, and
+ * sentence-case sans with room for the tone icon <StatusBadge> draws. */
+:where(body:has(.app-shell, .app-gate)) .status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-block-size: 24px;
+  padding: 2px var(--space-2);
+  font-family: var(--sans);
+  font-size: var(--text-eyebrow);
+  font-weight: var(--weight-emphasis);
+  letter-spacing: normal;
+  text-transform: none;
+  border-radius: var(--radius);
+  background: color-mix(in oklab, currentColor 13%, var(--paper));
+  vertical-align: middle;
+}
+:where(body:has(.app-shell, .app-gate)) .status-badge > svg { flex: none; }

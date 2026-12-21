@@ -20,6 +20,7 @@
  * mutations (incl. identifier CRUD) live in the crm routes — cdp owns no store.
  */
 
+import { contactViewerForRequest } from '../crm/contactVisibility.js';
 import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
@@ -119,7 +120,10 @@ export function registerCdpRoutes({ app }: RouteDeps): void {
       // MASKED golden record; interactive user sessions get the full record.
       // XCH-HOLE-6: resolve + access + governance log live in the ONE shared
       // helper the agent tool also calls — route and tool cannot drift.
-      const resolved = await resolveIdentityWithAccess(tenantOf(req), type, value, hasPiiGrantOf(req));
+      // ADR 1256 P3 — `orgId` names the client to resolve in; without it, the one
+      // contact the caller can see (several is a 409 that names them).
+      const orgId = typeof req.query.orgId === 'string' && req.query.orgId.trim() ? req.query.orgId.trim() : undefined;
+      const resolved = await resolveIdentityWithAccess(tenantOf(req), type, value, hasPiiGrantOf(req), await contactViewerForRequest(req), orgId);
       if (!resolved) {
         throw new OpenwopError('not_found', 'No customer resolves to that identifier.', 404, { type });
       }

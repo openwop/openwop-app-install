@@ -12,6 +12,10 @@
  *   GET  …/public/:orgId/podcasts/:showSlug                one show + its episodes (JSON)
  *   GET  …/public/:orgId/podcasts/:showSlug/:episodeSlug   one episode (JSON)
  *   GET  …/public/:orgId/podcasts/:showSlug/feed.xml       the iTunes RSS 2.0 feed
+ *   GET  …/public/:orgId/podcasts/:showSlug/:episodeSlug/transcript.(vtt|json)
+ *        timed transcript, WebVTT or Podcasting 2.0 JSON (ADR 0562 P1)
+ *   GET  …/public/:orgId/podcasts/:showSlug/:episodeSlug/chapters.json
+ *        Podcasting 2.0 chapters (ADR 0562 P2; same route as the transcript files)
  *   GET  …/public/:orgId/podcasts/episodes/:episodeId/audio  Range-capable audio enclosure
  *
  * The audio route is a NEW public, Range-capable route (the existing token asset
@@ -37,9 +41,11 @@ import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
 import {
   listPublishedShows, getPublishedShowBySlug, listPublishedEpisodes, ensureShowGuid,
   getPublishedEpisode, getPublishedEpisodeById, episodeSlugOf, getPublicEpisodeTranscript,
+  getPublicEpisodeTimedTranscript, getPublicEpisodeChapters,
   type PodcastShow, type PodcastEpisode,
 } from './podcastsService.js';
 import { buildPodcastFeed, type FeedItemInput } from './podcastFeed.js';
+import { buildWebVtt, buildTranscriptJson, buildChaptersJson } from './podcastTranscriptFormats.js';
 import { getOrDecodeAudio } from './audioCache.js';
 import { renderShowPrerender, renderEpisodePrerender } from './podcastPrerender.js';
 import { prerenderDisabled, prerenderTtlSeconds } from '../publishing/prerenderService.js';
@@ -72,6 +78,14 @@ function notFound(res: Response): void {
 /** Absolute audio enclosure URL for an episode (the Range-capable route). */
 function audioUrl(baseUrl: string, orgId: string, episodeId: string): string {
   return `${vendorPublicBase(baseUrl)}/public/${encodeURIComponent(orgId)}/podcasts/episodes/${encodeURIComponent(episodeId)}/audio`;
+}
+
+/** Absolute URL of one of an episode's public files (ADR 0562). */
+function episodeFileUrl(baseUrl: string, orgId: string, showSlug: string, episodeSlug: string, file: 'transcript.vtt' | 'transcript.json' | 'chapters.json'): string {
+  return `${vendorPublicBase(baseUrl)}/public/${encodeURIComponent(orgId)}/podcasts/${encodeURIComponent(showSlug)}/${encodeURIComponent(episodeSlug)}/${file}`;
+}
+function transcriptUrl(baseUrl: string, orgId: string, showSlug: string, episodeSlug: string, ext: 'vtt' | 'json'): string {
+  return episodeFileUrl(baseUrl, orgId, showSlug, episodeSlug, ext === 'vtt' ? 'transcript.vtt' : 'transcript.json');
 }
 
 /** Absolute human-facing web URLs (the SPA public podcast pages). */
@@ -200,6 +214,12 @@ export function registerPublicPodcastRoutes(deps: RouteDeps): void {
       for (const e of eps) {
         const meta = await resolveEpisodeAudio(ctx.tenantId, e);
         if (!meta) continue; // no resolvable audio → not a valid enclosure; skip
+        // ADR 0562 P1 — the tag only when the same derivation the transcript
+        // routes serve would succeed (one owner, so the tag never points at a 404).
+        const timed = await getPublicEpisodeTimedTranscript(ctx.tenantId, e);
+        // ADR 0562 P2 — likewise `<podcast:chapters>` only when chapters.json would serve.
+        const chapters = await getPublicEpisodeChapters(ctx.tenantId, e);
+        const epSlug = episodeSlugOf(e);
         items.push({
           episode: e,
           audioUrl: audioUrl(baseUrl, req.params.orgId, e.id),
@@ -208,6 +228,11 @@ export function registerPublicPodcastRoutes(deps: RouteDeps): void {
           link: episodePageUrl(baseUrl, req.params.orgId, show.slug, episodeSlugOf(e)),
           // R2 PR2-1 — measured at publish; `itunes:duration` finally has a caller.
           ...(e.durationSeconds ? { durationSeconds: e.durationSeconds } : {}),
+          ...(timed ? { transcript: {
+            vttUrl: transcriptUrl(baseUrl, req.params.orgId, show.slug, epSlug, 'vtt'),
+            jsonUrl: transcriptUrl(baseUrl, req.params.orgId, show.slug, epSlug, 'json'),
+          } } : {}),
+          ...(chapters ? { chaptersUrl: episodeFileUrl(baseUrl, req.params.orgId, show.slug, epSlug, 'chapters.json') } : {}),
         });
       }
       const selfUrl = `${vendorPublicBase(baseUrl)}/public/${encodeURIComponent(req.params.orgId)}/podcasts/${encodeURIComponent(show.slug)}/feed.xml`;
@@ -267,6 +292,50 @@ export function registerPublicPodcastRoutes(deps: RouteDeps): void {
   });
   app.get(`${PUB}/:showSlug/prerender/:episodeSlug`, async (req, res, next) => {
     try { await episodePrerenderHandler(req, res, req.method === 'HEAD'); } catch (err) { next(err); }
+  });
+
+  // ── Timed transcript files (ADR 0562 P1) ── the same gates as feed.xml: the
+  //    org-tenant's toggle + owner lapse (`resolvePublicOrg`), show + episode
+  //    published, and a uniform 404 on any miss, including "this episode's
+  //    transcript does not align to its audio". The text is read ONLY through
+  //    `getPublicEpisodeTimedTranscript` → `getPublicEpisodeTranscript`, which owns
+  //    the documents toggle, kind, tenant + org and erasure checks, so these serve
+  //    nothing the episode JSON does not already serve. Registered after the
+  //    prerender routes, so `…/prerender/transcript.vtt` stays a prerender miss.
+  //    ONE route for all three files (the param is constrained to the three
+  //    literal names, so nothing else — the `episodes/:id/audio` enclosure
+  //    included — ever reaches this handler). One by-id route in the ADR 1185
+  //    ISO-10 census, beside its public siblings.
+  //
+  //    ADR 0562 P2 — `chapters.json` rides the same route and gates. Its titles are
+  //    the outline Document's segment bullets, read only through the same public
+  //    Document read (`readPublicEpisodeDocument`: documents toggle, kind, tenant +
+  //    org, erasure), and its times are the measured clip offsets.
+  app.get(`${PUB}/:showSlug/:episodeSlug/:file(transcript[.]vtt|transcript[.]json|chapters[.]json)`, async (req, res, next) => {
+    try {
+      const file = String(req.params.file).toLowerCase(); // Express matches the literal case-insensitively
+      const ctx = await resolvePublicOrg(req.params.orgId);
+      if (!ctx) return notFound(res);
+      const hit = await getPublishedEpisode(ctx.tenantId, req.params.orgId, req.params.showSlug, req.params.episodeSlug);
+      if (!hit) return notFound(res);
+      const setHeaders = (): void => {
+        res.setHeader('Cache-Control', 'public, max-age=600');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Language', hit.show.languageCode || 'en');
+      };
+      if (file === 'chapters.json') {
+        const chapters = await getPublicEpisodeChapters(ctx.tenantId, hit.episode);
+        if (!chapters) return notFound(res);
+        setHeaders();
+        res.type('application/json+chapters; charset=utf-8').send(JSON.stringify(buildChaptersJson(chapters)));
+        return;
+      }
+      const segments = await getPublicEpisodeTimedTranscript(ctx.tenantId, hit.episode);
+      if (!segments) return notFound(res);
+      setHeaders();
+      if (file === 'transcript.vtt') { res.type('text/vtt; charset=utf-8').send(buildWebVtt(segments)); return; }
+      res.json(buildTranscriptJson(segments));
+    } catch (err) { next(err); }
   });
 
   // ── One episode (JSON) ──

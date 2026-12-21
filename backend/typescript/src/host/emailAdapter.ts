@@ -17,7 +17,7 @@ import { createLogger } from '../observability/logger.js';
 import { campaignSendStop } from './campaignSendStop.js';
 import { stampConnectionUse } from './connectionInjection.js';
 import { brokeredPost, type AuthScheme, type BrokeredEgressDeps, type BrokeredPostOutcome } from './brokeredEgress.js';
-import { priorSend, recordSend, reserveSend, releaseSend } from './emailSentLedger.js';
+import { markSendUnconfirmed, priorSend, recordSend, reserveSend, releaseSend, sendTag } from './emailSentLedger.js';
 import { sendViaSmtp } from './smtpSend.js';
 import { consultRecipientEgressGuard, type EgressPurpose } from './recipientEgressGuard.js';
 import { marketingPostalAddress, marketingRecipients, unsubscribeRefusal, UnsubscribeLinkError, withUnsubscribe } from './marketingUnsubscribe.js';
@@ -158,7 +158,7 @@ const toAddrs = (v: string | string[] | undefined): Array<{ email: string }> =>
   (Array.isArray(v) ? v : v ? [v] : []).map((email) => ({ email }));
 
 /** Build the SendGrid v3 mail/send body from the node args. */
-function sendgridBody(args: EmailSendArgs): Record<string, unknown> {
+function sendgridBody(args: EmailSendArgs, tag?: string): Record<string, unknown> {
   const content: Array<{ type: string; value: string }> = [];
   if (args.text !== undefined) content.push({ type: 'text/plain', value: args.text });
   if (args.html !== undefined) content.push({ type: 'text/html', value: args.html });
@@ -174,6 +174,8 @@ function sendgridBody(args: EmailSendArgs): Record<string, unknown> {
     subject: args.subject,
     content,
     ...(headers ? { headers } : {}),
+    // ADR 1266 D1 — SendGrid echoes custom_args on every event-webhook post.
+    ...(tag ? { custom_args: { owp_send: tag } } : {}),
   };
 }
 
@@ -193,7 +195,7 @@ function postmarkStream(purpose: EgressPurpose): string {
   return s || 'broadcast';
 }
 
-function postmarkBody(args: EmailSendArgs, purpose: EgressPurpose): Record<string, unknown> {
+function postmarkBody(args: EmailSendArgs, purpose: EgressPurpose, tag?: string): Record<string, unknown> {
   const lu = listUnsubscribeHeaders(args);
   return {
     From: formatFromLine(args.from, args.fromName),
@@ -206,6 +208,8 @@ function postmarkBody(args: EmailSendArgs, purpose: EgressPurpose): Record<strin
     ...(args.replyTo ? { ReplyTo: args.replyTo } : {}),
     ...(lu ? { Headers: Object.entries(lu).map(([Name, Value]) => ({ Name, Value })) } : {}),
     MessageStream: postmarkStream(purpose),
+    // ADR 1266 D1 — Postmark stores Metadata, returns it on webhooks, and can search by it.
+    ...(tag ? { Metadata: { owp_send: tag } } : {}),
   };
 }
 
@@ -222,7 +226,8 @@ interface ProviderSpec {
   /** A thunk — the base URL is read at SEND time, not module load, so a test /
    *  proxy env override (OPENWOP_*_API_BASE) takes effect. */
   url: () => string;
-  body: (args: EmailSendArgs, purpose: EgressPurpose) => string;
+  /** `tag`: ADR 1266 D1, the ledger key's send tag, echoed back on the provider's events. */
+  body: (args: EmailSendArgs, purpose: EgressPurpose, tag?: string) => string;
   contentType: string;
   authScheme: AuthScheme;
   authHeaderName?: string;
@@ -233,7 +238,7 @@ interface ProviderSpec {
 const PROVIDERS: Record<string, ProviderSpec> = {
   sendgrid: {
     url: () => `${sendgridBase()}/v3/mail/send`,
-    body: (a) => JSON.stringify(sendgridBody(a)),
+    body: (a, _purpose, tag) => JSON.stringify(sendgridBody(a, tag)),
     contentType: 'application/json',
     authScheme: 'bearer',
     // 202 + empty body + X-Message-Id header.
@@ -241,7 +246,7 @@ const PROVIDERS: Record<string, ProviderSpec> = {
   },
   postmark: {
     url: () => `${postmarkBase()}/email`,
-    body: (a, purpose) => JSON.stringify(postmarkBody(a, purpose)),
+    body: (a, purpose, tag) => JSON.stringify(postmarkBody(a, purpose, tag)),
     contentType: 'application/json',
     // Postmark's token rides a custom header, not Authorization: Bearer.
     authScheme: 'raw',
@@ -255,10 +260,21 @@ const PROVIDERS: Record<string, ProviderSpec> = {
 };
 
 /** Test seam — the exact request body a provider row would send (ADR 0848 D7 witness). */
-export function __providerBodyForTest(provider: string, args: EmailSendArgs, purpose: EgressPurpose = 'marketing'): string {
+/** ADR 1266 D2 — what an SMTP send's outcome does to its ledger reservation: a
+ *  socket timeout mid-conversation may have delivered it, so the row becomes
+ *  `unknown` and is never sent again; any other failure releases it for a retry;
+ *  a send keeps it. Exported so the decision is testable without a live SMTP
+ *  server (whose socket timeout is 20 s and which requires STARTTLS). */
+export async function settleSmtpReservation(key: string, out: { sent: boolean; error?: string }): Promise<void> {
+  if (out.sent) return;
+  if (out.error === 'email_unconfirmed') await markSendUnconfirmed(key);
+  else await releaseSend(key);
+}
+
+export function __providerBodyForTest(provider: string, args: EmailSendArgs, purpose: EgressPurpose = 'marketing', tag?: string): string {
   const spec = PROVIDERS[provider];
   if (!spec) throw new Error(`unknown provider ${provider}`);
-  return spec.body(args, purpose);
+  return spec.body(args, purpose, tag);
 }
 
 /** Host default provider (ADR 0193 open question — resolved yes): an SES-less,
@@ -341,16 +357,28 @@ export function makeEmailAdapter(deps: EmailAdapterDeps): EmailAdapter {
       // email.
       const key = ledgerKey(deps, provider, args);
       const prior = await priorSend(key);
+      let retried = false;
       if (prior) {
         // ADR 0655 D8 — a reservation (empty messageId) is IN-FLIGHT, not sent. It
         // used to read as a delivery: a crash between reserve and accept left it for
         // the ledger TTL and "Continue sending" reported the contact delivered
         // without a provider call, terminally. Stale reservations are released so
         // the retry reaches the provider; fresh ones answer retryable in-flight.
+        // ADR 1266 D2 — an unconfirmed send is neither sent nor free to retry: it is
+        // never released here (not even when stale), so nothing sends it twice.
+        if (prior.state === 'unknown' || prior.state === 'held') return { sent: false, provider, error: 'email_unconfirmed' };
+        // Post-merge review of #7105 — a provider event settled it as BOUNCED: it went out and
+        // did not arrive. Never "sent", and never released (that would send it again).
+        if (prior.settledAs === 'bounced') return { sent: false, provider, error: 'email_bounced' };
         if (prior.messageId !== '') return { sent: true, provider, messageId: prior.messageId, ...(prior.skipped ? { skipped: prior.skipped } : {}) };
-        const age = Date.now() - Date.parse(prior.createdAt);
-        if (!(age >= 0 && age < reservationStaleMs())) { await releaseSend(key); }
-        else return { sent: false, provider, error: 'email_send_in_flight' };
+        // ADR 1266 D5 — the reconcile sweep released this send for its one retry. The
+        // new reservation carries `retried`, so a second timeout is held, never retried.
+        if (prior.state === 'retry') { retried = true; await releaseSend(key); }
+        else {
+          const age = Date.now() - Date.parse(prior.createdAt);
+          if (!(age >= 0 && age < reservationStaleMs())) { await releaseSend(key); }
+          else return { sent: false, provider, error: 'email_send_in_flight' };
+        }
       }
 
       // ADR 0895 D1/D2 — the chain lane's sender and purpose are the host's to
@@ -380,10 +408,10 @@ export function makeEmailAdapter(deps: EmailAdapterDeps): EmailAdapter {
       // ADR 1249 — and the sender's postal address. A broadcast brings both in its own footer.
       const postal = needsLink ? await marketingPostalAddress({ tenantId: deps.tenantId, from: args.from, ...(deps.orgId ? { orgId: deps.orgId } : {}) }) : null;
       if (postal && 'refusal' in postal) return { sent: false, provider, error: postal.refusal };
-      const group = people.length > 1 ? await planGroup(deps.tenantId, key, people) : null;
+      const group = people.length > 1 ? await planGroup(deps.tenantId, key, people, deps.orgId) : null;
       const addresses = group ? group.pending.map((p) => p.address) : purpose === 'marketing' ? normalizeAddrs(people)
         : [...normalizeAddrs(args.to), ...normalizeAddrs(args.cc), ...normalizeAddrs(args.bcc)];
-      const verdict = group?.verdict ?? await consultRecipientEgressGuard({ channel: 'email', tenantId: deps.tenantId, addresses, purpose });
+      const verdict = group?.verdict ?? await consultRecipientEgressGuard({ channel: 'email', tenantId: deps.tenantId, addresses, purpose, ...(deps.orgId ? { orgId: deps.orgId } : {}) });
       if (!verdict.ok) {
         log.info('email_egress_refused', { tenantId: deps.tenantId, purpose, code: verdict.code, refused: verdict.refused, recipients: addresses.length });
         return { sent: false, provider, error: verdict.code };
@@ -416,7 +444,7 @@ export function makeEmailAdapter(deps: EmailAdapterDeps): EmailAdapter {
       // the winner's in-flight send as the send. Every failure path below (and in
       // sendViaSmtp's wrapper) releases the reservation so an ordinary failure
       // still retry-re-sends (the ADR 0193 put-on-accept posture).
-      if ((await reserveSend({ key, tenantId: deps.tenantId, provider, messageId: '', createdAt: new Date().toISOString() })) === 'duplicate') {
+      if ((await reserveSend({ key, tenantId: deps.tenantId, provider, messageId: '', createdAt: new Date().toISOString(), ...(retried ? { retried: true as const } : {}) })) === 'duplicate') {
         // ADR 0655 D8 — the loser used to claim the winner's RESERVATION as a send;
         // if the winner then failed and released, the loser had already written
         // 'sent'. Re-read once after a bounded wait; only an ACCEPTED row is a send.
@@ -431,7 +459,7 @@ export function makeEmailAdapter(deps: EmailAdapterDeps): EmailAdapter {
       if (provider === SMTP_PROVIDER) {
         try {
           const out = await sendViaSmtp(deps, args, key, undefined, finalArgs);
-          if (!out.sent) await releaseSend(key);
+          await settleSmtpReservation(key, out);
           return out;
         } catch (err) {
           await releaseSend(key);
@@ -446,7 +474,7 @@ export function makeEmailAdapter(deps: EmailAdapterDeps): EmailAdapter {
         r = await brokeredPost(deps, {
           provider,
           url: spec.url(),
-          body: async () => spec.body(await finalArgs(), purpose),
+          body: async () => spec.body(await finalArgs(), purpose, sendTag(key)),
           contentType: spec.contentType,
           authScheme: spec.authScheme,
           ...(spec.authHeaderName ? { authHeaderName: spec.authHeaderName } : {}),
@@ -459,7 +487,14 @@ export function makeEmailAdapter(deps: EmailAdapterDeps): EmailAdapter {
       if (r.outcome === 'no_connection') { await releaseSend(key); return { sent: false, provider, error: 'email_not_connected' }; }
       if (r.outcome === 'provider_unavailable') { await releaseSend(key); return { sent: false, provider, error: 'email_provider_unavailable' }; } // ADR 1214 P2
       if (r.outcome === 'insecure_base') { await releaseSend(key); return { sent: false, provider, error: 'insecure_email_base' }; }
-      if (r.outcome === 'request_failed') { await releaseSend(key); return { sent: false, provider, error: r.timedOut ? 'email_timeout' : 'email_request_failed' }; }
+      // ADR 1266 D2 — a timeout is not a failure: the provider may have accepted it and
+      // only the answer was lost. Keep the reservation as `unknown`; nothing resends it.
+      if (r.outcome === 'request_failed' && r.timedOut) { await markSendUnconfirmed(key); return { sent: false, provider, error: 'email_unconfirmed' }; }
+      // Post-merge review of #7105 — only a failed DIAL proves nothing reached the provider
+      // (`brokeredEgress.ts`, ADR 1053 D1). A reset after the request was written may follow
+      // an accepted send, so it is unconfirmed exactly like a timeout, never released.
+      if (r.outcome === 'request_failed' && r.connectFailed === true) { await releaseSend(key); return { sent: false, provider, error: 'email_request_failed' }; }
+      if (r.outcome === 'request_failed') { await markSendUnconfirmed(key); return { sent: false, provider, error: 'email_unconfirmed' }; }
 
       // Read the body once (some providers return JSON on accept, some on error).
       let json: unknown;

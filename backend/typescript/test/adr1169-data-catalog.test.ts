@@ -162,6 +162,9 @@ describe('ADR 1169 — declarations are validated', () => {
     expect(() => declareCollection('t1169:perm', sample({ retention: { kind: 'permanent', reason: ' ' } }))).toThrow(/needs a reason/);
     expect(() => declareCollection('t1169:owner', sample({ owner: '' }))).toThrow(/owner is required/);
     expect(() => declareCollection('Not A Namespace!', sample())).toThrow(/is not a namespace/);
+    // ADR 1182 P4b — an eraser is named only where an eraser is the erasure path.
+    expect(() => declareCollection('t1169:eraser-mode', sample({ erasure: 'tenant-only', eraser: 'eraseX' }))).toThrow(/names eraser eraseX but erasure is 'tenant-only'/);
+    expect(() => declareCollection('t1169:eraser-id', sample({ erasure: 'eraser', eraser: 'erase x' }))).toThrow(/is not an eraser id/);
   });
 
   it('5. defineCollection builds what it declares, and refuses a mismatch', () => {

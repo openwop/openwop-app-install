@@ -93,8 +93,16 @@ The native replay branch logs one line per outcome:
 `native_replay_served {source, format}` and `native_replay_refused {refusal}`.
 The field is `refusal`, not `reason`, because the PII mask hashes `reason`.
 
-The late work keeps running (nothing can abort an in-flight provider call from
-here without plumbing a signal through every dispatcher), but it cannot land:
+The in-flight provider call keeps running (nothing can abort it from here
+without plumbing a signal through every dispatcher), but it starts nothing new:
+the chat tool loop also reads `turnAbandoned` before each round and stops with
+`turn_abandoned`, logging `tool_loop_stopped_abandoned`, so no further round
+starts (2026-12-20: a Gemini agent turn started 2 of its 5 calls after the
+deadline). It checks between rounds only: the rest of the current round's tool
+calls, and its one 429 retry, can still run. Calls held for approval are returned,
+as every other early stop returns them, so the person is still asked. The
+approved-calls round is exempt: it calls no model, and its approvals are already
+spent, so skipping it would settle their cards "refused". And the late work cannot land:
 `finishExchange` calls `guard.beginCommit()` before its first durable write,
 which throws once the deadline has fired. A deadline that fires after the
 commit began does nothing, so a reply that is being written always wins. After

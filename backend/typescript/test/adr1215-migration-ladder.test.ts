@@ -109,4 +109,45 @@ describe('ADR 1215 D9 — the migration-integrity gate checks the ladders move i
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(new RegExp(`written after 0\\.0\\.1, but the newest release is ${latest.replace(/\./g, '\\.')}`));
   });
+
+  // ADR 1218 D6 (REC-8): the release gate warns on an overdue or failed drill, and never fails on it.
+  describe('restore-drill age (ADR 1218 D6, warn only)', () => {
+    const drills = () => join(copy, 'docs/qualification/restore-drills');
+    const writeDrill = (name: string, at: string, verdict: string) => {
+      mkdirSync(drills(), { recursive: true });
+      writeFileSync(join(drills(), name), JSON.stringify({ at, verdict }));
+    };
+    const gateAt = (now: string) => spawnSync('node', [GATE, '--root', copy], { encoding: 'utf8', env: { ...process.env, OPENWOP_DRILL_AGE_NOW: now } });
+
+    it('a passing drill 100 days old is quiet; 101 days warns, and the gate still exits 0', () => {
+      writeDrill('2026-01-01-small-team.json', '2026-01-01T00:00:00Z', 'PASS');
+      writeDrill('2025-06-01-small-team.json', '2025-06-01T00:00:00Z', 'PASS');
+      const ok = gateAt('2026-04-11T00:00:00Z');
+      expect(ok.status).toBe(0);
+      expect(ok.stdout).toContain('newest drill 2026-01-01-small-team.json passed, 100 days old');
+      expect(ok.stdout).not.toContain('WARN restore-drill');
+      const late = gateAt('2026-04-12T00:00:00Z');
+      expect(late.status).toBe(0);
+      expect(late.stdout).toContain('WARN restore-drill: the newest drill (2026-01-01-small-team.json) is 101 days old');
+    });
+
+    it('a newest drill that failed warns, even when an older one passed', () => {
+      writeDrill('a.json', '2026-01-01T00:00:00Z', 'PASS');
+      writeDrill('b.json', '2026-01-02T00:00:00Z', 'FAIL');
+      const r = gateAt('2026-01-10T00:00:00Z');
+      expect(r.status).toBe(0);
+      expect(r.stdout).toContain('WARN restore-drill: the newest drill (b.json) did not pass (verdict FAIL)');
+    });
+
+    it('no recorded drill warns', () => {
+      const r = gateAt('2026-01-10T00:00:00Z');
+      expect(r.status).toBe(0);
+      expect(r.stdout).toContain('WARN restore-drill: no drill recorded');
+    });
+
+    it("this project's own drills are read from the real tree", () => {
+      const r = spawnSync('node', [GATE], { encoding: 'utf8', env: { ...process.env, OPENWOP_DRILL_AGE_NOW: '2026-12-20T00:00:00Z' } });
+      expect(r.stdout).toMatch(/restore-drill: newest drill \S+\.json passed, \d+ days old/);
+    });
+  });
 });

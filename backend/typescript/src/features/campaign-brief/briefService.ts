@@ -19,6 +19,7 @@ import { deleteVocForBrief } from './vocService.js';
 import { deleteAnglesForBrief } from './angleService.js';
 import { deleteTargetingForBrief } from './targetingService.js';
 import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
+import { sanitizeOffer } from './offer.js';
 import {
   BUYER_STAGES, CAMPAIGN_CHANNELS, EMPTY_MESSAGING, defaultChannels,
   type BuyerStage, type BriefBudget, type BriefChannel, type BriefMessaging, type BriefUtm, type BriefValidationResult, type BriefVersion, type CampaignBrief, type BriefDraftFields,
@@ -84,6 +85,11 @@ function recordBriefAction(action: string, brief: CampaignBrief, actor: string, 
   if (eventType) {
     void emitHostEvent({ type: eventType, tenantId: brief.tenantId, payload: { ...base, name: brief.name } });
   }
+}
+
+/** ADR 1272 D3 — the audit row for a seeds apply: counts only, no content. */
+export function recordBriefSeedsApplied(brief: CampaignBrief, actor: string, extra: { runId: string; personas: number; productSummary: boolean; competitors: number }): void {
+  recordBriefAction('seeds-applied', brief, actor, { seeds: extra });
 }
 
 /** Snapshot a brief's current content as an immutable revision (dedup by
@@ -153,6 +159,8 @@ export interface BriefInput {
   messaging?: unknown;
   budget?: unknown;
   utm?: unknown;
+  /** CMP-05 (ADR 1273) — the offer; null clears it. */
+  offer?: unknown;
   status?: unknown;
   /** ADR 1246 D7 — `null` clears the autosaved draft in the same write (the
    *  editor's explicit Save). Any other value is ignored here. */
@@ -319,6 +327,7 @@ export async function getBrief(tenantId: string, briefId: string): Promise<Campa
 export async function createBrief(tenantId: string, orgId: string, createdBy: string, input: BriefInput): Promise<CampaignBrief> {
   const name = cleanString(input.name, NAME_MAX);
   if (!name) throw new OpenwopError('validation_error', 'A brief name is required.', 400, { field: 'name' });
+  const offer = sanitizeOffer(input.offer);
   const now = new Date().toISOString();
   const brief: CampaignBrief = {
     id: randomUUID(),
@@ -339,6 +348,7 @@ export async function createBrief(tenantId: string, orgId: string, createdBy: st
     messaging: sanitizeMessaging(input.messaging),
     ...(sanitizeBudget(input.budget) ? { budget: sanitizeBudget(input.budget) } : {}),
     ...(sanitizeUtm(input.utm) ? { utm: sanitizeUtm(input.utm) } : {}),
+    ...(offer ? { offer } : {}),
     status: 'draft',
     kernelStale: false,
     version: 1,
@@ -396,15 +406,24 @@ export function parseBriefBuyerStage(raw: unknown): BuyerStage | undefined {
   return typeof raw === 'string' && (BUYER_STAGES as readonly string[]).includes(raw) ? (raw as BuyerStage) : undefined;
 }
 
-const PROTECTED_CONTENT_FIELDS = ['name', 'objective', 'brandId', 'personaIds', 'kbCollectionId', 'groundingPolicy', 'competitors', 'productName', 'productDescription', 'industryVertical', 'buyerStage', 'channels', 'messaging', 'budget'] as const;
+const PROTECTED_CONTENT_FIELDS = ['name', 'objective', 'brandId', 'personaIds', 'kbCollectionId', 'groundingPolicy', 'competitors', 'productName', 'productDescription', 'industryVertical', 'buyerStage', 'channels', 'messaging', 'budget', 'offer'] as const;
 
-export async function updateBrief(tenantId: string, briefId: string, input: BriefInput, actor = 'system'): Promise<CampaignBrief | null> {
+export async function updateBrief(
+  tenantId: string, briefId: string, input: BriefInput, actor = 'system',
+  opts: { expectedVersion?: number } = {},
+): Promise<CampaignBrief | null> {
   // ADR 1020 D11 (CS70WF-15) — a compare-and-swap, re-read on a lost race. The
   // plain get-then-put this replaces could drop a concurrent kernel promotion
   // (or be dropped by it) without either writer knowing.
   for (let attempt = 0; attempt < BRIEF_CAS_ATTEMPTS; attempt++) {
     const existing = await getBrief(tenantId, briefId);
     if (!existing) return null;
+    // ADR 1272 D3 (review of #7232) — a caller that built its input from a brief it
+    // read earlier names that version: checked on every re-read, so an edit that
+    // lands between the caller's read and this write is refused, never overwritten.
+    if (opts.expectedVersion !== undefined && (existing.version ?? 1) !== opts.expectedVersion) {
+      throw new OpenwopError('conflict', 'The brief changed after these proposals were shown. Reload and apply again.', 409, { reason: 'brief_changed', briefId });
+    }
     const out = await tryUpdateBrief(existing, input, actor);
     if (out) return out;
   }
@@ -414,7 +433,7 @@ export async function updateBrief(tenantId: string, briefId: string, input: Brie
 /** The brief's content after applying `input`: each present field cleaned by
  *  its own sanitizer, each absent one kept. One function for the update and the
  *  autosaved draft (ADR 1246 D7), so a draft holds exactly what Save would write. */
-function applyBriefContent(existing: CampaignBrief, input: BriefInput): Required<Pick<CampaignBrief, 'name' | 'objective' | 'personaIds' | 'productName' | 'productDescription' | 'industryVertical' | 'channels' | 'messaging'>> & Partial<Pick<CampaignBrief, 'brandId' | 'kbCollectionId' | 'groundingPolicy' | 'competitors' | 'buyerStage' | 'budget' | 'utm'>> {
+function applyBriefContent(existing: CampaignBrief, input: BriefInput): Required<Pick<CampaignBrief, 'name' | 'objective' | 'personaIds' | 'productName' | 'productDescription' | 'industryVertical' | 'channels' | 'messaging'>> & Partial<Pick<CampaignBrief, 'offer' | 'brandId' | 'kbCollectionId' | 'groundingPolicy' | 'competitors' | 'buyerStage' | 'budget' | 'utm'>> {
   return {
     name: input.name !== undefined ? cleanString(input.name, NAME_MAX) || existing.name : existing.name,
     objective: input.objective !== undefined ? cleanString(input.objective, TEXT_MAX) : existing.objective,
@@ -431,6 +450,7 @@ function applyBriefContent(existing: CampaignBrief, input: BriefInput): Required
     messaging: input.messaging !== undefined ? sanitizeMessaging(input.messaging) : existing.messaging,
     budget: input.budget !== undefined ? sanitizeBudget(input.budget) : existing.budget,
     utm: input.utm !== undefined ? sanitizeUtm(input.utm) : existing.utm,
+    offer: input.offer !== undefined ? sanitizeOffer(input.offer) : existing.offer,
   };
 }
 
@@ -545,6 +565,51 @@ export async function duplicateBrief(tenantId: string, briefId: string, actor: s
   await briefs.put(copy);
   recordBriefAction('created', copy, actor, { duplicatedFrom: src.id });
   return copy;
+}
+
+/**
+ * ADR 1246 D8 / P7 — the brief of a follow-up campaign: a fresh DRAFT copy of
+ * the parent's brief at a caller-chosen id. Unlike a template duplicate it keeps
+ * the parent's approved core message (`kernel`): "the brief, audience and
+ * winning message carry over". It is still a draft, so confirming it stays the
+ * person's explicit act, as for any brief.
+ *
+ * Idempotent by id: a brief already at `id` is returned as `created: false`
+ * (the caller decides whether that is the same follow-up). Written with
+ * `putIfAbsent`, so two concurrent calls make one brief. Null when the parent
+ * brief does not exist.
+ */
+export async function followUpBrief(
+  tenantId: string, parentBriefId: string, actor: string, opts: { id: string; name?: string },
+): Promise<{ brief: CampaignBrief; created: boolean } | null> {
+  const existing = await getBrief(tenantId, opts.id);
+  if (existing) return { brief: existing, created: false };
+  const src = await getBrief(tenantId, parentBriefId);
+  if (!src) return null;
+  const now = new Date().toISOString();
+  const copy: CampaignBrief = {
+    ...src,
+    id: opts.id,
+    name: cleanString(opts.name, NAME_MAX) || `${src.name} (follow-up)`,
+    status: 'draft',
+    // ADR 1020 D8: the kernel carries over only as fresh as it was. A parent
+    // edited (or whose cited doc changed) after approval keeps a stale kernel,
+    // and the copy must not read it as approved for that content.
+    kernelStale: src.kernelStale === true,
+    version: 1,
+    createdBy: actor,
+    createdAt: now,
+    updatedAt: now,
+  };
+  delete copy.kernelReview; // the parent's pending kernel run is not the copy's
+  delete copy.draft; // ADR 1246 D7 — an unsaved working copy is not carried
+  if (!(await briefs.putIfAbsent(copy))) {
+    const winner = await getBrief(tenantId, opts.id);
+    if (!winner) throw new OpenwopError('conflict', 'The follow-up brief changed while it was made. Try again.', 409, { reason: 'brief_write_conflict', briefId: opts.id });
+    return { brief: winner, created: false };
+  }
+  recordBriefAction('created', copy, actor, { duplicatedFrom: src.id, followUp: true });
+  return { brief: copy, created: true };
 }
 
 export async function deleteBrief(tenantId: string, briefId: string, actor = 'system'): Promise<boolean> {

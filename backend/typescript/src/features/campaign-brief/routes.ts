@@ -11,6 +11,7 @@
  * @see docs/adr/0156-campaign-studio-personas-brief.md
  */
 
+import { applyBriefSeeds, lastBriefSeedsRun, parseBriefSeedsChoice, startBriefSeedsRun } from './briefSeeds.js';
 import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
@@ -27,6 +28,7 @@ import { BUYER_STAGES, CAMPAIGN_CHANNELS, type CampaignBrief, type Persona } fro
 import { listVocEvidence, deleteVocEvidence, VOC_SENTIMENTS, type VocSentiment } from './vocService.js';
 import { listAngles, deleteAngle, anglesCiting } from './angleService.js';
 import { listHooks, getHook, promoteHook, HOOK_STATUSES, type HookStatus } from './hookBankService.js';
+import { startCopyBankRun, lastCopyBankRun, copyBankLines, COPY_BANK_MAX_PER_FORMAT } from './copyBankStart.js';
 import { listTargetingPacks, deleteTargetingPack, targetingCiting, isTargetingPlatform } from './targetingService.js';
 
 const TOGGLE_ID = 'campaign-brief';
@@ -108,6 +110,18 @@ function refuseUnknownBuyerStage(raw: unknown): void {
   if (typeof raw !== 'string' || !(BUYER_STAGES as readonly string[]).includes(raw)) {
     throw new OpenwopError('validation_error', `buyerStage must be one of: ${BUYER_STAGES.join(', ')} (or null to clear).`, 400, { field: 'buyerStage' });
   }
+}
+
+/**
+ * ADR 1272 D1 — create a brief after the create route's own checks (a persona from
+ * another client, an unknown buying stage). The route and the Strategist's
+ * `create-brief` tool both call this, after each has checked `workspace:write` in
+ * the org, so the two doors cannot drift.
+ */
+export async function createBriefChecked(tenantId: string, orgId: string, actor: string, body: Record<string, unknown>): Promise<CampaignBrief> {
+  await refuseForeignPersonas(tenantId, orgId, body.personaIds, []);
+  refuseUnknownBuyerStage(body.buyerStage);
+  return createBrief(tenantId, orgId, actor, body);
 }
 
 export function registerCampaignBriefRoutes(deps: RouteDeps): void {
@@ -201,9 +215,7 @@ export function registerCampaignBriefRoutes(deps: RouteDeps): void {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const orgId = requireString(body.orgId, 'orgId');
       await requireOrgScopeFor(req, orgId, 'workspace:write');
-      await refuseForeignPersonas(tenantOf(req), orgId, body.personaIds, []);
-      refuseUnknownBuyerStage(body.buyerStage);
-      const brief = await createBrief(tenantOf(req), orgId, actingUserOf(req) ?? 'unknown', body);
+      const brief = await createBriefChecked(tenantOf(req), orgId, actingUserOf(req) ?? 'unknown', body);
       res.status(201).json({ brief });
     } catch (err) { next(err); }
   });
@@ -383,6 +395,95 @@ export function registerCampaignBriefRoutes(deps: RouteDeps): void {
       const updated = await promoteHook(tenantOf(req), orgId, hookId, requireString(body.status, 'status'), body.metricRef);
       if (!updated) throw new OpenwopError('not_found', 'Hook not found.', 404, { hookId });
       res.json({ hook: updated });
+    } catch (err) { next(err); }
+  });
+
+  // ── ADR 1270 P2 — the brief's copy bank (its lines, the last run, a new run) ──
+  // The read is `workspace:read` on the brief's client. The lines are the client's hook
+  // bank narrowed to this brief, so promotion stays the existing `hooks/:id/promote`.
+  app.get(`${BASE}/briefs/:briefId/copy-bank`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const brief = await loadBriefScoped(req, 'workspace:read');
+      res.json({
+        lines: await copyBankLines(tenantOf(req), brief.orgId, brief.id),
+        lastRun: await lastCopyBankRun(deps.storage, tenantOf(req), brief.id),
+        kernel: { approved: !!brief.kernel, stale: !!brief.kernelStale },
+        maxPerFormat: COPY_BANK_MAX_PER_FORMAT,
+      });
+    } catch (err) { next(err); }
+  });
+
+  // The same start as the chat tool (`startCopyBankRun`): counts, kernel and the
+  // duplicate-start guard are checked in one place for both doors.
+  app.post(`${BASE}/briefs/:briefId/copy-bank`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const brief = await loadBriefScoped(req, 'workspace:write');
+      const actingUserId = actingUserOf(req);
+      if (!actingUserId) throw new OpenwopError('unauthenticated', 'Sign in to start a copy-bank run.', 401);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const started = await startCopyBankRun({ storage: deps.storage, hostSuite: deps.hostSuite }, {
+        tenantId: tenantOf(req), briefId: brief.id, actingUserId,
+        input: { headlines: body.headlines, subheads: body.subheads, ctas: body.ctas },
+      });
+      if (!started.ok) {
+        if (started.code === 'start_failed') {
+          // A plan, budget or quota refusal keeps its own status and code.
+          if (started.error instanceof OpenwopError) throw started.error;
+          throw new OpenwopError('internal_error', started.message, 502, { reason: 'dispatch_failed' });
+        }
+        const status = started.code === 'validation_error' ? 400 : 409;
+        throw new OpenwopError(started.code === 'validation_error' ? 'validation_error' : 'conflict', started.message, status, { reason: started.code, ...(started.field ? { field: started.field } : {}) });
+      }
+      res.status(202).json({ runId: started.runId, reused: started.reused });
+    } catch (err) { next(err); }
+  });
+
+  // ── ADR 1272 D2–D3 — start from a web page or a document ─────────────────
+  app.get(`${BASE}/briefs/:briefId/seeds`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const brief = await loadBriefScoped(req, 'workspace:read');
+      res.json({ lastRun: await lastBriefSeedsRun(deps.storage, tenantOf(req), brief.id), version: brief.version ?? 1 });
+    } catch (err) { next(err); }
+  });
+
+  // The same start as the chat tool (`startBriefSeedsRun`).
+  app.post(`${BASE}/briefs/:briefId/seeds`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const brief = await loadBriefScoped(req, 'workspace:write');
+      const actingUserId = actingUserOf(req);
+      if (!actingUserId) throw new OpenwopError('unauthenticated', 'Sign in to start from a source.', 401);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const started = await startBriefSeedsRun({ storage: deps.storage, hostSuite: deps.hostSuite }, {
+        tenantId: tenantOf(req), briefId: brief.id, actingUserId,
+        input: { url: body.url, contentBase64: body.contentBase64, contentType: body.contentType, title: body.title },
+      });
+      if (!started.ok) {
+        if (started.code === 'ingest_failed' || started.code === 'start_failed') {
+          // A KB refusal (size, type, fetch) or a plan, budget or quota refusal keeps its own status and code.
+          if (started.error instanceof OpenwopError) throw started.error;
+          throw new OpenwopError('internal_error', started.message, 502, { reason: started.code === 'ingest_failed' ? 'ingest_failed' : 'dispatch_failed' });
+        }
+        if (started.code === 'not_found') throw new OpenwopError('not_found', 'Brief not found', 404, {});
+        throw new OpenwopError('validation_error', started.message, 400, 'field' in started && started.field ? { field: started.field } : {});
+      }
+      res.status(202).json({ runId: started.runId, reused: started.reused });
+    } catch (err) { next(err); }
+  });
+
+  // The human gate: the proposals are re-read from the run, never from this body.
+  app.post(`${BASE}/briefs/:briefId/seeds/apply`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const brief = await loadBriefScoped(req, 'workspace:write');
+      const actingUserId = actingUserOf(req);
+      if (!actingUserId) throw new OpenwopError('unauthenticated', 'Sign in to apply proposals.', 401);
+      const choice = parseBriefSeedsChoice((req.body ?? {}) as Record<string, unknown>);
+      const out = await applyBriefSeeds(deps.storage, { tenantId: tenantOf(req), brief, actingUserId, choice });
+      res.json(out);
     } catch (err) { next(err); }
   });
 

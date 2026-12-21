@@ -9,9 +9,12 @@
  * segment / percent-escape) is dropped; the prefix match leaks to a sibling; the
  * registration confinement or the feature-id check is skipped.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { isPublicPath, registerFeaturePublicPaths, featurePublicPaths, resetFeaturePublicPathsForTests } from '../src/middleware/auth.js';
 
+// An app boot earlier in the same warm worker registered its features' public paths;
+// each case asserts the exact set it registers, so it starts empty (ADR 1237 P2).
+beforeEach(() => resetFeaturePublicPathsForTests());
 afterEach(() => resetFeaturePublicPathsForTests());
 
 describe('ADR 0915 — feature-declared public paths', () => {

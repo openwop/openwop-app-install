@@ -164,6 +164,19 @@ function dispatchRefusal(error: unknown, at: { tenantId: string; campaignId: str
 
 export interface ChannelStartResult { runId: string; campaignId: string; channel: CampaignChannel; resumed?: true }
 
+/** `resumed` only for a run that exists. The claim is written BEFORE the run
+ *  starts, so a same-id caller can find this run id in the claim while the
+ *  first call is still dispatching, and that dispatch may yet fail and give
+ *  the claim back. Saying `resumed` then would name a run that never started:
+ *  refuse with a retryable 409 instead (review of #7017). */
+async function resumedIfStarted(
+  storage: Storage, tenantId: string, campaign: MarketingCampaign, channel: CampaignChannel, runId: string,
+): Promise<ChannelStartResult> {
+  const run = await storage.getRun(runId);
+  if (run && run.tenantId === tenantId) return { runId, campaignId: campaign.id, channel, resumed: true };
+  throw refuse('This channel is still being started. Try again in a moment.', 409, 'start_in_progress', { channel });
+}
+
 /**
  * ADR 1246 D3 — Generate: the FIRST run of a channel that has not started, on
  * the same chain, inputs and run tag as finalize's fan-out and as a retry. No
@@ -175,7 +188,8 @@ export interface ChannelStartResult { runId: string; campaignId: string; channel
  *   one run; the loser is `already_started`.
  * - `runId` may be given by a caller that must be idempotent (the workflow
  *   surface derives it from the calling run): an entry already holding that run
- *   id is this same Generate, returned as `resumed`, never a second run.
+ *   id is this same Generate, returned as `resumed` once its run exists (and
+ *   `start_in_progress` while it does not yet), never a second run.
  * - A campaign whose channel runs this host cannot see (finalized before
  *   outcomes were recorded) is refused: its channel may have run already.
  * - A run that fails to start gives the claim back, so the channel reads as
@@ -190,7 +204,7 @@ export async function startChannel(
   if (campaign.status === 'archived' || campaign.status === 'completed') throw refuse('This campaign is closed, so its channels cannot be started.', 422, 'campaign_closed', { status: campaign.status });
   if (!campaign.briefId) throw refuse('This campaign has no brief to generate the channel from.', 422, 'brief_missing');
   const prior = campaign.channelState?.[channel];
-  if (prior && input.runId && prior.runId === input.runId) return { runId: prior.runId, campaignId: campaign.id, channel, resumed: true };
+  if (prior && input.runId && prior.runId === input.runId) return resumedIfStarted(deps.storage, tenantId, campaign, channel, prior.runId);
   if (prior) throw refuse('This channel has been started already.', 409, 'already_started', { channel, state: prior.state });
   if (Object.keys(campaign.channelState ?? {}).length === 0 && channelOutcomesUnknown(campaign)) {
     throw refuse('This campaign was made before channel runs were recorded, so a channel may have run already. Open its runs instead.', 409, 'outcomes_unknown', { channel });
@@ -202,7 +216,7 @@ export async function startChannel(
   const claimed = await claimChannelStart(tenantId, campaign.id, channel, { newRunId: runId });
   if (claimed === null) throw new OpenwopError('not_found', 'Campaign not found.', 404, { campaignId: campaign.id });
   if (claimed !== true) {
-    if (claimed.prior.runId === runId) return { runId, campaignId: campaign.id, channel, resumed: true };
+    if (claimed.prior.runId === runId) return resumedIfStarted(deps.storage, tenantId, campaign, channel, runId);
     throw refuse('This channel has been started already.', 409, 'already_started', { channel, state: claimed.prior.state });
   }
   const started = await dispatchChannelRun(deps, {

@@ -54,6 +54,20 @@ export { buildRunRecord } from './runDispatch.js';
  *  workflow execution — it is a durable owner + audit anchor for the tool turn. */
 export const ANON_SURFACE_WORKFLOW_ID = 'openwop-app.public-anon-surface';
 
+/**
+ * ADR 1264 D5 — a run created for an anonymous public-surface visitor. Either
+ * marker suffices (the collaborator-turn precedent, `isCollaboratorTurnRun`): the
+ * synthetic workflowId, or the per-session `anon:sess-…` principal that
+ * `runAnonReadTurn` and the sample seam stamp on `metadata.anonPrincipal`. Bare
+ * `principalKind:'anonymous'` is NOT a marker: an `anon:` app user's own runs carry
+ * neither, and stay forkable by their owner (ADR 0760).
+ */
+export function isAnonSurfaceRun(run: { workflowId?: string; metadata?: Record<string, unknown> | null }): boolean {
+  if (run.workflowId === ANON_SURFACE_WORKFLOW_ID) return true;
+  const p = run.metadata?.anonPrincipal;
+  return typeof p === 'string' && p.length > 0;
+}
+
 /** RFC 0132 §C — the two anon authority tiers. */
 export type AnonTier = 'read' | 'bounded-write-egress';
 

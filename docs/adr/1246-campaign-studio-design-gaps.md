@@ -279,6 +279,18 @@ add a manual step people forget.
   > or the step's state from a server that sends no reason. Witnesses: the `?view=` case in
   > `adr1154-p2-campaign-progress.test.ts`, `campaignStudioHome.test.tsx`, and the
   > breadcrumb case in `campaignGuidedFlow.test.tsx`.
+
+  > **CORRECTED 2026-12-19 (ADR 1154 P6, user decision "Both"): "drops the old hub
+  > pages" left three with no way in.** Operations, Performance and Intelligence
+  > had no Library card and no link from the flow, and their nav entries are
+  > hidden while `campaigns` is on, so in production they could be reached only
+  > by URL. The Library gains three cards, each shown while its hub route is
+  > visible: "Client requests" (`/campaign-ops`), "Import and sync results"
+  > (`/campaign-performance`) and "Cross-campaign intelligence"
+  > (`/campaign-intelligence`). Each page also has a link where its work is:
+  > client requests waiting on the agency in "Needs you" and the Review step, and
+  > Measure's "Import results", "Connect a platform" and "Budget across all
+  > campaigns". The full record is the D9 correction in ADR 1154.
 - **Brief:**
   - `CampaignBriefPage` (962 lines) is split. A `BriefEditor` is rendered by both the
     Brief step and `/campaign-brief`: one editor, never two.
@@ -344,10 +356,82 @@ add a manual step people forget.
   (`setCampaignParent`) and carries over audience and message.
 - **Suggested experiment:** through the existing experiments engine
   (`host/experiments`, `campaign-journeys/experimentSurface.ts`).
+  > **CORRECTED 2026-12-19 (P7 backend, as built):**
+  > - **Follow-up.** `POST …/campaign-orchestration/campaigns/:id/follow-up`
+  >   (body `{ name? }`) and the surface's `startFollowUp`
+  >   (`feature.campaign-orchestration.nodes.start-follow-up`, pack 1.10.0) share
+  >   one function and one access predicate (`followUp.ts`: `workspace:write` on
+  >   the parent's client). It copies the parent's brief as a DRAFT
+  >   (`followUpBrief`), keeping audience, messaging and the approved core
+  >   message (`kernel`: the "winning message"); confirming it stays the person's
+  >   explicit act. Then `ensureDraftCampaign` and `setCampaignParent`. Nothing is
+  >   generated, launched or spent, so no autonomy class applies (`none`); every
+  >   later step keeps its own gates. The surface derives the brief id from
+  >   (tenant, calling run) and answers `resumed` only when that brief already
+  >   existed (the #7106 lesson), finishing the idempotent link either way.
+  >   Typed failures: `no_acting_user`, `not_a_campaign_run`,
+  >   `campaign_not_found`, `wrong_client`, `feature_disabled`, `brief_missing`,
+  >   `follow_up_conflict`.
+  > - **Suggested experiment.** Audit: the engine (`host/experiments`) has three
+  >   surfaces, `cms.page`, `funnel.step` and `journey.split`; a campaign links to
+  >   its landing pages only through its funnels (`Funnel.campaignId`, ADR 0948
+  >   D1), and none of them stores a "why visitors leave" figure. So the
+  >   suggestion is a results section `experiment` (registered by `funnels`,
+  >   owned by `experiments`, `unavailable` when either is off; `alsoRequires` is
+  >   added to the registry for this), from records only: `suggest` the first
+  >   step of the campaign's newest published funnel; `active` when an engine
+  >   experiment is proposed, draft, running or promoting on one of its steps (or
+  >   a legacy step split exists); `none` with `no_funnel` or `not_published`.
+  >   Setting it up is the engine's own create form, prefilled. No second
+  >   experiments system, no store, no writes. The design's sample reason ("most
+  >   visitors leave before the price section") is not claimed: no record holds it.
 - **Names:** agent labels match the design (Strategist, Brief Strategist, Creative
   Director, Analyst). One analyst agent keeps the "Analyst" label; the choice is
   recorded in P8. An active campaign shows "Live". All new copy ships in the four
   locales.
+  > **ADDED 2026-12-19 (P7 frontend, as built):** the Measure step draws the
+  > results read's `experiment` section as a card (`CampaignNextMoves.tsx`):
+  > `suggest` names the funnel's first page and "Set up the experiment" opens
+  > the Experiments page's own create form prefilled
+  > (`/experiments?org=…&kind=funnel.step&target=<funnelId>:<stepId>`; the
+  > person still names it and picks variant B); `active` shows the experiment
+  > and opens it; `none` says why; `unavailable` draws nothing and `failed` is
+  > named in the results failure notice. "When this campaign ends" → "Start a
+  > follow-up campaign" calls the follow-up route and opens the new campaign's
+  > Brief step; a refusal says why (no write, brief gone). Shown only while
+  > Campaign Brief is on. Copy in en, es, fr, pt-BR. Tests:
+  > `campaignResultsPanel.test.tsx` (P7 cases), `experimentsCreate.test.tsx`
+  > (deep-link prefill).
+  > **AS BUILT 2026-12-19 (P8, code half):**
+  > - **Labels, not ids.** Only `label` changed (and the Creative Director's
+  >   `persona`, which the studio pack uses as its display name). Agent ids, pack
+  >   ids and prompts are unchanged, so deep links, conversations and evals keep
+  >   resolving. Campaign Strategist → **Strategist** (orchestration agents 1.4.4),
+  >   Campaign Brief Strategist → **Brief Strategist** (brief agents 1.3.5),
+  >   Campaign Creative Director → **Creative Director** (studio agents 1.2.2),
+  >   Campaign Intelligence Analyst → **Analyst** (intel agents 1.4.1).
+  > - **The Analyst is `campaign-intel`'s intelligence analyst.** The design's
+  >   Analyst is the one that suggests a budget move on Measure ("Suggested by the
+  >   Analyst … Approve the move"), which is intel's reallocations section, and
+  >   Measure's "Ask the Analyst" already scopes the chat to
+  >   `vendor.openwop-app.campaign-intel.agents.intelligence-analyst`
+  >   (`CampaignResultsPanel.tsx`). The other analysts keep qualified labels
+  >   (Campaign Reporting Analyst, Campaign CRO Analyst, Strategy Analyst). A test
+  >   pins the four labels and that no other vendored agent is labelled "Analyst".
+  > - **"Live" is display only.** `status_active` reads Live (en) and No ar (pt-BR,
+  >   matching the home's existing Live filter); es and fr keep Activa/Active, which
+  >   already read as a running campaign and match their home filter. The stored
+  >   status stays `active`.
+  > - **Copy pass.** The guided-flow namespaces (campaigns, campaign-orchestration,
+  >   campaign-brief, campaign-studio, campaign-intel, campaign-connectors,
+  >   campaign-autopilot, campaign-ops, campaign-playbooks, creative-briefs,
+  >   experiments, funnels) have no missing keys in any locale. In es, fr and pt-BR
+  >   the leftover English "kernel" is now the design's "core message" (mensaje
+  >   central, message central, mensagem central), the agent names use one form
+  >   per locale, the UTM field labels are translated, and pt-BR says "espaço de
+  >   trabalho", "recurso" and "briefing". The en copy still says "messaging kernel"
+  >   in older strings; renaming it to "core message" touches test literals and is
+  >   left for a separate change.
 
 ## Feature evaluation matrix
 
@@ -393,6 +477,8 @@ ADR 1154 P6 step 3 (retire the six tabs and old nav entries) stays under ADR 115
 | P1a | — | — | `backend/typescript/test/adr1246-campaign-results.test.ts` |
 | P2 scheduled launch (backend) | — | — | `backend/typescript/test/adr1246-p2-scheduled-launch.test.ts` |
 | P3 (0570 follow-up) | — | — | `backend/typescript/test/adr0570-plan-link-routes.test.ts`, `frontend/react/src/features/campaign-studio/__tests__/planCampaignLink.test.tsx`, `frontend/react/src/features/campaign-orchestration/__tests__/campaignPlansSection.test.tsx` |
+| P7 backend (follow-up, suggested experiment) | — | — | `backend/typescript/test/adr1246-p5-start-channel.test.ts` (P7-1..5), `backend/typescript/test/adr1246-campaign-results.test.ts` (P7 cases) |
+| P8 names, Live, copy pass (production walk and "implemented" still to come) | — | — | `backend/typescript/test/campaign-orchestration.test.ts` ("guided-flow names … exactly one Analyst"), `frontend/react/src/features/campaign-orchestration/__tests__/campaignGuidedFlow.test.tsx` ("an active campaign shows Live") |
 
 > **DECIDED 2026-12-19 (user, release manager session 76): ADR 0570 is superseded
 > by ADR 0941 + this ADR (P3/P5), and its one missing piece is built here under P3.**
@@ -428,7 +514,7 @@ ADR 1154 P6 step 3 (retire the six tabs and old nav entries) stays under ADR 115
 
 ## Open questions
 
-- [ ] Which analyst agent keeps the "Analyst" label (P8): Campaign Intelligence
-      Analyst is the likely owner of Measure.
+- [x] Which analyst agent keeps the "Analyst" label (P8): Campaign Intelligence
+      Analyst (decided in P8; see the D8 as-built note).
 - [x] `launchAt` scheduler: the existing scheduler, as a one-shot job with a fire
       gate (decided in P2; see the D5 correction note).

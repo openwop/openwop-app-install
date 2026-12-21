@@ -9,6 +9,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { bootPlanningApp, makeClient, enableToggle, type Client } from './planningHarness.js';
 import { createProject, setProjectVisibility, updateProject } from '../src/features/projects/projectsService.js';
 import { PROVIDER_TIMEOUT_MS, registerProjectHealthProvider, resolveComputedProjectHealth, __resetProjectHealthProviders } from '../src/host/projectHealthProviders.js';
+import { PROVIDER_TIMEOUT_MS as PHASE_PROVIDER_TIMEOUT_MS, registerProjectPhaseProvider, resolveProjectPhase, __resetProjectPhaseProviders } from '../src/host/projectPhaseProviders.js';
+import type { PortfolioPage } from '../src/features/projects/portfolio.js';
 
 const H = '/host/openwop-app';
 let BASE = '';
@@ -80,4 +82,92 @@ describe('ADR 1091 — project health providers', () => {
     const out = await resolveComputedProjectHealth({ tenantId: 't', project: { id: 'p' } as never });
     expect(out.computed!.reason.length).toBe(500);
   });
+});
+
+// ── Folded from adr1271-project-phase-providers.test.ts (test-file cap) ──
+describe('adr1271-project-phase-providers', () => {
+/**
+ * ADR 1271 — project phase providers. The first provider with a reading wins;
+ * one that throws, runs over its 2-second budget or returns an invalid reading
+ * is skipped and named in `failed`; ids are idempotent. Portfolio rows carry
+ * the phase, the subtitle and the next step, and a provider's next step
+ * replaces the next milestone; with no provider the row's next step is the
+ * milestone and no phase appears.
+ */
+
+const H = '/host/openwop-app';
+const req = { tenantId: 't', project: { id: 'p' } as never };
+const design = { phase: { id: 'design', label: 'Design', order: 2 } };
+
+beforeEach(() => { __resetProjectPhaseProviders(); __resetProjectHealthProviders(); });
+
+describe('ADR 1271 — the phase registry', () => {
+  it('first reading wins; throwing and invalid providers are skipped and named; ids are idempotent', async () => {
+    registerProjectPhaseProvider('none', async () => undefined);
+    registerProjectPhaseProvider('throws', async () => { throw new Error('boom'); });
+    registerProjectPhaseProvider('no-label', async () => ({ phase: { id: 'x', label: '  ', order: 1 } }));
+    registerProjectPhaseProvider('bad-order', async () => ({ phase: { id: 'x', label: 'X', order: Number.NaN } }));
+    registerProjectPhaseProvider('bad-due', async () => ({ ...design, next: { text: 'Call', dueDate: 'soon' } }));
+    registerProjectPhaseProvider('real', async () => ({ ...design, subtitle: '  Hale family  ', next: { text: ' Send the plan ', dueDate: '2027-03-01' } }));
+    registerProjectPhaseProvider('later', async () => ({ phase: { id: 'build', label: 'Build', order: 3 } }));
+    registerProjectPhaseProvider('real', async () => ({ phase: { id: 'ignored', label: 'Ignored', order: 9 } }));
+    const out = await resolveProjectPhase(req);
+    expect(out.failed).toEqual(['throws', 'no-label', 'bad-order', 'bad-due']);
+    expect(out.reading).toEqual({ phase: { id: 'design', label: 'Design', order: 2 }, subtitle: 'Hale family', next: { text: 'Send the plan', dueDate: '2027-03-01' }, providerId: 'real' });
+  });
+
+  it('a blank subtitle is dropped and a long one is bounded', async () => {
+    registerProjectPhaseProvider('blank', async () => ({ ...design, subtitle: '   ' }));
+    expect((await resolveProjectPhase(req)).reading).toEqual({ ...design, providerId: 'blank' });
+    __resetProjectPhaseProviders();
+    registerProjectPhaseProvider('long', async () => ({ ...design, subtitle: 'x'.repeat(500) }));
+    expect((await resolveProjectPhase(req)).reading!.subtitle!.length).toBe(200);
+  });
+
+  it('a hung provider times out and the next one answers', async () => {
+    vi.useFakeTimers();
+    try {
+      registerProjectPhaseProvider('hung', () => new Promise(() => undefined));
+      registerProjectPhaseProvider('next', async () => design);
+      const pending = resolveProjectPhase(req);
+      await vi.advanceTimersByTimeAsync(PHASE_PROVIDER_TIMEOUT_MS + 1);
+      const out = await pending;
+      expect(out.failed).toEqual(['hung']);
+      expect(out.reading).toMatchObject({ providerId: 'next', phase: { id: 'design' } });
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+describe('ADR 1271 — portfolio rows', () => {
+  let BASE = '';
+  let closeApp: () => Promise<void>;
+  beforeAll(async () => { const h = await bootPlanningApp(); BASE = h.base; closeApp = h.close; await enableToggle('projects', 'on').catch(() => undefined); });
+  afterAll(async () => { __resetProjectPhaseProviders(); await closeApp(); });
+
+  it('carry phase, subtitle and next; a provider next replaces the milestone', async () => {
+    const tenantId = `org:p1271-${Date.now()}`;
+    const owner = makeClient(() => BASE);
+    const ownerId = (await owner.post<{ user: { userId: string } }>(`${H}/test/login`, { email: `o-${Date.now()}@acme.test`, tenantId })).body.user.userId;
+    const orgId = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Studio' })).body.orgId;
+    const a = await createProject(tenantId, orgId, { name: 'Alpha' }, ownerId);
+    const b = await createProject(tenantId, orgId, { name: 'Bravo' }, ownerId);
+    const milestones = [{ id: 'm1', title: 'Walkthrough', dueDate: '2027-02-01', done: false }];
+    await updateProject(tenantId, a.id, { charter: { goal: 'Kitchen refresh', milestones } });
+    await updateProject(tenantId, b.id, { charter: { milestones } });
+    const url = `${H}/projects/portfolio?orgId=${encodeURIComponent(orgId)}`;
+
+    // No provider: no phase, and the next step is the milestone.
+    const plain = (await owner.get<PortfolioPage>(url)).body.rows;
+    expect(plain[0]!.phase).toBeUndefined();
+    expect(plain[0]).toMatchObject({ goal: 'Kitchen refresh', next: { text: 'Walkthrough', dueDate: '2027-02-01' } });
+
+    registerProjectPhaseProvider('stages', async ({ project }) => (project.id === a.id
+      ? { ...design, subtitle: 'Hale family', next: { text: 'Present the concept' } }
+      : { phase: { id: 'build', label: 'Build', order: 3 } }));
+    const rows = (await owner.get<PortfolioPage>(url)).body.rows;
+    expect(rows[0]).toMatchObject({ id: a.id, phase: { id: 'design', label: 'Design', order: 2, providerId: 'stages' }, subtitle: 'Hale family', next: { text: 'Present the concept' }, nextMilestone: { title: 'Walkthrough' } });
+    expect(rows[1]).toMatchObject({ id: b.id, phase: { id: 'build' }, next: { text: 'Walkthrough', dueDate: '2027-02-01' } });
+    expect(rows[1]!.subtitle).toBeUndefined();
+  });
+});
 });

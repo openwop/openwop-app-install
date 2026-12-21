@@ -21,7 +21,7 @@ import { listOrgRoles, type CustomRole } from '../../client/accessClient.js';
 import { updateClient, CampaignOpsError, type ClientAccount } from './campaignOpsClient.js';
 
 /** What a named role must carry (mirrors the server's AGENCY_APPROVER_ROLE_SCOPES). */
-export const REQUIRED_SCOPES: readonly string[] = ['approvals:respond', 'workspace:write'];
+export const REQUIRED_SCOPES: readonly string[] = ['approvals:respond'];
 export const canVoteForAgency = (role: Pick<CustomRole, 'scopes'>): boolean =>
   REQUIRED_SCOPES.every((s) => (role.scopes as readonly string[]).includes(s));
 

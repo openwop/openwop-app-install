@@ -25,6 +25,25 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import type { Request } from 'express';
+import { contactViewer, contactViewerForRequest } from '../src/features/crm/contactVisibility.js';
+import { ensureContact, findContactByEmail, getContactKeyClaim } from '../src/features/crm/contactsService.js';
+import { createContact } from '../src/features/crm/contactsService.js';
+import { createSegment } from '../src/features/crm/segmentsService.js';
+import { createClient } from '../src/features/campaign-ops/clientService.js';
+import { campaignAudienceDetail, createCampaign, createTemplate, getCampaign, sendCampaign, setEmailSender, type EmailMessage } from '../src/features/email/emailService.js';
+import { resolveSegment } from '../src/features/campaign-journeys/journeyService.js';
+import { buildAudienceUpload } from '../src/features/campaign-connectors/audienceService.js';
+import { __withoutCampaignClientDirectoryForTest } from '../src/host/campaignClients.js';
+import { submitForReview } from '../src/features/email/sendApproval.js';
+import { consultRecipientEgressGuard } from '../src/host/recipientEgressGuard.js';
+import { mintToken } from '../src/features/email/engagementService.js';
+import { getConsent } from '../src/features/consent/consentService.js';
+import { isSuppressed, suppressionCheck } from '../src/features/crm/suppressionService.js';
+import { resolveContactIdByIdentifier, resolveContactIdsByIdentifier } from '../src/features/crm/contactIdentityService.js';
+import { resolveIdentityWithAccess } from '../src/features/cdp/identityService.js';
+import { buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
+import { LEAD_INTEL_TOGGLE } from '../src/features/crm/leadIntel/constants.js';
 
 let BASE: string;
 let server: http.Server;
@@ -577,5 +596,637 @@ describe('crm org surface — followup hardening', () => {
     for (const co of list.body.companies) {
       expect(co.customFields.tier).toBe('gold');
     }
+  });
+});
+
+// ── ADR 1256 P1 — contacts per client. A contact belongs to one client (or to none,
+//    and then only a workspace admin sees it). Every workspace contact route reads
+//    through `contactVisibility.ts`; these cases drive the routes as an admin, a
+//    client editor and a client viewer. ─────────────────────────────────────────
+interface ContactRow { contactId: string; orgId?: string; name: string; tenantId?: string }
+interface ContactList { contacts: ContactRow[] }
+interface ContactAccess { canAssign: boolean; canAddUnassigned: boolean; clients: Array<{ orgId: string; name: string }>; writableClients?: string[] }
+
+describe('crm contacts per client (ADR 1256 P1)', () => {
+  it('a client member sees only that client\'s contacts; an admin sees all, including not assigned', async () => {
+    await enableCrm('on');
+    const { owner, member, orgId } = await ownerWithMember('editor');
+    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const inA = await owner.post('/host/openwop-app/crm/contacts', { name: 'Ann A', orgId });
+    expect(inA.status, JSON.stringify(inA.body)).toBe(201);
+    expect((inA.body as unknown as ContactRow).orgId).toBe(orgId);
+    const inB = await owner.post('/host/openwop-app/crm/contacts', { name: 'Bob B', orgId: orgB });
+    expect(inB.status).toBe(201);
+    const none = await owner.post('/host/openwop-app/crm/contacts', { name: 'Nia None' });
+    expect(none.status, JSON.stringify(none.body)).toBe(201);
+    expect((none.body as unknown as ContactRow).orgId).toBeUndefined();
+
+    const adminList = (await owner.get('/host/openwop-app/crm/contacts')).body as unknown as ContactList;
+    const adminAccess = (await owner.get('/host/openwop-app/crm/contacts/access')).body as unknown as ContactAccess;
+    expect(adminAccess.canAssign).toBe(true);
+    expect(adminAccess.writableClients).toBeUndefined();
+    expect(adminAccess.clients.map((c) => c.orgId).sort()).toEqual([orgId, orgB].sort());
+    expect(adminList.contacts.map((c) => c.name).sort()).toEqual(['Ann A', 'Bob B', 'Nia None']);
+
+    const memberList = (await member.get('/host/openwop-app/crm/contacts')).body as unknown as ContactList;
+    // A member is told only about the clients they can read.
+    expect((await member.get('/host/openwop-app/crm/contacts/access')).body as unknown as ContactAccess).toEqual({ canAssign: false, canAddUnassigned: false, clients: [{ orgId, name: 'Acme' }], writableClients: [orgId] });
+    expect(memberList.contacts.map((c) => c.name)).toEqual(['Ann A']);
+
+    // By id: another client's contact and a not-assigned one are "not found", read or write.
+    for (const id of [inB.body.contactId, none.body.contactId]) {
+      expect((await member.get(`/host/openwop-app/crm/contacts/${encodeURIComponent(id)}`)).status).toBe(404);
+      expect((await member.patch(`/host/openwop-app/crm/contacts/${encodeURIComponent(id)}`, { name: 'x' })).status).toBe(404);
+      expect((await member.del(`/host/openwop-app/crm/contacts/${encodeURIComponent(id)}`)).status).toBe(404);
+      expect((await member.post(`/host/openwop-app/crm/contacts/${encodeURIComponent(id)}/identifiers`, { type: 'phone', value: '+15550100' })).status).toBe(404);
+    }
+    const own = await member.get(`/host/openwop-app/crm/contacts/${encodeURIComponent(inA.body.contactId)}`);
+    expect(own.status).toBe(200);
+    expect((await member.patch(`/host/openwop-app/crm/contacts/${encodeURIComponent(inA.body.contactId)}`, { company: 'Acme' })).status).toBe(200);
+
+    // The CSV export carries the client and only what the caller can see.
+    const csv = await fetch(`${BASE}/host/openwop-app/crm/export?entityType=contacts`, { headers: { cookie: member.snapshot() } });
+    const text = await csv.text();
+    expect(text.split('\n')[0]).toContain('orgId');
+    expect(text).toContain('Ann A');
+    expect(text).not.toContain('Bob B');
+    expect(text).not.toContain('Nia None');
+  });
+
+  it('a member must name one of their clients on create; only an admin may add a contact with no client', async () => {
+    await enableCrm('on');
+    const { owner, member, orgId } = await ownerWithMember('editor');
+    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const noClient = await member.post('/host/openwop-app/crm/contacts', { name: 'Loose' });
+    expect(noClient.status).toBe(403);
+    expect((noClient.body as unknown as { details?: { reason?: string } }).details?.reason).toBe('client_required');
+    expect((await member.post('/host/openwop-app/crm/contacts', { name: 'Elsewhere', orgId: orgB })).status).toBe(404);
+    const ok = await member.post('/host/openwop-app/crm/contacts', { name: 'Mine', orgId });
+    expect(ok.status).toBe(201);
+    expect((ok.body as unknown as ContactRow).orgId).toBe(orgId);
+    // An admin naming something that is not a client of this workspace gets a 404, not a stray contact.
+    expect((await owner.post('/host/openwop-app/crm/contacts', { name: 'Ghost', orgId: 'org:not-here' })).status).toBe(404);
+    const names = ((await owner.get('/host/openwop-app/crm/contacts')).body as unknown as ContactList).contacts.map((c) => c.name);
+    expect(names).not.toContain('Ghost');
+    expect(names).not.toContain('Loose');
+  });
+
+  it('a client viewer reads that client\'s contacts and cannot change them', async () => {
+    await enableCrm('on');
+    const { owner, member, orgId } = await ownerWithMember('viewer');
+    const c = await owner.post('/host/openwop-app/crm/contacts', { name: 'Vic', orgId });
+    const id = encodeURIComponent(c.body.contactId);
+    expect((await member.get(`/host/openwop-app/crm/contacts/${id}`)).status).toBe(200);
+    expect(((await member.get('/host/openwop-app/crm/contacts')).body as unknown as ContactList).contacts.map((x) => x.name)).toEqual(['Vic']);
+    expect((await member.patch(`/host/openwop-app/crm/contacts/${id}`, { company: 'x' })).status).toBe(403);
+  });
+
+  it('only an admin assigns; assigning moves a contact into view, and merging across clients is refused', async () => {
+    await enableCrm('on');
+    const { owner, member, orgId } = await ownerWithMember('editor');
+    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const loose = await owner.post('/host/openwop-app/crm/contacts', { name: 'Lou', email: uniqEmail('lou') });
+    const inB = await owner.post('/host/openwop-app/crm/contacts', { name: 'Bea', orgId: orgB });
+
+    const refused = await member.post('/host/openwop-app/crm/contacts/assign', { contactIds: [loose.body.contactId], orgId });
+    expect(refused.status).toBe(403);
+    expect(((await member.get('/host/openwop-app/crm/contacts')).body as unknown as ContactList).contacts).toEqual([]);
+
+    const assigned = await owner.post('/host/openwop-app/crm/contacts/assign', { contactIds: [loose.body.contactId, inB.body.contactId, 'crm:missing'], orgId });
+    expect(assigned.status, JSON.stringify(assigned.body)).toBe(200);
+    const results = (assigned.body as unknown as { results: Array<{ contactId: string; outcome: string; from?: string }> }).results;
+    expect(results).toEqual([
+      { contactId: loose.body.contactId, outcome: 'assigned' },
+      { contactId: inB.body.contactId, outcome: 'moved', from: orgB },
+      { contactId: 'crm:missing', outcome: 'not_found' },
+    ]);
+    const again = await owner.post('/host/openwop-app/crm/contacts/assign', { contactIds: [loose.body.contactId], orgId });
+    expect((again.body as unknown as { results: Array<{ outcome: string }> }).results[0]!.outcome).toBe('unchanged');
+    expect(((await member.get('/host/openwop-app/crm/contacts')).body as unknown as ContactList).contacts.map((x) => x.name).sort()).toEqual(['Bea', 'Lou']);
+    expect((await owner.post('/host/openwop-app/crm/contacts/assign', { contactIds: [], orgId })).status).toBe(400);
+    expect((await owner.post('/host/openwop-app/crm/contacts/assign', { contactIds: [loose.body.contactId], orgId: 'org:not-here' })).status).toBe(404);
+
+    // Merge: two clients' contacts never merge, even for an admin.
+    const other = await owner.post('/host/openwop-app/crm/contacts', { name: 'Ola', orgId: orgB });
+    const merge = await owner.post(`/host/openwop-app/crm/contacts/${encodeURIComponent(loose.body.contactId)}/merge`, { sourceContactId: other.body.contactId });
+    expect(merge.status).toBe(409);
+    expect((merge.body as unknown as { details?: { reason?: string } }).details?.reason).toBe('contacts_in_different_clients');
+    // …and a member cannot merge a contact they cannot see into one they can.
+    const hidden = await owner.post('/host/openwop-app/crm/contacts', { name: 'Hid' });
+    expect((await member.post(`/host/openwop-app/crm/contacts/${encodeURIComponent(loose.body.contactId)}/merge`, { sourceContactId: hidden.body.contactId })).status).toBe(404);
+  });
+
+  it('convert: a not-assigned contact joins the client it converts into; another client\'s contact is refused', async () => {
+    await enableCrm('on');
+    const { owner, orgId } = await ownerWithMember('editor');
+    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const loose = await owner.post('/host/openwop-app/crm/contacts', { name: 'Cora', email: uniqEmail('cora') });
+    const conv = await owner.post(`/host/openwop-app/crm/contacts/${encodeURIComponent(loose.body.contactId)}/convert`, { orgId, companyName: 'Cora Co' });
+    expect(conv.status, JSON.stringify(conv.body)).toBe(200);
+    const after = (await owner.get(`/host/openwop-app/crm/contacts/${encodeURIComponent(loose.body.contactId)}`)).body as unknown as ContactRow;
+    expect(after.orgId).toBe(orgId);
+    const inB = await owner.post('/host/openwop-app/crm/contacts', { name: 'Bo', orgId: orgB });
+    const cross = await owner.post(`/host/openwop-app/crm/contacts/${encodeURIComponent(inB.body.contactId)}/convert`, { orgId, companyName: 'Bo Co' });
+    expect(cross.status).toBe(409);
+    expect((cross.body as unknown as { details?: { reason?: string } }).details?.reason).toBe('contact_in_other_client');
+  });
+
+  it('segment members and counts include only the contacts the caller can see', async () => {
+    await enableCrm('on');
+    const { owner, member, orgId } = await ownerWithMember('editor');
+    await owner.post('/host/openwop-app/crm/contacts', { name: 'Sam', orgId, stage: 'qualified' });
+    await owner.post('/host/openwop-app/crm/contacts', { name: 'Sid', stage: 'qualified' });
+    const seg = await owner.post('/host/openwop-app/crm/segments', { name: 'Qualified', filters: [{ field: 'stage', op: 'eq', value: 'qualified' }] });
+    expect(seg.status, JSON.stringify(seg.body)).toBe(201);
+    const sid = encodeURIComponent((seg.body as unknown as { segmentId: string }).segmentId);
+    const sizeOf = async (c: Client): Promise<number> => ((await c.get(`/host/openwop-app/crm/segments/${sid}/estimate`)).body as unknown as { size: number }).size;
+    expect(await sizeOf(owner)).toBe(2);
+    expect(await sizeOf(member)).toBe(1);
+    const members = (await member.get(`/host/openwop-app/crm/segments/${sid}/members`)).body as unknown as { members: ContactRow[] };
+    expect(members.members.map((m) => m.name)).toEqual(['Sam']);
+    const insights = (await member.get(`/host/openwop-app/crm/segments/${sid}/insights`)).body as unknown as { size: number };
+    expect(insights.size).toBe(1);
+  });
+
+  it('changing needs write on THAT client: editor on one client and viewer on another can change only the first', async () => {
+    await enableCrm('on');
+    const { owner, member, memberId, orgId } = await ownerWithMember('viewer');
+    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const addB = await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgB)}/members`, { displayName: 'M', subject: memberId, roles: ['editor'] });
+    expect(addB.status, JSON.stringify(addB.body)).toBe(201);
+    const readOnly = await owner.post('/host/openwop-app/crm/contacts', { name: 'Rae', orgId });
+    const editable = await owner.post('/host/openwop-app/crm/contacts', { name: 'Eve', orgId: orgB });
+    expect((await member.get(`/host/openwop-app/crm/contacts/${encodeURIComponent(readOnly.body.contactId)}`)).status).toBe(200);
+    expect((await member.patch(`/host/openwop-app/crm/contacts/${encodeURIComponent(readOnly.body.contactId)}`, { company: 'x' })).status, 'viewer on this client').toBe(403);
+    expect((await member.patch(`/host/openwop-app/crm/contacts/${encodeURIComponent(editable.body.contactId)}`, { company: 'x' })).status, 'editor on this client').toBe(200);
+  });
+
+  it('a developer key sees what its creator sees, and every spelling of a person counts', async () => {
+    await enableCrm('on');
+    const { owner, memberId, orgId } = await ownerWithMember('editor');
+    const tenantId = ((await owner.post('/host/openwop-app/crm/contacts', { name: 'Tia', orgId })).body as unknown as ContactRow).tenantId!;
+    expect(tenantId).toBeTruthy();
+    const keyReq = { tenantId, principal: { tenants: [tenantId], auth: { kind: 'api-key', issuer: memberId } } } as unknown as Request;
+    const viaKey = await contactViewerForRequest(keyReq);
+    expect(viaKey.all, 'a key is not a pass to every contact').toBe(false);
+    expect([...viaKey.readable]).toEqual([orgId]);
+    // The membership is keyed on one spelling; another spelling of the same person is also passed.
+    const both = await contactViewer(tenantId, [memberId, 'oidc:another-spelling']);
+    expect([...both.readable]).toEqual([orgId]);
+    expect([...(await contactViewer(tenantId, ['oidc:another-spelling'])).readable]).toEqual([]);
+  });
+
+  it('assigning never reaches another workspace\'s contact, and the workspace itself is not a client', async () => {
+    await enableCrm('on');
+    const a = await ownerWithMember('editor');
+    const b = await ownerWithMember('editor');
+    const theirs = await b.owner.post('/host/openwop-app/crm/contacts', { name: 'Theirs' });
+    const tried = await a.owner.post('/host/openwop-app/crm/contacts/assign', { contactIds: [theirs.body.contactId], orgId: a.orgId });
+    expect((tried.body as unknown as { results: Array<{ outcome: string }> }).results[0]!.outcome).toBe('not_found');
+    expect(((await b.owner.get(`/host/openwop-app/crm/contacts/${encodeURIComponent(theirs.body.contactId)}`)).body as unknown as ContactRow).orgId).toBeUndefined();
+    const mine = await a.owner.post('/host/openwop-app/crm/contacts', { name: 'Mine' });
+    const root = (mine.body as unknown as ContactRow).tenantId!;
+    expect((await a.owner.post('/host/openwop-app/crm/contacts/assign', { contactIds: [mine.body.contactId], orgId: root })).status).toBe(404);
+  });
+});
+
+// ADR 1256 P3 — the email claim and the identifier index are per client: one person is one
+// contact per client, the not-assigned contacts are a namespace of their own, and the
+// lookups that belong to the person (erasure, the send guard, inbound STOP) read them all.
+describe('crm contacts per client — one contact per address per client (ADR 1256 P3)', () => {
+  const contacts = '/host/openwop-app/crm/contacts';
+  const reasonOf = (b: unknown): string | undefined => (b as { details?: { reason?: string } }).details?.reason;
+  async function setup(): Promise<{ owner: Client; member: Client; orgId: string; orgB: string; tenantId: string }> {
+    await enableCrm('on');
+    const { owner, member, orgId } = await ownerWithMember('editor');
+    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const probe = await owner.post(contacts, { name: 'Probe' });
+    return { owner, member, orgId, orgB, tenantId: (probe.body as unknown as ContactRow).tenantId! };
+  }
+
+  it('the same address is a contact in each client and once not assigned; a second in one client is a 409 naming the first', async () => {
+    const { owner, member, orgId, orgB, tenantId } = await setup();
+    const email = uniqEmail('same');
+    const none = await owner.post(contacts, { name: 'Sam None', email });
+    const inA = await owner.post(contacts, { name: 'Sam A', email, orgId });
+    const inB = await owner.post(contacts, { name: 'Sam B', email: email.toUpperCase(), orgId: orgB });
+    for (const r of [none, inA, inB]) expect(r.status, JSON.stringify(r.body)).toBe(201);
+    const again = await member.post(contacts, { name: 'Sam A2', email, orgId });
+    expect([again.status, (again.body as unknown as { details?: { field?: string } }).details?.field]).toEqual([409, 'email']);
+    expect((await owner.post(contacts, { name: 'Sam None 2', email })).status, 'and once not assigned').toBe(409);
+    // Each namespace holds its own claim and index entry.
+    expect((await getContactKeyClaim(tenantId, email, orgId))?.contactId).toBe(inA.body.contactId);
+    expect((await getContactKeyClaim(tenantId, email, orgB))?.contactId).toBe(inB.body.contactId);
+    expect((await getContactKeyClaim(tenantId, email))?.contactId).toBe(none.body.contactId);
+    expect(await resolveContactIdByIdentifier(tenantId, 'email', email, { orgId: orgB })).toBe(inB.body.contactId);
+    // The person across the workspace: every client's, the not-assigned one first. A longer
+    // address that starts with this one is not this person.
+    await owner.post(contacts, { name: 'Longer', email: `${email}.uk`, orgId });
+    const all = await resolveContactIdsByIdentifier(tenantId, 'email', email);
+    expect(all[0]).toBe(none.body.contactId);
+    expect([...all].sort()).toEqual([none.body.contactId, inA.body.contactId, inB.body.contactId].sort());
+    // A capture under a client finds that client's contact, never another's.
+    expect((await ensureContact({ tenantId, orgId: orgB, email, actor: 'public:form' }))?.contactId).toBe(inB.body.contactId);
+    expect((await findContactByEmail(tenantId, email, {}))?.contactId).toBe(none.body.contactId);
+    // A member of A sees A's contact only.
+    expect(((await member.get(contacts)).body as unknown as ContactList).contacts.map((c) => c.name).sort()).toEqual(['Longer', 'Sam A']);
+  });
+
+  it('assign takes the claim and the index along; a contact the client already has at that address is a conflict, and nothing changes', async () => {
+    const { owner, orgId, tenantId } = await setup();
+    const taken = uniqEmail('taken');
+    const clients = await owner.post(contacts, { name: 'Already in A', email: taken, orgId });
+    const loose = await owner.post(contacts, { name: 'Loose', email: taken });
+    const free = uniqEmail('free');
+    const moving = await owner.post(contacts, { name: 'Moving', email: free });
+    await owner.post(`${contacts}/${encodeURIComponent(moving.body.contactId)}/identifiers`, { type: 'phone', value: '+15550107777' });
+    const res = await owner.post(`${contacts}/assign`, { contactIds: [loose.body.contactId, moving.body.contactId], orgId });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect((res.body as unknown as { results: unknown[] }).results).toEqual([
+      { contactId: loose.body.contactId, outcome: 'conflict', existingContactId: clients.body.contactId },
+      { contactId: moving.body.contactId, outcome: 'assigned' },
+    ]);
+    // The conflict changed nothing: still not assigned, still holding its own claim.
+    expect(((await owner.get(`${contacts}/${encodeURIComponent(loose.body.contactId)}`)).body as unknown as ContactRow).orgId).toBeUndefined();
+    expect((await getContactKeyClaim(tenantId, taken))?.contactId).toBe(loose.body.contactId);
+    expect((await getContactKeyClaim(tenantId, taken, orgId))?.contactId).toBe(clients.body.contactId);
+    // The move: every key is now in the client's namespace, and the old ones are free.
+    expect((await getContactKeyClaim(tenantId, free, orgId))?.contactId).toBe(moving.body.contactId);
+    expect(await getContactKeyClaim(tenantId, free)).toBeNull();
+    expect(await resolveContactIdByIdentifier(tenantId, 'email', free, { orgId })).toBe(moving.body.contactId);
+    expect(await resolveContactIdByIdentifier(tenantId, 'phone', '+15550107777', { orgId })).toBe(moving.body.contactId);
+    expect(await resolveContactIdByIdentifier(tenantId, 'email', free, {})).toBeNull();
+    expect(await resolveContactIdByIdentifier(tenantId, 'phone', '+15550107777', {})).toBeNull();
+    expect((await owner.post(contacts, { name: 'New loose', email: free })).status, 'the not-assigned address is free again').toBe(201);
+  });
+
+  it('an admin may merge a not-assigned contact into a client\'s contact; the reverse, two clients and a member are refused', async () => {
+    const { owner, member, orgId, orgB, tenantId } = await setup();
+    const email = uniqEmail('pair');
+    const inA = await owner.post(contacts, { name: 'Pat A', email, orgId });
+    const loose = await owner.post(contacts, { name: 'Pat', email });
+    const inB = await owner.post(contacts, { name: 'Pat B', email, orgId: orgB });
+    const merge = (survivor: string, source: string, who = owner) => who.post(`${contacts}/${encodeURIComponent(survivor)}/merge`, { sourceContactId: source });
+    expect((await merge(inA.body.contactId, loose.body.contactId, member)).status, 'a member cannot reach the not-assigned one').toBe(404);
+    const reverse = await merge(loose.body.contactId, inA.body.contactId);
+    expect([reverse.status, reasonOf(reverse.body)]).toEqual([409, 'contacts_in_different_clients']);
+    const across = await merge(inB.body.contactId, inA.body.contactId);
+    expect([across.status, reasonOf(across.body)]).toEqual([409, 'contacts_in_different_clients']);
+    const proposal = await owner.post(`${contacts}/${encodeURIComponent(loose.body.contactId)}/merge-proposal`, { sourceContactId: inA.body.contactId });
+    expect(proposal.status, 'nor proposed').toBe(409);
+    const ok = await merge(inA.body.contactId, loose.body.contactId);
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    // The not-assigned claim and index entry are released; the client's stand.
+    expect(await getContactKeyClaim(tenantId, email)).toBeNull();
+    expect((await getContactKeyClaim(tenantId, email, orgId))?.contactId).toBe(inA.body.contactId);
+    expect(await resolveContactIdByIdentifier(tenantId, 'email', email, {})).toBeNull();
+    expect([...await resolveContactIdsByIdentifier(tenantId, 'email', email)].sort()).toEqual([inA.body.contactId, inB.body.contactId].sort());
+  });
+
+  it('CDP: an identifier held in several clients the caller can see is a 409 naming them; orgId picks one; a member sees only theirs', async () => {
+    const { owner, member, orgId, orgB, tenantId } = await setup();
+    const email = uniqEmail('cdp');
+    const inA = await owner.post(contacts, { name: 'Cy A', email, orgId });
+    const inB = await owner.post(contacts, { name: 'Cy B', email, orgId: orgB });
+    const path = (q: string): string => `/host/openwop-app/cdp/identity/resolve?type=email&value=${encodeURIComponent(email)}${q}`;
+    const cdp = getToggleDefault('cdp');
+    if (cdp) await saveConfig({ ...cdp, status: 'on' }, 'test');
+    const both = await owner.get(path(''));
+    expect([both.status, reasonOf(both.body)]).toEqual([409, 'identity_in_several_clients']);
+    expect([...((both.body as unknown as { details: { orgIds: string[] } }).details.orgIds)].sort()).toEqual([orgId, orgB].sort());
+    const picked = await owner.get(path(`&orgId=${encodeURIComponent(orgB)}`));
+    expect(picked.status, JSON.stringify(picked.body)).toBe(200);
+    expect((picked.body as unknown as { contact: { contactId: string } }).contact.contactId).toBe(inB.body.contactId);
+    const mine = await member.get(path(''));
+    expect(mine.status, JSON.stringify(mine.body)).toBe(200);
+    expect((mine.body as unknown as { contact: { contactId: string } }).contact.contactId).toBe(inA.body.contactId);
+    expect((await member.get(path(`&orgId=${encodeURIComponent(orgB)}`))).status, "naming another client's does not reveal it").toBe(404);
+    // The same rule through the shared helper the chat tool and the surface call.
+    const viewer = { all: true, admin: true } as unknown as Parameters<typeof resolveIdentityWithAccess>[4];
+    await expect(resolveIdentityWithAccess(tenantId, 'email', email, true, viewer)).rejects.toMatchObject({ httpStatus: 409 });
+  });
+});
+
+describe('crm contacts per client — who a send reaches (ADR 1256 P4, Q2 decided 2026-12-20)', () => {
+  /** A workspace with two clients (Alpha, Bravo), the owner's own non-client org,
+   *  and five lead contacts: two in Alpha, one in Bravo, two not assigned. */
+  async function agency(): Promise<{ owner: Client; tenantId: string; alpha: string; bravo: string; plain: string; userId: string }> {
+    for (const id of ['crm', 'email']) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
+    const tenantId = `org:p4-${Date.now()}-${n++}`;
+    const owner = client();
+    const { userId } = await signup(owner, { tenantId });
+    const plain = (await owner.post('/host/openwop-app/orgs', { name: 'Own business' })).body.orgId;
+    const alpha = (await createClient({ tenantId, name: 'Alpha', createdBy: userId })).orgId;
+    const bravo = (await createClient({ tenantId, name: 'Bravo', createdBy: userId })).orgId;
+    const tag = n++;
+    for (const [name, orgId] of [['a1', alpha], ['a2', alpha], ['b1', bravo], ['n1', undefined], ['n2', undefined]] as const) {
+      await createContact({ tenantId, name, email: `${name}-${tag}@p4.test`, stage: 'lead', ...(orgId ? { orgId } : {}) });
+    }
+    return { owner, tenantId, alpha, bravo, plain, userId };
+  }
+  const local = (emails: string[]): string[] => emails.map((e) => e.split('-')[0]!).sort();
+
+  it('a client\'s campaign reaches only its contacts and says how many not-assigned it left out; a non-client org reaches the not-assigned', async () => {
+    const { owner, tenantId, alpha, plain, userId } = await agency();
+    const campaignIn = async (orgId: string): Promise<string> => {
+      const tpl = await createTemplate({ tenantId, orgId, name: 'Hello', subject: 'Hi', body: 'Body', createdBy: userId });
+      return (await createCampaign({ tenantId, orgId, templateId: tpl.templateId, stage: 'lead', createdBy: userId })).campaignId;
+    };
+    const alphaCampaign = await campaignIn(alpha);
+    const plainCampaign = await campaignIn(plain);
+
+    const a = await campaignAudienceDetail(tenantId, (await getCampaign(tenantId, alpha, alphaCampaign))!);
+    expect(a.reached.map((c) => c.name).sort()).toEqual(['a1', 'a2']);
+    expect(a.leftOutNotAssigned).toBe(2);
+    const p = await campaignAudienceDetail(tenantId, (await getCampaign(tenantId, plain, plainCampaign))!);
+    expect(p.reached.map((c) => c.name).sort()).toEqual(['n1', 'n2']);
+    expect(p.leftOutNotAssigned).toBe(0);
+
+    // The email page's read is the same rule.
+    const route = await owner.get(`/host/openwop-app/email/orgs/${encodeURIComponent(alpha)}/campaigns/${encodeURIComponent(alphaCampaign)}/audience`);
+    expect(route.status, JSON.stringify(route.body)).toBe(200);
+    expect(route.body).toEqual({ reached: 2, leftOutNotAssigned: 2 });
+
+    // And the send itself: Bravo's and the not-assigned contacts get nothing.
+    const delivered: EmailMessage[] = [];
+    process.env.OPENWOP_EMAIL_LINK_BASE_URL ??= 'https://app.example'; // the unsubscribe link needs an https base
+    await setEmailSender(tenantId, alpha, { senderAddress: 'sender@alpha.test', postalAddress: 'Alpha Ltd, 1 Test Street, Testville, TS 00001' }, userId);
+    await sendCampaign(tenantId, alpha, alphaCampaign, { provider: { id: 'test-transport', send: async (m: EmailMessage) => { delivered.push(m); } } });
+    expect(local(delivered.map((m) => m.to))).toEqual(['a1', 'a2']);
+
+    // The approver is told the same: the estimate, and that not-assigned contacts are left out.
+    const { approval } = await submitForReview(tenantId, alpha, await campaignIn(alpha), userId);
+    expect(approval.emailSend?.estimatedRecipients).toBe(2);
+    expect(approval.emailSend?.audienceLabel).toBe("stage: lead (this client's contacts only; 2 not-assigned contacts left out)");
+  });
+
+  it('journey fan-out and ad audience uploads follow the same rule; a journey must name its client', async () => {
+    const { tenantId, alpha, plain, userId } = await agency();
+    const seg = await createSegment({ tenantId, name: 'Everyone', filters: [], createdBy: userId });
+
+    const j = await resolveSegment(tenantId, seg.segmentId, 5000, alpha);
+    expect(j.total).toBe(2);
+    expect(j.leftOutNotAssigned).toBe(2);
+    // The workspace root (not a client): its own plus the not-assigned.
+    const root = await resolveSegment(tenantId, seg.segmentId, 5000, tenantId);
+    expect(root.total).toBe(2);
+    expect(root.leftOutNotAssigned).toBe(0);
+    // With clients in the workspace, an unnamed fan-out is refused, never workspace-wide.
+    await expect(resolveSegment(tenantId, seg.segmentId)).rejects.toMatchObject({ httpStatus: 400 });
+
+    // Ad upload: every reached contact is then judged on consent; none has it here,
+    // so `consent` counts exactly the client's own contacts.
+    const up = await buildAudienceUpload(tenantId, seg.segmentId, alpha);
+    expect(up.excluded.notAssigned).toBe(2);
+    expect(up.excluded.consent + up.excluded.consentUnreadable + up.size).toBe(2);
+    const plainUp = await buildAudienceUpload(tenantId, seg.segmentId, plain);
+    expect(plainUp.excluded.notAssigned).toBe(0);
+    expect(plainUp.excluded.consent + plainUp.excluded.consentUnreadable + plainUp.size).toBe(2);
+    // ADR 0832 D1 — an org-less upload is never tenant-wide: with clients it is refused.
+    await expect(buildAudienceUpload(tenantId, seg.segmentId)).rejects.toMatchObject({ httpStatus: 400, details: { reason: 'org_required' } });
+    // A build without campaign-ops has no clients: the org-less upload is the workspace's own org.
+    const restore = __withoutCampaignClientDirectoryForTest();
+    try {
+      const rootUp = await buildAudienceUpload(tenantId, seg.segmentId);
+      expect(rootUp.excluded.notAssigned, 'the root org is not a client: it reaches the not-assigned').toBe(0);
+      expect(rootUp.excluded.consent + rootUp.excluded.consentUnreadable + rootUp.size, 'its own contacts and the not-assigned, no client\'s').toBe(2);
+      // And Alpha, no longer known as a client, reaches the not-assigned again.
+      expect((await buildAudienceUpload(tenantId, seg.segmentId, alpha)).excluded.notAssigned).toBe(0);
+    } finally { restore(); }
+  });
+});
+
+describe('email consent per client (ADR 1256 P5, D7)', () => {
+  /** Alpha and Bravo each hold a contact for the same address; the workspace's own
+   *  org sends too. Returns the unsubscribe token from a real send of `orgId`'s campaign. */
+  async function sendAndGetToken(tenantId: string, orgId: string, userId: string): Promise<string> {
+    process.env.OPENWOP_EMAIL_LINK_BASE_URL ??= 'https://app.example';
+    const tpl = await createTemplate({ tenantId, orgId, name: 'News', subject: 'News', body: 'Hello', createdBy: userId });
+    const campaignId = (await createCampaign({ tenantId, orgId, templateId: tpl.templateId, stage: 'lead', createdBy: userId })).campaignId;
+    await setEmailSender(tenantId, orgId, { senderAddress: 'news@sender.test', postalAddress: 'Sender Ltd, 1 Test Street, Testville, TS 00001' }, userId);
+    const delivered: EmailMessage[] = [];
+    await sendCampaign(tenantId, orgId, campaignId, { provider: { id: 'test-transport', send: async (m: EmailMessage) => { delivered.push(m); } } });
+    const m = /public-email\/u\/([^\s"<)]+)/.exec(delivered[0]?.body ?? '');
+    expect(m, delivered[0]?.body).not.toBeNull();
+    return decodeURIComponent(m![1]!);
+  }
+  async function twoClientsOneAddress(): Promise<{ owner: Client; tenantId: string; alpha: string; bravo: string; plain: string; userId: string; address: string; alphaContact: string; bravoContact: string }> {
+    for (const id of ['crm', 'email']) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
+    const tenantId = `org:p5-${Date.now()}-${n++}`;
+    const owner = client();
+    const { userId } = await signup(owner, { tenantId });
+    const plain = (await owner.post('/host/openwop-app/orgs', { name: 'Own business' })).body.orgId;
+    const alpha = (await createClient({ tenantId, name: 'Alpha Bakery', createdBy: userId })).orgId;
+    const bravo = (await createClient({ tenantId, name: 'Bravo', createdBy: userId })).orgId;
+    const address = `pat-${n++}@p5.test`;
+    const alphaContact = (await createContact({ tenantId, orgId: alpha, name: 'Pat', email: address, stage: 'lead' })).contactId;
+    const bravoContact = (await createContact({ tenantId, orgId: bravo, name: 'Pat', email: address, stage: 'lead' })).contactId;
+    return { owner, tenantId, alpha, bravo, plain, userId, address, alphaContact, bravoContact };
+  }
+  const guard = (tenantId: string, address: string, orgId?: string) =>
+    consultRecipientEgressGuard({ channel: 'email', tenantId, addresses: [address], purpose: 'marketing', ...(orgId ? { orgId } : {}) });
+  const unsubscribePage = async (token: string, form?: string): Promise<{ status: number; html: string }> => {
+    const r = await fetch(`${BASE}/host/openwop-app/public-email/u/${encodeURIComponent(token)}`, form === undefined ? {} : {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form,
+    });
+    return { status: r.status, html: await r.text() };
+  };
+
+  it("a client's unsubscribe link names the client and, by default, stops only that client", async () => {
+    const { tenantId, alpha, bravo, plain, userId, address, alphaContact, bravoContact } = await twoClientsOneAddress();
+    const token = await sendAndGetToken(tenantId, alpha, userId);
+
+    const page = await unsubscribePage(token);
+    expect(page.status).toBe(200);
+    expect(page.html).toContain('Unsubscribe from Alpha Bakery');
+    expect(page.html).toContain('Unsubscribe from all senders on this account');
+    expect(page.html).toContain('name="scope" value="all"');
+
+    // An RFC 8058 one-click POST carries no scope: it stops Alpha only.
+    const done = await unsubscribePage(token, 'List-Unsubscribe=One-Click');
+    expect(done.status).toBe(200);
+    expect(done.html).toContain('You are unsubscribed from Alpha Bakery.');
+    // Alpha's own suppression row, not a workspace-wide one: it holds with the consent
+    // feature off (the shipped default, where consent reads are permissive).
+    expect(await isSuppressed(tenantId, address)).toBe(false);
+    expect(await suppressionCheck(tenantId, { channel: 'email', address, senderOrgId: alpha })).toBe('suppressed');
+    expect(await suppressionCheck(tenantId, { channel: 'email', address, senderOrgId: bravo })).toBe('clear');
+    expect((await getConsent(tenantId, alphaContact))?.categories['marketing.email']).toBe(false);
+    expect(await getConsent(tenantId, bravoContact)).toBeNull();
+    // Alpha may not mail the address again; Bravo still may.
+    expect(await guard(tenantId, address, alpha)).toMatchObject({ ok: false, code: 'email_recipient_suppressed' });
+    expect(await guard(tenantId, address, bravo)).toEqual({ ok: true });
+
+    // Review of #7186 — the ad audience upload honours the same row: Alpha's upload
+    // leaves the person out, Bravo's keeps them, and the workspace's own org (not a
+    // client) treats any client's row as blocking.
+    const ownContact = (await createContact({ tenantId, orgId: plain, name: 'Pat', email: address, stage: 'lead' })).contactId;
+    expect(ownContact).toBeTruthy();
+    const seg = await createSegment({ tenantId, name: 'Everyone', filters: [], createdBy: userId });
+    const alphaUp = await buildAudienceUpload(tenantId, seg.segmentId, alpha);
+    expect([alphaUp.size, alphaUp.excluded.suppressed]).toEqual([0, 1]);
+    const bravoUp = await buildAudienceUpload(tenantId, seg.segmentId, bravo);
+    expect([bravoUp.size, bravoUp.excluded.suppressed]).toEqual([1, 0]);
+    const plainUp = await buildAudienceUpload(tenantId, seg.segmentId, plain);
+    expect([plainUp.size, plainUp.excluded.suppressed]).toEqual([0, 1]);
+  });
+
+  // ADR 1106 D4 — crm and email ask the host which orgs are clients. A build without
+  // campaign-ops has none, so the same link is the workspace-wide one it was before.
+  it('in a build without campaign-ops the link stops every sender', async () => {
+    const { tenantId, alpha, userId, address } = await twoClientsOneAddress();
+    const token = await sendAndGetToken(tenantId, alpha, userId);
+    const restore = __withoutCampaignClientDirectoryForTest();
+    try {
+      const page = await unsubscribePage(token);
+      expect(page.html).not.toContain('Unsubscribe from Alpha Bakery');
+      const done = await unsubscribePage(token, 'List-Unsubscribe=One-Click');
+      expect(done.status).toBe(200);
+    } finally { restore(); }
+    expect(await isSuppressed(tenantId, address), 'workspace-wide').toBe(true);
+  });
+
+  it('"Unsubscribe from all" stops every sender; the workspace\'s own email offers only that', async () => {
+    const { tenantId, alpha, bravo, plain, userId, address } = await twoClientsOneAddress();
+    const token = await sendAndGetToken(tenantId, alpha, userId);
+    const all = await unsubscribePage(token, 'scope=all');
+    expect(all.status).toBe(200);
+    expect(all.html).toContain('You are unsubscribed. No further marketing email will be sent to this address.');
+    expect(await isSuppressed(tenantId, address)).toBe(true);
+    expect(await guard(tenantId, address, bravo)).toMatchObject({ ok: false, code: 'email_recipient_suppressed' });
+
+    // A client cannot mail an address it holds no contact for, whatever other clients hold.
+    const other = await twoClientsOneAddress();
+    const charlie = (await createClient({ tenantId: other.tenantId, name: 'Charlie', createdBy: other.userId })).orgId;
+    expect(await guard(other.tenantId, other.address, charlie)).toMatchObject({ ok: false, code: 'email_recipient_no_consent' });
+
+    // The workspace's own (non-client) email: one button, a workspace-wide unsubscribe.
+    const own = await twoClientsOneAddress();
+    await createContact({ tenantId: own.tenantId, name: 'Pat', email: own.address.replace('@', '+own@'), stage: 'lead' });
+    const ownToken = await sendAndGetToken(own.tenantId, own.plain, own.userId);
+    const ownPage = await unsubscribePage(ownToken);
+    expect(ownPage.html).not.toContain('name="scope"');
+    expect(ownPage.html).not.toContain('Unsubscribe from all senders');
+
+    // A link from before P4 that names Alpha but carries Bravo's contact cannot speak for
+    // Alpha alone: it falls back to the workspace-wide unsubscribe (the safe direction).
+    const mixed = await twoClientsOneAddress();
+    const stale = await mintToken({ tenantId: mixed.tenantId, campaignId: 'cmp:before-p4', orgId: mixed.alpha, contactId: mixed.bravoContact, email: mixed.address, kind: 'unsubscribe' });
+    const stalePage = await unsubscribePage(stale);
+    expect(stalePage.html).not.toContain('Unsubscribe from Alpha Bakery');
+    expect((await unsubscribePage(stale, 'List-Unsubscribe=One-Click')).status).toBe(200);
+    expect(await isSuppressed(mixed.tenantId, mixed.address)).toBe(true);
+    void alpha; void plain;
+  });
+});
+
+
+// #7117 post-merge review (ADR 1256 D2) — the paths that skipped `contactVisibility.ts`:
+// the `ctx.features.crm` surface's convert / stage / owner / email match, the import
+// dedupe and the lead bind. A run acting for a client-A member reaches only what that
+// member reaches over HTTP, with the same 404 / 409 the routes answer.
+describe('crm contacts per client — the surface, import and lead paths (#7117 post-merge)', () => {
+  const contacts = '/host/openwop-app/crm/contacts';
+  const reasonOf = (b: unknown): string | undefined => (b as { details?: { reason?: string } }).details?.reason;
+  type Crm = {
+    convertContact(a: { orgId: string; contactId: string }): Promise<{ contact: { contactId: string; orgId?: string } }>;
+    updateContactStage(a: { contactId: string; stage: string }): Promise<unknown>;
+    updateContactOwner(a: { contactId: string; owner: string }): Promise<unknown>;
+    findContactByEmail(a: { email: string }): Promise<{ contactId: string | null }>;
+  };
+  const surfaceFor = (tenantId: string, actingUserId?: string): Crm =>
+    buildHostSurfaceBundle({ tenantId, runId: `run-crmfix-${n++}`, ...(actingUserId ? { actingUserId } : {}) }).features.crm as unknown as Crm;
+  async function setup() {
+    await enableCrm('on');
+    const { owner, member, memberId, orgId } = await ownerWithMember('editor');
+    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const inA = await owner.post(contacts, { name: 'Ann A', email: uniqEmail('ann'), orgId });
+    const inB = await owner.post(contacts, { name: 'Bob B', email: uniqEmail('bob'), orgId: orgB });
+    const loose = await owner.post(contacts, { name: 'Nia None', email: uniqEmail('nia') });
+    for (const r of [inA, inB, loose]) expect(r.status, JSON.stringify(r.body)).toBe(201);
+    const tenantId = (inA.body as unknown as ContactRow).tenantId!;
+    return { owner, member, memberId, orgId, orgB, tenantId, a: inA.body.contactId, b: inB.body.contactId, none: loose.body.contactId };
+  }
+  const orgOf = async (owner: Client, id: string): Promise<string | undefined> =>
+    ((await owner.get(`${contacts}/${encodeURIComponent(id)}`)).body as unknown as ContactRow).orgId;
+
+  it('B1: a run for a client-A member cannot convert client B\'s contact or a not-assigned one; the route answers the same', async () => {
+    const { owner, member, memberId, orgId, orgB, tenantId, a, b, none } = await setup();
+    const crm = surfaceFor(tenantId, memberId);
+    for (const id of [b, none]) {
+      await expect(crm.convertContact({ orgId, contactId: id }), 'the surface').rejects.toMatchObject({ httpStatus: 404 });
+      expect((await member.post(`${contacts}/${encodeURIComponent(id)}/convert`, { orgId })).status, 'the route').toBe(404);
+    }
+    expect(await orgOf(owner, b), 'B\'s contact stays in B').toBe(orgB);
+    expect(await orgOf(owner, none), 'and the loose one stays loose').toBeUndefined();
+    // Their own client's contact converts.
+    expect((await crm.convertContact({ orgId, contactId: a })).contact.contactId).toBe(a);
+    // A run with no acting person: another client's contact is still refused as on the
+    // route (409), and a not-assigned one is assigned to the client it converts into.
+    const system = surfaceFor(tenantId);
+    await expect(system.convertContact({ orgId, contactId: b })).rejects.toMatchObject({ httpStatus: 409, details: { reason: 'contact_in_other_client' } });
+    const viaOwner = await owner.post(`${contacts}/${encodeURIComponent(b)}/convert`, { orgId });
+    expect([viaOwner.status, reasonOf(viaOwner.body)]).toEqual([409, 'contact_in_other_client']);
+    await system.convertContact({ orgId, contactId: none });
+    expect(await orgOf(owner, none), 'converting assigned it').toBe(orgId);
+  });
+
+  it('B2: a run for a client-A member cannot change client B\'s contact\'s stage or owner', async () => {
+    const { owner, member, memberId, tenantId, a, b, none } = await setup();
+    const crm = surfaceFor(tenantId, memberId);
+    for (const id of [b, none]) {
+      await expect(crm.updateContactStage({ contactId: id, stage: 'customer' })).rejects.toMatchObject({ httpStatus: 404 });
+      await expect(crm.updateContactOwner({ contactId: id, owner: 'mallory' })).rejects.toMatchObject({ httpStatus: 404 });
+      expect((await member.patch(`${contacts}/${encodeURIComponent(id)}`, { stage: 'customer' })).status, 'the route').toBe(404);
+      const row = (await owner.get(`${contacts}/${encodeURIComponent(id)}`)).body as unknown as { stage?: string; owner?: string };
+      expect([row.stage, row.owner]).not.toContain('customer');
+      expect(row.owner).not.toBe('mallory');
+    }
+    await expect(crm.updateContactStage({ contactId: a, stage: 'qualified' })).resolves.toMatchObject({ success: true });
+    await expect(crm.updateContactOwner({ contactId: a, owner: 'ann-owner' })).resolves.toMatchObject({ success: true });
+  });
+
+  it('the surface email match never names a contact the run\'s person cannot see', async () => {
+    const { owner, memberId, orgB, tenantId } = await setup();
+    const onlyB = uniqEmail('onlyb');
+    const inB = await owner.post(contacts, { name: 'Only B', email: onlyB, orgId: orgB });
+    const loose = uniqEmail('loose');
+    await owner.post(contacts, { name: 'Loose', email: loose });
+    expect((await surfaceFor(tenantId, memberId).findContactByEmail({ email: onlyB })).contactId).toBeNull();
+    expect((await surfaceFor(tenantId, memberId).findContactByEmail({ email: loose })).contactId).toBeNull();
+    // A run with no person (the Gmail sync's own lane) still matches.
+    expect((await surfaceFor(tenantId).findContactByEmail({ email: onlyB })).contactId).toBe(inB.body.contactId);
+  });
+
+  it('B3: the import dedupe counts only the client imported into', async () => {
+    const { owner, member, orgId, orgB } = await setup();
+    const onlyB = uniqEmail('dedupe-b');
+    await owner.post(contacts, { name: 'In B', email: onlyB, orgId: orgB });
+    const inA = uniqEmail('dedupe-a');
+    await owner.post(contacts, { name: 'In A', email: inA, orgId });
+    const rows = [{ name: 'New to A', email: onlyB }, { name: 'Again', email: inA }];
+    const dry = await member.post(c(orgId, '/import'), { entityType: 'contact', dedupeBy: 'email', dryRun: true, rows });
+    expect(dry.status, JSON.stringify(dry.body)).toBe(200);
+    expect((dry.body as unknown as { rows: Array<{ verdict: string }> }).rows.map((r) => r.verdict), 'B\'s address is not revealed as a duplicate').toEqual(['create', 'skip']);
+    const real = await member.post(c(orgId, '/import'), { entityType: 'contact', dedupeBy: 'email', rows });
+    expect([real.body.created, real.body.skipped], JSON.stringify(real.body)).toEqual([1, 1]);
+    const mine = ((await member.get(contacts)).body as unknown as ContactList).contacts.map((x) => x.name);
+    expect(mine).toContain('New to A');
+  });
+
+  it('lead bind: another client\'s contact is refused, and a not-assigned one is assigned as it binds', async () => {
+    const { owner, member, orgId, orgB, a, b, none } = await setup();
+    const lead = getToggleDefault(LEAD_INTEL_TOGGLE);
+    if (lead) await saveConfig({ ...lead, status: 'on' }, 'test');
+    const leads = `/host/openwop-app/crm/clients/${encodeURIComponent(orgId)}/leads`;
+    expect((await member.post(leads, { contactId: b })).status, 'invisible to the member').toBe(404);
+    expect((await member.post(leads, { contactId: none })).status, 'not-assigned: invisible to a client member').toBe(404);
+    const across = await owner.post(leads, { contactId: b });
+    expect([across.status, reasonOf(across.body)]).toEqual([409, 'contact_in_other_client']);
+    expect(await orgOf(owner, b)).toBe(orgB);
+    expect((await member.post(leads, { contactId: a })).status).toBe(201);
+    const bound = await owner.post(leads, { contactId: none });
+    expect(bound.status, JSON.stringify(bound.body)).toBe(201);
+    expect(await orgOf(owner, none)).toBe(orgId);
   });
 });

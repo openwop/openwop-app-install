@@ -192,8 +192,12 @@ describe('ADR 0955 D2/D3 — a STOP blocks the next send from every caller', () 
   it('STOPALL stops every client, revokes consent on the number and the contact, and survives a START', async () => {
     const person = fresh();
     const contact = await createContact({ tenantId: TENANT, name: 'Stopall', phone: person });
-    await recordConsent({ tenantId: TENANT, subjectKey: contact.contactId, categories: { 'marketing.sms': true }, source: 'test' });
+    // ADR 1256 P3 — the same number is also a contact in client A: one person, two
+    // contacts. A STOPALL is the person's, so it reaches both.
+    const inA = await createContact({ tenantId: TENANT, orgId: orgA, name: 'Stopall A', phone: person });
+    for (const c of [contact, inA]) await recordConsent({ tenantId: TENANT, subjectKey: c.contactId, categories: { 'marketing.sms': true }, source: 'test' });
     expect((await inbound(person, NUM_B, 'STOPALL')).status).toBe(202);
+    expect((await getConsent(TENANT, inA.contactId))?.categories['marketing.sms'], "client A's contact too").toBe(false);
     for (const from of [NUM_A, NUM_B, NUM_UNBOUND]) {
       expect(await sms().sendSms({ to: person, from, text: 'x' })).toMatchObject({ sent: false, error: 'sms_recipient_opted_out' });
     }

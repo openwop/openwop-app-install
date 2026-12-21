@@ -8,7 +8,8 @@
  * admin first and is completed by the export or erasure that answers it. An
  * hourly watch logs `dsar_request_due` for every open request older than
  * `DSAR_ALERT_AFTER_DAYS`, so a forgotten request is noticed before the
- * deadline, not after.
+ * deadline, not after. ADR 1170 P4: the same tick also notifies the
+ * workspace's admins in the app (`dsarDueNotify.ts`), once per threshold.
  *
  * Personal data: the row keeps the subject key only while the request is open
  * or partly answered (DSAR-7: a partial answer is still owed, and the admin
@@ -74,6 +75,7 @@ export { dsarSubjectHash };
 const requests = new DurableCollection<DsarRequest>('dsar:request', (r) => `${r.tenantId}:${r.id}`, undefined, (r) => r.tenantId);
 declareCollection('dsar:request', { // ADR 1169 P2
   owner: 'host', description: 'A data-subject access or erasure request: when it arrived, when it is due, and how it was answered', tenantKey: 'indexed', pii: ['subjectKey'], erasure: 'eraser',
+  eraser: 'eraseSubjectDsarRequests',
   retention: { kind: 'permanent', reason: 'kept as proof the request was answered; the subject key is dropped on completion or erasure' },
 });
 
@@ -193,8 +195,16 @@ async function dropExpiredPartialDsarKeys(rows: readonly DsarRequest[], now: num
   return out;
 }
 
+/** ADR 1170 P4 — who is told about due requests in the app (`dsarDueNotify.ts`).
+ *  Installed at boot with the storage it claims on; unset (tests, a host that
+ *  never installs it) means the log line only. */
+type DueNotifier = (due: readonly DsarStatusView[], now: number) => Promise<number>;
+let dueNotifier: DueNotifier | null = null;
+export function setDsarDueNotifier(fn: DueNotifier | null): void { dueNotifier = fn; }
+
 /** One watch tick: drops expired partial keys, then one warning per tenant
- *  with due requests. Returns how many are due. */
+ *  with due requests, then the in-app notices (ADR 1170 P4). Returns how many
+ *  are due. */
 export async function checkDsarDeadlines(now: number = Date.now()): Promise<number> {
   const rows = await dropExpiredPartialDsarKeys(await requests.list(), now);
   const due = dueDsarRequests(rows, now);
@@ -208,17 +218,32 @@ export async function checkDsarDeadlines(now: number = Date.now()): Promise<numb
       oldestDueAt: rows.map((r) => r.dueAt).sort()[0],
     });
   }
+  if (dueNotifier && due.length > 0) {
+    try { await dueNotifier(due, now); } catch (err) {
+      log.warn('dsar_due_notify_failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
   return due.length;
 }
 
 /** Start the hourly deadline watch. Background worker: runs under the worker contract (ADR 0650). */
-export function startDsarDeadlineWatch(intervalMs: number = 3_600_000): { stop: () => void } {
+export function startDsarDeadlineWatch(intervalMs: number = 3_600_000, sweeps: ReadonlyArray<() => Promise<unknown>> = []): { stop: () => void } {
   let running = false;
   const tick = async (): Promise<void> => {
     if (running) return;
     running = true;
-    try { await checkDsarDeadlines(); } catch (err) {
-      log.warn('dsar_deadline_watch_failed', { error: err instanceof Error ? err.message : String(err) });
+    try {
+      try { await checkDsarDeadlines(); } catch (err) {
+        log.warn('dsar_deadline_watch_failed', { error: err instanceof Error ? err.message : String(err) });
+      }
+      // ADR 1170 P3 — DSAR housekeeping on the same hourly tick (no second daemon):
+      // `index.ts` passes `sweepExpiredSubjectExports`. Each runs on its own, so one
+      // failing never skips another or the deadline check.
+      for (const sweep of sweeps) {
+        try { await sweep(); } catch (err) {
+          log.warn('dsar_sweep_failed', { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
     } finally { running = false; }
   };
   const timer = setInterval(() => { void runUnderWorkerContract(tick, { job: 'dsar-request-sweep' }); }, intervalMs);

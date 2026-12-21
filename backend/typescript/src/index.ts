@@ -121,8 +121,10 @@ import { pruneOrphanedConfigs } from './host/featureToggles/service.js';
 import { startConnectionsRefreshDaemon } from './features/connections/refreshDaemon.js';
 import { startTimerSweepDaemon } from './host/timerSweepDaemon.js';
 import { startDsarDeadlineWatch } from './host/dsarRequestLog.js';
+import { sweepExpiredSubjectExports } from './host/subjectExportLink.js';
 import { timerResumeContinuation } from './routes/interrupts.js';
 import { startOperatorAccessSweepDaemon } from './host/operatorAccess.js';
+import { installDsarDueNotifier } from './host/dsarDueNotify.js';
 import { shouldStartRetentionSweep, startRetentionSweepDaemon } from './host/retentionSweepDaemon.js';
 import { configureDeleteEngine, drainDeleteEngineWithin } from './host/deleteEngine.js';
 import { startHeartbeatDaemon } from './host/heartbeatService.js';
@@ -1067,7 +1069,8 @@ async function main(): Promise<void> {
   // by RESUMING their runs (the injected `resolveAndResume` continuation). Unblocks
   // "wait N days then send" journeys; CAS-guarded fire-once across the fleet.
   // ADR 1178 — hourly: warn about data-subject requests open past 20 days.
-  const dsarDeadlineWatch = startDsarDeadlineWatch();
+  // ADR 1170 P3 — and, on the same tick, delete expired stored access exports.
+  const dsarDeadlineWatch = startDsarDeadlineWatch(undefined, [sweepExpiredSubjectExports]);
   const timerSweepDaemon = startTimerSweepDaemon({
     storage,
     resume: timerResumeContinuation(storage, hostSuite), // ADR 0778 C1 — preclaimed
@@ -1076,6 +1079,9 @@ async function main(): Promise<void> {
   // eligibility review, notifies the other superadmins, deletes ended rows. It
   // decides no authority (D4 checks every activation at use time).
   const operatorAccessSweepDaemon = startOperatorAccessSweepDaemon();
+  // ADR 1170 P4 — the ADR 1178 watch also tells a workspace's admins in the app
+  // when a request nears or passes its deadline (once per threshold, fleet-wide).
+  installDsarDueNotifier(storage);
   // ADR 1031 — features' own background work (`BackendFeature.onStart`), last,
   // after the host's daemons: e.g. kicktodo-metrics' verifier-sample igniter
   // (ADR 0432 P3), which this file used to import and start by name. Core-shrink S7

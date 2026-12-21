@@ -12,6 +12,8 @@ export const CONTACT_STAGES: readonly ContactStage[] = ['lead', 'qualified', 'cu
 export interface Contact {
   contactId: string;
   tenantId: string;
+  /** ADR 1256 — the client this contact belongs to; absent = not assigned (admins only). */
+  orgId?: string;
   name: string;
   email?: string;
   company?: string;
@@ -116,7 +118,34 @@ export async function listContacts(): Promise<Contact[]> {
   return (await asJson<{ contacts: Contact[] }>(res, 'listContacts')).contacts;
 }
 
-export async function createContact(input: { name: string; email?: string; company?: string; stage?: ContactStage; title?: string; address?: string; leadSource?: string; phone?: string; customFields?: CustomFieldValues }): Promise<Contact> {
+/** ADR 1256 D4/D5 — what the contacts screen may offer: bulk assign, and the
+ *  clients a new contact may name (null = every client). */
+export interface ContactAccess {
+  canAssign: boolean;
+  /** May add a contact that belongs to no client (a member of the workspace itself). */
+  canAddUnassigned: boolean;
+  /** The clients the caller can read, by name. */
+  clients: Array<{ orgId: string; name: string }>;
+  /** The clients a new contact may name; null = every client in `clients`. */
+  writableClients: string[] | null;
+}
+export async function getContactAccess(): Promise<ContactAccess> {
+  const res = await fetch(`${base}/contacts/access`, fetchOpts({ headers: authedHeaders() }));
+  const body = await asJson<{ canAssign?: boolean; canAddUnassigned?: boolean; clients?: Array<{ orgId: string; name: string }>; writableClients?: string[] }>(res, 'getContactAccess');
+  return { canAssign: body.canAssign === true, canAddUnassigned: body.canAddUnassigned === true, clients: body.clients ?? [], writableClients: body.writableClients ?? null };
+}
+
+/** `conflict` (ADR 1256 P3): the client already has a contact at this address, named in
+ *  `existingContactId`; nothing changed. */
+export interface AssignResult { contactId: string; outcome: 'assigned' | 'moved' | 'unchanged' | 'not_found' | 'conflict'; from?: string; existingContactId?: string }
+
+/** ADR 1256 D5 — assign (or move) contacts to a client. Workspace admins only. */
+export async function assignContacts(contactIds: readonly string[], orgId: string): Promise<AssignResult[]> {
+  const res = await fetch(`${base}/contacts/assign`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ contactIds, orgId }) }));
+  return (await asJson<{ results: AssignResult[] }>(res, 'assignContacts')).results;
+}
+
+export async function createContact(input: { orgId?: string; name: string; email?: string; company?: string; stage?: ContactStage; title?: string; address?: string; leadSource?: string; phone?: string; customFields?: CustomFieldValues }): Promise<Contact> {
   const res = await fetch(`${base}/contacts`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
   return asJson<Contact>(res, 'createContact');
 }

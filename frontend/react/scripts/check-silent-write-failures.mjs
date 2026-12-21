@@ -33,7 +33,8 @@
  * is noise, and noise is how a gate gets ignored — which is worse than not
  * having one.
  */
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { firstPartyFiles } from './lib/firstPartyFiles.mjs';
 import { join, relative } from 'node:path';
 import { readGateBaseline } from './gateBaseline.mjs';
 
@@ -78,14 +79,8 @@ const SILENT_CATCH = new RegExp(
   'g',
 );
 
-const walk = (dir, acc = []) => {
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    const p = join(dir, e.name);
-    if (e.isDirectory()) { if (e.name !== '__tests__') walk(p, acc); }
-    else if (/\.tsx?$/.test(e.name) && !e.name.includes('.test.')) acc.push(p);
-  }
-  return acc;
-};
+// ADR 1031 P3: firstPartyFiles skips a fork's top-level src/adopter/ (upstream's ratchet, upstream's code).
+const walk = (dir) => firstPartyFiles(dir, { src: SRC, dir: (_, name) => name !== '__tests__', file: (_, name) => /\.tsx?$/.test(name) && !name.includes('.test.') });
 
 const files = walk(SRC);
 // VACUITY GUARD, derived rather than hardcoded. A floor of 200 against an actual

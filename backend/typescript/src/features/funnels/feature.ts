@@ -18,6 +18,7 @@ import { registerFunnelsAgentTools } from './agentTools.js';
 import { buildFunnelsSurface } from './surface.js';
 import { startFunnelStatsSweep } from './funnelStats.js';
 import { registerFunnelExperimentSurface } from './experimentSurface.js';
+import { registerCampaignExperimentSection } from './campaignExperimentSection.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportFunnelsData } from './dataExport.js';
 
@@ -39,6 +40,7 @@ export const funnelsFeature: BackendFeature = {
     // Phase 3 — the derived stats rebuild sweep (reservation/affinity clone).
     startFunnelStatsSweep();
     registerFunnelExperimentSurface(); // ADR 0949 P2a — the `funnel.step` experiment adapter
+    registerCampaignExperimentSection(); // ADR 1246 P7 — the Measure step's suggested experiment
   },
   // ADR 0948 P1b — the writes a run may make need the same bar as their routes
   // (`workspace:write`); a read-only member's run can neither draft nor request a publish.

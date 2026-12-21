@@ -17,6 +17,7 @@ import { resolvePublicForm, submitPublicForm } from './publicSubmit.js';
 import { retrySubmission } from './sinkRetry.js';
 import {
   listForms, getForm, createForm, updateForm, setFormStatus, deleteForm, endingFor,
+  redirectTarget,
   listSubmissions, listSubmissionsPage,
   deleteSubmission, releaseSubmission, submissionStatsOf, HONEYPOT_FIELD, type FormStatus,
 } from './formsService.js';
@@ -256,7 +257,10 @@ export function registerFormsRoutes(deps: RouteDeps): void {
       // submission gets the same shape of reply as a clean one. The public GET
       // never lists the endings: a visitor sees only the one they reached.
       const ending = endingFor(form, submission.values);
-      res.status(201).json({ ok: true, submissionId: submission.submissionId, ...(ending.message ? { message: ending.message } : {}), ...(ending.linkUrl ? { linkUrl: ending.linkUrl } : {}) });
+      // A redirect is offered only while the link's host is still one of this
+      // client's live domains; otherwise the visitor gets the link to click.
+      const redirect = await redirectTarget(form, ending);
+      res.status(201).json({ ok: true, submissionId: submission.submissionId, ...(ending.message ? { message: ending.message } : {}), ...(ending.linkUrl ? { linkUrl: ending.linkUrl } : {}), ...(redirect ? { redirect: true } : {}) });
     } catch (err) { next(err); }
   });
 }

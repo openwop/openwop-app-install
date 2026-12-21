@@ -127,9 +127,12 @@ export function parseSlaHours(raw: unknown): Partial<Record<'low' | 'normal' | '
  *  Deliberately the UNMASKED resolver (CLNP-3): only the opaque `contactId` is read and
  *  nothing else leaves this function or is persisted. If you ever return or store more
  *  of `golden`, switch to `resolveIdentityWithAccess` like `cdp/surface.ts` did. */
-async function contactIdFor(tenantId: string, type: 'phone' | 'email', value: string): Promise<string | undefined> {
+async function contactIdFor(tenantId: string, type: 'phone' | 'email', value: string, orgId: string): Promise<string | undefined> {
   try {
-    const golden = await resolveIdentity(tenantId, type, value);
+    // ADR 1256 P3 — one person is one contact PER CLIENT: the contact in the ticket's own
+    // client (the workspace root: a not-assigned one), so a ticket never links a contact
+    // that its own client's people cannot open.
+    const golden = await resolveIdentity(tenantId, type, value, { orgId });
     const id = (golden as { contact?: { contactId?: string } } | null)?.contact?.contactId;
     return typeof id === 'string' && id ? id : undefined;
   } catch {
@@ -156,7 +159,7 @@ export async function onWhatsAppInboundForTickets(event: { tenantId: string; con
   for (const [i, msg] of extractWaInbound(event.body).entries()) {
     // Twilio's sender is `whatsapp:+E164`; store and match the bare E.164 (ADR 0878 D4).
     const phone = normalizeWaNumber(msg.from);
-    const contactId = await contactIdFor(event.tenantId, 'phone', phone ?? msg.from);
+    const contactId = await contactIdFor(event.tenantId, 'phone', phone ?? msg.from, cfg.defaultOrgId);
     // Provider payloads carry a stable message id on Cloud API; Twilio's form
     // POST carries MessageSid. Fall back to a content-deterministic id so a
     // provider RETRY of the same body stays idempotent.
@@ -215,7 +218,7 @@ export function registerServiceDeskIntake(): void {
       const email = typeof values.email === 'string' ? values.email : '';
       // Reuse the chain's contact marker when the CRM sink (registered before
       // us) resolved one; else best-effort by the submitted email.
-      const contactId = submission.contactId ?? (email ? await contactIdFor(submission.tenantId, 'email', email) : undefined);
+      const contactId = submission.contactId ?? (email ? await contactIdFor(submission.tenantId, 'email', email, form.orgId) : undefined);
       const summary = Object.entries(values)
         .filter(([, v]) => typeof v === 'string' && v)
         .map(([k, v]) => `${k}: ${String(v).slice(0, 200)}`)

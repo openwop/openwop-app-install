@@ -81,3 +81,25 @@ smoke frontend frontend/react env VITE_OPENWOP_BASE_URL="$SMOKE_URL" npm run bui
 smoke backend backend/typescript npm run build
 
 echo "[whitelabel-smoke] ✓ the white-label bundle is buildable (frontend + backend)"
+
+# ADR 1215 D8 (P8, MIG-7 + WL-14) — the upgrade rehearsal, inside the stripped
+# tree: the fixture test upgrades every committed release database (SQLite) and
+# finishes every conversion, and the release-manifest test checks the release
+# metadata, so a cut cannot ship a bundle that cannot upgrade the previous
+# release or that lost a file the upgrade needs. One crash seed (D7) rides along.
+# With OPENWOP_PG_TEST_DSN set the Postgres fixture file runs too; its dumps are
+# fetched from the upgrade-fixtures release by hash (P6a), so it needs `gh`.
+# OPENWOP_SKIP_WHITELABEL_SMOKE=1 (above) skips this too: such a cut is not rehearsed.
+REHEARSE=(test/adr1215-upgrade-fixture-set.test.ts test/adr1215-upgrade-fixtures.test.ts test/adr1215-release-manifest.test.ts)
+[ -n "${OPENWOP_PG_TEST_DSN:-}" ] && REHEARSE+=(test/adr1215-upgrade-fixtures-postgres-live.test.ts)
+for f in "${REHEARSE[@]}"; do
+  [ -f "$APP/backend/typescript/$f" ] || { echo "[whitelabel-smoke] ✗ the bundle has no backend/typescript/$f: the upgrade cannot be rehearsed"; exit 1; }
+done
+echo "[whitelabel-smoke] upgrade rehearsal (ADR 1215 D8): ${REHEARSE[*]} …"
+if ( cd "$APP/backend/typescript" && OPENWOP_CRASH_SEEDS=1 OPENWOP_VITEST_NO_WAIT=1 node node_modules/vitest/vitest.mjs run "${REHEARSE[@]}" ) >"$WORK/rehearsal.log" 2>&1; then
+  echo "[whitelabel-smoke] ✓ the bundle upgrades every fixture release and finishes every conversion"
+else
+  echo "[whitelabel-smoke] ✗ upgrade rehearsal FAILED — the stripped bundle does not upgrade the previous releases:"
+  grep -E '✗|×|FAIL|Error|expected' "$WORK/rehearsal.log" | head -30 || tail -30 "$WORK/rehearsal.log"
+  exit 1
+fi

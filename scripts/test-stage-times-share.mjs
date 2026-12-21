@@ -59,6 +59,19 @@ test('push uploads this host\'s logs to the shared prefix, and every failure is 
   assert.equal(bad.status, 0); assert.match(bad.stdout, /could not upload/);
 });
 
+test('push also shares this host\'s train-blame log from the Tracegate ledger, and pull keeps it', () => {
+  const w = world('exit 0');
+  fs.mkdirSync(path.join(w.root, '.git', 'tracegate'));
+  fs.writeFileSync(path.join(w.root, '.git', 'tracegate', `blame-${w.host}.tsv`), 'predict\tt1\n');
+  fs.writeFileSync(path.join(w.root, '.git', 'tracegate', 'blame-someone-else.tsv'), 'x\n');
+  const r = w.run('push');
+  assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /pushed 1 log\(s\)/);
+  assert.match(w.calls(), new RegExp(`storage cp \\S+blame-${w.host}\\.tsv gs://openwop-dev-release-queue/diagnostics/stage-times/blame-${w.host}\\.tsv`));
+  assert.doesNotMatch(w.calls(), /someone-else/);
+  assert.equal(isSharedName('blame-MacBook-Pro-48.tsv'), true);
+  assert.deepEqual(ownLogs(['blame-A.tsv', 'blame-B.tsv', 'blame-A.tsv.bak'], 'A'), ['blame-A.tsv']);
+});
+
 test('the switches turn it off before anything is contacted', () => {
   for (const env of [{ OPENWOP_RELEASE_BUS: 'off' }, { OPENWOP_STAGE_TIMES_SHARE: 'off' }]) {
     const w = world('exit 0');

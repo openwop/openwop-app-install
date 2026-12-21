@@ -62,7 +62,7 @@ import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { CRM_LEAD_CAPTURE_TOOL_ID } from '../src/features/crm/agentTools.js';
 import { buildCrmSurface } from '../src/features/crm/surface.js';
 import type { BundleScope } from '../src/host/inMemorySurfaces.js';
-import { ensureContact, listContacts, updateContact } from '../src/features/crm/contactsService.js';
+import { ensureContact, findContactByEmail, listContacts, updateContact } from '../src/features/crm/contactsService.js';
 import { createActivity, createDeal, createTask, getOrCreateDefaultPipeline, makeLinkValidators, updateDeal, updateTask } from '../src/features/crm/crmEntitiesService.js';
 import { createForm, recordSubmission, setFormStatus } from '../src/features/forms/formsService.js';
 import { flushWebinarContactImports, ingestWebinarEvent, type WebinarContactBatch } from '../src/features/webinars/webinarProcessor.js';
@@ -219,6 +219,13 @@ describe('ADR 0627 D2 — contact.created by lane (ONE site: contactsService.cre
     const evs = ofType(CREATED, tenantId);
     expect(evs).toHaveLength(1);
     expect(evs[0]!.payload.entityId).toBe(sub.contactId);
+    // ADR 1256 D4 — a client's form makes a contact of that client; a workspace-level form, none.
+    expect((await listContacts(tenantId)).find((x) => x.contactId === sub.contactId)?.orgId).toBe(orgId);
+    const rootForm = await createForm({ tenantId, orgId: tenantId, title: 'Root form', fields: [{ key: 'name', label: 'Name', type: 'text', required: true }, { key: 'email', label: 'Email', type: 'email', required: false }], createToContact: true, createdBy: 'user:test' });
+    await setFormStatus(tenantId, tenantId, rootForm.formId, 'published');
+    const rootSub = await recordSubmission(rootForm, { name: 'Root Lead', email: `root-${n++}@x.test` }, {});
+    expect(rootSub.contactId).toMatch(/^crm:/);
+    expect((await listContacts(tenantId)).find((x) => x.contactId === rootSub.contactId)?.orgId).toBeUndefined();
   });
 
   it('anon lead-capture lane: 1 on the first capture, 0 on the same-email retry (ensureContact found-existing)', async () => {
@@ -255,16 +262,31 @@ describe('ADR 0627 D2 — contact.created by lane (ONE site: contactsService.cre
     await settle();
     expect(ofType(CREATED, tenantId)).toHaveLength(1);
     expect(ofType('host.crm.activity.logged', tenantId)).toHaveLength(1);
+    // ADR 1256 D4 — the booking link's client.
+    expect((await listContacts(tenantId)).map((x) => x.orgId)).toEqual([orgId]);
   });
 
   it('commerce checkout lane (the shared ensureContact seam): 1 on a new email, 0 on the retry', async () => {
-    const { tenantId } = await signup(client());
+    const shop = client();
+    const { tenantId } = await signup(shop);
     const email = `guest-${n++}@x.test`;
     const a = await ensureContact({ tenantId, email, name: 'Guest', actor: 'public:guest' });
     const b = await ensureContact({ tenantId, email, name: 'Guest', actor: 'public:guest' });
     expect(a?.contactId).toBe(b?.contactId);
     await settle();
     expect(ofType(CREATED, tenantId)).toHaveLength(1);
+    // ADR 1256 D4 — the storefront's client stamps a NEW contact; the root stamps none;
+    // an existing contact is returned unchanged (only an admin moves one).
+    expect(a?.orgId).toBeUndefined();
+    const shopClient = await orgOf(shop);
+    const forClient = await ensureContact({ tenantId, orgId: shopClient, email: `shop-${n++}@x.test`, name: 'Shopper', actor: 'public:guest' });
+    expect(forClient?.orgId).toBe(shopClient);
+    expect((await ensureContact({ tenantId, orgId: tenantId, email: `root-${n++}@x.test`, actor: 'public:guest' }))?.orgId).toBeUndefined();
+    // An org that is not a client here never costs the lead: the contact is made, not assigned.
+    const orphan = await ensureContact({ tenantId, orgId: 'org:not-a-client', email: `orphan-${n++}@x.test`, actor: 'public:guest' });
+    expect(orphan?.contactId).toMatch(/^crm:/);
+    expect(orphan?.orgId).toBeUndefined();
+    expect((await ensureContact({ tenantId, orgId: 'org:other-client', email, actor: 'public:guest' }))?.orgId, 'found, not moved').toBeUndefined();
   });
 
   it('CSV import lane: 3 rows → 0 created + ONE imported { count: 3 }', async () => {
@@ -299,6 +321,8 @@ describe('ADR 0627 D2 — contact.created by lane (ONE site: contactsService.cre
     expect(ofType(CREATED, tenantId)).toHaveLength(0);
     expect(ofType(IMPORTED, tenantId)).toHaveLength(1);
     expect(ofType(IMPORTED, tenantId)[0]!.payload).toMatchObject({ entityType: 'contact', count: 2 });
+    // ADR 1256 D4 — the webinar's client.
+    expect((await listContacts(tenantId)).map((x) => x.orgId)).toEqual([orgId, orgId]);
 
     delivered = [];
     await ingestWebinarEvent(tenantId, orgId, undefined, { provider: 'zoom', providerEventId: 'web-2', phase: 'registered', participantEmail: `p3-${n++}@x.test` });
@@ -412,7 +436,11 @@ describe('CRM-12 — import dry run', () => {
     const { tenantId } = await signup(c);
     const orgId = await orgOf(c);
     const taken = `taken-${n++}@x.test`;
-    await ensureContact({ tenantId, email: taken, name: 'Already here', actor: 'user:seed' });
+    await ensureContact({ tenantId, orgId, email: taken, name: 'Already here', actor: 'user:seed' });
+    // ADR 1256 P3 — a NOT-ASSIGNED contact at an address is not this client's: importing
+    // it into the client makes the client's own contact, so it is not a clash.
+    const elsewhere = `elsewhere-${n++}@x.test`;
+    await ensureContact({ tenantId, email: elsewhere, name: 'Not assigned', actor: 'user:seed' });
     await settle();
     const before = (await listContacts(tenantId)).length;
     const eventsBefore = ofType(IMPORTED, tenantId).length;
@@ -424,12 +452,13 @@ describe('CRM-12 — import dry run', () => {
       { email: `noname-${n++}@x.test` },
       { name: 'No email' },
       'not a row',
+      { name: 'Same person, this client', email: elsewhere },
     ] };
 
     const dry = await c.post(imp(orgId), { ...body, dryRun: true });
     expect(dry.status, JSON.stringify(dry.body)).toBe(200);
     expect(dry.body).toEqual({
-      entityType: 'contact', dryRun: true, created: 2, skipped: 0,
+      entityType: 'contact', dryRun: true, created: 3, skipped: 0,
       errors: [
         { index: 1, message: 'A contact with this email already exists.' },
         { index: 2, message: 'This email is also on row 1 of this file.' },
@@ -443,6 +472,7 @@ describe('CRM-12 — import dry run', () => {
         { index: 3, verdict: 'error', message: 'name is required' },
         { index: 4, verdict: 'create' },
         { index: 5, verdict: 'error', message: 'row is not an object' },
+        { index: 6, verdict: 'create' },
       ],
     });
     await settle();
@@ -455,7 +485,9 @@ describe('CRM-12 — import dry run', () => {
     expect('dryRun' in real.body || 'rows' in real.body).toBe(false);
     expect(real.body.created).toBe(dry.body.created);
     expect((real.body.errors as Array<{ index: number }>).map((e) => e.index)).toEqual([1, 2, 3, 5]);
-    expect((await listContacts(tenantId)).length).toBe(before + 2);
+    expect((await listContacts(tenantId)).length).toBe(before + 3);
+    expect((await findContactByEmail(tenantId, elsewhere, { orgId }))?.orgId, "the client's own contact").toBe(orgId);
+    expect((await findContactByEmail(tenantId, elsewhere, {}))?.name, 'the not-assigned one is untouched').toBe('Not assigned');
     await settle();
     expect(ofType(IMPORTED, tenantId).length).toBe(eventsBefore + 1);
   });

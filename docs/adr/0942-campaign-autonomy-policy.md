@@ -1312,3 +1312,50 @@ released what the pause had held.
   campaign was deleted and its brief started again drafts new emails for the new campaign. It
   used to return the old ones, which stay stopped. If the campaign cannot be read, publishing
   again fails (503 `campaign_status_unreadable`) instead of returning them.
+
+## Addition — a client's policy also gates a PERSON publishing its pages (2026-12-19, GOV-02)
+
+Campaign Studio GOV-02 asks that a page goes live only through an approval of its
+exact version. The CMS already pins a page review to the version and voids it on a
+later edit (ADR 0066, ADR 0593), but the gate was one workspace switch
+(`cms-approval-gate`), off by default, so in most workspaces a page went live with
+no review. The policy in this ADR gated only AGENTS (`content.publish` at a run's
+effect node).
+
+**User decision (2026-12-19):** publishing a page needs approval when the CLIENT's
+policy says so. Workspaces without clients, or without that rule, behave as before,
+so a solo user is never gated by their own workspace. The workspace switch stays as
+"require it everywhere".
+
+**What it does** (`features/cms/contentApproval.ts`):
+
+- `isApprovalGateOn(tenantId, orgId)` (the one gate predicate, ADR 0593 CMSA-D1) is
+  true when the switch is on, or when `clientPolicyGatesPublish(tenantId, orgId)` is.
+  `orgId` is now required, so no publish lane can keep the workspace-only question.
+  Every lane goes through it: the direct publish and schedule routes, the content
+  protocol's create-as-published, the experiment promote and rollback, the scheduled
+  publish sweep, live-edit refusal, and separation of duties on the review.
+- `clientPolicyGatesPublish`:
+  - only a policy the client chose counts (`source: 'client'`); the fallback preset
+    of an org with no binding does not;
+  - a client binding whose policy cannot be read gates (fail closed);
+  - the rule's DEFAULT outcome decides: `approve` or `blocked` gates (for a person,
+    review is the way through a class agents may not do alone), `auto` and
+    `notify-after` do not, and a missing rule gates;
+  - risk escalations are NOT evaluated: they read facts about a run, and
+    `evaluatePolicy` escalates on a missing fact, so evaluating them for a person's
+    publish would gate every preset, including `guarded@1`, which every new
+    Campaign Studio client gets;
+  - it applies only while the tenant's autonomy feature is on.
+- So, of the presets, `review-everything@1` gates people; `guarded@1` and
+  `autopilot@1` (`content.publish` notify-after) do not. An agency that wants client
+  pages reviewed picks review-everything or sets the `content.publish` rule.
+
+**Not changed:** the review's approvers are still the client org's admins
+(`host:members:manage`), not the approvers the policy may name for agents. Using the
+policy's approver spec for a person's page review is a follow-up.
+
+**Witness:** `cms-approval-gate.test.ts`, two cases ("review-everything on the
+client…", "only the client's own rule counts…"). 8 deliberate breaks: 7 caught. The
+one not caught is the unreadable-binding branch (`dangling` ⇒ gate), which no test
+can reach without the store's internals; it is kept because it only ever closes.

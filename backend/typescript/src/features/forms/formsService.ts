@@ -125,11 +125,15 @@ export type FormStatus = 'draft' | 'published';
  *  answer. Endings are judged in authored order against the answers that were
  *  KEPT (a hidden question's answer is not); the first match wins, and with no
  *  match the form's `submitMessage` (or the default) is shown. `linkUrl` is a
- *  link the visitor may follow; the form never navigates by itself. */
+ *  link the visitor may follow. `redirect` sends the visitor there by itself, and
+ *  only to a LIVE custom domain of the form's own client (user decision
+ *  2026-12-19): checked when the ending is saved AND again on every submit, so a
+ *  domain that is later removed or fails its re-check falls back to the link. */
 export interface FormEnding {
   when: FieldWhen;
   message: string;
   linkUrl?: string;
+  redirect?: true;
 }
 
 /**
@@ -707,16 +711,60 @@ function sanitizeEndings(input: unknown, fields: FormField[]): FormEnding[] | un
     const message = typeof e.message === 'string' ? e.message.trim().slice(0, MAX_SUBMIT_MESSAGE) : '';
     if (!message) throw new OpenwopError('validation_error', `endings[${i}].message MUST be a non-empty string.`, 400, { field: `endings[${i}].message`, reason: 'ending_message_missing' });
     const linkUrl = sanitizeEndingUrl(e.linkUrl, i);
-    return { when, message, ...(linkUrl ? { linkUrl } : {}) };
+    if (e.redirect !== undefined && typeof e.redirect !== 'boolean') throw new OpenwopError('validation_error', `endings[${i}].redirect MUST be true or false.`, 400, { field: `endings[${i}].redirect` });
+    if (e.redirect === true && !linkUrl) throw new OpenwopError('validation_error', `endings[${i}] sends visitors on by itself, so it needs a link.`, 400, { field: `endings[${i}].linkUrl`, reason: 'ending_redirect_no_link' });
+    return { when, message, ...(linkUrl ? { linkUrl } : {}), ...(e.redirect === true ? { redirect: true as const } : {}) };
   });
   return out.length > 0 ? out : undefined;
 }
 
-/** FRM-03 — what to show after a submission whose kept answers are `values`. */
-export function endingFor(form: Pick<FormDef, 'endings' | 'submitMessage'>, values: Record<string, unknown>): { message?: string; linkUrl?: string } {
+/** FRM-03 — what to show after a submission whose kept answers are `values`.
+ *  `redirect` is what the AUTHOR asked for; `redirectTarget` is whether it may
+ *  happen now. */
+export function endingFor(form: Pick<FormDef, 'endings' | 'submitMessage'>, values: Record<string, unknown>): { message?: string; linkUrl?: string; redirect?: true } {
   const match = form.endings ? firstMatchingRule(form.endings, values) : undefined;
-  if (match) return { message: match.message, ...(match.linkUrl ? { linkUrl: match.linkUrl } : {}) };
+  if (match) return { message: match.message, ...(match.linkUrl ? { linkUrl: match.linkUrl } : {}), ...(match.redirect ? { redirect: true as const } : {}) };
   return form.submitMessage ? { message: form.submitMessage } : {};
+}
+
+/** The custom-domain hostnames of one client that are serving right now. The
+ *  ONE shared predicate (`isServingDomain`, ADR 0948 P6a): a domain whose removal
+ *  is still releasing its edge certificate keeps `status: 'live'` but no longer
+ *  serves, so it is not a redirect target. */
+async function liveHostsOf(tenantId: string, orgId: string): Promise<Set<string>> {
+  const { listDomains, isServingDomain } = await import('../../host/customDomains.js');
+  return new Set((await listDomains(tenantId, orgId)).filter(isServingDomain).map((d) => d.hostname.toLowerCase()));
+}
+
+/** Campaign Studio FRM-03 (user decision 2026-12-19) — the address a visitor may be
+ *  sent to by itself: the ending's link, only when it asked to redirect AND its
+ *  host is a live custom domain of the form's own client RIGHT NOW. Otherwise null,
+ *  and the visitor gets the link to click instead. */
+export async function redirectTarget(form: Pick<FormDef, 'tenantId' | 'orgId'>, ending: { linkUrl?: string; redirect?: true }): Promise<string | null> {
+  if (!ending.redirect || !ending.linkUrl) return null;
+  // Runs AFTER the submission is stored: a failed domain read must not turn a
+  // saved lead into a 500 (the visitor would post again, a duplicate lead). It
+  // falls back to the link to click, the same as a domain that is not live.
+  try {
+    const host = new URL(ending.linkUrl).hostname.toLowerCase();
+    return (await liveHostsOf(form.tenantId, form.orgId)).has(host) ? ending.linkUrl : null;
+  } catch (err) {
+    log.warn('form_redirect_target_unreadable', { tenantId: form.tenantId, orgId: form.orgId, error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
+}
+
+/** Saving: every redirecting ending must point at a live domain of this client. */
+async function requireOwnDomainRedirects(tenantId: string, orgId: string, endings: readonly FormEnding[] | undefined): Promise<void> {
+  const redirecting = (endings ?? []).map((e, i) => ({ e, i })).filter(({ e }) => e.redirect && e.linkUrl);
+  if (redirecting.length === 0) return;
+  const live = await liveHostsOf(tenantId, orgId);
+  for (const { e, i } of redirecting) {
+    const host = new URL(e.linkUrl!).hostname.toLowerCase();
+    if (!live.has(host)) {
+      throw new OpenwopError('validation_error', `endings[${i}] can send visitors on by itself only to one of this client's own verified domains; ${host} is not one. Leave it as a link instead.`, 400, { field: `endings[${i}].redirect`, reason: 'ending_redirect_domain', hostname: host });
+    }
+  }
 }
 
 export async function createForm(input: {
@@ -732,6 +780,7 @@ export async function createForm(input: {
   const emailOptInField = sanitizeEmailOptInField(input.emailOptInField, fields);
   if (optInIsRequired(emailOptInField, fields)) throw optInRequiredError(emailOptInField!);
   const endings = sanitizeEndings(input.endings, fields);
+  await requireOwnDomainRedirects(input.tenantId, input.orgId, endings);
   const form: FormDef = {
     formId: `form:${randomUUID()}`,
     tenantId: input.tenantId,
@@ -805,6 +854,7 @@ export async function updateForm(tenantId: string, orgId: string, formId: string
   // is refused at save and never silently stops matching.
   if (patch.endings !== undefined || (patch.fields !== undefined && next.endings)) {
     const endings = sanitizeEndings(patch.endings !== undefined ? patch.endings : next.endings, next.fields);
+    if (patch.endings !== undefined) await requireOwnDomainRedirects(tenantId, orgId, endings);
     if (endings) next.endings = endings; else delete next.endings;
   }
   // Validate the binding against the NEXT fields (a same-patch field rename must

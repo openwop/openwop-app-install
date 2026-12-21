@@ -1,9 +1,12 @@
 /**
  * Projects page (ADR 0046) — the `kind:'project'` Subject surface. Lists the
- * workspace's projects (the ones the caller can read); each card links to the
- * project detail (board + memory). Creating one opens a dialog from the header's
- * "New project" button (issue 5921: the form used to sit above the list on every visit).
- * Uses the shared `ui/` primitives.
+ * workspace's projects (the ones the caller can read) from the portfolio read
+ * (ADR 1094), every page of it. ADR 1271: a count line, a search over name,
+ * goal and subtitle, one filter chip per phase (the deployment's phase
+ * provider's, else the charter status), and a List (a table: Project · Phase ·
+ * Lead · Next) or Board (a column per phase) view. Creating one opens a dialog
+ * from the header's "New project" button (issue 5921: the form used to sit
+ * above the list on every visit). Uses the shared `ui/` primitives.
  */
 
 import { Button } from '../../ui/Button.js';
@@ -16,17 +19,22 @@ import { TextField, SelectField } from '../../ui/Field.js';
 import { CreateDialog } from '../../ui/CreateDialog.js';
 import { announce } from '../../ui/announce.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
+import { DataTable } from '../../ui/DataTable.js';
 import { FolderIcon, PlusIcon } from '../../ui/icons/index.js';
 import { getEffectiveAccess } from '../../client/accessClient.js';
 import { useOrgSelection } from '../../ui/useOrgSelection.js';
 import { OrgSelectionState } from '../../ui/OrgSelectionState.js';
 import { loadErrorMessage } from '../../client/loadErrorMessage.js';
-import { listProjects, createProject, listOrgs, type Project, type Org } from './projectsClient.js';
-import { ProjectCard, ProjectRow } from './ProjectViews.js';
+import { listPortfolio, createProject, listOrgs, type PortfolioRow, type Org } from './projectsClient.js';
+import { ProjectBoardCard, projectColumns } from './ProjectViews.js';
+import { groupRows, matchesQuery } from './projectPhases.js';
+
+/** The chip that shows every phase. */
+const ALL = '__all';
 
 export function ProjectsPage(): JSX.Element {
   const { t } = useTranslation('projects');
-  const [projects, setProjects] = useState<Project[] | null>(null);
+  const [projects, setProjects] = useState<PortfolioRow[] | null>(null);
 
   const [error, setError] = useState<string | null>(null);
   /** The list read FAILED — distinct from `null` (loading) and `[]` (genuinely
@@ -65,20 +73,27 @@ export function ProjectsPage(): JSX.Element {
   const [accessFailed, setAccessFailed] = useState(false);
   const [query, setQuery] = useState('');
   const [featuresOnly, setFeaturesOnly] = useState(false); // ADR 0852 D3
-  const [viewMode, setViewMode] = useViewMode('projects', 'grid');
+  // ADR 1271 — Grid became Board (cards in a column per phase), so a stored
+  // 'grid' choice opens the Board, still cards; a new visitor starts on the List.
+  const [viewMode, setViewMode] = useViewMode('projects', 'list');
+  const [phase, setPhase] = useState<string>(ALL);
 
-  const visible = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const scoped = featuresOnly ? (projects ?? []).filter((p) => p.facet === 'feature') : (projects ?? []);
-    if (!q) return scoped;
-    return scoped.filter(
-      (p) => p.name.toLowerCase().includes(q) || (p.charter?.goal?.toLowerCase().includes(q) ?? false),
-    );
+  const grouping = useMemo(() => groupRows(projects ?? [], t), [projects, t]);
+  /** Search and the features-only box narrow the rows; the chip counts follow them. */
+  const scoped = useMemo(() => {
+    const rows = featuresOnly ? (projects ?? []).filter((p) => p.facet === 'feature') : (projects ?? []);
+    return rows.filter((p) => matchesQuery(p, query));
   }, [projects, query, featuresOnly]);
+  const countOf = (id: string): number => scoped.filter((r) => grouping.keyOf(r) === id).length;
+  // A phase that left the grouping (a reload moved its last project) falls back to All.
+  const activePhase = phase === ALL || grouping.groups.some((g) => g.id === phase) ? phase : ALL;
+  const visible = activePhase === ALL ? scoped : scoped.filter((r) => grouping.keyOf(r) === activePhase);
   const anyFeature = (projects ?? []).some((p) => p.facet === 'feature');
+  const openCount = (projects ?? []).filter((p) => p.status !== 'done').length;
+  const columns = useMemo(() => projectColumns(t, grouping, grouping.groups), [t, grouping]);
 
   const refresh = useCallback(async () => {
-    try { setLoadFailed(false); setProjects(await listProjects()); }
+    try { setLoadFailed(false); setProjects(await listPortfolio()); }
     catch (e) {
       setError(loadErrorMessage(t, e));
       setLoadFailed(true);
@@ -110,7 +125,14 @@ export function ProjectsPage(): JSX.Element {
 
   return (
     <div data-walkthrough="projects.page">
-      <PageHeader eyebrow={t('listEyebrow')} title={t('listTitle')} lede={t('listLede')} actions={canCreate ? newProjectButton : undefined} />
+      <PageHeader
+        eyebrow={t('listEyebrow')}
+        title={t('listTitle')}
+        lede={projects && projects.length > 0
+          ? `${t('summaryProjects', { count: projects.length })} · ${t('summaryOpen', { count: openCount })}`
+          : t('listLede')}
+        actions={canCreate ? newProjectButton : undefined}
+      />
       {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
 
       {/* PRJ2-M4 — the access read failed, so we cannot say whether this person
@@ -163,25 +185,34 @@ export function ProjectsPage(): JSX.Element {
       ) : (
         <>
           <div className="filterbar" role="group" aria-label={t('filterGroup')}>
-            {projects.length > 3 ? (
-              <input
-                type="search"
-                className="ui-input filterbar-search"
-                placeholder={t('filterPlaceholder')}
-                aria-label={t('filterAria')}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            ) : null}
+            <input
+              type="search"
+              className="ui-input filterbar-search"
+              placeholder={t('filterPlaceholder')}
+              aria-label={t('filterAria')}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
             {anyFeature || featuresOnly ? (
               <label className="u-flex u-items-center u-gap-1 u-fs-13">
                 <input type="checkbox" checked={featuresOnly} onChange={(e) => setFeaturesOnly(e.target.checked)} /> {t('facetFeaturesOnly')}
               </label>
             ) : null}
-            <ViewToggle value={viewMode} onChange={setViewMode} className="u-ml-auto" />
+            <ViewToggle value={viewMode} onChange={setViewMode} labels={{ grid: t('viewBoard'), list: t('viewList') }} className="u-ml-auto" />
           </div>
 
-          {visible.length === 0 ? (
+          <div className="projects-phase-chips" role="group" aria-label={t('phaseFilterGroup')}>
+            <Button variant="primary" className="chip" aria-pressed={activePhase === ALL} onClick={() => setPhase(ALL)}>
+              {t('phaseAll', { n: scoped.length })}
+            </Button>
+            {grouping.groups.map((g) => (
+              <Button key={g.id} variant="primary" className="chip" aria-pressed={activePhase === g.id} onClick={() => setPhase(g.id)}>
+                {t('phaseChip', { label: g.label, n: countOf(g.id) })}
+              </Button>
+            ))}
+          </div>
+
+          {scoped.length === 0 ? (
             <StateCard
               icon={<FolderIcon size={20} />}
               title={t('noMatchTitle')}
@@ -189,12 +220,24 @@ export function ProjectsPage(): JSX.Element {
               action={<Button variant="secondary" onClick={() => { setQuery(''); setFeaturesOnly(false); }}>{t('clearSearch')}</Button>}
             />
           ) : viewMode === 'grid' ? (
-            <div className="card-grid">
-              {visible.map((p) => <ProjectCard key={p.id} project={p} />)}
+            <div className="projects-board" role="region" tabIndex={0} aria-label={t('boardLabel')}>
+              {grouping.groups.filter((g) => activePhase === ALL || g.id === activePhase).map((g) => {
+                const rows = visible.filter((r) => grouping.keyOf(r) === g.id);
+                return (
+                  <section key={g.id} className="projects-board-col" aria-label={g.label}>
+                    <h2 className="projects-board-col-head"><span>{g.label}</span><span className="muted">{rows.length}</span></h2>
+                    {rows.length === 0
+                      ? <p className="muted u-fs-13 u-m-0">{t('phaseEmpty')}</p>
+                      : rows.map((r) => <ProjectBoardCard key={r.id} row={r} />)}
+                  </section>
+                );
+              })}
             </div>
+          ) : visible.length === 0 ? (
+            <p className="muted">{t('phaseEmpty')}</p>
           ) : (
-            <div className="surface-card list-view">
-              {visible.map((p) => <ProjectRow key={p.id} project={p} />)}
+            <div className="surface-card u-p-0">
+              <DataTable columns={columns} rows={visible} rowKey={(r) => r.id} caption={t('tableCaption')} stack />
             </div>
           )}
         </>

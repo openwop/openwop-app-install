@@ -368,6 +368,24 @@ export async function startChannel(ctx) {
   return { status: 'success', outputs: { runId: out.runId, campaignId: out.campaignId, channel: out.channel, resumed: out.resumed === true } };
 }
 
+/**
+ * ADR 1246 D8 / P7 — start a follow-up of THIS run's campaign: its brief copied
+ * as a draft (audience, messaging and approved core message carry over), the
+ * draft campaign made and linked under this one. The parent comes only from the
+ * run's own tag (never an input). Optional name: config.name, else inputs.name.
+ * Role `side-effect`: a replay fork serves the recorded result; a re-entered node
+ * resolves the same follow-up (the host derives its brief id from this run).
+ */
+export async function startFollowUp(ctx) {
+  const cs = ctx.features && ctx.features['campaign-orchestration'];
+  if (!cs || typeof cs.startFollowUp !== 'function') {
+    throw Object.assign(new Error("host does not expose ctx.features['campaign-orchestration'].startFollowUp (ADR 1246)"), { code: 'host_capability_missing', capability: 'host.sample.campaign-studio' });
+  }
+  const name = str((ctx.config ?? {}).name) || str((ctx.inputs ?? {}).name);
+  const out = await cs.startFollowUp({ name });
+  return { status: 'success', outputs: { campaignId: out.campaignId, briefId: out.briefId, parentCampaignId: out.parentCampaignId, resumed: out.resumed === true } };
+}
+
 export const nodes = {
   'feature.campaign-orchestration.nodes.autonomy-digest': autonomyDigest,
   'feature.campaign-orchestration.nodes.autonomy-gate': autonomyGate,
@@ -376,6 +394,7 @@ export const nodes = {
   'feature.campaign-orchestration.nodes.finalize': finalize,
   'feature.campaign-orchestration.nodes.campaign-context': campaignContext,
   'feature.campaign-orchestration.nodes.start-channel': startChannel,
+  'feature.campaign-orchestration.nodes.start-follow-up': startFollowUp,
 };
 
 export default nodes;

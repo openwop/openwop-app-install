@@ -1,6 +1,6 @@
 {
   "name": "feature.campaign-connectors.nodes",
-  "version": "1.7.1",
+  "version": "1.8.0",
   "kind": "node",
   "description": "Campaign Connectors node pack — `import-csv` (parse a platform CSV export onto the unified metric schema with dedup + computed fields) and `sync` (ADR 0907 D3: a 7-day look-back of daily campaign metrics with conversions and revenue, for the dispatched campaigns or the whole configured ad account, read through the Connections broker via ctx.ads.getAccountMetrics — meta/google live; other platforms stay CSV-first with `connector_not_configured`). `dispatch-conversions` (ADR 0907 D7) delivers the queued server-side conversions on a schedule, re-checking consent per row at send. Over ctx.features['campaign-connectors'] + ctx.ads.",
   "author": "OpenWOP App",
@@ -41,10 +41,10 @@
     {
       "typeId": "feature.campaign-connectors.nodes.audience-sync",
       "category": "integration",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "role": "side-effect",
       "label": "Sync Segment → Ad Audience",
-      "description": "Uploads a CRM saved segment as a hashed platform custom audience (ADR 0217): consent-checked, suppression-subtracted, SHA-256-hashed members via ctx.ads.syncAudience — behind the ads-audience approval gate (default require-approval; PII-adjacent). Inputs: { segmentId, platform: meta|google, adAccountId, audienceName? }. Output: { platformAudienceId, uploaded, excluded }. role:side-effect (ADR 1022 D6): a replay fork serves the recorded outcome; a branch fork re-uploads, held by the approval gate.",
+      "description": "Uploads a CRM saved segment as a hashed platform custom audience (ADR 0217): consent-checked, suppression-subtracted, SHA-256-hashed members via ctx.ads.syncAudience — behind the ads-audience approval gate (default require-approval; PII-adjacent). Inputs: { segmentId, platform: meta|google, adAccountId, audienceName? }. Output: { platformAudienceId, uploaded, excluded }. role:side-effect (ADR 1022 D6): a replay fork serves the recorded outcome; a branch fork re-uploads, held by the approval gate. ADR 1256 P4: input orgId (the client) narrows the upload to that client's contacts (excluded.notAssigned counts the not-assigned ones left out).",
       "capabilities": [
         "side-effectful"
       ]

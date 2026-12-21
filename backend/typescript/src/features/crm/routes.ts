@@ -22,6 +22,7 @@
  * side table that fork does NOT copy, so they would be the wrong home.)
  */
 
+import { listOrgs } from '../../host/accessControlService.js';
 import type { Request } from 'express';
 import { randomUUID } from 'node:crypto';
 import { startWorkflowRun } from '../../host/runStarter.js';
@@ -50,10 +51,13 @@ import {
   updateContact,
   addContactIdentifier,
   removeContactIdentifier,
+  assignContacts,
+  type Contact,
 } from './contactsService.js';
 import { findDuplicateContacts, mergeContacts, unmergeContacts } from './crmMergeService.js';
 import { matchCandidates } from './matchCandidatesService.js';
-import { listMergeEvents } from './crmMergeEventsService.js';
+import { getMergeEvent, listMergeEvents, type MergeEvent } from './crmMergeEventsService.js';
+import { canSeeContact, claimContactForClient, contactViewerForRequest, requireVisibleContact, requireWritableContact, visibleContacts, type ContactViewer } from './contactVisibility.js';
 import { createContactMergeApproval } from '../../host/approvalService.js';
 import { convertContact } from './convertService.js';
 import { toCsv, customFieldColumns } from './csvExport.js';
@@ -130,6 +134,77 @@ export async function orgScopeGranted(tenantId: string, subject: string | undefi
   return access.scopes.includes(scope);
 }
 
+// ── ADR 1256 D2 — contacts per client: the route side of `contactVisibility.ts`. ──
+
+/** A contact the caller may change: not theirs to see ⇒ 404, read-only ⇒ 403. */
+async function writableContact(req: Request, contactId: string): Promise<Contact> {
+  const c = await getContact(contactId);
+  return requireWritableContact(await contactViewerForRequest(req), c && c.tenantId === tenantOf(req) ? c : null, contactId);
+}
+
+/** The caller's visibility as a segment filter; undefined when they see everything. */
+async function visibleFilter(req: Request): Promise<((c: Contact) => boolean) | undefined> {
+  const viewer = await contactViewerForRequest(req);
+  return viewer.all ? undefined : (c) => canSeeContact(viewer, c);
+}
+
+/** D3 — a merge never joins two clients' contacts. One exception (P3): a workspace
+ *  admin may merge a NOT-ASSIGNED contact into a client's contact. That is an
+ *  assignment, which only an admin makes (D5), and then a merge inside one client; it
+ *  is how an admin settles the pair a client's capture leaves beside an older
+ *  not-assigned contact at the same address. The other way round would take a client's
+ *  record out of its client, so it stays refused. */
+async function requireMergeable(req: Request, survivor: Contact, source: Contact): Promise<void> {
+  if ((survivor.orgId ?? null) === (source.orgId ?? null)) return;
+  if (!source.orgId && survivor.orgId && (await contactViewerForRequest(req)).admin) return;
+  throw new OpenwopError('conflict', 'These contacts belong to different clients and cannot be merged.', 409, { reason: 'contacts_in_different_clients' });
+}
+
+/** D4 — the client a new contact belongs to: write on the client named in the body,
+ *  or, with none named, write on the workspace itself (a not-assigned contact is the
+ *  workspace's own; a client's people must name their client). */
+async function createOrgFor(req: Request): Promise<string | undefined> {
+  const raw = (req.body as { orgId?: unknown } | undefined)?.orgId;
+  const viewer = await contactViewerForRequest(req);
+  if (raw === undefined || raw === null || raw === '') {
+    if (viewer.rootWrite) return undefined;
+    throw new OpenwopError('forbidden_scope', 'Choose the client this contact belongs to.', 403, { reason: 'client_required' });
+  }
+  const orgId = requireString(raw, 'orgId');
+  if (viewer.all) return orgId; // createContact checks it is a client of this workspace
+  if (!viewer.writable.has(orgId)) throw new OpenwopError('not_found', 'Client not found.', 404, { orgId });
+  return orgId;
+}
+
+/** Match candidates, kept only when the caller can see both contacts of a pair. */
+async function visibleCandidates(viewer: ContactViewer, found: Awaited<ReturnType<typeof matchCandidates>>): Promise<Awaited<ReturnType<typeof matchCandidates>>> {
+  const seen = new Map<string, boolean>();
+  const sees = async (id: string): Promise<boolean> => {
+    if (!seen.has(id)) { const c = await getContact(id); seen.set(id, !!c && canSeeContact(viewer, c)); }
+    return seen.get(id)!;
+  };
+  const candidates = [];
+  for (const m of found.candidates) if ((await sees(m.a.contactId)) && (await sees(m.b.contactId))) candidates.push(m);
+  return { ...found, candidates };
+}
+
+/** Merge events, kept only when the caller can see the surviving contact. */
+async function visibleMergeEvents(viewer: ContactViewer, tenantId: string, events: MergeEvent[]): Promise<MergeEvent[]> {
+  const out: MergeEvent[] = [];
+  for (const ev of events) {
+    const survivor = await getContact(ev.survivorId);
+    if (survivor && survivor.tenantId === tenantId && canSeeContact(viewer, survivor)) out.push(ev);
+  }
+  return out;
+}
+
+/** An unmerge changes the survivor: the caller must be able to change it. A missing
+ *  event falls through to the service's own 404. */
+async function requireMergeEventWritable(req: Request, mergeEventId: string): Promise<void> {
+  const ev = await getMergeEvent(tenantOf(req), mergeEventId);
+  if (ev) await writableContact(req, ev.survivorId);
+}
+
 // requireString/parseStage: CRMGAP-11 — shared with orgRoutes.ts/surface.ts,
 // imported above (`../featureRoute.js` / `./contactsService.js`) rather than
 // duplicated here.
@@ -192,7 +267,8 @@ export function registerCrmRoutes(deps: RouteDeps): void {
   app.get('/host/openwop-app/crm/contacts', async (req, res, next) => {
     try {
       await requireEnabled(req);
-      res.json({ contacts: await listContacts(tenantOf(req)) });
+      // ADR 1256 D2 — only the contacts of clients the caller can read (all, for an admin).
+      res.json({ contacts: visibleContacts(await contactViewerForRequest(req), await listContacts(tenantOf(req))) });
     } catch (err) {
       next(err);
     }
@@ -203,8 +279,8 @@ export function registerCrmRoutes(deps: RouteDeps): void {
     try {
       await requireEnabled(req);
       const tenantId = tenantOf(req);
-      const contact = await getContact(req.params.contactId);
-      if (!contact || contact.tenantId !== tenantId) throw new OpenwopError('not_found', 'Contact not found.', 404, {});
+      const found = await getContact(req.params.contactId);
+      const contact = requireVisibleContact(await contactViewerForRequest(req), found && found.tenantId === tenantId ? found : null, req.params.contactId);
       const orgId = typeof req.query.orgId === 'string' && req.query.orgId ? req.query.orgId : undefined;
       // ADR 0837 D6 — the order count reads THAT org's orders, so the caller must
       // be able to read the org (a non-member answered with a member's view).
@@ -227,10 +303,13 @@ export function registerCrmRoutes(deps: RouteDeps): void {
     try {
       await requireEnabled(req);
       await requireTenantScope(req, 'workspace:write'); // ADR 0627 D3 (CRM-6)
+      // ADR 1256 D4 — the client it belongs to: write on that client, or (none) an admin.
+      const orgId = await createOrgFor(req);
       const body = (req.body ?? {}) as { name?: unknown; email?: unknown; company?: unknown; stage?: unknown; owner?: unknown; customFields?: unknown; title?: unknown; address?: unknown; leadSource?: unknown; phone?: unknown };
       const customFields = await resolveContactCustomFields(tenantOf(req), body.customFields, true);
       const contact = await createContact({
         tenantId: tenantOf(req),
+        ...(orgId ? { orgId } : {}),
         name: requireString(body.name, 'name'),
         stage: parseStage(body.stage),
         ...(typeof body.email === 'string' ? { email: body.email } : {}),
@@ -250,14 +329,50 @@ export function registerCrmRoutes(deps: RouteDeps): void {
     }
   });
 
+  // ADR 1256 D4/D5 — what the contacts screen may offer this caller: bulk assign
+  // (`canAssign`, admins; the assign route re-checks) and the clients a new contact
+  // may name (`writableClients`; absent = every client). Before `/contacts/:id`.
+  app.get('/host/openwop-app/crm/contacts/access', async (req, res, next) => {
+    try {
+      await requireEnabled(req);
+      const viewer = await contactViewerForRequest(req);
+      // The clients this caller can read, by name, for the Client column and the
+      // pickers (never the workspace root, which is not a client).
+      const tenantId = tenantOf(req);
+      const clients = (await listOrgs(tenantId))
+        .filter((o) => o.orgId !== tenantId && (viewer.all || viewer.readable.has(o.orgId)))
+        .map((o) => ({ orgId: o.orgId, name: o.name }));
+      res.json({ canAssign: viewer.admin, canAddUnassigned: viewer.rootWrite, clients, ...(viewer.all ? {} : { writableClients: [...viewer.writable] }) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ADR 1256 D5 — assign contacts to a client, or move them: a workspace admin only.
+  // Registered before `/crm/contacts/:id` so `assign` is never read as an id.
+  app.post('/host/openwop-app/crm/contacts/assign', async (req, res, next) => {
+    try {
+      await requireEnabled(req);
+      await requireTenantScope(req, 'workspace:write');
+      if (!(await contactViewerForRequest(req)).admin) {
+        throw new OpenwopError('forbidden_scope', 'Only a workspace admin can assign contacts to a client.', 403, { requiredScope: 'host:members:manage' });
+      }
+      const body = (req.body ?? {}) as { contactIds?: unknown; orgId?: unknown };
+      if (!Array.isArray(body.contactIds) || !body.contactIds.every((x): x is string => typeof x === 'string' && x.length > 0)) {
+        throw new OpenwopError('validation_error', 'contactIds must be a list of contact ids.', 400, { field: 'contactIds' });
+      }
+      const results = await assignContacts(tenantOf(req), body.contactIds, requireString(body.orgId, 'orgId'), principalOf(req));
+      res.json({ results });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get('/host/openwop-app/crm/contacts/:id', async (req, res, next) => {
     try {
       await requireEnabled(req);
       const contact = await getContact(req.params.id);
-      if (!contact || contact.tenantId !== tenantOf(req)) {
-        throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId: req.params.id });
-      }
-      res.json(contact);
+      res.json(requireVisibleContact(await contactViewerForRequest(req), contact && contact.tenantId === tenantOf(req) ? contact : null, req.params.id));
     } catch (err) {
       next(err);
     }
@@ -267,10 +382,7 @@ export function registerCrmRoutes(deps: RouteDeps): void {
     try {
       await requireEnabled(req);
       await requireTenantScope(req, 'workspace:write'); // ADR 0627 D3 (CRM-6)
-      const existing = await getContact(req.params.id);
-      if (!existing || existing.tenantId !== tenantOf(req)) {
-        throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId: req.params.id });
-      }
+      await writableContact(req, req.params.id);
       const body = (req.body ?? {}) as { name?: unknown; email?: unknown; company?: unknown; stage?: unknown; owner?: unknown; customFields?: unknown; title?: unknown; address?: unknown; leadSource?: unknown; phone?: unknown };
       const customFields = await resolveContactCustomFields(tenantOf(req), 'customFields' in body ? body.customFields : undefined, false);
       const updated = await updateContact(req.params.id, {
@@ -296,10 +408,7 @@ export function registerCrmRoutes(deps: RouteDeps): void {
     try {
       await requireEnabled(req);
       await requireTenantScope(req, 'workspace:write'); // ADR 0627 D3 (CRM-6)
-      const existing = await getContact(req.params.id);
-      if (!existing || existing.tenantId !== tenantOf(req)) {
-        throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId: req.params.id });
-      }
+      await writableContact(req, req.params.id);
       await deleteContact(req.params.id, { actor: principalOf(req) });
       res.status(204).end();
     } catch (err) {
@@ -314,6 +423,7 @@ export function registerCrmRoutes(deps: RouteDeps): void {
     try {
       await requireEnabled(req);
       await requireTenantScope(req, 'workspace:write'); // ADR 0627 D3 (CRM-6)
+      await writableContact(req, req.params.id);
       const body = (req.body ?? {}) as { type?: unknown; value?: unknown; source?: unknown };
       const updated = await addContactIdentifier(req.params.id, tenantOf(req), {
         type: requireString(body.type, 'type'),
@@ -331,6 +441,7 @@ export function registerCrmRoutes(deps: RouteDeps): void {
     try {
       await requireEnabled(req);
       await requireTenantScope(req, 'workspace:write'); // ADR 0627 D3 (CRM-6)
+      await writableContact(req, req.params.id);
       const type = requireString(req.query.type, 'type');
       const value = requireString(req.query.value, 'value');
       const updated = await removeContactIdentifier(req.params.id, tenantOf(req), type, value, { actor: principalOf(req) });
@@ -349,7 +460,10 @@ export function registerCrmRoutes(deps: RouteDeps): void {
       if (entityType !== 'contact') {
         throw new OpenwopError('validation_error', 'entityType must be `contact`.', 400, { field: 'entityType' });
       }
-      res.json(await findDuplicateContacts(tenantOf(req)));
+      // ADR 1256 D2/D3 — a group is shown only when the caller can see every contact in it.
+      const viewer = await contactViewerForRequest(req);
+      const dup = await findDuplicateContacts(tenantOf(req));
+      res.json({ ...dup, groups: dup.groups.filter((g) => g.contacts.every((c) => canSeeContact(viewer, c))) });
     } catch (err) {
       next(err);
     }
@@ -360,7 +474,9 @@ export function registerCrmRoutes(deps: RouteDeps): void {
   app.get('/host/openwop-app/crm/match-candidates', async (req, res, next) => {
     try {
       await requireEnabled(req);
-      res.json(await matchCandidates(tenantOf(req)));
+      const viewer = await contactViewerForRequest(req);
+      const found = await matchCandidates(tenantOf(req));
+      res.json(viewer.all ? found : await visibleCandidates(viewer, found));
     } catch (err) {
       next(err);
     }
@@ -370,7 +486,9 @@ export function registerCrmRoutes(deps: RouteDeps): void {
   app.get('/host/openwop-app/crm/merge-events', async (req, res, next) => {
     try {
       await requireEnabled(req);
-      res.json({ events: await listMergeEvents(tenantOf(req)) });
+      const viewer = await contactViewerForRequest(req);
+      const events = await listMergeEvents(tenantOf(req));
+      res.json({ events: viewer.all ? events : await visibleMergeEvents(viewer, tenantOf(req), events) });
     } catch (err) {
       next(err);
     }
@@ -384,11 +502,9 @@ export function registerCrmRoutes(deps: RouteDeps): void {
       await requireTenantScope(req, 'workspace:write'); // ADR 0627 D3 (CRM-6)
       const sourceContactId = requireString((req.body as { sourceContactId?: unknown })?.sourceContactId, 'sourceContactId');
       const survivorId = req.params.id;
-      const survivor = await getContact(survivorId);
-      const source = await getContact(sourceContactId);
-      if (!survivor || survivor.tenantId !== tenantOf(req) || !source || source.tenantId !== tenantOf(req)) {
-        throw new OpenwopError('not_found', 'Contact not found.', 404, {});
-      }
+      const survivor = await writableContact(req, survivorId);
+      const source = await writableContact(req, sourceContactId);
+      await requireMergeable(req, survivor, source);
       const approval = await createContactMergeApproval({
         tenantId: tenantOf(req), survivorContactId: survivorId, sourceContactId,
         proposal: `Merge ${source.name} → ${survivor.name}`,
@@ -404,6 +520,7 @@ export function registerCrmRoutes(deps: RouteDeps): void {
     try {
       await requireEnabled(req);
       await requireTenantScope(req, 'workspace:write'); // ADR 0627 D3 (CRM-6)
+      await requireMergeEventWritable(req, req.params.id);
       const result = await unmergeContacts(tenantOf(req), req.params.id, { actor: principalOf(req) });
       res.json(result);
     } catch (err) {
@@ -417,6 +534,8 @@ export function registerCrmRoutes(deps: RouteDeps): void {
       await requireTenantScope(req, 'workspace:write'); // ADR 0627 D3 (CRM-6)
       const body = (req.body ?? {}) as { sourceContactId?: unknown };
       const sourceContactId = requireString(body.sourceContactId, 'sourceContactId');
+      // ADR 1256 D3 — both must be the caller's to change, and of one client.
+      await requireMergeable(req, await writableContact(req, req.params.id), await writableContact(req, sourceContactId));
       const merged = await mergeContacts(tenantOf(req), req.params.id, sourceContactId, principalOf(req)); // ADR 0627 D2 — `contact.merged` fires inside the service
       res.json(merged);
     } catch (err) {
@@ -436,6 +555,11 @@ export function registerCrmRoutes(deps: RouteDeps): void {
       (req.params as Record<string, string>).orgId = orgId;
       const ctx = await authorizeOrgScope(req, { toggleId: TOGGLE_ID, label: 'CRM' }, 'workspace:write');
       await checkEntitlement(req, TOGGLE_ID); // ADR 0419 — bypasses requireEnabled (inline authz)
+      // ADR 1256 D2 — the contact must be the caller's to change. Another client's
+      // contact never converts here; a not-assigned one converts and is assigned to
+      // this client in the same step. ONE guard, shared with the `ctx.features.crm`
+      // surface's convert (`claimContactForClient`).
+      await claimContactForClient({ tenantId: ctx.tenantId, orgId: ctx.orgId, contactId: req.params.id, viewer: await contactViewerForRequest(req), actor: ctx.user.userId });
       const result = await convertContact({
         tenantId: ctx.tenantId,
         orgId: ctx.orgId,
@@ -459,8 +583,9 @@ export function registerCrmRoutes(deps: RouteDeps): void {
       if (entityType !== 'contacts') {
         throw new OpenwopError('validation_error', 'entityType must be `contacts`.', 400, { field: 'entityType' });
       }
-      const rows = await listContacts(tenantOf(req));
-      const columns = ['contactId', 'name', 'email', 'company', 'stage', 'owner', 'createdAt', 'updatedAt', ...customFieldColumns(rows)];
+      // ADR 1256 D2 — only the contacts the caller can see, with the client each belongs to.
+      const rows = visibleContacts(await contactViewerForRequest(req), await listContacts(tenantOf(req)));
+      const columns = ['contactId', 'name', 'email', 'company', 'stage', 'owner', 'createdAt', 'updatedAt', 'orgId', ...customFieldColumns(rows)];
       const csv = toCsv(columns, rows);
       crmMutated({ entity: 'contact', verb: 'exported', tenantId: tenantOf(req), actor: principalOf(req), entityId: 'contacts' });
       const date = new Date().toISOString().slice(0, 10);
@@ -723,7 +848,7 @@ export function registerCrmRoutes(deps: RouteDeps): void {
   app.get('/host/openwop-app/crm/segments/:segmentId/members', async (req, res, next) => {
     try {
       await requireEnabled(req);
-      res.json({ members: await resolveSegmentMembers(tenantOf(req), req.params.segmentId) });
+      res.json({ members: await resolveSegmentMembers(tenantOf(req), req.params.segmentId, await visibleFilter(req)) });
     } catch (err) {
       next(err);
     }
@@ -731,11 +856,11 @@ export function registerCrmRoutes(deps: RouteDeps): void {
 
   // Audience insights (ADR 0265 / CDP-C) — read-time projections, no materialization.
   app.get('/host/openwop-app/crm/segments/:segmentId/estimate', async (req, res, next) => {
-    try { await requireEnabled(req); res.json(await segmentEstimate(tenantOf(req), req.params.segmentId)); } catch (err) { next(err); }
+    try { await requireEnabled(req); res.json(await segmentEstimate(tenantOf(req), req.params.segmentId, await visibleFilter(req))); } catch (err) { next(err); }
   });
 
   app.get('/host/openwop-app/crm/segments/:segmentId/insights', async (req, res, next) => {
-    try { await requireEnabled(req); res.json(await segmentInsights(tenantOf(req), req.params.segmentId)); } catch (err) { next(err); }
+    try { await requireEnabled(req); res.json(await segmentInsights(tenantOf(req), req.params.segmentId, await visibleFilter(req))); } catch (err) { next(err); }
   });
 
   app.get('/host/openwop-app/crm/segments-overlap', async (req, res, next) => {
@@ -743,7 +868,7 @@ export function registerCrmRoutes(deps: RouteDeps): void {
       await requireEnabled(req);
       const a = requireString(req.query.a, 'a');
       const b = requireString(req.query.b, 'b');
-      res.json(await segmentOverlap(tenantOf(req), a, b));
+      res.json(await segmentOverlap(tenantOf(req), a, b, await visibleFilter(req)));
     } catch (err) { next(err); }
   });
 }

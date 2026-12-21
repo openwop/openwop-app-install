@@ -99,6 +99,22 @@ export interface MessagingKernel {
   generatedAt: string;
 }
 
+/** CMP-05 (ADR 1273) — what the campaign offers, in the brief's own words. Every
+ *  generator reads it through the campaign context and may state only these terms. */
+export interface BriefOffer {
+  /** The promise: the result the buyer gets. */
+  promise: string;
+  /** The price, minor units of `currency` (ISO 4217). Absent: no price is stated. */
+  price?: { amountMinor: number; currency: string; note?: string };
+  /** Bonuses that come with the offer; a value is in the price's currency. */
+  bonuses: Array<{ name: string; valueMinor?: number }>;
+  guarantee: string;
+  /** Why act now. A deadline is a calendar date (YYYY-MM-DD) the person set. */
+  urgency?: { deadline?: string; note: string };
+  /** What removes the buyer's risk (a free trial, pay later, cancel any time). */
+  riskReversal: string;
+}
+
 export type BriefStatus = 'draft' | 'validated' | 'confirmed';
 
 /** A campaign brief — the workspace that holds all generated assets' context. */
@@ -128,6 +144,8 @@ export interface CampaignBrief {
    *  reused across campaigns; a campaign targets one stage). Absent: each
    *  persona's own stage applies, as before the field existed. */
   buyerStage?: BuyerStage;
+  /** CMP-05 (ADR 1273) — the offer; absent until a person sets one. */
+  offer?: BriefOffer;
   channels: BriefChannel[];
   messaging: BriefMessaging;
   /** Spend plan (C8). */
@@ -157,7 +175,7 @@ export interface CampaignBrief {
 }
 
 type BriefDraftKey = 'name' | 'objective' | 'brandId' | 'personaIds' | 'kbCollectionId' | 'groundingPolicy' | 'competitors'
-  | 'productName' | 'productDescription' | 'industryVertical' | 'buyerStage' | 'channels' | 'messaging' | 'budget' | 'utm';
+  | 'productName' | 'productDescription' | 'industryVertical' | 'buyerStage' | 'channels' | 'messaging' | 'budget' | 'utm' | 'offer';
 /** The content fields an autosaved draft holds (the brief's editable content);
  *  a field the editor cleared is null. */
 export type BriefDraftFields = { [K in BriefDraftKey]?: CampaignBrief[K] | null };

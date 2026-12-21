@@ -55,7 +55,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createHmac } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { generate, checkBundleCatalog, featureBuildDeps } from '../../../scripts/gen-distribution.mjs';
@@ -72,6 +72,7 @@ import { PLAN_LIMIT_WORKFLOW_RUNS, resolvePlanLimit } from '../src/host/planLimi
 import { managedBalanceAvailable } from '../src/host/managedBalanceHook.js';
 import { setSecret } from '../src/byok/secretResolver.js';
 import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
+import { expectStockDefault, firstPartySources, proofManifest } from './helpers/forkAware.js';
 
 const REPO = join(import.meta.dirname, '../../..');
 const GROUPING = 'monetization';
@@ -97,21 +98,14 @@ const ROUTES: Array<[string, string]> = [
 
 interface RawFile { core: string[]; bundles: Record<string, { features: string[]; sellable?: unknown }> }
 const file = (): RawFile => JSON.parse(readFileSync(join(REPO, 'distributions/bundles.json'), 'utf8')) as RawFile;
-function sources(dir: string, out: string[] = []): string[] {
-  for (const e of readdirSync(dir)) {
-    if (e === '__tests__' || e === 'node_modules') continue;
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) sources(p, out);
-    else if (/\.(ts|tsx|mts|mjs)$/.test(e) && !/\.test\.(ts|tsx)$/.test(e)) out.push(p);
-  }
-  return out;
-}
+/** U1 importer scan: the shared first-party walk (skips generated *.distribution.ts(x) and a fork's src/adopter). */
+const sources = (dir: string): string[] => firstPartySources(dir);
 const varOf = (id: string): string => `${id.replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase())}Feature`;
 
 function generateInclude(manifest: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), 'w2d2-monetization-'));
   try {
-    writeFileSync(join(dir, 'm.json'), JSON.stringify(manifest), 'utf8');
+    writeFileSync(join(dir, 'm.json'), JSON.stringify(proofManifest(manifest)), 'utf8');
     return generate(relative(join(REPO, 'distributions'), join(dir, 'm')), { write: false });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -196,7 +190,7 @@ describe('core-shrink W2d2 — monetization: catalog and build scope', () => {
   }, CATALOG_WALK_TIMEOUT_MS);
 
   it('the default distribution generates nothing: the stock build keeps both', () => {
-    expect(generate('default', { write: false }).generated).toBe(false);
+    expectStockDefault(generate('default', { write: false }));
   });
 
   it('an include manifest without monetization drops both from the backend and billing from the frontend', () => {
@@ -253,8 +247,8 @@ describe('core-shrink W2d2 — monetization: catalog and build scope', () => {
     for (const [manifest, consumer] of refused) {
       let err: unknown;
       try { generateInclude(manifest); } catch (e) { err = e; }
-      expect(err, JSON.stringify(manifest)).toBeInstanceOf(Error);
-      expect((err as Error).message, JSON.stringify(manifest)).toContain(`'${consumer}' (included) hard-depends on 'billing' (excluded): select the '${GROUPING}' grouping`);
+      expect(err, JSON.stringify(proofManifest(manifest))).toBeInstanceOf(Error);
+      expect((err as Error).message, JSON.stringify(proofManifest(manifest))).toContain(`'${consumer}' (included) hard-depends on 'billing' (excluded): select the '${GROUPING}' grouping`);
     }
     // The same builds with monetization selected generate; a build with no consumer may drop billing.
     expect(generateInclude({ bundles: ['commerce', 'crm', GROUPING], features: ['consent'] }).excludedBackend).not.toContain('billing');

@@ -254,6 +254,22 @@ bash "$HEAVY" --max-wait 5 t:outer -- env -u OPENWOP_HEAVY_HELD bash "$HEAVY" --
 [ $? -eq 0 ] && ok "nesting is found by ancestry when the env was scrubbed" || bad "a scrubbed-env nested call deadlocked"
 held=$(bash "$HEAVY" t:env -- sh -c 'echo "$OPENWOP_HEAVY_HELD"' 2>/dev/null)
 case "$held" in ''|*[!0-9]*) bad "the holder exports OPENWOP_HEAVY_HELD (got '$held')" ;; *) ok "the holder exports OPENWOP_HEAVY_HELD=<pid>" ;; esac
+# 2026-12-20: a nested run found by ANCESTRY exports the holder too. The outer hold
+# here is taken the way heavy-priority.sh takes it (mkdir + owner file, nothing
+# exported), and break-it.mjs --exec refused under it: "OPENWOP_HEAVY_HELD is unset".
+cat > "$TMP/prio-hold.sh" <<'PRIO'
+mkdir "$OPENWOP_HEAVY_SLOT_DIR" || exit 9
+printf 'owner=prio:outer\npid=%s\n' "$$" > "$OPENWOP_HEAVY_SLOT_DIR/owner"
+echo "holder=$$"
+env -u OPENWOP_HEAVY_HELD bash "$1" --max-wait 3 t:under-prio -- sh -c 'echo "inner=${OPENWOP_HEAVY_HELD:-unset}"'
+rc=$?; rm -rf "$OPENWOP_HEAVY_SLOT_DIR"; exit "$rc"
+PRIO
+out=$(env -u OPENWOP_HEAVY_HELD bash "$TMP/prio-hold.sh" "$HEAVY" 2>/dev/null); rc=$?
+hp=$(printf '%s\n' "$out" | sed -n 's/^holder=//p'); ip=$(printf '%s\n' "$out" | sed -n 's/^inner=//p')
+[ "$rc" -eq 0 ] && [ -n "$hp" ] && [ "$ip" = "$hp" ] && ok "a nested run under a holder that exported nothing gets OPENWOP_HEAVY_HELD=<holder pid>" \
+  || bad "nested-by-ancestry run did not export the holder (rc=$rc, holder='$hp', inner='$ip')"
+out=$(bash "$HEAVY" --max-wait 5 t:outer -- env -u OPENWOP_HEAVY_HELD bash "$HEAVY" --max-wait 3 t:scrubbed2 -- sh -c 'echo "inner=${OPENWOP_HEAVY_HELD:-unset}"' 2>/dev/null)
+case "$out" in inner=unset|inner=|'') bad "a scrubbed-env nested run did not get OPENWOP_HEAVY_HELD back (got '$out')" ;; inner=*) ok "a scrubbed-env nested run gets OPENWOP_HEAVY_HELD back" ;; *) bad "unexpected output '$out'" ;; esac
 bash "$HEAVY" t:hold -- sleep 3 2>/dev/null & h=$!
 waitfor_holder t:hold
 OPENWOP_HEAVY_HELD=999999 bash "$HEAVY" --max-wait 1 t:forged -- true 2>/dev/null

@@ -39,7 +39,7 @@ export interface SiteBrandSetting {
 
 const siteBrand = new DurableCollection<SiteBrandSetting>('site:brand', (s) => `${s.tenantId}:${s.orgId}`);
 declareCollection('site:brand', { // ADR 1169 P2
-  owner: 'host', description: 'Which brand a workspace public site uses for its theme, and who set it', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'workspace configuration, kept until cleared' }, references: [{ field: 'brandId', target: 'brand:brand', onDelete: 'keep' }],
+  owner: 'host', description: 'Which brand a workspace public site uses for its theme, and who set it', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseSubjectSiteBrand', retention: { kind: 'permanent', reason: 'workspace configuration, kept until cleared' }, references: [{ field: 'brandId', target: 'brand:brand', onDelete: 'keep' }],
 });
 
 /** The brand this workspace's site uses, or null when it chose none. */

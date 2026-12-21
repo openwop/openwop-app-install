@@ -14,6 +14,8 @@ import { t } from 'i18next';
 import type { AdAngle, BrandRef, Hook, OrgRef, Persona } from '../campaignBriefClient.js';
 import { AngleMatrix, AngleMatrixSection, angleMatrix, formatKey } from '../AngleMatrix.js';
 import { IntelWorkspace } from '../IntelWorkspace.js';
+import { CopyBankSection } from '../CopyBankSection.js';
+import { Toaster } from '../../../ui/toast.js';
 import type { CampaignBrief } from '../campaignBriefClient.js';
 
 const api = vi.hoisted(() => ({
@@ -184,3 +186,88 @@ describe('GEN-10 — angles by hook format', () => {
   });
 });
 
+// ── Campaign Studio GEN-01 P2 (ADR 1270) — the brief's copy bank (CopyBankSection.tsx) ──
+// Red when: the kernel state is not shown or a run can start without an approved,
+// current kernel; an empty count is sent as anything but 0, or a count over the cap
+// is sent; a shortfall or its reasons are not shown; lines land in the wrong format
+// group; the panel does not re-read while a run works, or does not tell the hook
+// bank that new lines landed.
+describe('GEN-01 P2 — the copy bank panel', () => {
+  type State = { lines: Hook[]; lastRun: unknown; kernel: { approved: boolean; stale: boolean }; maxPerFormat: number };
+  const line = (id: string, format: string, text: string, status: Hook['status'] = 'candidate'): Hook => ({ id, orgId: 'org-a', text, format, status, briefId: 'b1', createdBy: 'u', createdAt: '2026-12-19T00:00:00Z', updatedAt: '2026-12-19T00:00:00Z' });
+  const stub = (reads: State[], posts: unknown[]): void => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const json = (b: unknown, status = 200): Response => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
+      const path = new URL(String(input), 'http://host.test').pathname;
+      if (!path.endsWith('/briefs/b1/copy-bank')) return json({ message: `unexpected ${path}` }, 404);
+      if (init?.method === 'POST') { posts.push(JSON.parse(String(init.body))); return json({ runId: 'run-9', reused: false }, 202); }
+      return json(reads.length > 1 ? reads.shift() : reads[0]);
+    }));
+  };
+  const show = (onLinesChanged = vi.fn()): ReturnType<typeof vi.fn> => {
+    render(<MemoryRouter><Toaster /><CopyBankSection briefId="b1" onError={() => undefined} onLinesChanged={onLinesChanged} /></MemoryRouter>);
+    return onLinesChanged;
+  };
+  const write = (): HTMLButtonElement => screen.getByRole('button', { name: new RegExp(t('campaign-brief:copyBankStart')) }) as HTMLButtonElement;
+  afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+  it('without an approved kernel it says so and cannot start; a stale kernel says so too', async () => {
+    stub([{ lines: [], lastRun: null, kernel: { approved: false, stale: false }, maxPerFormat: 50 }], []);
+    show();
+    await screen.findByText(t('campaign-brief:copyBankKernelMissing'));
+    expect(write().disabled).toBe(true);
+    cleanup();
+    stub([{ lines: [], lastRun: null, kernel: { approved: true, stale: true }, maxPerFormat: 50 }], []);
+    show();
+    await screen.findByText(t('campaign-brief:copyBankKernelStale'));
+    expect(write().disabled).toBe(true);
+  });
+
+  it('shows lines by format and the last shortfall with its reasons, and starts with the chosen counts', async () => {
+    const posts: unknown[] = [];
+    stub([{
+      lines: [line('h1', 'headline', 'Pick in half the time'), line('c1', 'cta', 'Book a demo', 'tested'), line('h2', 'headline', 'Fewer mis-picks')],
+      lastRun: { runId: 'run-1', status: 'completed', createdAt: '2026-12-19T00:00:00Z', requested: { headline: 5, subhead: 0, cta: 1 }, complete: false,
+        shortfall: [{ format: 'headline', requested: 5, got: 2, dropped: { tooLong: 2, duplicate: 1, empty: 0 } }] },
+      kernel: { approved: true, stale: false }, maxPerFormat: 50,
+    }], posts);
+    show();
+    const headlines = (await screen.findByRole('heading', { name: new RegExp(t('campaign-brief:copyBankFormat_headline')) })).parentElement!;
+    expect(within(headlines).getAllByRole('listitem').map((li) => li.textContent)).toEqual([expect.stringContaining('Pick in half the time'), expect.stringContaining('Fewer mis-picks')]);
+    const ctas = screen.getByRole('heading', { name: new RegExp(t('campaign-brief:copyBankFormat_cta')) }).parentElement!;
+    expect(within(ctas).getByText(t('campaign-brief:hookStatus_tested'))).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: new RegExp(t('campaign-brief:copyBankFormat_subhead')) }), 'an empty format has no group').toBeNull();
+    const shortfall = t('campaign-brief:copyBankShortfall', { format: t('campaign-brief:copyBankFormat_headline'), got: 2, requested: 5 });
+    const item = screen.getByText((_, el) => el?.tagName === 'LI' && (el.textContent ?? '').startsWith(shortfall));
+    expect(item.textContent).toContain(t('campaign-brief:copyBankDrop_tooLong', { count: 2 }));
+    expect(item.textContent).toContain(t('campaign-brief:copyBankDrop_duplicate', { count: 1 }));
+    expect(item.textContent).not.toContain(t('campaign-brief:copyBankDrop_empty', { count: 0 }));
+    expect(screen.getByRole('link', { name: t('campaign-brief:copyBankOpenRun') }).getAttribute('href')).toBe('/runs/run-1');
+
+    const count = (format: string): HTMLInputElement => screen.getByLabelText(t(`campaign-brief:copyBankFormat_${format}`)) as HTMLInputElement;
+    fireEvent.change(count('headline'), { target: { value: '51' } });
+    expect(write().disabled, 'over the cap').toBe(true);
+    fireEvent.change(count('headline'), { target: { value: '7' } });
+    fireEvent.change(count('subhead'), { target: { value: '' } });
+    expect(write().disabled).toBe(false);
+    fireEvent.click(write());
+    await waitFor(() => expect(posts).toEqual([{ headlines: 7, subheads: 0, ctas: 5 }]));
+    await screen.findByText(t('campaign-brief:copyBankStarted'));
+  });
+
+  it('re-reads while the run works and tells the hook bank when lines land', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const running = { runId: 'run-2', status: 'running', createdAt: '2026-12-19T00:00:00Z' };
+    stub([
+      { lines: [], lastRun: running, kernel: { approved: true, stale: false }, maxPerFormat: 50 },
+      { lines: [line('s1', 'subhead', 'Ship the same day')], lastRun: { ...running, status: 'completed', complete: true, shortfall: [] }, kernel: { approved: true, stale: false }, maxPerFormat: 50 },
+    ], []);
+    const changed = show();
+    await screen.findByText(t('campaign-brief:copyBankRun_running'));
+    expect((screen.getByRole('button', { name: new RegExp(t('campaign-brief:copyBankWriting')) }) as HTMLButtonElement).disabled, 'no second run while one works').toBe(true);
+    await vi.advanceTimersByTimeAsync(4100);
+    await screen.findByText('Ship the same day');
+    expect(screen.getByText(t('campaign-brief:copyBankComplete'))).toBeTruthy();
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+});

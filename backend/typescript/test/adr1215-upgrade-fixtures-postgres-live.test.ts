@@ -3,7 +3,8 @@
  * real-Postgres lane: `OPENWOP_PG_TEST_DSN=<superuser DSN> npm run ci:pg-live`).
  *
  * The SQLite half (`adr1215-upgrade-fixtures.test.ts`) explains the six D6
- * conditions. Here each fixture's `postgres.sql.gz` (a plain `pg_dump`) is
+ * conditions. Here each fixture's `postgres.sql.gz` (a plain `pg_dump`, fetched
+ * from the `upgrade-fixtures` release by its manifest hash, P6a) is
  * restored with `psql` into its own scratch database, booted through the real
  * path (`openPostgresStorage` runs the locked schema migrations, then
  * `runAppMigrations` and every boot backfill), and compared with a fresh
@@ -16,11 +17,12 @@
  * reads as a pass.
  *
  * Sabotage witnesses (P5 row): skip one conversion in the pass loop → check 4
- * reds; drop an index after the upgrade → check 2 reds.
+ * reds; drop an index after the upgrade → check 2 reds. The D7 crash cases
+ * (P7) are at the end.
  *
  * unique-kill: backend/typescript/src/host/backfill/backfillRunner.ts — the pass loop skips one conversion on a restored Postgres release database
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -28,10 +30,12 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { Client } from 'pg';
+import { ensureDump } from '../../../scripts/upgrade-fixture/pg-dumps.mjs';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { openPostgresStorage } from '../src/storage/postgres/index.js';
 import type { Storage } from '../src/storage/storage.js';
-import { runAppMigrations, APP_MIGRATION_KEY } from '../src/host/appMigrations.js';
+import { runAppMigrations, APP_MIGRATION_KEY, APP_MIGRATIONS } from '../src/host/appMigrations.js';
+import { LATEST_SCHEMA_VERSION } from '../src/storage/postgres/schema.js';
 import { listRegisteredBackfills, runBackfillPass, __resetBackfillsForTests } from '../src/host/backfill/backfillRunner.js';
 import { registerTenantKeyBackfills } from '../src/host/backfill/tenantKeyBackfills.js';
 import { registerMediaBytesBackfill, registerMediaLegacyRowsBackfill } from '../src/host/backfill/mediaBytesBackfill.js';
@@ -197,7 +201,10 @@ describe.skipIf(!envDsn)('ADR 1215 D6 — upgrade fixtures (real Postgres)', () 
   it.each(fixtures)('%s upgrades and meets all six D6 conditions', async (name) => {
     const manifest = JSON.parse(readFileSync(join(DIR, name, 'manifest.json'), 'utf8')) as FixtureManifest;
     const url = await createDb(`${RUN}_${name.replace(/[^a-z0-9]/gi, '_')}`);
-    const restore = spawnSync(psql!, [url, '-q', '-v', 'ON_ERROR_STOP=1'], { input: gunzipSync(readFileSync(join(DIR, name, 'postgres.sql.gz'))), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    // The dump is a release asset fetched by the hash its manifest records (P6a).
+    // A fetch that fails throws, so the file reds rather than skips.
+    const dump = ensureDump(name, { dir: DIR });
+    const restore = spawnSync(psql!, [url, '-q', '-v', 'ON_ERROR_STOP=1'], { input: gunzipSync(readFileSync(dump)), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     expect(restore.status, `psql restore failed: ${restore.stderr}`).toBe(0);
 
     // 1. Upgrade through the real boot path.
@@ -248,5 +255,110 @@ describe.skipIf(!envDsn)('ADR 1215 D6 — upgrade fixtures (real Postgres)', () 
     const extra = [...got].filter((s) => !freshSchema.has(s) && !allowed.has(s));
     expect({ missing, extra }, 'upgraded schema differs from a fresh install').toEqual({ missing: [], extra: [] });
     expect([...allowed].filter((s) => freshSchema.has(s) === got.has(s)), 'stale allowlist entries (shrink-only)').toEqual([]);
+  }, 600_000);
+
+  /**
+   * ADR 1215 D7 (P7, MIG-6) — a crash during the upgrade, on a real server. A
+   * child (`test/support/migrationCrashProcess.ts`) upgrades the 0.23.0-50t
+   * fixture with the real runners and kills itself at a seeded point: after a
+   * step's COMMIT, inside a step before its COMMIT, or after an app migration's
+   * counter write. In one case in four a second process is queued on the
+   * schema lock when the first dies, and must finish the upgrade itself. The
+   * parent then boots and applies D6's checks 2, 4 and 6. 20 seeds by default
+   * (`OPENWOP_CRASH_SEEDS`); `OPENWOP_CRASH_SEED` replays one.
+   */
+  const CRASH_FIXTURE = '0.23.0-50t';
+  const CRASH_SEEDS = Number(process.env.OPENWOP_CRASH_SEEDS ?? 20);
+  const BASE_SEED = Number(process.env.OPENWOP_CRASH_SEED ?? (Date.now() % 1_000_000));
+  const CHILD = join(dirname(fileURLToPath(import.meta.url)), 'support', 'migrationCrashProcess.ts');
+  const crashSeeds = fixtures.includes(CRASH_FIXTURE) ? Array.from({ length: CRASH_SEEDS }, (_, i) => BASE_SEED + i) : [];
+
+  function crashPlan(seed: number, from: number, to: number, appFrom: number): { kill: string; waiter: boolean } {
+    let t = seed >>> 0;
+    const rnd = (): number => {
+      t = (t + 0x6d2b79f5) >>> 0;
+      let x = Math.imul(t ^ (t >>> 15), 1 | t);
+      x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+      return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+    };
+    const apps = APP_MIGRATIONS.filter((m) => m.version > appFrom).length;
+    const kinds = ['after-commit', 'before-commit', ...(apps > 0 ? ['after-app'] : [])];
+    const kind = kinds[Math.floor(rnd() * kinds.length)]!;
+    const kill = kind === 'after-app' ? `after-app:${1 + Math.floor(rnd() * apps)}` : `${kind}:${from + 1 + Math.floor(rnd() * (to - from))}`;
+    return { kill, waiter: kind !== 'after-app' && rnd() < 0.25 };
+  }
+
+  // `locked` resolves with the time the child began its first schema step (or exited);
+  // `done` carries the time the parent saw it exit.
+  function runChild(url: string, kill: string, holdMs = 0): { done: Promise<{ signal: NodeJS.Signals | null; status: number | null; out: string; err: string; exitAt: number }>; locked: Promise<number> } {
+    const proc = spawn(process.execPath, ['--import', 'tsx', CHILD], {
+      cwd: join(dirname(fileURLToPath(import.meta.url)), '..'),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, CRASH_BACKEND: 'postgres', CRASH_DB: url, CRASH_DATA_DIR: join(tmp, 'data'), CRASH_KILL: kill, CRASH_HOLD_MS: String(holdMs), OPENWOP_LOG_LEVEL: 'error', NODE_ENV: 'test' },
+    });
+    let out = '';
+    let err = '';
+    let onLocked: (at: number) => void = () => {};
+    const locked = new Promise<number>((r) => { onLocked = r; });
+    proc.stdout.on('data', (d: Buffer) => { out += d.toString(); if (out.includes('locked')) onLocked(Date.now()); });
+    proc.stderr.on('data', (d: Buffer) => { err += d.toString(); });
+    const done = new Promise<{ signal: NodeJS.Signals | null; status: number | null; out: string; err: string; exitAt: number }>((resolve) => {
+      proc.on('exit', (status, signal) => { const exitAt = Date.now(); onLocked(exitAt); resolve({ signal, status, out, err, exitAt }); });
+    });
+    return { done, locked };
+  }
+
+  it.each(crashSeeds)('seed %i: killed mid-upgrade, the next boot finishes it (D7)', async (seed) => {
+    const manifest = JSON.parse(readFileSync(join(DIR, CRASH_FIXTURE, 'manifest.json'), 'utf8')) as FixtureManifest & {
+      schemaVersion: { postgres: number }; appMeta?: { postgres?: Record<string, string> };
+    };
+    const from = manifest.schemaVersion.postgres;
+    expect(LATEST_SCHEMA_VERSION, 'the fixture has schema steps left to crash in').toBeGreaterThan(from);
+    const { kill, waiter } = crashPlan(seed, from, LATEST_SCHEMA_VERSION, Number(manifest.appMeta?.postgres?.[APP_MIGRATION_KEY] ?? 0));
+    process.stderr.write(`[adr1215 D7 postgres] seed ${seed} → ${kill}${waiter ? ' with a second process on the lock' : ''} (replay: OPENWOP_CRASH_SEED=${seed} OPENWOP_CRASH_SEEDS=1)\n`);
+    const url = await createDb(`${RUN}_crash_${seed}`);
+    const restore = spawnSync(psql!, [url, '-q', '-v', 'ON_ERROR_STOP=1'], { input: gunzipSync(readFileSync(ensureDump(CRASH_FIXTURE, { dir: DIR }))), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    expect(restore.status, `psql restore failed: ${restore.stderr}`).toBe(0);
+
+    const first = runChild(url, kill, waiter ? 3_000 : 0);
+    let second: ReturnType<typeof runChild> | null = null;
+    if (waiter) {
+      await first.locked;
+      second = runChild(url, 'none');
+    }
+    const a = await first.done;
+    expect(a.out, `the child finished without reaching ${kill}`).not.toContain('survived');
+    expect(a.signal, `the child was not killed at ${kill}: status ${a.status}, ${a.err.slice(-800)}`).toBe('SIGKILL');
+    if (second) {
+      // The lock dies with its connection; the queued process takes it and finishes.
+      const b = await second.done;
+      expect(b.out, `the queued process did not finish: status ${b.status}, ${b.err.slice(-800)}`).toContain('survived');
+      // The lock, not luck: the queued process began no schema step while the first
+      // was alive (the first holds its step open for 3 s, so an unlocked runner starts at once).
+      expect(await second.locked, 'the second process ran a schema step while the first held the migration lock').toBeGreaterThanOrEqual(a.exitAt);
+    }
+
+    const booted = await boot(url);
+    // 4. Everything converted.
+    for (const job of listRegisteredBackfills()) {
+      if (!job.remaining) continue;
+      if (job.applies && !(await job.applies(booted.storage))) continue;
+      expect(await job.remaining(booted.storage), `after ${kill}, ${job.id} has rows left`).toBe(0);
+    }
+    expect(Number(await booted.storage.getAppMeta(APP_MIGRATION_KEY))).toBe(Math.max(...APP_MIGRATIONS.map((m) => m.version)));
+    await booted.storage.close();
+    reset();
+    const counts = await rowCounts(url);
+    // 6. Twice is the same.
+    const again = await boot(url);
+    expect(again.appliedApp).toEqual([]);
+    await again.storage.close();
+    reset();
+    expect(await rowCounts(url)).toEqual(counts);
+    // 2. Schema equality, after the second boot (the run-child foreign keys, ADR 1222 D3).
+    const got = await schemaOf(url);
+    const missing = [...freshSchema].filter((x) => !got.has(x));
+    const extra = [...got].filter((x) => !freshSchema.has(x));
+    expect({ missing, extra }, `after ${kill}, the resumed schema differs from a fresh install`).toEqual({ missing: [], extra: [] });
   }, 600_000);
 });

@@ -2,13 +2,16 @@
  * ADR 1094 — a paged portfolio read across projects. One page of the projects
  * the caller can see (the ADR 0054 visibility scan), filtered by org, lead and
  * status, each with its manual and computed health (ADR 1091), lead, member
- * count and next open milestone.
+ * count and next open milestone. ADR 1271 adds the deployment's phase, a
+ * second line and the next step from a phase provider, plus the goal, facet
+ * and visibility the projects page searches and labels by. All additive.
  */
 
 import { OpenwopError } from '../../types.js';
 import { listMembers } from '../../host/accessControlService.js';
 import { resolveComputedProjectHealth, type ComputedProjectHealth } from '../../host/projectHealthProviders.js';
-import { listVisibleProjects, type Project, type ProjectHealth, type ProjectStatus } from './projectsService.js';
+import { resolveProjectPhase, type ProjectPhase } from '../../host/projectPhaseProviders.js';
+import { listVisibleProjects, type Project, type ProjectFacet, type ProjectHealth, type ProjectStatus } from './projectsService.js';
 
 export const PORTFOLIO_DEFAULT_LIMIT = 25;
 export const PORTFOLIO_MAX_LIMIT = 100;
@@ -22,6 +25,16 @@ export interface PortfolioRow {
   lead?: { ref: string; name: string };
   memberCount: number;
   nextMilestone?: { title: string; dueDate: string };
+  /** ADR 1271 — the phase provider's stage for the project. */
+  phase?: ProjectPhase & { providerId: string };
+  /** ADR 1271 — the provider's second line (e.g. the client). */
+  subtitle?: string;
+  /** ADR 1271 — the next step: the provider's, else the next milestone. */
+  next?: { text: string; dueDate?: string };
+  /** ADR 1271 — the charter goal, the facet and a private visibility, for the page. */
+  goal?: string;
+  facet?: ProjectFacet;
+  visibility?: 'private';
 }
 export interface PortfolioPage { rows: PortfolioRow[]; total: number; nextCursor?: string }
 
@@ -70,7 +83,8 @@ export async function getProjectPortfolio(args: { tenantId: string; callerSubjec
     while (next < page.length) {
       const k = next++;
       const { project: p, level } = page[k]!;
-      const { computed } = await resolveComputedProjectHealth({ tenantId: args.tenantId, project: p, ...(args.callerSubject ? { callerUserId: args.callerSubject } : {}) });
+      const req = { tenantId: args.tenantId, project: p, ...(args.callerSubject ? { callerUserId: args.callerSubject } : {}) };
+      const [{ computed }, { reading }] = await Promise.all([resolveComputedProjectHealth(req), resolveProjectPhase(req)]);
       const leadRef = leadOf(p);
       const milestone = (p.charter?.milestones ?? []).filter((m) => !m.done && m.dueDate).sort((a, b) => a.dueDate!.localeCompare(b.dueDate!))[0];
       rows[k] = {
@@ -79,6 +93,12 @@ export async function getProjectPortfolio(args: { tenantId: string; callerSubjec
         ...(leadRef ? { lead: { ref: leadRef, name: await nameOf(p.orgId, leadRef) } } : {}),
         memberCount: p.members?.length ?? 0,
         ...(milestone ? { nextMilestone: { title: milestone.title, dueDate: milestone.dueDate! } } : {}),
+        ...(reading ? { phase: { ...reading.phase, providerId: reading.providerId } } : {}),
+        ...(reading?.subtitle ? { subtitle: reading.subtitle } : {}),
+        ...(reading?.next ? { next: reading.next } : milestone ? { next: { text: milestone.title, dueDate: milestone.dueDate! } } : {}),
+        ...(p.charter?.goal ? { goal: p.charter.goal } : {}),
+        ...(p.facet ? { facet: p.facet } : {}),
+        ...(p.visibility === 'private' ? { visibility: 'private' as const } : {}),
       };
     }
   };

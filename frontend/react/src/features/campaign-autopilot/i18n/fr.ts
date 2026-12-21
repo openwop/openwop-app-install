@@ -26,7 +26,7 @@ export const messages = {
   launch: "Lancer le pilote automatique",
   launching: "Lancement…",
   recheck: "Vérifier à nouveau",
-  launched: "Le pilote automatique est en cours. Les relectures du kernel et de chaque canal apparaîtront dans vos approbations.",
+  launched: "Le pilote automatique est en cours. Les relectures du message central et de chaque canal apparaîtront dans vos approbations.",
   launchedReused: "Le pilote automatique vient déjà d’être lancé, cette exécution continue donc. Les nouvelles options IA sélectionnées n’ont pas été appliquées.",
   launchOptionsHelp: "Vous pouvez choisir une clé IA enregistrée pour cette exécution. Sans sélection, le choix existant de l’espace ou du service géré est conservé. Une exécution existante conserve son choix enregistré.",
   launchAiFailed: "La clé IA, le fournisseur ou le modèle sélectionné ne peut pas être utilisé. Vérifiez votre clé enregistrée puis réessayez.",

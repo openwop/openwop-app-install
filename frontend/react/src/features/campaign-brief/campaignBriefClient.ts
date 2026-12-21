@@ -33,6 +33,17 @@ export interface MessagingKernel {
 }
 export type GroundingPolicy = 'off' | 'best-effort' | 'strict';
 
+/** CMP-05 (ADR 1273) — what the campaign offers. Money is minor units of `price.currency`. */
+export interface BriefOffer {
+  promise: string;
+  price?: { amountMinor: number; currency: string; note?: string };
+  bonuses: Array<{ name: string; valueMinor?: number }>;
+  guarantee: string;
+  /** `deadline` is a calendar date, YYYY-MM-DD. */
+  urgency?: { deadline?: string; note: string };
+  riskReversal: string;
+}
+
 export interface CampaignBrief {
   id: string; tenantId: string; orgId: string; name: string; objective: string;
   brandId?: string; personaIds: string[]; kbCollectionId?: string;
@@ -44,6 +55,8 @@ export interface CampaignBrief {
   /** CMP-02 — the buying stage this campaign speaks to; absent = each persona's own. */
   buyerStage?: BuyerStage;
   channels: BriefChannel[]; messaging: BriefMessaging; budget?: BriefBudget; utm?: BriefUtm; status: 'draft' | 'validated' | 'confirmed';
+  /** CMP-05 (ADR 1273) — the offer; absent until someone sets one. */
+  offer?: BriefOffer;
   kernel?: MessagingKernel; kernelStale: boolean; version?: number; createdBy: string; createdAt: string; updatedAt: string;
   /** ADR 1154 — a generated kernel waiting for its approval gate. */
   kernelReview?: { runId: string; requestedAt: string };
@@ -51,7 +64,7 @@ export interface CampaignBrief {
   draft?: BriefDraft;
 }
 type BriefDraftKey = 'name' | 'objective' | 'brandId' | 'personaIds' | 'kbCollectionId' | 'groundingPolicy' | 'competitors'
-  | 'productName' | 'productDescription' | 'industryVertical' | 'buyerStage' | 'channels' | 'messaging' | 'budget' | 'utm';
+  | 'productName' | 'productDescription' | 'industryVertical' | 'buyerStage' | 'channels' | 'messaging' | 'budget' | 'utm' | 'offer';
 export type BriefDraftFields = BriefDraft['fields'];
 /** ADR 1246 D7 — an autosaved working copy, written beside the brief. */
 export interface BriefDraft {
@@ -69,6 +82,8 @@ export interface BriefInput {
   /** CMP-02 — null clears it. */
   buyerStage?: BuyerStage | null;
   channels?: BriefChannel[]; messaging?: Partial<BriefMessaging>; budget?: BriefBudget | null; utm?: BriefUtm | null; status?: 'draft' | 'validated' | 'confirmed';
+  /** CMP-05 — null clears the offer. */
+  offer?: BriefOffer | null;
   /** ADR 1246 D7 — null clears the autosaved draft in the same write (Save). */
   draft?: null;
 }
@@ -208,6 +223,8 @@ export type HookStatus = (typeof HOOK_STATUSES)[number];
 
 export interface Hook {
   id: string; orgId: string; text: string; format: string; angleId?: string;
+  /** ADR 1270 — the brief whose copy bank wrote this line (a copy-bank line has no angle). */
+  briefId?: string;
   status: HookStatus; metricRef?: string; createdBy: string; createdAt: string; updatedAt: string;
 }
 
@@ -251,6 +268,52 @@ export async function listHooks(orgId: string, status?: HookStatus): Promise<Hoo
 }
 export async function promoteHook(hookId: string, orgId: string, status: HookStatus, metricRef?: string): Promise<Hook> {
   return (await asJson<{ hook: Hook }>(await fetch(`${base}/hooks/${encodeURIComponent(hookId)}/promote`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, status, ...(metricRef ? { metricRef } : {}) }) })), 'promoteHook')).hook;
+}
+
+// ── ADR 1270 P2 — the brief's copy bank ──
+/** A copy-bank format (the run asks for `headlines`, `subheads` and `ctas`). */
+export const COPY_BANK_FORMATS = ['headline', 'subhead', 'cta'] as const;
+export type CopyBankFormat = (typeof COPY_BANK_FORMATS)[number];
+export interface CopyBankShortfall { format: string; requested: number; got: number; dropped: Record<string, number> }
+export interface CopyBankLastRun {
+  runId: string; status: string; createdAt: string;
+  requested?: Record<string, number>; complete?: boolean; shortfall?: CopyBankShortfall[];
+  error?: { code: string; message: string };
+}
+export interface CopyBankState {
+  lines: Hook[];
+  lastRun: CopyBankLastRun | null;
+  kernel: { approved: boolean; stale: boolean };
+  maxPerFormat: number;
+}
+export interface CopyBankCounts { headlines: number; subheads: number; ctas: number }
+
+export async function getCopyBank(briefId: string): Promise<CopyBankState> {
+  return asJson<CopyBankState>(await fetch(`${base}/briefs/${encodeURIComponent(briefId)}/copy-bank`, fetchOpts({ headers: authedHeaders() })), 'getCopyBank');
+}
+/** Starts a run, or returns the identical one started moments ago (`reused`). */
+export async function startCopyBank(briefId: string, counts: CopyBankCounts): Promise<{ runId: string | null; reused: boolean }> {
+  return asJson<{ runId: string | null; reused: boolean }>(await fetch(`${base}/briefs/${encodeURIComponent(briefId)}/copy-bank`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(counts) })), 'startCopyBank');
+}
+
+// ── ADR 1272 — start a brief from a web page or a document ─────────────────
+export interface SeedPersonaProposal { name: string; role: string; buyerStage: string; painPoints: string[]; objections: string[]; sourceDocIds: string[] }
+export interface BriefSeedsProposals { personas: SeedPersonaProposal[]; productSummary: string; competitors: string[]; sources: Array<{ documentId: string; title: string }> }
+export interface BriefSeedsLastRun { runId: string; status: string; createdAt: string; proposals?: BriefSeedsProposals; error?: { code: string; message: string } }
+export interface BriefSeedsState { lastRun: BriefSeedsLastRun | null; version: number }
+export type BriefSeedsSource = { url: string; title?: string } | { contentBase64: string; contentType: string; title: string };
+export interface BriefSeedsChoice { runId: string; version: number; personas: number[]; productSummary: boolean; competitors: number[] }
+
+export async function getBriefSeeds(briefId: string): Promise<BriefSeedsState> {
+  return asJson<BriefSeedsState>(await fetch(`${base}/briefs/${encodeURIComponent(briefId)}/seeds`, fetchOpts({ headers: authedHeaders() })), 'getBriefSeeds');
+}
+/** Stores the source and starts the run, or returns the run the same source started moments ago (`reused`). */
+export async function startBriefSeeds(briefId: string, source: BriefSeedsSource): Promise<{ runId: string | null; reused: boolean }> {
+  return asJson<{ runId: string | null; reused: boolean }>(await fetch(`${base}/briefs/${encodeURIComponent(briefId)}/seeds`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(source) })), 'startBriefSeeds');
+}
+/** Applies the chosen proposals; the server re-reads them from the run. */
+export async function applyBriefSeeds(briefId: string, choice: BriefSeedsChoice): Promise<{ brief: CampaignBrief; personas: Persona[] }> {
+  return asJson<{ brief: CampaignBrief; personas: Persona[] }>(await fetch(`${base}/briefs/${encodeURIComponent(briefId)}/seeds/apply`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(choice) })), 'applyBriefSeeds');
 }
 
 export async function listTargetingPacks(briefId: string): Promise<TargetingPack[]> {

@@ -72,13 +72,23 @@ function captureLines(component: string): { lines: () => Array<Record<string, un
 describe('classifySmtpFailure (ADR 0994)', () => {
   const table: Array<[string, string]> = [
     ['EAUTH', 'auth'], ['ENOAUTH', 'auth'], ['EOAUTH2', 'auth'],
-    ['ECONNECTION', 'connect'], ['ESOCKET', 'connect'], ['EDNS', 'connect'], ['ETLS', 'connect'], ['EPROXY', 'connect'],
-    ['ECONNREFUSED', 'connect'], ['ECONNRESET', 'connect'], ['ENOTFOUND', 'connect'], ['EHOSTUNREACH', 'connect'], ['ENETUNREACH', 'connect'],
+    ['EDNS', 'connect'], ['ETLS', 'connect'], ['EPROXY', 'connect'],
+    ['ECONNREFUSED', 'connect'], ['ENOTFOUND', 'connect'], ['EAI_AGAIN', 'connect'], ['EHOSTUNREACH', 'connect'], ['ENETUNREACH', 'connect'],
+    // Post-merge review of #7105 — a socket that drops can do so after DATA: not `connect`.
+    ['ECONNECTION', 'other'], ['ESOCKET', 'other'], ['ECONNRESET', 'other'],
     ['ETIMEDOUT', 'timeout'],
     ['EENVELOPE', 'rejected'], ['EMESSAGE', 'rejected'], ['EMAXRECIPIENTS', 'rejected'], ['EREQUIRETLS', 'rejected'],
   ];
   it.each(table)('%s → %s', (code, cls) => {
     expect(classifySmtpFailure(Object.assign(new Error('x'), { code }))).toBe(cls);
+  });
+
+  it('a socket wrapper is `connect` only over a failed dial (nodemailer keeps it as originalCode)', () => {
+    for (const code of ['ESOCKET', 'ECONNECTION']) {
+      expect(classifySmtpFailure({ code, originalCode: 'ECONNREFUSED' }), code).toBe('connect');
+      expect(classifySmtpFailure({ code, originalCode: 'ECONNRESET' }), code).toBe('other');
+      expect(classifySmtpFailure({ code, originalCode: 'toString' }), code).toBe('other');
+    }
   });
 
   it('falls back to the SMTP reply code when the code is unknown or absent', () => {
@@ -169,6 +179,44 @@ describe('sendViaSmtp failure logging (ADR 0994)', () => {
     const [line] = cap.lines();
     expect(line).toMatchObject({ failure: 'timeout', reasonCode: 'smtp_timeout' });
     expect('responseCode' in line!).toBe(false);
+  });
+
+  // ADR 1266 D2 — a socket timeout can come after DATA, so it may have been delivered:
+  // `email_unconfirmed`, which the adapter keeps as an unknown ledger row. A connect,
+  // greeting or TLS timeout sent nothing and stays an ordinary failure.
+  it('a socket timeout is unconfirmed; a connect, greeting or TLS timeout is a plain failure', async () => {
+    const timeout = (timeoutType?: string) => Object.assign(new Error('Timeout'), { code: 'ETIMEDOUT', ...(timeoutType ? { timeoutType } : {}) });
+    expect(await sendViaSmtp(deps(), args, 'tsmtpfc:k-st', throwing(timeout('SOCKET_TIMEOUT')))).toEqual({ sent: false, provider: 'smtp', error: 'email_unconfirmed' });
+    expect(await sendViaSmtp(deps(), args, 'tsmtpfc:k-st2', throwing(timeout()))).toEqual({ sent: false, provider: 'smtp', error: 'email_unconfirmed' });
+    for (const early of ['CONNECT_TIMEOUT', 'GREETING_TIMEOUT', 'UPGRADE_TIMEOUT']) {
+      expect(await sendViaSmtp(deps(), args, `tsmtpfc:k-${early}`, throwing(timeout(early))), early).toEqual({ sent: false, provider: 'smtp', error: 'email_request_failed' });
+    }
+  });
+
+  // Post-merge review of #7105 — a connection that drops after the greeting may have
+  // handed the message over (nodemailer: ESOCKET / ECONNECTION, "Server closed the
+  // connection"). Only a failure that provably came first may be retried.
+  it('a dropped connection is unconfirmed; a failed dial, DNS, TLS, auth or a refusal is a plain failure', async () => {
+    const e = (props: Record<string, unknown>) => Object.assign(new Error('x'), props);
+    for (const [i, dropped] of [{ code: 'ESOCKET', originalCode: 'ECONNRESET' }, { code: 'ECONNECTION' }, { code: 'ECONNRESET' }, { code: 'EPROTOCOL' }, {}].entries()) {
+      expect(await sendViaSmtp(deps(), args, `tsmtpfc:k-drop-${i}`, throwing(e(dropped))), JSON.stringify(dropped)).toEqual({ sent: false, provider: 'smtp', error: 'email_unconfirmed' });
+    }
+    for (const [i, early] of [{ code: 'ESOCKET', originalCode: 'ECONNREFUSED' }, { code: 'ECONNREFUSED' }, { code: 'EDNS' }, { code: 'ETLS' }, { code: 'EAUTH', responseCode: 535 }, { code: 'ECONNECTION', responseCode: 421 }].entries()) {
+      const out = await sendViaSmtp(deps(), args, `tsmtpfc:k-early-${i}`, throwing(e(early)));
+      expect(out.error, JSON.stringify(early)).toBe('email_request_failed');
+    }
+  });
+
+  it('ADR 1266 D1 — every message carries the send tag, and an SES host gets it as a message tag', async () => {
+    const { sendTag } = await import('../src/host/emailSentLedger.js');
+    const seen: Array<{ headers?: Record<string, string> }> = [];
+    const recording: SmtpTransportFactory = () => ({ async sendMail(m: { headers?: Record<string, string> }) { seen.push(m); return { messageId: '<m1@x>' }; } });
+    const out = await sendViaSmtp(deps(), args, 'tsmtpfc:k-tag', recording);
+    expect(out.sent).toBe(true);
+    const tag = sendTag('tsmtpfc:k-tag');
+    expect(tag).toMatch(/^[0-9a-f]{32}$/);
+    expect(seen[0]?.headers).toMatchObject({ 'X-OpenWOP-Send': tag, 'X-SES-MESSAGE-TAGS': `owp_send=${tag}` });
+    expect(JSON.stringify(seen[0]?.headers)).not.toContain('tsmtpfc');
   });
 
   it('a non-egress pre-dial throw logs failure:connect and keeps the email_request_failed code', async () => {

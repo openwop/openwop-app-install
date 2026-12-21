@@ -133,7 +133,10 @@ describe('ctx.features.crm mutation surface', () => {
 
   it('convertContact get-or-creates a company + deal and advances the contact stage', async () => {
     const tenantId = 'tenant-convert-1';
-    const orgId = 'org-1';
+    // ADR 1256 D2 — the surface convert assigns a not-assigned contact to the client
+    // it converts into, so the client must be real (the route's rule).
+    const { createOrg } = await import('../src/host/accessControlService.js');
+    const orgId = (await createOrg({ tenantId, createdBy: 'seed', name: 'Convert client' })).orgId;
     const contact = await createContact({ tenantId, name: 'Lead One', company: 'Acme Co', stage: 'lead' });
     const surface = crmSurface(tenantId);
     const result = (await surface.convertContact!({ contactId: contact.contactId, orgId })) as {

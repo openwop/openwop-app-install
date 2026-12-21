@@ -23,13 +23,16 @@ export default function CampaignKpisTile(_props: DashboardTileProps): JSX.Elemen
 
   const sum = (key: 'impressions' | 'clicks' | 'conversions'): number => data.funnel.reduce((a, r) => a + r[key], 0);
   if (data.funnel.length === 0) return <p className="dash-tile__state muted">{t('campaignEmpty')}</p>;
+  // ANL-17 — no platform reported conversions: say so instead of a 0. An older
+  // server sends no flag; its figure keeps showing as before.
+  const noConversions = data.funnel.every((r) => r.conversionsReported === false);
 
   return (
     <TileStats
       stats={[
         { label: t('campaignImpressions'), value: formatNumber(sum('impressions')) },
         { label: t('campaignClicks'), value: formatNumber(sum('clicks')) },
-        { label: t('campaignConversions'), value: formatNumber(sum('conversions')) },
+        { label: t('campaignConversions'), value: noConversions ? t('notReported') : formatNumber(sum('conversions')) },
       ]}
     />
   );

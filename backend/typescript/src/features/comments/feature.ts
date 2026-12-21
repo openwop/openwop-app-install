@@ -16,10 +16,13 @@ import { onConversationDeleted } from '../../host/conversationLifecycle.js';
 import { onCanvasDeleted } from '../../host/canvasLifecycle.js';
 import { pruneThreadsForDeletedResources, pruneThreadsForResourceAndComposites } from './commentsService.js';
 import { onMediaAssetDeleted } from '../../host/mediaAssetLifecycle.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportCommentsData } from './dataExport.js';
 
 export const commentsFeature: BackendFeature = {
   id: 'comments',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('comments', exportCommentsData); // ADR 0820 §7 / ADR 1157 P1 — read-only export, served after a plan lapse (issue 6184)
     registerCommentsRoutes(deps);
     // CFP-1 — the Content Reviewer agent's real chat tools (comments.list read +
     // comments.post write). Process-wide + inert until the pack allowlists the

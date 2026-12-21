@@ -60,8 +60,11 @@ describe('ADR 1036 D2 — recordOutcome needs workspace:write at the surface flo
   });
 
   it('reads stay at the read tier: a viewer may still list applications', async () => {
+    // An org of its own: the D10 case adds applications to ORG, and cases may run in any order.
+    const org = (await createOrg({ tenantId: T, createdBy: 'owner', name: 'Search reads' })).orgId;
+    await createMember({ orgId: org, tenantId: T, displayName: 'Viewer', subject: 'viewer', roles: ['viewer'] });
     const asViewer = buildFeatureSurfaces({ tenantId: T, runId: 'run-v2', actingUserId: 'viewer' })['job-search']!;
-    await expect(asViewer.listApplications!({ orgId: ORG })).resolves.toMatchObject({ applications: [] });
+    await expect(asViewer.listApplications!({ orgId: org })).resolves.toMatchObject({ applications: [] });
   });
 });
 

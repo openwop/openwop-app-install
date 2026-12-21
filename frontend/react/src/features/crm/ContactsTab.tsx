@@ -34,6 +34,7 @@ import {
   triageContact,
   getCrmRunStatus,
   updateContactFields,
+  getContactAccess,
   type Contact,
   type ContactFieldDef,
   type ContactStage,
@@ -42,6 +43,8 @@ import {
 } from './crmClient.js';
 import { ContactCustomFieldInputs, customFieldInputId, missingRequired, toDraft, toWire, type CustomFieldDraft } from './ContactCustomFields.js';
 import { crmActionError, focusFirst, looksLikeEmail } from './crmUiHelpers.js';
+import type { Org } from './crmOrgClient.js';
+import { AssignContactsBar } from './AssignContactsBar.js';
 
 /** The CRM segment-author copilot (ADR 0265 / CDP-C) — the ADR 0058/0073
  *  deep-link target ("no second chat system"). */
@@ -65,6 +68,17 @@ export function ContactsTab(): JSX.Element {
   const [phone, setPhone] = useState('');
   const [leadSource, setLeadSource] = useState('');
   const [busy, setBusy] = useState(false);
+  // ADR 1256 — contacts per client. `canAssign` = workspace admin (may assign).
+  // `canAddUnassigned` = a member of the workspace itself (may add a contact with
+  // no client; a client's own people must name their client). `writableClients`
+  // = the clients they may add to (null = all). `orgs` names the clients they can
+  // read; a failed read leaves the column showing ids rather than hiding it.
+  const [canAssign, setCanAssign] = useState(false);
+  const [canAddUnassigned, setCanAddUnassigned] = useState(false);
+  const [writableClients, setWritableClients] = useState<readonly string[] | null>(null);
+  const [orgs, setOrgs] = useState<Org[] | null>(null);
+  const [newOrgId, setNewOrgId] = useState<string | null>(null);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   // CRM-UX-7 — the tenant's contact custom-field DEFINITIONS (authored on
   // /crm/fields). A failed read is NOT "this tenant has no custom fields": it
   // would silently drop them from the create form and from every edit modal,
@@ -132,7 +146,12 @@ export function ContactsTab(): JSX.Element {
   const load = useCallback(() => {
     setError(null);
     void listContacts()
-      .then((c) => { if (!cancelledRef.current) setContacts(c); })
+      .then((c) => {
+        if (cancelledRef.current) return;
+        setContacts(c);
+        // A selection must never outlive the rows it names.
+        setSelected((cur) => (cur.size === 0 ? cur : new Set([...cur].filter((id) => c.some((x) => x.contactId === id)))));
+      })
       .catch((err) => {
         if (cancelledRef.current) return;
         // HIGH-1 — a failed read leaves the collection UNKNOWN (`null`), never
@@ -239,6 +258,32 @@ export function ContactsTab(): JSX.Element {
   // the columns memo), which `react-hooks/exhaustive-deps` fails as an error —
   // so `npm run ci`'s lint step was red on this branch before this line.
   const defs = useMemo(() => fieldDefs ?? [], [fieldDefs]);
+  // ADR 1256 — what this person may do with clients. A failed read offers the
+  // least (no bulk assign; the create form lists every client and the server
+  // refuses one they cannot add to), never more.
+  useEffect(() => {
+    let live = true;
+    void getContactAccess().then((a) => {
+      if (!live) return;
+      setCanAssign(a.canAssign); setCanAddUnassigned(a.canAddUnassigned); setWritableClients(a.writableClients); setOrgs(a.clients);
+    }).catch((e: unknown) => { console.warn('[crm] contact access read failed:', e instanceof Error ? e.message : e); });
+    return () => { live = false; };
+  }, []);
+
+  // ADR 1256 D4 — the clients this person may add a contact to. An admin may also
+  // choose "No client" (''); a member must choose one of theirs.
+  const addableOrgs = useMemo(
+    () => (orgs ?? []).filter((o) => writableClients === null || writableClients.includes(o.orgId)),
+    [orgs, writableClients],
+  );
+  const orgName = useCallback((orgId: string | undefined) => {
+    if (!orgId) return t('contactNoClient');
+    return orgs?.find((o) => o.orgId === orgId)?.name ?? orgId;
+  }, [orgs, t]);
+  // The picker's value: the person's choice, else the first client they can add to
+  // (a member), else "No client" (an admin).
+  const chosenOrgId = newOrgId ?? (canAddUnassigned ? '' : addableOrgs[0]?.orgId ?? '');
+
   const add = useCallback(async () => {
     if (!name.trim()) return;
     // CRM-UX-15 — the form is `noValidate`, so this is the email check; it
@@ -263,7 +308,9 @@ export function ContactsTab(): JSX.Element {
     setBusy(true);
     try {
       const custom = toWire(defs, customDraft);
+      if (!chosenOrgId && !canAddUnassigned) { toast.error(t('contactClientRequired')); return; }
       await createContact({
+        ...(chosenOrgId ? { orgId: chosenOrgId } : {}),
         name: name.trim(), stage,
         ...(email.trim() ? { email: email.trim() } : {}),
         ...(company.trim() ? { company: company.trim() } : {}),
@@ -277,7 +324,7 @@ export function ContactsTab(): JSX.Element {
       load();
       toast.success(t('contactAdded'));
     } catch (err) { toast.error(crmActionError(err, 'addFailed')); } finally { setBusy(false); }
-  }, [name, email, company, stage, title, phone, leadSource, defs, customDraft, load, t]);
+  }, [name, email, company, stage, title, phone, leadSource, defs, customDraft, load, t, chosenOrgId, canAddUnassigned]);
 
   const remove = useCallback(async (id: string, name: string) => {
     // CRM-UX-17 — the consequence, from what `deleteContact` actually does.
@@ -483,6 +530,7 @@ export function ContactsTab(): JSX.Element {
     { key: 'phone', header: t('colPhone'), cellClassName: 'muted', render: (c) => c.phone ?? '—' },
     { key: 'leadSource', header: t('colLeadSource'), cellClassName: 'muted', render: (c) => c.leadSource ?? '—' },
     { key: 'stage', header: t('colStage'), render: (c) => <span className="chip">{t(`stage_${c.stage}`)}</span>, sortValue: (c) => c.stage },
+    { key: 'client', header: t('colClient'), render: (c) => (c.orgId ? orgName(c.orgId) : <span className="muted">{orgName(undefined)}</span>), sortValue: (c) => orgName(c.orgId) },
     { key: 'lastTriage', header: t('colLastTriage'), render: (c) => c.lastTriage ? (
       <span className="action-bar">
         {/* ADR 0837 D7 — the recorded result once the run scored the contact;
@@ -514,7 +562,7 @@ export function ContactsTab(): JSX.Element {
         <Button variant="quiet" onClick={() => void remove(c.contactId, c.name)} aria-label={t('deleteRowLabel', { name: c.name })}>{t('common:delete')}</Button>
       </span>
     ) },
-  ], [triage, remove, renderScore, defs, t, pendingRuns, failedRuns]);
+  ], [triage, remove, renderScore, defs, t, pendingRuns, failedRuns, orgName]);
 
   return (
     <div className="u-grid u-gap-4">
@@ -542,6 +590,14 @@ export function ContactsTab(): JSX.Element {
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldTitle')}</span><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t('contactTitlePlaceholder')} /></label>
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldPhone')}</span><input type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={t('contactPhonePlaceholder')} /></label>
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldLeadSource')}</span><input value={leadSource} onChange={(e) => setLeadSource(e.target.value)} placeholder={t('contactLeadSourcePlaceholder')} /></label>
+        {(canAddUnassigned && addableOrgs.length > 0) || addableOrgs.length > 1 ? (
+          <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldClient')}</span>
+            <select value={chosenOrgId} onChange={(e) => setNewOrgId(e.target.value)}>
+              {canAddUnassigned ? <option value="">{t('contactNoClient')}</option> : null}
+              {addableOrgs.map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
+            </select>
+          </label>
+        ) : null}
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldStage')}</span>
           <select value={stage} onChange={(e) => setStage(e.target.value as ContactStage)}>{CONTACT_STAGES.map((s) => <option key={s} value={s}>{t(`stage_${s}`)}</option>)}</select>
         </label>
@@ -700,6 +756,18 @@ export function ContactsTab(): JSX.Element {
                 </div>
               ))}
             </div>
+          );
+        }
+        // ADR 1256 D5 — a workspace admin selects rows to assign them to a client,
+        // once there is a client to assign to. (Selection and the stacked mobile
+        // layout cannot be combined.)
+        if (canAssign && (orgs?.length ?? 0) > 0) {
+          return (
+            <DataTable rows={visibleContacts ?? []} rowKey={(c) => c.contactId} columns={columns} caption={t('captionContacts')} captionRef={captionRef}
+              empty={emptyState} selectable selected={selected} onSelectionChange={setSelected}
+              bulkActions={(rows) => (
+                <AssignContactsBar rows={rows} orgs={orgs} onDone={() => { setSelected(new Set()); load(); }} />
+              )} />
           );
         }
         return (

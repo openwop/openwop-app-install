@@ -18,7 +18,9 @@
  * - every file that marks a caller `'member'` is pinned, so a new door that does
  *   so is a reviewed change;
  * - subject erasure and resource pruning still remove internal comments: they
- *   read the store directly, never through the filtered reader.
+ *   read the store directly, never through the filtered reader;
+ * - issue 6184: the ADR 0820 §7 workspace export door returns every row of the
+ *   workspace (internal included, every org), and nothing from another workspace.
  *
  * Sabotage notes: `visibleToAudience` returning true for every caller reds the
  * non-member cases; dropping the root lookup for replies reds the reply case;
@@ -123,6 +125,34 @@ describe('issue 6109 — internal threads stay internal on read', () => {
     const u = await threads();
     await pruneThreadsForResourceAndComposites(u.tenantId, 'cms_page', u.target.resourceId);
     expect((await __commentsForTenant(u.tenantId)).filter((c) => c.resourceId === u.target.resourceId)).toEqual([]);
+  });
+
+  it('issue 6184 — the workspace export door returns internal and shared threads, every org of the workspace, and no other workspace', async () => {
+    const t = await threads();
+    // A second org in the SAME workspace, with its own thread.
+    const org2 = await t.owner.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Firm two' });
+    const page2 = await t.owner.post<{ pageId: string }>(`/host/openwop-app/cms/orgs/${org2.body.orgId}/pages`, { title: 'Bathroom plan' });
+    const other = await t.owner.post<Comment>(`/host/openwop-app/comments/orgs/${org2.body.orgId}/comments`, { resourceType: 'cms_page', resourceId: page2.body.pageId, body: 'Second org thread.' });
+    expect(other.status, JSON.stringify(other.body)).toBe(201);
+    // Another workspace's thread must never appear.
+    const foreign = await threads();
+    const r = await t.owner.get<{ featureId: string; readOnly: boolean; sections: { comments: Comment[] }; page: { totals: Record<string, number> } }>('/host/openwop-app/export/features/comments');
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.readOnly).toBe(true);
+    const ids = r.body.sections.comments.map((c) => c.commentId);
+    expect([...ids].sort()).toEqual([t.internal, t.internalReply, t.shared, t.sharedReply, other.body].map((c) => c.commentId).sort());
+    expect(r.body.page.totals.comments).toBe(5);
+    // The internal body is there (admin-class door), with the stored fields intact.
+    const internal = r.body.sections.comments.find((c) => c.commentId === t.internal.commentId);
+    expect(internal?.body).toContain('Margin on the cabinets');
+    expect(r.body.sections.comments.find((c) => c.commentId === t.internalReply.commentId)?.parentId).toBe(t.internal.commentId);
+    expect(r.body.sections.comments.every((c) => c.tenantId === t.tenantId)).toBe(true);
+    for (const c of [foreign.internal, foreign.shared]) expect(ids).not.toContain(c.commentId);
+    // Listed for discovery, and the foreign workspace sees only its own rows.
+    const list = await t.owner.get<{ features: string[] }>('/host/openwop-app/export/features');
+    expect(list.body.features).toContain('comments');
+    const f = await foreign.owner.get<{ sections: { comments: Comment[] } }>('/host/openwop-app/export/features/comments');
+    expect(f.body.sections.comments.map((c) => c.commentId).sort()).toEqual([foreign.internal, foreign.internalReply, foreign.shared, foreign.sharedReply].map((c) => c.commentId).sort());
   });
 
   it('every caller marked as a member is a reviewed door', () => {

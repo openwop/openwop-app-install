@@ -186,6 +186,13 @@ last-synced are out of scope (see the correction note at the top).
 >    paused", the pre-0571 behaviour) until its next confirmed write re-stamps it
 >    under the org. The old rows stay tenant-prefixed, so tenant teardown still
 >    reaches them; nothing reads them.
+>
+>    **Follow-up (review of PR 7080):** the org lookup matched ledger rows on
+>    platform and campaign id only. A platform campaign id is unique per ad
+>    account, not per tenant, so with client B's legacy org-less row and client
+>    A's row for the same id on another account, B's stamp landed under A. It
+>    now counts only rows on the written ad account (normalised the way
+>    `orgOwnsAdCampaign` matches; a row with no account id never matches).
 > 2. **D5's staleness missed a failed delivery read.** The sync's attempt is
 >    `partial` when the metrics half lands and the delivery half fails, and the
 >    page only treated `failed` as stale, so "Delivering, as of 3 h ago" showed
@@ -202,6 +209,14 @@ last-synced are out of scope (see the correction note at the top).
 | P1 | D2 Meta + Google readers and mappers; D3 collection; D1 in the sync (route + node lane) | implemented; readers `pending_sandbox` | `adr0571-delivery-state.test.ts` (mapper tables incl. DISAPPROVED / WITH_ISSUES / LEARNING; gate off ⇒ no call; reader off ⇒ `unavailable`, no row; failure ⇒ `delivery:` failure) |
 | P2 | D5 `delivery` results section + ledger chips + staleness tone | implemented | `adr0571-delivery-state.test.ts` (client B never sees client A's state or request stamp for the same platform id; metrics ok + delivery failed ⇒ `partial` sync, `failed` delivery attempt in the section); `dispatchDelivery.test.tsx` (failed read ≠ paused; stale tone, incl. a delivery failure under a `partial` sync) |
 | P3 | D6 attention on rejected/limited; ORCH-G3 closed; 0925 P1 dependency noted | implemented | `adr0571-delivery-state.test.ts` (transition flags once; re-sync adds nothing) |
+
+> **CORRECTED 2026-12-19 (review follow-up, cap check):** ADR 1022's
+> `capTargetOrg` had the flaw this ADR's D4 stamp had: it matched ledger rows on
+> platform and campaign id only, so another client's row for the same id on
+> another ad account named the cap check's org and earned `orgVerified`. It now
+> counts only a row on the written ad account, normalised the way
+> `orgOwnsAdCampaign` matches (a row with no account id never matches).
+> Witness: `ads-campaign-budget.test.ts`.
 
 Open: the sandbox run of both delivery readers (needs the operator's Meta and
 Google test accounts and `OPENWOP_ADS_VERIFIED_DELIVERY_READERS`), and a

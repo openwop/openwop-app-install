@@ -69,6 +69,13 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
   // and ordering therefore stay authoritative. Four destinations leave one
   // stable slot for More, which opens the complete, focus-trapped drawer.
   const mobilePrimary = navGroups.find((group) => group.headerless)?.items.slice(0, 4) ?? [];
+  // A bar item lights for its own page and every page under it (navItemIsActive,
+  // the rail's own rule). When the current page belongs to a destination that is
+  // only in the drawer (or to admin), More lights instead, so the bar always
+  // shows where the person is (Material 3 navigation bar).
+  const barHasCurrent = mobilePrimary.some((item) => navItemIsActive(item, location.pathname) && !lockedFor(item.featureId));
+  const drawerHasCurrent = !barHasCurrent && (isAdminPath(location.pathname)
+    || navGroups.some((group) => group.items.some((item) => navItemIsActive(item, location.pathname))));
   // Per-section collapse (ADR 0139, inverted 2026-07-06: collapsed by default) —
   // explicit expansions remembered per browser in a cookie, keyed by the stable
   // header id (survives renames). The group holding the active route is revealed
@@ -134,7 +141,7 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
         })}
         <Button
           variant="quiet"
-          className={`app-mobile-nav__item${drawerOpen ? ' is-active' : ''}`}
+          className={`app-mobile-nav__item${drawerOpen || drawerHasCurrent ? ' is-active' : ''}`}
           aria-expanded={drawerOpen}
           aria-controls="app-primary-navigation"
           onClick={() => setDrawerOpen(true)}

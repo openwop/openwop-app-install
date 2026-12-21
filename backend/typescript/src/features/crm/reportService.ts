@@ -3,6 +3,7 @@
  * + totals/win-rate + aging + trend snapshots + stage conversions, in a single
  * fetch (rate-limit-friendly — no dashboard fan-out).
  */
+import { canSeeContact, contactViewer } from './contactVisibility.js';
 import { OpenwopError } from '../../types.js';
 import { CONTACT_STAGES, listContacts } from './contactsService.js';
 import { type CrmSnapshot, getOrCreateDefaultPipeline, getPipeline, listActivities, listCrmSnapshots, listDeals, listStageHistoryForPipeline } from './crmEntitiesService.js';
@@ -46,8 +47,11 @@ export async function computePipelineReport(tenantId: string, orgId: string, pip
   const pipeline = pipelineId ? await getPipeline(tenantId, orgId, pipelineId) : await getOrCreateDefaultPipeline(tenantId, orgId);
   if (!pipeline) throw new OpenwopError('not_found', 'Pipeline not found in this org.', 404, { pipelineId });
 
-  // Funnel: tenant contacts (rolodex), excluded tombstones already baked into listContacts.
-  const contacts = await listContacts(tenantId);
+  // Funnel (ADR 1256 D2): a client's report counts that client's contacts; the
+  // workspace root's report counts every contact the viewer can see. Tombstones are
+  // already excluded by listContacts.
+  const viewer = await contactViewer(tenantId, viewerSubject);
+  const contacts = (await listContacts(tenantId)).filter((c) => (orgId === tenantId ? canSeeContact(viewer, c) : c.orgId === orgId));
   const funnel = CONTACT_STAGES.map((stage) => ({ stage, count: contacts.filter((c) => c.stage === stage).length }));
 
   // ADR 0272 P4 — scope the deal enumeration to the viewer so a territory-scoped

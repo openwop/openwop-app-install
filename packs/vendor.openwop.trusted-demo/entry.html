@@ -8,17 +8,111 @@
     <meta charset="utf-8" />
     <title>Trusted demo (sandbox fallback)</title>
     <style>
-      body { font-family: system-ui, sans-serif; margin: 1rem; color: inherit; }
-      .note { opacity: 0.75; font-size: 0.9rem; }
+    /* Inline only: the deny-egress CSP forbids remote stylesheets and fonts.
+       Material 3 look with this page's own neutral defaults. The --c-* names are
+       private to this page, not a contract. Light/dark follows the host's RFC 0117
+       `host.themeChanged` ({ theme }) when it arrives, else prefers-color-scheme. */
+    :root {
+      color-scheme: light;
+      --c-primary: #3d5f90; --c-on-primary: #ffffff;
+      --c-primary-container: #d5e3ff; --c-on-primary-container: #001b3c;
+      --c-secondary-container: #dae2f9; --c-on-secondary-container: #131c2b;
+      --c-tertiary-container: #ffdea8; --c-on-tertiary-container: #271900;
+      --c-success-container: #a3f5b5; --c-on-success-container: #00210c;
+      --c-error-container: #ffdad6; --c-on-error-container: #410002;
+      --c-surface: #f9f9ff; --c-on-surface: #191c20; --c-on-surface-variant: #44474e;
+      --c-surface-low: #f3f3fa; --c-surface-container: #ededf4; --c-surface-high: #e7e8ee;
+      --c-outline: #74777f; --c-outline-variant: #c4c6d0;
+      --c-hover: rgb(25 28 32 / 0.08);
+      --shape-sm: 8px; --shape-md: 12px; --shape-full: 999px;
+      --font: Roboto, "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --c-primary: #a7c8ff; --c-on-primary: #04305f;
+      --c-primary-container: #224777; --c-on-primary-container: #d5e3ff;
+      --c-secondary-container: #3e4759; --c-on-secondary-container: #dae2f9;
+      --c-tertiary-container: #5d4200; --c-on-tertiary-container: #ffdea8;
+      --c-success-container: #00522a; --c-on-success-container: #a3f5b5;
+      --c-error-container: #93000a; --c-on-error-container: #ffdad6;
+      --c-surface: #111318; --c-on-surface: #e1e2e8; --c-on-surface-variant: #c4c6d0;
+      --c-surface-low: #191c20; --c-surface-container: #1d2024; --c-surface-high: #282a2f;
+      --c-outline: #8e9099; --c-outline-variant: #44474e;
+      --c-hover: rgb(225 226 232 / 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        color-scheme: dark;
+        --c-primary: #a7c8ff; --c-on-primary: #04305f;
+        --c-primary-container: #224777; --c-on-primary-container: #d5e3ff;
+        --c-secondary-container: #3e4759; --c-on-secondary-container: #dae2f9;
+        --c-tertiary-container: #5d4200; --c-on-tertiary-container: #ffdea8;
+        --c-success-container: #00522a; --c-on-success-container: #a3f5b5;
+        --c-error-container: #93000a; --c-on-error-container: #ffdad6;
+        --c-surface: #111318; --c-on-surface: #e1e2e8; --c-on-surface-variant: #c4c6d0;
+        --c-surface-low: #191c20; --c-surface-container: #1d2024; --c-surface-high: #282a2f;
+        --c-outline: #8e9099; --c-outline-variant: #44474e;
+        --c-hover: rgb(225 226 232 / 0.08);
+      }
+    }
+    html { background: var(--c-surface); }
+    body {
+      margin: 0; padding: 16px;
+      font: 400 14px/20px var(--font); letter-spacing: 0.016em;
+      color: var(--c-on-surface); background: var(--c-surface);
+    }
+    code { font-family: var(--font-mono); font-size: 0.92em; }
+    .title { font: 400 22px/28px var(--font); letter-spacing: 0; margin: 0 0 4px; }
+    .overline { font: 500 12px/16px var(--font); letter-spacing: 0.04em; color: var(--c-on-surface-variant); margin: 0 0 12px; }
+    .card { background: var(--c-surface-low); border: 1px solid var(--c-outline-variant); border-radius: var(--shape-md); overflow: hidden; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 12px;
+      border-radius: var(--shape-sm); font: 500 12px/16px var(--font); letter-spacing: 0.04em;
+      background: var(--c-surface-high); color: var(--c-on-surface-variant);
+    }
+    .supporting { font: 400 12px/16px var(--font); letter-spacing: 0.03em; color: var(--c-on-surface-variant); max-width: 72ch; }
+
+    .card { padding: 16px; max-width: 72ch; }
+    .card strong { display: block; font: 500 16px/24px var(--font); letter-spacing: 0.009em; margin: 0 0 8px; }
+    .chip { margin: 0 0 12px; background: var(--c-secondary-container); color: var(--c-on-secondary-container); }
+    .note { margin: 0; color: var(--c-on-surface-variant); }
     </style>
   </head>
   <body>
-    <strong>Trusted demo plugin — sandbox fallback</strong>
-    <p class="note">
-      The trusted lane is off (or verification did not pass), so this pack is
-      running in the Tier-2 sandbox: opaque origin, deny-egress CSP, host-RPC
-      allowlist only. Enable the <code>trusted-plugins</code> toggle with the
-      publisher key pinned to see the main-frame (Tier-1) mount.
-    </p>
+    <div class="card">
+      <span class="chip">Sandbox · Tier 2</span>
+      <strong>Trusted demo plugin — sandbox fallback</strong>
+      <p class="note">
+        The trusted lane is off (or verification did not pass), so this pack is
+        running in the Tier-2 sandbox: opaque origin, deny-egress CSP, host-RPC
+        allowlist only. Enable the <code>trusted-plugins</code> toggle with the
+        publisher key pinned to see the main-frame (Tier-1) mount.
+      </p>
+    </div>
+    <script>
+      // RFC 0117 host.themeChanged: { theme: 'light' | 'dark' }, from the host only.
+      // openwop-app also sends x-openwop-app.themeTokens (a host extension, ADR 1267) with
+      // its brand colour roles and shapes; another host never does, and this page keeps
+      // its own defaults. Only the roles below are applied.
+      var ROLES = ['primary', 'on-primary', 'primary-container', 'on-primary-container',
+        'secondary-container', 'on-secondary-container', 'surface', 'on-surface',
+        'on-surface-variant', 'surface-low', 'surface-container', 'surface-high',
+        'outline', 'outline-variant', 'hover'];
+      var SHAPES = ['shape-sm', 'shape-md', 'shape-full'];
+      window.addEventListener('message', function (ev) {
+        var m = ev.data;
+        if (ev.source !== parent || !m || m.openwop !== 'ui-plugin/1' || m.type !== 'event') return;
+        var root = document.documentElement;
+        if (m.event === 'host.themeChanged') {
+          var t = m.data && m.data.theme;
+          if (t === 'light' || t === 'dark') root.setAttribute('data-theme', t);
+        } else if (m.event === 'x-openwop-app.themeTokens') {
+          var tokens = (m.data && m.data.tokens) || {};
+          ROLES.forEach(function (r) { if (typeof tokens[r] === 'string') root.style.setProperty('--c-' + r, tokens[r]); });
+          SHAPES.forEach(function (r) { if (typeof tokens[r] === 'string') root.style.setProperty('--' + r, tokens[r]); });
+        }
+      });
+    </script>
   </body>
 </html>

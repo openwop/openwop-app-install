@@ -14,12 +14,13 @@ import { getBrief, listBriefs, markKernelReview, setKernel, validateBrief } from
 import { assembleBriefContextText } from './briefContext.js';
 import { listVocEvidence, persistVocEvidence, validateVocCandidate, type VocEvidenceInput, type VocSentiment, VOC_SENTIMENTS } from './vocService.js';
 import { listAngles, persistAngles, deleteAngle, validateAngleCandidate, type AngleCandidateInput } from './angleService.js';
-import { emitCandidateHooks, listHooks, type HookStatus, HOOK_STATUSES } from './hookBankService.js';
+import { emitCandidateHooks, emitCopyBankLines, listHooks, type CopyBankLineInput, type HookStatus, HOOK_STATUSES } from './hookBankService.js';
 import { getTargetingPack, listTargetingPacks, persistTargetingPack, validateTargetingCandidate, isTargetingPlatform, type TargetingCandidateInput } from './targetingService.js';
 import { OpenwopError } from '../../types.js';
 import { runOrgScopeFilter } from '../../host/accessControlService.js';
 import type { Scope } from '../../host/accessControlService.js';
 import type { CampaignBrief, MessagingKernel } from './types.js';
+import { presentOffer } from './offer.js';
 
 export function buildCampaignBriefSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
@@ -135,6 +136,10 @@ export function buildCampaignBriefSurface(scope: BundleScope): FeatureSurface {
           // test/campaign-brief-kb-integration.test.ts pins every pack read.
           competitors: brief.competitors ?? [],
           personaIds: brief.personaIds ?? [],
+          // CMP-05 (ADR 1273) — the channels pack checks the copy's offer terms against it.
+          // Money rides as the host's exact major-unit strings (ISO 4217 exponents), so
+          // the pack never converts minor units itself.
+          offer: presentOffer(brief.offer),
         },
         // The kernel (ADR 0156) — channel generators (ADR 0157) echo it.
         // ADR 1020 D8 — a STALE kernel (the brief changed after it was approved)
@@ -285,6 +290,24 @@ export function buildCampaignBriefSurface(scope: BundleScope): FeatureSurface {
         skippedExistingHooks += r.skippedExisting.length;
       }
       return { angles: survivors, droppedFindings: dropped, emittedHooks, skippedExistingHooks, hookEmissionErrors };
+    },
+
+    /**
+     * ADR 1270 D3 — the generate-copy-bank node's write. The brief is read with
+     * write access in its org; each line's format and length are re-checked here
+     * (never trusted from the node), and each lands in the ORG bank as a
+     * `candidate` hook pointing back at the brief. A line already in the bank is
+     * reported, not re-added. Candidates feed nothing back into generation: only
+     * a person's promotion to `tested` does.
+     */
+    persistCopyBank: async (args) => {
+      const briefId = str(args.briefId);
+      const brief = await scopedBrief(briefId, optStr(args.orgId), 'workspace:write');
+      if (!brief) throw notFound(briefId);
+      const lines = Array.isArray(args.lines) ? (args.lines as CopyBankLineInput[]) : [];
+      const r = await emitCopyBankLines(tenantId, brief.orgId, briefId, lines, scope.actingUserId ?? 'agent');
+      const line = (h: { id: string; text: string; format: string }) => ({ id: h.id, text: h.text, format: h.format });
+      return { emitted: r.emitted.map(line), alreadyInBank: r.alreadyInBank, refused: r.refused, errors: r.errors };
     },
 
     // ── ADR 0403 Phase 3 — targeting packs ──────────────────────────────────

@@ -194,10 +194,7 @@ export function AvatarEditor({
                 onDragLeave={() => setDragOver(false)}
                 onDrop={(e) => { e.preventDefault(); setDragOver(false); acceptFile(e.dataTransfer.files?.[0]); }}
                 className="avatared-dropzone"
-                style={{
-                  border: `2px dashed ${dragOver ? 'var(--clay-text)' : 'var(--rule)'}`,
-                  background: dragOver ? 'var(--paper-2)' : 'transparent',
-                }}
+                data-dragover={dragOver || undefined}
               >
                 {currentAvatarUrl ? (
                   <img src={currentAvatarUrl} alt="" className="avatared-current-thumb" />

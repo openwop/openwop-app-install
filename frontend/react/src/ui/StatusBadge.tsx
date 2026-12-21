@@ -7,6 +7,8 @@
  * classes that actually carry color (`.status-badge.completed` etc.).
  */
 
+import { ActivityIcon, BanIcon, CheckIcon, ClockIcon, PauseIcon, XIcon } from './icons/index.js';
+
 const KNOWN = new Set(['completed', 'failed', 'cancelled', 'waiting-approval', 'waiting-input', 'paused', 'running']);
 
 /** Map a run/agent status to the global.css status class that colors it.
@@ -24,6 +26,17 @@ export function statusTone(status: string): string {
   return '';
 }
 
+/** The icon beside the words (ADR 1267): a tone reads without its colour. */
+function ToneIcon({ tone }: { tone: string }): JSX.Element | null {
+  if (tone === 'completed') return <CheckIcon size={12} />;
+  if (tone === 'failed') return <XIcon size={12} />;
+  if (tone === 'cancelled') return <BanIcon size={12} />;
+  if (tone === 'paused') return <PauseIcon size={12} />;
+  if (tone === 'running') return <ActivityIcon size={12} />;
+  if (tone === 'waiting-approval' || tone === 'waiting-input') return <ClockIcon size={12} />;
+  return null;
+}
+
 export function StatusBadge({
   status,
   label,
@@ -39,6 +52,7 @@ export function StatusBadge({
   const tone = statusTone(status);
   return (
     <span className={`status-badge${tone ? ` ${tone}` : ''}${className ? ` ${className}` : ''}`} style={style}>
+      <ToneIcon tone={tone} />
       {label ?? status}
     </span>
   );

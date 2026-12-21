@@ -27,7 +27,11 @@ import { gcloudStorageSync } from './lib/gcloud-storage.mjs';
 
 export const MAX_LINES = 20000;
 export const PREFIX = 'diagnostics/stage-times';
-const NAME = /^(stage-times|gate-verdicts)-([A-Za-z0-9][A-Za-z0-9._-]*)\.tsv$/;
+const NAME = /^(stage-times|gate-verdicts|blame)-([A-Za-z0-9][A-Za-z0-9._-]*)\.tsv$/;
+// The train-blame log (ADR 1253 D3 / P4) lives in the Tracegate ledger, not the git dir.
+// Shared beside the timing logs so `train-blame.mjs score --ledger <shared-logs> --host <h>`
+// can score the gate host's red trains from any machine.
+const LEDGER_LOGS = /^blame-/;
 
 /** Pure: which files in a directory listing are this host's logs. Never another host's copy. */
 export function ownLogs(names, host) {
@@ -58,8 +62,14 @@ function main(argv) {
     if (cmd === 'push') {
       const host = hostname().split('.')[0];
       let n = 0;
-      for (const f of ownLogs(readdirSync(dir), host)) {
-        const body = tail(readFileSync(join(dir, f), 'utf8'));
+      const ledger = process.env.OPENWOP_TRACEGATE_LEDGER || join(dir, 'tracegate');
+      let ledgerNames = []; try { ledgerNames = readdirSync(ledger); } catch { /* no ledger on this machine */ }
+      const files = [
+        ...ownLogs(readdirSync(dir), host).filter((f) => !LEDGER_LOGS.test(f)).map((f) => [f, join(dir, f)]),
+        ...ownLogs(ledgerNames, host).filter((f) => LEDGER_LOGS.test(f)).map((f) => [f, join(ledger, f)]),
+      ];
+      for (const [f, src] of files) {
+        const body = tail(readFileSync(src, 'utf8'));
         if (!body) continue;
         writeFileSync(join(tmp, f), body);
         const r = gs(['cp', join(tmp, f), `gs://${bucket}/${PREFIX}/${f}`]);

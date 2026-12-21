@@ -154,3 +154,46 @@ test('summarize: only complete runs of the asked mode count, slowest first', () 
   assert.equal(out.stages.find((s) => s.name === 'tsc').share, 0.12);
   assert.equal(summarize(parse(text), { mode: 'quick' }).runs, 1);
 });
+
+test('the Tracegate daemon writes prove rows: lane totals, file counts and a run total; none before a run begins', () => {
+  // The REAL block from scripts/tracegate-daemon.sh, so an edit there is what runs here.
+  const D = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'tracegate-daemon.sh'), 'utf8').split('\n');
+  const a = D.findIndex((l) => /^DAEMON_ST_RUN=""; DAEMON_ST_MODE=""; DAEMON_ST_T0=0$/.test(l));
+  const b = D.findIndex((l, i) => i > a && /^daemon_st_row\(\) \{/.test(l));
+  assert.ok(a >= 0 && b > a, 'tracegate-daemon.sh no longer has the stage-times block');
+  const end = D.findIndex((l, i) => i > b && /^\}$/.test(l));
+  const block = D.slice(a, end + 1).join('\n');
+  const repo = mkdtempSync(join(tmpdir(), 'stage-times-daemon-'));
+  try {
+    execFileSync('git', ['init', '-q', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'x']);
+    mkdirSync(join(repo, 'scripts', 'lib'), { recursive: true });
+    copyFileSync(LIB, join(repo, 'scripts', 'lib', 'stage-times.sh'));
+    const script = `set -uo pipefail
+ROOT=${JSON.stringify(repo)}; WORK=${JSON.stringify(repo)}
+${block}
+t=$(date +%s)
+daemon_st_row lane-total backend "$t" 9 0
+daemon_st_begin prove
+daemon_st_row lane-total backend "$t" 300 0
+daemon_st_row files backend "$t" 42 0
+daemon_st_row lane-total frontend "$t" 100 1
+daemon_st_row run-total total "$t" 400 1
+`;
+    const r = spawnSync('bash', ['-c', script], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    const file = readdirSync(join(repo, '.git')).find((f) => f.startsWith('stage-times-'));
+    const rows = parse(readFileSync(join(repo, '.git', file), 'utf8'));
+    assert.deepEqual(rows.map((x) => [x.mode, x.kind, x.name, x.secs, x.rc]), [
+      ['prove', 'lane-total', 'backend', 300, 0], ['prove', 'files', 'backend', 42, 0],
+      ['prove', 'lane-total', 'frontend', 100, 1], ['prove', 'run-total', 'total', 400, 1],
+    ]);
+    assert.match(rows[0].head, /^[0-9a-f]{12}$/);
+    const out = summarize(rows, { mode: 'prove' });
+    assert.equal(out.runs, 1);
+    assert.equal(out.stages.find((s) => s.kind === 'files').share, 0);
+    assert.equal(out.stages.find((s) => s.kind === 'lane-total' && s.name === 'backend').share, 0.75);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});

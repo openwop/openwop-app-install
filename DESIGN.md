@@ -127,6 +127,63 @@ Rules for a brand:
 
 Pinned by `styles/__tests__/appShellTokens.test.ts`.
 
+**Material 3 app look (ADR 1267).** `styles/primitives/material3.css` draws the
+signed-in app's fields, sections, buttons, banners and status chips in Material 3
+shapes. Every rule is app-scoped (`:where(body:has(.app-shell, .app-gate))`, no
+added specificity), so the public site keeps its look and a feature's own class
+still wins. Thirteen more brand-facing tokens drive it. Unlike the table above
+they are **set** on `:root`, so a stock install draws the new look; a brand
+overrides any of them on `:root` the same way. The colours mix from the palette
+(`in oklab`), so they follow dark mode and a re-branded `--clay` without a
+per-theme copy. `styles/primitives/material3-controls.css` (wave 2) adds tabs,
+segmented buttons, the step rail, text and icon buttons (`<IconButton variant>`:
+standard, filled, tonal, outlined), assist/filter/input chips, the chat launcher
+as an extended FAB, and state layers on every button; it reads the wave-2 tokens
+below and the same container colours (ADR 1267 "Wave 2: controls").
+
+| Set this | Stock value | Read by |
+|---|---|---|
+| `--app-field-height` | `48px` | min height of text inputs, selects, textareas, `.ui-input`; the inline form rows' `--control-block` |
+| `--app-field-radius` | `4px` | field corners, the combobox menu |
+| `--app-field-outline` | `--rule-control` if set, else `--ink` 50% over `--paper` (3:1+ in both themes) | field border at rest; the outlined button's border |
+| `--app-field-outline-hover` | `--ink` | field border on hover |
+| `--app-section-radius` | `12px` | `<details>` expansion panels, `.alert` banners |
+| `--app-button-radius` | `--app-radius-pill` | filled, tonal and outlined buttons |
+| `--app-container` · `--app-on-container` | `--clay` 18% over `--paper` · `--clay-text` 60% over `--ink` | tonal button (`.btn-accent`), info banner, the active combobox option |
+| `--app-container-2` · `--app-on-container-2` | `--clay` 7% over `--paper-2` · `--ink` | a banner with no tone |
+| `--app-surface-low` | `--paper-2` 45% over `--paper` | expansion-panel surface, disabled fields |
+| `--app-surface-container` | `--paper-2` | the combobox menu |
+| `--app-state-hover` | `--ink` 7% over transparent | hover layer on panel summaries, outlined buttons, menu rows |
+
+**Wave 2 tokens (ADR 1267).** Set on `:root` with these stock values for the
+Material 3 component layers (`styles/primitives/material3-*.css`). Like the table
+above they mix from the palette, so only `--app-scrim` carries a dark value.
+
+| Set this | Stock value (light · dark) | For |
+|---|---|---|
+| `--app-shape-xs` · `-sm` · `-md` · `-lg` · `-xl` · `-full` | `4px` · `8px` · `12px` · `16px` · `28px` · `999px` | M3 corner scale: menus · chips · cards · sheets · dialogs · pills |
+| `--app-elev-0` … `--app-elev-3` | `none`; two-layer shadows from `--ink-shadow` (key 1–3px + ambient at 50%) | flat · cards · menus/popovers · dialogs |
+| `--app-state-focus` · `-pressed` · `-dragged` | `--ink` 10% · 10% · 16% over transparent | state layers (with `--app-state-hover` 7%) |
+| `--app-surface-high` · `--app-surface-highest` | `--ink` 4% · 8% over `--paper-2` (darker in light, lighter in dark) | dialogs, sheets, menus · filled fields, search bar, switch track |
+| `--app-outline-variant` | `--ink` 16% over `--paper` | dividers, card outlines (decorative; not a control boundary) |
+| `--app-scrim` | `--ink` 32% over transparent · `--paper` 64% over transparent | behind dialogs, modal sheets, the modal drawer |
+| `--app-line-body` · `--app-line-title` | `1.5` · `1.3` | line heights |
+| `--app-weight-title` · `--app-weight-label` | `600` · `500` | title and label weights |
+| `--app-tracking-label` · `--app-measure` | `0.01em` · `72ch` | label tracking · prose line length |
+| `--app-ease` · `--app-dur-short` · `--app-dur-medium` | `cubic-bezier(0.2, 0, 0, 1)` · `150ms` · `250ms` | M3 standard motion (rules honour `prefers-reduced-motion`) |
+| `--app-nav-item-height` · `--app-list-item-height` · `--app-top-bar-height` | `48px` · `56px` · `64px` | drawer items · list rows · top app bar |
+| `--app-dialog-radius` · `--app-card-radius` | `--app-shape-xl` · `--app-shape-md` | dialog and card corners |
+
+What it does, in short: fields are outlined with the label **above** (13px medium
+`--ink-2`, sentence case; `--app-label-font`/`--app-label-case` still win), a 2px
+focus outline inside the box, errors from `aria-invalid`; a plain `<details>` is a
+panel with a 56px summary and a chevron that turns when open (menus, `fp-*`, the
+self-styled ones and summaries with a component class are left alone); filled,
+tonal (`.btn-accent`) and outlined (`.secondary`) buttons are 40px pills;
+`.alert`/`<Notice>` is a tonal banner (`<Notice title actions>` adds a bold first
+line and buttons); `.status-badge` is an 8px tonal chip with a tone icon from
+`<StatusBadge>`. Labels inside the border are not offered: that needs markup.
+
 **Button color hierarchy.** Primary actions fill with the brand clay; they are **never** an inverted ink slab. The default `<button>` (and the `.primary`/`.btn-primary` aliases) IS the primary — `--clay-strong` fill + `--color-on-scrim` (white) text, AA-safe in both themes, the same treatment as `.btn-accent-solid`. (It previously filled `--ink`, which rendered as a harsh near-black-on-cream slab in light and a near-white-on-dark slab in dark — that is now forbidden.) Hierarchy: **`.btn-accent-solid` / default `button`** (clay solid — page CTA, submit, queue Approve) > `.btn-accent` (clay-soft — in-row primaries) > `.secondary` (outline — neutral/cancel) > `.btn-ghost`/`.ghost` (transparent — recessive/inline/icon-only). A non-primary action MUST opt into `.secondary` or `.btn-ghost`; grouped toggles (`.segmented`, `.tabs`, `.mt-filter`) are styled by their container and override the default fill.
 
 **App-functional tokens** (`--color-success`/`-warning`/`-danger`/`-ai`/`-info`) are defined in §3 — they surface run state, which only this app has. **Legacy aliases are RETIRED** (§4) — canonical names only; `check-legacy-aliases` fails any reference. Status colors are **functional, not brand**.

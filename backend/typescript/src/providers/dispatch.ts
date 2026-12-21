@@ -1148,16 +1148,35 @@ async function resolveLargeAudioForGemini(messages: readonly ChatMessage[], apiK
 }
 
 /** One Gemini thinkingConfig shape on the dispatchGoogle ladder (see there). */
-type GoogleThinkingShape = 'budget0' | 'levelMinimal' | 'includeThoughts' | 'none';
+export type GoogleThinkingShape = 'budget0' | 'levelMinimal' | 'includeThoughts' | 'none';
 const GOOGLE_THINKING_MEMO_MAX = 256;
 /** Per-process memo: `${model}|on|off` → the ladder rung Google last accepted.
  *  Not durable and not part of any replay key — it only skips round trips a
  *  model is already known to reject. Bounded: model ids can be caller-supplied. */
 const googleThinkingShapeMemo = new Map<string, GoogleThinkingShape>();
-function rememberGoogleThinkingShape(key: string, shape: GoogleThinkingShape): void {
+export function rememberGoogleThinkingShape(key: string, shape: GoogleThinkingShape): void {
   if (!googleThinkingShapeMemo.has(key) && googleThinkingShapeMemo.size >= GOOGLE_THINKING_MEMO_MAX) googleThinkingShapeMemo.clear();
   googleThinkingShapeMemo.set(key, shape);
 }
+/** The thinking ladder for a Gemini model (see `dispatchGoogle`): the shapes in order,
+ *  the memo key, and the rung to start on. Shared by the chat and the tool-round
+ *  dispatchers, so a model's known shape is learned once. */
+export function googleThinkingPlan(model: string, thinkingEnabled: boolean): { ladder: GoogleThinkingShape[]; memoKey: string; start: number; isReasoningModel: boolean } {
+  const isReasoningModel = (model.includes('2.5-') && !model.includes('-lite')) || /gemini-3[.-]/.test(model);
+  const on = isReasoningModel && thinkingEnabled;
+  const ladder: GoogleThinkingShape[] = !isReasoningModel ? ['none'] : on ? ['includeThoughts', 'none'] : ['budget0', 'levelMinimal', 'none'];
+  const memoKey = `${model}|${on ? 'on' : 'off'}`;
+  const memo = googleThinkingShapeMemo.get(memoKey);
+  return { ladder, memoKey, start: memo ? Math.max(0, ladder.indexOf(memo)) : 0, isReasoningModel };
+}
+/** The `generationConfig.thinkingConfig` a ladder shape sends, if any. */
+export function googleThinkingConfig(shape: GoogleThinkingShape): Record<string, unknown> | undefined {
+  return shape === 'budget0' ? { thinkingBudget: 0 }
+    : shape === 'levelMinimal' ? { thinkingLevel: 'minimal' }
+      : shape === 'includeThoughts' ? { includeThoughts: true }
+        : undefined;
+}
+
 /** Test seam: forget every memoised shape. */
 export function resetGoogleThinkingShapeMemoForTests(): void { googleThinkingShapeMemo.clear(); }
 
@@ -1191,9 +1210,8 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
   // 2.5-flash-lite). Live-verified 2026-06-23: gemini-3-flash-preview returns EMPTY
   // (finishReason MAX_TOKENS) at a low maxOutputTokens without thinkingBudget:0, and
   // 3.1-flash-lite accepts thinkingBudget:0 without error. So no `-lite` exclusion for 3.x.
-  const isReasoningModel =
-    (req.model.includes('2.5-') && !req.model.includes('-lite')) ||
-    /gemini-3[.-]/.test(req.model);
+  const plan = googleThinkingPlan(req.model, (req.reasoningVerbosity ?? 'off') !== 'off');
+  const { isReasoningModel, ladder, memoKey } = plan;
   const thinkingEnabled = isReasoningModel && (req.reasoningVerbosity ?? 'off') !== 'off';
 
   // Gemini 3.x models disagree about thinking parameters. MEASURED 2026-09-16
@@ -1227,10 +1245,6 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
   // INVALID_ARGUMENT unrelated to thinking (a bad schema, an unsupported part)
   // walks every rung before it surfaces — up to three unbilled 400 round trips of
   // latency, and nothing is memoised on that path.
-  const ladder: GoogleThinkingShape[] = !isReasoningModel
-    ? ['none']
-    : thinkingEnabled ? ['includeThoughts', 'none'] : ['budget0', 'levelMinimal', 'none'];
-  const memoKey = `${req.model}|${thinkingEnabled ? 'on' : 'off'}`;
   // ADR 0912 (Book AI P22) — native JSON. Grounding tools and controlled
   // generation do not combine, so a web-search turn keeps the prompt hint. A
   // schema the Gemini projection cannot express faithfully (a free-form member,
@@ -1255,10 +1269,7 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
           maxOutputTokens: req.maxTokens ?? ((thinkingEnabled || (shape === 'none' && isReasoningModel)) ? 8192 : 4096),
           ...(jsonMode !== 'none' ? { responseMimeType: 'application/json' } : {}),
           ...(jsonMode === 'schema' ? { responseSchema } : {}),
-          ...(shape === 'budget0' ? { thinkingConfig: { thinkingBudget: 0 } }
-            : shape === 'levelMinimal' ? { thinkingConfig: { thinkingLevel: 'minimal' } }
-              : shape === 'includeThoughts' ? { thinkingConfig: { includeThoughts: true } }
-                : {}),
+          ...(googleThinkingConfig(shape) ? { thinkingConfig: googleThinkingConfig(shape) } : {}),
         },
       });
   const send = (shape: GoogleThinkingShape): Promise<Response> => fetchWith429Retry(() => fetch(url, {
@@ -1267,8 +1278,7 @@ async function dispatchGoogle(req: DispatchRequest): Promise<DispatchResult> {
     body: buildBody(shape),
     ...(req.signal ? { signal: req.signal } : {}),
   }), req.signal, { provider: 'google', model: req.model, req });
-  const memoShape = googleThinkingShapeMemo.get(memoKey);
-  let rung = memoShape ? Math.max(0, ladder.indexOf(memoShape)) : 0;
+  let rung = plan.start;
   let res = await send(ladder[rung]!);
   while (!res.ok && res.status === 400 && (ladder[rung] !== 'none' || jsonMode === 'schema')) {
     const errText = await res.text().catch(() => '');

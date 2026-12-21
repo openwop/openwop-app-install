@@ -11,12 +11,13 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@testing-library/react';
 import { Button } from '../Button.js';
 import { InlineState, EmptyRow } from '../InlineState.js';
+import { announce } from '../announce.js';
+import { IconButton } from '../IconButton.js';
 
 vi.mock('../announce.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../announce.js')>();
   return { ...mod, announce: vi.fn() };
 });
-import { announce } from '../announce.js';
 
 afterEach(() => {
   cleanup();
@@ -92,3 +93,24 @@ describe('InlineState', () => {
     expect(td?.colSpan).toBe(4);
   });
 });
+
+// ── Folded from src/ui/__tests__/iconButtonVariant.test.tsx (test-file cap) ──
+{
+/** <IconButton variant> (ADR 1267 wave 2): a Material 3 treatment class beside the caller's class; standard adds none. */
+
+describe('IconButton variant', () => {
+  it('defaults to the standard icon-button with no variant class', () => {
+    render(<IconButton label="Search" icon={<svg />} />);
+    expect(screen.getByRole('button', { name: 'Search' }).className).toBe('icon-button');
+  });
+
+  it('adds icon-button--<variant> beside the class, and keeps a caller class', () => {
+    render(<>
+      <IconButton label="Filled" variant="filled" icon={<svg />} />
+      <IconButton label="Tonal" variant="tonal" className="btn-ghost" icon={<svg />} />
+    </>);
+    expect(screen.getByRole('button', { name: 'Filled' }).className).toBe('icon-button icon-button--filled');
+    expect(screen.getByRole('button', { name: 'Tonal' }).className).toBe('btn-ghost icon-button--tonal');
+  });
+});
+}

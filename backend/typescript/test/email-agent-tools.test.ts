@@ -29,8 +29,9 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createOrg, listOrgs } from '../src/host/accessControlService.js';
 import {
-  getCampaign, getTemplate, setEmailSender, createTemplate, createCampaign, sendCampaign,
+  getCampaign, getTemplate, setEmailSender, createTemplate, createCampaign, sendCampaign, updateTemplate, type EmailTemplate,
 } from '../src/features/email/emailService.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
 
 const TENANT = 'default';
 
@@ -194,14 +195,113 @@ describe('CFP-1 — save-draft: validate → persist a DRAFT, never a send', () 
     await setEmail('on');
     const p = provider({ actingUserId: 'u-1', runId: 'run-update' });
     const created = JSON.parse((await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { subject: 'v1', body: 'first' } })).content) as { campaignId: string };
-    const upd = await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { campaignId: created.campaignId, subject: 'v2', body: 'second' } });
-    expect(upd.isError).toBeFalsy();
-    expect(JSON.parse(upd.content)).toMatchObject({ campaignId: created.campaignId, updated: true });
+    // AGT-07 — read first: get-campaign gives the version the save must name.
+    const read = JSON.parse((await p.executeTool({ name: EMAIL_GET_CAMPAIGN_TOOL_ID, input: { campaignId: created.campaignId } })).content) as { template: { version: number } };
+    expect(Number.isInteger(read.template.version)).toBe(true);
+    const upd = await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { campaignId: created.campaignId, templateVersion: read.template.version, subject: 'v2', body: 'second' } });
+    expect(upd.isError, upd.content).toBeFalsy();
+    const updOut = JSON.parse(upd.content) as { templateVersion: number };
+    expect(updOut).toMatchObject({ campaignId: created.campaignId, updated: true });
+    expect(updOut.templateVersion, 'the save returns the version to chain the next one on').toBeGreaterThan(read.template.version);
     const orgId = (await listOrgs(TENANT))[0]!.orgId;
     const cmp = await getCampaign(TENANT, orgId, created.campaignId);
     const tpl = await getTemplate(TENANT, orgId, cmp!.templateId);
     expect(tpl?.subject).toBe('v2');
     expect(tpl?.body).toBe('second');
+  });
+
+  // AGT-07 — read before write is enforced by the tool, not left to the prompt.
+  it('an update that names no read version is refused, and the copy is untouched', async () => {
+    await setEmail('on');
+    const p = provider({ actingUserId: 'u-1', runId: 'run-read-first' });
+    const created = JSON.parse((await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { subject: 'Keep me', body: 'original' } })).content) as { campaignId: string };
+    for (const bad of [{}, { templateVersion: 'latest' }, { templateVersion: -1 }, { templateVersion: 1.5 }]) {
+      const out = await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { campaignId: created.campaignId, subject: 'Overwrite', body: 'blind', ...bad } });
+      expect(out.isError, JSON.stringify(bad)).toBe(true);
+      expect(JSON.parse(out.content), JSON.stringify(bad)).toMatchObject({ error: 'read_required', field: 'templateVersion' });
+    }
+    const orgId = (await listOrgs(TENANT))[0]!.orgId;
+    const tpl = await getTemplate(TENANT, orgId, (await getCampaign(TENANT, orgId, created.campaignId))!.templateId);
+    expect([tpl?.subject, tpl?.body]).toEqual(['Keep me', 'original']);
+  });
+
+  it("a person's edit after the agent read wins: the agent's save is a typed conflict until it reads again", async () => {
+    await setEmail('on');
+    const p = provider({ actingUserId: 'u-1', runId: 'run-stale-read' });
+    const created = JSON.parse((await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { subject: 'Draft', body: 'agent v1' } })).content) as { campaignId: string; templateVersion: number };
+    const orgId = (await listOrgs(TENANT))[0]!.orgId;
+    const templateId = (await getCampaign(TENANT, orgId, created.campaignId))!.templateId;
+    // The person edits the draft in the email screen after the agent's read.
+    await updateTemplate(TENANT, orgId, templateId, { body: 'the person fixed this' }, { actor: 'u-2' });
+    const stale = await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { campaignId: created.campaignId, templateVersion: created.templateVersion, subject: 'Draft', body: 'agent v2' } });
+    expect(stale.isError).toBe(true);
+    expect(JSON.parse(stale.content)).toMatchObject({ error: 'version_conflict', expectedVersion: created.templateVersion });
+    expect((await getTemplate(TENANT, orgId, templateId))?.body, "the person's edit stands").toBe('the person fixed this');
+    // Reading again gives the version to save over.
+    const reread = JSON.parse((await p.executeTool({ name: EMAIL_GET_CAMPAIGN_TOOL_ID, input: { campaignId: created.campaignId } })).content) as { template: { version: number; body: string } };
+    expect(reread.template.body).toBe('the person fixed this');
+    const saved = await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { campaignId: created.campaignId, templateVersion: reread.template.version, subject: 'Draft', body: 'agent v2, on top of the fix' } });
+    expect(saved.isError, saved.content).toBeFalsy();
+    expect((await getTemplate(TENANT, orgId, templateId))?.body).toBe('agent v2, on top of the fix');
+  });
+
+  it("a draft whose template another campaign already sent cannot have its copy changed", async () => {
+    await setEmail('on');
+    const p = provider({ actingUserId: 'u-1', runId: 'run-template-sent' });
+    const orgId = (await listOrgs(TENANT))[0]!.orgId;
+    await setEmailSender(TENANT, orgId, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'u-1');
+    const prevBase = process.env.OPENWOP_EMAIL_LINK_BASE_URL;
+    process.env.OPENWOP_EMAIL_LINK_BASE_URL = 'https://app.example';
+    let draftId = '';
+    let templateId = '';
+    try {
+      const tpl = await createTemplate({ tenantId: TENANT, orgId, name: 'Shared', subject: 'Shared', body: 'as sent', createdBy: 'u-1' });
+      templateId = tpl.templateId;
+      const sentOne = await createCampaign({ tenantId: TENANT, orgId, templateId, createdBy: 'u-1' });
+      draftId = (await createCampaign({ tenantId: TENANT, orgId, templateId, createdBy: 'u-1' })).campaignId;
+      expect((await sendCampaign(TENANT, orgId, sentOne.campaignId, { provider: { id: 'test-transport', send: async () => {} } }))?.status).toBe('sent');
+    } finally {
+      if (prevBase === undefined) delete process.env.OPENWOP_EMAIL_LINK_BASE_URL; else process.env.OPENWOP_EMAIL_LINK_BASE_URL = prevBase;
+    }
+    const read = JSON.parse((await p.executeTool({ name: EMAIL_GET_CAMPAIGN_TOOL_ID, input: { campaignId: draftId } })).content) as { template: { version: number } };
+    const out = await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { campaignId: draftId, templateVersion: read.template.version, subject: 'Shared', body: 'changed after sending' } });
+    expect(out.isError).toBe(true);
+    expect(out.content).toContain('template_sent');
+    expect((await getTemplate(TENANT, orgId, templateId))?.body).toBe('as sent');
+  });
+
+  // Post-merge review of #7134 — a rename does not bump the template version, so the version
+  // the agent read cannot protect a name: an update that names a different name is refused.
+  it('an update cannot rename the draft (the version does not cover the name); the same name is fine', async () => {
+    await setEmail('on');
+    const p = provider({ actingUserId: 'u-1', runId: 'run-rename' });
+    const created = JSON.parse((await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { subject: 'Draft', body: 'v1', name: 'Agent name' } })).content) as { campaignId: string; templateVersion: number };
+    const orgId = (await listOrgs(TENANT))[0]!.orgId;
+    const templateId = (await getCampaign(TENANT, orgId, created.campaignId))!.templateId;
+    // A person renames it after the agent read; the version does not move.
+    await updateTemplate(TENANT, orgId, templateId, { name: 'Person name' }, { actor: 'u-2' });
+    expect((await getTemplate(TENANT, orgId, templateId))?.version ?? 1).toBe(created.templateVersion);
+    const out = await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { campaignId: created.campaignId, templateVersion: created.templateVersion, subject: 'Draft', body: 'v2', name: 'Agent name' } });
+    expect(out.isError).toBe(true);
+    expect(JSON.parse(out.content)).toMatchObject({ error: 'validation_error' });
+    expect(await getTemplate(TENANT, orgId, templateId), "the person's rename stands, and nothing was written").toMatchObject({ name: 'Person name', body: 'v1' });
+    const same = await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { campaignId: created.campaignId, templateVersion: created.templateVersion, subject: 'Draft', body: 'v2', name: 'Person name' } });
+    expect(same.isError, same.content).toBeFalsy();
+  });
+
+  it('a format the template cannot switch to is a typed validation error, not a raw throw', async () => {
+    await setEmail('on');
+    const p = provider({ actingUserId: 'u-1', runId: 'run-format-locked' });
+    const created = JSON.parse((await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { subject: 'Draft', body: 'v1' } })).content) as { campaignId: string; templateVersion: number };
+    const orgId = (await listOrgs(TENANT))[0]!.orgId;
+    const templateId = (await getCampaign(TENANT, orgId, created.campaignId))!.templateId;
+    // A row from before ADR 0955 D8 refused SMS templates on campaigns.
+    const raw = new DurableCollection<EmailTemplate>('email:template', (x) => x.templateId, undefined, (x) => x.tenantId);
+    const row = (await raw.get(templateId))!;
+    await raw.put({ ...row, format: 'sms' });
+    const out = await p.executeTool({ name: EMAIL_SAVE_DRAFT_TOOL_ID, input: { campaignId: created.campaignId, templateVersion: created.templateVersion, subject: 'Draft', body: 'v2', format: 'text' } });
+    expect(out.isError).toBe(true);
+    expect(JSON.parse(out.content)).toMatchObject({ error: 'validation_error' });
   });
 
   it('a missing campaignId on update is a typed not_found, not a silent create', async () => {

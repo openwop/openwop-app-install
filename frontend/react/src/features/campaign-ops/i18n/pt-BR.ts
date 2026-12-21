@@ -544,7 +544,7 @@ export const messages = {
   agencyRolesLoadFailed: "Não foi possível carregar as funções. Nada foi alterado.",
   agencyRolesRetry: "Tentar de novo",
   agencyRolesNoCustom: "Este cliente não tem funções personalizadas. Crie uma primeiro nas funções da organização.",
-  agencyRolesCannot: "Não pode votar: esta função precisa poder responder a aprovações e editar o trabalho deste cliente, porque uma alteração aprovada é gravada em nome de quem vota.",
+  agencyRolesCannot: "Não pode votar: esta função precisa poder responder a aprovações. Uma função que não pode editar o trabalho deste cliente ainda pode votar; a alteração é então gravada em nome de quem a enviou para revisão.",
   agencyRolesGone: "Uma função que não existe mais",
   agencyRolesClosesReviews: "Salvar fecha as revisões abertas deste cliente. Cada alteração precisa ser enviada para revisão de novo.",
   agencyRolesSave: "Salvar funções",

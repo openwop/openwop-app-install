@@ -34,12 +34,19 @@ const updateBrief = vi.fn<typeof C.updateBrief>();
 const saveBriefDraft = vi.fn<typeof C.saveBriefDraft>();
 const discardBriefDraft = vi.fn<typeof C.discardBriefDraft>();
 const createPersona = vi.fn<typeof C.createPersona>();
+const getBriefSeeds = vi.fn<typeof C.getBriefSeeds>();
+const startBriefSeeds = vi.fn<typeof C.startBriefSeeds>();
+const applyBriefSeeds = vi.fn<typeof C.applyBriefSeeds>();
 
 vi.mock('../../kb/kbClient.js', () => ({ listCollections: vi.fn(async () => []) }));
 vi.mock('../campaignBriefClient.js', async (orig) => {
   const actual = await orig<Record<string, unknown>>();
   return {
     ...actual,
+    // ADR 1272 — the editor's Start-from-a-source section reads the brief's last seeds run.
+    getBriefSeeds: (...a: Parameters<typeof C.getBriefSeeds>) => getBriefSeeds(...a),
+    startBriefSeeds: (...a: Parameters<typeof C.startBriefSeeds>) => startBriefSeeds(...a),
+    applyBriefSeeds: (...a: Parameters<typeof C.applyBriefSeeds>) => applyBriefSeeds(...a),
     listBriefs: (...a: Parameters<typeof C.listBriefs>) => listBriefs(...a),
     getBrief: (...a: Parameters<typeof C.getBrief>) => getBrief(...a),
     updateBrief: (...a: Parameters<typeof C.updateBrief>) => updateBrief(...a),
@@ -96,6 +103,8 @@ beforeEach(() => {
   saveBriefDraft.mockImplementation(async (id, fields) => ({ ...CONFIRMED, id, draft: { fields: fields as NonNullable<CampaignBrief['draft']>['fields'], baseVersion: 1, savedAt: SAVED_AT } }));
   updateBrief.mockImplementation(async (_id, patch) => { const { draft: _d, ...rest } = patch; return { ...BRIEF, ...(rest as unknown as Partial<CampaignBrief>) }; });
   discardBriefDraft.mockResolvedValue(BRIEF);
+  getBriefSeeds.mockReset(); startBriefSeeds.mockReset(); applyBriefSeeds.mockReset();
+  getBriefSeeds.mockResolvedValue({ lastRun: null, version: 1 });
 });
 afterEach(cleanup);
 
@@ -141,6 +150,59 @@ describe('BriefEditor — autosave writes a draft only (ADR 1246 D7)', () => {
     await waitFor(() => expect(discardBriefDraft).toHaveBeenCalledWith('brief-1'));
     await waitFor(() => expect(objective().value).toBe('Grow trials'));
     expect(updateBrief).not.toHaveBeenCalled();
+  });
+});
+
+// CMP-05 (ADR 1273) — the offer is one form value: Save sends exactly what the server
+// stores, a stored offer opens as unchanged whatever its key order, and an invalid
+// field blocks Save.
+describe('BriefEditor — the offer (CMP-05)', () => {
+  const offerGroup = (): HTMLElement => screen.getByRole('group', { name: 'Offer' });
+  const field = (label: string): HTMLInputElement => within(offerGroup()).getByLabelText(label) as HTMLInputElement;
+
+  it('a stored offer opens as unchanged, even with its keys in another order', async () => {
+    // Postgres jsonb keeps keys sorted by length, not in the order they were written.
+    const stored = { bonuses: [{ valueMinor: 120000, name: 'Workshop' }], promise: 'Twice as fast', guarantee: '', riskReversal: 'Cancel any time',
+      price: { currency: 'USD', amountMinor: 49900 } } as unknown as NonNullable<CampaignBrief['offer']>;
+    await openBrief({ ...BRIEF, offer: stored });
+    expect(field('Price').value).toBe('499');
+    expect(field('Bonus 1 value').value).toBe('1200');
+    expect(screen.getByText('No unsaved changes')).toBeTruthy();
+  });
+
+  it('Save sends the offer as the server stores it', async () => {
+    await openBrief(BRIEF);
+    fireEvent.change(field('Promise'), { target: { value: '  Twice as fast  ' } });
+    fireEvent.change(field('Price'), { target: { value: '499.00' } });
+    fireEvent.change(field('Price currency'), { target: { value: 'usd' } });
+    fireEvent.click(within(offerGroup()).getByRole('button', { name: /add a bonus/i }));
+    fireEvent.change(field('Bonus 1'), { target: { value: 'Workshop' } });
+    fireEvent.change(field('Bonus 1 value'), { target: { value: '1200' } });
+    fireEvent.click(within(offerGroup()).getByRole('button', { name: /add a bonus/i })); // an empty row is not a bonus
+    fireEvent.change(field('Deadline'), { target: { value: '2027-01-31' } });
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
+    await waitFor(() => expect(updateBrief).toHaveBeenCalledTimes(1));
+    expect(updateBrief.mock.calls[0]![1].offer).toEqual({
+      promise: 'Twice as fast',
+      price: { amountMinor: 49900, currency: 'USD' },
+      bonuses: [{ name: 'Workshop', valueMinor: 120000 }],
+      guarantee: '',
+      urgency: { note: '', deadline: '2027-01-31' },
+      riskReversal: '',
+    });
+  });
+
+  it('a bonus value with no price is refused on the field, and Save waits', async () => {
+    await openBrief(BRIEF);
+    fireEvent.click(within(offerGroup()).getByRole('button', { name: /add a bonus/i }));
+    fireEvent.change(field('Bonus 1'), { target: { value: 'Workshop' } });
+    fireEvent.change(field('Bonus 1 value'), { target: { value: '1200' } });
+    expect(within(offerGroup()).getByText(/set a price first/i)).toBeTruthy();
+    expect((screen.getByRole('button', { name: /^save$/i }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(field('Price'), { target: { value: '499' } });
+    fireEvent.change(field('Price currency'), { target: { value: 'EUR' } });
+    expect(within(offerGroup()).queryByText(/set a price first/i)).toBeNull();
+    expect((screen.getByRole('button', { name: /^save$/i }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
 
@@ -246,4 +308,58 @@ describe('Confirm brief', () => {
       expect(screen.queryByRole('button', { name: 'Confirm brief' })).toBeNull();
     });
   }
+});
+
+// ADR 1272 D3 — the apply sends positions only; the server re-reads the run. After it,
+// the editor is re-opened with the applied brief (its form is seeded once).
+describe('Start from a source (ADR 1272)', () => {
+  const DONE: Awaited<ReturnType<typeof C.getBriefSeeds>> = {
+    version: 1,
+    lastRun: {
+      runId: 'seeds-run-1', status: 'completed', createdAt: '2026-12-20T10:00:00.000Z',
+      proposals: {
+        personas: [{ name: 'Owner-baker', role: 'Owner', buyerStage: 'problem_aware', painPoints: ['Uneven bakes'], objections: [], sourceDocIds: [] }],
+        productSummary: 'Deck ovens for small bakeries.',
+        competitors: ['OvenCo', 'BakeMax'],
+        sources: [{ documentId: 'd-1', title: 'About us' }],
+      },
+    },
+  };
+
+  it('applies the ticked positions only, then shows the applied brief in the form', async () => {
+    getBriefSeeds.mockResolvedValue(DONE);
+    const applied: CampaignBrief = { ...BRIEF, version: 2, productDescription: 'Deck ovens for small bakeries.', competitors: ['BakeMax'] };
+    applyBriefSeeds.mockResolvedValue({ brief: applied, personas: [] });
+    await openBrief(BRIEF);
+    expect(await screen.findByText(/From: About us/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('Deck ovens for small bakeries.'));
+    fireEvent.click(screen.getByLabelText('BakeMax'));
+    listBriefs.mockResolvedValue([applied]);
+    fireEvent.click(screen.getByRole('button', { name: 'Apply 2 choices' }));
+    await waitFor(() => expect(applyBriefSeeds).toHaveBeenCalledTimes(1));
+    expect(applyBriefSeeds.mock.calls[0]).toEqual(['brief-1', { runId: 'seeds-run-1', version: 1, personas: [], productSummary: true, competitors: [1] }]);
+    await waitFor(() => expect((screen.getByLabelText('Product description') as HTMLTextAreaElement).value).toBe('Deck ovens for small bakeries.'));
+  });
+
+  it('will not apply over unsaved edits', async () => {
+    getBriefSeeds.mockResolvedValue(DONE);
+    await openBrief(BRIEF);
+    fireEvent.click(await screen.findByLabelText('OvenCo'));
+    fireEvent.change(objective(), { target: { value: 'Something new' } });
+    expect(await screen.findByText(/Save or discard your changes/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Apply 1 choice' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('says a source is still being read, refuses a non-web address, and starts a web page by its address', async () => {
+    getBriefSeeds.mockResolvedValue({ version: 1, lastRun: { runId: 'r-2', status: 'failed', createdAt: '2026-12-20T10:00:00.000Z', error: { code: 'grounding_insufficient', message: 'raw' } } });
+    startBriefSeeds.mockResolvedValue({ runId: 'r-3', reused: false });
+    await openBrief(BRIEF);
+    expect(await screen.findByText('The source is still being read. Try again in a minute.')).toBeTruthy();
+    const start = screen.getByRole('button', { name: /Read and propose/ }) as HTMLButtonElement;
+    fireEvent.change(screen.getByLabelText('Web address'), { target: { value: 'ftp://x' } });
+    expect(start.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('Web address'), { target: { value: 'https://bakery.example/about' } });
+    fireEvent.click(start);
+    await waitFor(() => expect(startBriefSeeds).toHaveBeenCalledWith('brief-1', { url: 'https://bakery.example/about' }));
+  });
 });

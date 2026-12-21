@@ -23,7 +23,7 @@ import {
   PUBLIC_FORM_SECTION_PARAM, publicFormAnchor,
   type PublicFormOutcome, type PublicFormPlacement, type PublicFormPort,
 } from '../../host/publicFormPort.js';
-import { endingFor, HONEYPOT_FIELD, MAX_FIELD_LEN, isPageBreak, validateValues, type FormDef, type FormField, type Submission } from './formsService.js';
+import { endingFor, redirectTarget, HONEYPOT_FIELD, MAX_FIELD_LEN, isPageBreak, validateValues, type FormDef, type FormField, type Submission } from './formsService.js';
 import { resolvePublicForm, submitPublicForm, UTM_KEYS } from './publicSubmit.js';
 import { issueTimingToken, timingTokenReusable } from './submitTiming.js';
 import { siteFormBundle, type SiteFormT } from './siteFormStrings.js';
@@ -373,8 +373,9 @@ async function submit(req: Request, site: BoundSite, at: PublicFormPlacement, bo
   // fresh form with a fresh token.
   // FRM-03 — the ending this visitor's answers reached, with its link if it has one.
   const ending = endingFor(form, submission.values);
+  const redirect = await redirectTarget(form, ending);
   const link = ending.linkUrl ? `<p><a href="${esc(ending.linkUrl)}" rel="noopener" data-owp-form-ending-link>${esc(t('endingContinue'))}</a></p>\n` : '';
-  return { status: 200, html: notice(ending.message || t('successDefault'), at, 'status', `${link}<p><a href="?">${esc(t('submitAnother'))}</a></p>\n`) };
+  return { status: 200, html: notice(ending.message || t('successDefault'), at, 'status', `${link}<p><a href="?">${esc(t('submitAnother'))}</a></p>\n`), ...(redirect ? { redirect } : {}) };
 }
 
 export const siteFormPort: PublicFormPort = { render, submit };

@@ -13,6 +13,11 @@
  *   - Brief links each missing item to its section of the brief page.
  *   - Measure passes the campaign to the reallocation plans panel.
  *   - With the guided flow off, none of these panels is drawn.
+ *   - ADR 1154 P6: Review lists the campaign's client requests that wait on the
+ *     agency (from the progress read), each opening the request in Operations;
+ *     a source that failed says so; with campaign-ops off nothing is drawn.
+ *     Measure links to Performance (import, live sync) and Intelligence for the
+ *     campaign's client, each only while its feature is on.
  *
  * Sabotage: listing reviews without the campaign id reds the first Review case;
  * deciding through the client and not the store, or skipping either reload, reds
@@ -67,6 +72,7 @@ vi.mock('../../../chat/reviews/ReviewCard.js', () => ({
 }));
 
 import { CampaignDetailPage } from '../CampaignDetailPage.js';
+import { MeasureLinks } from '../MeasureLinks.js';
 
 const CAMPAIGN: MarketingCampaign = {
   id: 'cmp_a', tenantId: 't1', orgId: 'org-a', briefId: 'b1', name: 'Spring push', status: 'draft',
@@ -140,6 +146,53 @@ describe('ADR 1154 P5 — Review', () => {
     expect(screen.queryByText('Nothing is waiting for a decision on this campaign.')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByText('Nothing is waiting for a decision on this campaign.')).toBeTruthy();
+  });
+});
+
+describe('ADR 1154 P6 — client requests on Review, and Measure\'s links out', () => {
+  const item = (over: Record<string, unknown> = {}) => ({
+    orgId: 'org-a', clientName: 'Acme', requestId: 'creq:1', campaignId: 'cmp_a', reason: 'needs_facts' as const,
+    text: 'Move the webinar to Thursday', updatedAt: '2026-12-19T08:00:00.000Z', ...over,
+  });
+
+  it('lists each waiting client request and opens it in Operations', async () => {
+    guided();
+    h.getCampaignProgress.mockResolvedValue({ ...progress(), attention: { clientRequests: { status: 'ok', items: [item(), item({ requestId: 'creq:2', reason: 'ready_to_send', text: 'Swap the hero' })] } } });
+    open('review');
+    const sectionEl = (await screen.findByRole('heading', { name: 'Client requests' })).closest('section') as HTMLElement;
+    expect(sectionEl.textContent).toContain('Answer a question');
+    expect(sectionEl.textContent).toContain('Send for review');
+    expect(hrefOf('Open in Operations: Move the webinar to Thursday')).toBe('/campaign-ops?org=org-a&request=creq%3A1');
+    expect(hrefOf('Open in Operations: Swap the hero')).toBe('/campaign-ops?org=org-a&request=creq%3A2');
+  });
+
+  it('a source that failed says so; campaign-ops off or nothing waiting draws nothing', async () => {
+    guided();
+    h.getCampaignProgress.mockResolvedValue({ ...progress(), attention: { clientRequests: { status: 'failed', error: 'read_failed' } } });
+    open('review');
+    expect(await screen.findByText('Client requests could not be read. They are still in Operations.')).toBeTruthy();
+    cleanup();
+    h.getCampaignProgress.mockResolvedValue({ ...progress(), attention: { clientRequests: { status: 'unavailable', reason: 'feature_off' } } });
+    open('review');
+    await screen.findByText('Nothing is waiting for a decision on this campaign.');
+    expect(screen.queryByRole('heading', { name: 'Client requests' })).toBeNull();
+  });
+
+  it('Measure links to Performance and Intelligence for the client, each only while its feature is on', () => {
+    h.visible.add('campaign-connectors'); h.visible.add('campaign-intel');
+    render(<MemoryRouter><MeasureLinks orgId="org-a" /></MemoryRouter>);
+    expect(hrefOf('Import results')).toBe('/campaign-performance?org=org-a&open=import');
+    expect(hrefOf('Connect a platform')).toBe('/campaign-performance?org=org-a&open=sync');
+    expect(hrefOf('Budget across all campaigns')).toBe('/campaign-intelligence?org=org-a');
+    cleanup();
+    h.visible.delete('campaign-connectors');
+    render(<MemoryRouter><MeasureLinks orgId="org-a" /></MemoryRouter>);
+    expect(screen.queryByRole('link', { name: 'Import results' })).toBeNull();
+    expect(screen.getByRole('link', { name: 'Budget across all campaigns' })).toBeTruthy();
+    cleanup();
+    h.visible.delete('campaign-intel');
+    render(<MemoryRouter><MeasureLinks orgId="org-a" /></MemoryRouter>);
+    expect(screen.queryByTestId('measure-links')).toBeNull();
   });
 });
 
@@ -322,7 +375,8 @@ describe('ADR 1154 P5 — Launch, Brief and Measure', () => {
   });
 
   it('with the guided flow off, none of the step panels is drawn and no review is read', async () => {
-    h.visible.add('campaigns'); h.visible.add('campaign-intel');
+    // Off is the console off (P6 step 3: `campaigns.guided` decides nothing).
+    h.visible.add('campaigns.guided'); h.visible.add('campaign-intel');
     open('review');
     expect(await screen.findByRole('heading', { name: 'Spring push' })).toBeTruthy();
     expect(await screen.findByText('policy-section')).toBeTruthy();

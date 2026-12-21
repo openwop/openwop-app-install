@@ -197,6 +197,103 @@ leaves the old binary working), the scratch copy is kept for the fixer, and a fi
 out. Restoring the backup over production is NOT automatic. It loses writes since the backup,
 so it is the one step that stays with the user.
 
+> **DECIDED 2026-12-20 (release manager session 76, from KickTodo's release session):
+> expand now, contract later, as a real two-step for every adopter.**
+>
+> **The problem.** Guardrail 1 assumed the expand and its contract ship in different releases.
+> The boot runner applied every `MIGRATIONS` entry up to `LATEST_SCHEMA_VERSION`, so a release
+> that carried both could only ship by running the contract at once, and the guard refused that
+> whole deploy until the expand had been live for the window. A white-label fork that syncs
+> upstream gets both together. ADR 1008 is the live case: pg 60 is the expand (a no-op marking
+> that no binary names `envelope_correlations` any more) and pg 61 is
+> `migration-kind: contract expands=pg:60` (`DROP TABLE envelope_correlations`). KickTodo could
+> not deploy at all without editing upstream `schema.ts`. openwop-app only got through because
+> P2 was reverted on main for a while.
+>
+> **The decision.**
+> 1. **The boot runner stops before an ungranted contract.** `applyMigrations` (Postgres) checks
+>    each step against `PG_CONTRACTS` (version → the expand it completes). It stops BEFORE the
+>    first contract the revision was not granted, logs `pg_schema_contract_deferred`, and boots at
+>    the version below it. The grant is `OPENWOP_PG_CONTRACT_GRANT` on the revision:
+>    - unset, empty or `all`: every contract runs, which is the behaviour before this note. Local
+>      dev, tests, `--no-migration-guard` and adopters who do not use `deploy.sh` are unchanged.
+>    - an integer N: contracts at versions ≤ N may run.
+>    - anything else: 0, so a typo never widens the grant.
+>
+>    Steps stay strictly ordered under the one version stamp, so nothing after a deferred
+>    contract runs either. `PG_CONTRACTS` and the `// migration-kind: contract` declarations the
+>    guard reads are held equal by the ADR 1169 F6 block of `adr1163-migration-lock.test.ts`. SQLite has no contracts (one
+>    process, no rolling deploy, ADR 1008 drops at once there). The app-migration runner cannot
+>    defer either, so an app contract keeps the old rule: refused until its expand has aged.
+> 2. **The guard grants; it no longer refuses "a contract is in the range".** `plan()` defers the
+>    first Postgres contract whose expand is not live and healthy for `OPENWOP_CONTRACT_MIN_DAYS`
+>    (unknown history included). The grant is the version below that contract, or the head's
+>    newest Postgres version when nothing is deferred. `deploy.sh` stamps it on the new revision
+>    with `--update-env-vars … OPENWOP_PG_CONTRACT_GRANT=<n>`, in the same flag as
+>    `OPENWOP_BUILD_COMMIT`. A guard pass that names no grant refuses the deploy rather than
+>    guessing one. The guard still refuses:
+>    - a contract that would RUN without its policy (it is never granted);
+>    - mixed, unknown and mismatched steps, and a contract that names no expand, as before;
+>    - **any Postgres migration after a deferred contract.** It would not run, and the new code
+>      may need it. The remedy is printed: deploy a commit whose newest migration is below the
+>      contract first.
+>
+>    Backup and rehearsal run only when something will actually run. A deploy where the only
+>    new step is the deferred contract takes neither.
+> 3. **"New" is measured from where the serving revision STOPPED, not from its source.**
+>    `deploy.sh` reads the serving revision's `OPENWOP_PG_CONTRACT_GRANT` and passes it to the
+>    guard (`--base-grant`), which replays the base commit's migrations under that grant
+>    (`pgReached`). A contract deferred last deploy is therefore new again on the next one, and
+>    gets granted once its expand has aged. A serving revision with no grant reached its newest
+>    migration, which is exactly what the guard assumed before.
+>    *(Review of #7165, same day:)* `rollback_record` reads that grant in the SAME
+>    `gcloud run revisions describe` as the serving commit, as `set` / `unset` / `unread`.
+>    A failed describe or unparseable JSON is `unread`, and `deploy.sh` refuses the deploy.
+>    Reading it as `all` would make a deferred contract look applied and stamp a grant that
+>    runs it. Only a revision that was read and carries no variable means `all`.
+> 4. **The ledger records the version the boot reached.** `deploy-canary.mjs`'s `schemaNow`
+>    replays the same rule from the serving revision's version under the new grant (exported by
+>    `deploy.sh` as `OPENWOP_DEPLOY_PG_GRANT` / `OPENWOP_DEPLOY_PG_BASE`). So a step-1 deploy
+>    records `postgres: 60`, and pg 61's clock reads from it. Recording the newest migration
+>    there (61) would claim a drop that never ran. It builds on the 2026-12-19 fix that stopped
+>    `schemaNow` recording postgres 0.
+> 5. **The rehearsal applies the same subset as the boot.** The guard passes the grant to the
+>    rehearsal hook as `MIGRATION_CONTRACT_GRANT` and `OPENWOP_PG_CONTRACT_GRANT`.
+>    `apply-pg-migrations.mjs` stops where the boot will, and asserts that version instead of
+>    LATEST. It prints that the deferred contract was NOT rehearsed. The contract is rehearsed on
+>    the deploy that grants it, against a backup taken then.
+>
+> **The rule this puts on authors: a contract's CODE half ships with, or before, its expand.** A
+> binary at the contract's version may now run on the schema one step below it, for as long as
+> the contract is deferred. So the release that adds the contract must not depend on its effect.
+> If code needs it (an `ON CONFLICT` on a new unique index, a dropped name reused), that code
+> belongs in a release after the contract. ADR 1008 meets the rule: P1 (pg 60) already deleted
+> every read, write and delete of the table, so a binary at 61 running on 60 never names it.
+>
+> **Alternatives weighed.**
+> - *Convention: a contract always lands in a later upstream release than its expand.* No code
+>   change. But it fails the case that prompted this note. A fork syncs whatever range it is
+>   behind by, so two upstream releases arrive as one deploy. The convention also leans on every
+>   author remembering, which is what the guard exists to replace. Still good practice, and the
+>   guard's refusal of "a migration after a deferred contract" points forks back at it.
+> - *A per-fork schema overlay (a fork-owned file that masks upstream contracts until it
+>   unmasks them).* It works without a grant, but every fork carries and edits a second source
+>   for the ladder. That second source can drift from `MIGRATIONS` and from the deploy ledger.
+>   It also moves the decision of when a contract may run from the guard, which reads the
+>   ledger, to a hand edit. Rejected.
+> - *Let later steps run past a deferred contract, and apply it out of order later.* That needs
+>   a per-step applied set instead of the one version stamp, and every reader of
+>   `__schema_version` (the release manifest, the integrity gate, data health) would have to
+>   follow. Too wide for the gain. Rejected for now; the refusal names the remedy instead.
+>
+> **What changes for openwop-app.** Production is at pg 61, and its serving revision carries no
+> grant, so it reached 61. The next deploy sees no new migration, takes no backup and stamps
+> `OPENWOP_PG_CONTRACT_GRANT=61` (the head's newest), so the boot applies nothing, as today. The
+> first deploy after this lands ADDS that variable to the service, merged like the commit stamp.
+> Tests: the ADR 1169 F6 blocks of `backend/typescript/test/adr1163-migration-lock.test.ts` and its `-postgres-live` twin cover the runner and the
+> parity. `scripts/test-healthy-deploys.mjs` covers `plan`, the two steps end to end, the ledger
+> and the rehearsal grant. `scripts/test-deploy-gates.sh` covers the `deploy.sh` wiring.
+
 ### F7. The user's controls
 
 - **One off switch for automation**, owned by the user: a `factory: paused` note on the bus (or

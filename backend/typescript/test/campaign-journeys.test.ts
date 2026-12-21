@@ -321,7 +321,7 @@ describe('ADR 0243 — journey-depth read verbs', () => {
     const seg = await createSegment({ tenantId: TN, name: 'NodeSeg', filters: [{ field: 'stage', op: 'eq', value: 'customer' }], createdBy: 'test' });
     const members = await pack.segmentMembers(ctx({ segmentId: seg.segmentId }));
     expect(members.status).toBe('success');
-    expect(members.outputs).toEqual({ contactIds: [cust.contactId], total: 1, truncated: false });
+    expect(members.outputs).toEqual({ contactIds: [cust.contactId], total: 1, truncated: false, leftOutNotAssigned: 0 });
 
     // Missing required inputs fail closed.
     expect((await pack.segmentMembers(ctx({}))).status).toBe('failed');

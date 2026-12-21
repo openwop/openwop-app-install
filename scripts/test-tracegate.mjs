@@ -453,9 +453,14 @@ const rows = Array.from({ length: 20 }, (_, i) => [new Date(Date.now() - (15 - i
 fs.writeFileSync(path.join(ledger, shadow), 'at\tlane\tmode\thead\tfiles\tmust_run\treusable\taudited\trun_time_pct\tmisses\n' + rows.join('\n') + '\n');
 const prevMode = process.env.OPENWOP_TRACEGATE; delete process.env.OPENWOP_TRACEGATE;
 // A recent complete full run, so these entry-bar cases see the bar, not the backstop.
-const fullLog = path.join(ledger, 'full-selftest.tsv');
+// This host's own log: a FOREIGN row counts only on a tree in our history (ADR 0880 D8 note 2026-12-19).
+const { hostName: tgHostName, sealOwn: tgSealOwn } = await import('./lib/tracegate-full.mjs');
+const fullLog = path.join(ledger, `full-${tgHostName()}.tsv`);
+// Our own log counts as ours only while SEALED by full-done (second review of #7091),
+// so a fixture standing in for full-done's output seals it too.
+const writeOwnFull = (text) => { fs.writeFileSync(fullLog, text); tgSealOwn(ledger, tgHostName()); };
 const fullRow = (laneName, hoursAgo) => [new Date(Date.now() - hoursAgo * 3_600_000).toISOString(), laneName, 'x'].join('\t');
-fs.writeFileSync(fullLog, 'at\tlane\thead\n' + [fullRow('backend', 1), fullRow('frontend', 1)].join('\n') + '\n');
+writeOwnFull('at\tlane\thead\n' + [fullRow('backend', 1), fullRow('frontend', 1)].join('\n') + '\n');
 check('entry bar MET after 20 clean observations over 15 days → auto = enforce', tg.entryBar('backend').ok && tg.effectiveMode('backend') === 'enforce', JSON.stringify(tg.entryBar('backend')));
 check('...and a lane past the default 14-day bar audits at the normal 5%', tg.entryBar('backend').auditRate === 0.05, JSON.stringify(tg.entryBar('backend')));
 // The same record with an un-triaged miss from an hour ago: suspended, whatever
@@ -513,7 +518,7 @@ fs.writeFileSync(path.join(ledger, shadow), 'at\tlane\tmode\thead\tfiles\tmust_r
 check('frontend does NOT enter on 20 observations inside 12 hours (the 1-day floor)', !tg.entryBar('frontend').ok && tg.effectiveMode('frontend') === 'shadow', JSON.stringify(tg.entryBar('frontend')));
 // Full-run backstop: an enforce-eligible lane runs FULL when its last complete
 // full run is ≥ 24 h old, or was never recorded — and enforces again once one is.
-fs.writeFileSync(fullLog, 'at\tlane\thead\n' + fullRow('backend', 31) + '\n');
+writeOwnFull('at\tlane\thead\n' + fullRow('backend', 31) + '\n');
 const dOld = tg.modeDecision('backend');
 check('backstop: last full run 31h ago → this gate runs FULL (shadow), and says why', dOld.mode === 'shadow' && dOld.full && /31h ago/.test(dOld.why), JSON.stringify(dOld));
 fs.writeFileSync(fullLog, 'at\tlane\thead\n');
@@ -935,6 +940,206 @@ tg.sync({ remote: peer });
 check('sync pulls the other machine\'s blobs and log', fs.existsSync(path.join(ledger, 'blobs', 'feedface.json.gz')) && fs.existsSync(path.join(ledger, 'shadow-othermac.tsv')));
 check('sync pushes ours to it', fs.readdirSync(path.join(peer, 'blobs')).length > 1 && fs.readdirSync(peer).some((f) => f.startsWith('shadow-') && f !== 'shadow-othermac.tsv'));
 fs.rmSync(peer, { recursive: true, force: true });
+
+// Sync carries full-*.tsv (ADR 0880 D8 note 2026-12-19), and another host's full
+// run resets the 24 h backstop ONLY when its run was on a tree in our history.
+{
+  const own = path.join(ledger, `full-${tgHostName()}.tsv`);
+  for (const f of fs.readdirSync(ledger).filter((n) => n.startsWith('full-'))) fs.rmSync(path.join(ledger, f));
+  // full-done records the tree, and upgrades an old-header log in place, keeping its rows.
+  const stale = new Date(Date.now() - 31 * 3_600_000).toISOString();
+  fs.writeFileSync(own, `at\tlane\thead\n${stale}\tbackend\t${tg.head().slice(0, 12)}\n`);
+  tg.fullDone({ lane: 'frontend' });
+  const ownText = fs.readFileSync(own, 'utf8');
+  const headTree = g('rev-parse', 'HEAD^{tree}').trim();
+  check('full-done records the gated tree (a header upgrade keeps the old rows)', ownText.startsWith('at\tlane\thead\ttree\n') && ownText.includes(`${stale}\tbackend`) && ownText.trim().endsWith(headTree), ownText);
+  check('...our own row still counts as before (backend stale at 31 h, frontend fresh)', Math.round(tg.lastFullHours('backend')) === 31 && tg.lastFullHours('frontend') < 0.1, JSON.stringify([tg.lastFullHours('backend'), tg.lastFullHours('frontend')]));
+  // A commit NOT in HEAD's history, on another tree (an unmerged branch).
+  const gc = (...a) => execFileSync('git', ['-C', repo, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { encoding: 'utf8' }).trim();
+  // (Not the empty tree: this fixture's first commit has it.)
+  const blob = execFileSync('git', ['-C', repo, 'hash-object', '-w', '--stdin'], { input: 'only on a side branch\n', encoding: 'utf8' }).trim();
+  const sideTree = execFileSync('git', ['-C', repo, 'mktree'], { input: `100644 blob ${blob}\tside.txt\n`, encoding: 'utf8' }).trim();
+  const offBranch = gc('commit-tree', sideTree, '-p', 'HEAD', '-m', 'unmerged branch');
+  const now = new Date().toISOString();
+  const peerF = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-peer-full-'));
+  const row = (at, head, tree = '') => `${at}\tbackend\t${head}\t${tree}`;
+  const foreign = (...rows) => fs.writeFileSync(path.join(peerF, 'full-pro48.tsv'), 'at\tlane\thead\ttree\n' + rows.join('\n') + '\n');
+  fs.writeFileSync(path.join(peerF, `full-${tgHostName()}.tsv`), `at\tlane\thead\n${now}\tbackend\tforged000000\n`); // a peer's stale copy of OUR name
+  foreign(row(now, offBranch.slice(0, 12), sideTree));
+  tg.sync({ remote: peerF });
+  check('sync pulls another host\'s full log', fs.existsSync(path.join(ledger, 'full-pro48.tsv')));
+  check('sync never overwrites our own full log with the peer\'s copy of it', fs.readFileSync(own, 'utf8') === ownText);
+  check('sync pushes our own full log to the peer', fs.readFileSync(path.join(peerF, `full-${tgHostName()}.tsv`), 'utf8') === ownText);
+  check('a foreign full run on a commit NOT in our history does not reset the 24 h clock', Math.round(tg.lastFullHours('backend')) === 31 && tg.modeDecision('backend').mode !== 'enforce', JSON.stringify(tg.lastFullHours('backend')));
+  const lfh = () => tg.lastFullHours('backend');
+  const local = (...rows) => fs.writeFileSync(path.join(ledger, 'full-pro48.tsv'), 'at\tlane\thead\ttree\n' + rows.join('\n') + '\n');
+  local(row(now, 'x')); check('...nor does one with no usable commit', Math.round(lfh()) === 31);
+  local(row(now, 'deadbeef0000')); check('...nor one on a commit this checkout does not have', Math.round(lfh()) === 31);
+  local(row(new Date(Date.now() + 48 * 3_600_000).toISOString(), tg.head().slice(0, 12))); check('...nor one dated in the future (it would hold the clock open)', Math.round(lfh()) === 31);
+  local(row(now, C1.slice(0, 12))); check('a foreign full run on an ANCESTOR of HEAD resets it', lfh() < 0.1, JSON.stringify(lfh()));
+  local(row(now, 'deadbeef0001', headTree)); check('...and so does one whose commit is unknown but whose TREE is HEAD\'s (a train\'s unpushed merge)', lfh() < 0.1, JSON.stringify(lfh()));
+  local(row(now, offBranch.slice(0, 12), sideTree)); check('...but a foreign tree that is not in our history does not', Math.round(lfh()) === 31);
+  for (const f of fs.readdirSync(ledger).filter((n) => n.startsWith('full-'))) fs.rmSync(path.join(ledger, f));
+  fs.rmSync(peerF, { recursive: true, force: true });
+}
+
+// The proof store carries full-*.tsv too (user decision 2026-12-19): export sends
+// ONLY this host's rows, import takes ONLY the exporting host's file, never under
+// our name, and the soundness rule above still decides on read. A local directory
+// stands in for the gs:// prefix (the same code path, minus the gcloud copy).
+{
+  const me = tgHostName();
+  const own = path.join(ledger, `full-${me}.tsv`);
+  for (const f of fs.readdirSync(ledger).filter((n) => n.startsWith('full-'))) fs.rmSync(path.join(ledger, f));
+  const gc = (...a) => execFileSync('git', ['-C', repo, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { encoding: 'utf8' }).trim();
+  const blob = execFileSync('git', ['-C', repo, 'hash-object', '-w', '--stdin'], { input: 'only on an unmerged branch (store)\n', encoding: 'utf8' }).trim();
+  const sideTree = execFileSync('git', ['-C', repo, 'mktree'], { input: `100644 blob ${blob}\tside2.txt\n`, encoding: 'utf8' }).trim();
+  const offBranch = gc('commit-tree', sideTree, '-p', 'HEAD', '-m', 'unmerged branch (store)');
+  const now = new Date().toISOString();
+  const stale = new Date(Date.now() - 31 * 3_600_000).toISOString();
+  const ancient = new Date(Date.now() - 100 * 3_600_000).toISOString();
+  const HDR = 'at\tlane\thead\ttree\n';
+  const row = (at, head, tree = '', lane = 'backend') => `${at}\t${lane}\t${head}\t${tree}`;
+  const lfh = () => tg.lastFullHours('backend');
+  // Ours: a stale backend row and one past the 72 h export limit. A third host's
+  // rows sit in our ledger too, as an earlier import or sync left them.
+  fs.writeFileSync(own, HDR + [row(ancient, tg.head().slice(0, 12)), row(stale, tg.head().slice(0, 12))].join('\n') + '\n');
+  tgSealOwn(ledger, me); // as full-done leaves it: only a sealed log is exported
+  fs.writeFileSync(path.join(ledger, 'full-pro4.tsv'), HDR + row(now, offBranch.slice(0, 12), sideTree) + '\n');
+  const storeA = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-store-full-'));
+  const ex = tg.exportStore({ to: storeA });
+  const metaA = JSON.parse(fs.readFileSync(path.join(storeA, 'STORE.json'), 'utf8'));
+  const outA = fs.existsSync(path.join(storeA, `full-${me}.tsv`)) ? fs.readFileSync(path.join(storeA, `full-${me}.tsv`), 'utf8') : '';
+  check('store export: our full log goes, listed in STORE.json with its sha256', ex.fullRows === 1 && metaA.files?.[`full-${me}.tsv`] === crypto.createHash('sha256').update(outA).digest('hex'), JSON.stringify({ ex, files: Object.keys(metaA.files ?? {}).filter((k) => k.startsWith('full')) }));
+  check('store export: only rows within the age limit go (the 100 h row stays home)', outA.includes(stale) && !outA.includes(ancient), outA);
+  check('store export: another host\'s full log in our ledger is NEVER exported as ours', !fs.readdirSync(storeA).some((n) => n.startsWith('full-') && n !== `full-${me}.tsv`) && !outA.includes(offBranch.slice(0, 12)), fs.readdirSync(storeA).join(','));
+
+  // The other Mac (pro48): its own ledger, this repo, its own host name.
+  const ledgerP = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-ledgerP-'));
+  const pro48 = (script) => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `
+    const tg = await import(${JSON.stringify(new URL('./tracegate.mjs', import.meta.url).href)});
+    const log = console.log; console.log = () => {};
+    const out = await (async () => { ${script} })();
+    log(JSON.stringify(out));`], { env: { ...process.env, OPENWOP_TRACEGATE_LEDGER: ledgerP, OPENWOP_TRACEGATE_HOST: 'pro48' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim().split('\n').pop());
+  // pro48 holds a forged copy of OUR name (from some import); its export must not carry it.
+  fs.writeFileSync(path.join(ledgerP, `full-${me}.tsv`), HDR + row(now, 'forged000000') + '\n');
+  fs.writeFileSync(path.join(ledgerP, 'full-pro48.tsv'), HDR + row(now, offBranch.slice(0, 12), sideTree) + '\n');
+  tgSealOwn(ledgerP, 'pro48'); // as pro48's full-done leaves it
+  const storeP = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-storeP-'));
+  pro48(`return tg.exportStore({ to: ${JSON.stringify(storeP)} });`);
+  check('store export (pro48): a copy of ANOTHER host\'s name in its ledger stays out of its store', !fs.existsSync(path.join(storeP, `full-${me}.tsv`)) && fs.existsSync(path.join(storeP, 'full-pro48.tsv')), fs.readdirSync(storeP).join(','));
+  const ownBefore = fs.readFileSync(own, 'utf8');
+  const i1 = tg.importStore({ from: storeP });
+  check('store import: the exporting host\'s full log arrives under ITS name', i1.fullRows === 1 && fs.readFileSync(path.join(ledger, 'full-pro48.tsv'), 'utf8').includes(sideTree), JSON.stringify(i1));
+  check('store import: our own full log is untouched', fs.readFileSync(own, 'utf8') === ownBefore);
+  check('store import: a foreign full run on a commit NOT in our history does not reset the 24 h clock', Math.round(lfh()) === 31 && tg.modeDecision('backend').mode !== 'enforce', JSON.stringify(lfh()));
+  // A store that plants rows under OUR name, or a third host's, is refused.
+  fs.writeFileSync(path.join(storeP, `full-${me}.tsv`), HDR + row(now, offBranch.slice(0, 12), sideTree) + '\n');
+  fs.writeFileSync(path.join(storeP, 'full-pro4.tsv'), HDR + row(now, 'deadbeef0002') + '\n');
+  const i2 = tg.importStore({ from: storeP });
+  check('store import: a file under our own name is refused, and our log is unchanged', i2.refused.fullOwn === 1 && fs.readFileSync(own, 'utf8') === ownBefore && Math.round(lfh()) === 31, JSON.stringify(i2.refused));
+  check('store import: a third host\'s file in pro48\'s store is refused (a store speaks for its writer)', i2.refused.fullHost === 1 && !fs.readFileSync(path.join(ledger, 'full-pro4.tsv'), 'utf8').includes('deadbeef0002'), JSON.stringify(i2.refused));
+  fs.rmSync(path.join(storeP, `full-${me}.tsv`)); fs.rmSync(path.join(storeP, 'full-pro4.tsv'));
+  // A full log whose bytes differ from the manifest's sha256 is refused.
+  fs.appendFileSync(path.join(storeP, 'full-pro48.tsv'), row(now, C1.slice(0, 12)) + '\n');
+  const i3 = tg.importStore({ from: storeP });
+  check('store import: a full log that differs from its manifest hash is refused (nothing taken)', i3.refused.hash === 1 && i3.fullRows === 0 && Math.round(lfh()) === 31, JSON.stringify(i3));
+  // pro48 runs a full lane on an ANCESTOR of our HEAD and exports again: it counts.
+  fs.appendFileSync(path.join(ledgerP, 'full-pro48.tsv'), row(now, C1.slice(0, 12)) + '\n');
+  tgSealOwn(ledgerP, 'pro48');
+  pro48(`return tg.exportStore({ to: ${JSON.stringify(storeP)} });`);
+  const i4 = tg.importStore({ from: storeP });
+  const p48 = fs.readFileSync(path.join(ledger, 'full-pro48.tsv'), 'utf8');
+  check('store import: a later export\'s rows union in (no duplicates)', i4.fullRows === 1 && p48.split('\n').filter((l) => l.includes(sideTree)).length === 1, p48);
+  check('store import: a foreign full run on an ANCESTOR of HEAD resets the 24 h clock', lfh() < 0.1, JSON.stringify(lfh()));
+  // And we never send pro48's rows back as ours.
+  const storeA2 = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-store-full2-'));
+  tg.exportStore({ to: storeA2 });
+  const outA2 = fs.readFileSync(path.join(storeA2, `full-${me}.tsv`), 'utf8');
+  check('store export after an import: our store holds only our rows', !fs.existsSync(path.join(storeA2, 'full-pro48.tsv')) && outA2 === outA && !outA2.includes(sideTree), outA2);
+  for (const d of [storeA, storeA2, storeP, ledgerP]) fs.rmSync(d, { recursive: true, force: true });
+  for (const f of fs.readdirSync(ledger).filter((n) => n.startsWith('full-'))) fs.rmSync(path.join(ledger, f));
+}
+
+// A CASE-VARIANT of our host name (review of #7091, 2026-12-19). On APFS
+// `full-davids-air.tsv` and `full-Davids-Air.tsv` are one file, and our own log's
+// rows are trusted without the history rule. A store or a sync peer naming such a
+// variant must not get a forged row (on a commit we do not have) counted as ours.
+// Explicit host names, so the cases are the same on every machine.
+{
+  const tgFull = await import('./lib/tracegate-full.mjs');
+  const ledC = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-ledgerC-'));
+  const ledL = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-ledgerL-'));
+  const as = (host, led, script) => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `
+    const tg = await import(${JSON.stringify(new URL('./tracegate.mjs', import.meta.url).href)});
+    const log = console.log; console.log = () => {};
+    const out = await (async () => { ${script} })();
+    log(JSON.stringify(out));`], { env: { ...process.env, OPENWOP_TRACEGATE_LEDGER: led, OPENWOP_TRACEGATE_HOST: host }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim().split('\n').pop());
+  const HDR = 'at\tlane\thead\ttree\n';
+  const row = (at, head) => `${at}\tbackend\t${head}\t`;
+  const now = new Date().toISOString();
+  const stale = new Date(Date.now() - 31 * 3_600_000).toISOString();
+  const ownC = path.join(ledC, 'full-Davids-Air.tsv');
+  fs.writeFileSync(ownC, HDR + row(stale, tg.head().slice(0, 12)) + '\n');
+  const ownBefore = fs.readFileSync(ownC, 'utf8');
+  const anyHas = (dir, s) => fs.readdirSync(dir).filter((n) => n.startsWith('full-')).some((n) => fs.readFileSync(path.join(dir, n), 'utf8').includes(s));
+  // import: a store written by host "davids-air"
+  fs.writeFileSync(path.join(ledL, 'full-davids-air.tsv'), HDR + row(now, 'deadbeef0003') + '\n');
+  tgFull.sealOwn(ledL, 'davids-air'); // a sealed log, so its store does carry it
+  const storeC = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-storeC-'));
+  as('davids-air', ledL, `return tg.exportStore({ to: ${JSON.stringify(storeC)} });`);
+  const ic = as('Davids-Air', ledC, `const i = tg.importStore({ from: ${JSON.stringify(storeC)} }); return { i, h: tg.lastFullHours('backend') };`);
+  check('case-variant import: a store from host "davids-air" is refused as OUR name on host "Davids-Air"', ic.i?.refused?.fullOwn === 1 && ic.i.fullRows === 0, JSON.stringify(ic));
+  check('case-variant import: its forged row never reaches our log, and the 24 h clock does not move', !anyHas(ledC, 'deadbeef0003') && fs.readFileSync(ownC, 'utf8') === ownBefore && Math.round(ic.h) === 31, JSON.stringify(ic.h));
+  // sync: a peer holding "full-davids-air.tsv"
+  const peerC = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-peerC-'));
+  fs.writeFileSync(path.join(peerC, 'full-davids-air.tsv'), HDR + row(now, 'deadbeef0004') + '\n');
+  const sc = as('Davids-Air', ledC, `tg.sync({ remote: ${JSON.stringify(peerC)} }); return tg.lastFullHours('backend');`);
+  check('case-variant sync: a peer\'s full-davids-air.tsv is not pulled onto our full-Davids-Air.tsv', !anyHas(ledC, 'deadbeef0004') && Math.round(sc) === 31, JSON.stringify({ sc, files: fs.readdirSync(ledC) }));
+  // fullRuns itself: a name that only case-folds to ours is foreign (a commit we
+  // do not have, so it counts only if wrongly taken as ours).
+  const dirF = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-fullF-'));
+  fs.writeFileSync(path.join(dirF, 'full-davids-air.tsv'), HDR + row(now, 'deadbeef0005') + '\n');
+  const rf = tgFull.fullRuns(dirF, { root: repo, host: 'Davids-Air' });
+  check('fullRuns: a log whose name only case-matches ours is judged as foreign', rf.length === 1 && rf[0].trusted === false, JSON.stringify(rf));
+  // The seal: our sealed log, changed behind full-done (an import or sync that got
+  // through on some other path), is judged as foreign; untouched, it is ours.
+  const dirS = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-fullS-'));
+  fs.writeFileSync(path.join(dirS, 'full-Davids-Air.tsv'), HDR + row(now, 'deadbeef0006') + '\n');
+  tgFull.sealOwn(dirS, 'Davids-Air');
+  const s1 = tgFull.fullRuns(dirS, { root: repo, host: 'Davids-Air' });
+  fs.writeFileSync(path.join(dirS, 'full-Davids-Air.tsv'), HDR + row(now, 'deadbeef0007') + '\n');
+  const s2 = tgFull.fullRuns(dirS, { root: repo, host: 'Davids-Air' });
+  check('seal: our own sealed log counts as ours; once its bytes change behind full-done it does not', s1[0]?.trusted === true && s2[0]?.trusted === false, JSON.stringify({ s1, s2 }));
+  // full-done then starts that log again instead of sealing the foreign rows.
+  const fd = as('Davids-Air', dirS, `tg.fullDone({ lane: 'frontend' }); return true;`);
+  const after = fs.readFileSync(path.join(dirS, 'full-Davids-Air.tsv'), 'utf8');
+  check('seal: full-done drops rows it did not write rather than sealing them', !after.includes('deadbeef0007') && tgFull.ownSealOk(dirS, 'Davids-Air'), after + JSON.stringify(fd));
+  // A NON-ASCII case variant (second review of #7091): APFS folds U+017F (long s)
+  // onto "s", so `full-davidſ-air.tsv` is our file there, and no rsync pattern knows
+  // it. A different SIZE from our log, or rsync may skip the copy on size + mtime.
+  const ledN = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-ledgerN-'));
+  const ownN = path.join(ledN, 'full-Davids-Air.tsv');
+  fs.writeFileSync(ownN, HDR + row(stale, tg.head().slice(0, 12)) + '\n');
+  tgFull.sealOwn(ledN, 'Davids-Air');
+  const ownNBefore = fs.readFileSync(ownN, 'utf8');
+  const peerN = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-peerN-'));
+  fs.writeFileSync(path.join(peerN, 'full-david\u017f-air.tsv'), HDR + row(now, 'deadbeef0008') + '\tpadding-so-the-size-differs\n');
+  fs.writeFileSync(path.join(peerN, 'full-pro48.tsv'), HDR + row(now, C1.slice(0, 12)) + '\n');
+  const sn = as('Davids-Air', ledN, `tg.sync({ remote: ${JSON.stringify(peerN)} }); return tg.lastFullHours('backend');`);
+  check('non-ASCII case-variant sync: a peer\'s full-david\u017f-air.tsv never lands on our log (staged, ASCII names only)', fs.readFileSync(ownN, 'utf8') === ownNBefore && !anyHas(ledN, 'deadbeef0008') && !fs.readdirSync(ledN).some((n) => /[^\x00-\x7f]/.test(n)), JSON.stringify({ files: fs.readdirSync(ledN), own: fs.readFileSync(ownN, 'utf8') }));
+  check('...while another host\'s ASCII log still comes in, and the staging directory is gone', fs.existsSync(path.join(ledN, 'full-pro48.tsv')) && !fs.readdirSync(ledN).some((n) => n.startsWith('sync-staging')) && sn < 0.1, JSON.stringify({ sn, files: fs.readdirSync(ledN) }));
+  // An UNSEALED own log holding a forged row: judged as foreign, so the row (on a
+  // commit we do not have) does not reset the clock; full-done drops it, then seals.
+  const ledU = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-ledgerU-'));
+  fs.writeFileSync(path.join(ledU, 'full-Davids-Air.tsv'), HDR + row(stale, tg.head().slice(0, 12)) + '\n' + row(now, 'deadbeef0009') + '\n');
+  const hu = as('Davids-Air', ledU, `return tg.lastFullHours('backend');`);
+  check('unsealed own log: a forged row in it does not reset the 24 h clock (judged as foreign)', Math.round(hu) === 31, JSON.stringify(hu));
+  as('Davids-Air', ledU, `tg.fullDone({ lane: 'frontend' }); return true;`);
+  const uAfter = fs.readFileSync(path.join(ledU, 'full-Davids-Air.tsv'), 'utf8');
+  check('unsealed own log: full-done keeps the row on our history, drops the forged one, and seals', uAfter.includes(stale) && !uAfter.includes('deadbeef0009') && tgFull.ownSealOk(ledU, 'Davids-Air'), uAfter);
+  for (const d of [ledC, ledL, storeC, peerC, dirF, dirS, ledN, peerN, ledU]) fs.rmSync(d, { recursive: true, force: true });
+}
 
 
 // A real recorder + subprocess, not a hand-labelled footprint: git history can

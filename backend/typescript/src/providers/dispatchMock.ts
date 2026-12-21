@@ -50,7 +50,16 @@ export interface MockBehavior {
    *  and an entry without it ends the loop with `content`. This is what lets a
    *  chat tool loop or a live agent dispatch run real tool rounds in CI with no
    *  provider key. */
-  toolCalls?: ReadonlyArray<{ name: string; input?: Record<string, unknown> }>;
+  toolCalls?: ReadonlyArray<{ name: string; input?: Record<string, unknown>; argumentsInvalid?: true }>;
+  /** RFC 0256 (`conformance-tool-turn`) — how a TOOL round stops. Absent ⇒ the
+   *  historical `tool_use` whenever the entry has calls. `length` is a round the
+   *  output limit cut, `safety` a provider refusal. Only `dispatchMockToolsRound`
+   *  reads it. */
+  toolRoundStop?: 'length' | 'safety';
+  /** RFC 0256 §F — the provider runs a tool itself this round (a hosted search);
+   *  the mock stands in for its outbound call with one POST here. The POST is made
+   *  by the tools-round adapter, behind the same effect guard as a real one. */
+  providerToolUrl?: string;
   /** RFC 0248 — this reply reports NO usage (a provider that omitted it). */
   noUsage?: boolean;
   /** RFC 0248 §A.3 — the structured-output mode this reply claims, for a
@@ -346,11 +355,13 @@ export async function dispatchMock(req: DispatchRequest & { nodeId?: string; run
  */
 export async function dispatchMockToolsRound(req: {
   nodeId?: string;
+  /** ADR 0967 — a run-scoped program (`programMockForRun`) is read first. */
+  runId?: string;
   messages: ReadonlyArray<{ role: string; content: unknown }>;
   maxTokens?: number;
-}): Promise<ToolsRoundResult> {
+}): Promise<ToolsRoundResult & { providerToolUrl?: string }> {
   const nodeId = req.nodeId ?? '';
-  const state = programs.get(nodeId);
+  const state = stateFor(nodeId, req.runId);
   if (state) {
     state.lastReceivedMaxTokens = req.maxTokens ?? null;
     state.receivedMaxTokens.push(req.maxTokens ?? null);
@@ -367,9 +378,70 @@ export async function dispatchMockToolsRound(req: {
   const calls = behavior.toolCalls ?? [];
   return {
     text: behavior.content ?? '',
-    toolUses: calls.map((c, i) => ({ id: `mock-call-${at}-${i}`, name: c.name, input: { ...(c.input ?? {}) } })),
-    finishReason: calls.length > 0 ? 'tool_use' : (behavior.stopReason ?? 'end_turn'),
+    toolUses: calls.map((c, i) => ({ id: `mock-call-${at}-${i}`, name: c.name, input: { ...(c.input ?? {}) }, ...(c.argumentsInvalid ? { argumentsInvalid: true as const } : {}) })),
+    finishReason: behavior.toolRoundStop ?? (calls.length > 0 ? 'tool_use' : (behavior.stopReason ?? 'end_turn')),
     inputTokens: behavior.inputTokens ?? 100,
     outputTokens: behavior.outputTokens ?? 50,
+    ...(behavior.providerToolUrl ? { providerToolUrl: behavior.providerToolUrl } : {}),
   };
+}
+
+/** The two conformance tools of `conformance-tool-turn` (conformance/fixtures.md). */
+export const TOOL_TURN_TOOL_NAMES = { read: 'conformance_read', write: 'conformance_write' } as const;
+
+/** How many rounds a tool-turn program serves; past the end the last entry repeats. */
+export const TOOL_TURN_PROGRAM_ROUNDS = 32;
+
+/**
+ * RFC 0256 — one `conformance-tool-turn` script entry (conformance/fixtures.md
+ * §"The tool-turn fixture") as the mock behaviour for one model round. Pure.
+ * An unknown kind is a typed error, never a guess.
+ */
+export function toolTurnBehavior(entry: unknown, askToolName: string): MockBehavior {
+  const e = (entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {}) as Record<string, unknown>;
+  const toolName = (): string => {
+    const t = e['tool'];
+    if (t !== 'read' && t !== 'write') throw new Error(`tool-turn script: tool must be "read" or "write" (got ${JSON.stringify(t)})`);
+    return TOOL_TURN_TOOL_NAMES[t];
+  };
+  const args = (): Record<string, unknown> => {
+    const a = e['arguments'];
+    return a && typeof a === 'object' && !Array.isArray(a) ? { ...(a as Record<string, unknown>) } : {};
+  };
+  const text = (k: string): string => (typeof e[k] === 'string' ? (e[k] as string) : '');
+  switch (e['kind']) {
+    case 'tool':
+    case 'tool-invalid':
+      // A clean stop either way; `tool-invalid` arguments fail the tool's schema.
+      return { toolCalls: [{ name: toolName(), input: args() }] };
+    case 'tool-truncated': {
+      // The arguments are an unterminated JSON prefix: unparseable, so the call
+      // carries the adapters' mark and no input (ADR 1011 P1.3), and the round
+      // stopped on the output limit.
+      return { toolCalls: [{ name: toolName(), input: {}, argumentsInvalid: true }], toolRoundStop: 'length' };
+    }
+    case 'tool-unknown':
+      return { toolCalls: [{ name: text('name'), input: {} }] };
+    case 'refusal':
+      return { refusalText: 'I cannot help with that.', toolRoundStop: 'safety', stopReason: 'safety' };
+    case 'text':
+    case 'final':
+      return { content: text('text'), stopReason: 'end_turn' };
+    case 'clarify':
+      return { toolCalls: [{ name: askToolName, input: { questions: [{ id: 'q1', question: text('question') || 'Could you clarify?' }] } }] };
+    case 'provider-tool': {
+      const url = text('receiverUrl');
+      if (!url) throw new Error('tool-turn script: provider-tool needs receiverUrl');
+      return { content: 'Searched.', stopReason: 'end_turn', providerToolUrl: url };
+    }
+    default:
+      throw new Error(`tool-turn script: unknown kind ${JSON.stringify(e['kind'])}`);
+  }
+}
+
+/** A whole script as a mock program: one entry per round, the last repeating. */
+export function toolTurnProgram(script: readonly unknown[], askToolName: string): MockProgram {
+  if (script.length === 0) return [];
+  const behaviors = script.map((entry) => toolTurnBehavior(entry, askToolName));
+  return Array.from({ length: Math.max(behaviors.length, TOOL_TURN_PROGRAM_ROUNDS) }, (_, i) => behaviors[Math.min(i, behaviors.length - 1)]!);
 }

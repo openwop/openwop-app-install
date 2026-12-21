@@ -378,14 +378,19 @@ describe('ADR 1154 D7 — campaign-intel reads narrow to one campaign', () => {
     return { platform: 'meta' as const, campaignName, adSet: 'a', date: '2026-07-01', ...base, ...computeDerived(base) };
   };
   interface Overview { funnel: Array<{ platform: string; impressions: number }> }
-  const overview = (query: string) => get<Overview>(`/host/openwop-app/campaign-intel/overview?orgId=${encodeURIComponent(orgA)}${query}`);
+  /** A client of its own, so the whole-client count is this case's records only
+   *  whatever order the cases run in (the attribution case also writes to orgA). */
+  let client = '';
+  const overview = (query: string) => get<Overview>(`/host/openwop-app/campaign-intel/overview?orgId=${encodeURIComponent(client)}${query}`);
 
   it('overview counts the whole client without the filter, and one campaign with it', async () => {
     await setToggle('campaign-intel', true);
-    const one = await campaignIn(orgA);
-    const two = await campaignIn(orgA);
-    await persistRecords(TENANT, orgA, [row('One', 1000)], 'csv', one.id);
-    await persistRecords(TENANT, orgA, [row('Two', 300)], 'csv', two.id);
+    client = (await createOrg({ tenantId: TENANT, createdBy: 'seed', name: 'Client D7' })).orgId;
+    await createMember({ tenantId: TENANT, orgId: client, subject: adminUser, displayName: 'Admin', roles: ['editor'] });
+    const one = await campaignIn(client);
+    const two = await campaignIn(client);
+    await persistRecords(TENANT, client, [row('One', 1000)], 'csv', one.id);
+    await persistRecords(TENANT, client, [row('Two', 300)], 'csv', two.id);
 
     const whole = await overview('');
     expect(whole.status, JSON.stringify(whole.body)).toBe(200);
@@ -401,6 +406,10 @@ describe('ADR 1154 D7 — campaign-intel reads narrow to one campaign', () => {
     await setToggle('campaign-intel', true);
     interface Report { rows: Array<{ campaignId: string; spend: number }>; unattributedConversions: number }
     const attribution = (query: string) => get<Report>(`/host/openwop-app/campaign-intel/attribution?orgId=${encodeURIComponent(orgA)}${query}`);
+    // A second campaign's row, so the whole report has more than the named one
+    // without leaning on another case having run first.
+    const other = await campaignIn(orgA);
+    await persistRecords(TENANT, orgA, [row('Other', 200)], 'csv', other.id);
     const one = await campaignIn(orgA);
     await persistRecords(TENANT, orgA, [row('Attributed', 500)], 'csv', one.id);
 

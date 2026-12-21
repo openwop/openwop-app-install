@@ -119,7 +119,16 @@ function hasRequestSubjectSelfGate(featureId: string): { file: string; snippet: 
   return null;
 }
 
-const BUILTIN_GATE_HELPERS = ['requireFeatureEnabled', 'authorizeOrgScope', 'requireEntitledFeature', 'requireOrgScope', 'requireTenantScope', 'resolveOne', 'resolveToggle'];
+// `requireSuperadmin` (host/superadmin.ts) is an authz gate like the RBAC ones: a
+// superadmin-only route is not an open surface. Added when core-shrink Wave 4 w4a
+// (#7031, ADR 1241 U8) moved data-health, whose routes gate on it alone, out of core
+// into the non-sellable operator-console grouping, so this check saw it for the first
+// time. It counts only for "references SOME gate"; the entitlement check above is
+// unchanged, and a non-sellable grouping is never priced.
+// DECIDED 2026-12-20 (core-shrink owner, via release manager 76): approved for the
+// ADR 1241 operator-console grouping, the "references SOME gate" check only; the
+// paywall (request-subject bypass) check stays as it was.
+const BUILTIN_GATE_HELPERS = ['requireFeatureEnabled', 'authorizeOrgScope', 'requireEntitledFeature', 'requireOrgScope', 'requireTenantScope', 'resolveOne', 'resolveToggle', 'requireSuperadmin'];
 
 /** #6009 — a declared gate-helper id (`ratchetTables.json` `bundleGating.gateHelpers`) is
  *  joined into the pattern, so it must be a plain identifier. Unchecked, a `.*`, an empty id

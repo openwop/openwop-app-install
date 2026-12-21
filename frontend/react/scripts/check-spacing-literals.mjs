@@ -14,7 +14,8 @@
  * A "literal" = a px/rem value on a spacing/radius property that isn't a
  * sanctioned exception (0, 1–3px hairlines, 999px pill, var()/%/calc).
  */
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { firstPartyFiles } from './lib/firstPartyFiles.mjs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { readGateBaseline } from './gateBaseline.mjs';
@@ -23,14 +24,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // ADR 0510 Phase 3 (DSA-012): EVERY authored stylesheet is in scope, not just
 // global.css — a literal doesn't stop being debt by moving files.
 const SRC = join(__dirname, '..', 'src');
-const walkCss = (dir, acc = []) => {
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    const p = join(dir, e.name);
-    if (e.isDirectory()) walkCss(p, acc);
-    else if (e.name.endsWith('.css')) acc.push(p);
-  }
-  return acc;
-};
+// ADR 1031 P3: firstPartyFiles skips a fork's top-level src/adopter/ (upstream's ratchet, upstream's code).
+const walkCss = (dir) => firstPartyFiles(dir, { src: SRC, file: (_, name) => name.endsWith('.css') });
 
 /** Lower this whenever a cleanup removes literals; it must never be raised. */
 const BASELINE = readGateBaseline('check-spacing-literals', 'OPENWOP_SPACING_BASELINE', 369);

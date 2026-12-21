@@ -6,7 +6,7 @@ export const messages = {
   intelTitle: 'Inteligência de Campanha',
   intelLede: 'Recomendações baseadas em dados do desempenho das suas campanhas — para onde mover o orçamento, quais criativos estão desgastando e para onde o período caminha. Pergunte ao Analista para detalhes.',
   intelNotEnabledTitle: 'Inteligência de Campanha não está ativada',
-  intelNotEnabledBody: 'Peça a um administrador do workspace para ativar a feature Inteligência de Campanha.',
+  intelNotEnabledBody: 'Peça a um administrador do espaço de trabalho para ativar o recurso Inteligência de Campanha.',
 
   askAnalyst: 'Perguntar ao Analista',
   noOrgTitle: 'Nenhuma organização ainda',
@@ -136,6 +136,7 @@ export const messages = {
   // ADR 0956 D6 — reconciliation + AdMap.
   reconTitle: "O que as plataformas reportam vs. o medido",
   reconHint: "As conversões e o ROAS reportados por cada plataforma de anúncios ao lado das conversões que o site mediu dos visitantes dessa plataforma ({{model}}). Eles se sobrepõem, então nunca são somados. Uma plataforma é sinalizada quando seus números ficam acima de {{threshold}}× o medido por {{days}} dias seguidos.",
+  reconCoverage: "de {{count}} registros de gasto",
   reconColPlatform: "Plataforma",
   reconColReported: "Conv. reportadas",
   reconColMeasured: "Conv. medidas",

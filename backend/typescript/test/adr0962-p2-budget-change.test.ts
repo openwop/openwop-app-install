@@ -200,7 +200,11 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
 
-describe('ADR 0962 P2 — campaign_propose_budget_change: a proposal behind a human gate', () => {
+// ORDER IS PINNED (`shuffle: false`): the cases are one story over shared state —
+// the proposal case sets planId/approvalId, the refusal case needs that approval
+// still pending, the approve case decides it, and the cap case counts its writes.
+// A shuffled run (`--sequence.shuffle`) otherwise decides the approval first.
+describe('ADR 0962 P2 — campaign_propose_budget_change: a proposal behind a human gate', { shuffle: false }, () => {
   let planId = '';
   let approvalId = '';
   let mcpRunId = '';

@@ -14,15 +14,16 @@
 import { registerRecipientEgressGuard } from '../../host/recipientEgressGuard.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { createLogger } from '../../observability/logger.js';
-import { normalizeEmail, suppressionBlocksSend } from '../crm/suppressionService.js';
-import { resolveContactIdByIdentifier } from '../crm/contactIdentityService.js';
+import { normalizeEmail, suppressionCheck } from '../crm/suppressionService.js';
+import { resolveContactIdsByIdentifier } from '../crm/contactIdentityService.js';
 import { resolveContactSurvivor } from '../crm/contactsService.js';
 import { isAllowed, isErasureTombstoned } from '../consent/consentService.js';
+import { orgAudience } from '../crm/contactAudience.js';
 
 const log = createLogger('email.egressGuard');
 
 export function registerEmailEgressGuard(): void {
-  registerRecipientEgressGuard('email', async ({ tenantId, address, purpose }) => {
+  registerRecipientEgressGuard('email', async ({ tenantId, address, purpose, orgId }) => {
     const folded = normalizeEmail(address);
     // Leg 1 — erasure tombstone, on every key form a DSAR could have used for this
     // address (raw, folded, and the scoped forms): one witness per arm (it.8 FRMCD-1).
@@ -34,20 +35,35 @@ export function registerEmailEgressGuard(): void {
     // row is a MARKETING opt-out and no longer blocks a transactional send (ADR 0905 D7,
     // closing EMWF-18: "unsubscribe from everything" never touches transactional mail);
     // bounces, complaints and manual holds still block every purpose.
-    const sup = await suppressionBlocksSend(tenantId, folded || address, { purpose: purpose === 'transactional' ? 'transactional' : 'marketing' });
+    // ADR 1256 P5 — a send from a named org also honours rows scoped to that org's sender
+    // (a client's own unsubscribe list); a tenant-wide row blocks every sender.
+    const sup = await suppressionCheck(tenantId, { channel: 'email', address: folded || address, purpose: purpose === 'transactional' ? 'transactional' : 'marketing', ...(orgId ? { senderOrgId: orgId } : {}) });
     if (sup === 'suppressed') return { ok: false, code: 'email_recipient_suppressed' };
     if (sup === 'unreadable') return { ok: false, code: 'email_suppression_unreadable' };
     // Leg 3 — consent, when a contact resolves through the INDEX (never a tenant scan).
+    // ADR 1256 P3 — one address can be a contact in several clients.
+    // ADR 1256 P5 (D7) — email consent belongs to the client that collected it. A
+    // CLIENT's send is judged on that client's own contact for the address: another
+    // client's yes does not permit it, and another client's no does not stop it (a
+    // workspace-wide no is the suppression row of leg 2). A client with no contact for
+    // the address has no consent to send on. Any other send (the workspace's own org, a
+    // run, a send naming no org) still needs EVERY holder to allow it (D6, the safe
+    // direction).
     if (purpose === 'marketing') {
-      const contactId = await resolveContactIdByIdentifier(tenantId, 'email', folded || address);
-      const contact = contactId ? await resolveContactSurvivor(tenantId, contactId) : null;
-      if (contact) {
-        if (!(await isAllowed(tenantId, contact.contactId, 'marketing.email'))) {
-          return { ok: false, code: 'email_recipient_no_consent' };
-        }
-      } else {
-        log.debug('email egress: consent unresolvable (no contact for address)', { tenantId, purpose });
+      const client = orgId ? (await orgAudience(tenantId, orgId)).client : false;
+      const holders = new Set<string>();
+      let others = 0;
+      for (const id of await resolveContactIdsByIdentifier(tenantId, 'email', folded || address)) {
+        const contact = await resolveContactSurvivor(tenantId, id);
+        if (!contact) continue;
+        if (client && contact.orgId !== orgId) { others += 1; continue; }
+        holders.add(contact.contactId);
       }
+      if (client && holders.size === 0 && others > 0) return { ok: false, code: 'email_recipient_no_consent' };
+      for (const contactId of holders) {
+        if (!(await isAllowed(tenantId, contactId, 'marketing.email'))) return { ok: false, code: 'email_recipient_no_consent' };
+      }
+      if (holders.size === 0) log.debug('email egress: consent unresolvable (no contact for address)', { tenantId, purpose });
     }
     return { ok: true };
   });

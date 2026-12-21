@@ -42,6 +42,8 @@ Surface the **already-existing run-fork** as a first-class **conversation branch
 
 ### The central design decision — fork point ↔ run fork (flag LOUDLY; recommend `/architect`)
 
+> **CORRECTION 2026-12-19 (docs agent for release manager session 76):** the shipped Phase 1 does NOT do this. It copies `chat_messages` rows and forks no run, and by reading the code the child's agent then answers without the parent's prefix in its context (history comes only from the run's event log). See §"Refinement plan — server-side agent-context `:fork`" below, whose R0 witness confirms or refutes that first.
+
 This ADR's load-bearing decision is that **a branched message-tree MUST preserve run replay**. The fork point is not a UI bookmark over a copied transcript — it is the seq passed to `POST /v1/runs/{runId}:fork`:
 
 1. User clicks "Branch from here" on a settled assistant/user turn whose canonical id encodes wire seq `N`.
@@ -142,6 +144,43 @@ Branching a conversation requires the **same visibility + manage posture ADR 004
 
 > **Phase 4 (branch-from-here) implemented** (2026-06-24):** a per-message **Branch** action in `MessageActions` forks a new conversation seeded THROUGH that turn — `branchConversation(session.id, fromSeq=i+1)` (the Phase-1 route bounds-checks fromSeq) → `selectConversation` (the existing flow, no new router path). Threaded ChatSidebar → ConversationView → MessageFeed → MessageBubble → MessageActions (mirrors the `onRegenerate` seam). Offered ONLY on a fully-loaded conversation (`!hasOlderMessages`), so a settled turn's render index equals its server seq (the `normalizeWorkflowMentions` transform is same-length; client-only-message drift is a documented edge, bounds-checked). Passed as a STABLE callback + a `branchSeq` number (NOT a per-item closure) so MessageBubble's memo isn't defeated during streaming. /architect (inline — composes the Phase-1 branch route + the existing thread; no new runtime), /code-review + /ux-review clean (button aria-labelled + titled, i18n×4, memo-safe, entry 163.1 kB). 2 client tests (fromSeq threaded / omitted) + 53/53 chat regression. ADR 0117 is now substantially complete (branch-from-end + branch-from-here + compare).
 
+
+## Refinement plan — server-side agent-context `:fork` (scheduled 2026-12-19)
+
+> **DECIDED 2026-12-19 (user, release manager session 76):** accept the refinement and build it. Mark the shipped phases implemented (done in the Status line) and schedule the context-fork refinement. This section is that schedule. It is the design this ADR's §"The central design decision" described; the shipped Phase 1 took the copy-the-messages shortcut instead.
+
+### What the code does today (measured on `origin/main` @ `6fd507557c`)
+
+- `POST /host/openwop-app/chat/sessions/:sessionId/branch` (`routes/chatSessions.ts:780`) creates a session and copies `chat_messages` rows `0..fromSeq-1` into it (`:801-812`, ids `${childId}-m${i}`), then stamps `branchedFrom: { conversationId, fromSeq }` (`:813-820`). `fromSeq` counts **messages**, not run events. No run is created or forked.
+- The child's conversation run is opened lazily by the SPA, like any conversation (`chat/conversationTransport.ts:596` → `POST /v1/runs` with `workflowId: 'openwop-app.conversation'`), and bound with `PUT …/conversation-run` (`chatSessions.ts:668`). It starts with an empty turn log.
+- **The model's history comes only from the run's event log:** `loadTurns` (`host/exchange/loadTurns.ts:43`) folds `conversation.opened` / `conversation.exchanged` (header of `host/conversationExchange.ts:10`, read at `:232`). Nothing seeds a new conversation run from `chat_messages`.
+- **So, by reading the code (not yet witnessed by a run), the agent in a branch does not see the parent's prefix.** The child shows the copied messages, and the first reply is generated without them. That is a correctness defect, not only a missing refinement, and it is why this plan starts with a witness.
+- The run fork exists and works mechanically: `POST /runs/{id}:fork` (`routes/runs.ts:1950`, modes `replay|branch` in `host/forkModes.ts:16`) copies the event prefix verbatim, snapshots the scheduler (`snapshotFromEventPrefix`), and `executor/forkInterrupts.ts:129-137` re-creates a suspended conversation gate (ADR 0751), keeping the source `conversationId`.
+- What a fork does **not** carry, and need not: the system prompt, memory and recall, KB grounding and injected context are rebuilt per turn by `composeChatContext` (`conversationExchange.ts:345-362`) from the conversation meta, so the child gets them as any conversation does.
+
+### Obstacles the build must handle
+
+1. **Units.** Map the branch's message index to the event sequence of that turn's `conversation.exchanged` event, using the ADR 0102 canonical ids (`${runId}:gate:0:N:role`). Rows with no event (a failed attempt carried by `branchedFailureMeta`, workflow-run digest rows) must map to the last preceding exchanged event.
+2. **The bind check.** A fork copies `metadata.chatSessionId` from the parent, and the bind route refuses a run whose `chatSessionId` names another session (`chatSessions.ts:693-696`). The branch must re-stamp it on the fork.
+3. **The copied `conversationId`** still embeds the parent run id (`forkInterrupts.ts:136`). Anything keyed by run id (tool summaries keyed by `conversationRunId`, `chat:turn-model` rows checked by `row.runId`) must accept the fork's id for new turns and keep the source's for copied ones.
+4. **Admission.** `:fork` charges run quota, plan admission and the daily workflow budget and re-resolves the definition (`runs.ts:2205-2236`). A branch costs one run, the same as opening a new conversation; that is acceptable and is stated in the route's docs.
+5. **Refused cases stay refused:** channels (`refuseChannel`), channel ingress, and collaborator-turn runs (`collab_run_not_forkable`, `runs.ts:1974`).
+6. **A parent with no run yet** (never opened, or imported): there is nothing to fork. The branch falls back to today's copy, and opens the child's run with the copied turns as its opening history (see P2).
+
+### Phases
+
+| Phase | Scope | Tests and witnesses |
+|---|---|---|
+| **R0 — witness** | A route-level test: branch at message N of a conversation with a run, send one message in the child, and assert the dispatched history contains the parent's first N turns. | Expected **red** on today's code, which confirms the defect above. If it is green, record what seeds the history here and re-scope R1. |
+| **R1 — fork the run** | The branch route maps `fromSeq` to an event sequence (obstacle 1), calls the existing fork in `branch` mode, re-stamps `chatSessionId` (2), binds the fork as the child's `conversationRunId`, and keeps copying `chat_messages` for the projection, with message ids that match the forked turns. Behind a host setting, `OPENWOP_BRANCH_CONTEXT_FORK`, default **off**. | R0 goes green with the setting on. A fork of a fork works. A branch at a turn inside a suspended clarification is refused (OQ-4 stands). A channel branch is still refused. **Sabotage:** skip the re-stamp and the bind test goes red. Replay of the child reads only its own log (no parent reads after the copy). |
+| **R2 — no-run parents** | Obstacle 6: open the child's run with the copied turns as its opening history, so a branch of a never-opened conversation also remembers. | A branch of a conversation with no run answers with the prefix in context. |
+| **R3 — rollout** | Turn the setting on for the demo; production is a user decision. Then delete the copy-only path if nothing uses it. | — |
+
+**Store, erasure and export:** no new store. The fork's events and the child's `chat_messages` are the existing stores, with their existing erasure (`deleteConversationCompletely`, the subject erasers) and export. **BYOK and egress:** no new provider call; the child's turns use the run inputs the fork copies, re-stamped to the brancher's authority (`runs.ts:2138-2197`).
+
+**RFC gate: none.** `:fork` is the already-normative operation, used as is; the branch route and `branchedFrom` are host extension.
+
+**Open questions added:** (R-1) should the child's projection be re-derived from the forked run's events instead of copied (this ADR's original step 4), once R1 has proved the mapping? (R-2) should a branch be refused, rather than charged, when the workspace is at its daily workflow budget? Both are for the user.
 
 ## § Follow-on — Counterfactual Replay (innovation strategy, 2026-06-24)
 

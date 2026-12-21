@@ -75,6 +75,25 @@ COMMON="$(cd "$ROOT" && git rev-parse --path-format=absolute --git-common-dir)"
 MAIN_CHECKOUT="$(dirname "$COMMON")"
 LEDGER="${OPENWOP_TRACEGATE_LEDGER:-$COMMON/tracegate}"
 WORK="${OPENWOP_TRACEGATE_WORK:-$(dirname "$MAIN_CHECKOUT")/$(basename "$MAIN_CHECKOUT")-tracegate-work}"
+
+# ADR 1253 P0: the stage-times log (scripts/lib/stage-times.sh). Proofs and the
+# nightly are where full suites run now, so they write rows too: a log, never an
+# input, and best-effort. DAEMON_ST_RUN is set by each run that writes a run-total.
+DAEMON_ST_RUN=""; DAEMON_ST_MODE=""; DAEMON_ST_T0=0
+if [ -f "$ROOT/scripts/lib/stage-times.sh" ]; then
+  # shellcheck source=lib/stage-times.sh
+  . "$ROOT/scripts/lib/stage-times.sh"
+else
+  stage_row_as() { :; }
+fi
+daemon_st_begin() { # daemon_st_begin <mode>
+  DAEMON_ST_RUN="$(date -u +%Y%m%dT%H%M%SZ)-$$-$1"; DAEMON_ST_MODE="$1"; DAEMON_ST_T0=$(date +%s)
+}
+daemon_st_row() { # daemon_st_row <kind> <name> <start epoch> <secs> <rc>
+  [ -n "$DAEMON_ST_RUN" ] || return 0
+  stage_row_as "$DAEMON_ST_RUN" "$(git -C "$WORK" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)" \
+    "$DAEMON_ST_MODE" "$1" "$2" "$(( $3 - DAEMON_ST_T0 ))" "$4" "$5"
+}
 TOOLS="${OPENWOP_TRACEGATE_TOOLS:-$(dirname "$MAIN_CHECKOUT")/$(basename "$MAIN_CHECKOUT")-tracegate-tools}"
 LABEL="dev.openwop.tracegate"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -292,6 +311,7 @@ run_lane() {
       for (const [f,d] of Object.entries(p.decisions)) if (d.run) console.log(f)' "$run/predict.json")
   fi
   n=${#files[@]}
+  local st_t0; st_t0=$(date +%s)
   say "$lane at $(git -C "$WORK" rev-parse --short HEAD): $n file(s) to run ($mode)"
   local extra=()
   [ "$lane" = frontend ] && [ "$mode" = shadow ] && { : > "$run/live-fetch.audit"; extra=(OPENWOP_LIVE_FETCH_AUDIT="$run/live-fetch.audit"); }
@@ -336,6 +356,9 @@ run_lane() {
     rm -rf "$b/raw" "$b/codes"
   done
   LANE_RC=$rc; LANE_FAILED=""
+  # Only a lane that ran to the end gets a row: a yield (return 3 above) is not a duration.
+  daemon_st_row lane-total "$lane" "$st_t0" "$(( $(date +%s) - st_t0 ))" "$rc"
+  daemon_st_row files "$lane" "$st_t0" "$n" 0
   [ -s "$run/failed.txt" ] && LANE_FAILED="$(paste -sd, - < "$run/failed.txt")"
   if [ "$mode" = shadow ]; then
     TG report --lane "$lane" --run "$run" | logpipe
@@ -372,7 +395,13 @@ nightly() {
   if [ "${OPENWOP_PROOFLINE_AB:-report}" = report ]; then
     PL_AB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/owp-proofline-ab-nightly.XXXXXX")"; : > "$PL_AB_DIR/exclude.txt"
   fi
-  for lane in backend frontend; do run_lane "$lane" shadow || { [ -z "$PL_AB_DIR" ] || rm -rf "$PL_AB_DIR"; return 0; }; done
+  daemon_st_begin nightly
+  local st_rc=0
+  for lane in backend frontend; do
+    run_lane "$lane" shadow || { [ -z "$PL_AB_DIR" ] || rm -rf "$PL_AB_DIR"; return 0; }
+    [ "$LANE_RC" = 0 ] || st_rc=1
+  done
+  daemon_st_row run-total total "$DAEMON_ST_T0" "$(( $(date +%s) - DAEMON_ST_T0 ))" "$st_rc"
   date +%s > "$LEDGER/nightly.last"
   say "nightly full run complete at $(git -C "$WORK" rev-parse --short HEAD)"
   # After nightly.last: a stopped or failed A/B never costs the nightly its record.
@@ -628,11 +657,13 @@ speculate_prove() {
   printf '%s\n' "$key" >> "$SPEC_ATTEMPTS"
   tree="$(git -C "$WORK" rev-parse 'HEAD^{tree}')"
   say "proving the next train's tree: main ${main:0:12} + ${spec} (batch depth $k, tree ${tree:0:12})"
+  daemon_st_begin prove
   run_lane backend enforce || return 0
   be="$([ "$LANE_RC" = 0 ] && echo green || echo RED)"; failed="$LANE_FAILED"
   run_lane frontend enforce || return 0
   fe="$([ "$LANE_RC" = 0 ] && echo green || echo RED)"; failed="${failed:+$failed${LANE_FAILED:+,}}$LANE_FAILED"
   record_speculation "${main:0:12}" "${spec// /,}" "$k" "${tree:0:12}" "$([ "$be$fe" = greengreen ] && echo green || echo red)" "$be" "$fe" "$failed"
+  daemon_st_row run-total total "$DAEMON_ST_T0" "$(( $(date +%s) - DAEMON_ST_T0 ))" "$([ "$be$fe" = greengreen ] && echo 0 || echo 1)"
   printf '%s\n' "$key" >> "$SPEC_DONE"
   return 0
 }

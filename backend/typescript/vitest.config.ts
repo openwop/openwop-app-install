@@ -99,7 +99,7 @@ const base = {
 // split and the recycling pool, test/setup/warmReset.ts the per-file reset, and
 // test/warm-pool-cold-routing.test.ts keeps every module-swapping file cold.
 // `OPENWOP_VITEST_POOL=cold` is today's behaviour exactly: one project, a fresh
-// process per file. The gate runs its FULL backend lane that way (scripts/ci.sh).
+// process per file. Until 2026-12-19 the gate ran its FULL backend lane that way.
 //
 // CORRECTED 2026-12-09 (user decision, option B): COLD IS THE DEFAULT. The first
 // train with warm partial lanes went red on 65 warm-only failures in ~20 files:
@@ -108,6 +108,11 @@ const base = {
 // in the same worker inherits. Until those classes are fixed at the source, warm
 // runs only where it is asked for: `OPENWOP_VITEST_POOL=warm` (the FULL lane's
 // warm A/B pass, scripts/lib/proofline-ab-lane.sh, in report mode).
+//
+// CORRECTED 2026-12-19 (user decision, reversing B for the GATE only): #7110 fixed
+// every leak a full warm sweep found, and scripts/ci.sh now forces
+// OPENWOP_VITEST_POOL=warm on its backend lanes (cold only for the in-gate A/B).
+// This file's default stays cold, so a local run is unchanged.
 const laneDir = import.meta.dirname;
 const coldPool = process.env.OPENWOP_VITEST_POOL !== 'warm';
 const coldFiles = coldPool ? [] : coldTestFiles(laneDir);

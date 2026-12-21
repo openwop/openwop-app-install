@@ -35,6 +35,7 @@ import {
 } from '../../host/approvalService.js';
 import { createHash } from 'node:crypto';
 import { resolveOne } from '../../host/featureToggles/service.js';
+import type { PlanExemptScope } from '../../host/operatorPlanExemption.js';
 import { getOrg, hasDistinctScopeHolder, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import { approvalRecipients } from '../../host/approvalAudience.js';
 import { canonicalDecider } from '../../host/delegatedSubject.js';
@@ -44,6 +45,7 @@ import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { createLogger } from '../../observability/logger.js';
 import { assertNoPublishBlockers, assertResolvedPageFits, deliverableSectionsForPage, getContentLanguageSettings, getPage, pageTranslationStatus, resolveSharedRefs, transitionPage, type Page } from './cmsService.js';
 import { SYSTEM_SITE_ORG, SYSTEM_SITE_TENANT } from '../../host/systemSite.js';
+import { autonomyToggleOn, findRule, resolveEffectivePolicy } from '../../host/autonomyPolicy/index.js';
 
 const log = createLogger('cms.contentApproval');
 
@@ -75,9 +77,10 @@ export async function refuseLiveEdit(
   tenantId: string,
   orgId: string,
   status: string,
+  exemption?: PlanExemptScope,
 ): Promise<boolean> {
   if (!isGatedLiveEditState(status)) return false;
-  return liveEditGateActive(tenantId, orgId);
+  return liveEditGateActive(tenantId, orgId, exemption);
 }
 
 /** The PAGE-INDEPENDENT half of the rule: is this org's editorial gate in force
@@ -88,12 +91,12 @@ export async function refuseLiveEdit(
  *  produced a PARTIALLY gated verdict, which is the CMSA-4 shape ("a decision
  *  taken from a toggle read in an earlier request is not a decision") reduced
  *  from per-request to per-ROW. One read, one decision, whole answer. */
-export async function liveEditGateActive(tenantId: string, orgId: string): Promise<boolean> {
+export async function liveEditGateActive(tenantId: string, orgId: string, exemption?: PlanExemptScope): Promise<boolean> {
   // The reserved system site has no org members, no approvers and no route to
   // one; gating it makes the marketing site unrecoverable (the CMS2-B1
   // correction). Same exemption at every site, for the same reason.
   if (tenantId === SYSTEM_SITE_TENANT || orgId === SYSTEM_SITE_ORG) return false;
-  return isApprovalGateOn(tenantId);
+  return isApprovalGateOn(tenantId, orgId, exemption);
 }
 
 /** The PAGE half of the rule. */
@@ -120,13 +123,14 @@ export async function blockingLiveEditPages<T extends { pageId: string; title: s
   tenantId: string,
   orgId: string,
   candidates: readonly T[],
+  exemption?: PlanExemptScope,
 ): Promise<T[]> {
   // §C9 (review F4) — the PAGE half first: it is pure. Hoisting the toggle
   // read above it added a durable read to the all-drafts case, where the
   // loop this replaced did zero. Cheap-and-certain before costly-and-remote.
   const gatedStates = candidates.filter((p) => isGatedLiveEditState(p.status));
   if (gatedStates.length === 0) return [];
-  if (!(await liveEditGateActive(tenantId, orgId))) return []; // ONE toggle read
+  if (!(await liveEditGateActive(tenantId, orgId, exemption))) return []; // ONE toggle read
   return gatedStates;
 }
 
@@ -170,10 +174,51 @@ export function liveEditRefusal(
  * the experiment promote lane, and `queueContentApprovalIfGated` below); they
  * agreed by luck, and `CMSA-4` was the first drift. Adding the shared-section
  * gate would have made a fifth. One owner, every lane calls it.
+ *
+ * Campaign Studio GOV-02 (user decision 2026-12-19, ADR 0942 addition) — the
+ * gate is also in force for ONE org when that client's own autonomy policy says
+ * publishing needs approval. `orgId` is required so no lane can keep asking the
+ * workspace-only question and skip the client's rule.
  */
-export async function isApprovalGateOn(tenantId: string): Promise<boolean> {
+export async function isApprovalGateOn(tenantId: string, orgId: string, exemption?: PlanExemptScope): Promise<boolean> {
   const gate = await resolveOne('cms-approval-gate', { tenantId });
-  return !!gate?.enabled;
+  if (gate?.enabled) return true;
+  if (tenantId === SYSTEM_SITE_TENANT || orgId === SYSTEM_SITE_ORG) return false;
+  return clientPolicyGatesPublish(tenantId, orgId, exemption);
+}
+
+/**
+ * GOV-02 — does this CLIENT's autonomy policy require approval to publish a page?
+ *
+ * - Only a policy the client CHOSE counts (`source: 'client'`). An org with no
+ *   binding (a workspace's own org, a solo user) gets the fallback preset, which
+ *   would gate everything; that is not a client saying so, so it does not gate.
+ * - A client binding whose policy cannot be read (`dangling`) gates: the client
+ *   had a policy, and an unreadable one must not loosen it (fail closed, as ADR
+ *   0942 treats a malformed stamp).
+ * - The rule's DEFAULT outcome decides. `approve` and `blocked` gate (for a
+ *   person, the review is the way through a class agents may not do alone);
+ *   `auto` and `notify-after` do not. A class with no rule at all gates, as
+ *   `evaluatePolicy` treats it (`no_rule` ⇒ approve).
+ * - Risk escalations are NOT evaluated. They read facts about a RUN (spend,
+ *   audience size, first destination), and `evaluatePolicy` escalates on a
+ *   MISSING fact (fail closed, right for a run). A person's publish has none of
+ *   them, so evaluating would gate every preset, including `guarded@1`, which
+ *   every new Campaign Studio client gets: that is not the client saying so.
+ * - The policy applies only while the tenant's autonomy feature is on.
+ *   CC-GATE-3 (post-merge review of #7143): a route passes the request's ADR 1108
+ *   exemption (`planExemptScopeOfRequest`), so for the listed operator in a
+ *   workspace whose plan lacks the feature, a person is gated exactly when the
+ *   same operator's agents are (their runs pass `planExemptScopeOfRun`). A lane
+ *   with no request and no run (the publish sweep) still reads the plan.
+ */
+export async function clientPolicyGatesPublish(tenantId: string, orgId: string, exemption?: PlanExemptScope): Promise<boolean> {
+  if (!(await autonomyToggleOn(tenantId, exemption))) return false;
+  const effective = await resolveEffectivePolicy(tenantId, orgId);
+  if (effective.source !== 'client') return effective.dangling;
+  const { rule } = findRule(effective.policy, 'content.publish', undefined);
+  if (!rule) return true;
+  return rule.default.outcome === 'approve' || rule.default.outcome === 'blocked';
 }
 
 /**
@@ -188,7 +233,7 @@ async function decideContentPublish(
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string; isSuperadmin?: boolean },
+  opts: { decidedByUserId?: string; note?: string; isSuperadmin?: boolean; exemption?: PlanExemptScope },
 ): Promise<{ approval: PendingApproval; changed: boolean } | null> {
   const approval = await getApproval(approvalId);
   if (!approval || approval.tenantId !== tenantId || approval.kind !== 'content-publish') return null;
@@ -329,7 +374,7 @@ async function decideContentPublish(
     // ADR 0859 D4 — separation of duties, BEFORE the CAS so a refusal consumes
     // nothing. Every decide lane (the page header, `/approvals/:id/claim`, `/reviews`,
     // the inbox) reaches this handler through `KIND_DISPATCH`, so this is the one place.
-    await assertNotSelfApproval(tenantId, orgId, decidedBy, approval);
+    await assertNotSelfApproval(tenantId, orgId, decidedBy, approval, opts.exemption);
   }
 
   // CAS flip pending→resolved; `changed` gates the page transition so a losing
@@ -640,9 +685,11 @@ async function notifyReviewDecided(approval: PendingApproval, outcome: 'approved
  * reports it so the editor can show "waiting for another approver" instead of
  * offering an Approve button that would 403.
  */
-export async function selfApprovalBlocked(tenantId: string, orgId: string, decidedBy: string, approval: PendingApproval): Promise<boolean> {
+export async function selfApprovalBlocked(tenantId: string, orgId: string, decidedBy: string, approval: PendingApproval, exemption?: PlanExemptScope): Promise<boolean> {
   if (approval.kind !== 'content-publish' || approval.status !== 'pending') return false;
-  if (!(await liveEditGateActive(tenantId, orgId))) return false;
+  // CC-GATE-3 (#7180 review) — the DECIDER's scope: a listed operator gated on
+  // their own publish is gated on approving their own submission too.
+  if (!(await liveEditGateActive(tenantId, orgId, exemption))) return false;
   // ADR 0905 D3 — the identity comparison is hoisted to `host/approvalSelfCheck.ts` so
   // `email-campaign-send` runs the same one. Causes count here and nowhere else (they
   // narrow; they are never notified).
@@ -654,8 +701,8 @@ export async function selfApprovalBlocked(tenantId: string, orgId: string, decid
 }
 
 /** The refusal form of `selfApprovalBlocked` — what the decide handler enforces. */
-async function assertNotSelfApproval(tenantId: string, orgId: string, decidedBy: string, approval: PendingApproval): Promise<void> {
-  if (await selfApprovalBlocked(tenantId, orgId, decidedBy, approval)) {
+async function assertNotSelfApproval(tenantId: string, orgId: string, decidedBy: string, approval: PendingApproval, exemption?: PlanExemptScope): Promise<void> {
+  if (await selfApprovalBlocked(tenantId, orgId, decidedBy, approval, exemption)) {
     // Observable (code grade CMSA2CD-11): a refused self-approval writes no decision,
     // so without this line repeated attempts would be invisible.
     log.info('cms_review_self_approval_refused', { tenantId, approvalId: approval.approvalId, submitters: (approval.submitters?.length ?? 0) + (approval.submitterCauses?.length ?? 0) });

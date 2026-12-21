@@ -32,6 +32,7 @@ import { getProductsByIds, listProductsPage, type Product } from '../commerce/co
 import { stageComposerDraft } from '../../chat/composerSeed.js';
 import { CampaignLedgerSection } from './CampaignLedgerSection.js';
 import { CampaignResultsPanel } from './CampaignResultsPanel.js';
+import { FollowUpCard } from './CampaignNextMoves.js';
 import { DecidedSoFar, LinkedWork, NextStepCard, StillAhead } from './CampaignOverview.js';
 import { CampaignPlansSection } from './CampaignPlansSection.js';
 import { StatusChip } from './CampaignStatusChip.js';
@@ -56,6 +57,7 @@ const AutonomyPolicyPanel = lazy(() => import('./autonomy/AutonomyPolicyPanel.js
 const VetoWindowsSection = lazy(() => import('./autonomy/VetoWindowsSection.js'));
 // ADR 1154 P5 — step depth. Each is lazy: a step's panel loads with its step.
 const CampaignReviewsSection = lazy(() => import('./CampaignReviewsSection.js').then((m) => ({ default: m.CampaignReviewsSection })));
+const ClientRequestsSection = lazy(() => import('./ClientRequestsSection.js').then((m) => ({ default: m.ClientRequestsSection })));
 // ADR 1246 D7 — the Brief step edits the brief with the SAME editor as /campaign-brief.
 // Mounted only while campaign-brief is visible (a build without it never runs it).
 const BriefStepEditor = lazy(() => import('../campaign-brief/BriefStepEditor.js').then((m) => ({ default: m.BriefStepEditor })));
@@ -92,9 +94,11 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
   const [links, setLinks] = useState<CampaignLinks | null>(null);
   const [linksFailed, setLinksFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // ADR 1154 D9 — the guided flow rides the console toggle AND its own. Off, this
-  // page is exactly the detail it was: every section, in one column, no rail.
-  const guided = featureVisible('campaigns') && featureVisible('campaigns.guided');
+  // ADR 1154 D9 — the guided flow rides the console toggle. P6 step 3 retired the
+  // tabs, so `campaigns.guided` no longer chooses anything. With the console off
+  // (each campaign page its own menu entry), this page is the detail it was:
+  // every section, in one column, no rail.
+  const guided = featureVisible('campaigns');
   const [progress, setProgress] = useState<CampaignProgress | null>(null);
   const [progressFailed, setProgressFailed] = useState(false);
   const loadProgress = useCallback(async () => {
@@ -295,6 +299,8 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
       {on('review') ? (
       <Suspense fallback={<InlineState kind="loading" message={tc('loading')} />}>
         {guided && step === 'review' ? <CampaignReviewsSection campaignId={campaign.id} onDecided={() => void loadProgress()} /> : null}
+        {/* ADR 1154 P6 — client requests of this campaign that wait on the agency. */}
+        {guided && step === 'review' ? <ClientRequestsSection attention={progress?.attention} /> : null}
         <VetoWindowsSection campaignId={campaign.id} />
         <AutonomyPolicyPanel scope={{ kind: 'campaign', campaignId: campaign.id }} />
       </Suspense>
@@ -313,6 +319,8 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
       {on('create') ? <Suspense fallback={null}><CommandSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
       {on('create') && featureVisible('campaign-orchestration.variant-factory') ? <Suspense fallback={null}><CampaignVariantsSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
       {guided && step === 'measure' ? <CampaignResultsPanel campaign={campaign} intelVisible={featureVisible('campaign-intel')} /> : null}
+      {/* ADR 1246 D8 / P7 — "When this campaign ends": a follow-up from what worked here. */}
+      {guided && step === 'measure' && featureVisible('campaign-brief') ? <FollowUpCard campaign={campaign} /> : null}
       {guided && step === 'measure' && featureVisible('campaign-intel') ? (
         <Suspense fallback={null}><ReallocationPlansPanel orgId={campaign.orgId} campaignId={campaign.id} /></Suspense>
       ) : null}

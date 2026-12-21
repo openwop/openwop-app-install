@@ -164,7 +164,7 @@ const ledger = new DurableCollection<ToolApprovalRecord>(
   (r) => `${r.tenantId}:${r.conversationId}:${r.toolName}`,
 );
 declareCollection('conversation-tools:approval', { // ADR 1169 P2
-  owner: 'conversation-tools', description: 'The approval of one tool in one conversation: status, grain, lane, origin, the held call\'s shown and sealed arguments and digest, the ask id and the approving user', tenantKey: 'id-prefix', pii: ['resolvedBy', 'requestedInput', 'requestedLines', 'sealedInput'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the conversation is deleted or a one-call approval is spent; the sweep drops only lapsed sealed inputs' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+  owner: 'conversation-tools', description: 'The approval of one tool in one conversation: status, grain, lane, origin, the held call\'s shown and sealed arguments and digest, the ask id and the approving user', tenantKey: 'id-prefix', pii: ['resolvedBy', 'requestedInput', 'requestedLines', 'sealedInput'], erasure: 'eraser', eraser: 'eraseConversationToolApprovalsSubject', retention: { kind: 'permanent', reason: 'kept until the conversation is deleted or a one-call approval is spent; the sweep drops only lapsed sealed inputs' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
 });
 
 const key = (tenantId: string, conversationId: string, toolName: string): string =>

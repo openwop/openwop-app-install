@@ -28,6 +28,7 @@ export const messages = {
   byPlatformTitle: 'Par plateforme',
   colPlatform: 'Plateforme',
   dateRange: '{{count}} enregistrements · {{start}} → {{end}}',
+  tileRoasCoverage: "ROAS sur les {{reported}} des {{count}} enregistrements qui déclarent un chiffre d’affaires",
 
   importHint: "Choisissez le CSV exporté par votre plateforme publicitaire, ou collez-le. Vérifiez le fichier pour voir ce qui serait importé avant tout enregistrement.",
   importFile: "Fichier",

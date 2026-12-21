@@ -202,6 +202,25 @@ describe('conformance fixture advert — covers BOTH conformance typeId prefixes
     }
   });
 
+  it('RFC 0256: conformance-tool-turn stays withheld while aiProviders.toolAdmission is not advertised, even with its node registered', async () => {
+    // fixtures.md: "A host that does not advertise `aiProviders.toolAdmission`
+    // MUST NOT advertise this fixture." The node registers with the conformance
+    // nodes; the advert follows the ONE source discovery reads.
+    const prev = process.env.OPENWOP_ENABLE_CONFORMANCE_NODES;
+    process.env.OPENWOP_ENABLE_CONFORMANCE_NODES = 'true';
+    try {
+      const { listLoadedConformanceFixtures } = await import('../src/host/index.js');
+      const { getNodeRegistry } = await import('../src/executor/nodeRegistry.js');
+      const { toolAdmissionAdvertised } = await import('../src/host/toolAdmission.js');
+      expect(getNodeRegistry().isResolvable('conformance.callai.tool-loop')).toBe(true);
+      expect(toolAdmissionAdvertised()).toBe(false);
+      expect(listLoadedConformanceFixtures()).not.toContain('conformance-tool-turn');
+    } finally {
+      if (prev === undefined) delete process.env.OPENWOP_ENABLE_CONFORMANCE_NODES;
+      else process.env.OPENWOP_ENABLE_CONFORMANCE_NODES = prev;
+    }
+  });
+
   it('the six bare-prefix fixtures ARE advertised again once the nodes are enabled', async () => {
     // The filter must be conditional, not a blanket exclusion: with the nodes
     // registered these fixtures are genuinely runnable and the suite needs them.

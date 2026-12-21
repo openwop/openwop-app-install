@@ -78,15 +78,8 @@ const HUBS: Hub[] = [
   { id: 'access', path: '/access', toggles: [] },
   { id: 'models', path: '/models', toggles: [] },
   { id: 'chat-deployment', path: '/chat-deployment', toggles: ['chat-deployment'] },
-  {
-    id: 'campaigns',
-    path: '/campaign-studio',
-    toggles: ['campaign-brief', 'campaign-orchestration', 'campaign-connectors', 'campaign-intel'],
-    // ADR 1154 P6: the guided flow is on by default and makes /campaign-studio a
-    // home with no tabs. This spec tests the tab hub's boundary, so it turns the
-    // guided flow off for its own tenant until the tabs retire.
-    off: ['campaigns.guided'],
-  },
+  // ADR 1154 P6 step 3: /campaign-studio has no tabs any more (it is the guided
+  // home), so it has no tab panel boundary to test here.
 ];
 
 /**

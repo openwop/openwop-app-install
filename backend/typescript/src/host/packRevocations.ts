@@ -86,7 +86,7 @@ export function revocationKey(packName: string, version: string): string {
 
 const store = new DurableCollection<PackRevocation>('pack-revocation', (r) => r.key);
 declareCollection('pack-revocation', { // ADR 1169 P2
-  owner: 'host', description: 'One revoked pack version (or every version of a pack): who revoked it, when and why', tenantKey: 'host-global', pii: ['revokedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'host pack trust list, kept until the revocation is lifted; an erasure re-attributes revokedBy and never lifts a revocation' },
+  owner: 'host', description: 'One revoked pack version (or every version of a pack): who revoked it, when and why', tenantKey: 'host-global', pii: ['revokedBy'], erasure: 'eraser', eraser: 'eraseOperatorAttributionSubject', retention: { kind: 'permanent', reason: 'host pack trust list, kept until the revocation is lifted; an erasure re-attributes revokedBy and never lifts a revocation' },
 });
 
 /** Exact `name@version` keys. */

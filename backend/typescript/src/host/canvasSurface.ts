@@ -667,7 +667,7 @@ const _idemRows = new DurableCollection<IdemRow>(
   (r) => r.tenantId ?? r.key.split('::')[0] ?? '',
 );
 declareCollection('canvas:idem', { // ADR 1169 P2
-  owner: 'host', description: 'The cached result of an idempotent canvas create or write (including the full canvas view), keyed by tenant and idempotency key', tenantKey: 'indexed', pii: ['result'], erasure: 'eraser', retention: { kind: 'operational', days: 14 }, references: [{ field: 'result', target: 'canvas', onDelete: 'keep' }],
+  owner: 'host', description: 'The cached result of an idempotent canvas create or write (including the full canvas view), keyed by tenant and idempotency key', tenantKey: 'indexed', pii: ['result'], erasure: 'eraser', eraser: 'eraseSubjectCanvas', retention: { kind: 'operational', days: 14 }, references: [{ field: 'result', target: 'canvas', onDelete: 'keep' }],
 });
 async function idemGet<T>(key: string): Promise<T | undefined> {
   const row = await _idemRows.get(key);

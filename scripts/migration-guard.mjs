@@ -8,7 +8,12 @@
  *       declared kind, see `classifyEntry`);
  *   (b) nothing is mixed (split it) or unknown (declare it);
  *   (c) a contract names the expand it completes, and the deploy ledger shows that
- *       expand live and healthy for OPENWOP_CONTRACT_MIN_DAYS (default 7) days;
+ *       expand live and healthy for OPENWOP_CONTRACT_MIN_DAYS (default 7) days —
+ *       or, for a Postgres contract, it is DEFERRED: the guard grants the new
+ *       revision only the contracts below it (OPENWOP_PG_CONTRACT_GRANT, which
+ *       deploy.sh stamps on the revision) and the boot runner stops before it
+ *       (decision 2026-12-20, ADR 1169 F6). A migration AFTER a deferred contract
+ *       is refused: it would not run, and the code may need it;
  *   (d) a fresh backup completed and was verified (OPENWOP_MIGRATION_BACKUP_CMD, or
  *       `gcloud sql backups create` on OPENWOP_DEPLOY_SQL_INSTANCE polled to SUCCESSFUL);
  *   (e) the rehearsal hook (OPENWOP_MIGRATION_REHEARSAL_CMD) restored that backup to
@@ -21,7 +26,10 @@
  *
  *   classify  --base <commit> | --all  [--head <commit>] [--json]
  *   preflight --base <commit> --sha <commit> [--head <commit>] --state-file <f>
- *             exit 0 = no new migrations, or every guardrail held; 1 = refused
+ *             [--base-grant <the serving revision's OPENWOP_PG_CONTRACT_GRANT>]
+ *             exit 0 = no new migrations, or every guardrail held; 1 = refused.
+ *             The state file carries `contractGrant` (the value deploy.sh stamps)
+ *             and `schemaBase` (the Postgres version the serving revision reached).
  *   failed    --state-file <f> --sha <commit> --base <commit> --reason <text>
  *             a production migration failed: print the recovery, publish a fix request
  *   restore-hint --backup-id <id>      print (never run) the production restore command
@@ -37,6 +45,9 @@ import { fileURLToPath } from 'node:url';
 import { isEntryModule } from './lib/entry-module.mjs';
 import { ledgerPath, liveSince, readLedger } from './lib/deploy-ledger.mjs';
 import { busPublish, fixRequest } from './deploy-canary.mjs';
+import { declaredKind, parseContractGrant, pgEntries, pgReached } from './lib/pg-contract-grant.mjs';
+
+export { declaredKind, pgEntries };
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PG_FILE = 'backend/typescript/src/storage/postgres/schema.ts';
@@ -50,18 +61,6 @@ export function readAt(commit, rel, root = ROOT) {
   const r = spawnSync('git', ['-C', root, 'show', `${commit}:${rel}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   if (r.status !== 0) throw new Error(`cannot read ${rel} at ${commit}: ${(r.stderr || '').trim().split('\n')[0]}`);
   return r.stdout;
-}
-
-/** postgres MIGRATIONS → Map<version, body text>. */
-export function pgEntries(src) {
-  const start = src.indexOf('MIGRATIONS');
-  let end = src.indexOf('LATEST_SCHEMA_VERSION', start);
-  if (end < 0) end = src.length;
-  const body = src.slice(start, end);
-  const heads = [...body.matchAll(/^ {2}(\d+):\s*(?:async\s*)?\(/gm)];
-  const out = new Map();
-  heads.forEach((m, i) => out.set(Number(m[1]), body.slice(m.index, i + 1 < heads.length ? heads[i + 1].index : body.length)));
-  return out;
 }
 
 /** APP_MIGRATIONS → Map<version, entry text> (each top-level `{ … }` in the array). */
@@ -87,19 +86,6 @@ function stripComments(code) {
     .replace(/\/\*[\s\S]*?\*\//g, ' ')
     .replace(/(^|[^:\w])\/\/[^\n]*/g, '$1')
     .replace(/(^|\s)--[^\n]*/g, '$1');
-}
-
-/** A declared kind: `// migration-kind: expand|contract [expands=pg:N|app:N]`, or `kind: 'expand'` (+ `expands: 'pg:N'`). */
-export function declaredKind(text) {
-  const c = /migration-kind:\s*(expand|contract)\b(?:[^\n]*?\bexpands=(pg|app):(\d+))?/.exec(text);
-  if (c) return { kind: c[1], expands: c[2] ? { family: c[2] === 'pg' ? 'postgres' : 'app', version: Number(c[3]) } : null };
-  const code = stripComments(text);
-  const k = /\bkind:\s*['"](expand|contract)['"]/.exec(code);
-  if (k) {
-    const e = /\bexpands:\s*['"](pg|app):(\d+)['"]/.exec(code);
-    return { kind: k[1], expands: e ? { family: e[1] === 'pg' ? 'postgres' : 'app', version: Number(e[2]) } : null };
-  }
-  return null;
 }
 
 /**
@@ -185,21 +171,59 @@ export function classifyEntry({ family, version, text, manifest }) {
   return { family, version, kind, expands: decl?.expands ?? null, reasons, warnings: ev.warnings };
 }
 
-export function newEntries({ base, head, root = ROOT }) {
+/**
+ * The Postgres version the serving revision reached: its source, run through the
+ * grant it was deployed with. A revision with no grant (unset = 'all', every
+ * revision before this decision) reached its newest migration, exactly as the
+ * guard assumed before. A deferred contract is therefore still NEW to the next
+ * deploy, which is what lets that deploy grant it once its expand has aged.
+ */
+export function pgBaseReached({ base, root = ROOT, baseGrant }) {
+  if (base === null) return 0;
+  return pgReached(readAt(base, PG_FILE, root), parseContractGrant(baseGrant).grant).reached;
+}
+
+export function newEntries({ base, head, root = ROOT, baseGrant }) {
   const manifest = JSON.parse(readAt(head, 'releases.json', root));
   const out = [];
   for (const [family, file, parse] of [['postgres', PG_FILE, pgEntries], ['app', APP_FILE, appEntries]]) {
     const before = base === null ? new Map() : parse(readAt(base, file, root));
     const after = parse(readAt(head, file, root));
-    const max = Math.max(0, ...before.keys());
+    const max = family === 'postgres' ? pgBaseReached({ base, root, baseGrant }) : Math.max(0, ...before.keys());
     for (const [v, text] of [...after].sort((a, b) => a[0] - b[0])) if (v > max) out.push(classifyEntry({ family, version: v, text, manifest }));
   }
   return out;
 }
 
 // ── policy ───────────────────────────────────────────────────────────────────
-export function policy(entries, { ledger, nowMs = Date.now(), minDays = Number(env.OPENWOP_CONTRACT_MIN_DAYS ?? 7) } = {}) {
+/** null when the contract's expand has been live and healthy for minDays, else why not. */
+export function contractWait(e, { ledger, nowMs = Date.now(), minDays = Number(env.OPENWOP_CONTRACT_MIN_DAYS ?? 7) } = {}) {
+  const id = `${e.family}:${e.version}`;
+  const since = liveSince(ledger, e.expands);
+  if (since === null) return `${id} contracts ${e.expands.family}:${e.expands.version}, whose live-and-healthy history is UNKNOWN (no ledger record)`;
+  const days = (nowMs - since) / DAY_MS;
+  if (days < minDays) return `${id} contracts ${e.expands.family}:${e.expands.version}, live and healthy only ${days.toFixed(1)} days (< ${minDays})`;
+  return null;
+}
+
+/**
+ * The decision for one deploy (ADR 1169 F6; decision 2026-12-20).
+ *
+ *   refusals   the deploy is held (mixed, unknown, mismatch, a contract naming no
+ *              expand, an APP contract whose expand has not aged — the app runner
+ *              cannot defer — and any Postgres migration after a deferred contract)
+ *   deferred   the first Postgres contract whose expand has not aged, or null.
+ *              It is NOT refused: it is not granted, so the boot stops before it.
+ *   grant      the value deploy.sh stamps as OPENWOP_PG_CONTRACT_GRANT: the version
+ *              below the deferred contract, else the head's newest Postgres version
+ *   willRun    the new migrations the boot will actually apply
+ *
+ * The guard therefore refuses "a contract would RUN without its policy", never "a
+ * contract is in the range": an ungranted contract cannot run.
+ */
+export function plan(entries, { ledger, nowMs = Date.now(), minDays = Number(env.OPENWOP_CONTRACT_MIN_DAYS ?? 7), headLatest } = {}) {
   const refusals = [];
+  let deferred = null;
   for (const e of entries) {
     const id = `${e.family}:${e.version}`;
     if (e.kind === 'mixed') refusals.push(`${id} is MIXED (expand and contract in one step) — split it into an expand now and a contract in a later release`);
@@ -207,16 +231,28 @@ export function policy(entries, { ledger, nowMs = Date.now(), minDays = Number(e
     else if (e.kind === 'mismatch') refusals.push(`${id} is declared expand but contains contract statements (${e.reasons[0]})`);
     else if (e.kind === 'contract') {
       if (!e.expands) { refusals.push(`${id} is a CONTRACT that names no expand — declare \`expands=pg:N\` (or app:N) so its 7-day clock can be read`); continue; }
-      const since = liveSince(ledger, e.expands);
-      if (since === null) refusals.push(`${id} contracts ${e.expands.family}:${e.expands.version}, whose live-and-healthy history is UNKNOWN (no ledger record) — refusing`);
-      else {
-        const days = (nowMs - since) / DAY_MS;
-        if (days < minDays) refusals.push(`${id} contracts ${e.expands.family}:${e.expands.version}, live and healthy only ${days.toFixed(1)} days (< ${minDays})`);
+      const wait = contractWait(e, { ledger, nowMs, minDays });
+      if (!wait) continue;
+      if (e.family !== 'postgres') refusals.push(`${wait} — refusing (an app migration cannot be deferred at boot)`);
+      else if (!deferred) deferred = { id, version: e.version, reason: wait };
+    }
+  }
+  const pgMax = Math.max(0, ...entries.filter((e) => e.family === 'postgres').map((e) => e.version));
+  const latest = Number.isFinite(headLatest) ? headLatest : pgMax;
+  if (deferred) {
+    for (const e of entries) {
+      if (e.family === 'postgres' && e.version > deferred.version) {
+        refusals.push(`postgres:${e.version} comes after ${deferred.id}, which is deferred (not granted): the boot stops at postgres:${deferred.version - 1}, so postgres:${e.version} would not run and this code may need it. Deploy a commit whose newest Postgres migration is below ${deferred.version} first, then this one once ${deferred.id} may run`);
       }
     }
   }
-  return refusals;
+  const grant = deferred ? deferred.version - 1 : latest;
+  const willRun = entries.filter((e) => e.family !== 'postgres' || e.version <= grant);
+  return { refusals, deferred, grant, willRun };
 }
+
+/** The refusals alone (kept for callers that only ask "may this ship"). */
+export const policy = (entries, opts) => plan(entries, opts).refusals;
 
 // ── backup ───────────────────────────────────────────────────────────────────
 const sleepSync = (ms) => { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
@@ -256,7 +292,7 @@ export function restoreCommand(backupId) {
 }
 
 // ── rehearsal ────────────────────────────────────────────────────────────────
-export function rehearse({ backupId, sha }) {
+export function rehearse({ backupId, sha, contractGrant = 'all' }) {
   const cmd = env.OPENWOP_MIGRATION_REHEARSAL_CMD;
   if (!cmd) return Promise.resolve({ error: 'no rehearsal is configured (OPENWOP_MIGRATION_REHEARSAL_CMD) — no rehearsal, no migration' });
   const budgetS = Number(env.OPENWOP_MIGRATION_REHEARSAL_BUDGET_S ?? 900);
@@ -265,7 +301,11 @@ export function rehearse({ backupId, sha }) {
   const started = Date.now();
   return new Promise((resolve) => {
     const child = spawn('bash', ['-c', cmd], { stdio: ['ignore', 'inherit', 'inherit'], detached: true,
-      env: { ...env, MIGRATION_BACKUP_ID: backupId, MIGRATION_SHA: sha, MIGRATION_BUDGET_S: String(budgetS), MIGRATION_ROOT: ROOT, MIGRATION_SCRATCH_FILE: scratchFile } });
+      // The rehearsal applies the SAME subset the boot will: the grant goes to the
+      // hook as MIGRATION_CONTRACT_GRANT, and as OPENWOP_PG_CONTRACT_GRANT so a hook
+      // that boots the real server stops where the new revision will.
+      env: { ...env, MIGRATION_BACKUP_ID: backupId, MIGRATION_SHA: sha, MIGRATION_BUDGET_S: String(budgetS), MIGRATION_ROOT: ROOT, MIGRATION_SCRATCH_FILE: scratchFile,
+        MIGRATION_CONTRACT_GRANT: String(contractGrant), OPENWOP_PG_CONTRACT_GRANT: String(contractGrant) } });
     let over = false;
     const timer = setTimeout(() => { over = true; try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ } setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }, 5000).unref(); }, budgetS * 1000);
     child.on('close', (code, signal) => {
@@ -288,27 +328,48 @@ function refuse(lines, { sha, base, publish = true }) {
   return 1;
 }
 
-export async function preflight({ base, head, sha, stateFile }) {
+export async function preflight({ base, head, sha, stateFile, baseGrant = '' }) {
   const write = (s) => { if (stateFile) writeFileSync(stateFile, JSON.stringify(s, null, 2)); };
   write({ ran: false });
   if (!base) return refuse(['the previous serving commit is unknown, so which migrations are new cannot be told'], { sha, base });
-  let entries;
-  try { entries = newEntries({ base, head }); } catch (e) { return refuse([e.message], { sha, base }); }
-  if (!entries.length) { console.log('  migrations none new since the serving commit'); return 0; }
+  let entries; let schemaBase; let headLatest;
+  try {
+    const parsedBase = parseContractGrant(baseGrant);
+    if (parsedBase.invalid) console.log(`  warn: the serving revision's OPENWOP_PG_CONTRACT_GRANT "${parsedBase.invalid}" is not a number or 'all' — its boot ran no contract, so it is read as 0`);
+    schemaBase = pgBaseReached({ base, baseGrant });
+    headLatest = Math.max(0, ...pgEntries(readAt(head, PG_FILE)).keys());
+    entries = newEntries({ base, head, baseGrant });
+  } catch (e) { return refuse([e.message], { sha, base }); }
+  if (!entries.length) {
+    console.log('  migrations none new since the serving commit');
+    write({ ran: false, contractGrant: headLatest, schemaBase });
+    return 0;
+  }
   console.log(`▶ migration guard — ${entries.length} new migration(s) (ADR 1169 F6)`);
   for (const e of entries) {
     console.log(`  ${e.family}:${e.version}  ${e.kind.toUpperCase()}  ${e.reasons.join(' · ')}`);
     for (const w of e.warnings) console.log(`      warn: ${w}`);
   }
-  const refusals = policy(entries, { ledger: readLedger(ledgerPath(ROOT)) });
-  if (refusals.length) return refuse(refusals, { sha, base });
+  const p = plan(entries, { ledger: readLedger(ledgerPath(ROOT)), headLatest });
+  if (p.refusals.length) return refuse(p.refusals, { sha, base });
+  if (p.deferred) {
+    console.log(`  deferred  ${p.deferred.id} — NOT granted, so the boot stops at postgres:${p.grant} (${p.deferred.reason}).`);
+    console.log(`            Deploy again once its expand has aged; that deploy grants it. Its code half must already tolerate postgres:${p.grant}.`);
+  }
+  console.log(`  grant     OPENWOP_PG_CONTRACT_GRANT=${p.grant} (contracts at postgres versions <= ${p.grant} may run)`);
+  const base0 = { contractGrant: p.grant, schemaBase, deferred: p.deferred?.id ?? null };
+  if (!p.willRun.length) {
+    console.log('  migrations none will run (every new one is deferred) — no backup or rehearsal needed');
+    write({ ran: false, ...base0 });
+    return 0;
+  }
   const b = takeBackup({ sha });
   if (b.error) return refuse([`no verified backup, no migration: ${b.error}`], { sha, base });
   console.log(`  backup    ${b.id} SUCCESSFUL (${b.how})`);
-  const r = await rehearse({ backupId: b.id, sha });
+  const r = await rehearse({ backupId: b.id, sha, contractGrant: p.grant });
   if (r.error) return refuse([`${r.error}${r.scratch ? `; scratch copy KEPT: ${r.scratch}` : ''}`], { sha, base });
-  console.log(`  rehearsal OK in ${r.seconds}s`);
-  write({ ran: true, backupId: b.id, restoreCommand: restoreCommand(b.id), scratch: r.scratch ?? null, rehearsalS: r.seconds, migrations: entries.map((e) => ({ id: `${e.family}:${e.version}`, kind: e.kind })) });
+  console.log(`  rehearsal OK in ${r.seconds}s (grant ${p.grant})`);
+  write({ ran: true, ...base0, backupId: b.id, restoreCommand: restoreCommand(b.id), scratch: r.scratch ?? null, rehearsalS: r.seconds, migrations: p.willRun.map((e) => ({ id: `${e.family}:${e.version}`, kind: e.kind })) });
   return 0;
 }
 
@@ -340,7 +401,7 @@ if (isEntryModule(import.meta.url)) {
         else for (const e of entries) console.log(`${e.family}:${e.version}\t${e.kind}\t${e.reasons.join(' · ')}`);
         return 0;
       }
-      case 'preflight': return preflight({ base: val('base'), head: val('head'), sha: val('sha'), stateFile: val('state-file') });
+      case 'preflight': return preflight({ base: val('base'), head: val('head'), sha: val('sha'), stateFile: val('state-file'), baseGrant: val('base-grant') });
       case 'failed': return failed({ stateFile: val('state-file'), sha: val('sha'), base: val('base'), reason: val('reason') || 'unknown' });
       case 'restore-hint': console.log(restoreCommand(val('backup-id') || '<backup-id>')); return 0;
       default: console.error('usage: migration-guard.mjs classify|preflight|failed|restore-hint …  (see the header)'); return 2;

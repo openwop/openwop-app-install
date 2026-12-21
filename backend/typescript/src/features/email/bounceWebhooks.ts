@@ -30,6 +30,7 @@ import { OWNED_REF_PREFIXES } from '../../byok/refNamespaces.js';
 import { OpenwopError } from '../../types.js';
 import { guardedEgressFetch } from '../../host/webhookEgressGuard.js';
 import { isSnsUrl, verifySnsMessage, type SnsCertFetcher } from './snsVerify.js';
+import { settleUnconfirmedByTag } from '../../host/emailSentLedger.js';
 
 const log = createLogger('email.bounceWebhooks');
 
@@ -344,11 +345,94 @@ export function parseSesEvent(message: unknown): SuppressIntent[] {
   return classifySesEvent(message).filter(onlySuppress).map(({ email, reason, note }) => ({ email, reason, note }));
 }
 
+/** ADR 1266 D3 — a verified event that says a TAGGED send went out (`sent`) or went
+ *  out and bounced (`bounced`). The tag is ours (`owp_send`, a 32-hex digest of the
+ *  ledger key); the event never names the tenant or the key. */
+export interface SendSettlement { tag: string; as: 'sent' | 'bounced'; messageId?: string }
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const isTag = (v: string): boolean => /^[0-9a-f]{32}$/.test(v);
+
+/** SendGrid echoes custom_args at the top of each event: `processed` (accepted)
+ *  or `delivered` settles it as sent. */
+export function sendgridSettlements(body: unknown): SendSettlement[] {
+  const out: SendSettlement[] = [];
+  for (const raw of Array.isArray(body) ? body : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const e = raw as Record<string, unknown>;
+    const tag = str(e.owp_send);
+    if (!isTag(tag)) continue;
+    const event = str(e.event);
+    const messageId = str(e.sg_message_id) || undefined;
+    if (event === 'processed' || event === 'delivered') out.push({ tag, as: 'sent', ...(messageId ? { messageId } : {}) });
+    else if (event === 'bounce') out.push({ tag, as: 'bounced', ...(messageId ? { messageId } : {}) });
+  }
+  return out;
+}
+
+/** Postmark echoes `Metadata` on Delivery and Bounce webhooks. */
+export function postmarkSettlements(body: unknown): SendSettlement[] {
+  const out: SendSettlement[] = [];
+  for (const raw of Array.isArray(body) ? body : [body]) {
+    if (!raw || typeof raw !== 'object') continue;
+    const e = raw as Record<string, unknown>;
+    const meta = (e.Metadata && typeof e.Metadata === 'object' ? e.Metadata : {}) as Record<string, unknown>;
+    const tag = str(meta.owp_send);
+    if (!isTag(tag)) continue;
+    const messageId = str(e.MessageID) || undefined;
+    const recordType = str(e.RecordType);
+    if (recordType === 'Delivery') out.push({ tag, as: 'sent', ...(messageId ? { messageId } : {}) });
+    else if (recordType === 'Bounce') out.push({ tag, as: 'bounced', ...(messageId ? { messageId } : {}) });
+  }
+  return out;
+}
+
+/** SES carries message tags in `mail.tags` (configuration-set event publishing):
+ *  `Send` or `Delivery` settles it as sent, `Bounce` as bounced. */
+export function sesSettlements(message: unknown): SendSettlement[] {
+  if (!message || typeof message !== 'object') return [];
+  const m = message as Record<string, unknown>;
+  const mail = (m.mail && typeof m.mail === 'object' ? m.mail : {}) as Record<string, unknown>;
+  const tags = (mail.tags && typeof mail.tags === 'object' ? mail.tags : {}) as Record<string, unknown>;
+  const tag = Array.isArray(tags.owp_send) ? str(tags.owp_send[0]) : '';
+  if (!isTag(tag)) return [];
+  const messageId = str(mail.messageId) || undefined;
+  const type = str(m.eventType) || str(m.notificationType);
+  if (type === 'Send' || type === 'Delivery') return [{ tag, as: 'sent', ...(messageId ? { messageId } : {}) }];
+  if (type === 'Bounce') return [{ tag, as: 'bounced', ...(messageId ? { messageId } : {}) }];
+  return [];
+}
+
+/** ADR 1266 D5 — when each (tenant, provider) webhook last delivered a verified
+ *  event. A provider whose webhook is live may have its silence read as "not
+ *  sent" by the reconcile sweep; one without may not. */
+export interface WebhookLiveness { id: string; tenantId: string; provider: BounceProvider; lastEventAt: string }
+const liveness = new DurableCollection<WebhookLiveness>('email:webhook-liveness', (r) => r.id, undefined, (r) => r.tenantId);
+declareCollection('email:webhook-liveness', {
+  owner: 'email', description: 'ADR 1266 D5: when a tenant\'s email provider webhook last delivered a verified event, per provider', tenantKey: 'indexed', pii: [], erasure: 'tenant-only', retention: { kind: 'operational', days: 30 },
+  // ADR 1182 P5 — mirrors `WebhookLiveness`.
+  schema: {
+    type: 'object', required: ['id', 'tenantId', 'provider', 'lastEventAt'], additionalProperties: false,
+    properties: { id: { type: 'string', minLength: 1 }, tenantId: { type: 'string', minLength: 1 }, provider: { enum: ['sendgrid', 'postmark', 'ses'] }, lastEventAt: { type: 'string', minLength: 1 } },
+  },
+});
+const LIVENESS_WRITE_EVERY_MS = 10 * 60 * 1000;
+async function noteWebhookLive(tenantId: string, provider: BounceProvider, now: number): Promise<void> {
+  const id = `${tenantId}:${provider}`;
+  const cur = await liveness.get(id);
+  if (cur && now - Date.parse(cur.lastEventAt) < LIVENESS_WRITE_EVERY_MS) return;
+  await liveness.put({ id, tenantId, provider, lastEventAt: new Date(now).toISOString() });
+}
+/** When this tenant's `provider` webhook last delivered a verified event, or null. */
+export async function webhookLastEventAt(tenantId: string, provider: BounceProvider): Promise<string | null> {
+  return (await liveness.get(`${tenantId}:${provider}`))?.lastEventAt ?? null;
+}
+
 export type IngestOutcome =
   | { status: 'not_found' }
   | { status: 'unauthorized' }
   | { status: 'too_large' }
-  | { status: 'ok'; suppressed: number; escalated: number; failed: number };
+  | { status: 'ok'; suppressed: number; escalated: number; failed: number; settled?: number };
 
 /**
  * Ingest one provider webhook delivery: resolve the config by opaque webhookId,
@@ -418,6 +502,8 @@ export async function ingestBounceWebhook(input: {
   // Cap the batch to bound work on the public endpoint.
   if (Array.isArray(input.body) && input.body.length > MAX_BATCH_EVENTS) return { status: 'too_large' };
 
+  // ADR 1266 D5 — this workspace's webhook is live for this provider.
+  await noteWebhookLive(config.tenantId, config.provider, input.now).catch((e: unknown) => log.warn('webhook_liveness_write_failed', { webhookId: input.webhookId, error: e instanceof Error ? e.message : String(e) }));
   const signals = config.provider === 'sendgrid' ? classifySendgridEvents(input.body)
     : config.provider === 'ses' ? classifySesEvent(sesEvent)
     : classifyPostmarkEvents(input.body);
@@ -456,10 +542,32 @@ export async function ingestBounceWebhook(input: {
       log.warn('bounce signal processing failed', { webhookId: input.webhookId, kind: sig.kind, error: e instanceof Error ? e.message : String(e) });
     }
   }
-  return { status: 'ok', suppressed, escalated, failed };
+  // ADR 1266 D3 — settle unconfirmed sends this event names. The tag is looked up in
+  // THIS config's tenant only, so another workspace's tag settles nothing here.
+  const settlements = config.provider === 'sendgrid' ? sendgridSettlements(input.body)
+    : config.provider === 'ses' ? sesSettlements(sesEvent)
+    : postmarkSettlements(input.body);
+  let settled = 0;
+  for (const st of settlements.slice(0, MAX_BATCH_EVENTS)) {
+    try {
+      const key = await settleUnconfirmedByTag(config.tenantId, st.tag, st.as, config.provider, st.messageId);
+      if (!key) { log.info('email_settlement_unmatched', { webhookId: input.webhookId, provider: config.provider }); continue; }
+      settled += 1;
+      const { settleCampaignSendFromProvider } = await import('./emailService.js');
+      await settleCampaignSendFromProvider(config.tenantId, key, st.as);
+    } catch (e) {
+      failed += 1; // the provider redelivers; settling again is a no-op
+      log.warn('email_settlement_failed', { webhookId: input.webhookId, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  return { status: 'ok', suppressed, escalated, failed, ...(settled ? { settled } : {}) };
 }
 
-export async function __resetBounceWebhookStore(): Promise<void> { await store.__clear(); await softCounts.__clear(); }
+/** Test seam — a verified event from `provider` for this workspace at `at` (ADR 1266 D5). */
+export async function __seedWebhookLivenessForTest(tenantId: string, provider: BounceProvider, at: string): Promise<void> {
+  await liveness.put({ id: `${tenantId}:${provider}`, tenantId, provider, lastEventAt: at });
+}
+export async function __resetBounceWebhookStore(): Promise<void> { await store.__clear(); await softCounts.__clear(); await liveness.__clear(); }
 
 /**
  * EM-3 — GDPR data-subject erasure for `email:soft-bounce-count`.

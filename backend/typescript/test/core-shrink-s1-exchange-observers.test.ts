@@ -25,7 +25,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RunRecord } from '../src/types.js';
 import type { ConversationTurn } from '../src/host/conversation.js';
 import type { Storage } from '../src/storage/storage.js';
@@ -46,6 +46,9 @@ const event = (): ExchangeCompletedEvent => ({
   storage: {} as Storage, served: undefined, firstExchange: true,
 });
 
+// A file that booted the app earlier in the same warm worker left its observers registered;
+// each case asserts the exact registry it builds, so it starts empty (ADR 1237 P2).
+beforeEach(() => { __resetExchangeObserversForTest(); });
 afterEach(() => { __resetExchangeObserversForTest(); });
 
 describe('S1 leg 1 — deterministic order', () => {

@@ -113,9 +113,19 @@ declare module '*feature.campaign-brief.nodes/index.mjs' {
   export function defangAngleFence(s: string): string;
   export function fenceBlock(content: string, sourceLabel: string): string;
   export const FENCE_PATTERNS: { ANGLE_FENCE: string; WORD_FENCE: string };
+  // ADR 1270 (copy bank) — the table the host's hookBankService pins.
+  export const COPY_BANK_FORMATS: string[];
+  export const COPY_BANK_MAX_CHARS: Record<string, number>;
+  export const COPY_BANK_DEFAULT_COUNTS: Record<string, number>;
+  export const COPY_BANK_MAX_PER_FORMAT: number;
 }
 declare module '*feature.campaign-channels.nodes/index.mjs' {
+  // GEN-03 strict grounding — the claim walkers the parity test compares.
+  export function claimTextsOf(draft: unknown, channel: string, strict?: boolean): string[];
+  export function strictClaimFields(draft: unknown, channel: string): Array<{ obj: Record<string | number, unknown>; key: string | number }>;
   export const nodes: Record<string, (ctx: unknown) => Promise<{ status: string; outputs?: Record<string, unknown>; error?: { code: string; message: string } }>>;
+  // CMP-05 — the offer-term check the generation QA test calls directly.
+  export function offerTermIssues(texts: string[], offer: unknown): Array<{ code: string; found: string[] }>;
   // QA-CODE-5 — exported for the table↔schema parity test.
   export const CHANNEL_SPEC: Record<string, { system: string; schema: Record<string, unknown>; itemsKey: string | null }>;
   // BRD-04 — what the brand did not do for a draft (null when it did both, or no brand).
@@ -245,9 +255,20 @@ declare module '*feature.podcasts.nodes/index.mjs' {
   };
   export function selectContent(ctx: unknown): Promise<PodResult<{ context: string }>>;
   export function outline(ctx: unknown): Promise<PodResult<{ outline: string }>>;
-  export function transcript(ctx: unknown): Promise<PodResult<{ turns: Array<{ speaker: string; text: string }> }>>;
+  export function transcript(ctx: unknown): Promise<PodResult<{ turns: Array<{ speaker: string; text: string; segment?: number }> }>>;
+  // ADR 0562 P2 — the outline segment parse (parity-pinned to the backend copy) and the turn schema.
+  export function parseOutlineSegments(text: unknown): string[];
+  export function transcriptTurnSchema(segmentCount: number): Record<string, unknown>;
   export function synthesize(ctx: unknown): Promise<PodResult<{ clips: Array<Record<string, unknown>> }>>;
   export function mix(ctx: unknown): Promise<PodResult<{ clipCount: number; audioMediaRef: string }>>;
+  // ADR 0562 P3 — the ingest lane (uploaded audio) and its one draft schema.
+  export const INGEST_LIMITS: Readonly<{ transcriptMax: number; titleMax: number; descriptionMax: number; chaptersMax: number; chapterTitleMax: number }>;
+  export const INGEST_DRAFT_SCHEMA: Readonly<Record<string, unknown>>;
+  export function validateIngestDraft(value: unknown): { draft: { title: string; description: string; chapters: string[] }; reason?: undefined } | { reason: string; draft?: undefined };
+  export function ingestTranscribe(ctx: unknown): Promise<PodResult<{ transcript: string }>>;
+  export function ingestDraft(ctx: unknown): Promise<PodResult<{ draft: { title: string; description: string; chapters: string[] } }>>;
+  export function ingestApply(ctx: unknown): Promise<PodResult<{ title: string; chapterCount: number; transcriptDocRef: string; outlineDocRef: string }>>;
+  export function ingestApprovalKey(draft: { title: string; description: string; chapters: string[] }, transcript: string): string;
   export const nodes: Record<string, (ctx: unknown) => Promise<PodResult<Record<string, unknown>>>>;
 }
 // TST-OAT-1 — the notebooks pack, under test in notebooks-nodes, notebooks-ingest-nodes

@@ -481,6 +481,21 @@ if** a published entry is found to have been too strict in a way that blocks rea
 unneeded required stop). Then a loosening edit needs its own ADR-cited `corrections` record with
 a `loosens: true` flag, which the check allows only with an ADR reference.
 
+> **CORRECTED 2026-12-20 (user decision, at the v0.26.1 cut): `schemaVersion` may rise.** The
+> published v0.26.0 entry says sqlite 61 / postgres 59, but its tag (99682a61f1) carries 63 / 61:
+> ADR 1008 P2 and its SQLite mirror were batched in after the notes were written. Under the rule
+> above the numbers could not change, so every later plan would list pg 60–61 as still to run
+> after 0.26.0, and the 0.26.0 upgrade fixture (63 / 61, built from the tag) could not match its
+> entry. A RAISE only makes the entry say what the tagged code runs, so it joins the tightening
+> set: each component may go up, never down, and only to the `schemaVersion` of that version's
+> upgrade fixture built from its tag (so a raise can never claim more than the code has). It is
+> recorded in `corrections` like any other edit. Lowering, removing a component, or raising with
+> no tag-built fixture is still refused. The steward test
+> (`test/steward/adr1235-published-release-entries.test.ts`) enforces this; 0.26.0 is the first
+> such record. Options weighed with the user: leave 0.26.0 wrong and except the fixture test
+> (plans stay wrong), or ship no 0.26.0 fixture (no upgrade test from the release most adopters
+> come from).
+
 ---
 
 ### F. Data Health presentation (B6UX-6/7/8)

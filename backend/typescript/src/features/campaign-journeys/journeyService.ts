@@ -25,6 +25,7 @@ import { OpenwopError } from '../../types.js';
 import type { MarketingChannel } from '../consent/consentService.js';
 import { checkChannelEligibility, type EligibilityChannel } from '../crm/channelEligibility.js';
 import { resolveSegmentMembers } from '../crm/segmentsService.js';
+import { applyOrgAudience, orgAudience } from '../crm/contactAudience.js';
 import { listContactEngagement } from '../email/engagementService.js';
 import { contactSendCount } from '../email/emailService.js';
 import { getClient, listClients } from '../campaign-ops/clientService.js';
@@ -310,10 +311,22 @@ export async function checkFrequency(tenantId: string, contactId: string, window
 /** Segment fan-out input: the member contactIds a `core.dispatch` node fans out
  *  over (each → a per-member journey child run). CAPPED (never a silent 50k
  *  fan-out) — `truncated` surfaces the drop. */
-export async function resolveSegment(tenantId: string, segmentId: string, cap = 5000): Promise<{ contactIds: string[]; total: number; truncated: boolean }> {
-  const members = await resolveSegmentMembers(tenantId, segmentId);
-  const ids = members.map((c) => c.contactId);
-  return { contactIds: ids.slice(0, cap), total: ids.length, truncated: ids.length > cap };
+export async function resolveSegment(tenantId: string, segmentId: string, cap = 5000, orgId?: string): Promise<{ contactIds: string[]; total: number; truncated: boolean; leftOutNotAssigned: number }> {
+  // ADR 1256 P4 — the same audience rule as an email send (`crm/contactAudience.ts`):
+  // a client's journey fans out over that client's contacts only; the workspace's
+  // own org over its own plus the not-assigned ones. A workspace with no clients
+  // and no org named keeps the whole segment, as before. Once the workspace has
+  // clients an absent org is refused (`resolveEnrollmentOrg`), so no journey can
+  // fan out across clients.
+  const resolved = await resolveEnrollmentOrg(tenantId, orgId);
+  const o = cleanString(orgId, 160);
+  const audienceOrg = resolved || (o && isWorkspaceRootPair(o, tenantId) ? o : '');
+  const candidates = await resolveSegmentMembers(tenantId, segmentId);
+  const { reached, leftOutNotAssigned } = audienceOrg
+    ? applyOrgAudience(await orgAudience(tenantId, audienceOrg), candidates)
+    : { reached: candidates, leftOutNotAssigned: 0 };
+  const ids = reached.map((c) => c.contactId);
+  return { contactIds: ids.slice(0, cap), total: ids.length, truncated: ids.length > cap, leftOutNotAssigned };
 }
 
 /** Test-only. */

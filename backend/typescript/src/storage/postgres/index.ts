@@ -76,8 +76,8 @@ import type {
   RelayDeviceRecord,
 } from '../../messaging/types.js';
 import { egressExtraJson, applyEgressExtra } from '../../messaging/types.js';
-import { ACTIVE_RUN_GROUPS_CAP, ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, kvMetaParams, type KvFencedResult, type KvWriteMeta, type Storage } from '../storage.js';
-import { applyMigrationsLocked, withAdvisoryLock, APP_MIGRATION_LOCK_ID } from './schema.js';
+import { ACTIVE_RUN_GROUPS_CAP, ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, kvMetaParams, kvExpiryClear, type KvFencedResult, type KvWriteMeta, type Storage } from '../storage.js';
+import { applyMigrationsLocked, parseContractGrant, withAdvisoryLock, APP_MIGRATION_LOCK_ID } from './schema.js';
 import { decodeRecord, foldConflictError, pageOf, planFoldCollisions, typedTableFoldPolicy, planCount, planDelete, planGet, planInsert, planDeleteIds, planPurgeSelect, planQuery, planSwap, planUpsert, type WritePlan } from '../typedTable.js';
 import { createLogger } from '../../observability/logger.js';
 import { beginTenantTx, beginTenantTxFolded, callSiteBelow, noteAutocommitStatement, probeTenantTxContext, resolveTxScope } from '../tenantTxContext.js';
@@ -507,9 +507,10 @@ async function kvSetSql(q: PgKvQuery, key: string, value: string, meta: KvWriteM
      ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, updated_at = EXCLUDED.updated_at,
        ns = COALESCE(EXCLUDED.ns, host_ext_kv.ns),
        tenant_id = COALESCE(EXCLUDED.tenant_id, host_ext_kv.tenant_id),
-       expires_at = COALESCE(EXCLUDED.expires_at, host_ext_kv.expires_at),
+       expires_at = CASE WHEN $8::boolean THEN NULL ELSE COALESCE(EXCLUDED.expires_at, host_ext_kv.expires_at) END,
        version = host_ext_kv.version + 1, v_json = EXCLUDED.v_json`,
-    [key, value, kvWriteAt, ...kvMetaParams(meta), copy],
+    // ADR 1220 D4 — $8 is the clear flag: `meta.expiresAt === null` sets NULL.
+    [key, value, kvWriteAt, ...kvMetaParams(meta), copy, kvExpiryClear(meta)],
   );
 }
 
@@ -550,11 +551,13 @@ async function kvCompareAndSwapSql(
   // ADR 1180 P7: `v_json` is the copy of `next` ($3), flagged by $8.
   const kvCasSetClause = `UPDATE host_ext_kv SET v = $3, updated_at = $4,
        ns = COALESCE($5::text, ns), tenant_id = COALESCE($6::text, tenant_id),
-       expires_at = COALESCE($7::text, expires_at), version = version + 1,
+       expires_at = CASE WHEN $9::boolean THEN NULL ELSE COALESCE($7::text, expires_at) END, version = version + 1,
        v_json = ${kvJsonCopyExpr(3, 8)}`;
+  // ADR 1220 D4 — $9 is the clear flag; the version guard moves to $10.
+  const clear = kvExpiryClear(meta);
   const kvCasUpdate = expectedVersion === undefined
-    ? await q.query(`${kvCasSetClause} WHERE k = $1 AND v = $2 RETURNING v`, [key, expected, next, kvWriteAt, ns, tenantId, expiresAt, copy])
-    : await q.query(`${kvCasSetClause} WHERE k = $1 AND v = $2 AND version = $9 RETURNING v`, [key, expected, next, kvWriteAt, ns, tenantId, expiresAt, copy, expectedVersion]);
+    ? await q.query(`${kvCasSetClause} WHERE k = $1 AND v = $2 RETURNING v`, [key, expected, next, kvWriteAt, ns, tenantId, expiresAt, copy, clear])
+    : await q.query(`${kvCasSetClause} WHERE k = $1 AND v = $2 AND version = $10 RETURNING v`, [key, expected, next, kvWriteAt, ns, tenantId, expiresAt, copy, clear, expectedVersion]);
   if ((kvCasUpdate.rowCount ?? 0) > 0) return { swapped: true, actual: next };
   const kvCasNow = await q.query(`SELECT v FROM host_ext_kv WHERE k = $1`, [key]);
   return { swapped: false, actual: kvCasNow.rows[0]?.v ?? null };
@@ -893,11 +896,21 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       log.warn('pg_migration_marker_refused', { error: err instanceof Error ? err.message.slice(0, 300) : String(err), note: 'no table is enforced; migrating without the host marker' });
     }
     const migrationStarted = Date.now();
+    // ADR 1169 F6 (decision 2026-12-20) — contracts run only when this revision
+    // was granted them; deploy.sh stamps the grant from the migration guard.
+    const contractGrant = parseContractGrant(process.env.OPENWOP_PG_CONTRACT_GRANT);
+    if (contractGrant.invalid !== undefined) {
+      log.warn('pg_contract_grant_invalid', { value: contractGrant.invalid.slice(0, 80), note: 'OPENWOP_PG_CONTRACT_GRANT is not a number or "all"; no contract migration will run' });
+    }
     const result = await applyMigrationsLocked(migrationClient, {
       onWait: () => log.info('pg_schema_migration_waiting', { note: 'another instance holds the migration lock' }),
       onUnavailable: (reason) => log.warn('pg_migration_lock_unavailable', { reason, note: 'this database has no advisory locks; migrating unlocked' }),
+      contractGrant: contractGrant.grant,
     });
     log.info('pg_schema_migration_done', { from: result.from, to: result.to, applied: result.applied.length, ms: Date.now() - migrationStarted });
+    if (result.deferred) {
+      log.info('pg_schema_contract_deferred', { version: result.deferred.version, expands: result.deferred.expands, at: result.to, grant: String(contractGrant.grant), note: 'contract not granted to this revision; booting below it. The next deploy grants it once its expand has been live and healthy for the contract window.' });
+    }
   } finally {
     // A session that carried the host marker is never reused.
     migrationClient.release(true);

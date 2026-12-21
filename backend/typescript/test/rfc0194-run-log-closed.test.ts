@@ -74,6 +74,23 @@ describe('RFC 0194 — nothing but compensation.* / the dead-letter record follo
     }
   });
 
+  it('the fast path belongs to its store: a run id closed in one store does not refuse that id in another (ADR 1237 P2)', async () => {
+    const runId = 'r194-other-store';
+    const log = getEventLog();
+    await log.append({ runId, type: 'run.completed' });
+    const fresh = await openSqliteStorage(':memory:');
+    setEventLogBackend(fresh);
+    try {
+      await log.append({ runId, type: 'run.started' });
+      expect(await types(runId)).toEqual(['run.started']);
+    } finally {
+      setEventLogBackend(storage);
+    }
+    // Back on the first store, its own guard still refuses: the store is the authority.
+    await expect(log.append({ runId, type: 'node.started', nodeId: 'n1' })).rejects.toBeInstanceOf(RunLogClosedError);
+    expect(await types(runId)).toEqual(['run.completed']);
+  });
+
   it('non-forward records may still follow: compensation, dead-letter, the RFC 0151 §E audit trail', async () => {
     const runId = 'r194-allowed';
     const log = getEventLog();

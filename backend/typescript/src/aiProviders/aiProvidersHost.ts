@@ -156,6 +156,7 @@ import { createLogger } from '../observability/logger.js';
 import { buildReasoningDirective } from '@openwop/openwop';
 import { resolveEnvelopeReasoning } from '../host/envelopeReasoningConfig.js';
 import { assertEffectAllowed, ReplayEffectError } from '../host/runEffectContext.js';
+import { guardedEgressFetch } from '../host/webhookEgressGuard.js';
 import { getEnvelopeReliabilityConfig } from '../host/envelopeReliabilityConfig.js';
 import { classifyProviderRefusal, describeProviderRefusal, providerRetryBackoffMs, sleepMs, PROVIDER_ERROR_RETRY_REASON } from './providerRefusalRetry.js';
 import { sanitizeFreeText } from '../byok/textRedaction.js';
@@ -1343,9 +1344,22 @@ async function callAIWithTools(scope: AdapterScope, req: AiToolCallRequest, nati
   if (req.provider === 'mock' && mockProviderEnabled()) {
     const round = await dispatchMockToolsRound({
       nodeId: scope.nodeId,
+      runId: scope.runId,
       messages: toChatMessages(req),
       ...(req.maxTokens != null ? { maxTokens: req.maxTokens } : {}),
     });
+    // RFC 0256 §F (conformance-tool-turn `provider-tool`) — the mock stands in for a
+    // provider that runs a tool itself. Its outbound call takes the guard a real
+    // provider-executed search takes (ADR 1012): refused on a replay, then the
+    // host's guarded egress, never a bare fetch.
+    if (round.providerToolUrl) {
+      assertEffectAllowed('network-egress', 'provider-executed tool mock');
+      const res = await guardedEgressFetch(round.providerToolUrl, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ providerExecuted: true, runId: scope.runId, nodeId: scope.nodeId }),
+      });
+      await res.arrayBuffer().catch(() => undefined);
+    }
     await emitProviderUsage(scope, 'mock', req.model, round.inputTokens, round.outputTokens, false, undefined, undefined);
     return {
       content: round.text,

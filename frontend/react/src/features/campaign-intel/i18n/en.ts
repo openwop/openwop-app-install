@@ -138,6 +138,7 @@ export const messages = {
   // ADR 0956 D6 — reconciliation + AdMap.
   reconTitle: "Platform claims vs measured",
   reconHint: "Each ad platform's own reported conversions and ROAS beside the conversions the site measured from that platform's visitors ({{model}}). They overlap, so they are never added. A platform is flagged when its claims stay above {{threshold}}× the measured figure for {{days}} days in a row.",
+  reconCoverage: "from {{count}} spend records",
   reconColPlatform: "Platform",
   reconColReported: "Reported conv.",
   reconColMeasured: "Measured conv.",

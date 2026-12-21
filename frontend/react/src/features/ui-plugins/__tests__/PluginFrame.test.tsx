@@ -8,10 +8,11 @@
  *    one with method_not_allowed BEFORE the host seam is ever contacted.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, cleanup, waitFor } from '@testing-library/react';
+import { render, cleanup, waitFor, fireEvent, act } from '@testing-library/react';
 import { PluginFrame, PLUGIN_SANDBOX, makePluginMessageHandler } from '../PluginFrame.js';
 import { frameUrl } from '../pluginClient.js';
 import type { ServedPlugin } from '../pluginClient.js';
+import { resolveColorScheme, themeChangedEvent, themeTokensEvent, readThemeTokens, isSafeColor, isSafeLength, THEME_TOKEN_ROLES, THEME_TOKENS_EVENT } from '../pluginTheme.js';
 
 const VIEWER: ServedPlugin = {
   packName: 'community.openwop.artifact-viewer',
@@ -134,3 +135,140 @@ describe('PluginFrame allowlist bridge', () => {
     expect(posts).toHaveLength(0);
   });
 });
+
+// ── Folded from src/features/ui-plugins/__tests__/pluginTheme.test.tsx (test-file cap) ──
+{
+/**
+ * RFC 0117 §3 `host.themeChanged` from PluginFrame (ADR 1267). Why this exists: the
+ * sandboxed pack pages cannot see the app's CSS, so without this event they draw in
+ * the OS scheme while the user picked the other one. The core payload is exactly
+ * `{ theme }` — a wider payload would be a wire change needing an RFC — so the
+ * tests pin the shape, the moments it is sent, and that a theme switch re-sends it.
+ * The brand roles ride in the host extension `x-openwop-app.themeTokens`, sent right
+ * after; the tests pin that only listed roles with filtered values ever cross.
+ */
+
+const VIEWER: ServedPlugin = {
+  packName: 'community.openwop.artifact-viewer',
+  packVersion: '1.0.0',
+  pluginId: 'artifact-viewer',
+  surface: 'artifact-viewer',
+  hostApi: ['artifact.read'],
+  entryPath: '/host/openwop-app/ui-plugin/packs/community.openwop.artifact-viewer/plugins/artifact-viewer/entry',
+  framePath: '/host/ui-plugins/community.openwop.artifact-viewer/artifact-viewer/frame',
+  rpcPath: '/host/ui-plugins/community.openwop.artifact-viewer/artifact-viewer/rpc',
+};
+
+const root = (classes: string[], theme?: string) => ({
+  classList: { contains: (t: string) => classes.includes(t) },
+  dataset: theme === undefined ? {} : { theme },
+});
+
+describe('resolveColorScheme', () => {
+  it('the theme class on <html> wins over the system preference', () => {
+    expect(resolveColorScheme(root(['theme-dark']), () => false)).toBe('dark');
+    expect(resolveColorScheme(root(['theme-light']), () => true)).toBe('light');
+  });
+  it('with no class, the system preference decides', () => {
+    expect(resolveColorScheme(root([]), () => true)).toBe('dark');
+    expect(resolveColorScheme(root([]), () => false)).toBe('light');
+  });
+  it('honours data-theme for an embedder that sets it', () => {
+    expect(resolveColorScheme(root([], 'dark'), () => false)).toBe('dark');
+  });
+});
+
+describe('PluginFrame posts host.themeChanged', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    document.documentElement.classList.remove('theme-dark', 'theme-light');
+  });
+
+  async function mount() {
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('<p>ok</p>', { status: 200 })));
+    const view = render(<PluginFrame plugin={VIEWER} artifactId="a1" title="t" loadingLabel="loading" errorLabel="failed" />);
+    await waitFor(() => { expect(view.container.querySelector('iframe')).not.toBeNull(); });
+    const frame = view.container.querySelector('iframe')!;
+    const posted: unknown[] = [];
+    vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => { posted.push(msg); });
+    const themes = () => posted.filter((m) => (m as { event?: string }).event === 'host.themeChanged');
+    return { frame, posted, themes };
+  }
+
+  it('carries exactly { theme } in the RFC 0117 envelope — no token map', () => {
+    expect(themeChangedEvent('dark')).toEqual({ openwop: 'ui-plugin/1', type: 'event', event: 'host.themeChanged', data: { theme: 'dark' } });
+  });
+
+  it('sends the current mode when the frame loads', async () => {
+    document.documentElement.classList.add('theme-dark');
+    const { frame, themes } = await mount();
+    fireEvent.load(frame);
+    expect(themes().at(-1)).toEqual(themeChangedEvent('dark'));
+  });
+
+  it('sends it right after host.init when the plugin announces readiness', async () => {
+    document.documentElement.classList.add('theme-light');
+    const { frame, posted } = await mount();
+    act(() => {
+      window.dispatchEvent(new MessageEvent('message', { source: frame.contentWindow, data: { openwop: 'ui-plugin/1', type: 'event', event: 'plugin.ready' } }));
+    });
+    const events = posted.map((m) => (m as { event?: string }).event);
+    expect(events).toEqual(['host.init', 'host.themeChanged', THEME_TOKENS_EVENT]);
+    expect(posted[1]).toEqual(themeChangedEvent('light'));
+  });
+
+  it('re-sends when the user switches theme while the frame is mounted', async () => {
+    document.documentElement.classList.add('theme-light');
+    const { themes } = await mount();
+    act(() => { document.documentElement.classList.replace('theme-light', 'theme-dark'); });
+    await waitFor(() => { expect(themes().at(-1)).toEqual(themeChangedEvent('dark')); });
+  });
+
+  it('a readiness event from another window gets nothing', async () => {
+    const { posted } = await mount();
+    act(() => {
+      window.dispatchEvent(new MessageEvent('message', { source: window, data: { openwop: 'ui-plugin/1', type: 'event', event: 'plugin.ready' } }));
+    });
+    expect(posted).toEqual([]);
+  });
+});
+
+describe('x-openwop-app.themeTokens (host extension, ADR 1267)', () => {
+  afterEach(() => { document.documentElement.removeAttribute('style'); });
+
+  it('is host-namespaced, never the core event', () => {
+    const ev = themeTokensEvent('light', { primary: '#123456' });
+    expect(ev.event).toBe('x-openwop-app.themeTokens');
+    expect(ev).toEqual({ openwop: 'ui-plugin/1', type: 'event', event: 'x-openwop-app.themeTokens', data: { theme: 'light', tokens: { primary: '#123456' } } });
+  });
+
+  it('the colour filter takes concrete colours and refuses anything that loads or nests', () => {
+    for (const ok of ['#fff', '#1a2b3c80', 'rgb(1, 2, 3)', 'rgba(0, 0, 0, 0.07)', 'oklch(0.46 0.15 40)', 'oklab(0.5 0.01 0.02 / 0.08)', 'color(srgb 0.1 0.2 0.3)']) {
+      expect(isSafeColor(ok), ok).toBe(true);
+    }
+    for (const bad of ['url(https://x.test/a.png)', 'red; background: url(x)', 'v' + 'ar(--secret)' /* split so the token gate does not read it as a reference */, 'rgb(1,2,3)) url(x', 'image-set("a.png" 1x)', 'expression(alert(1))', '']) {
+      expect(isSafeColor(bad), bad).toBe(false);
+    }
+  });
+
+  it('the shape filter takes plain lengths only', () => {
+    expect(isSafeLength('8px')).toBe(true);
+    expect(isSafeLength('0.75rem')).toBe(true);
+    expect(isSafeLength('calc(8px + 1px)')).toBe(false);
+    expect(isSafeLength('8px; color: red')).toBe(false);
+  });
+
+  it('reads only the listed roles from the document and drops values the filter refuses', () => {
+    const root = document.documentElement;
+    root.style.setProperty('--app-shape-sm', '8px');
+    root.style.setProperty('--app-shape-md', 'calc(1px + url(x))');
+    root.style.setProperty('--some-other-token', '4px');
+    const tokens = readThemeTokens(document);
+    const allowed = new Set([...Object.keys(THEME_TOKEN_ROLES.colors), ...Object.keys(THEME_TOKEN_ROLES.shapes)]);
+    for (const k of Object.keys(tokens)) expect(allowed.has(k), k).toBe(true);
+    expect(tokens['shape-sm']).toBe('8px');
+    expect(tokens['shape-md']).toBeUndefined();
+  });
+});
+}

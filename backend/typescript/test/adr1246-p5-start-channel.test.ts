@@ -21,20 +21,33 @@
  *      starter keeps its own code); a release ignores another claim's entry;
  *   7. the surface's startChannel takes the campaign only from the run's tag,
  *      needs an acting person with write and runs:create, and a re-entered call
- *      resolves the same run;
- *   8. the surface's scheduleLaunch: tag-bound, acting person with write only;
+ *      resolves the same run; 7b. a re-entered call whose first start has not
+ *      produced its run yet is `start_in_progress`, never `resumed`;
+ *   8. the surface's scheduleLaunch: tag-bound, acting person with write only
+ *      (a reader is refused for want of workspace:write);
  *   9. the nodes hand the surfaces the keys they read.
+ *
+ * ADR 1246 D8 / P7 — the follow-up campaign (`followUp.ts`), same route and
+ * surface fixtures (cases P7-1..5): refused, and nothing made, for a reader,
+ * another client, Campaign Studio or Campaign Brief off, unknown body fields;
+ * a DRAFT brief carrying audience, messaging and the approved message with its
+ * campaign linked under the parent and no run started; brief_missing; the
+ * surface's tag-only parent, acting person with write, and `resumed` only for a
+ * follow-up that exists; the node's keys. Sabotages: the write check dropped;
+ * setCampaignParent skipped; the kernel dropped; the derived brief id dropped;
+ * `resumed` answered without the brief.
  *
  * Sabotages, each meant to red: runs:create not required (1, 7); read access
  * enough (1, 7); an existing entry overwritten (3); the outcomes-unknown check
  * dropped (4); the channel feature check skipped (5); the claim not released (6);
  * a release ignoring whose claim it is (6); the tag left off the run (2); the
- * deterministic surface run id dropped (7, a second run starts); a causing member
- * allowed to schedule (8).
+ * deterministic surface run id dropped (7, a second run starts); `resumed`
+ * answered from the claim without the run (7b); a causing member allowed to
+ * schedule (8).
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const failStart = vi.hoisted(() => ({ mode: 'off' as 'off' | 'throw' | 'refuse' }));
@@ -58,8 +71,8 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { signSession, COOKIE_TTL_SECONDS } from '../src/middleware/cookieSession.js';
 import { createCustomRole, createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
-import { createBrief } from '../src/features/campaign-brief/briefService.js';
-import { claimChannelStart, ensureDraftCampaign, getCampaign, mutateCampaign, recordChannelOutcome, releaseChannelStart, updateCampaignStatus } from '../src/features/campaign-orchestration/campaignService.js';
+import { createBrief, deleteBrief, getBrief, listBriefs, setKernel, updateBrief } from '../src/features/campaign-brief/briefService.js';
+import { claimChannelStart, ensureDraftCampaign, finalizeFromBrief, getCampaign, listCampaigns, mutateCampaign, recordChannelOutcome, releaseChannelStart, updateCampaignStatus } from '../src/features/campaign-orchestration/campaignService.js';
 import { readCampaignRunTag, stampCampaignRun } from '../src/features/campaign-orchestration/campaignRunTag.js';
 import type { MarketingCampaign } from '../src/features/campaign-orchestration/types.js';
 import { AUTONOMY_STAMP_KEY } from '../src/host/autonomyPolicy/index.js';
@@ -116,6 +129,28 @@ async function campaignIn(orgId: string, types: string[] = ['email_sequence']): 
 }
 const entryOf = async (c: MarketingCampaign) => (await getCampaign(TENANT, c.id))?.channelState?.email_sequence;
 const runCount = async (): Promise<number> => (await storage.listRuns({ tenantId: TENANT })).length;
+
+// ADR 1246 P7 — follow-up fixtures.
+const KERNEL = {
+  headline: 'Fresher coffee', supportingStatement: 'Roasted weekly', proofPoints: ['Ships in a day'], primaryCta: 'Order', secondaryCta: 'See how',
+  tone: 'warm', channelTones: {}, sourceDocIds: [], generatedAt: '2026-12-01T00:00:00Z',
+};
+const followPath = (id: string): string => `${ORCH}/campaigns/${encodeURIComponent(id)}/follow-up`;
+type FollowUp = { campaignId: string; briefId: string; parentCampaignId: string; resumed?: boolean };
+async function parentIn(orgId: string): Promise<MarketingCampaign> {
+  const brief = await createBrief(TENANT, orgId, editor, {
+    name: `Spring ${n++}`, productName: 'Widget', objective: 'Grow subs', personaIds: ['p-1', 'p-2'],
+    messaging: { primaryValueProp: 'Fresher coffee', proofPoints: ['Roasted weekly'] },
+    channels: [{ type: 'email_sequence', enabled: true, config: {} }],
+  } as Parameters<typeof createBrief>[3]);
+  await setKernel(TENANT, brief.id, KERNEL);
+  return (await ensureDraftCampaign(TENANT, (await getBrief(TENANT, brief.id))!, editor)).campaign;
+}
+const counts = async (): Promise<{ briefs: number; campaigns: number; runs: number }> => ({
+  briefs: (await listBriefs(TENANT)).length,
+  campaigns: (await listCampaigns(TENANT)).length,
+  runs: await runCount(),
+});
 
 /** A stored run of the campaign (tagged), as the surface's caller. */
 async function taggedRun(c: MarketingCampaign | null, actingUserId?: string): Promise<string> {
@@ -283,6 +318,29 @@ describe('ADR 1246 D8 — the workflow surfaces', () => {
     await expect(surface(await taggedRun(c, editor), editor).startChannel!({ channel: 'email_sequence' })).rejects.toMatchObject({ httpStatus: 409, details: { reason: 'already_started' } });
   });
 
+  it('7b. a re-entered call whose first start has not produced its run yet is start_in_progress, never resumed', async () => {
+    // The race: the first call holds the claim under the derived run id and is
+    // still dispatching (that dispatch may yet fail and give the claim back).
+    const c = await campaignIn(orgA);
+    const tagged = await taggedRun(c, editor);
+    const derived = `channel-start-${createHash('sha256').update([TENANT, tagged, 'email_sequence'].join('\u0000')).digest('hex').slice(0, 32)}`;
+    expect(await claimChannelStart(TENANT, c.id, 'email_sequence', { newRunId: derived })).toBe(true);
+    const surface = () => buildCampaignStudioSurface({ tenantId: TENANT, runId: tagged, actingUserId: editor });
+    const runsBefore = await runCount();
+    await expect(surface().startChannel!({ channel: 'email_sequence' })).rejects.toMatchObject({ httpStatus: 409, details: { reason: 'start_in_progress' } });
+    expect(await storage.getRun(derived)).toBeNull();
+    expect(await runCount()).toBe(runsBefore);
+    expect((await entryOf(c))?.runId).toBe(derived);
+    // The first call's dispatch failed and gave the claim back: a retry starts it.
+    await releaseChannelStart(TENANT, c.id, 'email_sequence', { newRunId: derived });
+    const out = await surface().startChannel!({ channel: 'email_sequence' }) as Started;
+    expect([out.runId, out.resumed]).toEqual([derived, undefined]);
+    expect(await storage.getRun(derived)).not.toBeNull();
+    // Now the run exists, the same call resolves it.
+    expect(await surface().startChannel!({ channel: 'email_sequence' })).toMatchObject({ runId: derived, resumed: true });
+    expect(await runCount()).toBe(runsBefore + 1);
+  });
+
   it('8. scheduleLaunch: the campaign from the run\'s tag only, set by an acting person who can write', async () => {
     const c = await campaignIn(orgA);
     const launchAt = new Date(Date.now() + 86_400_000).toISOString();
@@ -292,7 +350,7 @@ describe('ADR 1246 D8 — the workflow surfaces', () => {
     await expect(buildCampaignAutopilotSurface({ tenantId: TENANT, runId: tagged, orgScopeSubject: editor }).scheduleLaunch!({ launchAt }))
       .rejects.toMatchObject({ details: { reason: 'no_acting_user' } });
     await expect(surface(await taggedRun(null, editor), editor).scheduleLaunch!({ launchAt })).rejects.toMatchObject({ httpStatus: 403 });
-    await expect(surface(await taggedRun(c, viewer), viewer).scheduleLaunch!({ launchAt })).rejects.toBeTruthy();
+    await expect(surface(await taggedRun(c, viewer), viewer).scheduleLaunch!({ launchAt })).rejects.toMatchObject({ httpStatus: 403, details: { requiredScope: 'workspace:write' } });
     expect(await readScheduledLaunch(TENANT, c.id)).toBeNull();
     await expect(surface(tagged, editor).scheduleLaunch!({ launchAt: 'tomorrow' })).rejects.toMatchObject({ details: { reason: 'launch_at_invalid' } });
 
@@ -313,5 +371,125 @@ describe('ADR 1246 D8 — the workflow surfaces', () => {
     const s = await autopilotNodes['feature.campaign-autopilot.nodes.schedule-launch']!({ features: { 'campaign-autopilot': ap }, config: {}, inputs: { launchAt: '2027-01-01T10:00:00.000Z' } } as never);
     expect(s).toEqual({ status: 'success', outputs: { scheduled: { launchAt: '2027-01-01T10:00:00.000Z', scheduledBy: 'u', state: 'pending' } } });
     expect(seen.at(-1)).toEqual({ launchAt: '2027-01-01T10:00:00.000Z' });
+  });
+});
+
+describe('ADR 1246 D8 / P7 — a follow-up campaign', () => {
+  it('P7-1. refuses, and makes nothing, for every caller and request that must not start one', async () => {
+    const parent = await parentIn(orgA);
+    const before = await counts();
+    for (const off of ['campaign-orchestration', 'campaign-brief']) {
+      await setToggle(off, false);
+      try { expect((await call(editorCookie, 'POST', followPath(parent.id))).status, off).toBe(404); }
+      finally { await setToggle(off, true); }
+    }
+    const v = await call<Refusal>(viewerCookie, 'POST', followPath(parent.id));
+    expect([v.status, v.body.details?.requiredScope]).toEqual([403, 'workspace:write']);
+    expect((await call(editorCookie, 'POST', followPath((await parentIn(orgB)).id))).status).toBe(404);
+    expect((await call(editorCookie, 'POST', followPath(parent.id), { name: 'x', status: 'active' })).status).toBe(400);
+    expect((await call(editorCookie, 'POST', followPath(parent.id), { name: 7 })).status).toBe(400);
+    const after = await counts();
+    expect(after.runs).toBe(before.runs);
+    expect(after.briefs).toBe(before.briefs + 1); // orgB's parent only
+    expect(after.campaigns).toBe(before.campaigns + 1);
+  });
+
+  it('P7-2. a draft brief carrying audience, messaging and the approved message, its campaign linked under the parent; nothing runs', async () => {
+    const parent = await parentIn(orgA);
+    const parentBefore = await getCampaign(TENANT, parent.id);
+    const before = await counts();
+    const r = await call<FollowUp>(editorCookie, 'POST', followPath(parent.id), { name: 'Summer follow-up' });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    expect(r.body).toEqual({ campaignId: r.body.campaignId, briefId: r.body.briefId, parentCampaignId: parent.id });
+
+    const child = await getCampaign(TENANT, r.body.campaignId);
+    expect(child?.parentCampaignId).toBe(parent.id);
+    expect(child?.briefId).toBe(r.body.briefId);
+    expect(child?.orgId).toBe(orgA);
+    expect(child?.finalizedAt).toBeUndefined();
+
+    const src = await getBrief(TENANT, parent.briefId!);
+    const copy = await getBrief(TENANT, r.body.briefId);
+    expect(copy?.name).toBe('Summer follow-up');
+    expect(copy?.status).toBe('draft');
+    expect(copy?.version).toBe(1);
+    expect(copy?.personaIds).toEqual(['p-1', 'p-2']);
+    expect(copy?.messaging).toEqual(src?.messaging);
+    expect(copy?.kernel?.headline, 'the winning message carries over').toBe('Fresher coffee');
+    expect(copy?.createdBy).toBe(editor);
+
+    expect(await getCampaign(TENANT, parent.id)).toEqual(parentBefore);
+    const after = await counts();
+    expect(after.runs, 'a follow-up starts no run').toBe(before.runs);
+    expect([after.briefs, after.campaigns]).toEqual([before.briefs + 1, before.campaigns + 1]);
+  });
+
+  it('P7-2b. a parent whose approved message went stale hands the copy a stale message, which cannot finalize', async () => {
+    const parent = await parentIn(orgA);
+    const edited = await updateBrief(TENANT, parent.briefId!, {
+      name: 'Spring edited', productName: 'Widget', objective: 'Grow subs', personaIds: ['p-1', 'p-2'],
+      messaging: { primaryValueProp: 'Cheaper coffee', proofPoints: ['Roasted weekly'] },
+      channels: [{ type: 'email_sequence', enabled: true, config: {} }],
+    } as Parameters<typeof updateBrief>[2], editor);
+    expect(edited?.kernelStale, 'the parent edit marks its message stale').toBe(true);
+    const r = await call<FollowUp>(editorCookie, 'POST', followPath(parent.id));
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    const copy = (await getBrief(TENANT, r.body.briefId))!;
+    expect(copy.kernelStale, 'a stale message never reads as approved on the copy').toBe(true);
+    await expect(finalizeFromBrief(TENANT, copy, editor, { expectedCampaignId: r.body.campaignId }))
+      .rejects.toMatchObject({ details: { reason: 'kernel_stale' } });
+  });
+
+  it('P7-3. a parent whose brief is gone is brief_missing, and nothing is made', async () => {
+    const parent = await parentIn(orgA);
+    await deleteBrief(TENANT, parent.briefId!);
+    const before = await counts();
+    const r = await call<Refusal>(editorCookie, 'POST', followPath(parent.id));
+    expect([r.status, r.body.details?.reason]).toEqual([422, 'brief_missing']);
+    expect(await counts()).toEqual(before);
+  });
+});
+
+describe('ADR 1246 D8 / P7 — the workflow surface', () => {
+  it('P7-4. startFollowUp: the parent from the run\'s tag only, an acting person with write, and a re-entered call resolves the same follow-up', async () => {
+    const parent = await parentIn(orgA);
+    const surface = (runId: string, actingUserId?: string) => buildCampaignStudioSurface({ tenantId: TENANT, runId, ...(actingUserId ? { actingUserId } : {}) });
+    const before = await counts();
+    await expect(surface(await taggedRun(null, editor), editor).startFollowUp!({})).rejects.toMatchObject({ httpStatus: 403, details: { reason: 'not_a_campaign_run' } });
+    const tagged = await taggedRun(parent, editor);
+    await expect(surface(tagged).startFollowUp!({})).rejects.toMatchObject({ httpStatus: 403, details: { reason: 'no_acting_user' } });
+    await expect(buildCampaignStudioSurface({ tenantId: TENANT, runId: tagged, orgScopeSubject: editor }).startFollowUp!({}))
+      .rejects.toMatchObject({ httpStatus: 403, details: { reason: 'no_acting_user' } });
+    await expect(surface(await taggedRun(parent, viewer), viewer).startFollowUp!({})).rejects.toMatchObject({ httpStatus: 403, details: { requiredScope: 'workspace:write' } });
+    const refused = await counts();
+    expect([refused.briefs, refused.campaigns], 'a refused call makes nothing').toEqual([before.briefs, before.campaigns]);
+
+    const first = await surface(tagged, editor).startFollowUp!({ name: 'From chat' }) as FollowUp;
+    expect(first).toEqual({ campaignId: first.campaignId, briefId: first.briefId, parentCampaignId: parent.id });
+    expect((await getCampaign(TENANT, first.campaignId))?.parentCampaignId).toBe(parent.id);
+    expect((await getBrief(TENANT, first.briefId))?.name).toBe('From chat');
+
+    const again = await surface(tagged, editor).startFollowUp!({ name: 'From chat' }) as FollowUp;
+    expect(again).toEqual({ ...first, resumed: true });
+    const after = await counts();
+    expect([after.briefs, after.campaigns], 'a re-entered node makes one follow-up').toEqual([before.briefs + 1, before.campaigns + 1]);
+
+    // A different run of the same campaign is a different follow-up, not a resume.
+    const other = await surface(await taggedRun(parent, editor), editor).startFollowUp!({}) as FollowUp;
+    expect(other.resumed).toBeUndefined();
+    expect(other.campaignId).not.toBe(first.campaignId);
+  });
+
+  it('P7-5. the node hands the surface the keys it reads', async () => {
+    const seen: unknown[] = [];
+    const ctx = (config: Record<string, unknown>, inputs: Record<string, unknown>) => ({
+      config, inputs,
+      features: { 'campaign-orchestration': { startFollowUp: async (a: unknown) => { seen.push(a); return { campaignId: 'c2', briefId: 'b2', parentCampaignId: 'c1', resumed: true }; } } },
+    });
+    const node = orchestrationNodes['feature.campaign-orchestration.nodes.start-follow-up']!;
+    expect(await node(ctx({ name: 'From config' }, { name: 'From inputs' }))).toEqual({ status: 'success', outputs: { campaignId: 'c2', briefId: 'b2', parentCampaignId: 'c1', resumed: true } });
+    await node(ctx({}, { name: 'From inputs' }));
+    await node(ctx({}, {}));
+    expect(seen).toEqual([{ name: 'From config' }, { name: 'From inputs' }, { name: '' }]);
   });
 });

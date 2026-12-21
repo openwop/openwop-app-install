@@ -21,6 +21,7 @@
  *   GET    …/serve-defaults              RTE-07: is this client serving default versions everywhere
  *   PUT    …/serve-defaults              RTE-07: switch that on or off ({ on: boolean })
  */
+import { getSplitWatchSettings, setSplitWatchMode, SPLIT_WATCH_MODES } from '../../host/experiments/splitWatchSettings.js';
 import type { Request, Response } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
@@ -73,6 +74,29 @@ export function registerExperimentsRoutes(deps: RouteDeps): void {
       }
       const { changed, ...serveDefaults } = await setServeDefaults(tenantId, orgId, body.on, user.userId);
       res.json({ serveDefaults, changed });
+    } catch (err) { next(err); }
+  });
+
+  // EXP-09 — what the hourly split watch does for this client: stop a test whose
+  // split is broken and tell its owner (the default), or only tell the owner.
+  app.get(`${BASE}/split-watch`, async (req: Request, res: Response, next) => {
+    try {
+      const { orgId, tenantId } = await authorizeOrgScope(req, EXPERIMENTS_FEATURE, 'workspace:read');
+      res.json({ splitWatch: await getSplitWatchSettings(tenantId, orgId) });
+    } catch (err) { next(err); }
+  });
+
+  app.put(`${BASE}/split-watch`, async (req: Request, res: Response, next) => {
+    try {
+      const { orgId, tenantId, user } = await authorizeOrgScope(req, EXPERIMENTS_FEATURE, 'workspace:write');
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const extra = Object.keys(body).filter((k) => k !== 'mode');
+      const mode = SPLIT_WATCH_MODES.find((m) => m === body.mode);
+      if (!mode || extra.length > 0) {
+        throw new OpenwopError('validation_error', `Send \`mode\` as one of ${SPLIT_WATCH_MODES.join(', ')}, and nothing else.`, 400, { field: extra[0] ?? 'mode' });
+      }
+      const { changed, ...splitWatch } = await setSplitWatchMode(tenantId, orgId, mode, user.userId);
+      res.json({ splitWatch, changed });
     } catch (err) { next(err); }
   });
 

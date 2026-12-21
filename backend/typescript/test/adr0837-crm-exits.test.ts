@@ -166,7 +166,7 @@ describe('ADR 0837 D4 — unattended lanes do not rebuild an erased subject', ()
     await writeErasureTombstone(t.tenantId, email);
     const claim = await book(slug, email);
     expect(claim.status, JSON.stringify(claim.body)).toBe(201); // the person is still served
-    expect(await findContactByEmail(t.tenantId, email)).toBeNull(); // RED on origin/main: a contact
+    expect(await findContactByEmail(t.tenantId, email, {})).toBeNull(); // RED on origin/main: a contact
     const rows = await t.owner.get(links(t.orgId, `/${bookingLinkId}/bookings`));
     expect(rows.status, JSON.stringify(rows.body)).toBe(200);
     const bookings = bodyAs<{ bookings: Array<{ contactId?: string }> }>(rows).bookings;

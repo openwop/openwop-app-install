@@ -1,8 +1,10 @@
 /**
  * ADR 1154 D9 (P4) — the Campaign Studio home.
  *
- *   - the hub page shows the six tabs with the guided flow off, and the home
- *     only when BOTH `campaigns.guided` and `campaign-orchestration` are on;
+ *   - ADR 1154 P6 step 3: the six tabs are retired. `/campaign-studio` is the
+ *     home whenever `campaign-orchestration` is on (`campaigns.guided` decides
+ *     nothing); with it off the page says why and lists every campaign page
+ *     that is on; an old `?tab=` link opens that tab's own page;
  *   - "Needs you" lists only campaigns with a decision waiting, links each to
  *     its Review step, and links to the one inbox;
  *   - each campaign shows its six steps with the server's states, and "Next"
@@ -23,8 +25,16 @@
  *   - a row says "<Step>, step N of 6", "Goal not set yet" and when it was updated;
  *   - the Library is five described cards, never the old hub pages.
  *
- * Sabotage: rendering the home on `campaigns.guided` alone reds the toggle
- * case; listing every campaign under "Needs you" reds that case; showing
+ * ADR 1154 P6 (user decision 2026-12-19) — the orphaned pages get a way in:
+ *   - Operations, Performance and Intelligence each get a Library card while
+ *     their hub route is visible;
+ *   - "Needs you" lists the client requests that wait on the agency, each
+ *     opening the request in Operations, counted in the heading; a source that
+ *     failed says so and never reads as "Nothing is waiting on you".
+ *
+ * Sabotage: rendering the home without `campaign-orchestration` reds the
+ * orchestration-off case; dropping the old-tab redirect, or the rest of its
+ * query, reds the old-link case; listing every campaign under "Needs you" reds that case; showing
  * "Nothing is waiting on you" when `sections.waiting` is `unknown` reds the
  * unknown case; drawing an empty home on a rejected read reds the failure case;
  * linking a brief row or "Start a brief" back to the briefs page (the walk's
@@ -35,8 +45,9 @@ import { render, screen, cleanup, fireEvent, within } from '@testing-library/rea
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import type { CampaignHome, HomeCampaign, StepState } from '../../campaign-orchestration/progressClient.js';
 
+const HUB_ROUTES = [{ path: '/campaign-brief', element: <div>briefs-pane</div> }, { path: '/campaigns', element: <div>campaigns-pane</div> }];
 const h = vi.hoisted(() => ({
-  getCampaignHome: vi.fn(), visible: new Set<string>(),
+  getCampaignHome: vi.fn(), visible: new Set<string>(), hubRoutes: null as null | Array<{ path: string; element: JSX.Element }>,
   campaignForBrief: vi.fn(), createCampaignWithBrief: vi.fn(), listOrgs: vi.fn(),
 }));
 vi.mock('../../campaign-orchestration/campaignStudioClient.js', async (orig) => ({
@@ -52,7 +63,7 @@ vi.mock('../../../client/useEffectiveAccess.js', () => ({ useEffectiveAccess: ()
 vi.mock('../../../chrome/features.js', () => ({ FEATURES: [] }));
 vi.mock('../../../chrome/hubProjection.js', () => ({
   tabIdOf: (r: { path: string }) => r.path.slice(1),
-  visibleHubRoutes: () => [{ path: '/campaign-brief', element: <div>briefs-pane</div> }, { path: '/campaigns', element: <div>campaigns-pane</div> }],
+  visibleHubRoutes: () => h.hubRoutes ?? HUB_ROUTES,
 }));
 
 import { CampaignStudioHome } from '../CampaignStudioHome.js';
@@ -79,6 +90,7 @@ const showHome = (): void => {
   render(<MemoryRouter><CampaignStudioHome library={[{ to: '/brand', label: 'Brand' }]} /></MemoryRouter>);
 };
 function Where(): JSX.Element { return <div data-testid="where">{useLocation().pathname}</div>; }
+function WhereWithQuery(): JSX.Element { const l = useLocation(); return <div data-testid="where">{l.pathname + l.search}</div>; }
 /** The home at `/`, and a stand-in for wherever it navigates. */
 const showHomeRouted = (): void => {
   render(<MemoryRouter><Routes>
@@ -95,6 +107,7 @@ beforeEach(() => {
   h.getCampaignHome.mockReset();
   h.getCampaignHome.mockResolvedValue(HOME);
   h.visible.clear();
+  h.hubRoutes = null;
   h.campaignForBrief.mockReset(); h.createCampaignWithBrief.mockReset();
   h.listOrgs.mockReset(); h.listOrgs.mockResolvedValue([{ orgId: 'org-a', name: 'Client A' }]);
 });
@@ -103,22 +116,42 @@ afterEach(cleanup);
 describe('ADR 1154 D9 — which page /campaign-studio is', () => {
   const showHub = (): void => { render(<MemoryRouter><CampaignStudioHubPage /></MemoryRouter>); };
 
-  it('guided off: the tabs, and no home read', async () => {
+  it('campaign-orchestration on: the home, whatever the retired guided toggle says, and never a tablist', async () => {
     h.visible.add('campaign-orchestration');
     showHub();
-    expect(await screen.findByRole('tablist')).toBeTruthy();
-    expect(h.getCampaignHome).not.toHaveBeenCalled();
+    expect(await section('Library')).toBeTruthy();
+    expect(h.getCampaignHome).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('tablist')).toBeNull();
   });
 
-  it('the guided toggle alone is not enough: the home read needs campaign-orchestration', async () => {
+  it('campaign-orchestration off: no home read and no tablist; it says why and lists every campaign page that is on, first', async () => {
     h.visible.add('campaigns.guided');
     showHub();
-    expect(await screen.findByRole('tablist')).toBeTruthy();
+    expect(await screen.findByText('No campaign list here yet')).toBeTruthy();
     expect(h.getCampaignHome).not.toHaveBeenCalled();
+    expect(screen.queryByRole('tablist')).toBeNull();
+    const hrefs = within(await section('Library')).getAllByRole('link').map((a) => a.getAttribute('href'));
+    expect(hrefs).toEqual(['/campaign-brief', '/campaigns', '/brand', '/campaign-brief?tab=personas', '/team', '/connections']);
   });
 
-  it('both on: the home, no tablist, and the Library is described cards, never the old hub pages', async () => {
-    h.visible.add('campaigns.guided'); h.visible.add('campaign-orchestration');
+  it('an old ?tab= link opens that page with the rest of its query; an unknown tab stays on the home', async () => {
+    h.visible.add('campaign-orchestration');
+    const at = (url: string): void => {
+      render(<MemoryRouter initialEntries={[url]}><Routes>
+        <Route path="/campaign-studio" element={<CampaignStudioHubPage />} />
+        <Route path="*" element={<WhereWithQuery />} />
+      </Routes></MemoryRouter>);
+    };
+    at('/campaign-studio?tab=campaign-brief&section=personas&brief=b1');
+    expect((await screen.findByTestId('where')).textContent).toBe('/campaign-brief?brief=b1&tab=personas');
+    cleanup();
+    at('/campaign-studio?tab=campaign-intelligence');
+    expect(await section('Library')).toBeTruthy();
+    expect(screen.queryByTestId('where')).toBeNull();
+  });
+
+  it('the home: no tablist, and the Library is described cards, never the old hub pages', async () => {
+    h.visible.add('campaign-orchestration');
     showHub();
     const library = await section('Library');
     expect(screen.queryByRole('tablist')).toBeNull();
@@ -128,6 +161,18 @@ describe('ADR 1154 D9 — which page /campaign-studio is', () => {
     // themselves are hub pages and are not repeated.
     expect(hrefs).toEqual(['/brand', '/campaign-brief?tab=personas', '/team', '/connections']);
     expect(within(library).getByRole('link', { name: /Brand/ }).textContent).toContain('Voice, visuals and guardrails');
+  });
+
+  it('Operations, Performance and Intelligence each get a Library card while their hub route is visible', async () => {
+    h.visible.add('campaign-orchestration');
+    h.hubRoutes = [...HUB_ROUTES, ...['/campaign-ops', '/campaign-performance', '/campaign-intelligence'].map((path) => ({ path, element: <div /> }))];
+    showHub();
+    const library = await section('Library');
+    const hrefs = within(library).getAllByRole('link').map((a) => a.getAttribute('href'));
+    expect(hrefs.slice(-3)).toEqual(['/campaign-ops', '/campaign-performance', '/campaign-intelligence']);
+    expect(within(library).getByRole('link', { name: /Client requests/ }).textContent).toContain('approval rules');
+    expect(within(library).getByRole('link', { name: /Import and sync results/ })).toBeTruthy();
+    expect(within(library).getByRole('link', { name: /Cross-campaign intelligence/ })).toBeTruthy();
   });
 });
 
@@ -142,6 +187,26 @@ describe('ADR 1154 D9 — the home', () => {
     expect(within(item).getByRole('link', { name: 'Open Review: Autumn sale' }).getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_b/review');
     expect(within(item).getByText('Waiting for a decision: 2')).toBeTruthy();
     expect(within(needs).getByRole('link', { name: 'Open the inbox' }).getAttribute('href')).toBe('/inbox');
+  });
+
+  it('Needs you lists the client requests waiting on the agency, each opening it in Operations, in the count', async () => {
+    h.getCampaignHome.mockResolvedValue({ ...HOME, attention: { clientRequests: { status: 'ok', items: [
+      { orgId: 'org-a', clientName: 'Acme', requestId: 'creq:1', reason: 'needs_facts', text: 'Move the webinar', updatedAt: '2026-12-19T08:00:00.000Z' },
+    ] } } });
+    showHome();
+    const needs = await section(/^Needs you/);
+    expect(within(needs).getByTestId('needs-count').textContent).toBe('2');
+    const row = within(needs).getByTestId('needs-client-request');
+    expect(within(row).getByText('Answer a question')).toBeTruthy();
+    expect(within(row).getByText('Acme')).toBeTruthy();
+    expect(within(row).getByRole('link', { name: 'Open request: Move the webinar' }).getAttribute('href')).toBe('/campaign-ops?org=org-a&request=creq%3A1');
+  });
+
+  it('client requests that could not be read are said so, never "Nothing is waiting on you"', async () => {
+    h.getCampaignHome.mockResolvedValue({ ...HOME, campaigns: [], attention: { clientRequests: { status: 'failed', error: 'timeout' } } });
+    showHome();
+    expect(await screen.findByText('Client requests could not be read.')).toBeTruthy();
+    expect(screen.queryByText('Nothing is waiting on you.')).toBeNull();
   });
 
   it('a step that needs a person, with no decision waiting, opens that step, not Review', async () => {

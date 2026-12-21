@@ -124,6 +124,8 @@ one as a portable cross-host capability crosses the wire.
 
 ## Graduation decision (added 2026-07-18 — the "CDP-graduation call")
 
+> **2026-12-19:** the CDP-C graduation has started (user decision, release manager session 76). Its Gate 0 checklist and staged default-on rollout are **[ADR 1263](1263-cdp-c-graduation-gate-0-and-rollout.md)**. Three Gate 0 items fail on measured code today: consent on segment membership, a server-enforced confirm on `persist-segment`, and the audit trail.
+
 The "no always-on graduation until a sub-program is proven" line above was
 under-specified: *proven how, and which sub-program first?* This note fixes the
 answer, informed by a market scan (2026 CDP consolidation + beta→GA best

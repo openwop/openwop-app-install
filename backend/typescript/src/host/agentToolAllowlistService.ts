@@ -53,7 +53,7 @@ const overrides = new DurableCollection<AgentToolAllowlistOverride>(
   (o) => o.overrideId,
 );
 declareCollection('agent-toolallowlist-override', { // ADR 1169 P2
-  owner: 'host', description: 'An operator override of one agent tool allowlist in a tenant: the full replacement tool set, a rationale and who set it', tenantKey: 'id-prefix', pii: ['updatedBy', 'note'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'agent configuration, kept until the operator clears it or the roster agent is deleted' }, references: [{ field: 'agentId', target: 'roster', onDelete: 'cascade' }],
+  owner: 'host', description: 'An operator override of one agent tool allowlist in a tenant: the full replacement tool set, a rationale and who set it', tenantKey: 'id-prefix', pii: ['updatedBy', 'note'], erasure: 'eraser', eraser: 'eraseOperatorAttributionSubject', retention: { kind: 'permanent', reason: 'agent configuration, kept until the operator clears it or the roster agent is deleted' }, references: [{ field: 'agentId', target: 'roster', onDelete: 'cascade' }],
 });
 
 // ADR 0763 — keyed by the agent's STORAGE spelling, so an override written

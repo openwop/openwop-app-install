@@ -16,6 +16,7 @@
  */
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useSearchParams } from 'react-router-dom';
 import { onAuthChange } from '../../client/config.js';
 import { Button } from '../../ui/Button.js';
 import { CheckboxField, SelectField, TextareaField, TextField } from '../../ui/Field.js';
@@ -117,6 +118,14 @@ function OperationsInbox(): JSX.Element {
   const [brandKitBusy, setBrandKitBusy] = useState(false);
   const [brandKitNote, setBrandKitNote] = useState<{ variant: 'info' | 'error'; text: string } | null>(null);
   const [disabled, setDisabled] = useState(false);
+  // ADR 1154 P6 — `?org=&request=` (the Campaign Studio home and Review step
+  // link here): that client is selected once the clients load, if the caller
+  // has it, and the request is brought into view.
+  const [searchParams] = useSearchParams();
+  const linkedOrg = searchParams.get('org') ?? '';
+  const linkedRequest = searchParams.get('request') ?? '';
+  const linkedOrgRef = useRef(linkedOrg);
+  linkedOrgRef.current = linkedOrg;
   const [orgId, setOrgId] = useState('');
   const [reloadClients, setReloadClients] = useState(0);
   const [data, setData] = useState<OrgData>(EMPTY_DATA);
@@ -172,7 +181,9 @@ function OperationsInbox(): JSX.Element {
         if (cancelled || generation !== identityGeneration.current) return;
         setClients(out.clients); setRegisteredName('');
         setAgencyAdmin(out.agencyAdmin);
-        setOrgId((cur) => (cur && out.clients.some((c) => c.orgId === cur) ? cur : (orderClients(out.clients)[0]?.orgId ?? '')));
+        setOrgId((cur) => (cur && out.clients.some((c) => c.orgId === cur) ? cur
+          : linkedOrgRef.current && out.clients.some((c) => c.orgId === linkedOrgRef.current) ? linkedOrgRef.current
+            : (orderClients(out.clients)[0]?.orgId ?? '')));
       })
       .catch((e: unknown) => {
         if (cancelled || generation !== identityGeneration.current) return;
@@ -353,7 +364,8 @@ function OperationsInbox(): JSX.Element {
                 <Composer key={orgId} orgId={orgId} assets={data.assets} assetsFailed={data.assetsFailed} onStatus={clientStatus} onDone={refresh} />
                 {data.failed ? <Notice variant="warning" announce={t('listsFailed')}>{t('listsFailed')}</Notice> : null}
                 {!data.loaded && !data.failed ? <StateCard loading title={t('loading')} /> : null}
-                {data.loaded ? <Columns orgId={orgId} policy={client?.approvalPolicy ?? 'agency'} data={data} onStatus={clientStatus} onDone={refresh} /> : null}
+                {data.loaded ? <Columns orgId={orgId} policy={client?.approvalPolicy ?? 'agency'} data={data} onStatus={clientStatus} onDone={refresh}
+                  {...(linkedRequest && orgId === linkedOrg ? { focusRequestId: linkedRequest } : {})} /> : null}
               </div>
             ) : (
               <Suspense fallback={<StateCard loading title={t('loading')} />}>
@@ -578,8 +590,20 @@ function Composer({ orgId, assets, assetsFailed, onStatus, onDone }: {
   );
 }
 
-function Columns({ orgId, policy, data, onStatus, onDone }: { orgId: string; policy: ApprovalPolicyMode; data: OrgData; onStatus: (s: string) => void; onDone: () => void }): JSX.Element {
+function Columns({ orgId, policy, data, onStatus, onDone, focusRequestId }: { orgId: string; policy: ApprovalPolicyMode; data: OrgData; onStatus: (s: string) => void; onDone: () => void; focusRequestId?: string }): JSX.Element {
   const { t } = useTranslation('campaign-ops');
+  // ADR 1154 P6 — a linked request (or its change) is scrolled to and focused
+  // once, when it is first on screen; a request no longer listed moves nothing.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusedFor = useRef('');
+  useEffect(() => {
+    if (!focusRequestId || focusedFor.current === focusRequestId) return;
+    const el = [...(rootRef.current?.querySelectorAll<HTMLElement>('[data-request]') ?? [])].find((e) => e.dataset.request === focusRequestId);
+    if (!el) return;
+    focusedFor.current = focusRequestId;
+    el.scrollIntoView?.({ block: 'center' });
+    el.focus({ preventScroll: true });
+  });
   // One row per request version; keep only the newest row per request.
   const latest = useMemo(() => {
     const byId = new Map<string, ChangeRequest>();
@@ -604,17 +628,17 @@ function Columns({ orgId, policy, data, onStatus, onDone }: { orgId: string; pol
   const attentionCount = attentionJobs.length + failedReqs.length + stale.length;
 
   return (
-    <div className="u-grid u-gap-4">
+    <div className="u-grid u-gap-4" ref={rootRef}>
       <div className="u-grid-3 u-gap-4 u-items-start">
         <Column id="review" title={t('colReview')} count={review.length} empty={t('colReviewEmpty')}>
           {review.map((cs) => (
-            <li key={cs.changeSetId}><ChangeSetCard orgId={orgId} policy={policy} cs={cs} requestText={requestText.get(cs.requestId)} onStatus={onStatus} onDone={onDone} /></li>
+            <li key={cs.changeSetId} data-request={cs.requestId} tabIndex={-1}><ChangeSetCard orgId={orgId} policy={policy} cs={cs} requestText={requestText.get(cs.requestId)} onStatus={onStatus} onDone={onDone} /></li>
           ))}
         </Column>
         <Column id="progress" title={t('colProgress')} count={progressCount} empty={t('colProgressEmpty')}>
-          {working.map((r) => <li key={r.requestId}><RequestCard orgId={orgId} req={r} onStatus={onStatus} onDone={onDone} /></li>)}
+          {working.map((r) => <li key={r.requestId} data-request={r.requestId} tabIndex={-1}><RequestCard orgId={orgId} req={r} onStatus={onStatus} onDone={onDone} /></li>)}
           {proposed.map((cs) => (
-            <li key={cs.changeSetId}><ChangeSetCard orgId={orgId} policy={policy} cs={cs} requestText={requestText.get(cs.requestId)} onStatus={onStatus} onDone={onDone} /></li>
+            <li key={cs.changeSetId} data-request={cs.requestId} tabIndex={-1}><ChangeSetCard orgId={orgId} policy={policy} cs={cs} requestText={requestText.get(cs.requestId)} onStatus={onStatus} onDone={onDone} /></li>
           ))}
           {runningJobs.map((j) => <li key={j.jobId}><JobCard job={j} /></li>)}
         </Column>

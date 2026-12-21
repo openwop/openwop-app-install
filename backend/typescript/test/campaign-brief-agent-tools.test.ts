@@ -26,11 +26,22 @@ import {
   CAMPAIGN_BRIEF_VALIDATE_TOOL_ID,
   CAMPAIGN_BRIEF_RESEARCH_RUN_TOOL_ID,
   CAMPAIGN_BRIEF_GENERATE_KERNEL_TOOL_ID,
+  CAMPAIGN_BRIEF_COPY_BANK_TOOL_ID,
+  CAMPAIGN_BRIEF_CREATE_TOOL_ID,
+  CAMPAIGN_BRIEF_SEEDS_RUN_TOOL_ID,
   runResearchRunTool,
   runGenerateKernelTool,
+  runCopyBankTool,
 } from '../src/features/campaign-brief/agentTools.js';
-import { MARKET_INTEL_WORKFLOW_ID, KERNEL_WORKFLOW_ID } from '../src/features/campaign-brief/intelWorkflows.js';
+import { BRIEF_SEEDS_WORKFLOW_ID, COPY_BANK_WORKFLOW_ID, MARKET_INTEL_WORKFLOW_ID, KERNEL_WORKFLOW_ID } from '../src/features/campaign-brief/intelWorkflows.js';
+import { applyBriefSeeds, briefSourcesCollectionId, lastBriefSeedsRun, startBriefSeedsRun } from '../src/features/campaign-brief/briefSeeds.js';
+import { getBrief, deleteBrief } from '../src/features/campaign-brief/briefService.js';
+import { listPersonas } from '../src/features/campaign-brief/personaService.js';
+import { listDocuments } from '../src/features/kb/kbService.js';
+import { safeModeBaseline } from '../src/host/laneFirewall.js';
 import type { StartRunDeps } from '../src/host/runStarter.js';
+import { lastCopyBankRun, copyBankLines } from '../src/features/campaign-brief/copyBankStart.js';
+import { emitCopyBankLines } from '../src/features/campaign-brief/hookBankService.js';
 import { openStorage } from '../src/storage/index.js';
 import { claimIgnition, ignitionKey, recordIgnitionRun } from '../src/host/ignitionGuard.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
@@ -52,6 +63,9 @@ const ALL_IDS = [
   CAMPAIGN_BRIEF_VALIDATE_TOOL_ID,
   CAMPAIGN_BRIEF_RESEARCH_RUN_TOOL_ID,
   CAMPAIGN_BRIEF_GENERATE_KERNEL_TOOL_ID,
+  CAMPAIGN_BRIEF_COPY_BANK_TOOL_ID,
+  CAMPAIGN_BRIEF_CREATE_TOOL_ID,
+  CAMPAIGN_BRIEF_SEEDS_RUN_TOOL_ID,
 ];
 
 let server: http.Server;
@@ -82,12 +96,12 @@ function provider(scope: { actingUserId?: string; runId?: string; conversationId
 }
 
 describe('CFP-1 — campaign-brief agent tools register + allowlist parity', () => {
-  it('all four tools register into the builtin surface', () => {
+  it('all seven tools register into the builtin surface', () => {
     const ids = builtinAgentToolIds();
     for (const id of ALL_IDS) expect(ids).toContain(id);
   });
 
-  it('the pack allowlist is exactly the four registered tool ids (all offerable)', () => {
+  it('the pack allowlist is exactly the seven registered tool ids (all offerable)', () => {
     const packDir = new URL('../../../packs/vendor.openwop-app.campaign-brief.agents/', import.meta.url);
     const manifest = JSON.parse(readFileSync(new URL('pack.json', packDir), 'utf8')) as { agents: { toolAllowlist: string[] }[] };
     expect([...manifest.agents[0]!.toolAllowlist].sort()).toEqual([...ALL_IDS].sort());
@@ -172,6 +186,17 @@ describe('campaign brief tool monetary grounding', () => {
 
   it('keeps an absent budget absent without inventing money', async () => {
     expect((await readBudget()).budgetPresentation).toBeNull();
+  });
+
+  // CMP-05 (ADR 1273) — the offer's money is read the same way: stored minor units,
+  // plus exact major-unit strings, never a float the model has to divide.
+  it('CMP-05: get-brief returns the offer with exact major-unit price and bonus values', async () => {
+    const offer = { promise: 'Twice as fast', price: { amountMinor: 49900, currency: 'JPY' }, bonuses: [{ name: 'Workshop', valueMinor: 1200 }, { name: 'Guide' }], guarantee: '', riskReversal: '' };
+    const brief = await createBrief(TENANT, orgId, 'u-1', { name: 'Offer grounding', offer });
+    const out = await provider({ actingUserId: 'u-1' }).executeTool({ name: CAMPAIGN_BRIEF_GET_TOOL_ID, input: { briefId: brief.id } });
+    const parsed = JSON.parse(out.content);
+    expect(parsed.brief.offer).toEqual({ ...brief.offer, pricePresentation: { currency: 'JPY', major: '49900' }, bonusValuePresentation: ['1200', null] });
+    expect((await readBudget()).brief.offer).toBeNull();
   });
 
   it('presents allocations independently without inventing a missing total or channel', async () => {
@@ -293,6 +318,94 @@ describe('CFP-1 — actions: typed gating + real ignition', () => {
     expect(JSON.parse(out.content)).toHaveProperty('runId');
   });
 
+  // ADR 1270 — the copy bank's launcher. The real-app ignition proves the chain is
+  // registered under its id and resolves (a missing registration is dispatch_failed).
+  it('copy-bank ignites the copy-bank workflow and returns a runId', async () => {
+    const id = await briefWithKernel('Copy bank');
+    const out = await provider({ actingUserId: 'u-1' }).executeTool({ name: CAMPAIGN_BRIEF_COPY_BANK_TOOL_ID, input: { briefId: id, headlines: 5, ctas: 0 } });
+    expect(out.isError, out.content).toBeFalsy();
+    expect(JSON.parse(out.content)).toMatchObject({ briefId: id });
+    expect(JSON.parse(out.content).runId).toBeTruthy();
+  });
+
+  it('copy-bank refuses a bad count, or no lines at all, before a run starts', async () => {
+    const id = await briefWithKernel('Copy bank counts');
+    for (const bad of [{ headlines: 51 }, { subheads: -1 }, { ctas: 2.5 }, { headlines: '5' }, { headlines: 0, subheads: 0, ctas: 0 }]) {
+      const out = await provider({ actingUserId: 'u-1' }).executeTool({ name: CAMPAIGN_BRIEF_COPY_BANK_TOOL_ID, input: { briefId: id, ...bad } });
+      expect(out.isError, JSON.stringify(bad)).toBe(true);
+      expect(JSON.parse(out.content), JSON.stringify(bad)).toMatchObject({ error: 'validation_error' });
+    }
+  });
+
+  it('copy-bank refuses a brief with no approved kernel, or a stale one, and a reader without write', async () => {
+    const none = await createBrief(TENANT, orgId, 'u-1', { name: 'CB no kernel', productName: 'Acme' });
+    expect(JSON.parse((await provider({ actingUserId: 'u-1' }).executeTool({ name: CAMPAIGN_BRIEF_COPY_BANK_TOOL_ID, input: { briefId: none.id } })).content)).toMatchObject({ error: 'kernel_required' });
+    const stale = await briefWithKernel('CB stale');
+    await updateBrief(TENANT, stale, { productName: 'Changed' });
+    expect(JSON.parse((await provider({ actingUserId: 'u-1' }).executeTool({ name: CAMPAIGN_BRIEF_COPY_BANK_TOOL_ID, input: { briefId: stale } })).content)).toMatchObject({ error: 'kernel_stale' });
+    expect(JSON.parse((await provider({ actingUserId: 'u-reader' }).executeTool({ name: CAMPAIGN_BRIEF_COPY_BANK_TOOL_ID, input: { briefId } })).content)).toMatchObject({ error: 'forbidden' });
+  });
+
+  it('copy-bank asks the run-starter for the copy-bank workflow, and releases the claim when it cannot start', async () => {
+    const id = await briefWithKernel('CB dispatch');
+    const requested: string[] = [];
+    const deps: StartRunDeps = {
+      storage: await openStorage('memory://'),
+      hostSuite: {
+        workflowCatalog: { getWorkflow: async (wid: string) => { requested.push(wid); return null; } },
+        providerPolicyResolver: { resolveForRun: async () => [] },
+      },
+    };
+    const out = await runCopyBankTool(deps, { briefId: id, headlines: 3 }, { tenantId: TENANT, actingUserId: 'u-1' });
+    expect(JSON.parse(out.content)).toMatchObject({ error: 'dispatch_failed' });
+    expect(requested).toEqual([COPY_BANK_WORKFLOW_ID]);
+    const reclaim = await claimIgnition(TENANT, ignitionKey('campaign-brief.copy-bank', id, '3,,'));
+    expect(reclaim.claimed, 'a failed start must not hold the dedup window').toBe(true);
+  });
+
+  // ADR 1270 P2 — the brief page's "last run" read: the newest copy-bank run stamped for
+  // THIS brief, and what its copy-bank step reported (a later completion wins).
+  it('the last copy-bank run is this brief\'s newest, with its shortfall read from the step', async () => {
+    const storage = await openStorage('memory://');
+    const at = (m: number): string => new Date(Date.UTC(2026, 11, 19, 10, m)).toISOString();
+    const run = (runId: string, briefId: string, m: number, extra: { workflowId?: string; kind?: string; tenantId?: string; status?: 'completed' | 'failed'; error?: { code: string; message: string } } = {}) => storage.insertRun({
+      runId, workflowId: extra.workflowId ?? COPY_BANK_WORKFLOW_ID, tenantId: extra.tenantId ?? TENANT, status: extra.status ?? 'completed', inputs: null,
+      metadata: { campaignBrief: { briefId, kind: extra.kind ?? 'copy-bank' } }, configurable: {}, createdAt: at(m), updatedAt: at(m),
+      ...(extra.error ? { error: extra.error } : {}),
+    });
+    await run('cb-old', 'b-1', 1);
+    await run('cb-new', 'b-1', 2);
+    await run('cb-brief-2', 'b-2', 3, { status: 'failed', error: { code: 'copy_bank_empty', message: 'No usable line came back.' } });
+    await run('cb-kernel', 'b-1', 4, { workflowId: KERNEL_WORKFLOW_ID, kind: 'messaging-kernel' });
+    await run('cb-elsewhere', 'b-1', 5, { tenantId: 'tenant-other' });
+    const done = (eventId: string, runId: string, nodeId: string, outputs: Record<string, unknown>, m: number) =>
+      storage.appendEvent({ eventId, runId, type: 'node.completed', nodeId, payload: { outputs }, timestamp: at(m) });
+    await done('e-1', 'cb-new', 'campaign_studio_copy_bank_generate_copy_bank', { requested: { headline: 5, subhead: 0, cta: 9 }, complete: false, shortfall: [{ format: 'cta', requested: 9, got: 1, dropped: {} }] }, 2);
+    // A retry within the run completes the step again: the later report wins.
+    await done('e-2', 'cb-new', 'campaign_studio_copy_bank_generate_copy_bank', {
+      requested: { headline: 5, subhead: 0, cta: 2 }, complete: false,
+      shortfall: [{ format: 'headline', requested: 5, got: 3, dropped: { too_long: 2, bogus: 'x' } }, { format: 'subhead' }],
+    }, 3);
+    await done('e-3', 'cb-new', 'some_other_step', { complete: true, shortfall: [] }, 4);
+    expect(await lastCopyBankRun(storage, TENANT, 'b-1')).toEqual({
+      runId: 'cb-new', status: 'completed', createdAt: at(2),
+      requested: { headline: 5, subhead: 0, cta: 2 }, complete: false,
+      shortfall: [{ format: 'headline', requested: 5, got: 3, dropped: { too_long: 2 } }],
+    });
+    expect(await lastCopyBankRun(storage, TENANT, 'b-2')).toEqual({ runId: 'cb-brief-2', status: 'failed', createdAt: at(3), error: { code: 'copy_bank_empty', message: 'No usable line came back.' } });
+    expect(await lastCopyBankRun(storage, TENANT, 'b-3')).toBeNull();
+  });
+
+  it('a brief\'s lines are read from the whole bank, not from the 200-line page the bank list stops at', async () => {
+    const mine = await briefWithKernel('CB oldest line');
+    const busy = await briefWithKernel('CB busy');
+    await emitCopyBankLines(TENANT, orgId, mine, [{ text: 'The oldest line in the bank', format: 'headline' }], 'u-1');
+    await new Promise((r) => setTimeout(r, 5));
+    for (const batch of [0, 1]) await emitCopyBankLines(TENANT, orgId, busy, Array.from({ length: 101 }, (_, i) => ({ text: `Busy line ${batch}-${i}`, format: 'headline' })), 'u-1');
+    expect((await copyBankLines(TENANT, orgId, mine)).map((h) => h.text)).toEqual(['The oldest line in the bank']);
+    expect(await copyBankLines(TENANT, orgId, busy)).toHaveLength(202);
+  });
+
   it('generate-kernel validates its input (missing briefId → typed error)', async () => {
     const out = await provider({ actingUserId: 'u-1' }).executeTool({ name: CAMPAIGN_BRIEF_GENERATE_KERNEL_TOOL_ID, input: {} });
     expect(out.isError).toBe(true);
@@ -387,5 +500,172 @@ describe('CFP-1 — actions: typed gating + real ignition', () => {
     expect(JSON.parse(out.content)).toMatchObject({ error: 'dispatch_failed' });
     const key = ignitionKey('campaign-brief.research.run', fresh.id, 'linkedin'); // ADR 1020: the key names the platform
     expect((await claimIgnition(TENANT, key)).claimed).toBe(true);
+  });
+});
+
+// ── ADR 1272 (CMP-03) — start a brief from chat, a web page or a document ────
+const failingDeps = (requested: string[]): Promise<StartRunDeps> => openStorage('memory://').then((storage) => ({
+  storage,
+  hostSuite: {
+    workflowCatalog: { getWorkflow: async (id: string) => { requested.push(id); return null; } },
+    providerPolicyResolver: { resolveForRun: async () => [] },
+  },
+}));
+const textFile = (text: string): Record<string, unknown> => ({ contentBase64: Buffer.from(text, 'utf8').toString('base64'), contentType: 'text/plain', title: 'About us' });
+
+describe('ADR 1272 D1 — create-brief', () => {
+  it('creates a DRAFT brief in the org with only the fields given, channels switched on by name', async () => {
+    await setToggle('on');
+    const out = await provider({ actingUserId: 'u-1' }).executeTool({ name: CAMPAIGN_BRIEF_CREATE_TOOL_ID, input: { orgId, name: 'Spring sale', objective: 'Sell out the spring line', buyerStage: 'solution_aware', channels: ['email_sequence'] } });
+    expect(out.isError, out.content).toBeFalsy();
+    const { briefId: id } = JSON.parse(out.content) as { briefId: string };
+    const b = await getBrief(TENANT, id);
+    expect(b).toMatchObject({ orgId, name: 'Spring sale', objective: 'Sell out the spring line', buyerStage: 'solution_aware', status: 'draft', createdBy: 'u-1' });
+    expect(b!.channels.filter((c) => c.enabled).map((c) => c.type)).toEqual(['email_sequence']);
+  });
+
+  it('refuses a reader, an unknown stage or channel, a missing org, and a turn with no person', async () => {
+    await setToggle('on');
+    const run = async (input: Record<string, unknown>, actingUserId?: string) => JSON.parse((await provider(actingUserId ? { actingUserId } : {}).executeTool({ name: CAMPAIGN_BRIEF_CREATE_TOOL_ID, input })).content) as Record<string, unknown>;
+    expect(await run({ orgId, name: 'R' }, 'u-reader')).toMatchObject({ error: 'forbidden' });
+    expect(await run({ orgId, name: 'S', buyerStage: 'ready' }, 'u-1')).toMatchObject({ error: 'validation_error', field: 'buyerStage' });
+    expect(await run({ orgId, name: 'C', channels: ['fax'] }, 'u-1')).toMatchObject({ error: 'validation_error', field: 'channels' });
+    expect(await run({ name: 'O' }, 'u-1')).toMatchObject({ error: 'validation_error' });
+    expect(await run({ orgId, name: 'N' })).toMatchObject({ error: 'acting_user_required' });
+    await setToggle('off');
+    try { expect((await provider({ actingUserId: 'u-1' }).executeTool({ name: CAMPAIGN_BRIEF_CREATE_TOOL_ID, input: { orgId, name: 'Off' } })).isError).toBe(true); } finally { await setToggle('on'); }
+  });
+});
+
+describe('ADR 1272 D2 — seeds start', () => {
+  it('seeds.run asks in safe mode (it fetches a model-chosen address); create-brief does not', () => {
+    const { tools } = safeModeBaseline();
+    expect(tools.has(CAMPAIGN_BRIEF_SEEDS_RUN_TOOL_ID)).toBe(true);
+    expect(tools.has(CAMPAIGN_BRIEF_CREATE_TOOL_ID)).toBe(false);
+  });
+
+  it('seeds.run refuses a non-web address and a reader before anything is fetched', async () => {
+    await setToggle('on');
+    const id = (await createBrief(TENANT, orgId, 'u-1', { name: 'Seeds refusals' })).id;
+    for (const url of ['ftp://example.com/x', 'not a url', '']) {
+      expect(JSON.parse((await provider({ actingUserId: 'u-1' }).executeTool({ name: CAMPAIGN_BRIEF_SEEDS_RUN_TOOL_ID, input: { briefId: id, url } })).content), url).toMatchObject({ error: 'validation_error' });
+    }
+    expect(JSON.parse((await provider({ actingUserId: 'u-reader' }).executeTool({ name: CAMPAIGN_BRIEF_SEEDS_RUN_TOOL_ID, input: { briefId: id, url: 'https://example.com/' } })).content)).toMatchObject({ error: 'forbidden' });
+    expect((await getBrief(TENANT, id))!.kbCollectionId).toBeUndefined();
+  });
+
+  it('stores the source in the brief\'s own sources collection, asks for the seeds workflow, and releases the claim when it cannot start', async () => {
+    const b = await createBrief(TENANT, orgId, 'u-1', { name: 'Seeds file' });
+    const requested: string[] = [];
+    const out = await startBriefSeedsRun(await failingDeps(requested), { tenantId: TENANT, briefId: b.id, actingUserId: 'u-1', input: textFile('We sell bakery ovens to independent bakers.') });
+    expect(out).toMatchObject({ ok: false, code: 'start_failed' });
+    expect(requested).toEqual([BRIEF_SEEDS_WORKFLOW_ID]);
+    const docs = await listDocuments(TENANT, orgId, briefSourcesCollectionId(b.id), { subject: 'u-1' });
+    expect(docs.map((d) => d.title)).toEqual(['About us']);
+    // The same source again is not latched by the failed start: it claims and stores again.
+    const again = await startBriefSeedsRun(await failingDeps([]), { tenantId: TENANT, briefId: b.id, actingUserId: 'u-1', input: textFile('We sell bakery ovens to independent bakers.') });
+    expect(again).toMatchObject({ ok: false, code: 'start_failed' });
+    // Starting a source does not touch the brief: binding waits for a person's apply.
+    expect((await getBrief(TENANT, b.id))!.kbCollectionId).toBeUndefined();
+  });
+
+  it('a refused source stores nothing and releases the claim', async () => {
+    const b = await createBrief(TENANT, orgId, 'u-1', { name: 'Seeds refused' });
+    const bad = { contentBase64: Buffer.from('x').toString('base64'), contentType: 'application/x-msdownload', title: 'Bad' };
+    const out = await startBriefSeedsRun(await failingDeps([]), { tenantId: TENANT, briefId: b.id, actingUserId: 'u-1', input: bad });
+    expect(out).toMatchObject({ ok: false, code: 'ingest_failed' });
+    const retry = await startBriefSeedsRun(await failingDeps([]), { tenantId: TENANT, briefId: b.id, actingUserId: 'u-1', input: bad });
+    expect(retry, 'a refused source must not hold the dedup window').toMatchObject({ ok: false, code: 'ingest_failed' });
+  });
+});
+
+describe('ADR 1272 D3 — proposals and the apply gate', () => {
+  const at = (m: number): string => new Date(Date.UTC(2026, 11, 20, 10, m)).toISOString();
+  const PROPOSALS = {
+    personas: [
+      { name: 'Owner-baker', role: 'Owner', buyerStage: 'problem_aware', painPoints: ['Uneven bakes'], objections: ['Price'], sourceDocIds: ['d-1'] },
+      { name: 'Head baker', role: 'Lead', buyerStage: 'unknown_stage', painPoints: [], objections: [], sourceDocIds: [] },
+      { name: '   ', role: 'Blank' },
+    ],
+    productSummary: 'Deck ovens for small bakeries.',
+    competitors: ['OvenCo', 'BakeMax', 'ovenco'],
+  };
+  async function seedsRun(storage: Awaited<ReturnType<typeof openStorage>>, runId: string, briefId: string, m: number, extra: { kind?: string; tenantId?: string; workflowId?: string; outputs?: Record<string, unknown> } = {}): Promise<void> {
+    await storage.insertRun({
+      runId, workflowId: extra.workflowId ?? BRIEF_SEEDS_WORKFLOW_ID, tenantId: extra.tenantId ?? TENANT, status: 'completed', inputs: null,
+      metadata: { campaignBrief: { briefId, kind: extra.kind ?? 'seeds' } }, configurable: {}, createdAt: at(m), updatedAt: at(m),
+    });
+    await storage.appendEvent({ eventId: `e-${runId}`, runId, type: 'node.completed', nodeId: 'campaign_studio_brief_seeds_extract_seeds', payload: { outputs: extra.outputs ?? { proposals: PROPOSALS, citations: [{ documentId: 'd-1', title: 'About us' }], coverage: 'ok' } }, timestamp: at(m) });
+  }
+
+  it('the last run is this brief\'s newest seeds run, with bounded proposals read from the step', async () => {
+    const storage = await openStorage('memory://');
+    await seedsRun(storage, 's-old', 'b-1', 1, { outputs: { proposals: { personas: [], productSummary: 'old', competitors: [] } } });
+    await seedsRun(storage, 's-new', 'b-1', 2);
+    await seedsRun(storage, 's-copy', 'b-1', 3, { kind: 'copy-bank' });
+    await seedsRun(storage, 's-elsewhere', 'b-1', 4, { tenantId: 'tenant-other' });
+    const last = await lastBriefSeedsRun(storage, TENANT, 'b-1');
+    expect(last).toMatchObject({ runId: 's-new', status: 'completed' });
+    expect(last!.proposals!.personas.map((p) => p.name)).toEqual(['Owner-baker', 'Head baker']);
+    expect(last!.proposals!.sources).toEqual([{ documentId: 'd-1', title: 'About us' }]);
+    expect(await lastBriefSeedsRun(storage, TENANT, 'b-2')).toBeNull();
+  });
+
+  it('applies only what was chosen, from the run, and binds the sources once', async () => {
+    const storage = await openStorage('memory://');
+    const b = await createBrief(TENANT, orgId, 'u-1', { name: 'Apply', competitors: ['OvenCo'] });
+    await seedsRun(storage, 'apply-1', b.id, 5);
+    const before = (await listPersonas(TENANT, orgId)).length;
+    const out = await applyBriefSeeds(storage, { tenantId: TENANT, brief: b, actingUserId: 'u-1', choice: { runId: 'apply-1', version: b.version ?? 1, personas: [0, 1], productSummary: true, competitors: [0, 1, 2] } });
+    expect(out.personas.map((p) => [p.name, p.orgId, p.buyerStage])).toEqual([['Owner-baker', orgId, 'problem_aware'], ['Head baker', orgId, 'problem_aware']]);
+    expect((await listPersonas(TENANT, orgId)).length).toBe(before + 2);
+    expect(out.brief.personaIds).toEqual(out.personas.map((p) => p.id));
+    expect(out.brief.productDescription).toBe('Deck ovens for small bakeries.');
+    expect(out.brief.competitors, 'merged without duplicates, any case').toEqual(['OvenCo', 'BakeMax']);
+    expect(out.brief.kbCollectionId).toBe(briefSourcesCollectionId(b.id));
+  });
+
+  it('refuses a stale version, a run that is not the latest, an unknown position and an empty choice, creating nothing', async () => {
+    const storage = await openStorage('memory://');
+    const b = await createBrief(TENANT, orgId, 'u-1', { name: 'Apply refusals' });
+    await seedsRun(storage, 'ref-1', b.id, 6);
+    await seedsRun(storage, 'ref-2', b.id, 7);
+    const before = (await listPersonas(TENANT, orgId)).length;
+    const v = b.version ?? 1;
+    const apply = (choice: Partial<{ runId: string; version: number; personas: number[]; productSummary: boolean; competitors: number[] }>) =>
+      applyBriefSeeds(storage, { tenantId: TENANT, brief: b, actingUserId: 'u-1', choice: { runId: 'ref-2', version: v, personas: [], productSummary: false, competitors: [], ...choice } });
+    await expect(apply({ version: v + 1, personas: [0] })).rejects.toMatchObject({ httpStatus: 409, details: { reason: 'brief_changed' } });
+    await expect(apply({ runId: 'ref-1', personas: [0] })).rejects.toMatchObject({ httpStatus: 409, details: { reason: 'seeds_superseded' } });
+    await expect(apply({ personas: [0, 2] })).rejects.toMatchObject({ httpStatus: 400, details: { field: 'personas' } });
+    await expect(apply({ competitors: [3] })).rejects.toMatchObject({ httpStatus: 400, details: { field: 'competitors' } });
+    await expect(apply({})).rejects.toMatchObject({ httpStatus: 400 });
+    expect((await listPersonas(TENANT, orgId)).length).toBe(before);
+    expect((await getBrief(TENANT, b.id))!.personaIds).toEqual([]);
+  });
+
+  // Review of #7232: the version was checked once, before the write, so an edit landing
+  // between the check and the write was overwritten (personaIds and competitors are
+  // built from the brief as first read). The write itself now names the version.
+  it('refuses, and removes its personas, when the brief changes between the check and the write', async () => {
+    const storage = await openStorage('memory://');
+    const b = await createBrief(TENANT, orgId, 'u-1', { name: 'Apply while edited', competitors: ['Acme'] });
+    await seedsRun(storage, 'race-1', b.id, 8);
+    // The person's edit lands after apply read the brief (apply still holds `b`).
+    await updateBrief(TENANT, b.id, { competitors: ['Acme', 'Edited in'] }, 'u-1');
+    const before = (await listPersonas(TENANT, orgId)).length;
+    await expect(applyBriefSeeds(storage, { tenantId: TENANT, brief: b, actingUserId: 'u-1', choice: { runId: 'race-1', version: b.version ?? 1, personas: [0], productSummary: false, competitors: [0] } }))
+      .rejects.toMatchObject({ httpStatus: 409, details: { reason: 'brief_changed' } });
+    expect((await getBrief(TENANT, b.id))!.competitors).toEqual(['Acme', 'Edited in']);
+    expect((await listPersonas(TENANT, orgId)).length).toBe(before);
+  });
+
+  it('removes the personas it created when the brief write fails', async () => {
+    const storage = await openStorage('memory://');
+    const b = await createBrief(TENANT, orgId, 'u-1', { name: 'Apply then gone' });
+    await seedsRun(storage, 'gone-1', b.id, 8);
+    await deleteBrief(TENANT, b.id);
+    const before = (await listPersonas(TENANT, orgId)).length;
+    await expect(applyBriefSeeds(storage, { tenantId: TENANT, brief: b, actingUserId: 'u-1', choice: { runId: 'gone-1', version: b.version ?? 1, personas: [0, 1], productSummary: false, competitors: [] } })).rejects.toMatchObject({ httpStatus: 404 });
+    expect((await listPersonas(TENANT, orgId)).length).toBe(before);
   });
 });

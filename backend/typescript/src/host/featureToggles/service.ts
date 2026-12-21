@@ -35,10 +35,14 @@ const store = new DurableCollection<ToggleConfig>('feature-toggle', (c) => c.id)
 // by tenant-override teardown, so it is not rebuilt through defineCollection).
 declareCollection('feature-toggle', {
   owner: 'host',
-  description: 'A feature toggle: its global default, variants, and per-tenant overrides',
+  description: 'A feature toggle: its global default, variants, per-tenant overrides, the tenant and principal ids its closed beta admits, and who saved it last',
   tenantKey: 'host-global',
-  pii: [],
-  erasure: 'not-subject-keyed',
+  // ADR 1182 P4b — was `pii: []`, `not-subject-keyed`: a closed beta's cohort
+  // holds principal ids (a SAML subject can be an email), and `updatedBy` names
+  // the operator. eraseFeatureToggleSubject (./erasure.ts) strips both.
+  pii: ['betaCohort', 'updatedBy'],
+  erasure: 'eraser',
+  eraser: 'eraseFeatureToggleSubject',
   retention: { kind: 'permanent', reason: 'configuration; a retired toggle is pruned by RETIRED_TOGGLE_IDS' },
 });
 

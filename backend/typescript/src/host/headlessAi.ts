@@ -86,7 +86,7 @@ const REF_PATTERN = /^[a-zA-Z0-9_.\-:]{1,128}$/;
 
 const defaults = new DurableCollection<HeadlessAiDefault>('host:headlessAiDefault', (d) => d.tenantId);
 declareCollection('host:headlessAiDefault', { // ADR 1169 P2
-  owner: 'host', description: 'The headless AI default of one tenant: provider, model, BYOK credential reference, text opt-in and who last set it', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, kept until cleared' },
+  owner: 'host', description: 'The headless AI default of one tenant: provider, model, BYOK credential reference, text opt-in and who last set it', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseOperatorAttributionSubject', retention: { kind: 'permanent', reason: 'one row per tenant, kept until cleared' },
 });
 
 /** The tenant's headless AI default, or null if unset. */

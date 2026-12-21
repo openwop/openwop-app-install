@@ -198,7 +198,9 @@ export function MapView({ regions, points = [], valueLabel, formatValue = (n) =>
           viewBox={viewBoxOf(viewport)}
           role="img"
           aria-label={ariaSummary}
-          style={{ display: 'block', width: '100%', height: 'auto', background: 'var(--paper-2)', cursor: zoomed ? (panning ? 'grabbing' : 'grab') : 'default', touchAction: zoomed ? 'none' : 'auto' }}
+          className="salesmap-svg"
+          data-zoomed={zoomed ? '' : undefined}
+          data-panning={zoomed && panning ? '' : undefined}
           onDoubleClick={onDoubleClick}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
@@ -258,19 +260,8 @@ export function MapView({ regions, points = [], valueLabel, formatValue = (n) =>
         {tooltip ? (
           <div
             aria-hidden="true"
-            style={{
-              position: 'absolute',
-              left: tooltip.x,
-              top: tooltip.y,
-              transform: tooltipFlip ? 'translate(calc(-100% - 0.75rem), 0.75rem)' : 'translate(0.75rem, 0.75rem)',
-              pointerEvents: 'none',
-              background: 'var(--paper)',
-              border: '1px solid var(--rule)',
-              borderRadius: '0.5rem',
-              padding: '0.375rem 0.625rem',
-              maxWidth: '18rem',
-              zIndex: 1,
-            }}
+            className={`salesmap-tooltip${tooltipFlip ? ' salesmap-tooltip--flip' : ''}`}
+            style={{ left: tooltip.x, top: tooltip.y }}
           >
             <div className="u-text-sm u-fw-600">{tooltip.title}</div>
             {tooltip.lines.map((line, i) => <div key={i} className="u-text-sm u-text-muted">{line}</div>)}
@@ -311,14 +302,14 @@ export function MapView({ regions, points = [], valueLabel, formatValue = (n) =>
       {showTable ? (
         <>
           <TableScroll label={caption}>
-            <table className="data-table">
+            <table className="data-table salesmap-table">
               <caption className="u-text-sm u-text-muted u-text-left">{caption}</caption>
               <thead>
                 <tr><th scope="col">{t('colRegion')}</th><th scope="col" className="u-text-right">{valueLabel}</th></tr>
               </thead>
               <tbody>
                 {tableRegions.map((r) => (
-                  <tr key={r.id} aria-current={activeId === r.id ? 'true' : undefined} style={activeId === r.id ? { background: 'var(--paper-2)' } : undefined}>
+                  <tr key={r.id} aria-current={activeId === r.id ? 'true' : undefined} >
                     <td>{r.name}</td><td className="u-text-right tabular-nums">{r.value !== undefined ? formatValue(r.value) : '—'}</td>
                   </tr>
                 ))}
@@ -327,12 +318,12 @@ export function MapView({ regions, points = [], valueLabel, formatValue = (n) =>
           </TableScroll>
           {points.length > 0 ? (
             <TableScroll className="u-mt-2" label={t('plottedCaption')}>
-              <table className="data-table">
+              <table className="data-table salesmap-table">
                 <caption className="u-text-sm u-text-muted u-text-left">{t('plottedCaption')}</caption>
                 <thead><tr><th scope="col">{t('colLocation')}</th><th scope="col">{t('colType')}</th><th scope="col" className="u-text-right">{t('colLatLng')}</th></tr></thead>
                 <tbody>
                   {points.map((p) => (
-                    <tr key={p.id} aria-current={activePointId === p.id ? 'true' : undefined} style={activePointId === p.id ? { background: 'var(--paper-2)' } : undefined}>
+                    <tr key={p.id} aria-current={activePointId === p.id ? 'true' : undefined} >
                       {/* R2 SM2-F11 — the pin's real payload is its click handler (the
                           page deep-links to the outlet). The SVG circles carry no tabIndex
                           and no key handler, and this table was read-only — so that
